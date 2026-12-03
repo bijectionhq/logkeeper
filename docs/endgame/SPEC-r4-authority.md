@@ -1,6 +1,6 @@
 # RTDB Multi on Logkeeper: SPEC revision 4, authority and parking
 
-2026-12-03. **Candidate for review.** This file does not replace `SPEC.md`. Revision 3 stays the adopted text until the owner adopts this one.
+2026-12-03. **Candidate. Reviewed 2026-12-03 by the design partner: cleared with the corrections below** (Q1(b) tightened, the `awake` timer before the wake CAS, erasure scope through declared loss, the resolved questions in §9, and the deletion gate in §10). This file does not replace `SPEC.md`. Revision 3 stays the adopted text until the owner adopts this one.
 
 **What it is.** Phase 0 of moving Logkeeper and the RTDB control plane to IDEAL draft 4 (`/Users/sachaichbiah/endgame-ideal/IDEAL.md`). It writes the parts of draft 4 that decide **who writes, where a database lives, and when it may sleep**: the log contract, the head register, `seal`, every lifecycle event, fresh reads, names and timers, and GC by reachability. It is documentation only.
 
@@ -110,7 +110,7 @@ append(S, at, records, commit) → Accepted{accepted} | Fenced | NotWriter | Gap
 - A position is written once. A keeper refuses different bytes at a position it holds.
 - `commit` is the writer's commit index, piggybacked. The keeper stores `commit_seen = max(commit_seen, commit)`.
 - **Commit.** The writer counts a batch committed when 2 of 3 members return `Accepted`. Only then may it acknowledge the client.
-- **Commit beacon.** If no append follows a commit within β (about 1 ms), the writer sends `beacon(S, commit)` so readers learn the commit index promptly (§4). An idle writer sends a beacon every `q/3`; that beacon is also what keeps it from being silent.
+- **Commit beacon.** If no append follows a commit within β (about 1 ms), the writer sends `beacon(S, commit)` so readers learn the commit index promptly (§4). An idle writer sends a beacon at an interval of at most `q/2` (default `q/3`); that beacon is also what keeps it from being silent (§9 Q9, agreed).
 - **The writer rule (settled).** A writer appends nothing to a segment until it has observed its own head CAS succeed (§3.2), or has read a head that names the segment. Genesis may precede the CAS; appends may not.
 
 ### 2.4 `fence`
@@ -141,6 +141,8 @@ The reader asks all three members and uses the first quorum `Q` to answer. Each 
 | `target` | **Max of `accepted` over `Q`** | An acknowledged write is on 2 of 3 members, so on at least one responder. `target` ≥ every write acknowledged before the read began. The min would miss them |
 | `commit` | **The highest position known committed:** the min of `accepted` over `Q` (a position every member of a quorum holds is committed), or the max `commit_seen` over `Q`, whichever is higher | `target` can include records accepted by one keeper only. Those may be lost by a later fence, so a reader must never expose them. `commit` is what lets it check |
 | `last_masking` | **Max over `Q` among records ≤ `target`** | A committed masking record is on a quorum, so some responder reports it. Taking the max never misses one. A responder's masking record above `target` cannot exist (`target` is the max `accepted`); the cap keeps the field a position in the history the answer is at. Over-reporting from an uncommitted record only disables a cache (conservative) |
+
+**A reader answers only from an all-unfenced quorum.** `fenced` stays "any responder", so a quorum that includes a fenced keeper never answers. A reader may instead wait for the third member and answer from a quorum whose members are all unfenced (§4.1, §9 Q1).
 
 **Never call `target` the commit.** `target` is an upper bound of what was acknowledged; `commit` is a lower bound of what is durable. A fresh read answers at `target` only once `commit ≥ target` (§4).
 
@@ -180,7 +182,7 @@ The reader asks all three members and uses the first quorum `Q` to answer. Each 
 
 ### 3.1 Values
 
-`head/<pool>/<db>` is one S3 object, written only with a conditional put: create with `If-None-Match: *`, replace with `If-Match: <etag>`. It is the only mutable state that decides who writes.
+`head/<pool>/<db>` is one S3 object. Its key is sharded as `head/<pool>/<hh>/<db>`, where `hh` is a hash prefix of the `DbId` (§9 Q8, agreed); this file writes `head/<pool>/<db>` for short. It is written only with a conditional put: create with `If-None-Match: *`, replace with `If-Match: <etag>`. It is the only mutable state that decides who writes.
 
 | Value | Meaning | Keeper state |
 | --- | --- | --- |
@@ -243,10 +245,10 @@ Each table follows revision 3's convention: "Safe by" names what makes a crash o
 | Step | Operation | Safe by |
 | --- | --- | --- |
 | 1 | Read the head: `Cold{R}` | S0 |
-| 2 | Choose `members` by hash (§5.4). Create `due/<pool>/<h>/<t>/orphan/<S′>` | Hygiene timer, create-only |
+| 2 | Choose `members` by hash (§5.4). Create `due/<pool>/<h>/<t>/orphan/<S′>` and `due/<pool>/<h>/<t>/awake/<db>` (orphaned-awake timer, §5.5) | Hygiene timers, create-only. **Timer before decision (§5.5):** the `awake` timer exists before the CAS it covers, so a waker that wins and then crashes always leaves one. If the CAS loses, the timer is harmless: it re-reads the head when it fires |
 | 3 | Genesis `S′` on the members: `writer = me`, `base = R.through + 1`, `predecessor = Root{R}`, `masking_base = R.last_masking` | S5. Nothing is appended yet (the writer rule) |
 | 4 | CAS `Cold{R} → Hot{S′, me}` | **The decision.** Two wakers: one wins |
-| 5a | Won: create `due/…/awake/<db>` (orphaned-awake timer, §5.5), install `R`, and start appending | T1 |
+| 5a | Won: install `R` and start appending | T1 |
 | 5b | Lost: fence `S′`, re-read the head and redirect to its writer | `S′` is empty (the writer rule), so its fate is hygiene |
 | Orphan timer fires | Fence `S′`, then re-read the head. If the head names `S′`, leave it; otherwise `drop(S′)` | A waker paused past the timer can still win its CAS onto a fenced `S′`. Its first append is refused `Fenced`, and it seals onto a fresh segment (self-seal, §3.3 keeper loss). Liveness only |
 
@@ -301,7 +303,7 @@ Precondition, checked before any effect: `read_floor ≤ c ≤` the head's time.
 | 1c | **Cold `Cold{R}`:** write `R′`, a catalog-only root equal to `R` plus the folded record `Restored{cap: c, at: R.through + 1}`, with `through = R.through + 1` and `last_masking = R.through + 1`. CAS `Cold{R} → Cold{R′}` | One conditional put; nothing copied; nothing woken |
 | 2 | Change feeds see `Restored` as a typed discontinuity | IDEAL §4 |
 
-The name, keys, ledger, pins and descendants are unchanged. Idempotent: a repeat finds the head's last `Restored` with the same `cap` and no record after it. **Hot restore is not a fence-and-CAS seal;** §9 Q4 records why IDEAL's "seal, then append" is underspecified.
+The name, keys, ledger, pins and descendants are unchanged. Idempotent: a repeat finds the head's last `Restored` with the same `cap` and no record after it. **Hot restore is not a fence-and-CAS seal;** §9 Q4 records why IDEAL's "seal, then append" is underspecified. **Confirmed in review (2026-12-03):** hot restore is an ordinary append.
 
 #### Fork `P → C` at `c`
 
@@ -341,7 +343,7 @@ The `DbId`, lineage key and keyrings do not change: keys live under the domain a
 
 #### Declared loss (`Hot{S}` with two of three members lost)
 
-Two of a segment's three keepers lost before a flush is a **declared loss (settled)**.
+Two of a segment's three keepers lost before a flush is a **declared loss (settled)**. **Confirmed in review (2026-12-03):** a declared loss makes a new database `D′`, a fork of `D`.
 
 - **It needs two simultaneous zone-level failures,** because a segment has one keeper per zone: a whole zone, plus a keeper in a second zone before the writer self-seals off the first loss.
 - **The exposure is at most the unflushed tail**: positions above the newest root, bounded by `U` and the flush cadence.
@@ -349,13 +351,19 @@ Two of a segment's three keepers lost before a flush is a **declared loss (settl
 
 | Step | Operation | Safe by |
 | --- | --- | --- |
-| 1 | Owner step. Evidence: the two lost keepers' instances are terminated, so their NVMe cannot return | Without that evidence the old quorum could return and serve (§9 Q11) |
+| 1 | Operator-only step (§9 Q11). Evidence: the two lost keepers' instances are terminated, so their NVMe cannot return | Without that evidence the old quorum could return and serve (§9 Q11) |
 | 2 | Choose the newest root `R` (`through = r`). Create `D′`'s edge in the lineage manifest, then `head/<pool>/<D′> = Cold{ForkRoot{parent: D, root: R, cap: none}}` | As fork steps 2–5 |
 | 3 | CAS `Hot{S} → End{end: r, successor: {pool, D′}, lost: evidence}` | The CAS without a quorum fence is the declared exception to S2 |
 | 4 | CAS `name/<pool>/<name>: Bound{D} → Bound{D′}` | Tokens and cursors of `D` answer `Gone` |
 | 5 | Timer `due/…/fence/<S>` retries `fence(S)` until it succeeds or the members are gone | Hygiene, given step 1's evidence |
 
-A new `DbId` keeps positions unambiguous: `D′` starts at `r + 1`, and nothing of `D` above `r` is ever read again. `D′` is a fork of `D`, so an erasure in `D′` reaches `D`'s objects through the shared keyrings (IDEAL §6.2 step 4).
+A new `DbId` keeps positions unambiguous: `D′` starts at `r + 1`, and nothing of `D` above `r` is ever read again.
+
+**`D′` is a fork of `D`, and erasure follows the loss (review, 2026-12-03):**
+- An erasure in `D′` reaches `D`'s objects through the shared keyrings (IDEAL §6.2 step 4).
+- **Erasure scope follows `End{successor, lost}` links.** `D`'s descendants count as `D′`'s descendants for erasure, whether the erase is family-wide or not. A fork of `D` taken before the loss is therefore still in scope of an erase issued on `D′`.
+- **Carried over through the fork:** pins, holds, the erase ledger and the erase deadlines (`erase_by`) of `D` bind `D′` unchanged. A declared loss never shortens or drops an erasure obligation.
+- IDEAL §7 is being fixed to match.
 
 ---
 
@@ -365,18 +373,35 @@ A new `DbId` keeps positions unambiguous: `D′` starts at `r + 1`, and nothing 
 
 ```text
 fresh_read(db, query):
+  t₀ ← the read begins
   loop:
     h ← head (a cached Hot is allowed; a cached Cold never is: re-read)
     if h = Cold{R}: answer at R.through from R. Done.
     if h = End{successor}: redirect; if End: Gone.
-    {fenced, target, commit, last_masking} ← query(h.segment)
-    if fenced: re-read head (no cache); continue
-    wait until (a) local state has applied every record ≤ target
-           and (b) target is committed: commit ≥ target
-                   (a quorum reports accepted ≥ target, or a piggybacked commit index ≥ target)
-         or S is seen fenced → re-read head; continue
+    target ← none
+    loop:
+      Q ← a quorum of query(h.segment) responses that were
+            received after t₀, and whose members are all unfenced
+          (if the first two responders include a fenced one, wait for the third)
+      if no such Q can form: re-read head (no cache); continue outer loop
+      if target = none: target, last_masking ← from Q
+      if Q shows commit ≥ target: break
+         (a quorum reports accepted ≥ target, or a piggybacked commit index ≥ target)
+      wait for the writer's next append or beacon; query again
+    wait until local state has applied every record ≤ target
     answer at cut = target, applying only records ≤ target
 ```
+
+**The answer rule (Q1(b), agreed in review 2026-12-03).** A reader answers only on a `query` response that:
+- was received **after the read began**;
+- comes from a quorum whose members are **all unfenced**;
+- shows **`commit ≥ target`**.
+
+The response that confirms the commit must itself satisfy the first two conditions. A `commit` learned any other way (an earlier round, a fenced responder, a cached value) never confirms an answer.
+
+**Why it is sound.** Any successor of `S` is installed only after a fence at a quorum `F` (S2). The confirming quorum `Q` is unfenced and meets `F`, so no fence of `S` had completed when `Q` answered, so no successor existed when the answer was confirmed. That is the only thing T2 case 3 (§7.3) needs. A response from a quorum that includes a fenced keeper is never used, so "`fenced` = any responder" (§2.5) is kept.
+
+**Liveness.** The rule lets a reader answer through a partial fence (one keeper fenced by a fencer that then crashed) by waiting for the third member. **Writer self-seal remains the main liveness path:** a writer refused `Fenced` by any member, or unable to reach one, self-seals (§3.3), and readers then follow the new head.
 
 - **Why a cached `Hot` is safe:** if the cached segment has been sealed, it was fenced at a quorum first, and `query` sees it.
 - **Why a cached `Cold` is not:** no keeper holds anything for a parked database, so nothing would tell the reader it has woken. The re-read is one strongly consistent S3 GET. **Fresh reads never wake a database.**
@@ -463,12 +488,13 @@ Within a pool, IAM cannot tell one node from another, so any node of a pool can 
 
 - **Create-only markers** under `due/<pool>/<hh>/`, where `hh` is a hash prefix of the id, so listing parallelizes across S3 partitions. The runner for `hh` is `rank(hh, members of pool)[0]`.
 - **A timer never seals and never acts outside its pool.** It either acts on its own hygiene (fence or drop an orphan segment), or sends a request into its pool, where a node does the act under §3.2.
+- **Timer before decision.** Any due marker that covers a decision is created **before** that decision's CAS. A crash right after a winning CAS then always leaves the timer that cleans up after it. A timer whose CAS lost is harmless, because every timer re-reads the head before acting.
 - **Kinds:**
 
 | Kind | Armed at | On fire |
 | --- | --- | --- |
 | `orphan/<S>` | Before a wake's or failover's genesis | Fence `S`; drop it unless the head names it |
-| `awake/<db>` | On winning a wake CAS | Head still `Hot` and the writer silent: request failover then park. Writer alive: re-arm later (a new key), delete this one |
+| `awake/<db>` | Before a wake's CAS (timer before decision) | Re-read the head. `Hot` and the writer silent: request failover then park. Writer alive: re-arm later (a new key), delete this one. Not `Hot` (the wake lost, or the database parked or ended): delete it |
 | `unbound/<db>`, `fork/<C>` | Before create or fork | §3.3 |
 | `dispose/<db>` | Before a drop | Disposal (§6.4) |
 | `fence/<S>` | Declared loss | Retry `fence(S)` |
@@ -572,17 +598,17 @@ Edge before root; retirements before listing edges; pending edges block GC; tenu
 - (ii) every record `≤ x` is committed, and so is in `history` forever;
 - (iii) reads are monotone: a read invoked after `r` returned answers at some `x′ ≥ x`.
 
-**Premises:** T1; fence before CAS; quorum intersection; `fenced` is any responder; `target` is the max accepted; the reader answers only when `commit ≥ target`; a cached `Cold` is never used; `A-obj-cas` (a strongly consistent GET); the root rule (a root is exact at its `through`, L4).
+**Premises:** T1; fence before CAS; quorum intersection; `fenced` is any responder; `target` is the max accepted; the reader answers only when `commit ≥ target`, confirmed by a response received after the read began from an all-unfenced quorum (§4.1); a cached `Cold` is never used; `A-obj-cas` (a strongly consistent GET); the root rule (a root is exact at its `through`, L4).
 
 **Sketch.** Let `w` be acknowledged at `(S_w, p)` before `t₀`, and let `S_r` be the segment the reader answers from.
 1. **`S_r = S_w`:** the reader's quorum `Q` answered after `t₀`; `w` is on a quorum, so some responder has `accepted ≥ p`, so `target ≥ p`. It answers at `target`.
 2. **`S_r` later in `chain` than `S_w`:** `E(S_w) ≥ p` (T1a), and the reader's state starts at `base(S_r) − 1 ≥ E(S_w)`.
-3. **`S_r` earlier than `S_w`** (a stale cached `Hot`): `S_w` was installed by a CAS after a fence of `S_r` at a quorum `F`, and that completed before `w` committed, so before `t₀`. `Q` answered after `t₀` and meets `F`, so `fenced = true`. The reader re-reads the head and does not answer from `S_r`.
+3. **`S_r` earlier than `S_w`** (a stale cached `Hot`): `S_w` was installed by a CAS after a fence of `S_r` at a quorum `F`, and that completed before `w` committed, so before `t₀`. Every quorum that answers after `t₀` meets `F`, so it includes a fenced keeper, so no all-unfenced quorum can confirm. The reader re-reads the head and does not answer from `S_r`.
 4. **`Cold{R}`:** read by a strongly consistent GET at `t ≥ t₀`. Every segment before `R` in `chain` was sealed into `R` with `through = E`, so `R.through ≥ p`.
 5. **(ii):** the reader answers only at `commit ≥ target`, and committed records survive every fence (T1a).
 6. **(iii):** `r`'s `x` was committed before `t₁`; a later read is invoked after `t₁`, so by (i) applied to "committed" (a committed record is on a quorum), `x′ ≥ x`.
 
-**A partial fence** (one keeper fenced by a fencer that then crashed) makes `fenced = true` without a successor. T2 is not affected; liveness is (§9 Q1).
+**A partial fence** (one keeper fenced by a fencer that then crashed) makes `fenced = true` without a successor. T2 is not affected. Liveness is kept by writer self-seal and by the answer rule, which lets a reader wait for an all-unfenced quorum (§4.1, §9 Q1, resolved).
 
 ---
 
@@ -654,29 +680,51 @@ Fates: **Deleted**, **Replaced by …**, **Kept**.
 
 ---
 
-## 9. Open soundness questions
+## 9. Soundness questions
 
-Each names a gap in IDEAL draft 4 and the resolution this file proposes. Q-numbers are stable for review.
+Each names a gap in IDEAL draft 4 and the resolution this file proposes. Q-numbers are stable for review. The design partner's review of 2026-12-03 resolved the questions in §9.1; those in §9.2 stay open.
+
+### 9.1 Resolved (agreed in review, 2026-12-03)
+
+| # | Question | Finding | Agreed resolution |
+| --- | --- | --- | --- |
+| Q1 | **Partial fence livelock** | A fencer that fences one keeper, then crashes, leaves `S` live on the other two: the writer still commits. With `fenced` = any responder, every reader whose quorum includes the fenced keeper restarts forever while the head still names `S`. Worse if the writer is partitioned from that keeper: it never sees `Fenced` | (a) A writer refused `Fenced` by any member, or that cannot reach one, self-seals (§3.3). **This remains the main liveness path.** (b) **Tightened:** a reader may answer only on a `query` response that was received after the read began, comes from a quorum whose members are all unfenced, and shows `commit ≥ target`. The check that confirms the commit must itself come from an unfenced quorum. **Proof:** any successor needs a fenced quorum, which intersects this one, so no successor existed when the answer was confirmed (§4.1, §7.3 case 3). "`fenced` = any responder" is kept |
+| Q3 | **Park-flush ordering** | IDEAL says "flush first so the recovered end equals `root.through`". A write that timed out may be accepted by one keeper and then adopted by recovery, so `E > root.through`. A park that CASes anyway loses a record the fence adopted | Drain appends in flight, flush, fence, and **if `E > R.through`, fold `(R.through, E]` into a second root** before the CAS (§3.3 park step 4). S6 requires `through = E` exactly |
+| Q4 | **Hot restore is underspecified** | IDEAL: "seal the current segment, append `Restored`, set head". After a fence, nothing can be appended to `S`; the text does not say where `Restored` goes | **Confirmed:** hot restore is an ordinary `append(Restored)` by the writer, under its turn, with no seal. Cold: a CAS to a catalog-only root holding `Restored` (§3.3) |
+| Q6(d) | **Two members in one zone** | Rendezvous over stale hints can pick two keepers in one zone | Keepers refuse a genesis without three distinct zones (the zone is in the keeper's own certificate). (a)–(c) stay open (§9.2) |
+| Q7 (ordering) | **The reseal storm after a zone loss** | After one zone loss, every awake segment runs on 2 of 3 until it self-seals, and the reseal storm (§5.6) stretches that window to minutes for the last databases in the queue | Order the reseal storm by unflushed bytes, largest first. The measurement stays open (§9.2) |
+| Q8 | **S3 conditional-put latency and rate** | Accepted: one conditional put per wake and park (10–30 ms, a measurement). The rate is the real limit: a zone loss costs one put per awake database in the cell (failovers plus reseals). An S3 prefix starts at about 3,500 writes/s and splits only after sustained load | Shard the key: `head/<pool>/<hh>/<db>`, keeping the pool first for IAM (§3.1). Pace reseals behind failovers by admission. Treat `SlowDown` as a queue, not a failure |
+| Q9 | **What "commit" means in `query`** | Settled: `target` and `commit` are separate (§2.5). Remaining: an idle writer must send beacons, or readers wait up to `q` for `commit` to cover `target` | Beacon within β of each commit; an idle writer beacons at an interval of at most `q/2` (§2.3) |
+| Q11 | **Declared loss without a fence** | The `End{lost}` CAS breaks S2. If the lost keepers come back (a partition, not a death), the old writer could commit on `S` again, and a reader with a cached `Hot{S}` would see an unfenced quorum: a stale read | Precondition: termination evidence (the lost keepers' instances are terminated, so their NVMe is gone). **Declaring a loss is operator-only.** A `fence/` timer retries the fence. Partition without termination is not a loss: wait |
+| Q12 | **Tenure-tag GC loses published files** | "A never-published file whose tenure has ended is deleted" (IDEAL §5). A file named by a `Publish` committed just before the fence is in no root yet; the successor's next root will name it | Delete only once the current root has `through ≥ E(S)` (§6.3) |
+| Q13 | **Pending fork edges** | "Edge first, then choose the root": between the two, GC knows the edge but not the root it protects | The edge records its root by a second CAS; **pending edges block GC** of the parent; the fork timer resolves abandoned edges (§6.2) |
+| Q16 | **Finding the root of an awake database** | `Hot` does not name a root, but GC and fork need the current one | Roots are objects `data/<domain>/<db>/roots/<through>`; the newest is found by one listing |
+| Q17 | **`masking_base` across parking** | A segment created on wake needs `last_masking` at `R.through`, and a cold fresh read needs it for caches | Roots carry `last_masking` (`RootRef.last_masking`) |
+| Q18 | **Unconditional writes by a bug** | IAM grants `PutObject`, which also allows an unconditional overwrite of `head/` or a create-only key | A bucket policy requiring conditional headers on those prefixes (§3.1), plus a code gate: only the register module issues puts there |
+| Q20 | **Epoch keys and idle awake databases** | An awake database that never flushes keeps an old epoch on its keepers, so its epoch key cannot be deleted | A writer flushes and trims at least once per epoch (§2.9) |
+
+### 9.2 Open
 
 | # | Question | Finding | Proposed resolution |
 | --- | --- | --- | --- |
-| Q1 | **Partial fence livelock** | A fencer that fences one keeper, then crashes, leaves `S` live on the other two: the writer still commits. With `fenced` = any responder, every reader whose quorum includes the fenced keeper restarts forever while the head still names `S`. Worse if the writer is partitioned from that keeper: it never sees `Fenced` | (a) A writer refused `Fenced` by any member, or that cannot reach one, self-seals (§3.3). (b) **Sound refinement:** a reader may wait for the third keeper and answer from any quorum of responders that are all unfenced and answered after the read began; the T2 proof (§7.3 case 3) needs only that. Keep "any" as the rule and add (b) as the liveness path. Model-check both |
 | Q2 | **Wake races** | Settled: the writer rule makes a losing waker's segment empty, so orphans are hygiene. Remaining: an orphan timer can fence `S′` before a paused waker wins its CAS, giving `Hot{S′ fenced}` | Liveness only: the waker's first append is refused `Fenced`, and it self-seals. Keepers keep a tombstone `{fenced, accepted}` for a dropped segment, so a late CAS never names a segment whose end is unknown |
-| Q3 | **Park-flush ordering** | IDEAL says "flush first so the recovered end equals `root.through`". A write that timed out may be accepted by one keeper and then adopted by recovery, so `E > root.through`. A park that CASes anyway loses a record the fence adopted | Drain appends in flight, flush, fence, and **if `E > R.through`, fold `(R.through, E]` into a second root** before the CAS (§3.3 park step 4). S6 requires `through = E` exactly |
-| Q4 | **Hot restore is underspecified** | IDEAL: "seal the current segment, append `Restored`, set head". After a fence, nothing can be appended to `S`; the text does not say where `Restored` goes | Hot: an ordinary `append(Restored)` by the writer, under its turn, with no seal. Cold: a CAS to a catalog-only root holding `Restored` (§3.3). If review prefers uniformity, the alternative is a seal to `S′` whose first record is `Restored`; it costs a conditional put for nothing |
 | Q5 | **Fence without leases; a deposed writer's reads** | With Λ gone, a paused, deposed writer serves non-fresh reads from a committed but arbitrarily stale prefix. Revision 3 bounded that by Λ | Stated, not fixed: non-fresh reads report their cut; read-your-writes is a token; anything that needs recency queries (§4.4). Even the writer pays one keeper round for a fresh read, unless an append it issued after the read began came back from an unfenced quorum |
-| Q6 | **Keeper selection by hash with fixed membership** | (a) New keepers get only new segments, so the load evens out only as segments churn. (b) Hints can name dead keepers; a genesis then fails and retries. (c) An in-scope process chooses members and could concentrate segments. (d) Rendezvous over stale hints can pick two keepers in one zone | (a) Writers may self-seal for balance at a paced rate. (b) Retry with the next keeper. (c) Keeper quota (`Full`). (d) Keepers refuse a genesis without three distinct zones (the zone is in the keeper's own certificate) |
-| Q7 | **Losing the archive's durability role** | Settled: two of three keepers lost before a flush is a declared loss. It needs two simultaneous zone-level failures; the exposure is the unflushed tail, bounded by `U` and the flush cadence. **But** after one zone loss, every awake segment runs on 2 of 3 until it self-seals, and the reseal storm (§5.6) stretches that window to minutes for the last databases in the queue | Order the reseal storm by unflushed bytes, largest first. Measure the window at fleet size. A per-database `ack after flush` mode can replace `ack_after_archive` if a product needs it. Required test: a fence on a surviving minority refuses rather than truncates (§2.4) |
-| Q8 | **S3 conditional-put latency and rate** | Accepted: one conditional put per wake and park (10–30 ms, a measurement). The rate is the real limit: a zone loss costs one put per awake database in the cell (failovers plus reseals), all under `head/<pool>/`. An S3 prefix starts at about 3,500 writes/s and splits only after sustained load | Shard the key: `head/<pool>/<hh>/<db>`, keeping the pool first for IAM. Pace reseals behind failovers by admission. Treat `SlowDown` as a queue, not a failure. Measure the storm in the simulator at fleet size |
-| Q9 | **What "commit" means in `query`** | Settled: `target` and `commit` are separate (§2.5). Remaining: an idle writer must send beacons, or readers wait up to `q` for `commit` to cover `target` | Beacon within β of each commit, and every `q/3` when idle (§2.3) |
+| Q6(a)–(c) | **Keeper selection by hash with fixed membership** | (a) New keepers get only new segments, so the load evens out only as segments churn. (b) Hints can name dead keepers; a genesis then fails and retries. (c) An in-scope process chooses members and could concentrate segments | (a) Writers may self-seal for balance at a paced rate. (b) Retry with the next keeper. (c) Keeper quota (`Full`). (d) is resolved (§9.1) |
+| Q7 (measurement) | **Losing the archive's durability role** | Settled: two of three keepers lost before a flush is a declared loss. It needs two simultaneous zone-level failures; the exposure is the unflushed tail, bounded by `U` and the flush cadence. The storm ordering is resolved (§9.1) | Measure the 2-of-3 window at fleet size. A per-database `ack after flush` mode can replace `ack_after_archive` if a product needs it. Required test: a fence on a surviving minority refuses rather than truncates (§2.4) |
+| Q8 (measurement) | **The storm's S3 rate** | The key layout and pacing are resolved (§9.1) | Measure the storm in the simulator at fleet size |
 | Q10 | **Pool move across IAM prefixes** | IDEAL: "`seal(End{successor in B})`, create B's head". An `A` node cannot write `head/<B>/`, and B's head needs the root | `End` carries `successor.root`. A `B` node creates `head/<B>/<db>` from it, reading A's head with domain-wide read (§3.3). Repair forward from `End` alone |
-| Q11 | **Declared loss without a fence** | The `End{lost}` CAS breaks S2. If the lost keepers come back (a partition, not a death), the old writer could commit on `S` again, and a reader with a cached `Hot{S}` would see an unfenced quorum: a stale read | Precondition: the lost keepers' instances are terminated, so their NVMe is gone. A `fence/` timer retries the fence. Partition without termination is not a loss: wait |
-| Q12 | **Tenure-tag GC loses published files** | "A never-published file whose tenure has ended is deleted" (IDEAL §5). A file named by a `Publish` committed just before the fence is in no root yet; the successor's next root will name it | Delete only once the current root has `through ≥ E(S)` (§6.3) |
-| Q13 | **Pending fork edges** | "Edge first, then choose the root": between the two, GC knows the edge but not the root it protects | The edge records its root by a second CAS; GC of the parent skips while any edge is pending; the fork timer resolves abandoned edges (§6.2) |
-| Q14 | **Orphaned awake databases** | A writer dies, no request arrives, and the database stays `Hot` with keeper state forever, against scale to zero | The `awake/<db>` timer armed at wake (§5.5). Armed by activity, so it fits L9 |
+| Q14 | **Orphaned awake databases** | A writer dies, no request arrives, and the database stays `Hot` with keeper state forever, against scale to zero | The `awake/<db>` timer, created before the wake CAS (§3.3, §5.5). Armed by activity, so it fits L9 |
 | Q15 | **Fork of an awake parent above its newest root** | IDEAL says the parent is not woken. If `c` is above the newest root, the parent's writer must flush; if that writer is dead, the parent must fail over first | Stated: a fork reads a root and wakes nothing when `c ≤` the newest root's `through` or the parent is cold. Otherwise it costs a flush, or a failover and a flush |
-| Q16 | **Finding the root of an awake database** | `Hot` does not name a root, but GC and fork need the current one | Roots are objects `data/<domain>/<db>/roots/<through>`; the newest is found by one listing |
-| Q17 | **`masking_base` across parking** | A segment created on wake needs `last_masking` at `R.through`, and a cold fresh read needs it for caches | Roots carry `last_masking` (`RootRef.last_masking`) |
-| Q18 | **Unconditional writes by a bug** | IAM grants `PutObject`, which also allows an unconditional overwrite of `head/` or a create-only key | Bucket policy requiring conditional headers on those prefixes (§3.1); a code gate that only the register module issues puts there |
 | Q19 | **Silence at "every keeper of the quorum"** | A writer cut off from one keeper looks silent there, so a fencer can fence that one keeper, and partial fences repeat | Q1(a): the writer self-seals off a keeper it cannot reach, so a one-keeper partition costs one self-seal, not repeated partial fences |
-| Q20 | **Epoch keys and idle awake databases** | An awake database that never flushes keeps an old epoch on its keepers, so its epoch key cannot be deleted | A writer flushes and trims at least once per epoch (§2.9) |
+
+---
+
+## 10. Deletion gate
+
+Agreed in review, 2026-12-03. Deleting revision 3 machinery waits on tests, not on this document's adoption alone.
+
+| Scope | Proceeds when |
+| --- | --- |
+| **Logkeeper's revision 3 deletions** (§8.1) | These tests are written **and pass**: **T1** (one writer at a time, §7.2); **the empty loser** (a losing sealer's segment holds no record, §3.2); **T2** (fresh reads are linearizable, §7.3); **the minority fence refuses** (§2.4); **partial-fence liveness** (one keeper fenced by a crashed fencer: the writer self-seals and readers answer, §4.1, §9 Q1) |
+| **RTDB phase-3 and storage deletions** | The matching tests are written, under the owner's rule of no builds until the final pass |
+| **Terraform** | `.tf` edits only. `apply` needs operator sign-off |
