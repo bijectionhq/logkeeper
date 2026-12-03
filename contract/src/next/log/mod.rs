@@ -963,6 +963,14 @@ pub enum LogError {
     Trimmed {
         floor: Lsn,
     },
+    /// `drop_segment` of a segment that is not fenced.
+    NotFenced,
+    /// `drop_segment` of a segment the database still needs: the head names
+    /// it, the head's predecessor chain reaches it before a root, or the
+    /// newest root's `through` is below the segment's end (`through`).
+    Needed {
+        through: Lsn,
+    },
     /// The segment is gone at the members that answered an append or a
     /// beacon: a keeper expired it (zero records, idle for the expiry
     /// period, SPEC r4 §5.5) or never held it. For the writer it is a fence
@@ -989,6 +997,22 @@ impl fmt::Display for LogError {
 impl std::error::Error for LogError {}
 
 pub type LogResult<T> = std::result::Result<T, LogError>;
+
+/// What a fresh read may answer from (SPEC r4 §4.1).
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fresh {
+    /// Awake: answer at `query.target` once local state has applied it.
+    /// `query` came from an all-unfenced quorum after the read began and
+    /// shows `commit ≥ target`.
+    Hot {
+        head: Versioned<Head>,
+        segment: SegmentRef,
+        query: Query,
+    },
+    /// Parked (answer at `through` from the root) or ended.
+    Settled(Versioned<Head>),
+}
 
 /// The log interface (`Log` in Logkeeper, `MemoryLog` as the reference).
 pub trait LogApi: Send + Sync {
@@ -1061,6 +1085,87 @@ pub trait LogApi: Send + Sync {
     /// Writer only: keepers may forget records at or below `through` (a
     /// root's `through`). `last_masking` survives.
     fn trim<'a>(&'a self, segment: &'a SegmentRef, through: Lsn) -> BoxFuture<'a, LogResult<()>>;
+
+    /// The fresh-read loop (SPEC r4 §4.1): re-read the head (never a cached
+    /// `Cold`), query its segment, re-read on `fenced`, re-query until one
+    /// query from an all-unfenced quorum shows `commit ≥ target`. The
+    /// caller then applies records up to `target` and answers there.
+    /// `NotFound` if the database was never created.
+    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Fresh>>;
+
+    /// A segment's genesis as its members hold it, checked against `segment`
+    /// (for walking predecessors by id; the head's own genesis is in
+    /// `Head::Hot`). `NotFound` if no member holds it.
+    fn genesis<'a>(
+        &'a self,
+        segment: SegmentId,
+        members: &'a [Member],
+    ) -> BoxFuture<'a, LogResult<SegmentRef>>;
+
+    /// The writer's self-seal (SPEC r4 §3.4): if the head is `Hot` under
+    /// this handle's key, seal it onto a fresh segment with the same
+    /// writer. `NotWriter` otherwise.
+    fn reseal<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
+
+    /// Whether this handle, as `segment`'s writer, must self-seal it: a
+    /// member fenced or expired it, or (in Logkeeper) lost it.
+    fn needs_reseal(&self, segment: SegmentId) -> bool;
+
+    /// Hygiene: members drop a sealed segment to a tombstone. Refused
+    /// (nothing dropped) unless [`drop_admitted`] holds: the segment is
+    /// fenced (`NotFenced`), and the database no longer needs it
+    /// (`Needed`): the head does not name it, no predecessor chain from the
+    /// head reaches it before a root, and the newest root's `through` is at
+    /// or above the segment's end.
+    fn drop_segment<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<()>>;
+}
+
+/// The guard of [`LogApi::drop_segment`], over the API alone. `Ok` when
+/// `segment` is fenced and nothing from the current head needs it.
+pub async fn drop_admitted<L: LogApi + ?Sized>(log: &L, segment: &SegmentRef) -> LogResult<()> {
+    let db = segment.db();
+    let head = log.head(db).await?.ok_or(LogError::NotFound)?;
+    // The newest root's `through`, walking the chain from the head.
+    let through = match &head.value {
+        Head::Cold { through, .. } => *through,
+        Head::End {
+            root: Some(_), end, ..
+        } => *end,
+        // An end without a root: the segments are the only record.
+        Head::End { root: None, .. } => {
+            return Err(LogError::Needed { through: Lsn(0) });
+        }
+        Head::Hot { genesis, .. } => {
+            let mut current = SegmentRef::new(genesis.clone());
+            loop {
+                if current.id == segment.id {
+                    return Err(LogError::Needed {
+                        through: current.genesis.floor(),
+                    });
+                }
+                match &current.genesis.predecessor {
+                    Predecessor::Empty => break Lsn(0),
+                    Predecessor::Root { through, .. } => break *through,
+                    Predecessor::Segment { id, .. } if *id == segment.id => {
+                        return Err(LogError::Needed {
+                            through: current.genesis.floor(),
+                        });
+                    }
+                    Predecessor::Segment { .. } => {
+                        current = log.predecessor(&current).await?.ok_or(LogError::Corrupted)?;
+                    }
+                }
+            }
+        }
+    };
+    let query = log.query(segment).await?;
+    if !query.fenced {
+        return Err(LogError::NotFenced);
+    }
+    if query.target > through {
+        return Err(LogError::Needed { through });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

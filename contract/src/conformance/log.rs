@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::next::log::{
-    DbRef, Head, LogApi, LogError, LossEvidence, Lsn, Next, Predecessor, Record, SegmentRef,
+    DbRef, Fresh, Head, LogApi, LogError, LossEvidence, Lsn, Next, Predecessor, Record, SegmentRef,
     Versioned,
 };
 
@@ -47,6 +47,8 @@ pub async fn run<H: LogHarness>(harness: &H) {
     a_pool_move_repairs_forward_from_end(harness).await;
     predecessors_are_walkable(harness).await;
     a_declared_loss_needs_evidence(harness).await;
+    fresh_genesis_and_reseal_through_the_api(harness).await;
+    drop_segment_is_guarded(harness).await;
 }
 
 fn record(bytes: &'static [u8]) -> Record {
@@ -847,4 +849,159 @@ mod tests {
             world: MemoryLog::world(Duration::from_secs(60)),
         }));
     }
+}
+
+/// `fresh`, `genesis`, `needs_reseal` and `reseal` are part of the API: a
+/// fresh read answers from the hot segment's committed query, a fenced
+/// writer is told to self-seal and does, and a parked head settles.
+pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(240);
+    assert_eq!(log.fresh(&db).await, Err(LogError::NotFound));
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    assert!(matches!(log.fresh(&db).await, Ok(Fresh::Settled(head)) if head == cold));
+    let woke = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let s1 = hot(&woke);
+    assert_eq!(
+        log.genesis(s1.id, &s1.genesis.members).await,
+        Ok(s1.clone())
+    );
+    log.append(&s1, Lsn(1), vec![record(b"a"), record(b"b")])
+        .await
+        .unwrap();
+    match log.fresh(&db).await.unwrap() {
+        Fresh::Hot {
+            head,
+            segment,
+            query,
+        } => {
+            assert_eq!(head, woke);
+            assert_eq!(segment, s1);
+            assert_eq!(query.target, Lsn(2));
+            assert!(query.committed());
+        }
+        other => panic!("expected a hot fresh read, got {other:?}"),
+    }
+    assert!(!log.needs_reseal(s1.id));
+    // Another node may not self-seal this writer's head.
+    assert_eq!(
+        harness.node(2).reseal(&db).await,
+        Err(LogError::NotWriter)
+    );
+    // The writer's own fence: its next append is refused and it must reseal.
+    assert_eq!(log.fence(&s1).await, Ok(Lsn(2)));
+    assert_eq!(
+        log.append(&s1, Lsn(3), vec![record(b"c")]).await,
+        Err(LogError::Fenced)
+    );
+    assert!(log.needs_reseal(s1.id));
+    let resealed = log.reseal(&db).await.unwrap();
+    let s2 = hot(&resealed);
+    assert_eq!(s2.genesis.base, Lsn(3));
+    assert_eq!(
+        log.append(&s2, Lsn(3), vec![record(b"c")])
+            .await
+            .map(|a| a.end),
+        Ok(Lsn(3))
+    );
+    let parked = log
+        .seal(
+            &db,
+            resealed.version,
+            Next::Cold {
+                root: Bytes::from_static(b"r3"),
+                through: Lsn(3),
+                last_masking: Lsn(0),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(log.fresh(&db).await, Ok(Fresh::Settled(head)) if head == parked));
+}
+
+/// `drop_segment` drops only a fenced segment the database no longer
+/// needs: never the head's segment, never one the head's predecessor chain
+/// reaches before a root, never one past the newest root's `through`.
+pub async fn drop_segment_is_guarded<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(250);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let first = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let s1 = hot(&first);
+    log.append(&s1, Lsn(1), vec![record(b"a")]).await.unwrap();
+    // The head names it.
+    assert!(matches!(
+        log.drop_segment(&s1).await,
+        Err(LogError::Needed { .. })
+    ));
+    let second = log
+        .seal(
+            &db,
+            first.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let s2 = hot(&second);
+    // Fenced, but the head's predecessor chain still reaches it.
+    assert!(log.query(&s1).await.unwrap().fenced);
+    assert!(matches!(
+        log.drop_segment(&s1).await,
+        Err(LogError::Needed { .. })
+    ));
+    log.append(&s2, Lsn(2), vec![record(b"b")]).await.unwrap();
+    // Park at 2: the root covers both segments.
+    log.seal(
+        &db,
+        second.version,
+        Next::Cold {
+            root: Bytes::from_static(b"r2"),
+            through: Lsn(2),
+            last_masking: Lsn(0),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(log.drop_segment(&s1).await, Ok(()));
+    assert_eq!(log.drop_segment(&s2).await, Ok(()));
+    // Idempotent.
+    assert_eq!(log.drop_segment(&s2).await, Ok(()));
+    // A wake starts at 3 from the root; the dropped segments stay dropped.
+    let cold = log.head(&db).await.unwrap().unwrap();
+    let third = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let s3 = hot(&third);
+    assert_eq!(s3.genesis.base, Lsn(3));
+    assert!(matches!(
+        log.drop_segment(&s3).await,
+        Err(LogError::Needed { .. })
+    ));
 }

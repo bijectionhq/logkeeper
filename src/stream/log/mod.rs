@@ -36,12 +36,14 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use journal_contract::BoxFuture;
 use journal_contract::next::log::{
-    Appended, BatchSeal, CellId, DbRef, Digest32, Head, HeadRecord, HeadVersion, KeeperId, KeyDigest,
+    Appended, BatchSeal, drop_admitted, CellId, DbRef, Digest32, Head, HeadRecord, HeadVersion, KeeperId, KeyDigest,
     LOG_FORMAT, LogApi, LogError, LogResult, Lsn, Member, Next, Page, PoolId, Predecessor, QUORUM,
     Query, Record, SegmentGenesis, SegmentId, SegmentRef, Signature, TimeWitness, Versioned, chain_base,
     chain_step, root_digest,
 };
 use journal_history::Signer;
+
+pub use journal_contract::next::log::Fresh;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -160,22 +162,6 @@ pub enum Feed {
     /// holds: read `(from, floor]` from the write-batch history (the roots
     /// RTDB writes), then resume the feed at `floor + 1`.
     History { floor: Lsn },
-}
-
-/// What a fresh read may answer from (SPEC r4 §4.1).
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Fresh {
-    /// Awake: answer at `query.target` once local state has applied it.
-    /// `query` came from an all-unfenced quorum after the read began and
-    /// shows `commit ≥ target`.
-    Hot {
-        head: Versioned<Head>,
-        segment: SegmentRef,
-        query: Query,
-    },
-    /// Parked (answer at `through` from the root) or ended.
-    Settled(Versioned<Head>),
 }
 
 /// What a fence recovered: the end `E`, the history's `last_masking` at
@@ -1554,11 +1540,15 @@ impl Log {
         }
     }
 
-    /// Drops a fenced segment that no head names, keeping tombstones
-    /// (hygiene, SPEC r4 §2.7).
+    /// Drops a fenced segment the database no longer needs, keeping
+    /// tombstones (hygiene, SPEC r4 §2.7). Refused, with nothing sent,
+    /// unless [`drop_admitted`] holds (`NotFenced`, `Needed`); then
+    /// `NotFenced` if a member refuses, `Unavailable` if no quorum
+    /// answers.
     pub async fn drop_segment(&self, segment: &SegmentRef) -> LogResult<()> {
         self.scoped(segment.db())?;
-        futures::future::join_all(segment.genesis.members.iter().map(|m| {
+        drop_admitted(self, segment).await?;
+        let replies = futures::future::join_all(segment.genesis.members.iter().map(|m| {
             self.call(
                 m.keeper,
                 SegRequest::Drop {
@@ -1567,7 +1557,22 @@ impl Log {
             )
         }))
         .await;
-        Ok(())
+        let mut dropped = 0;
+        for reply in replies {
+            match reply {
+                Ok(SegReply::Fenced(_)) | Ok(SegReply::Refused(SegRefusal::NotFound)) => {
+                    dropped += 1
+                }
+                Ok(SegReply::Refused(SegRefusal::NotFenced)) => return Err(LogError::NotFenced),
+                Ok(SegReply::Refused(refusal)) => return Err(refusal_error(refusal)),
+                _ => {}
+            }
+        }
+        if dropped >= QUORUM {
+            Ok(())
+        } else {
+            Err(LogError::Unavailable)
+        }
     }
 }
 
@@ -1733,5 +1738,29 @@ impl LogApi for Log {
 
     fn trim<'a>(&'a self, segment: &'a SegmentRef, through: Lsn) -> BoxFuture<'a, LogResult<()>> {
         Box::pin(Log::trim(self, segment, through))
+    }
+
+    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Fresh>> {
+        Box::pin(Log::fresh(self, db))
+    }
+
+    fn genesis<'a>(
+        &'a self,
+        segment: SegmentId,
+        members: &'a [Member],
+    ) -> BoxFuture<'a, LogResult<SegmentRef>> {
+        Box::pin(Log::genesis(self, segment, members))
+    }
+
+    fn reseal<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+        Box::pin(Log::reseal(self, db))
+    }
+
+    fn needs_reseal(&self, segment: SegmentId) -> bool {
+        Log::needs_reseal(self, segment)
+    }
+
+    fn drop_segment<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<()>> {
+        Box::pin(Log::drop_segment(self, segment))
     }
 }

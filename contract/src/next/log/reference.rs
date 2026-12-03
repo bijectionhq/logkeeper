@@ -16,7 +16,7 @@ use std::{
 use bytes::Bytes;
 
 use super::{
-    Appended, BoxFuture, TimeWitness, CellId, DbRef, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError,
+    Appended, BoxFuture, Fresh, drop_admitted, TimeWitness, CellId, DbRef, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError,
     LogResult, Lsn, Member, Next, NodeId, Page, PoolId, Predecessor, Query, Record, SegmentGenesis,
     SegmentId, SegmentRef, Versioned, root_digest,
 };
@@ -27,6 +27,8 @@ struct Segment {
     fenced: bool,
     floor: Lsn,
     last_heard: Instant,
+    /// Dropped by `drop_segment`: a tombstone (fenced, records gone).
+    dropped: bool,
 }
 
 impl Segment {
@@ -288,6 +290,7 @@ impl LogApi for MemoryLog {
                             fenced: false,
                             floor: Lsn(0),
                             last_heard: Instant::now(),
+                            dropped: false,
                         },
                     );
                     Head::Hot {
@@ -383,6 +386,9 @@ impl LogApi for MemoryLog {
                 .segments
                 .get_mut(&segment.id)
                 .ok_or(LogError::NotFound)?;
+            if state.dropped {
+                return Err(LogError::Expired);
+            }
             if state.fenced {
                 return Err(LogError::Fenced);
             }
@@ -450,7 +456,11 @@ impl LogApi for MemoryLog {
         Box::pin(async move {
             self.scoped(segment.db())?;
             let world = self.lock();
-            let state = world.segments.get(&segment.id).ok_or(LogError::NotFound)?;
+            let state = world
+                .segments
+                .get(&segment.id)
+                .filter(|state| !state.dropped)
+                .ok_or(LogError::NotFound)?;
             let recorded = world.ends.get(&segment.id).copied();
             let committed = recorded.unwrap_or_else(|| state.end());
             if from <= state.floor {
@@ -488,6 +498,84 @@ impl LogApi for MemoryLog {
                 .get_mut(&segment.id)
                 .ok_or(LogError::NotFound)?;
             state.floor = state.floor.max(through.min(state.end()));
+            Ok(())
+        })
+    }
+
+    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Fresh>> {
+        Box::pin(async move {
+            // One world: a fenced segment means the head already moved, so
+            // a re-read settles it.
+            loop {
+                let head = self.head(db).await?.ok_or(LogError::NotFound)?;
+                let Some(segment) = head.value.segment() else {
+                    return Ok(Fresh::Settled(head));
+                };
+                let query = self.query(&segment).await?;
+                if !query.fenced {
+                    return Ok(Fresh::Hot {
+                        head,
+                        segment,
+                        query,
+                    });
+                }
+                if self.head(db).await?.map(|h| h.version) == Some(head.version) {
+                    // Fenced by a seal still in flight: report it as such.
+                    return Err(LogError::Unavailable);
+                }
+            }
+        })
+    }
+
+    fn genesis<'a>(
+        &'a self,
+        segment: SegmentId,
+        _members: &'a [Member],
+    ) -> BoxFuture<'a, LogResult<SegmentRef>> {
+        Box::pin(async move {
+            let world = self.lock();
+            let state = world
+                .segments
+                .get(&segment)
+                .filter(|state| !state.dropped)
+                .ok_or(LogError::NotFound)?;
+            self.scoped(&state.genesis.db)?;
+            Ok(SegmentRef::new(state.genesis.clone()))
+        })
+    }
+
+    fn reseal<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+        Box::pin(async move {
+            let head = self.head(db).await?.ok_or(LogError::NotFound)?;
+            match &head.value {
+                Head::Hot { writer, .. } if *writer == self.key => {
+                    self.seal(db, head.version, Next::Hot { writer: self.key })
+                        .await
+                }
+                _ => Err(LogError::NotWriter),
+            }
+        })
+    }
+
+    fn needs_reseal(&self, segment: SegmentId) -> bool {
+        self.owned
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&segment)
+            && self
+                .lock()
+                .segments
+                .get(&segment)
+                .is_none_or(|state| state.fenced || state.dropped)
+    }
+
+    fn drop_segment<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<()>> {
+        Box::pin(async move {
+            self.scoped(segment.db())?;
+            drop_admitted(self, segment).await?;
+            if let Some(state) = self.lock().segments.get_mut(&segment.id) {
+                state.dropped = true;
+            }
             Ok(())
         })
     }
