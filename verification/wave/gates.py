@@ -212,6 +212,17 @@ W6 = stages(
     )),
 )
 W6["rust"] = stages(machines=W6["machines-rust"], session=W6["session"])[""]
+REPAIR_PASS = "src/stream/repair/pass.rs"
+REPAIR_SHELL = (
+    "src/stream/repair",
+    ":(exclude)src/stream/repair/decide.rs",
+    ":(exclude)src/stream/repair/tests.rs",
+)
+REPAIR_POLICY = (
+    rf"{WORD_START}(Ballot|idle_ms|spare|due|majority){WORD_END}|"
+    rf"{WORD_START}epoch(\(\))?[[:space:]]*(<|>|==|!=|\.(cmp|partial_cmp)\()|"
+    rf"(<[[:space:]]+|>[[:space:]]+|==|!=)[[:space:]]*([[:alnum:]_]+\.)?epoch{WORD_END}"
+)
 DECIDE_TRACE = "$GATE_LOGS/repair-decisions.jsonl"
 DECIDE_REPLAY = f"{LEAN}/run_decide_replay.py"
 W7 = stages(
@@ -229,7 +240,9 @@ W7 = stages(
         python(DECIDE_REPLAY, heavy=True, output=r"rejected incorrect replay"),
         Command(("test", "-s", DECIDE_TRACE)),
         python(DECIDE_REPLAY, DECIDE_TRACE, heavy=True),
-        wave_check("repair-size"),
+        no_matches(REPAIR_POLICY, REPAIR_PASS),
+        no_matches(SHELL_POLICY, *REPAIR_SHELL),
+        Command(("git", "grep", "-nE", r"match[[:space:]]+assessment\.decide\(", "--", REPAIR_PASS)),
     ), ("stream_repair", "time_stamp", "kernel_keeper"), (
         *(("stream_repair", f"NR{number}") for number in range(1, 11)),
         ("kernel_keeper", "NK10"), ("kernel_keeper", "NK13"),
