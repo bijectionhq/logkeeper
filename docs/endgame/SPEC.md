@@ -487,9 +487,11 @@ No object is copied. Parent files are released by pull (FP-3, FP-4). When `detac
 
 ### 5.9 Restore and declared-loss salvage
 
-**Restore** to a position or a system time (O7, R-COMPLETENESS-4). **HELD: the mechanism below is pending engine confirmation; the product decision (window defaults) is not.**
+**Restore** to a position or a system time (O7, R-COMPLETENESS-4). **As-of reads: the hold is lifted. Restore and fork at an arbitrary cut: HELD until EG-W4;** until then they land only on a retained `Announce` with `through ≤ at`, and the restore API reports the restorable points separately from the readable floor. It never advertises the window as the restore range.
 
-**The history law.** RTDB storage is bitemporal, and compaction keeps every row version whose system-time end is newer than `now − history_window`. The current root read through `with_system_time_cap(t_c)` therefore answers every cut `c` with `t_c ≥ floor = now − history_window`. Restore and fork at `c` are a fork whose basis is (current root, cap `t_c`): no archive replay, no retained old roots, no `Hold`, and the parent is not woken for history. Erasure needs nothing extra: an `Erase` purges every version of the row through ordinary compaction within `δ_e`, so no copy survives in the window.
+**The history law.** RTDB storage is bitemporal, and compaction keeps every row version whose system-time end is newer than `now − history_window`. The current root read through `with_system_time_cap(t_c)` therefore answers every cut `c` with `t_c ≥ floor = now − history_window`. Restore and fork at `c` are a fork whose basis is (current root, cap `t_c`): no archive replay, no retained old roots, no `Hold`, and the parent is not woken for history. **The readable floor** is folded and monotone: `floor = max(previous floor, newest announced t_through − history_window)`. One accessor serves the read gate, definition eviction and compaction's drop test. Widening the window applies only going forward: history grows from the change, and days already behind the floor never come back. Narrowing applies at once. A fork or restore child inherits its parent's window at the pin, and may change it later with an ordinary `HistoryWindow` record. Until the compaction retention horizon exists (after EG-W3), compaction keeps every superseded version, so as-of reads are exact back to the floor.
+
+**Erasure reaches history (O7).** Ordinary compaction keeps every version inside the window, so erasure cannot ride on it. An `Erase` is a directed rewrite that drops every version of the erased rows regardless of the window, within `δ_e`. The same rewrite must reach every fork descendant whose root still names an affected file. Descendants are woken for it: a parent wakes each laggard at most once per grace, and every route to idle arms the erasure deadline as a due item (5.12). After it, an as-of read or restore at a cut before the erase sees the erased rows as absent. **This is a stated product limit, not a bug** (limit 12).
 
 | Step | Operation | Safe by |
 | --- | --- | --- |
@@ -499,7 +501,12 @@ No object is copied. Parent files are released by pull (FP-3, FP-4). When `detac
 | 3 | Holder of `inc`, after a consistent read of `Restoring{from: inc}`: P1 `end(dispose = true)` | R5 |
 | 4 | P4 `put_if(Restoring{…} → Live(inc'))` | T7 |
 
-**Held until the engine confirms:** every piece of fold state at `c` is versioned by system time (rows, deletes, schema, custody groups, receipts, `FoldMeta`), and compaction keeps versions for the whole window. A piece that is not versioned gets versioning or a stated limit, not an archive dependency.
+**The fold-state rule** (which lifted the hold for reads). Every piece of fold state at `c` is one of three things:
+- **user-visible state, versioned by system time or derived at `c`:** rows, deletes, receipts, `rtdb$batches`, table definitions and custody groups;
+- **incarnation control state, fresh from the child's genesis and never copied;**
+- **physical state, recomputed.**
+
+A piece that fits none of these gets versioning or a stated limit, never an archive dependency.
 
 Requests by name during the restore are refused retryably. Disposal of `inc` follows 5.8, steps 4–7, and keeps whatever `inc'` reaches, because `inc'` is a descendant that is not disposed.
 
@@ -635,8 +642,8 @@ Columns: **C** commits on awake databases; **R** reads; **F** failover; **W** wa
 | `q_W` (keeper-local) | Minimum quiet before a claim on a tenure that is not released; spacing of such takeovers | Safety, keeper-local, **a genesis parameter ≥ `Q_cell`**, with `Q_cell ≥ Λ/(1−ρ)` a deploy gate | No longer claimer-chosen |
 | `T_cert` | How long a removed node can still claim in its old pool; how long nodes serve through a CA outage | Exposure and liveness | — |
 | Collection grace | How long a root stays readable after it stops being current, and how long a new object is protected before any root names it. Reads end by `s0 + grace/2` or lease | Safety under A-clock; config floor `grace ≥ 4 × flush_max_age + 60 s` (the job lease), refused at startup otherwise | New (replaces per-read sessions) |
-| `H_arch` | When LK may forget an ended log's archive; at least RT's deletion and erasure horizon | Retention, guarded by `End` | New |
-| `history_window` | Per database, ≤ `W_max` = 35 days, a folded fact: compaction keeps row versions superseded within it, and restore and as-of reads admit any cut within it. **Held** with §5.9 | Policy; extends version lifetimes only | New (O7) |
+| `H_arch` | When LK forgets archived records (default 7 d). **Erasure bound:** archived records hold RTDB payloads, so either they are ciphertext under domain generation keys that erasure destroys (then `H_arch` is free), or `H_arch + T_forget ≤ δ_e`, checked where `H_arch` is configured | Retention and erasure | New |
+| `history_window` | Per database, ≤ `W_max` = 35 days, a folded `HistoryWindow` record, inherited by fork children at the pin. Readable floor = `max(prev, newest t_through − window)`, monotone. Widening only applies going forward; narrowing applies at once | Policy; extends version lifetimes only | New (O7) |
 | ~~Object-loglet version guard~~ | — | — | Deferred with the loglet |
 
 Everything else is liveness or policy and decides nothing: `w_serve`, deadline `due`, member `expires_at`, the drain rate, `T_lifecycle`, `T_detach`, `D_destroy`, `quarantine_TTL_max`, the format-floor wait, ingress backoff and `k`.
@@ -656,7 +663,12 @@ Everything else is liveness or policy and decides nothing: `w_serve`, deadline `
 9. **After a membership change, cold ingress caches misroute once.** That costs one `Redirect`.
 10. **Custody work after a keeper loss grows with the number of parked heads.** Its window is a measured control (5.11).
 11. **A move across storage domains is a copy** whose cost grows with data size.
-12. **Restore is bounded by the history window.** Any cut whose system time is within the database's `history_window` (default 7 days, 1 day on a free tier, at most `W_max` = 35 days), plus named snapshots held by `Hold`s. The window costs storage: row versions superseded within it are kept by compaction.
+12. **History is bounded by the window, and erasure reaches it.**
+    - As-of reads reach any cut at or above the readable floor, within the database's `history_window` (default 7 days, 1 day on a free tier, at most `W_max` = 35 days). Named snapshots held by `Hold`s reach further back.
+    - Until EG-W4, restore and fork land only on retained roots.
+    - Widening the window applies only going forward.
+    - An `Erase` removes the rows from every version, so a read or restore before the erase sees them as absent.
+    - The window costs storage: compaction keeps the row versions superseded within it.
 13. **Keys are the single irreversible store.** A wrongful `destroy` cannot be undone. The destroy delay and drills reduce, and do not remove, that exposure.
 14. **No rollback below a format floor.** Once a database has appended `FormatFloor{v}`, nodes that cannot read `v` never serve it.
 15. **Forks delay a dropped parent's disposal and erasure** by up to one child wake per descendant.
