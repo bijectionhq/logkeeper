@@ -175,6 +175,7 @@ The reader asks all three members and uses the first quorum `Q` to answer. Each 
 - **For that bound to hold**, a writer flushes and trims at least once per epoch, so an idle awake database cannot pin an old epoch. A parked database holds nothing on keepers.
 - A keeper keeps the previous epoch's key through a KMS outage at the rollover, so appends never wait on KMS.
 - **Key retirement (U18) was deleted as dead code** in the clippy pass. That gap is intended until this phase. **Do not restore it:** epoch keys in the key home replace it.
+- **Implemented** (Logkeeper phase 4): `stream::log::epoch::EpochKeys` is the key home's interface; keepers seal their WAL records under it and forget a day once every live keeper hint reports it gone (IMPLEMENTATION §2). U18 is covered by these keys.
 
 ---
 

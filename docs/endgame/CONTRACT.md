@@ -1,6 +1,6 @@
 # The Logkeeper ↔ RTDB contract (r4)
 
-2026-12-03, revision 3. It follows `SPEC-r4-authority.md` (SPEC r4), which
+2026-12-03, revision 4 (phase 4: epoch keys, keeper hints, paced reseal). It follows `SPEC-r4-authority.md` (SPEC r4), which
 governs it. This is the interface the RTDB adapter codes against:
 `journal_contract::next::log` (`contract/src/next/log/mod.rs`). Logkeeper
 implements it as `logkeeper::stream::log::Log`. The contract crate
@@ -123,7 +123,9 @@ is no compatibility path.
 `Gap{accepted}`, `Full`, `NotFound`, `Exists`, `FormatUnsupported`,
 `Moved{current}`, `Ended`, `TailBeyondRoot{end}`, `RootBeyondTail{end}`,
 `UnprovenLoss`, `StaleRoot{through}`, `Trimmed{floor}`, `NotFenced`,
-`Needed{through}`, `Expired`, `TooLarge{max}`, `Busy` (throttled; retry),
+`Needed{through}`, `Expired`, `TooLarge{max}`, `Punctured` (every member
+that answered holds those records only under a forgotten epoch key: read
+them from the roots), `Busy` (throttled; retry),
 `Unavailable` (no quorum, or an unknown outcome: a mutation may have taken
 effect), `Corrupted`.
 
@@ -135,8 +137,44 @@ effect), `Corrupted`.
     keepers. Read them from the write-batch history (RTDB's roots).
 - `NodeConfig` is the node's configuration. Its fields: cell, pool,
   `registers` (`s3://bucket`), `quiet_ms`, `beacon_interval_ms`,
-  `delay_bound_ms` (beacons ≤ (q − d_max)/2), keeper hints (id, zone,
-  address), certificate, key and CA. `NodeConfig::connect()` gives a `Log`.
+  `delay_bound_ms` (beacons ≤ (q − d_max)/2), `keepers` (configured: id,
+  zone, address), `keeper_hints`, certificate, key and CA.
+  `NodeConfig::connect()` gives a `Log` and, with `keeper_hints`, a
+  `KeeperDirectory` whose `refresh(&log)` the node runs periodically.
+- **Keeper selection** (SPEC r4 §5.4). Keepers advertise
+  `hints::KeeperHint` at `keeper/<cell>/<zone>/<ring>/<keeper>`; there is no
+  roster. `hints::keeper_set(hints, now)` keeps the live, `Serving`,
+  non-full hints that read `LOG_FORMAT`; `Log::set_keepers` installs it. A
+  new segment takes the top rendezvous candidate `H(nonce, keeper)` in each
+  of the three top-scoring zones. A member whose genesis fails (a stale
+  hint) is replaced by its zone's next candidate under the same nonce.
+- **At-rest epoch keys** (SPEC r4 §2.9). RTDB's key home implements
+  `logkeeper::stream::log::epoch::EpochKeys`:
+
+  ```rust
+  pub struct EpochScope { pub cell: String, pub pool: String }
+  pub trait EpochKeys: Send + Sync {
+      fn epoch_key<'a>(&'a self, scope: &'a EpochScope, day: u32)
+          -> BoxFuture<'a, Result<Key32, EpochKeyError>>;   // create-only
+      fn forget_epoch<'a>(&'a self, scope: &'a EpochScope, day: u32)
+          -> BoxFuture<'a, Result<(), EpochKeyError>>;      // idempotent
+  }
+  ```
+
+  `EpochKeyError` is `Punctured | Unavailable | Busy | Corrupt | Invalid`
+  (the last four carry a message). `Key32` zeroizes on drop. `day` is
+  days since the Unix epoch by the keeper's clock. `forget_epoch` deletes
+  the key for every keeper of the scope; Logkeeper calls it only once every
+  live keeper hint of the cell reports the day gone (§8).
+  The keeper is served with `transport::Config::serve_with_keys(…, keys)`.
+- **Q20.** `Log::oldest_epoch_held(segment)` is the oldest epoch of a
+  record this writer appended and has not trimmed. A writer whose answer is
+  before today flushes and trims, so an idle awake database never pins an
+  epoch key. `SegmentStore::oldest_epoch_held(scope)` is the keeper's view.
+- **Zone loss** (SPEC r4 §5.6, Q7, Q8). `Log::reseal_paced(queue, dbs,
+  unflushed)` reseals heaviest `unflushed` first (the caller's weight,
+  e.g. unflushed bytes) through `recovery::ResealQueue` (an `Admission`
+  with a rate and an in-flight bound). `Busy` requeues and never fails.
 - `conformance::log::run` is the suite every `LogApi` must pass.
   `conformance::log_history` records a history (`Recorder`), exports it as
   JSONL (header `{"version":4}`, one `Call` per line), and checks it
@@ -145,10 +183,17 @@ effect), `Corrupted`.
 
 ## 8. Known gaps
 
-- **U18 key retirement** (destroying history signing keys once nothing
-  names them) is absent. This is intended until phase 4: at-rest epoch keys
-  in the key home replace it (SPEC r4 §2.9). Per-segment `segment_key`s are
-  ephemeral. The writer holds the private half only in memory.
+- **U18 key retirement is covered by epoch keys** (phase 4, SPEC r4
+  §2.9). Keepers seal every stored record under the daily epoch key of its
+  `{cell, pool}`; once a day is trimmed everywhere its key is forgotten
+  and every copy of those records is unreadable. Per-segment
+  `segment_key`s are ephemeral; the writer holds the private half only in
+  memory. Nothing else needs retiring.
+- **Cell-wide forgetting trusts live hints.** A day's key is forgotten
+  once every *live* keeper hint reports it gone. A keeper whose hint
+  expired (dead or partitioned) does not block; records it still holds of
+  that day are root-covered if their writer kept Q20, and are otherwise
+  lost with that keeper, as with any member loss.
 - The history proofs (`journal-history::attest`) verify archived rev-3
   histories under a roster anchor. r4 has no roster, so they have no r4
   trust anchor yet (IMPLEMENTATION §5).

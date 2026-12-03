@@ -19,7 +19,11 @@ lane plan are in git history before `fe21f682`.
 | `history/` | `journal-history`: the Merkle history and attest proof library, `Signer`/`verify_signature` (Ed25519) |
 | `src/stream/log/mod.rs` | `Log`: the client (seal, admit, writer lanes, append, beacons, query, fresh, read, repair, feed, trim, drop) |
 | `src/stream/log/keeper.rs` | `Segments`: the keeper state machine (pure `step`, events, replay, expiry) |
-| `src/stream/log/{wire,store}.rs` | Segment wire codec; the keeper's durable segment WAL |
+| `src/stream/log/{wire,store}.rs` | Segment wire codec; the keeper's durable segment WAL, sealed at rest |
+| `src/stream/log/epoch.rs` | `EpochKeys` (RTDB's key home implements it), `Key32`, `MemoryEpochKeys`, `LocalEpochKeys`, `EpochCache`, `SealKey` |
+| `src/stream/log/admission.rs` | `Admission`: rate and in-flight pacing (L9) |
+| `src/stream/log/hints.rs` | `KeeperHint`, `HintStore` (`S3Hints`, `MemoryHints`), `keeper_set`, `epoch_released`, `Advertiser` |
+| `src/stream/log/recovery.rs` | `ResealQueue`, `Log::reseal_paced` (zone loss) |
 | `src/stream/log/{port,net,memory}.rs` | `KeeperPort` and its mTLS (`net`) and in-process (`memory`, with faults) implementations |
 | `src/stream/log/register.rs` | `RegisterStore`: S3 conditional-put head registers, in-memory for tests |
 | `src/stream/log/node.rs` | `NodeConfig`: a node's configuration, `connect()` |
@@ -35,6 +39,8 @@ lane plan are in git history before `fe21f682`.
   - records `(floor, accepted]` with their chain digests;
   - the writer's seals of batches ending in `(floor, accepted]`;
   - `fenced`, `commit`, `last_masking` and `last_heard`;
+  - each record's epoch (the keeper's day when it stored it) and a count
+    of records per epoch;
   - `tip` (the newest seal) and `signed` (the highest verified commit).
 
   `Tombstone{accepted}` answers `Fenced` with that end.
@@ -66,10 +72,47 @@ lane plan are in git history before `fe21f682`.
   - The directory is synced when the file is created.
   - Replay stops at a torn last frame. A checksum failure anywhere else is
     corruption.
+- **At rest** (SPEC r4 §2.9). Record bytes never reach the WAL in clear.
+  - An `Accepted` event is written as `SealedAccepted`: ChaCha20-Poly1305
+    with a random 96-bit nonce, under `SealKey = HKDF-SHA256(salt
+    "logkeeper/wal/seal/v1", epoch key; info keeper ‖ cell ‖ pool ‖ day)`.
+    The AAD is `"logkeeper/wal/records/v1\0" ‖ segment ‖ first position ‖
+    day ‖ count ‖ masking bits`. Positions, masking bits, seals and the day
+    stay in clear.
+  - The day is `floor(wall µs / 86 400 s)` of the keeper's own clock,
+    folded monotonic (never below a day it used, nor below the newest day
+    in the WAL). Clients never supply it.
+  - Keys come from an `EpochCache`: one `epoch_key` call per
+    `(scope, day)` per process, shared by concurrent callers, kept at most
+    `L_key` (30 s), paced by an `Admission` (50/s, 4 in flight), `Busy`
+    retried. Through a key home outage the keeper seals under yesterday's
+    cached key; without either, the request answers nothing (the writer
+    retries).
+  - Replay asks for each `(scope, day)` the WAL names, once. A punctured
+    day replays without bytes: the chain is known at each batch's end (its
+    seal) and at a trim floor (`Trimmed` carries it). Reads of such records
+    refuse `Punctured{day}`. A sealed entry that does not authenticate
+    refuses to open. A key home that is unavailable at open refuses to
+    open.
+  - `revalidate` (every `L_key`) re-asks for held epochs whose lease
+    lapsed and drops the plaintext of a forgotten one from memory.
+- **Forgetting epochs.** `release_epochs` forgets a day this keeper sealed
+  under once it holds no record of it, the day is at least two days old
+  (so neither today's key nor the rollover fallback), and the cell-wide
+  rule admits it. With `Config.hints`, an `Advertiser` round every
+  `ttl/3` publishes the keeper's hint (with its epoch report: its day and
+  the oldest day held per pool), lists the cell's hints, and forgets a day
+  only when every live hint reports a day at least two past it and holds
+  nothing of that pool at or below it (`epoch_released`). Without hints a
+  keeper never forgets an epoch.
 - **Serving.** The keeper `Config` (JSON) has these fields: `keeper`,
   `listen`, `metrics_listen`, `data`, `zone`, `certificate`, `private_key`,
-  `ca`, `sync_mode`, `quiet_ms`, `capacity`, `segment_expiry_secs`. `serve`
+  `ca`, `sync_mode`, `quiet_ms`, `capacity`, `segment_expiry_secs`,
+  `epoch_keys` and `hints{cell, bucket, advertise, ttl_secs}`. `serve`
   opens `data/segments` and answers `Request::Segment` only.
+  `serve_with_keys` takes the key home; `serve` uses `epoch_keys`, an
+  interim `LocalEpochKeys` directory that must not be under `data` (it
+  keeps keys off the data volume but on the host: not L6).
 
 ## 3. Client (`Log`)
 
@@ -79,8 +122,11 @@ lane plan are in git history before `fe21f682`.
      to `E`, from seal-covered records only);
   3. `admit`;
   4. prepare `next`: for Hot, choose members by hash, one per zone
-     (`KeeperSet::choose`), generate the segment key and write the genesis
-     to every member;
+     (`KeeperSet::choose` over `Log::set_keepers`, fed from keeper hints),
+     generate the segment key and write the genesis to every member. One
+     nonce per prepare: a member that fails is excluded and its zone's next
+     candidate takes its place (up to four rounds; the last settles for two
+     members created);
   5. CAS.
 
   The loser fences its own prepared segment. The winner installs a writer
@@ -102,6 +148,20 @@ lane plan are in git history before `fe21f682`.
   kept position it answers `History{floor}`.
 - **`drop_segment`** first runs `drop_admitted` (head, chain walk, root
   `through`, fenced query), then sends `Drop` to every member.
+- **Reads of punctured records.** A member that answers `Punctured` is
+  skipped; if no member serves the page (and none answered `Trimmed`),
+  `read` fails `LogError::Punctured`.
+- **Epochs the writer pins** (Q20). Each successful append notes the day of
+  its earliest keeper witness; `trim` drops the runs at or below
+  `through`. `oldest_epoch_held(segment)` is the oldest run left.
+- **Zone loss.** `reseal_paced` runs `reseal` per database through a
+  `ResealQueue`: a max-heap on the caller's weight (ties in input order),
+  each start admitted by an `Admission` (rate, burst, in flight). `Busy`
+  sleeps `retry` and re-enters the heap at its weight.
+- **Keeper hints, node side.** `NodeConfig.keeper_hints` makes `connect`
+  return a `KeeperDirectory`; `refresh(&log)` lists `keeper/<cell>/`,
+  updates the transport's address book (`HintDiscovery`) from live hints
+  and installs `keeper_set` of the eligible ones.
 
 ## 4. Formats
 
@@ -116,8 +176,11 @@ read.
 | Head record | `next::log::HeadRecord::bytes` | `"logkeeper/head/v2\0"`, format u16 = 2; `End` ends with `last_masking` u64 | `v1`, format 1 |
 | Chain digest | `next::log::{chain_base, chain_step}` | base `SHA-256("logkeeper/chain/v1\0" ‖ segment u128)`; step `SHA-256(chain(p−1) ‖ record digest(p))` | new |
 | Batch seal | `next::log::BatchSeal` | Ed25519 under `segment_key` over `"logkeeper/batch/v1\0" ‖ segment u128 ‖ last u64 ‖ chain 32 ‖ commit u64`; bytes: last u64, chain 32, commit u64, signature 64 | new |
-| Segment wire body | `stream::log::wire` | first byte `0xF2`. `Append`/`Beacon` carry a seal and `Repair` its seals. `Records` carries the chain below the page and the page's seals. `SegState` carries the `tip` and `signed` seals. `Accepted` (0x82) carries `witnessed_us` i64 after `accepted`. Refusals 14 `Forged`, 15 `Expired` | no version byte |
-| Segment WAL | `stream::log::store` | file magic `LKSEGW02`; `Accepted` events carry their seals, then `witnessed_us` i64 (audit) | no magic |
+| Segment wire body | `stream::log::wire` | first byte `0xF3`. `Append`/`Beacon` carry a seal and `Repair` its seals. `Records` carries the chain below the page and the page's seals. `SegState` carries the `tip` and `signed` seals. `Accepted` (0x82) carries `witnessed_us` i64 after `accepted`. Refusals 14 `Forged`, 15 `Expired`, 16 `Punctured{day u32}`. Events: `Accepted` (2) ends with `day` u32; `Trimmed` (4) ends with the chain at `through` (u8 0 \| 1, then 32 bytes) | `0xF2` (no `Punctured`, no event day or trim chain) |
+| Segment WAL | `stream::log::store` | file magic `LKSEGW03`; every event but `Accepted` as above; `Accepted` only as `SealedAccepted` (tag 6): segment u128, at u64, day u32, count u32, masking u8 × count, seals, `witnessed_us` i64, nonce 12, then the sealed payload (u32 length, ChaCha20-Poly1305 over `u32 len ‖ bytes` per record, tag appended). AAD `"logkeeper/wal/records/v1\0" ‖ segment ‖ at ‖ day ‖ count ‖ masking`. A plain `Accepted` (tag 2) in the WAL is refused | `LKSEGW02` (records in clear) |
+| WAL sealing key | `stream::log::epoch::SealKey` | HKDF-SHA256, salt `"logkeeper/wal/seal/v1"`, IKM the epoch key, info `keeper u128 ‖ cell length u8 ‖ cell ‖ pool ‖ day u32`, output a ChaCha20-Poly1305 key | new |
+| Keeper hint | `stream::log::hints::KeeperHint::bytes`, key `keeper/<cell>/<zone>/<hex(SHA-256(keeper))[..2]>/<keeper:032x>` | `"logkeeper/keeper-hint/v1\0"`, keeper u128, zone, address, formats (u16 count, u16 each), state u8 (0 `Serving`, 1 `Draining`), `expires_at_ms` u64, `free` u64, `day` u32, epochs (u16 count, then pool and oldest day u32 each); strings are u16 length and UTF-8 | new |
+| Local epoch keys (interim) | `stream::log::epoch::LocalEpochKeys` | `<dir>/<cell>/<pool>/<day>`: 32 key bytes, created with `create_new`; a zero-length file is a forgotten epoch | new |
 | Keeper frame | `stream::kwire` | `u32 length ‖ "LKW1" ‖ body ‖ CRC32`, fragments tagged `0xff`; request tag 19 `Segment{body}`, reply tag 0xac `Segment{body}`; ALPN `logkeeper/kernel/2`. All rev-3 kernel tags are refused | rev-3 kernel tags 1–18, replies 0x80–0xab |
 | History export | `conformance::log_history` | JSONL: `{"version":4}`, then one serde `Call{invoked, returned, db, op, outcome}` per line | version 3 (rev-3 journal) |
 
@@ -149,8 +212,29 @@ read.
 
 ## 6. Known gaps
 
-- **U18 key retirement** is absent, as intended until phase 4: at-rest
-  epoch keys in the key home replace it (SPEC r4 §2.9).
+- **U18 key retirement is covered by epoch keys** (phase 4). Stored
+  records are sealed under daily epoch keys in the key home and their keys
+  are forgotten once the day is gone from every live keeper (§2). The
+  remaining limits:
+  - **Leaks at rest.** Chain digests at batch ends (in seals) and at trim
+    floors stay in clear. Together with the previous chain digest they
+    confirm a guessed record's bytes, so a low-entropy record is exposed to
+    a guess against the WAL until its epoch is forgotten. Record sizes are
+    visible.
+  - **Two caches.** The key home caches a key for up to `L_key` and the
+    keeper's `EpochCache` for up to `L_key` after its call, so a forgotten
+    epoch's key can be used up to about `2 · L_key` later. In-memory
+    plaintext follows the keeper's lease (`revalidate`).
+  - **Expired hints do not block forgetting.** A keeper partitioned past
+    its hint's expiry may still hold that day's records; they are lost if
+    their writer did not flush within the epoch (Q20).
+  - **Clock skew.** Each keeper labels records with its own day; skew
+    beyond a day can make a keeper seal under an epoch others consider
+    released. The two-day margin of `epoch_released` absorbs skew below a
+    day.
+  - **`LocalEpochKeys`** keeps keys on the keeper's host. Production
+    keepers run `serve_with_keys` with RTDB's `KeyHomeEpochKeys` (once it
+    implements the trait).
 - **`deploy/`** still describes the rev-3 cluster. It describes:
   - the reconciler service and image (`deploy/reconcile`, `reconcile.tf`);
   - the journal and archive buckets;
