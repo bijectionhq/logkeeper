@@ -1,17 +1,11 @@
-//! Logkeeper: virtual logs of segments, each replicated by a placed keeper ensemble over one shared write-ahead log per keeper.
-//! Specification: `docs/endgame/SPEC.md`. Contract: `journal_contract::next` (`docs/endgame/CONTRACT.md`).
+//! Logkeeper: database logs of segments under a head register (SPEC r4,
+//! `docs/endgame/SPEC-r4-authority.md`). Contract: `journal_contract::next::log`
+//! (`docs/endgame/CONTRACT.md`).
 
-/// A record body as keepers carry it: the bytes and the masking bit (CONTRACT
-/// §5a), in clear in every record frame. The leaf digest covers the bytes
-/// only.
-pub type Body = journal_contract::Record;
-
-pub mod archive;
 pub mod durability;
-pub mod keeper;
 pub mod kwire;
 pub mod log;
-#[cfg(feature = "testing")]
-pub mod testing;
+#[cfg(feature = "stream")]
+pub mod metrics;
 #[cfg(feature = "stream")]
 pub mod transport;

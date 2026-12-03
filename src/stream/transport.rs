@@ -69,8 +69,8 @@ use tokio_util::sync::CancellationToken;
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 use super::{
-    keeper::metrics,
     log::store::SegmentStore,
+    metrics,
     kwire::{
         ALPN, Reply, Request, Transport, TransportError,
         codec::{read_reply, read_request, write_reply, write_request},
@@ -918,12 +918,6 @@ async fn serve_connection(
                         running.push_back(async move {
                             answer_segment(Some(segments), &caller, body).await
                         });
-                    }
-                    Some(_) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "keepers serve the segment wire only",
-                        ));
                     }
                     None => open = false,
                 },

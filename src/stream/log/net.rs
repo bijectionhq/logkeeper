@@ -51,11 +51,8 @@ impl KeeperPort for TransportPort {
                         PortError::Unreachable
                     }
                 })?;
-            match reply {
-                Reply::Segment { body } => wire::decode_reply(&body).ok_or(PortError::Unreachable),
-                // An older keeper without the segment wire.
-                _ => Err(PortError::Unreachable),
-            }
+            let Reply::Segment { body } = reply;
+            wire::decode_reply(&body).ok_or(PortError::Unreachable)
         })
     }
 }
@@ -101,9 +98,7 @@ mod tests {
             request: Request,
         ) -> BoxFuture<'_, Result<Reply, TransportError>> {
             Box::pin(async move {
-                let Request::Segment { body } = request else {
-                    return Err(TransportError::Protocol("segments only".into()));
-                };
+                let Request::Segment { body } = request;
                 let store = self
                     .stores
                     .lock()

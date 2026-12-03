@@ -14,7 +14,8 @@ description = "Epoch-fenced durable journals: a writer-driven quorum over keeper
 [features]
 stream = ["s3", "dep:ring", "dep:serde", "dep:serde_json", "dep:tokio-rustls", "dep:x509-parser", "uuid/serde", "journal-contract/serde", "journal-history/serde"]
 s3 = ["dep:aws-config", "dep:aws-sdk-s3"]
-testing = ["stream", "dep:rcgen", "dep:tempfile", "journal-contract/conformance"]
+# Kept for consumers that enable it: the conformance suite of the contract.
+testing = ["stream", "journal-contract/conformance"]
 
 [dependencies]
 aws-config = { version = "1", optional = true, features = ["behavior-version-latest"] }
@@ -27,12 +28,10 @@ fs2 = "0.4"
 futures = "0.3"
 parking_lot = "0.12"
 prost = "0.14.3"
-rcgen = { version = "0.14", optional = true }
 ring = { version = "0.17", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 sha2 = "0.10"
-tempfile = { version = "3", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }
 tokio-util = { version = "0.7", features = ["rt"] }
