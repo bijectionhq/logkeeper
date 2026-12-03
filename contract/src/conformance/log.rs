@@ -796,61 +796,6 @@ async fn futures_join<A: std::future::Future, B: std::future::Future>(
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::next::log::DbId;
-    use crate::next::log::MemoryLog;
-    use crate::next::{CellId, NodeId, PoolId};
-    use std::sync::{Arc, Mutex};
-
-    struct Reference {
-        world: Arc<Mutex<crate::next::log::MemoryLogWorld>>,
-    }
-
-    impl LogHarness for Reference {
-        type Log = MemoryLog;
-        fn node(&self, n: u8) -> MemoryLog {
-            MemoryLog::handle(
-                &self.world,
-                self.key(n),
-                NodeId(u128::from(n)),
-                CellId::new("cell").unwrap(),
-                PoolId::new("pool").unwrap(),
-            )
-        }
-        fn outsider(&self) -> MemoryLog {
-            MemoryLog::handle(
-                &self.world,
-                [0xee; 32],
-                NodeId(99),
-                CellId::new("cell").unwrap(),
-                PoolId::new("elsewhere").unwrap(),
-            )
-        }
-        fn db(&self, n: u128) -> DbRef {
-            DbRef {
-                cell: CellId::new("cell").unwrap(),
-                pool: PoolId::new("pool").unwrap(),
-                db: DbId(n),
-            }
-        }
-        fn quiet(&self) -> Duration {
-            Duration::from_secs(60)
-        }
-        fn key(&self, n: u8) -> [u8; 32] {
-            [n; 32]
-        }
-    }
-
-    #[test]
-    fn the_reference_log_conforms() {
-        crate::test_support::block_on(run(&Reference {
-            world: MemoryLog::world(Duration::from_secs(60)),
-        }));
-    }
-}
-
 /// `fresh`, `genesis`, `needs_reseal` and `reseal` are part of the API: a
 /// fresh read answers from the hot segment's committed query, a fenced
 /// writer is told to self-seal and does, and a parked head settles.
@@ -1004,4 +949,59 @@ pub async fn drop_segment_is_guarded<H: LogHarness>(harness: &H) {
         log.drop_segment(&s3).await,
         Err(LogError::Needed { .. })
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::next::log::DbId;
+    use crate::next::log::MemoryLog;
+    use crate::next::{CellId, NodeId, PoolId};
+    use std::sync::{Arc, Mutex};
+
+    struct Reference {
+        world: Arc<Mutex<crate::next::log::MemoryLogWorld>>,
+    }
+
+    impl LogHarness for Reference {
+        type Log = MemoryLog;
+        fn node(&self, n: u8) -> MemoryLog {
+            MemoryLog::handle(
+                &self.world,
+                self.key(n),
+                NodeId(u128::from(n)),
+                CellId::new("cell").unwrap(),
+                PoolId::new("pool").unwrap(),
+            )
+        }
+        fn outsider(&self) -> MemoryLog {
+            MemoryLog::handle(
+                &self.world,
+                [0xee; 32],
+                NodeId(99),
+                CellId::new("cell").unwrap(),
+                PoolId::new("elsewhere").unwrap(),
+            )
+        }
+        fn db(&self, n: u128) -> DbRef {
+            DbRef {
+                cell: CellId::new("cell").unwrap(),
+                pool: PoolId::new("pool").unwrap(),
+                db: DbId(n),
+            }
+        }
+        fn quiet(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+        fn key(&self, n: u8) -> [u8; 32] {
+            [n; 32]
+        }
+    }
+
+    #[test]
+    fn the_reference_log_conforms() {
+        crate::test_support::block_on(run(&Reference {
+            world: MemoryLog::world(Duration::from_secs(60)),
+        }));
+    }
 }
