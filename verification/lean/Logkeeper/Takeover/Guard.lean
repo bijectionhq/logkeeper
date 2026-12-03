@@ -256,19 +256,26 @@ private def frameOf (state : Sigma Payload) (touched now : Nat) : LocalFrame :=
 private def timedCtx (ctx : Ctx) (touched now : Nat) : Ctx :=
   {ctx with idleMs := idleMs now touched}
 
-/-- The selected threshold comes from the Writer's request or the stream's
-Custody policy. An unguarded Writer request has no idle requirement. -/
+/-- A guarded Writer may clear either the requested or the stream interval.
+An unguarded Writer has no idle requirement. Custody uses the stream interval. -/
 def requiredQuiet (b : Ballot) (policy : Guard) (streamQuiet : Nat) : Nat :=
   match b.tenure, policy with
   | .writer, .none => 0
-  | .writer, .quiet ms => ms
+  | .writer, .quiet ms => min ms streamQuiet
   | .custody, _ => streamQuiet
 
 theorem guard_admits_iff_required (promised : Option Ballot) (b : Ballot) (policy : Guard)
     (idle streamQuiet : Nat) :
     GuardAdmits promised b policy idle streamQuiet ↔
       promised = none ∨ promised = some b ∨ requiredQuiet b policy streamQuiet ≤ idle := by
-  cases tenure : b.tenure <;> cases policy <;> simp [GuardAdmits, requiredQuiet, tenure]
+  cases tenure : b.tenure with
+  | writer =>
+    cases policy with
+    | none => simp [GuardAdmits, requiredQuiet, tenure]
+    | quiet ms =>
+      have threshold : min ms streamQuiet ≤ idle ↔ ms ≤ idle ∨ streamQuiet ≤ idle := by omega
+      simp only [GuardAdmits, requiredQuiet, tenure, threshold]
+  | custody => cases policy <;> simp [GuardAdmits, requiredQuiet, tenure]
 
 /-- Project an actual admitted Promise (including its kernel activity flag)
 into the local run used by the quiet-quorum proofs. -/
@@ -321,10 +328,12 @@ theorem accept_projects {before after : Sigma Payload} {ctx : Ctx} {b : Ballot}
           · simp [Keeper.reply] at admitted
           · split at admitted
             · simp [Keeper.reply] at admitted
-            · have equalState := congrArg Prod.fst admitted
-              change Life.live _ = Life.live after at equalState
-              cases equalState
-              exact ⟨validTime, monotonic, promised, promised, rfl⟩
+            · split at admitted
+              · simp [Keeper.reply] at admitted
+              · have equalState := congrArg Prod.fst admitted
+                change Life.live _ = Life.live after at equalState
+                cases equalState
+                exact ⟨validTime, monotonic, promised, promised, rfl⟩
 
 /-- A confirmation event is generated only when the authenticated identity
 and full ballot match the keeper's current promise. -/
@@ -425,10 +434,10 @@ private def confirmed : TimedKeeper Nat :=
 #guard !(controlKeeper.deliver 12 (.observe (some writerBallot) 0)
   { writerCtx with «class» := .client }).2.2
 
--- A Writer may request more quiet time than the stream requires for Custody.
+-- The Writer guard reports the requested duration until either bound is met.
 private def takeoverWriter : Ballot := {writerBallot with epoch := 2}
-#guard (controlKeeper.deliver 13 (.promise takeoverWriter (.quiet 20)) writerCtx).2.1 == .busy
-#guard promisedReply (controlKeeper.deliver 20 (.promise takeoverWriter (.quiet 20)) writerCtx).2.1
+#guard (controlKeeper.deliver 9 (.promise takeoverWriter (.quiet 20)) writerCtx).2.1 == .active 20
+#guard promisedReply (controlKeeper.deliver 10 (.promise takeoverWriter (.quiet 20)) writerCtx).2.1
 #guard promisedReply (controlKeeper.deliver 1 (.promise takeoverWriter .none) writerCtx).2.1
 #guard promisedReply (controlKeeper.deliver 10 (.promise repairBallot (.quiet 20)) repairCtx).2.1
 
