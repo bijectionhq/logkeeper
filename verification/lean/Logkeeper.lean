@@ -23,3 +23,5 @@ import Logkeeper.Legacy.StreamRpc
 import Logkeeper.Legacy.StreamRead
 import Logkeeper.Legacy.StreamRecovery
 import Logkeeper.Legacy.StreamProposer
+
+import Logkeeper.Ideal
