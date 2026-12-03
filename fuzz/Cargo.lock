@@ -269,25 +269,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "journal-contract"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "ring",
- "sha2",
-]
-
-[[package]]
-name = "journal-history"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "journal-contract",
- "ring",
- "sha2",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -331,9 +312,9 @@ dependencies = [
  "crc32fast",
  "fs2",
  "futures",
- "journal-contract",
- "journal-history",
  "libc",
+ "logkeeper-contract",
+ "logkeeper-history",
  "parking_lot",
  "prost",
  "ring",
@@ -345,11 +326,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "logkeeper-contract"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "parking_lot",
+ "ring",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "logkeeper-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "logkeeper",
+]
+
+[[package]]
+name = "logkeeper-history"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "logkeeper-contract",
+ "ring",
+ "sha2",
 ]
 
 [[package]]

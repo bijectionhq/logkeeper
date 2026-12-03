@@ -83,7 +83,7 @@ struct State {
 /// One keeper's segments, durable in `<dir>/segments.wal`.
 pub struct SegmentStore {
     state: Mutex<State>,
-    epoch: Instant,
+    started_at: Instant,
     clock: WallClock,
 }
 
@@ -164,7 +164,7 @@ impl SegmentStore {
         file.seek(SeekFrom::End(0))?;
         Ok(Self {
             state: Mutex::new(State { segments, file }),
-            epoch: Instant::now(),
+            started_at: Instant::now(),
             clock,
         })
     }
@@ -172,7 +172,7 @@ impl SegmentStore {
     /// Decides one request, persists its events to `segments.wal` and fsyncs,
     /// then returns the reply.
     pub fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
-        let now_ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let now_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let wall = (self.clock)();
         let mut state = self.state.lock();
         let (reply, events) = state

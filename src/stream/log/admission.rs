@@ -4,8 +4,8 @@
 //! once. Callers past either bound wait in line: pacing queues, it never
 //! refuses.
 //!
-//! Uses: epoch-key unwraps (the key home, `epoch`), and the reseal storm
-//! after a zone loss (`recovery`).
+//! Uses: segment-key fetches (the key home) and the reseal storm after a zone
+//! loss (`recovery`).
 
 use std::sync::Arc;
 use std::time::Duration;

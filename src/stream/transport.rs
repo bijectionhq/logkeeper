@@ -938,7 +938,7 @@ impl Client {
 
     /// SPEC P6: install a renewed chain over the same key. Calls in flight
     /// finish on their connections, which then close; every connection
-    /// opened afterwards presents the new chain. Ballots, tenures and
+    /// opened afterwards presents the new chain. Active segments and
     /// sessions are untouched, because the caller keepers derive (key
     /// digest, node, role, scope) is the same.
     fn renew_identity(&self, identity: NodeIdentity) -> io::Result<()> {

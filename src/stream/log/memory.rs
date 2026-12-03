@@ -38,7 +38,7 @@ struct Inner {
     keepers: HashMap<KeeperId, Mutex<Keeper>>,
     members: Vec<Member>,
     faults: Mutex<Faults>,
-    epoch: tokio::time::Instant,
+    started_at: tokio::time::Instant,
     quiet_ms: u64,
     expiry_ms: u64,
     /// The keepers' test identities (stand-ins for CA-bound keys).
@@ -83,7 +83,7 @@ impl MemoryKeepers {
             keepers,
             members,
             faults: Mutex::default(),
-            epoch: tokio::time::Instant::now(),
+            started_at: tokio::time::Instant::now(),
             quiet_ms,
             expiry_ms: super::keeper::DEFAULT_EXPIRY_MS,
             identities,
@@ -139,7 +139,7 @@ impl MemoryKeepers {
     }
 
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.0.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+        u64::try_from(self.0.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Stops a keeper: it answers nothing and keeps its state.
@@ -248,7 +248,7 @@ impl MemoryKeepers {
         let mut k = cell.lock();
         let skew = self.0.faults.lock().skew.get(&keeper).copied().unwrap_or(0);
         let wall = WALL_BASE_US
-            + i64::try_from(self.0.epoch.elapsed().as_micros()).unwrap_or(i64::MAX / 2)
+            + i64::try_from(self.0.started_at.elapsed().as_micros()).unwrap_or(i64::MAX / 2)
             + skew;
         let (reply, events) = k.segments.step_witnessed(caller, now, wall, request);
         k.wal.extend(events);

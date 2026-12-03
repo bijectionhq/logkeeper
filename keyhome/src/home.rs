@@ -10,7 +10,7 @@
 //! - A read prefers the primary and falls back to the secondary only while the primary is unreachable. It never
 //!   repairs the secondary, so a valid primary copy is served whatever the secondary holds.
 //! - A corrupt secondary copy is replaced by a conditional overwrite, which IAM grants a role only on keyrings, custody
-//!   keys and, for keepers, epoch keys. Elsewhere, a lineage key for one, the repair is refused and stays with an
+//!   keys and per-segment keys. Elsewhere, a lineage key for one, the repair is refused and stays with an
 //!   operator: it is logged and counted as `keyhome_secondary_repair_stuck_total`, and the write that found it fails.
 
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
