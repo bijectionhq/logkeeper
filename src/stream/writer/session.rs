@@ -373,6 +373,17 @@ impl Writer {
                 }
                 RoundStop::Resolved(SealOutcome::Refused(failure)) => {
                     elections.retries.remove(&ballot);
+                    if matches!(failure, Failure::Fenced(_))
+                        || (tenure == Tenure::Writer && matches!(failure, Failure::Active { .. }))
+                    {
+                        let observed = self.confirm_published_cut(stream, &state, ballot).await;
+                        return Err(access::confirm_seal_refusal(
+                            ballot,
+                            guard,
+                            failure,
+                            observed.as_ref(),
+                        ));
+                    }
                     return Err(contract_error(failure));
                 }
             }
@@ -460,6 +471,20 @@ impl Writer {
         published: Option<access::PublishedCut>,
         unresolved_append_at: Option<Lsn>,
     ) -> JournalError {
+        match self.confirm_published_cut(stream, state, ballot).await {
+            Some(observed) => {
+                access::confirm_refusal(ballot, failure, published, unresolved_append_at, &observed)
+            }
+            None => JournalError::Unavailable,
+        }
+    }
+
+    async fn confirm_published_cut(
+        &self,
+        stream: StreamId,
+        state: &Stream,
+        ballot: Ballot,
+    ) -> Option<ObservedView> {
         let mut observation = self.observation(stream);
         let confirmation = self.observe(
             stream,
@@ -467,12 +492,10 @@ impl Writer {
             ObserveMode::Linearizable(Some(ballot)),
             &mut observation,
         );
-        match tokio::time::timeout(RPC_TIMEOUT, confirmation).await {
-            Ok(Ok(observed)) => {
-                access::confirm_refusal(ballot, failure, published, unresolved_append_at, &observed)
-            }
-            _ => JournalError::Unavailable,
-        }
+        tokio::time::timeout(RPC_TIMEOUT, confirmation)
+            .await
+            .ok()?
+            .ok()
     }
 
     pub(crate) async fn move_slot(

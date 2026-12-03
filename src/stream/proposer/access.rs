@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use futures::{StreamExt, stream::FuturesUnordered};
-use journal_contract::next::{Epoch, JournalError, Lsn, StreamId};
+use journal_contract::next::{Epoch, Guard, JournalError, Lsn, StreamId};
 use journal_history::kernel::{Ballot, Ensemble};
 
 use crate::stream::{
@@ -59,6 +59,26 @@ pub(in crate::stream) fn confirm_refusal(
         return contract_error(proposed);
     }
     JournalError::Unavailable
+}
+
+pub(in crate::stream) fn confirm_seal_refusal(
+    requested: Ballot,
+    guard: Guard,
+    proposed: Failure,
+    observed: Option<&ObservedView>,
+) -> JournalError {
+    let Some(observed) = observed else {
+        return JournalError::Unavailable;
+    };
+    match (proposed, guard) {
+        (Failure::Active { quiet_ms }, Guard::Quiet { ms })
+            if quiet_ms == ms && observed.epoch.is_none_or(|epoch| epoch < requested.epoch) =>
+        {
+            contract_error(proposed)
+        }
+        (Failure::Fenced(_), _) => confirm_refusal(requested, proposed, None, None, observed),
+        _ => JournalError::Unavailable,
+    }
 }
 
 pub(in crate::stream) async fn refusal(

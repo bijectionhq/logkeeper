@@ -538,6 +538,158 @@ async fn quiet_writer_seal_can_retry_the_same_ballot_without_a_guard() {
 }
 
 #[tokio::test]
+async fn retired_ensemble_activity_cannot_refuse_a_guarded_writer() {
+    use std::{collections::HashMap, sync::Arc};
+
+    use journal_contract::next::{BoxFuture, StreamId};
+    use journal_history::{KeeperId, LinkIndex, kernel::IdentityId};
+
+    use super::{NetworkAuthority, Writer};
+    use crate::stream::kwire::{Transport, TransportError};
+
+    struct RetiredActivity {
+        inner: Arc<dyn Transport>,
+        stream: StreamId,
+        request: KRequest<Bytes>,
+        replies: HashMap<KeeperId, Reply>,
+    }
+
+    impl Transport for RetiredActivity {
+        fn identity_id(&self) -> IdentityId {
+            self.inner.identity_id()
+        }
+
+        fn call(
+            &self,
+            keeper: KeeperId,
+            request: Request,
+        ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+            if let Request::Kernel { stream, kernel, .. } = &request
+                && *stream == self.stream
+                && *kernel == self.request
+                && let Some(reply) = self.replies.get(&keeper)
+            {
+                return Box::pin(async { Ok(reply.clone()) });
+            }
+            self.inner.call(keeper, request)
+        }
+    }
+
+    let mut cluster = Cluster::in_memory(Options::new([PRINCIPAL]).spares(1).seed(131))
+        .await
+        .unwrap();
+    let old = cluster.journal(PRINCIPAL).unwrap();
+    let newer = cluster.journal(HARNESS_WRITER).unwrap();
+    let stream = old.create(cluster.genesis(131)).await.unwrap();
+    assert_eq!(old.seal(stream, FIRST, Guard::None).await, Ok(Lsn(0)));
+    let inner = cluster.transport(PRINCIPAL).unwrap();
+    let original = old.ballot(FIRST, Tenure::Writer);
+    let requested = Ballot {
+        epoch: SECOND.0,
+        proposal: 131,
+        ..original
+    };
+    let quiet_ms = cluster.params().quiet_ms;
+    let guard = Guard::Quiet { ms: quiet_ms };
+    let promise = KRequest::Promise {
+        b: requested,
+        guard,
+    };
+    let mut replies = HashMap::new();
+    for keeper in cluster.keepers() {
+        let observe = Request::kernel(
+            stream,
+            KRequest::Observe {
+                b: Some(original),
+                after_link: LinkIndex(0),
+            },
+        );
+        tokio::time::timeout(RPC_TIMEOUT, async {
+            loop {
+                let reply = inner.call(keeper, observe.clone()).await.unwrap();
+                if matches!(reply, Reply::Kernel { kernel: KReply::Observed { promised: Some(ballot), .. }, .. } if ballot == original) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("the old ballot reaches each voter before capturing its refusal");
+        let reply = inner
+            .call(keeper, Request::kernel(stream, promise.clone()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(reply, Reply::Kernel { kernel: KReply::Active { quiet_ms: duration }, .. } if duration == quiet_ms)
+        );
+        replies.insert(keeper, reply);
+    }
+
+    let routes = cluster.ids();
+    let anchor = Arc::new(cluster.anchor().clone());
+    let transport = Arc::new(RetiredActivity {
+        inner,
+        stream,
+        request: promise,
+        replies,
+    });
+    let proofs = Arc::new(NetworkAuthority::new(
+        anchor.clone(),
+        transport,
+        move || routes.clone(),
+    ));
+    let stale = Writer::with_proposal(proofs.clone(), anchor, proofs, requested.proposal);
+    let original_chain = stale.verified_chain(stream).await.unwrap();
+    let [spare] = cluster.spares()[..] else {
+        panic!("expected a spare")
+    };
+    let roster = original_chain.roster_end();
+    let replacement = original_chain
+        .roster_at(roster)
+        .unwrap()
+        .find(|entry| entry.member.keeper == spare)
+        .unwrap();
+    let slot = original_chain
+        .ensemble()
+        .iter()
+        .position(|(_, zone)| *zone == replacement.zone)
+        .expect("the spare replaces the voter in its zone");
+    old.move_slot(
+        stream,
+        slot,
+        (replacement.member, replacement.zone.clone()),
+        roster,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(RPC_TIMEOUT * 2, async {
+        loop {
+            if newer.verified_chain(stream).await.is_ok_and(|chain| {
+                chain
+                    .ensemble()
+                    .iter()
+                    .any(|(member, _)| member.keeper == spare)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the moved ensemble should become verified");
+    let third = Epoch(3);
+    assert_eq!(newer.seal(stream, third, Guard::None).await, Ok(Lsn(0)));
+
+    assert_eq!(
+        stale.seal(stream, SECOND, guard).await,
+        Err(JournalError::Unavailable)
+    );
+    assert_eq!(
+        stale.head(stream, Mode::Linearizable).await.unwrap().epoch,
+        Some(third)
+    );
+    cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn the_live_watch_replaces_a_silent_member_without_another_seal() {
     let mut cluster = Cluster::in_memory(Options::new([PRINCIPAL]).spares(1).seed(15))
         .await
