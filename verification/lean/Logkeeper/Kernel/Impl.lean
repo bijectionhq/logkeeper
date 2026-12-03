@@ -3948,6 +3948,143 @@ private theorem queue_keeps_writer_events (state : ImplState Payload) (packet : 
     (state.queue packet).writers = state.writers := by
   cases packet <;> rfl
 
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem queue_keeps_issued (state : ImplState Payload) (packet : Option (TaggedRequest Payload)) :
+    (state.queue packet).kernel.issued = state.kernel.issued := by
+  cases packet <;> rfl
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem drive_keeps_issued (state : HolderDriver Payload) (ctx : Ctx) (maxEntries : Nat) :
+    (state.drive ctx maxEntries).kernel.issued = state.kernel.issued := by
+  unfold HolderDriver.drive
+  dsimp only
+  split <;> rfl
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem link_issue_adds_no_record (kernel : System Payload) (ballot owner : Ballot) (link : Link)
+    (index : Nat) (payload : Payload) (fresh : (kernel.issued ballot).length ≤ index)
+    (found : ((kernel.issue owner (.link link)).issued ballot)[index]? = some (.record payload)) : False := by
+  by_cases same : ballot = owner
+  · subst owner
+    simp only [System.issue, System.replace, ite_true, List.getElem?_append_right fresh] at found
+    have recorded := List.mem_of_getElem? found
+    simp at recorded
+  · simp only [System.issue, System.replace, same, ite_false] at found
+    exact Nat.not_lt_of_ge fresh (List.getElem?_eq_some_iff.mp found).1
+
+private theorem holder_submit_growth (holder : Holder.State Payload) (ticket : Nat) (first : Lsn)
+    (batch : List Payload) (unused : holder.waiting.lookup ticket = none)
+    (grew : holder.issued.length < (Holder.submit holder ticket first batch).1.issued.length) :
+    holder.closed = false ∧ Holder.refusal holder first batch = none ∧ Holder.holding holder.moving = false ∧
+      Holder.head holder + 1 - first < batch.length := by
+  cases closed : holder.closed with
+  | true => simp [Holder.submit, closed] at grew
+  | false =>
+      cases refused : Holder.refusal holder first batch with
+      | some reason =>
+          cases ready : Holder.refusalReady holder reason <;> simp [Holder.submit, closed, refused, ready] at grew
+      | none =>
+          cases moving : Holder.holding holder.moving with
+          | true => simp [Holder.submit, closed, refused, moving] at grew
+          | false =>
+              have queued : (Holder.submit holder ticket first batch).1.issued =
+                  holder.issued ++ (batch.drop (Holder.head holder + 1 - first)).map Entry.record :=
+                (holder_submit_enqueues_span holder ticket first batch closed refused moving unused).1
+              rw [queued, List.length_append, List.length_map, List.length_drop] at grew
+              change holder.issued.length + 0 <
+                holder.issued.length + (batch.length - (Holder.head holder + 1 - first)) at grew
+              have increased := Nat.lt_of_add_lt_add_left grew
+              exact ⟨rfl, rfl, rfl, Nat.sub_pos_iff_lt.mp increased⟩
+
+/-- The first issue of a record identifies the append and its exact element
+after the already-issued overlap. -/
+structure AppendIssueAt (before after : ImplState Payload) (ballot : Ballot) (index : Nat) (payload : Payload) where
+  session : Nat
+  actor : Nat
+  holder : Holder.State Payload
+  ticket : Nat
+  first : Lsn
+  batch : List Payload
+  present : before.holders ballot = some holder
+  sealed : holder.sealCut ≤ Holder.published holder
+  unused : holder.waiting.lookup ticket = none
+  admitted : Holder.refusal holder first batch = none
+  fresh : holder.issued.length ≤ index
+  input : (batch.drop (Holder.head holder + 1 - first))[index - holder.issued.length]? = some payload
+  submitted : after = before.submit session actor ballot holder ticket first batch
+  attributed : after.writers = .issue session actor ballot :: before.writers
+
+theorem AppendIssueAt.deliveries_unchanged {before after : ImplState Payload} {ballot : Ballot}
+    {index : Nat} {payload : Payload} (issue : AppendIssueAt before after ballot index payload) :
+    before.kernel.delivered = after.kernel.delivered := by
+  rw [issue.submitted]
+  exact (issue_records_keeps_frame before.kernel issue.holder.ballot _).2.1.symm
+
+/-- Only an admitted Append can add an entry past the ballot's seed that
+contains record bytes. A new Seal only installs its seed, and End and Move
+insert links. -/
+theorem ImplNext.record_issue {g : Genesis} {state after : ImplState Payload}
+    (safe : Inv g state) (edge : ImplNext g state after) {ballot : Ballot} {seed : List (Entry Payload)}
+    (installed : after.kernel.seed ballot = some seed) {index : Nat} {payload : Payload}
+    (own : seed.length ≤ index) (fresh : (state.kernel.issued ballot).length ≤ index)
+    (found : (after.kernel.issued ballot)[index]? = some (.record payload)) :
+    Nonempty (AppendIssueAt state after ballot index payload) := by
+  have fits := (List.getElem?_eq_some_iff.mp found).1
+  have unchanged (same : after.kernel.issued ballot = state.kernel.issued ballot) : False :=
+    Nat.not_lt_of_ge fresh (same ▸ fits)
+  cases edge <;> try exact False.elim (unchanged rfl)
+  case network event pending => cases event <;> exact False.elim (unchanged rfl)
+  case election actor machine recovery _ _ _ _ initial =>
+    by_cases same : ballot = machine.ballot
+    · subst ballot
+      have seedMatches : recovery.seed = seed := by
+        simpa [ImplState.elect, ImplState.installElection, System.finishSeal, System.replace] using installed
+      exact False.elim (Nat.not_lt_of_ge own (by
+        simpa [ImplState.elect, ImplState.installElection, System.finishSeal, System.replace, seedMatches] using fits))
+    · exact False.elim (unchanged (by
+        simp [ImplState.elect, ImplState.installElection, System.finishSeal, System.replace, same]))
+  case issueMove => exact False.elim (link_issue_adds_no_record _ _ _ _ _ _ fresh found)
+  case issueEnd => exact False.elim (link_issue_adds_no_record _ _ _ _ _ _ fresh found)
+  case submit session actor b holder present sealed ticket first batch unused discipline =>
+    by_cases same : ballot = holder.ballot
+    · have prior := safe.holders b holder present
+      have authority := same.trans prior.ballot
+      clear same
+      subst ballot
+      let next := (Holder.submit holder ticket first batch).1
+      have oldQueue : state.kernel.issued b = holder.issued := by
+        rw [← prior.ballot]
+        exact prior.publication.issued
+      obtain ⟨_, evidence⟩ := holder_submit_refines (driver := ⟨state.kernel, holder⟩)
+        prior.publication.toHolderEvidence prior.inheritedFits ticket first batch
+      have nextQueue : (state.submit session actor b holder ticket first batch).kernel.issued b = next.issued := by
+        change (submitKernel state.kernel holder next).issued b = next.issued
+        rw [← prior.ballot, ← (submit_shape holder ticket first batch).ballot]
+        exact evidence.issued
+      have newIndex : holder.issued.length ≤ index := oldQueue ▸ fresh
+      have grew : holder.issued.length < next.issued.length :=
+        Nat.lt_of_le_of_lt newIndex (nextQueue ▸ fits)
+      obtain ⟨opened, admitted, moving, suffix⟩ := holder_submit_growth holder ticket first batch unused grew
+      obtain ⟨queue, attributed⟩ := impl_submit_attributes_records safe session actor b holder present
+        ticket first batch opened admitted moving unused suffix
+      rw [queue, List.getElem?_append_right newIndex, List.getElem?_map] at found
+      have input : (batch.drop (Holder.head holder + 1 - first))[index - holder.issued.length]? = some payload := by
+        cases item : (batch.drop (Holder.head holder + 1 - first))[index - holder.issued.length]? with
+        | none => simp [item] at found
+        | some value => simpa only [item, Option.map_some, Option.some.injEq, Entry.record.injEq] using found
+      exact ⟨⟨session, actor, holder, ticket, first, batch, present, sealed, unused, admitted, newIndex,
+        input, rfl, attributed⟩⟩
+    · let next := (Holder.submit holder ticket first batch).1
+      exact False.elim (unchanged ((issue_records_keeps_frame state.kernel holder.ballot
+        (records (next.issued.drop holder.issued.length))).2.2.2 ballot same))
+  all_goals
+    apply False.elim (unchanged ?_)
+    simp only [ImplState.observeContact, ImplState.sealContact, ImplState.sealReply,
+      ImplState.renewInstallation, ImplState.recordSealEvent, ImplState.receiveInstallation,
+      ImplState.expireInstallation, ImplState.holderRequest, ImplState.holderReply,
+      ImplState.holderExpire, ImplState.admissionReply, ImplState.dispatchHolder, ImplState.holderDrive,
+      ImplState.driveInstallation, Bool.false_eq_true, ite_false, queue_keeps_issued, drive_keeps_issued]
+
 /-- Every driver transition retains the earlier Writer events in order.
 Restart, loss, and holder replacement preserve the same discipline history. -/
 theorem ImplNext.writer_events_persist {g : Genesis} {state after : ImplState Payload}
@@ -4015,6 +4152,38 @@ theorem DriverTimeline.between {g : Genesis} (timeline : DriverTimeline g Payloa
         exact .refl _
       · have reached := (timeline.reached (position := point) (by omega)).inv
         exact (prior (by omega) (by omega)).append ((impl_refines reached (timeline.advance point (by omega))).2)
+
+/-- A record in the ballot's own suffix has an attributed Append at the
+first event where its entry index exists in the issue queue. -/
+theorem DriverTimeline.record_issue {g : Genesis} (timeline : DriverTimeline g Payload)
+    {horizon : Nat} (bounded : horizon ≤ timeline.stop) {ballot : Ballot} {seed : List (Entry Payload)}
+    (installed : (timeline.state horizon).kernel.seed ballot = some seed) {index : Nat} {payload : Payload}
+    (own : seed.length ≤ index)
+    (found : ((timeline.state horizon).kernel.issued ballot)[index]? = some (.record payload)) :
+    ∃ position < horizon, Nonempty (AppendIssueAt (timeline.state position) (timeline.state (position + 1))
+      ballot index payload) := by
+  induction horizon with
+  | zero => simp [timeline.initial, ImplState.initial, System.initial] at found
+  | succ previous earlier =>
+      have previousBound := Nat.le_trans (Nat.le_succ previous) bounded
+      have safe := (timeline.reached previousBound).inv
+      have steps := timeline.between (Nat.le_succ previous) bounded
+      by_cases existsAlready : index < ((timeline.state previous).kernel.issued ballot).length
+      · have retained := steps.issued_extends safe.reachable ballot
+        obtain ⟨_, exactEntry⟩ := List.getElem?_eq_some_iff.mp found
+        have earlierEntry : ((timeline.state previous).kernel.issued ballot)[index]? = some (.record payload) :=
+          List.getElem?_eq_some_iff.mpr ⟨existsAlready, (retained.getElem existsAlready).trans exactEntry⟩
+        cases earlierSeed : (timeline.state previous).kernel.seed ballot with
+        | none =>
+            have empty := issued_only_after_seal safe.reachable ballot earlierSeed
+            change (timeline.state previous).kernel.issued ballot = [] at empty
+            simp [empty] at existsAlready
+        | some previousSeed =>
+            have sameSeed := Option.some.inj ((steps.seed_stable earlierSeed).symm.trans installed)
+            obtain ⟨position, inside, origin⟩ := earlier previousBound (sameSeed ▸ earlierSeed) earlierEntry
+            exact ⟨position, Nat.lt_trans inside (Nat.lt_succ_self _), origin⟩
+      · exact ⟨previous, Nat.lt_succ_self _, (timeline.advance previous (by omega)).record_issue safe
+          installed own (Nat.le_of_not_gt existsAlready) found⟩
 
 /-- Writer identity and issuer evidence is comparable across the whole
 execution, including calls issued before a restart. -/
@@ -4159,6 +4328,44 @@ theorem DriverTimeline.event_cut_step {g : Genesis} (timeline : DriverTimeline g
   unfold eventCut
   rw [← Nat.add_assoc]
   exact List.take_succ_eq_append_getElem newEntry
+
+/-- A record that first commits at this ordinal has an exact Append issue
+at an earlier driver event, including when another ballot adopts the record. -/
+theorem DriverTimeline.committed_record_issue {g : Genesis} (timeline : DriverTimeline g Payload)
+    {position ordinal : Nat} (inside : position < timeline.stop)
+    (newEntry : (timeline.tipAt position (Nat.le_of_lt inside)).length + ordinal <
+      (timeline.tipAt (position + 1) inside).length)
+    {basis : List (Entry Payload)} {payload : Payload}
+    (record : timeline.eventCut position (ordinal + 1) inside = basis ++ [.record payload]) :
+    ∃ (ballot : Ballot) (issuedAt : Nat), issuedAt < position ∧ (latestSeal basis).any (Link.isSeal ballot) = true ∧
+      Nonempty (AppendIssueAt (timeline.state issuedAt) (timeline.state (issuedAt + 1))
+        ballot basis.length payload) := by
+  have reached := impl_laws (timeline.reached (position := position + 1) inside)
+  have committed := timeline.event_cut_committed position (ordinal + 1) inside
+  rw [record] at committed
+  obtain ⟨chosenBy, chosen⟩ := committed
+  obtain ⟨owner, seed, installed, prior, issued, _⟩ := committed_record_issuer reached basis payload chosen
+  have basisIssued := (List.prefix_append basis [.record payload]).trans issued
+  obtain ⟨_, latest⟩ := latest_seal_of_seeded_prefix reached installed prior basisIssued
+  have owned : (latestSeal basis).any (Link.isSeal owner) = true := by
+    rw [latest]
+    simp [ownSeal, Link.isSeal]
+  have atBasis : (basis ++ [.record payload])[basis.length]? = some (.record payload) := by
+    rw [List.getElem?_append_right (Nat.le_refl _)]
+    simp
+  obtain ⟨inCut, exactRecord⟩ := List.getElem?_eq_some_iff.mp atBasis
+  have found : ((timeline.state (position + 1)).kernel.issued owner)[basis.length]? = some (.record payload) :=
+    List.getElem?_eq_some_iff.mpr ⟨Nat.lt_of_lt_of_le inCut issued.length_le,
+      (issued.getElem inCut).symm.trans exactRecord⟩
+  obtain ⟨issuedAt, beforeNext, ⟨origin⟩⟩ := timeline.record_issue inside installed prior.length_le found
+  have earlier : issuedAt < position := by
+    by_cases earlier : issuedAt < position
+    · exact earlier
+    · have same : issuedAt = position := Nat.le_antisymm (Nat.le_of_lt_succ beforeNext) (Nat.le_of_not_gt earlier)
+      subst issuedAt
+      have delivered := timeline.first_commit_has_new_delivery inside (Nat.le_add_right _ ordinal) newEntry
+      exact False.elim (delivered origin.deliveries_unchanged)
+  exact ⟨owner, issuedAt, earlier, owned, ⟨origin⟩⟩
 
 def DriverTimeline.keeperCut {g : Genesis} (timeline : DriverTimeline g Payload)
     (keeper : KeeperId) (time : Nat) : List (Entry Payload) :=
