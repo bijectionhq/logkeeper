@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::next::log::{DbRef, Head, LogApi, LogError, Lsn, Next, Predecessor, Record, Versioned};
+use crate::next::log::{
+    DbRef, Head, LogApi, LogError, LossEvidence, Lsn, Next, Predecessor, Record, SegmentRef,
+    Versioned,
+};
 
 /// A source of handles for one world.
 pub trait LogHarness {
@@ -43,15 +46,16 @@ pub async fn run<H: LogHarness>(harness: &H) {
     cold_reroots_move_strictly_forward(harness).await;
     a_pool_move_repairs_forward_from_end(harness).await;
     predecessors_are_walkable(harness).await;
+    a_declared_loss_needs_evidence(harness).await;
 }
 
 fn record(bytes: &'static [u8]) -> Record {
     Record::plain(Bytes::from_static(bytes))
 }
 
-fn hot(head: &Versioned<Head>) -> crate::next::log::SegmentRef {
+fn hot(head: &Versioned<Head>) -> SegmentRef {
     match &head.value {
-        Head::Hot { segment, .. } => segment.clone(),
+        Head::Hot { genesis, .. } => SegmentRef::new(genesis.clone()),
         other => panic!("expected a hot head, got {other:?}"),
     }
 }
@@ -187,6 +191,7 @@ pub async fn seal_from_a_stale_version_conflicts<H: LogHarness>(harness: &H) {
                 root: None,
                 successor: None,
                 lost: false,
+                evidence: None,
             },
         )
         .await
@@ -353,6 +358,7 @@ pub async fn end_is_terminal<H: LogHarness>(harness: &H) {
                 root: None,
                 successor: None,
                 lost: false,
+                evidence: None,
             },
         )
         .await
@@ -587,6 +593,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
                 root: Some(Bytes::from_static(b"r@1")),
                 successor: None,
                 lost: false,
+                evidence: None,
             },
         )
         .await
@@ -626,6 +633,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
                 root: None,
                 successor: None,
                 lost: false,
+                evidence: None,
             },
         )
         .await
@@ -664,6 +672,50 @@ pub async fn predecessors_are_walkable<H: LogHarness>(harness: &H) {
         .unwrap();
     let s2 = hot(&second);
     assert_eq!(log.predecessor(&s2).await, Ok(Some(s1)));
+}
+
+/// A declared loss needs evidence naming a lost quorum of the segment's
+/// members, and evidence comes only with `lost`.
+pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(230);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let woke = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let members = hot(&woke).genesis.members.clone();
+    let evidence = |n: usize| LossEvidence {
+        keepers: members.iter().take(n).map(|m| m.keeper).collect(),
+        statement: Bytes::from_static(b"terminated"),
+    };
+    let end = |lost, evidence| Next::End {
+        root: None,
+        successor: None,
+        lost,
+        evidence,
+    };
+    for next in [
+        end(true, None),
+        end(true, Some(evidence(1))),
+        end(false, Some(evidence(2))),
+    ] {
+        assert_eq!(
+            log.seal(&db, woke.version, next).await,
+            Err(LogError::UnprovenLoss)
+        );
+    }
+    let lost = log
+        .seal(&db, woke.version, end(true, Some(evidence(2))))
+        .await
+        .unwrap();
+    assert!(matches!(lost.value, Head::End { lost: true, .. }));
 }
 
 /// Polls two futures to completion together (no runtime dependency).

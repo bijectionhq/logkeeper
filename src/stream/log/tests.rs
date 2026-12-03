@@ -7,8 +7,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use journal_contract::conformance::log::{LogHarness, run};
 use journal_contract::next::log::{
-    Answer, CellId, DbId, DbRef, Head, KeeperId, LogError, Lsn, Next, NodeId, PoolId, Predecessor,
-    Record, SegmentRef, Versioned,
+    Answer, CellId, DbId, DbRef, Head, KeeperId, LogError, LossEvidence, Lsn, Next, NodeId, PoolId,
+    Predecessor, Record, SegmentRef, Versioned,
 };
 
 use super::keeper::{SegReply, SegRequest};
@@ -102,7 +102,7 @@ fn rec(bytes: &'static [u8]) -> Record {
 
 fn hot(head: &Versioned<Head>) -> SegmentRef {
     match &head.value {
-        Head::Hot { segment, .. } => segment.clone(),
+        Head::Hot { genesis, .. } => SegmentRef::new(genesis.clone()),
         other => panic!("expected hot, got {other:?}"),
     }
 }
@@ -255,23 +255,33 @@ async fn losing_two_keepers_is_a_declared_loss() {
                 Next::End {
                     root: None,
                     successor: None,
-                    lost: false
+                    lost: false,
+                    evidence: None,
                 }
             )
             .await,
         Err(LogError::Unavailable),
         "without the declaration a minority fence refuses"
     );
+    let lost = |evidence| Next::End {
+        root: None,
+        successor: Some((pool(), DbId(3))),
+        lost: true,
+        evidence,
+    };
+    let named = |keepers: &[KeeperId]| LossEvidence {
+        keepers: keepers.to_vec(),
+        statement: Bytes::from_static(b"terminated"),
+    };
+    for evidence in [None, Some(named(&m[..1])), Some(named(&[m[0], m[0]]))] {
+        assert_eq!(
+            writer.seal(&db, head.version, lost(evidence)).await,
+            Err(LogError::UnprovenLoss),
+            "a declared loss needs evidence naming two members"
+        );
+    }
     let ended = writer
-        .seal(
-            &db,
-            head.version,
-            Next::End {
-                root: None,
-                successor: Some((pool(), DbId(3))),
-                lost: true,
-            },
-        )
+        .seal(&db, head.version, lost(Some(named(&m[..2]))))
         .await
         .unwrap();
     assert!(matches!(
@@ -576,7 +586,8 @@ async fn register_throttling_is_busy_and_ambiguity_is_settled() {
             Next::End {
                 root: None,
                 successor: None,
-                lost: false
+                lost: false,
+                evidence: None,
             }
         )
         .await,
@@ -594,6 +605,7 @@ async fn register_throttling_is_busy_and_ambiguity_is_settled() {
                 root: None,
                 successor: None,
                 lost: false,
+                evidence: None,
             },
         )
         .await

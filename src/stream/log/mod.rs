@@ -20,6 +20,7 @@ pub mod port;
 pub mod register;
 #[cfg(test)]
 mod tests;
+pub mod wire;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -457,6 +458,18 @@ impl Log {
         {
             return Err(LogError::NotWriter);
         }
+        // A declared loss needs evidence that a quorum of the segment's
+        // members is gone; evidence comes only with `lost`.
+        if let Next::End { lost, evidence, .. } = &next {
+            let covered = match (&current.head, evidence) {
+                (Head::Hot { genesis, .. }, Some(evidence)) => evidence.covers(&genesis.members),
+                (_, Some(_)) => true,
+                (_, None) => false,
+            };
+            if *lost != evidence.is_some() || (*lost && !covered) {
+                return Err(LogError::UnprovenLoss);
+            }
+        }
         // S1 to S4: fence and recover.
         let declared_loss = matches!(next, Next::End { lost: true, .. });
         let mut recovered = true;
@@ -475,7 +488,8 @@ impl Log {
                 },
                 None,
             ),
-            Head::Hot { segment, .. } => {
+            Head::Hot { genesis, .. } => {
+                let segment = &SegmentRef::new(genesis.clone());
                 if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
                     writer.mark(LogError::Fenced);
                 }
@@ -510,7 +524,11 @@ impl Log {
             Next::Hot { writer } => {
                 let segment = self.prepare(db, end, predecessor, masking).await?;
                 prepared = Some(segment.clone());
-                Head::Hot { segment, writer }
+                Head::Hot {
+                    segment: segment.id,
+                    writer,
+                    genesis: segment.genesis.clone(),
+                }
             }
             Next::Cold {
                 root,
@@ -538,6 +556,7 @@ impl Log {
                 root: given,
                 successor,
                 lost,
+                evidence: _,
             } => Head::End {
                 end,
                 root: given.or_else(|| match &current.head {
@@ -587,7 +606,8 @@ impl Log {
                 writer.stop.cancel();
             }
         }
-        if let Head::Hot { segment, .. } = &record.head {
+        if let Head::Hot { genesis, .. } = &record.head {
+            let segment = &SegmentRef::new(genesis.clone());
             self.install(segment.clone());
         }
         Ok(Versioned {
@@ -1048,7 +1068,7 @@ impl Log {
         loop {
             let head = self.head(db).await?.ok_or(LogError::NotFound)?;
             let segment = match &head.value {
-                Head::Hot { segment, .. } => segment.clone(),
+                Head::Hot { genesis, .. } => SegmentRef::new(genesis.clone()),
                 _ => return Ok(Fresh::Settled(head)),
             };
             loop {
@@ -1129,7 +1149,7 @@ impl Log {
             return Ok(None);
         };
         let mut cursor = match head.value {
-            Head::Hot { segment: tail, .. } => tail.genesis,
+            Head::Hot { genesis, .. } => genesis,
             _ => return Ok(None),
         };
         for _ in 0..64 {

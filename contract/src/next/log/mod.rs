@@ -353,10 +353,14 @@ pub fn root_digest(root: &[u8]) -> [u8; 32] {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Head {
-    /// Awake: one segment, one writer.
+    /// Awake: one segment, one writer. The head carries the segment's
+    /// genesis, so a failover reads its base, members, predecessor and
+    /// `masking_base` with one GET; `segment == genesis.id()` and
+    /// `writer == genesis.writer`.
     Hot {
-        segment: SegmentRef,
+        segment: SegmentId,
         writer: KeyDigest,
+        genesis: SegmentGenesis,
     },
     /// Parked: no keeper holds anything for the database. `root` is the
     /// opaque root reference (RTDB's `RootRef` or `ForkRoot`, which carries
@@ -382,12 +386,29 @@ pub enum Head {
 }
 
 impl Head {
+    /// The hot value for a segment.
+    pub fn hot(genesis: SegmentGenesis) -> Self {
+        Head::Hot {
+            segment: genesis.id(),
+            writer: genesis.writer,
+            genesis,
+        }
+    }
+
+    /// The hot segment, if any.
+    pub fn segment(&self) -> Option<SegmentRef> {
+        match self {
+            Head::Hot { genesis, .. } => Some(SegmentRef::new(genesis.clone())),
+            _ => None,
+        }
+    }
+
     /// The position the history has reached as far as this value records:
     /// `through` when cold, `end` when ended, the segment's `base − 1` when
     /// hot.
     pub fn recorded(&self) -> Lsn {
         match self {
-            Head::Hot { segment, .. } => segment.genesis.floor(),
+            Head::Hot { genesis, .. } => genesis.floor(),
             Head::Cold { through, .. } => *through,
             Head::End { end, .. } => *end,
         }
@@ -431,9 +452,11 @@ impl HeadRecord {
         out.extend_from_slice(&self.version.0.to_be_bytes());
         out.extend_from_slice(&self.nonce.to_be_bytes());
         match &self.head {
-            Head::Hot { segment, writer } => {
+            Head::Hot {
+                writer, genesis, ..
+            } => {
                 out.push(1);
-                put_bytes(&mut out, &segment.genesis.bytes());
+                put_bytes(&mut out, &genesis.bytes());
                 out.extend_from_slice(writer);
             }
             Head::Cold {
@@ -489,10 +512,11 @@ impl HeadRecord {
             1 => {
                 let len = input.u32()? as usize;
                 let genesis = SegmentGenesis::decode(input.take(len)?)?;
-                Head::Hot {
-                    segment: SegmentRef::new(genesis),
-                    writer: input.array()?,
+                let writer: KeyDigest = input.array()?;
+                if writer != genesis.writer {
+                    return None;
                 }
+                Head::hot(genesis)
             }
             2 => {
                 let len = input.u32()? as usize;
@@ -570,15 +594,45 @@ pub enum Next {
     },
     /// Terminal, with `end = E`. `root`, when given, must be the image
     /// exact at `E` (a pool move flushes first, as a park does); from
-    /// `Cold{R}` an absent root records `R`. `lost: true` is a declared loss: when the fence reaches
-    /// only a minority, the seal records `end = base − 1` of the lost
-    /// segment and CASes without a quorum fence (the one exception to S2;
-    /// its precondition is that the lost keepers are destroyed).
+    /// `Cold{R}` an absent root records `R`.
+    ///
+    /// `lost: true` is a declared loss and needs `evidence`; `lost: false`
+    /// takes none. The seal still tries the quorum fence first; only when
+    /// that reaches a minority, and the evidence names at least
+    /// `MEMBERS − QUORUM + 1` distinct members of the segment, does it
+    /// record `end = base − 1` and CAS without one (the one exception to
+    /// S2). Every other seal from Hot fences a quorum or refuses.
     End {
         root: Option<Bytes>,
         successor: Option<(PoolId, DbId)>,
         lost: bool,
+        evidence: Option<LossEvidence>,
     },
+}
+
+/// Termination evidence for a declared loss: the keepers the operator
+/// declares destroyed, and its own record of why (a ticket, an
+/// attestation: opaque here). Its precondition, outside Logkeeper, is that
+/// the named keepers are terminated and will never answer again.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LossEvidence {
+    pub keepers: Vec<KeeperId>,
+    pub statement: Bytes,
+}
+
+impl LossEvidence {
+    /// Whether the evidence covers enough of `members` that no quorum of
+    /// them can still answer.
+    pub fn covers(&self, members: &[Member]) -> bool {
+        let named: std::collections::BTreeSet<KeeperId> = self
+            .keepers
+            .iter()
+            .copied()
+            .filter(|k| members.iter().any(|m| m.keeper == *k))
+            .collect();
+        named.len() > MEMBERS - QUORUM
+    }
 }
 
 /// One fresh-read query of a segment (SPEC r4 §2.5), combined over one
@@ -694,6 +748,9 @@ pub enum LogError {
     RootBeyondTail {
         end: Lsn,
     },
+    /// `End{lost}` without evidence (or evidence without `lost`), or
+    /// evidence that does not cover a lost quorum of the segment.
+    UnprovenLoss,
     /// Cold re-root: the new root must move past `through` (S6, split).
     StaleRoot {
         through: Lsn,
@@ -859,10 +916,7 @@ mod tests {
     fn head_records_round_trip() {
         let g = genesis();
         for head in [
-            Head::Hot {
-                writer: g.writer,
-                segment: SegmentRef::new(g.clone()),
-            },
+            Head::hot(g.clone()),
             Head::Cold {
                 root: Bytes::from_static(b"root"),
                 through: Lsn(9),

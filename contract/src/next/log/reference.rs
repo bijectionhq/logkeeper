@@ -221,7 +221,15 @@ impl LogApi for MemoryLog {
                         through: *through,
                     },
                 ),
-                Head::Hot { segment, .. } => {
+                Head::Hot { genesis, .. } => {
+                    let segment = &SegmentRef::new(genesis.clone());
+                    if let Next::End { lost, evidence, .. } = &next {
+                        match (lost, evidence) {
+                            (false, None) => {}
+                            (true, Some(e)) if e.covers(&segment.genesis.members) => {}
+                            _ => return Err(LogError::UnprovenLoss),
+                        }
+                    }
                     let (end, masking) = self.fence_locked(&mut world, segment.id)?;
                     (
                         end,
@@ -263,7 +271,11 @@ impl LogApi for MemoryLog {
                             last_heard: Instant::now(),
                         },
                     );
-                    Head::Hot { segment, writer }
+                    Head::Hot {
+                        segment: segment.id,
+                        writer,
+                        genesis: segment.genesis.clone(),
+                    }
                 }
                 Next::Cold {
                     root,
@@ -290,25 +302,33 @@ impl LogApi for MemoryLog {
                     root: given,
                     successor,
                     lost,
-                } => Head::End {
-                    end,
-                    root: given.or_else(|| match &current {
-                        Head::Cold { root, .. } => Some(root.clone()),
-                        _ => None,
-                    }),
-                    successor,
-                    lost,
-                },
+                    evidence,
+                } => {
+                    if lost != evidence.is_some() {
+                        return Err(LogError::UnprovenLoss);
+                    }
+                    Head::End {
+                        end,
+                        root: given.or_else(|| match &current {
+                            Head::Cold { root, .. } => Some(root.clone()),
+                            _ => None,
+                        }),
+                        successor,
+                        lost,
+                    }
+                }
             };
             // 3. CAS (atomic under the world lock).
-            if let Head::Hot { segment, .. } = &current {
+            if let Head::Hot { genesis, .. } = &current {
+                let segment = &SegmentRef::new(genesis.clone());
                 world.ends.insert(segment.id, end);
                 self.owned
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&segment.id);
             }
-            if let Head::Hot { segment, .. } = &value {
+            if let Head::Hot { genesis, .. } = &value {
+                let segment = &SegmentRef::new(genesis.clone());
                 self.owned
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
