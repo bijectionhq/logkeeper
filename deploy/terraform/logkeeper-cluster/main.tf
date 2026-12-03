@@ -136,6 +136,7 @@ locals {
     archive_bucket = var.archive_bucket.name
     discovery      = local.discovery_domain
     limits         = var.limits
+    key_home       = var.key_home
   }
 }
 

@@ -4,10 +4,12 @@
 //! every copy of those records (the WAL, disk images, backups) becomes
 //! unreadable.
 //!
-//! - [`EpochKeys`] is the key home as Logkeeper sees it. RTDB's `keyhome`
+//! - [`EpochKeys`] is the key home as Logkeeper sees it, defined in
+//!   `journal_contract::epoch` and re-exported here. The `keyhome`
 //!   crate implements it (`KeyHomeEpochKeys`); [`MemoryEpochKeys`] models it
-//!   for tests and [`LocalEpochKeys`] is an interim file-backed home for
-//!   single-host deployments.
+//!   for tests and [`LocalEpochKeys`] is a file-backed home for development
+//!   only. [`DomainEpochKeys`] maps a keeper's cell onto the storage domain
+//!   a key home is named by.
 //! - [`EpochCache`] is a keeper process's view: one `epoch_key` call per
 //!   `(scope, day)`, shared by concurrent callers, kept at most
 //!   `min(lease, valid_for)` from the call, and paced through an [`Admission`]. It derives the keeper's own
@@ -31,7 +33,6 @@ use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundK
 use ring::hkdf;
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::time::Instant;
-use zeroize::Zeroize;
 
 use super::admission::{Admission, Pacing};
 
@@ -47,113 +48,7 @@ pub fn day_of(wall_us: i64) -> u32 {
 /// long after it was fetched.
 pub const L_KEY: Duration = Duration::from_secs(30);
 
-/// Whose epoch key: a `{cell, pool}`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct EpochScope {
-    pub cell: String,
-    pub pool: String,
-}
-
-/// 32 bytes of key material, zeroed when dropped.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Key32([u8; 32]);
-
-impl Key32 {
-    pub fn new(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    pub fn random() -> Result<Self, EpochKeyError> {
-        let mut bytes = [0; 32];
-        SystemRandom::new()
-            .fill(&mut bytes)
-            .map_err(|_| EpochKeyError::Unavailable("no system randomness".into()))?;
-        Ok(Self(bytes))
-    }
-
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Key32 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Key32(..)")
-    }
-}
-
-impl Drop for Key32 {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
-
-/// An epoch key as the key home hands it out: the key, and how long it may
-/// still be used.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EpochKey {
-    pub key: Key32,
-    /// The time left on the key home's own lease of the key, at most
-    /// `L_key`: a caller uses the key at most this long after receiving it,
-    /// so a forgotten key is usable for at most one `L_key` in all.
-    pub valid_for: Duration,
-}
-
-/// Why an epoch key could not be had.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EpochKeyError {
-    /// The epoch was forgotten: its key is gone for good and is never
-    /// created again.
-    Punctured,
-    /// The key home or KMS could not be reached; the call may have taken
-    /// effect.
-    Unavailable(String),
-    /// Throttled: nothing happened; retry later.
-    Busy(String),
-    /// Stored key material does not decode or authenticate.
-    Corrupt(String),
-    /// A scope or day the key home cannot name.
-    Invalid(String),
-}
-
-impl fmt::Display for EpochKeyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Punctured => f.write_str("the epoch key was forgotten"),
-            Self::Unavailable(m) => write!(f, "epoch key unavailable: {m}"),
-            Self::Busy(m) => write!(f, "epoch key home busy: {m}"),
-            Self::Corrupt(m) => write!(f, "epoch key corrupt: {m}"),
-            Self::Invalid(m) => write!(f, "epoch key request invalid: {m}"),
-        }
-    }
-}
-
-impl std::error::Error for EpochKeyError {}
-
-/// The key home's daily epoch keys, as keepers use them. RTDB's
-/// `keyhome::KeyHomeEpochKeys` implements this over its inherent
-/// `epoch_key(cell, pool, day)` and `forget_epoch(cell, pool, day)`.
-pub trait EpochKeys: Send + Sync {
-    /// The key of `(scope, day)`, creating it if no one has: create-only,
-    /// so the first creator's key wins. A forgotten epoch refuses
-    /// [`EpochKeyError::Punctured`]. An implementation may cache a key for
-    /// at most `L_key`; `valid_for` is what is left of that lease (`L_key`
-    /// for a key read from the source of truth), and the caller uses the
-    /// key no longer than that.
-    fn epoch_key<'a>(
-        &'a self,
-        scope: &'a EpochScope,
-        day: u32,
-    ) -> BoxFuture<'a, Result<EpochKey, EpochKeyError>>;
-
-    /// Deletes the key of `(scope, day)` for every keeper of the scope.
-    /// Idempotent; every later `epoch_key` of it refuses `Punctured`.
-    fn forget_epoch<'a>(
-        &'a self,
-        scope: &'a EpochScope,
-        day: u32,
-    ) -> BoxFuture<'a, Result<(), EpochKeyError>>;
-}
+pub use journal_contract::epoch::{EpochKey, EpochKeyError, EpochKeys, EpochScope, Key32};
 
 /// Faults a [`MemoryEpochKeys`] injects into its next `epoch_key` calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -270,7 +165,7 @@ impl EpochKeys for MemoryEpochKeys {
 /// wins); forgetting truncates the file to a zero-length tombstone and
 /// syncs it. **Not L6**: the keys sit on the keeper's host, so this only
 /// keeps them off the data volume. Production keepers use the key home
-/// (RTDB's `keyhome`). It reads the file on every call, so each key is
+/// (the `keyhome` crate). It reads the file on every call, so each key is
 /// valid for a full [`L_KEY`].
 pub struct LocalEpochKeys {
     dir: PathBuf,
@@ -380,6 +275,68 @@ impl EpochKeys for LocalEpochKeys {
         day: u32,
     ) -> BoxFuture<'a, Result<(), EpochKeyError>> {
         Box::pin(async move { self.forget_now(scope, day) })
+    }
+}
+
+/// A key home named by its storage domain, as one cell's keepers see it.
+///
+/// `keyhome` names an epoch key `keys/<domain>/logkeeper/<pool>/epoch/<day>`
+/// and refuses a scope whose cell is not its domain, while a keeper's scopes
+/// carry its segments' cell (`scope_of`). This maps the keeper's own cell,
+/// and only it, to the domain: a scope of any other cell is refused
+/// `Invalid` before it reaches the key home. Only the key home's scope is
+/// mapped; the keeper's [`SealKey`] is still derived from the cell's scope.
+pub struct DomainEpochKeys {
+    cell: String,
+    domain: String,
+    home: Arc<dyn EpochKeys>,
+}
+
+impl DomainEpochKeys {
+    /// `home` is the key home of `domain`; `cell` is the keeper's cell.
+    pub fn new(cell: impl Into<String>, domain: impl Into<String>, home: Arc<dyn EpochKeys>) -> Self {
+        Self {
+            cell: cell.into(),
+            domain: domain.into(),
+            home,
+        }
+    }
+
+    fn map(&self, scope: &EpochScope) -> Result<EpochScope, EpochKeyError> {
+        if scope.cell != self.cell {
+            return Err(EpochKeyError::Invalid(format!(
+                "cell {:?} is not this keeper's {:?}, whose key home is the domain {:?}",
+                scope.cell, self.cell, self.domain
+            )));
+        }
+        Ok(EpochScope {
+            cell: self.domain.clone(),
+            pool: scope.pool.clone(),
+        })
+    }
+}
+
+impl EpochKeys for DomainEpochKeys {
+    fn epoch_key<'a>(
+        &'a self,
+        scope: &'a EpochScope,
+        day: u32,
+    ) -> BoxFuture<'a, Result<EpochKey, EpochKeyError>> {
+        Box::pin(async move {
+            let scope = self.map(scope)?;
+            self.home.epoch_key(&scope, day).await
+        })
+    }
+
+    fn forget_epoch<'a>(
+        &'a self,
+        scope: &'a EpochScope,
+        day: u32,
+    ) -> BoxFuture<'a, Result<(), EpochKeyError>> {
+        Box::pin(async move {
+            let scope = self.map(scope)?;
+            self.home.forget_epoch(&scope, day).await
+        })
     }
 }
 
@@ -635,6 +592,28 @@ mod tests {
         keys.forget_epoch(&scope(), 7).await.unwrap();
         assert_eq!(keys.epoch_key(&scope(), 7).await, Err(EpochKeyError::Punctured));
         assert!(keys.forgotten(&scope(), 7));
+    }
+
+    #[tokio::test]
+    async fn a_domain_key_home_serves_the_keepers_cell_under_the_domain_and_refuses_others() {
+        let home = Arc::new(MemoryEpochKeys::new());
+        let keys = DomainEpochKeys::new("c", "prod-eu", home.clone());
+        let first = keys.epoch_key(&scope(), 7).await.unwrap().key;
+        let domain = EpochScope {
+            cell: "prod-eu".into(),
+            pool: "p".into(),
+        };
+        assert_eq!(home.epoch_key(&domain, 7).await.unwrap().key, first, "stored under the domain");
+        let other = EpochScope {
+            cell: "elsewhere".into(),
+            pool: "p".into(),
+        };
+        assert!(matches!(keys.epoch_key(&other, 7).await, Err(EpochKeyError::Invalid(_))));
+        assert!(matches!(keys.forget_epoch(&other, 7).await, Err(EpochKeyError::Invalid(_))));
+        assert_eq!(home.calls(), 2, "a refused cell never reaches the key home");
+        keys.forget_epoch(&scope(), 7).await.unwrap();
+        assert!(home.forgotten(&domain, 7));
+        assert_eq!(keys.epoch_key(&scope(), 7).await, Err(EpochKeyError::Punctured));
     }
 
     #[tokio::test]

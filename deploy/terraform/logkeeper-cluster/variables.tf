@@ -139,6 +139,30 @@ variable "archive_bucket" {
   })
 }
 
+variable "key_home" {
+  description = <<-EOT
+    The storage domain's key home, where the keepers' at-rest epoch keys live
+    (`keys/<domain>/logkeeper/<pool>/epoch/<day>`): the RTDB Terraform output
+    `multi_logkeeper`'s `key_home_domain`, `primary_bucket_name`,
+    `secondary_bucket_name`, `key_prefix`, `kms_key_arn` and
+    `kms_replica_arn`, copied as they are. Keepers refuse to start without it.
+    The domain KMS key's key policy must also admit this module's keeper role.
+  EOT
+  type = object({
+    key_home_domain       = string
+    primary_bucket_name   = string
+    secondary_bucket_name = string
+    key_prefix            = string
+    kms_key_arn           = string
+    kms_replica_arn       = string
+  })
+
+  validation {
+    condition     = var.key_home.key_prefix == "keys/${var.key_home.key_home_domain}/logkeeper/"
+    error_message = "key_home.key_prefix must be keys/<key_home_domain>/logkeeper/."
+  }
+}
+
 variable "limits" {
   description = "Keeper limits common to every keeper in the pool."
   type = object({

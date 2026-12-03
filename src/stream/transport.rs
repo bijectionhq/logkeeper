@@ -909,11 +909,12 @@ pub struct Config {
     /// this long is dropped to a tombstone. Hours; at least 60 × `q`.
     #[serde(default = "default_expiry_secs")]
     pub segment_expiry_secs: u64,
-    /// An interim local key home for the at-rest epoch keys
-    /// (`epoch::LocalEpochKeys`), off the data mount. Production keepers
-    /// pass the key home to [`Config::serve_with_keys`] instead.
+    /// Where the at-rest epoch keys come from: the storage domain's key
+    /// home (`{"key_home": {...}}`), or, for development only and chosen
+    /// by name, a local directory (`{"local_dev": DIR}`). A keeper without
+    /// it refuses to start.
     #[serde(default)]
-    pub epoch_keys: Option<PathBuf>,
+    pub epoch_keys: Option<EpochKeysConfig>,
     /// Advertise this keeper under `keeper/<cell>/` (SPEC r4 §5.1, §5.4),
     /// with its epoch report, day manifests and trim floors, and forget
     /// epochs whose every record is covered (§2.9, `forget_admitted`).
@@ -924,6 +925,144 @@ pub struct Config {
     /// none does.
     #[serde(default)]
     pub hints: Option<HintConfig>,
+}
+
+/// Where a keeper's at-rest epoch keys come from.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum EpochKeysConfig {
+    /// The storage domain's key home (`keyhome`): production. Needs the
+    /// `key-home` feature.
+    KeyHome(KeyHomeConfig),
+    /// `epoch::LocalEpochKeys` in this directory, off the data mount:
+    /// development only. The keys sit on the keeper's host (not L6).
+    LocalDev(PathBuf),
+}
+
+/// The storage domain's key home, as the Terraform output
+/// `multi_logkeeper` names it: two unversioned key buckets, each beside a
+/// replica of the domain's multi-Region KMS key, holding the keepers' epoch
+/// keys at `keys/<domain>/logkeeper/<pool>/epoch/<day>`.
+///
+/// The key home is named by the domain; the keeper's scopes by its cell
+/// (its certificate's `urn:logkeeper:cell`). The keeper maps that one cell
+/// to the domain (`epoch::DomainEpochKeys`) and refuses every other.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyHomeConfig {
+    /// The storage domain (`key_home_domain`).
+    pub key_home_domain: String,
+    /// The primary key bucket, in `kms_key_arn`'s region.
+    pub primary_bucket_name: String,
+    /// The secondary key bucket, in `kms_replica_arn`'s region.
+    pub secondary_bucket_name: String,
+    /// Must be `keys/<key_home_domain>/logkeeper/`: the keepers' prefix,
+    /// checked so a mismatched domain is refused at start.
+    pub key_prefix: String,
+    /// The domain KMS key that wraps the epoch keys.
+    pub kms_key_arn: String,
+    /// Its replica in the secondary bucket's region.
+    pub kms_replica_arn: String,
+}
+
+/// A KMS key ARN, `arn:<partition>:kms:<region>:<account>:key/<id>`: its
+/// region and its `key/<id>`.
+fn kms_arn<'a>(arn: &'a str, field: &str) -> io::Result<(&'a str, &'a str)> {
+    match arn.splitn(6, ':').collect::<Vec<_>>().as_slice() {
+        ["arn", partition, "kms", region, account, resource]
+            if !partition.is_empty()
+                && !region.is_empty()
+                && !account.is_empty()
+                && resource.len() > "key/".len()
+                && resource.starts_with("key/") =>
+        {
+            Ok((region, resource))
+        }
+        _ => Err(invalid(format!(
+            "epoch_keys.key_home.{field} must be a KMS key ARN naming its region: \
+             arn:<partition>:kms:<region>:<account>:key/<id>"
+        ))),
+    }
+}
+
+impl KeyHomeConfig {
+    /// The regions of the primary and the secondary key buckets, once the
+    /// section is consistent.
+    pub fn regions(&self) -> io::Result<(&str, &str)> {
+        let domain = &self.key_home_domain;
+        let one_segment = !domain.is_empty()
+            && domain != "."
+            && domain != ".."
+            && domain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !one_segment {
+            return Err(invalid("epoch_keys.key_home.key_home_domain must be one path segment"));
+        }
+        if self.key_prefix != format!("keys/{domain}/logkeeper/") {
+            return Err(invalid(format!(
+                "epoch_keys.key_home.key_prefix {:?} is not keys/{domain}/logkeeper/",
+                self.key_prefix
+            )));
+        }
+        if self.primary_bucket_name.is_empty()
+            || self.secondary_bucket_name.is_empty()
+            || self.primary_bucket_name == self.secondary_bucket_name
+        {
+            return Err(invalid("epoch_keys.key_home needs two distinct key buckets"));
+        }
+        let (primary, key) = kms_arn(&self.kms_key_arn, "kms_key_arn")?;
+        let (secondary, replica) = kms_arn(&self.kms_replica_arn, "kms_replica_arn")?;
+        if key != replica {
+            return Err(invalid(
+                "epoch_keys.key_home.kms_replica_arn must name a replica of kms_key_arn (the same key/<id>)",
+            ));
+        }
+        Ok((primary, secondary))
+    }
+
+    /// The key home's `EpochKeys` for the keeper of `cell`: `keyhome`'s
+    /// `KeyHomeEpochKeys` over the two buckets and `AwsKms` with the domain
+    /// context, behind `DomainEpochKeys`.
+    #[cfg(feature = "key-home")]
+    pub async fn open(
+        &self,
+        cell: &str,
+    ) -> io::Result<Arc<dyn crate::stream::log::epoch::EpochKeys>> {
+        use keyhome::{AwsKms, KeyBucket, KeyHome, KeyHomeEpochKeys, ObjectStoreBucket, Versioning};
+
+        let (primary_region, secondary_region) = self.regions()?;
+        let bucket = |name: &str, region: &str| -> io::Result<Arc<dyn KeyBucket>> {
+            let client = object_store::aws::AmazonS3Builder::from_env()
+                .with_bucket_name(name)
+                .with_region(region)
+                .build()
+                .map_err(|error| invalid(format!("the key bucket {name} does not open: {error}")))?;
+            // Terraform keeps both key buckets unversioned; object_store
+            // cannot tell, so the deployment declares it.
+            Ok(Arc::new(ObjectStoreBucket::new(name, Arc::new(client), Versioning::Unknown)))
+        };
+        let primary = bucket(&self.primary_bucket_name, primary_region)?;
+        let secondary = bucket(&self.secondary_bucket_name, secondary_region)?;
+        let home = KeyHome::open(&self.key_home_domain, primary, secondary)
+            .await
+            .map_err(|error| invalid(format!("the key home does not open: {error}")))?;
+        let aws = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(aws_config::Region::new(primary_region.to_owned()))
+            .load()
+            .await;
+        let kms = AwsKms::new(
+            aws_sdk_kms::Client::new(&aws),
+            self.kms_key_arn.clone(),
+            self.key_home_domain.clone(),
+        );
+        let keys = KeyHomeEpochKeys::new(Arc::new(home), Arc::new(kms));
+        Ok(Arc::new(crate::stream::log::epoch::DomainEpochKeys::new(
+            cell,
+            self.key_home_domain.clone(),
+            Arc::new(keys),
+        )))
+    }
 }
 
 /// Where and how a keeper advertises itself.
@@ -959,19 +1098,47 @@ impl Config {
     }
 
     /// Open the segment store and serve the segment wire on `listener`
-    /// until `stop`, with the epoch keys in the configured `epoch_keys`
-    /// directory.
+    /// until `stop`, with the configured `epoch_keys`.
     pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
-        let Some(dir) = self.epoch_keys.clone() else {
-            return Err(invalid(
-                "a keeper needs epoch_keys (or a key home through serve_with_keys)",
-            ));
-        };
-        if dir.starts_with(&self.data) {
-            return Err(invalid("epoch_keys must not be under the data mount"));
-        }
-        let keys = Arc::new(crate::stream::log::epoch::LocalEpochKeys::new(dir));
+        let keys = self.epoch_keys().await?;
         self.serve_with_keys(listener, stop, keys).await
+    }
+
+    /// The configured epoch keys. A config without `epoch_keys` is refused:
+    /// the local directory is had only by naming `local_dev`.
+    pub async fn epoch_keys(&self) -> io::Result<Arc<dyn crate::stream::log::epoch::EpochKeys>> {
+        match &self.epoch_keys {
+            None => Err(invalid(
+                "a keeper needs epoch_keys: {\"key_home\": {...}} in production, \
+                 or {\"local_dev\": DIR} for development",
+            )),
+            Some(EpochKeysConfig::LocalDev(dir)) => {
+                if dir.starts_with(&self.data) {
+                    return Err(invalid("epoch_keys.local_dev must not be under the data mount"));
+                }
+                Ok(Arc::new(crate::stream::log::epoch::LocalEpochKeys::new(dir)))
+            }
+            Some(EpochKeysConfig::KeyHome(home)) => self.key_home(home).await,
+        }
+    }
+
+    #[cfg(feature = "key-home")]
+    async fn key_home(
+        &self,
+        home: &KeyHomeConfig,
+    ) -> io::Result<Arc<dyn crate::stream::log::epoch::EpochKeys>> {
+        // The cell is the certificate's, the one serve_with_keys checks.
+        let identity = NodeIdentity::load_with_ca(&self.certificate, &self.private_key, &self.ca)?;
+        home.open(&identity.caller().scope.cell.to_string()).await
+    }
+
+    #[cfg(not(feature = "key-home"))]
+    async fn key_home(
+        &self,
+        home: &KeyHomeConfig,
+    ) -> io::Result<Arc<dyn crate::stream::log::epoch::EpochKeys>> {
+        home.regions()?;
+        Err(invalid("epoch_keys.key_home needs a keeper built with the key-home feature"))
     }
 
     /// [`Config::serve`] with the cell's key home for the epoch keys.
@@ -1375,5 +1542,130 @@ mod identity_tests {
             };
             assert!(forged.check(&segment, &verifier).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod epoch_keys_config_tests {
+    use super::*;
+
+    fn config(epoch_keys: serde_json::Value) -> serde_json::Result<Config> {
+        let mut json = serde_json::json!({
+            "keeper": "00000000-0000-0000-0000-000000000001",
+            "listen": "127.0.0.1:0",
+            "data": "/var/lib/logkeeper/data",
+            "zone": "a",
+            "certificate": "/nonexistent/certificate.pem",
+            "private_key": "/nonexistent/private-key.pem",
+            "ca": "/nonexistent/ca.pem",
+            "quiet_ms": 1000,
+        });
+        if !epoch_keys.is_null() {
+            json["epoch_keys"] = epoch_keys;
+        }
+        serde_json::from_value(json)
+    }
+
+    /// As the Terraform output `multi_logkeeper` names them.
+    fn key_home() -> serde_json::Value {
+        serde_json::json!({ "key_home": {
+            "key_home_domain": "prod-eu",
+            "primary_bucket_name": "rtdb-keys-1-eu-west-1",
+            "secondary_bucket_name": "rtdb-keys-1-eu-central-1",
+            "key_prefix": "keys/prod-eu/logkeeper/",
+            "kms_key_arn": "arn:aws:kms:eu-west-1:111122223333:key/mrk-0123",
+            "kms_replica_arn": "arn:aws:kms:eu-central-1:111122223333:key/mrk-0123",
+        }})
+    }
+
+    fn section(edit: impl FnOnce(&mut serde_json::Value)) -> KeyHomeConfig {
+        let mut json = key_home();
+        edit(&mut json["key_home"]);
+        match config(json).unwrap().epoch_keys {
+            Some(EpochKeysConfig::KeyHome(home)) => home,
+            other => panic!("not a key home: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_key_home_section_reads_the_terraform_output_and_its_bucket_regions() {
+        let home = section(|_| {});
+        assert_eq!(home.regions().unwrap(), ("eu-west-1", "eu-central-1"));
+    }
+
+    #[test]
+    fn an_inconsistent_key_home_section_is_refused() {
+        let refused = [
+            section(|h| h["key_prefix"] = "keys/other/logkeeper/".into()),
+            section(|h| h["key_home_domain"] = "a/b".into()),
+            section(|h| {
+                h["key_home_domain"] = "".into();
+                h["key_prefix"] = "keys//logkeeper/".into();
+            }),
+            section(|h| h["secondary_bucket_name"] = "rtdb-keys-1-eu-west-1".into()),
+            section(|h| h["kms_key_arn"] = "mrk-0123".into()),
+            section(|h| {
+                h["kms_replica_arn"] = "arn:aws:kms:eu-central-1:111122223333:key/mrk-9999".into();
+            }),
+        ];
+        for home in refused {
+            assert!(home.regions().is_err(), "{home:?}");
+        }
+        let mut unknown = key_home();
+        unknown["key_home"]["bucket"] = "x".into();
+        assert!(config(unknown).is_err(), "unknown fields are refused");
+    }
+
+    #[test]
+    fn local_epoch_keys_are_chosen_by_name_only() {
+        assert_eq!(
+            config(serde_json::json!({ "local_dev": "/var/lib/logkeeper/epoch-keys" }))
+                .unwrap()
+                .epoch_keys,
+            Some(EpochKeysConfig::LocalDev("/var/lib/logkeeper/epoch-keys".into()))
+        );
+        assert!(
+            config(serde_json::json!("/var/lib/logkeeper/epoch-keys")).is_err(),
+            "a bare directory no longer reads as local keys"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_keeper_without_epoch_keys_or_with_local_keys_on_the_data_mount_refuses_to_start() {
+        let none = config(serde_json::Value::Null).unwrap();
+        assert!(none.epoch_keys().await.is_err());
+        let on_data = config(serde_json::json!({ "local_dev": "/var/lib/logkeeper/data/keys" })).unwrap();
+        assert!(on_data.epoch_keys().await.is_err());
+        let local = config(serde_json::json!({ "local_dev": "/var/lib/logkeeper/epoch-keys" })).unwrap();
+        assert!(local.epoch_keys().await.is_ok());
+    }
+
+    #[cfg(not(feature = "key-home"))]
+    #[tokio::test]
+    async fn a_key_home_without_the_feature_refuses_to_start() {
+        let home = config(key_home()).unwrap();
+        let error = home.epoch_keys().await.err().unwrap();
+        assert!(error.to_string().contains("key-home feature"), "{error}");
+    }
+
+    #[cfg(feature = "key-home")]
+    #[tokio::test]
+    async fn a_key_home_opens_only_with_the_keepers_certificate() {
+        // The cell comes from the certificate, which is missing here.
+        assert!(config(key_home()).unwrap().epoch_keys().await.is_err());
+    }
+
+    #[cfg(feature = "key-home")]
+    #[tokio::test]
+    async fn an_opened_key_home_refuses_a_scope_of_another_cell_before_any_request() {
+        use crate::stream::log::epoch::{EpochKeyError, EpochScope};
+        // Opening reaches neither S3 nor KMS: the buckets declare their
+        // versioning and the clients connect on first use.
+        let keys = section(|_| {}).open("c").await.unwrap();
+        let other = EpochScope {
+            cell: "prod-eu".into(),
+            pool: "p".into(),
+        };
+        assert!(matches!(keys.epoch_key(&other, 7).await, Err(EpochKeyError::Invalid(_))));
     }
 }

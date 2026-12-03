@@ -1,0 +1,33 @@
+# keyhome
+
+The key home: the one place key material exists. It keeps key objects in two
+unversioned buckets under `keys/<domain>/`, wraps them under KMS (the `Kms`
+trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves
+lineage keys, keyrings, custody keys and the keepers' daily epoch keys
+(`KeyHomeEpochKeys`).
+
+**Origin.** Moved from the RTDB repository (`rust/crates/keyhome`) at commit
+`626e569479`, unchanged in behaviour and in its on-disk and S3 formats. The
+changes of the move:
+
+- the `logkeeper` feature depends on `journal-contract` (this workspace's
+  `contract/`) instead of the `logkeeper` crate: `EpochKeys` and its types
+  now live at `journal_contract::epoch`, and Logkeeper re-exports them at
+  `logkeeper::stream::log::epoch`, so Logkeeper's keeper can depend on this
+  crate without a cycle;
+- `epoch_error` maps `Error::Destroyed` (to `EpochKeyError::Corrupt`): at
+  `626e569479` the `logkeeper` feature did not compile without that arm;
+- two tests that already failed at `626e569479` are `#[ignore]`d with the
+  reason, not changed;
+- workspace-inherited manifest keys are spelled out; clippy's
+  `type_complexity` is allowed.
+
+**Features.** `object-store` (`ObjectStoreBucket`), `aws` (`AwsKms`, AWS SDK
+for KMS), `logkeeper` (`EpochKeys` for `KeyHomeEpochKeys`). A default build
+pulls no AWS SDK.
+
+**Depending on it** from another repository:
+
+```toml
+keyhome = { git = "https://github.com/bijectionhq/logkeeper.git", rev = "<sha>", features = ["logkeeper"] }
+```

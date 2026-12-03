@@ -324,8 +324,12 @@ effect), `Corrupted`.
   new segment takes the top rendezvous candidate `H(nonce, keeper)` in each
   of the three top-scoring zones. A member whose genesis fails (a stale
   hint) is replaced by its zone's next candidate under the same nonce.
-- **At-rest epoch keys** (SPEC r4 §2.9). RTDB's key home implements
-  `logkeeper::stream::log::epoch::EpochKeys`:
+- **At-rest epoch keys** (SPEC r4 §2.9). The key home implements
+  `journal_contract::epoch::EpochKeys`, re-exported unchanged at
+  `logkeeper::stream::log::epoch::EpochKeys` (with `EpochScope`, `EpochKey`,
+  `Key32` and `EpochKeyError`). The `keyhome` crate in this workspace
+  implements it with its `logkeeper` feature (`KeyHomeEpochKeys`), which
+  depends on `journal-contract` only:
 
   ```rust
   pub struct EpochScope { pub cell: String, pub pool: String }

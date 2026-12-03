@@ -22,7 +22,9 @@ lane plan are in git history before `fe21f682`.
 | `src/stream/log/mod.rs` | `Log`: the client (seal, admit, writer lanes, append, beacons, query, fresh, read, repair, feed, trim, drop) |
 | `src/stream/log/keeper.rs` | `Segments`: the keeper state machine (pure `step`, events, replay, expiry) |
 | `src/stream/log/{wire,store}.rs` | Segment wire codec; the keeper's durable segment WAL, sealed at rest |
-| `src/stream/log/epoch.rs` | `EpochKeys` (RTDB's key home implements it), `Key32`, `MemoryEpochKeys`, `LocalEpochKeys`, `EpochCache`, `SealKey` |
+| `contract/src/epoch.rs` | `EpochKeys`, `EpochScope`, `EpochKey`, `Key32`, `EpochKeyError`: the key home as a keeper sees it (CONTRACT §7) |
+| `src/stream/log/epoch.rs` | Re-exports `journal_contract::epoch`; `MemoryEpochKeys`, `LocalEpochKeys` (development only), `DomainEpochKeys` (a keeper's cell onto the key home's domain), `EpochCache`, `SealKey` |
+| `keyhome` | The key home (moved from RTDB at `626e569479`, `keyhome/README.md`): `KeyHome` over two key buckets, `KeyHomeEpochKeys`, lineage keys and keyrings, `Kms` with `AwsKms` (feature `aws`), `FileKms` and `MemoryKms`, `ObjectStoreBucket` (feature `object-store`); feature `logkeeper` implements `EpochKeys` |
 | `src/stream/log/admission.rs` | `Admission`: rate and in-flight pacing (L9) |
 | `src/stream/log/hints.rs` | `KeeperHint`, `HintStore` (`S3Hints`, `MemoryHints`), `keeper_set`, `DayManifest`, `TrimFloors`, `Retirement` and `retire`, `forget_admitted`, `Advertiser` |
 | `src/stream/log/identity.rs` | `IdentitySigner`, `IdentityVerifier::verify_identity`, `IdentitySignature`, `TestIdentities`: a keeper's CA-bound identity key as a signer |
@@ -259,9 +261,34 @@ lane plan are in git history before `fe21f682`.
   `fence_key` and `<data>/fence.key` are gone, and a config naming
   `fence_key` is refused (unknown field). `serve` opens `data/segments` and answers
   `Request::Segment` only.
-  `serve_with_keys` takes the key home; `serve` uses `epoch_keys`, an
-  interim `LocalEpochKeys` directory that must not be under `data` (it
-  keeps keys off the data volume but on the host: not L6).
+  `serve` builds the epoch keys from `epoch_keys` and runs
+  `serve_with_keys` with them; a config without `epoch_keys` is refused.
+- **Key home** (`epoch_keys`, `transport::EpochKeysConfig`). One of:
+  - `{"key_home": {...}}`, production: the storage domain's key home, with
+    the fields of the RTDB Terraform output `multi_logkeeper`:
+    `key_home_domain`, `primary_bucket_name`, `secondary_bucket_name`,
+    `key_prefix`, `kms_key_arn`, `kms_replica_arn`. The keeper checks that
+    `key_prefix` is `keys/<key_home_domain>/logkeeper/`, that the buckets
+    differ and that both ARNs are KMS key ARNs naming the same `key/<id>`.
+    It opens `keyhome::KeyHome` over two `ObjectStoreBucket`s (the primary
+    in `kms_key_arn`'s region, the secondary in `kms_replica_arn`'s,
+    declared unversioned) and serves `keyhome::KeyHomeEpochKeys` with
+    `AwsKms` on `kms_key_arn` under the domain's encryption context. Needs
+    the `key-home` feature (release builds use `--all-features`); without
+    it the config is refused.
+  - `{"local_dev": DIR}`, development only: `LocalEpochKeys` in a
+    directory that must not be under `data` (keys on the host: not L6).
+    The bare-path form of earlier configs is refused.
+
+  The key home names epoch keys by domain
+  (`keys/<domain>/logkeeper/<pool>/epoch/<day>`) and refuses a scope whose
+  cell is not its domain, while a keeper's scopes carry its segments'
+  cell. `DomainEpochKeys` maps the keeper's own cell (its certificate's
+  `urn:logkeeper:cell`) to `key_home_domain` and refuses every other cell
+  `Invalid` before the key home is asked. `SealKey` is still derived from
+  the cell's scope. `deploy/.../keeper.sh` writes the `key_home` section
+  from the deployment's `key_home` (the module's `key_home` variable) and
+  refuses to start without it.
 
 ## 3. Client (`Log`)
 
@@ -364,7 +391,8 @@ are not persisted).
 | Retirement | `stream::log::hints::Retirement::bytes`, key `retire/<cell>/<keeper:032x>` (operator role only) | `"logkeeper/keeper-retire/v1\0"`, keeper u128, `through` u32 (`u32::MAX`: all), `at_ms` u64, evidence (u16 length, UTF-8, not empty) | under `keeper/<cell>/retire/` (ignored) |
 | Identity signature | `next::log::identity::IdentitySignature::put` (re-exported as `stream::log::identity`) | u8 count of certificates (u32 length, DER each, leaf first), TLS 1.3 scheme u16, signature (u16 length); it signs `context ‖ message` | new |
 | Keeper vouch state | `stream::log::store::Vouch`, `<data>/segments/epochs.state` | `"LKEPST01"`, incarnation u64, born u32, since u32, announced u8, closed u32, published u32, CRC32 of the preceding bytes; replaced by write, sync, rename, directory sync | new |
-| Local epoch keys (interim) | `stream::log::epoch::LocalEpochKeys` | `<dir>/<cell>/<pool>/<day>`: 32 key bytes, created with `create_new`; a zero-length file is a forgotten epoch; read on every call, so `valid_for` is `L_key` | new |
+| Local epoch keys (development only) | `stream::log::epoch::LocalEpochKeys` | `<dir>/<cell>/<pool>/<day>`: 32 key bytes, created with `create_new`; a zero-length file is a forgotten epoch; read on every call, so `valid_for` is `L_key` | new |
+| Key-home epoch key | `keyhome::KeyHomeEpochKeys` | `keys/<domain>/logkeeper/<pool>/epoch/<day>` in both key buckets: `"RKH1"` ‖ revision u64 ‖ the KMS ciphertext of the 32 key bytes, wrapped under the context `"logkeeper/keyhome/epoch/v1/" ‖ "logkeeper/<pool>/epoch/<day>"` (`AwsKms` encryption context `{"domain": <domain>, "keyhome-context": <hex>}`); created If-None-Match, the first creator's key wins; forgotten to a tombstone `"RKX1"` ‖ `u64::MAX`, never deleted | unchanged by the move from RTDB |
 | Keeper frame | `stream::kwire` | `u32 length ‖ "LKW1" ‖ body ‖ CRC32`, fragments tagged `0xff`; request tag 19 `Segment{body}`, reply tag 0xac `Segment{body}`; ALPN `logkeeper/kernel/2`. All rev-3 kernel tags are refused | rev-3 kernel tags 1–18, replies 0x80–0xab |
 | History export | `conformance::log_history` | JSONL: `{"version":13}`, then one serde `Call{invoked, returned, db, op, outcome}` per line | version 12 (no `Flush` basis), version 11 (durable seals under the batch context), version 10 (`Next::Hot` without `checkpoint`), version 9 (`Fork` bases without a cap), version 8 (`Next::End` without `durable`, `Lost` without genesis), version 7 (links without `base`), version 6 (fence replies with a 64-byte signature, members with keys), version 5 (`sealed` instead of `basis`, `Next::Cold` without `leaves`), version 4 (heads without `chain`/`sealed`) |
 
@@ -458,9 +486,16 @@ are not persisted).
   - **Manifest certificates.** A manifest's chain is checked at its
     `signed_at_ms`, so certificate renewal does not void it; there is no
     revocation check.
-  - **`LocalEpochKeys`** keeps keys on the keeper's host. Production
-    keepers run `serve_with_keys` with RTDB's `KeyHomeEpochKeys` (once it
-    implements the trait).
+  - **`LocalEpochKeys`** keeps keys on the keeper's host; it is for
+    development only and chosen by name (`local_dev`). Production keepers
+    use the key home (`epoch_keys.key_home`).
+  - **Key home KMS failover.** `AwsKms` wraps and unwraps under
+    `kms_key_arn` only: `kms_replica_arn` places the secondary bucket and
+    is granted in IAM, but no keeper unwraps through the replica while the
+    primary region's KMS is down.
+  - **Key home metrics.** `keyhome` reports a refused secondary repair
+    through `tracing` (`keyhome_secondary_repair_stuck_total`); the keeper
+    installs no `tracing` subscriber, so it is not exported.
 - **`deploy/`** still describes the rev-3 cluster. It describes:
   - the reconciler service and image (`deploy/reconcile`, `reconcile.tf`);
   - the journal and archive buckets;

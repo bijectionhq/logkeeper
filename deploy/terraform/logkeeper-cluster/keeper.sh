@@ -129,11 +129,16 @@ prepare_keeper() {
     done
     # The keeper's configuration (`transport::Config`, deny_unknown_fields):
     # the r4 segment store on the instance store mount. `quiet_ms` is the
-    # cell's writer silence `q`; nodes use the same value.
+    # cell's writer silence `q`; nodes use the same value. Epoch keys come
+    # from the storage domain's key home (`epoch_keys.key_home`, the RTDB
+    # output `multi_logkeeper`); a production keeper never uses local keys.
+    jq -e '.key_home | objects' "$deployment" >/dev/null ||
+        fail "The deployment names no key home for the epoch keys"
     jq --arg keeper "$id" --arg zone "$zone" '{
         keeper: $keeper, listen, zone: $zone,
         data: "/var/lib/logkeeper/data",
-        epoch_keys: "/var/lib/logkeeper/epoch-keys",
+        epoch_keys: { key_home: (.key_home | {key_home_domain, primary_bucket_name,
+            secondary_bucket_name, key_prefix, kms_key_arn, kms_replica_arn}) },
         certificate: "/etc/logkeeper/certificate.pem",
         private_key: "/etc/logkeeper/private-key.pem",
         ca: "/etc/logkeeper/ca.pem",

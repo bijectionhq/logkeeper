@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "contract", "history"]
+members = [".", "contract", "history", "keyhome"]
 # cargo-fuzz targets: their own workspace, built only by `cargo fuzz`.
 exclude = ["fuzz"]
 
@@ -16,6 +16,10 @@ description = "Epoch-fenced durable journals: a writer-driven quorum over keeper
 [features]
 stream = ["s3", "dep:serde", "dep:serde_json", "dep:tokio-rustls", "dep:x509-parser", "dep:webpki", "uuid/serde", "journal-contract/serde", "journal-history/serde"]
 s3 = ["dep:aws-config", "dep:aws-sdk-s3"]
+# The keeper's production epoch keys: the storage domain's key home
+# (`keyhome`, its S3 key buckets and AWS KMS). Without it a keeper config
+# naming `epoch_keys.key_home` is refused.
+key-home = ["stream", "dep:keyhome", "dep:object_store", "dep:aws-sdk-kms", "keyhome/aws", "keyhome/object-store", "keyhome/logkeeper"]
 # Kept for consumers that enable it: the conformance suite of the contract.
 testing = ["stream", "journal-contract/conformance"]
 # The keeper request-path fuzz harness (`stream::log::fuzzing`), for the
@@ -24,9 +28,12 @@ fuzzing = []
 
 [dependencies]
 aws-config = { version = "1", optional = true, features = ["behavior-version-latest"] }
+aws-sdk-kms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "rustls"], optional = true }
 aws-sdk-s3 = { version = "1", optional = true }
 journal-contract = { path = "contract" }
 journal-history = { path = "history" }
+keyhome = { path = "keyhome", optional = true }
+object_store = { version = "0.13.2", default-features = false, features = ["aws"], optional = true }
 bytes = "1"
 crc32fast = "1.5"
 fs2 = "0.4"

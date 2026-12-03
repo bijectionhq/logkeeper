@@ -6,12 +6,17 @@
 //! [`next::log::MemoryLog`]. [`next`] also keeps the record and identity
 //! types: `Record` with its masking bit, scopes, and `ForkBasis`, which
 //! RTDB carries inside its fork roots.
+//!
+//! [`epoch`] is the other side of the contract: the key home a keeper's
+//! at-rest epoch keys come from (`EpochKeys`), which the `keyhome` crate
+//! implements.
 
 use std::{future::Future, pin::Pin};
 
 #[cfg(feature = "conformance")]
 pub mod conformance;
 
+pub mod epoch;
 pub mod next;
 
 pub use next::*;
