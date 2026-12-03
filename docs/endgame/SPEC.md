@@ -659,7 +659,7 @@ Everything else is liveness or policy and decides nothing: `w_serve`, deadline `
 15. **Forks delay a dropped parent's disposal and erasure** by up to one child wake per descendant.
 16. **Counts, budgets and latencies are measured, never gates.** Structural properties are gates.
 17. **Names are writable cell-wide.** `name#` keys carry no pool (names move between pools), so a compromised node can write any name in its cell. Pools isolate claims, routes and compute, not names.
-18. **Fork depth is bounded.** A fork or restore is refused when the parent's lineage depth reaches `D_fork` (default 8). This bounds collection walks and disposal delay; flattening a deep child is later work.
+18. **Fork depth is bounded.** A fork or restore is refused when the parent's lineage depth reaches `D_fork` (default 8). A fork child's depth is its parent's plus one. A restore successor keeps the depth of the incarnation it replaces, because that one is ended and disposed. This bounds collection walks and disposal delay; flattening a deep child is later work.
 
 ---
 
