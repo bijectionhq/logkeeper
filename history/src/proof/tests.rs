@@ -1122,9 +1122,9 @@ impl RootFetch for DbRoots {
 /// wakes into p1 (records 3, 4), flushes a checkpoint root at 4 (its object
 /// stores a `FlushBasis`), seals into p2 with that checkpoint, and flushes
 /// F at 6; C forks P from F (a `ForkFrom::Flush` whose continuity ends at
-/// the checkpoint). G's record at 2 verifies for C: the descent fetches the
-/// checkpoint root, continues from its stored basis to P's fork of G, and
-/// reaches G's root. Below the caller's read floor it is `HistoryWindow`.
+/// the checkpoint). G's record at 2 verifies for C by chain extension to
+/// F, the parent root C's fork names, crossing from G into P at P's fork
+/// boundary. Below the caller's read floor it is `HistoryWindow`.
 #[test]
 fn a_grandparent_record_verifies_through_a_checkpointed_flush_fork() {
     use journal_contract::next::log::{Checkpoint, DurableRoot, FlushBasis, RootPrev};
@@ -1253,30 +1253,100 @@ fn a_grandparent_record_verifies_through_a_checkpointed_flush_fork() {
     };
     let good = roots(flush_basis(checkpoint.seal));
     assert_eq!(flush_basis(checkpoint.seal).check(Lsn(4), &p1.chain(4), ids()), Ok(()));
-    // G's record at 2, its chain to G's root at 3.
-    let inherited = g1.proof(2, 3, vec![], Anchor::Root);
+    // G's record at 2, sealed there, its chain extended across the fork
+    // boundary into P (p1's root forks G at cap 2), through the checkpoint
+    // link into p2, to F: no root below F is fetched.
+    let mut inherited = g1.proof(2, 2, vec![], Anchor::Root);
+    inherited
+        .steps
+        .push(Step::Genesis(Box::new(p1.genesis.clone())));
+    inherited.steps.extend(leaf_steps(&p1.records));
+    inherited
+        .steps
+        .push(Step::Genesis(Box::new(p2.genesis.clone())));
+    inherited.steps.extend(leaf_steps(&p2.records));
     assert!(inherited.verify_with(&c, &head, ids(), &good, Lsn(1)).is_ok());
     assert!(inherited.verify_with(&c, &head, ids(), &good, Lsn(2)).is_ok());
+    assert!(
+        inherited.verify_with(&c, &head, ids(), &NoRoots, Lsn(0)).is_ok(),
+        "F is proved by its seal; nothing else is fetched"
+    );
     assert_eq!(
         inherited.verify_with(&c, &head, ids(), &good, Lsn(3)),
         Err(ProofError::HistoryWindow),
         "below the read floor"
     );
+    // Stopping at G's root (the old descent's anchor) does not reach F.
+    let short = g1.proof(2, 3, vec![], Anchor::Root);
     assert_eq!(
-        inherited.verify_with(&c, &head, ids(), &NoRoots, Lsn(0)),
-        Err(ProofError::RootUnavailable),
-        "the checkpoint root cannot be fetched"
+        short.verify_with(&c, &head, ids(), &good, Lsn(0)),
+        Err(ProofError::Chain)
     );
-    // A checkpoint root whose stored basis does not hold.
-    let forged = roots(flush_basis(p1.durable(&Signer::from_seed(&[99; 32]), 4)));
-    assert_eq!(
-        inherited.verify_with(&c, &head, ids(), &forged, Lsn(0)),
-        Err(ProofError::Basis)
-    );
+    // Into another database only at its fork boundary: entering P past the
+    // cut is refused.
+    let mut astray = g1.proof(2, 3, vec![], Anchor::Root);
+    astray
+        .steps
+        .push(Step::Genesis(Box::new(p2.genesis.clone())));
+    assert!(astray.verify_with(&c, &head, ids(), &good, Lsn(0)).is_err());
     // P's own record at 3 needs nothing below the checkpoint: its chain
     // crosses into p2 and reaches F.
     let mut own = p1.proof(3, 4, vec![], Anchor::Root);
     own.steps.push(Step::Genesis(Box::new(p2.genesis.clone())));
     own.steps.extend(leaf_steps(&p2.records));
     assert!(own.verify_with(&c, &head, ids(), &NoRoots, Lsn(0)).is_ok());
+}
+
+/// A database's own records do not descend root by root: after 40
+/// handovers, each after a flush whose checkpoint the next genesis's link
+/// carries, a record of the first segment verifies against the Hot head by
+/// chain extension to the newest checkpoint (one hop from the head),
+/// however many checkpoints lie between. The proof grows with the distance.
+#[test]
+fn a_record_forty_handovers_back_verifies_against_the_newest_checkpoint() {
+    use journal_contract::next::log::{Checkpoint, DurableRoot};
+    let mut segments = vec![Seg::new(1, 1, root_pred(0, EMPTY_CHAIN, RootBasis::Empty))];
+    segments[0].records = vec![rec(b"a"), rec(b"b")];
+    for k in 1..=40u8 {
+        let previous = segments.last().unwrap();
+        let end = previous.end();
+        let checkpoint = DurableRoot {
+            root: root_digest(format!("flush-{k}").as_bytes()),
+            through: Lsn(end),
+            chain: previous.chain(end),
+            seal: previous.durable(&previous.signer, end),
+            last_masking: Lsn(0),
+        };
+        let mut link = previous.ended();
+        if let Predecessor::Segment { checkpoint: c, .. } = &mut link {
+            *c = Some(Box::new(Checkpoint::of(checkpoint, &previous.genesis)));
+        }
+        let mut next = Seg::new(k + 1, end + 1, link);
+        next.records = vec![rec(b"x"), rec(b"y")];
+        assert!(next.genesis.well_formed());
+        segments.push(next);
+    }
+    let head = Head::hot(segments[40].genesis.clone());
+    let mut proof = segments[0].proof(1, 2, vec![], Anchor::Root);
+    for seg in &segments[1..40] {
+        proof.steps.push(Step::Genesis(Box::new(seg.genesis.clone())));
+        proof.steps.extend(leaf_steps(&seg.records));
+    }
+    assert_eq!(
+        proof.verify_with(&db(), &head, ids(), &NoRoots, Lsn(1)),
+        Ok(Verified {
+            position: Lsn(1),
+            segment: segments[0].id(),
+            anchor: Anchor::Root,
+        })
+    );
+    // Below the floor the caller passes, it is out of the window.
+    assert_eq!(
+        proof.verify_with(&db(), &head, ids(), &NoRoots, Lsn(2)),
+        Err(ProofError::HistoryWindow)
+    );
+    // Short of the checkpoint, the chain reaches no anchor.
+    let mut short = proof.clone();
+    short.steps.pop();
+    assert_eq!(short.verify(&db(), &head, ids()), Err(ProofError::Chain));
 }

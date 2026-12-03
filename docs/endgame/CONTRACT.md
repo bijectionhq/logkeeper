@@ -419,7 +419,10 @@ ProofError>`.
 
 **The anchor** is the head value:
 
-- `Hot`: its genesis, and through it the walk;
+- `Hot`: its genesis, and through it the walk; for `Anchor::Root`, the
+  root the walk ends at, or the newest checkpoint: the flush root the
+  head's (or the walk's last) link carries, its key bound to the link's
+  id and its chain proved by that writer's durable seal;
 - `Cold`: the root's `chain` at `through`, once its basis checks
   (`Head::check_basis`);
 - `End` with a root: `chain` at `end`, once its basis checks. An `End`
@@ -498,49 +501,54 @@ head's own segment, `p` above `seal.commit` and no quorum certificate
 reaching it), `Basis`, `Fence`, `NoAnchor`, `ForkParent` (a fork's parent
 root is not the one it states, or more than `D_FORK` forks),
 `RootUnavailable` (an inherited record and no fetchable parent root),
-`HistoryWindow` (the record is below the caller's read floor),
-`ChainTooLong` (more than 16 checkpoint roots in one database below a
-flush root).
+`HistoryWindow` (the record is below the caller's read floor).
+
+**Anchors, not descent.** A record is proved by chain extension from `p`
+to the newest verified root of the database its chain ends in: the
+head's root, the root the walk ends at, or the newest checkpoint, one or
+two hops from the head. The chain runs on across segments (every genesis
+commits to its predecessor's chain at `E`), so a database's own records
+never hop down its roots or checkpoints, however many seals lie between:
+the proof carries the leaves and geneses from `p` to the anchor, and its
+size is linear in that distance. The 16-link bound applies only to an
+anchor's own basis (a `ForkFrom::Flush` or `FlushBasis` walk), which is
+always short, never to the record's age.
 
 **Inherited records (forks).** A fork child's root basis is
 `Fork{parent, from, cap}`: `from` is `Root(RootPrev{root, through, chain,
 basis, leaves: []})` (a parent root's reference digest, its chain at
 `through`, its own basis) or `Flush{durable, segment, walk, prior}` (an
-awake parent's flush root), and the cut `cap ≤ through`. A fork carries no
-leaves. A record at or below the cap lives in the parent's segments, and
-its chain must reach the parent root's chain at that root's `through`
-(the innermost parent root, through nested forks), not the child's chain
-at `cap`. An inherited record above the cap is refused (`BeyondEnd`).
-For `Flush`, `F` is proved by the writer's seal; when the caller's
-`RootFetch` returns `F`, its `FetchedRoot.db` must be the parent and its
-bytes digest, `through` and chain `F`'s (`ForkParent`); without it, the
-seal alone proves `F`. The verifier then goes on into `prior`'s basis when
-it covers `p`. **Proofs do not stop at a checkpoint:** where a flush
-continuity ends at a checkpoint (`prior: None`) and the record belongs to
-an older database, the verifier fetches the checkpoint root through
-`RootFetch` (its database, digest, `through` and chain the checkpoint's)
-and continues from the basis the root object stores. **Every flush root
-stores its own basis**, `RootBasis::Flush(FlushBasis{segment, seal, walk,
-prior})`: the flushing Hot segment's genesis, the writer's durable seal at
-the root's `through`, and the continuity to the nearest checked root (a
-`Predecessor::Root` equal to `prior`, or the nearest checkpoint); it
-checks like `ForkFrom::Flush` without a root digest, so the object can
-hold it. RTDB writes it into every flush root, and `FetchedRoot.basis`
-returns it; its segment must be the checkpoint's. The descent goes on
-into its `prior` (a segment predecessor root, a fork parent, a re-root)
-or the next checkpoint root, at most `D_FORK = 8` forks and 16 checkpoint
-roots per database. A record of the database whose flush root the chain
-reaches needs nothing below the checkpoint. `proof.verify_with(&db, &head,
-verifier, roots, floor)` verifies it, refusing a record below the
-caller's `read_floor` (`HistoryWindow`): the
-caller supplies `roots: &dyn RootFetch`, which fetches the parent's
-immutable root object by digest and decodes its `through`, chain and basis
-(roots are RTDB's format). The verifier checks `FetchedRoot.db` is the parent, `root_digest(bytes)` is the
-named digest and that `through`, chain and basis are the ones the fork
-states, checks that basis, and goes on into it (a `Reroot` or another
-`Fork`) while the cap covers `p`, at most `D_FORK = 8` forks. The parent's
-current head is never read. `verify` is `verify_with` with `NoRoots`, so it
-refuses inherited records (`RootUnavailable`).
+awake parent's flush root `F`), and the cut `cap ≤ through`. A fork
+carries no leaves. A record at or below the cap is inherited (above it,
+`BeyondEnd`): its anchor is the parent root the first fork covering it
+names (through re-roots), not the child's chain at `cap`. That root is
+verified once: a `Root` is fetched through the caller's `RootFetch` and
+must be the parent's, with the named digest, `through`, chain and basis
+(`ForkParent`; `RootUnavailable` without it); `F` is proved by the parent
+writer's durable seal, and a fetched `F` is a cross-check (its
+`FetchedRoot.db`, digest, `through` and chain). The record's chain then
+extends to that anchor; it enters a newer database only at a fork
+boundary in the steps: a `Step::Genesis` of another database whose
+`Predecessor::Root` has a `Fork` basis naming the database it leaves, cut
+exactly at the current position (`Genesis` otherwise). At most `D_FORK =
+8` forks nest in the anchor's basis or are crossed. A grandparent's record
+inherited through a checkpointed `Flush` fork thus extends from its own
+segment, across the parent's fork boundary, through the parent's
+segments and checkpoint links, to `F`: no root below `F` is fetched.
+**Every flush root stores its own basis**, `RootBasis::Flush(FlushBasis{
+segment, seal, walk, prior})`: the flushing Hot segment's genesis, the
+writer's durable seal at the root's `through`, and the continuity to the
+nearest checked root (a `Predecessor::Root` equal to `prior`, or the
+nearest checkpoint); it checks like `ForkFrom::Flush` without a root
+digest, so the object can hold it. RTDB writes it into every flush root,
+and `FetchedRoot.basis` returns it. The parent's current head is never
+read. `verify` is `verify_with` with `NoRoots` and floor 0.
+
+**The history window.** `proof.verify_with(&db, &head, verifier, roots,
+floor)` refuses a record below `floor` (`HistoryWindow`). Logkeeper cannot
+read the read floor (roots are opaque), so the caller MUST pass the
+database's folded `read_floor`: a proof below it is not in-window, even
+when it is sound.
 
 **Re-root leaves are a stated trust.** A re-root's `leaves` are the
 writer's statement of what it folded on top of `R`. The verifier checks
