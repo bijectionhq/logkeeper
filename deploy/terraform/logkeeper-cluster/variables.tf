@@ -142,7 +142,7 @@ variable "archive_bucket" {
 variable "key_home" {
   description = <<-EOT
     The storage domain's key home, where the keepers' at-rest epoch keys live
-    (`keys/<domain>/logkeeper/<pool>/epoch/<day>`): the RTDB Terraform output
+    (`keys/<domain>/logkeeper/<cell>/<pool>/epoch/<day>`): the RTDB Terraform output
     `multi_logkeeper`'s `key_home_domain`, `primary_bucket_name`,
     `secondary_bucket_name`, `key_prefix`, `kms_key_arn` and
     `kms_replica_arn`, copied as they are. Keepers refuse to start without it.

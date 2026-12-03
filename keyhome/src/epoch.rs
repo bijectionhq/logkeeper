@@ -1,5 +1,6 @@
-//! The keepers' daily epoch keys, at `keys/<cell>/logkeeper/<pool>/epoch/<day>`, wrapped under the domain key in the
-//! domain's key home. With the `logkeeper` feature, Logkeeper's `EpochKeys` is implemented over these methods.
+//! The keepers' daily epoch keys, at `keys/<domain>/logkeeper/<cell>/<pool>/epoch/<day>`, wrapped under the domain key
+//! in the domain's key home. The cell is in the path, so cells that share a domain and a pool name never share, or
+//! forget together, an epoch key. With the `logkeeper` feature, Logkeeper's `EpochKeys` is implemented over these methods.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -11,7 +12,7 @@ pub struct KeyHomeEpochKeys {
     home: Arc<KeyHome>,
     keeper_kms: Arc<dyn Kms>,
     clock: Arc<dyn LeaseClock>,
-    slots: parking_lot::Mutex<HashMap<(String, u32), Slot>>,
+    slots: parking_lot::Mutex<HashMap<(String, String, u32), Slot>>,
 }
 
 fn segment(name: &str, what: &str) -> Result<()> {
@@ -21,7 +22,7 @@ fn segment(name: &str, what: &str) -> Result<()> {
 }
 
 impl KeyHomeEpochKeys {
-    /// `home` is the key home of the cell whose keepers these keys serve.
+    /// `home` is the key home of the domain whose cells' keepers these keys serve.
     pub fn new(home: Arc<KeyHome>, keeper_kms: Arc<dyn Kms>) -> Self { Self::with_clock(home, keeper_kms, Arc::new(BootClock)) }
 
     pub fn with_clock(home: Arc<KeyHome>, keeper_kms: Arc<dyn Kms>, clock: Arc<dyn LeaseClock>) -> Self {
@@ -29,17 +30,15 @@ impl KeyHomeEpochKeys {
     }
 
     fn path(&self, cell: &str, pool: &str, day: u32) -> Result<String> {
-        if cell != self.home.domain() {
-            return Err(Error::Invalid(format!("cell {cell:?} is not this key home's {:?}", self.home.domain())));
-        }
+        segment(cell, "cell")?;
         segment(pool, "pool")?;
-        Ok(format!("logkeeper/{pool}/epoch/{day}"))
+        Ok(format!("logkeeper/{cell}/{pool}/epoch/{day}"))
     }
 
     fn context(path: &str) -> Vec<u8> { [&b"logkeeper/keyhome/epoch/v1/"[..], path.as_bytes()].concat() }
 
-    fn slot(&self, pool: &str, day: u32) -> Slot {
-        Arc::clone(self.slots.lock().entry((pool.to_owned(), day)).or_default())
+    fn slot(&self, cell: &str, pool: &str, day: u32) -> Slot {
+        Arc::clone(self.slots.lock().entry((cell.to_owned(), pool.to_owned(), day)).or_default())
     }
 
     /// The epoch key of `(cell, pool)` for `day`, creating it if no keeper has: the first creator's key wins.
@@ -53,7 +52,7 @@ impl KeyHomeEpochKeys {
     /// lease reports the short remainder.
     pub async fn leased_epoch_key(&self, cell: &str, pool: &str, day: u32) -> Result<(Key32, std::time::Duration)> {
         let path = self.path(cell, pool, day)?;
-        let slot = self.slot(pool, day);
+        let slot = self.slot(cell, pool, day);
         let mut held = slot.lock().await;
         if let Some(leased) = held.as_ref() {
             let now = self.clock.now();
@@ -84,12 +83,12 @@ impl KeyHomeEpochKeys {
     /// succeeds.
     pub async fn forget_epoch(&self, cell: &str, pool: &str, day: u32) -> Result<()> {
         let path = self.path(cell, pool, day)?;
-        let slot = self.slot(pool, day);
+        let slot = self.slot(cell, pool, day);
         let mut held = slot.lock().await;
         *held = None;
         self.home.tombstone(&path).await?;
         drop(held);
-        self.slots.lock().remove(&(pool.to_owned(), day));
+        self.slots.lock().remove(&(cell.to_owned(), pool.to_owned(), day));
         Ok(())
     }
 }
@@ -153,7 +152,10 @@ mod logkeeper_keys {
             assert_eq!(keys.epoch_key(&scope, 7).await.unwrap_err(), EpochKeyError::Punctured);
             assert!(keys.epoch_key(&scope, 8).await.is_ok(), "forgetting a day leaves the others");
             let elsewhere = EpochScope { cell: "cell-2".into(), pool: "p".into() };
-            assert!(matches!(keys.epoch_key(&elsewhere, 7).await, Err(EpochKeyError::Invalid(_))));
+            let theirs = keys.epoch_key(&elsewhere, 7).await.expect("another cell's day is not forgotten with this one's");
+            assert_ne!(theirs.key, first, "another cell of the domain has its own key for the same pool and day");
+            let invalid = EpochScope { cell: "../x".into(), pool: "p".into() };
+            assert!(matches!(keys.epoch_key(&invalid, 7).await, Err(EpochKeyError::Invalid(_))));
         }
 
         struct Manual(parking_lot::Mutex<std::time::Duration>);
@@ -207,7 +209,7 @@ mod tests {
     #[tokio::test]
     async fn an_epoch_key_is_created_once_shared_within_its_lease_and_forgotten_once_every_lease_lapses() {
         let (a, b) = (Arc::new(MemoryKeyBucket::new("a")), Arc::new(MemoryKeyBucket::new("b")));
-        let home = Arc::new(KeyHome::open("cell-1", a.clone(), b.clone()).await.unwrap());
+        let home = Arc::new(KeyHome::open("d", a.clone(), b.clone()).await.unwrap());
         let kms = Arc::new(Counting(MemoryKms::new(Key32::new([3; 32])), AtomicUsize::new(0)));
         let clock = Arc::new(Manual(parking_lot::Mutex::new(Duration::ZERO)));
         let keys = Arc::new(KeyHomeEpochKeys::with_clock(Arc::clone(&home), kms.clone(), clock.clone()));
@@ -219,7 +221,7 @@ mod tests {
         assert_eq!(second.unwrap(), key);
         assert_eq!(kms.1.load(Ordering::SeqCst), 1, "one unwrap per (scope, day) per process");
         assert_eq!(other.epoch_key("cell-1", "p", 7).await.unwrap(), key, "the first creator's key wins");
-        assert_eq!(a.paths(), ["keys/cell-1/logkeeper/p/epoch/7"]);
+        assert_eq!(a.paths(), ["keys/d/logkeeper/cell-1/p/epoch/7"]);
         assert_eq!(b.paths(), a.paths());
 
         *clock.0.lock() = L_KEY;
@@ -232,17 +234,22 @@ mod tests {
         keys.forget_epoch("cell-1", "p", 7).await.unwrap();
         keys.forget_epoch("cell-1", "p", 7).await.unwrap();
         assert!(matches!(keys.epoch_key("cell-1", "p", 7).await, Err(Error::Punctured)), "a forgotten epoch is never re-created");
-        assert_eq!(a.paths(), ["keys/cell-1/logkeeper/p/epoch/7"], "only the tombstone remains");
+        // Another cell of the domain, with the same pool name, keeps its own key: neither shared nor forgotten.
+        let neighbour = keys.epoch_key("cell-2", "p", 7).await.unwrap();
+        assert_ne!(neighbour, key);
+        assert_eq!(a.paths(), ["keys/d/logkeeper/cell-1/p/epoch/7", "keys/d/logkeeper/cell-2/p/epoch/7"],
+            "the forgotten key's tombstone and the other cell's key");
 
         // A lease taken before the forget may still serve the key until it lapses, and no longer.
         *clock.0.lock() = 2 * L_KEY - Duration::from_nanos(1);
         assert_eq!(other.epoch_key("cell-1", "p", 7).await.unwrap(), key, "a live lease serves the forgotten key");
-        assert_eq!(kms.1.load(Ordering::SeqCst), 4, "from its cache");
+        assert_eq!(kms.1.load(Ordering::SeqCst), 5, "from its cache (the fifth unwrap was cell-2's)");
         *clock.0.lock() = 2 * L_KEY;
         assert!(matches!(other.epoch_key("cell-1", "p", 7).await, Err(Error::Punctured)),
             "the forget is complete once every lease that could hold the key has lapsed");
 
-        assert!(matches!(keys.epoch_key("cell-2", "p", 7).await, Err(Error::Invalid(_))));
+        assert_eq!(keys.epoch_key("cell-2", "p", 7).await.unwrap(), neighbour);
+        assert!(matches!(keys.epoch_key("../x", "p", 7).await, Err(Error::Invalid(_))));
         assert!(matches!(keys.epoch_key("cell-1", "../x", 7).await, Err(Error::Invalid(_))));
     }
 }

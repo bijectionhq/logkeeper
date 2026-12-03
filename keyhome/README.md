@@ -40,6 +40,15 @@ changes of the move:
   never on access, key-state or integrity refusals. `AwsKms::new` keeps
   one key and no fallback. KMS errors now carry the SDK's full error
   context in their message.
+- **Format change.** Epoch keys live at
+  `keys/<domain>/logkeeper/<cell>/<pool>/epoch/<day>` (was
+  `keys/<domain>/logkeeper/<pool>/epoch/<day>`, with the scope's cell
+  required to equal the domain), and the wrapping context
+  (`"logkeeper/keyhome/epoch/v1/" ‖ path`) covers the cell. Cells sharing a
+  domain and a pool name no longer share or co-forget a key. A cell is one
+  path segment; any cell of the domain is accepted. Keys at the old paths
+  are not read. RTDB's IAM grant `keys/<domain>/logkeeper/*/epoch/*` still
+  matches.
 
 **Features.** `object-store` (`ObjectStoreBucket`), `aws` (`AwsKms`, AWS SDK
 for KMS), `logkeeper` (`EpochKeys` for `KeyHomeEpochKeys`). A default build

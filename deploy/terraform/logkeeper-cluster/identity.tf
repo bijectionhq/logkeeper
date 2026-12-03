@@ -125,8 +125,9 @@ resource "aws_iam_role_policy" "keeper" {
 # (`multi_keeper.tf`). keyhome writes conditionally only and deletes nothing.
 locals {
   key_home_buckets = [for name in [var.key_home.primary_bucket_name, var.key_home.secondary_bucket_name] : "arn:${data.aws_partition.current.partition}:s3:::${name}"]
-  key_home_epochs  = [for bucket in local.key_home_buckets : "${bucket}/${var.key_home.key_prefix}*/epoch/*"]
-  key_home_kms     = [var.key_home.kms_key_arn, var.key_home.kms_replica_arn]
+  # Only this pool's cell: keys/<domain>/logkeeper/<cell>/<pool>/epoch/<day>.
+  key_home_epochs = [for bucket in local.key_home_buckets : "${bucket}/${var.key_home.key_prefix}${var.cell}/*/epoch/*"]
+  key_home_kms    = [var.key_home.kms_key_arn, var.key_home.kms_replica_arn]
 }
 
 resource "aws_iam_role_policy" "keeper_key_home" {

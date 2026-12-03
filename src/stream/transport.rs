@@ -942,11 +942,12 @@ pub enum EpochKeysConfig {
 /// The storage domain's key home, as the Terraform output
 /// `multi_logkeeper` names it: two unversioned key buckets, each beside a
 /// replica of the domain's multi-Region KMS key, holding the keepers' epoch
-/// keys at `keys/<domain>/logkeeper/<pool>/epoch/<day>`.
+/// keys at `keys/<domain>/logkeeper/<cell>/<pool>/epoch/<day>`.
 ///
-/// The key home is named by the domain; the keeper's scopes by its cell
-/// (its certificate's `urn:logkeeper:cell`). The keeper maps that one cell
-/// to the domain (`epoch::DomainEpochKeys`) and refuses every other.
+/// The key home is named by the domain and keeps each cell's keys under
+/// `keys/<domain>/logkeeper/<cell>/`. The keeper serves its own cell (its
+/// certificate's `urn:logkeeper:cell`) and refuses every other
+/// (`epoch::DomainEpochKeys`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyHomeConfig {

@@ -283,12 +283,12 @@ lane plan are in git history before `fe21f682`.
     directory that must not be under `data` (keys on the host: not L6).
     The bare-path form of earlier configs is refused.
 
-  The key home names epoch keys by domain
-  (`keys/<domain>/logkeeper/<pool>/epoch/<day>`) and refuses a scope whose
-  cell is not its domain, while a keeper's scopes carry its segments'
-  cell. `DomainEpochKeys` maps the keeper's own cell (its certificate's
-  `urn:logkeeper:cell`) to `key_home_domain` and refuses every other cell
-  `Invalid` before the key home is asked. `SealKey` is still derived from
+  The key home keeps each cell's epoch keys under its domain
+  (`keys/<domain>/logkeeper/<cell>/<pool>/epoch/<day>`), so cells sharing
+  a domain and a pool name never share or co-forget a key.
+  `DomainEpochKeys` passes the keeper's own cell (its certificate's
+  `urn:logkeeper:cell`) through and refuses every other cell `Invalid`
+  before the key home is asked. `SealKey` is derived from
   the cell's scope. `deploy/.../keeper.sh` writes the `key_home` section
   from the deployment's `key_home` (the module's `key_home` variable) and
   refuses to start without it.
@@ -395,7 +395,7 @@ are not persisted).
 | Identity signature | `next::log::identity::IdentitySignature::put` (re-exported as `stream::log::identity`) | u8 count of certificates (u32 length, DER each, leaf first), TLS 1.3 scheme u16, signature (u16 length); it signs `context ‖ message` | new |
 | Keeper vouch state | `stream::log::store::Vouch`, `<data>/segments/epochs.state` | `"LKEPST01"`, incarnation u64, born u32, since u32, announced u8, closed u32, published u32, CRC32 of the preceding bytes; replaced by write, sync, rename, directory sync | new |
 | Local epoch keys (development only) | `stream::log::epoch::LocalEpochKeys` | `<dir>/<cell>/<pool>/<day>`: 32 key bytes, created with `create_new`; a zero-length file is a forgotten epoch; read on every call, so `valid_for` is `L_key` | new |
-| Key-home epoch key | `keyhome::KeyHomeEpochKeys` | `keys/<domain>/logkeeper/<pool>/epoch/<day>` in both key buckets: `"RKH1"` ‖ revision u64 ‖ the KMS ciphertext of the 32 key bytes, wrapped under the context `"logkeeper/keyhome/epoch/v1/" ‖ "logkeeper/<pool>/epoch/<day>"` (`AwsKms` encryption context `{"domain": <domain>, "keyhome-context": <hex>}`); created If-None-Match, the first creator's key wins; forgotten to a tombstone `"RKX1"` ‖ `u64::MAX`, never deleted | unchanged by the move from RTDB |
+| Key-home epoch key | `keyhome::KeyHomeEpochKeys` | `keys/<domain>/logkeeper/<cell>/<pool>/epoch/<day>` in both key buckets: `"RKH1"` ‖ revision u64 ‖ the KMS ciphertext of the 32 key bytes, wrapped under the context `"logkeeper/keyhome/epoch/v1/" ‖ "logkeeper/<cell>/<pool>/epoch/<day>"` (`AwsKms` encryption context `{"domain": <domain>, "keyhome-context": <hex>}`); created If-None-Match, the first creator's key wins; forgotten to a tombstone `"RKX1"` ‖ `u64::MAX`, never deleted | `keys/<domain>/logkeeper/<pool>/epoch/<day>` with the cell required to equal the domain (RTDB `626e569479`); keys at the old paths are not read |
 | Keeper frame | `stream::kwire` | `u32 length ‖ "LKW1" ‖ body ‖ CRC32`, fragments tagged `0xff`; request tag 19 `Segment{body}`, reply tag 0xac `Segment{body}`; ALPN `logkeeper/kernel/2`. All rev-3 kernel tags are refused | rev-3 kernel tags 1–18, replies 0x80–0xab |
 | History export | `conformance::log_history` | JSONL: `{"version":13}`, then one serde `Call{invoked, returned, db, op, outcome}` per line | version 12 (no `Flush` basis), version 11 (durable seals under the batch context), version 10 (`Next::Hot` without `checkpoint`), version 9 (`Fork` bases without a cap), version 8 (`Next::End` without `durable`, `Lost` without genesis), version 7 (links without `base`), version 6 (fence replies with a 64-byte signature, members with keys), version 5 (`sealed` instead of `basis`, `Next::Cold` without `leaves`), version 4 (heads without `chain`/`sealed`) |
 

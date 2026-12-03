@@ -8,8 +8,8 @@
 //!   `journal_contract::epoch` and re-exported here. The `keyhome`
 //!   crate implements it (`KeyHomeEpochKeys`); [`MemoryEpochKeys`] models it
 //!   for tests and [`LocalEpochKeys`] is a file-backed home for development
-//!   only. [`DomainEpochKeys`] maps a keeper's cell onto the storage domain
-//!   a key home is named by.
+//!   only. [`DomainEpochKeys`] confines a domain's key home to the
+//!   keeper's own cell.
 //! - [`EpochCache`] is a keeper process's view: one `epoch_key` call per
 //!   `(scope, day)`, shared by concurrent callers, kept at most
 //!   `min(lease, valid_for)` from the call, and paced through an [`Admission`]. It derives the keeper's own
@@ -278,14 +278,14 @@ impl EpochKeys for LocalEpochKeys {
     }
 }
 
-/// A key home named by its storage domain, as one cell's keepers see it.
+/// A storage domain's key home, as one cell's keepers see it.
 ///
-/// `keyhome` names an epoch key `keys/<domain>/logkeeper/<pool>/epoch/<day>`
-/// and refuses a scope whose cell is not its domain, while a keeper's scopes
-/// carry its segments' cell (`scope_of`). This maps the keeper's own cell,
-/// and only it, to the domain: a scope of any other cell is refused
-/// `Invalid` before it reaches the key home. Only the key home's scope is
-/// mapped; the keeper's [`SealKey`] is still derived from the cell's scope.
+/// `keyhome` keeps a domain's epoch keys at
+/// `keys/<domain>/logkeeper/<cell>/<pool>/epoch/<day>`: the domain is the key
+/// home's own (`KeyHome::domain`), the cell the scope's. A keeper serves one
+/// cell (its certificate's), so this passes scopes of that cell through
+/// unchanged and refuses any other `Invalid` before it reaches the key home:
+/// a keeper never creates or forgets another cell's keys in the domain.
 pub struct DomainEpochKeys {
     cell: String,
     domain: String,
@@ -309,10 +309,7 @@ impl DomainEpochKeys {
                 scope.cell, self.cell, self.domain
             )));
         }
-        Ok(EpochScope {
-            cell: self.domain.clone(),
-            pool: scope.pool.clone(),
-        })
+        Ok(scope.clone())
     }
 }
 
@@ -595,15 +592,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_domain_key_home_serves_the_keepers_cell_under_the_domain_and_refuses_others() {
+    async fn a_domain_key_home_serves_only_the_keepers_cell() {
         let home = Arc::new(MemoryEpochKeys::new());
         let keys = DomainEpochKeys::new("c", "prod-eu", home.clone());
         let first = keys.epoch_key(&scope(), 7).await.unwrap().key;
-        let domain = EpochScope {
-            cell: "prod-eu".into(),
-            pool: "p".into(),
-        };
-        assert_eq!(home.epoch_key(&domain, 7).await.unwrap().key, first, "stored under the domain");
+        assert_eq!(home.epoch_key(&scope(), 7).await.unwrap().key, first, "stored under the cell");
         let other = EpochScope {
             cell: "elsewhere".into(),
             pool: "p".into(),
@@ -612,7 +605,7 @@ mod tests {
         assert!(matches!(keys.forget_epoch(&other, 7).await, Err(EpochKeyError::Invalid(_))));
         assert_eq!(home.calls(), 2, "a refused cell never reaches the key home");
         keys.forget_epoch(&scope(), 7).await.unwrap();
-        assert!(home.forgotten(&domain, 7));
+        assert!(home.forgotten(&scope(), 7));
         assert_eq!(keys.epoch_key(&scope(), 7).await, Err(EpochKeyError::Punctured));
     }
 
