@@ -270,7 +270,7 @@ pub(in crate::stream) fn contract_error(failure: Failure) -> JournalError {
             current: Epoch(ballot.epoch),
             tenure: ballot.tenure,
         },
-        Failure::Active | Failure::Unavailable => JournalError::Unavailable,
+        Failure::Active { .. } | Failure::Unavailable => JournalError::Unavailable,
         Failure::Unauthorized => JournalError::Unauthorized,
         Failure::Ended { size } => JournalError::Ended { size },
         Failure::Conflict { head } => JournalError::Conflict { head },
