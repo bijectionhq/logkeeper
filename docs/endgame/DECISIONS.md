@@ -39,6 +39,13 @@ The design is `README.md`, revision 2. The five boundary files are annexes, and 
 
 - **OD-EG8 and OD-EG8b: approved by the owner on 2026-12-03** ("yes for rtdb multi lane"). The transfer is recorded in RTDB `verification/kernel/DECISIONS.md` and in `AGENTS-COORDINATION.md`.
 
+- **OD-SP1 to OD-SP4: decided by the owner on 2026-12-03** ("go for it"), from the design review of that day. `SPEC.md` is adopted as the governing text, and the README and annexes become detail. `SPEC.md` §16.1 states the decisions, and §16.2 lists every README and annex clause they override.
+  - **OD-SP1:** write authorization lives in the log. Node certificates name the node, cell, pool and role, never a database. The keepers record the claimer's key in the tenure. The issuer is off the request path.
+  - **OD-SP2:** the standby is a warm hint with no write rights. Any node in `writer_scope` may make a guarded claim.
+  - **OD-SP3:** there is no binder. A regional name registry is touched only by create, drop, fork, restore and router misses, and `End` fences old incarnations.
+  - **OD-SP4:** data journals use three voters (1/1/1). The region anchor journal uses five (2/2/1). There is a per-database `ack_after_archive` option.
+  - **Consequence:** EG-W7 to EG-W9 must be re-planned (`SPEC.md` §16.2). The binder crate and route-gated issuance join the deletion targets.
+
 ## Left to the owner
 - **OD-EG13: relaunching lanes that report DONE under their old briefs.** The coordinator applies this lane by lane, only when an audit finds a gap.
 - **Owner steps OS-1 to OS-27 (README §G).** These are infrastructure, and they are the owner's acts.
