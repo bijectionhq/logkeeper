@@ -1083,6 +1083,98 @@ theorem driver_commit_entry_origin
     | reconfigure epoch size slot member zone rosterAt =>
       exact .reconfigure epoch size slot member zone rosterAt
 
+/-- The first driver event that commits the entry at this index. -/
+noncomputable def committedEntryEvent {g : Genesis}
+    (timeline : DriverTimeline g Logkeeper.Contract.Bytes) {horizon : Nat} (bounded : horizon ≤ timeline.stop)
+    (index : Fin (timeline.tipAt horizon bounded).length) :
+    {point : Fin horizon //
+      let inside := Nat.lt_of_lt_of_le point.isLt bounded
+      (timeline.tipAt point.val (Nat.le_of_lt inside)).length ≤ index.val ∧
+        index.val < (timeline.tipAt (point.val + 1) inside).length} := by
+  have found : Nonempty {point : Fin horizon //
+      let inside := Nat.lt_of_lt_of_le point.isLt bounded
+      (timeline.tipAt point.val (Nat.le_of_lt inside)).length ≤ index.val ∧
+        index.val < (timeline.tipAt (point.val + 1) inside).length} := by
+    obtain ⟨point, prior, absent, present⟩ := timeline.first_commit bounded index.isLt
+    exact ⟨⟨⟨point, prior⟩, absent, present⟩⟩
+  exact Classical.choice found
+
+/-- The cut after the entry is chosen. An event that commits a suffix
+appears once per newly committed entry at increasing ordinals. -/
+noncomputable def committedEntryCut {g : Genesis}
+    (timeline : DriverTimeline g Logkeeper.Contract.Bytes) {horizon : Nat} (bounded : horizon ≤ timeline.stop)
+    (index : Fin (timeline.tipAt horizon bounded).length) : Nat × Nat :=
+  let event := (committedEntryEvent timeline bounded index).val
+  (event.val, index.val - (timeline.tipAt event.val
+    (Nat.le_trans (Nat.le_of_lt event.isLt) bounded)).length + 1)
+
+/-- Walking the final committed tip visits all of its commit cuts in
+chronological order, including entries adopted in the same delivery. -/
+theorem committedEntryCuts_ordered {g : Genesis}
+    (timeline : DriverTimeline g Logkeeper.Contract.Bytes) {horizon : Nat} (bounded : horizon ≤ timeline.stop) :
+    ((List.finRange (timeline.tipAt horizon bounded).length).map
+      (committedEntryCut timeline bounded)).Pairwise (fun left right =>
+        left.1 < right.1 ∨ (left.1 = right.1 ∧ left.2 < right.2)) := by
+  rw [List.pairwise_map]
+  apply (List.pairwise_lt_finRange _).imp
+  intro left right ordered
+  let first := committedEntryEvent timeline bounded left
+  let second := committedEntryEvent timeline bounded right
+  have firstInside := Nat.lt_of_lt_of_le first.val.isLt bounded
+  have secondInside := Nat.lt_of_lt_of_le second.val.isLt bounded
+  rcases timeline.first_commits_ordered ordered firstInside secondInside first.property.1 second.property.2 with
+    earlier | ⟨same, ordinal⟩
+  · exact .inl earlier
+  · exact .inr ⟨same, Nat.succ_lt_succ ordinal⟩
+
+/-- The selected coordinate exposes this entry for the first time and links
+it to its actual origin event. -/
+theorem committedEntryCut_has_origin {g : Genesis}
+    (timeline : DriverTimeline g Logkeeper.Contract.Bytes) {horizon : Nat} (bounded : horizon ≤ timeline.stop)
+    (index : Fin (timeline.tipAt horizon bounded).length) :
+    let event := committedEntryEvent timeline bounded index
+    let inside := Nat.lt_of_lt_of_le event.val.isLt bounded
+    let cut := committedEntryCut timeline bounded index
+    let final := timeline.tipAt horizon bounded
+    let basis := final.take index.val
+    let entry := final[index.val]
+    timeline.eventCut cut.1 (cut.2 - 1) inside = basis ∧
+      timeline.eventCut cut.1 cut.2 inside = basis ++ [entry] ∧
+      DriverEntryOrigin timeline cut.1 basis entry := by
+  let event := committedEntryEvent timeline bounded index
+  let point := event.val.val
+  have inside := Nat.lt_of_lt_of_le event.val.isLt bounded
+  let ordinal := index.val - (timeline.tipAt point (Nat.le_of_lt inside)).length
+  have coordinate : (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal = index.val :=
+    Nat.add_sub_of_le event.property.1
+  have newEntry : (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal <
+      (timeline.tipAt (point + 1) inside).length := by
+    rw [coordinate]
+    exact event.property.2
+  have growth := timeline.tip_grows (Nat.succ_le_of_lt event.val.isLt) bounded
+  let final := timeline.tipAt horizon bounded
+  have basis : timeline.eventCut point ordinal inside = final.take index.val := by
+    unfold DriverTimeline.eventCut
+    rw [coordinate]
+    exact take_of_prefix growth (Nat.le_of_lt event.property.2)
+  have exactEntry : (timeline.tipAt (point + 1) inside)[
+      (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal] = final[index.val] := by
+    rw [growth.getElem newEntry]
+    have inRange : (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal < final.length := by
+      rw [coordinate]
+      exact index.isLt
+    have same := congrArg (fun i => final[i]?) coordinate
+    rw [List.getElem?_eq_getElem inRange, List.getElem?_eq_getElem index.isLt] at same
+    exact Option.some.inj same
+  have post := timeline.event_cut_step point ordinal inside newEntry
+  have origin := driver_commit_entry_origin timeline inside newEntry
+  rw [basis, exactEntry] at post origin
+  change timeline.eventCut point (ordinal + 1 - 1) inside = final.take index.val ∧
+    timeline.eventCut point (ordinal + 1) inside = final.take index.val ++ [final[index.val]] ∧
+    DriverEntryOrigin timeline point (final.take index.val) final[index.val]
+  rw [Nat.add_sub_cancel]
+  exact ⟨basis, post, origin⟩
+
 /-- Every committed entry of a finite execution, including a recovered one,
 has an attributed event and ordinal before the horizon. -/
 theorem committed_entry_origin_at_horizon
@@ -1097,28 +1189,21 @@ theorem committed_entry_origin_at_horizon
         timeline.eventCut point (ordinal + 1) inside = basis ++ [entry] ∧
         DriverEntryOrigin timeline point basis entry := by
   obtain ⟨indexPresent, value⟩ := List.getElem?_eq_some_iff.mp stored
-  obtain ⟨point, prior, absent, present⟩ := timeline.first_commit bounded indexPresent
-  have inside := Nat.lt_of_lt_of_le prior bounded
+  let boundedIndex : Fin (timeline.tipAt horizon bounded).length := ⟨index, indexPresent⟩
+  let event := committedEntryEvent timeline bounded boundedIndex
+  let point := event.val.val
+  have inside := Nat.lt_of_lt_of_le event.val.isLt bounded
   let ordinal := index - (timeline.tipAt point (Nat.le_of_lt inside)).length
-  have coordinate : (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal = index := by
-    exact Nat.add_sub_of_le absent
-  have nextPresent : (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal <
-      (timeline.tipAt (point + 1) inside).length := by
-    rw [coordinate]
-    exact present
-  have growth := timeline.tip_grows (Nat.succ_le_of_lt prior) bounded
-  have basis : timeline.eventCut point ordinal inside = (timeline.tipAt horizon bounded).take index := by
-    unfold DriverTimeline.eventCut
-    rw [coordinate]
-    exact take_of_prefix growth (Nat.le_of_lt present)
-  have committed := timeline.event_cut_step point ordinal inside nextPresent
-  have entryAt : (timeline.tipAt (point + 1) inside)[
-      (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal] = entry := by
-    rw [growth.getElem nextPresent]
-    simpa only [coordinate] using value
-  have issuer := driver_commit_entry_origin timeline inside nextPresent
-  rw [basis, entryAt] at issuer committed
-  exact ⟨point, prior, ordinal, coordinate, basis, committed, issuer⟩
+  have coordinate : (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal = index :=
+    Nat.add_sub_of_le event.property.1
+  have attributed := committedEntryCut_has_origin timeline bounded boundedIndex
+  change timeline.eventCut point (ordinal + 1 - 1) inside = (timeline.tipAt horizon bounded).take index ∧
+    timeline.eventCut point (ordinal + 1) inside = (timeline.tipAt horizon bounded).take index ++
+      [(timeline.tipAt horizon bounded)[index]] ∧
+    DriverEntryOrigin timeline point ((timeline.tipAt horizon bounded).take index)
+      (timeline.tipAt horizon bounded)[index] at attributed
+  rw [Nat.add_sub_cancel, value] at attributed
+  exact ⟨point, event.val.isLt, ordinal, coordinate, attributed⟩
 
 /-- A projected state at a driver event, placed against its original call. -/
 structure AttributedCut where
@@ -1393,6 +1478,36 @@ theorem timeline_cut_valid_of_projection {g : Genesis} {timeline : DriverTimelin
   by_cases valid : TimelineCutValid timeline cut
   · exact valid
   · simp [projectTimelineCut, valid] at projected
+
+/-- At the coordinate where an entry is first chosen, the projected
+history is exactly the final history through that entry. -/
+theorem project_committed_entry_cut {g : Genesis} (timeline : DriverTimeline g Logkeeper.Contract.Bytes)
+    {horizon : Nat} (bounded : horizon ≤ timeline.stop) (index : Fin (timeline.tipAt horizon bounded).length)
+    (createdAt : Nat × Nat → Bool) (floorAt : Nat × Nat → Lsn)
+    (created : createdAt (committedEntryCut timeline bounded index) = true) :
+    let cut := committedEntryCut timeline bounded index
+    projectTimelineCut timeline createdAt floorAt cut =
+      some (.live (projectLive (abs (timeline.state (cut.1 + 1)))
+        ((timeline.tipAt horizon bounded).take (index.val + 1)) (floorAt cut))) := by
+  let event := committedEntryEvent timeline bounded index
+  let point := event.val.val
+  let cut := committedEntryCut timeline bounded index
+  have inside : cut.1 < timeline.stop := Nat.lt_of_lt_of_le event.val.isLt bounded
+  have valid : TimelineCutValid timeline cut := by
+    apply Or.inl
+    refine ⟨inside, ?_⟩
+    change (timeline.tipAt point (Nat.le_of_lt inside)).length +
+      (index.val - (timeline.tipAt point (Nat.le_of_lt inside)).length + 1) ≤ _
+    rw [← Nat.add_assoc, Nat.add_sub_of_le event.property.1]
+    exact event.property.2
+  have exactCut := (committedEntryCut_has_origin timeline bounded index).2.1
+  have history : timeline.eventCut cut.1 cut.2 inside = (timeline.tipAt horizon bounded).take (index.val + 1) := by
+    rw [exactCut, List.take_succ_eq_append_getElem index.isLt]
+  change createdAt cut = true at created
+  change projectTimelineCut timeline createdAt floorAt cut =
+    some (.live (projectLive (abs (timeline.state (cut.1 + 1)))
+      ((timeline.tipAt horizon bounded).take (index.val + 1)) (floorAt cut)))
+  simp [projectTimelineCut, valid, created, inside, history]
 
 /-- A replayed public tape uses cuts of the actual driver execution.
 Every action is checked only at its attributed cut. -/
