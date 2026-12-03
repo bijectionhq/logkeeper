@@ -1178,6 +1178,75 @@ pub trait LogApi: Send + Sync {
     /// head reaches it before a root, and the newest root's `through` is at
     /// or above the segment's end.
     fn drop_segment<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<()>>;
+
+    /// A change feed's next step from `from`, at most `max` records
+    /// ([`feed_via`]): committed records from the segment chain, or
+    /// [`Feed::History`] for positions no keeper holds.
+    fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, LogResult<Feed>> {
+        Box::pin(feed_via(self, db, from, max))
+    }
+}
+
+/// One step of a change feed: the write-batch history (roots, outside
+/// Logkeeper) plus the segment chain on keepers.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Feed {
+    /// Committed records from the requested position, in order, with the
+    /// highest position known committed when they were read.
+    Records {
+        records: Vec<(Lsn, Record)>,
+        committed: Lsn,
+    },
+    /// The requested position is at or below `floor`, which no keeper
+    /// holds: read `(from, floor]` from the write-batch history (the roots
+    /// RTDB writes), then resume the feed at `floor + 1`.
+    History { floor: Lsn },
+}
+
+/// [`LogApi::feed`] over the API alone (SPEC r4 §8.1: change feeds read the
+/// write-batch history plus the segment). Walks the head's segment chain
+/// back to the segment that holds `from`; a position below the chain,
+/// behind a root, or trimmed is answered [`Feed::History`]. A parked or
+/// ended database is all history up to its `through` or `end`.
+pub async fn feed_via<L: LogApi + ?Sized>(
+    log: &L,
+    db: &DbRef,
+    from: Lsn,
+    max: usize,
+) -> LogResult<Feed> {
+    let head = log.head(db).await?.ok_or(LogError::NotFound)?;
+    let mut segment = match head.value {
+        Head::Hot { genesis, .. } => SegmentRef::new(genesis),
+        Head::Cold { through, .. } | Head::End { end: through, .. } => {
+            return Ok(if from <= through {
+                Feed::History { floor: through }
+            } else {
+                Feed::Records {
+                    records: Vec::new(),
+                    committed: through,
+                }
+            });
+        }
+    };
+    while from < segment.genesis.base {
+        match log.predecessor(&segment).await? {
+            Some(older) => segment = older,
+            None => {
+                return Ok(Feed::History {
+                    floor: segment.genesis.floor(),
+                });
+            }
+        }
+    }
+    match log.read(&segment, from, max).await {
+        Ok(page) => Ok(Feed::Records {
+            records: page.records,
+            committed: page.committed,
+        }),
+        Err(LogError::Trimmed { floor }) => Ok(Feed::History { floor }),
+        Err(error) => Err(error),
+    }
 }
 
 /// The guard of [`LogApi::drop_segment`], over the API alone. `Ok` when

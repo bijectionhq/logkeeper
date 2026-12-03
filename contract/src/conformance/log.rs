@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::next::log::{
-    DbRef, Digest32, EMPTY_CHAIN, Fresh, Head, LogApi, LogError, LossEvidence, Lsn, Next,
+    DbRef, Digest32, EMPTY_CHAIN, Feed, Fresh, Head, LogApi, LogError, LogResult, LossEvidence, Lsn, Next,
     Predecessor, Record, SegmentRef, Versioned, chain_base, chain_fold,
 };
 
@@ -49,6 +49,7 @@ pub async fn run<H: LogHarness>(harness: &H) {
     a_declared_loss_needs_evidence(harness).await;
     fresh_genesis_and_reseal_through_the_api(harness).await;
     drop_segment_is_guarded(harness).await;
+    a_feed_walks_down_to_the_history(harness).await;
 }
 
 fn record(bytes: &'static [u8]) -> Record {
@@ -990,6 +991,75 @@ pub async fn drop_segment_is_guarded<H: LogHarness>(harness: &H) {
         log.drop_segment(&s3).await,
         Err(LogError::Needed { .. })
     ));
+}
+
+/// `feed` reads committed records down the segment chain and sends a
+/// reader to the write-batch history below it: trimmed, or behind a root.
+pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let reader = harness.node(2);
+    let db = harness.db(260);
+    assert_eq!(reader.feed(&db, Lsn(1), 16).await, Err(LogError::NotFound));
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    assert_eq!(
+        reader.feed(&db, Lsn(1), 16).await,
+        Ok(Feed::Records {
+            records: Vec::new(),
+            committed: Lsn(0)
+        })
+    );
+    let first = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let s1 = hot(&first);
+    log.append(&s1, Lsn(1), vec![record(b"a"), record(b"b")])
+        .await
+        .unwrap();
+    let second = log.reseal(&db).await.unwrap();
+    let s2 = hot(&second);
+    log.append(&s2, Lsn(3), vec![record(b"c")]).await.unwrap();
+    let records = |feed: LogResult<Feed>| match feed {
+        Ok(Feed::Records { records, .. }) => records,
+        other => panic!("expected records, got {other:?}"),
+    };
+    assert_eq!(
+        records(reader.feed(&db, Lsn(1), 16).await),
+        vec![(Lsn(1), record(b"a")), (Lsn(2), record(b"b"))]
+    );
+    assert_eq!(
+        records(reader.feed(&db, Lsn(3), 16).await),
+        vec![(Lsn(3), record(b"c"))]
+    );
+    // Trimmed through 2, as after a root at 2.
+    log.trim(&s1, Lsn(2)).await.unwrap();
+    assert_eq!(
+        reader.feed(&db, Lsn(1), 16).await,
+        Ok(Feed::History { floor: Lsn(2) })
+    );
+    // Parked: all history up to `through`.
+    log.seal(
+        &db,
+        second.version,
+        Next::Cold {
+            root: Bytes::from_static(b"r3"),
+            through: Lsn(3),
+            chain: chain_of(&s2, &[record(b"c")]),
+            last_masking: Lsn(0),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reader.feed(&db, Lsn(2), 16).await,
+        Ok(Feed::History { floor: Lsn(3) })
+    );
 }
 
 #[cfg(test)]

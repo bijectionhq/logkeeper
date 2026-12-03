@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use journal_contract::conformance::log::{LogHarness, run};
 use journal_contract::next::log::{
-    Answer, CellId, DbId, DbRef, Head, KeeperId, LogError, LossEvidence, Lsn, Next, NodeId, PoolId,
+    Answer, CellId, DbId, DbRef, Head, KeeperId, LogError, LogResult, LossEvidence, Lsn, Next, NodeId, PoolId,
     Predecessor, Record, SegmentRef, Versioned, chain_base, chain_fold,
 };
 
@@ -15,7 +15,8 @@ use super::keeper::{SegReply, SegRequest};
 use super::memory::MemoryKeepers;
 use super::port::KeeperPort;
 use super::register::{MemoryRegisters, RegisterFaults};
-use super::{Feed, Fresh, KeeperSet, Log, LogConfig};
+use super::{Fresh, KeeperSet, Log, LogConfig};
+use journal_contract::next::log::Feed;
 
 const Q: Duration = Duration::from_millis(1000);
 
@@ -386,6 +387,32 @@ async fn t2_a_reader_never_answers_an_uncommitted_target() {
     assert!(page.sealed);
     assert_eq!(page.committed, recorded);
     assert_eq!(page.records.len() as u64, recorded.0);
+}
+
+/// T2(i): each fresh read sends its own query round after it was invoked;
+/// no read reuses an earlier round. An ack that lands between two reads is
+/// seen by the second, concurrent or not.
+#[tokio::test(start_paused = true)]
+async fn t2_a_read_after_an_ack_sees_it() {
+    let world = World::new(Q);
+    let db = world.db(8);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let reader = world.log(2);
+    let target = |fresh: LogResult<Fresh>| match fresh {
+        Ok(Fresh::Hot { query, .. }) => query.target,
+        other => panic!("expected a hot read, got {other:?}"),
+    };
+    assert_eq!(target(reader.fresh(&db).await), Lsn(1));
+    // The ack lands between the two reads.
+    writer.append(&segment, Lsn(2), vec![rec(b"b")]).await.unwrap();
+    assert_eq!(target(reader.fresh(&db).await), Lsn(2));
+    // Concurrent reads invoked after the ack all see it.
+    writer.append(&segment, Lsn(3), vec![rec(b"c")]).await.unwrap();
+    let (x, y) = tokio::join!(reader.fresh(&db), reader.fresh(&db));
+    assert!(target(x) >= Lsn(3) && target(y) >= Lsn(3));
 }
 
 /// T2: a reader holding a cached `Hot` restarts when a responder is
