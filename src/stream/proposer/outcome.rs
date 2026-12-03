@@ -69,12 +69,6 @@ pub(crate) fn fenced_current(
     }
 }
 
-/// A span is fenced by the ensemble governing its first entry.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == first))]
-pub(crate) fn fence_position(first: u64, _last: u64) -> u64 {
-    first
-}
-
 /// A link at an entry index is committed only when the cut covers the entry.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (position < cut)))]
 pub(crate) fn end_committed_at(position: u64, cut: u64) -> bool {

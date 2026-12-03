@@ -129,7 +129,7 @@ pub fn successor_genesis(
         reader_scope,
         durability: tail.durability,
         // The holder rebinds it to the config in force at its `Extend`.
-        config: tail.config.clone(),
+        config: tail.config,
         fork: tail.fork,
     }
 }
@@ -155,7 +155,7 @@ fn placed(
         writer_scope,
         reader_scope,
         durability: tail.durability,
-        config: tail.config.clone(),
+        config: tail.config,
         fork: tail.fork,
     }
 }
@@ -180,7 +180,7 @@ fn first_segment(root: &Root, members: Ensemble, roster_at: Lsn) -> Option<Genes
         writer_scope: spec.writer_scope.clone(),
         reader_scope: spec.reader_scope.clone(),
         durability: spec.durability,
-        config: spec.config.clone(),
+        config: spec.config,
         fork: spec.fork,
     })
 }
@@ -593,7 +593,7 @@ impl Keepers {
             )
             .await
             {
-                Ok(Joined::Joined) => {
+                Ok(Joined::Held) => {
                     created = Some(segment);
                     break;
                 }

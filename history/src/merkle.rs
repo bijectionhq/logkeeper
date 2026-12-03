@@ -338,7 +338,7 @@ impl<'a, L: MerkleLeaf> Reader<'a, L> {
             return Ok(empty_root());
         }
         let page = PAGE as u64;
-        if size.is_power_of_two() && size >= page && start % size == 0 {
+        if size.is_power_of_two() && size >= page && start.is_multiple_of(size) {
             let height = (size / page).trailing_zeros() as usize;
             return Ok(self.tree.levels[height][(start / size) as usize]);
         }

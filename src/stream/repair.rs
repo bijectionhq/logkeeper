@@ -32,6 +32,7 @@
 //! refuse creates below their `create_floor`, and forget only what
 //! `forget_segment_admits` allows (R5, T12).
 
+#[cfg(feature = "stream")]
 pub(crate) mod plan;
 
 #[cfg(feature = "stream")]

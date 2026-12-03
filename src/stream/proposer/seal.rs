@@ -191,7 +191,7 @@ mod machine {
     use journal_history::{
         KeeperId, LinkIndex, Lsn, StreamId,
         kernel::{
-            Ballot, Entry, Genesis, Link, LinkKind, Tenure,
+            Ballot, Entry, Genesis, Link,
             authority::{Prefix, rank},
         },
     };
@@ -244,24 +244,11 @@ mod machine {
                     .saturating_add(self.links.len() as u64)
             })
         }
-
-        pub(crate) fn excluding_seal(&self, requested: Ballot) -> Option<(u64, Tenure)> {
-            self.links.iter().rev().find_map(|link| match link.kind {
-                LinkKind::Seal { proposal, tenure }
-                    if requested.epoch < link.epoch
-                        || (requested.epoch == link.epoch
-                            && (requested.proposal != proposal || requested.tenure != tenure)) =>
-                {
-                    Some((link.epoch, tenure))
-                }
-                _ => None,
-            })
-        }
-
     }
 
     /// Reply and expiry events belong to the keeper's currently outstanding
     /// request. The driver discards events for superseded request tickets.
+    #[allow(clippy::large_enum_variant)] // plain data values, moved rarely; boxing would diverge from the Verus-mirrored shapes
     pub(crate) enum RoundEvent<P> {
         Start,
         Reply(KeeperId, KReply<P>),
@@ -280,6 +267,7 @@ mod machine {
         Retry,
     }
 
+    #[allow(clippy::large_enum_variant)] // plain data values, moved rarely; boxing would diverge from the Verus-mirrored shapes
     pub(crate) enum SealOutcome<P> {
         Sealed {
             holder: Holder<P>,
@@ -306,10 +294,10 @@ mod machine {
 
         pub(crate) fn retire(&mut self, ballot: Ballot, successor: Option<Ballot>) {
             let known = self.retired.entry(ballot).or_default();
-            if let Some(successor) = successor.filter(|candidate| candidate.epoch > ballot.epoch) {
-                if known.is_none_or(|old| old.epoch < successor.epoch) {
-                    *known = Some(successor);
-                }
+            if let Some(successor) = successor.filter(|candidate| candidate.epoch > ballot.epoch)
+                && known.is_none_or(|old| old.epoch < successor.epoch)
+            {
+                *known = Some(successor);
             }
         }
 

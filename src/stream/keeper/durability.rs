@@ -96,8 +96,6 @@ fn install_into(mode: &AtomicU8, wanted: SyncMode) {
 /// [`SyncMode`]: on Apple platforms `F_FULLFSYNC` by default, which also
 /// drains the drive's write cache.
 pub fn sync_file(file: &File) -> std::io::Result<()> {
-    #[cfg(test)]
-    SYNCS.with(|count| count.set(count.get() + 1));
     flush(file, SyncMode::current())
 }
 
@@ -110,8 +108,6 @@ pub fn sync_data(file: &File) -> std::io::Result<()> {
     }
     #[cfg(not(target_vendor = "apple"))]
     {
-        #[cfg(test)]
-        SYNCS.with(|count| count.set(count.get() + 1));
         file.sync_data()
     }
 }
@@ -211,14 +207,6 @@ fn open_for_sync(path: &Path) -> std::io::Result<File> {
     {
         File::open(path)
     }
-}
-
-#[cfg(test)]
-thread_local! { static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-
-#[cfg(test)]
-pub(super) fn syncs() -> usize {
-    SYNCS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]

@@ -10,9 +10,12 @@
 //! 2. **Plan.** [`plan::candidates`] merges the listings, keeps the segments
 //!    this replica owns (`rank(segment, replicas)`), and orders them;
 //!    [`plan::quota`] says how many must move.
-//! 3. **Act.** Each candidate is one `Act::Extend`, paced by the class's
-//!    token bucket behind live segments: steward `claim(Custody)` →
-//!    scope-preserving `extend` → `release(None)` (`steward::custody`).
+//! 3. **Act.** Each candidate is one call of the class's act port,
+//!    `Steward::custody`, paced by the class's token bucket behind live
+//!    segments: steward `claim(Custody)` → scope-preserving `extend` →
+//!    `release(None)`. Duplicate: a second claim fences the first; the loser
+//!    retries later (liveness only). Work is partitioned by
+//!    `rank(segment, replicas)`.
 //!
 //! A live writer is never fenced: its tenure is neither released nor quiet,
 //! so the keepers refuse the claim `Active`, and the holder extends its own

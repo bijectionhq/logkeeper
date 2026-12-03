@@ -290,7 +290,7 @@ fn same_cover(left: Cover, right: Cover) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == all_covered(held@, end)))]
-fn covers(held: &Vec<(Token, Cover)>, end: Cover) -> bool {
+fn covers(held: &[(Token, Cover)], end: Cover) -> bool {
     let mut index = 0;
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -437,7 +437,7 @@ impl Gate {
         }
         let held = self.held;
         self.held = Vec::new();
-        let effect = if held.len() == 0 {
+        let effect = if held.is_empty() {
             None
         } else {
             Some(Effect::Release(Released(held)))

@@ -102,12 +102,6 @@ impl Image {
         self.store = Store::default();
     }
 
-    /// `forget_segment`: the copy is absent again. Only the kernel's
-    /// admissibility check (`forget_segment_admits`) leads here.
-    pub fn forget(&mut self) {
-        *self = Self::default();
-    }
-
     /// Whether `action` can be applied to this image as logged. The planner
     /// checks admissibility before logging; replay trusts the WAL.
     pub fn applies(&self, action: &Maintenance) -> bool {

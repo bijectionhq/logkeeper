@@ -34,8 +34,6 @@ use journal_history::{
 };
 use sha2::{Digest as _, Sha256};
 
-pub(crate) use journal_history::kernel::{ANCHOR_VOTERS, DATA_VOTERS};
-
 /// The most members of an `n`-voter ensemble that one zone may hold: the
 /// largest count whose loss still leaves a majority.
 pub(crate) const fn zone_cap(n: u8) -> u8 {
@@ -100,7 +98,7 @@ fn fill<'a>(
 ) -> Option<Ensemble> {
     let n_members = usize::from(n);
     let cap = usize::from(zone_cap(n));
-    if n == 0 || n % 2 == 0 || keep.len() > n_members {
+    if n == 0 || n.is_multiple_of(2) || keep.len() > n_members {
         return None;
     }
 
@@ -270,10 +268,6 @@ impl Due {
         }
     }
 
-    /// Loss of a vote: the segment runs below full redundancy until it moves.
-    pub(crate) fn costs_a_vote(self) -> bool {
-        matches!(self, Self::Silent(_) | Self::NotFound(_) | Self::Retired(_))
-    }
 }
 
 fn due_of(keeper: KeeperId, status: MemberStatus, silent_after_ms: u64) -> Option<Due> {
@@ -339,8 +333,6 @@ pub(crate) fn can_extend(n: u8, status: &SegmentStatus) -> bool {
 /// One copy a draining keeper still lists.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HostedState {
-    /// The keeper holds nothing for the segment.
-    Absent,
     /// The copy is `Gone`: it may answer, but never votes again.
     Gone,
     /// A live copy. `forgettable` is the keeper's own verdict on
@@ -348,11 +340,11 @@ pub(crate) enum HostedState {
     Live { forgettable: bool },
 }
 
-/// A keeper is drained when no copy it holds can still vote: each is absent,
-/// gone, or admissible for forgetting. Only then may it be terminated.
+/// A keeper is drained when no copy it holds can still vote: each copy it
+/// lists is gone or admissible for forgetting (absent copies are not listed). Only then may it be terminated.
 pub(crate) fn drained(hosted: impl IntoIterator<Item = HostedState>) -> bool {
     hosted.into_iter().all(|state| match state {
-        HostedState::Absent | HostedState::Gone => true,
+        HostedState::Gone => true,
         HostedState::Live { forgettable } => forgettable,
     })
 }

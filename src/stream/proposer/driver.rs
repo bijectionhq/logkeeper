@@ -16,7 +16,7 @@ use journal_contract::{
 use journal_history::{
     KeeperId, LinkIndex,
     attest::{Certificate, collect_certificate},
-    kernel::{Ballot, Ensemble, authority::majority},
+    kernel::{Ensemble, authority::majority},
 };
 use parking_lot::Mutex;
 use tokio::time::Instant;
@@ -43,7 +43,6 @@ pub(crate) struct KernelCalls {
     pending: FuturesUnordered<BoxFuture<'static, Completion>>,
     tickets: HashMap<(StreamId, KeeperId), u64>,
     issued: u64,
-    sent_accept: bool,
 }
 
 impl KernelCalls {
@@ -56,12 +55,7 @@ impl KernelCalls {
             pending: FuturesUnordered::new(),
             tickets: HashMap::new(),
             issued: 0,
-            sent_accept: false,
         }
-    }
-
-    pub(crate) fn stream(&self) -> StreamId {
-        self.stream
     }
 
     /// Address plain sends to `stream` from now on (after a holder switches
@@ -70,19 +64,8 @@ impl KernelCalls {
         self.stream = stream;
     }
 
-    /// Retire the pending reads before Observe starts over.
-    pub(crate) fn clear_pending_observations(&mut self) {
-        debug_assert!(!self.sent_accept);
-        self.pending = FuturesUnordered::new();
-        self.tickets.clear();
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.tickets.is_empty()
-    }
-
-    pub(crate) fn sent_accept(&self) -> bool {
-        self.sent_accept
     }
 
     /// Track the members of `stream` whose shares certify its heads. The
@@ -109,7 +92,6 @@ impl KernelCalls {
             self.issued = ticket;
             self.tickets.insert((stream, keeper), ticket);
             let empty_accept = matches!(&request, KRequest::Accept { entries, .. } if entries.is_empty());
-            self.sent_accept |= matches!(&request, KRequest::Accept { .. });
             let certified = empty_accept
                 .then(|| self.certificates.latest(stream))
                 .flatten();
@@ -301,8 +283,6 @@ pub(crate) async fn drive_round<T>(
 /// One copy's liveness, for the writer's placement watch.
 pub(crate) enum CopyProbe {
     Live {
-        promised: Option<Ballot>,
-        idle_ms: u64,
         /// The keeper's reconciler marked this segment shed (`Shed`).
         overloaded: bool,
     },
@@ -320,16 +300,7 @@ pub(crate) async fn probe_copy(
         after_link: LinkIndex(u64::MAX),
     };
     match one(&*transport, stream, keeper, request).await {
-        Some(KReply::Observed {
-            promised,
-            idle_ms,
-            overloaded,
-            ..
-        }) => CopyProbe::Live {
-            promised,
-            idle_ms,
-            overloaded,
-        },
+        Some(KReply::Observed { overloaded, .. }) => CopyProbe::Live { overloaded },
         Some(KReply::Gone | KReply::Expired) => CopyProbe::Gone,
         _ => CopyProbe::Unavailable,
     }

@@ -89,10 +89,7 @@ pub(crate) fn refusal(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (decision is Admit)))]
 pub(crate) fn submit_may_send(decision: SubmitDecision) -> bool {
-    match decision {
-        SubmitDecision::Admit => true,
-        _ => false,
-    }
+    matches!(decision, SubmitDecision::Admit)
 }
 
 /// A withheld entry and every suffix entry must stay out of subsequent sends.
@@ -210,9 +207,7 @@ mod machine {
 
     use journal_history::{
         KeeperId, Lsn, StreamId,
-        kernel::{
-            Ballot, Ensemble, Entry, Genesis, Link, LinkKind, NodeId, Tenure, authority::Prefix,
-        },
+        kernel::{Ballot, Entry, Genesis, Link, LinkKind, NodeId, Tenure, authority::Prefix},
     };
 
     use crate::stream::{
@@ -473,6 +468,9 @@ mod machine {
         leaf_of: LeafOf<P>,
     }
 
+    /// Kernel requests addressed to keepers.
+    type Sends<P> = Vec<(KeeperId, KRequest<P>)>;
+
     impl<P: AsRef<[u8]> + Clone> Holder<P> {
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn install(
@@ -550,16 +548,8 @@ mod machine {
             )
         }
 
-        pub(crate) fn ballot(&self) -> Ballot {
-            self.ballot
-        }
-
         pub(crate) fn id(&self) -> StreamId {
             self.id
-        }
-
-        pub(crate) fn genesis(&self) -> &Genesis {
-            &self.genesis
         }
 
         pub(crate) fn floor(&self) -> Lsn {
@@ -638,10 +628,6 @@ mod machine {
                 }) => Some(&**next),
                 _ => None,
             })
-        }
-
-        pub(crate) fn ensemble(&self) -> &Ensemble {
-            &self.genesis.members
         }
 
         pub(crate) fn has_pending_send(&self) -> bool {
@@ -993,7 +979,7 @@ mod machine {
             &mut self,
             ticket: Ticket,
             mut next: Genesis,
-        ) -> Result<(StreamId, Vec<(KeeperId, KRequest<P>)>), Failure> {
+        ) -> Result<(StreamId, Sends<P>), Failure> {
             if let Some(size) = self.committed_end() {
                 return Err(Failure::Ended { size });
             }
@@ -1014,7 +1000,7 @@ mod machine {
             next.base = at;
             // The config in force at the `Extend` (genesis config folded with
             // its `Config` links), never the caller's.
-            next.config = self.prefix.config().clone();
+            next.config = *self.prefix.config();
             next.prev = Some(extend_predecessor(
                 self.genesis.log_id(),
                 self.id,
@@ -1082,7 +1068,7 @@ mod machine {
             };
             match reply {
                 // The Join reply is superseded by the pipelined Promise.
-                Some(KReply::Joined) => return,
+                Some(KReply::Joined) => (),
                 Some(KReply::Promised {
                     synced,
                     len,
@@ -1528,12 +1514,12 @@ mod machine {
                     // The tenure is over: nothing more is sent under it.
                     self.closed = true;
                 }
-                if let Operation::Append { span, .. } = &operation {
-                    if matches!(result, Err(Failure::Fenced(_) | Failure::Unauthorized)) {
-                        self.withheld =
-                            Some(self.withheld.map_or(span.start, |old| old.min(span.start)));
-                        self.closed = true;
-                    }
+                if let Operation::Append { span, .. } = &operation
+                    && matches!(result, Err(Failure::Fenced(_) | Failure::Unauthorized))
+                {
+                    self.withheld =
+                        Some(self.withheld.map_or(span.start, |old| old.min(span.start)));
+                    self.closed = true;
                 }
                 effects.push(resolve(ticket, result));
             }

@@ -27,6 +27,7 @@ pub enum Call {
 
 /// The treatment of one scripted call.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)] // short-lived values moved once; a box would add an allocation per message
 pub enum Fault {
     /// Delay invocation of the wrapped journal.
     Delay(Duration),

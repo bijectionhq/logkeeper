@@ -132,6 +132,7 @@ mod keeper_kernel {
         io::Error::new(io::ErrorKind::InvalidData, message)
     }
 
+    #[allow(clippy::large_enum_variant)] // plain data values, moved rarely; boxing would diverge from the Verus-mirrored shapes
     pub(in crate::stream::keeper) enum Work {
         Request {
             caller: Caller,
@@ -720,10 +721,9 @@ mod keeper_kernel {
                     if matches!(
                         entry,
                         journal_history::kernel::Entry::Record(kernel::Record::Payload(_))
-                    ) {
-                        if let Some(local) = image.local(index) {
-                            image.payload(local).map_err(PlanError::Storage)?;
-                        }
+                    ) && let Some(local) = image.local(index)
+                    {
+                        image.payload(local).map_err(PlanError::Storage)?;
                     }
                 }
             }
@@ -837,12 +837,16 @@ mod keeper_kernel {
 
     type LoggedOperation = (KRequest<Bytes>, Option<Certified>, Ctx);
 
+    /// A replayed operation's kernel delta and reply, whether it changed the
+    /// image, and the certificates it carried.
+    type Stepped = (Delta<Bytes>, KReply<Bytes>, bool, Option<Certified>);
+
     fn step_logged(
         image: &Image,
         stream: StreamId,
         (request, certified, context): LoggedOperation,
         keeper: KeeperId,
-    ) -> io::Result<(Delta<Bytes>, KReply<Bytes>, bool, Option<Certified>)> {
+    ) -> io::Result<Stepped> {
         if context.keeper != keeper || context.stream != stream || !valid_join_id(stream, &request)
         {
             return Err(invalid(

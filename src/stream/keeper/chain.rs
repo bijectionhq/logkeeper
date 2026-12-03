@@ -2,114 +2,6 @@
 //! the keeper log, with the certificates writers piggybacked. Links take no
 //! LSN; each records `at`, the LSN of the record before it. Design:
 //! `verification/writer-driven-endgame.md`, sections 3, 4.4 and 4.5.
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
-
-/// Accept rule (section 4.5, rule 1): a link continues the chain tail, sits
-/// at the record tail and follows no `Delete`.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
-    !deleted && index as int == chain_tail as int + 1 && previous_matches && at == tail
-)))]
-pub(crate) fn link_follows(
-    index: u64,
-    chain_tail: u64,
-    previous_matches: bool,
-    at: u64,
-    tail: u64,
-    deleted: bool,
-) -> bool {
-    !deleted && chain_tail < u64::MAX && index == chain_tail + 1 && previous_matches && at == tail
-}
-
-/// An `Append` link carries the promised epoch, and a `Seal` link names the
-/// promise exactly.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
-    epoch == promised && (!seal || (same_identity && same_proposal))
-)))]
-pub(crate) fn link_under_promise(
-    epoch: u64,
-    promised: u64,
-    seal: bool,
-    same_identity: bool,
-    same_proposal: bool,
-) -> bool {
-    epoch == promised && (!seal || (same_identity && same_proposal))
-}
-
-/// Publication rule (section 3.1): the cut `(head, chain_head)` holds the link
-/// at `chain_head` (`at_head_link <= head`), and no link above it lies below
-/// `head` (`next_at >= head` when that link exists).
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
-    chain_head <= chain_tail && at_head_link <= head && (!has_next || next_at >= head)
-)))]
-pub(crate) fn publication_cut(
-    head: u64,
-    chain_head: u64,
-    chain_tail: u64,
-    at_head_link: u64,
-    has_next: bool,
-    next_at: u64,
-) -> bool {
-    chain_head <= chain_tail && at_head_link <= head && (!has_next || next_at >= head)
-}
-
-/// Sign only committed facts (section 4.5, rule 2): the signed size is the
-/// committed head, never the accepted tail.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == head))]
-pub(crate) fn signed_size(head: u64, _tail: u64) -> u64 {
-    head
-}
-
-/// A head statement enters a round only for a member of the ensemble at the
-/// committed chain head, over a valid committed cut whose leaves it holds.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
-    changed && member && cut && ledger_through_head
-)))]
-pub(crate) fn may_sign_head(
-    changed: bool,
-    member: bool,
-    cut: bool,
-    ledger_through_head: bool,
-) -> bool {
-    changed && member && cut && ledger_through_head
-}
-
-/// A link statement enters a round only for a committed link after the last
-/// one this keeper signed (in the round that commits it, or from link 1 on a
-/// restart that lost its kept share), while it belongs to the ensemble before
-/// the link.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
-    signed < index && index <= chain_head && member_before
-)))]
-pub(crate) fn may_sign_link(index: u64, signed: u64, chain_head: u64, member_before: bool) -> bool {
-    signed < index && index <= chain_head && member_before
-}
-
-/// A learner admits itself only while its ledger is complete and it holds the
-/// whole assigned tail (section 5.3).
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
-    learner && ledger_complete && tail == assigned
-)))]
-pub(crate) fn may_admit(learner: bool, ledger_complete: bool, tail: u64, assigned: u64) -> bool {
-    learner && ledger_complete && tail == assigned
-}
-
-/// A seal from a proposer whose chain head is older than this keeper's
-/// committed one is refused as stale when a committed link after it moves the
-/// ensemble (section 5.5). Newer `Seal` links move no member: the seal's own
-/// election adopts them, so refusing would only strand a proposer that cannot
-/// yet certify them.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (requested < chain_head && moved)))]
-pub(crate) fn stale(requested: u64, chain_head: u64, moved: bool) -> bool {
-    requested < chain_head && moved
-}
-
-/// A committed link is never replaced (section 4.5, rule 3).
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (index > chain_head || identical)))]
-pub(crate) fn may_replace_link(index: u64, chain_head: u64, identical: bool) -> bool {
-    index > chain_head || identical
-}
-
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod authenticated {
     use std::collections::{BTreeMap, btree_map::Entry};
@@ -124,8 +16,6 @@ pub(crate) mod authenticated {
     };
 
     use crate::stream::kwire::Certified;
-
-    use super::super::attest::KeyRetirementEvidence;
 
     /// The history coordinates of one durable keeper log. Its accepted links
     /// also identify keys that must be kept while a move is still in flight.
@@ -243,11 +133,6 @@ pub(crate) mod authenticated {
             self.head.as_ref()
         }
 
-        #[cfg(feature = "testing")]
-        pub(crate) fn forge_head(&mut self, certificate: Certificate) {
-            self.head = Some(certificate);
-        }
-
         pub(crate) fn links(&self) -> impl Iterator<Item = &CertifiedLink> {
             self.links.values()
         }
@@ -270,20 +155,6 @@ pub(crate) mod authenticated {
             }
             store.store_links(chain, links);
             store
-        }
-
-        /// A departed copy retains its stored evidence after dropping its log.
-        pub(in crate::stream::keeper) fn from_departed_snapshot(
-            head: Option<Certificate>,
-            links: Vec<CertifiedLink>,
-        ) -> Self {
-            Self {
-                head,
-                links: links
-                    .into_iter()
-                    .map(|link| (link.link.index, link))
-                    .collect(),
-            }
         }
 
         fn store_head(&mut self, chain: &Chain, head: Certificate) {
@@ -329,29 +200,6 @@ pub(crate) mod authenticated {
             link.statement().ok().is_some_and(|statement| {
                 attest::verify_certificate(chain.ensemble(before), &statement, &link.shares).is_ok()
             })
-        }
-
-        pub(crate) fn retirement_evidence(
-            &self,
-            chain: &Chain,
-            keeper: KeeperId,
-            key: &Digest,
-        ) -> KeyRetirementEvidence {
-            let tail = LinkIndex(chain.links.len() as u64);
-            let tail_references_key = chain.key(keeper, tail).as_ref() == Some(key);
-            let required_links_certified = chain.links.iter().all(|link| {
-                let before = LinkIndex(link.index.0 - 1);
-                if chain.key(keeper, before).as_ref() != Some(key) {
-                    return true;
-                }
-                self.links
-                    .get(&link.index)
-                    .is_some_and(|stored| Self::link_certified(chain, stored))
-            });
-            KeyRetirementEvidence {
-                tail_references_key,
-                required_links_certified,
-            }
         }
     }
 }

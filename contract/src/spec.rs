@@ -341,7 +341,7 @@ pub(crate) mod committed {
         if terminal.is_some()
             || at <= head
             || at - head != 1
-            || records.len() == 0
+            || records.is_empty()
             || at.checked_add(records.len() as u64).is_none()
         {
             return false;
@@ -450,9 +450,7 @@ pub(crate) fn overlap_count(head: u64, at: u64, count: usize) -> usize {
 ))]
 pub(crate) fn append_last(at: u64, count: usize) -> Option<u64> {
     let following = count.saturating_sub(1) as u64;
-    let Some(last) = at.checked_add(following) else {
-        return None;
-    };
+    let last = at.checked_add(following)?;
     if last < u64::MAX { Some(last) } else { None }
 }
 
@@ -466,6 +464,7 @@ pub(crate) fn append_last(at: u64, count: usize) -> Option<u64> {
         full: adds_records && 0 < at && at as int <= head as int + 1 && !room,
     })
 ))]
+#[allow(clippy::too_many_arguments)] // each argument is a distinct fact of the rule
 pub(crate) fn append_state_refusals(
     held: bool,
     ended: bool,
@@ -789,6 +788,7 @@ mod model {
 
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Clone, Debug, PartialEq, Eq)]
+    #[allow(clippy::large_enum_variant)] // plain data values, moved rarely; boxing would diverge from the Verus-mirrored shapes
     pub enum Value {
         Unit,
         Stream(StreamId),
@@ -848,6 +848,7 @@ mod model {
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+    #[allow(clippy::large_enum_variant)] // plain data values, moved rarely; boxing would diverge from the Verus-mirrored shapes
     pub enum Stream {
         #[default]
         Absent,

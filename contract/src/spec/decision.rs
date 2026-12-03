@@ -385,12 +385,7 @@ pub(crate) fn decide(
     };
     match mutation {
         Mutation::Claim { epoch, holder } => {
-            let comparable = match state.sealed {
-                Some((epoch, current)) => {
-                    Some((epoch, if same_holder(current, holder) { 1 } else { 0 }))
-                }
-                None => None,
-            };
+            let comparable = state.sealed.map(|(epoch, current)| (epoch, if same_holder(current, holder) { 1 } else { 0 }));
             let change = match decide_seal(comparable, epoch, 1) {
                 SealDecision::Fenced => {
                     reasons.push(fenced(state.sealed, epoch));

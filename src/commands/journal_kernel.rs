@@ -156,14 +156,13 @@ fn parse_keeper(id: &str) -> CommandResult<KeeperId> {
 }
 
 fn options<'a>(args: &'a [String], allowed: &[&str]) -> CommandResult<BTreeMap<&'a str, &'a str>> {
-    let pairs = args.chunks_exact(2);
-    if !pairs.remainder().is_empty() {
+    let (pairs, rest) = args.as_chunks::<2>();
+    if !rest.is_empty() {
         return Err(USAGE.into());
     }
     let mut options = BTreeMap::new();
-    for pair in pairs {
-        let flag = pair[0].as_str();
-        let value = pair[1].as_str();
+    for [flag, value] in pairs {
+        let (flag, value) = (flag.as_str(), value.as_str());
         if !allowed.contains(&flag)
             || value.starts_with("--")
             || options.insert(flag, value).is_some()

@@ -871,7 +871,7 @@ async fn seeded(clients: &Clients, genesis: &impl Fn(u128) -> Genesis, seed: u64
         let batch: Vec<_> = (0..count)
             .map(|record| Bytes::from(vec![seed as u8, phase as u8 + record as u8]))
             .collect();
-        let retry = if schedule.next() % 2 == 0 {
+        let retry = if schedule.next().is_multiple_of(2) {
             batch.clone()
         } else {
             one(b"d")

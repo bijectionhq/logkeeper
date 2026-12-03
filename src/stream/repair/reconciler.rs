@@ -42,7 +42,7 @@ use super::{
     fleet::{Fleet, Inventory},
     keepers,
     plan::{
-        self, Act, Candidate, Class, DeployPolicy, DrillPolicy, KeeperFacts, Lifecycle, Policy, Purpose,
+        self, Act, Candidate, Class, DeployPolicy, DrillPolicy, KeeperFacts, Lifecycle, Policy,
         View,
     },
     steward::{Steward, Verdict},
@@ -108,6 +108,9 @@ pub(crate) struct Reconciler {
     drills: DrillStats,
 }
 
+/// One keeper's facts this tick, with the drill samples its listing gave.
+type Observation = (KeeperId, KeeperFacts, Vec<(u64, Candidate)>);
+
 impl Reconciler {
     pub(crate) fn new(
         steward: Arc<Steward>,
@@ -168,19 +171,19 @@ impl Reconciler {
 
         // ---- act ----
         for act in roster_plan.acts {
-            self.run(act, &inventory, roster_end, &roster).await;
+            self.run(act, &inventory, roster_end).await;
         }
         for sweep in roster_plan.sweeps {
             self.custody.submit(sweep, partition.clone());
         }
         for act in deploy.into_iter().chain(drills) {
-            self.run(act, &inventory, roster_end, &roster).await;
+            self.run(act, &inventory, roster_end).await;
         }
         Ok(())
     }
 
     /// Run one act if its class has a token.
-    async fn run(&self, act: Act, inventory: &Inventory, roster_end: Lsn, roster: &[RosterEntry]) {
+    async fn run(&self, act: Act, inventory: &Inventory, roster_end: Lsn) {
         let class = act.class();
         let at = index(class);
         if !self.buckets.of(class).try_take() {
@@ -194,14 +197,6 @@ impl Reconciler {
                 .snapshot(self.settings.roster.snapshot_every)
                 .await
                 .map(|_| *self.snapshot_checked.lock() = Some(roster_end)),
-            Act::Extend { candidate, sweep } => {
-                let outcome = self
-                    .steward
-                    .custody(candidate, Purpose::Repair(*sweep), roster_end, roster)
-                    .await;
-                self.custody.stats.count(outcome);
-                Ok(())
-            }
             Act::Verify { candidate } => {
                 self.verify(candidate).await;
                 Ok(())
@@ -246,7 +241,7 @@ impl Reconciler {
 
         let transport = &**self.steward.transport();
         let sample_size = if drill_due { self.settings.drill.per_round } else { 0 };
-        let observed: Vec<(KeeperId, KeeperFacts, Vec<(u64, Candidate)>)> = stream::iter(known)
+        let observed: Vec<Observation> = stream::iter(known)
             .map(|keeper| {
                 let enrolled = enrolled.contains(&keeper);
                 async move {

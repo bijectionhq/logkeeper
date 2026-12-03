@@ -241,13 +241,6 @@ mod machine {
         Refused(Vote),
     }
 
-    /// Committed coordinates observed during one journal operation.
-    #[derive(Clone, Copy)]
-    pub(crate) struct ObserveFrontier {
-        cut: u64,
-        floor: Lsn,
-    }
-
     /// Observation of one segment: Acknowledged needs a reply majority of
     /// the segment's ensemble; Linearizable also a majority that published
     /// the pinned target.
@@ -277,19 +270,6 @@ mod machine {
                 started: false,
                 retry: false,
                 done: false,
-            }
-        }
-
-        pub(crate) fn with_frontier(mut self, previous: ObserveFrontier) -> Self {
-            self.observed_cut = self.observed_cut.max(previous.cut);
-            self.observed_floor = self.observed_floor.max(previous.floor);
-            self
-        }
-
-        pub(crate) fn frontier(&self) -> ObserveFrontier {
-            ObserveFrontier {
-                cut: self.observed_cut,
-                floor: self.observed_floor,
             }
         }
 

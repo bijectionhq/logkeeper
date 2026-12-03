@@ -723,14 +723,13 @@ impl Transport for Client {
         Box::pin(async move {
             // A pooled connection may have been closed by the keeper; retry
             // once on a fresh one. Kernel requests are safe to repeat.
-            if let Some((generation, mut channel)) = self.take_idle(keeper) {
-                if let Ok(Ok(reply)) =
+            if let Some((generation, mut channel)) = self.take_idle(keeper)
+                && let Ok(Ok(reply)) =
                     timeout(CALL_TIMEOUT, Self::exchange(&mut channel, &request)).await
                 {
                     self.put_idle(keeper, generation, channel);
                     return Ok(reply);
                 }
-            }
             let (generation, mut channel) = self.open(keeper).await?;
             match timeout(CALL_TIMEOUT, Self::exchange(&mut channel, &request)).await {
                 Err(_) => Err(TransportError::TimedOut),

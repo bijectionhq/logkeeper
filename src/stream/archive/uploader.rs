@@ -445,6 +445,9 @@ fn certificate_in(
         .then_some((certificate, size))
 }
 
+/// A records slice that fits: its certificate, its end and its records.
+type Fitted = (Certificate, Lsn, Vec<(Lsn, Bytes)>);
+
 /// Shrinks `(from, to]` to an earlier certificate until its records above
 /// the floor fit `MAX_SLICE_BYTES`. A single over-budget position is
 /// uploaded alone.
@@ -455,7 +458,7 @@ fn fit_records(
     from: Lsn,
     mut certificate: Certificate,
     mut to: Lsn,
-) -> io::Result<Option<(Certificate, Lsn, Vec<(Lsn, Bytes)>)>> {
+) -> io::Result<Option<Fitted>> {
     loop {
         let records: Vec<_> = source
             .records(segment, from, to)?

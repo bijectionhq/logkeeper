@@ -15,6 +15,7 @@ pub use super::wire::export_jsonl;
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // short-lived values moved once; a box would add an allocation per message
 pub enum Op {
     Mutation(Mut),
     Observation(Obs),

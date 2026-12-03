@@ -12,9 +12,6 @@ pub struct Frontier {
 }
 
 impl Frontier {
-    pub fn size(&self) -> u64 {
-        self.size
-    }
 
     /// Appends one leaf hash (`Leaf::hash`).
     pub fn push(&mut self, leaf: Digest) {

@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use journal_history::{KeeperId, StreamId};
+use journal_history::StreamId;
 
 use super::{
     wal_bytes::{self, DURABLE_END_BYTES, FRAGMENT_PREFIX_BYTES, FRAME_HEADER_BYTES},
@@ -38,7 +38,7 @@ pub(super) struct ScheduledIo {
 
 #[cfg(feature = "testing")]
 impl ScheduledIo {
-    pub(super) fn new(keeper: KeeperId, io: crate::stream::testing::dst::Io) -> Self {
+    pub(super) fn new(keeper: journal_history::KeeperId, io: crate::stream::testing::dst::Io) -> Self {
         Self {
             endpoint: format!("{:032x}", keeper.0),
             io,
@@ -82,7 +82,7 @@ pub(super) fn fragment(
     last: bool,
     bytes: &[u8],
 ) {
-    let flags = u8::from(first) * START | u8::from(last) * END;
+    let flags = (u8::from(first) * START) | (u8::from(last) * END);
     let header = fragment_header(stream, flags, bytes.len());
     let frame = wal_bytes::encode_frame(&header, bytes).expect("test fragment");
     buffer.extend_from_slice(&frame);
@@ -109,7 +109,7 @@ impl Round {
     }
 
     pub fn push(&mut self, stream: StreamId, first: bool, last: bool, payload: Bytes) {
-        let flags = u8::from(first) * START | u8::from(last) * END;
+        let flags = (u8::from(first) * START) | (u8::from(last) * END);
         let prefix = fragment_header(stream, flags, payload.len());
         let frame = wal_bytes::encode_frame(&prefix, &payload).expect("admitted WAL fragment");
         self.bytes += FRAME_OVERHEAD + payload.len();
@@ -126,7 +126,7 @@ impl Round {
         for batch in self.fragments.chunks(FRAGMENTS_PER_WRITE) {
             let mut buffers: [IoSlice<'_>; FRAGMENTS_PER_WRITE * 3] =
                 std::array::from_fn(|_| IoSlice::new(&[]));
-            for (slots, fragment) in buffers.chunks_exact_mut(3).zip(batch) {
+            for (slots, fragment) in buffers.as_chunks_mut::<3>().0.iter_mut().zip(batch) {
                 slots[0] = IoSlice::new(&fragment.frame);
                 slots[1] = IoSlice::new(&fragment.prefix);
                 slots[2] = IoSlice::new(&fragment.payload);

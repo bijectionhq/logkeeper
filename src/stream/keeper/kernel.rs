@@ -83,6 +83,7 @@ pub struct Sigma {
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
+#[allow(clippy::large_enum_variant)] // plain data values, moved rarely; boxing would diverge from the Verus-mirrored shapes
 pub enum Life {
     Absent,
     Live(Sigma),
@@ -98,6 +99,7 @@ pub enum Record<P> {
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
+#[allow(clippy::large_enum_variant)] // plain data values, moved rarely; boxing would diverge from the Verus-mirrored shapes
 pub enum KRequest<P> {
     /// Create this keeper's copy. Admitted per `Genesis::admits_create`.
     Join {
@@ -230,6 +232,7 @@ pub(super) fn service_refusal(status: ServiceStatus) -> crate::stream::kwire::Re
 /// Apply an `Accept` by retaining `log[..start]` and installing `entries`
 /// after it. Trimming also changes what the shell stores.
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq))]
+#[allow(clippy::large_enum_variant)] // plain data values, moved rarely; boxing would diverge from the Verus-mirrored shapes
 pub enum Delta<P> {
     None,
     Join(Sigma),
@@ -358,6 +361,7 @@ verus! {
 /// The node that claimed the promised tenure: the ballot's node id, which
 /// claim admission bound to the claimer's certificate.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_holder(promised)))]
+#[allow(clippy::manual_map)] // Verus verifies the match; `Option::map` takes a closure
 fn holder(promised: Option<Ballot>) -> Option<NodeId> {
     match promised {
         Some(p) => Some(p.node),
@@ -629,7 +633,7 @@ pub fn quiet_admits(
     idle_ms: u64,
     quiet_ms: u64,
 ) -> bool {
-    matches!(promised, None)
+    promised.is_none()
         || promised_matches(promised, b)
         || released_for(release, node)
         || idle_ms >= quiet_ms
@@ -875,6 +879,8 @@ mod rules {
         /// The `Release` the tenure at `epoch` accepted, anywhere in the log:
         /// `Some(to)` with its addressee.
         fn release_of(&self, epoch: u64) -> Option<Option<NodeId>>;
+        #[allow(clippy::too_many_arguments)] // each argument is a distinct fact of the rule
+        #[allow(clippy::result_large_err)] // a refusal is the kernel reply itself, returned by value
         fn check_suffix(
             &self,
             state: &Sigma,
@@ -926,6 +932,8 @@ mod rules {
                     (None, None) => true,
                     _ => false,
                 };
+            #[allow(clippy::too_many_arguments)] // each argument is a distinct fact of the rule
+            #[allow(clippy::result_large_err)] // a refusal is the kernel reply itself, returned by value
             fn check_suffix(
                 &self, state: &Sigma, self_id: StreamId, b: Ballot, start: u64, stable: u64, overlap: u64,
                 entries: &[Entry<Record<P>>], cut: u64, requested_floor: Lsn, floor: Lsn,
@@ -1493,6 +1501,7 @@ mod rules {
     #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
         spec_accept_step(*state, log, b, start, entries@, requested_cut, requested_floor, below_reserve, out),
     ))]
+    #[allow(clippy::too_many_arguments)] // each argument is a distinct fact of the rule
     fn accept<P>(
         state: &Sigma,
         log: &impl StepLog<P>,
@@ -1861,6 +1870,8 @@ mod transition {
                         release_of(self.0, epoch)
                     }
 
+                    #[allow(clippy::too_many_arguments)] // each argument is a distinct fact of the rule
+                    #[allow(clippy::result_large_err)] // a refusal is the kernel reply itself, returned by value
                     fn check_suffix(
                         &self,
                         state: &Sigma,
@@ -1960,7 +1971,7 @@ mod transition {
     #[cfg_attr(verus_keep_ghost, verifier::external_body)]
     #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == *config))]
     fn copy_config(config: &StreamConfig) -> StreamConfig {
-        config.clone()
+        *config
     }
 
     /// Structural genesis equality (successor geneses are compared whole).
@@ -2001,6 +2012,7 @@ mod transition {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == end_of(log.history().take(clipped(cut, log.history().len())))))]
+    #[allow(clippy::collapsible_if)] // Verus verifies the loop body without let-chains
     fn committed_end(log: &(impl LogView + ?Sized), cut: u64) -> Option<Lsn> {
         let len = log.len();
         let end = cut.min(len);
@@ -2153,10 +2165,10 @@ mod transition {
                 if link.epoch < epoch {
                     return None;
                 }
-                if let LinkKind::Release { to } = &link.kind {
-                    if link.epoch == epoch {
-                        return Some(*to);
-                    }
+                if let LinkKind::Release { to } = &link.kind
+                    && link.epoch == epoch
+                {
+                    return Some(*to);
                 }
             }
         }
@@ -2361,6 +2373,7 @@ mod transition {
             Err(reply) => reply is InvalidLink || reply is Ended,
         },
     ))]
+    #[allow(clippy::result_large_err)] // a refusal is the kernel reply itself, returned by value
     fn append_entry<L: LogView + ?Sized>(
         history: &mut Scan,
         log: &L,
@@ -2450,6 +2463,8 @@ mod transition {
                 log.history().take(stable as int), entries@.skip(overlap_len as int), floor, |p: L::Payload| p.bytes().len()),
             out matches Err(reply) ==> reply is Conflict || reply is InvalidLink || reply is Ended || reply is Trimmed,
     ))]
+    #[allow(clippy::too_many_arguments)] // each argument is a distinct fact of the rule
+    #[allow(clippy::result_large_err)] // a refusal is the kernel reply itself, returned by value
     fn check_suffix<L: LogView + ?Sized>(
         state: &Sigma,
         self_id: StreamId,
@@ -2490,10 +2505,10 @@ mod transition {
                         Record::Leaf(next) if overlap.0 < requested_floor.0 => {
                             // A forgotten leaf is committed and archived:
                             // there is nothing left to compare.
-                            if let (Record::Leaf(old), false) = (old, i < forgotten) {
-                                if !same_identity(next, old) {
-                                    return Err(KReply::Conflict { cut: state.cut });
-                                }
+                            if let (Record::Leaf(old), false) = (old, i < forgotten)
+                                && !same_identity(next, old)
+                            {
+                                return Err(KReply::Conflict { cut: state.cut });
                             }
                         }
                         Record::Payload(next) if overlap.0 >= requested_floor.0 => {

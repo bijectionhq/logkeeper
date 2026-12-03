@@ -336,7 +336,7 @@ fn certificate_valid<H: Hasher>(
 }
 
 fn certificate_ensemble_valid(ensemble: &Ensemble) -> bool {
-    if ensemble.len() < 3 || ensemble.len() % 2 == 0 {
+    if ensemble.len() < 3 || ensemble.len().is_multiple_of(2) {
         return false;
     }
     let mut ids = BTreeSet::new();

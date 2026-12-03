@@ -105,13 +105,6 @@ pub(crate) enum Act {
     /// other, so at most one snapshot per `snapshot_every` records.
     Snapshot,
 
-    // ---- custody ---------------------------------------------------------
-    /// Steward `claim(Custody)` on the candidate's log → `extend` away from
-    /// every due member, scopes unchanged → `release(None)`. Duplicate: a
-    /// second claim fences the first; the loser retries later (liveness
-    /// only). Work is partitioned by `rank(segment, replicas)`.
-    Extend { candidate: Candidate, sweep: Sweep },
-
     // ---- deploy ----------------------------------------------------------
     /// Set the keeper's pinned binary; its host supervisor restarts it in
     /// place. Duplicate: the same value written twice, and the plan pins
@@ -140,7 +133,6 @@ impl Act {
             | Self::CompleteTerminate { .. }
             | Self::SetDesired { .. }
             | Self::Snapshot => Class::Roster,
-            Self::Extend { .. } => Class::Custody,
             Self::Pin { .. } => Class::Deploy,
             Self::Verify { .. } => Class::Drill,
         }

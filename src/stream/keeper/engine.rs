@@ -7,15 +7,18 @@ use std::{
     path::Path,
 };
 
+#[cfg(test)]
+use super::store_id::StoreMount;
 use super::{
     checkpoint::{open_checkpoint06, publish_checkpoint06},
     gate::{Effect, Event, Gate, Token},
     plan::RoundPlan,
-    store_id::StoreMount,
     wal::{Delivery, Round, WalIo},
     wal_replay::Entry06,
 };
-use journal_history::{KeeperId, StreamId};
+#[cfg(test)]
+use journal_history::KeeperId;
+use journal_history::StreamId;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -31,6 +34,8 @@ pub(super) struct Engine {
 impl Engine {
     /// Bring the durable image up to the published frontier. A body-damaged
     /// stream is recorded as Gone before the engine is returned to the caller.
+    /// The keeper opens through `KernelKeeper`, which mounts its own WAL.
+    #[cfg(test)]
     pub async fn open<I>(
         identity: &Path,
         data: &Path,
@@ -131,10 +136,11 @@ impl Engine {
                     }
                     break;
                 };
-                if last && matches!(event, Event::Synced(_)) {
-                    if let Err(error) = after_sync.take().expect("final group")(&mut deliveries) {
-                        return self.fail(error).await;
-                    }
+                if last
+                    && matches!(event, Event::Synced(_))
+                    && let Err(error) = after_sync.take().expect("final group")(&mut deliveries)
+                {
+                    return self.fail(error).await;
                 }
                 effect = self.gate.advance_in_place(event);
             }
@@ -516,7 +522,7 @@ mod kernel_path {
     use journal_history::{
         Digest, JournalId, KeeperId, Lsn, Signer, StreamId,
         attest::{Certificate, Leaf, RosterEntry, merkle, stamp::Stamp},
-        kernel::{CellId, Entry, ForgetFacts, Genesis, Link, LinkKind, Maintenance},
+        kernel::{CellId, Entry, ForgetFacts, LinkKind, Maintenance},
         merkle::Frontier,
     };
     use tokio::{
@@ -715,10 +721,10 @@ mod kernel_path {
                 if at <= from || at > to {
                     continue;
                 }
-                if matches!(record, Record::Payload(_)) {
-                    if let Some(payload) = image.payload(index)? {
-                        records.push((at, payload));
-                    }
+                if matches!(record, Record::Payload(_))
+                    && let Some(payload) = image.payload(index)?
+                {
+                    records.push((at, payload));
                 }
             }
             Ok(records)
@@ -782,7 +788,7 @@ mod kernel_path {
         }
 
         #[cfg(feature = "testing")]
-        pub(crate) async fn enroll_scheduled(
+        pub async fn enroll_scheduled(
             identity: &Path,
             data: &Path,
             config: KernelKeeperConfig,
@@ -801,7 +807,7 @@ mod kernel_path {
         }
 
         #[cfg(feature = "testing")]
-        pub(crate) async fn reopen_scheduled(
+        pub async fn reopen_scheduled(
             identity: &Path,
             data: &Path,
             config: KernelKeeperConfig,
@@ -817,46 +823,6 @@ mod kernel_path {
                 Some(io),
             )
             .await
-        }
-
-        /// Damage the signature on a stopped keeper's stored head and write
-        /// the normal checkpoint. The statement and kernel image stay intact.
-        #[cfg(feature = "testing")]
-        pub(crate) async fn forge_certified_head(
-            identity: &Path,
-            data: &Path,
-            keeper: KeeperId,
-            stream: StreamId,
-        ) -> io::Result<()> {
-            let (mut storage, mut recovered) = Engine::open(
-                identity,
-                data,
-                keeper,
-                StoreMount::Reopen,
-                load_images,
-                |state, stream, entry| apply_replayed(keeper, state, stream, entry),
-            )
-            .await?;
-            let (images, create_floor) = &mut recovered;
-            let store = &mut images
-                .get_mut(&stream)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such stored stream"))?
-                .store
-                .certified;
-            let mut proof = store.head().cloned().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "no stored certified head")
-            })?;
-            if proof.shares.is_empty() {
-                return Err(invalid("stored certified head has no signatures"));
-            }
-            for share in &mut proof.shares {
-                share.signature[0] ^= 0x80;
-            }
-            store.forge_head(proof);
-            let create_floor = *create_floor;
-            storage
-                .checkpoint(|rows| snapshot_images(images, create_floor, rows))
-                .await
         }
 
         async fn open(
@@ -1654,7 +1620,7 @@ mod kernel_path {
                     .enumerate()
                     .map(|(i, leaf)| {
                         if i == index {
-                            record = Some(leaf.clone());
+                            record = Some(leaf);
                         }
                         leaf.hash()
                     })

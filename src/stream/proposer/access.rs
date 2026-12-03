@@ -13,7 +13,6 @@ use crate::stream::{
         driver::{RPC_TIMEOUT, contract_error},
         observe::ObservedView,
         outcome::{Failure, Vote, blocked},
-        seal::Known,
     },
 };
 
@@ -81,18 +80,6 @@ pub(crate) fn confirm_claim_activity(
         JournalError::Active { quiet_ms }
     } else {
         JournalError::Unavailable
-    }
-}
-
-pub(crate) fn seal_fence(requested: Ballot, known: &Known) -> JournalError {
-    // The verified chain proves the excluding seal even while its accepted
-    // record tail is unsettled. Report the seal's coordinates.
-    match known.excluding_seal(requested) {
-        Some((epoch, tenure)) => JournalError::Fenced {
-            current: Epoch(epoch),
-            tenure,
-        },
-        None => JournalError::Unavailable,
     }
 }
 

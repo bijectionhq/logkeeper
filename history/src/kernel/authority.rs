@@ -14,7 +14,6 @@
 //! commits `Config` or `End`, and its `Extend` keeps the journal, both scopes,
 //! `params`, durability and config, changing only members. Every `Extend`
 //! carries the config in force and the log's fork basis into its successor.
-#![allow(unexpected_cfgs)]
 
 use super::Entry;
 #[cfg(not(verus_keep_ghost))]
@@ -752,17 +751,17 @@ verus! {
 
         open spec fn view(&self) -> PrefixState {
             PrefixState {
-                head: self.head.0 as int,
-                epoch: self.epoch,
-                terminal: self.terminal,
-                tenure: self.tenure,
-                released: self.released,
-                released_to: self.released_to,
-                config: self.config,
-                genesis: self.genesis,
-                log: self.log,
-                stream: self.stream,
-            }
+                    head: self.head.0 as int,
+                    epoch: self.epoch,
+                    terminal: self.terminal,
+                    tenure: self.tenure,
+                    released: self.released,
+                    released_to: self.released_to,
+                    config: self.config,
+                    genesis: self.genesis,
+                    log: self.log,
+                    stream: self.stream,
+                }
         }
     }
 }
@@ -778,7 +777,7 @@ pub fn genesis_prefix(genesis: &Genesis, stream: StreamId, log: StreamId) -> Pre
         tenure: None,
         released: false,
         released_to: None,
-        config: genesis.config.clone(),
+        config: genesis.config,
         genesis: genesis.clone(),
         log,
         stream,
@@ -866,7 +865,7 @@ impl Prefix {
                 self.released = true;
                 self.released_to = *to;
             }
-            LinkKind::Config { config } => self.config = config.clone(),
+            LinkKind::Config { config } => self.config = *config,
             LinkKind::Extend { .. } | LinkKind::End { .. } => self.terminal = Some(link.at),
         }
         true

@@ -57,7 +57,7 @@ impl Storage {
             file.read_exact(&mut header)?;
             let len = u64::from_le_bytes(header[..8].try_into().unwrap());
             let complement = u64::from_le_bytes(header[8..16].try_into().unwrap());
-            if complement != !len || len < 9 || len > MAX_FRAME {
+            if complement != !len || !(9..=MAX_FRAME).contains(&len) {
                 return Err(invalid("invalid reference frame header"));
             }
             if len > end - position - FRAME_HEADER_SIZE as u64 {

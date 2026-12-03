@@ -1,5 +1,3 @@
-#![allow(unexpected_cfgs)]
-
 //! Shared kernel values for segments of a virtual log
 //! (`docs/endgame/2-log-segments-and-keeper-pool.md` §2.1, read through
 //! SPEC §16.2; `docs/endgame/IMPLEMENTATION.md` §1).
@@ -180,7 +178,7 @@ impl Genesis {
                     max_record_bytes: self.params.max_record_bytes,
                     max_batch_bytes: self.params.max_batch_bytes,
                     durability: self.durability,
-                    config: self.config.clone(),
+                    config: self.config,
                     fork: self.fork,
                 },
             )

@@ -8,6 +8,7 @@ use vstd::prelude::*;
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
     size <= head && link <= chain_head && cut_ok && stream_matches && root_matches && digest_matches
 )))]
+#[allow(clippy::too_many_arguments)] // each argument is a distinct fact of the rule
 pub(super) fn true_of(
     size: u64,
     link: u64,
@@ -35,26 +36,13 @@ pub(super) fn canonical_link_cut(
     signed < index && index <= chain_head && size == at
 }
 
-/// A key can leave the keyring only after every chain has released it and
-/// every link it needed to certify has a complete durable certificate.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
-    !newest && !tail_references_key && required_links_certified
-)))]
-pub(super) fn may_destroy_key(
-    newest: bool,
-    tail_references_key: bool,
-    required_links_certified: bool,
-) -> bool {
-    !newest && !tail_references_key && required_links_certified
-}
-
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use key_file::{HistoryKeyring, KeyRetirementEvidence};
+pub(crate) use key_file::HistoryKeyring;
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use super::chain::authenticated::Chain;
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use runtime::{RoundItem, RoundShare, sign_round, statements};
+pub(crate) use runtime::{RoundShare, sign_round, statements};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -210,95 +198,45 @@ mod runtime {
 mod key_file {
     use std::{
         collections::BTreeSet,
-        fs::{self, File, OpenOptions},
-        io::{self, Read, Write},
+        fs::{self, File},
+        io::{self, Read},
         path::{Path, PathBuf},
     };
 
     use journal_history::Signer;
 
-    use super::super::durability::{sync_full, sync_full_directory};
-    use super::may_destroy_key;
-
     struct Key {
-        path: PathBuf,
         signer: Signer,
         public: [u8; 32],
     }
 
     /// The history keys owned by the keeper. The last configured file is its
-    /// enrollment key. Durable retirement applies only to superseded files.
+    /// enrollment key; earlier ones still sign for segments that name them.
     pub(crate) struct HistoryKeyring {
         held: Vec<Key>,
-        destroyed: usize,
-    }
-
-    /// Facts from a complete, published keeper image. Missing inventory or
-    /// uncertified obligations leave `required_links_certified` false.
-    pub(crate) struct KeyRetirementEvidence {
-        pub tail_references_key: bool,
-        pub required_links_certified: bool,
-    }
-
-    impl KeyRetirementEvidence {
-        /// A lost copy with unknown obligations contributes `None`. A store
-        /// must account for such copies even if it can no longer serve them.
-        pub(crate) fn all_streams(streams: impl IntoIterator<Item = Option<Self>>) -> Self {
-            let mut evidence = Self {
-                tail_references_key: false,
-                required_links_certified: true,
-            };
-            for stream in streams {
-                evidence.tail_references_key |=
-                    stream.as_ref().is_some_and(|s| s.tail_references_key);
-                evidence.required_links_certified &=
-                    stream.is_some_and(|s| s.required_links_certified);
-            }
-            evidence
-        }
     }
 
     impl HistoryKeyring {
         pub(crate) fn open(paths: &[PathBuf], tls_key: &[u8]) -> io::Result<Self> {
-            let Some((newest, _)) = paths.split_last() else {
+            if paths.is_empty() {
                 return Err(invalid("a keeper needs at least one history key"));
-            };
+            }
             let mut held = Vec::with_capacity(paths.len());
-            let mut retired = Vec::new();
             let mut public_keys = BTreeSet::new();
             for (index, path) in paths.iter().enumerate() {
                 if paths[..index].contains(path) {
                     return Err(invalid("invalid repeated history key path"));
                 }
-                let public = if let Some(public) = read_marker(&sibling(path, ".retired"))? {
-                    if path == newest {
-                        return Err(invalid("a retired key cannot be the newest history key"));
-                    }
-                    retired.push((path, public));
-                    public
-                } else {
-                    let signer = load_key(path)?;
-                    let public = signer.public_key();
-                    held.push(Key {
-                        path: path.clone(),
-                        signer,
-                        public,
-                    });
-                    public
-                };
+                let signer = load_key(path)?;
+                let public = signer.public_key();
                 if public.as_slice() == tls_key || !public_keys.insert(public) {
                     return Err(invalid(
                         "keeper history keys and its TLS key must be distinct",
                     ));
                 }
+                held.push(Key { signer, public });
             }
-            for (path, public) in &retired {
-                finish(path, public)?;
-            }
-            Ok(Self {
-                held,
-                destroyed: retired.len(),
-            })
+            Ok(Self { held })
         }
 
         pub(crate) fn newest(&self) -> &Signer {
@@ -311,110 +249,13 @@ mod key_file {
                 .find(|key| &key.public == public)
                 .map(|key| &key.signer)
         }
-
-        pub(crate) fn destroyed(&self) -> usize {
-            self.destroyed
-        }
-
-        /// Apply retirement after the corresponding image has passed the
-        /// publication gate. An I/O error keeps the round from releasing.
-        pub(crate) fn retire_unreferenced(
-            &mut self,
-            mut evidence: impl FnMut(&[u8; 32]) -> KeyRetirementEvidence,
-        ) -> io::Result<()> {
-            let mut index = 0;
-            while index < self.held.len() - 1 {
-                let key = &self.held[index];
-                let KeyRetirementEvidence {
-                    tail_references_key,
-                    required_links_certified,
-                } = evidence(&key.public);
-                if may_destroy_key(false, tail_references_key, required_links_certified) {
-                    retire_key_file(&key.path, &key.public)?;
-                    self.held.remove(index);
-                    self.destroyed += 1;
-                } else {
-                    index += 1;
-                }
-            }
-            Ok(())
-        }
-    }
-
-    /// Retire the configured file after the durable stream inventory releases
-    /// its key. A restart can finish the same retirement from the public key
-    /// marker even when the private file was already partially overwritten.
-    fn retire_key_file(path: &Path, key: &[u8; 32]) -> io::Result<()> {
-        let marker = sibling(path, ".retired");
-        if let Some(marked_key) = read_marker(&marker)? {
-            if &marked_key != key {
-                return Err(invalid("history key retirement names a different key"));
-            }
-        } else {
-            check_key(path, key)?;
-            let pending = sibling(path, ".retirement-pending");
-            let mut file = match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&pending)
-            {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    // This name is reserved for an interrupted marker write.
-                    regular_file(&pending)?;
-                    OpenOptions::new()
-                        .write(true)
-                        .truncate(true)
-                        .open(&pending)?
-                }
-                Err(error) => return Err(error),
-            };
-            file.write_all(key)?;
-            sync_full(&file)?;
-            fs::rename(&pending, &marker)?;
-        }
-        finish(path, key)
-    }
-
-    fn finish(path: &Path, key: &[u8; 32]) -> io::Result<()> {
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-        let parent = parent.unwrap_or(Path::new("."));
-        let staged = sibling(path, ".retirement-key");
-        sync_full_directory(parent)?;
-        if metadata(path)?.is_some() {
-            if metadata(&staged)?.is_some() {
-                return Err(invalid("two files claim the history key being retired"));
-            }
-            check_key(path, key)?;
-            fs::rename(path, &staged)?;
-            sync_full_directory(parent)?;
-        }
-        if metadata(&staged)?.is_some() {
-            let len = regular_file(&staged)?.len();
-            if len > 256 {
-                return Err(invalid("invalid retired history key file length"));
-            }
-            let mut file = OpenOptions::new().write(true).open(&staged)?;
-            file.write_all(&[0; 256][..len as usize])?;
-            sync_full(&file)?;
-            fs::remove_file(&staged)?;
-            sync_full_directory(parent)?;
-        }
-        Ok(())
-    }
-
-    fn check_key(path: &Path, key: &[u8; 32]) -> io::Result<()> {
-        if &load_key(path)?.public_key() != key {
-            return Err(invalid(
-                "history key file does not hold the key being retired",
-            ));
-        }
-        Ok(())
     }
 
     fn load_key(path: &Path) -> io::Result<Signer> {
         let mut bytes = Vec::new();
-        regular_file(path)?;
+        if !fs::symlink_metadata(path)?.is_file() {
+            return Err(invalid("a history key must be a regular file"));
+        }
         File::open(path)?.take(257).read_to_end(&mut bytes)?;
         let signer = if bytes.len() <= 256 {
             Signer::from_pkcs8(&bytes).map_err(|_| invalid("invalid history Ed25519 key"))
@@ -423,47 +264,6 @@ mod key_file {
         };
         bytes.fill(0);
         signer
-    }
-
-    fn read_marker(path: &Path) -> io::Result<Option<[u8; 32]>> {
-        if metadata(path)?.is_none() {
-            return Ok(None);
-        }
-        if regular_file(path)?.len() != 32 {
-            return Err(invalid("invalid history key retirement marker"));
-        }
-        let mut key = [0; 32];
-        File::open(path)?.read_exact(&mut key)?;
-        Ok(Some(key))
-    }
-
-    fn regular_file(path: &Path) -> io::Result<fs::Metadata> {
-        let metadata = fs::symlink_metadata(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() != 1 {
-                return Err(invalid("history key retirement requires one file name"));
-            }
-        }
-        if !metadata.is_file() {
-            return Err(invalid("history key retirement requires a regular file"));
-        }
-        Ok(metadata)
-    }
-
-    fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn sibling(path: &Path, suffix: &str) -> PathBuf {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        PathBuf::from(name)
     }
 
     fn invalid(message: &str) -> io::Error {
@@ -475,88 +275,23 @@ mod key_file {
         use super::*;
 
         #[test]
-        fn retirement_checks_the_exact_key_before_unlinking() {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("history.pk8");
-            let (signer, private) = Signer::generate();
-            fs::write(&path, &private).unwrap();
-            assert!(retire_key_file(&path, &[0; 32]).is_err());
-            assert_eq!(fs::read(&path).unwrap(), private);
-
-            retire_key_file(&path, &signer.public_key()).unwrap();
-            assert!(!path.exists());
-            assert_eq!(
-                fs::read(sibling(&path, ".retired")).unwrap(),
-                signer.public_key()
-            );
-        }
-
-        #[test]
-        fn resumes_a_partially_overwritten_key_and_rejects_reuse() {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("history.pk8");
-            let staged = sibling(&path, ".retirement-key");
-            let marker = sibling(&path, ".retired");
-            let (signer, private) = Signer::generate();
-            let active = directory.path().join("active.pk8");
-            let (_, active_private) = Signer::generate();
-            fs::write(&active, active_private).unwrap();
-            let paths = [path.clone(), active.clone()];
-            fs::write(&marker, signer.public_key()).unwrap();
-            fs::write(&staged, [0; 17]).unwrap();
-            assert_eq!(HistoryKeyring::open(&paths, &[]).unwrap().destroyed(), 1);
-            assert!(!staged.exists());
-
-            let reused = directory.path().join("reused.pk8");
-            fs::write(&reused, &private).unwrap();
-            assert!(HistoryKeyring::open(&[path.clone(), reused], &[]).is_err());
-            assert!(HistoryKeyring::open(&paths, &signer.public_key()).is_err());
-
-            let (_, replacement) = Signer::generate();
-            assert_ne!(replacement, private);
-            fs::write(&path, &replacement).unwrap();
-            assert!(HistoryKeyring::open(&paths, &[]).is_err());
-            assert_eq!(fs::read(&path).unwrap(), replacement);
-        }
-
-        #[test]
-        fn retires_only_a_superseded_key_with_complete_evidence() {
+        fn refuses_repeated_and_tls_keys() {
             let directory = tempfile::tempdir().unwrap();
             let older = directory.path().join("history-older.pk8");
             let newest = directory.path().join("history-newest.pk8");
             let (old, old_file) = Signer::generate();
             let (new, new_file) = Signer::generate();
-            fs::write(&older, old_file).unwrap();
+            fs::write(&older, &old_file).unwrap();
             fs::write(&newest, new_file).unwrap();
-            let paths = [older.clone(), newest.clone()];
-            let mut keyring = HistoryKeyring::open(&paths, &[]).unwrap();
-
-            for (tail_references_key, required_links_certified) in
-                [(true, true), (true, false), (false, false), (false, true)]
-            {
-                keyring
-                    .retire_unreferenced(|key| {
-                        assert_eq!(*key, old.public_key());
-                        KeyRetirementEvidence {
-                            tail_references_key,
-                            required_links_certified,
-                        }
-                    })
-                    .unwrap();
-                assert_eq!(
-                    older.exists(),
-                    tail_references_key || !required_links_certified
-                );
-                assert!(newest.exists());
-            }
-            assert!(keyring.signer(&old.public_key()).is_none());
+            let keyring = HistoryKeyring::open(&[older.clone(), newest.clone()], &[]).unwrap();
             assert_eq!(keyring.newest().public_key(), new.public_key());
-            assert_eq!(keyring.destroyed(), 1);
-
-            let reopened = HistoryKeyring::open(&paths, &[]).unwrap();
-            assert!(reopened.signer(&old.public_key()).is_none());
-            assert_eq!(reopened.destroyed(), 1);
-            assert!(HistoryKeyring::open(&[older], &[]).is_err());
+            assert!(keyring.signer(&old.public_key()).is_some());
+            assert!(HistoryKeyring::open(&[older.clone(), older.clone()], &[]).is_err());
+            assert!(HistoryKeyring::open(std::slice::from_ref(&older), &old.public_key()).is_err());
+            let copy = directory.path().join("copy.pk8");
+            fs::write(&copy, old_file).unwrap();
+            assert!(HistoryKeyring::open(&[older, copy], &[]).is_err());
+            assert!(HistoryKeyring::open(&[], &[]).is_err());
         }
     }
 }

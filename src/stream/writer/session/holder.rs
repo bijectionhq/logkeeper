@@ -55,6 +55,7 @@ const UNAVAILABLE: ProposedRefusal = ProposedRefusal {
     published: None,
 };
 
+#[allow(clippy::large_enum_variant)] // short-lived values moved once; a box would add an allocation per message
 pub(super) enum Command {
     Append { at: Lsn, records: Vec<Bytes> },
     Trim { through: Lsn },
@@ -87,6 +88,7 @@ impl Command {
     }
 }
 
+#[allow(clippy::large_enum_variant)] // short-lived values moved once; a box would add an allocation per message
 enum Request {
     Invoke(Command, Reply),
     Retire { committed: Prefix, by: Ballot },

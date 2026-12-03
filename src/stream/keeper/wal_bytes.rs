@@ -12,7 +12,7 @@ pub(super) const FRAME_HEADER_BYTES: usize = 8;
 pub(super) const FRAGMENT_PREFIX_BYTES: usize = 17;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const DURABLE_END_BYTES: usize = 28;
-pub(super) const DURABLE_END_MAGIC: [u8; 8] = [b'L', b'K', b'W', b'E', b'N', b'D', b'0', b'1'];
+pub(super) const DURABLE_END_MAGIC: [u8; 8] = *b"LKWEND01";
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -552,73 +552,6 @@ pub(super) fn decode_frame(bytes: &[u8], max: usize) -> Option<(&[u8], &[u8])> {
         assert(read_be32(bytes@.subrange(4, 8)) == crc);
     }
     Some((body, rest))
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    match out {
-        Some((field, rest)) => field@.len() <= u32::MAX
-            && bytes@ == be32(field@.len() as u32) + field@ + rest@,
-        None => bytes@.len() < 4
-            || 4 + read_be32(bytes@.take(4)) as int > bytes@.len(),
-    }
-))]
-pub(super) fn decode_field(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (count, rest) = take::<4>(bytes)?;
-    let len = decode_u32(count);
-    let (field, rest) = rest.split_at_checked(len as usize)?;
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        be32_inverse(len, count@);
-        assert(bytes@ =~= be32(len) + field@ + rest@);
-    }
-    Some((field, rest))
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    if out {
-        bytes@.len() <= u32::MAX && final(output)@ == old(output)@ + be32(bytes@.len() as u32) + bytes@
-    } else {
-        bytes@.len() > u32::MAX && final(output)@ == old(output)@
-    }
-))]
-pub(super) fn encode_field(output: &mut Vec<u8>, bytes: &[u8]) -> bool {
-    let Some(len) = stored_length(bytes.len()) else {
-        return false;
-    };
-    append_bytes(output, &encode_u32(len));
-    append_bytes(output, bytes);
-    true
-}
-
-/// Start the final entry buffer with the opaque identity and its length.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    match out {
-        Some(bytes) => identity@.len() <= u32::MAX
-            && bytes@ == be32(identity@.len() as u32) + identity@,
-        None => identity@.len() > u32::MAX,
-    }
-))]
-pub(super) fn encode_entry_prefix(identity: &[u8], capacity: usize) -> Option<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(capacity);
-    if !encode_field(&mut bytes, identity) {
-        return None;
-    }
-    Some(bytes)
-}
-
-/// Compose the production prefix and opaque request for the byte laws.
-#[cfg(verus_keep_ghost)]
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    match out {
-        Some(bytes) => identity@.len() <= u32::MAX
-            && bytes@ == be32(identity@.len() as u32) + identity@ + request@,
-        None => identity@.len() > u32::MAX,
-    }
-))]
-pub(super) fn encode_entry(identity: &[u8], request: &[u8]) -> Option<Vec<u8>> {
-    let mut bytes = encode_entry_prefix(identity, 0)?;
-    append_bytes(&mut bytes, request);
-    Some(bytes)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures

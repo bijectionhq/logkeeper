@@ -23,7 +23,7 @@ impl Hasher for Structural {
             h = (h ^ u64::from(byte)).wrapping_mul(0x100000001b3);
         }
         let mut digest = [0; 32];
-        for word in digest.chunks_exact_mut(8) {
+        for word in digest.as_chunks_mut::<8>().0 {
             word.copy_from_slice(&h.to_be_bytes());
             h = h.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17);
         }
@@ -690,7 +690,7 @@ fn replay(count: usize, mut submit: impl FnMut(&Fixture, &Case, bool)) {
     let mut seed = 0u64;
     let mut rng = 0x9e3779b97f4a7c15u64;
     loop {
-        let n = if seed % 2 == 0 { 3 } else { 5 };
+        let n = if seed.is_multiple_of(2) { 3 } else { 5 };
         let fixture = Fixture::new(n, seed);
         for case in &fixture.cases {
             let (case, _) = case.portable();

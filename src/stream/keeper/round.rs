@@ -14,7 +14,6 @@ pub(crate) mod authenticated {
         attest::{HistoryKeyring, RoundShare},
         chain::authenticated::{Chain, StoreImage},
     };
-    use crate::stream::kwire::{KReply, Reply};
 
     /// Volatile output cache. A restarted keeper reconstructs missing shares
     /// from its committed links and retained ledger.
@@ -83,16 +82,6 @@ pub(crate) mod authenticated {
                 .filter(|certificate| chain.is_head(&certificate.statement))
                 .cloned()
                 .collect()
-        }
-
-        pub(crate) fn attach_observed(&self, chain: &Chain, reply: &mut Reply) {
-            if let Reply::Kernel {
-                kernel: KReply::Observed { .. },
-                shares,
-            } = reply
-            {
-                *shares = self.observed(chain);
-            }
         }
 
         pub(crate) fn links(&self, store: &StoreImage, after: LinkIndex) -> Vec<CertifiedLink> {

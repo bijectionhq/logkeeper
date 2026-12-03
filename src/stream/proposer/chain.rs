@@ -105,28 +105,6 @@ pub(crate) trait HintSource: Send + Sync {
     fn hop<'a>(&'a self, pred: &'a Segment, next: &'a Genesis) -> BoxFuture<'a, HopCheck>;
 }
 
-/// No archive and no anchors: walks start at the cache or a caller-supplied
-/// segment and rest on keeper majorities.
-pub(crate) struct NoHints;
-
-impl HintSource for NoHints {
-    fn hints(&self, _log: StreamId) -> BoxFuture<'_, Vec<Genesis>> {
-        Box::pin(async { Vec::new() })
-    }
-
-    fn root(&self, _log: StreamId) -> BoxFuture<'_, Option<Genesis>> {
-        Box::pin(async { None })
-    }
-
-    fn located(&self, _log: StreamId) -> BoxFuture<'_, Option<Genesis>> {
-        Box::pin(async { None })
-    }
-
-    fn hop<'a>(&'a self, _pred: &'a Segment, _next: &'a Genesis) -> BoxFuture<'a, HopCheck> {
-        Box::pin(async { HopCheck::Take })
-    }
-}
-
 /// One checked hop: the successor segment, or `Unavailable` when its proof
 /// fails or it does not certify.
 async fn hop(hints: &dyn HintSource, pred: &Segment, next: &Genesis) -> Result<Segment, Failure> {
@@ -157,8 +135,8 @@ pub(crate) struct ChainSealed {
 }
 
 pub(crate) struct ChainObserved {
-    pub(crate) tail: Segment,
     pub(crate) view: ObservedView,
+    /// Every segment the walk visited, oldest first; the tail is last.
     pub(crate) walked: Vec<Segment>,
 }
 
@@ -355,11 +333,7 @@ pub(crate) async fn chain_observe(
             }
             view = fresh;
         }
-        return Ok(ChainObserved {
-            tail: current,
-            view,
-            walked,
-        });
+        return Ok(ChainObserved { view, walked });
     }
 }
 

@@ -31,6 +31,7 @@ mod gate;
 pub mod kernel;
 mod ledger;
 mod life;
+#[cfg(feature = "stream")]
 pub(crate) mod metrics;
 mod plan;
 mod round;
@@ -52,7 +53,6 @@ pub use kernel::{
     forget_leaves_admits, forget_segment_admits, holds, quiet_admits, raised_create_floor,
     read_admits, released_for, step,
 };
-pub(crate) use wal_bytes::{decode_u128, encode_u128};
 
 /// Per-segment defaults a journal's genesis takes when its creator does not
 /// choose: the segment quota, the largest record and the largest Accept

@@ -257,7 +257,7 @@ impl Steward {
                     })
                     .await
             }
-            Act::Snapshot | Act::Extend { .. } | Act::Verify { .. } => Err(
+            Act::Snapshot | Act::Verify { .. } => Err(
                 io::Error::new(io::ErrorKind::InvalidInput, "not a roster or deploy act"),
             ),
         }

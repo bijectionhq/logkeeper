@@ -17,9 +17,10 @@ use crate::stream::{
 
 /// How a `Create` round on one first segment ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)] // short-lived values moved once; a box would add an allocation per message
 pub(crate) enum Joined {
     /// A majority holds the segment (fresh or existing).
-    Joined,
+    Held,
     /// A majority refused below its create floor: re-read the roster,
     /// re-place and mint a fresh genesis that supersedes this one (I7).
     Expired,
@@ -78,7 +79,7 @@ pub(crate) async fn join(
             KReply::Joined => {
                 joined += 1;
                 if majority(n, joined) {
-                    return Ok(Joined::Joined);
+                    return Ok(Joined::Held);
                 }
             }
             KReply::Ended { size } => return Err(JournalError::Ended { size }),

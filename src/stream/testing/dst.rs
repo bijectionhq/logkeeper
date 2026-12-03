@@ -291,8 +291,6 @@ fn divergence(step: usize, reason: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     async fn concurrent(io: Io) -> [Outcome; 3] {
