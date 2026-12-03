@@ -1,0 +1,636 @@
+//! The r4 log over in-process keepers: the contract suite, then the faults
+//! only keepers can have (SPEC r4 §2.4, §4, §9 Q1, Q3, Q9).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use journal_contract::conformance::log::{LogHarness, run};
+use journal_contract::next::log::{
+    Answer, CellId, DbId, DbRef, Head, KeeperId, LogError, Lsn, Next, NodeId, PoolId, Predecessor,
+    Record, SegmentRef, Versioned,
+};
+
+use super::keeper::{SegReply, SegRequest};
+use super::memory::MemoryKeepers;
+use super::port::KeeperPort;
+use super::register::{MemoryRegisters, RegisterFaults};
+use super::{Fresh, KeeperSet, Log, LogConfig};
+
+const Q: Duration = Duration::from_millis(1000);
+
+struct World {
+    keepers: MemoryKeepers,
+    registers: Arc<MemoryRegisters>,
+    config: LogConfig,
+}
+
+fn cell() -> CellId {
+    CellId::new("cell").unwrap()
+}
+
+fn pool() -> PoolId {
+    PoolId::new("pool").unwrap()
+}
+
+fn key(n: u8) -> [u8; 32] {
+    [n; 32]
+}
+
+impl World {
+    fn new(quiet: Duration) -> Self {
+        let keepers = MemoryKeepers::new(6, 3, u64::try_from(quiet.as_millis()).unwrap());
+        let mut config = LogConfig::new(quiet);
+        config.call_timeout = Duration::from_millis(200);
+        config.retries = 1;
+        config.fresh_deadline = Duration::from_secs(3);
+        Self {
+            keepers,
+            registers: Arc::new(MemoryRegisters::new()),
+            config,
+        }
+    }
+
+    fn log_in(&self, n: u8, pool: PoolId) -> Log {
+        Log::new(
+            self.keepers
+                .port(key(n), NodeId(u128::from(n)), cell(), pool.clone()),
+            self.registers.clone(),
+            KeeperSet::new(self.keepers.members()),
+            cell(),
+            pool,
+            self.config.clone(),
+        )
+        .unwrap()
+    }
+
+    fn log(&self, n: u8) -> Log {
+        self.log_in(n, pool())
+    }
+
+    fn db(&self, n: u128) -> DbRef {
+        DbRef {
+            cell: cell(),
+            pool: pool(),
+            db: DbId(n),
+        }
+    }
+}
+
+impl LogHarness for World {
+    type Log = Log;
+    fn node(&self, n: u8) -> Log {
+        self.log(n)
+    }
+    fn outsider(&self) -> Log {
+        self.log_in(0xee, PoolId::new("elsewhere").unwrap())
+    }
+    fn db(&self, n: u128) -> DbRef {
+        World::db(self, n)
+    }
+    fn quiet(&self) -> Duration {
+        Q
+    }
+    fn key(&self, n: u8) -> [u8; 32] {
+        key(n)
+    }
+}
+
+fn rec(bytes: &'static [u8]) -> Record {
+    Record::plain(Bytes::from_static(bytes))
+}
+
+fn hot(head: &Versioned<Head>) -> SegmentRef {
+    match &head.value {
+        Head::Hot { segment, .. } => segment.clone(),
+        other => panic!("expected hot, got {other:?}"),
+    }
+}
+
+async fn wake(log: &Log, db: &DbRef, n: u8) -> Versioned<Head> {
+    let cold = log.create(db, Bytes::from_static(b"root")).await.unwrap();
+    log.seal(db, cold.version, Next::Hot { writer: key(n) })
+        .await
+        .unwrap()
+}
+
+fn members(segment: &SegmentRef) -> Vec<KeeperId> {
+    segment.genesis.members.iter().map(|m| m.keeper).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_log_conforms_to_the_contract() {
+    run(&World::new(Q)).await;
+}
+
+/// T1 and the empty loser: of two concurrent seals from one version,
+/// exactly one CAS wins; the loser's prepared segment holds nothing and is
+/// fenced; only the winner can append.
+#[tokio::test(start_paused = true)]
+async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
+    let world = World::new(Q);
+    for round in 0..16u128 {
+        let db = world.db(1000 + round);
+        let (a, b) = (world.log(1), world.log(2));
+        let cold = a.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let (ra, rb) = tokio::join!(
+            a.seal(&db, cold.version, Next::Hot { writer: key(1) }),
+            b.seal(&db, cold.version, Next::Hot { writer: key(2) }),
+        );
+        let (winner, loser, winner_log, loser_log) = match (ra, rb) {
+            (Ok(head), Err(LogError::Moved { .. })) => (head, 2u8, a, b),
+            (Err(LogError::Moved { .. }), Ok(head)) => (head, 1u8, b, a),
+            other => panic!("round {round}: exactly one seal must win: {other:?}"),
+        };
+        let segment = hot(&winner);
+        assert_eq!(winner_log.head(&db).await.unwrap(), Some(winner.clone()));
+        // Every other segment of this database is the loser's: empty, fenced.
+        let losers: Vec<_> = world
+            .keepers
+            .all()
+            .into_iter()
+            .filter(|(_, id, _)| *id != segment.id)
+            .filter(|(_, id, _)| world.keepers.db_of(*id) == Some(db.db))
+            .collect();
+        assert!(
+            !losers.is_empty(),
+            "round {round}: the loser prepared a segment"
+        );
+        for (keeper, id, state) in losers {
+            assert_eq!(
+                state.accepted,
+                Lsn(0),
+                "round {round}: loser {loser}'s segment {id} holds records at {keeper:?}"
+            );
+            assert!(
+                state.fenced,
+                "round {round}: the loser fenced its own segment"
+            );
+        }
+        assert_eq!(
+            loser_log.append(&segment, Lsn(1), vec![rec(b"x")]).await,
+            Err(LogError::NotWriter)
+        );
+        assert_eq!(
+            winner_log.append(&segment, Lsn(1), vec![rec(b"y")]).await,
+            Ok(Lsn(1))
+        );
+    }
+}
+
+/// A fence that reaches only a minority refuses: the head does not move,
+/// nothing is truncated, and after the keepers return the recovered end is
+/// the same.
+#[tokio::test(start_paused = true)]
+async fn a_fence_on_a_surviving_minority_refuses() {
+    let world = World::new(Q);
+    let db = world.db(1);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    writer
+        .append(&segment, Lsn(1), vec![rec(b"a"), rec(b"b"), rec(b"c")])
+        .await
+        .unwrap();
+    let m = members(&segment);
+    world.keepers.stop(m[1]);
+    world.keepers.stop(m[2]);
+    tokio::time::sleep(Q * 2).await;
+    let other = world.log(2);
+    assert_eq!(other.fence(&segment).await, Err(LogError::Unavailable));
+    assert_eq!(
+        other
+            .seal(&db, head.version, Next::Hot { writer: key(2) })
+            .await,
+        Err(LogError::Unavailable)
+    );
+    assert_eq!(writer.fence(&segment).await, Err(LogError::Unavailable));
+    let still = writer.head(&db).await.unwrap().unwrap();
+    assert_eq!(still, head, "the head must not move");
+    assert_eq!(
+        world.keepers.state(m[0], segment.id).unwrap().accepted,
+        Lsn(3),
+        "nothing truncated"
+    );
+    world.keepers.restart(m[1]);
+    world.keepers.restart(m[2]);
+    tokio::time::sleep(Q * 2).await;
+    let moved = other
+        .seal(&db, head.version, Next::Hot { writer: key(2) })
+        .await
+        .unwrap();
+    let successor = hot(&moved);
+    assert_eq!(
+        successor.genesis.base,
+        Lsn(4),
+        "the same E = 3 as before the outage"
+    );
+    assert!(matches!(
+        successor.genesis.predecessor,
+        Predecessor::Segment { end: Lsn(3), .. }
+    ));
+}
+
+/// Two of three keepers lost before a flush is a declared loss: the one
+/// CAS without a quorum fence, recorded as `End{lost}`.
+#[tokio::test(start_paused = true)]
+async fn losing_two_keepers_is_a_declared_loss() {
+    let world = World::new(Q);
+    let db = world.db(2);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    writer
+        .append(&segment, Lsn(1), vec![rec(b"a")])
+        .await
+        .unwrap();
+    let m = members(&segment);
+    world.keepers.stop(m[0]);
+    world.keepers.stop(m[1]);
+    assert_eq!(
+        writer
+            .seal(
+                &db,
+                head.version,
+                Next::End {
+                    root: None,
+                    successor: None,
+                    lost: false
+                }
+            )
+            .await,
+        Err(LogError::Unavailable),
+        "without the declaration a minority fence refuses"
+    );
+    let ended = writer
+        .seal(
+            &db,
+            head.version,
+            Next::End {
+                root: None,
+                successor: Some((pool(), DbId(3))),
+                lost: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        ended.value,
+        Head::End {
+            lost: true,
+            end: Lsn(0),
+            ..
+        }
+    ));
+}
+
+/// T2: a reader never answers a target that is not committed. A record
+/// accepted by one keeper only (the writer then dies) is never served;
+/// after a failover the reader answers on the new head.
+#[tokio::test(start_paused = true)]
+async fn t2_a_reader_never_answers_an_uncommitted_target() {
+    let world = World::new(Q);
+    let db = world.db(3);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    writer
+        .append(&segment, Lsn(1), vec![rec(b"a")])
+        .await
+        .unwrap();
+    let m = members(&segment);
+    world.keepers.stop(m[1]);
+    world.keepers.stop(m[2]);
+    assert_eq!(
+        writer
+            .append(&segment, Lsn(2), vec![rec(b"only-one")])
+            .await,
+        Err(LogError::Unavailable)
+    );
+    assert_eq!(
+        world.keepers.state(m[0], segment.id).unwrap().accepted,
+        Lsn(2)
+    );
+    world.keepers.restart(m[1]);
+    world.keepers.restart(m[2]);
+    drop(writer); // the writer dies
+
+    let reader = world.log(3);
+    for _ in 0..8 {
+        let query = reader.query(&segment).await.unwrap();
+        assert!(!query.fenced);
+        if query.target == Lsn(2) {
+            assert!(!query.committed(), "target 2 is not committed: {query:?}");
+            assert_eq!(query.answerable(Lsn(2)), Answer::Requery);
+        }
+    }
+    match reader.fresh(&db).await {
+        Err(LogError::Unavailable) => {}
+        Ok(Fresh::Hot { query, .. }) => {
+            assert!(
+                query.target <= Lsn(1),
+                "answered an uncommitted target: {query:?}"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // Failover: after q of silence another node seals.
+    tokio::time::sleep(Q * 2).await;
+    let other = world.log(2);
+    let current = other.head(&db).await.unwrap().unwrap();
+    let moved = other
+        .seal(&db, current.version, Next::Hot { writer: key(2) })
+        .await
+        .unwrap();
+    let recorded = hot(&moved).genesis.floor();
+    assert!(
+        recorded == Lsn(1) || recorded == Lsn(2),
+        "E covers the commit: {recorded:?}"
+    );
+    // The old segment is fenced at a quorum: a query of it says so.
+    assert!(reader.query(&segment).await.unwrap().fenced);
+    match reader.fresh(&db).await.unwrap() {
+        Fresh::Hot {
+            segment: now,
+            query,
+            ..
+        } => {
+            assert_eq!(now, hot(&moved));
+            assert_eq!(query.target, recorded);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let page = reader.read(&segment, Lsn(1), 10).await.unwrap();
+    assert!(page.sealed);
+    assert_eq!(page.committed, recorded);
+    assert_eq!(page.records.len() as u64, recorded.0);
+}
+
+/// T2: a reader holding a cached `Hot` restarts when a responder is
+/// fenced: after a seal it re-reads the head.
+#[tokio::test(start_paused = true)]
+async fn t2_a_fenced_quorum_sends_the_reader_back_to_the_head() {
+    let world = World::new(Q);
+    let db = world.db(4);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    writer
+        .append(&segment, Lsn(1), vec![rec(b"a")])
+        .await
+        .unwrap();
+    let reader = world.log(3);
+    match reader.fresh(&db).await.unwrap() {
+        Fresh::Hot { query, .. } => assert_eq!(query.target, Lsn(1)),
+        other => panic!("unexpected {other:?}"),
+    }
+    let moved = writer
+        .seal(&db, head.version, Next::Hot { writer: key(1) })
+        .await
+        .unwrap();
+    let query = reader.query(&segment).await.unwrap();
+    assert!(query.fenced);
+    assert_eq!(query.answerable(Lsn(1)), Answer::Reread);
+    let successor = hot(&moved);
+    writer
+        .append(&successor, Lsn(2), vec![rec(b"b")])
+        .await
+        .unwrap();
+    match reader.fresh(&db).await.unwrap() {
+        Fresh::Hot { segment, query, .. } => {
+            assert_eq!(segment, successor);
+            assert_eq!(query.target, Lsn(2));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// Q1: a fencer fences one of three keepers and dies. Readers answer from
+/// the all-unfenced quorum; the writer's next append sees `Fenced`, it
+/// self-seals, and both writes and reads go on.
+#[tokio::test(start_paused = true)]
+async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
+    let world = World::new(Q);
+    let db = world.db(5);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    writer
+        .append(&segment, Lsn(1), vec![rec(b"a")])
+        .await
+        .unwrap();
+    let m = members(&segment);
+    // The writer is cut off from m0 long enough to look silent there.
+    world.keepers.cut(key(1), m[0], true);
+    tokio::time::sleep(Q * 2).await;
+    // A fencer reaches m0 alone, then dies.
+    let fencer = world.keepers.port(key(9), NodeId(9), cell(), pool());
+    let reply = fencer
+        .call(
+            m[0],
+            SegRequest::Fence {
+                segment: segment.id,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(reply, SegReply::Fenced(_)));
+    drop(fencer);
+    world.keepers.cut(key(1), m[0], false);
+
+    // Readers: an all-unfenced quorum (m1, m2) answers.
+    let reader = world.log(3);
+    let query = reader.query(&segment).await.unwrap();
+    assert!(!query.fenced, "an all-unfenced quorum answered: {query:?}");
+    match reader.fresh(&db).await.unwrap() {
+        Fresh::Hot { query, .. } => assert_eq!(query.target, Lsn(1)),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // The writer's append commits on m1, m2; m0 refuses Fenced.
+    assert_eq!(
+        writer.append(&segment, Lsn(2), vec![rec(b"b")]).await,
+        Ok(Lsn(2))
+    );
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert!(writer.needs_reseal(segment.id));
+    assert_eq!(
+        writer.append(&segment, Lsn(3), vec![rec(b"c")]).await,
+        Err(LogError::Fenced)
+    );
+    // Self-seal: fence as writer, recover, new members, CAS.
+    let resealed = writer.reseal(&db).await.unwrap();
+    let successor = hot(&resealed);
+    assert_eq!(successor.genesis.base, Lsn(3));
+    assert_eq!(
+        writer.append(&successor, Lsn(3), vec![rec(b"c")]).await,
+        Ok(Lsn(3))
+    );
+    match reader.fresh(&db).await.unwrap() {
+        Fresh::Hot { segment, query, .. } => {
+            assert_eq!(segment, successor);
+            assert_eq!(query.target, Lsn(3));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// Q3: park needs `through == E` exactly. An append that timed out after
+/// one keeper accepted it is adopted by recovery, so the park refuses with
+/// `TailBeyondRoot{end}`; the caller folds the extra tail and retries.
+#[tokio::test(start_paused = true)]
+async fn park_refuses_a_root_below_the_adopted_tail() {
+    let world = World::new(Q);
+    let db = world.db(6);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    writer
+        .append(&segment, Lsn(1), vec![rec(b"a")])
+        .await
+        .unwrap();
+    let m = members(&segment);
+    world.keepers.stop(m[1]);
+    world.keepers.stop(m[2]);
+    assert_eq!(
+        writer
+            .append(&segment, Lsn(2), vec![rec(b"timed-out")])
+            .await,
+        Err(LogError::Unavailable)
+    );
+    world.keepers.restart(m[1]);
+    world.keepers.restart(m[2]);
+    let park = |through| Next::Cold {
+        root: Bytes::from_static(b"root@1"),
+        through: Lsn(through),
+        last_masking: Lsn(0),
+    };
+    assert_eq!(
+        writer.seal(&db, head.version, park(1)).await,
+        Err(LogError::TailBeyondRoot { end: Lsn(2) })
+    );
+    let parked = writer.seal(&db, head.version, park(2)).await.unwrap();
+    assert!(matches!(
+        parked.value,
+        Head::Cold {
+            through: Lsn(2),
+            ..
+        }
+    ));
+}
+
+/// Q9: an idle writer beacons every `q/3`, so one dropped beacon never
+/// makes it look silent: a non-writer fence keeps refusing.
+#[tokio::test(start_paused = true)]
+async fn one_dropped_beacon_does_not_let_a_fence_in() {
+    let quiet = Duration::from_millis(300);
+    let world = World::new(quiet);
+    let db = world.db(7);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    writer
+        .append(&segment, Lsn(1), vec![rec(b"a")])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // One beacon round (one message per member) is lost.
+    world.keepers.drop_beacons(3);
+    let other = world.log(2);
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        match other.fence(&segment).await {
+            Err(LogError::NotSilent { .. }) => {}
+            other => panic!("a live writer looked silent: {other:?}"),
+        }
+    }
+    assert!(!writer.needs_reseal(segment.id));
+}
+
+#[test]
+fn the_beacon_interval_is_bounded_by_q_and_the_delay() {
+    let mut config = LogConfig::new(Duration::from_millis(300));
+    assert_eq!(config.beacon_interval, Duration::from_millis(100));
+    assert!(config.validate().is_ok());
+    config.delay_bound = Duration::from_millis(150);
+    assert!(config.validate().is_err(), "2 · 100 + 150 > 300");
+}
+
+/// Q8: throttling is `Busy`, and an ambiguous put is settled by the nonce.
+#[tokio::test(start_paused = true)]
+async fn register_throttling_is_busy_and_ambiguity_is_settled() {
+    let world = World::new(Q);
+    let db = world.db(8);
+    let log = world.log(1);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    world.registers.fault(RegisterFaults {
+        busy: 1,
+        ambiguous: 0,
+    });
+    assert_eq!(
+        log.seal(
+            &db,
+            cold.version,
+            Next::End {
+                root: None,
+                successor: None,
+                lost: false
+            }
+        )
+        .await,
+        Err(LogError::Busy)
+    );
+    world.registers.fault(RegisterFaults {
+        busy: 0,
+        ambiguous: 1,
+    });
+    let ended = log
+        .seal(
+            &db,
+            cold.version,
+            Next::End {
+                root: None,
+                successor: None,
+                lost: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ended.value, Head::End { .. }));
+    assert!(world.registers.keys()[0].starts_with("head/pool/"));
+}
+
+/// A reader with no memory of the seals finds a sealed segment's recorded
+/// end by walking predecessors from the head.
+#[tokio::test(start_paused = true)]
+async fn reads_of_old_segments_stop_at_the_recorded_end() {
+    let world = World::new(Q);
+    let db = world.db(9);
+    let writer = world.log(1);
+    let first = wake(&writer, &db, 1).await;
+    let s1 = hot(&first);
+    writer
+        .append(&s1, Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .await
+        .unwrap();
+    let second = writer
+        .seal(&db, first.version, Next::Hot { writer: key(1) })
+        .await
+        .unwrap();
+    let s2 = hot(&second);
+    writer.append(&s2, Lsn(3), vec![rec(b"c")]).await.unwrap();
+    let third = writer
+        .seal(&db, second.version, Next::Hot { writer: key(1) })
+        .await
+        .unwrap();
+    let reader = world.log(5);
+    let page = reader.read(&s1, Lsn(1), 10).await.unwrap();
+    assert!(page.sealed);
+    assert_eq!(page.committed, Lsn(2));
+    assert_eq!(page.records.len(), 2);
+    let page = reader.read(&s2, Lsn(1), 10).await.unwrap();
+    assert_eq!((page.committed, page.records.len()), (Lsn(3), 1));
+    assert_eq!(hot(&third).genesis.base, Lsn(4));
+}

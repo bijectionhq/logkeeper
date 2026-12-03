@@ -159,10 +159,10 @@ impl LogApi for MemoryLog {
         db: &'a DbRef,
         root: Bytes,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
-        self.create_cold(db, root, Lsn(0), Lsn(0))
+        self.adopt(db, root, Lsn(0), Lsn(0))
     }
 
-    fn create_cold<'a>(
+    fn adopt<'a>(
         &'a self,
         db: &'a DbRef,
         root: Bytes,
@@ -199,8 +199,11 @@ impl LogApi for MemoryLog {
             let mut world = self.lock();
             let (current, version) = world.heads.get(db).cloned().ok_or(LogError::NotFound)?;
             if version != expected.0 {
-                return Err(LogError::Conflict {
-                    version: HeadVersion(version),
+                return Err(LogError::Moved {
+                    current: Box::new(Versioned {
+                        value: current,
+                        version: HeadVersion(version),
+                    }),
                 });
             }
             // 1. Fence and recover.
@@ -267,13 +270,15 @@ impl LogApi for MemoryLog {
                     through,
                     last_masking,
                 } => {
-                    let hot = matches!(current, Head::Hot { .. });
-                    if through < end || (hot && through > end) {
-                        return Err(if through < end {
-                            LogError::TailBeyondRoot { end }
-                        } else {
-                            LogError::RootBeyondTail { end }
-                        });
+                    if matches!(current, Head::Hot { .. }) {
+                        if through < end {
+                            return Err(LogError::TailBeyondRoot { end });
+                        }
+                        if through > end {
+                            return Err(LogError::RootBeyondTail { end });
+                        }
+                    } else if through <= end {
+                        return Err(LogError::StaleRoot { through: end });
                     }
                     Head::Cold {
                         root,
@@ -281,8 +286,16 @@ impl LogApi for MemoryLog {
                         last_masking: last_masking.max(masking).min(through),
                     }
                 }
-                Next::End { successor, lost } => Head::End {
+                Next::End {
+                    root: given,
+                    successor,
+                    lost,
+                } => Head::End {
                     end,
+                    root: given.or_else(|| match &current {
+                        Head::Cold { root, .. } => Some(root.clone()),
+                        _ => None,
+                    }),
                     successor,
                     lost,
                 },
@@ -360,6 +373,21 @@ impl LogApi for MemoryLog {
                 commit: end,
                 last_masking: state.last_masking(end),
             })
+        })
+    }
+
+    fn predecessor<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+    ) -> BoxFuture<'a, LogResult<Option<SegmentRef>>> {
+        Box::pin(async move {
+            self.scoped(segment.db())?;
+            let Predecessor::Segment { id, .. } = &segment.genesis.predecessor else {
+                return Ok(None);
+            };
+            let world = self.lock();
+            let state = world.segments.get(id).ok_or(LogError::NotFound)?;
+            Ok(Some(SegmentRef::new(state.genesis.clone())))
         })
     }
 

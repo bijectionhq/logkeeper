@@ -10,6 +10,7 @@ pub mod archive;
 pub mod journal;
 pub mod keeper;
 pub mod kwire;
+pub mod log;
 #[cfg(feature = "stream")]
 mod placement;
 #[cfg(feature = "stream")]

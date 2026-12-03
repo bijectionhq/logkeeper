@@ -1,0 +1,231 @@
+//! In-process keepers for tests and simulation: real [`Segments`] state
+//! machines behind a [`KeeperPort`], with scripted faults (a stopped keeper,
+//! a cut link, dropped beacons). Time is `tokio::time`, so tests can run on
+//! a paused clock.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use journal_contract::BoxFuture;
+use journal_contract::next::log::{
+    CellId, DbId, KeeperId, KeyDigest, Member, NodeId, PoolId, SegmentId,
+};
+use parking_lot::Mutex;
+
+use super::keeper::{Caller, Event, SegReply, SegRequest, SegState, Segments};
+use super::port::{KeeperPort, PortError};
+
+struct Keeper {
+    segments: Segments,
+    /// Every persisted event, replayed by [`MemoryKeepers::restart`].
+    wal: Vec<Event>,
+}
+
+#[derive(Default)]
+struct Faults {
+    down: HashSet<KeeperId>,
+    cut: HashSet<(KeyDigest, KeeperId)>,
+    drop_beacons: u32,
+}
+
+struct Inner {
+    keepers: HashMap<KeeperId, Mutex<Keeper>>,
+    members: Vec<Member>,
+    faults: Mutex<Faults>,
+    epoch: tokio::time::Instant,
+    quiet_ms: u64,
+}
+
+/// A set of in-process keepers, one per `(keeper, zone)` given.
+#[derive(Clone)]
+pub struct MemoryKeepers(Arc<Inner>);
+
+impl MemoryKeepers {
+    /// Keepers `1..=n` spread over zones `z0..z{zones-1}`, with writer
+    /// silence `quiet_ms`.
+    pub fn new(n: u128, zones: u128, quiet_ms: u64) -> Self {
+        let members: Vec<Member> = (1..=n)
+            .map(|k| Member {
+                keeper: KeeperId(k),
+                zone: format!("z{}", (k - 1) % zones),
+            })
+            .collect();
+        let keepers = members
+            .iter()
+            .map(|m| {
+                (
+                    m.keeper,
+                    Mutex::new(Keeper {
+                        segments: Segments::new(m.keeper, m.zone.clone(), quiet_ms, usize::MAX),
+                        wal: Vec::new(),
+                    }),
+                )
+            })
+            .collect();
+        Self(Arc::new(Inner {
+            keepers,
+            members,
+            faults: Mutex::default(),
+            epoch: tokio::time::Instant::now(),
+            quiet_ms,
+        }))
+    }
+
+    /// Every keeper with its zone.
+    pub fn members(&self) -> Vec<Member> {
+        self.0.members.clone()
+    }
+
+    pub fn quiet_ms(&self) -> u64 {
+        self.0.quiet_ms
+    }
+
+    /// A port acting as `key` (node `node`) inside `{cell, pool}`.
+    pub fn port(
+        &self,
+        key: KeyDigest,
+        node: NodeId,
+        cell: CellId,
+        pool: PoolId,
+    ) -> Arc<MemoryPort> {
+        Arc::new(MemoryPort {
+            keepers: self.clone(),
+            caller: Caller { key, cell, pool },
+            node,
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.0.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Stops a keeper: it answers nothing and keeps its state.
+    pub fn stop(&self, keeper: KeeperId) {
+        self.0.faults.lock().down.insert(keeper);
+    }
+
+    /// Restarts a stopped keeper from its persisted events: volatile state
+    /// (commit indexes, silence) starts afresh.
+    pub fn restart(&self, keeper: KeeperId) {
+        self.0.faults.lock().down.remove(&keeper);
+        let now = self.now_ms();
+        if let Some(cell) = self.0.keepers.get(&keeper) {
+            let mut k = cell.lock();
+            let mut segments = Segments::new(
+                keeper,
+                zone_of(&self.0.members, keeper),
+                self.0.quiet_ms,
+                usize::MAX,
+            );
+            for event in k.wal.clone() {
+                segments.replay(event, now);
+            }
+            k.segments = segments;
+        }
+    }
+
+    /// Cuts (or heals) the link between a caller key and a keeper.
+    pub fn cut(&self, key: KeyDigest, keeper: KeeperId, cut: bool) {
+        let mut faults = self.0.faults.lock();
+        if cut {
+            faults.cut.insert((key, keeper));
+        } else {
+            faults.cut.remove(&(key, keeper));
+        }
+    }
+
+    /// Drops the next `n` beacons on every link.
+    pub fn drop_beacons(&self, n: u32) {
+        self.0.faults.lock().drop_beacons = n;
+    }
+
+    /// One keeper's view of a segment.
+    pub fn state(&self, keeper: KeeperId, segment: SegmentId) -> Option<SegState> {
+        self.0.keepers.get(&keeper)?.lock().segments.state(segment)
+    }
+
+    /// Every `(keeper, segment, state)` held.
+    pub fn all(&self) -> Vec<(KeeperId, SegmentId, SegState)> {
+        let mut out = Vec::new();
+        for (keeper, cell) in &self.0.keepers {
+            for (segment, state) in cell.lock().segments.list() {
+                out.push((*keeper, segment, state));
+            }
+        }
+        out.sort_by_key(|(k, s, _)| (*k, *s));
+        out
+    }
+
+    /// The database a segment belongs to, from any member's genesis.
+    pub fn db_of(&self, segment: SegmentId) -> Option<DbId> {
+        self.0
+            .keepers
+            .values()
+            .find_map(|cell| cell.lock().segments.genesis_of(segment).map(|g| g.db.db))
+    }
+
+    /// Calls a keeper as `caller`, bypassing faults on the caller's side
+    /// only if the keeper is up and the link is not cut.
+    fn deliver(
+        &self,
+        caller: &Caller,
+        keeper: KeeperId,
+        request: SegRequest,
+    ) -> Result<SegReply, PortError> {
+        {
+            let mut faults = self.0.faults.lock();
+            if faults.down.contains(&keeper) || faults.cut.contains(&(caller.key, keeper)) {
+                return Err(PortError::Unreachable);
+            }
+            if matches!(request, SegRequest::Beacon { .. }) && faults.drop_beacons > 0 {
+                faults.drop_beacons -= 1;
+                return Err(PortError::Unreachable);
+            }
+        }
+        let cell = self.0.keepers.get(&keeper).ok_or(PortError::Unreachable)?;
+        let now = self.now_ms();
+        let mut k = cell.lock();
+        let (reply, events) = k.segments.step(caller, now, request);
+        k.wal.extend(events);
+        Ok(reply)
+    }
+}
+
+fn zone_of(members: &[Member], keeper: KeeperId) -> String {
+    members
+        .iter()
+        .find(|m| m.keeper == keeper)
+        .map(|m| m.zone.clone())
+        .unwrap_or_default()
+}
+
+/// One caller's port onto [`MemoryKeepers`].
+pub struct MemoryPort {
+    keepers: MemoryKeepers,
+    caller: Caller,
+    node: NodeId,
+}
+
+impl KeeperPort for MemoryPort {
+    fn key(&self) -> KeyDigest {
+        self.caller.key
+    }
+
+    fn node(&self) -> NodeId {
+        self.node
+    }
+
+    fn call(
+        &self,
+        keeper: KeeperId,
+        request: SegRequest,
+    ) -> BoxFuture<'_, Result<SegReply, PortError>> {
+        Box::pin(async move {
+            // One scheduling point each way, so concurrent callers interleave.
+            tokio::task::yield_now().await;
+            let reply = self.keepers.deliver(&self.caller, keeper, request);
+            tokio::task::yield_now().await;
+            reply
+        })
+    }
+}

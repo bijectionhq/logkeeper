@@ -40,6 +40,9 @@ pub async fn run<H: LogHarness>(harness: &H) {
     non_writer_fence_waits_for_silence(harness).await;
     outsiders_are_refused(harness).await;
     masking_survives_parking(harness).await;
+    cold_reroots_move_strictly_forward(harness).await;
+    a_pool_move_repairs_forward_from_end(harness).await;
+    predecessors_are_walkable(harness).await;
 }
 
 fn record(bytes: &'static [u8]) -> Record {
@@ -181,13 +184,14 @@ pub async fn seal_from_a_stale_version_conflicts<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::End {
+                root: None,
                 successor: None,
                 lost: false,
             },
         )
         .await
     {
-        Err(LogError::Conflict { version }) => assert_eq!(version, woke.version),
+        Err(LogError::Moved { current }) => assert_eq!(*current, woke),
         other => panic!("stale seal: {other:?}"),
     }
     // `Next::Hot` must name the sealer.
@@ -228,8 +232,8 @@ pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
     )
     .await;
     let (winner, winner_log, loser_log, loser_key) = match (&ra, &rb) {
-        (Ok(head), Err(LogError::Conflict { .. })) => (head.clone(), &a, &b, harness.key(2)),
-        (Err(LogError::Conflict { .. }), Ok(head)) => (head.clone(), &b, &a, harness.key(1)),
+        (Ok(head), Err(LogError::Moved { .. })) => (head.clone(), &a, &b, harness.key(2)),
+        (Err(LogError::Moved { .. }), Ok(head)) => (head.clone(), &b, &a, harness.key(1)),
         other => panic!("exactly one seal must win: {other:?}"),
     };
     assert_eq!(a.head(&db).await.unwrap(), Some(winner.clone()));
@@ -346,6 +350,7 @@ pub async fn end_is_terminal<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::End {
+                root: None,
                 successor: None,
                 lost: false,
             },
@@ -480,6 +485,185 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
         .await
         .unwrap();
     assert_eq!(hot(&woke).genesis.masking_base, Lsn(2));
+}
+
+/// S6, split: a cold re-root (a cold `Restored`) must move `through`
+/// strictly forward, and the next wake starts at `through + 1`.
+pub async fn cold_reroots_move_strictly_forward<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(200);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let woke = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    log.append(&hot(&woke), Lsn(1), vec![record(b"a"), record(b"b")])
+        .await
+        .unwrap();
+    let parked = log
+        .seal(
+            &db,
+            woke.version,
+            Next::Cold {
+                root: Bytes::from_static(b"r@2"),
+                through: Lsn(2),
+                last_masking: Lsn(0),
+            },
+        )
+        .await
+        .unwrap();
+    let reroot = |through| Next::Cold {
+        root: Bytes::from_static(b"restored"),
+        through: Lsn(through),
+        last_masking: Lsn(through),
+    };
+    for stale in [1, 2] {
+        assert_eq!(
+            log.seal(&db, parked.version, reroot(stale)).await,
+            Err(LogError::StaleRoot { through: Lsn(2) })
+        );
+    }
+    let restored = log.seal(&db, parked.version, reroot(3)).await.unwrap();
+    assert!(matches!(
+        restored.value,
+        Head::Cold {
+            through: Lsn(3),
+            last_masking: Lsn(3),
+            ..
+        }
+    ));
+    let woke = log
+        .seal(
+            &db,
+            restored.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let segment = hot(&woke);
+    assert_eq!(segment.genesis.base, Lsn(4));
+    assert_eq!(segment.genesis.masking_base, Lsn(3));
+    assert!(matches!(
+        segment.genesis.predecessor,
+        Predecessor::Root {
+            through: Lsn(3),
+            ..
+        }
+    ));
+}
+
+/// A pool move: `End{root, end}` in the old pool, then the new pool adopts
+/// `Cold{root, through: end}` create-only; a repeat finds `Exists`.
+pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(210);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let woke = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    log.append(&hot(&woke), Lsn(1), vec![record(b"a")])
+        .await
+        .unwrap();
+    let moved = log
+        .seal(
+            &db,
+            woke.version,
+            Next::End {
+                root: Some(Bytes::from_static(b"r@1")),
+                successor: None,
+                lost: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (root, end) = match moved.value {
+        Head::End {
+            root: Some(root),
+            end,
+            ..
+        } => (root, end),
+        other => panic!("expected End with a root, got {other:?}"),
+    };
+    assert_eq!(end, Lsn(1));
+    let target = harness.db(211);
+    let adopted = log.adopt(&target, root.clone(), end, Lsn(0)).await.unwrap();
+    assert!(matches!(
+        adopted.value,
+        Head::Cold {
+            through: Lsn(1),
+            ..
+        }
+    ));
+    assert_eq!(
+        log.adopt(&target, root, end, Lsn(0)).await,
+        Err(LogError::Exists)
+    );
+    // A cold drop records the current root.
+    let cold = log
+        .create(&harness.db(212), Bytes::from_static(b"keep"))
+        .await
+        .unwrap();
+    let dropped = log
+        .seal(
+            &harness.db(212),
+            cold.version,
+            Next::End {
+                root: None,
+                successor: None,
+                lost: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(dropped.value, Head::End { root: Some(ref r), .. } if r.as_ref() == b"keep"));
+}
+
+/// The head carries its segment's genesis; older segments are reached
+/// through `predecessor`.
+pub async fn predecessors_are_walkable<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(220);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let first = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let s1 = hot(&first);
+    assert_eq!(log.predecessor(&s1).await, Ok(None));
+    log.append(&s1, Lsn(1), vec![record(b"a")]).await.unwrap();
+    let second = log
+        .seal(
+            &db,
+            first.version,
+            Next::Hot {
+                writer: harness.key(1),
+            },
+        )
+        .await
+        .unwrap();
+    let s2 = hot(&second);
+    assert_eq!(log.predecessor(&s2).await, Ok(Some(s1)));
 }
 
 /// Polls two futures to completion together (no runtime dependency).

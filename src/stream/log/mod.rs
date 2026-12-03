@@ -1,0 +1,1430 @@
+//! `log` (IDEAL draft 4 §13 module 1): keepers, segments, fence, query,
+//! the head register and `seal` (`docs/endgame/SPEC-r4-authority.md` §2
+//! to §4). The contract types live in `journal_contract::next::log`.
+//!
+//! - [`keeper`]: the per-keeper segment state machine.
+//! - [`register`]: the head register on an object store (CAS by
+//!   conditional put).
+//! - [`port`]: how a [`Log`] reaches a keeper; [`memory`] provides
+//!   in-process keepers with scripted faults.
+//! - [`Log`]: one node's handle: `head`, `create`, `seal`, `append`,
+//!   `query`, `read`, `fence`, `trim`, plus [`Log::fresh`] (the fresh-read
+//!   loop of §4.1) and [`Log::reseal`] (the writer's self-seal, Q1(a)).
+//!
+//! **Safety needs no clock.** Silence (`q`), beacons and timeouts only
+//! decide how fast things happen.
+
+pub mod keeper;
+pub mod memory;
+pub mod port;
+pub mod register;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
+use journal_contract::BoxFuture;
+use journal_contract::next::log::{
+    CellId, DbRef, Head, HeadRecord, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi,
+    LogError, LogResult, Lsn, Member, Next, Page, PoolId, Predecessor, QUORUM, Query, Record,
+    SegmentGenesis, SegmentId, SegmentRef, Versioned, root_digest,
+};
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use keeper::{SegRefusal, SegReply, SegRequest, SegState};
+use port::{KeeperPort, PortError};
+use register::{Condition, RegisterError, RegisterStore, head_key};
+
+/// Most records one repair or read page carries.
+const PAGE: u32 = 1024;
+
+/// Timing of one [`Log`]. None of it decides safety.
+#[derive(Clone, Debug)]
+pub struct LogConfig {
+    /// `q`: writer silence before a non-writer fence. Must equal the
+    /// keepers' own `q`.
+    pub quiet: Duration,
+    /// `d_max`: the network delay bound assumed for liveness.
+    pub delay_bound: Duration,
+    /// An idle writer's beacon interval; at most `(q − d_max) / 2`, so one
+    /// lost beacon plus a delay never makes a live writer look silent.
+    pub beacon_interval: Duration,
+    /// β: a commit with no append after it within β is beaconed.
+    pub beacon_delay: Duration,
+    /// One keeper call.
+    pub call_timeout: Duration,
+    /// Retries of one call on a lane before the member counts as lost.
+    pub retries: u32,
+    /// How long [`Log::fresh`] keeps trying before `Unavailable`.
+    pub fresh_deadline: Duration,
+}
+
+impl LogConfig {
+    /// Defaults for `q`: beacons every `q/3`, `d_max = q/10`.
+    pub fn new(quiet: Duration) -> Self {
+        Self {
+            quiet,
+            delay_bound: quiet / 10,
+            beacon_interval: quiet / 3,
+            beacon_delay: Duration::from_millis(1),
+            call_timeout: Duration::from_secs(2),
+            retries: 3,
+            fresh_deadline: Duration::from_secs(5),
+        }
+    }
+
+    /// The beacon bound (Q9): `2 · interval + d_max ≤ q`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.beacon_interval.is_zero() {
+            return Err("beacon interval must be positive".into());
+        }
+        if self.beacon_interval * 2 + self.delay_bound > self.quiet {
+            return Err(format!(
+                "beacon interval {:?} exceeds (q - d_max)/2 for q = {:?}, d_max = {:?}",
+                self.beacon_interval, self.quiet, self.delay_bound
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The keepers a node may place segments on (phase 1: a configured set;
+/// phase 3 reads `keeper/<cell>/<zone>/` hints). A segment takes one keeper
+/// in each of three zones by rendezvous on its nonce.
+#[derive(Clone, Debug)]
+pub struct KeeperSet {
+    members: Vec<Member>,
+}
+
+fn score(nonce: u128, part: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(nonce.to_be_bytes());
+    hasher.update(part);
+    hasher.finalize().into()
+}
+
+impl KeeperSet {
+    pub fn new(members: Vec<Member>) -> Self {
+        Self { members }
+    }
+
+    /// Three members in three distinct zones, skipping `exclude`.
+    pub fn choose(&self, nonce: u128, exclude: &HashSet<KeeperId>) -> Option<Vec<Member>> {
+        let mut zones: HashMap<&str, Vec<&Member>> = HashMap::new();
+        for member in self.members.iter().filter(|m| !exclude.contains(&m.keeper)) {
+            zones.entry(member.zone.as_str()).or_default().push(member);
+        }
+        let mut ranked: Vec<(&str, &Member)> = zones
+            .into_iter()
+            .map(|(zone, candidates)| {
+                let best = candidates
+                    .into_iter()
+                    .max_by_key(|m| score(nonce, &m.keeper.0.to_be_bytes()))
+                    .expect("a zone has a candidate");
+                (zone, best)
+            })
+            .collect();
+        ranked.sort_by_key(|(zone, _)| std::cmp::Reverse(score(nonce, zone.as_bytes())));
+        (ranked.len() >= 3).then(|| ranked.into_iter().take(3).map(|(_, m)| m.clone()).collect())
+    }
+}
+
+/// What a fresh read may answer from (SPEC r4 §4.1).
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fresh {
+    /// Awake: answer at `query.target` once local state has applied it.
+    /// `query` came from an all-unfenced quorum after the read began and
+    /// shows `commit ≥ target`.
+    Hot {
+        head: Versioned<Head>,
+        segment: SegmentRef,
+        query: Query,
+    },
+    /// Parked (answer at `through` from the root) or ended.
+    Settled(Versioned<Head>),
+}
+
+type Job = (SegRequest, oneshot::Sender<Result<SegReply, PortError>>);
+
+struct WriterState {
+    /// The next position to append.
+    next: Lsn,
+    /// The highest position known committed.
+    commit: Lsn,
+    /// Set once the writer must stop using the segment and self-seal.
+    broken: Option<LogError>,
+    beaconed: Lsn,
+    last_activity: Instant,
+}
+
+/// One segment this process writes: installed by its own winning CAS.
+struct Writer {
+    segment: SegmentRef,
+    state: Mutex<WriterState>,
+    lanes: Vec<mpsc::UnboundedSender<Job>>,
+    notify: Notify,
+    stop: CancellationToken,
+    degraded: AtomicBool,
+}
+
+impl Writer {
+    fn mark(&self, error: LogError) {
+        let mut state = self.state.lock();
+        if state.broken.is_none() || error == LogError::Fenced {
+            state.broken = Some(error);
+        }
+    }
+
+    /// Queues `request` on every member's lane, in order.
+    fn send(&self, request: &SegRequest) -> Vec<oneshot::Receiver<Result<SegReply, PortError>>> {
+        self.lanes
+            .iter()
+            .map(|lane| {
+                let (tx, rx) = oneshot::channel();
+                let _ = lane.send((request.clone(), tx));
+                rx
+            })
+            .collect()
+    }
+}
+
+struct Inner {
+    port: Arc<dyn KeeperPort>,
+    registers: Arc<dyn RegisterStore>,
+    keepers: KeeperSet,
+    cell: CellId,
+    pool: PoolId,
+    config: LogConfig,
+    writers: Mutex<HashMap<SegmentId, Arc<Writer>>>,
+    /// Recorded ends of sealed segments this process learned.
+    ends: Mutex<HashMap<SegmentId, Lsn>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        for writer in self.writers.lock().values() {
+            writer.stop.cancel();
+        }
+    }
+}
+
+/// One node's handle on the log tier: keepers through `port`, heads
+/// through `registers`.
+#[derive(Clone)]
+pub struct Log {
+    inner: Arc<Inner>,
+}
+
+fn refusal_error(refusal: SegRefusal) -> LogError {
+    match refusal {
+        SegRefusal::Fenced => LogError::Fenced,
+        SegRefusal::NotWriter => LogError::NotWriter,
+        SegRefusal::NotSilent { remaining_ms } => LogError::NotSilent { remaining_ms },
+        SegRefusal::NotInScope => LogError::NotInScope,
+        SegRefusal::Gap { accepted } => LogError::Gap { accepted },
+        SegRefusal::Full => LogError::Full,
+        SegRefusal::NotFound => LogError::NotFound,
+        SegRefusal::FormatUnsupported => LogError::FormatUnsupported,
+        SegRefusal::Trimmed { floor } => LogError::Trimmed { floor },
+        SegRefusal::NotMember
+        | SegRefusal::Malformed
+        | SegRefusal::Conflict { .. }
+        | SegRefusal::NotFenced => LogError::Unavailable,
+    }
+}
+
+fn register_error(error: RegisterError) -> LogError {
+    match error {
+        RegisterError::Busy => LogError::Busy,
+        RegisterError::Lost | RegisterError::Ambiguous | RegisterError::Failed(_) => {
+            LogError::Unavailable
+        }
+    }
+}
+
+fn random_nonce() -> u128 {
+    uuid::Uuid::new_v4().as_u128()
+}
+
+/// Combines one quorum of query answers (SPEC r4 §2.5).
+fn combine(states: &[SegState], fenced: bool) -> Query {
+    let target = states.iter().map(|s| s.accepted).max().unwrap_or(Lsn(0));
+    let held = states.iter().map(|s| s.accepted).min().unwrap_or(Lsn(0));
+    let seen = states.iter().map(|s| s.commit).max().unwrap_or(Lsn(0));
+    let masking = states
+        .iter()
+        .map(|s| s.last_masking)
+        .max()
+        .unwrap_or(Lsn(0));
+    Query {
+        fenced,
+        target,
+        commit: held.max(seen).min(target),
+        last_masking: masking.min(target),
+    }
+}
+
+impl Log {
+    /// A handle for the node behind `port`, in `{cell, pool}`.
+    pub fn new(
+        port: Arc<dyn KeeperPort>,
+        registers: Arc<dyn RegisterStore>,
+        keepers: KeeperSet,
+        cell: CellId,
+        pool: PoolId,
+        config: LogConfig,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                port,
+                registers,
+                keepers,
+                cell,
+                pool,
+                config,
+                writers: Mutex::default(),
+                ends: Mutex::default(),
+            }),
+        })
+    }
+
+    /// This node's key digest.
+    pub fn key(&self) -> KeyDigest {
+        self.inner.port.key()
+    }
+
+    pub fn config(&self) -> &LogConfig {
+        &self.inner.config
+    }
+
+    fn scoped(&self, db: &DbRef) -> LogResult<()> {
+        if db.cell == self.inner.cell && db.pool == self.inner.pool {
+            Ok(())
+        } else {
+            Err(LogError::NotInScope)
+        }
+    }
+
+    async fn call(&self, keeper: KeeperId, request: SegRequest) -> Result<SegReply, PortError> {
+        match tokio::time::timeout(
+            self.inner.config.call_timeout,
+            self.inner.port.call(keeper, request),
+        )
+        .await
+        {
+            Ok(reply) => reply,
+            Err(_) => Err(PortError::TimedOut),
+        }
+    }
+
+    // ---- the head register ------------------------------------------
+
+    async fn read_head(&self, db: &DbRef) -> LogResult<Option<(HeadRecord, register::Tag)>> {
+        let key = head_key(db);
+        let Some((bytes, tag)) = self
+            .inner
+            .registers
+            .get(&key)
+            .await
+            .map_err(register_error)?
+        else {
+            return Ok(None);
+        };
+        let record = HeadRecord::decode(&bytes).ok_or(LogError::FormatUnsupported)?;
+        if &record.db != db {
+            return Err(LogError::Corrupted);
+        }
+        Ok(Some((record, tag)))
+    }
+
+    /// The head, by a strongly consistent read. A cached `Cold` must never
+    /// serve a fresh read; this never caches.
+    pub async fn head(&self, db: &DbRef) -> LogResult<Option<Versioned<Head>>> {
+        self.scoped(db)?;
+        Ok(self.read_head(db).await?.map(|(record, _)| Versioned {
+            value: record.head,
+            version: record.version,
+        }))
+    }
+
+    /// Writes `record` with `condition`; settles an ambiguous put by
+    /// re-reading the nonce. `Ok(true)` won, `Ok(false)` lost.
+    async fn put_head(&self, record: &HeadRecord, condition: Condition) -> LogResult<bool> {
+        let key = head_key(&record.db);
+        match self
+            .inner
+            .registers
+            .put(&key, Bytes::from(record.bytes()), condition)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(RegisterError::Lost) => Ok(false),
+            Err(RegisterError::Ambiguous) => {
+                for _ in 0..4 {
+                    match self.read_head(&record.db).await {
+                        Ok(Some((current, _))) => {
+                            return if current.nonce == record.nonce {
+                                Ok(true)
+                            } else if current.version >= record.version {
+                                Ok(false)
+                            } else {
+                                // Unchanged: the put has not landed (yet).
+                                Err(LogError::Unavailable)
+                            };
+                        }
+                        Ok(None) => return Err(LogError::Unavailable),
+                        Err(LogError::Busy) => tokio::time::sleep(Duration::from_millis(20)).await,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(LogError::Unavailable)
+            }
+            Err(error) => Err(register_error(error)),
+        }
+    }
+
+    /// Creates `head = Cold{root, through: 0}` create-only.
+    pub async fn create(&self, db: &DbRef, root: Bytes) -> LogResult<Versioned<Head>> {
+        self.adopt(db, root, Lsn(0), Lsn(0)).await
+    }
+
+    /// Creates `head = Cold{root, through, last_masking}` create-only: a pool
+    /// move's successor rebuilt from the old pool's `End{root, end}`, or a
+    /// fork's `ForkRoot` (which carries the `ForkBasis` and its cap).
+    pub async fn adopt(
+        &self,
+        db: &DbRef,
+        root: Bytes,
+        through: Lsn,
+        last_masking: Lsn,
+    ) -> LogResult<Versioned<Head>> {
+        self.scoped(db)?;
+        let record = HeadRecord {
+            db: db.clone(),
+            version: HeadVersion(1),
+            nonce: random_nonce(),
+            head: Head::Cold {
+                root,
+                through,
+                last_masking: last_masking.min(through),
+            },
+        };
+        if self.put_head(&record, Condition::Absent).await? {
+            Ok(Versioned {
+                value: record.head,
+                version: record.version,
+            })
+        } else {
+            Err(LogError::Exists)
+        }
+    }
+
+    // ---- seal ---------------------------------------------------------
+
+    /// The only authority act (SPEC r4 §3.2): fence and recover the head's
+    /// segment, prepare `next`, CAS the head from `expected`.
+    pub async fn seal(
+        &self,
+        db: &DbRef,
+        expected: HeadVersion,
+        next: Next,
+    ) -> LogResult<Versioned<Head>> {
+        self.scoped(db)?;
+        // S0: a strongly consistent read; the CAS is conditioned on it.
+        let (current, tag) = self.read_head(db).await?.ok_or(LogError::NotFound)?;
+        if current.version != expected {
+            return Err(LogError::Moved {
+                current: Box::new(Versioned {
+                    value: current.head,
+                    version: current.version,
+                }),
+            });
+        }
+        if let Next::Hot { writer } = &next
+            && *writer != self.key()
+        {
+            return Err(LogError::NotWriter);
+        }
+        // S1 to S4: fence and recover.
+        let declared_loss = matches!(next, Next::End { lost: true, .. });
+        let mut recovered = true;
+        let (end, masking, predecessor, hot) = match &current.head {
+            Head::End { .. } => return Err(LogError::Ended),
+            Head::Cold {
+                root,
+                through,
+                last_masking,
+            } => (
+                *through,
+                *last_masking,
+                Predecessor::Root {
+                    digest: root_digest(root),
+                    through: *through,
+                },
+                None,
+            ),
+            Head::Hot { segment, .. } => {
+                if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
+                    writer.mark(LogError::Fenced);
+                }
+                match self.fence_recover(segment).await {
+                    Ok((end, masking)) => (
+                        end,
+                        masking,
+                        Predecessor::Segment {
+                            id: segment.id,
+                            end,
+                            members: segment.genesis.members.clone(),
+                        },
+                        Some(segment.clone()),
+                    ),
+                    // The declared exception to S2: no quorum fence.
+                    Err(LogError::Unavailable) if declared_loss => {
+                        recovered = false;
+                        (
+                            segment.genesis.floor(),
+                            segment.genesis.masking_base,
+                            Predecessor::Empty,
+                            Some(segment.clone()),
+                        )
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        // S5 to S7: prepare.
+        let mut prepared = None;
+        let value = match next {
+            Next::Hot { writer } => {
+                let segment = self.prepare(db, end, predecessor, masking).await?;
+                prepared = Some(segment.clone());
+                Head::Hot { segment, writer }
+            }
+            Next::Cold {
+                root,
+                through,
+                last_masking,
+            } => {
+                // S6, split: exact from Hot; strictly forward from Cold.
+                if hot.is_some() {
+                    if through < end {
+                        return Err(LogError::TailBeyondRoot { end });
+                    }
+                    if through > end {
+                        return Err(LogError::RootBeyondTail { end });
+                    }
+                } else if through <= end {
+                    return Err(LogError::StaleRoot { through: end });
+                }
+                Head::Cold {
+                    root,
+                    through,
+                    last_masking: last_masking.max(masking).min(through),
+                }
+            }
+            Next::End {
+                root: given,
+                successor,
+                lost,
+            } => Head::End {
+                end,
+                root: given.or_else(|| match &current.head {
+                    Head::Cold { root, .. } => Some(root.clone()),
+                    _ => None,
+                }),
+                successor,
+                lost,
+            },
+        };
+        // S8: the decision.
+        let record = HeadRecord {
+            db: db.clone(),
+            version: HeadVersion(current.version.0 + 1),
+            nonce: random_nonce(),
+            head: value,
+        };
+        let won = match self.put_head(&record, Condition::Matches(tag)).await {
+            Ok(won) => won,
+            Err(error) => {
+                if let Some(segment) = &prepared {
+                    self.abandon(segment).await;
+                }
+                return Err(error);
+            }
+        };
+        if !won {
+            if let Some(segment) = &prepared {
+                self.abandon(segment).await;
+            }
+            let now = match self.read_head(db).await {
+                Ok(Some((record, _))) => record,
+                _ => current,
+            };
+            return Err(LogError::Moved {
+                current: Box::new(Versioned {
+                    value: now.head,
+                    version: now.version,
+                }),
+            });
+        }
+        if let Some(old) = hot {
+            if recovered {
+                self.inner.ends.lock().insert(old.id, end);
+            }
+            if let Some(writer) = self.inner.writers.lock().remove(&old.id) {
+                writer.stop.cancel();
+            }
+        }
+        if let Head::Hot { segment, .. } = &record.head {
+            self.install(segment.clone());
+        }
+        Ok(Versioned {
+            value: record.head,
+            version: record.version,
+        })
+    }
+
+    /// Q1(a): the writer's self-seal. If the head names a segment of this
+    /// key, seal it onto fresh members with this node as writer.
+    pub async fn reseal(&self, db: &DbRef) -> LogResult<Versioned<Head>> {
+        let head = self.head(db).await?.ok_or(LogError::NotFound)?;
+        match &head.value {
+            Head::Hot { writer, .. } if *writer == self.key() => {
+                self.seal(db, head.version, Next::Hot { writer: self.key() })
+                    .await
+            }
+            _ => Err(LogError::NotWriter),
+        }
+    }
+
+    /// Whether the writer must self-seal its segment: a member fenced it or
+    /// was lost.
+    pub fn needs_reseal(&self, segment: SegmentId) -> bool {
+        self.inner
+            .writers
+            .lock()
+            .get(&segment)
+            .is_some_and(|w| w.state.lock().broken.is_some() || w.degraded.load(Ordering::Relaxed))
+    }
+
+    /// A loser fences its own prepared segment: hygiene, never safety (its
+    /// segment is empty by the writer rule).
+    async fn abandon(&self, segment: &SegmentRef) {
+        let calls = segment.genesis.members.iter().map(|m| {
+            self.call(
+                m.keeper,
+                SegRequest::Fence {
+                    segment: segment.id,
+                },
+            )
+        });
+        futures::future::join_all(calls).await;
+    }
+
+    /// Creates a genesis at three members, re-choosing a member that fails.
+    async fn prepare(
+        &self,
+        db: &DbRef,
+        end: Lsn,
+        predecessor: Predecessor,
+        masking: Lsn,
+    ) -> LogResult<SegmentRef> {
+        let mut exclude = HashSet::new();
+        let mut last_error = LogError::Unavailable;
+        for attempt in 0..3 {
+            let nonce = random_nonce();
+            let members = self
+                .inner
+                .keepers
+                .choose(nonce, &exclude)
+                .ok_or(LogError::Unavailable)?;
+            let genesis = SegmentGenesis {
+                format: LOG_FORMAT,
+                db: db.clone(),
+                writer: self.key(),
+                writer_node: self.inner.port.node(),
+                base: Lsn(end.0 + 1),
+                predecessor: predecessor.clone(),
+                members: members.clone(),
+                masking_base: masking,
+                nonce,
+            };
+            let replies = futures::future::join_all(members.iter().map(|m| {
+                self.call(
+                    m.keeper,
+                    SegRequest::Genesis {
+                        genesis: genesis.clone(),
+                    },
+                )
+            }))
+            .await;
+            let mut created = 0;
+            for (member, reply) in members.iter().zip(replies) {
+                match reply {
+                    Ok(SegReply::Created) => created += 1,
+                    Ok(SegReply::Refused(SegRefusal::NotInScope)) => {
+                        return Err(LogError::NotInScope);
+                    }
+                    Ok(SegReply::Refused(refusal)) => {
+                        last_error = refusal_error(refusal);
+                        exclude.insert(member.keeper);
+                    }
+                    _ => {
+                        exclude.insert(member.keeper);
+                    }
+                }
+            }
+            if created == members.len() || (attempt == 2 && created >= QUORUM) {
+                return Ok(SegmentRef::new(genesis));
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Starts writing `segment`: one ordered lane per member and a beacon
+    /// task. Only after this process saw its own CAS succeed.
+    fn install(&self, segment: SegmentRef) {
+        let stop = CancellationToken::new();
+        let lanes = segment
+            .genesis
+            .members
+            .iter()
+            .map(|member| {
+                let (tx, rx) = mpsc::unbounded_channel::<Job>();
+                tokio::spawn(lane(
+                    self.inner.port.clone(),
+                    self.inner.config.clone(),
+                    member.keeper,
+                    rx,
+                    stop.clone(),
+                ));
+                tx
+            })
+            .collect();
+        let floor = segment.genesis.floor();
+        let writer = Arc::new(Writer {
+            segment: segment.clone(),
+            state: Mutex::new(WriterState {
+                next: segment.genesis.base,
+                commit: floor,
+                broken: None,
+                beaconed: floor,
+                last_activity: Instant::now(),
+            }),
+            lanes,
+            notify: Notify::new(),
+            stop,
+            degraded: AtomicBool::new(false),
+        });
+        tokio::spawn(beacons(writer.clone(), self.inner.config.clone()));
+        self.inner.writers.lock().insert(segment.id, writer);
+    }
+
+    // ---- fence --------------------------------------------------------
+
+    /// Fence at a quorum, recover `E` and the history's `last_masking` at
+    /// `E`, and re-replicate `(base .. E]` to a quorum (SPEC r4 §2.4). A
+    /// fence that reaches only a minority refuses and decides nothing.
+    async fn fence_recover(&self, segment: &SegmentRef) -> LogResult<(Lsn, Lsn)> {
+        let members = &segment.genesis.members;
+        let replies = futures::future::join_all(members.iter().map(|m| {
+            self.call(
+                m.keeper,
+                SegRequest::Fence {
+                    segment: segment.id,
+                },
+            )
+        }))
+        .await;
+        let mut fenced: Vec<(KeeperId, SegState)> = Vec::new();
+        let mut silent = None;
+        let mut out_of_scope = 0;
+        let mut reached = 0;
+        for (member, reply) in members.iter().zip(replies) {
+            reached += usize::from(reply.is_ok());
+            match reply {
+                Ok(SegReply::Fenced(state)) => fenced.push((member.keeper, state)),
+                Ok(SegReply::Refused(SegRefusal::NotSilent { remaining_ms })) => {
+                    silent = Some(silent.unwrap_or(0).max(remaining_ms));
+                }
+                Ok(SegReply::Refused(SegRefusal::NotInScope)) => out_of_scope += 1,
+                _ => {}
+            }
+        }
+        if fenced.len() < QUORUM {
+            // A minority: refuse and decide nothing, whatever it said.
+            return Err(if reached < QUORUM {
+                LogError::Unavailable
+            } else if out_of_scope >= QUORUM {
+                LogError::NotInScope
+            } else if let Some(remaining_ms) = silent {
+                LogError::NotSilent { remaining_ms }
+            } else {
+                LogError::Unavailable
+            });
+        }
+        let end = fenced
+            .iter()
+            .map(|(_, s)| s.accepted)
+            .max()
+            .unwrap_or(segment.genesis.floor());
+        let masking = fenced
+            .iter()
+            .map(|(_, s)| s.last_masking)
+            .max()
+            .unwrap_or(segment.genesis.masking_base)
+            .min(end);
+        let source = fenced
+            .iter()
+            .find(|(_, s)| s.accepted == end)
+            .map(|(k, _)| *k)
+            .expect("the max is held by some responder");
+        let mut holding = fenced.iter().filter(|(_, s)| s.accepted == end).count();
+        for (keeper, state) in fenced.iter().filter(|(_, s)| s.accepted < end) {
+            if holding >= QUORUM {
+                break;
+            }
+            if self
+                .repair(segment.id, source, *keeper, state.accepted, end)
+                .await
+            {
+                holding += 1;
+            }
+        }
+        // The third member, if the quorum still lacks the tail.
+        if holding < QUORUM
+            && let Some(third) = members
+                .iter()
+                .find(|m| !fenced.iter().any(|(k, _)| *k == m.keeper))
+            && let Ok(SegReply::Fenced(state)) = self
+                .call(
+                    third.keeper,
+                    SegRequest::Fence {
+                        segment: segment.id,
+                    },
+                )
+                .await
+            && (state.accepted >= end
+                || self
+                    .repair(segment.id, source, third.keeper, state.accepted, end)
+                    .await)
+        {
+            holding += 1;
+        }
+        if holding < QUORUM {
+            return Err(LogError::Unavailable);
+        }
+        Ok((end, masking))
+    }
+
+    /// Copies `(from_accepted, end]` from `source` to the fenced `target`.
+    async fn repair(
+        &self,
+        segment: SegmentId,
+        source: KeeperId,
+        target: KeeperId,
+        mut have: Lsn,
+        end: Lsn,
+    ) -> bool {
+        while have < end {
+            let want = u32::try_from((end.0 - have.0).min(u64::from(PAGE))).unwrap_or(PAGE);
+            let records = match self
+                .call(
+                    source,
+                    SegRequest::Read {
+                        segment,
+                        from: Lsn(have.0 + 1),
+                        max: want,
+                    },
+                )
+                .await
+            {
+                Ok(SegReply::Records { records, .. }) if !records.is_empty() => records,
+                _ => return false,
+            };
+            if records[0].0 != Lsn(have.0 + 1) {
+                return false;
+            }
+            let records: Vec<Record> = records
+                .into_iter()
+                .take_while(|(at, _)| *at <= end)
+                .map(|(_, r)| r)
+                .collect();
+            match self
+                .call(
+                    target,
+                    SegRequest::Repair {
+                        segment,
+                        at: Lsn(have.0 + 1),
+                        records,
+                    },
+                )
+                .await
+            {
+                Ok(SegReply::State(state)) if state.accepted > have => {
+                    have = state.accepted.min(end)
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Fence `segment` and recover its end (for hygiene timers and tests;
+    /// a seal fences by itself).
+    pub async fn fence(&self, segment: &SegmentRef) -> LogResult<Lsn> {
+        self.scoped(segment.db())?;
+        if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
+            writer.mark(LogError::Fenced);
+        }
+        Ok(self.fence_recover(segment).await?.0)
+    }
+
+    // ---- append -------------------------------------------------------
+
+    /// Appends a batch at `at` (the next position). Only a segment this
+    /// process installed by its own CAS. Returns the last position once a
+    /// quorum accepted it. After a member refused `Fenced` or was lost, the
+    /// next append refuses and the writer self-seals ([`Log::reseal`]).
+    pub async fn append(
+        &self,
+        segment: &SegmentRef,
+        at: Lsn,
+        records: Vec<Record>,
+    ) -> LogResult<Lsn> {
+        let writer = self
+            .inner
+            .writers
+            .lock()
+            .get(&segment.id)
+            .cloned()
+            .ok_or(LogError::NotWriter)?;
+        if records.len() > journal_contract::MAX_APPEND_RECORDS {
+            return Err(LogError::TooLarge {
+                max: journal_contract::MAX_APPEND_RECORDS,
+            });
+        }
+        let (last, receivers) = {
+            let mut state = writer.state.lock();
+            if let Some(error) = &state.broken {
+                return Err(error.clone());
+            }
+            if writer.degraded.load(Ordering::Relaxed) {
+                return Err(LogError::Unavailable);
+            }
+            if at != state.next {
+                return Err(LogError::Gap {
+                    accepted: Lsn(state.next.0 - 1),
+                });
+            }
+            if records.is_empty() {
+                return Ok(Lsn(at.0 - 1));
+            }
+            let last = Lsn(at.0 + records.len() as u64 - 1);
+            state.next = Lsn(last.0 + 1);
+            state.last_activity = Instant::now();
+            let request = SegRequest::Append {
+                segment: segment.id,
+                at,
+                records,
+                commit: state.commit,
+            };
+            (last, writer.send(&request))
+        };
+        let mut pending: FuturesUnordered<_> = receivers.into_iter().collect();
+        let mut accepted = 0;
+        let mut fenced = false;
+        while let Some(reply) = pending.next().await {
+            match reply {
+                Ok(Ok(SegReply::Accepted { accepted: held })) if held >= last => accepted += 1,
+                Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => fenced = true,
+                _ => writer.degraded.store(true, Ordering::Relaxed),
+            }
+            if accepted >= QUORUM {
+                break;
+            }
+        }
+        if !pending.is_empty() {
+            let rest = Arc::downgrade(&writer);
+            tokio::spawn(async move {
+                while let Some(reply) = pending.next().await {
+                    let Some(writer) = rest.upgrade() else { return };
+                    match reply {
+                        Ok(Ok(SegReply::Accepted { .. })) => {}
+                        Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => {
+                            writer.mark(LogError::Fenced)
+                        }
+                        _ => writer.degraded.store(true, Ordering::Relaxed),
+                    }
+                }
+            });
+        }
+        if fenced {
+            writer.mark(LogError::Fenced);
+        }
+        if accepted >= QUORUM {
+            let mut state = writer.state.lock();
+            state.commit = state.commit.max(last);
+            drop(state);
+            writer.notify.notify_one();
+            Ok(last)
+        } else {
+            let error = if fenced {
+                LogError::Fenced
+            } else {
+                LogError::Unavailable
+            };
+            writer.mark(error.clone());
+            Err(error)
+        }
+    }
+
+    // ---- query and reads ----------------------------------------------
+
+    /// One fresh-read query (SPEC r4 §2.5, Q1(b)): asks all three members
+    /// and answers from an all-unfenced quorum if one answers; otherwise,
+    /// once every member has answered or failed, from all responders with
+    /// `fenced` if any is.
+    pub async fn query(&self, segment: &SegmentRef) -> LogResult<Query> {
+        self.scoped(segment.db())?;
+        let mut pending: FuturesUnordered<_> = segment
+            .genesis
+            .members
+            .iter()
+            .map(|m| {
+                self.call(
+                    m.keeper,
+                    SegRequest::Query {
+                        segment: segment.id,
+                    },
+                )
+            })
+            .collect();
+        let mut states = Vec::new();
+        let (mut not_found, mut out_of_scope) = (0, 0);
+        while let Some(reply) = pending.next().await {
+            match reply {
+                Ok(SegReply::State(state)) | Ok(SegReply::Fenced(state)) => states.push(state),
+                Ok(SegReply::Refused(SegRefusal::NotFound)) => not_found += 1,
+                Ok(SegReply::Refused(SegRefusal::NotInScope)) => out_of_scope += 1,
+                _ => {}
+            }
+            let unfenced: Vec<SegState> = states.iter().copied().filter(|s| !s.fenced).collect();
+            if unfenced.len() >= QUORUM {
+                return Ok(combine(&unfenced, false));
+            }
+        }
+        if states.len() >= QUORUM {
+            return Ok(combine(&states, true));
+        }
+        Err(if out_of_scope >= QUORUM {
+            LogError::NotInScope
+        } else if not_found >= QUORUM {
+            LogError::NotFound
+        } else {
+            LogError::Unavailable
+        })
+    }
+
+    /// The fresh-read loop (SPEC r4 §4.1): re-read the head (never a cached
+    /// `Cold`), query its segment, re-read on `fenced`, re-query until one
+    /// query from an all-unfenced quorum shows `commit ≥ target`. The
+    /// caller then applies records up to `target` and answers there.
+    pub async fn fresh(&self, db: &DbRef) -> LogResult<Fresh> {
+        let deadline = Instant::now() + self.inner.config.fresh_deadline;
+        let mut pause = Duration::from_millis(1);
+        loop {
+            let head = self.head(db).await?.ok_or(LogError::NotFound)?;
+            let segment = match &head.value {
+                Head::Hot { segment, .. } => segment.clone(),
+                _ => return Ok(Fresh::Settled(head)),
+            };
+            loop {
+                match self.query(&segment).await {
+                    Ok(query) if query.fenced => break,
+                    Ok(query) if query.committed() => {
+                        return Ok(Fresh::Hot {
+                            head,
+                            segment,
+                            query,
+                        });
+                    }
+                    Ok(_) | Err(LogError::Unavailable) => {}
+                    // Dropped after a seal: the head has moved on.
+                    Err(LogError::NotFound) => break,
+                    Err(error) => return Err(error),
+                }
+                if Instant::now() >= deadline {
+                    return Err(LogError::Unavailable);
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(
+                    self.inner
+                        .config
+                        .beacon_interval
+                        .max(Duration::from_millis(1)),
+                );
+            }
+            if Instant::now() >= deadline {
+                return Err(LogError::Unavailable);
+            }
+        }
+    }
+
+    /// A segment's genesis as its members hold it (a convenience for walking
+    /// older predecessors: the head's own genesis is in `Head::Hot.segment`,
+    /// so a failover costs one GET). Checked against the segment id.
+    pub async fn genesis(&self, segment: SegmentId, members: &[Member]) -> LogResult<SegmentRef> {
+        let replies = futures::future::join_all(
+            members
+                .iter()
+                .map(|m| self.call(m.keeper, SegRequest::Describe { segment })),
+        )
+        .await;
+        // The id commits to every field, so any one copy that digests to
+        // it is the genesis.
+        replies
+            .into_iter()
+            .find_map(|reply| match reply {
+                Ok(SegReply::Described { genesis }) if genesis.id() == segment => {
+                    Some(SegmentRef::new(genesis))
+                }
+                _ => None,
+            })
+            .ok_or(LogError::NotFound)
+    }
+
+    /// The segment `segment` continues, or `None` after a root.
+    pub async fn predecessor(&self, segment: &SegmentRef) -> LogResult<Option<SegmentRef>> {
+        self.scoped(segment.db())?;
+        match &segment.genesis.predecessor {
+            Predecessor::Segment { id, members, end } => {
+                self.inner.ends.lock().insert(*id, *end);
+                Ok(Some(self.genesis(*id, members).await?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The recorded end of a sealed segment, by walking back from the head
+    /// through predecessors (each genesis names its predecessor's end and
+    /// members).
+    async fn recorded_end(&self, segment: &SegmentRef) -> LogResult<Option<Lsn>> {
+        if let Some(end) = self.inner.ends.lock().get(&segment.id) {
+            return Ok(Some(*end));
+        }
+        let Some(head) = self.head(segment.db()).await? else {
+            return Ok(None);
+        };
+        let mut cursor = match head.value {
+            Head::Hot { segment: tail, .. } => tail.genesis,
+            _ => return Ok(None),
+        };
+        for _ in 0..64 {
+            let (id, end, members) = match &cursor.predecessor {
+                Predecessor::Segment { id, end, members } => (*id, *end, members.clone()),
+                _ => return Ok(None),
+            };
+            self.inner.ends.lock().insert(id, end);
+            if id == segment.id {
+                return Ok(Some(end));
+            }
+            let mut next = None;
+            for member in &members {
+                if let Ok(SegReply::Described { genesis }) = self
+                    .call(member.keeper, SegRequest::Describe { segment: id })
+                    .await
+                    && genesis.id() == id
+                {
+                    next = Some(genesis);
+                    break;
+                }
+            }
+            match next {
+                Some(genesis) => cursor = genesis,
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Committed records of `segment` from `from`, at most `max`. Capped at
+    /// the recorded end once the segment is sealed, and otherwise at a
+    /// commit position this read confirmed.
+    pub async fn read(&self, segment: &SegmentRef, from: Lsn, max: usize) -> LogResult<Page> {
+        self.scoped(segment.db())?;
+        let (committed, sealed) = match self.recorded_end(segment).await? {
+            Some(end) => (end, true),
+            None => {
+                let query = self.query(segment).await?;
+                if query.fenced {
+                    // Fenced but not (yet) named by a successor: only what a
+                    // quorum holds is certain, and the recorded end may be
+                    // lower if no successor ever names this fence.
+                    match self.recorded_end(segment).await? {
+                        Some(end) => (end, true),
+                        None => return Err(LogError::Fenced),
+                    }
+                } else {
+                    (query.commit, false)
+                }
+            }
+        };
+        let from = from.max(segment.genesis.base);
+        if from > committed || max == 0 {
+            return Ok(Page {
+                records: Vec::new(),
+                committed,
+                sealed,
+            });
+        }
+        let want = (committed.0 - from.0 + 1).min(max as u64);
+        let mut best: Vec<(Lsn, Record)> = Vec::new();
+        let mut trimmed = None;
+        for member in &segment.genesis.members {
+            match self
+                .call(
+                    member.keeper,
+                    SegRequest::Read {
+                        segment: segment.id,
+                        from,
+                        max: u32::try_from(want).unwrap_or(u32::MAX),
+                    },
+                )
+                .await
+            {
+                Ok(SegReply::Records { records, .. })
+                    if records.first().map(|(at, _)| *at) == Some(from) =>
+                {
+                    let records: Vec<(Lsn, Record)> = records
+                        .into_iter()
+                        .take_while(|(at, _)| *at <= committed)
+                        .collect();
+                    if records.len() > best.len() {
+                        best = records;
+                    }
+                    if best.len() as u64 == want {
+                        break;
+                    }
+                }
+                Ok(SegReply::Refused(SegRefusal::Trimmed { floor })) => trimmed = Some(floor),
+                _ => {}
+            }
+        }
+        if best.is_empty() {
+            return Err(match trimmed {
+                Some(floor) => LogError::Trimmed { floor },
+                None => LogError::Unavailable,
+            });
+        }
+        Ok(Page {
+            records: best,
+            committed,
+            sealed,
+        })
+    }
+
+    /// Writer only: keepers may forget records at or below `through`.
+    pub async fn trim(&self, segment: &SegmentRef, through: Lsn) -> LogResult<()> {
+        if segment.genesis.writer != self.key() {
+            return Err(LogError::NotWriter);
+        }
+        let replies = futures::future::join_all(segment.genesis.members.iter().map(|m| {
+            self.call(
+                m.keeper,
+                SegRequest::Trim {
+                    segment: segment.id,
+                    through,
+                },
+            )
+        }))
+        .await;
+        if replies.iter().any(|r| matches!(r, Ok(SegReply::State(_)))) {
+            Ok(())
+        } else {
+            Err(LogError::Unavailable)
+        }
+    }
+
+    /// Drops a fenced segment that no head names, keeping tombstones
+    /// (hygiene, SPEC r4 §2.7).
+    pub async fn drop_segment(&self, segment: &SegmentRef) -> LogResult<()> {
+        self.scoped(segment.db())?;
+        futures::future::join_all(segment.genesis.members.iter().map(|m| {
+            self.call(
+                m.keeper,
+                SegRequest::Drop {
+                    segment: segment.id,
+                },
+            )
+        }))
+        .await;
+        Ok(())
+    }
+}
+
+/// One member's ordered lane: requests reach the keeper in the order the
+/// writer issued them, so a member that accepted position `p` accepted
+/// every position before it.
+async fn lane(
+    port: Arc<dyn KeeperPort>,
+    config: LogConfig,
+    keeper: KeeperId,
+    mut jobs: mpsc::UnboundedReceiver<Job>,
+    stop: CancellationToken,
+) {
+    loop {
+        let (request, reply) = tokio::select! {
+            _ = stop.cancelled() => return,
+            job = jobs.recv() => match job { Some(job) => job, None => return },
+        };
+        let mut outcome = Err(PortError::Unreachable);
+        for attempt in 0..=config.retries {
+            outcome =
+                match tokio::time::timeout(config.call_timeout, port.call(keeper, request.clone()))
+                    .await
+                {
+                    Ok(reply) => reply,
+                    Err(_) => Err(PortError::TimedOut),
+                };
+            match &outcome {
+                Ok(_) => break,
+                // A dropped beacon is not retried: the next one follows.
+                Err(_) if matches!(request, SegRequest::Beacon { .. }) => break,
+                Err(_) if attempt < config.retries => {
+                    tokio::time::sleep(Duration::from_millis(5 << attempt)).await;
+                }
+                Err(_) => {}
+            }
+        }
+        let _ = reply.send(outcome);
+    }
+}
+
+/// Commit beacons (SPEC r4 §2.3, Q9): within β of a commit nothing else
+/// carried, and every `beacon_interval` while idle.
+async fn beacons(writer: Arc<Writer>, config: LogConfig) {
+    loop {
+        let idle_at = writer.state.lock().last_activity + config.beacon_interval;
+        let notified = tokio::select! {
+            _ = writer.stop.cancelled() => return,
+            _ = writer.notify.notified() => true,
+            _ = tokio::time::sleep_until(idle_at) => false,
+        };
+        if notified {
+            tokio::time::sleep(config.beacon_delay).await;
+        }
+        let strong = &writer;
+        let request = {
+            let mut state = strong.state.lock();
+            let now = Instant::now();
+            let due = state.commit > state.beaconed
+                || now >= state.last_activity + config.beacon_interval;
+            // A broken writer self-seals; its segment needs no beacons.
+            if state.broken.is_some() {
+                return;
+            }
+            if !due {
+                continue;
+            }
+            state.beaconed = state.commit;
+            state.last_activity = now;
+            SegRequest::Beacon {
+                segment: strong.segment.id,
+                commit: state.commit,
+            }
+        };
+        for receiver in strong.send(&request) {
+            let watch = Arc::downgrade(strong);
+            tokio::spawn(async move {
+                if let Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) = receiver.await
+                    && let Some(writer) = watch.upgrade()
+                {
+                    writer.mark(LogError::Fenced);
+                }
+            });
+        }
+    }
+}
+
+impl LogApi for Log {
+    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>> {
+        Box::pin(Log::head(self, db))
+    }
+
+    fn create<'a>(
+        &'a self,
+        db: &'a DbRef,
+        root: Bytes,
+    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+        Box::pin(Log::create(self, db, root))
+    }
+
+    fn adopt<'a>(
+        &'a self,
+        db: &'a DbRef,
+        root: Bytes,
+        through: Lsn,
+        last_masking: Lsn,
+    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+        Box::pin(Log::adopt(self, db, root, through, last_masking))
+    }
+
+    fn seal<'a>(
+        &'a self,
+        db: &'a DbRef,
+        expected: HeadVersion,
+        next: Next,
+    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+        Box::pin(Log::seal(self, db, expected, next))
+    }
+
+    fn append<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        at: Lsn,
+        records: Vec<Record>,
+    ) -> BoxFuture<'a, LogResult<Lsn>> {
+        Box::pin(Log::append(self, segment, at, records))
+    }
+
+    fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<Query>> {
+        Box::pin(Log::query(self, segment))
+    }
+
+    fn predecessor<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+    ) -> BoxFuture<'a, LogResult<Option<SegmentRef>>> {
+        Box::pin(Log::predecessor(self, segment))
+    }
+
+    fn read<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        from: Lsn,
+        max: usize,
+    ) -> BoxFuture<'a, LogResult<Page>> {
+        Box::pin(Log::read(self, segment, from, max))
+    }
+
+    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<Lsn>> {
+        Box::pin(Log::fence(self, segment))
+    }
+
+    fn trim<'a>(&'a self, segment: &'a SegmentRef, through: Lsn) -> BoxFuture<'a, LogResult<()>> {
+        Box::pin(Log::trim(self, segment, through))
+    }
+}

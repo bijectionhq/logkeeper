@@ -367,11 +367,15 @@ pub enum Head {
         through: Lsn,
         last_masking: Lsn,
     },
-    /// Terminal. `end` is the recorded end of the history. `successor`
-    /// names the database that continues it (a pool move or a declared
-    /// loss); `lost` marks a declared loss (a CAS without a quorum fence).
+    /// Terminal. `end` is the recorded end of the history. `root`, when
+    /// present, is the image exact at `end`: a pool move's successor pool
+    /// rebuilds its head `Cold{root, through: end}` from this value alone
+    /// (Q10). `successor` names the database that continues the history (a
+    /// pool move or a declared loss); `lost` marks a declared loss (a CAS
+    /// without a quorum fence).
     End {
         end: Lsn,
+        root: Option<Bytes>,
         successor: Option<(PoolId, DbId)>,
         lost: bool,
     },
@@ -419,7 +423,7 @@ impl HeadRecord {
     /// Tag, format u16, db, version u64, nonce u128, then the value: u8 1
     /// Hot (genesis u32-length-prefixed, writer 32 bytes), 2 Cold (root
     /// u32-length-prefixed, through u64, last masking u64), 3 End (end u64,
-    /// successor u8 0 | 1 pool and db u128, lost u8).
+    /// root u8 0 | 1 u32-length-prefixed, successor u8 0 | 1 pool and db u128, lost u8).
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = HEAD_TAG.to_vec();
         out.extend_from_slice(&LOG_FORMAT.to_be_bytes());
@@ -444,11 +448,19 @@ impl HeadRecord {
             }
             Head::End {
                 end,
+                root,
                 successor,
                 lost,
             } => {
                 out.push(3);
                 out.extend_from_slice(&end.0.to_be_bytes());
+                match root {
+                    None => out.push(0),
+                    Some(root) => {
+                        out.push(1);
+                        put_bytes(&mut out, root);
+                    }
+                }
                 match successor {
                     None => out.push(0),
                     Some((pool, db)) => {
@@ -492,6 +504,14 @@ impl HeadRecord {
             }
             3 => Head::End {
                 end: Lsn(input.u64()?),
+                root: match input.u8()? {
+                    0 => None,
+                    1 => {
+                        let len = input.u32()? as usize;
+                        Some(Bytes::copy_from_slice(input.take(len)?))
+                    }
+                    _ => return None,
+                },
                 successor: match input.u8()? {
                     0 => None,
                     1 => Some((PoolId::new(input.string()?)?, DbId(input.u128()?))),
@@ -532,22 +552,30 @@ pub enum Next {
     /// its segment, after which the new writer seals at once (a fence of a
     /// fenced segment is admitted for anyone in scope).
     Hot { writer: KeyDigest },
-    /// Park, or re-root a cold database. From `Hot`, `through` must equal
-    /// the recovered end `E` exactly (otherwise `TailBeyondRoot{end}` or
-    /// `RootBeyondTail{end}`). From `Cold`, `through` may not go below the
-    /// current `through` (a catalog-only root may fold records, e.g. a
-    /// cold `Restored`). `last_masking` is the history's at `through`; the
-    /// register keeps the larger of it and what recovery found.
+    /// Park, or re-root a cold database (S6, split):
+    /// - from `Hot`: `through` must equal the recovered end `E` exactly
+    ///   (otherwise `TailBeyondRoot{end}` or `RootBeyondTail{end}`);
+    /// - from `Cold{R}`: `through > R.through` (otherwise
+    ///   `StaleRoot{through: R.through}`). A catalog-only root folds `n ≥ 1`
+    ///   records that no segment holds (`n = 1` for a cold `Restored`), so
+    ///   `through = R.through + n`; the exact `n` is the caller's (storage's)
+    ///   invariant, because the root bytes are opaque here.
+    ///
+    /// `last_masking` is the history's at `through`; the register keeps the
+    /// larger of it and what recovery found (Q17).
     Cold {
         root: Bytes,
         through: Lsn,
         last_masking: Lsn,
     },
-    /// Terminal. `lost: true` is a declared loss: when the fence reaches
+    /// Terminal, with `end = E`. `root`, when given, must be the image
+    /// exact at `E` (a pool move flushes first, as a park does); from
+    /// `Cold{R}` an absent root records `R`. `lost: true` is a declared loss: when the fence reaches
     /// only a minority, the seal records `end = base − 1` of the lost
     /// segment and CASes without a quorum fence (the one exception to S2;
     /// its precondition is that the lost keepers are destroyed).
     End {
+        root: Option<Bytes>,
         successor: Option<(PoolId, DbId)>,
         lost: bool,
     },
@@ -651,9 +679,9 @@ pub enum LogError {
     /// `create` on a database whose head exists.
     Exists,
     FormatUnsupported,
-    /// The head is not at the expected version. Re-read it.
-    Conflict {
-        version: HeadVersion,
+    /// The head is not at the expected version; `current` is what it holds.
+    Moved {
+        current: Box<Versioned<Head>>,
     },
     /// The head is `End`: no seal follows.
     Ended,
@@ -665,6 +693,10 @@ pub enum LogError {
     /// Park: the root claims positions the history does not hold.
     RootBeyondTail {
         end: Lsn,
+    },
+    /// Cold re-root: the new root must move past `through` (S6, split).
+    StaleRoot {
+        through: Lsn,
     },
     /// Below the segment's trim floor.
     Trimmed {
@@ -705,9 +737,11 @@ pub trait LogApi: Send + Sync {
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
 
     /// Creates the head as `Cold{root, through, last_masking}`, create-only:
-    /// a fork (`root` is a `ForkRoot` covering its cut), or a pool move's
-    /// successor rebuilt from `End`.
-    fn create_cold<'a>(
+    /// a pool move's successor rebuilt from the old pool's `End{root, end}`
+    /// (`through = end`), or a fork (`root` is a `ForkRoot` covering its
+    /// cut). `Exists` if a head is there, which a repair forward treats as
+    /// done.
+    fn adopt<'a>(
         &'a self,
         db: &'a DbRef,
         root: Bytes,
@@ -735,6 +769,14 @@ pub trait LogApi: Send + Sync {
 
     /// One fresh-read query.
     fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<Query>>;
+
+    /// The segment `segment` continues, its genesis read from its members
+    /// (for walking older predecessors; the head's own genesis is in
+    /// `Head::Hot.segment`). `None` when the predecessor is a root.
+    fn predecessor<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+    ) -> BoxFuture<'a, LogResult<Option<SegmentRef>>>;
 
     /// Committed records from `from`, at most `max`.
     fn read<'a>(
@@ -828,11 +870,13 @@ mod tests {
             },
             Head::End {
                 end: Lsn(9),
+                root: Some(Bytes::from_static(b"r")),
                 successor: Some((PoolId::new("q").unwrap(), DbId(3))),
                 lost: true,
             },
             Head::End {
                 end: Lsn(0),
+                root: None,
                 successor: None,
                 lost: false,
             },
