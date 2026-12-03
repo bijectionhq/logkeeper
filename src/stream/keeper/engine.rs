@@ -518,7 +518,7 @@ mod kernel_path {
         time::Duration,
     };
 
-    use bytes::Bytes;
+    use crate::stream::Body;
     use journal_history::{
         Digest, JournalId, KeeperId, Lsn, Signer, StreamId,
         attest::{Certificate, Leaf, RosterEntry, merkle, stamp::Stamp},
@@ -650,8 +650,9 @@ mod kernel_path {
         fn committed(&self, stream: StreamId) -> Option<CommittedView>;
         /// Committed leaves of records in `(from, to]`, retained ones only.
         fn leaves(&self, stream: StreamId, from: Lsn, to: Lsn) -> io::Result<Vec<Leaf>>;
-        /// Committed record bodies in `(from, to]` that are at or above the floor.
-        fn records(&self, stream: StreamId, from: Lsn, to: Lsn) -> io::Result<Vec<(Lsn, Bytes)>>;
+        /// Committed record bodies in `(from, to]` that are at or above the
+        /// floor, each with its masking class.
+        fn records(&self, stream: StreamId, from: Lsn, to: Lsn) -> io::Result<Vec<(Lsn, Body)>>;
         /// The stored certificate covering `through`, if any.
         fn certificate(&self, stream: StreamId, through: Lsn) -> Option<Certificate>;
         /// Every segment the snapshot holds.
@@ -711,7 +712,7 @@ mod kernel_path {
                 .collect())
         }
 
-        fn records(&self, stream: StreamId, from: Lsn, to: Lsn) -> io::Result<Vec<(Lsn, Bytes)>> {
+        fn records(&self, stream: StreamId, from: Lsn, to: Lsn) -> io::Result<Vec<(Lsn, Body)>> {
             let image = self
                 .images
                 .get(&stream)
@@ -724,7 +725,7 @@ mod kernel_path {
                 if matches!(record, Record::Payload(_))
                     && let Some(payload) = image.payload(index)?
                 {
-                    records.push((at, payload.bytes));
+                    records.push((at, payload));
                 }
             }
             Ok(records)

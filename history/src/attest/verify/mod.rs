@@ -522,14 +522,8 @@ fn verify_journal<H: Hasher>(
             let hashes = proof
                 .roster_records
                 .iter()
-                .map(|record| {
-                    Ok(H::leaf(
-                        &Leaf {
-                            payload_sha256: H::hash(&record.bytes()?),
-                        }
-                        .bytes(),
-                    ))
-                })
+                // Roster records are plain (never masking) journal records.
+                .map(|record| Ok(H::leaf(&Leaf::of::<H>(&record.bytes()?, false).bytes())))
                 .collect::<Result<Vec<_>, ProofError>>()?;
             if cut.end != roster.end() || merkle::root::<H>(&hashes) != cut.root {
                 return Err(ProofError::Genesis);
@@ -668,8 +662,19 @@ impl VerifiedLeaf {
         self.writer_epoch
     }
 
-    pub fn payload_sha256(&self) -> &Digest {
+    /// The record's leaf digest ([`super::record_digest`]): it binds the
+    /// bytes and the masking class, so it is not `SHA-256(bytes)`.
+    pub fn record_digest(&self) -> &Digest {
         &self.payload_sha256
+    }
+
+    /// Whether the verified leaf is the record `bytes` with class `masking`
+    /// (CONTRACT §5a). A record whose masking bit was flipped fails.
+    pub fn commits(&self, bytes: &[u8], masking: bool) -> bool {
+        Leaf {
+            payload_sha256: self.payload_sha256,
+        }
+        .commits(bytes, masking)
     }
 }
 
@@ -809,6 +814,7 @@ pub struct VerifiedPage {
     stream: StreamId,
     end: Lsn,
     page: Page,
+    masking: Vec<bool>,
 }
 
 impl VerifiedPage {
@@ -823,13 +829,22 @@ impl VerifiedPage {
     pub fn page(&self) -> &Page {
         &self.page
     }
+
+    /// Each record's masking class, as the archive's leaves commit to it
+    /// (CONTRACT §5a), in page order.
+    pub fn masking(&self) -> &[bool] {
+        &self.masking
+    }
 }
 
 /// Checks the page's contiguous positions and payload bytes against the archive.
 /// Source metadata remains advisory. `VerifiedPage::end` comes from the archive.
+/// A page carries bytes only, so each leaf must commit to the bytes under one
+/// of the two classes; the class it commits to is `VerifiedPage::masking`.
 pub fn page_matches(archive: &VerifiedArchive, page: &Page) -> Result<VerifiedPage, ProofError> {
     let end = archive.cut.end;
     let base = archive.cut.chain.base().0;
+    let mut masking = Vec::with_capacity(page.records.len());
     if let Some(&(from, _)) = page.records.first() {
         if from.0 <= base
             || !rules::page_positions_ok(from.0, page.records.len() as u64, page.floor.0, end.0)
@@ -841,15 +856,19 @@ pub fn page_matches(archive: &VerifiedArchive, page: &Page) -> Result<VerifiedPa
                 return Err(ProofError::Position);
             }
             let expected = archive.leaves[(position.0 - base - 1) as usize];
-            if !rules::page_digest_ok(Leaf::new(bytes) == expected) {
+            let plain = expected.commits(bytes, false);
+            let masked = !plain && expected.commits(bytes, true);
+            if !rules::page_digest_ok(plain || masked) {
                 return Err(ProofError::Leaf);
             }
+            masking.push(masked);
         }
     }
     Ok(VerifiedPage {
         stream: archive.cut.chain.stream(),
         end,
         page: page.clone(),
+        masking,
     })
 }
 

@@ -31,6 +31,31 @@ use journal_history::kernel::authority::{
 #[cfg(not(verus_keep_ghost))]
 pub use transition::{LogEntry, LogView, forget_segment_admits, step_from_view as step};
 
+/// A payload's masking class (CONTRACT §5a). The kernel compares a retried
+/// record on its bytes and this bit. Raw byte payloads have none.
+#[cfg(not(verus_keep_ghost))]
+pub trait RecordClass {
+    fn masking_bit(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl RecordClass for crate::stream::Body {
+    fn masking_bit(&self) -> bool {
+        self.masking
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl RecordClass for bytes::Bytes {}
+
+#[cfg(not(verus_keep_ghost))]
+impl RecordClass for Vec<u8> {}
+
+#[cfg(not(verus_keep_ghost))]
+impl RecordClass for &[u8] {}
+
 /// Everything `step` reads besides `σ` and the request.
 ///
 /// `caller` comes from the transport's authenticated peer, never from the
@@ -1614,11 +1639,12 @@ mod transition {
     }
 
     /// Entries are contiguous at zero-based indices. Records at or above the
-    /// keeper's floor have a body and can be compared byte by byte. Records
-    /// below the keeper's floor are exposed as leaves.
+    /// keeper's floor have a body and are compared on their bytes and their
+    /// masking class (CONTRACT §5a). Records below the keeper's floor are
+    /// exposed as leaves, whose digest binds both.
     #[cfg(not(verus_keep_ghost))]
     pub trait LogView {
-        type Payload: AsRef<[u8]> + Clone;
+        type Payload: AsRef<[u8]> + Clone + RecordClass;
 
         fn len(&self) -> u64;
         fn entry_at(&self, index: u64) -> Option<LogEntry<'_, Self::Payload>>;
@@ -1627,8 +1653,9 @@ mod transition {
             self.len() == 0
         }
 
-        fn same_payload(&self, index: u64, bytes: &[u8]) -> bool {
-            matches!(self.entry_at(index), Some(LogEntry::Record(Record::Payload(p))) if same_bytes(p.as_ref(), bytes))
+        fn same_payload(&self, index: u64, bytes: &[u8], masking: bool) -> bool {
+            matches!(self.entry_at(index), Some(LogEntry::Record(Record::Payload(p)))
+                if p.masking_bit() == masking && same_bytes(p.as_ref(), bytes))
         }
 
         /// Entries below this index are committed records whose leaves were
@@ -1645,16 +1672,21 @@ mod transition {
         // Payload materialization is supplied by the storage representation.
         pub trait ViewPayload: Sized {
             spec fn bytes(&self) -> Seq<u8>;
+            spec fn masking(&self) -> bool;
 
             fn byte_slice(&self) -> (out: &[u8])
                 ensures out@ == self.bytes();
+            fn masking_bit(&self) -> (out: bool)
+                ensures out == self.masking();
             fn copy_value(&self) -> (out: Self)
                 ensures out == *self;
         }
 
         impl ViewPayload for &[u8] {
             open spec fn bytes(&self) -> Seq<u8> { (*self)@ }
+            open spec fn masking(&self) -> bool { false }
             fn byte_slice(&self) -> &[u8] { *self }
+            fn masking_bit(&self) -> bool { false }
             fn copy_value(&self) -> Self { *self }
         }
 
@@ -1662,7 +1694,7 @@ mod transition {
             type Payload: ViewPayload;
 
             spec fn history(&self) -> Seq<Entry<Record<Self::Payload>>>;
-            spec fn payload_matches(&self, index: u64, bytes: Seq<u8>) -> bool;
+            spec fn payload_matches(&self, index: u64, bytes: Seq<u8>, masking: bool) -> bool;
 
             fn len(&self) -> (out: u64)
                 ensures out == self.history().len();
@@ -1674,14 +1706,14 @@ mod transition {
                         && self.history()[index as int] == Entry::Link(*link),
                     None => index >= self.history().len(),
                 };
-            fn same_payload(&self, index: u64, bytes: &[u8]) -> (out: bool)
-                ensures out == self.payload_matches(index, bytes@);
+            fn same_payload(&self, index: u64, bytes: &[u8], masking: bool) -> (out: bool)
+                ensures out == self.payload_matches(index, bytes@, masking);
             fn forgotten(&self) -> (out: u64);
         }
     }
 
     #[cfg(not(verus_keep_ghost))]
-    trait ViewPayload: AsRef<[u8]> + Clone {
+    trait ViewPayload: AsRef<[u8]> + Clone + RecordClass {
         fn byte_slice(&self) -> &[u8] {
             self.as_ref()
         }
@@ -1692,7 +1724,7 @@ mod transition {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    impl<P: AsRef<[u8]> + Clone> ViewPayload for P {}
+    impl<P: AsRef<[u8]> + Clone + RecordClass> ViewPayload for P {}
 
     #[cfg(verus_keep_ghost)]
     verus! {
@@ -1840,8 +1872,9 @@ mod transition {
                         }
                     }
 
-                    fn same_payload(&self, index: u64, bytes: &[u8]) -> bool {
-                        matches!(self.entry_at(index), Some(LogEntry::Record(Record::Payload(p))) if same_bytes(p.byte_slice(), bytes))
+                    fn same_payload(&self, index: u64, bytes: &[u8], masking: bool) -> bool {
+                        matches!(self.entry_at(index), Some(LogEntry::Record(Record::Payload(p)))
+                            if p.masking_bit() == masking && same_bytes(p.byte_slice(), bytes))
                     }
 
                     fn forgotten(&self) -> u64 {
@@ -1925,9 +1958,9 @@ mod transition {
     #[cfg(verus_keep_ghost)]
     impl_views!(verus, {
             open spec fn history(&self) -> Seq<Entry<Record<P>>> { self@ }
-            open spec fn payload_matches(&self, index: u64, bytes: Seq<u8>) -> bool {
+            open spec fn payload_matches(&self, index: u64, bytes: Seq<u8>, masking: bool) -> bool {
                 index < self@.len() && match self@[index as int] {
-                    Entry::Record(Record::Payload(p)) => p.bytes() == bytes,
+                    Entry::Record(Record::Payload(p)) => p.bytes() == bytes && p.masking() == masking,
                     _ => false,
                 }
             }
@@ -2530,7 +2563,10 @@ mod transition {
                             if overlap.0 < state.floor.0 {
                                 return Err(KReply::Trimmed { floor: state.floor });
                             }
-                            if !log.same_payload(i, next.byte_slice()) {
+                            // A retry must carry the same bytes and the same
+                            // masking class (CONTRACT §5a); either differing
+                            // is a conflict, as in the spec model.
+                            if !log.same_payload(i, next.byte_slice(), next.masking_bit()) {
                                 return Err(KReply::Conflict { cut: state.cut });
                             }
                         }

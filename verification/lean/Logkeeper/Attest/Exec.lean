@@ -79,7 +79,7 @@ private def merkleHash {Leaf : Type} (encode : Leaf → Bytes) : Merkle.Hash Lea
   digest ∘ Merkle.encodeInput encode (fun (left, right) => word 32 left ++ word 32 right)
 
 private def hashes : Hashing Digest where
-  records := merkleHash (fun leaf => tag "logkeeper/leaf" ++ word 32 leaf)
+  records := merkleHash (fun leaf => tag "logkeeper/leaf/v2" ++ word 32 leaf)
   rounds := merkleHash statementBytes
   genesis := digest ∘ genesisBytes
   link := digest ∘ linkBytes
@@ -224,7 +224,7 @@ private def verifyRequest (j : Json) : Except String Bool := do
   let signatures ← field j "signatures" >>= list readSignatureCheck
   let valid := fun key (round : Round Digest) signature =>
     signatures.contains (key, round.keeper, round.size, round.root, signature)
-  let rosterLeaf := digest ∘ rosterBytes
+  let rosterLeaf := fun record => digest (tag "logkeeper/record/v1" ++ [0] ++ rosterBytes record)
   match ← name j "kind" with
   | "cut" => return (verifyCut hashes rosterLeaf valid anchor authority proof).isSome
   | "inclusion" => return (verifyInclusion hashes rosterLeaf valid anchor authority proof

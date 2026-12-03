@@ -334,17 +334,19 @@ impl Archive {
             if content_tag(&content) != name.tag || slice.segment != segment {
                 continue;
             }
-            for (at, data) in slice.records {
+            for (at, record) in slice.records {
                 if at < next {
                     continue;
                 }
+                // The leaf binds the masking class (CONTRACT §5a): a slice
+                // that stores a flipped bit does not match it.
                 if at != next
                     || out.len() >= max
-                    || snapshot.leaf(at) != Some(&Leaf::new(&data))
+                    || snapshot.leaf(at) != Some(&Leaf::new(&record.bytes, record.masking))
                 {
                     break;
                 }
-                out.push((at, data));
+                out.push((at, record.bytes));
                 next = Lsn(next.0 + 1);
             }
         }
@@ -558,4 +560,124 @@ fn verify_terminal(
         dispose,
         certificate: certificate.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use journal_history::attest::Leaf;
+    use journal_history::{Lsn, StreamId};
+
+    use super::super::names::{SliceKind, slice_name};
+    use super::super::object::{decode_records, encode_records, records_content};
+    use super::super::{Archive, MemoryStore, ObjectStore};
+    use super::VerifiedSnapshot;
+    use crate::stream::Body;
+    use journal_history::kernel::{
+        CellId, DATA_VOTERS, Durability, Genesis, Params, PoolId, Scope, StreamConfig,
+    };
+
+    const SEGMENT: StreamId = StreamId(0x5e9);
+
+    fn genesis() -> Genesis {
+        let scope = Scope {
+            cell: CellId::new("cell").unwrap(),
+            pool: PoolId::new("pool").unwrap(),
+        };
+        Genesis {
+            journal: journal_history::JournalId(1),
+            nonce: 1,
+            roster_at: Lsn(0),
+            params: Params {
+                n: DATA_VOTERS,
+                quiet_ms: 10_000,
+                quota_bytes: 4096,
+                max_record_bytes: 128,
+                max_batch_bytes: 256,
+            },
+            members: Vec::new(),
+            base: Lsn(0),
+            prev: None,
+            writer_scope: scope.clone(),
+            reader_scope: scope,
+            durability: Durability::Quorum,
+            config: StreamConfig::default(),
+            fork: None,
+        }
+    }
+
+    fn batch() -> Vec<(Lsn, Body)> {
+        vec![
+            (Lsn(1), Body::plain(&b"a"[..])),
+            (Lsn(2), Body::masking(&b"b"[..])),
+            (Lsn(3), Body::plain(&b"c"[..])),
+        ]
+    }
+
+    /// A snapshot whose verified leaves are the batch's, as an uploader
+    /// computes them (`record_leaf`).
+    fn snapshot(records: &[(Lsn, Body)]) -> VerifiedSnapshot {
+        VerifiedSnapshot {
+            genesis: genesis(),
+            segment: SEGMENT,
+            through: Lsn(records.len() as u64),
+            root: [0; 32],
+            leaves: records
+                .iter()
+                .map(|(_, record)| Leaf::new(&record.bytes, record.masking))
+                .collect(),
+            links: Vec::new(),
+            certificate: None,
+            terminal: None,
+        }
+    }
+
+    async fn upload(store: &MemoryStore, log: StreamId, records: &[(Lsn, Body)]) -> Vec<u8> {
+        let to = Lsn(records.len() as u64);
+        let content = records_content(SEGMENT, Lsn(0), to, records).unwrap();
+        let encoded = encode_records(&content).unwrap();
+        let key = slice_name(log, SEGMENT, SliceKind::Records, Lsn(0), to, &encoded.content);
+        store.put_create_only(&key, encoded.bytes.clone()).await.unwrap();
+        encoded.bytes.to_vec()
+    }
+
+    /// CONTRACT §5a: a records slice stores each record's masking class, and
+    /// a reader checks it against the leaf, which binds it.
+    #[tokio::test]
+    async fn masking_bits_round_trip_through_a_records_slice() {
+        let store = Arc::new(MemoryStore::new());
+        let archive = Archive::reader(store.clone());
+        let batch = batch();
+        let snapshot = snapshot(&batch);
+
+        let log = StreamId(1);
+        let object = upload(&store, log, &batch).await;
+        let (slice, _) = decode_records(&object).unwrap();
+        assert_eq!(slice.records, batch);
+        let read = archive.read_records(log, &snapshot, Lsn(1), 8).await.unwrap();
+        assert_eq!(
+            read,
+            batch
+                .iter()
+                .map(|(at, record)| (*at, record.bytes.clone()))
+                .collect::<Vec<_>>()
+        );
+
+        // A slice that clears the masking record's bit no longer matches
+        // its leaf: the read stops before it.
+        let log = StreamId(2);
+        let mut cleared = batch.clone();
+        cleared[1].1.masking = false;
+        upload(&store, log, &cleared).await;
+        let read = archive.read_records(log, &snapshot, Lsn(1), 8).await.unwrap();
+        assert_eq!(read, vec![(Lsn(1), batch[0].1.bytes.clone())]);
+
+        // Only 0 and 1 encode a class.
+        let mut bad = object;
+        let class = 12 + 16 + 8 + 8 + 4 + 8;
+        assert_eq!(bad[class], 0);
+        bad[class] = 2;
+        assert!(decode_records(&bad).is_none());
+    }
 }

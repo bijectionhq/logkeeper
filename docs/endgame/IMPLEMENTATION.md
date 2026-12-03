@@ -365,6 +365,18 @@ any object for a range whose content matches the keeper's own committed
 bytes (I8, CS-F4). Records slices are collected once wholly below the
 log floor; hints, leaves and terminals with the log (G10).
 
+### 2.7 Record leaf and archive formats (CONTRACT §5a)
+
+A record's leaf digest binds its masking class. Each row's current tag
+replaces the one before it; no old version is read.
+
+| Encoding | Where | Tag | Was |
+| --- | --- | --- | --- |
+| Record digest | `attest::record_digest`, `Leaf::new(bytes, masking)` | `"logkeeper/record/v1\0"`, then masking u8 (0 or 1), then bytes, under SHA-256 | `SHA-256(bytes)` |
+| Leaf message | `attest::Leaf::bytes` (framing `LEAF`) | `"logkeeper/leaf/v2\0"`, then the 32-byte record digest | `"logkeeper/leaf\0"` |
+| Archive leaves slice | `archive/object.rs` | `LKALEAF2` (same layout; digests are record digests) | `LKALEAF1` |
+| Archive records slice | `archive/object.rs` | `LKARECD2`: records u32 × (at u64, masking u8, u32 len, bytes) | `LKARECD1`: no masking byte |
+
 ---
 
 ## 3. Lane file ownership
@@ -1061,3 +1073,48 @@ as-of fork there. The archive read-through serves repair, change feeds and
 - **Not done.** No build or test ran. The archive read starts from
   `latest_root`, not `chosen_root` (as §8.2 item 6). A page never spans
   two archived segments.
+
+### 8.9 The masking class is bound into the leaf (CONTRACT §5a)
+
+`beebf19` carried the bit in frame headers and `last_masking`, but the leaf
+covered the bytes only, and retries compared bytes only. A faulty keeper
+could clear the bit undetected, and RTDB's exact-cut cache, which trusts
+`last_masking`, could then serve an answer an erase or restore had hidden.
+
+- **Leaf.** A record's leaf digest is
+  `SHA-256("logkeeper/record/v1\0" | masking u8 | bytes)`
+  (`attest::record_digest`; `Leaf::new(bytes, masking)`), framed under
+  `"logkeeper/leaf/v2\0"` (§2.7). Keepers (`record_leaf`, trim to a leaf),
+  the proposer (`chain::leaf_of`) and the uploader all compute it from the
+  body's bit, so certificates and keeper-signed roots commit to the class.
+  Roster records are plain journal records (`masking = false`), and
+  `verify_journal` hashes them so.
+- **Proofs.** `verify_inclusion`, `verify_archive` and the AR3 frontier
+  check the class with the bytes. `VerifiedLeaf::record_digest` (was
+  `payload_sha256()`) and `VerifiedLeaf::commits(bytes, masking)` replace
+  comparing against `SHA-256(bytes)`. `page_matches` takes bytes only
+  (`Page` has no bit): each leaf must commit to them under one class, and
+  `VerifiedPage::masking()` reports which.
+- **Archive.** `SegmentSource::records` returns bodies with their bit;
+  records slices (`LKARECD2`) store it, `records_match` compares it, and
+  `Archive::read_records` checks each record against its verified leaf with
+  its stored bit. A slice that flips a bit stops the read at that record.
+- **Retries.** The keeper kernel's overlap check compares a payload on its
+  bytes and its class (`LogView::same_payload(index, bytes, masking)`;
+  `RecordClass` gives a payload its bit, `false` for raw bytes). The
+  holder's `submit` overlap and `same_entry` (seal adoption, witnessed
+  cuts, release fencing) compare the class too. A flipped bit is
+  `Conflict`, as the spec model's `same_record` decides.
+- **Tests.** `attest::tests::flipped_masking_bit_fails_verification`;
+  `archive::reader::tests::masking_bits_round_trip_through_a_records_slice`;
+  `writer::tests::masking::a_retry_with_the_other_masking_bit_conflicts`.
+- **Not done.** RTDB's `journal-logkeeper/src/proof.rs::verify_inclusion`
+  compares `payload_sha256()` with `SHA-256(bytes)`; when its pin moves
+  past this change it must call `VerifiedLeaf::commits(bytes, masking)`.
+  Keeper stores and archives written before this change hold leaves under
+  the old digest; like the genesis tag bumps, there is no migration.
+  Verus: the `verus_keep_ghost` side of `LogView::same_payload` and
+  `ViewPayload::masking_bit` was edited without a type check. Lean:
+  `Attest/Exec.lean`'s leaf tag and roster leaf follow the new encoding
+  (`lake build Logkeeper.Attest.Exec` passes); its genesis encoding was
+  already behind, so the `--mutants` differential was not run.

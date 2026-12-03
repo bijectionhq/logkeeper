@@ -51,6 +51,11 @@ fn leaf(bytes: &[u8]) -> Leaf {
     }
 }
 
+/// A plain record's leaf (CONTRACT §5a: `RECORD tag | masking u8 | bytes`).
+fn record_leaf(bytes: &[u8]) -> Leaf {
+    leaf(&[b"logkeeper/record/v1\0".as_slice(), &[0], bytes].concat())
+}
+
 fn root(leaves: &[Leaf]) -> Digest {
     merkle::root::<Structural>(&leaf_hashes(leaves))
 }
@@ -263,7 +268,7 @@ impl Fixture {
             attestation: None,
         };
         let records = vec![RosterRecord::Enroll(spare.clone())];
-        let roster_root = root(&[leaf(&records[0].bytes().unwrap())]);
+        let roster_root = root(&[record_leaf(&records[0].bytes().unwrap())]);
         let seal = LinkKind::Seal {
             proposal: u128::from(seed) + 17,
             tenure: Tenure::Writer,

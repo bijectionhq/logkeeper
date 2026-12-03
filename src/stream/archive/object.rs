@@ -8,9 +8,10 @@
 //!
 //! ```text
 //! leaves content   = segment u128 | from u64 | to u64 | leaves u32 (= to - from) × 32 bytes
+//!                    (each a record digest over bytes and masking class, CONTRACT §5a)
 //!                    | links u32 × (u32 len, history link envelope)          links with at ∈ [from, to)
 //! leaves cert      = u32 len, Committed bytes | shares
-//! records content  = segment u128 | from u64 | to u64 | records u32 × (at u64, u32 len, bytes)
+//! records content  = segment u128 | from u64 | to u64 | records u32 × (at u64, masking u8, u32 len, bytes)
 //! records cert     = empty (records are checked against leaves)
 //! terminal content = segment u128 | at u64 | links u32 × (u32 len, history link envelope)
 //!                    links with at == terminal.at, through the certified one
@@ -20,14 +21,21 @@
 //! ```
 //!
 //! Root and hint objects are bare segment-genesis bytes.
+//!
+//! Version 2 of the leaves and records objects (`LKALEAF2`, `LKARECD2`)
+//! binds each record's masking class: a leaf is
+//! `attest::record_digest(bytes, masking)`, and a records slice stores the
+//! bit (0 or 1; any other value fails to decode) so a reader can recompute
+//! the leaf. Version 1 objects are not read.
 
+use crate::stream::Body;
 use bytes::{Bytes, BytesMut};
 use journal_history::attest::{Certificate, Committed, Leaf, Link as Envelope};
 use journal_history::{Digest, KeeperId, Lsn, Share, StreamId};
 use sha2::{Digest as _, Sha256};
 
-const LEAVES_MAGIC: &[u8; 8] = b"LKALEAF1";
-const RECORDS_MAGIC: &[u8; 8] = b"LKARECD1";
+const LEAVES_MAGIC: &[u8; 8] = b"LKALEAF2";
+const RECORDS_MAGIC: &[u8; 8] = b"LKARECD2";
 const TERMINAL_MAGIC: &[u8; 8] = b"LKATERM1";
 
 /// Largest object accepted on read, to bound memory on hostile bytes.
@@ -54,7 +62,7 @@ pub struct RecordsSlice {
     pub segment: StreamId,
     pub from: Lsn,
     pub to: Lsn,
-    pub records: Vec<(Lsn, Bytes)>,
+    pub records: Vec<(Lsn, Body)>,
 }
 
 /// A decoded terminal object.
@@ -97,18 +105,19 @@ pub fn records_content(
     segment: StreamId,
     from: Lsn,
     to: Lsn,
-    records: &[(Lsn, Bytes)],
+    records: &[(Lsn, Body)],
 ) -> Option<Vec<u8>> {
-    let size: usize = records.iter().map(|(_, bytes)| 12 + bytes.len()).sum();
+    let size: usize = records.iter().map(|(_, record)| 13 + record.len()).sum();
     let mut out = Vec::with_capacity(36 + size);
     put_u128(&mut out, segment.0);
     put_u64(&mut out, from.0);
     put_u64(&mut out, to.0);
     put_u32(&mut out, u32::try_from(records.len()).ok()?);
-    for (at, bytes) in records {
+    for (at, record) in records {
         put_u64(&mut out, at.0);
-        put_u32(&mut out, u32::try_from(bytes.len()).ok()?);
-        out.extend_from_slice(bytes);
+        out.push(u8::from(record.masking));
+        put_u32(&mut out, u32::try_from(record.len()).ok()?);
+        out.extend_from_slice(&record.bytes);
     }
     Some(out)
 }
@@ -217,11 +226,17 @@ pub fn decode_records(bytes: &[u8]) -> Option<(RecordsSlice, Digest)> {
     let from = Lsn(input.u64()?);
     let to = Lsn(input.u64()?);
     let count = input.u32()? as usize;
-    let mut records = Vec::with_capacity(count.min(input.0.len() / 12));
+    let mut records = Vec::with_capacity(count.min(input.0.len() / 13));
     for _ in 0..count {
         let at = Lsn(input.u64()?);
+        let masking = match input.u8()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
         let len = input.u32()? as usize;
-        records.push((at, Bytes::copy_from_slice(input.take(len)?)));
+        let bytes = Bytes::copy_from_slice(input.take(len)?);
+        records.push((at, Body { bytes, masking }));
     }
     input.finish()?;
     // Records are contiguous, strictly inside (from, to], and end at `to`.

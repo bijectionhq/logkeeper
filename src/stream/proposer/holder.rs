@@ -236,7 +236,9 @@ mod machine {
     const NEXT_ATTEMPTS: u8 = 3;
 
     /// Compare logical entries even when one copy has trimmed its payload.
-    pub(crate) fn same_entry<P: AsRef<[u8]>>(
+    /// Records compare on their bytes and masking class (CONTRACT §5a); a
+    /// trimmed copy's leaf binds both.
+    pub(crate) fn same_entry<P: AsRef<[u8]> + Masking>(
         left: &KernelEntry<P>,
         right: &KernelEntry<P>,
         leaf_of: LeafOf<P>,
@@ -244,7 +246,7 @@ mod machine {
         match (left, right) {
             (Entry::Link(left), Entry::Link(right)) => left == right,
             (Entry::Record(Record::Payload(left)), Entry::Record(Record::Payload(right))) => {
-                left.as_ref() == right.as_ref()
+                left.masking() == right.masking() && left.as_ref() == right.as_ref()
             }
             (Entry::Record(Record::Leaf(left)), Entry::Record(Record::Leaf(right))) => {
                 left == right
@@ -832,8 +834,11 @@ mod machine {
                             let Some(index) = self.record_index(Lsn(at.0 + offset as u64)) else {
                                 return true;
                             };
+                            // A retry matches on bytes and masking class
+                            // (CONTRACT §5a); a flipped bit is a conflict.
                             !matches!(&self.issued[index as usize], Entry::Record(Record::Payload(bytes))
-                                if bytes.as_ref() == asked.as_ref())
+                                if bytes.masking() == asked.masking()
+                                    && bytes.as_ref() == asked.as_ref())
                         })));
             let added = size(&records[overlap..]);
             let decision = refusal(

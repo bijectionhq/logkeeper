@@ -28,7 +28,7 @@ use futures::StreamExt as _;
 use journal_history::attest::{Certificate, Leaf, Link as Envelope};
 use journal_history::{Lsn, StreamId};
 
-use crate::stream::keeper::SegmentSource;
+use crate::stream::{Body, keeper::SegmentSource};
 
 use super::names::{
     SliceKind, content_tag, parse_slice, parse_terminal, slice_cursor, slice_name, slice_prefix,
@@ -300,7 +300,7 @@ impl Archive {
         segment: StreamId,
         from: Lsn,
         to: Lsn,
-        records: &[(Lsn, Bytes)],
+        records: &[(Lsn, Body)],
     ) -> io::Result<bool> {
         let content =
             records_content(segment, from, to, records).ok_or_else(|| invalid("records slice too large"))?;
@@ -446,7 +446,7 @@ fn certificate_in(
 }
 
 /// A records slice that fits: its certificate, its end and its records.
-type Fitted = (Certificate, Lsn, Vec<(Lsn, Bytes)>);
+type Fitted = (Certificate, Lsn, Vec<(Lsn, Body)>);
 
 /// Shrinks `(from, to]` to an earlier certificate until its records above
 /// the floor fit `MAX_SLICE_BYTES`. A single over-budget position is
@@ -465,7 +465,7 @@ fn fit_records(
             .into_iter()
             .filter(|(at, _)| *at >= view.floor)
             .collect();
-        let size: usize = records.iter().map(|(_, bytes)| bytes.len()).sum();
+        let size: usize = records.iter().map(|(_, record)| record.len()).sum();
         if size <= MAX_SLICE_BYTES || to.0 == from.0 + 1 {
             return Ok(Some((certificate, to, records)));
         }
@@ -499,8 +499,8 @@ fn leaves_match(
     })
 }
 
-/// Each own record (all at or above this keeper's floor) is present and
-/// byte-identical; the object's other records are not this keeper's concern
+/// Each own record (all at or above this keeper's floor) is present with
+/// the same bytes and masking class; the object's other records are not this keeper's concern
 /// (readers check them against leaves).
 fn records_match(
     bytes: &[u8],
@@ -508,7 +508,7 @@ fn records_match(
     segment: StreamId,
     from: Lsn,
     to: Lsn,
-    own: &[(Lsn, Bytes)],
+    own: &[(Lsn, Body)],
 ) -> bool {
     decode_records(bytes).is_some_and(|(slice, content)| {
         if content_tag(&content) != tag || slice.segment != segment || slice.from != from || slice.to != to {
@@ -517,10 +517,10 @@ fn records_match(
         let Some(first) = slice.records.first().map(|(at, _)| at.0) else {
             return own.is_empty();
         };
-        own.iter().all(|(at, bytes)| {
+        own.iter().all(|(at, record)| {
             at.0.checked_sub(first)
                 .and_then(|offset| slice.records.get(offset as usize))
-                .is_some_and(|(theirs, data)| theirs == at && data == bytes)
+                .is_some_and(|(theirs, data)| theirs == at && data == record)
         })
     })
 }

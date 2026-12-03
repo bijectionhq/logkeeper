@@ -136,3 +136,81 @@ async fn a_quorum_probe_never_misses_a_committed_masking_record() {
     cluster.restart(other);
     assert_eq!(masking(&reader, log).await, (Lsn(3), Lsn(1)));
 }
+
+/// CONTRACT §5a with the spec model's `same_record`: a retried record
+/// matches on its bytes and its masking class. The same bytes with the
+/// other bit are a conflict, at the writer's holder and at a keeper.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_with_the_other_masking_bit_conflicts() {
+    use crate::stream::keeper::kernel::{KReply, KRequest, Record};
+    use journal_contract::JournalError;
+    use journal_history::kernel::Entry;
+
+    let cluster = Cluster::start().await;
+    let (writer, transport) = cluster.session(71);
+    let log = Journal::create(&writer, cluster.root(71)).await.unwrap();
+    assert_eq!(claim(&writer, log, 1).await, Ok(Lsn(0)));
+    let batch = vec![Body::plain(&b"a"[..]), Body::masking(&b"b"[..])];
+    assert_eq!(
+        Journal::append(&writer, log, Epoch(1), Lsn(1), batch.clone()).await,
+        Ok(Lsn(2))
+    );
+
+    // The holder: an identical retry is idempotent; a flipped bit is not.
+    assert_eq!(
+        Journal::append(&writer, log, Epoch(1), Lsn(1), batch.clone()).await,
+        Ok(Lsn(2))
+    );
+    for flipped in [
+        vec![Body::plain(&b"a"[..]), Body::plain(&b"b"[..])],
+        vec![Body::masking(&b"a"[..]), Body::masking(&b"b"[..])],
+    ] {
+        assert!(matches!(
+            Journal::append(&writer, log, Epoch(1), Lsn(1), flipped).await,
+            Err(JournalError::Conflict { .. })
+        ));
+    }
+    assert_eq!(masking(&writer, log).await, (Lsn(2), Lsn(2)));
+    drop(writer);
+
+    // A keeper: an overlapping `Accept` under the same ballot must carry
+    // the same class. Entries: the `Seal` at 0, then `a` and `b`.
+    let segment = first_segment(&cluster, log).await.stream_id().unwrap();
+    let keeper = first_segment(&cluster, log).await.members[0].0.keeper;
+    let observe = KRequest::Observe {
+        b: None,
+        after_link: journal_history::LinkIndex(0),
+    };
+    let (ballot, len, cut, floor) = loop {
+        let Some(KReply::Observed {
+            promised: Some(ballot),
+            len,
+            cut,
+            floor,
+            ..
+        }) = transport.kernel(keeper, segment, observe.clone()).await
+        else {
+            panic!("keeper {keeper:?} does not observe the segment");
+        };
+        if cut == len {
+            break (ballot, len, cut, floor);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(len, 3);
+    let accept = |record: Body| KRequest::Accept {
+        b: ballot,
+        start: 2,
+        entries: vec![Entry::Record(Record::Payload(record))],
+        cut,
+        floor,
+    };
+    assert!(matches!(
+        transport.kernel(keeper, segment, accept(Body::plain(&b"b"[..]))).await,
+        Some(KReply::Conflict { .. })
+    ));
+    assert_eq!(
+        transport.kernel(keeper, segment, accept(Body::masking(&b"b"[..]))).await,
+        Some(KReply::Accepted { len: 3 })
+    );
+}

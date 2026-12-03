@@ -142,6 +142,7 @@ pub struct View { /* … */ pub last_masking: Lsn }           // highest positio
 - **Computed over committed records.** A quorum probe reports the maximum over the responding keepers, capped at the reported head. Every committed masking record is on at least one member of any quorum, so none is missed. Over-reporting (from an uncommitted tail record later truncated) is conservative: it only disables the fast path.
 - **Survives segments and trim.** Each keeper keeps the value as a scalar per segment, not by scanning records, so trimming never lowers it. A successor segment's genesis carries the predecessor's `last_masking` at the boundary (`masking_base`), and the virtual value is the max of the base and the segment's own.
 - **Mode.** In `Acknowledged` mode it is as fresh as the head it accompanies.
+- **Bound into the leaf.** The class is bound into each record's leaf digest (`SHA-256("logkeeper/record/v1\0" | masking u8 | bytes)`), so certificates, history proofs and archive slices commit to it, and a retried record conflicts unless both its bytes and its class match.
 
 ## 6. Archive cut and `ack_after_archive`
 

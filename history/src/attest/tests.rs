@@ -5,7 +5,7 @@ use crate::kernel::{
 };
 use crate::{Epoch, JournalId, KeeperId, LinkIndex, Lsn, Page, ProofError, Signer};
 
-use super::merkle::{self, Sha256Tree};
+use super::merkle::{self, Hasher as _, Sha256Tree};
 use super::stamp::{Stamp, verify_stamps};
 use super::*;
 
@@ -109,7 +109,7 @@ impl Fixture {
     fn journal(&self, records: Vec<RosterRecord>) -> JournalProof {
         let leaves: Vec<_> = records
             .iter()
-            .map(|record| Leaf::new(&record.bytes().unwrap()))
+            .map(|record| Leaf::new(&record.bytes().unwrap(), false))
             .collect();
         let mut authority = Authority {
             journal: JournalProof::default(),
@@ -136,9 +136,10 @@ impl Fixture {
 
     fn archived(&self) -> Archive {
         let leaves = [
-            Leaf::new(b"first"),
-            Leaf::new(b"second"),
-            Leaf::new(b"third"),
+            Leaf::new(b"first", false),
+            // A masking record: its class is bound into its leaf.
+            Leaf::new(b"second", true),
+            Leaf::new(b"third", false),
         ];
         let mut authority = self.authority();
         let first = self.link(&authority, 1, 0, seal(), &[], &[0, 1]);
@@ -212,6 +213,7 @@ fn inclusion_derives_epoch_and_salvage_checks_payloads() {
     };
     let checked = page_matches(&verified, &page).unwrap();
     assert_eq!(checked.page().records, page.records);
+    assert_eq!(checked.masking(), [true, false]);
     assert_eq!(checked.end(), Lsn(3));
     let mut bad = page;
     bad.records[1].1 = "forged".into();
@@ -248,7 +250,7 @@ impl SalvageReplica {
     fn replicate(&mut self, committed: &[(Lsn, Vec<u8>)]) {
         for (at, bytes) in &committed[self.records.len()..] {
             self.records.push((*at, bytes.clone()));
-            self.leaves.push(Leaf::new(bytes));
+            self.leaves.push(Leaf::new(bytes, false));
         }
     }
 }
@@ -685,7 +687,7 @@ fn certificate_collection_filters_before_deduplicating() {
 #[test]
 fn inclusion_before_any_seal_fails_closed() {
     let fixture = Fixture::new(3);
-    let leaf = Leaf::new(b"forged");
+    let leaf = Leaf::new(b"forged", false);
     let statement = Committed {
         stream: fixture.genesis.stream_id().unwrap(),
         size: 1,
@@ -713,3 +715,53 @@ fn inclusion_before_any_seal_fails_closed() {
     ));
 }
 
+
+/// CONTRACT §5a: the masking class is bound into the leaf digest. A record,
+/// an inclusion proof or an archive whose bit was flipped fails.
+#[test]
+fn flipped_masking_bit_fails_verification() {
+    assert_ne!(Leaf::new(b"x", false), Leaf::new(b"x", true));
+    assert_eq!(
+        Leaf::new(b"x", true).payload_sha256,
+        Sha256Tree::hash(&super::statement::record_encoding(b"x", true))
+    );
+    assert!(Leaf::new(b"x", true).commits(b"x", true));
+    assert!(!Leaf::new(b"x", true).commits(b"x", false));
+
+    let fixture = Fixture::new(3);
+    let archive = fixture.archived();
+    let hashes: Vec<_> = archive.leaves.iter().map(Leaf::hash).collect();
+    let inclusion = Inclusion {
+        cut: archive.cut.clone(),
+        at: Lsn(2),
+        leaf: archive.leaves[1],
+        path: merkle::path::<Sha256Tree>(&hashes, 1).unwrap(),
+    };
+    let leaf = verify_inclusion(&fixture.anchor, &inclusion).unwrap();
+    assert!(leaf.commits(b"second", true));
+    assert!(!leaf.commits(b"second", false));
+    assert_eq!(leaf.record_digest(), &record_digest(b"second", true));
+
+    // The masking record presented as plain: its inclusion proof fails.
+    let flipped = Inclusion {
+        leaf: Leaf::new(b"second", false),
+        ..inclusion
+    };
+    assert!(matches!(
+        verify_inclusion(&fixture.anchor, &flipped),
+        Err(ProofError::Path)
+    ));
+    // A plain record presented as masking: the archive's root fails.
+    let mut cleared = archive.clone();
+    cleared.leaves[0] = Leaf::new(b"first", true);
+    assert!(matches!(
+        verify_archive(&fixture.anchor, &cleared),
+        Err(ProofError::Path)
+    ));
+    let mut set = archive.clone();
+    set.leaves[1] = Leaf::new(b"second", false);
+    assert!(matches!(
+        verify_archive(&fixture.anchor, &set),
+        Err(ProofError::Path)
+    ));
+}

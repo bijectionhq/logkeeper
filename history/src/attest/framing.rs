@@ -78,7 +78,11 @@ pub(crate) fn frame(tag: &[u8], body: &[u8]) -> Vec<u8> {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) const COMMITTED: &[u8] = b"logkeeper/committed\0";
 #[cfg(not(verus_keep_ghost))]
-pub(crate) const LEAF: &[u8] = b"logkeeper/leaf\0";
+pub(crate) const LEAF: &[u8] = b"logkeeper/leaf/v2\0";
+/// Domain tag of a record's leaf digest: `SHA-256(RECORD | masking u8 | bytes)`
+/// (CONTRACT §5a: the masking class is bound into the leaf).
+#[cfg(not(verus_keep_ghost))]
+pub(crate) const RECORD: &[u8] = b"logkeeper/record/v1\0";
 #[cfg(not(verus_keep_ghost))]
 pub(crate) const ROUND: &[u8] = b"logkeeper/round\0";
 #[cfg(not(verus_keep_ghost))]

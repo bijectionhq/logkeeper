@@ -55,8 +55,9 @@ use crate::stream::{
 const MAX_HOPS: usize = 4096;
 const OBSERVE_RETRIES: u32 = 32;
 
+/// A record's leaf digest: over its bytes and its masking class (CONTRACT §5a).
 pub(crate) fn leaf_of(body: &Body) -> [u8; 32] {
-    Leaf::new(&body.bytes).payload_sha256
+    Leaf::new(&body.bytes, body.masking).payload_sha256
 }
 
 /// A segment of a virtual log: its genesis and the id it certifies.

@@ -2,17 +2,48 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{Digest, KeeperId, ProofError, Share, Signer, verify_signature};
 
-use super::framing::{COMMITTED, LEAF, ROUND, frame, strip_tag};
+use super::framing::{COMMITTED, LEAF, RECORD, ROUND, frame, strip_tag};
 use super::merkle::{self, Hasher, Sha256Tree};
 
 pub use super::messages::{Committed, Leaf, Round};
 use super::messages::{decode_committed, decode_leaf, decode_round};
 
+/// A record's leaf digest: `SHA-256(RECORD tag | masking u8 | bytes)`. The
+/// masking class is bound into the digest (CONTRACT §5a), so a copy that
+/// clears or sets the bit no longer matches the certified tree.
+pub fn record_digest(bytes: &[u8], masking: bool) -> Digest {
+    let mut digest = Sha256::new();
+    digest.update(RECORD);
+    digest.update([u8::from(masking)]);
+    digest.update(bytes);
+    digest.finalize().into()
+}
+
+/// The bytes [`record_digest`] hashes.
+pub(crate) fn record_encoding(bytes: &[u8], masking: bool) -> Vec<u8> {
+    let mut out = frame(RECORD, &[u8::from(masking)]);
+    out.extend_from_slice(bytes);
+    out
+}
+
 impl Leaf {
-    pub fn new(payload: &[u8]) -> Self {
+    /// The leaf of one record, over its bytes and its masking class.
+    pub fn new(bytes: &[u8], masking: bool) -> Self {
         Self {
-            payload_sha256: Sha256::digest(payload).into(),
+            payload_sha256: record_digest(bytes, masking),
         }
+    }
+
+    /// [`Leaf::new`] under the verifier's hash.
+    pub(crate) fn of<H: Hasher>(bytes: &[u8], masking: bool) -> Self {
+        Self {
+            payload_sha256: H::hash(&record_encoding(bytes, masking)),
+        }
+    }
+
+    /// Whether this leaf commits to `bytes` with class `masking`.
+    pub fn commits(&self, bytes: &[u8], masking: bool) -> bool {
+        self.payload_sha256 == record_digest(bytes, masking)
     }
 
     pub fn hash(&self) -> Digest {

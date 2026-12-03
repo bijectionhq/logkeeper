@@ -413,7 +413,7 @@ mod machine {
         }
     }
 
-    fn witnessed_cut<P: AsRef<[u8]>>(
+    fn witnessed_cut<P: AsRef<[u8]> + super::super::Masking>(
         adopted: &[KernelEntry<P>],
         copy: &[KernelEntry<P>],
         cut: u64,

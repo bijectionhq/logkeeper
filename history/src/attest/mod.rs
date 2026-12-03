@@ -18,7 +18,9 @@ pub use crate::{Share, stamp};
 pub use encoding::Link;
 pub use gather::{Gatherer, envelopes};
 pub use roster::{Anchor, RosterEntry, RosterRecord, journal_config};
-pub use statement::{Certificate, Committed, Leaf, Round, sign_round, sign_round_with};
+pub use statement::{
+    Certificate, Committed, Leaf, Round, record_digest, sign_round, sign_round_with,
+};
 pub use verify::{
     AnchorSet, Archive, Authority, CertifiedCut, CertifiedLink, Cut, DifferentialProof,
     Inclusion, JournalProof, VerifiedArchive, VerifiedChain, VerifiedCut, VerifiedLeaf,

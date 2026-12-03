@@ -187,12 +187,12 @@ mod keeper_kernel {
                 .entry_at(index - forgotten.entries)
         }
 
-        fn same_payload(&self, index: u64, bytes: &[u8]) -> bool {
+        fn same_payload(&self, index: u64, bytes: &[u8], masking: bool) -> bool {
             let Some(local) = self.image.local(index) else {
                 return false;
             };
             match self.image.payload(local) {
-                Ok(Some(old)) => old.as_ref() == bytes,
+                Ok(Some(old)) => old.masking == masking && old.as_ref() == bytes,
                 Ok(None) => false,
                 Err(error) => {
                     self.fault.replace(Some(error));
@@ -376,7 +376,7 @@ mod keeper_kernel {
                                 *extent = None;
                             }
                             if let Record::Payload(body) = record {
-                                *record = Record::Leaf(Leaf::new(&body.bytes).payload_sha256);
+                                *record = Record::Leaf(Leaf::new(&body.bytes, body.masking).payload_sha256);
                             }
                         }
                     }
@@ -549,7 +549,7 @@ mod keeper_kernel {
 
     pub(in crate::stream::keeper) fn record_leaf(record: &Record<Body>) -> Digest {
         match record {
-            Record::Payload(body) => Leaf::new(&body.bytes).payload_sha256,
+            Record::Payload(body) => Leaf::new(&body.bytes, body.masking).payload_sha256,
             Record::Leaf(leaf) => *leaf,
         }
     }

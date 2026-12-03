@@ -18,7 +18,10 @@ pub struct Committed {
     pub digest: Digest,
 }
 
-/// A record leaf commits to the payload bytes. Its position comes from the tree.
+/// A record leaf commits to the record's bytes and its masking class
+/// (CONTRACT §5a). `payload_sha256` is `SHA-256(RECORD tag | masking u8 |
+/// bytes)` ([`super::record_digest`]), not the hash of the bytes alone. Its
+/// position comes from the tree.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq, Hash))]
 pub struct Leaf {
