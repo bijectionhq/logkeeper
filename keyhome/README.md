@@ -1,66 +1,46 @@
 # keyhome
 
-The key home: the one place key material exists. It keeps key objects in two
+The key home: the one place key material exists. It stores key objects in two
 unversioned buckets under `keys/<domain>/`, wraps them under KMS (the `Kms`
-trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves
-lineage keys, keyrings, custody keys and the keepers' daily epoch keys
-(`KeyHomeEpochKeys`).
+trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves:
 
-**Origin.** Moved from the RTDB repository (`rust/crates/keyhome`) at commit
-`626e569479`, unchanged in behaviour and in its on-disk and S3 formats. The
-changes of the move:
+- **Per-segment data keys** (`keyhome::SegmentKeys`, `IDEAL.md` §0.1):
+  - Per-pool key-encryption keys (KEK) at `keys/<domain>/kek/<pool>`, wrapped
+    under KMS and cached in process memory.
+  - Per-segment data keys (`K_S`) at `keys/<domain>/seg/<segment>` (32 lowercase
+    hex digits), written create-only and wrapped with AES-256-GCM under the
+    pool's cached KEK (zero KMS calls per segment).
+  - Readers cache unwrapped `K_S` keyed by `(pool, segment)` for at most
+    `L_KEY` (30 s).
+  - Deleting `K_S` overwrites the object with a permanent tombstone in both
+    buckets; subsequent reads refuse `SegmentKeyError::Punctured` once any
+    live `L_KEY` lease lapses, and no future `create` can reuse the segment id.
+  - Implements `logkeeper_contract::segment_keys::SegmentKeys` under the
+    `logkeeper` feature.
+- **Lineage keys** (`LineageKeys`), **keyrings** (`Keyrings`, `KEYRING_FORMAT = 3`),
+  **custody-group keys** (`CustodyKeys`), and **GGM page encryption** (`ggm`, `page`).
 
-- the `logkeeper` feature depends on `journal-contract` (this workspace's
-  `contract/`) instead of the `logkeeper` crate: `EpochKeys` and its types
-  now live at `journal_contract::epoch`, and Logkeeper re-exports them at
-  `logkeeper::stream::log::epoch`, so Logkeeper's keeper can depend on this
-  crate without a cycle;
-- `epoch_error` maps `Error::Destroyed` (to `EpochKeyError::Corrupt`): at
-  `626e569479` the `logkeeper` feature did not compile without that arm;
-- two tests that already failed at `626e569479` were `#[ignore]`d with the
-  reason on arrival, then fixed in follow-ups (below);
-- workspace-inherited manifest keys are spelled out; clippy's
-  `type_complexity` is allowed.
+## Durability & multi-Region KMS
 
-**Changes since the move.**
+- The primary bucket decides every conditional write; the secondary follows by
+  monotone revision so a slow writer never rolls back a puncture.
+- Writes and tombstones acknowledge only once both buckets acknowledge.
+- `AwsKms::with_replica` wraps under the primary multi-Region KMS key and
+  unwraps under the primary, falling back to the replica (same blob and
+  encryption context) on availability errors only — never on access, key-state,
+  or integrity refusals.
+- `keyhome::metrics::secondary_repair_stuck()` exposes the process-wide counter
+  `keyhome_secondary_repair_stuck_total` for Prometheus export.
 
-- A lineage create refused by the `destroyed` marker deletes the lineage key
-  from both buckets whichever check refuses it, so no refused create leaves
-  a key behind (before, a refusal on the first check left a key that a
-  stopped destruction had not deleted).
-- The epoch-key test asserts the lease contract: a key cached before a
-  forget may be served until its lease (`L_KEY`) lapses, and the forget is
-  complete once every such lease has lapsed (it expected the other
-  process's live lease to refuse at once).
-- `AwsKms::with_replica` holds a multi-Region key and its replica: it wraps
-  under the primary, and unwraps with the primary, falling back to the
-  replica (one blob, the same encryption context) on availability errors
-  only (unreachable, timeouts, `KMSInternalException`,
-  `DependencyTimeoutException`, `KeyUnavailableException`, throttling),
-  never on access, key-state or integrity refusals. `AwsKms::new` keeps
-  one key and no fallback. KMS errors now carry the SDK's full error
-  context in their message.
-- **Format change.** Epoch keys live at
-  `keys/<domain>/logkeeper/<cell>/<pool>/epoch/<day>` (was
-  `keys/<domain>/logkeeper/<pool>/epoch/<day>`, with the scope's cell
-  required to equal the domain), and the wrapping context
-  (`"logkeeper/keyhome/epoch/v1/" ‖ path`) covers the cell. Cells sharing a
-  domain and a pool name no longer share or co-forget a key. A cell is one
-  path segment; any cell of the domain is accepted. Keys at the old paths
-  are not read. RTDB's IAM grant `keys/<domain>/logkeeper/*/epoch/*` still
-  matches.
-- `keyhome::metrics::secondary_repair_stuck()` reads a process-wide counter
-  of refused secondary repairs (`SECONDARY_REPAIR_STUCK_TOTAL`,
-  `keyhome_secondary_repair_stuck_total`) for a host to register in its own
-  registry; the `tracing` event stays, and `KeyHome::stuck_secondary_repairs`
-  still counts one home's. Logkeeper's keeper exports it on `/metrics`.
+## Features
 
-**Features.** `object-store` (`ObjectStoreBucket`), `aws` (`AwsKms`, AWS SDK
-for KMS), `logkeeper` (`EpochKeys` for `KeyHomeEpochKeys`). A default build
-pulls no AWS SDK.
+- `object-store`: enables `ObjectStoreBucket` (S3 / `object_store`).
+- `aws`: enables `AwsKms` (AWS SDK for KMS).
+- `logkeeper`: implements `logkeeper_contract::segment_keys::SegmentKeys` for
+  `keyhome::SegmentKeys`.
 
-**Depending on it** from another repository:
+A default build pulls in no AWS SDK.
 
 ```toml
-keyhome = { git = "https://github.com/bijectionhq/logkeeper.git", rev = "<sha>", features = ["logkeeper"] }
+keyhome = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>", features = ["logkeeper", "aws"] }
 ```

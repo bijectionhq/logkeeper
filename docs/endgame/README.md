@@ -1,3 +1,5 @@
+> **Historical record (rev 2/rev 3). Superseded; see [SPEC.md](SPEC.md), [CONTRACT.md](CONTRACT.md), and [IMPLEMENTATION.md](IMPLEMENTATION.md) for the current design.**
+
 # Endgame design, unified
 
 **`SPEC.md` governs** (revision 3, the unified primitive design, adopted 2026-12-03, and built as a hard cutover). Where this README or an annex disagrees with it, `SPEC.md` wins. Its section 9 and Appendix A list the decisions and the clauses they override.

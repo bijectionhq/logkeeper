@@ -1,8 +1,9 @@
-# One cell's keepers (SPEC r4): one Auto Scaling group per availability zone
+# One cell's keepers (IDEAL §0): one Auto Scaling group per availability zone
 # over at least three zones, keepers on EC2 NVMe instance store. There is no
-# roster, reconciler or journal: each keeper advertises itself under
-# `keeper/<cell>/` in the cell's registers bucket, and nodes choose a
-# segment's members from those hints, one keeper per zone (§5.4).
+# roster or reconciler: each keeper advertises itself under `keeper/<cell>/`
+# in the cell's registers bucket, and nodes choose a segment's members from
+# those hints, one keeper per zone. Keepers store ciphertext only and need no
+# key-home or KMS access.
 
 data "aws_partition" "current" {}
 data "aws_region" "current" {}
@@ -87,7 +88,7 @@ resource "aws_vpc_security_group_ingress_rule" "metrics" {
   to_port                      = local.metrics_port
 }
 
-# S3, KMS, ACM PCA, ECR and SSM over HTTPS (or their VPC endpoints).
+# S3 (registers bucket hints), ACM PCA, ECR and SSM over HTTPS (or their VPC endpoints).
 resource "aws_vpc_security_group_egress_rule" "https" {
   security_group_id = aws_security_group.keeper.id
   cidr_ipv4         = "0.0.0.0/0"

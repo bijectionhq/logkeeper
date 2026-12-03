@@ -1,13 +1,14 @@
-# Logkeeper deployment: one cell's keepers (SPEC r4)
+# Logkeeper deployment: one cell's keepers (IDEAL §0)
 
 The Terraform module `terraform/logkeeper-cluster` deploys one cell's keepers
 in the caller's VPC: one Auto Scaling group per availability zone over at
 least three zones, keepers on EC2 NVMe instance store, each with its own
-CA-issued TLS identity. There is no roster, reconciler, journal or archive
-(SPEC r4 §8): each keeper advertises itself under `keeper/<cell>/` in the
-cell's registers bucket, and a node picks a new segment's members from those
-hints, the first keeper of each of three zones by rendezvous hash (§5.4).
-A stale hint costs a failed genesis and a retry, never safety (T9).
+CA-issued TLS identity. There is no roster, reconciler, or archive:
+each keeper advertises itself under `keeper/<cell>/` in the cell's registers
+bucket, and a node picks a new segment's members from those hints, the first
+keeper of each of three zones by rendezvous hash. A stale hint costs a failed
+genesis and a retry, never safety. Keepers store ciphertext only and hold no
+keys or key-home IAM grants (`IDEAL.md` §0.1).
 
 The registers bucket is either RTDB's (rtdb-cluster `multi_registers.tf`,
 the default) or created here (`create_registers`, standalone), with the same
@@ -45,10 +46,11 @@ plan` or `apply`, the owner decides:
 
 ## Status
 
-The generated keeper config has no `epoch_keys` section: keepers' at-rest
-epoch keys are being replaced by per-segment data keys (IDEAL §0). Until
-that keeper lands, the keeper on main refuses to start without
-`epoch_keys`, so do not deploy this module against it.
+Keepers store ciphertext only (`IDEAL.md` §0.1): the keeper config has no key
+section, and keepers require no key-home or KMS IAM permissions. Nodes encrypt
+record payloads under per-segment keys `K_S` in `keyhome` before calling
+keepers. Keepers hot-reload `certificate`, `private_key`, and `ca` on disk
+automatically without restart (`IDEAL.md` §0.3 item 2).
 
 ## Build the image
 
@@ -171,9 +173,8 @@ unknown fields:
 | `quiet_ms`, `segment_expiry_secs`, `capacity` | From `timings` |
 | `hints` | `cell`, `bucket` (`s3://<registers bucket>`), `advertise` (`<private IP>:5448`), `ttl_secs` (`timings.hint_ttl_secs`) |
 
-`sync_mode` is left at its default (`full`). For development a keeper also
-takes `epoch_keys: {"local_dev": DIR}` while the keeper still reads it; the
-module never writes it.
+`sync_mode` is left at its default (`full`) and `identity_reload_ms` defaults
+to `1000` ms. Keepers take no key-home configuration.
 
 `deploy/tests/keeper-config.sh` renders the config from the example
 deployment `deploy/tests/keeper-deployment.json` and compares it with
@@ -219,17 +220,19 @@ behind are those whose tag differs from the parameter.
 
 ## Renew a certificate
 
-A keeper reads its certificate only when it starts. At each start the host
-renews it, over the same key, once two thirds of its lifetime have passed
-(`pki.validity_days`, default 90: after 60 days). A keeper that never
-restarts keeps its old certificate until it expires, and then every call to
-and from it fails, and its fence replies count toward no certificate.
+A keeper hot-reloads `certificate`, `private_key`, and `ca` automatically
+whenever the PEM files change on disk (`identity_reload_ms`, default 1000 ms,
+`IDEAL.md` §0.3 item 2), keeping the previous valid identity active if a file
+is mid-write or invalid. Renewed certificates are served on new mTLS handshakes
+and used for subsequent `SignKind::Fenced` replies without restarting the
+keeper; previously signed `FenceCertificate`s continue to verify against the
+cell CA.
 
-So: alert at two thirds of the lifetime (`LogkeeperCertificateRenewalDue`,
-30 days left of 90) and, when it fires, restart the keepers of the cell one at
-a time (Restart, above). `LogkeeperCertificateExpiring` (3 days left) pages.
-With a short-lived CA (at most 7 days), restart each keeper every few days on
-a schedule instead.
+At each host start (or scheduled renewal timer), `pki.sh` renews the
+certificate once two thirds of its lifetime have passed (`pki.validity_days`,
+default 90: after 60 days). Alert at two thirds of the lifetime
+(`LogkeeperCertificateRenewalDue`, 30 days left of 90) and page at 3 days left
+(`LogkeeperCertificateExpiring`).
 
 ## Monitor
 

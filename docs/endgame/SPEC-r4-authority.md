@@ -1,3 +1,5 @@
+> **Historical record (rev 4, pre-IDEAL §0). Superseded; see [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md) for the current design.**
+
 # RTDB Multi on Logkeeper: SPEC revision 4, authority and parking
 
 2026-12-03. **Candidate. Reviewed 2026-12-03 by the design partner: cleared with the corrections below** (Q1(b) tightened, the `awake` timer before the wake CAS, erasure scope through declared loss, the resolved questions in §9, and the deletion gate in §10). This file does not replace `SPEC.md`. Revision 3 stays the adopted text until the owner adopts this one.
