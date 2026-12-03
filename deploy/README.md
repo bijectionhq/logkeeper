@@ -25,11 +25,17 @@ OD-SP10) runs four classes, each with its own token bucket:
 | `roster` | Enrolls new keepers, retires and drains leaving ones, replaces lost ones, sets each zone's desired count, and snapshots the journal's roster |
 | `custody` | Under its steward certificate: `claim(Custody)` → `extend` onto healthy keepers with both scopes unchanged → `release`, for every log that names a lost, retired or overloaded keeper |
 | `deploy` | Rolls the keeper binary in place, one keeper at a time |
-| `drill` | Verifies sampled archive slices, and runs seal-and-extend drills on idle, released logs |
+| `drill` | Verifies sampled archive slices against their segment genesis. Read-only: it never claims, extends or releases |
 
 Replicas run without election: every act is safe to duplicate, and custody
 and drill work is partitioned among the running tasks. The operator
 bootstraps each journal once.
+
+Nothing here decides who writes a log. Authority is the log's own tenure:
+a node holds a database because the keepers admitted its `Writer` claim,
+after the previous holder's `release` or after the genesis `q_W` of quiet
+(SPEC P1, OD-SP5). On database logs the reconciler makes only `Custody`
+claims, which never append data and whose extends keep both scopes.
 
 ## Build the image
 
@@ -72,7 +78,7 @@ docker buildx build --platform linux/arm64,linux/amd64 \
 docker buildx imagetools inspect "$RELEASE_IMAGE"
 ```
 
-Verify the index lists `linux/arm64` and `linux/amd64`. Use the top-level `Digest` from `imagetools inspect` for `image_digest` so each host can pull its variant. The container runs as UID and GID 10001 with the configuration at `/etc/logkeeper/keeper.json` and journal data at `/var/lib/logkeeper`. The configuration uses the JSON schema in [the stream journal spec](../verification/target-journal.md#121-configuration).
+Verify the index lists `linux/arm64` and `linux/amd64`. Use the top-level `Digest` from `imagetools inspect` for `image_digest` so each host can pull its variant. The container runs as UID and GID 10001 with the configuration at `/etc/logkeeper/keeper.json` and journal data at `/var/lib/logkeeper`. The configuration is described in the [operator guide](../docs/operator-guide.md#configure-a-keeper).
 
 ## Identities
 
@@ -93,9 +99,19 @@ and for the `steward` role `urn:logkeeper:journal:<032x>`.
   claims on the journal's own log (roster records and snapshots); and for
   `RaiseCreateFloor` and `Forget`. It never appends data or changes a scope:
   a compromised steward can fence parked logs of its cell, nothing more.
-- **Nodes and workers** get certificates from their cell's issuer (SPEC §10),
-  outside this module. Keepers admit them by the `writer_scope` and
-  `reader_scope` in each segment's genesis; there are no allowlists.
+- **RTDB processes** get their certificates from their cell's issuance
+  function, an AWS Lambda behind an IAM-authenticated function URL that
+  signs with the cell's AWS Private CA (short-lived mode, `T_cert` = 24 h,
+  renewed every 8 h over the same key; SPEC P6, OD-SP13). The function maps
+  the caller's ECS task role to the certificate's scope: a pool role
+  (`node`, `worker`) is `rtdb.<cell>.<pool>.<role>`, a cell-wide role
+  (`ingress`, `reconcile`) is `rtdb.<cell>.<role>` and carries the reserved
+  pool `urn:logkeeper:pool:*`. RTDB deploys the CA and the function
+  (`aws/terraform/rtdb-cluster/multi_identity.tf` in RTDB), not this module.
+  Keepers trust the cell CA and admit node certificates by the
+  `writer_scope` and `reader_scope` in each segment's genesis; there are no
+  allowlists and no per-database credentials. Only `node` and `worker`
+  certificates open keeper handles; RTDB runs no steward of its own.
 
 **Archive bucket access.** Only keepers write the archive bucket. A log's
 root object (`archive/<log>/root/<attempt>`) is written create-only by the
@@ -110,6 +126,16 @@ still works, walks start from the session cache and the anchors, and
 the archive driver (`[archive]`) need `PutObject` with `If-None-Match: *`
 on `archive/*`; a keeper without it joins first segments without writing
 their root, so a cell's keepers should agree on it.
+
+**Archive retention.** Keepers forget archived records after `H_arch`
+(`[archive] horizon_secs`, default 7 days, refused below one hour), and
+forget an ended log's archive once its `End` is older than `H_arch`. The
+archive serves repair, change feeds and `Durability::Archived`; it is not a
+restore path. RTDB's point-in-time restore is an as-of fork over the current
+root within the database's history window (SPEC §5.9), so `H_arch` is not
+tied to that window. RTDB seals every journal entry under the database's own
+key generation, so erasure leaves archived records unreadable whatever
+`H_arch` is (SPEC §7).
 
 ## Inputs
 
@@ -225,14 +251,22 @@ reconciler replica (port 9548) as `job="logkeeper-reconcile"`. Load
 
 | Signal | Check |
 | --- | --- |
-| Durable sync latency | p50, p95 and p99 per keeper and zone from the WAL group commit. Alert on deviations from the qualified baseline and on sync errors. |
+| Keeper up | `logkeeper_up` (the engine answers) and the scrape's `up`. |
+| Copies hosted | `logkeeper_segments_hosted` per keeper, against the reconciler's `segments_high` and `segments_low`. |
+| Forgotten leaves | `logkeeper_leaves_forgotten`: leaves dropped behind the archive across hosted segments. |
 | `Full` refusals | By stream on the writer; check the reported floor and the consumer's trim progress. |
-| Keepers lost, draining, overloaded | `logkeeper_roster_keepers_{lost,draining,overloaded}`. |
-| Custody | `logkeeper_custody_extends_total`, `..._held_total` (left to live holders), `..._unreachable_total` (no majority: page), `..._degraded_total` (zone cap unsatisfiable). |
+| Keepers lost, draining, overloaded | `logkeeper_roster_keepers_{lost,draining,overloaded,launching}`, `logkeeper_roster_live_segments`. |
+| Custody | `logkeeper_custody_extends_total`, `..._held_total` (left to live holders), `..._unreachable_total` (no majority: page), `..._degraded_total` (zone cap unsatisfiable), `..._failed_total`, `logkeeper_custody_sweeps_active`. |
 | Deploy | `logkeeper_deploy_keepers_behind`. |
-| Drills | `logkeeper_drill_{verified,corrupt,unavailable}_total` (archive) and `logkeeper_drill_{extends,skipped,failed}_total` (custody path). |
+| Drills | `logkeeper_drill_{verified,corrupt,unavailable}_total`. The drill only reads the archive; the custody path is exercised by the keeper-loss and custody-move drills preview cells run on a schedule (SPEC §5.11). |
 | Budgets | `logkeeper_reconcile_{acts,throttled,failed}_total{class}`. |
 | Archive | Unarchived bytes per keeper; a long object-storage outage bounds commits through RTDB's unflushed budget. |
+
+The keeper exports only the three keeper series above today. The keeper
+rules in `logkeeper-alerts.yml` that read WAL, disk, quota, corruption and
+certification series (`LogkeeperFsyncSlow` to `LogkeeperCertificationLagging`)
+name series the endgame keeper does not export yet, so they never fire;
+watch device latency and free space from the host until they return.
 
 ## Qualify fsync
 
@@ -246,83 +280,3 @@ keeper's directory listing and compare every selected file against the
 observer before allowing background cleanup to run.
 
 As a negative control, run the same fault and recovery check on each stack with a keeper test build that replies before sync. Inject a fault after an acknowledgement and before persistence and require the acknowledged-record reconciliation to fail. Test whole-disk loss separately with the replacement procedure, including refusal to count the new UUID before sync. Retain fault settings, the acknowledgement trace, recovery results and the failing control with the qualification record. [EC2 NVMe instance store](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ssd-instance-store.html)
-
-## Timed original keeper mounts
-
-A keeper that stages timed originals has a `clock` section in its
-`keeper --config` file. Omitting it selects ordinary operation: the keeper
-serves every other request and refuses `StageOriginal`. There is no trust
-file. Verifiers take each keeper's attestation key from the stream chain, so
-a keeper that stops signing needs no historical registry. Replace a signing
-key by enrolling a new attestation key (`logkeeper journal enroll`).
-
-The `clock` section has these fields, all required.
-
-| Field | Installed value |
-| --- | --- |
-| `signer_pkcs8_file` | Absolute path to this keeper's separate Ed25519 PKCS#8 DER attestation key. It must match the attestation key that the keeper's roster entry carries. Mount read-only to the keeper UID or its private group. |
-| `receiver_certificate_file` | Absolute path to the exact signed receiver certificate JSON envelope consumed by RTDB. |
-| `receiver_issuer_key` | Pinned 32-byte Ed25519 public key array for the receiver certificate issuer. |
-| `deployment`, `source` | The expected deployment and source UUIDs. The source UUID supplies the exact StreamId. |
-| `cell`, `rtdb_image`, `service_scope` | The expected cell, RTDB image, and lowercase service-scope SHA-256 from the independent installation binding. |
-| `clock_socket`, `clock_timeout_ms` | Absolute path to the private Unix clock socket, with no permissions for other users, and a request timeout from 1 through 1000 ms. |
-| `clock_verification_key` | Pinned 32-byte Ed25519 public key array for the installed live clock evidence service. |
-
-The clock service must authenticate each post-sync sample in the Unix
-nanosecond scale covered by the receiver certificate. It must independently
-match the authorized keeper, stream, receiver envelope digest, and signed
-`evidenceSha256` against its mounted evidence. It samples after receiving the
-challenge, supplies the conservative current clock error in that scale, and
-withholds a reply when that error is unavailable. Only the clock service holds
-this signing key. The receiver issuer, keeper signer, clock evidence key and
-keeper TLS key are separate authorities.
-
-A request is one binary exchange per Unix connection. All integers are
-big-endian and digests are raw bytes. The request concatenates the ASCII
-domain `logkeeper/stream/original-clock/v1` followed by a NUL, the 16-byte keeper
-UUID, the original tuple below, the 32-byte certificate `evidenceSha256`, and a
-fresh 32-byte nonce.
-
-1. Source StreamId as 16 bytes.
-2. Sealed writer epoch and LSN as two unsigned 64-bit integers.
-3. Exact sealed payload SHA-256 as 32 bytes.
-4. Exclusive journal cutoff in microseconds as a signed 64-bit integer.
-5. Exact receiver envelope SHA-256 as 32 bytes.
-
-The 80-byte reply contains the sampled Unix nanoseconds and the positive
-current error in nanoseconds as two unsigned 64-bit integers, followed by the
-64-byte Ed25519 signature over the complete request and those first 16 reply
-bytes. The keeper adds the error, rounds the upper bound up to microseconds,
-and requires it to precede both the original exclusive cutoff and the
-certificate expiry. The error may be at most the signed certificate limit.
-
-A quorum clock sample (`SampleClock`, target-journal section 6.4) uses the same
-exchange with the domain `logkeeper/stream/quorum-clock/v1` followed by a NUL,
-the 16-byte keeper UUID, the 16-byte source StreamId, the writer's 32-byte
-challenge, the 32-byte certificate `evidenceSha256`, and a fresh 32-byte nonce.
-The reply is unchanged. The keeper subtracts and adds the error, rounding the
-lower bound down and the upper bound up to microseconds, and requires the upper
-bound to precede the certificate expiry. A clock service that does not serve
-this domain leaves the keeper refusing quorum clock samples while timed
-originals continue to work.
-
-The stock keeper launcher loads an operator-installed
-`/etc/logkeeper/timed-original/keeper-profile.json` after the host has its
-persistent keeper UUID. The file contains the exact `clock` object. It must
-use `/run/logkeeper-timed-original/signer.der` and `receiver.json`, and
-`/run/logkeeper-timed-clock/clock.sock`, as container paths under the private
-profile and clock mounts; the launcher refuses any other path and adds the
-object to the keeper configuration as `clock`. The clock service creates the
-socket on the host and keeps its signing key outside both keeper mounts. Give
-the keeper UID or group 10001 read access to the required files and access to
-the socket. Both mounts are read-only. A host without a profile starts an
-ordinary keeper. Keep signer and clock keys out of cloud-init, deployment JSON
-and Terraform state.
-
-Install the profile before restarting a keeper that should sign. Rotate the
-keeper's roster entry after installing or changing its attestation key. A
-stream picks up the new entry at its next extend. A client can query
-`Writer::timed_original_capacity` for that stream once its staging keepers are
-synced under the same writer. Keep funded capability disabled until both slots
-supply live evidence for the exact receiver certificate and the paired RTDB route
-is qualified.

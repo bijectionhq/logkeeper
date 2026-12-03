@@ -1,5 +1,12 @@
 # Kernel wave gates
 
+> **Status.** These gates belong to the kernel wave that preceded the endgame hard cutover.
+> Their workstreams (`W1` to `W10`, `S`, `R`, `Phase3`) and absent-name lists predate
+> `docs/endgame/SPEC.md` revision 3, so several still name the pool manager, the custodian,
+> `Guard` and single archive `root`/`hints/` objects. They are not restated yet and do not
+> gate the endgame code, which has not been compiled. The endgame milestones and their
+> status are in [`docs/endgame/README.md`](../../docs/endgame/README.md) §H.
+
 Run the host probe from a wave worktree and set the Cargo environment from the lane brief.
 The probe checks for at least 30 GiB free under `$HOME`. `LK_TOOLS` defaults to
 `$HOME/code/codesign-agents/tools` on sachas-mini-2. Set `LK_TOOLS`, `LAKE`, `VERUS_Z3_PATH`,

@@ -1,5 +1,12 @@
 # The writer-driven journal
 
+> **Superseded.** This describes the writer-driven journal that the endgame hard cutover
+> replaced. Logkeeper as built is [`docs/endgame/SPEC.md`](../docs/endgame/SPEC.md)
+> (revision 3, P1), [`docs/endgame/CONTRACT.md`](../docs/endgame/CONTRACT.md) and
+> [`docs/endgame/IMPLEMENTATION.md`](../docs/endgame/IMPLEMENTATION.md). `Reconfigure`,
+> `StartMove`, `Guard`, the repairer, client allowlists, healthy-move rebalancing and timed
+> originals described here are deleted. Kept as the design record.
+
 2026-11-30. This is the specification of Logkeeper as built on `main`. It is the design of
 [`writer-driven-endgame.md`](writer-driven-endgame.md), with the changes that landed folded
 in, and it absorbs the notes on automatic repair and authenticated history that preceded

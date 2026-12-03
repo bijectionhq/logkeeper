@@ -1,5 +1,11 @@
 # Design issues: Logkeeper and RTDB Multi
 
+> **Historical.** This is the owner's inventory of 2026-12-02, the input to the endgame
+> design. Its issues are resolved by [`endgame/SPEC.md`](endgame/SPEC.md) (revision 3), whose
+> sections 9 to 13 record how each was handled. The leases, directory, placer, binder and
+> per-database credentials it discusses are deleted in the cutover. Do not read it as the
+> current design.
+
 Inventory as of 2026-12-02. Logkeeper at `c88f247`–`e6ca75f`; RTDB at `f8b2d3e4d6`.
 Read-only review of the design documents and source of both repositories.
 Paths prefixed `rtdb/` are in the RTDB repository; other paths are in this repository.

@@ -1,16 +1,24 @@
 # Logkeeper verification
 
-[`target-journal.md`](target-journal.md) specifies the journal as built: the contract, the
-chained authority, writer-driven reconfiguration, the keeper protocol, operations and the
-verification plan. [`writer-driven-endgame.md`](writer-driven-endgame.md) is the design record
-it grew from. [`formal-inventory.md`](formal-inventory.md) lists what is machine-checked.
+Logkeeper as built is [`docs/endgame/SPEC.md`](../docs/endgame/SPEC.md) (revision 3),
+[`docs/endgame/CONTRACT.md`](../docs/endgame/CONTRACT.md) and
+[`docs/endgame/IMPLEMENTATION.md`](../docs/endgame/IMPLEMENTATION.md).
+[`target-journal.md`](target-journal.md) and [`writer-driven-endgame.md`](writer-driven-endgame.md)
+are the design records of the writer-driven journal that the endgame cutover replaced.
+[`formal-inventory.md`](formal-inventory.md) lists what was machine-checked before it.
+
+**Status.** The cutover code has not been compiled, and none of the checks below has been
+run against it. Several still target deleted names (`Reconfigure`, the repairer identity
+class, `Guard`), and the Lean, TLA+ and differential models are not yet restated for the
+segment chain, claim and release, and the steward (IMPLEMENTATION §8.2). Restating them is
+part of the compile pass.
 
 Run every check from the repository root. CI runs them in the `proofs` job of
 `.github/workflows/test.yml`.
 
 | Check | Command |
 | --- | --- |
-| Wire tables against `src/stream/wire.rs` | `python3 verification/check_journal_wire.py` |
+| Wire tables against the kernel wire (`src/stream/kwire`) | `python3 verification/check_journal_wire.py` |
 | Verus production proofs | `python3 verification/verus/run.py --verus $VERUS stream_chain stream_keeper stream_proposer stream_wal stream_writer` |
 | Verus to Lean correspondence | `python3 verification/link/run.py` |
 | Lean package, TLA+ scenarios and their controls | `python3 verification/119-stream-journal/run.py` |
