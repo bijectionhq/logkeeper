@@ -51,6 +51,14 @@ is no compatibility path.
 - The leaf digest is
   `SHA-256("logkeeper/record/v1\0" ‖ masking u8 ‖ bytes)`
   (`next::log::leaf_digest`, `journal_history::record_digest`).
+- **Client obligation: seal payloads before append.** The leaf digest is
+  plain SHA-256, and chain digests sit in clear in batch seals, trim
+  floors, fence certificates and roots. So the writer must seal every
+  record's bytes under a fresh random nonce before `append` (RTDB's writer
+  does). Otherwise anyone holding a chain digest (a keeper's disk, a
+  proof, a root) can confirm a guess at a low-entropy record by hashing
+  it. Logkeeper's at-rest epoch sealing (§7, SPEC r4 §2.9) is defence in
+  depth, not a substitute: it hides record bytes, not digests.
 - `last_masking` is the highest masking position at or below a cut. It is
   reported by:
   - `Query.last_masking`;

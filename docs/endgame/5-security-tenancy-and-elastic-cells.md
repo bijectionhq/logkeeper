@@ -130,6 +130,8 @@ Not assumed: no clock comparison decides an access verdict beyond narrowing (AC5
 
 **Leakage to the cell operator: the masking bit.** Logkeeper stores a masking class bit with every record (CONTRACT §5a), so that a reader can serve an exact cut from its mirrored head while the journal runs ahead of it. Whoever runs the keepers can therefore infer, per database, the rate of erasures, custody revocations and transfers, and key-destruction events. The bit does not reveal which rows, tables or custody groups those records concern: record bodies stay sealed under the database's unit generation, and plain row writes, flush announcements and floor raises (`HistoryWindow`) carry the same class.
 
+**Visible by design: the masking bit and record sizes.** Keepers, their WALs and the roots see each record's masking bit (above) and its length, position and time. Both are accepted by design. Logkeeper does not pad records; padding to size classes is optional and may come later, in the writer, with no Logkeeper format change. Record digests leak nothing more because the writer seals every payload under a fresh random nonce before append (CONTRACT §2, client obligation): a plain SHA-256 leaf of a sealed payload is no oracle for a guessed record. Logkeeper's at-rest epoch sealing of record bytes (SPEC r4 §2.9) stays as defence in depth.
+
 ### 1.3 Interfaces with the settled kernels
 
 | Settled item | How this boundary uses it | Change |
