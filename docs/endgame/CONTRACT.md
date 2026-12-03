@@ -153,16 +153,21 @@ effect), `Corrupted`.
 
   ```rust
   pub struct EpochScope { pub cell: String, pub pool: String }
+  pub struct EpochKey { pub key: Key32, pub valid_for: Duration }
   pub trait EpochKeys: Send + Sync {
       fn epoch_key<'a>(&'a self, scope: &'a EpochScope, day: u32)
-          -> BoxFuture<'a, Result<Key32, EpochKeyError>>;   // create-only
+          -> BoxFuture<'a, Result<EpochKey, EpochKeyError>>; // create-only
       fn forget_epoch<'a>(&'a self, scope: &'a EpochScope, day: u32)
           -> BoxFuture<'a, Result<(), EpochKeyError>>;      // idempotent
   }
   ```
 
   `EpochKeyError` is `Punctured | Unavailable | Busy | Corrupt | Invalid`
-  (the last four carry a message). `Key32` zeroizes on drop. `day` is
+  (the last four carry a message). `Key32` zeroizes on drop.
+  `valid_for` is the time left on the key home's own lease of the key, at
+  most `L_key` (`L_key` for a key read from the source of truth); the
+  keeper uses the key at most `min(L_key, valid_for)` after the call, so a
+  forgotten key is usable for at most one `L_key` in all. `day` is
   days since the Unix epoch by the keeper's clock. `forget_epoch` deletes
   the key for every keeper of the scope; Logkeeper calls it only once every
   live keeper hint of the cell reports the day gone (§8).

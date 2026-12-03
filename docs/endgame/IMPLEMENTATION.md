@@ -84,7 +84,8 @@ lane plan are in git history before `fe21f682`.
     in the WAL). Clients never supply it.
   - Keys come from an `EpochCache`: one `epoch_key` call per
     `(scope, day)` per process, shared by concurrent callers, kept at most
-    `L_key` (30 s), paced by an `Admission` (50/s, 4 in flight), `Busy`
+    `min(L_key, valid_for)` from the call (`L_key` is 30 s; `valid_for` is
+    what the key home has left of its own lease of the key), paced by an `Admission` (50/s, 4 in flight), `Busy`
     retried. Through a key home outage the keeper seals under yesterday's
     cached key; without either, the request answers nothing (the writer
     retries).
@@ -180,7 +181,7 @@ read.
 | Segment WAL | `stream::log::store` | file magic `LKSEGW03`; every event but `Accepted` as above; `Accepted` only as `SealedAccepted` (tag 6): segment u128, at u64, day u32, count u32, masking u8 × count, seals, `witnessed_us` i64, nonce 12, then the sealed payload (u32 length, ChaCha20-Poly1305 over `u32 len ‖ bytes` per record, tag appended). AAD `"logkeeper/wal/records/v1\0" ‖ segment ‖ at ‖ day ‖ count ‖ masking`. A plain `Accepted` (tag 2) in the WAL is refused | `LKSEGW02` (records in clear) |
 | WAL sealing key | `stream::log::epoch::SealKey` | HKDF-SHA256, salt `"logkeeper/wal/seal/v1"`, IKM the epoch key, info `keeper u128 ‖ cell length u8 ‖ cell ‖ pool ‖ day u32`, output a ChaCha20-Poly1305 key | new |
 | Keeper hint | `stream::log::hints::KeeperHint::bytes`, key `keeper/<cell>/<zone>/<hex(SHA-256(keeper))[..2]>/<keeper:032x>` | `"logkeeper/keeper-hint/v1\0"`, keeper u128, zone, address, formats (u16 count, u16 each), state u8 (0 `Serving`, 1 `Draining`), `expires_at_ms` u64, `free` u64, `day` u32, epochs (u16 count, then pool and oldest day u32 each); strings are u16 length and UTF-8 | new |
-| Local epoch keys (interim) | `stream::log::epoch::LocalEpochKeys` | `<dir>/<cell>/<pool>/<day>`: 32 key bytes, created with `create_new`; a zero-length file is a forgotten epoch | new |
+| Local epoch keys (interim) | `stream::log::epoch::LocalEpochKeys` | `<dir>/<cell>/<pool>/<day>`: 32 key bytes, created with `create_new`; a zero-length file is a forgotten epoch; read on every call, so `valid_for` is `L_key` | new |
 | Keeper frame | `stream::kwire` | `u32 length ‖ "LKW1" ‖ body ‖ CRC32`, fragments tagged `0xff`; request tag 19 `Segment{body}`, reply tag 0xac `Segment{body}`; ALPN `logkeeper/kernel/2`. All rev-3 kernel tags are refused | rev-3 kernel tags 1–18, replies 0x80–0xab |
 | History export | `conformance::log_history` | JSONL: `{"version":4}`, then one serde `Call{invoked, returned, db, op, outcome}` per line | version 3 (rev-3 journal) |
 
@@ -221,10 +222,12 @@ read.
     confirm a guessed record's bytes, so a low-entropy record is exposed to
     a guess against the WAL until its epoch is forgotten. Record sizes are
     visible.
-  - **Two caches.** The key home caches a key for up to `L_key` and the
-    keeper's `EpochCache` for up to `L_key` after its call, so a forgotten
-    epoch's key can be used up to about `2 · L_key` later. In-memory
-    plaintext follows the keeper's lease (`revalidate`).
+  - **One lease across two caches.** The key home caches a key for up to
+    `L_key` and hands it out with the rest of that lease as `valid_for`;
+    the keeper's `EpochCache` keeps it at most `min(L_key, valid_for)`
+    after its call. A forgotten epoch's key is therefore usable for at most
+    `L_key` after the forget, wherever it is cached. In-memory plaintext
+    follows the keeper's lease (`revalidate`).
   - **Expired hints do not block forgetting.** A keeper partitioned past
     its hint's expiry may still hold that day's records; they are lost if
     their writer did not flush within the epoch (Q20).

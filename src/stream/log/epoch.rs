@@ -9,8 +9,8 @@
 //!   for tests and [`LocalEpochKeys`] is an interim file-backed home for
 //!   single-host deployments.
 //! - [`EpochCache`] is a keeper process's view: one `epoch_key` call per
-//!   `(scope, day)`, shared by concurrent callers, kept at most `lease`,
-//!   and paced through an [`Admission`]. It derives the keeper's own
+//!   `(scope, day)`, shared by concurrent callers, kept at most
+//!   `min(lease, valid_for)` from the call, and paced through an [`Admission`]. It derives the keeper's own
 //!   sealing key from the epoch key.
 //! - [`SealKey`] seals with ChaCha20-Poly1305 under a random 96-bit nonce.
 //!
@@ -88,6 +88,17 @@ impl Drop for Key32 {
     }
 }
 
+/// An epoch key as the key home hands it out: the key, and how long it may
+/// still be used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochKey {
+    pub key: Key32,
+    /// The time left on the key home's own lease of the key, at most
+    /// `L_key`: a caller uses the key at most this long after receiving it,
+    /// so a forgotten key is usable for at most one `L_key` in all.
+    pub valid_for: Duration,
+}
+
 /// Why an epoch key could not be had.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EpochKeyError {
@@ -126,12 +137,14 @@ pub trait EpochKeys: Send + Sync {
     /// The key of `(scope, day)`, creating it if no one has: create-only,
     /// so the first creator's key wins. A forgotten epoch refuses
     /// [`EpochKeyError::Punctured`]. An implementation may cache a key for
-    /// at most `L_key`.
+    /// at most `L_key`; `valid_for` is what is left of that lease (`L_key`
+    /// for a key read from the source of truth), and the caller uses the
+    /// key no longer than that.
     fn epoch_key<'a>(
         &'a self,
         scope: &'a EpochScope,
         day: u32,
-    ) -> BoxFuture<'a, Result<Key32, EpochKeyError>>;
+    ) -> BoxFuture<'a, Result<EpochKey, EpochKeyError>>;
 
     /// Deletes the key of `(scope, day)` for every keeper of the scope.
     /// Idempotent; every later `epoch_key` of it refuses `Punctured`.
@@ -157,18 +170,35 @@ struct MemoryState {
     keys: HashMap<(EpochScope, u32), Option<Key32>>,
     calls: u64,
     faults: EpochFaults,
+    valid_for: Duration,
 }
 
 /// An in-memory key home: create-only keys, forget to a tombstone, and
-/// `Punctured` for ever after.
-#[derive(Default)]
+/// `Punctured` for ever after. Keys are handed out with a configurable
+/// `valid_for` ([`L_KEY`] by default).
 pub struct MemoryEpochKeys {
     state: Mutex<MemoryState>,
+}
+
+impl Default for MemoryEpochKeys {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(MemoryState {
+                valid_for: L_KEY,
+                ..MemoryState::default()
+            }),
+        }
+    }
 }
 
 impl MemoryEpochKeys {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The `valid_for` of every later `epoch_key` answer.
+    pub fn set_valid_for(&self, valid_for: Duration) {
+        self.state.lock().valid_for = valid_for;
     }
 
     /// `epoch_key` calls so far (unwraps, in the key home's terms).
@@ -194,7 +224,7 @@ impl EpochKeys for MemoryEpochKeys {
         &'a self,
         scope: &'a EpochScope,
         day: u32,
-    ) -> BoxFuture<'a, Result<Key32, EpochKeyError>> {
+    ) -> BoxFuture<'a, Result<EpochKey, EpochKeyError>> {
         Box::pin(async move {
             tokio::task::yield_now().await;
             let mut state = self.state.lock();
@@ -206,17 +236,19 @@ impl EpochKeys for MemoryEpochKeys {
                 state.faults.busy -= 1;
                 return Err(EpochKeyError::Busy("throttled".into()));
             }
+            let valid_for = state.valid_for;
             let entry = state.keys.entry((scope.clone(), day));
-            match entry {
+            let key = match entry {
                 std::collections::hash_map::Entry::Occupied(held) => {
-                    held.get().clone().ok_or(EpochKeyError::Punctured)
+                    held.get().clone().ok_or(EpochKeyError::Punctured)?
                 }
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     let key = Key32::random()?;
                     slot.insert(Some(key.clone()));
-                    Ok(key)
+                    key
                 }
-            }
+            };
+            Ok(EpochKey { key, valid_for })
         })
     }
 
@@ -238,7 +270,8 @@ impl EpochKeys for MemoryEpochKeys {
 /// wins); forgetting truncates the file to a zero-length tombstone and
 /// syncs it. **Not L6**: the keys sit on the keeper's host, so this only
 /// keeps them off the data volume. Production keepers use the key home
-/// (RTDB's `keyhome`).
+/// (RTDB's `keyhome`). It reads the file on every call, so each key is
+/// valid for a full [`L_KEY`].
 pub struct LocalEpochKeys {
     dir: PathBuf,
 }
@@ -332,8 +365,13 @@ impl EpochKeys for LocalEpochKeys {
         &'a self,
         scope: &'a EpochScope,
         day: u32,
-    ) -> BoxFuture<'a, Result<Key32, EpochKeyError>> {
-        Box::pin(async move { self.key_now(scope, day) })
+    ) -> BoxFuture<'a, Result<EpochKey, EpochKeyError>> {
+        Box::pin(async move {
+            Ok(EpochKey {
+                key: self.key_now(scope, day)?,
+                valid_for: L_KEY,
+            })
+        })
     }
 
     fn forget_epoch<'a>(
@@ -419,7 +457,9 @@ impl SealKey {
 }
 
 enum Cached {
-    Key { key: Arc<SealKey>, fetched: Instant },
+    /// Usable until `until`: `min(lease, valid_for)` after the call that
+    /// fetched it was sent (at or before the key was received).
+    Key { key: Arc<SealKey>, until: Instant },
     /// Forgotten: permanent, never asked again.
     Punctured,
 }
@@ -432,7 +472,8 @@ const BUSY_RETRIES: u32 = 4;
 
 /// A keeper process's epoch keys: one `epoch_key` call per `(scope, day)`
 /// at a time, its result shared by concurrent callers and kept at most
-/// `lease`, every call paced by an [`Admission`].
+/// `min(lease, valid_for)` from the call, every call paced by an
+/// [`Admission`].
 pub struct EpochCache {
     keys: Arc<dyn EpochKeys>,
     keeper: KeeperId,
@@ -480,14 +521,14 @@ impl EpochCache {
         )
     }
 
-    /// The sealing key of `(scope, day)`: from the cache within its lease,
+    /// The sealing key of `(scope, day)`: from the cache until it expires,
     /// else by one paced `epoch_key` call that concurrent callers share.
     pub async fn key(&self, scope: &EpochScope, day: u32) -> Result<Arc<SealKey>, EpochKeyError> {
         let slot = self.slot(scope, day);
         let mut held = slot.lock().await;
         match &*held {
             Some(Cached::Punctured) => return Err(EpochKeyError::Punctured),
-            Some(Cached::Key { key, fetched }) if fetched.elapsed() < self.lease => {
+            Some(Cached::Key { key, until }) if Instant::now() < *until => {
                 return Ok(Arc::clone(key));
             }
             _ => {}
@@ -500,7 +541,7 @@ impl EpochCache {
                 self.keys.epoch_key(scope, day).await
             };
             match result {
-                Ok(epoch) => break (epoch, fetched),
+                Ok(epoch) => break (fetched + self.lease.min(epoch.valid_for), epoch),
                 Err(EpochKeyError::Busy(_)) if busy < BUSY_RETRIES => {
                     busy += 1;
                     tokio::time::sleep(Duration::from_millis(20 << busy)).await;
@@ -515,15 +556,15 @@ impl EpochCache {
                 }
             }
         };
-        let key = Arc::new(SealKey::derive(&epoch.0, self.keeper, scope, day));
+        let key = Arc::new(SealKey::derive(&epoch.1.key, self.keeper, scope, day));
         *held = Some(Cached::Key {
             key: Arc::clone(&key),
-            fetched: epoch.1,
+            until: epoch.0,
         });
         Ok(key)
     }
 
-    /// A cached key of `(scope, day)` whatever its lease, for sealing only:
+    /// A cached key of `(scope, day)` even past its expiry, for sealing only:
     /// a keeper keeps sealing under the previous epoch's key through a key
     /// home outage at the rollover (SPEC r4 §2.9).
     pub fn sealing_fallback(&self, scope: &EpochScope, day: u32) -> Option<Arc<SealKey>> {
@@ -545,7 +586,7 @@ impl EpochCache {
         Ok(())
     }
 
-    /// Cached keys at or past their lease: [`EpochCache::key`] re-asks the
+    /// Cached keys at or past their expiry: [`EpochCache::key`] re-asks the
     /// key home for them, and a `Punctured` answer means the records of
     /// that epoch must leave memory too.
     pub fn stale(&self) -> BTreeSet<(EpochScope, u32)> {
@@ -554,7 +595,7 @@ impl EpochCache {
             .iter()
             .filter(|(_, slot)| {
                 slot.try_lock().is_ok_and(|held| {
-                    matches!(&*held, Some(Cached::Key { fetched, .. }) if fetched.elapsed() >= self.lease)
+                    matches!(&*held, Some(Cached::Key { until, .. }) if Instant::now() >= *until)
                 })
             })
             .map(|(id, _)| id.clone())
@@ -578,11 +619,13 @@ mod tests {
         let keys = MemoryEpochKeys::new();
         let first = keys.epoch_key(&scope(), 7).await.unwrap();
         assert_eq!(keys.epoch_key(&scope(), 7).await.unwrap(), first);
-        assert_ne!(keys.epoch_key(&scope(), 8).await.unwrap(), first);
+        assert_ne!(keys.epoch_key(&scope(), 8).await.unwrap().key, first.key);
+        assert_eq!(first.valid_for, L_KEY);
+        let first = first.key;
         let seal = SealKey::derive(&first, KeeperId(1), &scope(), 7);
         let (nonce, sealed) = seal.seal(b"aad", b"payload").unwrap();
         assert_ne!(&sealed[..7], b"payload");
-        let again = SealKey::derive(&keys.epoch_key(&scope(), 7).await.unwrap(), KeeperId(1), &scope(), 7);
+        let again = SealKey::derive(&keys.epoch_key(&scope(), 7).await.unwrap().key, KeeperId(1), &scope(), 7);
         assert_eq!(again.open(nonce, b"aad", &sealed).unwrap(), b"payload");
         assert!(again.open(nonce, b"aaD", &sealed).is_none(), "tampered AAD");
         let other = SealKey::derive(&first, KeeperId(2), &scope(), 7);
@@ -599,6 +642,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let keys = LocalEpochKeys::new(dir.path());
         let key = keys.epoch_key(&scope(), 3).await.unwrap();
+        assert_eq!(key.valid_for, L_KEY);
         assert_eq!(LocalEpochKeys::new(dir.path()).epoch_key(&scope(), 3).await.unwrap(), key);
         keys.forget_epoch(&scope(), 3).await.unwrap();
         keys.forget_epoch(&scope(), 3).await.unwrap();
@@ -636,5 +680,124 @@ mod tests {
         cache.forget(&scope(), 9).await.unwrap();
         assert_eq!(cache.key(&scope(), 9).await.unwrap_err(), EpochKeyError::Punctured);
         assert_eq!(home.calls(), 4, "a punctured epoch is never asked again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cache_entry_expires_at_valid_for_below_the_lease() {
+        let home = Arc::new(MemoryEpochKeys::new());
+        home.set_valid_for(Duration::from_secs(10));
+        let cache = EpochCache::with(home.clone(), KeeperId(1), L_KEY, Pacing::concurrent(2));
+        cache.key(&scope(), 9).await.unwrap();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert!(cache.stale().is_empty());
+        cache.key(&scope(), 9).await.unwrap();
+        assert_eq!(home.calls(), 1, "still within valid_for");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(cache.stale().len(), 1, "expired at valid_for, not at L_key");
+        cache.key(&scope(), 9).await.unwrap();
+        assert_eq!(home.calls(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forgotten_key_is_refused_by_the_cache_within_valid_for() {
+        let home = Arc::new(MemoryEpochKeys::new());
+        home.set_valid_for(Duration::from_secs(10));
+        let cache = EpochCache::with(home.clone(), KeeperId(1), L_KEY, Pacing::concurrent(2));
+        cache.key(&scope(), 9).await.unwrap();
+        // Forgotten through another keeper, straight in the key home.
+        home.forget_epoch(&scope(), 9).await.unwrap();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        cache.key(&scope(), 9).await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(cache.key(&scope(), 9).await.unwrap_err(), EpochKeyError::Punctured);
+    }
+
+    /// A key home that caches each key for `L_key` from its read of the
+    /// source and hands it out with the rest of that lease as `valid_for`.
+    struct LeasingHome {
+        source: MemoryEpochKeys,
+        cached: Mutex<HashMap<(EpochScope, u32), (Key32, Instant)>>,
+    }
+
+    impl EpochKeys for LeasingHome {
+        fn epoch_key<'a>(
+            &'a self,
+            scope: &'a EpochScope,
+            day: u32,
+        ) -> BoxFuture<'a, Result<EpochKey, EpochKeyError>> {
+            Box::pin(async move {
+                let id = (scope.clone(), day);
+                if let Some((key, read)) = self.cached.lock().get(&id)
+                    && read.elapsed() < L_KEY
+                {
+                    return Ok(EpochKey {
+                        key: key.clone(),
+                        valid_for: L_KEY - read.elapsed(),
+                    });
+                }
+                let read = Instant::now();
+                let fresh = self.source.epoch_key(scope, day).await?;
+                self.cached.lock().insert(id, (fresh.key.clone(), read));
+                Ok(fresh)
+            })
+        }
+
+        fn forget_epoch<'a>(
+            &'a self,
+            scope: &'a EpochScope,
+            day: u32,
+        ) -> BoxFuture<'a, Result<(), EpochKeyError>> {
+            self.source.forget_epoch(scope, day)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_forgotten_at_t_is_unusable_everywhere_after_t_plus_l_key() {
+        // The key home reads the source at t0 (keeper A's fetch). Keeper B
+        // fetches at t0 + `fetch`, from the key home's cached copy; the
+        // epoch is forgotten at the source at t = t0 + `forget`, before or
+        // after B's fetch. Forgetting just after t0 and fetching late is
+        // the case where two full leases would add up to 2 * L_key.
+        let ms = Duration::from_millis;
+        let cases = [
+            (ms(1), ms(29_000)),
+            (ms(1), ms(29_999)),
+            (ms(15_000), ms(14_999)),
+            (ms(29_000), ms(28_999)),
+            (ms(29_999), ms(29_998)),
+            (ms(10_000), ms(20_000)),
+        ];
+        for (forget, fetch) in cases {
+            let home = Arc::new(LeasingHome {
+                source: MemoryEpochKeys::new(),
+                cached: Mutex::default(),
+            });
+            let a = EpochCache::with(home.clone(), KeeperId(1), L_KEY, Pacing::concurrent(2));
+            let b = EpochCache::with(home.clone(), KeeperId(2), L_KEY, Pacing::concurrent(2));
+            let t0 = Instant::now();
+            a.key(&scope(), 9).await.unwrap();
+            let mut events = [(forget, true), (fetch, false)];
+            events.sort();
+            for (at, is_forget) in events {
+                tokio::time::advance(t0 + at - Instant::now()).await;
+                if is_forget {
+                    home.source.forget_epoch(&scope(), 9).await.unwrap();
+                } else {
+                    b.key(&scope(), 9).await.unwrap();
+                }
+            }
+            tokio::time::advance(t0 + forget + L_KEY - Instant::now()).await;
+            let case = format!("forget at {forget:?}, B fetched at {fetch:?}");
+            assert!(home.epoch_key(&scope(), 9).await.is_err(), "{case}: key home");
+            for cache in [&a, &b] {
+                assert!(cache.sealing_fallback(&scope(), 9).is_some(), "{case}: was cached");
+                assert_eq!(
+                    cache.key(&scope(), 9).await.unwrap_err(),
+                    EpochKeyError::Punctured,
+                    "{case}: keeper {:?}",
+                    cache.keeper()
+                );
+            }
+        }
     }
 }
