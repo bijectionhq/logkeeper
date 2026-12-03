@@ -4,8 +4,9 @@
 //! A walk starts at a *witnessed* hint: a segment some of whose keepers hold
 //! an accepted entry is on the chain, because records reach a successor only
 //! after its `Extend` is chosen (H1). Hint sources, in order: the session's
-//! cache, the log's archive hint register, then the log's root object
-//! (`s₀`). When every source is forgotten or unwitnessed, the walk starts
+//! cache, the log's archive hint register, then the log's root attempts
+//! (`s₀`), of which the walk takes the highest a majority witnesses
+//! (`chosen_root`). When every source is forgotten or unwitnessed, the walk starts
 //! from the verified-terminal walk over the archive (AR5): from `s₀`, follow
 //! each certified archived terminal whose successor's journal is anchored
 //! and whose members are bound, to the first segment still at its keepers.
@@ -95,8 +96,10 @@ pub(crate) enum HopCheck {
 pub(crate) trait HintSource: Send + Sync {
     /// Witnessed segments' geneses, newest (highest base) first.
     fn hints(&self, log: StreamId) -> BoxFuture<'_, Vec<Genesis>>;
-    /// The log's first segment, from the create-only root object (I2).
-    fn root(&self, log: StreamId) -> BoxFuture<'_, Option<Genesis>>;
+    /// The log's root attempts (I2 with I7), highest attempt first: each a
+    /// first segment of the log. The walk starts from the highest attempt a
+    /// majority of its members observes (`archive::chosen_root`).
+    fn roots(&self, log: StreamId) -> BoxFuture<'_, Vec<Genesis>>;
     /// AR5: the verified-terminal walk from `s₀` over the archive, to the
     /// first segment whose terminal is not archived (or the ended one).
     fn located(&self, log: StreamId) -> BoxFuture<'_, Option<Genesis>>;
@@ -178,10 +181,17 @@ async fn witness(
             return found;
         }
     }
-    if let Some(segment) = start.hints.root(start.log).await.and_then(Segment::new)
-        && let Some(found) = witnessed(transport, start.log, segment, &mut tried).await
-    {
-        return found;
+    // I2 with I7: `chosen_root` over the attempts a majority witnesses.
+    // Attempts come highest first, so the first one witnessed is the highest
+    // committed one; a higher attempt no majority joined (a creator that
+    // crashed after its root was written, or a lying `supersedes`) is
+    // skipped, never taken as the log's start.
+    for genesis in start.hints.roots(start.log).await {
+        if let Some(segment) = Segment::new(genesis)
+            && let Some(found) = witnessed(transport, start.log, segment, &mut tried).await
+        {
+            return found;
+        }
     }
     // Every source is unknown, forgotten or unwitnessed: every hint lies
     // below the forget horizon. The verified-terminal walk (AR5) locates the

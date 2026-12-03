@@ -622,8 +622,9 @@ pub fn released_for(release: Option<Option<NodeId>>, node: NodeId) -> bool {
 
 /// OD-SP5, the release-or-quiet half of the one claim rule, decided by this
 /// keeper atomically with its promise: no tenure yet, a retry of the
-/// promised ballot, a committed release of the current tenure for this
-/// caller, or `quiet_ms` (the genesis `q_W`) of quiet at this keeper.
+/// promised ballot, a release of the current tenure for this caller in this
+/// keeper's log at the promised epoch (accepted suffices: SPEC P1, release
+/// order), or `quiet_ms` (the genesis `q_W`) of quiet at this keeper.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_quiet_admits(promised, b, release, node, idle_ms, quiet_ms)))]
 pub fn quiet_admits(
     promised: Option<Ballot>,

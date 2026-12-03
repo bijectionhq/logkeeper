@@ -12,6 +12,9 @@ mod roster;
 pub mod session;
 mod verify;
 
+#[cfg(test)]
+mod tests;
+
 pub use network::Network;
 pub use roster::Roster;
 pub use session::{Keepers, Sealed, successor_genesis};

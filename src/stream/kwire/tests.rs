@@ -481,11 +481,12 @@ fn accept_has_fixed_network_and_wal_bytes() {
     assert_eq!(
         hex,
         concat!(
-            "0000009c4c4b5731030000000000000000000000000000123400000000000000",
+            "000000ac4c4b5731030000000000000000000000000000123400000000000000",
             "11ababababababababababababababababababababababababababababababab",
-            "ab00000000000000000000000000003456010000000000000002000000000000",
-            "0007000000000000000500000002010000000378797a02000000200909090909",
-            "090909090909090909090909090909090909090909090909090909003b8506ad",
+            "ab00000000000000000000000000000077000000000000000000000000000034",
+            "5601000000000000000200000000000000070000000000000005000000020100",
+            "00000378797a0200000020090909090909090909090909090909090909090909",
+            "0909090909090909090909005d0f1518",
         )
     );
     let wal = encode_wal_request(STREAM, &request, None).unwrap();
@@ -530,8 +531,8 @@ fn accept_rejects_malformed_bodies_inside_valid_frames() {
     let leaf = ACCEPT_HEADER_BYTES + ENTRY_HEADER_BYTES + b"xyz".len();
     for (offset, value) in [
         (0, 0xff),  // Unknown request tag.
-        (73, 2),    // Tenure.
-        (98, 0xff), // Entry count.
+        (89, 2),    // Tenure.
+        (114, 0xff), // Entry count.
         (ACCEPT_HEADER_BYTES, 0xff),
         (leaf + 4, 31),      // A leaf must hold the full digest.
         (body.len() - 1, 2), // Attachment flag.

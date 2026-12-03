@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 
 use super::verify::{Hop, Verifier};
 use crate::stream::{
-    archive::{Archive, ObjectStore, VerifiedSnapshot},
+    archive::{Archive, ObjectStore, VerifiedSnapshot, chosen_root},
     proposer::chain::{HintSource, HopCheck, Segment},
 };
 
@@ -145,15 +145,10 @@ impl ArchiveHints {
             .map(|segment| segment.genesis.clone());
         let mut genesis = match start {
             Some(genesis) => genesis,
-            None => {
-                let Some((_, root)) = archive.latest_root(log).await? else {
-                    return Ok(None);
-                };
-                if root.prev.is_some() || root.log_id() != log {
-                    return Ok(None);
-                }
-                root
-            }
+            None => match archived_root(archive, log).await? {
+                Some(root) => root,
+                None => return Ok(None),
+            },
         };
         for _ in 0..MAX_READ_HOPS {
             let Some(terminal) = archive.terminal(log, &genesis).await? else {
@@ -183,8 +178,8 @@ impl ArchiveHints {
     async fn terminal_walk(&self, log: StreamId) -> Option<Genesis> {
         let archive = self.archive.as_ref()?;
         let verifier = self.verifier.as_ref()?;
-        let (_, mut genesis) = archive.latest_root(log).await.ok()??;
-        if genesis.prev.is_some() || genesis.log_id() != log || !verifier.anchored(&genesis) {
+        let mut genesis = archived_root(archive, log).await.ok()??;
+        if !verifier.anchored(&genesis) {
             return None;
         }
         for _ in 0..MAX_TERMINALS {
@@ -205,6 +200,26 @@ impl ArchiveHints {
     }
 }
 
+/// I2 with I7 for walks over the archive alone: `chosen_root`, where an
+/// attempt counts as committed when the archive holds its terminal,
+/// verified under its members (only a committed segment certifies one).
+/// When no attempt has an archived terminal, the log's committed first
+/// segment (if any) is still at its keepers: take the highest attempt, which
+/// the walk then reads from its keepers.
+async fn archived_root(archive: &Archive, log: StreamId) -> io::Result<Option<Genesis>> {
+    let roots = archive.roots(log).await?;
+    let mut attempts = Vec::with_capacity(roots.len());
+    for (attempt, genesis) in &roots {
+        attempts.push((*attempt, archive.terminal(log, genesis).await?.is_some()));
+    }
+    let chosen = chosen_root(attempts).or_else(|| roots.first().map(|(attempt, _)| *attempt));
+    Ok(roots
+        .into_iter()
+        .find(|(attempt, _)| Some(*attempt) == chosen)
+        .map(|(_, genesis)| genesis)
+        .filter(|genesis| genesis.prev.is_none() && genesis.log_id() == log))
+}
+
 impl HintSource for ArchiveHints {
     fn hints(&self, log: StreamId) -> BoxFuture<'_, Vec<Genesis>> {
         Box::pin(async move {
@@ -216,10 +231,18 @@ impl HintSource for ArchiveHints {
         })
     }
 
-    fn root(&self, log: StreamId) -> BoxFuture<'_, Option<Genesis>> {
+    fn roots(&self, log: StreamId) -> BoxFuture<'_, Vec<Genesis>> {
         Box::pin(async move {
-            let (_, genesis) = self.archive.as_ref()?.latest_root(log).await.ok()??;
-            Some(genesis)
+            let Some(archive) = &self.archive else {
+                return Vec::new();
+            };
+            archive
+                .roots(log)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, genesis)| genesis)
+                .collect()
         })
     }
 

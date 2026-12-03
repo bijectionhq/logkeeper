@@ -692,15 +692,18 @@ fn replay(count: usize, mut submit: impl FnMut(&Fixture, &Case, bool)) {
     loop {
         let n = if seed.is_multiple_of(2) { 3 } else { 5 };
         let fixture = Fixture::new(n, seed);
+        // A mutation that leaves a case's bytes unchanged (such as naming a
+        // share's own keeper) is no mutant: honest bytes count as seen.
+        let mut seen = HashSet::new();
         for case in &fixture.cases {
-            let (case, _) = case.portable();
+            let (case, bytes) = case.portable();
             assert!(
                 case.verify(&fixture.anchor),
                 "honest fixture {seed} rejected"
             );
             submit(&fixture, &case, true);
+            seen.insert(bytes);
         }
-        let mut seen = HashSet::new();
         for i in 0..270 {
             if remaining == 0 {
                 break;

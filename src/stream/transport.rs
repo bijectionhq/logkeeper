@@ -980,14 +980,14 @@ impl Config {
 /// This keeper's archive store, which writes the root of every log whose
 /// first segment it is asked to join (IMPLEMENTATION §8.7).
 #[derive(Clone)]
-struct Roots {
-    archive: Arc<Archive>,
-    keeper: KeeperId,
+pub(crate) struct Roots {
+    pub(crate) archive: Arc<Archive>,
+    pub(crate) keeper: KeeperId,
 }
 
 /// One request: `Create` decides the root first, everything else goes to
 /// the keeper as is.
-async fn answer(
+pub(crate) async fn answer(
     keeper: &KernelKeeper,
     roots: Option<&Roots>,
     caller: Caller,
