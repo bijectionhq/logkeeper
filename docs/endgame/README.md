@@ -1,5 +1,7 @@
 # Endgame design, unified
 
+**Start with `SPEC.md`**: the single readable statement of this design. It restates revision 2 and lists undecided proposals in its section 16.
+
 2026-12-02. This file unifies the converged guarantee list and the five converged boundary designs into one design:
 
 | Short name | File |
