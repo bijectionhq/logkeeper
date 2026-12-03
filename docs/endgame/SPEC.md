@@ -756,9 +756,7 @@ These override the README and annexes until those files are revised:
   - §B.5's wake steps for leaves, storage sessions and the binder;
   - §B.6's binder and issuer-per-leaf rows.
 - **README §F:** OD-EG2, OD-U1, OD-LR1 as amended by J2, OD-U3, OD-EG6/U2, OD-SC2 as amended.
-- **README §H:**
-  - EG-W8 (leaves, issuer, `eg-w8-access`'s `binder` crate) and EG-W9's binder step W9-3 must be re-planned;
-  - EG-W7 places data segments on three voters.
+- **README §H:** re-planned on 2026-12-03. EG-W5 (W5-2, W5-4, W5-8), EG-W7, EG-W8, EG-W9 (W9-3), EG-W11 (W11-2) and EG-W12 (W12-1) now implement OD-SP1 to OD-SP4, with new gates G-SP1 to G-SP4 (README §D.3), controls NC-SP* (§D.4) and fault classes FC-REGISTRY and FC-ZONE+1 (§D.5).
 - **Annex 4** (`4-liveness-routing-and-reads.md`): B4's original "any deterministic candidate claims" (OD-LR1) is restored, with the standby as the first candidate.
 - **Annex 5** (`5-security-tenancy-and-elastic-cells.md`): IS1–IS4, leaves per `(d, inc, mode)`, `Bind`, the issuer's activation-stream role, per-incarnation storage sessions → pool sessions.
 - **Annex 2** (`2-log-segments-and-keeper-pool.md`): `Genesis.{writer, readers}` → scopes; OS-L1 placement 2/2/1 → 1/1/1 for data journals.
@@ -780,5 +778,5 @@ These override the README and annexes until those files are revised:
 | Tenure, failover, routing, reads | EG2–EG4, EG8 | `4-liveness-routing-and-reads.md` | §B.2, §B.3, J4, J12, J22 |
 | Security, tenancy, cells, park and wake | EG14–EG17, EG19, EG23 | `5-security-tenancy-and-elastic-cells.md` | §B.5, §B.6, J7, J8, J21 |
 | Lean, Verus, gates, controls | — | each annex §3–4 | §C, §D |
-| Implementation order | — | each annex §7 | §H (EG-W7 to EG-W9 to be re-planned, section 16.2) |
+| Implementation order | — | each annex §7 | §H (re-planned for OD-SP1 to OD-SP4) |
 | Owner decisions and steps | — | each annex §8 | §F, §G; `DECISIONS.md` |

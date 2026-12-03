@@ -467,7 +467,7 @@ KK-A and `principal_isolation` join LK G9 in `Kernel/System`. AR1–AR5 join `hi
 | `Read/ChangesFiles.lean` (r-w2-fold; only if OD-ST5) | **CF-1** `changes_from_files_exact` |
 | `Read/Cut.lean` (r-w2-fold) | **CU1** `fresh_serves_at_head`; **CU2** `floor_respected`; **CU3** `exact_or_retired`; **CU4** `never_above_applied`; **CU5** `regressed_only_linearizable`; **CU6** `catch_up_within_head`; **CU7** `share_after_admission`; compositions **`reader_fresh_covers`** and **`reader_floor_met`** |
 | `Writer/{Policy,Safety,Session}.lean`, `Serve/Park.lean`, `Multi/Activation.lean`, `Liveness/**` (r-w6-tenure) | **LR1′** `release_only_when_displaced_or_stalled` (J22: the only added release cause is the node's own `stalled` input; a control signal is still never a cause); **LR2** `silence_keeps_holding`; **LR3** `unavailable_never_releases`; **S-AUTH** `credential_refusal_keeps_tenure`; **PW1** `wake_after_park_unguarded`; **PW2** `wake_exact`; **PW3** `parked_inert`; **A-MOVE** `move_keeps_binding`; **FO1** `failover_bound_size_free` (`∀ s₁ s₂, bound params s₁ = bound params s₂`; **hypothesis amended**: the candidate is the standby holding a valid leaf, or the placer's candidate. `T_seal` is one walk from the witnessed hint (CX-15). It depends on `Liveness/Takeover.lean` (L1) landing first. **Proof sketch** (CO-4f): the standby premise reduces to L1's "some candidate continuously preferred and active from `t₁`". That candidate is the standby once `Activate` reaches it, or the placer's pick, with `t₁` the time of `failover(d)`'s dequeue. The rest is L1's proof) |
-| `Access/{Authorize,Issue,Isolation}.lean` (eg-w8-access) | **AC1** `role_gate`; **AC2** `channel_bound`; **AC3** `target_bound`; **AC4** `read_never_writes`; **AC5** `time_only_narrows`; **AC6** `no_cross_database`; **AC7** `client_bound`; **IS1′** `issue_only_routed` (write ⇒ node ∈ {preferred, standby}); **IS2** `grant_exact`; **IS3** `reread_iff_stale`; **IS4′** `moved_refuses` (outside {preferred, standby} ⇒ `notRouted`); **IS5** `scope_bounded`; **BR1′** `blast_radius` (every admitted scope traces to an `issue` whose view named the node as preferred, standby or server, **within `V_view`**); **BR2** `two_party`; **IS6** `view_age_bounded` (`notAfter ≤ read_at + V_view + T_leaf`, J3); **BD1** `bind_scope` (a `Bind` answer names only the caller leaf's `d`, J19) |
+| `Access/{Authorize,Issue,Isolation}.lean` (eg-w8-access) | **Restated by OD-SP1 (SPEC §10).** **AC1** `role_gate`; **AC2** `channel_bound`; **AC4** `read_never_writes`; **AC5** `time_only_narrows`; **AC7** `client_bound`; **IS1″** `issue_names_no_database` (a certificate names `{node, cell, pool, role}` only); **IS5** `scope_bounded`; **SC-P1** `pool_bounded` (every object, key or keeper scope a certificate admits lies in its pool); **BR1″** `blast_radius` (a node reaches only databases whose `writer_scope` or `reader_scope` is its pool); **BR2** `two_party`. Retired: AC3 and AC6 (subsumed by SC-P1), IS1′, IS2, IS3, IS4′, IS6, BD1 |
 | `Reclaim/Grant.lean` (r-w3-reclaim) | **GR1** `delete_only_own_plan`: a delete executes only if the grant's epoch is the executor's installed epoch, its signer is that epoch's installer, and the executor's own `plan` marks every name unreachable (J23); **GR2** `foreign_ledger_inert`: arbitrary ledger content written by any non-holder causes no delete |
 | `System/Compose.lean`, `System/Params.lean` (r-w10-system) | **TB-2** `overloaded_no_effect`; UL6 relations P-ST1 and `limits_nested` as hypotheses of `Params` |
 | `System/Trace.lean`, `Trace/**` (r-w10-trace); `System/Timing.lean` (r-w10-system) | **TR1** `Trace.check_sound`; **TR2** `Trace.check_complete`; **TR3** `Trace.hints_inert`; **SIM-S1** `Trace.observed_safe`; **SIM-S2** `Trace.timing_confined` |
@@ -526,7 +526,7 @@ These are citation updates, requested from the coordinator (§H.3).
 | RT | `temporal/src/time_map.rs` | `lookup` | `system_time` | `TimeMap` | r-w4-temporal |
 | RT | `reclaim/src/{edges,step}.rs`; `reclaim/src/grant.rs` | `fork_edges`, foreign `retain`; `verified_grant` (GR1) | `reclaim_kernel` | `Reclaim.ForkPull`; `Reclaim.Grant` | r-w3-reclaim |
 | RT | `tenure/src/{policy,session}.rs` | `plan` (LR1′, LR2, PW1, PW3); `step` (LR3, S-AUTH) | `takeover_policy`, `writer_session` | `Writer.*` | r-w6-tenure |
-| RT | `access/src/{authorize,issue,bind}.rs` (new crate) | `authorize`, `issue` (IS1′, IS4′, IS6), `bind_scope` (BD1) | `access` (new) | `Access.*` | **eg-w8-access** |
+| RT | `access/src/{authorize,issue}.rs` (new crate) | `authorize` (pool scope), `issue` (IS1″, SC-P1) | `access` (new) | `Access.*` | **eg-w8-access** |
 
 Pure, tested, not under Verus (EGL C11):
 - `index/src/catalog/pressure.rs` `admit_bytes` (r-w5);
@@ -545,15 +545,15 @@ Pure, tested, not under Verus (EGL C11):
 | LK object loglet I/O | `loglet/object/src/shell.rs` (eg-loglet) | `may_commit`, `may_reply` |
 | RT holder pipeline and flush | `db/src/multi/**`, `db/src/multi/flush.rs` (eg-multi-holder); `replication/src/driver.rs` (r-w2-replication) | `admit_bytes`, `assign`, `Resolve`, `catalog::step`, `fold::admit` |
 | RT worker | `maintenance/src/{worker,job}.rs` (r-w5) | `RootTable::admit`, `merge_step`, `put_create_only`, `submit` |
-| RT collector | `maintenance/src/gc.rs`, `store/src/gc.rs` (r-w3-storage), run inside the current holder | `grant` (signed by the holder's own leaf), `Removed`, `verified_grant`, `delete(&VerifiedGrant)` |
+| RT collector | `maintenance/src/gc.rs`, `store/src/gc.rs` (r-w3-storage), run inside the current holder | `grant` (signed by the tenure's writer key, OD-SP1), `Removed`, `verified_grant`, `delete(&VerifiedGrant)` |
 | RT object I/O and lanes | `storage/**`, `s3/**` (r-w3-storage) | `put_create_only`, `cas` (never client-retried), lanes with DRR |
 | RT reader | `node/src/multi_serving/reader.rs` (eg-multi-serve) | `read_cut`, `may_share`, `readiness`, `lease::valid` |
 | RT node agent, registration, activation, admission, **serving watchdog** | `multi/src/{agent*,registration,control,admission,ecs_protection,load,watchdog}.rs` (eg-multi-agent) | `plan`, `step`, `admit`, `Deadlines::{arm, clear}`; member row with the task-definition revision |
 | RT router, placer, directory port | `multi/src/{router,placer,admin}.rs`, `admin/**`, `placement/**`, `directory/**` (eg-multi-route) | `route_step`, `decide`, `RouteHints`, `Deadlines::due`; ECS `DescribeServices` (read only) |
-| RT identity and issuer | `identity/**`, `issuer/**` (eg-w8-access) | `issue`, KMS `Sign` per intermediate, `sts:AssumeRole`; `VerifiedLeaf` |
-| RT binder (J19) | `binder/**` (new crate; eg-w8-access) | The holder pipeline of `multi` over shard streams: `plan`, `step`, `read_cut`, `bind_scope` |
+| RT identity and issuer | `identity/**`, `issuer/**` (eg-w8-access) | `issue` for node and worker certificates, KMS `Sign` per certificate, renewal at `T_cert/3`, `sts:AssumeRole` with a pool-prefix session policy; `VerifiedNode`. No route-store client (G-SP2) |
+| RT name registry (OD-SP3) | `names/**` (new crate; eg-multi-route) | Conditional writes `create`, `drop`, `restore`, `fork_name` over a DynamoDB table, with a file backend for development; the sequences of SPEC §10.4. Replaces the binder (J19), which is not built |
 | RT key service | `crypt/**`, `keystore-file/**` (r-w7-erase) | `authorize` before unwrap |
-| RT genesis builder | `journal-logkeeper/**` (w9-rtdb-adapter) | Holder principals; `n = 5`; hint into `open` |
+| RT genesis builder | `journal-logkeeper/**` (w9-rtdb-adapter) | `writer_scope` and `reader_scope` (OD-SP1); `n = 3` for data, `n = 5` for the anchor journal (OD-SP4); hint into `open` |
 
 ### D.3 Gates (git-only structural checks, plus the boundary gates)
 
@@ -563,6 +563,7 @@ Pure, tested, not under Verus (EGL C11):
   - B2 G2's LK names, **applied at W6-9, not at S or R (J24)**. Lean: `Reconfigure`, `JoinRole`, `Discard`, `Departed`, `named_ensembles`, `StartMove`, `barrierReady`. **Rust (CX-4):** `LinkKind::Reconfigure`, `JoinRole::Learn`, `KRequest::Discard`, `HolderEvent::StartMove`, `barrier_ready`, `move_slot`, `move_for`, `Command::Move`, `Action::Move`, `Operator::reconfigure`, `RosterOperation` moves. Run: `git grep -nE '<names>' origin/main -- src history 'verification/lean/Logkeeper/Kernel'` is empty outside `#[cfg(test)]` modules being deleted in the same commit.
   - G-SC1 (cell secret).
   - **New:** `holder_hint`, `watch_deployment`, `StreamSpecification` in `rust/crates/directory/src/**` (J3); `Announce.segment` and `claim_from` (J5).
+  - **New (OD-SP1 to OD-SP3), from SPEC §4's retired words:** `holder leaf`, `write leaf`, `standby leaf`, `Bind`, `binder`, `activation shard`, `V_view`, `view_age`, `issue_only_routed`, `moved_refuses`.
 - **Structural gates.**
   - B4's G-L2–G-L10, with G-L5 restated: **no `RouteHints::publish` caller outside the placer**.
   - B5's G-SC2–G-SC9.
@@ -570,7 +571,11 @@ Pure, tested, not under Verus (EGL C11):
   - **New G-J1**: no route-attribute write in `rust/crates/{node,db}/**` or `multi/src/{agent*,router}.rs`.
   - **New G-J2**: LK `src/stream/archive/hint.rs` is the only creator of `*/hints/*`, and no LK or RT code issues a `PutObject` on `archive/` without `If-None-Match` (`git grep -n 'archive/' origin/main -- src/stream/archive` reviewed against `put_create_only` callers).
   - **New G-J3**: no `delete(` call in `maintenance/src/gc.rs` or `store/src/gc.rs` takes anything but `&VerifiedGrant` built by `verified_grant` (J23).
-  - **New G-J4**: no read of an activation shard stream outside `rust/crates/binder/**` (J19).
+  - ~~G-J4~~ (binder) is retired by OD-SP3.
+  - **New G-SP1** (OD-SP1): no certificate type names a database. `git grep -nE 'HolderLeaf|WriteLeaf|ReadLeaf|LeafScope' origin/main -- rust` is empty.
+  - **New G-SP2** (OD-SP1): the issuer reads no route state. `git grep -nE 'RouteHints|route_store|Route\b' origin/main -- rust/crates/{issuer,identity,access}` is empty.
+  - **New G-SP3** (OD-SP3): no binder. `git grep -nE '\bBind\b|binder|bind_scope|activation_shard' origin/main -- rust verification/rtdb` is empty, except in the commit that deletes the last use.
+  - **New G-SP4** (OD-SP3): renewal, failover, wake and serving never read the name registry. `git grep -n 'rtdb_names' origin/main -- rust/crates/{node,db,tenure} rust/crates/multi/src/agent*` is empty.
 
 ### D.4 Negative controls
 
@@ -578,7 +583,6 @@ The union of B1 §5.2, B2 §5, B3 §5.1, B4 §5.3 and B5 §5.1 applies, with the
 
 | Id | Mutation | Fails first |
 | --- | --- | --- |
-| NC-J2-NOSTANDBY | The issuer issues write leaves to any `candidate` by rank | IS1′; O-Security |
 | NC-J2-RECORDFIRST | The placer records `preferred := standby` before the standby's `Held` | O-Progress (SC-L5 shape) |
 | NC-J3-NODEWRITE | A node writes the route item | G-J1; O-Routing |
 | NC-J3-FEED | A router consumes a table stream | O-Routing (store effects without a miss) |
@@ -587,28 +591,37 @@ The union of B1 §5.2, B2 §5, B3 §5.1, B4 §5.3 and B5 §5.1 applies, with the
 | NC-J6-FORGETHINT | Forget while the hint names the forgotten segment | AR2; O-Loss |
 | NC-J8-NEST | `limits_nested` is violated, so a keeper `Full` precedes `admit_bytes` | O-Admit (an `Unavailable` for a no-effect request) |
 | NC-J9-JOURNAL | A move skips the extend onto the target cell's journal | O-Identity, cell clause (cross-cell keeper dependence remains) |
-| NC-BIND-SHARED | A node principal reads a shard stream directly | G-J4; O-Security (lineage of another tenant reached) |
-| NC-BIND-CELL | A shard stream sits on a cell journal | O-Serving in another cell under FC-KEEPER cell loss |
-| NC-GRANT-FOREIGN-SIGNER | A grant signed by a non-installer write leaf of `(d, inc)` is executed | GR1; O-Storage (SS14 extended) |
+| NC-GRANT-FOREIGN-SIGNER | A grant signed by a key other than the installed tenure's writer key is executed (OD-SP1) | GR1; O-Storage (SS14 extended) |
 | NC-HINT-REGRESS | Blind-overwrite hints with a delayed PUT | O-Chain's crypto-free clause |
 | NC-HINT-HOME | A cross-journal successor writes its hint under its own journal | O-Size (keeper state grows) |
 | NC-ARCHIVE-SQUAT | A foreign keeper pre-creates a deterministic range name | O-Size (forget blocked); green with content names |
-| NC-VIEW-AGE | The issuer renews from a view with no age bound | IS6; O-Security exposure clause under FC-ROUTE × move |
 | NC-GRAY | The serving watchdog is removed, and background appends bypass the pipeline | O-Progress under FC-GRAY |
 | NC-STANDBY-SAMEZONE | The standby is picked in `preferred`'s zone | O-Serving under FC-ZONE |
 | NC-STANDBY-CONCENTRATE | All standbys of one node's holdings go to one node | O-Admit or O-Progress under single-node loss |
 | NC-TWO-DECIDERS | The placer drains on its own threshold while ECS also scales in | O-Churn (drain, refill, drain of one node) |
+| NC-SP1-OUTSCOPE | A keeper grants a claim to a certificate outside `writer_scope` | KK-A1; O-Security (BR1″) |
+| NC-SP1-KEYSWAP | After a claim, a keeper accepts a writer request from another in-scope key | KK-A2; O-Security |
+| NC-SP1-DBCERT | The issuer puts a database name in a certificate | G-SP1; IS1″ |
+| NC-SP1-ROUTEREAD | Issuance consults the route item | G-SP2; O-Serving under FC-ROUTE (issuance stops with the route store) |
+| NC-SP1-EXPIRY | A node lets its certificate expire while holding, instead of releasing first | O-Progress (clients stranded until a guarded takeover) |
+| NC-SP2-NOFALLBACK | The router has no rendezvous fallback when the standby hint is down | O-Progress under FC-NODE × standby loss |
+| NC-SP2-STANDBYRIGHT | A keeper grants claims only to the standby hint | O-Progress under FC-NODE × standby loss |
+| NC-SP3-TWOLIVE | A second incarnation of a name is created before `End` of the first | O-Identity (two writable incarnations of one name) |
+| NC-SP3-RENEWREAD | Renewal reads the name registry | G-SP4; O-Serving under FC-REGISTRY |
+| NC-SP4-LAZYEXTEND | After a keeper loss, segments are extended only on drain, not at once | O-Loss under FC-ZONE+1 (zone loss, then one keeper) |
+| NC-SP4-EARLYACK | An `ack_after_archive` database is acknowledged before the archive confirms its slice | O-Loss under FC-ZONE+1 for that database |
 | NC-REBALANCE-PLACE | The pool manager rebalances toward `place` after each roster change | O-Churn (extends with no breach) |
 | NC-PARK-ONE-ANNOUNCE | Park trims through its only `Announce` | RT `may_trim` refusal; O-Idle |
 
 ### D.5 The whole-cell simulation (deliverable of EG-W2)
 
-**The deliverable** is B1 §2–§5, with J-row changes. It runs in `rtdb-simulation` as module `cell` (OD-RS1), on LK's one scheduler (`src/stream/testing/dst.rs`). It drives production code for keepers, nodes, router, placer, workers, issuer, binder and key service, and models for the route, members and deadline tables, the object store and archive, KMS, STS, ECS (desired count, deployments, task protection) and the loglet. Clocks are per process. Lean decides every verdict.
+**The deliverable** is B1 §2–§5, with J-row changes. It runs in `rtdb-simulation` as module `cell` (OD-RS1), on LK's one scheduler (`src/stream/testing/dst.rs`). It drives production code for keepers, nodes, router, placer, workers, issuer and key service, and models for the route, members, deadline and name tables, the object store and archive, KMS, STS, ECS (desired count, deployments, task protection) and the loglet. Clocks are per process. Lean decides every verdict.
 
 **Registry (Lean value, `Sim/Faults.lean`).**
 - **Classes.** B1's twenty, plus FC-ISSUER and FC-SCALE (B5), and three new classes:
   - **FC-GRAY**: request path dead, background alive (CO-3);
-  - **FC-BINDER**: a shard holder lost or its control journal unavailable (J19);
+  - **FC-REGISTRY** (replaces FC-BINDER, OD-SP3): the name registry unavailable or slow;
+  - **FC-ZONE+1** (OD-SP4): a zone lost, then one more keeper of a segment before its extend completes;
   - **FC-ZONE**: loss of a whole zone, including a two-member keeper zone (CS-F14).
 - **Changes to existing classes.**
   - FC-ROUTE drops "feed gap" and adds "standby dead or stale", "standby concentrated" and "asymmetric partition" (CO-18).
@@ -622,7 +635,7 @@ The union of B1 §5.2, B2 §5, B3 §5.1, B4 §5.3 and B5 §5.1 applies, with the
 
 | Join | Classes × phases | Oracle clause | Control |
 | --- | --- | --- | --- |
-| J2 failover under issuance | FC-CRASH × takeover; FC-ROUTE (store down) × takeover; FC-ISSUER × takeover; FC-RECONCILER (all placers down) | O-Progress (FO1 bound from configuration); O-Security (BR1′); O-Failover | NC-J2-NOSTANDBY, NC-J2-RECORDFIRST, NC-L4 |
+| OD-SP2 failover by any in-scope candidate | FC-CRASH × takeover; FC-ROUTE (store down) × takeover; FC-ISSUER × takeover; FC-RECONCILER (all placers down); FC-NODE × standby loss | O-Progress (FO1 bound from configuration); O-Security (BR1″); O-Failover | NC-J2-RECORDFIRST, NC-L4, NC-SP2-NOFALLBACK, NC-SP2-STANDBYRIGHT |
 | J3 no feed | FC-ROUTE (stale, lost writes) × steady, wake | O-Routing; O-Serving (renewal from the last view) | NC-J3-NODEWRITE, NC-J3-FEED, NC-SCAN |
 | J4 preamble | FC-GATEWAY, FC-NET × takeover, move | O-Progress; O-Outcomes | NC-J4-PREAMBLE, NC-L5 |
 | J5–J6 chain, root, trim | FC-SEAL-EXTEND × extend, flush; FC-MAJORITY-LOSS × archive; FC-CRASH × flush | O-Chain; O-Loss; O-Storage; O-Size (history twins) | NC-WALK, NC-J5-HINTEARLY, NC-J6-FORGETHINT, NC-PARKTRIM, NC-FORGET |
@@ -631,11 +644,12 @@ The union of B1 §5.2, B2 §5, B3 §5.1, B4 §5.3 and B5 §5.1 applies, with the
 | J9 journals per cell | FC-KEEPER (cell move) × move, extend | O-Identity; O-Durable | NC-J9-JOURNAL, NC-INCARNATION |
 | J10 principals | FC-PRINCIPAL × all | O-Authority; O-Security | NC-PRINCIPAL, NC-READER-WRITES, NC-SHARED-IDENTITY |
 | J16 refusal classes | FC-CUSTODIAN, FC-NET × takeover | O-Serving; O-Outcomes | NC-UNAUTH, NC-AUTH-RELEASE |
-| J19 binder | FC-BINDER × steady, wake, move; FC-PRINCIPAL × all | O-Serving (Λ bound stated); O-Security | NC-BIND-SHARED, NC-BIND-CELL |
+| OD-SP3 names | FC-REGISTRY × steady, failover, wake, create, drop, restore; FC-PRINCIPAL × all | O-Serving (no serving path waits on the registry); O-Identity | NC-SP3-TWOLIVE, NC-SP3-RENEWREAD |
+| OD-SP4 voters | FC-ZONE+1 × steady, with and without `ack_after_archive` | O-Loss (loss only inside the stated window; none with `ack_after_archive`) | NC-SP4-LAZYEXTEND, NC-SP4-EARLYACK |
 | J20 issuer scope | FC-ISSUER (one cell's issuer or KMS down) × steady | O-Serving in the other cells | NC-J20-REGIONAL (a single issuer for all cells) |
 | J21 one decider | FC-SCALE × scaleIn, deploy; FC-KEEPER × autoscaling | O-Churn; O-Progress | NC-TWO-DECIDERS, NC-REBALANCE-PLACE |
 | J22 gray failure | FC-GRAY × steady | O-Progress | NC-GRAY |
-| J23 grants | FC-PRINCIPAL (past standby) × collect | O-Storage | NC-GRANT-FOREIGN-SIGNER |
+| J23 grants (OD-SP1 signer) | FC-PRINCIPAL (a past holder's key) × collect | O-Storage | NC-GRANT-FOREIGN-SIGNER |
 | J5 hints (revision 2) | FC-PRINCIPAL (foreign keeper) × archive; FC-NET (delayed PUT) × extend | O-Chain; O-Size | NC-HINT-REGRESS, NC-HINT-HOME, NC-ARCHIVE-SQUAT |
 
 **Gate G-SIM** (B1 §2.7).
@@ -667,12 +681,14 @@ The full tables are B1 §2.1, B2 §2.14, B3 §2.16, B4 §2.9, B5 §2.14 and EGL 
 | Worker scaling by the cell controller | B3 OS-ST3 | **Replace** by ECS target tracking | J15 | Owner |
 | Cell controller warm pool and autoscaling (OS9) | Bijection `external/control` (read only) | **Replace** by OS-20 | B5 S14 | Owner |
 | Region-wide journal choice by rendezvous | B2 D11 | **Replace** by a per-cell choice | J9 | eg-pool, w9-rtdb-adapter |
-| B4 member query by gateways (`members(cell)` safety net) | B4 §2.3 | **Delete**: routers use the item | J2, J3 | eg-multi-route |
+| B4 member query by gateways (`members(cell)` safety net) | B4 §2.3 | **Restored as a router member cache per pool (OD-SP2)**: a bounded, lazily refreshed list used only for the rendezvous fallback when the standby hint fails | OD-SP2 | eg-multi-route |
 | LK `Refusal::{Unauthorized, Busy} => Unavailable` | LK `src/stream/proposer/mod.rs:245-248` | **Split**: `Unauthorized` is definite when no keeper may have accepted; `Busy` stays a backstop | J16 | w6-session |
 | **LK live-reconfiguration family (J24 inventory, at LK `9e791f6ca9`)** | Rust: `proposer/holder.rs` (`barrier_ready` :50, `StartMove` :262, :1373, `Move`, `MovePhase`, `moves`, `moving` :262-394, `LinkKind::Reconfigure` :527, :794); `proposer/seal.rs:1070`; `proposer/append.rs` barrier and `Reconfigure` (:51-615); `writer/session.rs` (`move_slot` :419, `watch_holder` :464, `move_for` :623); `writer/session/holder.rs:73, 168`; `repair/decide.rs` `Action::Move`; `kwire/codec.rs` `KRequest::Discard`, `JoinRole::Learn`; `journal.rs` `Operator::reconfigure` (`bc3d6119`); `keeper/{kernel,chain,checkpoint,plan,offline}.rs` and `history/src/{chain.rs,kernel/authority.rs}` reconfiguration arms; `keeper/simulation/reconfigure.rs`. Lean: `Kernel/{Holder,Entry,System}.lean`, `Takeover/Decide.lean`, `Attest/Chain.lean` move arms. Verus and link: the move laws in `verification/verus/kernel_holder/laws.rs`, the move-phase rows of `verification/link/areas/kernel_holder/{inventory.md,controls.json}` (NB1 and its siblings) | **Kept live through S and R. Deleted at W6-9**, after W6-6, with its tests, controls and link rows in the same commits (U23). The link gate is re-run after deletion | OD-EG1, J24 | The lane that owns each file at W6-9: w6-machines-rust, w6-session, w7-repair, w2-kwire (relaunched), w2-types-keeper, w3-engine, w4-history, w1-kernel, w7-takeover-lean (relaunched), w80-link |
 | Disposal's exact-version purge and `require_versioned` | RT `multi/src/application/disposal.rs:517`; `s3/src/versions.rs:484` | **Kept** (OD-ST9 (b)): versioning stays enabled. Under EG18, disposal is key-generation destruction plus grant deletion. The version inventory remains the legal-hold gate (COORD, RTDB `813babce88` entry) | OD-ST9 | eg-multi-agent; r-w3-storage (`s3/**`) |
-| Node reads and writes of activation streams; issuer lineage reads | RT `server/src/multi/activation/**` call sites; B5:189, 198 | **Replace** by the binder and `Bind` (J19) | EG1, EG17 | eg-multi-agent (call sites), eg-w8-access (binder) |
-| KMS `Sign` per leaf | B5:544 | **Replace** by the per-scope intermediate (J20) | EG23, CO-6 | eg-w8-access |
+| Node reads and writes of activation streams; issuer lineage reads | RT `server/src/multi/activation/**` call sites; B5:189, 198 | **Replace** by the name registry and fencing by `End` (OD-SP3, SPEC §10.4). The binder is not built | EG1, OD-SP3 | eg-multi-agent (call sites), eg-multi-route (`names/**`) |
+| KMS `Sign` per leaf; per-database leaves; route-gated issuance; the issuer's view cache and `V_view`; in-memory intermediates | B5:544; J3; J20 | **Replace** by node and worker certificates, with KMS `Sign` per certificate (OD-SP1) | OD-SP1 | eg-w8-access |
+| Standby write leaf; the standby as the only failover candidate | J2; OD-U1 | **Replace** by a standby hint with no rights, and a rendezvous fallback over the pool (OD-SP2) | OD-SP2 | eg-multi-route, eg-multi-agent |
+| Five-voter data segments | OD-EG2; `kernel.tf:43` `application` journal | **Replace** by three voters (1/1/1) for data, five (2/2/1) for the region anchor journal (OD-SP4) | OD-SP4 | w9-rtdb-adapter; owner (Terraform) |
 | The placer's own scale-in threshold; operator `Drain` per deploy | B5:388, 390 | **Replace** by J21 | EG23 | eg-multi-route |
 | `Rebalance` toward `place(current roster)` | B2:290, 301 | **Replace** by breach-only moves (J21) | EG12 | eg-pool |
 
@@ -683,6 +699,8 @@ The full tables are B1 §2.1, B2 §2.14, B3 §2.16, B4 §2.9, B5 §2.14 and EGL 
 ---
 
 ## F. Owner decisions
+
+**Superseded in part on 2026-12-03 by OD-SP1 to OD-SP4.** `SPEC.md` §16.2 lists the rows that no longer apply (among them OD-EG2, OD-U1, OD-U3, OD-EG6/U2, OD-SC2, OD-SC4 and the J2, J3, J19, J20 resolutions). They are kept here as the record of what was decided before.
 
 Ordered by when each is needed. **Blocks** names the first step that waits on it. The ids are kept from the annexes so the detailed arguments can be found there.
 
@@ -778,6 +796,8 @@ Ordered by when each is needed. **Blocks** names the first step that waits on it
 
 ## G. Owner steps for infrastructure, in order
 
+**Superseded in part on 2026-12-03 by OD-SP1 to OD-SP4.** `SPEC.md` §16.2 lists the rows that no longer apply (among them OD-EG2, OD-U1, OD-U3, OD-EG6/U2, OD-SC2, OD-SC4 and the J2, J3, J19, J20 resolutions). They are kept here as the record of what was decided before.
+
 No lane edits infrastructure, Terraform, `deploy/` or `.github`. Values in angle brackets are configuration. Where an annex row holds the base content, this table names it and gives every revision-2 change in full.
 
 **Where the deployed surface lives (CO-10).** Cells are deployed today by Bijection, not by Logkeeper's or RTDB's Terraform:
@@ -794,8 +814,8 @@ No lane edits infrastructure, Terraform, `deploy/` or `.github`. Values in angle
 | # | Step | Exact content | Live run of |
 | --- | --- | --- | --- |
 | **OS-1** | Power-cut qualification on every instance type the keeper ASGs may launch | B1 §6 OS10; B2 OS-L6 second half | Any time. It discharges A-qualified |
-| **OS-2** | PKI per scope (J20) | The region root (KMS asymmetric key, `SIGN_VERIFY`) signs one subordinate CA per scope: `rtdb-ca-<region>` (region scope: binder, region placer, pool managers of the control journal) and `rtdb-ca-<cell>` per cell. Each subordinate CA key is a KMS key whose `kms:Sign` is granted only to that scope's issuer role. Name constraints: `urn:rtdb:`, `urn:logkeeper:`, `.<region-domain>`. SSM `/rtdb/<region>/trust` lists the root and every subordinate. Intermediate lifetime `<T_int>` and leaf lifetime `<T_leaf>` are issuer configuration, not IAM | W8-5 |
-| **OS-3** | Bootstrap role mapping | B5 OS-SC2, **plus** `logkeeper-pool` → `enroller` (OD-LOG1), `rtdb-binder` → binder replica, and the cell for each node role (`aws:PrincipalTag/cell`) | W8-5 |
+| **OS-2** | PKI per scope (J20) | The region root (KMS asymmetric key, `SIGN_VERIFY`) signs one subordinate CA per scope: `rtdb-ca-<region>` (region scope: region placer, pool managers of the anchor journal) and `rtdb-ca-<cell>` per cell. Each subordinate CA key is a KMS key whose `kms:Sign` is granted only to that scope's issuer role. Name constraints: `urn:rtdb:`, `urn:logkeeper:`, `.<region-domain>`. SSM `/rtdb/<region>/trust` lists the root and every subordinate. Certificate lifetime `<T_cert>` is issuer configuration, not IAM. **OD-SP1:** no intermediates; certificates name `{node, cell, pool, role}`, never a database | W8-5 |
+| **OS-3** | Bootstrap role mapping | B5 OS-SC2, **plus** `logkeeper-pool` → `enroller` (OD-LOG1), the cell and pool for each node role (`aws:PrincipalTag/cell`) | W8-5 |
 | **OS-4** | Route table `rtdb-routes-<region>` | Partition key `name` (S). Attributes `incarnation_hint` (B), `cell` (S), `state` (S), `preferred` (S), `standby` (S), `servers` (SS), `share` (S), `intent` (M), `version` (N), `updated_at` (N). On demand, point-in-time recovery and deletion protection on. **No Streams.** IAM: `PutItem`/`UpdateItem`/`DeleteItem` for `rtdb-placer-*` only; operators `UpdateItem` restricted by `dynamodb:Attributes` to `intent`; `GetItem` for `rtdb-router`, `rtdb-issuer-*` and `rtdb-placer-*`. **Nodes and binders get no route permission.** Shard items `~activation/<shard>` live in the same table (J19) | W5-1 |
 | **OS-5** | Members table `rtdb-members-<region>` | B4 OS-L2, plus attribute `task_revision` (S) written by the node (J21). Nodes write with `dynamodb:LeadingKeys = ${aws:PrincipalTag/cell}`; the placer queries and updates | W5-1 |
 | **OS-6** | Deadline table `rtdb-deadlines-<region>` | B4 OS-L3 unchanged. Nodes `PutItem`/`UpdateItem`/`DeleteItem`; the placer queries `due-index` | W5-6 |
@@ -806,7 +826,7 @@ No lane edits infrastructure, Terraform, `deploy/` or `.github`. Values in angle
 | **OS-11** | Archive bucket `logkeeper-archive-<region>` | B2 OS-L4, **amended (J5, CS-F3, CS-F4)**. Bucket policy: deny `s3:PutObject` on `archive/*` unless the request carries `If-None-Match: *` (no exemption for hints). `s3:PutObject` on `archive/*` and `s3:ListBucket` with prefix `archive/` for the keeper role. The RTDB node role gets `GetObject` on `archive/*` only. Collection: `s3:DeleteObject` for the archive collector role only | W7-3 |
 | **OS-12** | Keeper pools, **one data journal per cell (J9), deployed through BJ `external/control`** | B2 OS-L1, with: (1) LK `deploy/terraform/logkeeper-cluster/main.tf:124`: remove `user_data_replace_on_change`; (2) ASG per zone, protection from scale-in, lifecycle hooks, SSM runtime, Cloud Map; (3) **`logkeeper-launch` hook `default_result = "CONTINUE"` (CO-14)**, `logkeeper-terminate` stays `ABANDON`; (4) in BJ `hosting_rtdb_runtime.tf:83-85`, bump `?ref=` to the pushed LK `main` SHA of W7-4 and keep `for_each` over cells (one journal each); (5) the region anchor set `/logkeeper/<region>/anchors` lists every cell journal and the control journal. Scaling is by the pool manager on `Logkeeper/Journal KeeperUtilization` | W7-4 |
 | **OS-12b** | **Region control journal (J9, J19)** | One `logkeeper-cluster` instance in region scope, `lk-control-<region>`, in three zones, with the same module and ref as OS-12. It hosts only stream class `rtdb_activation` (`{ members = 5, max_members_per_zone = 2 }`, already at LK `kernel.tf:42`), and it is listed in the anchor set | W9-3 |
-| **OS-13** | Journal bootstrap, per journal | B2 OS-L2 (`--n 5`; writer principal = the pool manager's enroller leaf from OS-2). **LK `deploy/terraform/logkeeper-cluster/kernel.tf:43`: `application = { members = 5, max_members_per_zone = 2 }`, and the same at `tests/cluster.tftest.hcl:518` (CX-7)** | W7-1, W7-4 |
+| **OS-13** | Journal bootstrap, per journal | B2 OS-L2. **OD-SP4:** data journals `--n 3` (`kernel.tf:43` keeps `application = { members = 3, max_members_per_zone = 1 }`); the region anchor journal `--n 5` (`rtdb_activation = { members = 5, max_members_per_zone = 2 }` at `:42`, renamed to the anchor journal, holding no activation streams); `tests/cluster.tftest.hcl:518` matches | W7-1, W7-4 |
 | **OS-14** | Pool manager service per journal | B2 OS-L7 | W7-4 |
 | **OS-15** | Keeper metrics and alarms, **each with its action (CO-17)** | B2 OS-L6 first half; EGL OS8. Every alarm names one of two things. **Informational** means the signal only changes a candidate list or a pool decision that already acts automatically: utilization, suppressed marks, extend rate. **Owner action** is for a declared loss (salvage), a vault qualification failure, or a restore-drill failure | W7-4 |
 | **OS-16** | Worker service per cell | B3 OS-ST3 as an ECS service `rtdb-workers-<cell>` with target tracking on `RTDB/Workers WorkerUtilization` (J15), minimum size configuration (may be 0), `scale_in_cooldown = <worker_cooldown>`, `stopTimeout` covering one job's `SIGTERM` drain (CO-20). B3 OS-ST5 caches | W4-4 |
@@ -825,6 +845,8 @@ No lane edits infrastructure, Terraform, `deploy/` or `.github`. Values in angle
 ---
 
 ## H. Implementation wave plan
+
+**Re-planned on 2026-12-03 for OD-SP1 to OD-SP4** (`SPEC.md` §16). The changed workstreams are EG-W5 (W5-2, W5-4, W5-8), EG-W7, EG-W8, EG-W9 (W9-3), EG-W11 (W11-2) and EG-W12 (W12-1). A lane working from the previous text stops any work on the binder, per-database leaves, the issuer's route view or five-voter data segments, and reports what it has landed.
 
 ### H.1 Rules for every lane
 
@@ -853,11 +875,11 @@ No lane edits infrastructure, Terraform, `deploy/` or `.github`. Values in angle
 | Lane | Repo | Exact paths (exclusive) |
 | --- | --- | --- |
 | **eg-multi-agent** (residual) | RTDB | Everything in the transferred rows not listed below. This includes `rust/crates/multi/{Cargo.toml,src/lib.rs}` (the shared module list: other lanes request module lines), `multi/src/{agent.rs,agent/**,lease.rs,registration.rs,control.rs,process.rs,load.rs,ecs_protection.rs,admission.rs,capability.rs,main.rs,application.rs,application/**,deployment.rs,install.rs,receiver_clock.rs,replay_admission.rs,replay_deadline.rs,holder_handoff_evidence.rs,writer_quiescence.rs,writer_retirement.rs,writer_retirement/**,watchdog.rs}`, `multi/tests/**` (except `tests/cell/**`), `multi/examples/**`; `rust/crates/server/**` and `server/**` (except r-w5-compaction's `src/config/**`, `tests/{config,edn}.rs`); `allium/**` (except `live-index.allium`); `verification/multi/**`; `verification/rtdb/RTDB/Multi/**` (except `Activation.lean`); Verus, link and `RTDB/Link/*.lean` for `replay_admission`, `replay_deadline` and `replicated_terminal_disposal`; `verification/rtdb/shells/{activation,multi-writer,node-lifecycle}.json`; the lane's `verification/cases/lean-*.json`; `dev/tla/RTDBRecoveryIdentity*` |
-| **eg-multi-route** | RTDB | `multi/src/{gateway.rs,gateway/**,flight_gateway.rs,session.rs,router.rs,member_roster.rs,member_probe.rs,admin.rs,admin/**,placer.rs,serving_resolver.rs,placement_capacity.rs,protected_placement.rs}`; `rust/crates/placement/**` (new); Verus, link and `RTDB/Link/*.lean` for `member_probe` and `holder_handoff`; `rust/crates/directory/**` after W5-0c (OD-LR6) |
+| **eg-multi-route** | RTDB | `multi/src/{gateway.rs,gateway/**,flight_gateway.rs,session.rs,router.rs,member_roster.rs,member_probe.rs,admin.rs,admin/**,placer.rs,serving_resolver.rs,placement_capacity.rs,protected_placement.rs}`; `rust/crates/placement/**` (new); `rust/crates/names/**` (new, OD-SP3); Verus, link and `RTDB/Link/*.lean` for `member_probe` and `holder_handoff`; `rust/crates/directory/**` after W5-0c (OD-LR6) |
 | **eg-multi-holder** | RTDB | `rust/crates/db/**` (the whole crate, including `Cargo.toml`, `src/lib.rs`, `src/multi.rs`, `src/multi/**`, `journal*`, `replay*`, `commissioning*`, `placement.rs`, `serving_authority.rs`, `acknowledged.rs`); `rust/crates/lineage/**`; `verification/rtdb/shells/{multi-replay,change-feed}.json` |
 | **eg-multi-serve** | RTDB | `rust/crates/node/**`; `rust/crates/flight-sql/**` except `src/v1/store/**` (r-w9-retire-docs) and `src/dst.rs` (eg-w2-sim); Verus, link and `RTDB/Link/*.lean` for `ordered_replay`; `verification/rtdb/shells/view-cache.json` |
 | **eg-w2-sim** | RTDB | `rust/crates/simulation/src/cell{.rs,/**}`; `rust/crates/simulation/tests/cell{.rs,/**}`; `rust/crates/simulation/src/sessions.rs` and `tests/sessions.rs` (deletion after merge); `rust/crates/flight-sql/src/dst.rs` (move, then delete the lease scenarios); `rust/crates/multi/tests/cell/**` (deletion); `verification/rtdb/RTDB/System/Sim{.lean,/**}`; `verification/rtdb/system/cell/**` |
-| **eg-w8-access** | RTDB | `rust/crates/{access,identity,issuer,binder}/**`; `verification/rtdb/RTDB/Access/**`; `verification/verus/access/**`; `verification/rtdb/link/areas/access/**` |
+| **eg-w8-access** | RTDB | `rust/crates/{access,identity,issuer}/**`; `verification/rtdb/RTDB/Access/**`; `verification/verus/access/**`; `verification/rtdb/link/areas/access/**` |
 | **eg-seg** | LK | `verification/lean/Logkeeper/Virtual{.lean,/**}` (including `Virtual/{TlaLink,TlaControls}.lean`, CX-13); `src/stream/proposer/chain.rs`; `verification/verus/kernel_chain/**`; `verification/link/areas/kernel_chain/**` |
 | **eg-archive** | LK | `src/stream/archive/**`; `verification/verus/stream_archive/**`; `verification/link/areas/stream_archive/**`; `tests/{archive_forget,restore_drill}.rs`; `src/stream/keeper/simulation/archive.rs` |
 | **eg-pool** | LK | `src/pool/**`; `src/stream/keeper/schedule.rs`; `tests/pool_lifecycle.rs` |
@@ -908,7 +930,7 @@ Step ids in the second column point to the annex step that carries the full deta
 | W2-2 | Phase 1a, red (B1 EGW2-7), with the unified registry (§D.5) | eg-w2-sim; eg-multi-route moves `ScheduledObjects`/`ScheduledFlight` into eg-w2-sim's FDST | W1-4, W2-1 | `lake build RTDB.System.Sim` with SIM-O1/O3/O4, R1–R4 and C1, audit clean; `cargo test --locked -p rtdb-simulation --test cell cell_determinism` exits 0; red tapes committed under `corpus/red/` |
 | W2-3 | Phase 1a closed (B1 EGW2-10); checker TR1–TR3 and SIM-S1/S2 (B1 EGW2-11) | eg-w2-sim; (req) r-w10-trace, r-w10-system | W1-6, W1-9 | `gate.py EG-W2 sim` exits 0 with G-SIM.1, .2, .4 and .5 |
 | W2-4 | `StreamJournal.tla` restated with the link (J11; B1 EGW2-13, retargeted) | (req, relaunch) w1-tlc; **eg-seg (`Virtual/{TlaLink,TlaControls}.lean`)** | OD-EG1; W6-7 | `python3 verification/119-stream-journal/run.py` exits 0: scenarios hold, C-T1–C-T6 fail at their invariants, L1–L3 pass |
-| W2-5 | Phase 2 classes, one EG-W at a time (landing rule), including FC-GRAY, FC-BINDER, FC-ZONE and O-Churn | eg-w2-sim with each EG-W | Each EG-W | LG-4 on every EG-W landing |
+| W2-5 | Phase 2 classes, one EG-W at a time (landing rule), including FC-GRAY, FC-REGISTRY, FC-ZONE, FC-ZONE+1 and O-Churn | eg-w2-sim with each EG-W | Each EG-W | LG-4 on every EG-W landing |
 | W2-6 | `model_complete` per oracle; seed counts restated; one LK scheduler (B1 EGW2-15–17) | eg-w2-sim; (req) the named owners, w3-sim-ops relaunched for `dst.rs` | As in B1 | B1's gates |
 
 #### EG-W3 D5: bounded holder (B3 ST-0 to ST-10, ST-13, ST-15, ST-17, ST-19)
@@ -932,7 +954,7 @@ Step ids in the second column point to the annex step that carries the full deta
 | --- | --- | --- | --- | --- |
 | W4-1 | FP and CO in Lean; TLA configurations (ST-5) | (req) r-w3-reclaim | W1-11; OD-ST4 | `lake build RTDB.Reclaim` exits 0, audit clean; TLC evidence for both new configurations |
 | W4-2 | `fork_edges`, foreign `retain`, ledger field (ST-11) | (req) r-w3-reclaim, r-w3-storage | W4-1 | `run_area.py reclaim_kernel` passes; `cargo test --locked -p rtdb-reclaim fork` exits 0 (CX-11) |
-| W4-3 | `put_create_only`; **`verified_grant` with GR1 and GR2, and `LedgerInstall` recording the installer key's digest (J23)**; retries by class; `Removed` from the collector (ST-12; B4 L10). Before W8-6 the installer key is the holder's process identity key, and from W8-6 it is its write leaf: GR1 is stated over "the installer's key", so the law does not change | (req) r-w3-storage, r-w3-reclaim, r-w2-replication | W3-1, W4-2; OD-ST9 | SS14, SC-L18, SC-L19; NC-L11, NC-L12, NC-SLOWDOWN, NC-GRANT-FOREIGN-SIGNER fail; G-J3 grep |
+| W4-3 | `put_create_only`; **`verified_grant` with GR1 and GR2, and `LedgerInstall` recording the installer key's digest (J23)**; retries by class; `Removed` from the collector (ST-12; B4 L10). Before W8-6 the installer key is the holder's process identity key, and from W8-6 it is its node certificate key, recorded in the tenure (OD-SP1, W8-15): GR1 is stated over "the installer's key", so the law does not change | (req) r-w3-storage, r-w3-reclaim, r-w2-replication | W3-1, W4-2; OD-ST9 | SS14, SC-L18, SC-L19; NC-L11, NC-L12, NC-SLOWDOWN, NC-GRANT-FOREIGN-SIGNER fail; G-J3 grep |
 | W4-4 | Worker loop and hand-off (ST-14), stopping only between jobs (CO-20) | (req) r-w5 (`maintenance/**`) | W4-3; OD-ST6 | `cargo test --locked -p rtdb-maintenance worker` exits 0, with the duplicate, zombie, crash and `SIGTERM`-between-jobs cases added in this step (CX-11) |
 | W4-5 | Multi serving and forks (ST-16) | eg-multi-serve (`node/**`), eg-multi-holder (`ranked.rs`, `pin.rs`, `lineage/**`), eg-multi-agent (`process.rs`, `application/**`); (req) r-w4-query | W3-8, W4-2, W4-4 | SS3, SS7, SS8, SS12 |
 | W4-6 | Doc rows (ST-20) | (req) r-w9-retire-docs | W4-5 | `git grep` of the C-A6 row names FL-2 |
@@ -945,13 +967,13 @@ Step ids in the second column point to the annex step that carries the full deta
 | W5-0b | E19: delete `receiver_clock_step.rs` | (req) r-w9-retire-docs | W5-0a | r-w9's E19 gate |
 | W5-0c | OWNERS row `rust/crates/directory/**` → eg-multi-route (OD-LR6) | (req, relaunch) r-w0-infra | W5-0b | `check_owners.py` exits 0 |
 | W5-1 | `RouteHints` (no `publish` for nodes; placer-only writer), `Deadlines`, DynamoDB default, file backend without latch; delete Streams (B4 L3, J3) | eg-multi-route (`directory/**`) | W5-0c; OD-EG5 | G-L9 and the J3 absent names (LG-3); `cargo test --locked -p rtdb-directory --features dynamodb` exits 0 against DynamoDB Local, with the endpoint recorded in the evidence (CX-11) |
-| W5-2 | `rtdb-placement`: `route_step` over preamble verdicts, `candidate`, `reader_targets`, `decide` with the queues `wake`, `failover`, `park`, `moves`, `drain`, `marks`, `due` and **`standby`**, the **standby rule** (J2), **J21's desired-count and deploy-revision drains**, `backoff` (B4 L4, J4, J13) | eg-multi-route (`placement/**`); (req) r-w0-infra (workspace, lock) | W5-1 | G-L6 grep; `cargo test --locked -p rtdb-placement` exits 0 |
+| W5-2 | `rtdb-placement`: `route_step` over preamble verdicts, `candidate`, `reader_targets`, `decide` with the queues `wake`, `failover`, `park`, `moves`, `drain`, `marks`, `due` and `standby`, the **standby hint rule** (another zone, spread, no rights; OD-SP2), **J21's desired-count and deploy-revision drains**, `backoff` (B4 L4, J4, J13) | eg-multi-route (`placement/**`); (req) r-w0-infra (workspace, lock) | W5-1 | G-L6 grep; `cargo test --locked -p rtdb-placement` exits 0 |
 | W5-3 | Router with the preamble; delete gateway sessions and `Touch` (B4 L6 + B5 router, J4) | eg-multi-route (`router.rs`, `gateway*`, `flight_gateway.rs`, `session.rs`, `member_roster.rs`) | W5-2 | G-L2, G-L3; SC-L1, SC-L2, SC-L17; NC-L5, NC-SCAN, NC-J4-PREAMBLE |
-| W5-4 | Claim-first activation at the standby, with **two-path evidence**; `HolderActive`; `NotHolder{successor}`; **`NotServing{stalled}`** from readers; the `Held` report; preamble verdicts at the node (B4 L7, J2, J4). **Before EG-W8 there are no leaves: the standby is a pre-designated candidate under the identity check (CO-21)** | eg-multi-agent (`agent*`, `control.rs`, `registration.rs`); eg-multi-serve call sites | W5-3, W1-8; OD-U1, OD-LR1 | G-L4, G-L5′; SC-L3–SC-L6, SC-L13; NC-L3, NC-L4, NC-J2-RECORDFIRST, NC-STANDBY-SAMEZONE, NC-STANDBY-CONCENTRATE |
+| W5-4 | Claim at a candidate (OD-SP2): the router sends `Activate` to the standby hint, then to the pool's members in rendezvous order from its member cache; **two-path evidence**; guarded claim; `HolderActive`; `NotHolder{successor}`; **`NotServing{stalled}`** from readers; `Gone`; the `Held` report; preamble verdicts at the node (B4 L7, J4) | eg-multi-agent (`agent*`, `control.rs`, `registration.rs`); eg-multi-route (router member cache); eg-multi-serve call sites | W5-3, W1-8; OD-SP2 | G-L4, G-L5′; SC-L3–SC-L6, SC-L13; NC-L3, NC-L4, NC-J2-RECORDFIRST, NC-STANDBY-SAMEZONE, NC-STANDBY-CONCENTRATE, NC-SP2-NOFALLBACK, NC-SP2-STANDBYRIGHT |
 | W5-5 | Placer: planned moves, self-drain, marks, due wakes, **the `standby` queue and deploy drains**; delete prober and reaper (B4 L8, J13, J21) | eg-multi-route (`placer.rs`, `admin.rs`, `member_probe.rs`); eg-multi-agent (`main.rs` flags; member row `task_revision`) | W5-4 | SC-L7–SC-L11; NC-L16; FC-SCALE × deploy green |
 | W5-6 | Deadline arm and clear at every SO-L1 site (B4 L9) | eg-multi-agent, eg-multi-holder; (req) r-w7-erase (the site list) | W5-1, W5-4 | SC-L16; NC-L14 |
 | W5-7 | `handoff` mapping (B4 L11) | eg-multi-agent (`server/src/multi/**`); (req) r-w11-adapter | W5-4 | SC-L20; NC-L15 |
-| W5-8 | FO1, hypothesis amended for the standby, `T_seal` from the witnessed hint (B4 L12) | (req) r-w6-tenure | W3-4 (WK1), W5-4, **`Liveness/Takeover.lean` (L1) on `main` (CX-15)** | `lake build RTDB.Liveness` exits 0, audit clean |
+| W5-8 | FO1, hypothesis amended for any in-scope candidate (OD-SP2), `T_seal` from the witnessed hint (B4 L12) | (req) r-w6-tenure | W3-4 (WK1), W5-4, **`Liveness/Takeover.lean` (L1) on `main` (CX-15)** | `lake build RTDB.Liveness` exits 0, audit clean |
 | **W5-9** | **Gray failure (J22):** `watchdog.rs`; flush, `Announce`, root acceptance and `trim` submitted through the serving pipeline; LR1′ in `plan`; exit when every holding fired | eg-multi-agent (`watchdog.rs`, `agent*`); eg-multi-holder (pipeline submission in `db/src/multi/**`); (req) r-w6-tenure (LR1′) | W5-4, W1-7 | `lake build RTDB.Writer` with LR1′, audit clean; FC-GRAY green; NC-GRAY killed at O-Progress |
 
 #### EG-W6 D1: the segment chain (B2 E1–E11, E15 part; J5, J11, J24)
@@ -969,49 +991,52 @@ Step ids in the second column point to the annex step that carries the full deta
 | W6-8 | Adapter: hint into `open`, `Expired`, `VerifiedChain.zones`; no `Announce` field (E15 part, J5) | (req) w9-rtdb-adapter | W6-5 | `cargo test --locked -p rtdb-journal-logkeeper` exits 0 at a pushed LK `main` SHA |
 | **W6-9** | **Retire the live-reconfiguration family (J24; §E inventory)**, with its Verus laws, link rows and controls | The owning lanes at that SHA (§E row); (req) w80-link (`verification/link/required.json`) | W6-6 | The §D.3 Rust and Lean absent-name greps are empty; the LK link gate re-run exits 0 with the removed rows gone |
 
-#### EG-W7 D2: five voters, archive and pool (B2 E12–E16; J5, J9, J21)
+#### EG-W7 D2: three data voters, archive and pool (B2 E12–E16; J5, J9, J21; OD-SP4)
 
 | Step | Work | Lanes | Depends on | Gate |
 | --- | --- | --- | --- | --- |
-| W7-1 | `n = 5` genesis default; UL6 drops the 3/5 split (E15, E16) | (req) w9-rtdb-adapter, r-w10-system | OD-EG2; W7-1b | `cargo test --locked -p rtdb-journal-logkeeper genesis` exits 0 with `n = 5`; `git grep -n '3/5' origin/main -- verification/kernel/UNIFIED-LEAN.md` is empty (CX-11) |
-| **W7-1b** | **`place`, `spare`, `replacement` generalized to `n` with a per-zone cap (CX-7)** | (req) w7-repair (`src/stream/placement.rs`, Verus `stream_repair`); (req) w7-takeover-lean† (`Takeover.Decide`) | OD-EG2 | `stream_repair` with NR1–NR10 restated over `n` and failing; tests at 3/1/1/1 and 5/2/2/1 pass |
+| W7-1 | Genesis defaults: data journals `n = 3` (1/1/1); the region anchor journal `n = 5` (2/2/1); UL6 drops the 3/5 split (E15, E16; OD-SP4) | (req) w9-rtdb-adapter, r-w10-system; owner step: Terraform `kernel.tf` keeps `application = { members = 3, max_members_per_zone = 1 }`, and `rtdb_activation` becomes the region anchor journal, holding no activation streams | W7-1b; OD-SP4 | `cargo test --locked -p rtdb-journal-logkeeper genesis` exits 0 with `n = 3` for data and `n = 5` for the anchor journal; `git grep -n '3/5' origin/main -- verification/kernel/UNIFIED-LEAN.md` is empty |
+| W7-1b | `place`, `spare`, `replacement` generalized to `n` with a per-zone cap (CX-7), for the five-voter anchor journal | (req) w7-repair (`src/stream/placement.rs`, Verus `stream_repair`); (req) w7-takeover-lean† (`Takeover.Decide`) | — | `stream_repair` with NR1–NR10 restated over `n` and failing; tests at 1/1/1 and 2/2/1 pass |
+| **W7-1c** | **Immediate extend after a keeper loss (OD-SP4):** the custodian and pool manager extend every segment on a lost keeper onto a healthy one, rate-limited, off the serving path | (req) w7-repair (custodian); eg-pool | W6-6, W7-4 | FC-KEEPER loss restores three voters by extend; NC-SP4-LAZYEXTEND fails O-Loss under FC-ZONE+1 |
 | W7-2 | Erasure inventory rows, including the vault medium, and `archive_edges` (E16; EG18); `qualification()` checks EA17 | (req) r-w7-erase | W7-3 | NC-ARCHKEY; a test where `qualification()` refuses a vault whose backup policy is enabled |
-| W7-3 | Archive uploader, reader, collector; **create-only per-segment hints under `<home>`, content-named slices, retention** (E12, J5, CS-F3, CS-F4, CO-12) | eg-archive | W6-3 | `stream_archive` evidence; S9, S10; NC-J5-HINTEARLY, NC-J6-FORGETHINT, NC-HINT-REGRESS, NC-HINT-HOME, NC-ARCHIVE-SQUAT; G-J2 |
-| W7-4 | Pool manager per journal; breach-only rebalancing with hysteresis; fair scheduler keyed by share, then principal (E13, J8, J9, J21) | eg-pool; (req) w4-shells, w3-engine | W6-6 | `cargo test --locked --features testing --test pool_lifecycle` exits 0; S6 with autoscaling, S12; NC-REBALANCE-PLACE |
-| W7-5 | Simulator classes S1–S11 and S14 (E14) | (req) w3-sim-ops†, w5-contract-rust; eg-w2-sim (cell part) | W7-3, W7-4 | Coverage report; no seed fails |
-| **W7-6** | **Restore drill (CO-16)**: restore a forgotten segment through `verify_snapshot` and `locate_from_archive` from a MinIO archive | eg-archive (`tests/restore_drill.rs`) | W7-3 | `cargo test --locked --features testing --test restore_drill` exits 0 |
+| W7-3 | Archive uploader, reader, collector; create-only per-segment hints under `<home>`, content-named slices, retention (E12, J5, CS-F3, CS-F4, CO-12) | eg-archive | W6-3 | `stream_archive` evidence; S9, S10; NC-J5-HINTEARLY, NC-J6-FORGETHINT, NC-HINT-REGRESS, NC-HINT-HOME, NC-ARCHIVE-SQUAT; G-J2 |
+| W7-4 | Pool manager per journal; breach-only rebalancing with hysteresis; fair scheduler keyed by share, then database (E13, J8, J9, J21) | eg-pool; (req) w4-shells, w3-engine | W6-6 | `cargo test --locked --features testing --test pool_lifecycle` exits 0; S6 with autoscaling, S12; NC-REBALANCE-PLACE |
+| W7-5 | Simulator classes S1–S11 and S14, plus FC-ZONE+1 (E14) | (req) w3-sim-ops†, w5-contract-rust; eg-w2-sim (cell part) | W7-3, W7-4 | Coverage report; no seed fails |
+| W7-6 | Restore drill (CO-16): restore a forgotten segment through `verify_snapshot` and `locate_from_archive` from a MinIO archive | eg-archive (`tests/restore_drill.rs`) | W7-3 | `cargo test --locked --features testing --test restore_drill` exits 0 |
+| **W7-7** | **`ack_after_archive` (OD-SP4):** the contract exposes the confirmed archive cut; a flagged database acknowledges a batch only once the cut covers it | (req) w5-contract-rust (`View` archive cut); eg-multi-holder (acknowledgement) | W7-3 | A test where a flagged batch is unacknowledged until the cut covers it; NC-SP4-EARLYACK fails O-Loss under FC-ZONE+1 |
 
-#### EG-W8 D10: security (B5 SC1–SC12, SC15, SC16, SC19; J2, J3, J18, J20)
+#### EG-W8 D10: security, with write authority in the log (B5 SC1–SC12, SC15, SC16, SC19; OD-SP1)
 
 | Step | Work | Lanes | Depends on | Gate |
 | --- | --- | --- | --- | --- |
-| W8-2 | URI-shape classing, `Attach`, per-`(channel, stream)` `Ctx` with `principal` populated but not yet consulted, deny list (SC4) | (req) w2-kwire† | W6-2 | Handshake matrix (LK half); G-SC7 |
-| W8-3 | S-AUTH; PW1–PW3; A-MOVE (SC8) | (req) r-w6-tenure | — | `run_area.py writer_session` passes; NC-AUTH-RELEASE |
-| W8-4 | `rtdb-access` with IS1′, IS4′, **IS6, BD1**; Lean BR1′ and BR2 (SC6) | eg-w8-access | W1-11; OD-SC13, OD-U1 | `lake build RTDB.Access` exits 0, audit clean; `run_area.py access`; G-SC5; NC-J2-NOSTANDBY, NC-VIEW-AGE |
-| W8-5 | `rtdb-identity`, `rtdb-issuer` **per scope with the intermediate and `V_view`** (SC7, J3, J20) | eg-w8-access | W8-4; OD-SC2 | `cargo test --locked -p rtdb-issuer` exits 0, including "renewal with the store down uses a view younger than `V_view` and refuses an older one" and "KMS is called per rotation" |
-| W8-6 | Standby and preferred leaves in the agent: obtain, renew, attach on claim (J2) | eg-multi-agent | W8-5, W5-4 | O-Security (BR1′); FC-ISSUER × takeover; NC-J2-NOSTANDBY gates from here (CO-21) |
+| W8-2 | URI-shape classing, `Attach`, per-`(channel, stream)` `Ctx` carrying the peer key digest and certificate scope, populated but not yet consulted; deny list (SC4) | (req) w2-kwire† | W6-2 | Handshake matrix (LK half); G-SC7 |
+| W8-3 | S-AUTH (a certificate error keeps the tenure); PW1–PW3; A-MOVE (SC8) | (req) r-w6-tenure | — | `run_area.py writer_session` passes; NC-AUTH-RELEASE |
+| W8-4 | `rtdb-access`: `authorize` by pool scope, `issue` naming `{node, cell, pool, role}`; Lean IS1″, SC-P1, BR1″, BR2 (OD-SP1) | eg-w8-access | W1-11; OD-SP1 | `lake build RTDB.Access` exits 0, audit clean; `run_area.py access`; G-SC5, G-SP1; NC-SP1-DBCERT |
+| W8-5 | `rtdb-identity`, `rtdb-issuer` per scope: node and worker certificates, KMS `Sign` per certificate, renewal at `T_cert/3`, no route-store client (SC7, OD-SP1) | eg-w8-access | W8-4 | `cargo test --locked -p rtdb-issuer` exits 0, including "a certificate names no database" and "issuance never reads route state"; G-SP2; NC-SP1-ROUTEREAD |
+| W8-6 | Node certificates in the agent and workers: obtain, renew, present on claim; release holdings in order before an unrenewed certificate expires (OD-SP1) | eg-multi-agent | W8-5, W5-4 | FC-ISSUER × serving green (serving and failover continue through an issuer outage shorter than `T_cert`); NC-SP1-EXPIRY |
 | W8-7 | mTLS control; delete the cell secret and `ControlKey`; operator intents; `pgwire` verifier replaced (SC12) | eg-multi-agent, eg-multi-route; (req) r-w2-replication (`pgwire`) | W8-5, W5-3; OD-SC5 | G-SC1, G-SC2 |
 | W8-8 | Verify the `Unauthorized` classification on the cell | eg-w2-sim | W8-7 | NC-UNAUTH |
-| W8-9 | Issuer-session store provider; DRR in `io_lane` (SC9) | (req) r-w3-storage | W8-5 | `cargo test --locked -p rtdb-storage session` exits 0 against MinIO with the session policy |
-| W8-10 | Key service `authorize`; inventory rows (SC10) | (req) r-w7-erase | W8-4 | A test where unwrap with a foreign leaf is refused |
+| W8-9 | Store provider with STS sessions scoped to the pool prefix; DRR in `io_lane` (SC9, OD-SP1) | (req) r-w3-storage | W8-5 | `cargo test --locked -p rtdb-storage session` exits 0 against MinIO, and a write outside the pool prefix is refused |
+| W8-10 | Key service `authorize` by pool; inventory rows (SC10) | (req) r-w7-erase | W8-4 | A test where an unwrap from another pool's certificate is refused |
 | W8-11 | Directory network protocol loopback only (SC16) | eg-multi-route | OD-SC12 | `cargo test --locked -p rtdb-directory network` exits 0, and a non-loopback bind is refused |
 | W8-12 | Bijection SNI addressing and `rtdb/overloaded` mapping (SC15) | (req) b-w7 | W8-7 | b-w7 adapter test against a router fixture |
 | W8-13 | `ObjectStore` conformance suite (SC19) | (req) r-w3-storage | — | Fake and MinIO runs exit 0 |
-| **W8-14** | **The principal set, switched on in one pinned step (J18, OD-EG11):** `Genesis.{writer, reader}`, `authorized(ctx, b, g)`, `may_read`, KK-A1–A6, VS11, and the genesis builder naming the holder principal. RTDB pins this LK SHA in the same step | (req) w2-types-keeper (`types.rs`, `authority.rs`, `kernel.rs`); (req) w1-kernel (KK-A Lean); eg-seg (VS11); (req) w5-contract-rust; (req) w9-rtdb-adapter (builder, pin) | W8-2, W8-6, W6-3; OD-EG4 | Verus `kernel_keeper` evidence; NC-PRINCIPAL, NC-READER-WRITES, NC-UNAUTH-ACTIVITY and NC-EXTEND-FOREIGN fail; FC-PRINCIPAL green on the cell at the pinned SHA |
+| **W8-14** | **The tenure-key set, switched on in one pinned step (OD-SP1; replaces J18's principal set):** `Genesis.{writer_scope, reader_scope}`; the sealed tenure records the claimer's key digest; `authorized(ctx, b, g)` is the scope check on a claim and the key match on writer requests; `may_read` by `reader_scope`; KK-A1–A6 and VS11 restated over scopes; the genesis builder names the pool. RTDB pins this LK SHA in the same step | (req) w2-types-keeper (`types.rs`, `authority.rs`, `kernel.rs`); (req) w1-kernel (KK-A Lean); eg-seg (VS11); (req) w5-contract-rust; (req) w9-rtdb-adapter (builder, pin) | W8-2, W8-6, W6-3; OD-SP1 | Verus `kernel_keeper` evidence; NC-SP1-OUTSCOPE, NC-SP1-KEYSWAP, NC-READER-WRITES, NC-UNAUTH-ACTIVITY and NC-EXTEND-FOREIGN fail; FC-PRINCIPAL green on the cell at the pinned SHA |
+| **W8-15** | **Grants signed by the tenure key (OD-SP1, restating J23):** `LedgerInstall` records the tenure's writer key digest; the collector signs with the node key; GR1 checks the signer against it | (req) r-w3-reclaim (`reclaim/src/grant.rs`, `Reclaim/Grant.lean`); (req) r-w3-storage (collector) | W8-14 | `lake build RTDB.Reclaim` exits 0; NC-GRANT-FOREIGN-SIGNER fails GR1; G-J3 |
 
-#### EG-W9 D9: park, wake, admission and the binder (B5 SC13, SC14; J7, J8, J19, J21)
+#### EG-W9 D9: park, wake, admission and the name registry (B5 SC13, SC14; J7, J8, J21; OD-SP3)
 
 | Step | Work | Lanes | Depends on | Gate |
 | --- | --- | --- | --- | --- |
 | W9-1 | `admission.rs` with the `Admitted` gate and `Busy` refusals; placer `wake`/`park`/`drain` queues; **park with two `Announce`s and the holder's extend before release (CS-F9, CS-F10)**; wake order (§B.5); task protection; **J21's single decider against the ECS model**; EMF samples; `status` over member rows | eg-multi-agent (`admission`, `agent`, `load`, `ecs_protection`); eg-multi-route (`placer`, `admin`) | W8-6, W5-5; OD-SC6, OD-SC7, OD-SC8 | G-SC4, G-SC6, G-SC8; FC-LOAD and FC-SCALE (with `deploy`) green; NC-QUEUE, NC-PROTECT, NC-WAKE-GUARDED, NC-TWO-DECIDERS, NC-PARK-ONE-ANNOUNCE |
 | W9-2 | Park-time extend onto the object tier by the parking holder (J7; only after W10) | eg-multi-agent; (req) w9-rtdb-adapter | W10-2 | S13 backend switch |
-| W9-3 | **The binder and `Bind` (J19):** shard holders on the control journal; `renew_plan` reads through `Bind`; create, fork, restore and moves append through the shard holder; node activation calls removed | eg-w8-access (`binder/**`); eg-multi-agent (call sites); (req) r-w6-tenure (`renew_plan` port); (req) w9-rtdb-adapter (control-journal choice) | W9-1, W8-14; OD-SC4, OD-U3 | G-J4; no activation `change_step` caller in `multi`, `server` or `node` (LG-3); NC-ACTIVATION-NODE, NC-BIND-SHARED, NC-BIND-CELL; FC-BINDER green |
+| W9-3 | **The name registry and fencing by `End` (OD-SP3, SPEC §10.4):** `rtdb-names` with create, drop, restore and fork-to-name; the invariant "at most one un-`End`ed incarnation per name"; `renew_plan` stops reading the binding (X8 restated); delete node reads and writes of activation streams (`server/src/multi/activation/**` call sites); the `Gone` verdict | eg-multi-route (`names/**`); eg-multi-agent (call sites, `Gone`); (req) r-w6-tenure (`renew_plan`, X8 and its Lean); (req) Bijection coordinator (B40's premise restated over the invariant) | W9-1, W5-4; OD-SP3 | G-SP3, G-SP4; `cargo test --locked -p rtdb-names` exits 0 against DynamoDB Local; NC-SP3-TWOLIVE, NC-SP3-RENEWREAD; FC-REGISTRY green (serving, failover and wake of known names continue while the registry is down) |
 
 #### EG-W12 Many cells (B5 SC18; J9, J20)
 
 | Step | Work | Lanes | Depends on | Gate |
 | --- | --- | --- | --- | --- |
-| W12-1 | Region placer move driver; regional bucket prefix; extend onto the target cell's journal; the target leaf from the target cell's issuer; shard items for the region | eg-multi-route (`placer.rs`); (req) r-w3-storage; (req) r-w6-tenure (activation scope); (req) w9-rtdb-adapter (journal choice per cell); eg-w8-access (issuer scope) | W9-3, W6-4; OD-EG6, OD-U2, OD-SC9 | FC-KEEPER cell move green; NC-CELL-BUCKET, NC-INCARNATION, NC-J9-JOURNAL, NC-J20-REGIONAL |
+| W12-1 | Region placer move driver; regional bucket prefix; a scope extend naming the target cell's pool before the claim; extend onto the target cell's journal; the name registry is unchanged by a move (OD-SP1, OD-SP3) | eg-multi-route (`placer.rs`); (req) r-w3-storage; (req) r-w6-tenure (move scope); (req) w9-rtdb-adapter (journal choice per cell) | W9-3, W8-14, W6-4; OD-SP1, OD-SP3, OD-SC9 | FC-KEEPER cell move green; NC-CELL-BUCKET, NC-INCARNATION, NC-J9-JOURNAL; NC-SP1-OUTSCOPE under a move |
 | **W12-2** | **A new cell as a region-placer action (OD-OPS1 (b))** | eg-multi-route (`placer.rs`, a cell-stack port with a fake) | W12-1; OD-OPS1 | `cargo test --locked -p rtdb-placement cell_stack` exits 0 against the fake; FC-SCALE × cell admission green |
 
 #### EG-W10 D3: object loglet (B2 E17; parallel with EG-W12)
@@ -1026,7 +1051,7 @@ Step ids in the second column point to the annex step that carries the full deta
 | Step | Work | Lanes | Depends on | Gate |
 | --- | --- | --- | --- | --- |
 | W11-1 | `read_cut`, `may_share`, `Read/Cut.lean`, link area (B4 L13) | (req) r-w2-fold† | W1-11 | `lake build RTDB.Read.Cut` exits 0; `run_area.py read_cut`; Lean controls refute |
-| W11-2 | Readers on `servers` with route-gated read leaves; the coalescer; ballot-less `head(Linearizable)` and committed `read` for reader principals; keeper scheduling of Writer requests first (B4 L14, J10) | eg-multi-serve (`node/src/multi_serving/**`), eg-multi-holder (`read_fence.rs`), eg-multi-agent (`agent/warm.rs` deletion); (req) w9-rtdb-adapter (R-LK1); (req) w3-engine (R-LK2) | W11-1, W8-14; OD-SC10 | G-L7; SC-L12–SC-L15, SC-L21; NC-L6–NC-L10, NC-STALECUT |
+| W11-2 | Readers on `servers`, admitted by `reader_scope` (OD-SP1); the coalescer; ballot-less `head(Linearizable)` and committed `read` for reader principals; keeper scheduling of Writer requests first (B4 L14, J10) | eg-multi-serve (`node/src/multi_serving/**`), eg-multi-holder (`read_fence.rs`), eg-multi-agent (`agent/warm.rs` deletion); (req) w9-rtdb-adapter (R-LK1); (req) w3-engine (R-LK2) | W11-1, W8-14; OD-SC10 | G-L7; SC-L12–SC-L15, SC-L21; NC-L6–NC-L10, NC-STALECUT |
 | W11-3 | D11 gates D11-G1–G4 | eg-w8-access (`access/gates/d11.sh`) | W11-2 | LG-3 |
 | W11-4 | Locality key semantics recorded (OD-EG9) | (req) b-w19 | OD-EG9 | Bijection lane report |
 
@@ -1037,7 +1062,7 @@ W1-0 ─► W1-0a ─► W1-1 ─► W1-2 ─► W1-2b ; W1-2 ─► W1-3 ─►
 W1-8 (J16 only) ─► W1-10 (LK S, family live) ────────────────────────────────────┼─► W1-6 ─► W1-9 ─► W2-3 ─► W1-11 readiness
 W1-5, W1-7 parallel                                                              ┘
 W1-11 ─► EG-W3 ─► EG-W4 ─► EG-W5 (incl. W5-0a..c, W5-9) ─► { W6-0 (LK R) ─► EG-W6 (… W6-6 ─► W6-9) ─► EG-W7 }
-      ─► EG-W8 (… W8-6 ─► W8-14) ─► EG-W9 (W9-3 binder) ─► { EG-W12 ∥ EG-W10 } ─► EG-W11
+      ─► EG-W8 (… W8-6 ─► W8-14) ─► EG-W9 (W9-3 name registry) ─► { EG-W12 ∥ EG-W10 } ─► EG-W11
 EG-W2 (W2-4, W2-5, W2-6) lands alongside every arrow. No code step waits on an owner step (§G "Live run of").
 ```
 
@@ -1049,7 +1074,7 @@ EG-W2 (W2-4, W2-5, W2-6) lands alongside every arrow. No code step waits on an o
   - Keep `noninterference_mod_forks` and `lineage_exact`.
 - **Logkeeper lanes.**
   - No stop-work (J24). Add no new caller of the live-reconfiguration family. W6-9 deletes it after W6-6.
-  - W1-8's J16 set goes to w6-session, w6-machines-rust, w5-contract-rust and w9-rtdb-adapter. The principal set (W8-14) goes to w2-types-keeper, w1-kernel, eg-seg, w5-contract-rust and w9-rtdb-adapter. The chain set (W6) goes to its lanes after R.
+  - W1-8's J16 set goes to w6-session, w6-machines-rust, w5-contract-rust and w9-rtdb-adapter. The tenure-key set (W8-14, OD-SP1) goes to w2-types-keeper, w1-kernel, eg-seg, w5-contract-rust and w9-rtdb-adapter. The chain set (W6) goes to its lanes after R.
   - w7-repair: W7-1b (`placement.rs` to `n`), and the custodian over `StartExtend` (W6-6).
   - w3-engine: a keeper clock port; scheduling of Writer requests first; DRR by share.
   - w5-contract-rust: item 58 fixes and `verification/simulation/**`.
@@ -1057,7 +1082,7 @@ EG-W2 (W2-4, W2-5, W2-6) lands alongside every arrow. No code step waits on an o
   - w3-sim-ops (relaunched): `deploy/**` changes only through owner steps; `dst.rs` for W2-6.
   - **w80-link (CX-16):** registration lines in `verification/link/required.json` for `kernel_chain` (W6-3), `stream_archive` (W7-3) and `loglet_object` (W10-1), and their removal for the W6-9 rows.
 - **RTDB lanes.**
-  - r-w0-infra (relaunched): OWNERS rows for §H.2 and `evidence/EG-W*`; GATE; STAT; `.cargo/config.toml`; the workspace and lock for `placement` and `binder`.
+  - r-w0-infra (relaunched): OWNERS rows for §H.2 and `evidence/EG-W*`; GATE; STAT; `.cargo/config.toml`; the workspace and lock for `placement` and `names`.
   - r-w1-core: `Removed`; delete the `dst_trace` statics.
   - **r-w1-log-link (CX-16):** registrations under `verification/rtdb/link/**` for `access` (W8-4) and `read_cut` (W11-1). These wait on LK R (W6-0), as its brief already does; the Verus areas land first, and the link registration follows.
   - r-w2-fold (relaunched): `image_complete`, `t_through`, `read_cut`, feed from files.
@@ -1067,7 +1092,7 @@ EG-W2 (W2-4, W2-5, W2-6) lands alongside every arrow. No code step waits on an o
   - r-w4-query: `live.rs` calls; delete `branch_snapshot`.
   - r-w4-temporal: time map and receipts.
   - r-w5-compaction: bounded catalog, pages, lookup, workers stopping between jobs.
-  - r-w6-tenure: LR1–LR3, **LR1′**, FO1, S-AUTH, PW, A-MOVE, activation scope, `renew_plan` over `Bind`; drop the `member_probe` restatement.
+  - r-w6-tenure: LR1–LR3, **LR1′**, FO1, S-AUTH, PW, A-MOVE, activation scope, `renew_plan` reading no binding (OD-SP3, W9-3); drop the `member_probe` restatement.
   - r-w7-erase: inventory rows (including the vault medium), EA17 in `qualification()`, the SO-L1 site list, the key service.
   - r-w9-retire-docs: E19 after W5-0a, then the `directory/**` handover, plus the doc rows.
   - r-w10-system: SIM-S1/S2, UL6 relations, dropping the 3/5 split.
@@ -1082,6 +1107,8 @@ EG-W2 (W2-4, W2-5, W2-6) lands alongside every arrow. No code step waits on an o
 ---
 
 ## I. Critique resolutions
+
+**Superseded in part on 2026-12-03 by OD-SP1 to OD-SP4.** `SPEC.md` §16.2 lists the rows that no longer apply (among them OD-EG2, OD-U1, OD-U3, OD-EG6/U2, OD-SC2, OD-SC4 and the J2, J3, J19, J20 resolutions). They are kept here as the record of what was decided before.
 
 Each finding is **fixed** (where, and how) or **rejected** (with the reason). Findings that two or three critiques share are listed once and cross-referenced.
 

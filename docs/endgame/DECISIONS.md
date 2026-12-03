@@ -44,7 +44,7 @@ The design is `README.md`, revision 2. The five boundary files are annexes, and 
   - **OD-SP2:** the standby is a warm hint with no write rights. Any node in `writer_scope` may make a guarded claim.
   - **OD-SP3:** there is no binder. A regional name registry is touched only by create, drop, fork, restore and router misses, and `End` fences old incarnations.
   - **OD-SP4:** data journals use three voters (1/1/1). The region anchor journal uses five (2/2/1). There is a per-database `ack_after_archive` option.
-  - **Consequence:** EG-W7 to EG-W9 must be re-planned (`SPEC.md` §16.2). The binder crate and route-gated issuance join the deletion targets.
+  - **Consequence:** README §H is re-planned (EG-W5, W7, W8, W9, W11, W12), with gates G-SP1 to G-SP4, controls NC-SP* and fault classes FC-REGISTRY and FC-ZONE+1. The binder, per-database leaves, the issuer's route view and five-voter data segments are deletion targets. A lane working from the earlier text stops that work and reports what it has landed.
 
 ## Left to the owner
 - **OD-EG13: relaunching lanes that report DONE under their old briefs.** The coordinator applies this lane by lane, only when an audit finds a gap.
