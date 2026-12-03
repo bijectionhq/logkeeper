@@ -1325,6 +1325,30 @@ noncomputable def kernel_laws_of_replayed_execution {g : Genesis}
     refine (frame_action_cases (matched frame member)).resolve_right fun ⟨effective, _⟩ => ?_
     simp [Logkeeper.Contract.KernelFrame.Effective, operation] at effective
 
+/-- The checked attribution yields a linearization of the exact call
+history, with every mandatory call placed. -/
+theorem writer_histories_linearizable_of_replay {g : Genesis}
+    (timeline : DriverTimeline g Logkeeper.Contract.Bytes) (x : Logkeeper.Contract.Observed)
+    (createdAt : Nat × Nat → Bool) (floorAt : Nat × Nat → Lsn)
+    {cuts : List AttributedCut} {frames : List Logkeeper.Contract.KernelFrame} {final : Logkeeper.Contract.Node}
+    (replayed : replayAttributed (Logkeeper.Contract.initial x.limits x.calls) cuts = some (frames, final))
+    (wellFormed : Logkeeper.Contract.wellFormed x.calls = true) (complete : final.finished = true)
+    (ordered : frames.Pairwise (fun left right =>
+      left.point < right.point ∨ (left.point = right.point ∧ left.ordinal < right.ordinal)))
+    (projected : ∀ frame ∈ frames, frame.after.state.stream =
+      projectTimelineCut timeline createdAt floorAt (frame.point, frame.ordinal))
+    (finalProjected : final.state.stream = projectTimelineCut timeline createdAt floorAt (timeline.stop, 0))
+    (invoked : ∀ frame ∈ frames, frame.work.call.invocation ≤ frame.point)
+    (returned : ∀ frame ∈ frames, frame.work.call.result.unknown = false →
+      frame.point ≤ frame.work.call.response)
+    (matched : ∀ frame ∈ frames, frame.after.state ∈ Logkeeper.Contract.actions x.limits x.calls
+      frame.before.state frame.work.call frame.atom)
+    (hint : ∀ call ∈ x.calls, ∀ m e, call.op = .mut m → m.epoch = some e →
+      Logkeeper.Contract.fenceHint x.calls call e = true) : Logkeeper.Contract.Linearizable x.limits x.calls :=
+  Logkeeper.Contract.kernel_refines_contract
+    (kernel_laws_of_replayed_execution timeline x createdAt floorAt replayed wellFormed complete ordered
+      projected finalProjected invoked returned matched hint)
+
 private theorem projected_seal_metadata {g : Genesis} {s : System Logkeeper.Contract.Bytes}
     {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
     (committed : Committed g s history) :
