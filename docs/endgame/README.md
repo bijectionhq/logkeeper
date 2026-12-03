@@ -4,6 +4,8 @@
 
 **How to read this file now.** Sections 0 to F and I are the design record of revision 2. Where they describe these mechanisms, the cutover deleted them: per-read leases, the member and directory leases, the activation authority and its takeover policy, `Guard` and guarded claims, the live-reconfiguration family (`Reconfigure`, `StartMove`), the binder and the root stream, the placer and its queues, per-database leaves and credentials, the per-scope issuer, STS storage sessions, the EFS and file-backed key vaults, `forks/` markers, the drill's seal-and-extend acts, and the archive as a restore path. Their replacements are in `SPEC.md`: claim and release recorded by keepers (P1), the steward and custody, the unified Logkeeper reconciler, cell-scoped roles, the issuance function and the per-cell CA (P6), the P4 table, key media on key buckets (P5), the history window with as-of reads (§5.9), obligations as due items, and bounded fork depth (limit 18). **§G (infrastructure) and §H (implementation status) are current.**
 
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.** The preamble below and sections 0 to F and I are the revision-2 record; sections G and H are the revision-3 record.
+
 2026-12-02. This file unifies the converged guarantee list and the five converged boundary designs into one design:
 
 | Short name | File |
@@ -39,6 +41,8 @@ Nothing was built, run or modified. Citations are `DOC §section` for the annexe
 ---
 
 ## 0. Result
+
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
 
 ### 0.1 Cross-boundary resolutions
 
@@ -147,6 +151,8 @@ Each row resolves a point where two boundaries designed the same thing different
 
 ## A. Guarantees
 
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
+
 All five boundaries delivered under EG1–EG22, with clause-level amendments. Revision 2 adds **EG23** for the operability findings (CO-3, CO-8, CO-9, CO-13, CO-17, CO-20), because no existing EG states "no step needs a human". The guarantees are restated here in their final form. Forms: **S** safety, **L** liveness (under A-sync after GST), **St** structural, **T** timing law.
 
 ### A.1 Assumptions (one list)
@@ -227,6 +233,8 @@ The owning layer is the repository whose kernel decides the clause. "Interfaces"
 ---
 
 ## B. Kernels, mechanisms, and interfaces with the settled kernels
+
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
 
 ### B.1 Kernels (each forced by a named guarantee; duplicates collapsed)
 
@@ -435,6 +443,8 @@ The target for nodes is chosen so that the nodes left after a zone loss can abso
 
 ## C. Lean
 
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
+
 All modules are Lean 4.35 with no Mathlib. Each module ends with `#print axioms`, limited to `propext`, `Classical.choice` and `Quot.sound`. Each law has a control: a mutated definition that `decide` refutes.
 
 ### C.1 Logkeeper (`verification/lean/Logkeeper/`)
@@ -507,6 +517,8 @@ These are citation updates, requested from the coordinator (§H.3).
 ---
 
 ## D. Rust and Verus
+
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
 
 ### D.1 Verified functions (Verus, linked to Lean; one link area per row, each with a failing control on both sides)
 
@@ -668,6 +680,8 @@ The union of B1 §5.2, B2 §5, B3 §5.1, B4 §5.3 and B5 §5.1 applies, with the
 
 ## E. Deletions and merges
 
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
+
 The full tables are B1 §2.1, B2 §2.14, B3 §2.16, B4 §2.9, B5 §2.14 and EGL §6. This README adds the cross-boundary rows and records the final fate where the annexes differed.
 
 | Mechanism | Where (at the pins) | Verdict | Forced by | Owner |
@@ -701,6 +715,8 @@ The full tables are B1 §2.1, B2 §2.14, B3 §2.16, B4 §2.9, B5 §2.14 and EGL 
 ---
 
 ## F. Owner decisions
+
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
 
 **Superseded in part on 2026-12-03 by OD-SP1 to OD-SP4.** `SPEC.md` §16.2 lists the rows that no longer apply (among them OD-EG2, OD-U1, OD-U3, OD-EG6/U2, OD-SC2, OD-SC4 and the J2, J3, J19, J20 resolutions). They are kept here as the record of what was decided before.
 
@@ -798,6 +814,8 @@ Ordered by when each is needed. **Blocks** names the first step that waits on it
 
 ## G. Infrastructure as built, and the owner steps left
 
+> **Historical record (rev 3). Superseded; see SPEC.md for the current design.**
+
 **Rewritten on 2026-12-03 for the hard cutover.** The owner steps OS-1 to OS-27 of revision 2 assumed Bijection-deployed cells, per-scope issuers, a route table, a members table and a deadline table, STS storage sessions, the EFS key vault, a region control journal for activation streams, the placer roles and the cell secret. All of those are gone. Their text stays in git history. The infrastructure is now two Terraform modules, one per repository, and a short list of owner steps.
 
 **Logkeeper: `deploy/terraform/logkeeper-cluster`, one instance per journal** (`deploy/README.md`).
@@ -830,6 +848,8 @@ Ordered by when each is needed. **Blocks** names the first step that waits on it
 
 ## H. Implementation status
 
+> **Historical record (rev 3). Superseded; see SPEC.md for the current design.**
+
 **Rewritten on 2026-12-03 for the hard cutover.** The lane plan of revision 2 (lanes, file sets, per-step gates, the switch S and retirement R, the takeover switch, the placer queues, the issuer per scope, the binder and the dependency graph) is superseded: the cutover built the end state of `SPEC.md` directly and skipped every interim rule (SPEC "Read section 12 for the end state"). The plan stays in git history. The lane-level record is `IMPLEMENTATION.md` §7 and §8 for Logkeeper and RTDB `dev/doc/control-plane-cutover.md` and `dev/doc/bounded-holder-cutover.md` for RTDB.
 
 **What "landed" means here.** The design is adopted and the code is written and pushed to `main` in both repositories, but not yet compiled and checked. The compile pass has only begun: Logkeeper's first workspace `cargo check` under the default and all features passed at `a90d002`. RTDB has not been compiled, and no test, Verus, Lean or TLA+ run or simulation has run against the cutover code in either repository. Every row below is therefore "landed, not yet compiled" unless it says otherwise.
@@ -861,6 +881,8 @@ Ordered by when each is needed. **Blocks** names the first step that waits on it
 ---
 
 ## I. Critique resolutions
+
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
 
 **Superseded in part on 2026-12-03 by OD-SP1 to OD-SP4.** `SPEC.md` §16.2 lists the rows that no longer apply (among them OD-EG2, OD-U1, OD-U3, OD-EG6/U2, OD-SC2, OD-SC4 and the J2, J3, J19, J20 resolutions). They are kept here as the record of what was decided before.
 

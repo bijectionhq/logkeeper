@@ -1,3 +1,5 @@
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
+
 # Boundary 1: readiness and the whole-cell deterministic simulation (converged)
 
 2026-12-02. This file converges three independent drafts of the boundary "Readiness and the whole-cell deterministic simulation":

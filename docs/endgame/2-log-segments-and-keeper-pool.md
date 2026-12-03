@@ -1,3 +1,5 @@
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
+
 # Boundary 2: the log — a virtual log over sealed segments, a self-managing keeper pool, a backend per database (converged)
 
 2026-12-02. This file converges three independent drafts of this boundary:

@@ -1,3 +1,5 @@
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
+
 # Boundary 4: liveness and failover from the log, the directory as a hint, stateless readers (converged)
 
 2026-12-02. This file converges three independent drafts:

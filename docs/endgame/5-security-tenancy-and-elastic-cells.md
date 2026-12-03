@@ -1,3 +1,5 @@
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
+
 # Boundary 5, converged: security and tenant isolation, scale to zero, admission and autoscaling, many cells, scaling one database
 
 2026-12-02. This file converges three independent drafts of the boundary:

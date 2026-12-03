@@ -1,3 +1,5 @@
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
+
 # Endgame design: applied owner decisions
 
 2026-12-03. The input is the owner's note `docs/design-issues-2026-12-02.md` at `3491db3b`. The owner asked for a design pass on that note. Under the standing method, the coordinator applies its recommendation on every open decision and reports it. Exceptions are listed below.

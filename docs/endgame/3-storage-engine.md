@@ -1,3 +1,5 @@
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
+
 # Boundary 3: the storage engine (a holder with bounded memory, an Arrow LSM on object storage, compaction on workers, GC by reachability), converged
 
 2026-12-02. This file converges three independent drafts:

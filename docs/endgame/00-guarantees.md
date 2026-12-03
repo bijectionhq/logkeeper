@@ -1,3 +1,5 @@
+> **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
+
 # Endgame guarantees, converged (EG1 onward)
 
 2026-12-02. This file converges three independent drafts:
