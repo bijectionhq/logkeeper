@@ -131,7 +131,7 @@ pub struct View {
   - `append` returns only once `archived ≥` the batch's last position;
   - a timeout returns `Unavailable` (maybe committed), as today.
 - **`Durability::Quorum`** (the default) acknowledges at a keeper quorum.
-- **`read(range)` below the keeper floor falls through to the archive** (SPEC P1: keepers, then archive) for positions within the archive's retention. It serves repair, change feeds and `Durability::Archived`. **RTDB restore does not depend on it:** point-in-time restore is an as-of fork over the current root (SPEC §5.9).
+- **`read(range)` below the keeper floor falls through to the archive** (SPEC P1: keepers, then archive) for positions within the archive's retention. It serves repair, change feeds and `Durability::Archived`. **RTDB restore does not depend on it:** point-in-time restore is an as-of fork over the current root (SPEC §5.9). **After an erase, archived records under a destroyed `(inc, gen)` are unreadable.** A read-through for repair or change feeds over that range must fall back to RTDB's files, which hold the rewritten history. `Durability::Archived` loses those records too. That is acceptable only because the files are authoritative below the root.
 - **`Trimmed{floor}` is returned only below the archive's floor.** Archive retention is `H_arch`, which is not tied to the history window.
 
 ## 7. Trim, end and drop
