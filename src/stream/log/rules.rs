@@ -221,8 +221,10 @@ pub fn expires(
 
 // ---- K7: commit ----------------------------------------------------------
 
-/// K7: `commit_seen` after a verified seal offering `offered`: monotone
-/// (and a tombstone keeps it).
+/// K7: within a keeper incarnation, `commit_seen` never decreases (a
+/// tombstone keeps it); after a restart it restarts at ≥ the max commit
+/// over replayed seals, since replay notes every stored seal through this
+/// rule. Beacon commits are not persisted, so a restart may lower it.
 #[cfg_attr(verus_keep_ghost, verus_spec(after => ensures
     after >= seen,
     after >= offered,

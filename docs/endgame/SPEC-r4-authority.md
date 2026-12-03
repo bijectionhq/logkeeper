@@ -95,7 +95,7 @@ A genesis is created at the keepers before any head names the segment. `SegmentI
 | `genesis` | As above |
 | `records` | `(base .. accepted]`, each `Record{bytes, masking}` (CONTRACT §5a), digest-chained to its predecessor |
 | `accepted` | Highest position stored here |
-| `commit_seen` | Highest commit index the writer has piggybacked here |
+| `commit_seen` | Highest commit index the writer has piggybacked here. **K7:** within a keeper incarnation it never decreases; after a restart it restarts at ≥ the max commit over replayed seals. Beacon commits are not persisted, so a restart may lower it: readers then wait for a quorum that shows `commit ≥ target` (§4.1), which is liveness only |
 | `fenced` | Permanent once set |
 | `last_masking` | Highest position ≤ `accepted` here whose record has `masking`, or `masking_base`. A scalar, so trimming never lowers it |
 | `last_heard` | Keeper-local monotonic time of the last message from the writer key. Liveness only |

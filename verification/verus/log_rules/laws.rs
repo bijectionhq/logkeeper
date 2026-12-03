@@ -172,7 +172,9 @@ fn k6_expiry_needs_an_empty_segment(now: u64, created: u64, expiry: u64, same: b
 
 // ---- K7 ------------------------------------------------------------------
 
-/// K7: commit_seen never decreases across any sequence of seals.
+/// K7: within a keeper incarnation, commit_seen never decreases across any
+/// sequence of seals; replay folds the stored seals through the same rule,
+/// so after a restart it is ≥ the max commit over replayed seals.
 fn k7_commit_seen_is_monotone(seen: u64, a: u64, b: u64) {
     let once = commit_after(seen, a);
     let twice = commit_after(once, b);

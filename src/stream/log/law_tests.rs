@@ -12,7 +12,9 @@ use journal_contract::next::log::{
     Predecessor, Record, SegmentGenesis,
 };
 
-use super::keeper::{Caller, SegRefusal, SegReply, SegRequest, SegState, Segments, TestWriter};
+use super::keeper::{
+    Caller, Event, SegRefusal, SegReply, SegRequest, SegState, Segments, TestWriter,
+};
 
 struct Gen(u64);
 
@@ -341,12 +343,24 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
     let mut restarted = Segments::new(KeeperId(1), "a", QUIET, 16)
         .with_expiry(EXPIRY)
         .unwrap();
+    // K7 after a restart: at least the max commit over replayed seals.
+    let replayed_commit = log
+        .iter()
+        .filter_map(|event| match event {
+            Event::Accepted { seals, .. } => seals.iter().map(|s| s.commit).max(),
+            _ => None,
+        })
+        .max();
     for event in log {
         restarted.replay(event, 0);
     }
     let (a, b) = (restarted.state(id).unwrap(), keeper.state(id).unwrap());
     let shape = |s: SegState| (s.fenced, s.accepted, s.last_masking, s.floor);
     assert_eq!(shape(a), shape(b));
+    if let Some(commit) = replayed_commit {
+        assert!(a.commit >= commit, "restarted below a replayed seal");
+    }
+    assert!(a.commit <= b.commit, "replay invented a commit");
     moved
 }
 

@@ -283,7 +283,9 @@ Tombstones keep the live segment's `accepted`, `commit_seen` and
 format bump: a tombstone is never persisted as such. The WAL's `Dropped`
 event still carries only the segment, and replay rebuilds the tombstone
 from the live segment its earlier events rebuilt. `commit_seen` is
-volatile on restart for live segments and tombstones alike, as before.
+volatile on restart for live segments and tombstones alike (K7: after a
+restart it is at least the max commit over replayed seals; beacon commits
+are not persisted).
 
 | Encoding | Where | Tag | Was |
 | --- | --- | --- | --- |
