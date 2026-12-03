@@ -102,20 +102,10 @@ def import_violations(imports):
                 if not any(under(dependency, name) for name in ("Std", "Logkeeper.Contract")):
                     yield f"{module} may only import Std and other Contract modules ({dependency})"
         if under(module, "Logkeeper.Kernel"):
-            forbidden = ("Logkeeper.Attest.Crypto", "Logkeeper.Takeover.Clock",
-                         "Logkeeper.Liveness", "Logkeeper.Time")
+            forbidden = ("Logkeeper.Takeover.Clock", "Logkeeper.Liveness", "Logkeeper.Time")
             path = forbidden_path(module, imports, lambda name: any(under(name, x) for x in forbidden))
             if path:
                 yield f"Kernel boundary violation: {path}"
-        if under(module, "Logkeeper.Attest"):
-            path = forbidden_path(module, imports, lambda name: under(name, "Logkeeper.Kernel"),
-                                  via="Logkeeper.Kernel.Interface")
-            if path:
-                yield f"Attest must import the kernel through Kernel.Interface: {path}"
-        if any(under(module, branch) for branch in ("Logkeeper.Takeover", "Logkeeper.Liveness")):
-            path = forbidden_path(module, imports, lambda name: under(name, "Logkeeper.Attest.Crypto"))
-            if path:
-                yield f"Takeover or Liveness boundary violation: {path}"
 
 
 def audit_built_modules(lake, modules, sources_to_parse):
@@ -149,20 +139,19 @@ def check_kernel_import_control(lake):
         root = Path(directory)
         for file in ("lakefile.toml", "lake-manifest.json", "lean-toolchain", "audit_axioms.py"):
             shutil.copyfile(HERE / file, root / file)
-        crypto = Path("Logkeeper/Attest/Crypto.lean")
-        (root / crypto).parent.mkdir(parents=True)
-        shutil.copyfile(HERE / crypto, root / crypto)
-        (root / "Logkeeper.lean").write_text("import Logkeeper.Attest.Crypto\n", encoding="utf-8")
+        # A stand-in for a module the kernel must not import (Logkeeper.Time).
         kernel = root / "Logkeeper/Kernel"
-        kernel.mkdir()
-        (kernel / "NX1.lean").write_text("import Logkeeper.Attest.Crypto\n", encoding="utf-8")
+        kernel.mkdir(parents=True)
+        (root / "Logkeeper/Time.lean").write_text("def controlStamp : Nat := 0\n", encoding="utf-8")
+        (root / "Logkeeper.lean").write_text("import Logkeeper.Time\n", encoding="utf-8")
+        (kernel / "NX1.lean").write_text("import Logkeeper.Time\n", encoding="utf-8")
 
         subprocess.run([lake, "build"], cwd=root, check=True)
         result = subprocess.run(
             [sys.executable, "audit_axioms.py", "--lake", lake], cwd=root,
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
         )
-        expected = "Kernel boundary violation: Logkeeper.Kernel.NX1 → Logkeeper.Attest.Crypto"
+        expected = "Kernel boundary violation: Logkeeper.Kernel.NX1 → Logkeeper.Time"
         if result.returncode != 1 or result.stdout.strip() != expected:
             raise SystemExit(f"NX1: expected {expected}\n{result.stdout}")
         print(f"NX1 rejected by audit_axioms.py: {expected}")

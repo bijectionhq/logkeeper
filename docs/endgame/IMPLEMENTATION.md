@@ -298,13 +298,13 @@ read.
   manifest. Rust tests check every law today (`rules::tests`, the random
   runs of `log/law_tests.rs`). **Open:** a Verus run of `log_rules`, and a
   Verus area for the r4 proof verifier (`history/src/proof.rs`).
-- **Lean.** `verification/lean/Logkeeper/Attest` (with its `attest_exec`
-  executable and `Attest/Exec.lean`, the JSONL reference verifier of the
-  deleted W4 differential gate) models the rev-3 attest proofs: rosters,
-  `Genesis`, links, tenures and Merkle cuts. Nothing in Rust drives it now.
-  **Open:** it should be replaced by a model of the r4 proof (the walk,
-  fence certificates, batch seals, the chain prefix to a reachable root)
-  and a new differential driver, or deleted.
+- **Lean.** The rev-3 `Attest` model (with `Attest/Exec.lean` and its
+  `attest_exec` executable) was deleted: it modelled rosters, `Genesis`,
+  links, tenures and Merkle cuts, and nothing in Rust drove it.
+  **Open (not started):** the r4 proof-walk model, that a verified proof
+  implies the record is in history (the walk, fence certificates, batch
+  seals, the chain prefix to a reachable root), with a differential
+  driver (`verification/formal-inventory.md`, P1).
 
 ## 6. Known gaps
 

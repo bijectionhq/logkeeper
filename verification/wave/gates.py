@@ -166,9 +166,6 @@ W3 = stages(
 W3["rust"] = stages(engine=W3["engine"], simulation=W3["sim-ops"])[""]
 W4 = stages(
     lean=Gate((
-        lake("build", "Logkeeper.Attest"),
-        lake("exe", "attest_exec"),
-        python(f"{LEAN}/attest_controls.py", "--lake", LAKE, heavy=True),
         python(AUDIT, "--lake", LAKE, "--selftest", heavy=True),
         cargo("-p", "journal-history", "--lib", "revocation_is_not_protection",
               required_tests=("revocation_is_not_protection",)),
@@ -290,7 +287,7 @@ SWITCH = (
                  ("LOGKEEPER_SIM_FIRST_SEED", str(first)), CONTRACT_EXPORT), timeout=3 * 3600)
       for first in (0, 5000)),
     *root_tests("stream::keeper::simulation::crash", release=True, simulator=True),
-    lake("build", "Logkeeper.Kernel", "Logkeeper.Attest", "Logkeeper.Contract", "Logkeeper.Takeover"),
+    lake("build", "Logkeeper.Kernel", "Logkeeper.Contract", "Logkeeper.Takeover"),
     trace("--seeds", "2000"),
     Command(("test", "-s", CONTRACT_HISTORIES)),
     python(CONTRACT_REPLAY, CONTRACT_HISTORIES),

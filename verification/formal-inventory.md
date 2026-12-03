@@ -67,6 +67,7 @@ Notes on the statements as shipped:
 
 | ID | Property | Status | Evidence |
 | --- | --- | --- | --- |
+| P1 | r4 proof-walk model: a verified proof implies the record is in history | **Not started**, unverified | None yet. It replaces the deleted rev-3 Lean `Attest` model (`Attest/Exec.lean`, `attest_exec`) |
 | F1 | Keeper wire frames reject torn or corrupt input | Shipped-verified | `stream_frame` |
 | T1, T2 | One writer at a time; fresh reads are linearizable (SPEC r4 §7) | Not restated | The TLA+ findings in SPEC r4 §7.2; the Lean and TLC models below are rev-3 |
 

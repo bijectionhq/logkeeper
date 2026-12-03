@@ -1,5 +1,4 @@
 import Logkeeper.Kernel
-import Logkeeper.Attest
 import Logkeeper.Takeover
 import Logkeeper.Liveness
 import Logkeeper.Time

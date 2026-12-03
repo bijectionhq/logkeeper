@@ -10,9 +10,5 @@ name = "contract-check"
 root = "contract_check"
 
 [[lean_exe]]
-name = "attest_exec"
-root = "Logkeeper.Attest.Exec"
-
-[[lean_exe]]
 name = "decide_replay"
 root = "decide_replay"
