@@ -15,9 +15,8 @@ mod share;
 use std::fmt;
 
 pub use journal_contract::{
-    BoxFuture, CellId, Durability, Epoch, ForkBasis, Genesis, GenesisSpec, JournalError, JournalId, KeyDigest,
-    Lsn, NodeId, Page, Placement, PoolId, Result, Scope, ShareKey, StreamConfig, StreamId,
-    stream_id,
+    BoxFuture, CellId, Durability, Epoch, ForkBasis, Genesis, GenesisSpec, JournalId, KeyDigest,
+    Lsn, NodeId, PoolId, Scope, ShareKey, StreamConfig, StreamId, stream_id,
 };
 
 pub use attest::{AnchorSet, chain_link_ok, frontier_root, verify_authority};
@@ -28,6 +27,17 @@ pub use share::{CERTIFICATE_SIGNERS, Share, Signer, verify_signature};
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct LinkIndex(pub u64);
+
+/// A page of committed records, as a reader returns it: verified against
+/// an archived history by `attest::page_matches`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page {
+    pub floor: Lsn,
+    pub head: Lsn,
+    pub ended: bool,
+    pub records: Vec<(Lsn, bytes::Bytes)>,
+}
 
 /// A SHA-256 digest.
 pub type Digest = [u8; 32];

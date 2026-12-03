@@ -8,9 +8,10 @@ publish = false
 description = "Chained authority and signed history for writer-driven journals: pure types, proofs and verification"
 
 [features]
-serde = ["dep:serde", "journal-contract/serde"]
+serde = ["dep:serde", "journal-contract/serde", "bytes/serde"]
 
 [dependencies]
+bytes = "1"
 journal-contract = { path = "../contract" }
 ring = "0.17"
 serde = { version = "1", features = ["derive"], optional = true }

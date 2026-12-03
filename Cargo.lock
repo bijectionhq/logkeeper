@@ -1495,6 +1495,7 @@ dependencies = [
 name = "journal-history"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "journal-contract",
  "ring",
  "serde",

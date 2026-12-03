@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.94.1"
 license = "MPL-2.0"
 publish = false
-description = "The ordered, fenced stream journal contract: the whole interface a journal consumer sees"
+description = "The Logkeeper log contract (SPEC r4): the whole interface a consumer sees"
 
 [features]
 conformance = []

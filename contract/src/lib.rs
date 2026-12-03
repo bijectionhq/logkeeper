@@ -1,11 +1,12 @@
-//! The journal contract: the whole interface a consumer of Logkeeper's
-//! virtual logs sees (`docs/endgame/CONTRACT.md`).
+//! The log contract: the whole interface a consumer of Logkeeper sees
+//! (`docs/endgame/CONTRACT.md`, SPEC r4).
 //!
-//! A journal is a set of virtual logs. A log is a totally ordered, durable,
-//! fenced sequence of opaque records, carried by segments that Logkeeper
-//! moves by itself. The API is defined in [`next`] and re-exported here.
-//! Implementations: an in-memory reference, a single-file reference, and
-//! Logkeeper's keeper client.
+//! The API is [`next::log`]: a database's head register (create, adopt,
+//! seal), its segment (append, query, read, beacon) and the reference
+//! [`next::log::MemoryLog`]. [`next`] also keeps the record and identity
+//! types the history proofs (`journal-history`) are written over: `Record`
+//! with its masking bit, `ForkBasis`, the rev-3 `Genesis` and `Tenure`
+//! that archived histories carry.
 
 use std::{future::Future, pin::Pin};
 
@@ -13,8 +14,6 @@ use std::{future::Future, pin::Pin};
 pub mod conformance;
 
 pub mod next;
-pub mod spec;
-mod timer;
 
 pub use next::*;
 

@@ -1,27 +1,19 @@
-//! The journal contract after the endgame cutover (`docs/endgame/CONTRACT.md`).
+//! Record and identity types, and the r4 log API ([`log`]).
 //!
-//! A stream is a virtual log: a chain of segments that Logkeeper moves by
-//! itself. Positions are virtual and never reset. A handle belongs to one node,
-//! authenticated by its certificate; the keepers record the key digest and the
-//! node id that claimed a tenure and accept writer requests only from that key.
-//!
-//! There is one claim kind (CONTRACT §10, SPEC OD-SP5): a keeper grants a
-//! claim after the current tenure committed a release (to the claimer or to
-//! nobody) or after that tenure was quiet for the genesis `q_W`. A tenure ends
-//! by its own `release`, by `end`, or by a later claim after quiet.
+//! The rev-3 journal (claim, release, tenures, extend, signed time) is
+//! gone; `Genesis`, `GenesisSpec`, `StreamConfig`, `Scope`, `Durability`
+//! and `Tenure` remain only as the data model of the history proofs
+//! (`journal-history::attest`), which verify archived rev-3 histories.
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use std::{fmt, time::Duration};
+use std::fmt;
 
 pub use crate::{BoxFuture, Epoch, Lsn, MAX_APPEND_RECORDS, StreamId};
 
 pub mod log;
-mod reference;
-mod storage;
 mod tenure;
 
-pub use reference::{FileJournal, Limits, MemoryJournal, Principal};
 pub use tenure::Tenure;
 
 /// A journal's identity, fixed by its anchor.
@@ -387,66 +379,11 @@ pub fn stream_id(genesis: &Genesis) -> StreamId {
     genesis.stream_id()
 }
 
-/// Where `extend` continues a log: a journal and the scopes of the new tail.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Placement {
-    pub journal: JournalId,
-    pub writer_scope: Scope,
-    pub reader_scope: Scope,
-}
-
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Mode {
-    /// Confirm the current view, including whether the caller holds its claim.
-    Linearizable,
-    /// Observe a committed cut covering previous acknowledgements without contacting the writer.
-    Acknowledged,
-}
-
-/// `head_lin` (SPEC P1): the cut, the current tenure and who holds it.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct View {
-    pub head: Lsn,
-    pub floor: Lsn,
-    pub epoch: Option<Epoch>,
-    pub tenure: Option<Tenure>,
-    /// True exactly when the caller's writer session holds this linearizable view.
-    pub mine: bool,
-    pub ended: bool,
-    /// Exact for the current holding session. Other callers may receive an estimate or no count.
-    pub retained_bytes: Option<u64>,
-    /// The key that claimed the current tenure.
-    pub writer: Option<KeyDigest>,
-    /// The node id from that claimer's certificate. A hint for redirects; it
-    /// decides nothing.
-    pub holder_node: Option<NodeId>,
-    /// The current tenure committed a release.
-    pub released: bool,
-    /// The addressee of that release, if any.
-    pub released_to: Option<NodeId>,
-    /// The tail segment's writer scope: who may claim a Writer tenure now.
-    pub writer_scope: Scope,
-    /// The highest virtual position whose slice is confirmed on object
-    /// storage. Monotone.
-    pub archived: Lsn,
-    /// The log's fork basis, from its root genesis (carried by every
-    /// segment); `None` for a log created empty.
-    pub fork: Option<ForkBasis>,
-    /// The highest position `<= head` whose record has `masking`; `Lsn(0)`
-    /// if none (CONTRACT §5a). From the same probe as `head`, in both modes.
-    /// A quorum probe may over-report a masking record of an uncommitted
-    /// tail (never above `head`), which is conservative; it never misses a
-    /// committed one.
-    pub last_masking: Lsn,
-}
-
 /// One record of an append (CONTRACT §5a). `masking` is one opaque bit the
 /// writer sets on records that change answers at older cuts; Logkeeper
 /// carries it in clear in the record's frame header, never learns what it
-/// means, and reports the highest masking position as `View::last_masking`.
+/// means, and reports the highest masking position as `Head::End.last_masking` and
+/// `Query.last_masking` (`log`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Record {
@@ -485,169 +422,3 @@ impl AsRef<[u8]> for Record {
         &self.bytes
     }
 }
-
-/// One anchor-set member's signed bound over a challenge.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StampShare {
-    /// The signing keeper's id.
-    pub keeper: u128,
-    pub lower_micros: i64,
-    pub upper_micros: i64,
-    /// Ed25519 over the canonical stamp statement (challenge, keeper, bounds).
-    pub signature: [u8; 64],
-}
-
-/// Signed time (SPEC L1-T): `f + 1` members of a verified ensemble of an
-/// anchor-set journal signed the fresh challenge. The bound encloses every
-/// share's bound. The shares travel with it for an independent verifier.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Stamp {
-    pub challenge: [u8; 32],
-    pub lower_micros: i64,
-    pub upper_micros: i64,
-    pub shares: Vec<StampShare>,
-}
-
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Page {
-    pub floor: Lsn,
-    pub head: Lsn,
-    pub ended: bool,
-    pub records: Vec<(Lsn, Bytes)>,
-}
-
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum JournalError {
-    /// A witnessed promise at or above the requested epoch and its tenure.
-    Fenced {
-        current: Epoch,
-        tenure: Tenure,
-    },
-    /// A claim was refused before it could take effect: the current tenure
-    /// is neither released (to the caller or to nobody) nor quiet for the
-    /// genesis `q_W` at a keeper quorum. Carries that `q_W`.
-    Active {
-        quiet_ms: u64,
-    },
-    Conflict {
-        head: Lsn,
-    },
-    Trimmed {
-        floor: Lsn,
-    },
-    TooLarge {
-        max: usize,
-    },
-    Full,
-    /// Definite: no keeper of the round may have accepted. The caller's
-    /// certificate is outside the stream's scope, or is not the key that
-    /// sealed the epoch, or `extend` names a placement it may not create on.
-    Unauthorized,
-    NotFound,
-    Ended {
-        size: Lsn,
-    },
-    /// A mutation may have taken effect, including an admissible prefix of an append.
-    Unavailable,
-    /// Served data failed verification.
-    Corrupted,
-}
-
-impl fmt::Display for JournalError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self, formatter)
-    }
-}
-
-impl std::error::Error for JournalError {}
-
-pub type Result<T> = std::result::Result<T, JournalError>;
-
-/// Read access: admitted for certificates in `writer_scope ∪ reader_scope`.
-pub trait Reader: Send + Sync {
-    /// `Linearizable` is `head_lin`: it reflects `End`, so a reader never
-    /// serves an ended incarnation as current.
-    fn head(&self, stream: StreamId, mode: Mode) -> BoxFuture<'_, Result<View>>;
-
-    /// Reads a committed slice. A page may lag the head, and an ended page never waits for records.
-    /// Positions below the keeper floor fall through to the archive (CONTRACT §6) while it
-    /// keeps them (`H_arch`): such a page holds verified archived records and its `floor` is
-    /// `from`. `Trimmed` is returned only below the archive's own floor, or when the node has
-    /// no archive store. Point-in-time restore does not use this path.
-    fn read(
-        &self,
-        stream: StreamId,
-        from: Lsn,
-        max: usize,
-        wait: Duration,
-    ) -> BoxFuture<'_, Result<Page>>;
-}
-
-pub trait Journal: Reader {
-    /// Creates the virtual log named by the genesis. Repeating creation is idempotent until it ends.
-    fn create(&self, genesis: Genesis) -> BoxFuture<'_, Result<StreamId>>;
-
-    /// Claims a tenure of `kind` on the log's tail segment and returns the
-    /// head, including any adopted records.
-    ///
-    /// A keeper grants the promise iff, atomically: `epoch` is above every
-    /// promise it holds; the caller is in scope (`Writer`: its certificate
-    /// lies in `writer_scope`; `Custody`: role steward in the genesis cell);
-    /// and the current tenure committed a release addressed to this caller
-    /// or to nobody, or has been quiet for the genesis `q_W` at that keeper.
-    /// Otherwise `Active{quiet_ms}`. The keepers record the caller's key
-    /// digest and node id in the tenure. The same session can re-claim its
-    /// epoch. After `End` every claim refuses `Ended{size}`.
-    fn claim(&self, stream: StreamId, epoch: Epoch, kind: Tenure) -> BoxFuture<'_, Result<Lsn>>;
-
-    /// Appends a contiguous batch under the caller's Writer tenure. Retained retries must match
-    /// both the original epoch and bytes. A definite refusal commits none of the batch.
-    /// Under `Durability::Archived` it returns only once `archived` covers the batch.
-    fn append(
-        &self,
-        stream: StreamId,
-        epoch: Epoch,
-        at: Lsn,
-        records: Vec<Record>,
-    ) -> BoxFuture<'_, Result<Lsn>>;
-
-    /// The tenure's own end, committed at a quorum and recorded by keepers.
-    /// Irrevocable: the caller must close its Λ view and stop appending
-    /// before sending it, and must never serve again under this tenure, even
-    /// on an ambiguous outcome. The next claim is granted at once to `to`,
-    /// or to anyone when `to` is `None`; other claimers wait `q_W`.
-    fn release(&self, stream: StreamId, epoch: Epoch, to: Option<NodeId>)
-    -> BoxFuture<'_, Result<()>>;
-
-    /// Advances the retained floor through `through` under the caller's Writer tenure.
-    /// Logkeeper trims and forgets whole segments behind it by itself.
-    fn trim(&self, stream: StreamId, epoch: Epoch, through: Lsn) -> BoxFuture<'_, Result<()>>;
-
-    /// Terminal: permanently ends the log if `size` equals the head under
-    /// the caller's Writer tenure. `dispose: true` is the final deletion
-    /// grant for the incarnation (SPEC §5.8). Repeating the same cut and
-    /// grant is idempotent; a different one refuses `Ended{size}`.
-    fn end(
-        &self,
-        stream: StreamId,
-        epoch: Epoch,
-        size: Lsn,
-        dispose: bool,
-    ) -> BoxFuture<'_, Result<()>>;
-
-    /// Under the caller's tenure: seal the tail segment, then continue the
-    /// virtual log on `to`. Positions, StreamId and history are preserved.
-    /// Returns the head at the boundary. Used only for placement changes (a
-    /// cross-cell or pool move); Logkeeper extends by itself for keeper loss,
-    /// drain and overload. A Custody tenure may only keep both scopes.
-    fn extend(&self, stream: StreamId, epoch: Epoch, to: Placement) -> BoxFuture<'_, Result<Lsn>>;
-
-    /// Signed time: `f + 1` members of a verified anchor-set ensemble sign a
-    /// fresh `challenge` (L1-T). `Unavailable` when no `f + 1` signers verify.
-    fn stamp(&self, challenge: [u8; 32]) -> BoxFuture<'_, Result<Stamp>>;
-}
-
-#[cfg(test)]
-mod tests;
