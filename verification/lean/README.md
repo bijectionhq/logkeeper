@@ -12,6 +12,7 @@ listed in [`../formal-inventory.md`](../formal-inventory.md#lean-abstract-0-mode
 | `Logkeeper.Ideal.System` | The state, the steps (genesis, write, accept, beacon, commit, fence, repair, restart, empty restart, seal, wake, adopt, declared loss, drop, fresh-read steps), checkpoints and `Checkpoint.Verified` |
 | `Logkeeper.Ideal.Invariant` | The inductive invariant and its preservation by every step |
 | `Logkeeper.Ideal.Theorems` | T1(a), T1(b), T1(c), T2(i), T2(iii), drop safety, P1, repair, declared loss and its RPO, empty restarts |
+| `Logkeeper.Ideal.Roots` | Root bases (`Empty`, `Checkpoint`, `Fork`, `Reroot`, `Lost`): fork, re-root (cold restore) and adopt continuity |
 | `Logkeeper.Ideal.Example` | A concrete reachable run (non-vacuity witness) |
 
 The model is abstract: it is not linked to the shipped Rust code. The rev-3 models

@@ -104,6 +104,9 @@ axioms and dependencies beyond `propext`, `Classical.choice` and `Quot.sound`.
 | Loss | `loss_freezes_appends`, `loss_no_commit_after` | Under `LossEvidence` (every member gone for good or fenced), nothing new commits on a lost segment after the declaration | **Proved (Lean, abstract model)** |
 | Loss RPO | `loss_rpo` | After `End{lost}` the history ends at the durable checkpoint's `through`, equals its root and the lost segment's log up to it, and every acknowledged record of every other segment is at or below it: only the lost segment's records above `through` are lost | **Proved (Lean, abstract model)** |
 | Restart | `empty_restart_silent` | A keeper that restarted empty for `S` never again accepts, is repaired, fences or answers for `S`. T1 and T2 above hold with durable and empty restarts in the model | **Proved (Lean, abstract model)** |
+| Fork | `fork_child_agrees_parent` | A child root admitted under `Fork{parent: Checkpoint, cap}`, with the parent checkpoint verified, holds exactly the parent's history up to `cap` | **Proved (Lean, abstract model)** |
+| Re-root, restore | `reroot_extends`, `reroot_extends_history` | A root admitted under `Reroot{prev, leaves}` equals `prev`'s root up to `prev.through` (the history, when `prev` is verified) and holds exactly the folded leaves above it; a cold restore is one `Restored` leaf | **Proved (Lean, abstract model)** |
+| Adopt | `adopt_continuity` | Adopting a pool move's `End{successor: root}` (after the adopter's check of the root's chain at `E` against the certificate's) is a CAS to `Cold{E, root}` with version `+1`; the history is unchanged and the root is the history up to `E` | **Proved (Lean, abstract model)** |
 
 `Logkeeper.Ideal.Example.run` is a concrete reachable run (wake, write, commit on 2 of 3,
 acknowledge, fence, seal) showing the hypotheses are satisfiable.
@@ -112,6 +115,9 @@ acknowledge, fence, seal) showing the hypotheses are satisfiable.
 - It is an abstract transition system, **not linked to the shipped Rust code**: nothing
   checks that `Segments::step`, `Log` or the reader implement these steps. The Verus `log_rules`
   laws (K1 to K7, Q, W1, W2) are the bridge on the code side and are unverified.
+- Fork, re-root and cold restore are stated over their root bases (`Logkeeper.Ideal.Roots`),
+  not as steps of a second database: a child database or a restored `Cold` head is not run
+  forward in the model.
 - Not modelled: trim, keys and encryption (§0.1), liveness and timers. Fence replies and batch
   seals are facts only their signer's step creates, so signatures are unforgeable by
   construction.

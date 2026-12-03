@@ -85,4 +85,19 @@ theorem extend_start_eq {D R : Type} {H : D → R → D} (hinj : ChainInjective 
     simp only [extend] at h
     exact extend_start_eq hinj j (hinj _ _ _ _ h).1
 
+/-- Under `H-inj`, two extensions of the same length that end equal started equal and added the
+same records. -/
+theorem extend_eq_records {D R : Type} {H : D → R → D} (hinj : ChainInjective H)
+    {d d' : D} {f f' : Nat → R} {p : Nat} :
+    ∀ j, extend H d f p j = extend H d' f' p j → d = d' ∧ ∀ i, i < j → f (p + i + 1) = f' (p + i + 1)
+  | 0, h => ⟨h, fun _ hi => absurd hi (Nat.not_lt_zero _)⟩
+  | j + 1, h => by
+    simp only [extend] at h
+    obtain ⟨hprev, hrec⟩ := hinj _ _ _ _ h
+    obtain ⟨hd, hrecs⟩ := extend_eq_records hinj j hprev
+    refine ⟨hd, fun i hi => ?_⟩
+    by_cases e : i = j
+    · subst e; exact hrec
+    · exact hrecs i (by omega)
+
 end Logkeeper.Ideal
