@@ -14,6 +14,8 @@
 //! **Safety needs no clock.** Silence (`q`), beacons and timeouts only
 //! decide how fast things happen.
 
+pub mod admission;
+pub mod epoch;
 pub mod keeper;
 pub mod memory;
 pub mod net;
