@@ -45,12 +45,8 @@ theorem ordinary_progress {limits history state call atom next}
           obtain ⟨⟨value, out⟩, success, eq⟩ := used
           rw [← eq, State.install_stream]
           exact success_progress success
-        · have rejected : guarded
-              ((Spec.decide limits state.stream call.session mutation).refusals.any
-                (Refusal.matches state.stream.head reason) &&
-                mutation.epoch.all (fenceHint history call)) state = some next := by
-            simpa only [hu, Bool.false_eq_true, ↓reduceIte] using used
-          rw [← (guarded_eq_some.mp rejected).2]
+        · simp only [hu, Bool.false_eq_true, ↓reduceIte, guarded_eq_some] at used
+          rw [← used.2]
           exact .refl _
 
 private theorem override_log (state : State) (epoch : Epoch) (holder : Holder) :
@@ -607,12 +603,8 @@ theorem ordinary_returned {limits history state call atom next}
           obtain ⟨⟨value, out⟩, _, eq⟩ := used
           rw [← eq]
           exact state.install_returned out call
-        · have rejected : guarded
-              ((Spec.decide limits state.stream call.session mutation).refusals.any
-                (Refusal.matches state.stream.head reason) &&
-                mutation.epoch.all (fenceHint history call)) state = some next := by
-            simpa only [hu, Bool.false_eq_true, ↓reduceIte] using used
-          rw [← (guarded_eq_some.mp rejected).2]
+        · simp only [hu, Bool.false_eq_true, ↓reduceIte, guarded_eq_some] at used
+          rw [← used.2]
           exact Nat.le_refl _
 
 theorem adopted_returned {limits state call atom next}
