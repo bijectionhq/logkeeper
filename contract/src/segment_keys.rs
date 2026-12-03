@@ -53,7 +53,8 @@ pub fn segment_key_path(domain: &str, segment: SegmentId) -> String {
 /// roll onto a fresh segment: `age >= d_seg` (`D_SEG` default) or
 /// `records >= max_records` (`MAX_SEGMENT_RECORDS` default, `2^30`).
 pub fn roll_due(age: Duration, records: u64, d_seg: Duration, max_records: u64) -> bool {
-    age >= d_seg || records >= max_records
+    // `Duration` orders exactly as its whole nanoseconds.
+    crate::rules::roll_due(age.as_nanos(), records, d_seg.as_nanos(), max_records)
 }
 
 /// Plain SHA-256 over the sealed record bytes (`masking u8 || nonce || ct ||
@@ -70,11 +71,7 @@ pub const MASKING_LEN: usize = 1;
 /// The masking bit a sealed record carries in its leading byte (`0` or `1`),
 /// or `None` if the record is empty or its leading byte is neither.
 pub fn sealed_masking(sealed: &[u8]) -> Option<bool> {
-    match sealed.first()? {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    }
+    crate::rules::masking_of(sealed.first().copied())
 }
 
 /// 32 bytes of key material, zeroed when dropped.

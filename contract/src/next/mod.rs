@@ -177,7 +177,7 @@ impl Record {
     /// Whether this sealed record's `masking` equals its leading byte: the
     /// single source of the bit on the log, which the leaf digest binds.
     pub fn masking_matches_sealed(&self) -> bool {
-        crate::segment_keys::sealed_masking(&self.bytes) == Some(self.masking)
+        crate::rules::masking_bound(self.masking, self.bytes.first().copied())
     }
 
     pub fn len(&self) -> usize {

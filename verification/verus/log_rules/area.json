@@ -1,14 +1,16 @@
 {
-  "summary": "UNVERIFIED (no Verus run yet). The r4 keeper laws K1 to K8, the query combination Q and the writer laws W over the shipped pure rules of the segment step function.",
+  "summary": "Verify the IDEAL §0 keeper laws K1 to K7, the query combination Q and the writer laws W1, W2 over src/stream/log/rules.rs, and the contract's checkpoint acceptance, drop, roll and masking-binding rules over contract/src/rules.rs.",
   "flags": [
     "--crate-type=lib",
     "--no-external-by-default",
     "--verify-module",
     "rules",
     "--verify-module",
+    "contract_rules",
+    "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 33,
+  "min_verified_functions": 55,
   "controls": {
     "append-after-fence": {
       "mutate": [
@@ -25,7 +27,46 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
+    },
+    "writer-key-out-of-scope": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    key_matches && scoped\n}",
+          "replace": "    key_matches\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "writer_authorized",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "writer_authorized",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 54
+    },
+    "reserved-pool-in-scope": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    same_cell && same_pool && !reserved\n}",
+          "replace": "    same_cell && same_pool\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "in_scope",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 54
     },
     "store-lands-on-a-held-position": {
       "mutate": [
@@ -42,7 +83,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
     },
     "fence-unset": {
       "mutate": [
@@ -57,9 +98,31 @@
           "file": "src/stream/log/rules.rs",
           "function": "fenced_after",
           "category": "postcondition not satisfied"
+        },
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "fenced_after",
+          "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
+    },
+    "outsider-fences-without-waiting": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    if writer || fenced || silent_ms >= quiet_ms {",
+          "replace": "    if writer || fenced || silent_ms > 0 {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "fence_wait",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 54
     },
     "masking-lowered": {
       "mutate": [
@@ -76,7 +139,41 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
+    },
+    "masking-bit-unbound": {
+      "mutate": [
+        {
+          "file": "contract/src/rules.rs",
+          "find": "        Some(bit) => bit == masking,",
+          "replace": "        Some(_) => true,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/rules.rs",
+          "function": "masking_bound",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 54
+    },
+    "masking-from-any-byte": {
+      "mutate": [
+        {
+          "file": "contract/src/rules.rs",
+          "find": "        Some(1) => Some(true),",
+          "replace": "        Some(_) => Some(true),"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/rules.rs",
+          "function": "masking_of",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 54
     },
     "repair-unfenced": {
       "mutate": [
@@ -93,30 +190,47 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
     },
-    "trim-past-through": {
+    "cover-without-a-seal": {
       "mutate": [
         {
           "file": "src/stream/log/rules.rs",
-          "find": "    let to = if through < accepted {",
-          "replace": "    let to = if through > accepted {"
+          "find": "    from <= last && last - from < len && chain_matches && seal_valid\n}",
+          "replace": "    from <= last && last - from < len && chain_matches\n}"
         }
       ],
       "expect": [
         {
           "file": "src/stream/log/rules.rs",
-          "function": "trim_floor",
+          "function": "seal_covers",
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
+    },
+    "trim-past-through": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    let covered = if through < accepted {",
+          "replace": "    let covered = if through > accepted {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "trim_base",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 54
     },
     "expire-a-written-segment": {
       "mutate": [
         {
           "file": "src/stream/log/rules.rs",
-          "find": "    same_creation\n        && accepted == genesis_floor\n        && now_ms >= created_ms",
+          "find": "    same_creation\n        && accepted == predecessor_end\n        && now_ms >= created_ms",
           "replace": "    same_creation\n        && now_ms >= created_ms"
         }
       ],
@@ -125,9 +239,14 @@
           "file": "src/stream/log/rules.rs",
           "function": "expires",
           "category": "postcondition not satisfied"
+        },
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "expires",
+          "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
     },
     "commit-regresses": {
       "mutate": [
@@ -144,7 +263,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
     },
     "query-fenced-needs-all": {
       "mutate": [
@@ -161,7 +280,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
     },
     "query-commit-uncapped": {
       "mutate": [
@@ -176,9 +295,53 @@
           "file": "src/stream/log/rules.rs",
           "function": "answer",
           "category": "postcondition not satisfied"
+        },
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "answer",
+          "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
+    },
+    "install-before-cas": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    prepared && cas_won\n}",
+          "replace": "    prepared\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "installs",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "installs",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 54
+    },
+    "append-while-broken": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    installed && !broken && !degraded\n}",
+          "replace": "    installed && !degraded\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "writer_may_append",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 54
     },
     "not-found-does-not-self-seal": {
       "mutate": [
@@ -198,94 +361,158 @@
           "file": "src/stream/log/rules.rs",
           "function": "break_on",
           "category": "postcondition not satisfied"
+        },
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "break_on",
+          "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
     },
-    "install-before-cas": {
+    "broken-without-reseal": {
       "mutate": [
         {
           "file": "src/stream/log/rules.rs",
-          "find": "    prepared && cas_won\n}",
-          "replace": "    prepared\n}"
+          "find": "    broken || degraded\n}",
+          "replace": "    degraded\n}"
         }
       ],
       "expect": [
         {
           "file": "src/stream/log/rules.rs",
-          "function": "installs",
+          "function": "needs_reseal",
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
     },
-    "forget-an-unpublished-day": {
+    "committed-seal-elsewhere": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
-          "find": "    born > day || published || retired\n}",
-          "replace": "    born >= day || published || retired\n}"
+          "file": "contract/src/rules.rs",
+          "find": "    } else if seal_last != through || !chain_matches {",
+          "replace": "    } else if !chain_matches {"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
-          "function": "keeper_accounted",
+          "file": "contract/src/rules.rs",
+          "function": "committed_verdict",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "contract/src/rules.rs",
+          "function": "committed_verdict",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "contract/src/rules.rs",
+          "function": "committed_verdict",
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
     },
-    "forget-a-record-above-the-floor": {
+    "committed-uncommitted": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
-          "find": "            Some(floor) => floor >= held || sealed,",
-          "replace": "            Some(floor) => floor + 1 >= held || sealed,"
+          "file": "contract/src/rules.rs",
+          "find": "    } else if seal_commit < through {",
+          "replace": "    } else if seal_commit < base {"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
-          "function": "entry_covered",
+          "file": "contract/src/rules.rs",
+          "function": "committed_verdict",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "contract/src/rules.rs",
+          "function": "committed_verdict",
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
     },
-    "an-ordinary-trim-proves-a-seal": {
+    "sealed-below-e": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
-          "find": "            Some(floor) => floor >= held || sealed,",
-          "replace": "            Some(floor) => floor >= held || sealed || floor + 1 == held,"
+          "file": "contract/src/rules.rs",
+          "find": "        quorum && end == max && chain_matches\n    }\n}",
+          "replace": "        quorum && end <= max && chain_matches\n    }\n}"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
-          "function": "entry_covered",
+          "file": "contract/src/rules.rs",
+          "function": "certificate_admits",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "contract/src/rules.rs",
+          "function": "certificate_admits",
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
     },
-    "forget-without-a-hint": {
+    "sealed-without-quorum": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
-          "find": "    some_hint && all_accounted && all_covered\n}",
-          "replace": "    all_accounted && all_covered\n}"
+          "file": "contract/src/rules.rs",
+          "find": "        quorum && end == max && chain_matches\n    }\n}",
+          "replace": "        end == max && chain_matches\n    }\n}"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
-          "function": "forget_admitted",
+          "file": "contract/src/rules.rs",
+          "function": "certificate_admits",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "contract/src/rules.rs",
+          "function": "certificate_admits",
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 30
+      "min_verified_functions": 54
+    },
+    "drop-uncovered": {
+      "mutate": [
+        {
+          "file": "contract/src/rules.rs",
+          "find": "    through >= end\n}",
+          "replace": "    through >= end / 2\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/rules.rs",
+          "function": "drop_covers",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 54
+    },
+    "roll-late": {
+      "mutate": [
+        {
+          "file": "contract/src/rules.rs",
+          "find": "    age_ns >= d_seg_ns || records >= max_records\n}",
+          "replace": "    age_ns >= d_seg_ns || records > max_records\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/rules.rs",
+          "function": "roll_due",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 54
     }
   }
 }

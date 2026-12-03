@@ -1,7 +1,9 @@
 //! The keeper's and the writer's rules as pure functions over scalars
-//! (SPEC r4 §2, §7.2). [`super::keeper`] and [`super::Log`] decide through
-//! them, so each law names one function a Verus spec states pre- and
-//! postconditions over (`verification/verus/log_rules`).
+//! (`IDEAL.md` §0, SPEC §2.2, §5). [`super::keeper`] and [`super::Log`]
+//! decide through them, so each law names one function a Verus spec states
+//! pre- and postconditions over (`verification/verus/log_rules`). The
+//! contract's rules (checkpoint acceptance, drop, roll, masking binding)
+//! are the same kind of functions in `contract/src/rules.rs`.
 //!
 //! Positions are the `u64` inside `Lsn`. What these functions cannot see
 //! (record bytes, chain digests, Ed25519 seals) reaches them as the boolean
@@ -10,6 +12,7 @@
 //! | Law | Function |
 //! | --- | --- |
 //! | K1 append | [`admits_append`], [`held_prefix`] |
+//! | K1, K2 writer scope | [`in_scope`], [`writer_authorized`] |
 //! | K2 fence | [`fenced_after`], [`may_store`], [`fence_wait`] |
 //! | K3 write-once | [`held_prefix`] (new records start at `accepted + 1`) |
 //! | K4 masking | [`masking_step`] |
@@ -73,6 +76,29 @@ pub fn held_prefix(accepted: u64, at: u64, len: u64) -> Option<u64> {
     } else {
         Some(below + 1)
     }
+}
+
+// ---- K1, K2: writer scope ----------------------------------------------
+
+/// IDEAL L7: a caller is in a segment's scope iff its certificate's cell
+/// and pool are the genesis's, and that pool is not reserved (`keepers`,
+/// `control`).
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (same_cell && same_pool && !reserved)
+))]
+pub fn in_scope(same_cell: bool, same_pool: bool, reserved: bool) -> bool {
+    same_cell && same_pool && !reserved
+}
+
+/// IDEAL L7: the writer key authorizes (append, fence at any time, trim)
+/// only under a certificate that is itself in scope; the right key under a
+/// certificate of another cell or pool is refused `NotInScope`.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (key_matches && scoped),
+    out ==> scoped,
+))]
+pub fn writer_authorized(key_matches: bool, scoped: bool) -> bool {
+    key_matches && scoped
 }
 
 // ---- K2: fence -----------------------------------------------------------
@@ -184,7 +210,10 @@ pub fn repair_keeps(
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     match out {
         Some(to) => base < to && to <= through + 1 && to <= accepted + 1,
-        None => (if through < accepted { through } else { accepted }) + 1 <= base,
+        // At `u64::MAX` the base saturates: a trim through the last
+        // representable position leaves `base` at `u64::MAX`.
+        None => (if through < accepted { through } else { accepted }) + 1 <= base
+            || base == u64::MAX,
     }
 ))]
 pub fn trim_base(base: u64, accepted: u64, through: u64) -> Option<u64> {
@@ -237,7 +266,8 @@ pub fn commit_after(seen: u64, offered: u64) -> u64 {
 // ---- Q: query ------------------------------------------------------------
 
 /// One keeper's query answer (SPEC r4 §2.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub struct Answer {
     pub fenced: bool,
     pub accepted: u64,
@@ -246,7 +276,8 @@ pub struct Answer {
 }
 
 /// A quorum's answers folded so far.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub struct Summary {
     /// Any responder fenced.
     pub fenced: bool,
@@ -261,7 +292,8 @@ pub struct Summary {
 }
 
 /// The combined answer of a quorum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub struct Combined {
     pub fenced: bool,
     pub target: u64,
@@ -350,7 +382,8 @@ pub fn answer(s: Summary) -> Combined {
 // ---- W: writer -----------------------------------------------------------
 
 /// What one member answered a writer's append.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub enum MemberAnswer {
     /// `Accepted` through the batch's last position.
     Accepted,
@@ -362,7 +395,8 @@ pub enum MemberAnswer {
 }
 
 /// Why a writer stops appending to its segment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub enum Break {
     /// A member fenced the segment.
     Fenced,
@@ -656,6 +690,21 @@ mod tests {
         ] {
             let broken = break_on(answer).is_some();
             assert!(needs_reseal(broken, false) && !writer_may_append(true, broken, false));
+        }
+    }
+
+    #[test]
+    fn the_writer_key_authorizes_only_in_scope() {
+        for cell in [false, true] {
+            for pool in [false, true] {
+                for reserved in [false, true] {
+                    let scoped = in_scope(cell, pool, reserved);
+                    assert_eq!(scoped, cell && pool && !reserved);
+                    for key in [false, true] {
+                        assert_eq!(writer_authorized(key, scoped), key && scoped);
+                    }
+                }
+            }
         }
     }
 }

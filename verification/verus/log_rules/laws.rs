@@ -1,7 +1,12 @@
-//! The r4 keeper and writer laws (K1 to K8, Q, W) over the shipped pure
-//! rules of `src/stream/log/rules.rs`. UNVERIFIED: written without a Verus
-//! toolchain; see `verification/formal-inventory.md`.
+//! The IDEAL §0 keeper and writer laws (K1 to K7, Q, W1, W2) and the
+//! contract's acceptance rules (checkpoint, drop, roll, masking binding,
+//! writer scope) over the shipped pure rules of `src/stream/log/rules.rs`
+//! and `contract/src/rules.rs`.
 
+use super::contract_rules::{
+    certificate_admits, committed_verdict, drop_covers, masking_bound, masking_of, roll_due,
+    CommittedVerdict,
+};
 use super::rules::*;
 use vstd::prelude::*;
 
@@ -9,9 +14,9 @@ verus! {
 
 // ---- K1, K3 --------------------------------------------------------------
 
-/// K1: an admitted append is the writer's, unfenced, at `accepted + 1`,
-/// chained and sealed.
-fn k1_admitted_append_meets_every_condition(
+/// K1: an append is admitted iff it is the writer's, unfenced, at
+/// `accepted + 1`, chained and sealed.
+fn k1_append_admitted_iff_every_condition(
     writer: bool,
     fenced: bool,
     accepted: u64,
@@ -22,6 +27,17 @@ fn k1_admitted_append_meets_every_condition(
     let admitted = admits_append(writer, fenced, accepted, first, chain_extends, seal_valid);
     assert(admitted ==> writer && !fenced && chain_extends && seal_valid);
     assert(admitted ==> first as int == accepted as int + 1);
+    assert((writer && !fenced && first as int == accepted as int + 1 && chain_extends
+        && seal_valid) ==> admitted);
+}
+
+/// K1, K2 (IDEAL L7): the writer key authorizes only under a certificate of
+/// the genesis's own cell and pool, never a reserved one.
+fn k1_writer_key_needs_scope(key_matches: bool, same_cell: bool, same_pool: bool, reserved: bool) {
+    let scoped = in_scope(same_cell, same_pool, reserved);
+    let writer = writer_authorized(key_matches, scoped);
+    assert(writer ==> key_matches && same_cell && same_pool && !reserved);
+    assert(key_matches && scoped ==> writer);
 }
 
 /// K3: the records of a batch a keeper stores land only above `accepted`:
@@ -54,19 +70,23 @@ fn k2_fence_is_permanent_and_stops_appends(
 ) {
     let after = fenced_after(true, fence);
     assert(after);
-    assert(!may_store(false, after));
-    assert(may_store(true, after));
-    assert(!admits_append(true, after, accepted, first, chain_extends, seal_valid));
+    let append_may = may_store(false, after);
+    let repair_may = may_store(true, after);
+    assert(!append_may && repair_may);
+    let admitted = admits_append(true, after, accepted, first, chain_extends, seal_valid);
+    assert(!admitted);
 }
 
-/// SPEC r4 §2.6: a non-writer fence of an unfenced segment waits out `q`.
+/// K2: a non-writer fence of an unfenced segment waits out `q`; the writer
+/// never waits.
 fn k2_outsiders_wait_for_silence(silent_ms: u64, quiet_ms: u64)
     requires
         silent_ms < quiet_ms,
 {
     let wait = fence_wait(false, false, silent_ms, quiet_ms);
     assert(wait > 0 && wait == quiet_ms - silent_ms);
-    assert(fence_wait(true, false, silent_ms, quiet_ms) == 0);
+    let writer_wait = fence_wait(true, false, silent_ms, quiet_ms);
+    assert(writer_wait == 0);
 }
 
 // ---- K4 ------------------------------------------------------------------
@@ -87,9 +107,7 @@ pub open spec fn highest_masking(last: u64, accepted: u64, bits: Seq<bool>) -> i
 
 /// K4: laying records one by one through `masking_step` leaves
 /// `last_masking` at the highest masking position at or below the new
-/// `accepted`, or at the base; it never decreases. (Trim never calls
-/// `masking_step`, so trimming keeps it; a tombstone keeps it too, which
-/// the Rust tests check.)
+/// `accepted`, or at the base; it never decreases.
 fn k4_last_masking_is_the_highest_masking_position(last: u64, accepted: u64, bits: &[bool])
     -> (out: u64)
     requires
@@ -121,6 +139,18 @@ fn k4_last_masking_is_the_highest_masking_position(last: u64, accepted: u64, bit
     out
 }
 
+/// K4 (masking binding): a record's masking bit counts only if it is its
+/// sealed bytes' leading byte, `masking == sealed[0]`; an empty record, or
+/// one whose leading byte is neither 0 nor 1, binds no bit.
+fn k4_masking_is_bound_to_the_sealed_byte(masking: bool, lead: Option<u8>) {
+    let bound = masking_bound(masking, lead);
+    assert(bound ==> lead == Some(if masking { 1u8 } else { 0u8 }));
+    assert(lead == Some(if masking { 0u8 } else { 1u8 }) ==> !bound);
+    assert(lead is None ==> !bound);
+    let bit = masking_of(lead);
+    assert(bound ==> bit == Some(masking));
+}
+
 // ---- K5 ------------------------------------------------------------------
 
 /// K5: a repair keeps records only on a fenced keeper, from `accepted + 1`,
@@ -141,7 +171,8 @@ fn k5_repair_is_a_sealed_continuation(
         },
         None => {},
     }
-    assert(repair_keeps(false, accepted, from, len, top).is_none());
+    let unfenced = repair_keeps(false, accepted, from, len, top);
+    assert(unfenced is None);
 }
 
 /// K5: a seal covers only within the offered records, and only if both its
@@ -154,20 +185,42 @@ fn k5_cover_needs_chain_and_seal(from: u64, len: u64, last: u64, chain_matches: 
 
 // ---- K6 ------------------------------------------------------------------
 
-/// K6(a): a trim removes only at or below the `through` given.
-fn k6_trim_stays_at_or_below_through(floor: u64, accepted: u64, through: u64) {
-    match trim_floor(floor, accepted, through) {
-        Some(to) => assert(floor < to && to <= through && to <= accepted),
-        None => {},
+/// K6(a): a trim (the writer's, under a verified covering checkpoint whose
+/// `through` it passes) reclaims only positions at or below that `through`
+/// and at or below `accepted`: the new lowest retained position is
+/// `min(through, accepted) + 1`, and only above the old one.
+fn k6_trim_reclaims_only_covered_positions(base: u64, accepted: u64, through: u64) {
+    match trim_base(base, accepted, through) {
+        Some(to) => {
+            assert(base < to);
+            assert(to - 1 <= through && to - 1 <= accepted);
+        },
+        None => assert(through as int + 1 <= base || accepted as int + 1 <= base
+            || base == u64::MAX),
     }
 }
 
+/// K6(a): the retained base never decreases, over any sequence of trims.
+fn k6_retained_base_never_decreases(base: u64, accepted: u64, first: u64, second: u64) {
+    let once = match trim_base(base, accepted, first) {
+        Some(to) => to,
+        None => base,
+    };
+    assert(once >= base);
+    let twice = match trim_base(once, accepted, second) {
+        Some(to) => to,
+        None => once,
+    };
+    assert(twice >= once && twice >= base);
+}
+
 /// K6(b): expiry takes only a segment never appended to.
-fn k6_expiry_needs_an_empty_segment(now: u64, created: u64, expiry: u64, same: bool, accepted: u64, floor: u64)
+fn k6_expiry_needs_an_empty_segment(now: u64, created: u64, expiry: u64, same: bool, accepted: u64, predecessor_end: u64)
     requires
-        accepted != floor,
+        accepted != predecessor_end,
 {
-    assert(!expires(now, created, expiry, same, accepted, floor));
+    let expired = expires(now, created, expiry, same, accepted, predecessor_end);
+    assert(!expired);
 }
 
 // ---- K7 ------------------------------------------------------------------
@@ -181,37 +234,9 @@ fn k7_commit_seen_is_monotone(seen: u64, a: u64, b: u64) {
     assert(once >= seen && twice >= once && twice >= a && twice >= b);
 }
 
-// ---- K8 ------------------------------------------------------------------
-
-/// K8: a day is forgotten only when some hint exists, every keeper born by
-/// then published its manifest of the day or is retired through it, and
-/// every manifest entry is covered: by a verified floor through its
-/// highest held position, or, above it, by a floor that proves the
-/// segment sealed (T1(c): nothing above a sealed end was committed). An
-/// ordinary writer trim covers nothing above its `through`. One
-/// unaccounted keeper or one uncovered entry forbids it.
-fn k8_forget_needs_full_coverage(
-    born: u32,
-    day: u32,
-    published: bool,
-    retired: bool,
-    floor: Option<u64>,
-    sealed: bool,
-    held: u64,
-) {
-    let accounted = keeper_accounted(born, day, published, retired);
-    let covered = entry_covered(floor, sealed, held);
-    assert(born <= day && !published && !retired ==> !accounted);
-    assert(floor is None ==> !covered);
-    assert((floor is Some && floor.unwrap() < held && !sealed) ==> !covered);
-    assert((floor is Some && sealed) ==> covered);
-    assert(forget_admitted(true, accounted, covered) ==> accounted && covered);
-    assert(!forget_admitted(false, true, true));
-}
-
 // ---- Q -------------------------------------------------------------------
 
-/// Q over a quorum of two (SPEC r4 §2.5).
+/// Q over a quorum of two (SPEC §5).
 fn q_two(a: Answer, b: Answer) {
     let out = answer(summary_join(summary_of(a), b));
     let target = if a.accepted > b.accepted { a.accepted } else { b.accepted };
@@ -224,7 +249,8 @@ fn q_two(a: Answer, b: Answer) {
     assert(out.commit == if commit < target { commit } else { target });
     assert(out.last_masking == if masking < target { masking } else { target });
     // Order does not matter: the answer is a function of the quorum.
-    assert(answer(summary_join(summary_of(b), a)) == out);
+    let swapped = answer(summary_join(summary_of(b), a));
+    assert(swapped == out);
 }
 
 /// Q over a quorum of three: `fenced` is any, `target` the max accepted,
@@ -238,27 +264,88 @@ fn q_three(a: Answer, b: Answer, c: Answer) {
     assert(out.commit <= out.target && out.last_masking <= out.target);
 }
 
-// ---- W -------------------------------------------------------------------
+// ---- W1, W2 --------------------------------------------------------------
 
-/// W: nothing is installed, so nothing is appended, before the writer's
+/// W1: nothing is installed, so nothing is appended, before the writer's
 /// own CAS succeeded.
-fn w_no_append_before_own_cas(prepared: bool, broken: bool, degraded: bool) {
-    assert(!installs(prepared, false));
-    assert(!writer_may_append(installs(prepared, false), broken, degraded));
+fn w1_no_append_before_own_cas(prepared: bool, broken: bool, degraded: bool) {
+    let installed = installs(prepared, false);
+    assert(!installed);
+    let may = writer_may_append(installed, broken, degraded);
+    assert(!may);
 }
 
-/// W: `Fenced`, `NotFound` and `Expired` break the writer: it appends no
+/// W2: `Fenced`, `NotFound` and `Expired` break the writer: it appends no
 /// more and self-seals.
-fn w_self_seal_on_fenced_not_found_or_expired(answer: MemberAnswer, degraded: bool)
+fn w2_self_seal_on_fenced_not_found_or_expired(answer: MemberAnswer, degraded: bool)
     requires
         answer == MemberAnswer::Fenced || answer == MemberAnswer::NotFound
             || answer == MemberAnswer::Expired,
 {
     let broken = break_on(answer);
-    assert(broken.is_some());
+    assert(broken is Some);
     assert(broken != Some(Break::Degraded));
-    assert(needs_reseal(broken.is_some(), degraded));
-    assert(!writer_may_append(true, broken.is_some(), degraded));
+    let reseal = needs_reseal(broken.is_some(), degraded);
+    assert(reseal);
+    let may = writer_may_append(true, broken.is_some(), degraded);
+    assert(!may);
+}
+
+// ---- Checkpoint acceptance -----------------------------------------------
+
+/// Checkpoint (`Committed`, SPEC §3.2): accepted only with a verified batch
+/// seal at exactly `through`, carrying the checkpoint's chain, with
+/// `commit ≥ through`.
+fn checkpoint_committed_needs_a_matching_committed_seal(
+    through: u64,
+    base: u64,
+    seal_valid: bool,
+    seal_last: u64,
+    chain_matches: bool,
+    seal_commit: u64,
+) {
+    let verdict = committed_verdict(through, base, seal_valid, seal_last, chain_matches, seal_commit);
+    let accepted = match verdict {
+        CommittedVerdict::Accepted => true,
+        _ => false,
+    };
+    assert(accepted ==> seal_valid && seal_last == through && chain_matches);
+    assert(accepted ==> seal_commit >= through && through >= base);
+    assert(seal_commit < through ==> !accepted);
+}
+
+/// Checkpoint (`Sealed`, SPEC §3.2): an ordinary fence certificate admits
+/// `through` only from a quorum whose max accepted `E == through`.
+fn checkpoint_sealed_needs_a_quorum_at_e(
+    quorum: bool,
+    through: u64,
+    e: u64,
+    chain_matches: bool,
+    predecessor_end: u64,
+    chain_is_base: bool,
+) {
+    let admitted = certificate_admits(false, quorum, through, e, chain_matches, predecessor_end, chain_is_base);
+    assert(admitted ==> quorum && through == e && chain_matches);
+    assert(through != e ==> !admitted);
+    assert(!quorum ==> !admitted);
+}
+
+// ---- Drop ----------------------------------------------------------------
+
+/// Drop (SPEC §1): `drop_admitted(coverage, end)` iff
+/// `coverage.through ≥ end`.
+fn drop_admitted_iff_covered(through: u64, end: u64) {
+    let admitted = drop_covers(through, end);
+    assert(admitted <==> through >= end);
+}
+
+// ---- Roll ----------------------------------------------------------------
+
+/// Roll (SPEC §1): a segment must roll once its age reaches `D_SEG` or its
+/// sealed records reach the cap, and not before.
+fn roll_due_iff_a_bound_is_reached(age_ns: u128, records: u64, d_seg_ns: u128, max_records: u64) {
+    let due = roll_due(age_ns, records, d_seg_ns, max_records);
+    assert(due <==> (age_ns >= d_seg_ns || records >= max_records));
 }
 
 } // verus!

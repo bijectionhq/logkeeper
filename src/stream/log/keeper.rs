@@ -481,9 +481,11 @@ fn tombstone(accepted: Lsn, commit: Lsn, last_masking: Lsn) -> SegState {
 /// writer: same cell and same pool (IDEAL L7). A reserved pool (`keepers`,
 /// `control`) names no database, so no segment is in its scope.
 fn in_scope(caller: &Caller, genesis: &SegmentGenesis) -> bool {
-    caller.cell == genesis.db.cell
-        && caller.pool == genesis.db.pool
-        && !genesis.db.pool.is_reserved()
+    rules::in_scope(
+        caller.cell == genesis.db.cell,
+        caller.pool == genesis.db.pool,
+        genesis.db.pool.is_reserved(),
+    )
 }
 
 impl Segments {
@@ -758,10 +760,11 @@ impl Segments {
         // The writer key authorizes only under a certificate of the
         // segment's own cell and pool (IDEAL L7): a reissued or foreign
         // certificate carrying the same key is not the writer.
-        if caller.key == live.genesis.writer && !scoped {
+        let key = caller.key == live.genesis.writer;
+        let writer = rules::writer_authorized(key, scoped);
+        if key && !writer {
             return refused(SegRefusal::NotInScope);
         }
-        let writer = caller.key == live.genesis.writer;
         match request {
             SegRequest::Genesis { .. } => unreachable!("handled above"),
             SegRequest::Append {

@@ -15,6 +15,7 @@ use std::{future::Future, pin::Pin};
 pub mod conformance;
 
 pub mod next;
+mod rules;
 pub mod segment_keys;
 
 pub use next::*;

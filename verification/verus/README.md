@@ -1,6 +1,6 @@
 # Logkeeper production proofs
 
-Use Verus `0.2026.11.20.9da409b`, Rust `1.100.0` and Z3 `4.16.0`.
+Use Verus `0.2026.11.22.1ce6a59`, Rust `1.100.0` and Z3 `4.16.0`.
 On the co-design machine, the shared launcher selects the pinned Rust
 toolchain and Z3. Run from the Logkeeper checkout root.
 
@@ -51,9 +51,10 @@ python3 verification/link/run.py
 The area READMEs describe the checked production functions and Lean mappings.
 
 Areas: [`stream_frame`](stream_frame/README.md) (the keeper wire's
-frames) and [`log_rules`](log_rules/README.md) (the r4 segment keeper and
-writer laws K1 to K8, Q and W; **unverified**, written without a Verus
-run). The areas of the rev-3 keeper kernel, proposer, writer, WAL,
+frames) and [`log_rules`](log_rules/README.md) (the IDEAL §0 segment
+keeper and writer laws K1 to K7, Q, W1 and W2, and the contract's
+checkpoint, drop, roll, masking-binding and writer-scope rules; verified,
+55 functions, 26 controls). The areas of the rev-3 keeper kernel, proposer, writer, WAL,
 repairers, signed time and the rev-3 contract model were deleted with that
 code in phase 2; `history_encoding`, `history_merkle`, `history_rules` and
 `kernel_authority` went with the rev-3 attest library when the r4 history

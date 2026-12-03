@@ -28,6 +28,8 @@ use std::fmt;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
+use crate::rules::{self, CommittedVerdict};
+
 pub use crate::segment_keys::{
     D_SEG, Key32, L_KEY, MAX_SEGMENT_RECORDS, MemorySegmentKeys, PAYLOAD_TAG, SegmentKey,
     SegmentKeyError, SegmentKeys, ciphertext_leaf, kek_path, open_record_payload, payload_aad,
@@ -479,16 +481,21 @@ impl Checkpoint {
                 genesis,
                 batch_seal,
             } => {
-                if self.through < genesis.base {
-                    Err(CheckpointError::Malformed)
-                } else if !batch_seal.verifies_batch(genesis) {
-                    Err(CheckpointError::BadSignature)
-                } else if batch_seal.last != self.through || batch_seal.chain != self.chain {
-                    Err(CheckpointError::SealMismatch)
-                } else if batch_seal.commit < self.through {
-                    Err(CheckpointError::Uncommitted)
-                } else {
-                    Ok(())
+                let seal_valid =
+                    self.through >= genesis.base && batch_seal.verifies_batch(genesis);
+                match rules::committed_verdict(
+                    self.through.0,
+                    genesis.base.0,
+                    seal_valid,
+                    batch_seal.last.0,
+                    batch_seal.chain == self.chain,
+                    batch_seal.commit.0,
+                ) {
+                    CommittedVerdict::Accepted => Ok(()),
+                    CommittedVerdict::BelowBase => Err(CheckpointError::Malformed),
+                    CommittedVerdict::BadSignature => Err(CheckpointError::BadSignature),
+                    CommittedVerdict::SealMismatch => Err(CheckpointError::SealMismatch),
+                    CommittedVerdict::Uncommitted => Err(CheckpointError::Uncommitted),
                 }
             }
             CheckpointEvidence::Sealed {
@@ -1203,11 +1210,15 @@ impl FenceCertificate {
         verifier: &dyn IdentityVerifier,
     ) -> LogResult<()> {
         let (max, at, quorum) = self.check_for(id, predecessor_end, members, verifier)?;
-        let ok = if lost {
-            !quorum && end == predecessor_end && *chain == chain_base(id)
-        } else {
-            quorum && end == max && *chain == at
-        };
+        let ok = rules::certificate_admits(
+            lost,
+            quorum,
+            end.0,
+            max.0,
+            *chain == at,
+            predecessor_end.0,
+            lost && *chain == chain_base(id),
+        );
         if ok {
             Ok(())
         } else {
@@ -2251,7 +2262,7 @@ pub async fn feed_via<L: LogApi + ?Sized>(
 /// Pure drop rule (`IDEAL.md` §0.1): segment `S`, ended at `end` (`E(S)`),
 /// may be dropped only with a checkpoint whose `through >= end`.
 pub fn drop_admitted(coverage: &Checkpoint, end: Lsn) -> bool {
-    coverage.through >= end
+    rules::drop_covers(coverage.through.0, end.0)
 }
 
 /// Whole drop check before deleting `K_S`: `coverage` is of `segment.db()`,

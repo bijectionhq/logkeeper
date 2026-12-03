@@ -46,7 +46,7 @@ jobs:
         check: [verus, lean, tla, takeover]
     env:
       # verification/verus/README.md pins this Verus release.
-      VERUS_COMMIT: 9da409b
+      VERUS_COMMIT: 1ce6a59
     steps:
       - uses: actions/checkout@v4
 
@@ -68,14 +68,12 @@ jobs:
           vargo build --release
       - name: Verify the stream areas with Verus
         if: matrix.check == 'verus'
-        # log_rules (the r4 keeper and writer laws) is unverified: add it
-        # here once a Verus run passes (verification/formal-inventory.md).
         run: |
           toolchain=$(find ~/verus -maxdepth 2 -name rust-toolchain.toml | head -1)
           RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$toolchain") \
           VERUS_Z3_PATH=$HOME/verus/source/z3 \
             python3 verification/verus/run.py --verus ~/verus/source/target-verus/release/verus \
-              stream_frame
+              stream_frame log_rules
 
       - name: Install Lean
         if: matrix.check == 'lean'
