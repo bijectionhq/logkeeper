@@ -2232,3 +2232,318 @@ async fn writer_rolls_segment_and_key_at_max_segment_records() {
     assert_eq!(page.records[0].1.bytes, Bytes::from_static(b"r3"));
     assert_eq!(page.records[2].1.bytes, Bytes::from_static(b"r5"));
 }
+
+/// SPEC-REVIEW-1 item 8: the `2^30` (`max_segment_records`) bound counts
+/// encryptions under `K_S`, including unacknowledged/failed appends, not just
+/// accepted positions.
+#[tokio::test(start_paused = true)]
+async fn max_segment_records_counts_unacknowledged_encryptions() {
+    let mut world = World::new(Q);
+    world.config.max_segment_records = 2;
+    let db = world.db(65);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let s1 = hot(&head);
+    let m = members(&s1);
+
+    // Stop a quorum so the append encrypts 2 records under K_S and fails
+    // without being acknowledged.
+    world.keepers.stop(m[1]);
+    world.keepers.stop(m[2]);
+    assert_eq!(
+        writer
+            .append(&s1, Lsn(1), vec![rec(b"u1"), rec(b"u2")])
+            .await,
+        Err(LogError::Unavailable)
+    );
+    // Zero positions were committed, yet 2 encryptions occurred under K_S -> must roll!
+    assert!(writer.needs_reseal(s1.id));
+    world.keepers.restart(m[1]);
+    world.keepers.restart(m[2]);
+    assert_eq!(
+        writer.append(&s1, Lsn(1), vec![rec(b"u3")]).await,
+        Err(LogError::Expired)
+    );
+}
+
+/// SPEC-REVIEW-1 item 7: K_S is created before the Hot CAS, is NEVER deleted on
+/// a failed or ambiguous CAS by the genesis path, and orphaned K_S below an
+/// installed head and outside its chain are deleted only after a later winning CAS.
+#[tokio::test(start_paused = true)]
+async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans() {
+    use super::register::{Condition, RegisterError, RegisterStore, Tag};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct AmbiguousPutRegisters {
+        inner: Arc<MemoryRegisters>,
+        fail_after_write: AtomicBool,
+        wrote: AtomicBool,
+    }
+
+    impl RegisterStore for AmbiguousPutRegisters {
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> logkeeper_contract::BoxFuture<'a, Result<Option<(Bytes, Tag)>, RegisterError>>
+        {
+            if self.fail_after_write.load(Ordering::Relaxed)
+                && self.wrote.load(Ordering::Relaxed)
+            {
+                return Box::pin(async { Err(RegisterError::Ambiguous) });
+            }
+            self.inner.get(key)
+        }
+
+        fn put<'a>(
+            &'a self,
+            key: &'a str,
+            body: Bytes,
+            condition: Condition,
+        ) -> logkeeper_contract::BoxFuture<'a, Result<Tag, RegisterError>> {
+            Box::pin(async move {
+                let tag = self.inner.put(key, body, condition).await?;
+                if self.fail_after_write.load(Ordering::Relaxed) {
+                    self.wrote.store(true, Ordering::Relaxed);
+                    return Err(RegisterError::Ambiguous);
+                }
+                Ok(tag)
+            })
+        }
+    }
+
+    let world = World::new(Q);
+    let regs = Arc::new(AmbiguousPutRegisters {
+        inner: world.registers.clone(),
+        fail_after_write: AtomicBool::new(false),
+        wrote: AtomicBool::new(false),
+    });
+    let make_log = |who: u8| {
+        let log = Log::new(
+            world.keepers.port(key(who), NodeId(u128::from(who)), cell(), pool()),
+            regs.clone(),
+            world.segment_keys.clone(),
+            KeeperSet::new(world.keepers.members()),
+            cell(),
+            pool(),
+            world.config.clone(),
+            world.keepers.identities(),
+        )
+        .unwrap();
+        log.set_root_fetch(world.roots.clone());
+        log
+    };
+
+    let db = world.db(66);
+    let w1 = make_log(1);
+    let w2 = make_log(2);
+    let cold = w1.create(&db, Bytes::from_static(b"empty")).await.unwrap();
+
+    // 1. Ambiguous CAS that ACTUALLY succeeded in the register: seal returns
+    //    Unavailable, but K_S MUST stay live and the installed segment MUST NOT be fenced!
+    regs.fail_after_write.store(true, Ordering::Relaxed);
+    assert_eq!(
+        w1.seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: key(1),
+                checkpoint: None,
+            }
+        )
+        .await,
+        Err(LogError::Unavailable)
+    );
+    regs.fail_after_write.store(false, Ordering::Relaxed);
+    let installed = w1.head(&db).await.unwrap().unwrap();
+    let s_ambig = hot(&installed);
+    assert!(
+        world.segment_keys.has_live(s_ambig.id),
+        "ambiguous CAS that became head MUST keep K_S live"
+    );
+    assert!(
+        !w1.query(&s_ambig).await.unwrap().fenced,
+        "ambiguous CAS that became head MUST NOT be fenced by the genesis path"
+    );
+
+    // 2. Failed CAS (`Moved`): w2 races against w1 using stale version `cold.version`
+    //    while w1 advances the head. First capture what K_S keys exist before & after.
+    tokio::time::sleep(Q * 2).await;
+    let moved_by_w1 = w1
+        .seal(
+            &db,
+            installed.version,
+            Next::Hot {
+                writer: key(1),
+                checkpoint: None,
+            },
+        )
+        .await
+        .unwrap();
+    let s_winner = hot(&moved_by_w1);
+    assert!(world.segment_keys.has_live(s_winner.id));
+    // s_ambig was in the head chain of s_winner -> s_ambig's K_S MUST stay live!
+    assert!(world.segment_keys.has_live(s_ambig.id));
+
+    // Now have w2 attempt a seal at a stale version (guaranteed `!won` -> Moved).
+    // Even if w2 prepares a segment before losing the CAS, w2 MUST NOT delete its K_S
+    // on the genesis path; instead w2 records it as an orphan and deletes it only after
+    // a subsequent winning CAS by w2!
+    let before_orphan = w2.head(&db).await.unwrap().unwrap();
+    let s_before = hot(&before_orphan);
+    tokio::time::sleep(Q * 2).await;
+    // Race w1 and w2 at `before_orphan.version`: one wins, one loses (`Moved`).
+    let (r1, r2) = tokio::join!(
+        w1.seal(
+            &db,
+            before_orphan.version,
+            Next::Hot {
+                writer: key(1),
+                checkpoint: None,
+            }
+        ),
+        w2.seal(
+            &db,
+            before_orphan.version,
+            Next::Hot {
+                writer: key(2),
+                checkpoint: None,
+            }
+        ),
+    );
+    let (loser_log, winner_log, winner_head) = match (r1, r2) {
+        (Ok(h), Err(LogError::Moved { .. })) => (w2, w1, h),
+        (Err(LogError::Moved { .. }), Ok(h)) => (w1, w2, h),
+        other => panic!("expected one win and one Moved, got {other:?}"),
+    };
+    let s_won = hot(&winner_head);
+    assert_ne!(s_won.id, s_before.id);
+    // Find the loser's orphan segment id from the keeper state (it is fenced and not s_won/s_before/s_ambig).
+    let orphan_id = world
+        .keepers
+        .all()
+        .into_iter()
+        .map(|(_, seg, _)| seg)
+        .find(|seg| *seg != s_ambig.id && *seg != s_before.id && *seg != s_won.id)
+        .expect("loser prepared an orphan segment");
+    assert!(
+        world.segment_keys.has_live(orphan_id),
+        "failed CAS MUST NOT delete K_S on the genesis path"
+    );
+
+    // Winner crashes (stops beacons); after silence, the loser wins a CAS
+    // installing `s_next`, and `drop_orphans` deletes the orphaned K_S below it.
+    drop(winner_log);
+    tokio::time::sleep(Q * 2).await;
+    let next_head = loser_log
+        .seal(
+            &db,
+            winner_head.version,
+            Next::Hot {
+                writer: loser_log.key(),
+                checkpoint: None,
+            },
+        )
+        .await
+        .unwrap();
+    let s_next = hot(&next_head);
+    assert!(world.segment_keys.has_live(s_next.id));
+    assert!(
+        world.segment_keys.is_deleted(orphan_id),
+        "winning CAS cleans up orphaned K_S below it and outside its head chain"
+    );
+    // Active head chain segments were NOT touched.
+    assert!(world.segment_keys.has_live(s_won.id));
+}
+
+/// SPEC-REVIEW-1 item 9: drop fails closed — if deleting `K_S` fails, the
+/// segment is not reported dropped, keeper bytes remain intact, and retrying
+/// `drop_segment` once the key home recovers succeeds.
+#[tokio::test(start_paused = true)]
+async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
+    use logkeeper_contract::next::log::{
+        Key32, MemorySegmentKeys, PoolId, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailingDeleteKeys {
+        inner: Arc<MemorySegmentKeys>,
+        fail_delete: AtomicBool,
+    }
+
+    impl SegmentKeys for FailingDeleteKeys {
+        fn create<'a>(
+            &'a self,
+            pool: &'a PoolId,
+            segment: SegmentId,
+            key: &'a Key32,
+        ) -> logkeeper_contract::BoxFuture<'a, Result<(), SegmentKeyError>> {
+            self.inner.create(pool, segment, key)
+        }
+
+        fn get<'a>(
+            &'a self,
+            pool: &'a PoolId,
+            segment: SegmentId,
+        ) -> logkeeper_contract::BoxFuture<'a, Result<SegmentKey, SegmentKeyError>> {
+            self.inner.get(pool, segment)
+        }
+
+        fn delete<'a>(
+            &'a self,
+            segment: SegmentId,
+        ) -> logkeeper_contract::BoxFuture<'a, Result<(), SegmentKeyError>> {
+            if self.fail_delete.load(Ordering::Relaxed) {
+                return Box::pin(async {
+                    Err(SegmentKeyError::Unavailable("key home unreachable".into()))
+                });
+            }
+            self.inner.delete(segment)
+        }
+    }
+
+    let world = World::new(Q);
+    let keys = Arc::new(FailingDeleteKeys {
+        inner: world.segment_keys.clone(),
+        fail_delete: AtomicBool::new(true),
+    });
+    let writer = Log::new(
+        world.keepers.port(key(1), NodeId(1), cell(), pool()),
+        world.registers.clone(),
+        keys.clone(),
+        KeeperSet::new(world.keepers.members()),
+        cell(),
+        pool(),
+        world.config.clone(),
+        world.keepers.identities(),
+    )
+    .unwrap();
+    writer.set_root_fetch(world.roots.clone());
+
+    let db = world.db(67);
+    let head = wake(&writer, &db, 1).await;
+    let s1 = hot(&head);
+    let a1 = writer.append(&s1, Lsn(1), vec![rec(b"keep-me")]).await.unwrap();
+    let root = Bytes::from_static(b"root@1");
+    let cp = writer
+        .checkpoint(&s1, Lsn(1), root_digest(&root), Lsn(0))
+        .unwrap();
+    world.roots.put(
+        root,
+        db.clone(),
+        Lsn(1),
+        a1.chain,
+        RootBasis::Checkpoint(Box::new(cp.clone())),
+    );
+    let _rolled = writer.reseal(&db, Some(cp.clone())).await.unwrap();
+
+    // Delete fails -> drop_segment fails closed (`Unavailable`) and keepers keep bytes.
+    assert_eq!(writer.drop_segment(&s1, &cp).await, Err(LogError::Unavailable));
+    assert!(world.segment_keys.has_live(s1.id));
+    assert_eq!(writer.read(&s1, Lsn(1), 10).await.unwrap().records.len(), 1);
+
+    // Key home recovers -> retry succeeds, K_S is deleted, reads return Punctured.
+    keys.fail_delete.store(false, Ordering::Relaxed);
+    writer.drop_segment(&s1, &cp).await.unwrap();
+    assert!(world.segment_keys.is_deleted(s1.id));
+    assert_eq!(writer.read(&s1, Lsn(1), 10).await, Err(LogError::Punctured));
+}

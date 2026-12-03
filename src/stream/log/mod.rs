@@ -250,6 +250,9 @@ struct WriterState {
     last_activity: Instant,
     /// `(last, chain)` of every untrimmed batch this writer sealed, oldest first.
     ends: std::collections::VecDeque<(Lsn, Digest32)>,
+    /// Total AES-256-GCM record encryptions performed under this segment's `K_S`,
+    /// including unacknowledged or failed appends (`IDEAL.md` §0.1, `2^30` bound).
+    encryptions: u64,
 }
 
 const MAX_BATCH_ENDS: usize = 1 << 16;
@@ -298,6 +301,11 @@ struct Inner {
     config: LogConfig,
     writers: Mutex<HashMap<SegmentId, Arc<Writer>>>,
     ends: Mutex<HashMap<SegmentId, Lsn>>,
+    /// Prepared segments whose Hot CAS failed or was ambiguous (or whose
+    /// genesis did not complete). `K_S` is never deleted on the genesis path;
+    /// orphaned keys below an installed head and outside its chain are deleted
+    /// only after a subsequent winning CAS (`SPEC-REVIEW-1` item 7).
+    orphans: Mutex<HashMap<DbRef, Vec<(SegmentId, Lsn)>>>,
     verifier: Arc<dyn IdentityVerifier>,
     roots: Mutex<Option<Arc<dyn RootFetch>>>,
 }
@@ -432,6 +440,7 @@ impl Log {
                 config,
                 writers: Mutex::default(),
                 ends: Mutex::default(),
+                orphans: Mutex::default(),
                 verifier,
                 roots: Mutex::default(),
             }),
@@ -891,7 +900,8 @@ impl Log {
                 if let Some(old) = &hot
                     && let Err(error) = self.admit(&segment.genesis, old).await
                 {
-                    self.abandon(&segment).await;
+                    self.record_orphan(db, segment.id, segment.genesis.base);
+                    self.fence_unused(&segment).await;
                     return Err(error);
                 }
                 prepared = Some((segment.clone(), signer, data_key));
@@ -1000,15 +1010,22 @@ impl Log {
         let won = match self.put_head(&record, Condition::Matches(tag)).await {
             Ok(won) => won,
             Err(error) => {
+                // Ambiguous CAS: the register may have accepted `record`, so
+                // NEVER delete K_S or fence `segment` here; only record as an
+                // orphan candidate to be verified after a later winning CAS.
                 if let Some((segment, _, _)) = &prepared {
-                    self.abandon(segment).await;
+                    self.record_orphan(db, segment.id, segment.genesis.base);
                 }
                 return Err(error);
             }
         };
         if !won {
             if let Some((segment, _, _)) = &prepared {
-                self.abandon(segment).await;
+                // Failed CAS: K_S is NEVER deleted on the genesis path; fence
+                // unused keepers only and defer orphan K_S cleanup to a later
+                // winning CAS.
+                self.record_orphan(db, segment.id, segment.genesis.base);
+                self.fence_unused(segment).await;
             }
             let now = match self.read_head(db).await {
                 Ok(Some((record, _))) => record,
@@ -1032,7 +1049,11 @@ impl Log {
         if let Some((segment, signer, data_key)) = prepared
             && rules::installs(true, won)
         {
+            let installed = segment.clone();
             self.install(segment, signer, data_key);
+            // Winning CAS for `installed`: safe to delete orphaned K_S of `db`
+            // strictly below (or competing at) `installed` and outside its chain.
+            self.drop_orphans(db, &installed).await;
         }
         Ok(Versioned {
             value: record.head,
@@ -1067,14 +1088,13 @@ impl Log {
 
     /// Whether the writer should self-seal its segment: a member fenced it,
     /// was lost, `D_seg` (`segment_lifetime`) elapsed, or `max_segment_records`
-    /// (`2^30`) have been sealed under `K_S`.
+    /// (`2^30`) encryptions have been performed under `K_S`.
     pub fn needs_reseal(&self, segment: SegmentId) -> bool {
         self.inner.writers.lock().get(&segment).is_some_and(|w| {
             let state = w.state.lock();
-            let written = state.next.0.saturating_sub(w.segment.genesis.base.0);
             let expired = roll_due(
                 w.created_at.elapsed(),
-                written,
+                state.encryptions,
                 self.inner.config.segment_lifetime,
                 self.inner.config.max_segment_records,
             );
@@ -1126,18 +1146,119 @@ impl Log {
         ))
     }
 
-    /// A loser fences its unused prepared segment and deletes its unused `K_S`.
-    async fn abandon(&self, segment: &SegmentRef) {
-        let key_del = self.inner.segment_keys.delete(segment.id);
-        let calls = futures::future::join_all(segment.genesis.members.iter().map(|m| {
+    fn record_orphan(&self, db: &DbRef, segment: SegmentId, base: Lsn) {
+        self.inner
+            .orphans
+            .lock()
+            .entry(db.clone())
+            .or_default()
+            .push((segment, base));
+    }
+
+    /// Fences an unused prepared segment's keepers without touching `K_S`.
+    /// Called only when the Hot CAS definitely did not succeed (never on an
+    /// ambiguous CAS).
+    async fn fence_unused(&self, segment: &SegmentRef) {
+        let _ = futures::future::join_all(segment.genesis.members.iter().map(|m| {
             self.call(
                 m.keeper,
                 SegRequest::Fence {
                     segment: segment.id,
                 },
             )
-        }));
-        let _ = tokio::join!(key_del, calls);
+        }))
+        .await;
+    }
+
+    /// After a winning CAS installs `installed` for `db`, deletes orphaned
+    /// `K_S` keys of `db` whose `base <= installed.genesis.base` and that are
+    /// not in `installed`'s predecessor chain. Fails closed: any key whose
+    /// delete fails stays recorded for retry on the next install.
+    async fn drop_orphans(&self, db: &DbRef, installed: &SegmentRef) {
+        let candidates = match self.inner.orphans.lock().remove(db) {
+            Some(list) if !list.is_empty() => list,
+            _ => return,
+        };
+        let mut chain_ids = HashSet::new();
+        chain_ids.insert(installed.id);
+        let mut cursor = installed.clone();
+        while let Predecessor::Segment { id, .. } = &cursor.genesis.predecessor {
+            chain_ids.insert(*id);
+            match self.predecessor(&cursor).await {
+                Ok(Some(older)) => cursor = older,
+                _ => break,
+            }
+        }
+        let mut remaining = Vec::new();
+        for (orphan_id, orphan_base) in candidates {
+            if chain_ids.contains(&orphan_id) {
+                // This segment actually became part of the head chain (e.g.
+                // after an earlier ambiguous CAS): NEVER delete its K_S!
+                continue;
+            }
+            if orphan_base > installed.genesis.base {
+                remaining.push((orphan_id, orphan_base));
+                continue;
+            }
+            if self.inner.segment_keys.delete(orphan_id).await.is_err() {
+                remaining.push((orphan_id, orphan_base));
+            }
+        }
+        if !remaining.is_empty() {
+            self.inner
+                .orphans
+                .lock()
+                .entry(db.clone())
+                .or_default()
+                .extend(remaining);
+        }
+    }
+
+    /// Drop path for an orphaned `K_S` of `db` after a later winning CAS
+    /// installed segment `n`: verifies `orphan` is strictly not in the current
+    /// head chain and `orphan.genesis.base <= current.genesis.base`, then
+    /// deletes `K_S` (failing closed on key-home error).
+    pub async fn drop_orphan_key(&self, orphan: &SegmentRef) -> LogResult<()> {
+        let db = orphan.db();
+        self.scoped(db)?;
+        let head = self.head(db).await?.ok_or(LogError::NotFound)?;
+        let Head::Hot { genesis, .. } = head.value else {
+            return Err(LogError::Needed {
+                through: orphan.genesis.floor(),
+            });
+        };
+        let current = SegmentRef::new(genesis);
+        if orphan.genesis.base > current.genesis.base {
+            return Err(LogError::Needed {
+                through: orphan.genesis.floor(),
+            });
+        }
+        let mut cursor = current;
+        loop {
+            if cursor.id == orphan.id {
+                return Err(LogError::Needed {
+                    through: orphan.genesis.floor(),
+                });
+            }
+            match &cursor.genesis.predecessor {
+                Predecessor::Segment { id, .. } if *id == orphan.id => {
+                    return Err(LogError::Needed {
+                        through: orphan.genesis.floor(),
+                    });
+                }
+                Predecessor::Segment { .. } => match self.predecessor(&cursor).await {
+                    Ok(Some(older)) => cursor = older,
+                    Ok(None) | Err(LogError::NotFound) => break,
+                    Err(e) => return Err(e),
+                },
+                _ => break,
+            }
+        }
+        self.inner
+            .segment_keys
+            .delete(orphan.id)
+            .await
+            .map_err(segment_key_error)
     }
 
     async fn admit(&self, genesis: &SegmentGenesis, old: &SegmentRef) -> LogResult<()> {
@@ -1243,7 +1364,7 @@ impl Log {
                     Ok(SegReply::Created) => created += 1,
                     Ok(SegReply::Refused(SegRefusal::NotInScope)) => {
                         if key_res.is_ok() {
-                            let _ = self.inner.segment_keys.delete(seg_id).await;
+                            self.record_orphan(db, seg_id, genesis.base);
                         }
                         return Err(LogError::NotInScope);
                     }
@@ -1261,13 +1382,13 @@ impl Log {
                 match key_res {
                     Ok(()) => return Ok((seg_ref, signer, data_key)),
                     Err(err) => {
-                        self.abandon(&seg_ref).await;
+                        self.fence_unused(&seg_ref).await;
                         return Err(segment_key_error(err));
                     }
                 }
             }
             if key_res.is_ok() {
-                let _ = self.inner.segment_keys.delete(seg_id).await;
+                self.record_orphan(db, seg_id, genesis.base);
             }
         }
         Err(last_error)
@@ -1306,6 +1427,7 @@ impl Log {
                 beaconed: floor,
                 last_activity: now,
                 ends: std::collections::VecDeque::new(),
+                encryptions: 0,
             }),
             lanes,
             notify: Notify::new(),
@@ -1526,13 +1648,12 @@ impl Log {
         }
         let (last, batch_chain, receivers) = {
             let mut state = writer.state.lock();
-            let written = state.next.0.saturating_sub(writer.segment.genesis.base.0);
             if roll_due(
                 writer.created_at.elapsed(),
-                written,
+                state.encryptions,
                 self.inner.config.segment_lifetime,
                 self.inner.config.max_segment_records,
-            ) || written.saturating_add(records.len() as u64)
+            ) || state.encryptions.saturating_add(records.len() as u64)
                 > self.inner.config.max_segment_records
             {
                 state.broken = Some(LogError::Expired);
@@ -1555,8 +1676,10 @@ impl Log {
                 });
             }
             // Seal payloads under K_S with random nonces; keepers store ciphertext only.
+            // Count every encryption under K_S (including unacknowledged/failed appends).
             let mut sealed_records = Vec::with_capacity(records.len());
             for (i, record) in records.into_iter().enumerate() {
+                state.encryptions = state.encryptions.saturating_add(1);
                 let pos = Lsn(at.0 + i as u64);
                 let ct = seal_record_payload(
                     &writer.data_key,

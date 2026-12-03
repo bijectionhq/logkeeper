@@ -36,6 +36,8 @@ struct Segment {
     floor: Lsn,
     last_heard: Instant,
     created_at: Instant,
+    /// Total AES-256-GCM record encryptions performed under `K_S`.
+    encryptions: u64,
     /// Dropped by `drop_segment`: a tombstone (fenced, records gone).
     dropped: bool,
 }
@@ -444,6 +446,7 @@ impl LogApi for MemoryLog {
                                 floor: Lsn(0),
                                 last_heard: now,
                                 created_at: now,
+                                encryptions: 0,
                                 dropped: false,
                             },
                         );
@@ -607,10 +610,14 @@ impl LogApi for MemoryLog {
                 .segments
                 .get_mut(&segment.id)
                 .ok_or(LogError::NotFound)?;
-            let written = state.records.len() as u64;
             if state.dropped
-                || roll_due(state.created_at.elapsed(), written, lifetime, max_records)
-                || written.saturating_add(records.len() as u64) > max_records
+                || roll_due(
+                    state.created_at.elapsed(),
+                    state.encryptions,
+                    lifetime,
+                    max_records,
+                )
+                || state.encryptions.saturating_add(records.len() as u64) > max_records
             {
                 return Err(LogError::Expired);
             }
@@ -632,6 +639,7 @@ impl LogApi for MemoryLog {
             }
             let mut sealed = Vec::with_capacity(records.len());
             for (i, record) in records.into_iter().enumerate() {
+                state.encryptions = state.encryptions.saturating_add(1);
                 let pos = Lsn(at.0 + i as u64);
                 let ct = seal_record_payload(
                     &seg_key.key,
@@ -903,7 +911,7 @@ impl LogApi for MemoryLog {
                         || state.dropped
                         || roll_due(
                             state.created_at.elapsed(),
-                            state.records.len() as u64,
+                            state.encryptions,
                             world.segment_lifetime,
                             world.max_segment_records,
                         )
