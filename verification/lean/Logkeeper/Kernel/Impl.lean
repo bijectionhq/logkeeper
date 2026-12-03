@@ -4178,6 +4178,69 @@ theorem ImplNext.end_issue {g : Genesis} {state after : ImplState Payload}
       ImplState.holderExpire, ImplState.admissionReply, ImplState.dispatchHolder, ImplState.holderDrive,
       ImplState.driveInstallation, Bool.false_eq_true, ite_false, queue_keeps_issued, drive_keeps_issued]
 
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem queue_keeps_seeds (state : ImplState Payload) (packet : Option (TaggedRequest Payload)) :
+    (state.queue packet).kernel.seed = state.kernel.seed := by
+  cases packet <;> rfl
+
+omit [DecidableEq Payload] [PayloadSize Payload] in
+private theorem drive_keeps_seeds (state : HolderDriver Payload) (ctx : Ctx) (maxEntries : Nat) :
+    (state.drive ctx maxEntries).kernel.seed = state.kernel.seed := by
+  unfold HolderDriver.drive
+  dsimp only
+  split <;> rfl
+
+/-- A seed is first issued by the active election, whose machine carries
+the call's original ballot and guard. -/
+structure SeedIssueAt (g : Genesis) (before after : ImplState Payload) (ballot : Ballot)
+    (seed : List (Entry Payload)) where
+  actor : Nat
+  machine : Seal.State Payload
+  recovery : Seal.Recovery Payload
+  active : before.elections actor = some machine
+  recovering : machine.phase = .recovering
+  receipts : SealReceipts g before.kernel machine
+  selected : Seal.recover machine = some recovery
+  requested : machine.ballot = ballot
+  inherited : recovery.seed = seed
+  issued : after = before.elect actor machine recovery
+
+omit [PayloadSize Payload] in
+theorem SeedIssueAt.deliveries_unchanged {g : Genesis} {before after : ImplState Payload} {ballot : Ballot}
+    {seed : List (Entry Payload)} (issue : SeedIssueAt g before after ballot seed) :
+    before.kernel.delivered = after.kernel.delivered := by
+  rw [issue.issued]
+  rfl
+
+/-- Resume, submission and network activity preserve previously issued
+seeds. The first seed can only come from an actual election result. -/
+theorem ImplNext.seed_issue {g : Genesis} {state after : ImplState Payload}
+    (edge : ImplNext g state after) {ballot : Ballot} {seed : List (Entry Payload)}
+    (fresh : state.kernel.seed ballot = none) (installed : after.kernel.seed ballot = some seed) :
+    Nonempty (SeedIssueAt g state after ballot seed) := by
+  have unchanged (same : after.kernel.seed ballot = state.kernel.seed ballot) : False := by
+    simp [same, fresh] at installed
+  cases edge <;> try exact False.elim (unchanged rfl)
+  case network event pending => cases event <;> exact False.elim (unchanged rfl)
+  case election actor machine recovery active recovering receipts selected _ =>
+    by_cases same : ballot = machine.ballot
+    · subst ballot
+      have seedMatches : recovery.seed = seed := by
+        simpa [ImplState.elect, ImplState.installElection, System.finishSeal, System.replace] using installed
+      exact ⟨⟨actor, machine, recovery, active, recovering, receipts, selected, rfl, seedMatches, rfl⟩⟩
+    · exact False.elim (unchanged (by
+        simp [ImplState.elect, ImplState.installElection, System.finishSeal, System.replace, same]))
+  case submit session actor b holder present sealed ticket first batch unused discipline =>
+    let tail := records ((Holder.submit holder ticket first batch).1.issued.drop holder.issued.length)
+    exact False.elim (unchanged (congrFun (issue_records_keeps_frame state.kernel holder.ballot tail).1 ballot))
+  all_goals
+    apply False.elim (unchanged ?_)
+    simp only [ImplState.observeContact, ImplState.sealContact, ImplState.sealReply,
+      ImplState.renewInstallation, ImplState.recordSealEvent, ImplState.receiveInstallation,
+      ImplState.expireInstallation, ImplState.holderRequest, ImplState.holderReply,
+      ImplState.holderExpire, ImplState.admissionReply, ImplState.dispatchHolder, ImplState.holderDrive,
+      ImplState.driveInstallation, Bool.false_eq_true, ite_false, queue_keeps_seeds, drive_keeps_seeds]
+
 /-- Every driver transition retains the earlier Writer events in order.
 Restart, loss, and holder replacement preserve the same discipline history. -/
 theorem ImplNext.writer_events_persist {g : Genesis} {state after : ImplState Payload}
@@ -4302,6 +4365,26 @@ theorem DriverTimeline.end_issue {g : Genesis} (timeline : DriverTimeline g Payl
   have point := Nat.lt_of_lt_of_le inside bounded
   exact ⟨position, inside, (timeline.advance position point).end_issue
     (timeline.reached (Nat.le_of_lt point)).inv chosen own fresh added⟩
+
+/-- The first issuance of a ballot's seed identifies its active Seal
+machine, before any installation retry can use that seed. -/
+theorem DriverTimeline.seed_issue {g : Genesis} (timeline : DriverTimeline g Payload)
+    {horizon : Nat} (bounded : horizon ≤ timeline.stop) {ballot : Ballot} {seed : List (Entry Payload)}
+    (installed : (timeline.state horizon).kernel.seed ballot = some seed) :
+    ∃ position < horizon, Nonempty (SeedIssueAt g (timeline.state position) (timeline.state (position + 1))
+      ballot seed) := by
+  induction horizon with
+  | zero => simp [timeline.initial, ImplState.initial, System.initial] at installed
+  | succ previous earlier =>
+      have previousBound := Nat.le_trans (Nat.le_succ previous) bounded
+      have steps := timeline.between (Nat.le_succ previous) bounded
+      cases earlierSeed : (timeline.state previous).kernel.seed ballot with
+      | none => exact ⟨previous, Nat.lt_succ_self _,
+          (timeline.advance previous (by omega)).seed_issue earlierSeed installed⟩
+      | some previousSeed =>
+          have sameSeed := Option.some.inj ((steps.seed_stable earlierSeed).symm.trans installed)
+          obtain ⟨position, inside, origin⟩ := earlier previousBound (sameSeed ▸ earlierSeed)
+          exact ⟨position, Nat.lt_trans inside (Nat.lt_succ_self _), origin⟩
 
 /-- Writer identity and issuer evidence is comparable across the whole
 execution, including calls issued before a restart. -/
@@ -4518,6 +4601,27 @@ theorem DriverTimeline.committed_end_issue {g : Genesis} (timeline : DriverTimel
   have delivered := timeline.first_commit_has_new_delivery inside (Nat.le_add_right _ ordinal) newEntry
   have earlier := timeline.issued_before_new_delivery beforeNext delivered origin.deliveries_unchanged
   exact ⟨owner, issuedAt, earlier, ownerEpoch, ⟨origin⟩⟩
+
+/-- The original Seal machine issued the exact committed prefix ending in
+its Seal link, even when a later election completes publication. -/
+theorem DriverTimeline.committed_seal_issue {g : Genesis} (timeline : DriverTimeline g Payload)
+    {position ordinal : Nat} (inside : position < timeline.stop)
+    (newEntry : (timeline.tipAt position (Nat.le_of_lt inside)).length + ordinal <
+      (timeline.tipAt (position + 1) inside).length)
+    {basis : List (Entry Payload)} {epoch size proposal : Nat} {tenure : Tenure}
+    (sealed : timeline.eventCut position (ordinal + 1) inside = basis ++ [.link (.seal epoch size proposal tenure)]) :
+    ∃ (ballot : Ballot) (issuedAt : Nat), issuedAt < position ∧
+      Link.seal epoch size proposal tenure = ownSeal ballot basis ∧
+      Nonempty (SeedIssueAt g (timeline.state issuedAt) (timeline.state (issuedAt + 1)) ballot
+        (basis ++ [.link (.seal epoch size proposal tenure)])) := by
+  have reached := impl_laws (timeline.reached (position := position + 1) inside)
+  have committed := timeline.event_cut_committed position (ordinal + 1) inside
+  rw [sealed] at committed
+  obtain ⟨owner, installed, marker⟩ := committed_seal_cut_is_seed reached basis epoch size proposal tenure committed
+  obtain ⟨issuedAt, beforeNext, ⟨origin⟩⟩ := timeline.seed_issue inside installed
+  have delivered := timeline.first_commit_has_new_delivery inside (Nat.le_add_right _ ordinal) newEntry
+  have earlier := timeline.issued_before_new_delivery beforeNext delivered origin.deliveries_unchanged
+  exact ⟨owner, issuedAt, earlier, marker, ⟨origin⟩⟩
 
 def DriverTimeline.keeperCut {g : Genesis} (timeline : DriverTimeline g Payload)
     (keeper : KeeperId) (time : Nat) : List (Entry Payload) :=
