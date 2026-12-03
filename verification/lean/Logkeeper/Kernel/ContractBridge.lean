@@ -763,12 +763,30 @@ theorem projected_ended_append_ordinary (x : Logkeeper.Contract.Observed)
     reason (by simp [Logkeeper.Contract.Refusal.matches]) op returned rfl
     (by simp [Logkeeper.Contract.fenceHint, returned]) whole inert outsideAdoption
 
-private theorem committed_end_at_tip {g : Genesis} {s : System Logkeeper.Contract.Bytes}
-    (reached : Reachable g s) {history : List (Entry Logkeeper.Contract.Bytes)} (committed : Committed g s history)
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+private theorem committed_end_at_tip {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+    {g : Genesis} {s : System Payload} (reached : Reachable g s)
+    {history : List (Entry Payload)} (committed : Committed g s history)
     {size : Lsn} (terminal : endSize (links history) = some size) :
     endSize (links (committedTip reached)) = some size := by
   obtain ⟨suffix, extended⟩ := (committed_tip_spec reached).2 _ committed
   rw [← extended, links_append, endSize_append, terminal] <;> rfl
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+/-- The classifier's terminal premise follows from each matched Keeper
+delivery. CR2 then supplies either a refusal quorum or the committed End. -/
+theorem projected_definite_refusal_from_deliveries {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]
+    {g : Genesis} {s : System Payload} (reached : Reachable g s) {members : List KeeperId} (distinct : members.Nodup)
+    {votes : KeeperId → Option Logkeeper.Contract.AggregatedRefusal}
+    (matched : ∀ keeper ∈ members, ∀ size, votes keeper = some (.ended size) →
+      ∃ (d : Delivery Payload), d ∈ s.delivered ∧ d.message.context.keeper = keeper ∧ d.answer = .ended size)
+    {reason : Logkeeper.Contract.AggregatedRefusal} (tally : Logkeeper.Contract.RefusalTally members votes reason) :
+    Logkeeper.Contract.RefusalEvidence members votes (fun _ => endSize (links (committedTip reached))) reason := by
+  apply Logkeeper.Contract.definite_classification distinct _ tally
+  intro keeper member size endedVote
+  obtain ⟨delivery, recorded, _, answered⟩ := matched keeper member size endedVote
+  obtain ⟨_, committed, terminal⟩ := ended_reply_definite reached recorded answered
+  exact committed_end_at_tip reached committed terminal
 
 /-- A Holder's Ended append remains valid at the committed tip after later
 keeper actions, including a new seal on the terminal stream. -/
