@@ -26,10 +26,6 @@ async fn main() -> ExitCode {
     if args.as_slice() == ["--help"] {
         println!("{USAGE}");
         println!("       logkeeper --build-revision");
-        #[cfg(feature = "stream")]
-        for line in journal_kernel::USAGE["Usage: ".len()..].lines() {
-            println!("       {}", line.trim_start());
-        }
         return ExitCode::SUCCESS;
     }
     match run(&args).await {
@@ -52,10 +48,6 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
             return Err("Logkeeper executable revision does not match the image revision".into());
         }
         return Ok(());
-    }
-    #[cfg(feature = "stream")]
-    if args.first().is_some_and(|arg| arg == "journal") {
-        return journal_command(&args[1..]).await;
     }
     #[cfg(feature = "stream")]
     if args.first().is_some_and(|arg| arg == "keeper") {
@@ -83,20 +75,6 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
     Err(USAGE.into())
 }
 
-/// `logkeeper journal kernel ...`: journal bootstrap and roster records.
-/// `logkeeper journal init` is `journal kernel init`.
-#[cfg(feature = "stream")]
-async fn journal_command(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    match args.first().map(String::as_str) {
-        Some("kernel") => journal_kernel::run(&args[1..]).await,
-        Some("init") => journal_kernel::run(args).await,
-        _ => Err(journal_kernel::USAGE.into()),
-    }
-}
-
-#[cfg(feature = "stream")]
-#[path = "commands/journal_kernel.rs"]
-mod journal_kernel;
 
 #[cfg(all(unix, feature = "stream"))]
 async fn shutdown_signal() -> std::io::Result<()> {

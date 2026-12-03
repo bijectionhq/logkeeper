@@ -7,17 +7,10 @@
 pub type Body = journal_contract::Record;
 
 pub mod archive;
-pub mod journal;
 pub mod keeper;
 pub mod kwire;
 pub mod log;
-#[cfg(feature = "stream")]
-mod placement;
-#[cfg(feature = "stream")]
-mod proposer;
 #[cfg(feature = "testing")]
 pub mod testing;
 #[cfg(feature = "stream")]
 pub mod transport;
-#[cfg(feature = "stream")]
-pub mod writer;

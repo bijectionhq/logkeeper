@@ -36,7 +36,7 @@ use std::{
 use futures::{StreamExt, stream::FuturesOrdered};
 use journal_contract::BoxFuture;
 use journal_history::{
-    KeeperId, Lsn,
+    KeeperId,
     kernel::{
         Caller, CellId, IdentityId, JournalId, KeyDigest, NodeId, PoolId, Role, Scope,
     },
@@ -69,11 +69,10 @@ use tokio_util::sync::CancellationToken;
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 use super::{
-    archive::Archive,
-    keeper::{KernelKeeper, metrics},
+    keeper::metrics,
     log::store::SegmentStore,
     kwire::{
-        ALPN, KReply, KRequest, Reply, Request, Transport, TransportError,
+        ALPN, Reply, Request, Transport, TransportError,
         codec::{read_reply, read_request, write_reply, write_request},
     },
 };
@@ -872,66 +871,6 @@ fn render_metrics(segments: &SegmentStore) -> String {
         segments.live() as u64,
     );
     out
-}
-
-/// This keeper's archive store, which writes the root of every log whose
-/// first segment it is asked to join (IMPLEMENTATION §8.7).
-#[derive(Clone)]
-pub struct Roots {
-    pub(crate) archive: Arc<Archive>,
-    pub(crate) keeper: KeeperId,
-}
-
-/// One request: `Create` decides the root first, everything else goes to
-/// the keeper as is.
-pub async fn answer(
-    keeper: &KernelKeeper,
-    roots: Option<&Roots>,
-    caller: Caller,
-    request: Request,
-) -> Result<Reply, TransportError> {
-    let Request::Create {
-        stream,
-        genesis,
-        supersedes,
-    } = request
-    else {
-        return keeper.call(caller, request).await;
-    };
-    if let Some(roots) = roots {
-        // Only an admitted creator, on a well-formed first segment that
-        // names this keeper, gets a root written. The kernel re-checks all
-        // of it, and the rest of `Join`'s admission, when it joins.
-        let first = genesis.prev.is_none()
-            && genesis.base == Lsn(0)
-            && genesis.stream_id().ok() == Some(stream);
-        if !first {
-            return Ok(Reply::kernel(KReply::InvalidLink));
-        }
-        if !genesis.admits_create(&caller) {
-            return Ok(Reply::kernel(KReply::Unauthorized));
-        }
-        if !genesis
-            .members
-            .iter()
-            .any(|(member, _)| member.keeper == roots.keeper)
-        {
-            return Ok(Reply::kernel(KReply::NotMember));
-        }
-        match roots
-            .archive
-            .decide_root(genesis.log_id(), &genesis, supersedes)
-            .await
-        {
-            Ok(root) if root == genesis => {}
-            Ok(root) => return Ok(Reply::Rooted { genesis: root }),
-            // Not definite: the creator retries, and nothing was joined.
-            Err(_) => return Ok(Reply::kernel(KReply::Busy)),
-        }
-    }
-    keeper
-        .call(caller, Request::kernel(stream, KRequest::Join { genesis }))
-        .await
 }
 
 /// One authenticated connection: derive the caller once, then decide its
