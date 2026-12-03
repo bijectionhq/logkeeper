@@ -487,7 +487,7 @@ No object is copied. Parent files are released by pull (FP-3, FP-4). When `detac
 
 ### 5.9 Restore and declared-loss salvage
 
-**Restore** to a system time (O7, R-COMPLETENESS-4; EG-W4). Restore and fork reach any cut `c` in the restorable range `[from, through]` (`from` = the readable floor, `through` = the head's system time), reported apart from the readable floor by `RestorePoints`. The holder's `fork_point(c)` flushes and pins the current root first when `c` is above the newest root's `t_through`, so `cap ≤ t_through(at)` always holds. The child's genesis carries `ForkBasis{parent, at, image, cap: Some(t_c)}` (CONTRACT §3); a fork at the head carries `cap: None`. Lifecycle request: `RestoreAt{name, as_of}`.
+**Restore** to a system time (O7, R-COMPLETENESS-4; EG-W4) is **in place**: the same incarnation, journal, keys and name. Restore and fork reach any cut `c` in the restorable range `[from, through]` (`from` = the readable floor, `through` = the head's system time), reported apart from the readable floor by `RestorePoints`. A fork carries `ForkBasis{parent, at, image, cap: Some(t_c)}` in its genesis (CONTRACT §3); a fork at the head carries `cap: None`. Lifecycle requests: `RestoreAt{name, as_of, keep_undone}` and `Fork{.., as_of}`. **Why not fork-and-rebind:** a successor reads inherited files under the predecessor's keys, so an erase in it would leave the subject decryptable in the ended predecessor's files until disposal grace, past `δ_e`, and forks taken earlier from the predecessor would miss the erase.
 
 **The history law.** RTDB storage is bitemporal, and compaction keeps every row version whose system-time end is newer than `now − history_window`. The current root read through `with_system_time_cap(t_c)` therefore answers every cut `c` with `t_c ≥ floor = now − history_window`. Restore and fork at `c` are a fork whose basis is (current root, cap `t_c`): no archive replay, no retained old roots, no `Hold`, and the parent is not woken for history. **The readable floor** is folded and monotone: `floor = max(previous floor, newest announced t_through − history_window)`. One accessor serves the read gate, definition eviction and compaction's drop test. Widening the window applies only going forward: history grows from the change, and days already behind the floor never come back. Narrowing applies at once. A fork or restore child inherits its parent's window at the pin, and may change it later with an ordinary `HistoryWindow` record. Until the compaction retention horizon exists (after EG-W3), compaction keeps every superseded version, so as-of reads are exact back to the floor.
 
@@ -495,11 +495,11 @@ No object is copied. Parent files are released by pull (FP-3, FP-4). When `detac
 
 | Step | Operation | Safe by |
 | --- | --- | --- |
-| 0 | Check `t_c` is in `restorable_range` of `inc` (or a named pin). Otherwise refuse `basis-retired` before any write. Then `fork_point(t_c)` pins the current root covering `t_c` | Read only, then a 15-min hold |
-| 1 | P4 `put_if(name#n: Live(inc) → Restoring{from: inc, to: inc', cut: c})`, and arm the lifecycle item. `inc'` is chosen here | R7. A competing drop or restore fails the CAS |
-| 2 | Fork `inc → inc'` with basis (current root, cap `t_c`) (5.7, fork steps 1–3, then the genesis). Idempotent: the genesis is a function of the `Fork` record. No separate `Creating` state: `Restoring.to` binds `inc'`. The child's compaction materializes the capped image | L1, L2 |
-| 3 | Holder of `inc`, after a consistent read of `Restoring{from: inc}`: P1 `end(dispose = true)` | R5 |
-| 4 | P4 `put_if(Restoring{…} → Live(inc'))` | T7 |
+| 0 | Check `t_c` is in `restorable_range` of `inc` (or a named pin). Otherwise refuse `basis-retired` before any write. The name stays `Live(inc)` throughout | Read only |
+| 1 | The holder seals its tenure (no Λ view stays open across the restore) | T9 |
+| 2 | With `keep_undone`, fork the pre-restore head into a new incarnation first (5.7), so the undone history stays reachable | L1, L2 |
+| 3 | The holder appends `Restored{cap: t_c, at, root}` with the masking bit (CONTRACT §5a): the head's catalog becomes the root covering `t_c`, read with cap `t_c`. Idempotent: a repeat with the same `t_c` finds it | P1, L1 |
+| 4 | Change feeds see a typed discontinuity; a consumer resuming between `c` and the restore is refused `feed-restored` | 5.15 |
 
 **The fold-state rule** (which lifted the hold for reads). Every piece of fold state at `c` is one of three things:
 - **user-visible state, versioned by system time or derived at `c`:** rows, deletes, receipts, `rtdb$batches`, table definitions and custody groups;
@@ -508,7 +508,9 @@ No object is copied. Parent files are released by pull (FP-3, FP-4). When `detac
 
 A piece that fits none of these gets versioning or a stated limit, never an archive dependency.
 
-Requests by name during the restore are refused retryably. Disposal of `inc` follows 5.8, steps 4–7, and keeps whatever `inc'` reaches, because `inc'` is a descendant that is not disposed.
+Requests by name during the restore are refused retryably. Files superseded by the restore stay subject to ordinary collection and erasure, because they belong to the same incarnation.
+
+**Erasure through ended ancestors.** A fork child's erase also condemns an ended (dropped) ancestor's superseded files and generations with the erase's deadline when no live database still reaches them, and arms them as obligations. Disposal grace alone would leave them decryptable past `δ_e`.
 
 **Declared-loss salvage** (R-COMPLETENESS-5). When a segment loses its majority before archive or extend, the owner declares the loss (an owner step under EG23, `README:208`). Salvage (LK `Attest/Salvage.lean:109`) builds `inc''` with a `Lineage` record (RT `rust/crates/types/src/kernel.rs:297-300`). The name moves through the same state: `Live(inc) → Restoring{from: inc, to: inc'', cut, lost: evidence}`, precondition the `Lineage` record in `inc''`'s genesis. Step 3 is replaced by a best-effort `end` on `inc` that the lifecycle item retries, because a log with no majority cannot accept `End`. If `inc`'s keepers ever return, that `end` fences any old holder. Writes acknowledged on `inc` after the declared cut are lost; that is what the owner declared. Clients see `Gone` on old tokens and cursors (XC7).
 
@@ -674,7 +676,7 @@ Everything else is liveness or policy and decides nothing: `w_serve`, deadline `
 15. **Forks delay a dropped parent's disposal and erasure** by up to one child wake per descendant.
 16. **Counts, budgets and latencies are measured, never gates.** Structural properties are gates.
 17. **Names are writable cell-wide.** `name#` keys carry no pool (names move between pools), so a compromised node can write any name in its cell. Pools isolate claims, routes and compute, not names.
-18. **Fork depth is bounded.** A fork or restore is refused when the parent's lineage depth reaches `D_fork` (default 8). A fork child's depth is its parent's plus one. A restore successor keeps the depth of the incarnation it replaces, because that one is ended and disposed. This bounds collection walks and disposal delay; flattening a deep child is later work.
+18. **Fork depth is bounded.** A fork is refused when the parent's lineage depth reaches `D_fork` (default 8). A fork child's depth is its parent's plus one. A restore is in place and does not change depth. This bounds collection walks and disposal delay; flattening a deep child is later work.
 
 ---
 
