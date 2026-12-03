@@ -52,10 +52,13 @@ impl LineageSecrets {
 
     /// Creates `lineage`'s key, or keeps the one a concurrent creator stored first; refuses [`Error::Destroyed`] for a
     /// lineage whose destruction has begun, checking the marker before and after its write, a key already stored
-    /// included. A destruction that began while it wrote takes the key with it: this deletes the key too, since the
-    /// destruction may have deleted before the write landed.
+    /// included. Every refusal on the marker deletes the key from both buckets before it returns: a destruction that
+    /// began while it wrote may have deleted before the write landed, and one that stopped between its marker and its
+    /// delete left the key behind, so no refused create leaves a key in either bucket.
     pub async fn create(&self, lineage: LineageId) -> Result<()> {
-        self.require_live(lineage).await?;
+        if let Err(refused) = self.require_live(lineage).await {
+            return self.refuse(lineage, refused).await;
+        }
         if self.home.read(&lineage.path()).await?.is_none() {
             let key = Key32::random()?;
             let wrapped = self.kms.wrap(&lineage.context(), &key).await?;
@@ -65,12 +68,17 @@ impl LineageSecrets {
             }
         }
         if let Err(refused) = self.require_live(lineage).await {
-            if refused == Error::Destroyed {
-                self.home.delete(&lineage.path()).await?;
-            }
-            return Err(refused);
+            return self.refuse(lineage, refused).await;
         }
         Ok(())
+    }
+
+    /// Refuses a create with `refused`, first deleting the key of a destroyed lineage from both buckets.
+    async fn refuse(&self, lineage: LineageId, refused: Error) -> Result<()> {
+        if refused == Error::Destroyed {
+            self.home.delete(&lineage.path()).await?;
+        }
+        Err(refused)
     }
 
     async fn require_live(&self, lineage: LineageId) -> Result<()> {
@@ -191,7 +199,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "fails at RTDB 626e569479 too: a create refused by the destroyed marker leaves the key it found in both buckets"]
     async fn a_create_that_finds_the_destroyed_marker_after_its_write_refuses_and_takes_its_key_with_it() {
         let (a, b) = (Arc::new(MemoryKeyBucket::new("a")), Arc::new(MemoryKeyBucket::new("b")));
         let home = Arc::new(KeyHome::open("d", a.clone(), b.clone()).await.unwrap());

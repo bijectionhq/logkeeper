@@ -17,10 +17,17 @@ changes of the move:
   crate without a cycle;
 - `epoch_error` maps `Error::Destroyed` (to `EpochKeyError::Corrupt`): at
   `626e569479` the `logkeeper` feature did not compile without that arm;
-- two tests that already failed at `626e569479` are `#[ignore]`d with the
-  reason, not changed;
+- two tests that already failed at `626e569479` were `#[ignore]`d with the
+  reason on arrival, then fixed in follow-ups (below);
 - workspace-inherited manifest keys are spelled out; clippy's
   `type_complexity` is allowed.
+
+**Changes since the move.**
+
+- A lineage create refused by the `destroyed` marker deletes the lineage key
+  from both buckets whichever check refuses it, so no refused create leaves
+  a key behind (before, a refusal on the first check left a key that a
+  stopped destruction had not deleted).
 
 **Features.** `object-store` (`ObjectStoreBucket`), `aws` (`AwsKms`, AWS SDK
 for KMS), `logkeeper` (`EpochKeys` for `KeyHomeEpochKeys`). A default build
