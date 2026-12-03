@@ -4315,6 +4315,30 @@ structure DriverTimeline (g : Genesis) (Payload : Type) [DecidableEq Payload] [P
   initial : state 0 = ImplState.initial
   advance : ∀ position < stop, ImplNext g (state position) (state (position + 1))
 
+/-- The transition evidence of a reachable state supplies a finite timeline,
+including the last transition that reached that state. -/
+theorem ImplReachable.timeline {g : Genesis} {final : ImplState Payload}
+    (reached : ImplReachable g final) :
+    ∃ timeline : DriverTimeline g Payload, timeline.state timeline.stop = final := by
+  induction reached with
+  | initial formed =>
+    refine ⟨⟨0, fun _ => ImplState.initial, formed, rfl, ?_⟩, rfl⟩
+    intro position impossible
+    exact (Nat.not_lt_zero position impossible).elim
+  | @next state after _ step prior =>
+    obtain ⟨timeline, last⟩ := prior
+    let states position := if position ≤ timeline.stop then timeline.state position else after
+    have initial : states 0 = ImplState.initial := by
+      simpa only [states, ite_eq_left (Nat.zero_le timeline.stop)] using timeline.initial
+    refine ⟨⟨timeline.stop + 1, states, timeline.formed, initial, ?_⟩, ?_⟩
+    · intro position inside
+      by_cases previous : position < timeline.stop
+      · simpa only [states, ite_eq_left (Nat.le_of_lt previous), ite_eq_left (Nat.succ_le_of_lt previous)] using timeline.advance position previous
+      · have atEnd : position = timeline.stop := by omega
+        subst position
+        simpa only [states, ite_eq_left (Nat.le_refl _), ite_eq_right (Nat.not_succ_le_self _), last] using step
+    · exact ite_eq_right (Nat.not_succ_le_self timeline.stop)
+
 theorem DriverTimeline.reached {g : Genesis} (timeline : DriverTimeline g Payload)
     {position : Nat} (inside : position ≤ timeline.stop) : ImplReachable g (timeline.state position) := by
   induction position with
