@@ -552,6 +552,16 @@ impl Recorder {
         self.check_impl(name, limits, true, true);
     }
 
+    /// Exports observed histories for an independent checker to accept.
+    #[cfg(feature = "serde")]
+    pub fn export_expected_valid(&self, name: &str, limits: Limits) {
+        let histories = self.calls.lock().unwrap();
+        assert!(!histories.is_empty(), "{name}: no journal calls recorded");
+        for (stream, calls) in &*histories {
+            super::wire::export(name, *stream, calls, limits, true);
+        }
+    }
+
     /// Requires a counterexample and exports its negative verdict for differential replay.
     pub fn check_rejected(&self, name: &str, limits: Limits) {
         self.check_impl(name, limits, true, false);

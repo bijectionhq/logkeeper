@@ -6,7 +6,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::{Network, STREAM};
-use crate::stream::wire::{Epoch, KeeperId, Lsn};
+use crate::stream::wire::{Epoch, KeeperId, Lsn, StreamId};
 
 use std::{future::pending, sync::Arc, time::Duration};
 
@@ -16,7 +16,10 @@ use crate::stream::{
     writer::session::{NetworkAuthority, Writer},
 };
 use journal_contract::BoxFuture;
-use journal_history::kernel::{Entry, IdentityId};
+use journal_history::{
+    attest::Authority,
+    kernel::{Entry, IdentityId},
+};
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -635,6 +638,71 @@ fn next_writer_with_accept_delivery(
     (writer, received)
 }
 
+async fn audit_next_batch_copies(
+    cluster: &mut Cluster,
+    writer: Writer,
+    stream: StreamId,
+    records: &[(Lsn, Bytes)],
+    seed: u64,
+) -> (Authority, Vec<KeeperId>) {
+    let (_, authority) = writer.verified_authority(stream).await.unwrap();
+    let keepers = cluster.keepers();
+    let quorum = keepers.len() / 2 + 1;
+    let end = records.last().expect("nonempty audited batch").0;
+    let copies = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut copies = Vec::new();
+        loop {
+            for &keeper in &keepers {
+                if !copies.contains(&keeper)
+                    && cluster
+                        .stored_cut(keeper, stream, &authority)
+                        .await
+                        .is_ok_and(|cut| cut.end() == end)
+                {
+                    copies.push(keeper);
+                    if copies.len() == quorum {
+                        return copies;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("seed {seed} did not certify the batch at {end:?} on a quorum"));
+
+    // Let certificates arrive for the acknowledged cut, then drop the writer
+    // before cold-opening any copy. A successor must not repair this witness.
+    drop(writer);
+    for &keeper in &copies {
+        cluster.stop(keeper).await.unwrap();
+        cluster.restart(keeper).await.unwrap();
+        let page = cluster
+            .salvage_read(
+                keeper,
+                stream,
+                &authority,
+                records[0].0,
+                records.len() as u32,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("seed {seed} could not reopen batch at {keeper:?}: {error}")
+            });
+        assert_eq!(page.end(), end, "seed {seed} on keeper {keeper:?}");
+        assert_eq!(
+            page.page().records,
+            records,
+            "seed {seed} on keeper {keeper:?}"
+        );
+    }
+    eprintln!(
+        "SIM_COVERAGE batch seed={seed} end={} copies={copies:?}",
+        end.0
+    );
+    (authority, copies)
+}
+
 #[test]
 fn seeded_next_batches_during_crash_and_reply_loss() {
     use super::{NEXT_LIMITS, NEXT_WRITERS, advance_next_clock, next_options, next_seeds};
@@ -660,7 +728,7 @@ fn seeded_next_batches_during_crash_and_reply_loss() {
             Ok(NextValue::Position(Lsn(0))),
         );
 
-        let count = seed % 4 + 1;
+        let count = seed % 4 + 2;
         let records = (1..=count)
             .map(|index| (Lsn(index), Bytes::from(vec![seed as u8, index as u8])))
             .collect::<Vec<_>>();
@@ -694,7 +762,11 @@ fn seeded_next_batches_during_crash_and_reply_loss() {
             }
             AcceptDelivery::WitnessFence => unreachable!(),
         }
-        drop(writer);
+        if matches!(delivery, AcceptDelivery::Normal) {
+            audit_next_batch_copies(&mut cluster, writer, history.stream, &records, seed).await;
+        } else {
+            drop(writer);
+        }
 
         let restart = cluster.journal(NEXT_WRITERS[0]).unwrap();
         assert_eq!(
@@ -736,6 +808,79 @@ fn seeded_next_batches_during_crash_and_reply_loss() {
             "wrong adopted prefix in seed {seed}"
         );
         history.check("batch crash and same-identity restart", seed, NEXT_LIMITS);
+        cluster.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn seeded_next_lone_survivor_recovers_certified_batch() {
+    use super::{NEXT_LIMITS, NEXT_WRITERS, next_options, next_seeds};
+    use journal_contract::{
+        next::{Guard, JournalError, Mode},
+        spec::{Mut, Obs, Value as NextValue},
+    };
+
+    next_seeds(|seed| async move {
+        let mut cluster = Cluster::in_memory(next_options(seed)).await.unwrap();
+        let writer = cluster.journal(NEXT_WRITERS[0]).unwrap();
+        let history = super::NextHistory::create(&writer, cluster.genesis(14)).await;
+        assert_eq!(
+            history
+                .call(&writer, 1, Mut::Seal(Epoch(1), Guard::None))
+                .await,
+            Ok(NextValue::Position(Lsn(0))),
+        );
+        let size = seed % 4 + 2;
+        let records = (1..=size)
+            .map(|index| (Lsn(index), Bytes::from(vec![seed as u8, index as u8])))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            history
+                .call(
+                    &writer,
+                    1,
+                    Mut::Append(
+                        Epoch(1),
+                        Lsn(1),
+                        records.iter().map(|(_, bytes)| bytes.clone()).collect(),
+                    ),
+                )
+                .await,
+            Ok(NextValue::Position(Lsn(size))),
+        );
+        let successor = cluster.journal(NEXT_WRITERS[1]).unwrap();
+        let Ok(NextValue::View(before)) = history
+            .call(&successor, 2, Obs::Head(Mode::Acknowledged))
+            .await
+        else {
+            panic!("seed {seed} could not confirm the batch before media loss");
+        };
+        assert_eq!(before.head, Lsn(size));
+        let (authority, copies) =
+            audit_next_batch_copies(&mut cluster, writer, history.stream, &records, seed).await;
+        let survivor = copies[(seed % copies.len() as u64) as usize];
+        let lost: Vec<_> = cluster
+            .keepers()
+            .into_iter()
+            .filter(|keeper| *keeper != survivor)
+            .collect();
+        cluster.lose(&lost).await.unwrap();
+        cluster.stop(survivor).await.unwrap();
+        cluster.restart(survivor).await.unwrap();
+        assert_eq!(
+            history
+                .call(&successor, 2, Obs::Head(Mode::Acknowledged))
+                .await,
+            Err(JournalError::Unavailable),
+        );
+        let page = cluster
+            .salvage_read(survivor, history.stream, &authority, Lsn(1), size as u32)
+            .await
+            .unwrap();
+        assert_eq!(page.end(), Lsn(size));
+        assert_eq!(page.page().records, records);
+        history.check("lone survivor certified prefix", seed, NEXT_LIMITS);
+        eprintln!("SIM_COVERAGE lone-survivor seed={seed} keeper={survivor:?} end={size}");
         cluster.shutdown().await.unwrap();
     });
 }

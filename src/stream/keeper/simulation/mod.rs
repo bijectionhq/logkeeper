@@ -938,7 +938,12 @@ impl NextHistory {
     }
 
     fn check(&self, name: &str, seed: u64, limits: journal_contract::next::Limits) {
-        self.calls.check(&format!("{name} (seed {seed})"), limits);
+        let name = format!("{name} (seed {seed})");
+        if env::var_os("LOGKEEPER_CONTRACT_HISTORIES").is_some() {
+            self.calls.export_expected_valid(&name, limits);
+        } else {
+            self.calls.check(&name, limits);
+        }
     }
 }
 
