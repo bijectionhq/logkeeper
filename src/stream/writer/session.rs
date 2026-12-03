@@ -32,7 +32,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::future::join_all;
 use journal_contract::next::{
     BoxFuture, Durability, Epoch, Genesis as Root, Journal, JournalError, JournalId, Lsn, Mode,
     NodeId, Page, Placement, Reader, Result, Scope, Stamp, StreamId, Tenure, View,
@@ -40,7 +39,7 @@ use journal_contract::next::{
 use journal_history::{
     KeeperId,
     attest::{RosterEntry, RosterRecord},
-    kernel::{Ballot, DATA_VOTERS, Ensemble, Genesis, Params, Prev, authority::majority},
+    kernel::{Ballot, DATA_VOTERS, Ensemble, Genesis, Params, Prev},
 };
 use parking_lot::{Mutex, RwLock};
 use tokio::{sync::Mutex as AsyncMutex, time::Instant};
@@ -53,19 +52,18 @@ use super::{
     verify::{Hop, Verifier},
 };
 use crate::stream::{
-    keeper::kernel::{KReply, KRequest},
     kwire::Transport,
     placement,
     proposer::{
         access,
-        chain::{self, ChainObserved, Segment, Start, chain_observe, leaf_of},
+        chain::{self, ChainObserved, Segment, Start, chain_observe},
         create::{self, Joined},
-        driver::{RPC_TIMEOUT, RoundStop, contract_error, one, run_round},
+        driver::{RPC_TIMEOUT, contract_error},
         holder::Success,
         observe::{ObserveMode, ObservedView},
         outcome::Failure,
         read,
-        seal::{RetiredBallots, Seal, SealOutcome, SealRoute},
+        seal::{RetiredBallots, SealRoute},
     },
     transport::NodeIdentity,
 };
@@ -927,7 +925,7 @@ impl Keepers {
                     .lock()
                     .get(&older.id)
                     .is_some_and(|trimmed| *trimmed >= at);
-                if !done && trim_segment(&self.0.transport, &older, ballot, at).await {
+                if !done && chain::trim_segment(&self.0.transport, &older, ballot, at).await {
                     state.trimmed.lock().insert(older.id, at);
                 }
             }
@@ -1203,50 +1201,6 @@ impl Session {
 
     async fn roster(self: &Arc<Self>, journal: JournalId, fresh: bool) -> Result<Roster> {
         Keepers(self.clone()).journal_roster(journal, fresh).await
-    }
-}
-
-/// Trim an older segment through `through` under `ballot`: directly when
-/// this tenure still holds its promise there (its own extend), else after a
-/// `Seal` (a keeper admits a promise on a segment with a committed terminal
-/// without the release-or-quiet check).
-async fn trim_segment(
-    transport: &Arc<dyn Transport>,
-    segment: &Segment,
-    ballot: Ballot,
-    through: Lsn,
-) -> bool {
-    let trims = || {
-        join_all(segment.genesis.members.iter().map(|(member, _)| {
-            one(
-                &**transport,
-                segment.id,
-                member.keeper,
-                KRequest::Trim { b: ballot, through },
-            )
-        }))
-    };
-    let trimmed = |replies: &[Option<KReply<Bytes>>]| {
-        let count = replies
-            .iter()
-            .filter(|reply| matches!(reply, Some(KReply::Trimmed { floor }) if *floor > through))
-            .count();
-        majority(segment.genesis.params.n, count)
-    };
-    let replies = trims().await;
-    if trimmed(&replies) {
-        return true;
-    }
-    if !replies
-        .iter()
-        .any(|reply| matches!(reply, Some(KReply::Fenced { .. })))
-    {
-        return false;
-    }
-    let mut seal = Seal::new(segment.known(), ballot, leaf_of);
-    match run_round(transport.clone(), segment.id, |event| seal.advance(event)).await {
-        RoundStop::Resolved(SealOutcome::Sealed { .. }) => trimmed(&trims().await),
-        _ => false,
     }
 }
 

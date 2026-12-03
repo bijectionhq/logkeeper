@@ -29,18 +29,19 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures::{StreamExt, future::join_all, stream::FuturesUnordered};
 use journal_contract::{BoxFuture, StreamId};
 use journal_history::{
     LinkIndex, Lsn,
     attest::Leaf,
-    kernel::{Ballot, Genesis},
+    kernel::{Ballot, Genesis, authority::majority},
 };
 
 use crate::stream::{
+    keeper::kernel::{KReply, KRequest},
     kwire::{Reply, Request, Transport},
     proposer::{
-        driver::{KernelCalls, RPC_TIMEOUT, RoundStop, drive_round},
+        driver::{KernelCalls, RPC_TIMEOUT, RoundStop, drive_round, one, run_round},
         holder::Holder,
         observe::{Observe, ObserveMode, ObserveOutcome, ObservedView},
         outcome::Failure,
@@ -384,6 +385,50 @@ pub(crate) async fn observe_segment(
         Observed::View(view) => Ok(Some(view)),
         Observed::Missing => Ok(None),
         Observed::Refused(failure) => Err(failure),
+    }
+}
+
+/// Trim an older segment through `through` under `ballot`: directly when
+/// this tenure still holds its promise there (its own extend), else after a
+/// `Seal` (a keeper admits a promise on a segment with a committed terminal
+/// without the release-or-quiet check).
+pub(crate) async fn trim_segment(
+    transport: &Arc<dyn Transport>,
+    segment: &Segment,
+    ballot: Ballot,
+    through: Lsn,
+) -> bool {
+    let trims = || {
+        join_all(segment.genesis.members.iter().map(|(member, _)| {
+            one(
+                &**transport,
+                segment.id,
+                member.keeper,
+                KRequest::Trim { b: ballot, through },
+            )
+        }))
+    };
+    let trimmed = |replies: &[Option<KReply<Bytes>>]| {
+        let count = replies
+            .iter()
+            .filter(|reply| matches!(reply, Some(KReply::Trimmed { floor }) if *floor > through))
+            .count();
+        majority(segment.genesis.params.n, count)
+    };
+    let replies = trims().await;
+    if trimmed(&replies) {
+        return true;
+    }
+    if !replies
+        .iter()
+        .any(|reply| matches!(reply, Some(KReply::Fenced { .. })))
+    {
+        return false;
+    }
+    let mut seal = Seal::new(segment.known(), ballot, leaf_of);
+    match run_round(transport.clone(), segment.id, |event| seal.advance(event)).await {
+        RoundStop::Resolved(SealOutcome::Sealed { .. }) => trimmed(&trims().await),
+        _ => false,
     }
 }
 
