@@ -11,7 +11,6 @@ mod encoding;
 pub mod kernel;
 pub mod merkle;
 mod share;
-pub mod stamp;
 
 use std::fmt;
 

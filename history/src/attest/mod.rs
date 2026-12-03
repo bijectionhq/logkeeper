@@ -14,7 +14,7 @@ mod transport;
 mod verify;
 mod wire;
 
-pub use crate::{Share, stamp};
+pub use crate::Share;
 pub use encoding::Link;
 pub use gather::{Gatherer, envelopes};
 pub use roster::{Anchor, RosterEntry, RosterRecord, journal_config};

@@ -5,7 +5,7 @@ use crate::kernel::{
     Ensemble, Genesis, Link as EntryLink, LinkKind, Member, NodeId, Params, StreamConfig, Tenure,
     Zone,
 };
-use crate::{Digest, Epoch, JournalId, KeeperId, LinkIndex, Lsn, Page, ProofError, StreamId};
+use crate::{Digest, Epoch, JournalId, LinkIndex, Lsn, Page, ProofError, StreamId};
 
 use super::encoding::stream_id;
 use super::merkle::{self, Hasher, Sha256Tree};
@@ -297,15 +297,6 @@ impl VerifiedChain {
     /// Whether this chain was verified under `anchor`'s journal.
     pub fn verified_against(&self, anchor: &Anchor) -> bool {
         self.journal() == anchor.journal() && self.roster.anchored(anchor)
-    }
-
-    pub(crate) fn attestation_key(&self, keeper: KeeperId) -> Option<Digest> {
-        let entry = self.roster.get(self.roster.end(), keeper)?;
-        self.ensemble()
-            .iter()
-            .any(|(member, _)| *member == entry.member)
-            .then_some(entry.attestation)
-            .flatten()
     }
 }
 

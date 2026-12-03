@@ -105,6 +105,3 @@ pub(crate) const CUT: &[u8] = b"logkeeper/cut/v1\0";
 pub(crate) const INCLUSION: &[u8] = b"logkeeper/inclusion/v1\0";
 #[cfg(not(verus_keep_ghost))]
 pub(crate) const ARCHIVE: &[u8] = b"logkeeper/archive/v1\0";
-
-#[cfg(not(verus_keep_ghost))]
-pub(crate) const STAMP: &[u8] = b"logkeeper/stamp/v1\0";

@@ -6,7 +6,6 @@ use crate::kernel::{
 use crate::{Epoch, JournalId, KeeperId, LinkIndex, Lsn, Page, ProofError, Signer};
 
 use super::merkle::{self, Hasher as _, Sha256Tree};
-use super::stamp::{Stamp, verify_stamps};
 use super::*;
 
 struct Fixture {
@@ -402,38 +401,6 @@ fn majority_loss_salvage_verifies_survivor_cuts_and_pages() {
 }
 
 #[test]
-fn stamp_returns_verified_members_and_extrema() {
-    let fixture = Fixture::new(3);
-    let auth = fixture.authority();
-    let chain =
-        verify_authority(&fixture.anchor, auth.genesis.stream_id().unwrap(), &auth).unwrap();
-    let challenge = [42; 32];
-    let stamps = [
-        Stamp::sign(&fixture.keys[7], challenge, KeeperId(2), 14, 17),
-        Stamp::sign(&fixture.keys[6], challenge, KeeperId(1), 9, 15),
-    ];
-    let verified = verify_stamps(&chain, &challenge, &stamps).unwrap();
-    assert_eq!(verified.bound(), (9, 17));
-    assert_eq!(
-        verified
-            .members()
-            .iter()
-            .map(|member| member.keeper)
-            .collect::<Vec<_>>(),
-        [KeeperId(2), KeeperId(1)]
-    );
-    assert_eq!(Stamp::decode(&stamps[0].bytes()), Ok(stamps[0]));
-    assert!(verify_stamps(&chain, &challenge, &stamps[..1]).is_err());
-    assert!(verify_stamps(&chain, &challenge, &[stamps[0]; 2]).is_err());
-    assert!(verify_stamps(&chain, &[0; 32], &stamps).is_err());
-    let mut forged = stamps;
-    forged[1].upper_micros += 1;
-    assert!(verify_stamps(&chain, &challenge, &forged).is_err());
-    forged[1] = Stamp::sign(&fixture.keys[6], challenge, KeeperId(1), 20, 10);
-    assert!(verify_stamps(&chain, &challenge, &forged).is_err());
-}
-
-#[test]
 fn control_nv1_nv2_nv3_quorum() {
     let fixture = Fixture::new(3);
     let cut = fixture.archived().cut;
@@ -614,7 +581,6 @@ fn control_nv16_domains_are_prefix_free() {
         CUT,
         INCLUSION,
         ARCHIVE,
-        STAMP,
     ];
     for (i, domain) in domains.iter().enumerate() {
         assert!(domain.starts_with(b"logkeeper/"));
