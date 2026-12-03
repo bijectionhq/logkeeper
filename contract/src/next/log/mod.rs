@@ -1740,6 +1740,76 @@ pub fn root_digest(root: &[u8]) -> [u8; 32] {
     Sha256::digest(root).into()
 }
 
+/// A parent database's immutable root, as a [`RootFetch`] fetched it: the
+/// root object's bytes (which [`root_digest`] must map to the digest a fork
+/// names) and, decoded from them by the caller (roots are RTDB's format),
+/// the database the root object belongs to, the root's `through`, its
+/// chain there and its own basis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedRoot {
+    pub bytes: Bytes,
+    pub db: DbRef,
+    pub through: Lsn,
+    pub chain: Digest32,
+    pub basis: RootBasis,
+}
+
+/// Fetches a parent database's immutable root by digest. A fork child's
+/// basis (`RootBasis::Fork`) is checked against it when the child's head is
+/// created (`adopt`) and when it first leaves `Cold` (`seal`), and history
+/// proofs of inherited records fetch through it. Roots are immutable, so
+/// the parent's current head is never needed. Synchronous: a caller backs
+/// it with a cache or a blocking read.
+pub trait RootFetch: Send + Sync {
+    /// The root of `parent` whose reference digests to `digest`, or `None`
+    /// when it cannot be fetched.
+    fn fetch_root(&self, parent: &DbRef, digest: &[u8; 32]) -> Option<FetchedRoot>;
+}
+
+/// Fetches nothing: every check that needs a parent root fails closed.
+pub struct NoRoots;
+
+impl RootFetch for NoRoots {
+    fn fetch_root(&self, _parent: &DbRef, _digest: &[u8; 32]) -> Option<FetchedRoot> {
+        None
+    }
+}
+
+/// Fail early on a fork: when `basis` is `Fork{parent, from, ..}`, the
+/// parent root `from` names is fetched through `roots` and must be the one
+/// stated: for `ForkFrom::Root(prev)`, the fetched root's database is
+/// `parent` and its digest, `through`, chain and basis are `prev`'s; for
+/// `ForkFrom::Flush{durable, ..}`, its database is `parent` and its digest,
+/// `through` and chain are `durable`'s. `RootUnavailable` when there is no
+/// hook or the root cannot be fetched, `ForkParent` on a mismatch. Other
+/// bases pass; a basis never changes once its head exists.
+pub fn check_fork_parent(basis: &RootBasis, roots: Option<&dyn RootFetch>) -> LogResult<()> {
+    let RootBasis::Fork { parent, from, .. } = basis else {
+        return Ok(());
+    };
+    let digest = match from {
+        ForkFrom::Root(prev) => prev.root,
+        ForkFrom::Flush { durable, .. } => durable.root,
+    };
+    let fetched = roots
+        .and_then(|roots| roots.fetch_root(parent, &digest))
+        .ok_or(LogError::RootUnavailable)?;
+    let (through, chain) = from.at();
+    let same = fetched.db == *parent
+        && root_digest(&fetched.bytes) == digest
+        && fetched.through == through
+        && fetched.chain == chain
+        && match from {
+            ForkFrom::Root(prev) => fetched.basis == prev.basis,
+            ForkFrom::Flush { .. } => true,
+        };
+    if same {
+        Ok(())
+    } else {
+        Err(LogError::ForkParent)
+    }
+}
+
 /// The value of a database's head register (SPEC r4 §3.1).
 #[allow(clippy::large_enum_variant)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -2322,6 +2392,13 @@ pub enum LogError {
     /// re-root that folds nothing, leaves given on a park from `Hot`, or an
     /// empty basis claiming `through = 0` with another chain.
     InvalidBasis,
+    /// A fork's basis names a parent root that is not the one fetched
+    /// ([`check_fork_parent`]).
+    ForkParent,
+    /// A fork's parent root could not be fetched, or no [`RootFetch`] is
+    /// set: `adopt` of a fork child and `seal` from a fork child's `Cold`
+    /// head fail closed.
+    RootUnavailable,
     /// A [`ForkFrom::Flush`] continuity walk from the flushing segment to
     /// its prior root needs `links` segment links, past `max`
     /// ([`MAX_FORK_WALK`]); wire code `chain-too-long`. Fork from a root
@@ -2408,6 +2485,12 @@ pub enum Fresh {
 
 /// The log interface (`Log` in Logkeeper, `MemoryLog` as the reference).
 pub trait LogApi: Send + Sync {
+    /// Sets the hook that fetches a parent database's root by digest:
+    /// `adopt` with a `RootBasis::Fork` and `seal` from a `Cold` head whose
+    /// basis is a `Fork` check the parent root through it, and refuse with
+    /// `RootUnavailable` while it is unset.
+    fn set_root_fetch(&self, roots: std::sync::Arc<dyn RootFetch>);
+
     /// The head, by a strongly consistent read. `None` if never created.
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>>;
 

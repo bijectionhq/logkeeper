@@ -99,7 +99,7 @@ is no compatibility path.
 | --- | --- | --- |
 | `head(db)` | anyone in scope | A strongly consistent register read. `None` if never created. |
 | `create(db, root)` | anyone in scope | Create-only `Cold{root, through: 0, chain: EMPTY_CHAIN, basis: Empty, last_masking: 0}`. `Exists` otherwise. |
-| `adopt(db, root, through, chain, basis, last_masking, after)` | anyone in scope | Create-only `Cold{root, through, chain, basis, last_masking}` at version `after + 1` (the old `End`'s version for a pool move, `HeadVersion(0)` for a fork). Used for a pool move's successor (from the old `End`: its `end`, `chain` and `basis`) or a fork (`RootBasis::Fork{parent, from, cap}`, with `through = cap`). A basis that does not admit `through` and `chain` is refused (`InvalidBasis`, `InvalidFence`, `UnprovenLoss`). |
+| `adopt(db, root, through, chain, basis, last_masking, after)` | anyone in scope | Create-only `Cold{root, through, chain, basis, last_masking}` at version `after + 1` (the old `End`'s version for a pool move, `HeadVersion(0)` for a fork). Used for a pool move's successor (from the old `End`: its `end`, `chain` and `basis`) or a fork (`RootBasis::Fork{parent, from, cap}`, with `through = cap`). A basis that does not admit `through` and `chain` is refused (`InvalidBasis`, `InvalidFence`, `UnprovenLoss`). A `Fork` basis is also checked against the parent root fetched through the `RootFetch` hook (`set_root_fetch`): `ForkParent` if it is not the root the fork states, `RootUnavailable` if it cannot be fetched or no hook is set. |
 | `seal(db, expected, next)` | see `Next` | `Next::Hot{writer, checkpoint}`: `writer` must be the caller's key; `checkpoint` (from Hot only) is the sealed segment's newest flush root, checked before fencing and against `E` (`InvalidBasis`), carried by the new genesis's link (§1). `Next::Cold{root, through, chain, leaves, last_masking}`: from Hot, `through` must equal `E` (`TailBeyondRoot`/`RootBeyondTail` otherwise), `chain` the recovered chain at `E` (`ChainMismatch{chain}` otherwise) and `leaves` empty; from Cold (a re-root `R → R′`), `leaves` are the leaf digests of the records folded on top of `R`: `through = R.through + leaves.len()` (`StaleRoot` if not forward, `InvalidBasis` on a count mismatch) and `chain = chain_fold_leaves(R.chain, leaves)` (`ChainMismatch` otherwise). `Next::End{root, successor, lost, evidence, durable}`: terminal; a loss is declared of a Hot head only, and `lost` requires `LossEvidence` covering a lost quorum. `durable: Option<DurableRoot>` comes only with `lost` (`InvalidBasis`): the declarer's newest durable flush root of the segment, `DurableRoot{root: root_digest, through, chain, seal: BatchSeal, last_masking}`. It is checked before anything is fenced: `base ≤ through`, `seal.last = through`, `seal.chain = chain`, `seal.commit ≥ through`, the seal verifies under the segment's `segment_key`, `masking_base ≤ last_masking ≤ through`, and `root` is the root's reference bytes (`root_digest(root) = durable.root`); `InvalidBasis` otherwise. The declared `End` then records `end = through`, its `chain` and `last_masking`, and `root`; without `durable`, `end = base − 1` with the base chain. Acknowledged writes above the newest durable root are lost. The root object itself is RTDB's: Logkeeper checks its reference bytes' digest, not its content. A declared loss whose fence reaches a quorum lost nothing: it is refused with `NotLost` (wire code `not-lost`, "quorum reachable") and writes nothing; the segment is fenced, and the caller runs a normal seal or failover of the same database (no `D′`, no rebind, no loss). The seal fills in `basis` and `End.chain`. |
 | `append(segment, at, records)` | the segment's writer, after its own CAS | Returns `Appended{end, witnessed}` once a quorum holds the batch. Refusals: `Gap{accepted}` if `at` is not next; `Fenced`; `Expired`. |
 | `query(segment)` | anyone in scope | `Query{fenced, target, commit, last_masking}`, from all three members, preferring an all-unfenced quorum. |
@@ -172,6 +172,20 @@ is no compatibility path.
     and chain (proved by the writer's seal, not by the certificate). Every other checker requires a
     quorum, even for an empty segment. A quorum certificate never admits a
     loss.
+- **Forks fail early.** `LogApi::set_root_fetch(Arc<dyn RootFetch>)` sets
+  the hook that fetches a parent database's immutable root by digest
+  (`FetchedRoot{bytes, db, through, chain, basis}`, decoded by the
+  caller). `adopt` with a `RootBasis::Fork`, and `seal` from a `Cold` head
+  whose basis is a `Fork` (the child's first wake, re-root or end), check
+  the parent root through it (`check_fork_parent`): for
+  `ForkFrom::Root(prev)`, the fetched root's `db` is `parent` and its
+  digest, `through`, chain and basis are `prev`'s; for
+  `ForkFrom::Flush{durable, ..}`, its `db` is `parent` and its digest,
+  `through` and chain are `durable`'s. A mismatch is `ForkParent`; no hook,
+  or no root, is `RootUnavailable` (fail closed). After that the basis is
+  immutable, so static checks suffice. The hook is per `Log`, and per
+  handle in the reference log. `RootFetch`, `FetchedRoot` and `NoRoots`
+  live in `next::log`; journal-history re-exports them.
 - **Root bases.** Every root names a `RootBasis`; there is no absent
   case, so a head stripped of its basis fails every reader:
 
@@ -535,9 +549,8 @@ object holds: that is trusted at the writer's level, like the root bytes.
 - **A fork's parent root** is closed for proofs: the verifier fetches the
   immutable parent root through the caller's `RootFetch` and checks it
   against the fork, recursively up to `D_FORK` (§8). `adopt` and `seal`
-  still check a `Fork` basis statically (its `prev` basis, no leaves,
-  `cap`, `through = cap`, a `Flush`'s seal and walk), without
-  fetching.
+  fail early (§3): they fetch the parent root once, then the immutable
+  basis is checked statically.
 - **Identity renewal needs a restart.** A keeper signs fence replies with
   the TLS identity it loaded at start. It picks up a renewed certificate
   only on restart; once its certificate expires, its fence replies no

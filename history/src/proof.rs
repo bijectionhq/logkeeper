@@ -211,38 +211,9 @@ struct RootAt<'a> {
 /// is under (`D_fork`).
 pub const D_FORK: usize = 8;
 
-/// A parent database's immutable root, as the caller fetched it for
-/// [`InclusionProof::verify_with`]: the root object's bytes (which
-/// [`journal_contract::next::log::root_digest`] must map to the digest the
-/// fork names) and, decoded from them by the caller (roots are RTDB's
-/// format), the database the root object belongs to, the root's
-/// `through`, its chain there and its own basis.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FetchedRoot {
-    pub bytes: bytes::Bytes,
-    pub db: DbRef,
-    pub through: Lsn,
-    pub chain: Digest32,
-    pub basis: RootBasis,
-}
-
-/// Fetches a parent database's immutable root by digest: the hook the
-/// proof verifier uses for a record a fork child inherited. Roots are
-/// immutable objects, so the parent's current head is never needed.
-pub trait RootFetch {
-    /// The root of `parent` whose reference digests to `digest`, or `None`
-    /// when it cannot be fetched.
-    fn fetch_root(&self, parent: &DbRef, digest: &[u8; 32]) -> Option<FetchedRoot>;
-}
-
-/// Fetches nothing: a proof of an inherited record does not verify.
-pub struct NoRoots;
-
-impl RootFetch for NoRoots {
-    fn fetch_root(&self, _parent: &DbRef, _digest: &[u8; 32]) -> Option<FetchedRoot> {
-        None
-    }
-}
+/// The parent-root hook and what it returns live in the contract (`Log`
+/// checks forks through them too); re-exported here.
+pub use journal_contract::next::log::{FetchedRoot, NoRoots, RootFetch};
 
 /// A root's `through` and its chain there: what a proof's chain must reach.
 type Anchored = (Lsn, Digest32);

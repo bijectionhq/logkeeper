@@ -47,7 +47,7 @@ use futures::stream::FuturesUnordered;
 use journal_contract::BoxFuture;
 use journal_contract::next::log::{
     Appended, BatchSeal, CellId, DbRef, Digest32, EMPTY_CHAIN, Feed, FenceCertificate, Head,
-    HeadRecord, HeadVersion, IdentityVerifier, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn,
+    HeadRecord, HeadVersion, IdentityVerifier, KeeperId, RootFetch, KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn,
     Member, Next, Page, PoolId, Predecessor, QUORUM, Query, Record, RootBasis, SegmentGenesis,
     SegmentId, SegmentRef, Signature, TimeWitness, Versioned, chain_base, chain_step,
     drop_admitted, feed_via, root_digest,
@@ -299,6 +299,8 @@ struct Inner {
     /// The node's CA-bound identity: it signs node-attested floors
     /// ([`Log::seal_floor`]).
     identity: Mutex<Option<Arc<dyn identity::IdentitySigner>>>,
+    /// Fetches a fork's parent root ([`Log::set_root_fetch`]).
+    roots: Mutex<Option<Arc<dyn RootFetch>>>,
 }
 
 impl Drop for Inner {
@@ -421,6 +423,7 @@ impl Log {
                 ends: Mutex::default(),
                 verifier,
                 identity: Mutex::default(),
+                roots: Mutex::default(),
             }),
         })
     }
@@ -435,6 +438,19 @@ impl Log {
     /// certificate names the node role in this `{cell, pool}`).
     pub fn set_identity(&self, identity: Arc<dyn identity::IdentitySigner>) {
         *self.inner.identity.lock() = Some(identity);
+    }
+
+    /// Sets the hook that fetches a parent database's immutable root by
+    /// digest. `adopt` of a fork child and `seal` from a fork child's `Cold`
+    /// head check the parent root through it; while it is unset they
+    /// refuse with `RootUnavailable`.
+    pub fn set_root_fetch(&self, roots: Arc<dyn RootFetch>) {
+        *self.inner.roots.lock() = Some(roots);
+    }
+
+    fn check_fork_parent(&self, basis: &RootBasis) -> LogResult<()> {
+        let roots = self.inner.roots.lock().clone();
+        journal_contract::next::log::check_fork_parent(basis, roots.as_deref())
     }
 
     /// This node's key digest.
@@ -582,6 +598,11 @@ impl Log {
         // The receiver checks the basis: the old end's fence certificate,
         // a fork's parent root and leaves, or create's empty root.
         record.head.check_basis(self.verifier())?;
+        // Fail early: a fork child's parent root is fetched and checked
+        // before the child exists.
+        if let Head::Cold { basis, .. } = &record.head {
+            self.check_fork_parent(basis)?;
+        }
         if self.put_head(&record, Condition::Absent).await? {
             Ok(Versioned {
                 value: record.head,
@@ -696,6 +717,9 @@ impl Log {
                 // A cold head's basis must hold before anything continues
                 // from it: a stripped or orphan root is refused.
                 current.head.check_basis(self.verifier())?;
+                // A fork child's first move off `Cold` checks its parent
+                // root (fail closed without a hook).
+                self.check_fork_parent(basis)?;
                 (
                     *through,
                     *last_masking,
@@ -2175,6 +2199,10 @@ async fn beacons(writer: Arc<Writer>, config: LogConfig) {
 }
 
 impl LogApi for Log {
+    fn set_root_fetch(&self, roots: Arc<dyn RootFetch>) {
+        Log::set_root_fetch(self, roots);
+    }
+
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>> {
         Box::pin(Log::head(self, db))
     }

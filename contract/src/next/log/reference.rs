@@ -20,6 +20,7 @@ use super::{
     HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn, Member, Next,
     NodeId, Page, PoolId, Predecessor, Query, Record, RootBasis, SegmentGenesis, SegmentId,
     SegmentRef, SignedFenced, TimeWitness, Versioned, drop_admitted, root_digest,
+    RootFetch,
     identity::{TestIdentities, TestIdentity},
 };
 
@@ -89,6 +90,8 @@ pub struct MemoryLog {
     pool: PoolId,
     /// Segments this handle installed by its own winning CAS.
     owned: Arc<Mutex<HashSet<SegmentId>>>,
+    /// This handle's parent-root hook ([`LogApi::set_root_fetch`]).
+    roots: Arc<Mutex<Option<Arc<dyn RootFetch>>>>,
 }
 
 impl MemoryLog {
@@ -125,6 +128,7 @@ impl MemoryLog {
             cell,
             pool,
             owned: Arc::default(),
+            roots: Arc::default(),
         }
     }
 
@@ -200,7 +204,17 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+impl MemoryLog {
+    fn roots(&self) -> Option<Arc<dyn RootFetch>> {
+        self.roots.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
 impl LogApi for MemoryLog {
+    fn set_root_fetch(&self, roots: Arc<dyn RootFetch>) {
+        *self.roots.lock().unwrap_or_else(|p| p.into_inner()) = Some(roots);
+    }
+
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>> {
         Box::pin(async move {
             self.scoped(db)?;
@@ -240,6 +254,11 @@ impl LogApi for MemoryLog {
                 last_masking: last_masking.min(through),
             };
             value.check_basis(&*self.lock().identities.clone())?;
+            // Fail early: a fork child's parent root is fetched and checked
+            // before the child exists.
+            if let Head::Cold { basis, .. } = &value {
+                super::check_fork_parent(basis, self.roots().as_deref())?;
+            }
             let mut world = self.lock();
             if world.heads.contains_key(db) {
                 return Err(LogError::Exists);
@@ -297,6 +316,9 @@ impl LogApi for MemoryLog {
                         // A cold head's basis must hold before anything
                         // continues from it.
                         current.check_basis(&*world.identities.clone())?;
+                        // A fork child's first move off `Cold` checks its
+                        // parent root (fail closed without a hook).
+                        super::check_fork_parent(basis, self.roots().as_deref())?;
                         if matches!(&next, Next::End { lost: true, .. }) {
                             // A loss is declared of a segment only.
                             return Err(LogError::UnprovenLoss);

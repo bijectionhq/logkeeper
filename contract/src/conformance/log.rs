@@ -68,6 +68,30 @@ fn chain_of(segment: &SegmentRef, records: &[Record]) -> Digest32 {
     chain_fold(chain_base(segment.id), records)
 }
 
+/// Parent roots, as a caller's fetch hook: by database and digest.
+struct Roots(Vec<crate::next::log::FetchedRoot>);
+
+impl crate::next::log::RootFetch for Roots {
+    fn fetch_root(
+        &self,
+        parent: &DbRef,
+        digest: &[u8; 32],
+    ) -> Option<crate::next::log::FetchedRoot> {
+        self.0
+            .iter()
+            .find(|root| {
+                root.db == *parent && crate::next::log::root_digest(&root.bytes) == *digest
+            })
+            .or_else(|| {
+                // A root object of another database under the digest asked.
+                self.0
+                    .iter()
+                    .find(|root| crate::next::log::root_digest(&root.bytes) == *digest)
+            })
+            .cloned()
+    }
+}
+
 /// The fence certificate of a `Segment` basis.
 fn certificate_of(basis: &mut RootBasis) -> &mut crate::next::log::FenceCertificate {
     match basis {
@@ -911,6 +935,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
     // A fork child: its basis names the parent, the parent's newest root
     // (here a re-root of "keep" folding five records, through 5) and the
     // cap. A stripped basis (`Empty` above 0) is refused.
+    let d214 = harness.db(214);
     let leaves = vec![[8; 32]; 5];
     let parent_chain = chain_fold_leaves(EMPTY_CHAIN, &leaves);
     let parent_basis =
@@ -976,6 +1001,87 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         Err(LogError::InvalidBasis),
         "not the parent root's chain"
     );
+    // Fail early: the parent root is fetched and checked when the child is
+    // adopted. Without a hook, `adopt` fails closed.
+    let adopt_whole = |basis| {
+        log.adopt(
+            &d214,
+            Bytes::from_static(b"m"),
+            Lsn(5),
+            parent_chain,
+            basis,
+            Lsn(3),
+            HeadVersion(0),
+        )
+    };
+    assert_eq!(
+        adopt_whole(fork_at(5, Vec::new())).await,
+        Err(LogError::RootUnavailable),
+        "no root hook"
+    );
+    let parent_root = crate::next::log::FetchedRoot {
+        bytes: Bytes::from_static(b"keep@5"),
+        db: harness.db(212),
+        through: Lsn(5),
+        chain: parent_chain,
+        basis: parent_basis.clone(),
+    };
+    log.set_root_fetch(std::sync::Arc::new(Roots(vec![
+        parent_root.clone(),
+        // A parent root whose chain is not the one a fork below states.
+        crate::next::log::FetchedRoot {
+            bytes: Bytes::from_static(b"lie"),
+            chain: [1; 32],
+            ..parent_root.clone()
+        },
+        // The right root, but another database's object.
+        crate::next::log::FetchedRoot {
+            bytes: Bytes::from_static(b"elsewhere"),
+            db: harness.db(299),
+            ..parent_root.clone()
+        },
+    ])));
+    for (bytes, why) in [
+        (&b"lie"[..], "a stated parent chain the parent root does not have"),
+        (&b"elsewhere"[..], "a root of another database"),
+    ] {
+        let mut lying = fork_at(5, Vec::new());
+        if let RootBasis::Fork {
+            from: crate::next::log::ForkFrom::Root(prev),
+            ..
+        } = &mut lying
+        {
+            prev.root = crate::next::log::root_digest(bytes);
+        }
+        assert_eq!(adopt_whole(lying).await, Err(LogError::ForkParent), "{why}");
+    }
+    assert_eq!(log.head(&d214).await, Ok(None), "refused before it exists");
+    // A valid child adopts; a node without the hook fails closed on its
+    // wake, and the hooked node wakes it.
+    let d215 = harness.db(215);
+    let child = log
+        .adopt(
+            &d215,
+            Bytes::from_static(b"m"),
+            Lsn(5),
+            parent_chain,
+            fork_at(5, Vec::new()),
+            Lsn(3),
+            HeadVersion(0),
+        )
+        .await
+        .unwrap();
+    let wake = |writer| Next::Hot {
+        writer,
+        checkpoint: None,
+    };
+    assert_eq!(
+        harness.node(2).seal(&d215, child.version, wake(harness.key(2))).await,
+        Err(LogError::RootUnavailable),
+        "a wake without the hook"
+    );
+    let woke_child = log.seal(&d215, child.version, wake(harness.key(1))).await.unwrap();
+    assert!(matches!(woke_child.value, Head::Hot { .. }));
     let whole = log
         .adopt(
             &harness.db(214),
@@ -1393,6 +1499,14 @@ async fn flush_fork<H: LogHarness>(
         seal,
         last_masking: Lsn(0),
     };
+    // The parent's flush root, as the caller's hook fetches it.
+    log.set_root_fetch(std::sync::Arc::new(Roots(vec![crate::next::log::FetchedRoot {
+        bytes: Bytes::from_static(b"F"),
+        db: db.clone(),
+        through: at,
+        chain: seal.chain,
+        basis: RootBasis::Empty,
+    }])));
     log.adopt(
         &harness.db(n),
         Bytes::from_static(b"child"),
