@@ -1,6 +1,7 @@
 {
   "summary": "Keeper quorum outcomes, witnessed fence epochs and tenure, and committed End evidence.",
   "flags": [
+    "--edition=2024",
     "--no-external-by-default",
     "--verify-module",
     "production",
@@ -134,6 +135,23 @@
           "file": "src/stream/proposer/outcome.rs",
           "find": "        KReply::Busy | KReply::NotMember => Vote::Unavailable,",
           "replace": "        KReply::Busy | KReply::NotMember => Vote::Unauthorized,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/outcome.rs",
+          "function": "vote_refusal",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "expired-is-unavailable": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/outcome.rs",
+          "find": "        KReply::Gone | KReply::Expired => Vote::Missing,\n",
+          "replace": "        KReply::Gone => Vote::Missing,\n        KReply::Expired => Vote::Unavailable,\n"
         }
       ],
       "expect": [

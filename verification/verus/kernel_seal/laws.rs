@@ -4,12 +4,9 @@ use vstd::prelude::*;
 
 verus! {
 
-pub fn seal_requires_the_majorities_of_every_named_ensemble(ensembles: &[bool], index: usize)
-    requires index < ensembles@.len(),
-{
-    let quorate = promises_cover(ensembles);
+pub fn seal_requires_the_segment_promise_majority(quorate: bool) {
     let phase = phase_next(quorate, true);
-    assert(phase is Install ==> ensembles@[index as int]);
+    assert(phase is Install ==> quorate);
 }
 
 pub fn a_seal_does_not_install_without_a_fetched_history(quorate: bool) {

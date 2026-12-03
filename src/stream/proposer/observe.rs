@@ -3,21 +3,15 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-/// Acknowledged mode needs a reply majority in every discovered ensemble.
-/// Linearizable mode also needs a majority that published the pinned target.
+/// A segment needs a reply majority. Linearizable mode also needs a
+/// sampled target and confirmation that a majority published it.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (
-        known && named && (!linearizable || (sampled && published))
+        quorate && (!linearizable || (sampled && published))
     ),
 ))]
-pub(crate) fn result(
-    known: bool,
-    named: bool,
-    linearizable: bool,
-    sampled: bool,
-    published: bool,
-) -> bool {
-    known && named && (!linearizable || (sampled && published))
+pub(crate) fn result(quorate: bool, linearizable: bool, sampled: bool, published: bool) -> bool {
+    quorate && (!linearizable || (sampled && published))
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -46,16 +40,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_modes_wait_for_named_ensembles() {
-        assert!(!result(true, false, false, false, false));
-        assert!(!result(true, false, true, true, true));
-        assert!(result(true, true, false, false, false));
+    fn both_modes_wait_for_a_segment_majority() {
+        assert!(!result(false, false, false, false));
+        assert!(!result(false, true, true, true));
+        assert!(result(true, false, false, false));
     }
 
     #[test]
     fn linearizable_observation_waits_for_publication_at_its_target() {
-        assert!(!result(true, true, true, true, covers_target(7, 6)));
-        assert!(result(true, true, true, true, covers_target(7, 7)));
+        assert!(!result(true, true, true, covers_target(7, 6)));
+        assert!(result(true, true, true, covers_target(7, 7)));
     }
 }
 
@@ -350,7 +344,7 @@ mod machine {
             let confirmed = match self.mode {
                 ObserveMode::Acknowledged => {
                     let usable = |sample: &Sample| sample.view(&self.known, None).is_some();
-                    if result(self.quorate(usable), true, false, false, false) {
+                    if result(self.quorate(usable), false, false, false) {
                         self.samples()
                             .filter(|(_, sample)| usable(sample))
                             .max_by_key(|(_, sample)| (sample.cut, sample.floor))
@@ -365,7 +359,7 @@ mod machine {
                         sampled = self.sample_target();
                     }
                     let published = sampled.and_then(|target| self.published_sample(target));
-                    if result(quorate, true, true, sampled.is_some(), published.is_some()) {
+                    if result(quorate, true, sampled.is_some(), published.is_some()) {
                         published
                     } else {
                         None

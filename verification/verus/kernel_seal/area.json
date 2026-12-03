@@ -1,5 +1,5 @@
 {
-  "summary": "Require all named promise majorities, install a fetched history of maximal rank, and refuse only before Accept.",
+  "summary": "Require a segment Promise majority, install a fetched history of maximal rank, and refuse only before Accept.",
   "flags": [
     "--no-external-by-default",
     "--verify-module",
@@ -9,18 +9,18 @@
   ],
   "min_verified_functions": 0,
   "controls": {
-    "NS1-known-ensemble-only": {
+    "NS1-install-without-segment-majority": {
       "mutate": [
         {
           "file": "src/stream/proposer/seal.rs",
-          "find": "    while index < ensembles.len() {",
-          "replace": "    while index < ensembles.len() && index == 0 {"
+          "find": "    if !quorate {\n",
+          "replace": "    if !quorate && !fetched {\n"
         }
       ],
       "expect": [
         {
           "file": "src/stream/proposer/seal.rs",
-          "function": "promises_cover",
+          "function": "phase_next",
           "category": "postcondition not satisfied"
         }
       ],
@@ -107,23 +107,6 @@
           "file": "src/stream/proposer/seal.rs",
           "function": "append_seal",
           "category": "postcondition not satisfied"
-        }
-      ],
-      "min_verified_functions": 0
-    },
-    "nondecreasing-promise-scan": {
-      "mutate": [
-        {
-          "file": "src/stream/proposer/seal.rs",
-          "find": "        decreases ensembles@.len() - index,",
-          "replace": "        decreases index,"
-        }
-      ],
-      "expect": [
-        {
-          "file": "src/stream/proposer/seal.rs",
-          "function": "promises_cover",
-          "category": "decreases not satisfied at end of loop"
         }
       ],
       "min_verified_functions": 0

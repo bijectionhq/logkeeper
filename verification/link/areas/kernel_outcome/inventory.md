@@ -12,3 +12,4 @@
 | `verification/verus/kernel_outcome/laws.rs` | `fence_hint_retains_the_maximum_witness_and_its_tenure` | Corresponding production contracts | Verus law |
 | `verification/verus/kernel_outcome/laws.rs` | `fence_ensemble_is_at_the_start_of_the_span` | Corresponding production contracts | Verus law |
 | `verification/verus/kernel_outcome/laws.rs` | `busy_and_not_member_are_unavailable` | Corresponding production contracts | Verus law |
+| `verification/verus/kernel_outcome/laws.rs` | `expired_and_gone_are_missing` | Corresponding production contracts | Verus law |

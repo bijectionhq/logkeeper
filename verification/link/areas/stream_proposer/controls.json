@@ -25,8 +25,8 @@
     "name": "verus-observe-result",
     "theorem": "link_observe_result",
     "file": "src/stream/proposer/observe.rs",
-    "find": "        known && named && (!linearizable || (sampled && published))",
-    "replace": "        known && (!linearizable || (sampled && published))"
+    "find": "        quorate && (!linearizable || (sampled && published))",
+    "replace": "        !linearizable || (sampled && published)"
   },
   {
     "name": "lean-observe-result",

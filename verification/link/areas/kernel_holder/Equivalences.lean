@@ -8,42 +8,6 @@ open Logkeeper.Kernel
 
 set_option autoImplicit false
 
-/-- At the next position after a covered prefix, both voters of a move
-    must cover that position for `chosen` to advance past it. -/
-theorem link_holder_chosen {Payload : Type} (state : Holder.State Payload) (index : Nat)
-    (outgoing incoming : Ensemble) (before after : List Nat)
-    (position : index = state.inheritedCut + before.length)
-    (suffix : (List.range state.issued.length).drop state.inheritedCut = before ++ index :: after)
-    (covered : ∀ i ∈ before, Holder.covered state (Holder.voteLength state) i)
-    (voting : voters state.genesis state.issued index = [outgoing, incoming]) :
-    let voted := voteAt state index
-    entry_has_majorities (Outcome.majority outgoing voted) (Outcome.majority incoming voted) ↔
-      index < Holder.chosen state := by
-  dsimp only
-  rw [Holder.chosen, suffix, List.takeWhile_append_of_pos covered]
-  have exactCoverage : Holder.covered state (Holder.voteLength state) index = true ↔
-      entry_has_majorities (Outcome.majority outgoing (voteAt state index))
-        (Outcome.majority incoming (voteAt state index)) := by
-    have aligned : voteAt state index = (fun keeper => decide (index < Holder.voteLength state keeper)) := rfl
-    simp [Holder.covered, voting, Outcome.quorate, entry_has_majorities, aligned]
-  by_cases hasVote : Holder.covered state (Holder.voteLength state) index = true
-  · rw [← exactCoverage]
-    simp [hasVote]
-    omega
-  · rw [← exactCoverage]
-    simp [hasVote]
-    omega
-
-theorem link_holder_barrier_ready {Payload : Type} (state : Holder.State Payload)
-    (destination : Holder.Destination) :
-    let lane := state.lanes destination.member.keeper
-    barrier_ready (acknowledgedLearner lane) state.issued.length ∧ Holder.sendFloor state ≤ lane.floor ↔
-      Holder.barrierReady state destination = true := by
-  dsimp only
-  unfold Holder.barrierReady
-  cases vote : ((state.lanes destination.member.keeper).vote == some Outcome.Vote.ok) <;>
-    simp [barrier_ready, acknowledgedLearner, vote]
-
 /-- The append factors after the writer and argument checks, before any send.
     End is a separate arm with its own committed cut witness. -/
 theorem link_holder_refusal {Payload : Type} [DecidableEq Payload] [PayloadSize Payload]

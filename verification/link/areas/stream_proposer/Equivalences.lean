@@ -59,15 +59,15 @@ private theorem best_present {Item : Type} (less : Item → Item → Bool)
     cases restBest : Outcome.bestBy less rest <;> simp [Outcome.bestBy, restBest]
     split <;> rfl
 
-/-- Every named ensemble is sampled. The selected committed ensemble must
-    publish both the cut and floor of the confirming sample. -/
+/-- On one segment, the segment majority samples a view and confirms
+    publication at the pinned cut and floor. -/
 theorem link_observe_result (state : Observe.State) (caller : Option Ballot)
-    (target : Observe.Target) (known : Ensemble) (named : List Ensemble)
-    (groups : Observe.required state = known :: named)
+    (target : Observe.Target) (known : Ensemble)
+    (groups : Observe.required state = [known])
     (mode : state.mode = .linearizable caller) (phase : state.phase = .confirming target) :
     let voted := fun keeper => (Observe.samples state keeper).isSome
-    result (Outcome.majority known voted) (named.all (fun e => Outcome.majority e voted))
-      true true (!(confirmingCopies state target).isEmpty) ↔ (Observe.result state).isSome = true := by
+    result (Outcome.majority known voted) true true (!(confirmingCopies state target).isEmpty) ↔
+      (Observe.result state).isSome = true := by
   dsimp only
   simp only [Observe.result, mode, phase]
   let voted := fun keeper => (Observe.samples state keeper).isSome
@@ -75,33 +75,23 @@ theorem link_observe_result (state : Observe.State) (caller : Option Ballot)
     decide (previous.2.floor < next.2.floor) ||
       (previous.2.floor == next.2.floor && decide (previous.2.cut < next.2.cut))
   let copies := confirmingCopies state target
-  change result (Outcome.majority known voted) (named.all (fun e => Outcome.majority e voted))
-      true true (!copies.isEmpty) ↔
+  change result (Outcome.majority known voted) true true (!copies.isEmpty) ↔
     (if !Outcome.quorate (Observe.required state) voted then none else do
       let (keeper, sample) ← Outcome.bestBy compare copies
       some (keeper, Observe.view state.known caller sample)).isSome = true
   rw [groups]
-  have reflected : Outcome.quorate (known :: named) voted =
-      (Outcome.majority known voted && named.all fun e => Outcome.majority e voted) := by
+  have reflected : Outcome.quorate [known] voted = Outcome.majority known voted := by
     simp [Outcome.quorate]
   rw [reflected]
-  by_cases enough : Outcome.majority known voted = true ∧ named.all (fun e => Outcome.majority e voted) = true
-  · by_cases present : copies = []
-    · simp [result, enough.1, enough.2, present, Outcome.bestBy]
+  cases enough : Outcome.majority known voted with
+  | false => simp [result]
+  | true =>
+    by_cases present : copies = []
+    · simp [result, present, Outcome.bestBy]
     · have nonempty := best_present compare present
       cases chosen : Outcome.bestBy compare copies with
       | none => simp [chosen] at nonempty
-      | some observed => simp [result, enough.1, enough.2, present]
-  · have blocked : (Outcome.majority known voted && named.all (fun e => Outcome.majority e voted)) = false := by
-      cases both : (Outcome.majority known voted && named.all (fun e => Outcome.majority e voted)) with
-      | false => rfl
-      | true =>
-        exfalso
-        apply enough
-        simpa only [Bool.and_eq_true] using both
-    simp only [blocked, result, Bool.not_false, ite_true, Option.isSome_none, Bool.false_eq_true,
-      not_true_eq_false, false_or, true_and]
-    exact iff_false_intro (fun ready => enough ready.1)
+      | some observed => simp [result, present]
 
 /-- Each publication retry spends one ticket in the current work batch. -/
 theorem link_ticket_measure (remaining : Nat) (bounded : remaining < 2 ^ 32) :

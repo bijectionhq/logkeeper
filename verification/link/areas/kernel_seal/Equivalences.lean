@@ -8,12 +8,18 @@ open Logkeeper.Kernel
 
 set_option autoImplicit false
 
-/-- The election arm hands a seed to installation exactly when recovery has
-    a winner and the required promise majorities. -/
+/-- On one segment, the election arm needs a winner and the segment's
+    Promise majority before it hands a seed to installation. -/
 theorem link_seal_phase_next {Payload : Type} [DecidableEq Payload]
-    (state : Seal.State Payload) (recovering : state.phase = .recovering) :
-    phase_next (Seal.promiseMajorities state) (Seal.recover state).isSome = .Install ↔
+    (state : Seal.State Payload) (members : Ensemble)
+    (fixed : Seal.required state = [members]) (recovering : state.phase = .recovering) :
+    phase_next (Outcome.majority members (fun keeper => Seal.votes state keeper == some .ok))
+        (Seal.recover state).isSome = .Install ↔
       ∃ recovery, seededWitness recovery ∈ (Seal.phaseNext state .elect).2 := by
+  have quorum : Seal.promiseMajorities state =
+      Outcome.majority members (fun keeper => Seal.votes state keeper == some .ok) := by
+    simp [Seal.promiseMajorities, fixed, Outcome.quorate]
+  rw [← quorum]
   rw [Seal.phaseNext] <;> try exact recovering
   change phase_next (Seal.promiseMajorities state) (Seal.recover state).isSome = .Install ↔
     ∃ r, Seal.Effect.seeded r ∈ ((match Seal.recover state with

@@ -16,31 +16,6 @@ pub(crate) enum ElectionPhase {
     Install,
 }
 
-/// Each flag corresponds to a required ensemble, starting with the known one.
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out == (ensembles@.len() > 0 && forall|i: int|
-        0 <= i < ensembles@.len() ==> #[trigger] ensembles@[i]),
-))]
-pub(crate) fn promises_cover(ensembles: &[bool]) -> bool {
-    if ensembles.is_empty() {
-        return false;
-    }
-    let mut index = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant index <= ensembles@.len(),
-            ensembles@.len() > 0,
-            forall|i: int| 0 <= i < index ==> #[trigger] ensembles@[i],
-        decreases ensembles@.len() - index,
-    ))]
-    while index < ensembles.len() {
-        if !ensembles[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (
         if !quorate { ElectionPhase::Promise }
@@ -191,23 +166,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn election_must_cover_every_named_ensemble_before_installing() {
-        assert_eq!(
-            phase_next(promises_cover(&[]), true),
-            ElectionPhase::Promise
-        );
-        assert_eq!(
-            phase_next(promises_cover(&[true, false]), true),
-            ElectionPhase::Promise,
-        );
-        assert_eq!(
-            phase_next(promises_cover(&[true, true]), false),
-            ElectionPhase::Fetch
-        );
-        assert_eq!(
-            phase_next(promises_cover(&[true, true]), true),
-            ElectionPhase::Install
-        );
+    fn election_needs_its_segment_majority_before_installing() {
+        assert_eq!(phase_next(false, true), ElectionPhase::Promise);
+        assert_eq!(phase_next(true, false), ElectionPhase::Fetch);
+        assert_eq!(phase_next(true, true), ElectionPhase::Install);
         assert!(!may_report_refusal(true));
     }
 
@@ -243,8 +205,8 @@ mod machine {
     };
 
     use super::{
-        ElectionPhase, SealRoute, append_seal, may_report_refusal, phase_next, promises_cover,
-        seal_link, seal_route, winner_index,
+        ElectionPhase, SealRoute, append_seal, may_report_refusal, phase_next, seal_link,
+        seal_route, winner_index,
     };
 
     /// One segment as the shell knows it: its genesis (self-certifying by its
@@ -585,7 +547,7 @@ mod machine {
                 })
                 .collect();
             let winner = winner_index(&candidates).map(|index| candidates[index].1);
-            if phase_next(promises_cover(&[quorate]), winner.is_some()) == ElectionPhase::Install {
+            if phase_next(quorate, winner.is_some()) == ElectionPhase::Install {
                 let winner = winner.unwrap();
                 self.holder = self.adopt(winner);
                 if self.holder.is_some() {

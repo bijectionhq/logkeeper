@@ -48,4 +48,11 @@ pub fn busy_and_not_member_are_unavailable<P>() {
     assert(not_member is Unavailable);
 }
 
+pub fn expired_and_gone_are_missing<P>() {
+    let expired = vote_refusal(&KReply::<P>::Expired);
+    let gone = vote_refusal(&KReply::<P>::Gone);
+    assert(expired is Missing);
+    assert(gone is Missing);
+}
+
 }

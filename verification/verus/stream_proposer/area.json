@@ -1,17 +1,15 @@
 {
-  "summary": "Allocate fresh proposer tickets, rank histories at seal by (synced, tail, chain_tail), commit an ensemble change on both majorities, complete a seal over every named ensemble, and report Fenced only when no lane may hold the entry.",
+  "summary": "Allocate fresh proposer tickets, match their replies, and require a segment majority and the pinned publication frontier for linearizable Observe.",
   "flags": [
     "--no-external-by-default",
     "--verify-module",
     "production",
     "--verify-module",
-    "decision",
-    "--verify-module",
     "laws",
     "--verify-module",
     "observe"
   ],
-  "min_verified_functions": 20,
+  "min_verified_functions": 0,
   "controls": {
     "reuse-issued-ticket": {
       "mutate": [
@@ -28,7 +26,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 17
+      "min_verified_functions": 0
     },
     "match-other-ticket": {
       "mutate": [
@@ -45,104 +43,14 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 17
+      "min_verified_functions": 0
     },
-    "ignore-chain-tail": {
-      "defect": "Seal ranks by (synced, tail) and ignores links past an equal tail.",
-      "mutate": [
-        {
-          "file": "src/stream/writer/decision.rs",
-          "find": "    let later = right_tail > left_tail || (right_tail == left_tail && right_chain > left_chain);\n",
-          "replace": "    let later = right_tail > left_tail;\n"
-        }
-      ],
-      "expect": [
-        {
-          "file": "src/stream/writer/decision.rs",
-          "function": "outranks",
-          "category": "postcondition not satisfied"
-        }
-      ],
-      "min_verified_functions": 17
-    },
-    "unsynced-outranks-synced": {
-      "defect": "An unsynced keeper's longer tail outranks a synced history.",
-      "mutate": [
-        {
-          "file": "src/stream/writer/decision.rs",
-          "find": "        (Some(_), None) => false,\n    }\n}\n",
-          "replace": "        (Some(_), None) => later,\n    }\n}\n"
-        }
-      ],
-      "expect": [
-        {
-          "file": "src/stream/writer/decision.rs",
-          "function": "outranks",
-          "category": "postcondition not satisfied"
-        }
-      ],
-      "min_verified_functions": 17
-    },
-    "change-on-outgoing-majority": {
-      "defect": "A Reconfigure link commits on the outgoing ensemble's majority alone (Study 119 link-outgoing-only).",
-      "mutate": [
-        {
-          "file": "src/stream/writer/decision.rs",
-          "find": "    seal_quorum(old_a, old_b, old_c) && seal_quorum(new_a, new_b, new_c)\n",
-          "replace": "    seal_quorum(old_a, old_b, old_c)\n"
-        }
-      ],
-      "expect": [
-        {
-          "file": "src/stream/writer/decision.rs",
-          "function": "committed_across",
-          "category": "postcondition not satisfied"
-        }
-      ],
-      "min_verified_functions": 17
-    },
-    "seal-on-one-member": {
-      "defect": "A seal counts one promise of a named ensemble as its majority (Study 119 seal-chain-head-only).",
-      "mutate": [
-        {
-          "file": "src/stream/writer/decision.rs",
-          "find": "pub(crate) fn seal_quorum(a: bool, b: bool, c: bool) -> bool {\n    (a && b) || (a && c) || (b && c)\n",
-          "replace": "pub(crate) fn seal_quorum(a: bool, b: bool, c: bool) -> bool {\n    a || b || c\n"
-        }
-      ],
-      "expect": [
-        {
-          "file": "src/stream/writer/decision.rs",
-          "function": "seal_quorum",
-          "category": "postcondition not satisfied"
-        }
-      ],
-      "min_verified_functions": 17
-    },
-    "fenced-while-held": {
-      "defect": "An append is reported Fenced although an unanswered lane may hold it.",
-      "mutate": [
-        {
-          "file": "src/stream/writer/decision.rs",
-          "find": "    fences >= QUORUM && !held && !sending\n",
-          "replace": "    fences >= QUORUM && !sending\n"
-        }
-      ],
-      "expect": [
-        {
-          "file": "src/stream/writer/decision.rs",
-          "function": "reports_fenced",
-          "category": "postcondition not satisfied"
-        }
-      ],
-      "min_verified_functions": 17
-    },
-    "NB1-ignore-named-ensembles": {
+    "NB1-ignore-segment-majority": {
       "mutate": [
         {
           "file": "src/stream/proposer/observe.rs",
-          "find": "\n    known && named && (!linearizable || (sampled && published))\n",
-          "replace": "\n    known && (!linearizable || (sampled && published))\n"
+          "find": "\n    quorate && (!linearizable || (sampled && published))\n",
+          "replace": "\n    !linearizable || (sampled && published)\n"
         }
       ],
       "expect": [

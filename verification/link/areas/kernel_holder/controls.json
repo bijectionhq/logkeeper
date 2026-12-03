@@ -1,33 +1,5 @@
 [
   {
-    "name": "verus-holder-chosen",
-    "theorem": "link_holder_chosen",
-    "file": "src/stream/proposer/holder.rs",
-    "find": "ensures out == (outgoing && incoming)",
-    "replace": "ensures out == outgoing"
-  },
-  {
-    "name": "lean-holder-chosen",
-    "theorem": "link_holder_chosen",
-    "file": "verification/link/areas/kernel_holder/Projection.lean",
-    "find": "Bool := index < Holder.voteLength state keeper",
-    "replace": "Bool := index ≤ Holder.voteLength state keeper"
-  },
-  {
-    "name": "verus-holder-barrier-ready",
-    "theorem": "link_holder_barrier_ready",
-    "file": "src/stream/proposer/holder.rs",
-    "find": "ensures out == match accepted {\n        Some(len) => len >= prefix,",
-    "replace": "ensures out == match accepted {\n        Some(len) => len > prefix,"
-  },
-  {
-    "name": "lean-holder-barrier-ready",
-    "theorem": "link_holder_barrier_ready",
-    "file": "verification/link/areas/kernel_holder/Projection.lean",
-    "find": "some lane.acked else none",
-    "replace": "some (lane.acked + 1) else none"
-  },
-  {
     "name": "verus-holder-refusal",
     "theorem": "link_holder_refusal",
     "file": "src/stream/proposer/holder.rs",

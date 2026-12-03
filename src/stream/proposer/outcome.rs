@@ -145,6 +145,7 @@ impl Vote {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     (*reply is Busy || *reply is NotMember) ==> out is Unavailable,
+    (*reply is Expired || *reply is Gone) ==> out is Missing,
 ))]
 pub(crate) fn vote_refusal<P>(reply: &KReply<P>) -> Vote {
     match reply {

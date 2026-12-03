@@ -10,7 +10,8 @@ keeps its tenure, including when a later witness has the same epoch. The
 fence quorum is evaluated at the beginning of the operation's entry span.
 
 The harness includes the shipped `KReply` and verifies that `Vote::refusal`
-classifies both `Busy` and `NotMember` as `Unavailable`.
+classifies `Busy` and `NotMember` as `Unavailable`, and `Expired` and `Gone` as
+`Missing`.
 
 The mutation controls cover NO1, NO2, NO5 and NO6. NO4 also requires the
 `link_fenced_current` correspondence.

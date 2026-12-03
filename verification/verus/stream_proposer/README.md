@@ -1,17 +1,12 @@
-# Proposer tickets, decisions, and observation
+# Proposer tickets and segment observation
 
-This area mounts the production ticket allocator, the shared Writer decisions,
-and the Observe predicates. It verifies that tickets are fresh, that only the
-matching ticket receives a reply, and that observation retries consume a
-finite budget. A linearizable observation needs every named ensemble, a
-confirmed sample, and coverage of both the committed cut and the retained
-floor.
-
-The shared Writer rules cover history rank, the outgoing and incoming
-majorities at a reconfiguration, and the absence of possible acceptance when
-reporting `Fenced`. The `kernel_seal`, `kernel_holder`, and `kernel_outcome`
-areas cover the corresponding kernel decisions.
+This area verifies the production ticket allocator, reply matcher, and Observe
+predicates. Each issued ticket is fresh, and a reply goes to its matching
+ticket. Either observation mode needs a segment majority. Linearizable Observe
+also needs a confirming sample whose published frontier covers the pinned cut
+and retained floor. Each retry spends a ticket from a finite budget.
 
 The controls edit shipped Rust and require a Verus diagnostic at the affected
-law or function. `NB1-ignore-named-ensembles` removes the Observe requirement
-for a majority in each named ensemble.
+function. NB1 removes the segment majority requirement from Observe. Seal rank
+and fence classification are verified in the kernel_seal and kernel_outcome
+areas.

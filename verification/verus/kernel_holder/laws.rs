@@ -1,4 +1,8 @@
 use crate::production::*;
+use journal_history::{
+    Lsn, StreamId,
+    kernel::{Ballot, Ensemble, Prev, Scope},
+};
 use vstd::prelude::*;
 
 verus! {
@@ -24,37 +28,14 @@ pub fn chosen_is_monotone(before: &[bool], after: &[bool])
     }
 }
 
-pub fn a_move_link_needs_both_majorities(outgoing: bool, incoming: bool) {
-    let chosen = entry_has_majorities(outgoing, incoming);
-    assert(chosen ==> outgoing && incoming);
-}
-
 pub fn ok_requires_choice_and_publication(end: u64, chosen: u64, published: u64) {
     let ok = ticket_ready(end, chosen, published);
     assert(ok ==> chosen >= end && published >= end);
 }
 
-pub fn a_joiner_must_cover_the_whole_prefix(accepted: Option<u64>, next: u64) {
-    let ready = barrier_ready(accepted, next);
-    assert(ready ==> (accepted matches Some(len) && len >= next));
-}
-
-pub fn a_move_carries_every_dispatched_trim(floor: u64, dispatched: u64, received: u64) {
-    let required = move_floor(floor, dispatched);
-    assert(required >= floor && required >= dispatched);
-    assert(received >= required ==> received >= floor && received >= dispatched);
-}
-
 pub fn withheld_entries_are_never_sent(issued: u64, first: u64) {
     let limit = send_limit(issued, Some(first));
     assert(limit <= first && limit <= issued);
-}
-
-pub fn other_lanes_wait_for_the_learners_link(issued: u64, index: u64, accepted: Option<u64>)
-    requires index <= issued, !(accepted matches Some(end) && end > index),
-{
-    let limit = learner_first_limit(issued, index, false, accepted);
-    assert(limit == index);
 }
 
 pub fn refused_submission_cannot_send(
@@ -74,19 +55,39 @@ pub fn end_needs_a_writer_at_the_exact_record_head(
     assert(issues ==> !custody && expected == head && !pending && !ended);
 }
 
-pub fn a_move_promises_only_after_join_and_never_on_abort(joined: bool, member: bool, aborted: bool) {
-    let promise = promise_learner(joined, member, aborted);
-    assert(promise ==> joined && !member && !aborted);
-}
-
-pub fn custody_admits_only_start_move(request: HolderRequest) {
+pub fn custody_only_extends_or_releases(request: HolderRequest) {
     let admitted = admits_request(true, request);
-    assert(admitted <==> request is StartMove);
+    assert(admitted <==> (request is StartExtend || request is Release));
 }
 
-/// A choice/publication target, or the learner target once the move is
-/// holding, belongs to one operation. Later requests do not extend it.
-/// A phase change may reset the entry and ticket counts for the next phase.
+pub fn holder_switches_only_after_extend_publication(extend_index: u64, published: u64) {
+    let switches = extend_switches(extend_index, published);
+    assert(switches ==> extend_index < published);
+}
+
+pub fn extend_requires_successor_promises(majority: bool, terminal: bool, closed: bool) {
+    let issues = extend_may_issue(majority, terminal, closed);
+    assert(issues ==> majority && !terminal && !closed);
+}
+
+pub fn only_seal_can_follow_a_terminal_link(terminal: bool, seal: bool) {
+    let issues = may_follow_terminal(terminal, seal);
+    assert(issues && terminal ==> seal);
+}
+
+pub fn extend_binds_the_frozen_predecessor(
+    log: StreamId, stream: StreamId, base: Lsn, ballot: Ballot,
+    ensemble: Ensemble, writer_scope: Scope,
+) -> (prev: Prev)
+    ensures prev == (Prev {
+        log, stream, base, epoch_floor: ballot.epoch, ensemble, writer_scope,
+    }),
+{
+    extend_predecessor(log, stream, base, ballot, ensemble, writer_scope)
+}
+
+/// The choice or publication frontier targets one operation. Later requests
+/// do not extend it. A phase change may reset the entry and ticket counts.
 pub fn holder_operation_progress_decreases(
     target: u64,
     before: (u8, u64, usize),

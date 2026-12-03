@@ -1,6 +1,7 @@
 {
-  "summary": "Holder prefix choice, publication, joiner admission, no-send refusals and withholding.",
+  "summary": "Segment prefix choice, publication, withholding, no-send refusals, Custody admission and Extend.",
   "flags": [
+    "--edition=2024",
     "--no-external-by-default",
     "--verify-module",
     "production",
@@ -26,23 +27,6 @@
       ],
       "min_verified_functions": 0
     },
-    "NH2-short-learner-prefix": {
-      "mutate": [
-        {
-          "file": "src/stream/proposer/holder.rs",
-          "find": "        Some(len) => entries_remaining(prefix, len) == 0,",
-          "replace": "        Some(len) => entries_remaining(prefix.saturating_sub(1), len) == 0,"
-        }
-      ],
-      "expect": [
-        {
-          "file": "src/stream/proposer/holder.rs",
-          "function": "barrier_ready",
-          "category": "postcondition not satisfied"
-        }
-      ],
-      "min_verified_functions": 0
-    },
     "NH4-send-withheld-suffix": {
       "mutate": [
         {
@@ -55,23 +39,6 @@
         {
           "file": "src/stream/proposer/holder.rs",
           "function": "send_limit",
-          "category": "postcondition not satisfied"
-        }
-      ],
-      "min_verified_functions": 0
-    },
-    "move-releases-link-before-learner-receipt": {
-      "mutate": [
-        {
-          "file": "src/stream/proposer/holder.rs",
-          "find": "    if destination || matches!(accepted, Some(end) if end > index) {",
-          "replace": "    if destination || matches!(accepted, Some(end) if end >= index) {"
-        }
-      ],
-      "expect": [
-        {
-          "file": "src/stream/proposer/holder.rs",
-          "function": "learner_first_limit",
           "category": "postcondition not satisfied"
         }
       ],
@@ -111,40 +78,6 @@
       ],
       "min_verified_functions": 0
     },
-    "NH3-promise-on-abort": {
-      "mutate": [
-        {
-          "file": "src/stream/proposer/holder.rs",
-          "find": "    joined && !existing_member && !aborted\n",
-          "replace": "    joined && !existing_member\n"
-        }
-      ],
-      "expect": [
-        {
-          "file": "src/stream/proposer/holder.rs",
-          "function": "promise_learner",
-          "category": "postcondition not satisfied"
-        }
-      ],
-      "min_verified_functions": 0
-    },
-    "move-promises-to-member": {
-      "mutate": [
-        {
-          "file": "src/stream/proposer/holder.rs",
-          "find": "    joined && !existing_member && !aborted\n",
-          "replace": "    joined && !aborted\n"
-        }
-      ],
-      "expect": [
-        {
-          "file": "src/stream/proposer/holder.rs",
-          "function": "promise_learner",
-          "category": "postcondition not satisfied"
-        }
-      ],
-      "min_verified_functions": 0
-    },
     "end-ignores-record-head": {
       "mutate": [
         {
@@ -166,8 +99,8 @@
       "mutate": [
         {
           "file": "src/stream/proposer/holder.rs",
-          "find": "    !custody || matches!(request, HolderRequest::StartMove)\n",
-          "replace": "    !custody || matches!(request, HolderRequest::StartMove | HolderRequest::Submit)\n"
+          "find": "    !custody || matches!(request, HolderRequest::StartExtend | HolderRequest::Release)\n",
+          "replace": "    !custody || matches!(request, HolderRequest::StartExtend | HolderRequest::Release | HolderRequest::Submit)\n"
         }
       ],
       "expect": [
@@ -208,6 +141,74 @@
         {
           "file": "src/stream/proposer/holder.rs",
           "function": "entries_remaining",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "extend-switches-before-publication": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "    extend_index < published\n",
+          "replace": "    extend_index <= published\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "extend_switches",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "extend-issues-without-successor-majority": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "    successor_promised && !terminal_issued && !closed\n",
+          "replace": "    !terminal_issued && !closed\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "extend_may_issue",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "extend-binds-wrong-predecessor-epoch": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "        epoch_floor: ballot.epoch,\n",
+          "replace": "        epoch_floor: 0,\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "extend_predecessor",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 0
+    },
+    "extend-allows-non-seal-suffix": {
+      "mutate": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "find": "    !terminal_issued || seal\n",
+          "replace": "    true\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/proposer/holder.rs",
+          "function": "may_follow_terminal",
           "category": "postcondition not satisfied"
         }
       ],

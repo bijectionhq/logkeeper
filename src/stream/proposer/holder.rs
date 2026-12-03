@@ -1,9 +1,14 @@
 //! Issuing, choosing, and publishing entries under one sealed ballot.
 
+use journal_history::{
+    Lsn, StreamId,
+    kernel::{Ballot, Ensemble, Prev, Scope},
+};
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-/// Each flag records that every ensemble governing that entry has accepted it.
+/// Each flag records that the segment's majority has accepted that entry.
 /// A later vote cannot advance the frontier past a missing entry.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out <= votes@.len(),
@@ -26,7 +31,7 @@ pub(crate) fn chosen(votes: &[bool]) -> usize {
     through
 }
 
-/// Entries still needed for a fixed choice, publication, or learner target.
+/// Entries still needed for a fixed choice or publication target.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     out as int == if frontier < target { target as int - frontier as int } else { 0 },
 ))]
@@ -154,6 +159,34 @@ pub(crate) fn extend_switches(extend_index: u64, published: u64) -> bool {
     extend_index < published
 }
 
+/// H3: once this segment issues a terminal link, only a Seal may follow.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (!terminal_issued || seal)))]
+pub(crate) fn may_follow_terminal(terminal_issued: bool, seal: bool) -> bool {
+    !terminal_issued || seal
+}
+
+/// Bind the successor to the frozen predecessor under this ballot (H4).
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (Prev {
+    log, stream, base, epoch_floor: ballot.epoch, ensemble, writer_scope,
+})))]
+pub(crate) fn extend_predecessor(
+    log: StreamId,
+    stream: StreamId,
+    base: Lsn,
+    ballot: Ballot,
+    ensemble: Ensemble,
+    writer_scope: Scope,
+) -> Prev {
+    Prev {
+        log,
+        stream,
+        base,
+        epoch_floor: ballot.epoch,
+        ensemble,
+        writer_scope,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,8 +211,7 @@ mod machine {
     use journal_history::{
         KeeperId, Lsn, StreamId,
         kernel::{
-            Ballot, Ensemble, Entry, Genesis, Link, LinkKind, NodeId, Prev, Tenure,
-            authority::Prefix,
+            Ballot, Ensemble, Entry, Genesis, Link, LinkKind, NodeId, Tenure, authority::Prefix,
         },
     };
 
@@ -193,7 +225,8 @@ mod machine {
 
     use super::{
         HolderRequest, SubmitDecision, admits_request, chosen, end_may_issue, extend_may_issue,
-        extend_switches, refusal, send_limit, submit_may_send, ticket_ready,
+        extend_predecessor, extend_switches, may_follow_terminal, refusal, send_limit,
+        submit_may_send, ticket_ready,
     };
 
     pub(crate) type Ticket = u64;
@@ -654,6 +687,12 @@ mod machine {
         }
 
         fn issue(&mut self, entry: KernelEntry<P>) -> bool {
+            if !may_follow_terminal(
+                self.prefix.terminal.is_some(),
+                matches!(&entry, Entry::Link(Link { kind: LinkKind::Seal { .. }, .. })),
+            ) {
+                return false;
+            }
             let index = self.len();
             match &entry {
                 Entry::Record(_) if self.prefix.push_record() => self.records.push(index),
@@ -976,14 +1015,14 @@ mod machine {
             // The config in force at the `Extend` (genesis config folded with
             // its `Config` links), never the caller's.
             next.config = self.prefix.config().clone();
-            next.prev = Some(Prev {
-                log: self.genesis.log_id(),
-                stream: self.id,
-                base: at,
-                epoch_floor: self.ballot.epoch,
-                ensemble: self.genesis.members.clone(),
-                writer_scope: self.genesis.writer_scope.clone(),
-            });
+            next.prev = Some(extend_predecessor(
+                self.genesis.log_id(),
+                self.id,
+                at,
+                self.ballot,
+                self.genesis.members.clone(),
+                self.genesis.writer_scope.clone(),
+            ));
             let link = Link {
                 epoch: self.ballot.epoch,
                 at,
