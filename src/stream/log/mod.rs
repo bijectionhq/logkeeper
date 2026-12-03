@@ -548,7 +548,8 @@ impl Log {
     /// Creates `head = Cold{root, through, chain, basis, last_masking}`
     /// create-only: a pool move's successor rebuilt from the old pool's
     /// `End{root, end, chain, basis}`, or a fork's `ForkRoot` (which carries
-    /// the `ForkBasis` and its cap) on a `RootBasis::Fork`. The basis must
+    /// the `ForkBasis` and its cap) on a `RootBasis::Fork{parent, prev, cap}`
+    /// with `through = cap`. The basis must
     /// admit `through` and `chain` (`Head::check_basis`).
     /// The head is written at `after + 1` (the old `End`'s version for a pool
     /// move, `HeadVersion(0)` for a fork).
@@ -640,7 +641,7 @@ impl Log {
             // root the End records. Checked before anything is fenced.
             if let Some(durable) = durable {
                 let named = match &current.head {
-                    Head::Hot { genesis, .. } => durable.verifies(genesis),
+                    Head::Hot { genesis, .. } => durable.check(genesis).is_ok(),
                     _ => false,
                 };
                 if !*lost || !named || !root.as_deref().is_some_and(|r| durable.names(r)) {

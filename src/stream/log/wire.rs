@@ -18,10 +18,11 @@ use super::keeper::{
 /// Most records one message may carry.
 pub const MAX_RECORDS: u32 = 65_536;
 
-/// The first byte of every segment wire body and WAL event: 0xFA for the
+/// The first byte of every segment wire body and WAL event: 0xFB for the
+/// fork-cap format (a `RootBasis::Fork` carries its `cap`). 0xFA (the
 /// durable-loss format (a `RootBasis::Lost`, in a genesis's
 /// `Predecessor::Root` or a floor, carries the lost segment's genesis and
-/// its optional `DurableRoot`). 0xF9 (the floor-seal format: `Floor`
+/// its optional `DurableRoot`), 0xF9 (the floor-seal format: `Floor`
 /// carries a [`FloorSeal`] from a successor's writer or an in-scope node,
 /// and `Trimmed` the [`FloorSeal`] kept), 0xF8 (the linked-base format: a genesis's `Predecessor::Segment` names
 /// the old segment's `base`), 0xF7 (the identity-fence format: a fence
@@ -34,7 +35,7 @@ pub const MAX_RECORDS: u32 = 65_536;
 /// (phase 4: the `Punctured` refusal, epoch-labelled and sealed `Accepted`
 /// events, `Trimmed` with its chain), 0xF2 (phase 2) and phase 1 bodies
 /// (which began with their tag) are refused.
-pub const VERSION: u8 = 0xFA;
+pub const VERSION: u8 = 0xFB;
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;

@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use journal_contract::next::log::{
-    BatchSeal, CellId, DbId, DbRef, Digest32, EMPTY_CHAIN, FenceCertificate, Head, KeeperId,
+    BatchSeal, CellId, DbId, DbRef, Digest32, EMPTY_CHAIN, FenceCertificate, ForkFrom, Head, KeeperId,
     LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Record, RootBasis, SegmentGenesis,
     SegmentId, SegmentRef, Signature, SignedFenced, chain_base, chain_fold, root_digest,
     identity::TestIdentities,
@@ -797,19 +797,21 @@ fn an_inherited_record_verifies_through_the_fetched_parent_root() {
     };
     let parent_root = FetchedRoot {
         bytes: Bytes::from_static(b"parent-root"),
+        db: db(),
         through: Lsn(5),
         chain: s2.chain(5),
         basis: s2.sealed(),
     };
     let fork = |chain: Digest32| RootBasis::Fork {
         parent: db(),
-        prev: Box::new(RootPrev {
+        from: ForkFrom::Root(Box::new(RootPrev {
             root: root_digest(b"parent-root"),
             through: Lsn(5),
             chain,
             basis: s2.sealed(),
             leaves: Vec::new(),
-        }),
+        })),
+        cap: Lsn(5),
     };
     let head = |basis| Head::Cold {
         root: Bytes::from_static(b"child-root"),
@@ -850,6 +852,7 @@ fn an_inherited_record_verifies_through_the_fetched_parent_root() {
             root_digest(b"parent-root"),
             FetchedRoot {
                 bytes: Bytes::from_static(b"another-root"),
+                db: db(),
                 ..parent_root.clone()
             },
         )]
@@ -869,6 +872,7 @@ fn an_inherited_record_verifies_through_the_fetched_parent_root() {
                 root_digest(&bytes),
                 FetchedRoot {
                     bytes: bytes.clone(),
+                    db: db(),
                     through: Lsn(5),
                     chain: s2.chain(5),
                     basis: basis.clone(),
@@ -876,13 +880,14 @@ fn an_inherited_record_verifies_through_the_fetched_parent_root() {
             );
             basis = RootBasis::Fork {
                 parent: db(),
-                prev: Box::new(RootPrev {
+                from: ForkFrom::Root(Box::new(RootPrev {
                     root: root_digest(&bytes),
                     through: Lsn(5),
                     chain: s2.chain(5),
                     basis,
                     leaves: Vec::new(),
-                }),
+                })),
+                cap: Lsn(5),
             };
         }
         (basis, Roots(map))
@@ -893,5 +898,195 @@ fn an_inherited_record_verifies_through_the_fetched_parent_root() {
     assert_eq!(
         proof.verify_with(&child, &head(deeper), ids(), &roots),
         Err(ProofError::ForkParent)
+    );
+}
+
+/// A fork cut below the parent's newest root: the child's `through` is its
+/// cap, an inherited record at or below the cap verifies by its chain to
+/// the fetched parent root, and one above the cap is refused.
+#[test]
+fn an_inherited_record_above_the_cap_is_refused() {
+    use journal_contract::next::log::RootPrev;
+    let (_, s2) = failover();
+    let child = DbRef {
+        db: DbId(8),
+        ..db()
+    };
+    let parent_root = FetchedRoot {
+        bytes: Bytes::from_static(b"parent-root"),
+        db: db(),
+        through: Lsn(5),
+        chain: s2.chain(5),
+        basis: s2.sealed(),
+    };
+    let roots = Roots([(root_digest(b"parent-root"), parent_root)].into());
+    let head = Head::Cold {
+        root: Bytes::from_static(b"child-root"),
+        through: Lsn(4),
+        chain: s2.chain(4),
+        basis: RootBasis::Fork {
+            parent: db(),
+            from: ForkFrom::Root(Box::new(RootPrev {
+                root: root_digest(b"parent-root"),
+                through: Lsn(5),
+                chain: s2.chain(5),
+                basis: s2.sealed(),
+                leaves: Vec::new(),
+            })),
+            cap: Lsn(4),
+        },
+        last_masking: Lsn(0),
+    };
+    assert_eq!(head.check_basis(ids()), Ok(()));
+    // At the cap: its chain reaches the parent root at 5.
+    let mut proof = s2.proof(4, 4, vec![], Anchor::Root);
+    proof.steps.extend(s2.rest(4));
+    assert!(proof.verify_with(&child, &head, ids(), &roots).is_ok());
+    // Stopping at the child's cap does not reach the parent root.
+    let short = s2.proof(4, 4, vec![], Anchor::Root);
+    assert_eq!(
+        short.verify_with(&child, &head, ids(), &roots),
+        Err(ProofError::Chain)
+    );
+    // Above the cap: not inherited.
+    let above = s2.proof(5, 5, vec![], Anchor::Root);
+    assert_eq!(
+        above.verify_with(&child, &head, ids(), &roots),
+        Err(ProofError::BeyondEnd)
+    );
+}
+
+/// A fork from an awake parent's fresh flush root `F` (`ForkFrom::Flush`):
+/// S1 (from the parent's last checked root) failed over to S2, which
+/// flushed `F` at 5. The fork at cap 4 is accepted, inherited records at or
+/// below the cap verify through `F`'s chain, and forged entries are
+/// refused: another key's seal, a segment not continuous with the prior
+/// root, a cap above `F`, another database's segment, and a fetched root
+/// of another database.
+#[test]
+fn a_fork_from_an_awake_parents_flush_root() {
+    use journal_contract::next::log::{DurableRoot, LogError, RootPrev};
+    let (s1, mut s2) = failover();
+    s2.records.push(rec(b"f"));
+    let child = DbRef {
+        db: DbId(8),
+        ..db()
+    };
+    let durable = DurableRoot {
+        root: root_digest(b"F"),
+        through: Lsn(5),
+        chain: s2.chain(5),
+        seal: s2.seal(5),
+        last_masking: Lsn(2),
+    };
+    let prior = RootPrev {
+        root: root_digest(b"root"),
+        through: Lsn(0),
+        chain: EMPTY_CHAIN,
+        basis: RootBasis::Empty,
+        leaves: Vec::new(),
+    };
+    let flush = |durable: DurableRoot, segment: &Seg, walk: Vec<SegmentGenesis>, cap: u64| Head::Cold {
+        root: Bytes::from_static(b"child-root"),
+        through: Lsn(cap),
+        chain: s2.chain(cap),
+        basis: RootBasis::Fork {
+            parent: db(),
+            from: ForkFrom::Flush {
+                durable,
+                segment: Box::new(segment.genesis.clone()),
+                walk,
+                prior: Box::new(prior.clone()),
+            },
+            cap: Lsn(cap),
+        },
+        last_masking: Lsn(0),
+    };
+    let head = flush(durable, &s2, vec![s1.genesis.clone()], 4);
+    assert_eq!(head.check_basis(ids()), Ok(()));
+    // At the cap, in S2, and in S1 across into S2: both reach F's chain.
+    let mut proof = s2.proof(4, 4, vec![], Anchor::Root);
+    proof.steps.extend(leaf_steps(&s2.records[1..2]));
+    assert!(proof.verify(&child, &head, ids()).is_ok());
+    let mut across = s1.proof(2, 3, vec![], Anchor::Root);
+    across
+        .steps
+        .push(Step::Genesis(Box::new(s2.genesis.clone())));
+    across.steps.extend(leaf_steps(&s2.records[..2]));
+    assert!(across.verify(&child, &head, ids()).is_ok());
+    // Above the cap: not inherited.
+    let mut above = s2.proof(5, 5, vec![], Anchor::Root);
+    above.steps.clear();
+    assert_eq!(above.verify(&child, &head, ids()), Err(ProofError::BeyondEnd));
+    // A fetched F must be the parent's, with F's digest.
+    let fetched = |db: DbRef| {
+        Roots(
+            [(
+                root_digest(b"F"),
+                FetchedRoot {
+                    bytes: Bytes::from_static(b"F"),
+                    db,
+                    through: Lsn(5),
+                    chain: s2.chain(5),
+                    basis: RootBasis::Empty,
+                },
+            )]
+            .into(),
+        )
+    };
+    assert!(proof.verify_with(&child, &head, ids(), &fetched(db())).is_ok());
+    let elsewhere = DbRef {
+        db: DbId(77),
+        ..db()
+    };
+    assert_eq!(
+        proof.verify_with(&child, &head, ids(), &fetched(elsewhere.clone())),
+        Err(ProofError::ForkParent)
+    );
+    // Forged entries.
+    let refused = |head: Head| head.check_basis(ids());
+    let stranger = DurableRoot {
+        seal: s2.seal_with(&Signer::from_seed(&[99; 32]), 5),
+        ..durable
+    };
+    assert_eq!(
+        refused(flush(stranger, &s2, vec![s1.genesis.clone()], 4)),
+        Err(LogError::InvalidBasis),
+        "a seal from another key"
+    );
+    assert_eq!(
+        refused(flush(durable, &s2, vec![], 4)),
+        Err(LogError::InvalidBasis),
+        "a segment not continuous with the prior root"
+    );
+    let mut orphan = Seg::new(9, 4, root_pred(3, s1.chain(3), s1.basis_at(3)));
+    orphan.records = s2.records.clone();
+    let orphan_durable = DurableRoot {
+        chain: orphan.chain(5),
+        seal: orphan.seal(5),
+        ..durable
+    };
+    assert_eq!(
+        refused(flush(orphan_durable, &orphan, vec![], 4)),
+        Err(LogError::InvalidBasis),
+        "continuous with another root than the prior"
+    );
+    assert_eq!(
+        refused(flush(durable, &s2, vec![s1.genesis.clone()], 6)),
+        Err(LogError::InvalidBasis),
+        "cap > through"
+    );
+    let mut foreign = Seg::new(2, 4, s1.ended());
+    foreign.genesis.db = elsewhere;
+    foreign.records = s2.records.clone();
+    let foreign_durable = DurableRoot {
+        chain: foreign.chain(5),
+        seal: foreign.seal(5),
+        ..durable
+    };
+    assert_eq!(
+        refused(flush(foreign_durable, &foreign, vec![s1.genesis.clone()], 4)),
+        Err(LogError::InvalidBasis),
+        "a segment of another database"
     );
 }

@@ -55,6 +55,7 @@ pub async fn run<H: LogHarness>(harness: &H) {
     fresh_genesis_and_reseal_through_the_api(harness).await;
     drop_segment_is_guarded(harness).await;
     a_feed_walks_down_to_the_history(harness).await;
+    a_fork_from_a_flush_walks_at_most_16_links(harness).await;
 }
 
 fn record(bytes: &'static [u8]) -> Record {
@@ -888,10 +889,14 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         dropped.value,
         Head::End { root: Some(ref r), chain: EMPTY_CHAIN, .. } if r.as_ref() == b"keep"
     ));
-    // A fork child: its basis names the parent and a parent root with the
-    // leaves up to the cut. A stripped basis (`Empty` above 0) is refused.
+    // A fork child: its basis names the parent, the parent's newest root
+    // (here a re-root of "keep" folding five records, through 5) and the
+    // cap. A stripped basis (`Empty` above 0) is refused.
     let leaves = vec![[8; 32]; 5];
-    let fork_chain = chain_fold_leaves(EMPTY_CHAIN, &leaves);
+    let parent_chain = chain_fold_leaves(EMPTY_CHAIN, &leaves);
+    let parent_basis =
+        RootBasis::reroot(b"keep", Lsn(0), EMPTY_CHAIN, RootBasis::Empty, leaves.clone());
+    let fork_chain = chain_fold_leaves(EMPTY_CHAIN, &leaves[..3]);
     assert_eq!(
         log.adopt(
             &harness.db(213),
@@ -905,36 +910,73 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         Err(LogError::InvalidBasis),
         "a stripped basis"
     );
-    let fork = RootBasis::Fork {
+    let fork_at = |cap: u64, leaves: Vec<Digest32>| RootBasis::Fork {
         parent: harness.db(212),
-        prev: Box::new(crate::next::log::RootPrev {
-            root: crate::next::log::root_digest(b"keep"),
-            through: Lsn(0),
-            chain: EMPTY_CHAIN,
-            basis: RootBasis::Empty,
+        from: crate::next::log::ForkFrom::Root(Box::new(crate::next::log::RootPrev {
+            root: crate::next::log::root_digest(b"keep@5"),
+            through: Lsn(5),
+            chain: parent_chain,
+            basis: parent_basis.clone(),
             leaves,
-        }),
+        })),
+        cap: Lsn(cap),
     };
+    let fork = fork_at(3, Vec::new());
+    for (through, basis, why) in [
+        (Lsn(4), fork.clone(), "the child's through is the cap"),
+        (Lsn(6), fork_at(6, Vec::new()), "a cap above the parent root"),
+        (Lsn(3), fork_at(3, vec![[8; 32]]), "a fork carries no leaves"),
+    ] {
+        assert_eq!(
+            log.adopt(
+                &harness.db(213),
+                Bytes::from_static(b"m"),
+                through,
+                fork_chain,
+                basis,
+                Lsn(3),
+                HeadVersion(0)
+            )
+            .await,
+            Err(LogError::InvalidBasis),
+            "{why}"
+        );
+    }
+    // At the parent root's own through, the child's chain is the root's.
     assert_eq!(
         log.adopt(
-            &harness.db(213),
+            &harness.db(214),
             Bytes::from_static(b"m"),
-            Lsn(4),
+            Lsn(5),
             fork_chain,
-            fork.clone(),
-            Lsn(3), HeadVersion(0)
+            fork_at(5, Vec::new()),
+            Lsn(3),
+            HeadVersion(0)
         )
         .await,
         Err(LogError::InvalidBasis),
-        "a cut other than the fold's"
+        "not the parent root's chain"
     );
+    let whole = log
+        .adopt(
+            &harness.db(214),
+            Bytes::from_static(b"m"),
+            Lsn(5),
+            parent_chain,
+            fork_at(5, Vec::new()),
+            Lsn(3),
+            HeadVersion(0),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(whole.value, Head::Cold { through: Lsn(5), .. }));
     // From Cold, End carries the root's last_masking. A fork child is a
     // new id: it starts at 1.
     let parked = log
         .adopt(
             &harness.db(213),
             Bytes::from_static(b"m"),
-            Lsn(5),
+            Lsn(3),
             fork_chain,
             fork,
             Lsn(3),
@@ -943,6 +985,10 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         .await
         .unwrap();
     assert_eq!(parked.version, HeadVersion(1));
+    assert!(
+        matches!(parked.value, Head::Cold { through: Lsn(3), .. }),
+        "a cap below the parent root: the child's through is the cap"
+    );
     let ended = log
         .seal(
             &harness.db(213),
@@ -960,7 +1006,7 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
     assert!(matches!(
         ended.value,
         Head::End {
-            end: Lsn(5),
+            end: Lsn(3),
             chain: c,
             last_masking: Lsn(3),
             basis: RootBasis::Fork { .. },
@@ -1126,6 +1172,104 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
         &failed_over.value,
         Head::Hot { genesis, .. } if matches!(genesis.predecessor, Predecessor::Segment { .. })
     ));
+}
+
+/// A fork from an awake parent's flush root `F` (`ForkFrom::Flush`): `F`
+/// is proved by the writer's seal in the Hot segment, which is continuous
+/// with the parent's last checked root through at most 16 certified
+/// segment links. 16 links pass; 17 are refused with `ChainTooLong`, the
+/// whole walk given or cut at 16.
+pub async fn a_fork_from_a_flush_walks_at_most_16_links<H: LogHarness>(harness: &H) {
+    use crate::next::log::{MAX_FORK_WALK, RootPrev};
+    let log = harness.node(1);
+    let db = harness.db(280);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let mut head = log
+        .seal(&db, cold.version, Next::Hot { writer: harness.key(1) })
+        .await
+        .unwrap();
+    // Newest first: every segment the parent wrote.
+    let mut segments = vec![hot(&head).genesis];
+    let prior = RootPrev {
+        root: root_digest(b"r"),
+        through: Lsn(0),
+        chain: EMPTY_CHAIN,
+        basis: RootBasis::Empty,
+        leaves: Vec::new(),
+    };
+    for _ in 0..MAX_FORK_WALK {
+        head = log.reseal(&db).await.unwrap();
+        segments.insert(0, hot(&head).genesis);
+    }
+    assert_eq!(segments.len(), MAX_FORK_WALK + 1);
+    let child = flush_fork(harness, &log, &db, 281, &segments, MAX_FORK_WALK, &prior)
+        .await
+        .unwrap();
+    assert!(matches!(child.value, Head::Cold { .. }), "16 links pass");
+    head = log.reseal(&db).await.unwrap();
+    segments.insert(0, hot(&head).genesis);
+    let too_long = Err(LogError::ChainTooLong {
+        links: 17,
+        max: 16,
+    });
+    assert_eq!(
+        flush_fork(harness, &log, &db, 282, &segments, MAX_FORK_WALK + 1, &prior).await,
+        too_long,
+        "17 links given"
+    );
+    assert_eq!(
+        flush_fork(harness, &log, &db, 283, &segments, MAX_FORK_WALK, &prior).await,
+        too_long,
+        "17 links, cut at 16"
+    );
+}
+
+/// Flushes a root `F` at the next position of `segments[0]` (appending one
+/// record there, if not yet) and adopts a fork of `db` from it as
+/// `harness.db(n)`, capped at `F`, with the first `walk` older segments as
+/// its continuity walk to `prior`.
+async fn flush_fork<H: LogHarness>(
+    harness: &H,
+    log: &H::Log,
+    db: &DbRef,
+    n: u128,
+    segments: &[crate::next::log::SegmentGenesis],
+    walk: usize,
+    prior: &crate::next::log::RootPrev,
+) -> LogResult<Versioned<Head>> {
+    use crate::next::log::ForkFrom;
+    let segment = SegmentRef::new(segments[0].clone());
+    let at = segment.genesis.base;
+    if log.durable_seal(&segment, at).is_err() {
+        log.append(&segment, at, vec![record(b"f")]).await?;
+    }
+    let seal = log.durable_seal(&segment, at)?;
+    let durable = DurableRoot {
+        root: root_digest(b"F"),
+        through: at,
+        chain: seal.chain,
+        seal,
+        last_masking: Lsn(0),
+    };
+    log.adopt(
+        &harness.db(n),
+        Bytes::from_static(b"child"),
+        at,
+        seal.chain,
+        RootBasis::Fork {
+            parent: db.clone(),
+            from: ForkFrom::Flush {
+                durable,
+                segment: Box::new(segment.genesis.clone()),
+                walk: segments[1..=walk].to_vec(),
+                prior: Box::new(prior.clone()),
+            },
+            cap: at,
+        },
+        Lsn(0),
+        HeadVersion(0),
+    )
+    .await
 }
 
 /// Polls two futures to completion together (no runtime dependency).

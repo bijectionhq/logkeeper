@@ -25,7 +25,11 @@ use super::{
 
 struct Segment {
     genesis: SegmentGenesis,
+    /// The segment key: its public half is `genesis.segment_key`.
+    signer: super::Signer,
     records: Vec<Record>,
+    /// The last position of every appended batch.
+    batch_ends: Vec<Lsn>,
     fenced: bool,
     floor: Lsn,
     last_heard: Instant,
@@ -318,20 +322,32 @@ impl LogApi for MemoryLog {
                     }
                     let (end, masking, chain, certificate) =
                         self.fence_locked(&mut world, segment.id)?;
+                    // The old writer's seal of its last batch (none for an
+                    // empty segment), signed with the segment key the
+                    // reference holds.
+                    let seal = (end >= segment.genesis.base).then(|| {
+                        let signer = &world.segments[&segment.id].signer;
+                        super::BatchSeal {
+                            last: end,
+                            chain,
+                            commit: end,
+                            signature: super::Signature(
+                                signer.sign(&super::BatchSeal::message(segment.id, end, &chain, end)),
+                            ),
+                        }
+                    });
                     (
                         end,
                         masking,
                         chain,
                         RootBasis::sealed(segment, end, certificate.clone()),
-                        // The reference does not sign: its writer is
-                        // trusted by construction.
                         Predecessor::Segment {
                             id: segment.id,
                             base: segment.genesis.base,
                             end,
                             members: segment.genesis.members.clone(),
                             chain,
-                            seal: None,
+                            seal,
                             fence: certificate,
                         },
                     )
@@ -344,12 +360,16 @@ impl LogApi for MemoryLog {
                         return Err(LogError::NotWriter);
                     }
                     world.nonce += 1;
+                    let mut seed = [0; 32];
+                    seed[..16].copy_from_slice(&world.nonce.to_be_bytes());
+                    seed[16..].copy_from_slice(&writer[..16]);
+                    let signer = super::Signer::from_seed(&seed);
                     let genesis = SegmentGenesis {
                         format: LOG_FORMAT,
                         db: db.clone(),
                         writer,
                         writer_node: self.node,
-                        segment_key: [0; 32],
+                        segment_key: signer.public_key(),
                         base: Lsn(end.0 + 1),
                         predecessor: previous,
                         members: members(),
@@ -361,7 +381,9 @@ impl LogApi for MemoryLog {
                         segment.id,
                         Segment {
                             genesis,
+                            signer,
                             records: Vec::new(),
+                            batch_ends: Vec::new(),
                             fenced: false,
                             floor: Lsn(0),
                             last_heard: Instant::now(),
@@ -508,6 +530,8 @@ impl LogApi for MemoryLog {
                 });
             }
             state.records.extend(records);
+            let end = state.end();
+            state.batch_ends.push(end);
             state.last_heard = Instant::now();
             // The reference's two acking members witness its own clock.
             let now = std::time::SystemTime::now()
@@ -657,6 +681,37 @@ impl LogApi for MemoryLog {
                 }
                 _ => Err(LogError::NotWriter),
             }
+        })
+    }
+
+    fn durable_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<super::BatchSeal> {
+        if segment.genesis.writer != self.key
+            || !self
+                .owned
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&segment.id)
+        {
+            return Err(LogError::NotWriter);
+        }
+        let world = self.lock();
+        let state = world.segments.get(&segment.id).ok_or(LogError::NotFound)?;
+        if !state.batch_ends.contains(&through) {
+            return Err(LogError::NotFound);
+        }
+        // Every appended record is committed in the reference.
+        let n = usize::try_from(through.0 + 1 - state.genesis.base.0).map_err(|_| LogError::NotFound)?;
+        let chain = super::chain_fold(super::chain_base(segment.id), &state.records[..n]);
+        let commit = state.end();
+        Ok(super::BatchSeal {
+            last: through,
+            chain,
+            commit,
+            signature: super::Signature(
+                state
+                    .signer
+                    .sign(&super::BatchSeal::message(segment.id, through, &chain, commit)),
+            ),
         })
     }
 

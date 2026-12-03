@@ -37,7 +37,7 @@ pub use reference::{MemoryLog, MemoryLogWorld};
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper refuses a format it does not know.
-pub const LOG_FORMAT: u16 = 8;
+pub const LOG_FORMAT: u16 = 9;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -155,7 +155,7 @@ pub struct SegmentGenesis {
     pub nonce: u128,
 }
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v12\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v13\0";
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     let len = u8::try_from(value.len()).unwrap_or(u8::MAX);
@@ -866,10 +866,191 @@ pub enum RootBasis {
     /// previous root `R`, folding at least one leaf.
     Reroot { prev: Box<RootPrev> },
     /// A fork's root, `adopt`ed by the child: `parent` is the parent
-    /// database, `prev` a root of the parent at or below the cut, with the
-    /// leaves from there to the cut (none when the cut is that root's
-    /// `through`). The child's `through` is the cut.
-    Fork { parent: DbRef, prev: Box<RootPrev> },
+    /// database, `from` the parent root the child reads (a checked root, or
+    /// an awake parent's fresh flush root, so a fork never parks its
+    /// parent), and `cap` the cut: `cap ≤ from`'s `through`, and the
+    /// child's `through` is `cap`. The child's image is that root filtered
+    /// at read time to positions `≤ cap` (RTDB's; its `read_floor` is
+    /// RTDB's too, not checked here). A fork carries no leaves.
+    ///
+    /// The child's `chain` at `cap` is checked against the root's chain only
+    /// when `cap` is the root's `through`; below it, no leaves name the
+    /// chain at `cap`, so the basis cannot check it. Nothing rests on it
+    /// there: a proof of an inherited record (`p ≤ cap`) anchors on the
+    /// parent root's chain at its `through`, not on the child's.
+    Fork {
+        parent: DbRef,
+        from: ForkFrom,
+        cap: Lsn,
+    },
+}
+
+/// Most `Predecessor::Segment` links a [`ForkFrom::Flush`] continuity walk
+/// follows from the flushing segment to its prior root: the bound of
+/// successor floors' walks. Past it, `ChainTooLong`.
+pub const MAX_FORK_WALK: usize = 16;
+
+/// The parent root a [`RootBasis::Fork`] reads.
+#[allow(clippy::large_enum_variant)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ForkFrom {
+    /// A root Logkeeper already checked (a parked or ended parent's, or
+    /// one a predecessor link names): its own basis must hold, and it
+    /// carries no leaves.
+    Root(Box<RootPrev>),
+    /// An awake parent's fresh flush root `F`, proved by the parent's Hot
+    /// segment: `durable` checks under `segment` ([`DurableRoot::check`]),
+    /// `segment.db` is the fork's `parent`, and `segment` is continuous
+    /// with `prior`, the parent's last checked root: `walk` holds the
+    /// geneses of the older segments between them, newest first (each one
+    /// the previous one's `Predecessor::Segment`, by id, base and members,
+    /// its link's quorum fence certificate admitting its `end` and chain),
+    /// and the last genesis (or `segment` itself, with no walk) has
+    /// `Predecessor::Root` equal to `prior`'s digest, `through`, chain and
+    /// basis. At most [`MAX_FORK_WALK`] links (`ChainTooLong`). `prior`
+    /// checks on its own basis and carries no leaves.
+    Flush {
+        durable: DurableRoot,
+        segment: Box<SegmentGenesis>,
+        walk: Vec<SegmentGenesis>,
+        prior: Box<RootPrev>,
+    },
+}
+
+impl ForkFrom {
+    /// The root's `through` and its chain there.
+    pub fn at(&self) -> (Lsn, Digest32) {
+        match self {
+            ForkFrom::Root(prev) => (prev.through, prev.chain),
+            ForkFrom::Flush { durable, .. } => (durable.through, durable.chain),
+        }
+    }
+
+    /// Whether the root holds for a fork of `parent` (module docs of each
+    /// variant): `InvalidBasis` on any mismatch, `InvalidFence` for a link
+    /// whose certificate does not admit it, `ChainTooLong` past
+    /// [`MAX_FORK_WALK`] links, or the prior root's own basis error.
+    pub fn check(&self, parent: &DbRef, verifier: &dyn IdentityVerifier) -> LogResult<()> {
+        match self {
+            ForkFrom::Root(prev) => {
+                if !prev.leaves.is_empty() {
+                    return Err(LogError::InvalidBasis);
+                }
+                prev.basis.check(prev.through, &prev.chain, verifier)
+            }
+            ForkFrom::Flush {
+                durable,
+                segment,
+                walk,
+                prior,
+            } => {
+                if walk.len() > MAX_FORK_WALK {
+                    return Err(LogError::chain_too_long(walk.len()));
+                }
+                if segment.db != *parent || !segment.well_formed() || !prior.leaves.is_empty() {
+                    return Err(LogError::InvalidBasis);
+                }
+                durable.check(segment)?;
+                let mut current: &SegmentGenesis = segment;
+                for genesis in walk {
+                    let Predecessor::Segment {
+                        id,
+                        base,
+                        end,
+                        members,
+                        chain,
+                        fence,
+                        ..
+                    } = &current.predecessor
+                    else {
+                        return Err(LogError::InvalidBasis);
+                    };
+                    if genesis.id() != *id
+                        || genesis.base != *base
+                        || genesis.members != *members
+                        || genesis.db != *parent
+                        || base.0 == 0
+                    {
+                        return Err(LogError::InvalidBasis);
+                    }
+                    fence.admits_for(*id, Lsn(base.0 - 1), members, *end, chain, false, verifier)?;
+                    current = genesis;
+                }
+                match &current.predecessor {
+                    Predecessor::Root {
+                        digest,
+                        through,
+                        chain,
+                        basis,
+                    } if *digest == prior.root
+                        && *through == prior.through
+                        && *chain == prior.chain
+                        && *basis == prior.basis => {}
+                    // The walk stops at the bound with another segment
+                    // link still to follow: the chain is longer.
+                    Predecessor::Segment { .. } if walk.len() == MAX_FORK_WALK => {
+                        return Err(LogError::chain_too_long(walk.len() + 1));
+                    }
+                    _ => return Err(LogError::InvalidBasis),
+                }
+                prior.basis.check(prior.through, &prior.chain, verifier)
+            }
+        }
+    }
+
+    /// Canonical bytes: u8 0 `Root` and a previous root; u8 1 `Flush`: the
+    /// durable root ([`DurableRoot::put`]), the segment's genesis (u32
+    /// length, [`SegmentGenesis::bytes`]), the walk (u8 count, each u32
+    /// length and genesis bytes), the prior root (a previous root).
+    fn put(&self, out: &mut Vec<u8>) {
+        match self {
+            ForkFrom::Root(prev) => {
+                out.push(0);
+                prev.put(out);
+            }
+            ForkFrom::Flush {
+                durable,
+                segment,
+                walk,
+                prior,
+            } => {
+                out.push(1);
+                durable.put(out);
+                put_bytes(out, &segment.bytes());
+                out.push(u8::try_from(walk.len()).unwrap_or(u8::MAX));
+                for genesis in walk.iter().take(usize::from(u8::MAX)) {
+                    put_bytes(out, &genesis.bytes());
+                }
+                prior.put(out);
+            }
+        }
+    }
+
+    fn read(input: &mut Cursor<'_>, depth: usize) -> Option<Self> {
+        let genesis = |input: &mut Cursor<'_>| {
+            let len = input.u32()? as usize;
+            let mut inner = Cursor(input.take(len)?);
+            let genesis = SegmentGenesis::read_at(&mut inner, depth + 1)?;
+            inner.0.is_empty().then_some(genesis)
+        };
+        match input.u8()? {
+            0 => Some(ForkFrom::Root(Box::new(RootPrev::read(input, depth)?))),
+            1 => {
+                let durable = DurableRoot::read(input)?;
+                let segment = Box::new(genesis(input)?);
+                let count = usize::from(input.u8()?);
+                let walk = (0..count).map(|_| genesis(input)).collect::<Option<_>>()?;
+                Some(ForkFrom::Flush {
+                    durable,
+                    segment,
+                    walk,
+                    prior: Box::new(RootPrev::read(input, depth)?),
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A previous root ([`RootBasis::Reroot`], [`RootBasis::Fork`]) and the
@@ -973,12 +1154,14 @@ impl RootBasis {
     ///   (`UnprovenLoss`), the certificate is a valid minority's
     ///   (`InvalidFence`), and either `durable` is absent and `through =
     ///   base − 1` with the base chain (`InvalidFence`), or `through` and
-    ///   `chain` are `durable`'s and [`DurableRoot::verifies`] under the
+    ///   `chain` are `durable`'s and [`DurableRoot::check`] under the
     ///   genesis (`InvalidBasis`), and no certificate reply at exactly
     ///   `through` holds another chain (`InvalidFence`);
     /// - `Reroot`: `prev` checks on its own basis, at least one leaf, and
     ///   `through`, `chain` are `prev`'s with the leaves folded on;
-    /// - `Fork`: the same with any number of leaves (`InvalidBasis`).
+    /// - `Fork`: `from` checks ([`ForkFrom::check`]), `cap ≤` its
+    ///   `through`, `through = cap`, and `chain` is its chain when `cap` is
+    ///   its `through` (`InvalidBasis`).
     pub fn check(
         &self,
         through: Lsn,
@@ -1034,12 +1217,10 @@ impl RootBasis {
                     return certificate
                         .admits_for(segment, floor, members, floor, chain, true, verifier);
                 };
-                if through != durable.through
-                    || *chain != durable.chain
-                    || !durable.verifies(genesis)
-                {
+                if through != durable.through || *chain != durable.chain {
                     return Err(LogError::InvalidBasis);
                 }
+                durable.check(genesis)?;
                 // Still a minority's: a loss is declared only when no
                 // quorum answered.
                 let (_, _, quorum) = certificate.check_for(segment, floor, members, verifier)?;
@@ -1062,7 +1243,13 @@ impl RootBasis {
                 }
                 prev.continues_to(through, chain, verifier)
             }
-            RootBasis::Fork { prev, .. } => prev.continues_to(through, chain, verifier),
+            RootBasis::Fork { parent, from, cap } => {
+                let (at, at_chain) = from.at();
+                if *cap > at || through != *cap || (*cap == at && *chain != at_chain) {
+                    return Err(LogError::InvalidBasis);
+                }
+                from.check(parent, verifier)
+            }
         }
     }
 
@@ -1202,7 +1389,8 @@ impl RootBasis {
     /// [`SegmentGenesis::bytes`]), the fence certificate, the evidence (u8
     /// count of keepers u128, statement u32-length-prefixed), the durable
     /// root (u8 0, or 1 and [`DurableRoot::put`]); 4 `Fork`: the parent db (as
-    /// in a genesis), a previous root. A previous root is the root digest
+    /// in a genesis), the [`ForkFrom`] (u8 0 a previous root; u8 1 a
+    /// flush: [`ForkFrom`]'s bytes), cap u64. A previous root is the root digest
     /// 32 bytes, through u64, chain 32 bytes, its basis (recursively),
     /// leaves (u32 count, 32 bytes each).
     pub fn put(&self, out: &mut Vec<u8>) {
@@ -1248,10 +1436,11 @@ impl RootBasis {
                     }
                 }
             }
-            RootBasis::Fork { parent, prev } => {
+            RootBasis::Fork { parent, from, cap } => {
                 out.push(4);
                 put_db(out, parent);
-                prev.put(out);
+                from.put(out);
+                out.extend_from_slice(&cap.0.to_be_bytes());
             }
         }
     }
@@ -1299,7 +1488,8 @@ impl RootBasis {
             }),
             4 if depth < MAX_REROOT_DEPTH => Some(RootBasis::Fork {
                 parent: input.db()?,
-                prev: Box::new(RootPrev::read(input, depth)?),
+                from: ForkFrom::read(input, depth)?,
+                cap: Lsn(input.u64()?),
             }),
             _ => None,
         }
@@ -1350,9 +1540,10 @@ impl DurableRoot {
     /// `seal.last = through`, `seal.chain = chain`, `seal.commit ≥
     /// through`, the seal verifies under `genesis.segment_key`, and
     /// `masking_base ≤ last_masking ≤ through`.
-    pub fn verifies(&self, genesis: &SegmentGenesis) -> bool {
+    /// `InvalidBasis` otherwise.
+    pub fn check(&self, genesis: &SegmentGenesis) -> LogResult<()> {
         let seal = &self.seal;
-        genesis.base <= self.through
+        let holds = genesis.base <= self.through
             && genesis.masking_base <= self.last_masking
             && self.last_masking <= self.through
             && seal.last == self.through
@@ -1362,7 +1553,12 @@ impl DurableRoot {
                 &genesis.segment_key,
                 &BatchSeal::message(genesis.id(), seal.last, &seal.chain, seal.commit),
                 &seal.signature.0,
-            )
+            );
+        if holds {
+            Ok(())
+        } else {
+            Err(LogError::InvalidBasis)
+        }
     }
 
     /// Whether `root` (a root reference's bytes) is this one.
@@ -1555,7 +1751,7 @@ pub struct HeadRecord {
     pub head: Head,
 }
 
-const HEAD_TAG: &[u8] = b"logkeeper/head/v8\0";
+const HEAD_TAG: &[u8] = b"logkeeper/head/v9\0";
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -1754,7 +1950,7 @@ pub enum Next {
     /// without one (the one exception to S2), recording `end = base − 1`,
     /// or, with `durable`, the declarer's newest durable flush root of the
     /// segment: `end = durable.through` and its chain, which
-    /// [`DurableRoot::verifies`] under the segment's genesis, and `root`
+    /// [`DurableRoot::check`] under the segment's genesis, and `root`
     /// must be that root's reference bytes (`InvalidBasis` otherwise).
     /// Acknowledged writes above the newest durable root are lost. Every
     /// other seal from Hot fences a quorum or refuses. `durable` comes only
@@ -1968,6 +2164,14 @@ pub enum LogError {
     /// re-root that folds nothing, leaves given on a park from `Hot`, or an
     /// empty basis claiming `through = 0` with another chain.
     InvalidBasis,
+    /// A [`ForkFrom::Flush`] continuity walk from the flushing segment to
+    /// its prior root needs `links` segment links, past `max`
+    /// ([`MAX_FORK_WALK`]); wire code `chain-too-long`. Fork from a root
+    /// nearer the parent (park it, or flush after a seal) instead.
+    ChainTooLong {
+        links: u32,
+        max: u32,
+    },
     /// Below the segment's trim floor. `floor` is the highest trimmed
     /// position: the first readable one is `floor + 1`.
     Trimmed {
@@ -2006,6 +2210,9 @@ impl fmt::Display for LogError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LogError::NotLost => formatter.write_str("not-lost: quorum reachable"),
+            LogError::ChainTooLong { links, max } => {
+                write!(formatter, "chain-too-long: {links} links, at most {max}")
+            }
             other => fmt::Debug::fmt(other, formatter),
         }
     }
@@ -2014,6 +2221,16 @@ impl fmt::Display for LogError {
 impl std::error::Error for LogError {}
 
 pub type LogResult<T> = std::result::Result<T, LogError>;
+
+impl LogError {
+    /// `ChainTooLong` for a walk of `links` links past [`MAX_FORK_WALK`].
+    pub fn chain_too_long(links: usize) -> Self {
+        LogError::ChainTooLong {
+            links: u32::try_from(links).unwrap_or(u32::MAX),
+            max: MAX_FORK_WALK as u32,
+        }
+    }
+}
 
 /// What a fresh read may answer from (SPEC r4 §4.1).
 #[allow(clippy::large_enum_variant)]
@@ -2048,7 +2265,8 @@ pub trait LogApi: Send + Sync {
     /// Creates the head as `Cold{root, through, chain, basis,
     /// last_masking}` at version `after + 1`, create-only (`chain` is the
     /// history's chain digest at `through`, as the old `End.chain` or the
-    /// fork's parent cut records it; `basis` is the old `End.basis` for a
+    /// fork's parent cut records it; a fork's `through` is its `cap`;
+    /// `basis` is the old `End.basis` for a
     /// pool move, a `RootBasis::Fork` for a fork, checked by
     /// [`RootBasis::check`]: `InvalidFence` or `InvalidBasis` otherwise;
     /// `after` is the old `End`'s version for a pool move, so the same
@@ -2407,13 +2625,30 @@ mod tests {
                     [2; 32],
                     RootBasis::Fork {
                         parent: g.db.clone(),
-                        prev: Box::new(RootPrev {
-                            root: [1; 32],
-                            through: Lsn(6),
-                            chain: [1; 32],
-                            basis: RootBasis::Empty,
-                            leaves: Vec::new(),
-                        }),
+                        from: ForkFrom::Flush {
+                            durable: DurableRoot {
+                                root: [1; 32],
+                                through: Lsn(6),
+                                chain: [1; 32],
+                                seal: BatchSeal {
+                                    last: Lsn(6),
+                                    chain: [1; 32],
+                                    commit: Lsn(6),
+                                    signature: Signature([2; 64]),
+                                },
+                                last_masking: Lsn(0),
+                            },
+                            segment: Box::new(g.clone()),
+                            walk: vec![g.clone()],
+                            prior: Box::new(RootPrev {
+                                root: [1; 32],
+                                through: Lsn(6),
+                                chain: [1; 32],
+                                basis: RootBasis::Empty,
+                                leaves: Vec::new(),
+                            }),
+                        },
+                        cap: Lsn(5),
                     },
                     vec![[8; 32], [9; 32]],
                 ),
@@ -2608,21 +2843,45 @@ mod tests {
             forged.check(Lsn(14), &forged_chain, ids()),
             Err(LogError::InvalidFence)
         );
-        // A re-root that folds nothing; a fork may (its cut is the root's).
+        // A re-root that folds nothing; a fork never folds (its cap cuts
+        // the parent's newest root).
         let empty = RootBasis::reroot(b"r", Lsn(12), at, parked.clone(), Vec::new());
         assert_eq!(empty.check(Lsn(12), &at, ids()), Err(LogError::InvalidBasis));
-        let fork = RootBasis::Fork {
+        let fork = |cap: u64, leaves: Vec<Digest32>| RootBasis::Fork {
             parent: segment.genesis.db.clone(),
-            prev: Box::new(RootPrev {
+            from: ForkFrom::Root(Box::new(RootPrev {
                 root: [0; 32],
                 through: Lsn(12),
                 chain: at,
                 basis: parked.clone(),
-                leaves: Vec::new(),
-            }),
+                leaves,
+            })),
+            cap: Lsn(cap),
         };
-        assert_eq!(fork.check(Lsn(12), &at, ids()), Ok(()));
-        assert_eq!(fork.check(Lsn(13), &at, ids()), Err(LogError::InvalidBasis));
+        assert_eq!(fork(12, vec![]).check(Lsn(12), &at, ids()), Ok(()));
+        assert_eq!(
+            fork(12, vec![]).check(Lsn(12), &[7; 32], ids()),
+            Err(LogError::InvalidBasis),
+            "at the parent root's through, its chain"
+        );
+        assert_eq!(
+            fork(13, vec![]).check(Lsn(13), &at, ids()),
+            Err(LogError::InvalidBasis),
+            "cap > prev.through"
+        );
+        assert_eq!(
+            fork(12, vec![]).check(Lsn(11), &at, ids()),
+            Err(LogError::InvalidBasis),
+            "the child's through is the cap"
+        );
+        // A cap below the parent root: the child's through is the cap.
+        assert_eq!(fork(11, vec![]).check(Lsn(11), &[7; 32], ids()), Ok(()));
+        assert_eq!(fork(11, vec![]).check(Lsn(12), &at, ids()), Err(LogError::InvalidBasis));
+        assert_eq!(
+            fork(12, vec![[1; 32]]).check(Lsn(12), &at, ids()),
+            Err(LogError::InvalidBasis),
+            "a fork carries no leaves"
+        );
         // `Empty` is create's root only: a stripped basis fails.
         assert_eq!(RootBasis::Empty.check(Lsn(0), &EMPTY_CHAIN, ids()), Ok(()));
         assert_eq!(
