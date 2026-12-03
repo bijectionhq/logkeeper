@@ -11,8 +11,9 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::next::log::{
-    DbRef, Digest32, EMPTY_CHAIN, Feed, Fresh, Head, LogApi, LogError, LogResult, LossEvidence, Lsn, Next,
-    Predecessor, Record, SegmentRef, Versioned, chain_base, chain_fold,
+    DbRef, Digest32, EMPTY_CHAIN, Feed, Fresh, Head, LogApi, LogError, LogResult, LossEvidence,
+    Lsn, Next, Predecessor, Record, RootBasis, SegmentRef, Versioned, chain_base, chain_fold,
+    chain_fold_leaves, leaf_digest,
 };
 
 /// A source of handles for one world.
@@ -59,6 +60,14 @@ fn record(bytes: &'static [u8]) -> Record {
 /// The chain digest of `segment` after `records`, its records from `base`.
 fn chain_of(segment: &SegmentRef, records: &[Record]) -> Digest32 {
     chain_fold(chain_base(segment.id), records)
+}
+
+/// The fence certificate of a `Segment` basis.
+fn certificate_of(basis: &mut RootBasis) -> &mut crate::next::log::FenceCertificate {
+    match basis {
+        RootBasis::Segment { certificate, .. } => certificate,
+        other => panic!("expected a segment basis, got {other:?}"),
+    }
 }
 
 fn hot(head: &Versioned<Head>) -> SegmentRef {
@@ -122,7 +131,8 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
     ));
     assert_eq!(
         log.append(&segment, Lsn(1), vec![record(b"a"), record(b"b")])
-            .await.map(|a| a.end),
+            .await
+            .map(|a| a.end),
         Ok(Lsn(2))
     );
     assert_eq!(
@@ -130,7 +140,9 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
         Err(LogError::Gap { accepted: Lsn(2) })
     );
     assert_eq!(
-        log.append(&segment, Lsn(3), vec![record(b"c")]).await.map(|a| a.end),
+        log.append(&segment, Lsn(3), vec![record(b"c")])
+            .await
+            .map(|a| a.end),
         Ok(Lsn(3))
     );
     let query = log.query(&segment).await.unwrap();
@@ -169,7 +181,9 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
         None
     );
     assert_eq!(
-        log.append(&successor, Lsn(4), vec![record(b"d")]).await.map(|a| a.end),
+        log.append(&successor, Lsn(4), vec![record(b"d")])
+            .await
+            .map(|a| a.end),
         Ok(Lsn(4))
     );
     let sealed = log.read(&segment, Lsn(1), 10).await.unwrap();
@@ -264,7 +278,8 @@ pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
     assert_eq!(
         winner_log
             .append(&segment, Lsn(1), vec![record(b"yes")])
-            .await.map(|a| a.end),
+            .await
+            .map(|a| a.end),
         Ok(Lsn(1))
     );
 }
@@ -294,6 +309,7 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
         root: Bytes::from_static(b"r1"),
         through: Lsn(through),
         chain,
+        leaves: Vec::new(),
         last_masking: Lsn(0),
     };
     assert_eq!(
@@ -317,6 +333,7 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
                 root: Bytes::from_static(b"r1"),
                 through: Lsn(2),
                 chain: wrong,
+                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
@@ -372,7 +389,9 @@ pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
         .unwrap();
     let certificate = log.fence(&segment).await.unwrap();
     assert_eq!(
-        certificate.check(&segment).map(|(end, _, quorum)| (end, quorum)),
+        certificate
+            .check(&segment)
+            .map(|(end, _, quorum)| (end, quorum)),
         Ok((Lsn(1), true)),
         "a fence returns a quorum's signed replies, E their max"
     );
@@ -494,9 +513,7 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
         Record::masking(Bytes::from_static(b"erase")),
         record(b"c"),
     ];
-    log.append(&segment, Lsn(1), records.clone())
-        .await
-        .unwrap();
+    log.append(&segment, Lsn(1), records.clone()).await.unwrap();
     assert_eq!(log.query(&segment).await.unwrap().last_masking, Lsn(2));
     let parked = log
         .seal(
@@ -506,6 +523,7 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
                 root: Bytes::from_static(b"r1"),
                 through: Lsn(3),
                 chain: chain_of(&segment, &records),
+                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
@@ -559,25 +577,60 @@ pub async fn cold_reroots_move_strictly_forward<H: LogHarness>(harness: &H) {
                 root: Bytes::from_static(b"r@2"),
                 through: Lsn(2),
                 chain: chain_of(&hot(&woke), &records),
+                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
         .await
         .unwrap();
-    // From Cold the chain is the caller's to state (the root is opaque).
-    let reroot = |through| Next::Cold {
+    // From Cold the root bytes are opaque, so the caller states the leaves
+    // it folded: the new chain must be the parked chain with them folded
+    // on, so a re-root only adds records.
+    let parked_chain = chain_of(&hot(&woke), &records);
+    let folded = vec![leaf_digest(&record(b"c"))];
+    let reroot = |through, chain, leaves: &Vec<Digest32>| Next::Cold {
         root: Bytes::from_static(b"restored"),
         through: Lsn(through),
-        chain: [9; 32],
+        chain,
+        leaves: leaves.clone(),
         last_masking: Lsn(through),
     };
+    let chain = chain_fold_leaves(parked_chain, &folded);
     for stale in [1, 2] {
         assert_eq!(
-            log.seal(&db, parked.version, reroot(stale)).await,
+            log.seal(&db, parked.version, reroot(stale, chain, &folded))
+                .await,
             Err(LogError::StaleRoot { through: Lsn(2) })
         );
     }
-    let restored = log.seal(&db, parked.version, reroot(3)).await.unwrap();
+    assert_eq!(
+        log.seal(&db, parked.version, reroot(4, chain, &folded))
+            .await,
+        Err(LogError::InvalidBasis),
+        "two positions, one leaf"
+    );
+    assert_eq!(
+        log.seal(&db, parked.version, reroot(3, [9; 32], &folded))
+            .await,
+        Err(LogError::ChainMismatch { chain }),
+        "a rewrite: the chain is not the fold"
+    );
+    let restored = log
+        .seal(&db, parked.version, reroot(3, chain, &folded))
+        .await
+        .unwrap();
+    match &restored.value {
+        Head::Cold {
+            basis: RootBasis::Reroot { prev },
+            ..
+        } => {
+            assert_eq!(prev.through, Lsn(2));
+            assert_eq!(prev.chain, parked_chain);
+            assert_eq!(prev.leaves, folded);
+            assert!(matches!(prev.basis, RootBasis::Segment { end: Lsn(2), .. }));
+        }
+        other => panic!("expected a re-rooted Cold, got {other:?}"),
+    }
     assert!(matches!(
         restored.value,
         Head::Cold {
@@ -600,12 +653,13 @@ pub async fn cold_reroots_move_strictly_forward<H: LogHarness>(harness: &H) {
     assert_eq!(segment.genesis.base, Lsn(4));
     assert_eq!(segment.genesis.masking_base, Lsn(3));
     assert!(matches!(
-        segment.genesis.predecessor,
+        &segment.genesis.predecessor,
         Predecessor::Root {
             through: Lsn(3),
-            chain: [9, ..],
+            chain: c,
+            basis: RootBasis::Reroot { .. },
             ..
-        }
+        } if *c == chain
     ));
 }
 
@@ -651,58 +705,126 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
             root: Some(root),
             end,
             chain,
-            sealed: Some(sealed),
+            basis: sealed @ RootBasis::Segment { .. },
             last_masking,
             ..
         } => (root, end, chain, sealed, last_masking),
         other => panic!("expected End with a root, got {other:?}"),
     };
     assert_eq!(end, Lsn(1));
-    assert_eq!(chain, chain_of(&hot(&woke), &records), "End carries the chain at E");
+    assert_eq!(
+        chain,
+        chain_of(&hot(&woke), &records),
+        "End carries the chain at E"
+    );
     assert_eq!(
         last_masking,
         Lsn(1),
         "End carries the recovered last_masking"
     );
-    assert_eq!(sealed.genesis, hot(&woke).genesis, "End names the fenced segment");
+    assert!(
+        sealed.names(&hot(&woke).genesis),
+        "End names the fenced segment"
+    );
     let target = harness.db(211);
     // The receiver checks the fence certificate: an `E` below its max, a
     // chain other than its own, a forged keeper signature, or fewer than a
     // quorum of replies are refused (InvalidFence), and nothing is written.
     let base = chain_base(hot(&woke).id);
     let below = log
-        .adopt(&target, root.clone(), Lsn(0), base, Some(sealed.clone()), Lsn(0))
+        .adopt(&target, root.clone(), Lsn(0), base, sealed.clone(), Lsn(0))
         .await;
-    assert_eq!(below, Err(LogError::InvalidFence), "E below the certificate's max");
     assert_eq!(
-        log.adopt(&target, root.clone(), end, base, Some(sealed.clone()), last_masking)
-            .await,
+        below,
+        Err(LogError::InvalidFence),
+        "E below the certificate's max"
+    );
+    assert_eq!(
+        log.adopt(
+            &target,
+            root.clone(),
+            end,
+            base,
+            sealed.clone(),
+            last_masking
+        )
+        .await,
         Err(LogError::InvalidFence),
         "a chain that is not the certificate's"
     );
-    let mut forged = sealed.clone();
-    forged.certificate.replies[0].signature.0[0] ^= 1;
+    // An orphan root over the same certificate: another `through`.
     assert_eq!(
-        log.adopt(&target, root.clone(), end, chain, Some(forged), last_masking)
+        log.adopt(
+            &target,
+            Bytes::from_static(b"orphan"),
+            Lsn(2),
+            chain,
+            sealed.clone(),
+            last_masking
+        )
+        .await,
+        Err(LogError::InvalidFence),
+        "an orphan root whose through is not the basis's end"
+    );
+    let mut forged = sealed.clone();
+    certificate_of(&mut forged).replies[0].signature.0[0] ^= 1;
+    assert_eq!(
+        log.adopt(&target, root.clone(), end, chain, forged, last_masking)
             .await,
         Err(LogError::InvalidFence),
         "a forged keeper signature"
     );
     let mut minority = sealed.clone();
-    minority.certificate.replies.truncate(1);
+    certificate_of(&mut minority).replies.truncate(1);
     assert_eq!(
-        log.adopt(&target, root.clone(), end, chain, Some(minority.clone()), last_masking)
-            .await,
+        log.adopt(
+            &target,
+            root.clone(),
+            end,
+            chain,
+            minority.clone(),
+            last_masking
+        )
+        .await,
         Err(LogError::InvalidFence),
         "fewer than a quorum"
     );
-    // A minority certificate admits only a declared loss's record: nothing
-    // recovered, `E = base − 1`.
-    assert_eq!(minority.admits(Lsn(0), &base, true), Ok(()));
-    assert_eq!(sealed.admits(Lsn(0), &base, true), Err(LogError::InvalidFence));
+    // A minority certificate is admissible only on a declared loss with
+    // its evidence (`RootBasis::Lost`): never as a park or a plain end,
+    // even one that recovered nothing (`E = base − 1`).
+    let at_floor = |mut basis: RootBasis| {
+        if let RootBasis::Segment { end, .. } = &mut basis {
+            *end = Lsn(0);
+        }
+        basis
+    };
+    assert_eq!(
+        log.adopt(
+            &target,
+            root.clone(),
+            Lsn(0),
+            base,
+            at_floor(minority),
+            Lsn(0)
+        )
+        .await,
+        Err(LogError::InvalidFence),
+        "a minority certificate outside a declared loss"
+    );
+    assert_eq!(
+        at_floor(sealed.clone()).check(Lsn(0), &base),
+        Err(LogError::InvalidFence)
+    );
     assert_eq!(log.head(&target).await, Ok(None));
     let adopted = log
-        .adopt(&target, root.clone(), end, chain, Some(sealed.clone()), last_masking)
+        .adopt(
+            &target,
+            root.clone(),
+            end,
+            chain,
+            sealed.clone(),
+            last_masking,
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -715,7 +837,8 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         } if c == chain
     ));
     assert_eq!(
-        log.adopt(&target, root, end, chain, Some(sealed), last_masking).await,
+        log.adopt(&target, root, end, chain, sealed, last_masking)
+            .await,
         Err(LogError::Exists)
     );
     // A cold drop records the current root.
@@ -740,9 +863,56 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         dropped.value,
         Head::End { root: Some(ref r), chain: EMPTY_CHAIN, .. } if r.as_ref() == b"keep"
     ));
+    // A fork child: its basis names the parent and a parent root with the
+    // leaves up to the cut. A stripped basis (`Empty` above 0) is refused.
+    let leaves = vec![[8; 32]; 5];
+    let fork_chain = chain_fold_leaves(EMPTY_CHAIN, &leaves);
+    assert_eq!(
+        log.adopt(
+            &harness.db(213),
+            Bytes::from_static(b"m"),
+            Lsn(5),
+            fork_chain,
+            RootBasis::Empty,
+            Lsn(3)
+        )
+        .await,
+        Err(LogError::InvalidBasis),
+        "a stripped basis"
+    );
+    let fork = RootBasis::Fork {
+        parent: harness.db(212),
+        prev: Box::new(crate::next::log::RootPrev {
+            root: crate::next::log::root_digest(b"keep"),
+            through: Lsn(0),
+            chain: EMPTY_CHAIN,
+            basis: RootBasis::Empty,
+            leaves,
+        }),
+    };
+    assert_eq!(
+        log.adopt(
+            &harness.db(213),
+            Bytes::from_static(b"m"),
+            Lsn(4),
+            fork_chain,
+            fork.clone(),
+            Lsn(3)
+        )
+        .await,
+        Err(LogError::InvalidBasis),
+        "a cut other than the fold's"
+    );
     // From Cold, End carries the root's last_masking.
     let parked = log
-        .adopt(&harness.db(213), Bytes::from_static(b"m"), Lsn(5), [8; 32], None, Lsn(3))
+        .adopt(
+            &harness.db(213),
+            Bytes::from_static(b"m"),
+            Lsn(5),
+            fork_chain,
+            fork,
+            Lsn(3),
+        )
         .await
         .unwrap();
     let ended = log
@@ -762,10 +932,11 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         ended.value,
         Head::End {
             end: Lsn(5),
-            chain: [8, ..],
+            chain: c,
             last_masking: Lsn(3),
+            basis: RootBasis::Fork { .. },
             ..
-        }
+        } if c == fork_chain
     ));
 }
 
@@ -839,11 +1010,21 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
             Err(LogError::UnprovenLoss)
         );
     }
-    let lost = log
+    // A quorum still answers here: nothing is lost, and the seal records
+    // the recovered end on a quorum certificate, not a loss.
+    let ended = log
         .seal(&db, woke.version, end(true, Some(evidence(2))))
         .await
         .unwrap();
-    assert!(matches!(lost.value, Head::End { lost: true, .. }));
+    assert!(matches!(
+        ended.value,
+        Head::End {
+            lost: false,
+            basis: RootBasis::Segment { .. },
+            ..
+        }
+    ));
+    assert_eq!(ended.value.check_basis(), Ok(()));
 }
 
 /// Polls two futures to completion together (no runtime dependency).
@@ -920,10 +1101,7 @@ pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H
     }
     assert!(!log.needs_reseal(s1.id));
     // Another node may not self-seal this writer's head.
-    assert_eq!(
-        harness.node(2).reseal(&db).await,
-        Err(LogError::NotWriter)
-    );
+    assert_eq!(harness.node(2).reseal(&db).await, Err(LogError::NotWriter));
     // The writer's own fence: its next append is refused and it must reseal.
     assert_eq!(
         log.fence(&s1).await.map(|c| c.end().map(|(end, _)| end)),
@@ -951,6 +1129,7 @@ pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H
                 root: Bytes::from_static(b"r3"),
                 through: Lsn(3),
                 chain: chain_of(&s2, &[record(b"c")]),
+                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
@@ -1009,6 +1188,7 @@ pub async fn drop_segment_is_guarded<H: LogHarness>(harness: &H) {
             root: Bytes::from_static(b"r2"),
             through: Lsn(2),
             chain: chain_of(&s2, &[record(b"b")]),
+            leaves: Vec::new(),
             last_masking: Lsn(0),
         },
     )
@@ -1096,6 +1276,7 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
             root: Bytes::from_static(b"r3"),
             through: Lsn(3),
             chain: chain_of(&s2, &[record(b"c")]),
+            leaves: Vec::new(),
             last_masking: Lsn(0),
         },
     )

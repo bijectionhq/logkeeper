@@ -12,7 +12,10 @@
 //! older genesis by walking these links. Each `Segment` link's `end` and
 //! `chain` must be its fence certificate's: a quorum of the old segment's
 //! members signed `accepted = end` at the max, with that chain. A `Cold` or
-//! `End` head's `sealed` certificate is checked the same way.
+//! `End` head's root basis ([`journal_contract::next::log::RootBasis`]) is
+//! checked against its `through` and `chain` (`Head::check_basis`), and so
+//! is every `Predecessor::Root` the proof relies on: a stripped or orphan
+//! root is refused.
 //!
 //! **A proof of the record at `p` in segment `S` is valid iff:**
 //! - (a) its chain digest is covered by a batch seal of `S`'s writer: the
@@ -36,15 +39,15 @@
 //! chain through [`Step::Genesis`] hops.
 
 use journal_contract::next::log::{
-    BatchSeal, DbRef, Digest32, FenceCertificate, Head, Lsn, Predecessor, Record, SegmentGenesis,
-    SegmentId, SegmentRef, chain_base, leaf_digest,
+    BatchSeal, DbRef, Digest32, FenceCertificate, Head, Lsn, Predecessor, Record, RootBasis,
+    SegmentGenesis, SegmentId, SegmentRef, chain_base, leaf_digest,
 };
 use sha2::{Digest as _, Sha256};
 
 use crate::verify_signature;
 
 /// The tag of [`InclusionProof::bytes`].
-pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v2\0";
+pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v3\0";
 
 /// Most chain steps or walk entries one proof may carry.
 pub const MAX_PROOF_ITEMS: usize = 1 << 20;
@@ -80,7 +83,7 @@ pub enum Anchor {
     Root,
 }
 
-/// A record's inclusion proof (format `logkeeper/proof/v2`).
+/// A record's inclusion proof (format `logkeeper/proof/v3`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InclusionProof {
@@ -130,6 +133,12 @@ pub enum ProofError {
     /// the seal's `commit`, and no quorum fence certificate of the segment
     /// reaches it.
     Uncommitted,
+    /// A root's basis does not hold: a stripped basis, a re-root or fork
+    /// whose `through` or `chain` is not its previous root's with the
+    /// folded leaves on, an `End` whose `lost` disagrees with its basis or
+    /// whose loss evidence does not cover a lost quorum, or a park's basis
+    /// that names another segment.
+    Basis,
     /// A recorded end's fence certificate does not hold: a forged or
     /// outside keeper signature, fewer than a quorum, or an `E` or chain
     /// other than the certificate's.
@@ -149,6 +158,7 @@ impl std::fmt::Display for ProofError {
             Self::Unreachable => "the segment is not reachable from the head",
             Self::BeyondEnd => "the record is past its segment's recorded end",
             Self::Uncommitted => "the record is not shown committed",
+            Self::Basis => "a root's basis does not hold",
             Self::Fence => "a recorded end's fence certificate does not hold",
             Self::NoAnchor => "the head has no anchor for this proof",
         })
@@ -196,7 +206,8 @@ impl InclusionProof {
             return Err(ProofError::Genesis);
         }
         // (a) The seal is the segment writer's.
-        let message = BatchSeal::message(segment, self.seal.last, &self.seal.chain, self.seal.commit);
+        let message =
+            BatchSeal::message(segment, self.seal.last, &self.seal.chain, self.seal.commit);
         if !verify_signature(&self.segment.segment_key, &message, &self.seal.signature.0) {
             return Err(ProofError::Seal);
         }
@@ -259,8 +270,26 @@ impl InclusionProof {
                                 false
                             }
                         }
-                        Predecessor::Root { through, chain: c, .. } => {
-                            *through == at && *c == chain
+                        Predecessor::Root {
+                            through,
+                            chain: c,
+                            basis,
+                            ..
+                        } => {
+                            if *through == at && *c == chain {
+                                root_basis(basis, *through, c)?;
+                                // A park's basis names the segment it sealed.
+                                if matches!(
+                                    basis,
+                                    RootBasis::Segment { .. } | RootBasis::Lost { .. }
+                                ) && !basis.names(current_genesis)
+                                {
+                                    return Err(ProofError::Basis);
+                                }
+                                true
+                            } else {
+                                false
+                            }
                         }
                         Predecessor::Empty => false,
                     };
@@ -306,17 +335,8 @@ impl InclusionProof {
     ) -> Result<(Option<Lsn>, Option<RootAt>), ProofError> {
         let top = match head {
             Head::Hot { genesis, .. } => genesis,
-            Head::Cold {
-                through,
-                chain,
-                sealed,
-                ..
-            } => {
-                if let Some(sealed) = sealed {
-                    sealed
-                        .admits_recorded(*through, chain)
-                        .map_err(|_| ProofError::Fence)?;
-                }
+            Head::Cold { through, chain, .. } => {
+                head.check_basis().map_err(basis_error)?;
                 return match (self.anchor, self.walk.is_empty()) {
                     (Anchor::Root, true) => Ok((
                         None,
@@ -332,14 +352,9 @@ impl InclusionProof {
                 end,
                 root: Some(_),
                 chain,
-                sealed,
                 ..
             } => {
-                if let Some(sealed) = sealed {
-                    sealed
-                        .admits_recorded(*end, chain)
-                        .map_err(|_| ProofError::Fence)?;
-                }
+                head.check_basis().map_err(basis_error)?;
                 return match (self.anchor, self.walk.is_empty()) {
                     (Anchor::Root, true) => Ok((
                         None,
@@ -391,19 +406,27 @@ impl InclusionProof {
                 }
             }
             Anchor::Root => match &current.predecessor {
-                Predecessor::Root { through, chain, .. } => Ok((
-                    None,
-                    Some(RootAt {
-                        through: *through,
-                        chain: *chain,
-                    }),
-                )),
+                Predecessor::Root {
+                    through,
+                    chain,
+                    basis,
+                    ..
+                } => {
+                    root_basis(basis, *through, chain)?;
+                    Ok((
+                        None,
+                        Some(RootAt {
+                            through: *through,
+                            chain: *chain,
+                        }),
+                    ))
+                }
                 _ => Err(ProofError::NoAnchor),
             },
         }
     }
 
-    /// Canonical bytes (big-endian): the tag `"logkeeper/proof/v1\0"`,
+    /// Canonical bytes (big-endian): the tag `"logkeeper/proof/v3\0"`,
     /// position u64, masking u8, record u32 length and bytes, the segment
     /// genesis u32 length and bytes, before 32 bytes, the seal (112 bytes),
     /// steps (u32 count; each u8 0 and a leaf digest 32 bytes, or u8 1 and
@@ -477,7 +500,9 @@ impl InclusionProof {
         let steps = (0..input.count()?)
             .map(|_| match input.u8()? {
                 0 => Some(Step::Leaf(input.array()?)),
-                1 => Some(Step::Genesis(Box::new(SegmentGenesis::decode(input.sized()?)?))),
+                1 => Some(Step::Genesis(Box::new(SegmentGenesis::decode(
+                    input.sized()?,
+                )?))),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?;
@@ -509,6 +534,18 @@ impl InclusionProof {
             anchor,
             fence,
         })
+    }
+}
+
+/// A root's basis against its `through` and `chain`.
+fn root_basis(basis: &RootBasis, through: Lsn, chain: &Digest32) -> Result<(), ProofError> {
+    basis.check(through, chain).map_err(basis_error)
+}
+
+fn basis_error(error: journal_contract::next::log::LogError) -> ProofError {
+    match error {
+        journal_contract::next::log::LogError::InvalidFence => ProofError::Fence,
+        _ => ProofError::Basis,
     }
 }
 

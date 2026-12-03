@@ -1,7 +1,7 @@
 //! `contract-check`: replays an exported r4 log history and checks it
 //! (`journal_contract::conformance::log_history::check`, SPEC r4 §7).
 //!
-//! Input on stdin: a header line `{"version":5}`, then one
+//! Input on stdin: a header line `{"version":6}`, then one
 //! `conformance::log_history::Call` per line, as serde JSON. Exits 0 when
 //! the history checks, 1 with each violation on stderr otherwise.
 

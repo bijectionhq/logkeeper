@@ -61,6 +61,7 @@ fn genesis(base: u64, masking_base: u64, nonce: u128) -> SegmentGenesis {
             digest: [0; 32],
             through: Lsn(base - 1),
             chain: Digest32::default(),
+            basis: journal_contract::next::log::RootBasis::Empty,
         },
         members: ["a", "b", "c"]
             .iter()
@@ -233,7 +234,10 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
 
         // K6(c): a tombstone is permanent, and reports what it kept.
         if dropped {
-            assert!(after.fenced && scalars(&after) == scalars(&before), "tombstone moved");
+            assert!(
+                after.fenced && scalars(&after) == scalars(&before),
+                "tombstone moved"
+            );
             if let SegReply::Fenced(answer) = &reply {
                 assert_eq!(scalars(answer), scalars(&before));
             }

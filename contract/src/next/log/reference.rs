@@ -16,10 +16,11 @@ use std::{
 use bytes::Bytes;
 
 use super::{
-    Appended, BoxFuture, Fresh, drop_admitted, TimeWitness, CellId, DbRef, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError,
-    LogResult, Lsn, Member, Next, NodeId, Page, PoolId, Predecessor, Query, Record, SegmentGenesis,
-    SegmentId, SegmentRef, Versioned, root_digest, Digest32, EMPTY_CHAIN, FenceCertificate,
-    SealedEnd, SignedFenced, test_fence_signer,
+    Appended, BoxFuture, CellId, DbRef, Digest32, EMPTY_CHAIN, FenceCertificate, Fresh, Head,
+    HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn, Member, Next,
+    NodeId, Page, PoolId, Predecessor, Query, Record, RootBasis, SegmentGenesis, SegmentId,
+    SegmentRef, SignedFenced, TimeWitness, Versioned, drop_admitted, root_digest,
+    test_fence_signer,
 };
 
 struct Segment {
@@ -183,7 +184,7 @@ impl LogApi for MemoryLog {
         db: &'a DbRef,
         root: Bytes,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
-        self.adopt(db, root, Lsn(0), EMPTY_CHAIN, None, Lsn(0))
+        self.adopt(db, root, Lsn(0), EMPTY_CHAIN, RootBasis::Empty, Lsn(0))
     }
 
     fn adopt<'a>(
@@ -192,25 +193,23 @@ impl LogApi for MemoryLog {
         root: Bytes,
         through: Lsn,
         chain: Digest32,
-        sealed: Option<SealedEnd>,
+        basis: RootBasis,
         last_masking: Lsn,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
         Box::pin(async move {
             self.scoped(db)?;
-            if let Some(sealed) = &sealed {
-                sealed.admits_recorded(through, &chain)?;
-            }
-            let mut world = self.lock();
-            if world.heads.contains_key(db) {
-                return Err(LogError::Exists);
-            }
             let value = Head::Cold {
                 root,
                 through,
                 chain,
-                sealed,
+                basis,
                 last_masking: last_masking.min(through),
             };
+            value.check_basis()?;
+            let mut world = self.lock();
+            if world.heads.contains_key(db) {
+                return Err(LogError::Exists);
+            }
             world.heads.insert(db.clone(), (value.clone(), 1));
             Ok(Versioned {
                 value,
@@ -238,29 +237,33 @@ impl LogApi for MemoryLog {
                 });
             }
             // 1. Fence and recover.
-            let (end, masking, recovered, sealed, previous) = match &current {
+            let (end, masking, recovered, basis, previous) = match &current {
                 Head::End { .. } => return Err(LogError::Ended),
                 Head::Cold {
                     through,
                     last_masking,
                     root,
                     chain,
-                    sealed,
+                    basis,
                 } => (
                     *through,
                     *last_masking,
                     *chain,
                     {
-                        // A cold head's recorded end must hold.
-                        if let Some(sealed) = sealed {
-                            sealed.admits_recorded(*through, chain)?;
+                        // A cold head's basis must hold before anything
+                        // continues from it.
+                        current.check_basis()?;
+                        if matches!(&next, Next::End { lost: true, .. }) {
+                            // A loss is declared of a segment only.
+                            return Err(LogError::UnprovenLoss);
                         }
-                        sealed.clone()
+                        basis.clone()
                     },
                     Predecessor::Root {
                         digest: root_digest(root),
                         through: *through,
                         chain: *chain,
+                        basis: basis.clone(),
                     },
                 ),
                 Head::Hot { genesis, .. } => {
@@ -278,10 +281,7 @@ impl LogApi for MemoryLog {
                         end,
                         masking,
                         chain,
-                        Some(SealedEnd {
-                            genesis: segment.genesis.clone(),
-                            certificate: certificate.clone(),
-                        }),
+                        RootBasis::sealed(segment, end, certificate.clone()),
                         // The reference does not sign: its writer is
                         // trusted by construction.
                         Predecessor::Segment {
@@ -336,33 +336,35 @@ impl LogApi for MemoryLog {
                     root,
                     through,
                     chain,
+                    leaves,
                     last_masking,
                 } => {
-                    if matches!(current, Head::Hot { .. }) {
-                        if through < end {
-                            return Err(LogError::TailBeyondRoot { end });
+                    let basis = match &current {
+                        Head::Cold { root: prev, .. } => {
+                            RootBasis::fold(prev, end, recovered, basis, through, chain, leaves)?
                         }
-                        if through > end {
-                            return Err(LogError::RootBeyondTail { end });
+                        _ => {
+                            if through < end {
+                                return Err(LogError::TailBeyondRoot { end });
+                            }
+                            if through > end {
+                                return Err(LogError::RootBeyondTail { end });
+                            }
+                            if chain != recovered {
+                                return Err(LogError::ChainMismatch { chain: recovered });
+                            }
+                            if !leaves.is_empty() {
+                                return Err(LogError::InvalidBasis);
+                            }
+                            // From Hot: the fenced segment and its certificate.
+                            basis
                         }
-                        if chain != recovered {
-                            return Err(LogError::ChainMismatch { chain: recovered });
-                        }
-                    } else if through <= end {
-                        return Err(LogError::StaleRoot { through: end });
-                    }
-                    // From Hot, the fenced segment and its certificate; a
-                    // cold re-root is fenced by nothing.
-                    let sealed = if matches!(current, Head::Hot { .. }) {
-                        sealed
-                    } else {
-                        None
                     };
                     Head::Cold {
                         root,
                         through,
                         chain,
-                        sealed,
+                        basis,
                         last_masking: last_masking.max(masking).min(through),
                     }
                 }
@@ -375,6 +377,10 @@ impl LogApi for MemoryLog {
                     if lost != evidence.is_some() {
                         return Err(LogError::UnprovenLoss);
                     }
+                    // The reference's fence always reaches a quorum, so a
+                    // declared loss loses nothing: it records the
+                    // recovered end, not a loss.
+                    let lost = false;
                     Head::End {
                         end,
                         root: given.or_else(|| match &current {
@@ -382,7 +388,7 @@ impl LogApi for MemoryLog {
                             _ => None,
                         }),
                         chain: recovered,
-                        sealed,
+                        basis,
                         successor,
                         lost,
                         last_masking: masking,
@@ -527,10 +533,7 @@ impl LogApi for MemoryLog {
         })
     }
 
-    fn fence<'a>(
-        &'a self,
-        segment: &'a SegmentRef,
-    ) -> BoxFuture<'a, LogResult<FenceCertificate>> {
+    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<FenceCertificate>> {
         Box::pin(async move {
             self.scoped(segment.db())?;
             let mut world = self.lock();

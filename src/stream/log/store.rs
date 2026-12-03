@@ -42,7 +42,7 @@ use crate::stream::durability;
 const MAX_FRAME: u32 = 256 << 20;
 
 /// The segment WAL's format: epoch-sealed records, signed trims.
-pub const MAGIC: &[u8; 8] = b"LKSEGW04";
+pub const MAGIC: &[u8; 8] = b"LKSEGW05";
 
 /// A wall clock in µs since the Unix epoch.
 pub type WallClock = Arc<dyn Fn() -> i64 + Send + Sync>;

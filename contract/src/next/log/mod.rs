@@ -35,7 +35,7 @@ pub use reference::{MemoryLog, MemoryLogWorld};
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper refuses a format it does not know.
-pub const LOG_FORMAT: u16 = 4;
+pub const LOG_FORMAT: u16 = 5;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -96,11 +96,14 @@ pub enum Predecessor {
     /// A parked root: `base = through + 1`. `digest` is SHA-256 of the root
     /// reference bytes, and `chain` the history's chain digest at `through`
     /// (the root's, from `Head::Cold.chain`), so the chain runs on through
-    /// every wake.
+    /// every wake. `basis` is the root's [`RootBasis`], so a keeper and a
+    /// verifier check the root's `through` and `chain` from the genesis
+    /// alone.
     Root {
         digest: [u8; 32],
         through: Lsn,
         chain: Digest32,
+        basis: RootBasis,
     },
     /// A sealed segment with its recorded end: `base = end + 1`. Its members
     /// let a reader of the old segment find it. `chain` is the predecessor's
@@ -148,7 +151,7 @@ pub struct SegmentGenesis {
     pub nonce: u128,
 }
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v8\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v9\0";
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     let len = u8::try_from(value.len()).unwrap_or(u8::MAX);
@@ -228,7 +231,8 @@ pub fn put_db(out: &mut Vec<u8>, db: &DbRef) {
 impl SegmentGenesis {
     /// Canonical bytes (big-endian): format u16, db, writer 32 bytes,
     /// writer node u128, segment key 32 bytes, base u64, predecessor (u8 0
-    /// Empty | 1 digest 32 bytes, through u64, chain 32 bytes | 2 id u128,
+    /// Empty | 1 digest 32 bytes, through u64, chain 32 bytes, root basis
+    /// ([`RootBasis::put`]) | 2 id u128,
     /// end u64, members,
     /// chain 32 bytes, seal u8 0 | 1 and its 112 bytes, fence certificate),
     /// members (u8 count; keeper u128, zone u8 length and UTF-8, key 32
@@ -247,11 +251,13 @@ impl SegmentGenesis {
                 digest,
                 through,
                 chain,
+                basis,
             } => {
                 out.push(1);
                 out.extend_from_slice(digest);
                 out.extend_from_slice(&through.0.to_be_bytes());
                 out.extend_from_slice(chain);
+                basis.put(&mut out);
             }
             Predecessor::Segment {
                 id,
@@ -303,6 +309,7 @@ impl SegmentGenesis {
                     digest: input.array()?,
                     through: Lsn(input.u64()?),
                     chain: input.array()?,
+                    basis: RootBasis::read(input, 0)?,
                 },
                 2 => Predecessor::Segment {
                     id: SegmentId(input.u128()?),
@@ -482,10 +489,7 @@ pub fn chain_fold<'a>(start: Digest32, records: impl IntoIterator<Item = &'a Rec
 /// The chain digest at `p` from the one at `p − 1` and the record at `p`:
 /// `SHA-256(chain(p − 1) ‖ leaf_digest(record))`.
 pub fn chain_step(previous: &Digest32, record: &Record) -> Digest32 {
-    let mut hasher = Sha256::new();
-    hasher.update(previous);
-    hasher.update(leaf_digest(record));
-    hasher.finalize().into()
+    chain_link(previous, &leaf_digest(record))
 }
 
 /// The writer's signature over one append batch (step 0 of phase 2): the
@@ -562,7 +566,12 @@ pub struct SignedFenced {
 impl SignedFenced {
     /// The signed message: `"logkeeper/fenced/v1\0" ‖ segment u128 ‖
     /// keeper u128 ‖ accepted u64 ‖ chain 32 bytes`.
-    pub fn message(segment: SegmentId, keeper: KeeperId, accepted: Lsn, chain: &Digest32) -> Vec<u8> {
+    pub fn message(
+        segment: SegmentId,
+        keeper: KeeperId,
+        accepted: Lsn,
+        chain: &Digest32,
+    ) -> Vec<u8> {
         let mut out = FENCED_TAG.to_vec();
         out.extend_from_slice(&segment.0.to_be_bytes());
         out.extend_from_slice(&keeper.0.to_be_bytes());
@@ -641,20 +650,33 @@ impl FenceCertificate {
     /// replies form a quorum. `InvalidFence` if any check fails or two
     /// replies at the max disagree on the chain.
     pub fn check(&self, segment: &SegmentRef) -> LogResult<(Lsn, Digest32, bool)> {
-        let genesis = &segment.genesis;
-        let base_chain = chain_base(segment.id);
+        self.check_for(
+            segment.id,
+            segment.genesis.floor(),
+            &segment.genesis.members,
+        )
+    }
+
+    /// [`FenceCertificate::check`] for the segment `id` whose genesis has
+    /// floor `floor` (`base − 1`) and members `members`.
+    pub fn check_for(
+        &self,
+        id: SegmentId,
+        floor: Lsn,
+        members: &[Member],
+    ) -> LogResult<(Lsn, Digest32, bool)> {
+        let base_chain = chain_base(id);
         let mut seen = std::collections::BTreeSet::new();
-        let mut end = (genesis.floor(), base_chain);
+        let mut end = (floor, base_chain);
         for reply in &self.replies {
-            let member = genesis
-                .members
+            let member = members
                 .iter()
                 .find(|m| m.keeper == reply.keeper)
                 .ok_or(LogError::InvalidFence)?;
-            let message = SignedFenced::message(segment.id, reply.keeper, reply.accepted, &reply.chain);
+            let message = SignedFenced::message(id, reply.keeper, reply.accepted, &reply.chain);
             if !seen.insert(reply.keeper)
-                || reply.accepted < genesis.floor()
-                || (reply.accepted == genesis.floor() && reply.chain != base_chain)
+                || reply.accepted < floor
+                || (reply.accepted == floor && reply.chain != base_chain)
                 || !verify_signature(&member.key, &message, &reply.signature.0)
             {
                 return Err(LogError::InvalidFence);
@@ -677,16 +699,47 @@ impl FenceCertificate {
     /// `segment`: a quorum whose max `accepted` is `end` with chain
     /// `chain`; or, for a declared loss (`lost`), valid replies from fewer
     /// than a quorum, with `end = base − 1` and the base chain.
-    pub fn admits(&self, segment: &SegmentRef, end: Lsn, chain: &Digest32, lost: bool) -> LogResult<()> {
-        let (max, at, quorum) = self.check(segment)?;
+    pub fn admits(
+        &self,
+        segment: &SegmentRef,
+        end: Lsn,
+        chain: &Digest32,
+        lost: bool,
+    ) -> LogResult<()> {
+        self.admits_for(
+            segment.id,
+            segment.genesis.floor(),
+            &segment.genesis.members,
+            end,
+            chain,
+            lost,
+        )
+    }
+
+    /// [`FenceCertificate::admits`] for the segment `id` with floor `floor`
+    /// and members `members`.
+    pub fn admits_for(
+        &self,
+        id: SegmentId,
+        floor: Lsn,
+        members: &[Member],
+        end: Lsn,
+        chain: &Digest32,
+        lost: bool,
+    ) -> LogResult<()> {
+        let (max, at, quorum) = self.check_for(id, floor, members)?;
         let ok = if lost {
             // A loss is declared only when no quorum answered: a quorum
             // certificate always binds `E` to its max.
-            !quorum && end == segment.genesis.floor() && *chain == chain_base(segment.id)
+            !quorum && end == floor && *chain == chain_base(id)
         } else {
             quorum && end == max && *chain == at
         };
-        if ok { Ok(()) } else { Err(LogError::InvalidFence) }
+        if ok {
+            Ok(())
+        } else {
+            Err(LogError::InvalidFence)
+        }
     }
 
     /// The recovered end and its chain, unchecked: the max `accepted`.
@@ -698,30 +751,410 @@ impl FenceCertificate {
     }
 }
 
-/// The segment a park or an end sealed, with the fence certificate of that
-/// seal: carried by `Head::Cold`, `Head::End` and `adopt`, so a reader of
-/// the head alone can check the recorded end.
+/// Most nested re-roots a [`RootBasis`] decodes.
+pub const MAX_REROOT_DEPTH: usize = 256;
+
+/// What a root is exact over, visible to Logkeeper beside the opaque root
+/// bytes: carried by `Head::Cold`, `Head::End`, `adopt` and
+/// `Predecessor::Root`, and built by `seal`. There is no "absent" basis:
+/// every root names one, and every reader checks it ([`RootBasis::check`])
+/// against the root's `through` and `chain` before it acts on the root,
+/// because the register's CAS cannot inspect values. A head stripped of its
+/// basis therefore fails.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SealedEnd {
-    pub genesis: SegmentGenesis,
-    pub certificate: FenceCertificate,
+pub enum RootBasis {
+    /// `create`'s empty root only: `through = 0` and [`EMPTY_CHAIN`].
+    Empty,
+    /// A seal from `Hot` (a park, or an end that is not a declared loss):
+    /// the sealed segment (its id, its `base` and its members, as its
+    /// genesis names them), its recorded end and the seal's fence
+    /// certificate, which must be a **quorum**'s. The root's `through` is
+    /// `end` and its `chain` the certificate's chain there. The genesis is
+    /// not carried, so a basis never nests the history's earlier roots; a
+    /// reader holding the genesis checks id, base and members against it
+    /// ([`RootBasis::names`]).
+    Segment {
+        segment: SegmentId,
+        base: Lsn,
+        members: Vec<Member>,
+        end: Lsn,
+        certificate: FenceCertificate,
+    },
+    /// A declared loss (`End{lost: true}`, and a successor `adopt`ing it):
+    /// the segment, a **minority** fence certificate of it, and the
+    /// operator's [`LossEvidence`], which must cover a lost quorum of its
+    /// members. Nothing is recovered: `through = base − 1` with the
+    /// segment's base chain. The only place a minority certificate is
+    /// admissible.
+    Lost {
+        segment: SegmentId,
+        base: Lsn,
+        members: Vec<Member>,
+        certificate: FenceCertificate,
+        evidence: LossEvidence,
+    },
+    /// A `Cold → Cold` re-root (a catalog-only fold, a cold restore) of the
+    /// previous root `R`, folding at least one leaf.
+    Reroot { prev: Box<RootPrev> },
+    /// A fork's root, `adopt`ed by the child: `parent` is the parent
+    /// database, `prev` a root of the parent at or below the cut, with the
+    /// leaves from there to the cut (none when the cut is that root's
+    /// `through`). The child's `through` is the cut.
+    Fork { parent: DbRef, prev: Box<RootPrev> },
 }
 
-impl SealedEnd {
-    /// Whether a head may record `end` with `chain` on this sealed segment
-    /// ([`FenceCertificate::admits`]); `lost` for a declared loss.
-    pub fn admits(&self, end: Lsn, chain: &Digest32, lost: bool) -> LogResult<()> {
-        self.certificate
-            .admits(&SegmentRef::new(self.genesis.clone()), end, chain, lost)
+/// A previous root ([`RootBasis::Reroot`], [`RootBasis::Fork`]) and the
+/// leaves folded on top of it: the new root's `through` is `prev.through +
+/// leaves.len()` and its chain `chain_fold_leaves(prev.chain, leaves)`. So
+/// a buggy restore can only add records on top of `R`, never rewrite it.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RootPrev {
+    /// [`root_digest`] of `R`'s reference bytes.
+    pub root: [u8; 32],
+    /// `R`'s `through` and its chain there.
+    pub through: Lsn,
+    pub chain: Digest32,
+    /// `R`'s own basis: its fence certificate, or its own `prev`.
+    pub basis: RootBasis,
+    /// The leaf digests ([`leaf_digest`]) of the folded records,
+    /// `R.through + 1` on, in order.
+    pub leaves: Vec<Digest32>,
+}
+
+impl RootPrev {
+    /// `prev` checks on its own basis, and `through` and `chain` are its
+    /// own with the leaves folded on.
+    fn continues_to(&self, through: Lsn, chain: &Digest32) -> LogResult<()> {
+        self.basis.check(self.through, &self.chain)?;
+        let folded = u64::try_from(self.leaves.len()).ok();
+        let continues = folded.and_then(|n| self.through.0.checked_add(n)) == Some(through.0)
+            && chain_fold_leaves(self.chain, &self.leaves) == *chain;
+        if continues {
+            Ok(())
+        } else {
+            Err(LogError::InvalidBasis)
+        }
+    }
+}
+
+impl RootPrev {
+    fn put(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.root);
+        out.extend_from_slice(&self.through.0.to_be_bytes());
+        out.extend_from_slice(&self.chain);
+        self.basis.put(out);
+        out.extend_from_slice(
+            &u32::try_from(self.leaves.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        for leaf in &self.leaves {
+            out.extend_from_slice(leaf);
+        }
     }
 
-    /// Whether a head value read back (`Cold`, `End`, or `adopt`'s input)
-    /// may record `end` with `chain`: a quorum certificate of exactly that
-    /// end, or a declared loss's (nothing recovered: `end = base − 1`).
-    pub fn admits_recorded(&self, end: Lsn, chain: &Digest32) -> LogResult<()> {
-        self.admits(end, chain, false)
-            .or_else(|_| self.admits(end, chain, true))
+    fn read(input: &mut Cursor<'_>, depth: usize) -> Option<Self> {
+        let root = input.array()?;
+        let through = Lsn(input.u64()?);
+        let chain = input.array()?;
+        let basis = RootBasis::read(input, depth + 1)?;
+        let count = input.u32()? as usize;
+        if count > input.0.len() / 32 {
+            return None;
+        }
+        let leaves = (0..count).map(|_| input.array()).collect::<Option<_>>()?;
+        Some(Self {
+            root,
+            through,
+            chain,
+            basis,
+            leaves,
+        })
+    }
+}
+
+/// The chain digest after `leaves`, laid in order after `start`.
+pub fn chain_fold_leaves(start: Digest32, leaves: &[Digest32]) -> Digest32 {
+    leaves
+        .iter()
+        .fold(start, |chain, leaf| chain_link(&chain, leaf))
+}
+
+/// The chain digest at `p` from the one at `p − 1` and the leaf at `p`:
+/// `SHA-256(chain(p − 1) ‖ leaf)`.
+pub fn chain_link(previous: &Digest32, leaf: &Digest32) -> Digest32 {
+    let mut hasher = Sha256::new();
+    hasher.update(previous);
+    hasher.update(leaf);
+    hasher.finalize().into()
+}
+
+impl RootBasis {
+    /// Whether a root may claim `through` with `chain` on this basis:
+    /// - `Empty`: `through = 0` and [`EMPTY_CHAIN`] (`InvalidBasis`);
+    /// - `Segment`: a quorum certificate admits `end` and `chain`, and
+    ///   `through = end` (`InvalidFence`); never the loss rule;
+    /// - `Lost`: the evidence covers a lost quorum of the members
+    ///   (`UnprovenLoss`), the certificate is a valid minority's, and
+    ///   `through = base − 1` with the base chain (`InvalidFence`);
+    /// - `Reroot`: `prev` checks on its own basis, at least one leaf, and
+    ///   `through`, `chain` are `prev`'s with the leaves folded on;
+    /// - `Fork`: the same with any number of leaves (`InvalidBasis`).
+    pub fn check(&self, through: Lsn, chain: &Digest32) -> LogResult<()> {
+        match self {
+            RootBasis::Empty => {
+                if through.0 == 0 && *chain == EMPTY_CHAIN {
+                    Ok(())
+                } else {
+                    Err(LogError::InvalidBasis)
+                }
+            }
+            RootBasis::Segment {
+                segment,
+                base,
+                members,
+                end,
+                certificate,
+            } => {
+                if through != *end || base.0 == 0 {
+                    return Err(LogError::InvalidFence);
+                }
+                certificate.admits_for(*segment, Lsn(base.0 - 1), members, *end, chain, false)
+            }
+            RootBasis::Lost {
+                segment,
+                base,
+                members,
+                certificate,
+                evidence,
+            } => {
+                if !evidence.covers(members) {
+                    return Err(LogError::UnprovenLoss);
+                }
+                if base.0 == 0 || through.0 != base.0 - 1 {
+                    return Err(LogError::InvalidFence);
+                }
+                certificate.admits_for(*segment, through, members, through, chain, true)
+            }
+            RootBasis::Reroot { prev } => {
+                if prev.leaves.is_empty() {
+                    return Err(LogError::InvalidBasis);
+                }
+                prev.continues_to(through, chain)
+            }
+            RootBasis::Fork { prev, .. } => prev.continues_to(through, chain),
+        }
+    }
+
+    /// Whether this is a declared loss's basis.
+    pub fn is_lost(&self) -> bool {
+        matches!(self, RootBasis::Lost { .. })
+    }
+
+    /// The basis of a seal that fenced `segment` and recorded `end` with
+    /// `certificate`.
+    pub fn sealed(segment: &SegmentRef, end: Lsn, certificate: FenceCertificate) -> Self {
+        RootBasis::Segment {
+            segment: segment.id,
+            base: segment.genesis.base,
+            members: segment.genesis.members.clone(),
+            end,
+            certificate,
+        }
+    }
+
+    /// Whether a `Segment` or `Lost` basis names `genesis` (its id, base
+    /// and members). `false` for other bases.
+    pub fn names(&self, genesis: &SegmentGenesis) -> bool {
+        match self {
+            RootBasis::Segment {
+                segment,
+                base,
+                members,
+                ..
+            }
+            | RootBasis::Lost {
+                segment,
+                base,
+                members,
+                ..
+            } => *segment == genesis.id() && *base == genesis.base && *members == genesis.members,
+            _ => false,
+        }
+    }
+
+    /// The basis of a declared loss of `segment`: a minority `certificate`
+    /// and the operator's `evidence`.
+    pub fn lost(
+        segment: &SegmentRef,
+        certificate: FenceCertificate,
+        evidence: LossEvidence,
+    ) -> Self {
+        RootBasis::Lost {
+            segment: segment.id,
+            base: segment.genesis.base,
+            members: segment.genesis.members.clone(),
+            certificate,
+            evidence,
+        }
+    }
+
+    /// The basis of a `Cold → Cold` re-root of `R` (`root`, `prev_through`,
+    /// `prev_chain`, `prev_basis`) to `through` with `chain`, folding
+    /// `leaves`, as `seal` checks it: `StaleRoot{through: prev_through}`
+    /// unless it moves forward, `InvalidBasis` unless it folds exactly
+    /// `through − prev_through` leaves, `ChainMismatch{chain}` (the folded
+    /// chain) unless `chain` is the fold.
+    pub fn fold(
+        root: &[u8],
+        prev_through: Lsn,
+        prev_chain: Digest32,
+        prev_basis: RootBasis,
+        through: Lsn,
+        chain: Digest32,
+        leaves: Vec<Digest32>,
+    ) -> LogResult<Self> {
+        if through <= prev_through {
+            return Err(LogError::StaleRoot {
+                through: prev_through,
+            });
+        }
+        if u64::try_from(leaves.len()).ok() != Some(through.0 - prev_through.0) {
+            return Err(LogError::InvalidBasis);
+        }
+        let folded = chain_fold_leaves(prev_chain, &leaves);
+        if folded != chain {
+            return Err(LogError::ChainMismatch { chain: folded });
+        }
+        Ok(Self::reroot(
+            root,
+            prev_through,
+            prev_chain,
+            prev_basis,
+            leaves,
+        ))
+    }
+
+    /// The basis of a re-root of `R` (`root`, `through`, `chain`, `basis`)
+    /// that folds `leaves`.
+    pub fn reroot(
+        root: &[u8],
+        through: Lsn,
+        chain: Digest32,
+        basis: RootBasis,
+        leaves: Vec<Digest32>,
+    ) -> Self {
+        RootBasis::Reroot {
+            prev: Box::new(RootPrev {
+                root: root_digest(root),
+                through,
+                chain,
+                basis,
+                leaves,
+            }),
+        }
+    }
+
+    /// Canonical bytes: u8 0 `Empty`; 1 `Segment`: segment u128, base u64,
+    /// members (as in a genesis), end u64, the fence certificate; 2
+    /// `Reroot`: a previous root; 3 `Lost`: segment u128, base u64,
+    /// members, the fence certificate, the evidence (u8 count of keepers
+    /// u128, statement u32-length-prefixed); 4 `Fork`: the parent db (as
+    /// in a genesis), a previous root. A previous root is the root digest
+    /// 32 bytes, through u64, chain 32 bytes, its basis (recursively),
+    /// leaves (u32 count, 32 bytes each).
+    pub fn put(&self, out: &mut Vec<u8>) {
+        match self {
+            RootBasis::Empty => out.push(0),
+            RootBasis::Segment {
+                segment,
+                base,
+                members,
+                end,
+                certificate,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&segment.0.to_be_bytes());
+                out.extend_from_slice(&base.0.to_be_bytes());
+                put_members(out, members);
+                out.extend_from_slice(&end.0.to_be_bytes());
+                certificate.put(out);
+            }
+            RootBasis::Reroot { prev } => {
+                out.push(2);
+                prev.put(out);
+            }
+            RootBasis::Lost {
+                segment,
+                base,
+                members,
+                certificate,
+                evidence,
+            } => {
+                out.push(3);
+                out.extend_from_slice(&segment.0.to_be_bytes());
+                out.extend_from_slice(&base.0.to_be_bytes());
+                put_members(out, members);
+                certificate.put(out);
+                out.push(u8::try_from(evidence.keepers.len()).unwrap_or(u8::MAX));
+                for keeper in evidence.keepers.iter().take(usize::from(u8::MAX)) {
+                    out.extend_from_slice(&keeper.0.to_be_bytes());
+                }
+                put_bytes(out, &evidence.statement);
+            }
+            RootBasis::Fork { parent, prev } => {
+                out.push(4);
+                put_db(out, parent);
+                prev.put(out);
+            }
+        }
+    }
+
+    pub(crate) fn read(input: &mut Cursor<'_>, depth: usize) -> Option<Self> {
+        match input.u8()? {
+            0 => Some(RootBasis::Empty),
+            1 => Some(RootBasis::Segment {
+                segment: SegmentId(input.u128()?),
+                base: Lsn(input.u64()?),
+                members: input.members()?,
+                end: Lsn(input.u64()?),
+                certificate: FenceCertificate::read(input)?,
+            }),
+            2 if depth < MAX_REROOT_DEPTH => Some(RootBasis::Reroot {
+                prev: Box::new(RootPrev::read(input, depth)?),
+            }),
+            3 => Some(RootBasis::Lost {
+                segment: SegmentId(input.u128()?),
+                base: Lsn(input.u64()?),
+                members: input.members()?,
+                certificate: FenceCertificate::read(input)?,
+                evidence: {
+                    let count = usize::from(input.u8()?);
+                    let keepers = (0..count)
+                        .map(|_| Some(KeeperId(input.u128()?)))
+                        .collect::<Option<_>>()?;
+                    let len = input.u32()? as usize;
+                    LossEvidence {
+                        keepers,
+                        statement: Bytes::copy_from_slice(input.take(len)?),
+                    }
+                },
+            }),
+            4 if depth < MAX_REROOT_DEPTH => Some(RootBasis::Fork {
+                parent: input.db()?,
+                prev: Box::new(RootPrev::read(input, depth)?),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Decodes exactly [`RootBasis::put`]'s bytes.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut input = Cursor(bytes);
+        let basis = Self::read(&mut input, 0)?;
+        input.0.is_empty().then_some(basis)
     }
 }
 
@@ -753,15 +1186,15 @@ pub enum Head {
     /// of history proofs below the root (CONTRACT §8). A park from `Hot`
     /// checks it against the recovered chain at `E`.
     ///
-    /// `sealed` is the segment a park from `Hot` sealed, with its fence
-    /// certificate: `through` is the certificate's `E` and `chain` its
-    /// chain. `None` after `create`, a cold re-root (no fence) or an
-    /// `adopt` without one (a fork).
+    /// `basis` is what the root is exact over ([`RootBasis`]): the segment
+    /// a park from `Hot` sealed with its fence certificate (`through` is
+    /// its `E`, `chain` its chain), the previous root and the folded leaves
+    /// of a cold re-root, or `Empty` after `create` or a fork's `adopt`.
     Cold {
         root: Bytes,
         through: Lsn,
         chain: Digest32,
-        sealed: Option<SealedEnd>,
+        basis: RootBasis,
         last_masking: Lsn,
     },
     /// Terminal. `end` is the recorded end of the history. `root`, when
@@ -780,13 +1213,13 @@ pub enum Head {
     /// declared loss). History proofs anchor on it only when `root` is
     /// present.
     ///
-    /// `sealed` is the segment the seal fenced, with its certificate (a
-    /// minority one for a declared loss), or the parked root's.
+    /// `basis` is the segment the seal fenced, with its certificate (a
+    /// minority one for a declared loss), or the parked root's basis.
     End {
         end: Lsn,
         root: Option<Bytes>,
         chain: Digest32,
-        sealed: Option<SealedEnd>,
+        basis: RootBasis,
         successor: Option<(PoolId, DbId)>,
         lost: bool,
         last_masking: Lsn,
@@ -808,6 +1241,35 @@ impl Head {
         match self {
             Head::Hot { genesis, .. } => Some(SegmentRef::new(genesis.clone())),
             _ => None,
+        }
+    }
+
+    /// Whether a head value read back may be acted on: a `Cold` or `End`
+    /// root's basis admits its `through` (or `end`) and `chain`
+    /// ([`RootBasis::check`]), and an `End` is `lost` exactly when its
+    /// basis is a declared loss's (`UnprovenLoss` otherwise). `Hot` heads
+    /// pass (their genesis is checked by keepers and walkers).
+    pub fn check_basis(&self) -> LogResult<()> {
+        match self {
+            Head::Hot { .. } => Ok(()),
+            Head::Cold {
+                through,
+                chain,
+                basis,
+                ..
+            } => basis.check(*through, chain),
+            Head::End {
+                end,
+                chain,
+                basis,
+                lost,
+                ..
+            } => {
+                if *lost != basis.is_lost() {
+                    return Err(LogError::UnprovenLoss);
+                }
+                basis.check(*end, chain)
+            }
         }
     }
 
@@ -841,32 +1303,7 @@ pub struct HeadRecord {
     pub head: Head,
 }
 
-const HEAD_TAG: &[u8] = b"logkeeper/head/v4\0";
-
-fn put_sealed(out: &mut Vec<u8>, sealed: &Option<SealedEnd>) {
-    match sealed {
-        None => out.push(0),
-        Some(sealed) => {
-            out.push(1);
-            put_bytes(out, &sealed.genesis.bytes());
-            sealed.certificate.put(out);
-        }
-    }
-}
-
-fn read_sealed(input: &mut Cursor<'_>) -> Option<Option<SealedEnd>> {
-    match input.u8()? {
-        0 => Some(None),
-        1 => {
-            let len = input.u32()? as usize;
-            Some(Some(SealedEnd {
-                genesis: SegmentGenesis::decode(input.take(len)?)?,
-                certificate: FenceCertificate::read(input)?,
-            }))
-        }
-        _ => None,
-    }
-}
+const HEAD_TAG: &[u8] = b"logkeeper/head/v5\0";
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -876,11 +1313,10 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 impl HeadRecord {
     /// Tag, format u16, db, version u64, nonce u128, then the value: u8 1
     /// Hot (genesis u32-length-prefixed, writer 32 bytes), 2 Cold (root
-    /// u32-length-prefixed, through u64, chain 32 bytes, sealed, last
+    /// u32-length-prefixed, through u64, chain 32 bytes, basis, last
     /// masking u64), 3 End (end u64, root u8 0 | 1 u32-length-prefixed,
-    /// chain 32 bytes, sealed, successor u8 0 | 1 pool and db u128, lost u8,
-    /// last masking u64). `sealed` is u8 0, or 1, the genesis
-    /// u32-length-prefixed and the fence certificate.
+    /// chain 32 bytes, basis, successor u8 0 | 1 pool and db u128, lost u8,
+    /// last masking u64). `basis` is [`RootBasis::put`].
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = HEAD_TAG.to_vec();
         out.extend_from_slice(&LOG_FORMAT.to_be_bytes());
@@ -899,21 +1335,21 @@ impl HeadRecord {
                 root,
                 through,
                 chain,
-                sealed,
+                basis,
                 last_masking,
             } => {
                 out.push(2);
                 put_bytes(&mut out, root);
                 out.extend_from_slice(&through.0.to_be_bytes());
                 out.extend_from_slice(chain);
-                put_sealed(&mut out, sealed);
+                basis.put(&mut out);
                 out.extend_from_slice(&last_masking.0.to_be_bytes());
             }
             Head::End {
                 end,
                 root,
                 chain,
-                sealed,
+                basis,
                 successor,
                 lost,
                 last_masking,
@@ -928,7 +1364,7 @@ impl HeadRecord {
                     }
                 }
                 out.extend_from_slice(chain);
-                put_sealed(&mut out, sealed);
+                basis.put(&mut out);
                 match successor {
                     None => out.push(0),
                     Some((pool, db)) => {
@@ -970,7 +1406,7 @@ impl HeadRecord {
                     root: Bytes::copy_from_slice(input.take(len)?),
                     through: Lsn(input.u64()?),
                     chain: input.array()?,
-                    sealed: read_sealed(&mut input)?,
+                    basis: RootBasis::read(&mut input, 0)?,
                     last_masking: Lsn(input.u64()?),
                 }
             }
@@ -985,7 +1421,7 @@ impl HeadRecord {
                     _ => return None,
                 },
                 chain: input.array()?,
-                sealed: read_sealed(&mut input)?,
+                basis: RootBasis::read(&mut input, 0)?,
                 successor: match input.u8()? {
                     0 => None,
                     1 => Some((PoolId::new(input.string()?)?, DbId(input.u128()?))),
@@ -1032,21 +1468,26 @@ pub enum Next {
     ///   (otherwise `TailBeyondRoot{end}` or `RootBeyondTail{end}`);
     /// - from `Cold{R}`: `through > R.through` (otherwise
     ///   `StaleRoot{through: R.through}`). A catalog-only root folds `n ≥ 1`
-    ///   records that no segment holds (`n = 1` for a cold `Restored`), so
-    ///   `through = R.through + n`; the exact `n` is the caller's (storage's)
-    ///   invariant, because the root bytes are opaque here.
+    ///   records that no segment holds (`n = 1` for a cold `Restored`):
+    ///   `leaves` are their leaf digests ([`leaf_digest`]), in order, so
+    ///   `through = R.through + n` and `chain = chain_fold_leaves(R.chain,
+    ///   leaves)` (`InvalidBasis` otherwise). The new head's basis is
+    ///   `Reroot{prev: {R's root digest, R.through, R.chain, R's basis,
+    ///   leaves}}`, so a buggy restore can only add records, never rewrite.
     ///
     /// `last_masking` is the history's at `through`; the register keeps the
     /// larger of it and what recovery found (Q17).
     ///
     /// `chain` is the history's chain digest at `through`. From `Hot` it
     /// must equal the recovered chain at `E` (`ChainMismatch{chain}`
-    /// otherwise, carrying the recovered one); from `Cold` the root bytes
-    /// are opaque, so it is the caller's to state.
+    /// otherwise, carrying the recovered one) and `leaves` must be empty
+    /// (`InvalidBasis`); the new head's basis is the fenced segment with
+    /// its certificate.
     Cold {
         root: Bytes,
         through: Lsn,
         chain: Digest32,
+        leaves: Vec<Digest32>,
         last_masking: Lsn,
     },
     /// Terminal, with `end = E`. `root`, when given, must be the image
@@ -1254,6 +1695,11 @@ pub enum LogError {
     /// fewer than a quorum (outside a declared loss), or an `E` or chain
     /// other than the certificate's max `accepted` and its chain.
     InvalidFence,
+    /// A root's [`RootBasis`] does not hold: a re-root whose `through` or
+    /// `chain` is not its previous root's with the folded leaves on, a
+    /// re-root that folds nothing, leaves given on a park from `Hot`, or an
+    /// empty basis claiming `through = 0` with another chain.
+    InvalidBasis,
     /// Below the segment's trim floor. `floor` is the highest trimmed
     /// position: the first readable one is `floor + 1`.
     Trimmed {
@@ -1320,7 +1766,7 @@ pub trait LogApi: Send + Sync {
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>>;
 
     /// Creates the head as `Cold{root, through: 0, chain: EMPTY_CHAIN,
-    /// last_masking: 0}`,
+    /// basis: Empty, last_masking: 0}`,
     /// create-only (`If-None-Match: *`). `Exists` if any head exists.
     fn create<'a>(
         &'a self,
@@ -1328,11 +1774,12 @@ pub trait LogApi: Send + Sync {
         root: Bytes,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
 
-    /// Creates the head as `Cold{root, through, chain, sealed,
+    /// Creates the head as `Cold{root, through, chain, basis,
     /// last_masking}`, create-only (`chain` is the history's chain digest at
     /// `through`, as the old `End.chain` or the fork's parent cut records it;
-    /// `sealed` is the old `End.sealed`, checked by [`SealedEnd::admits`]:
-    /// `InvalidFence` otherwise):
+    /// `basis` is the old `End.basis` for a pool move, `Empty` for a fork,
+    /// checked by [`RootBasis::check`]: `InvalidFence` or `InvalidBasis`
+    /// otherwise):
     /// a pool move's successor rebuilt from the old pool's `End{root, end}`
     /// (`through = end`), or a fork (`root` is a `ForkRoot` covering its
     /// cut). `Exists` if a head is there, which a repair forward treats as
@@ -1343,7 +1790,7 @@ pub trait LogApi: Send + Sync {
         root: Bytes,
         through: Lsn,
         chain: Digest32,
-        sealed: Option<SealedEnd>,
+        basis: RootBasis,
         last_masking: Lsn,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
 
@@ -1388,8 +1835,7 @@ pub trait LogApi: Send + Sync {
     /// Fence at a quorum, recover the end and re-replicate it to a quorum.
     /// Returns the quorum's signed fence replies: the recovered end is their
     /// [`FenceCertificate::end`]. A minority refuses (`Unavailable`).
-    fn fence<'a>(&'a self, segment: &'a SegmentRef)
-    -> BoxFuture<'a, LogResult<FenceCertificate>>;
+    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<FenceCertificate>>;
 
     /// Writer only: keepers may forget records at or below `through` (a
     /// root's `through`). `last_masking` survives.
@@ -1530,7 +1976,10 @@ pub async fn drop_admitted<L: LogApi + ?Sized>(log: &L, segment: &SegmentRef) ->
                         });
                     }
                     Predecessor::Segment { .. } => {
-                        current = log.predecessor(&current).await?.ok_or(LogError::Corrupted)?;
+                        current = log
+                            .predecessor(&current)
+                            .await?
+                            .ok_or(LogError::Corrupted)?;
                     }
                 }
             }
@@ -1642,17 +2091,36 @@ mod tests {
                 root: Bytes::from_static(b"root"),
                 through: Lsn(9),
                 chain: [3; 32],
-                sealed: None,
+                basis: RootBasis::reroot(
+                    b"r0",
+                    Lsn(7),
+                    [2; 32],
+                    RootBasis::Fork {
+                        parent: g.db.clone(),
+                        prev: Box::new(RootPrev {
+                            root: [1; 32],
+                            through: Lsn(6),
+                            chain: [1; 32],
+                            basis: RootBasis::Empty,
+                            leaves: Vec::new(),
+                        }),
+                    },
+                    vec![[8; 32], [9; 32]],
+                ),
                 last_masking: Lsn(4),
             },
             Head::End {
                 end: Lsn(9),
                 root: Some(Bytes::from_static(b"r")),
                 chain: [4; 32],
-                sealed: Some(SealedEnd {
-                    genesis: g.clone(),
-                    certificate: certificate(g.id(), &[(4, 9, [4; 32])]),
-                }),
+                basis: RootBasis::lost(
+                    &SegmentRef::new(g.clone()),
+                    certificate(g.id(), &[(4, 9, [4; 32])]),
+                    LossEvidence {
+                        keepers: vec![KeeperId(5), KeeperId(6)],
+                        statement: Bytes::from_static(b"ticket"),
+                    },
+                ),
                 successor: Some((PoolId::new("q").unwrap(), DbId(3))),
                 lost: true,
                 last_masking: Lsn(7),
@@ -1661,7 +2129,7 @@ mod tests {
                 end: Lsn(0),
                 root: None,
                 chain: EMPTY_CHAIN,
-                sealed: None,
+                basis: RootBasis::Empty,
                 successor: None,
                 lost: false,
                 last_masking: Lsn(0),
@@ -1719,11 +2187,141 @@ mod tests {
             Err(LogError::InvalidFence)
         );
         assert_eq!(minority.admits(&segment, Lsn(10), &base, true), Ok(()));
-        assert_eq!(FenceCertificate::default().admits(&segment, Lsn(10), &base, true), Ok(()));
+        assert_eq!(
+            FenceCertificate::default().admits(&segment, Lsn(10), &base, true),
+            Ok(())
+        );
         assert_eq!(
             quorum.admits(&segment, Lsn(10), &base, true),
             Err(LogError::InvalidFence),
             "a quorum answered: no loss"
+        );
+    }
+
+    #[test]
+    fn a_root_basis_checks_through_and_chain_back_to_a_certificate() {
+        let segment = SegmentRef::new(genesis());
+        let at = [9; 32];
+        let parked = RootBasis::sealed(
+            &segment,
+            Lsn(12),
+            certificate(segment.id, &[(4, 12, at), (5, 11, [1; 32])]),
+        );
+        assert!(parked.names(&segment.genesis));
+        assert_eq!(parked.check(Lsn(12), &at), Ok(()));
+        // An orphan root over the same certificate: another through or chain.
+        assert_eq!(parked.check(Lsn(11), &at), Err(LogError::InvalidFence));
+        assert_eq!(parked.check(Lsn(12), &[2; 32]), Err(LogError::InvalidFence));
+        // A re-root folds leaves onto the parked root.
+        let leaves = vec![[3; 32], [4; 32]];
+        let folded = chain_fold_leaves(at, &leaves);
+        let reroot = RootBasis::reroot(b"r", Lsn(12), at, parked.clone(), leaves.clone());
+        assert_eq!(reroot.check(Lsn(14), &folded), Ok(()));
+        assert_eq!(reroot.check(Lsn(15), &folded), Err(LogError::InvalidBasis));
+        assert_eq!(
+            reroot.check(Lsn(14), &at),
+            Err(LogError::InvalidBasis),
+            "a rewrite"
+        );
+        // Twice over, and back to the certificate.
+        let more = chain_fold_leaves(folded, &[[5; 32]]);
+        let again = RootBasis::reroot(b"r2", Lsn(14), folded, reroot.clone(), vec![[5; 32]]);
+        assert_eq!(again.check(Lsn(15), &more), Ok(()));
+        assert_eq!(
+            RootBasis::decode(&{
+                let mut out = Vec::new();
+                again.put(&mut out);
+                out
+            }),
+            Some(again.clone())
+        );
+        // A previous root that its own basis does not admit.
+        let forged = RootBasis::reroot(b"r", Lsn(12), [2; 32], parked.clone(), leaves.clone());
+        let forged_chain = chain_fold_leaves([2; 32], &leaves);
+        assert_eq!(
+            forged.check(Lsn(14), &forged_chain),
+            Err(LogError::InvalidFence)
+        );
+        // A re-root that folds nothing; a fork may (its cut is the root's).
+        let empty = RootBasis::reroot(b"r", Lsn(12), at, parked.clone(), Vec::new());
+        assert_eq!(empty.check(Lsn(12), &at), Err(LogError::InvalidBasis));
+        let fork = RootBasis::Fork {
+            parent: segment.genesis.db.clone(),
+            prev: Box::new(RootPrev {
+                root: [0; 32],
+                through: Lsn(12),
+                chain: at,
+                basis: parked.clone(),
+                leaves: Vec::new(),
+            }),
+        };
+        assert_eq!(fork.check(Lsn(12), &at), Ok(()));
+        assert_eq!(fork.check(Lsn(13), &at), Err(LogError::InvalidBasis));
+        // `Empty` is create's root only: a stripped basis fails.
+        assert_eq!(RootBasis::Empty.check(Lsn(0), &EMPTY_CHAIN), Ok(()));
+        assert_eq!(
+            RootBasis::Empty.check(Lsn(0), &at),
+            Err(LogError::InvalidBasis)
+        );
+        assert_eq!(
+            RootBasis::Empty.check(Lsn(12), &at),
+            Err(LogError::InvalidBasis)
+        );
+    }
+
+    /// A minority certificate is admissible only as a declared loss with
+    /// evidence: never for a park or a non-lost end, even of an empty
+    /// segment.
+    #[test]
+    fn a_minority_certificate_admits_only_a_declared_loss_with_evidence() {
+        let segment = SegmentRef::new(genesis());
+        let (floor, base) = (segment.genesis.floor(), chain_base(segment.id));
+        let minority = certificate(segment.id, &[(4, 10, base)]);
+        let parked = RootBasis::sealed(&segment, floor, minority.clone());
+        assert_eq!(parked.check(floor, &base), Err(LogError::InvalidFence));
+        let evidence = LossEvidence {
+            keepers: vec![KeeperId(5), KeeperId(6)],
+            statement: Bytes::from_static(b"ticket"),
+        };
+        let lost = RootBasis::lost(&segment, minority.clone(), evidence.clone());
+        assert_eq!(lost.check(floor, &base), Ok(()));
+        assert_eq!(lost.check(Lsn(12), &[9; 32]), Err(LogError::InvalidFence));
+        let thin = LossEvidence {
+            keepers: vec![KeeperId(5)],
+            statement: Bytes::new(),
+        };
+        assert_eq!(
+            RootBasis::lost(&segment, minority.clone(), thin).check(floor, &base),
+            Err(LogError::UnprovenLoss)
+        );
+        let quorum = certificate(segment.id, &[(4, 10, base), (5, 10, base)]);
+        assert_eq!(
+            RootBasis::lost(&segment, quorum, evidence.clone()).check(floor, &base),
+            Err(LogError::InvalidFence),
+            "a quorum answered: no loss"
+        );
+        // The head ties `lost` to the basis.
+        let end = |lost, basis| Head::End {
+            end: floor,
+            root: None,
+            chain: base,
+            basis,
+            successor: None,
+            lost,
+            last_masking: Lsn(0),
+        };
+        assert_eq!(end(true, lost.clone()).check_basis(), Ok(()));
+        assert_eq!(
+            end(false, lost.clone()).check_basis(),
+            Err(LogError::UnprovenLoss)
+        );
+        assert_eq!(
+            end(true, parked.clone()).check_basis(),
+            Err(LogError::UnprovenLoss)
+        );
+        assert_eq!(
+            end(false, parked).check_basis(),
+            Err(LogError::InvalidFence)
         );
     }
 

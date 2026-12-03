@@ -8,7 +8,7 @@ use bytes::Bytes;
 use journal_contract::conformance::log::{LogHarness, run};
 use journal_contract::next::log::{
     Answer, CellId, DbId, DbRef, FenceCertificate, Head, SignedFenced, test_fence_signer, KeeperId, LogError, LogResult, LossEvidence, Lsn, Next, NodeId, PoolId,
-    Predecessor, Record, SegmentRef, Versioned, chain_base, chain_fold,
+    Predecessor, Record, RootBasis, SegmentRef, Versioned, chain_base, chain_fold,
 };
 
 use super::keeper::{SegReply, SegRequest};
@@ -297,14 +297,130 @@ async fn losing_two_keepers_is_a_declared_loss() {
         .seal(&db, head.version, lost(Some(named(&m[..2]))))
         .await
         .unwrap();
-    assert!(matches!(
-        ended.value,
-        Head::End {
-            lost: true,
-            end: Lsn(0),
-            ..
+    let Head::End {
+        lost: true,
+        end: Lsn(0),
+        chain,
+        basis,
+        ..
+    } = ended.value.clone()
+    else {
+        panic!("expected a declared loss, got {:?}", ended.value)
+    };
+    // The loss carries its evidence and minority certificate, so any
+    // reader re-checks it: the successor adopts on it.
+    assert!(matches!(&basis, RootBasis::Lost { evidence, .. } if evidence.keepers == m[..2]));
+    assert_eq!(ended.value.check_basis(), Ok(()));
+    let successor = world.db(3);
+    writer
+        .adopt(&successor, Bytes::from_static(b"r"), Lsn(0), chain, basis.clone(), Lsn(0))
+        .await
+        .unwrap();
+    // The same minority certificate as a plain park is refused.
+    let RootBasis::Lost { certificate, .. } = basis else { unreachable!() };
+    assert_eq!(
+        writer
+            .adopt(
+                &world.db(4),
+                Bytes::from_static(b"r"),
+                Lsn(0),
+                chain,
+                RootBasis::sealed(&segment, Lsn(0), certificate),
+                Lsn(0),
+            )
+            .await,
+        Err(LogError::InvalidFence)
+    );
+}
+
+/// Every reader of a stored head checks its root basis: a Cold stripped
+/// of its basis, a non-lost End on a minority certificate, and an End
+/// whose `lost` disagrees with its basis are refused by the wake path,
+/// and the history walk does not take them as recorded ends.
+#[tokio::test]
+async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
+    use super::register::{Condition, RegisterStore, head_key};
+    use journal_contract::next::log::{HeadRecord, HeadVersion};
+    let world = World::new(Q);
+    let writer = world.log(1);
+    let plant = |db: &DbRef, head: Head| {
+        let record = HeadRecord {
+            db: db.clone(),
+            version: HeadVersion(1),
+            nonce: 7,
+            head,
+        };
+        let registers = world.registers.clone();
+        async move {
+            registers
+                .put(&head_key(&record.db), Bytes::from(record.bytes()), Condition::Absent)
+                .await
+                .unwrap();
         }
-    ));
+    };
+    // A real park, to take a genuine chain and a minority of its fence.
+    let db = world.db(40);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let chain = chain_fold(chain_base(segment.id), &[rec(b"a")]);
+    let parked = writer
+        .seal(
+            &db,
+            head.version,
+            Next::Cold {
+                root: Bytes::from_static(b"r@1"),
+                through: Lsn(1),
+                chain,
+                leaves: Vec::new(),
+                last_masking: Lsn(0),
+            },
+        )
+        .await
+        .unwrap();
+    let Head::Cold { basis, .. } = parked.value.clone() else { panic!() };
+    let RootBasis::Segment { certificate, .. } = basis.clone() else { panic!() };
+    let mut minority = certificate.clone();
+    minority.replies.truncate(1);
+    let cold = |basis| Head::Cold {
+        root: Bytes::from_static(b"r@1"),
+        through: Lsn(1),
+        chain,
+        basis,
+        last_masking: Lsn(0),
+    };
+    let cases = [
+        (cold(RootBasis::Empty), LogError::InvalidBasis),
+        (cold(RootBasis::sealed(&segment, Lsn(1), minority.clone())), LogError::InvalidFence),
+    ];
+    for (n, (forged, error)) in cases.into_iter().enumerate() {
+        let target = world.db(41 + n as u128);
+        plant(&target, forged).await;
+        let current = writer.head(&target).await.unwrap().unwrap();
+        assert_eq!(
+            writer
+                .seal(&target, current.version, Next::Hot { writer: key(1) })
+                .await,
+            Err(error)
+        );
+    }
+    // Ends: a minority certificate on a plain end, and `lost` without
+    // the loss's basis. Neither is admitted where a basis is read.
+    let end = |basis, lost| Head::End {
+        end: Lsn(1),
+        root: Some(Bytes::from_static(b"r@1")),
+        chain,
+        basis,
+        successor: None,
+        lost,
+        last_masking: Lsn(0),
+    };
+    assert_eq!(
+        end(RootBasis::sealed(&segment, Lsn(1), minority), false).check_basis(),
+        Err(LogError::InvalidFence)
+    );
+    assert_eq!(end(basis.clone(), true).check_basis(), Err(LogError::UnprovenLoss));
+    assert_eq!(end(basis, false).check_basis(), Ok(()));
 }
 
 /// T2: a reader never answers a target that is not committed. A record
@@ -562,6 +678,7 @@ async fn park_refuses_a_root_below_the_adopted_tail() {
         root: Bytes::from_static(b"root@1"),
         through: Lsn(through),
         chain,
+        leaves: Vec::new(),
         last_masking: Lsn(0),
     };
     assert_eq!(
@@ -993,6 +1110,7 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
                 root: Bytes::from_static(b"r3"),
                 through: Lsn(3),
                 chain: chain_fold(chain_base(s2.id), &[rec(b"c")]),
+                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
@@ -1059,6 +1177,7 @@ async fn an_exported_history_replays_and_checks() {
                 root: Bytes::from_static(b"r3"),
                 through: Lsn(3),
                 chain: chain_fold(chain_base(s2.id), &[rec(b"c")]),
+                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
@@ -1432,6 +1551,7 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
                 root: Bytes::from_static(b"r5"),
                 through: Lsn(5),
                 chain,
+                leaves: Vec::new(),
                 last_masking: Lsn(2),
             },
         )

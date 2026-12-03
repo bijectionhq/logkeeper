@@ -74,8 +74,8 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::*;
-    use crate::stream::log::register::MemoryRegisters;
     use crate::stream::log::epoch::{EpochCache, EpochKeys, MemoryEpochKeys};
+    use crate::stream::log::register::MemoryRegisters;
     use crate::stream::log::store::{SegmentStore, StoreSettings};
     use crate::stream::log::{KeeperSet, Log, LogConfig};
 
@@ -222,6 +222,7 @@ mod tests {
                             Record::masking(Bytes::from_static(b"m")),
                         ],
                     ),
+                    leaves: Vec::new(),
                     last_masking: Lsn(2),
                 },
             )

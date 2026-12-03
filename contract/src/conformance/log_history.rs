@@ -22,21 +22,26 @@
 use std::collections::HashMap;
 
 use crate::next::log::{
-    Appended, DbRef, Head, HeadVersion, LogApi, LogError, LogResult, Lsn, Next, Record,
-    SegmentId, Versioned,
+    Appended, DbRef, Head, HeadVersion, LogApi, LogError, LogResult, Lsn, Next, Record, SegmentId,
+    Versioned,
 };
 
 /// The export format's version.
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 
 /// One operation on one database.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     Create,
-    Adopt { through: Lsn },
+    Adopt {
+        through: Lsn,
+    },
     /// A seal from `expected`; `kind` is `"hot"`, `"cold"` or `"end"`.
-    Seal { expected: HeadVersion, kind: String },
+    Seal {
+        expected: HeadVersion,
+        kind: String,
+    },
     Append {
         segment: SegmentId,
         at: Lsn,
@@ -194,8 +199,7 @@ impl Recorder {
 
     /// The next logical time.
     pub fn tick(&self) -> u64 {
-        self.clock
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        self.clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Records one call invoked at `invoked` that returned now.
