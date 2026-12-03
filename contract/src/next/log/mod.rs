@@ -2836,6 +2836,62 @@ mod tests {
         assert!(SegmentRef::new(g).consistent());
     }
 
+    /// A segment id commits to every genesis field: changing any one of
+    /// them (the key, which the id hashes directly, included) changes it.
+    #[test]
+    fn changing_any_genesis_field_changes_the_id() {
+        let g = genesis();
+        let id = g.id();
+        type Change = fn(&mut SegmentGenesis);
+        let changes: [(&str, Change); 14] = [
+            ("format", |g| g.format += 1),
+            ("db.cell", |g| g.db.cell = CellId::new("d").unwrap()),
+            ("db.pool", |g| g.db.pool = PoolId::new("q").unwrap()),
+            ("db.db", |g| g.db.db = DbId(8)),
+            ("writer", |g| g.writer[0] ^= 1),
+            ("writer_node", |g| g.writer_node = NodeId(3)),
+            ("segment_key", |g| g.segment_key[0] ^= 1),
+            ("base", |g| g.base = Lsn(12)),
+            ("predecessor", |g| {
+                if let Predecessor::Segment { end, .. } = &mut g.predecessor {
+                    end.0 += 1;
+                }
+            }),
+            ("predecessor checkpoint", |g| {
+                if let Predecessor::Segment { checkpoint, .. } = &mut g.predecessor {
+                    *checkpoint = Some(Box::new(Checkpoint {
+                        root: DurableRoot {
+                            root: [1; 32],
+                            through: Lsn(10),
+                            chain: [6; 32],
+                            seal: BatchSeal {
+                                last: Lsn(10),
+                                chain: [6; 32],
+                                commit: Lsn(10),
+                                signature: Signature([7; 64]),
+                            },
+                            last_masking: Lsn(0),
+                        },
+                        segment_key: [5; 32],
+                        genesis_digest: [0; 32],
+                    }));
+                }
+            }),
+            ("members", |g| g.members[0].keeper = KeeperId(9)),
+            ("member zone", |g| g.members[0].zone = "z".to_owned()),
+            ("masking_base", |g| g.masking_base = Lsn(4)),
+            ("nonce", |g| g.nonce += 1),
+        ];
+        for (field, change) in changes {
+            let mut other = g.clone();
+            change(&mut other);
+            assert_ne!(other, g, "{field}: the change applies");
+            assert_ne!(other.id(), id, "{field}");
+        }
+        // The key and the genesis digest recompute the id.
+        assert_eq!(segment_id(&g.segment_key, &g.digest()), id);
+    }
+
     #[test]
     fn genesis_shape_is_checked() {
         let mut g = genesis();
