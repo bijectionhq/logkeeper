@@ -1029,6 +1029,159 @@ theorem project_committed_record_cut {g : Genesis} {s : System Logkeeper.Contrac
     owner.tenure exactSeal installed addressed
   exact ⟨owner, age, authority, project_record_cut reached installed sealed basis bytes floor⟩
 
+/-- Each visible committed entry has a matching earlier driver event.
+Reconfiguration is internal and consumes no public call. -/
+inductive DriverEntryOrigin [PayloadSize Logkeeper.Contract.Bytes] {g : Genesis}
+    (timeline : DriverTimeline g Logkeeper.Contract.Bytes) (point : Nat)
+    (basis : List (Entry Logkeeper.Contract.Bytes)) : Entry Logkeeper.Contract.Bytes → Prop where
+  | record (owner : Ballot) (invoked : Nat) (payload : Logkeeper.Contract.Bytes)
+      (earlier : invoked < point) (issuer : (latestSeal basis).any (Link.isSeal owner) = true)
+      (issue : AppendIssueAt (timeline.state invoked) (timeline.state (invoked + 1)) owner basis.length payload) :
+      DriverEntryOrigin timeline point basis (.record payload)
+  | seal (owner : Ballot) (invoked epoch size proposal : Nat) (tenure : Tenure)
+      (earlier : invoked < point) (issuer : Link.seal epoch size proposal tenure = ownSeal owner basis)
+      (issue : SeedIssueAt g (timeline.state invoked) (timeline.state (invoked + 1)) owner
+        (basis ++ [.link (.seal epoch size proposal tenure)])) :
+      DriverEntryOrigin timeline point basis (.link (.seal epoch size proposal tenure))
+  | endStream (owner : Ballot) (invoked epoch size : Nat)
+      (earlier : invoked < point) (issuer : owner.epoch = epoch)
+      (issue : EndIssueAt (timeline.state invoked) (timeline.state (invoked + 1)) owner basis.length size) :
+      DriverEntryOrigin timeline point basis (.link (.end_ epoch size))
+  | reconfigure (epoch size slot : Nat) (member : Member) (zone : Zone) (rosterAt : Nat) :
+      DriverEntryOrigin timeline point basis (.link (.reconfigure epoch size slot member zone rosterAt))
+
+/-- The substeps of an atomic keeper delivery have exact Writer origins
+from the actual preceding execution, even when one delivery adopts a batch. -/
+theorem driver_commit_entry_origin
+    {g : Genesis} (timeline : DriverTimeline g Logkeeper.Contract.Bytes)
+    {point ordinal : Nat} (inside : point < timeline.stop)
+    (newEntry : (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal <
+      (timeline.tipAt (point + 1) inside).length) :
+    let basis := timeline.eventCut point ordinal inside
+    let entry := (timeline.tipAt (point + 1) inside)[
+      (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal]
+    DriverEntryOrigin timeline point basis entry := by
+  dsimp only
+  have extended := timeline.event_cut_step point ordinal inside newEntry
+  generalize which : (timeline.tipAt (point + 1) inside)[
+    (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal] = entry at extended ⊢
+  cases entry with
+  | record payload =>
+    obtain ⟨owner, invoked, earlier, issuer, ⟨issue⟩⟩ :=
+      timeline.committed_record_issue inside newEntry extended
+    exact .record owner invoked payload earlier issuer issue
+  | link link =>
+    cases link with
+    | «seal» epoch size proposal tenure =>
+      obtain ⟨owner, invoked, earlier, issuer, ⟨issue⟩⟩ :=
+        timeline.committed_seal_issue inside newEntry extended
+      exact .seal owner invoked epoch size proposal tenure earlier issuer issue
+    | end_ epoch size =>
+      obtain ⟨owner, invoked, earlier, issuer, ⟨issue⟩⟩ :=
+        timeline.committed_end_issue inside newEntry extended
+      exact .endStream owner invoked epoch size earlier issuer issue
+    | reconfigure epoch size slot member zone rosterAt =>
+      exact .reconfigure epoch size slot member zone rosterAt
+
+/-- A projected state at a driver event, placed against its original call. -/
+structure AttributedCut where
+  point : Nat
+  ordinal : Nat
+  callIndex : Nat
+  state : Logkeeper.Contract.State
+
+/-- Each cut advances only the next unplaced atom of the identified call. -/
+def AttributedCut.frame (cut : AttributedCut) (node : Logkeeper.Contract.Node) :
+    Option Logkeeper.Contract.KernelFrame := do
+  let before := node.remaining.take cut.callIndex
+  let work :: later := node.remaining.drop cut.callIndex | none
+  let atom :: rest := work.atoms | none
+  let after := Logkeeper.Contract.Node.after cut.state (max node.time work.call.invocation)
+    before.reverse work rest later
+  return ⟨cut.point, cut.ordinal, node, after, before, work, atom, rest, later⟩
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+theorem AttributedCut.frame_structural {cut : AttributedCut} {node : Logkeeper.Contract.Node}
+    {frame : Logkeeper.Contract.KernelFrame} (placed : cut.frame node = some frame) :
+    frame.before = node ∧ frame.Structural := by
+  cases queues : node.remaining.drop cut.callIndex with
+  | nil => simp [AttributedCut.frame, queues] at placed
+  | cons work later =>
+    cases atoms : work.atoms with
+    | nil => simp [AttributedCut.frame, queues, atoms] at placed
+    | cons atom rest =>
+      unfold AttributedCut.frame at placed
+      simp only [queues, atoms, pure, Option.some.injEq] at placed
+      subst frame
+      refine ⟨rfl, ?_, atoms, rfl⟩
+      simpa only [queues] using (List.take_append_drop cut.callIndex node.remaining).symm
+
+def replayAttributed : Logkeeper.Contract.Node → List AttributedCut →
+    Option (List Logkeeper.Contract.KernelFrame × Logkeeper.Contract.Node)
+  | node, [] => some ([], node)
+  | node, cut :: rest => do
+    let frame ← cut.frame node
+    let (frames, final) ← replayAttributed frame.after rest
+    return (frame :: frames, final)
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+theorem replay_attributed_tape {node final : Logkeeper.Contract.Node} {cuts : List AttributedCut}
+    {frames : List Logkeeper.Contract.KernelFrame}
+    (replayed : replayAttributed node cuts = some (frames, final)) :
+    Logkeeper.Contract.KernelTape node frames final := by
+  induction cuts generalizing node frames final with
+  | nil =>
+    simp [replayAttributed] at replayed
+    obtain ⟨rfl, rfl⟩ := replayed
+    exact .nil _
+  | cons cut rest ih =>
+    obtain ⟨frame, placed, remaining⟩ := Option.bind_eq_some_iff.mp replayed
+    obtain ⟨⟨tail, last⟩, continued, returned⟩ := Option.bind_eq_some_iff.mp remaining
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj returned)
+    obtain ⟨rfl, shape⟩ := AttributedCut.frame_structural placed
+    exact .cons shape (ih continued)
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+private theorem ordered_tape_bounds {node final : Logkeeper.Contract.Node}
+    {frames : List Logkeeper.Contract.KernelFrame} (tape : Logkeeper.Contract.KernelTape node frames final)
+    (ordered : frames.Pairwise (fun left right => left.point ≤ right.point))
+    (initial : ∀ frame ∈ frames, node.time ≤ frame.point)
+    (invoked : ∀ frame ∈ frames, frame.work.call.invocation ≤ frame.point) :
+    ∀ frame ∈ frames, frame.before.time ≤ frame.point := by
+  induction tape with
+  | nil => simp
+  | @cons first rest final shape tail ih =>
+    intro frame present
+    have head : first ∈ first :: rest := List.mem_cons_self
+    rcases List.mem_cons.mp present with rfl | later
+    · exact initial frame head
+    · obtain ⟨afterFirst, restOrdered⟩ := List.pairwise_cons.mp ordered
+      have elapsed : first.after.time = max first.before.time first.work.call.invocation := by
+        have equation := congrArg Logkeeper.Contract.Node.time shape.2.2
+        exact equation
+      have nextInitial : ∀ step ∈ rest, first.after.time ≤ step.point := by
+        intro step member
+        rw [elapsed]
+        exact Nat.le_trans (Nat.max_le.mpr ⟨initial first head, invoked first head⟩) (afterFirst step member)
+      exact ih restOrdered nextInitial (fun step member => invoked step (List.mem_cons_of_mem _ member)) frame later
+
+omit [PayloadSize Logkeeper.Contract.Bytes] in
+/-- Chronological attribution and the actual call windows determine the
+placement times required by the contract tape. -/
+theorem attributed_tape_windows (x : Logkeeper.Contract.Observed)
+    {final : Logkeeper.Contract.Node} {frames : List Logkeeper.Contract.KernelFrame}
+    (tape : Logkeeper.Contract.KernelTape (Logkeeper.Contract.initial x.limits x.calls) frames final)
+    (ordered : frames.Pairwise (fun left right =>
+      left.point < right.point ∨ (left.point = right.point ∧ left.ordinal < right.ordinal)))
+    (invoked : ∀ frame ∈ frames, frame.work.call.invocation ≤ frame.point)
+    (returned : ∀ frame ∈ frames, frame.work.call.result.unknown = false →
+      frame.point ≤ frame.work.call.response) :
+    ∀ frame ∈ frames, frame.before.time ≤ frame.point ∧ frame.work.call.invocation ≤ frame.point ∧
+      (frame.work.call.result.unknown = false → frame.point ≤ frame.work.call.response) := by
+  have monotone := ordered.imp fun earlier => earlier.elim Nat.le_of_lt (fun same => Nat.le_of_eq same.1)
+  have started := ordered_tape_bounds tape monotone (fun frame _ => Nat.zero_le frame.point) invoked
+  exact fun frame member => ⟨started frame member, invoked frame member, returned frame member⟩
+
 private theorem projected_seal_metadata {g : Genesis} {s : System Logkeeper.Contract.Bytes}
     {history : List (Entry Logkeeper.Contract.Bytes)} (reached : Reachable g s)
     (committed : Committed g s history) :
