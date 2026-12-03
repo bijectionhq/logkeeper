@@ -11,7 +11,7 @@ mod options;
 mod proofs;
 mod socket;
 
-pub use cluster::{Cluster, HARNESS_REPAIRER, HARNESS_WRITER};
+pub use cluster::{Cluster, HARNESS_REPAIRER, HARNESS_WRITER, StampWitness, SyncedCopy};
 pub use fault_journal::{Call, Fault, FaultJournal};
 pub use options::{Options, Principals};
 pub use proofs::{Tamper, tamper};

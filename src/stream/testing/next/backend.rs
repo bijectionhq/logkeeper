@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 
+use bytes::Bytes;
 use journal_contract::{BoxFuture, Identity, Lsn, StreamId};
 use journal_history::{
     Digest, KeeperId, Signer,
@@ -15,7 +16,7 @@ use journal_history::{
     stamp::Stamp,
 };
 use parking_lot::{Mutex, RwLock};
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -33,12 +34,13 @@ use crate::stream::{
     },
     kwire::{Certified, Reply, Request, Transport, TransportError, codec},
     stamp::issue_stamp,
-    testing::pki::Pki,
+    testing::{dst::Io, pki::Pki},
     transport::{Credentials, identity_id, valid_client_uri},
     writer::session::NetworkAuthority,
 };
 
 type Endpoints = Arc<RwLock<HashMap<KeeperId, Endpoint>>>;
+type SyncedRecords = Arc<RwLock<HashMap<(KeeperId, StreamId), Vec<(Lsn, Bytes)>>>>;
 
 pub(super) struct Backend {
     pki: Option<Mutex<Pki>>,
@@ -49,6 +51,9 @@ pub(super) struct Backend {
     keepers: HashMap<KeeperId, Running>,
     clocks: HashMap<KeeperId, Arc<StampClock>>,
     faults: Arc<Faults>,
+    scheduled: Option<Io>,
+    clock_origin: Instant,
+    synced: Option<SyncedRecords>,
 }
 
 struct Running {
@@ -77,6 +82,7 @@ impl Backend {
         using_tls: bool,
         principals: &Principals,
         faults: Arc<Faults>,
+        scheduled: Option<Io>,
     ) -> io::Result<Self> {
         let pki = using_tls
             .then(|| Pki::open(&media.path().join("pki")).map(Mutex::new))
@@ -112,6 +118,9 @@ impl Backend {
             keepers: HashMap::new(),
             clocks: HashMap::new(),
             faults,
+            synced: scheduled.as_ref().map(|_| Arc::default()),
+            scheduled,
+            clock_origin: Instant::now(),
         })
     }
 
@@ -138,9 +147,18 @@ impl Backend {
         } else {
             None
         };
-        let clock = enrollment
-            .attestation
-            .map(|_| self.clocks.entry(slot.keeper).or_default().clone());
+        let clock = enrollment.attestation.map(|_| {
+            self.clocks
+                .entry(slot.keeper)
+                .or_insert_with(|| {
+                    Arc::new(if self.scheduled.is_some() {
+                        StampClock::scheduled(self.clock_origin)
+                    } else {
+                        StampClock::default()
+                    })
+                })
+                .clone()
+        });
         let config = KernelKeeperConfig {
             keeper: slot.keeper,
             key: enrollment.member.key,
@@ -154,14 +172,20 @@ impl Backend {
             tls_key,
             clock.map(|clock| (clock, slot.attestation_key(media))),
             self.faults.clone(),
+            self.synced.clone(),
         )?);
         let identity = slot.identity(media);
         let data = slot.data(media);
         let registered = slot.enrolled || identity.join("store_id").try_exists()?;
-        let (keeper, engine) = if registered {
-            KernelKeeper::reopen(&identity, &data, config, outputs).await?
-        } else {
-            KernelKeeper::enroll(&identity, &data, config, outputs).await?
+        let (keeper, engine) = match (registered, self.scheduled.clone()) {
+            (true, Some(io)) => {
+                KernelKeeper::reopen_scheduled(&identity, &data, config, outputs, io).await?
+            }
+            (false, Some(io)) => {
+                KernelKeeper::enroll_scheduled(&identity, &data, config, outputs, io).await?
+            }
+            (true, None) => KernelKeeper::reopen(&identity, &data, config, outputs).await?,
+            (false, None) => KernelKeeper::enroll(&identity, &data, config, outputs).await?,
         };
         slot.enrolled = true;
         let shutdown = CancellationToken::new();
@@ -229,6 +253,35 @@ impl Backend {
 
     pub(super) fn remove(&mut self, keeper: KeeperId) {
         self.clocks.remove(&keeper);
+        if let Some(synced) = &self.synced {
+            synced.write().retain(|(member, _), _| *member != keeper);
+        }
+    }
+
+    pub(super) fn synced_records_at(
+        &self,
+        stream: StreamId,
+        at: Lsn,
+    ) -> io::Result<HashMap<KeeperId, Bytes>> {
+        let records = self.synced.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "synced records require a scheduled cluster",
+            )
+        })?;
+        Ok(records
+            .read()
+            .iter()
+            .filter_map(|(&(keeper, stored_stream), accepted)| {
+                if stored_stream != stream {
+                    return None;
+                }
+                let index = accepted
+                    .binary_search_by_key(&at, |(position, _)| *position)
+                    .ok()?;
+                Some((keeper, accepted[index].1.clone()))
+            })
+            .collect())
     }
 
     pub(super) fn address(&self, slot: &Slot) -> String {
@@ -311,6 +364,7 @@ struct FixtureOutputs {
     keys: HistoryKeys,
     stamp: Option<(Arc<StampClock>, Signer)>,
     faults: Arc<Faults>,
+    synced: Option<SyncedRecords>,
 }
 
 impl FixtureOutputs {
@@ -321,6 +375,7 @@ impl FixtureOutputs {
         tls_key: &[u8],
         clock: Option<(Arc<StampClock>, PathBuf)>,
         faults: Arc<Faults>,
+        synced: Option<SyncedRecords>,
     ) -> io::Result<Self> {
         let keys = HistoryKeys::open(history_paths, tls_key)?;
         let stamp = clock
@@ -340,6 +395,7 @@ impl FixtureOutputs {
             keys,
             stamp,
             faults,
+            synced,
         })
     }
 }
@@ -367,6 +423,18 @@ impl Outputs for FixtureOutputs {
     fn allow_store(&self, stream: StreamId, attachment: &Certified) -> bool {
         self.faults
             .allow_store(stream, Lsn(attachment.head.statement.size))
+    }
+
+    fn capture_synced_media(&self) -> bool {
+        self.synced.is_some()
+    }
+
+    fn synced_records(&self, stream: StreamId, records: Vec<(Lsn, Bytes)>) {
+        if let Some(synced) = &self.synced {
+            synced
+                .write()
+                .insert((self.enrollment.member.keeper, stream), records);
+        }
     }
 }
 

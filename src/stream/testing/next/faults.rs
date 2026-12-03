@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    mem::discriminant,
     sync::Arc,
     time::Duration,
 };
@@ -10,11 +11,16 @@ use journal_contract::{BoxFuture, Lsn, StreamId};
 use journal_history::{KeeperId, kernel::IdentityId};
 use parking_lot::Mutex;
 
-use crate::stream::kwire::{Reply, Request, Transport, TransportError};
+use crate::stream::{
+    keeper::kernel::KRequest,
+    kwire::{Reply, Request, Transport, TransportError},
+    testing::dst::{Effect, Io, Owner},
+};
 
 #[derive(Default)]
 pub(super) struct Faults {
     routes: Mutex<Routes>,
+    packets: Mutex<HashMap<String, u64>>,
     suppressed_stores: Mutex<HashMap<StreamId, Option<Lsn>>>,
 }
 
@@ -65,11 +71,47 @@ impl Faults {
         }
         Ok(())
     }
+
+    fn endpoint(&self, principal: &str, keeper: KeeperId, request: &Request) -> String {
+        let kind = discriminant(request);
+        let operation = match request {
+            Request::Kernel { stream, kernel, .. } => {
+                let ballot = match kernel {
+                    KRequest::Promise { b, .. }
+                    | KRequest::Accept { b, .. }
+                    | KRequest::Fetch { b, .. }
+                    | KRequest::Trim { b, .. }
+                    | KRequest::Discard { b } => Some(*b),
+                    KRequest::Observe { b, .. } => *b,
+                    KRequest::Join { .. } => None,
+                };
+                format!(
+                    "{:032x}/{:?}/{:?}",
+                    stream.0,
+                    discriminant(kernel),
+                    ballot.map(|b| (b.epoch, b.proposal))
+                )
+            }
+            Request::Read { stream, .. }
+            | Request::Chain { stream, .. }
+            | Request::Leaves { stream, .. }
+            | Request::Path { stream, .. } => format!("{:032x}", stream.0),
+            _ => String::new(),
+        };
+        let route = format!("{:032x}/{principal}/{kind:?}/{operation}", keeper.0);
+        let mut packets = self.packets.lock();
+        let sequence = packets.entry(route.clone()).or_default();
+        let endpoint = format!("{route}/{sequence}");
+        *sequence += 1;
+        endpoint
+    }
 }
 
 pub(super) struct Faulty {
+    pub(super) principal: String,
     pub(super) transport: Arc<dyn Transport>,
     pub(super) faults: Arc<Faults>,
+    pub(super) scheduled: Option<Io>,
 }
 
 impl Transport for Faulty {
@@ -84,6 +126,11 @@ impl Transport for Faulty {
     ) -> BoxFuture<'_, Result<Reply, TransportError>> {
         Box::pin(async move {
             let identity = self.identity_id();
+            let endpoint = self
+                .scheduled
+                .as_ref()
+                .map(|_| self.faults.endpoint(&self.principal, keeper, &request));
+            packet(&self.scheduled, endpoint.as_deref(), "packet.request").await?;
             self.faults.reachable(identity, keeper)?;
 
             let delay = self.faults.routes.lock().slow.get(&keeper).copied();
@@ -93,8 +140,22 @@ impl Transport for Faulty {
             }
 
             let reply = self.transport.call(keeper, request).await;
+            packet(&self.scheduled, endpoint.as_deref(), "packet.reply").await?;
             self.faults.reachable(identity, keeper)?;
             reply
         })
     }
+}
+
+async fn packet(
+    scheduled: &Option<Io>,
+    endpoint: Option<&str>,
+    operation: &str,
+) -> Result<(), TransportError> {
+    if let (Some(io), Some(endpoint)) = (scheduled, endpoint) {
+        io.complete(Effect::new(Owner::Logkeeper, endpoint, operation))
+            .await
+            .map_err(|_| TransportError::TimedOut)?;
+    }
+    Ok(())
 }

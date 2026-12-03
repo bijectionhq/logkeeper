@@ -6,6 +6,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use tokio::time::Instant;
 
 use crate::stream::testing::BOUND_ERROR_MICROS;
 
@@ -13,9 +14,17 @@ use crate::stream::testing::BOUND_ERROR_MICROS;
 pub(super) struct StampClock {
     offset_micros: AtomicI64,
     late_upper: Mutex<Option<i64>>,
+    virtual_origin: Option<Instant>,
 }
 
 impl StampClock {
+    pub(super) fn scheduled(virtual_origin: Instant) -> Self {
+        Self {
+            virtual_origin: Some(virtual_origin),
+            ..Self::default()
+        }
+    }
+
     /// Moves this keeper's reported clock by a signed offset.
     pub(super) fn shift(&self, micros: i64) -> bool {
         self.offset_micros
@@ -32,10 +41,15 @@ impl StampClock {
 
     /// Sample at stamp dispatch, leaving the signature to the real keeper.
     pub(super) fn bounds(&self) -> Option<(i64, i64)> {
-        let micros = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_micros();
+        let micros = if let Some(origin) = self.virtual_origin {
+            // Fixed UNIX epoch sample plus elapsed time from the shared clock.
+            1_767_225_600_000_000u128.checked_add(origin.elapsed().as_micros())?
+        } else {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_micros()
+        };
         self.bounds_at(i64::try_from(micros).ok()?)
     }
 

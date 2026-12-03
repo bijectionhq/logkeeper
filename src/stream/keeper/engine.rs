@@ -36,9 +36,18 @@ impl Engine {
         keeper: KeeperId,
         mount: StoreMount,
         load: impl FnOnce(Option<File>) -> io::Result<(I, HashSet<StreamId>)>,
+        apply: impl FnMut(&mut I, StreamId, Entry06) -> io::Result<()>,
+    ) -> io::Result<(Self, I)> {
+        let wal = WalIo::open(identity, data, keeper, mount)?;
+        Self::recover(wal, data, load, apply).await
+    }
+
+    async fn recover<I>(
+        mut wal: WalIo,
+        data: &Path,
+        load: impl FnOnce(Option<File>) -> io::Result<(I, HashSet<StreamId>)>,
         mut apply: impl FnMut(&mut I, StreamId, Entry06) -> io::Result<()>,
     ) -> io::Result<(Self, I)> {
-        let mut wal = WalIo::open(identity, data, keeper, mount)?;
         let (first, rows) = match open_checkpoint06(data)? {
             Some((first, rows)) => (first, Some(rows)),
             None => (0, None),
@@ -530,12 +539,14 @@ mod kernel_path {
             round::authenticated::Shares,
             sigma::{ActivityImage, Images, record_leaf},
             store_id::StoreMount,
-            wal::{Delivery, Output},
+            wal::{Delivery, Output, WalIo},
         },
         kwire::{CopyStatus, LIST_MAX, ListedStream, Reply, Request, TransportError},
     };
 
     pub use crate::stream::keeper::plan::Caller;
+    #[cfg(feature = "testing")]
+    use crate::stream::{keeper::wal::ScheduledIo, testing::dst::Io};
 
     const WORK_QUEUE: usize = 1024;
     const MAX_ROUND_WORK: usize = 32;
@@ -582,6 +593,14 @@ mod kernel_path {
             true
         }
 
+        #[cfg(feature = "testing")]
+        fn capture_synced_media(&self) -> bool {
+            false
+        }
+
+        #[cfg(feature = "testing")]
+        fn synced_records(&self, _stream: StreamId, _records: Vec<(Lsn, bytes::Bytes)>) {}
+
         /// Freeze the planner's activity view for the ND21 simulation.
         #[cfg(test)]
         fn sample_idle_once_per_round(&self) -> bool {
@@ -613,7 +632,16 @@ mod kernel_path {
             config: KernelKeeperConfig,
             outputs: Arc<dyn Outputs>,
         ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
-            Self::open(identity, data, config, outputs, StoreMount::Enroll).await
+            Self::open(
+                identity,
+                data,
+                config,
+                outputs,
+                StoreMount::Enroll,
+                #[cfg(feature = "testing")]
+                None,
+            )
+            .await
         }
 
         /// Reopen existing state. This entry point requires enrollment on both
@@ -624,7 +652,54 @@ mod kernel_path {
             config: KernelKeeperConfig,
             outputs: Arc<dyn Outputs>,
         ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
-            Self::open(identity, data, config, outputs, StoreMount::Reopen).await
+            Self::open(
+                identity,
+                data,
+                config,
+                outputs,
+                StoreMount::Reopen,
+                #[cfg(feature = "testing")]
+                None,
+            )
+            .await
+        }
+
+        #[cfg(feature = "testing")]
+        pub(crate) async fn enroll_scheduled(
+            identity: &Path,
+            data: &Path,
+            config: KernelKeeperConfig,
+            outputs: Arc<dyn Outputs>,
+            io: Io,
+        ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+            Self::open(
+                identity,
+                data,
+                config,
+                outputs,
+                StoreMount::Enroll,
+                Some(io),
+            )
+            .await
+        }
+
+        #[cfg(feature = "testing")]
+        pub(crate) async fn reopen_scheduled(
+            identity: &Path,
+            data: &Path,
+            config: KernelKeeperConfig,
+            outputs: Arc<dyn Outputs>,
+            io: Io,
+        ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+            Self::open(
+                identity,
+                data,
+                config,
+                outputs,
+                StoreMount::Reopen,
+                Some(io),
+            )
+            .await
         }
 
         /// Damage the signature on a stopped keeper's stored head and write
@@ -671,16 +746,22 @@ mod kernel_path {
             config: KernelKeeperConfig,
             outputs: Arc<dyn Outputs>,
             mount: StoreMount,
+            #[cfg(feature = "testing")] schedule: Option<Io>,
         ) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
-            let (mut storage, mut images) = Engine::open(
-                identity,
-                data,
-                config.keeper,
-                mount,
-                load_images,
-                |images, stream, entry| apply_replayed(config.keeper, images, stream, entry),
-            )
-            .await?;
+            let wal = WalIo::open(identity, data, config.keeper, mount)?;
+            #[cfg(feature = "testing")]
+            let wal = {
+                let mut wal = wal;
+                if let Some(io) = schedule.as_ref() {
+                    wal.schedule(ScheduledIo::new(config.keeper, io.clone()));
+                }
+                wal
+            };
+            let (mut storage, mut images) =
+                Engine::recover(wal, data, load_images, |images, stream, entry| {
+                    apply_replayed(config.keeper, images, stream, entry)
+                })
+                .await?;
             let ledger = Ledger06::open(data)?;
             let mut lost = Vec::new();
             for (&stream, state) in &images {
@@ -713,11 +794,19 @@ mod kernel_path {
                     &mut storage,
                     &ledger,
                     plan,
+                    #[cfg(feature = "testing")]
+                    &images,
                     config.keeper,
                     &*outputs,
                     &mut cache,
                 )
                 .await?;
+            }
+            #[cfg(feature = "testing")]
+            if outputs.capture_synced_media() {
+                for (&stream, image) in &images {
+                    capture_records(&*outputs, stream, image)?;
+                }
             }
             let (work, incoming) = mpsc::channel(WORK_QUEUE);
             let engine = Runtime {
@@ -729,7 +818,14 @@ mod kernel_path {
                 images,
                 activity,
                 cache,
+                inline_plans: false,
             };
+            #[cfg(feature = "testing")]
+            if schedule.is_some() {
+                let mut engine = engine;
+                engine.inline_plans = true;
+                return Ok((Self { work }, tokio::spawn(engine.run(incoming))));
+            }
             let handle = tokio::runtime::Handle::current();
             let join = tokio::task::spawn_blocking(move || handle.block_on(engine.run(incoming)));
             Ok((Self { work }, join))
@@ -778,6 +874,7 @@ mod kernel_path {
         images: Images,
         activity: ActivityImage,
         cache: Cache,
+        inline_plans: bool,
     }
 
     struct WaitingRead {
@@ -913,7 +1010,13 @@ mod kernel_path {
                     losses.into_iter().chain(batch.drain(..)),
                     input,
                     |images, request| {
-                        dispatch(images, request, Arc::clone(&self.outputs), &self.cache)
+                        dispatch(
+                            images,
+                            request,
+                            Arc::clone(&self.outputs),
+                            &self.cache,
+                            self.inline_plans,
+                        )
                     },
                 ) {
                     Ok(plan) => plan,
@@ -923,6 +1026,8 @@ mod kernel_path {
                     &mut self.storage,
                     &self.ledger,
                     plan,
+                    #[cfg(feature = "testing")]
+                    &self.images,
                     self.config.keeper,
                     &*self.outputs,
                     &mut self.cache,
@@ -1027,6 +1132,7 @@ mod kernel_path {
         storage: &mut Engine,
         ledger: &Ledger06,
         plan: KernelPlan,
+        #[cfg(feature = "testing")] images: &Images,
         keeper: KeeperId,
         outputs: &dyn Outputs,
         cache: &mut Cache,
@@ -1043,8 +1149,22 @@ mod kernel_path {
                 Err(error) => return storage.fail(error).await,
             }
         }
+        #[cfg(feature = "testing")]
+        let dirty = if outputs.capture_synced_media() {
+            plan.round
+                .entries
+                .iter()
+                .map(|(stream, _)| *stream)
+                .collect::<std::collections::BTreeSet<_>>()
+        } else {
+            Default::default()
+        };
         storage
             .run_round(plan.round, |deliveries| {
+                #[cfg(feature = "testing")]
+                for stream in dirty {
+                    capture_records(outputs, stream, &images[&stream])?;
+                }
                 if let Some(keys) = outputs.history_keys() {
                     return sign_round(keeper, &keys.0, plan.sign, deliveries, cache);
                 }
@@ -1070,6 +1190,22 @@ mod kernel_path {
                 Ok(())
             })
             .await
+    }
+
+    #[cfg(feature = "testing")]
+    fn capture_records(outputs: &dyn Outputs, stream: StreamId, image: &Image) -> io::Result<()> {
+        let mut at = Lsn(0);
+        let mut records = Vec::new();
+        for (index, entry) in image.entries.iter().enumerate() {
+            if matches!(entry, Entry::Record(_)) {
+                at.0 += 1;
+                if let Some(payload) = image.payload(index)? {
+                    records.push((at, payload));
+                }
+            }
+        }
+        outputs.synced_records(stream, records);
+        Ok(())
     }
 
     fn signing_view(job: AfterSync) -> (StreamId, Image, Option<usize>) {
@@ -1173,15 +1309,16 @@ mod kernel_path {
         request: Request,
         outputs: Arc<dyn Outputs>,
         cache: &Cache,
+        inline_plans: bool,
     ) -> io::Result<Output<Reply>> {
         let reply = match request {
             Request::Stamp { challenge } => {
-                return Ok(run_plan(move || {
+                return Ok(run_plan(inline_plans, move || {
                     node_reply(outputs.stamp(challenge), Reply::Stamp)
                 }));
             }
             Request::Enrollment => {
-                return Ok(run_plan(move || {
+                return Ok(run_plan(inline_plans, move || {
                     node_reply(outputs.enrollment(), |(entry, possession)| {
                         Reply::Enrollment { entry, possession }
                     })
@@ -1552,7 +1689,7 @@ mod kernel_tests {
                 from: LinkIndex(0),
             };
             let Output::Reply(Reply::Chain { links, .. }) =
-                dispatch(&images, request, Arc::new(NoOutputs), &cache)?
+                dispatch(&images, request, Arc::new(NoOutputs), &cache, false)?
             else {
                 panic!("expected a Chain reply");
             };
@@ -2133,7 +2270,15 @@ mod kernel_tests {
                 outputs: None,
                 sample_idle_once_per_round: false,
             },
-            |images, request| dispatch(images, request, Arc::new(NoOutputs), &Cache::default()),
+            |images, request| {
+                dispatch(
+                    images,
+                    request,
+                    Arc::new(NoOutputs),
+                    &Cache::default(),
+                    false,
+                )
+            },
         )?;
         let held = |index: usize| &plan.round.deliveries[index].as_ref().unwrap().output;
         assert!(matches!(

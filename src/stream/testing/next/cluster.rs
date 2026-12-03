@@ -22,7 +22,7 @@ use journal_history::{
         VerifiedPage,
     },
     kernel::{Genesis as KernelGenesis, Member, Params, Tenure},
-    stamp::Stamp,
+    stamp::{Stamp, VerifiedStamps, verify_stamps},
 };
 
 use super::super::pki::derive_id;
@@ -43,6 +43,7 @@ use crate::stream::{
         watch,
     },
     repair::pass::{Repairer, Result as RepairResult},
+    testing::dst::Io,
     transport::{Credentials, identity_id, named_url},
     writer::{session::Writer, verify as proof_reader},
 };
@@ -64,19 +65,41 @@ pub struct Cluster {
     params: Params,
     roster_at: Lsn,
     faults: Arc<Faults>,
+    scheduled: Option<Io>,
     proposals: AtomicU64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SyncedCopy {
+    pub keeper: KeeperId,
+    pub zone: String,
+    pub stream: StreamId,
+    pub at: Lsn,
+    pub bytes: Bytes,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StampWitness {
+    pub roster_at: Lsn,
+    pub stamps: Vec<Stamp>,
+    pub verified: VerifiedStamps,
 }
 
 impl Cluster {
     pub async fn start(options: Options) -> io::Result<Self> {
-        Self::launch(options, true).await
+        Self::launch(options, true, None).await
     }
 
     pub async fn in_memory(options: Options) -> io::Result<Self> {
-        Self::launch(options, false).await
+        Self::launch(options, false, None).await
     }
 
-    async fn launch(mut options: Options, tls: bool) -> io::Result<Self> {
+    /// Run socketless signed keepers on the caller's packet and WAL queue.
+    pub async fn scheduled(options: Options, io: Io) -> io::Result<Self> {
+        Self::launch(options, false, Some(io)).await
+    }
+
+    async fn launch(mut options: Options, tls: bool, scheduled: Option<Io>) -> io::Result<Self> {
         let params = options.params()?;
         let count = options
             .keepers
@@ -132,7 +155,13 @@ impl Cluster {
             Err(error) => return Err(error),
         };
         let faults: Arc<Faults> = Arc::default();
-        let backend = Backend::new(&media, tls, &options.principals, faults.clone())?;
+        let backend = Backend::new(
+            &media,
+            tls,
+            &options.principals,
+            faults.clone(),
+            scheduled.clone(),
+        )?;
         let mut cluster = Self {
             options,
             media,
@@ -143,6 +172,7 @@ impl Cluster {
             params,
             roster_at: Lsn(0),
             faults,
+            scheduled,
             proposals: AtomicU64::new(0),
         };
         let started = async {
@@ -339,8 +369,10 @@ impl Cluster {
     pub fn transport(&self, principal: &str) -> io::Result<Arc<dyn Transport>> {
         let transport = self.backend.transport(principal)?;
         Ok(Arc::new(Faulty {
+            principal: principal.to_owned(),
             transport,
             faults: self.faults.clone(),
+            scheduled: self.scheduled.clone(),
         }))
     }
 
@@ -605,6 +637,57 @@ impl Cluster {
             Reply::Stamp(stamp) => Ok(stamp),
             _ => Err(other("keeper did not serve a stamp")),
         }
+    }
+
+    /// Collect real stamps against a verified stream and return its roster coordinate.
+    pub async fn stamp_witness(
+        &self,
+        stream: StreamId,
+        challenge: [u8; 32],
+    ) -> io::Result<StampWitness> {
+        let writer = self.journal(HARNESS_WRITER)?;
+        let chain = writer.verified_chain(stream).await.map_err(other)?;
+        let pending = chain
+            .ensemble()
+            .iter()
+            .map(|(member, _)| async move {
+                let stamp = self.stamp(member.keeper, challenge).await?;
+                if stamp.keeper != member.keeper {
+                    return Err(invalid("stamp response names another keeper"));
+                }
+                Ok(stamp)
+            })
+            .collect::<FuturesUnordered<_>>();
+        let mut stamps = pending
+            .filter_map(|result| async { result.ok() })
+            .collect::<Vec<_>>()
+            .await;
+        stamps.sort_unstable_by_key(|stamp| stamp.keeper);
+        let verified = verify_stamps(&chain, &challenge, &stamps).map_err(other)?;
+        Ok(StampWitness {
+            roster_at: chain.roster_end(),
+            stamps,
+            verified,
+        })
+    }
+
+    /// Bytes present at this position after WAL sync, including stopped media.
+    /// Call immediately when the journal returns an append acknowledgement.
+    pub fn synced_copies(&self, stream: StreamId, at: Lsn) -> io::Result<Vec<SyncedCopy>> {
+        let records = self.backend.synced_records_at(stream, at)?;
+        Ok(self
+            .slots
+            .iter()
+            .filter_map(|slot| {
+                records.get(&slot.keeper).map(|bytes| SyncedCopy {
+                    keeper: slot.keeper,
+                    zone: slot.zone.clone(),
+                    stream,
+                    at,
+                    bytes: bytes.clone(),
+                })
+            })
+            .collect())
     }
 
     pub fn foreign_anchor(&self) -> Anchor {

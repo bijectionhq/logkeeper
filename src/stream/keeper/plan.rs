@@ -54,12 +54,18 @@ mod runtime {
     }
 
     pub(in crate::stream::keeper) fn run_plan<R: Send + 'static>(
+        inline: bool,
         read: impl FnOnce() -> R + Send + 'static,
     ) -> Output<R> {
-        Output::Plan(Box::new(|done| {
-            tokio::task::spawn_blocking(move || {
+        Output::Plan(Box::new(move |done| {
+            let deliver = move || {
                 let _ = done.send(read());
-            });
+            };
+            if inline {
+                deliver();
+            } else {
+                tokio::task::spawn_blocking(deliver);
+            }
         }))
     }
 }

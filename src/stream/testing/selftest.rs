@@ -323,6 +323,107 @@ async fn h8_conformance_runs_on_both_cluster_kinds() {
     }
 }
 
+#[test]
+fn h2_scheduled_cluster_observes_real_stamps_and_synced_bytes() {
+    use std::collections::BTreeSet;
+
+    use crate::stream::testing::dst::{Outcome, Quiescence, Scheduler};
+
+    let quiescence = Quiescence::default();
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    quiescence.install(&mut runtime);
+    runtime
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let workload = |io| async move {
+                let options = kernel::Options::new([APP]).timed().seed(27);
+                let mut cluster = kernel::Cluster::scheduled(options, io).await.unwrap();
+                let (writer, stream) = open_stream(&cluster, 27).await;
+                let bytes = Bytes::from_static(b"synced test record");
+                assert_eq!(
+                    writer.append(stream, E1, Lsn(1), vec![bytes.clone()]).await,
+                    Ok(Lsn(1))
+                );
+                let copies = cluster.synced_copies(stream, Lsn(1)).unwrap();
+                assert!(copies.len() >= 2);
+                for copy in &copies {
+                    assert_eq!(
+                        (copy.stream, copy.at, &copy.bytes),
+                        (stream, Lsn(1), &bytes)
+                    );
+                }
+                assert_eq!(
+                    copies
+                        .iter()
+                        .map(|copy| copy.zone.as_str())
+                        .collect::<BTreeSet<_>>()
+                        .len(),
+                    copies.len()
+                );
+
+                let roster = writer.verified_chain(stream).await.unwrap().roster_end();
+                let witness = cluster.stamp_witness(stream, [27; 32]).await.unwrap();
+                assert_eq!(witness.roster_at, roster);
+                assert!(witness.stamps.len() >= 2);
+                assert_eq!(
+                    witness
+                        .stamps
+                        .iter()
+                        .map(|stamp| stamp.keeper)
+                        .collect::<BTreeSet<_>>(),
+                    witness
+                        .verified
+                        .members()
+                        .iter()
+                        .map(|bound| bound.keeper)
+                        .collect()
+                );
+                assert_eq!(witness.stamps.len(), witness.verified.members().len());
+                assert_eq!(witness.verified.challenge(), &[27; 32]);
+
+                let keeper = copies[0].keeper;
+                cluster.stop(keeper).await.unwrap();
+                assert!(
+                    cluster
+                        .synced_copies(stream, Lsn(1))
+                        .unwrap()
+                        .contains(&copies[0])
+                );
+                cluster.restart(keeper).await.unwrap();
+                assert!(
+                    cluster
+                        .synced_copies(stream, Lsn(1))
+                        .unwrap()
+                        .contains(&copies[0])
+                );
+                cluster.shutdown().await.unwrap();
+                (copies, witness)
+            };
+            let (mut scheduler, io) = Scheduler::new(27, quiescence.clone());
+            let observed = scheduler
+                .drive(workload(io), None, |_| Outcome::Complete)
+                .await
+                .unwrap();
+            for operation in ["packet.request", "packet.reply", "wal.sync"] {
+                assert!(
+                    scheduler
+                        .trace()
+                        .iter()
+                        .any(|decision| decision.ready[decision.chosen].operation == operation)
+                );
+            }
+            let (mut replay, io) = Scheduler::new(27, quiescence);
+            let repeated = replay
+                .drive(workload(io), Some(scheduler.trace()), |_| Outcome::Complete)
+                .await
+                .unwrap();
+            assert_eq!(observed, repeated);
+        });
+}
+
 #[tokio::test]
 async fn h9_salvage_stops_at_the_stored_cut_and_rejects_a_persisted_forgery() {
     let mut cluster = kernel::Cluster::in_memory(kernel::Options::new([APP]).seed(9))
