@@ -150,8 +150,15 @@ W3 = stages(
 )
 W3["rust"] = stages(engine=W3["engine"], simulation=W3["sim-ops"])[""]
 W4 = stages(
-    lean=Gate((lake("build", "Logkeeper.Attest"), lake("exe", "attest_exec"),
-               python(STUDY, "--scenario", "theft", heavy=True))),
+    lean=Gate((
+        lake("build", "Logkeeper.Attest"),
+        lake("exe", "attest_exec"),
+        python(f"{LEAN}/attest_controls.py", "--lake", LAKE, heavy=True),
+        python(AUDIT, "--lake", LAKE, "--selftest", heavy=True),
+        cargo("-p", "journal-history", "--lib", "revocation_is_not_protection",
+              required_tests=("revocation_is_not_protection",)),
+        python(STUDY, "--scenario", "theft", heavy=True),
+    )),
     history=Gate((
         cargo("-p", "journal-history"),
         cargo("-p", "journal-history", "--test", "differential", "--", "--mutants", "100000"),

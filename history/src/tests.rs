@@ -735,6 +735,60 @@ fn heads_end_where_their_ensemble_hands_off() {
 }
 
 #[test]
+fn revocation_is_not_protection() {
+    let fleet = Fleet::new(5);
+    let anchor = fleet.anchor();
+    let mut stream = Stream::new(&fleet, &anchor);
+    stream.seal(&fleet, 1, 0);
+    let retired_authority = stream.authority.clone();
+    let retired_link = stream.tip().index.0;
+    let retired_signers = [fleet.id(0), fleet.id(1)];
+
+    // Both old signers leave after record 1.
+    stream.reconfigure(&fleet, 0, fleet.member(3), 1);
+    stream.reconfigure(&fleet, 1, fleet.member(4), 1);
+    let current_signers = keepers(&stream.tip().ensemble);
+    assert!(
+        retired_signers
+            .iter()
+            .all(|id| !current_signers.contains(id))
+    );
+
+    let genuine_tree = tree(stream.id(), &[1, 1]);
+    let genuine_head = head_of(&stream, &fleet, &genuine_tree, &current_signers[..2]);
+    let genuine = stream.cut(genuine_head, &genuine_tree, 2);
+    genuine.verify(&anchor).unwrap();
+
+    let mut conflicting_tree = tree(stream.id(), &[1]);
+    conflicting_tree
+        .append(Leaf {
+            payload_sha256: [0xff; 32],
+            ..leaf(stream.id(), 2, 1)
+        })
+        .unwrap();
+    let minority_head = stream.head(
+        &fleet,
+        &conflicting_tree,
+        2,
+        retired_link,
+        &retired_signers[..1],
+    );
+    let mut conflicting = stream.cut(minority_head, &conflicting_tree, 2);
+    conflicting.authority = retired_authority;
+    assert_eq!(conflicting.verify(&anchor), Err(ProofError::Certificate));
+
+    // A quorum of fixture keys can still certify a conflicting root under the old authority.
+    conflicting.head = stream.head(&fleet, &conflicting_tree, 2, retired_link, &retired_signers);
+    assert_eq!(conflicting.end, genuine.end);
+    assert_ne!(conflicting.root, genuine.root);
+    conflicting.verify(&anchor).unwrap();
+
+    // Only the extended authority can apply the bound from the first move.
+    conflicting.authority = stream.authority;
+    assert_eq!(conflicting.verify(&anchor), Err(ProofError::Head));
+}
+
+#[test]
 fn leaves_belong_to_the_writer_of_their_seal_interval() {
     let fleet = Fleet::new(3);
     let anchor = fleet.anchor();

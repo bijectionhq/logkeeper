@@ -5,7 +5,9 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -142,10 +144,38 @@ def audit_built_modules(lake, modules, sources_to_parse):
     return dict(json.loads(row) for row in rows), int(total)
 
 
+def check_kernel_import_control(lake):
+    with tempfile.TemporaryDirectory(prefix="logkeeper-axioms-nx1-") as directory:
+        root = Path(directory)
+        for file in ("lakefile.toml", "lake-manifest.json", "lean-toolchain", "audit_axioms.py"):
+            shutil.copyfile(HERE / file, root / file)
+        crypto = Path("Logkeeper/Attest/Crypto.lean")
+        (root / crypto).parent.mkdir(parents=True)
+        shutil.copyfile(HERE / crypto, root / crypto)
+        (root / "Logkeeper.lean").write_text("import Logkeeper.Attest.Crypto\n", encoding="utf-8")
+        kernel = root / "Logkeeper/Kernel"
+        kernel.mkdir()
+        (kernel / "NX1.lean").write_text("import Logkeeper.Attest.Crypto\n", encoding="utf-8")
+
+        subprocess.run([lake, "build"], cwd=root, check=True)
+        result = subprocess.run(
+            [sys.executable, "audit_axioms.py", "--lake", lake], cwd=root,
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
+        )
+        expected = "Kernel boundary violation: Logkeeper.Kernel.NX1 → Logkeeper.Attest.Crypto"
+        if result.returncode != 1 or result.stdout.strip() != expected:
+            raise SystemExit(f"NX1: expected {expected}\n{result.stdout}")
+        print(f"NX1 rejected by audit_axioms.py: {expected}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lake", default=str(Path.home() / ".elan/bin/lake"))
+    parser.add_argument("--selftest", action="store_true", help="run the NX1 forbidden-import control")
     args = parser.parse_args()
+    if args.selftest:
+        check_kernel_import_control(args.lake)
+        return
     library = [HERE / "Logkeeper.lean", *sorted((HERE / "Logkeeper").rglob("*.lean"))]
     standalone = sorted(set(HERE.glob("*.lean")) - set(library))
     # Lean parses possible matches so comments and strings are harmless and

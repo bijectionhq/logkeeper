@@ -13,6 +13,13 @@ inductive Input (Leaf Digest : Type) where
 
 abbrev Hash (Leaf Digest : Type) := Input Leaf Digest → Digest
 
+/-- Byte framing of the three Merkle inputs. -/
+def encodeInput (encodeLeaf : Leaf → List UInt8) (encodeNode : Digest × Digest → List UInt8) :
+    Input Leaf Digest → List UInt8
+  | .empty => []
+  | .leaf leaf => 0 :: encodeLeaf leaf
+  | .node left right => 1 :: encodeNode (left, right)
+
 def split (size : Nat) : Nat := 2 ^ (size - 1).log2
 
 theorem split_spec {size : Nat} (branch : 2 ≤ size) :
@@ -117,6 +124,24 @@ theorem mth_injective {hash : Hash Leaf Digest} (injective : HInj hash) :
       change xs = ys
       rw [← List.take_append_drop (split xs.length) xs, ← List.take_append_drop (split ys.length) ys,
         leftEq, rightEq]
+
+namespace Encoded
+
+/-- HM1 for byte hashes. The framing separates leaves from nodes even when their payloads agree. -/
+theorem mth_injective {hash : List UInt8 → Digest} (hashInj : HInj hash)
+    {encodeLeaf : Leaf → List UInt8} (leafInj : HInj encodeLeaf)
+    {encodeNode : Digest × Digest → List UInt8} (nodeInj : HInj encodeNode) :
+    HInj (mth (hash ∘ encodeInput encodeLeaf encodeNode)) := by
+  apply Merkle.mth_injective
+  intro a b same
+  have encoded := hashInj same
+  cases a <;> cases b <;> simp [encodeInput] at encoded
+  · rfl
+  · rw [leafInj encoded]
+  · obtain ⟨left, right⟩ := Prod.mk.inj (nodeInj encoded)
+    rw [left, right]
+
+end Encoded
 
 /-- Replay an inclusion path, leaving any suffix for callers higher in the tree. -/
 def inclusion (hash : Hash Leaf Digest) (index size : Nat) (leaf : Digest)

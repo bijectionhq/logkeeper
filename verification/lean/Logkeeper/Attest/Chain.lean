@@ -311,34 +311,6 @@ theorem verifiedLinks_append [DecidableEq Digest] (hash : Hashing Digest)
   | cons link rest ih =>
     simp [verifiedLinks, ih, certifiedBodies, List.append_assoc, Bool.and_assoc]
 
-private theorem next_domain (genesis : Genesis) (chain : List Link) (link : Link)
-    (prior : DomainOK (chain.foldl applyLink genesis.members) genesis.params.f)
-    (next : linkRules genesis chain link = true) :
-    DomainOK ((chain ++ [link]).foldl applyLink genesis.members) genesis.params.f := by
-  simp only [List.foldl_append, List.foldl_cons, List.foldl_nil]
-  cases link with
-  | «seal» _ _ _ _ => exact prior
-  | end_ _ _ => exact prior
-  | reconfigure _ _ _ _ _ _ =>
-    simp only [linkRules, Bool.and_eq_true, decide_eq_true_eq, ValidLink] at next
-    exact next.2.2.2.2.2.2
-
-private theorem verified_tip_domains [DecidableEq Digest] {hash : Hashing Digest}
-    {valid : Nat → Round Digest → Signature → Bool} {stream : Stream} {rosterMatches : Link → Bool}
-    {chain : List Link} {proof : List (CertifiedLink Digest Signature)}
-    (prior : DomainOK (chain.foldl applyLink stream.genesis.members) stream.genesis.params.f)
-    (checked : verifiedLinks hash valid stream rosterMatches chain proof = true) :
-    DomainOK ((chain ++ certifiedBodies proof).foldl applyLink stream.genesis.members)
-      stream.genesis.params.f := by
-  induction proof generalizing chain with
-  | nil => simpa [certifiedBodies] using prior
-  | cons candidate rest ih =>
-    simp only [verifiedLinks, Bool.and_eq_true] at checked
-    have facts := checked.1
-    simp only [verifyLink, stepRule, Bool.and_eq_true] at facts
-    simpa [certifiedBodies, List.append_assoc] using
-      ih (next_domain stream.genesis chain candidate.link.body prior facts.1.1.2) checked.2
-
 /-- HV13. Every verified ensemble satisfies the per-zone bound. -/
 theorem domains_verified [DecidableEq Digest] {hash : Hashing Digest}
     {valid : Nat → Round Digest → Signature → Bool} {stream : Stream} {rosterMatches : Link → Bool}
@@ -354,9 +326,33 @@ theorem domains_verified [DecidableEq Digest] {hash : Hashing Digest}
     have selected : verifiedLinks hash valid stream rosterMatches [] (proof.take index) = true := by
       rw [← List.take_append_drop index proof, verifiedLinks_append, Bool.and_eq_true] at checked
       exact checked.1
-    have domains := verified_tip_domains (chain := []) genesisDomains selected
+    have domains := tipDomains (links := []) genesisDomains selected
     simpa [VerifiedChain.ensemble, certifiedBodies, List.map_take] using domains
   · contradiction
+where
+  tipDomains {links : List Link} {proof : List (CertifiedLink Digest Signature)}
+      (prior : DomainOK (links.foldl applyLink stream.genesis.members) stream.genesis.params.f)
+      (checked : verifiedLinks hash valid stream rosterMatches links proof = true) :
+      DomainOK ((links ++ certifiedBodies proof).foldl applyLink stream.genesis.members)
+        stream.genesis.params.f := by
+    induction proof generalizing links with
+    | nil => simpa [certifiedBodies] using prior
+    | cons candidate rest ih =>
+      simp only [verifiedLinks, Bool.and_eq_true] at checked
+      have facts := checked.1
+      simp only [verifyLink, stepRule, Bool.and_eq_true] at facts
+      have nextDomain (link : Link) (next : linkRules stream.genesis links link = true) :
+          DomainOK ((links ++ [link]).foldl applyLink stream.genesis.members)
+            stream.genesis.params.f := by
+        simp only [List.foldl_append, List.foldl_cons, List.foldl_nil]
+        cases link with
+        | «seal» _ _ _ _ => exact prior
+        | end_ _ _ => exact prior
+        | reconfigure _ _ _ _ _ _ =>
+          simp only [linkRules, Bool.and_eq_true, decide_eq_true_eq, ValidLink] at next
+          exact next.2.2.2.2.2.2
+      simpa [certifiedBodies, List.append_assoc] using
+        ih (nextDomain candidate.link.body facts.1.1.2) checked.2
 
 /-- Shared-prefix interpretation supplies a witness for each link's roster binding. -/
 theorem anchored_roster_bindings [DecidableEq Digest] {hash : Hashing Digest}

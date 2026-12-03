@@ -75,10 +75,8 @@ private def digest (bytes : Bytes) : Digest :=
   let fourth := next third
   [first, second, third, fourth].foldl (fun value h => (value <<< 64) + h.toNat) 0
 
-private def merkleHash {Leaf : Type} (encode : Leaf → Bytes) : Merkle.Hash Leaf Digest
-  | .empty => digest []
-  | .leaf leaf => digest (0 :: encode leaf)
-  | .node left right => digest (1 :: (word 32 left ++ word 32 right))
+private def merkleHash {Leaf : Type} (encode : Leaf → Bytes) : Merkle.Hash Leaf Digest :=
+  digest ∘ Merkle.encodeInput encode (fun (left, right) => word 32 left ++ word 32 right)
 
 private def hashes : Hashing Digest where
   records := merkleHash (fun leaf => tag "logkeeper/leaf" ++ word 32 leaf)
