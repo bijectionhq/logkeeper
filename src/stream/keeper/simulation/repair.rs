@@ -399,7 +399,7 @@ fn seeded_keeper_loss_repair() {
 pub(super) mod takeover {
     use bytes::Bytes;
     use journal_history::{
-        JournalId, KeeperId, LinkIndex, Lsn, Signer,
+        JournalId, KeeperId, LinkIndex, Lsn, Signer, StreamId,
         kernel::{Ballot, Entry, Genesis, Guard, Link, LinkKind, Member, Params, Tenure},
     };
 
@@ -407,8 +407,9 @@ pub(super) mod takeover {
         keeper::kernel::{
             self, Ctx, Delta, IdentityClass, JoinRole, KReply, KRequest, Life, Record,
         },
+        placement::kernel::destination,
         repair::decide::{
-            Decision, MemberStatus, Observation, Probe, ProbeView, SealResult, decide,
+            Decision, Due, MemberStatus, Observation, Probe, ProbeView, SealResult, decide,
         },
     };
 
@@ -525,6 +526,16 @@ pub(super) mod takeover {
             caller: Ballot,
             request: KRequest<Bytes>,
         ) -> KReply<Bytes> {
+            self.step_with_idle(now, now - self.touched, caller, request)
+        }
+
+        fn step_with_idle(
+            &mut self,
+            now: u64,
+            idle_ms: u64,
+            caller: Ballot,
+            request: KRequest<Bytes>,
+        ) -> KReply<Bytes> {
             let ctx = Ctx {
                 identity: caller.identity,
                 class: match caller.tenure {
@@ -533,7 +544,7 @@ pub(super) mod takeover {
                 },
                 keeper: KeeperId(u128::from(self.id)),
                 key: self.key,
-                idle_ms: now - self.touched,
+                idle_ms,
                 below_reserve: false,
             };
             let (delta, reply, activity) =
@@ -563,6 +574,17 @@ pub(super) mod takeover {
                 self.touched = now;
             }
             reply
+        }
+
+        fn promise(&mut self, now: u64, b: Ballot) -> KReply<Bytes> {
+            self.step(
+                now,
+                b,
+                KRequest::Promise {
+                    b,
+                    guard: Guard::None,
+                },
+            )
         }
 
         fn sigma(&mut self) -> &mut kernel::Sigma {
@@ -662,38 +684,68 @@ pub(super) mod takeover {
         }
     }
 
+    fn race(seed: u64, bypass_guard: bool) -> (usize, bool) {
+        let writer = ballot(1, 1, Tenure::Writer);
+        let custody = ballot(2, 2, Tenure::Custody);
+        let mut copies = [
+            Copy::writer_copy(1, writer, seed),
+            Copy::writer_copy(2, writer, seed),
+        ];
+        let now = seed + QUIET;
+        let obs = impaired(&mut copies, now, custody);
+        assert_eq!(
+            decide(&obs, LANE, None, false, 1),
+            Decision::Seal {
+                epoch: custody.epoch
+            }
+        );
+        let mut grants = 0;
+        for copy in &mut copies {
+            copy.append(now + 1, writer);
+            let request = KRequest::Promise {
+                b: custody,
+                guard: Guard::None,
+            };
+            // NK5 makes the quiet test succeed even after the intervening append.
+            let reply = if bypass_guard {
+                copy.step_with_idle(now + 2, QUIET, custody, request)
+            } else {
+                copy.step(now + 2, custody, request)
+            };
+            match reply {
+                KReply::Promised { .. } => grants += 1,
+                KReply::Active { quiet_ms: QUIET } => copy.confirm(now + 3, writer),
+                other => panic!("unexpected custody response {other:?}"),
+            }
+        }
+        let last = if grants == copies.len() {
+            SealResult::Sealed
+        } else {
+            SealResult::Active
+        };
+        let decision = decide(&obs, LANE, Some(last), true, 1);
+        assert!(matches!(
+            decision,
+            Decision::Active | Decision::Reconfigure { .. }
+        ));
+        (grants, matches!(decision, Decision::Reconfigure { .. }))
+    }
+
     #[test]
     fn writer_commit_after_probe_blocks_custody() {
-        let w = ballot(1, 1, Tenure::Writer);
-        let b = ballot(2, 2, Tenure::Custody);
         for seed in 0..256 {
-            let mut copies = [Copy::writer_copy(1, w, seed), Copy::writer_copy(2, w, seed)];
-            let now = seed + QUIET;
-            let obs = impaired(&mut copies, now, b);
-            assert_eq!(
-                decide(&obs, LANE, None, false, 1),
-                Decision::Seal { epoch: b.epoch }
-            );
-            for copy in &mut copies {
-                copy.append(now + 1, w);
-                assert_eq!(
-                    copy.step(
-                        now + 2,
-                        b,
-                        KRequest::Promise {
-                            b,
-                            guard: Guard::None
-                        }
-                    ),
-                    KReply::Active { quiet_ms: QUIET }
-                );
-                copy.confirm(now + 3, w);
-            }
-            assert_eq!(
-                decide(&obs, LANE, Some(SealResult::Active), true, 1),
-                Decision::Active
-            );
+            assert_eq!(race(seed, false), (0, false));
         }
+    }
+
+    #[test]
+    fn control_nk5() {
+        let (grants, moves) = race(17, true);
+        assert_eq!(
+            grants, 2,
+            "dropping the guard lets custody fence the racing writer"
+        );
+        assert!(moves);
     }
 
     #[test]
@@ -822,29 +874,44 @@ pub(super) mod takeover {
         }
     }
 
-    #[test]
-    fn active_holder_confirmation_protects_the_writer_without_appending() {
+    fn staged_restore(ignore_confirmation: bool) -> Option<u64> {
         let w = ballot(1, 1, Tenure::Writer);
         let b = ballot(2, 2, Tenure::Custody);
         let mut copies = [Copy::writer_copy(1, w, 0), Copy::writer_copy(2, w, 0)];
         for index in 1..=8 {
             let now = index * QUIET / 4;
+            let mut grants = 0;
             for copy in &mut copies {
-                assert_eq!(
-                    copy.step(
-                        now,
-                        b,
-                        KRequest::Promise {
-                            b,
-                            guard: Guard::None
+                match copy.promise(now, b) {
+                    KReply::Promised { .. } => grants += 1,
+                    KReply::Active { quiet_ms: QUIET } => {
+                        let touched = copy.touched;
+                        copy.confirm(now, w);
+                        // NK8 suppresses the activity from the holder's Observe.
+                        if ignore_confirmation {
+                            copy.touched = touched;
                         }
-                    ),
-                    KReply::Active { quiet_ms: QUIET }
-                );
-                copy.confirm(now, w);
+                    }
+                    other => panic!("unexpected custody response {other:?}"),
+                }
                 assert_eq!(copy.log.len(), 1);
             }
+            assert!(grants == 0 || grants == copies.len());
+            if grants == copies.len() {
+                return Some(now);
+            }
         }
+        None
+    }
+
+    #[test]
+    fn active_holder_confirmation_protects_the_writer_without_appending() {
+        assert_eq!(staged_restore(false), None);
+    }
+
+    #[test]
+    fn control_nk8() {
+        assert_eq!(staged_restore(true), Some(QUIET));
     }
 
     #[test]
@@ -858,6 +925,229 @@ pub(super) mod takeover {
             assert_eq!(decide(&obs, LANE, None, false, 1), Decision::Degraded);
         }
         assert!(copies.iter().all(|copy| copy.log.len() == 1));
+    }
+
+    fn quiet_copies() -> ([Copy; 2], Ballot) {
+        let writer = ballot(1, 1, Tenure::Writer);
+        (
+            [
+                Copy::writer_copy(1, writer, 0),
+                Copy::writer_copy(2, writer, 0),
+            ],
+            ballot(2, 2, Tenure::Custody),
+        )
+    }
+
+    #[test]
+    fn control_nr1() {
+        let (mut copies, custody) = quiet_copies();
+        let mut obs = impaired(&mut copies, QUIET, custody);
+        obs.destination = None;
+        assert_eq!(decide(&obs, LANE, None, false, 1), Decision::Degraded);
+        // Model the preflight overlooking the missing spare until after Promise.
+        obs.destination = Some(KeeperId(4));
+        assert_eq!(
+            decide(&obs, LANE, None, false, 1),
+            Decision::Seal {
+                epoch: custody.epoch
+            }
+        );
+        for copy in &mut copies {
+            assert!(matches!(
+                copy.promise(QUIET, custody),
+                KReply::Promised { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn control_nr2() {
+        let (mut copies, custody) = quiet_copies();
+        let obs = impaired(&mut copies, QUIET, custody);
+        let Decision::Seal { epoch } = decide(&obs, LANE, None, false, 1) else {
+            panic!("quiet majority can open custody");
+        };
+        assert_eq!(epoch, custody.epoch);
+        let at_max = Ballot {
+            epoch: epoch - 1,
+            ..custody
+        };
+        for copy in &mut copies {
+            assert!(
+                matches!(copy.promise(QUIET, at_max), KReply::Fenced { .. }),
+                "sealing at the observed maximum collides with the writer"
+            );
+        }
+    }
+
+    fn one_quiet_member() -> Observation<KeeperId> {
+        let (mut copies, custody) = quiet_copies();
+        let mut obs = impaired(&mut copies, QUIET, custody);
+        obs.probes[1].view = None;
+        obs
+    }
+
+    #[test]
+    fn control_nr3() {
+        let mut obs = one_quiet_member();
+        assert_eq!(decide(&obs, LANE, None, false, 1), Decision::Unknown);
+        // Treat the missing reply as a quiet vote.
+        obs.probes[1].view = Some(ProbeView {
+            idle_ms: QUIET,
+            promised_epoch: None,
+        });
+        assert_eq!(
+            decide(&obs, LANE, None, false, 1),
+            Decision::Seal { epoch: 2 }
+        );
+    }
+
+    #[test]
+    fn control_nr4() {
+        let (mut copies, custody) = quiet_copies();
+        let mut obs = impaired(&mut copies, QUIET, custody);
+        // A live learner is ahead of the observed ensemble and still active.
+        obs.probes.push(Probe {
+            member: false,
+            view: Some(ProbeView {
+                idle_ms: QUIET - 1,
+                promised_epoch: Some(1),
+            }),
+        });
+        assert_eq!(decide(&obs, LANE, None, false, 1), Decision::Active);
+        obs.probes.pop();
+        assert_eq!(
+            decide(&obs, LANE, None, false, 1),
+            Decision::Seal { epoch: 2 }
+        );
+    }
+
+    #[test]
+    fn control_nr5() {
+        let (mut copies, custody) = quiet_copies();
+        let obs = impaired(&mut copies, QUIET, custody);
+        let newer = ballot(3, 3, Tenure::Writer);
+        for copy in &mut copies {
+            assert!(matches!(
+                copy.promise(QUIET, newer),
+                KReply::Promised { .. }
+            ));
+            assert!(matches!(
+                copy.promise(QUIET, custody),
+                KReply::Fenced { .. }
+            ));
+        }
+        assert_eq!(
+            decide(
+                &obs,
+                LANE,
+                Some(SealResult::Fenced { custody: false }),
+                true,
+                1
+            ),
+            Decision::Active
+        );
+        // Opening a fresh decision from the stale observation issues another Promise.
+        assert_eq!(
+            decide(&obs, LANE, None, false, 1),
+            Decision::Seal {
+                epoch: custody.epoch
+            }
+        );
+    }
+
+    #[test]
+    fn control_nr6() {
+        let (mut copies, custody) = quiet_copies();
+        let obs = impaired(&mut copies, QUIET, custody);
+        for copy in &mut copies {
+            assert!(matches!(
+                copy.promise(QUIET, custody),
+                KReply::Promised { .. }
+            ));
+        }
+        assert_eq!(
+            decide(&obs, LANE, Some(SealResult::Unavailable), true, 1),
+            Decision::RetrySame
+        );
+        let fresh = Ballot {
+            proposal: custody.proposal + 1,
+            ..custody
+        };
+        for copy in &mut copies {
+            assert_eq!(
+                copy.promise(QUIET + 1, fresh),
+                KReply::Fenced {
+                    promised: Some(custody)
+                }
+            );
+            assert!(matches!(
+                copy.promise(QUIET + 1, custody),
+                KReply::Promised { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn control_nr7() {
+        let obs = one_quiet_member();
+        assert_eq!(decide(&obs, LANE, None, false, 1), Decision::Unknown);
+        let n = obs.status.len();
+        let quiet = obs
+            .probes
+            .iter()
+            .filter(|probe| {
+                probe.member && probe.view.is_some_and(|view| view.idle_ms >= obs.quiet_ms)
+            })
+            .count();
+        assert_eq!((n, quiet), (3, 1));
+        assert!(
+            quiet >= n / 2,
+            "the off-by-one quorum admits the lone witness"
+        );
+    }
+
+    fn misclassifies_due_member(status: MemberStatus) {
+        let (mut copies, custody) = quiet_copies();
+        let mut obs = impaired(&mut copies, QUIET, custody);
+        obs.status[2] = status;
+        assert_eq!(
+            decide(&obs, LANE, None, false, 1),
+            Decision::Seal { epoch: 2 }
+        );
+        obs.status[2] = MemberStatus::Healthy;
+        assert_eq!(decide(&obs, LANE, None, false, 1), Decision::Healthy);
+    }
+
+    #[test]
+    fn control_nr8() {
+        misclassifies_due_member(MemberStatus::NotFound);
+    }
+
+    #[test]
+    fn control_nr9() {
+        misclassifies_due_member(MemberStatus::Retired);
+    }
+
+    #[test]
+    fn control_nr10() {
+        let (mut copies, custody) = quiet_copies();
+        let mut obs = impaired(&mut copies, QUIET, custody);
+        let ensemble = genesis().members;
+        let candidate = Member {
+            keeper: KeeperId(4),
+            key: [4; 32],
+        };
+        // The only spare would make two members share one domain in a three-member ensemble.
+        let roster = [(candidate, &ensemble[0].1)];
+        obs.destination = destination(roster, StreamId(1), &ensemble, Due::Lost(2), &[])
+            .map(|(member, _)| member.keeper);
+        assert_eq!(decide(&obs, LANE, None, false, 1), Decision::Degraded);
+        obs.destination = Some(candidate.keeper);
+        assert_eq!(
+            decide(&obs, LANE, None, false, 1),
+            Decision::Seal { epoch: 2 }
+        );
     }
 
     #[test]

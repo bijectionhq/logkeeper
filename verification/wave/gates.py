@@ -235,8 +235,9 @@ W7 = stages(
         *(cargo("--features", "testing", "--lib", "--", f"stream::keeper::simulation::{module}",
                 "--test-threads=1", "--skip", "control_", env=(("LK_DECIDE_TRACE", DECIDE_TRACE),))
           for module in ("repair", "reconfigure")),
-        cargo("--features", "testing", "--lib", "--", "control_nk1", "--test-threads=1",
-              required_tests=("control_nk10", "control_nk13")),
+        *(cargo("--features", "testing", "--lib", "--", f"control_{prefix}", "--test-threads=1",
+                required_tests=tuple(f"control_{prefix}{number}" for number in numbers))
+          for prefix, numbers in (("nr", range(1, 11)), ("nk", (5, 6, 8, 10, 13)))),
         python(DECIDE_REPLAY, heavy=True, output=r"rejected incorrect replay"),
         Command(("test", "-s", DECIDE_TRACE)),
         python(DECIDE_REPLAY, DECIDE_TRACE, heavy=True),
@@ -245,7 +246,7 @@ W7 = stages(
         Command(("git", "grep", "-nE", r"match[[:space:]]+assessment\.decide\(", "--", REPAIR_PASS)),
     ), ("stream_repair", "time_stamp", "kernel_keeper"), (
         *(("stream_repair", f"NR{number}") for number in range(1, 11)),
-        ("kernel_keeper", "NK10"), ("kernel_keeper", "NK13"),
+        *(("kernel_keeper", f"NK{number}") for number in (5, 6, 8, 10, 13)),
     )),
 )
 W7["placement"] = Gate(root_tests("stream::placement", "stream::repair::decide"))

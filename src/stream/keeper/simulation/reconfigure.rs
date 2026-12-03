@@ -556,7 +556,7 @@ mod custody {
     use parking_lot::Mutex;
 
     use crate::stream::{
-        keeper::kernel::{KReply, KRequest, Life},
+        keeper::kernel::{DepartedChain, KReply, KRequest, Life},
         kwire::{CopyStatus, ListedStream, Reply, Request, Transport, TransportError},
         proposer::{
             driver::next::{KernelCalls, RoundStop, drive_round},
@@ -583,6 +583,7 @@ mod custody {
         RejectRepairerJoin,
         RejectFreshLearnerPromise,
         LoseFirstInstallReply,
+        LoseFirstPromiseReply { guard_retry: bool },
     }
 
     #[derive(Clone, Copy)]
@@ -598,7 +599,7 @@ mod custody {
         seed: u64,
         control: Control,
         copies: BTreeMap<KeeperId, Copy>,
-        install_calls: BTreeMap<KeeperId, (Ballot, usize)>,
+        retried_calls: BTreeMap<KeeperId, (Ballot, usize)>,
     }
 
     impl World {
@@ -616,6 +617,14 @@ mod custody {
                 match (self.control, &request) {
                     (Control::RejectRepairerJoin, KRequest::Join { .. }) => {
                         return KReply::Unauthorized;
+                    }
+                    (
+                        Control::LoseFirstPromiseReply { guard_retry: true },
+                        KRequest::Promise { b, .. },
+                    ) if matches!(&copy.life, Life::Live(sigma) if sigma.promised == Some(*b))
+                        && self.now - copy.touched < QUIET =>
+                    {
+                        return KReply::Active { quiet_ms: QUIET };
                     }
                     (Control::RejectFreshLearnerPromise, KRequest::Promise { .. }) if matches!(&copy.life, Life::Live(sigma) if sigma.promised.is_none()) =>
                     {
@@ -666,8 +675,15 @@ mod custody {
                         Impairment::Retired => {}
                     }
                 }
-                if id > 3 && matches!(impairment, Impairment::NoSpare) {
-                    copy.life = Life::Gone;
+                if matches!(impairment, Impairment::NoSpare) {
+                    if id == 4 {
+                        copy.life = Life::Departed(DepartedChain {
+                            links: Vec::new(),
+                            committed_links: LinkIndex(0),
+                        });
+                    } else if id == 5 {
+                        copy.life = Life::Gone;
+                    }
                 }
                 copies.insert(KeeperId(u128::from(id)), copy);
             }
@@ -730,7 +746,7 @@ mod custody {
                     seed,
                     control,
                     copies,
-                    install_calls: BTreeMap::new(),
+                    retried_calls: BTreeMap::new(),
                 }),
                 known,
                 anchor: Arc::new(anchor),
@@ -843,22 +859,25 @@ mod custody {
                         ..
                     } => {
                         assert_eq!(target, stream);
-                        let install = match (world.control, &kernel) {
+                        let watched_ballot = match (world.control, &kernel) {
                             (Control::LoseFirstInstallReply, KRequest::Accept { b, .. })
-                                if keeper == KeeperId(1) || keeper == KeeperId(2) =>
-                            {
-                                Some(*b)
-                            }
+                            | (
+                                Control::LoseFirstPromiseReply { .. },
+                                KRequest::Promise { b, .. },
+                            ) if keeper == KeeperId(1) || keeper == KeeperId(2) => Some(*b),
                             _ => None,
                         };
                         let reply = world.reply(keeper, self.caller, kernel);
-                        if let Some(b) = install {
+                        if let Some(b) = watched_ballot {
                             let (first_ballot, count) =
-                                world.install_calls.entry(keeper).or_insert((b, 0));
+                                world.retried_calls.entry(keeper).or_insert((b, 0));
                             assert_eq!(*first_ballot, b);
                             *count += 1;
                             if *count == 1 {
-                                assert!(matches!(reply, KReply::Accepted { .. }));
+                                assert!(matches!(
+                                    reply,
+                                    KReply::Accepted { .. } | KReply::Promised { .. }
+                                ));
                                 return Err(TransportError::TimedOut);
                             }
                         }
@@ -967,6 +986,37 @@ mod custody {
     }
 
     #[test]
+    fn control_nk6() {
+        let seed = 8;
+        simulation_runtime(seed).block_on(async {
+            for (guard_retry, expected) in [
+                (
+                    false,
+                    RepairResult::Restored {
+                        epoch: 2,
+                        discarded: 0,
+                    },
+                ),
+                (true, RepairResult::Active),
+            ] {
+                let env = Arc::new(Environment::new(
+                    seed,
+                    Control::LoseFirstPromiseReply { guard_retry },
+                    Impairment::Quarantined,
+                ));
+                assert_eq!(
+                    custody_pass(&env).pass().await.results,
+                    [(env.known.chain().stream(), expected)],
+                    "guarding the identical retry stalls restoration after the lost promises"
+                );
+                let world = env.world.lock();
+                assert_eq!(world.retried_calls.len(), 2);
+                assert!(world.retried_calls.values().all(|(_, count)| *count > 1));
+            }
+        });
+    }
+
+    #[test]
     fn custody_retries_lost_install_replies_under_the_same_ballot() {
         let seed = 8;
         simulation_runtime(seed).block_on(async {
@@ -986,8 +1036,8 @@ mod custody {
                 )]
             );
             let world = env.world.lock();
-            assert_eq!(world.install_calls.len(), 2);
-            assert!(world.install_calls.values().all(|(_, count)| *count > 1));
+            assert_eq!(world.retried_calls.len(), 2);
+            assert!(world.retried_calls.values().all(|(_, count)| *count > 1));
         });
     }
 
