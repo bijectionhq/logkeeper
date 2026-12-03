@@ -1083,6 +1083,43 @@ theorem driver_commit_entry_origin
     | reconfigure epoch size slot member zone rosterAt =>
       exact .reconfigure epoch size slot member zone rosterAt
 
+/-- Every committed entry of a finite execution, including a recovered one,
+has an attributed event and ordinal before the horizon. -/
+theorem committed_entry_origin_at_horizon
+    {g : Genesis} (timeline : DriverTimeline g Logkeeper.Contract.Bytes)
+    {horizon index : Nat} (bounded : horizon ≤ timeline.stop) {entry : Entry Logkeeper.Contract.Bytes}
+    (stored : (timeline.tipAt horizon bounded)[index]? = some entry) :
+    ∃ (point : Nat) (prior : point < horizon) (ordinal : Nat),
+      let inside := Nat.lt_of_lt_of_le prior bounded
+      let basis := (timeline.tipAt horizon bounded).take index
+      (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal = index ∧
+        timeline.eventCut point ordinal inside = basis ∧
+        timeline.eventCut point (ordinal + 1) inside = basis ++ [entry] ∧
+        DriverEntryOrigin timeline point basis entry := by
+  obtain ⟨indexPresent, value⟩ := List.getElem?_eq_some_iff.mp stored
+  obtain ⟨point, prior, absent, present⟩ := timeline.first_commit bounded indexPresent
+  have inside := Nat.lt_of_lt_of_le prior bounded
+  let ordinal := index - (timeline.tipAt point (Nat.le_of_lt inside)).length
+  have coordinate : (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal = index := by
+    exact Nat.add_sub_of_le absent
+  have nextPresent : (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal <
+      (timeline.tipAt (point + 1) inside).length := by
+    rw [coordinate]
+    exact present
+  have growth := timeline.tip_grows (Nat.succ_le_of_lt prior) bounded
+  have basis : timeline.eventCut point ordinal inside = (timeline.tipAt horizon bounded).take index := by
+    unfold DriverTimeline.eventCut
+    rw [coordinate]
+    exact take_of_prefix growth (Nat.le_of_lt present)
+  have committed := timeline.event_cut_step point ordinal inside nextPresent
+  have entryAt : (timeline.tipAt (point + 1) inside)[
+      (timeline.tipAt point (Nat.le_of_lt inside)).length + ordinal] = entry := by
+    rw [growth.getElem nextPresent]
+    simpa only [coordinate] using value
+  have issuer := driver_commit_entry_origin timeline inside nextPresent
+  rw [basis, entryAt] at issuer committed
+  exact ⟨point, prior, ordinal, coordinate, basis, committed, issuer⟩
+
 /-- A projected state at a driver event, placed against its original call. -/
 structure AttributedCut where
   point : Nat
