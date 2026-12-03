@@ -1411,7 +1411,7 @@ async fn the_writer_reports_the_oldest_epoch_it_pins_until_trimmed() {
         let floors = world.keepers.floors(member.keeper);
         assert_eq!(floors.len(), 1);
         assert_eq!(floors[0].seal.through, Lsn(2));
-        assert!(floors[0].seal.verifies(&segment.genesis, segment.id));
+        assert!(floors[0].seal.verifies(&segment.genesis, world.keepers.identities().as_ref()));
     }
     log.trim(&segment, Lsn(3)).await.unwrap();
     assert_eq!(log.oldest_epoch_held(segment.id), None);
@@ -1663,5 +1663,409 @@ async fn a_keeper_restart_lowers_beacon_commit_and_readers_wait() {
     match reader.fresh(&db).await.unwrap() {
         Fresh::Hot { query, .. } => assert_eq!(query.target, Lsn(1)),
         other => panic!("unexpected {other:?}"),
+    }
+}
+
+// ---- floors a dead writer never signed (SPEC r4 §2.9) ------------------
+
+mod dead_writers {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use journal_contract::next::log::{
+        FenceCertificate, Head, KeeperId, LOG_FORMAT, LogError, Lsn, Next, NodeId, RootBasis,
+        SegmentId, Signer, chain_base, chain_fold,
+    };
+
+    use super::super::epoch::EpochScope;
+    use super::super::hints::{
+        DayManifest, ForgetView, HintState, KeeperHint, ManifestEntry, TrimFloors, forget_admitted,
+    };
+    use super::super::identity::{IdentitySigner, TestIdentities};
+    use super::super::keeper::{
+        FloorProof, FloorSeal, SegRefusal, SegReply, SegRequest, TRIM_NODE_CONTEXT,
+    };
+    use super::super::port::KeeperPort;
+    use super::{Q, World, cell, hot, key, members, pool, rec, wake};
+
+    /// The epoch in-process keepers label every record with (no store sets
+    /// their day).
+    const DAY: u32 = 0;
+
+    /// Six keepers, and the identities they check (which also hold every
+    /// keeper's manifest identity and the nodes').
+    fn world() -> (World, Arc<TestIdentities>) {
+        let world = World::new(Q);
+        let identities = world.keepers.identities();
+        (world, identities)
+    }
+
+    /// Node `n`'s log, with its identity (it co-signs successor floors and
+    /// signs node floors).
+    fn log(world: &World, identities: &TestIdentities, n: u8) -> super::super::Log {
+        let log = world.log(n);
+        log.set_identity(Arc::new(identities.issue_node(KeeperId(u128::from(n)), cell(), pool())));
+        log
+    }
+
+    /// The signed manifests of `day` every keeper would publish now.
+    fn manifests(world: &World, identities: &TestIdentities, day: u32) -> Vec<DayManifest> {
+        world
+            .keepers
+            .members()
+            .iter()
+            .map(|m| {
+                let entries = world
+                    .keepers
+                    .manifest(m.keeper, "cell", day)
+                    .into_iter()
+                    .map(|(pool, segment, held)| ManifestEntry { pool, segment, held })
+                    .collect();
+                DayManifest::sign(&identities.issue(m.keeper), "cell", day, entries, 0).unwrap()
+            })
+            .collect()
+    }
+
+    /// The forget gate of `day` over `manifests` and every keeper's floors
+    /// now, every keeper live and born by `day`.
+    fn forgettable(world: &World, identities: &TestIdentities, manifests: &[DayManifest], day: u32) -> bool {
+        let members = world.keepers.members();
+        let hints: Vec<KeeperHint> = members
+            .iter()
+            .map(|m| KeeperHint {
+                keeper: m.keeper,
+                zone: m.zone.clone(),
+                address: String::new(),
+                formats: vec![LOG_FORMAT],
+                state: HintState::Serving,
+                expires_at_ms: u64::MAX,
+                free: 1,
+                day,
+                epochs: BTreeMap::new(),
+                born: day,
+                since: day,
+                incarnation: 1,
+                forgotten: 0,
+            })
+            .collect();
+        let floors: Vec<TrimFloors> = members
+            .iter()
+            .map(|m| TrimFloors {
+                keeper: m.keeper,
+                floors: world
+                    .keepers
+                    .floors(m.keeper)
+                    .into_iter()
+                    .map(|f| (f.genesis, f.seal))
+                    .collect(),
+            })
+            .collect();
+        forget_admitted(
+            &ForgetView {
+                cell: "cell",
+                hints: &hints,
+                manifests,
+                floors: &floors,
+                retirements: &[],
+                verifier: identities,
+                now_ms: 0,
+            },
+            &EpochScope {
+                cell: "cell".into(),
+                pool: "pool".into(),
+            },
+            day,
+        )
+    }
+
+    /// The floor every member of `segment` holds for it.
+    fn floors_of(world: &World, segment: SegmentId, members: &[KeeperId]) -> Vec<FloorSeal> {
+        members
+            .iter()
+            .filter_map(|k| {
+                world
+                    .keepers
+                    .floors(*k)
+                    .into_iter()
+                    .find(|f| f.genesis.id() == segment)
+                    .map(|f| f.seal)
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_writers_successor_signs_its_floor_and_the_day_is_forgotten() {
+        let (world, identities) = world();
+        let db = world.db(1);
+        let writer = world.log(1);
+        let head = wake(&writer, &db, 1).await;
+        let segment = hot(&head);
+        writer
+            .append(&segment, Lsn(1), vec![rec(b"a"), rec(b"b")])
+            .await
+            .unwrap();
+        let day = DAY;
+        // Its Announce of a root through 2 committed, then it died before
+        // trimming: nobody holds a floor of S.
+        drop(writer);
+        tokio::time::sleep(Q * 2).await;
+        let closed = manifests(&world, &identities, day);
+        assert!(closed.iter().any(|m| m.entries.iter().any(|e| e.segment == segment.id)));
+        assert!(!forgettable(&world, &identities, &closed, day), "S is held untrimmed");
+        let next = log(&world, &identities, 2);
+        let moved = next
+            .seal(&db, head.version, Next::Hot { writer: key(2) })
+            .await
+            .unwrap();
+        let successor = hot(&moved);
+        next.append(&successor, Lsn(3), vec![rec(b"c")]).await.unwrap();
+        assert!(!forgettable(&world, &identities, &closed, day));
+        // A successor made up under another key, by an identity the CA did
+        // not issue, is refused.
+        let forger = Signer::from_seed(&[9; 32]);
+        let mut fake = successor.genesis.clone();
+        fake.segment_key = forger.public_key();
+        let chain = chain_fold(chain_base(segment.id), &[rec(b"a"), rec(b"b")]);
+        let made_up = FloorSeal::successor(
+            &forger,
+            &TestIdentities::untrusted(KeeperId(2), 9),
+            segment.id,
+            Lsn(2),
+            chain,
+            vec![fake],
+            0,
+        )
+        .unwrap();
+        let port = world.keepers.port(key(9), NodeId(9), cell(), pool());
+        assert_eq!(
+            port.call(
+                members(&segment)[0],
+                SegRequest::Floor {
+                    segment: segment.id,
+                    seal: made_up,
+                },
+            )
+            .await
+            .unwrap(),
+            SegReply::Refused(SegRefusal::Forged)
+        );
+        // The successor's root through 2 (or later) is announced: its trim
+        // signs S's floor at E = 2, with the walk to S.
+        next.trim(&successor, Lsn(2)).await.unwrap();
+        let floors = floors_of(&world, segment.id, &members(&segment));
+        assert_eq!(floors.len(), 3, "every member of S took it");
+        for floor in &floors {
+            assert_eq!(floor.through, Lsn(2));
+            assert!(
+                matches!(&floor.proof, FloorProof::Successor { walk, .. } if walk.len() == 1 && walk[0] == successor.genesis)
+            );
+            assert!(floor.verifies(&segment.genesis, identities.as_ref()));
+            assert!(
+                !floor.verifies(&segment.genesis, &TestIdentities::new()),
+                "the identities are checked"
+            );
+        }
+        assert!(forgettable(&world, &identities, &closed, day), "the day is forgotten");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_dead_writers_are_covered_by_the_third() {
+        let (world, identities) = world();
+        let db = world.db(2);
+        let first = world.log(1);
+        let head = wake(&first, &db, 1).await;
+        let s = hot(&head);
+        first.append(&s, Lsn(1), vec![rec(b"a")]).await.unwrap();
+        let day = DAY;
+        drop(first);
+        tokio::time::sleep(Q * 2).await;
+        let second = log(&world, &identities, 2);
+        let head = second
+            .seal(&db, head.version, Next::Hot { writer: key(2) })
+            .await
+            .unwrap();
+        let s1 = hot(&head);
+        second.append(&s1, Lsn(2), vec![rec(b"b")]).await.unwrap();
+        drop(second);
+        tokio::time::sleep(Q * 2).await;
+        let closed = manifests(&world, &identities, day);
+        assert!(!forgettable(&world, &identities, &closed, day));
+        let third = log(&world, &identities, 3);
+        let head = third
+            .seal(&db, head.version, Next::Hot { writer: key(3) })
+            .await
+            .unwrap();
+        let s2 = hot(&head);
+        third.append(&s2, Lsn(3), vec![rec(b"c")]).await.unwrap();
+        // A root through 1 covers S only: S′ (E = 2) waits.
+        third.trim(&s2, Lsn(1)).await.unwrap();
+        assert_eq!(floors_of(&world, s.id, &members(&s)).len(), 3);
+        assert!(floors_of(&world, s1.id, &members(&s1)).is_empty());
+        assert!(!forgettable(&world, &identities, &closed, day), "S′ holds day 0 uncovered");
+        third.trim(&s2, Lsn(2)).await.unwrap();
+        let on_s1 = floors_of(&world, s1.id, &members(&s1));
+        let on_s = floors_of(&world, s.id, &members(&s));
+        assert_eq!((on_s1.len(), on_s.len()), (3, 3));
+        assert!(on_s1.iter().all(|f| f.through == Lsn(2)
+            && matches!(&f.proof, FloorProof::Successor { walk, .. } if walk.len() == 1)));
+        assert!(on_s.iter().all(|f| f.through == Lsn(1)
+            && matches!(&f.proof, FloorProof::Successor { walk, .. }
+                if *walk == vec![s2.genesis.clone(), s1.genesis.clone()])));
+        assert!(forgettable(&world, &identities, &closed, day));
+    }
+
+    /// The head `writer`'s park left: a writer that died after its CAS has
+    /// left the same (here another node parks the dead writer's segment,
+    /// so no writer-signed floor follows the CAS).
+    async fn parked(world: &World, n: u128) -> (journal_contract::next::log::DbRef, super::super::SegmentRef, Lsn, u32) {
+        let db = world.db(n);
+        let writer = world.log(1);
+        let head = wake(&writer, &db, 1).await;
+        let segment = hot(&head);
+        writer
+            .append(&segment, Lsn(1), vec![rec(b"a"), rec(b"b")])
+            .await
+            .unwrap();
+        drop(writer);
+        tokio::time::sleep(Q * 2).await;
+        let parker = world.log(2);
+        let chain = chain_fold(chain_base(segment.id), &[rec(b"a"), rec(b"b")]);
+        parker
+            .seal(
+                &db,
+                head.version,
+                Next::Cold {
+                    root: Bytes::from_static(b"root@2"),
+                    through: Lsn(2),
+                    chain,
+                    leaves: Vec::new(),
+                    last_masking: Lsn(0),
+                },
+            )
+            .await
+            .unwrap();
+        (db, segment, Lsn(2), DAY)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_parker_signs_its_own_floor_and_seal_floor_covers_one_that_died() {
+        let (world, identities) = world();
+        // A live writer that parks signs its floor at E right after its CAS.
+        let db = world.db(3);
+        let writer = world.log(1);
+        let head = wake(&writer, &db, 1).await;
+        let segment = hot(&head);
+        writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+        writer
+            .seal(
+                &db,
+                head.version,
+                Next::Cold {
+                    root: Bytes::from_static(b"root@1"),
+                    through: Lsn(1),
+                    chain: chain_fold(chain_base(segment.id), &[rec(b"a")]),
+                    leaves: Vec::new(),
+                    last_masking: Lsn(0),
+                },
+            )
+            .await
+            .unwrap();
+        let floors = floors_of(&world, segment.id, &members(&segment));
+        assert_eq!(floors.len(), 3);
+        assert!(floors.iter().all(|f| f.through == Lsn(1) && matches!(f.proof, FloorProof::Writer(_))));
+
+        // One that died after its CAS left none.
+        let (db, segment, end, day) = parked(&world, 4).await;
+        assert!(floors_of(&world, segment.id, &members(&segment)).is_empty());
+        let closed = manifests(&world, &identities, day);
+        assert!(!forgettable(&world, &identities, &closed, day));
+        // Any in-scope node attests it, with its identity.
+        let node = world.log(5);
+        assert_eq!(node.seal_floor(&db).await, Err(LogError::Unavailable), "no identity");
+        node.set_identity(Arc::new(identities.issue_node(KeeperId(105), cell(), pool())));
+        node.seal_floor(&db).await.unwrap();
+        let floors = floors_of(&world, segment.id, &members(&segment));
+        assert_eq!(floors.len(), 3);
+        assert!(floors.iter().all(|f| f.through == end
+            && matches!(f.proof, FloorProof::Node { node: KeeperId(105), .. })));
+        assert!(forgettable(&world, &identities, &closed, day), "the day is forgotten");
+        node.seal_floor(&db).await.unwrap();
+        // A node the cell's CA did not issue is refused.
+        let (db, segment, ..) = parked(&world, 5).await;
+        let forger = world.log(6);
+        forger.set_identity(Arc::new(TestIdentities::untrusted(KeeperId(106), 3)));
+        assert_eq!(forger.seal_floor(&db).await, Err(LogError::Corrupted));
+        assert!(floors_of(&world, segment.id, &members(&segment)).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_floor_without_the_certificate_or_off_the_end_is_refused() {
+        let (world, identities) = world();
+        let (db, segment, end, _) = parked(&world, 6).await;
+        let Head::Cold { basis, chain, .. } = world.log(2).head(&db).await.unwrap().unwrap().value
+        else {
+            panic!("expected a parked head");
+        };
+        let identity = identities.issue_node(KeeperId(107), cell(), pool());
+        let port = world.keepers.port(key(7), NodeId(7), cell(), pool());
+        let send = |seal: FloorSeal| {
+            let port = port.clone();
+            let keeper = members(&segment)[0];
+            async move {
+                port.call(
+                    keeper,
+                    SegRequest::Floor {
+                        segment: segment.id,
+                        seal,
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+        // Without the certificate.
+        let RootBasis::Segment {
+            segment: id,
+            base,
+            members: named,
+            end: recorded,
+            ..
+        } = basis.clone()
+        else {
+            panic!("a park's basis names its segment");
+        };
+        let bare = RootBasis::Segment {
+            segment: id,
+            base,
+            members: named,
+            end: recorded,
+            certificate: FenceCertificate { replies: Vec::new() },
+        };
+        let bare = FloorSeal::node(&identity, &bare, end, chain, 9).unwrap();
+        assert_eq!(send(bare).await, SegReply::Refused(SegRefusal::Forged));
+        // Without the basis at all.
+        let message = FloorSeal::node_message(segment.id, end, &chain, 9);
+        let none = FloorSeal {
+            through: end,
+            chain,
+            proof: FloorProof::Node {
+                node: KeeperId(107),
+                signed_at_ms: 9,
+                basis: RootBasis::Empty,
+                signature: identity.sign_identity(TRIM_NODE_CONTEXT, &message).unwrap(),
+            },
+        };
+        assert_eq!(send(none).await, SegReply::Refused(SegRefusal::Forged));
+        // At E′ ≠ E, with the certificate of E.
+        let short = chain_fold(chain_base(segment.id), &[rec(b"a")]);
+        let off = FloorSeal::node(&identity, &basis, Lsn(end.0 - 1), short, 9).unwrap();
+        assert_eq!(send(off).await, SegReply::Refused(SegRefusal::Forged));
+        let beyond = FloorSeal::node(&identity, &basis, Lsn(end.0 + 1), chain, 9).unwrap();
+        assert_eq!(send(beyond).await, SegReply::Refused(SegRefusal::Forged));
+        assert!(floors_of(&world, segment.id, &members(&segment)).is_empty());
+        // At exactly E, with it: taken.
+        let exact = FloorSeal::node(&identity, &basis, end, chain, 9).unwrap();
+        assert!(matches!(send(exact).await, SegReply::State(_)));
     }
 }

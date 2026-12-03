@@ -41,8 +41,8 @@ use crate::stream::durability;
 /// Largest frame body accepted on replay.
 const MAX_FRAME: u32 = 256 << 20;
 
-/// The segment WAL's format: epoch-sealed records, signed trims.
-pub const MAGIC: &[u8; 8] = b"LKSEGW07";
+/// The segment WAL's format: epoch-sealed records, floor seals.
+pub const MAGIC: &[u8; 8] = b"LKSEGW08";
 
 /// A wall clock in µs since the Unix epoch.
 pub type WallClock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -60,8 +60,9 @@ pub struct StoreSettings {
     /// fence certificate).
     pub identity: Option<Arc<dyn super::identity::IdentitySigner>>,
     /// Checks a genesis's predecessor (its fence certificate or root basis)
-    /// against the cell CA. `None` takes only predecessors needing no
-    /// signature.
+    /// and the floors of dead writers (`keeper::FloorProof`) against the
+    /// cell CA. `None` takes only predecessors needing no signature, and
+    /// only writer-signed floors.
     pub verifier: Option<Arc<dyn super::identity::IdentityVerifier>>,
     /// Store no record before the keeper's hint is published
     /// ([`SegmentStore::announce`]): set whenever the keeper advertises,
@@ -581,11 +582,14 @@ impl SegmentStore {
         Ok(())
     }
 
-    /// This keeper's coverage facts to publish: the newest writer-signed
-    /// trim of each segment (each in the WAL before it is published),
-    /// compacted: a segment's floor stays while some epoch this keeper
-    /// stored it under is not forgotten here, or while `named` (the
-    /// segments of the open manifests the caller read) names it.
+    /// This keeper's coverage facts to publish: the newest floor seal of
+    /// each segment (each in the WAL before it is published), compacted:
+    /// a floor is kept until every day it covers is forgotten. The days it
+    /// covers are those this keeper stored the segment under, and those of
+    /// every manifest the caller read that names it (`named`: the caller
+    /// reads the manifests of this keeper's open days, none forgotten).
+    /// Forgetting is cell-wide (the key home's), so a day this keeper
+    /// sealed under is forgotten exactly when it is no longer open here.
     pub fn floors(&self, named: &std::collections::HashSet<SegmentId>) -> Vec<SignedFloor> {
         let state = self.state.lock();
         state
@@ -1410,7 +1414,7 @@ mod tests {
         drop(store);
         let store = fixture.open().await.unwrap();
         let held = store.floors(&none);
-        assert_eq!((held.len(), held[0].seal), (1, seal), "replayed from the WAL");
+        assert_eq!((held.len(), held[0].seal.clone()), (1, seal.into()), "replayed from the WAL");
         // Fenced and dropped: the tombstone keeps the floor.
         store.step(&caller(), SegRequest::Fence { segment: g.id() }).await.unwrap();
         store.step(&caller(), SegRequest::Drop { segment: g.id() }).await.unwrap();

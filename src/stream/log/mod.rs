@@ -61,7 +61,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use keeper::{SegRefusal, SegReply, SegRequest, SegState, TrimSeal, seal_verifies};
+use keeper::{FloorSeal, SegRefusal, SegReply, SegRequest, SegState, TrimSeal, seal_verifies};
 use port::{KeeperPort, PortError};
 use register::{Condition, RegisterError, RegisterStore, head_key};
 
@@ -176,6 +176,14 @@ struct Recovered {
 
 type Job = (SegRequest, oneshot::Sender<Result<SegReply, PortError>>);
 
+/// The members of the segment a root basis sealed.
+fn basis_members(basis: &RootBasis) -> Option<&[Member]> {
+    match basis {
+        RootBasis::Segment { members, .. } | RootBasis::Lost { members, .. } => Some(members),
+        _ => None,
+    }
+}
+
 /// Signs one batch seal with a segment key.
 pub fn sign_seal(
     signer: &Signer,
@@ -238,6 +246,9 @@ struct WriterState {
     /// `(last, chain)` of every untrimmed batch this writer sealed, oldest
     /// first (at most [`MAX_BATCH_ENDS`]): what a [`TrimSeal`] can name.
     ends: std::collections::VecDeque<(Lsn, Digest32)>,
+    /// Set once every predecessor in this segment's walk was sent its
+    /// successor-signed floor ([`Log::trim`]).
+    predecessors_sealed: bool,
 }
 
 /// Most batch ends a writer keeps for signing trims.
@@ -288,6 +299,9 @@ struct Inner {
     ends: Mutex<HashMap<SegmentId, Lsn>>,
     /// Checks keepers' fence replies: certificate chains to the cell CA.
     verifier: Arc<dyn IdentityVerifier>,
+    /// The node's CA-bound identity: it signs node-attested floors
+    /// ([`Log::seal_floor`]).
+    identity: Mutex<Option<Arc<dyn identity::IdentitySigner>>>,
 }
 
 impl Drop for Inner {
@@ -409,6 +423,7 @@ impl Log {
                 writers: Mutex::default(),
                 ends: Mutex::default(),
                 verifier,
+                identity: Mutex::default(),
             }),
         })
     }
@@ -417,6 +432,12 @@ impl Log {
     /// certificates with.
     pub fn verifier(&self) -> &dyn IdentityVerifier {
         self.inner.verifier.as_ref()
+    }
+
+    /// Sets the node identity [`Log::seal_floor`] signs with (its
+    /// certificate names the node role in this `{cell, pool}`).
+    pub fn set_identity(&self, identity: Arc<dyn identity::IdentitySigner>) {
+        *self.inner.identity.lock() = Some(identity);
     }
 
     /// This node's key digest.
@@ -813,8 +834,31 @@ impl Log {
             if recovered {
                 self.inner.ends.lock().insert(old.id, end);
             }
-            if let Some(writer) = self.inner.writers.lock().remove(&old.id) {
+            let writer = self.inner.writers.lock().remove(&old.id);
+            if let Some(writer) = writer {
                 writer.stop.cancel();
+                // A writer that parks signs its own floor at `E` right
+                // after its CAS: the root covers it exactly. If it dies
+                // first, any in-scope node attests it (`seal_floor`).
+                let parked = match &record.head {
+                    Head::Cold { .. } => true,
+                    Head::End { root, lost, .. } => root.is_some() && !lost,
+                    Head::Hot { .. } => false,
+                };
+                if parked && recovered {
+                    let seal = TrimSeal::sign(&writer.signer, old.id, end, recovered_chain);
+                    let _ = futures::future::join_all(old.genesis.members.iter().map(|m| {
+                        self.call(
+                            m.keeper,
+                            SegRequest::Trim {
+                                segment: old.id,
+                                through: end,
+                                seal: Some(seal),
+                            },
+                        )
+                    }))
+                    .await;
+                }
             }
         }
         // W: a writer appends only to a segment it installed, and installs
@@ -1026,6 +1070,7 @@ impl Log {
                 last_activity: Instant::now(),
                 epochs: std::collections::VecDeque::new(),
                 ends: std::collections::VecDeque::new(),
+                predecessors_sealed: false,
             }),
             lanes,
             notify: Notify::new(),
@@ -1672,6 +1717,12 @@ impl Log {
     /// or below `through` (when this process still writes the segment):
     /// the seal attests that root, and keepers publish it as the coverage
     /// fact the cell-wide epoch forget needs (SPEC r4 §2.9).
+    ///
+    /// The root also covers every predecessor in the segment's walk whose
+    /// recorded end is at or below `through`: their writers may have died
+    /// before trimming. Once, this writer signs a successor floor
+    /// ([`FloorSeal::successor`]) for each and sends it to its members
+    /// ([`Log::seal_predecessors`]).
     pub async fn trim(&self, segment: &SegmentRef, through: Lsn) -> LogResult<()> {
         if segment.genesis.writer != self.key() {
             return Err(LogError::NotWriter);
@@ -1710,10 +1761,165 @@ impl Log {
                     state.ends.pop_front();
                 }
             }
+            self.seal_predecessors(segment, through).await;
             Ok(())
         } else {
             Err(LogError::Unavailable)
         }
+    }
+
+    /// Sends a successor floor (co-signed by this node's identity,
+    /// [`Log::set_identity`]) for every predecessor in `segment`'s walk
+    /// that a root through `through` covers (recorded end at or below
+    /// `through`), newest first, until a root or
+    /// an empty predecessor, a predecessor no member holds any more, or
+    /// [`keeper::MAX_WALK`] links. Each floor carries the walk from
+    /// `segment` down to its predecessor, so its keepers check it against
+    /// the fence certificates in the geneses alone. Done once per writer
+    /// (keepers ignore a floor not newer than the one they hold); retried
+    /// on the next trim if a predecessor's members did not answer.
+    async fn seal_predecessors(&self, segment: &SegmentRef, through: Lsn) {
+        let Some(writer) = self.inner.writers.lock().get(&segment.id).cloned() else {
+            return;
+        };
+        if writer.state.lock().predecessors_sealed {
+            return;
+        }
+        // The floors are co-signed by this node's identity: without one
+        // there is nothing a keeper would take.
+        let Some(identity) = self.inner.identity.lock().clone() else {
+            return;
+        };
+        let now_ms = u64::try_from(store::wall_us() / 1000).unwrap_or(0);
+        let mut walk = vec![segment.genesis.clone()];
+        let mut done = true;
+        while walk.len() <= keeper::MAX_WALK {
+            let Some(Predecessor::Segment {
+                id,
+                end,
+                members,
+                chain,
+                ..
+            }) = walk.last().map(|g| g.predecessor.clone())
+            else {
+                break;
+            };
+            let Ok(previous) = self.genesis(id, &members).await else {
+                break;
+            };
+            if end > through {
+                // Not yet covered (an older one may be): the next trim
+                // tries again.
+                done = false;
+                walk.push(previous.genesis);
+                continue;
+            }
+            let Ok(seal) = FloorSeal::successor(
+                &writer.signer,
+                identity.as_ref(),
+                id,
+                end,
+                chain,
+                walk.clone(),
+                now_ms,
+            ) else {
+                return;
+            };
+            let replies = futures::future::join_all(members.iter().map(|m| {
+                self.call(
+                    m.keeper,
+                    SegRequest::Floor {
+                        segment: id,
+                        seal: seal.clone(),
+                    },
+                )
+            }))
+            .await;
+            if !replies.iter().any(|r| {
+                matches!(
+                    r,
+                    Ok(SegReply::State(_)) | Ok(SegReply::Refused(SegRefusal::Fenced))
+                )
+            }) {
+                done = false;
+            }
+            walk.push(previous.genesis);
+        }
+        if done {
+            writer.state.lock().predecessors_sealed = true;
+        }
+    }
+
+    /// Attests the floor of the segment a parked head sealed, for a writer
+    /// that died between its CAS and its own floor (SPEC r4 §2.9): reads
+    /// the head; if it is `Cold`, or `End` with a root or a declared loss,
+    /// and its [`RootBasis`] checks (`Head::check_basis`) and names a
+    /// segment (`Segment{segment, end, ..}`, or `Lost` at `base − 1`),
+    /// signs with this node's identity a floor at exactly that end, with
+    /// the basis, and sends it to the segment's members. Any in-scope node
+    /// may call it, any number of times (keepers ignore a floor not newer
+    /// than the one they hold).
+    ///
+    /// `Ok` when there is nothing to attest or a member took it (or no
+    /// longer holds the segment); `Unavailable` if no member answered or
+    /// this handle has no identity ([`Log::set_identity`]); the basis's
+    /// error (`InvalidFence`, `InvalidBasis`, `UnprovenLoss`) if it does
+    /// not check; `Corrupted` if a member refuses the floor as forged.
+    pub async fn seal_floor(&self, db: &DbRef) -> LogResult<()> {
+        self.scoped(db)?;
+        let Some((record, _)) = self.read_head(db).await? else {
+            return Err(LogError::NotFound);
+        };
+        let (through, chain, basis, members) = match &record.head {
+            Head::Cold {
+                through,
+                chain,
+                basis,
+                ..
+            } => (*through, *chain, basis, basis_members(basis)),
+            Head::End {
+                end,
+                chain,
+                basis,
+                root,
+                lost,
+                ..
+            } if root.is_some() || *lost => (*end, *chain, basis, basis_members(basis)),
+            _ => return Ok(()),
+        };
+        let (Some((segment, end)), Some(members)) = (FloorSeal::sealed_by(basis), members) else {
+            return Ok(());
+        };
+        record.head.check_basis(self.verifier())?;
+        if end != through {
+            return Err(LogError::InvalidBasis);
+        }
+        let identity = self.inner.identity.lock().clone().ok_or(LogError::Unavailable)?;
+        let now_ms = u64::try_from(store::wall_us() / 1000).unwrap_or(0);
+        let seal = FloorSeal::node(identity.as_ref(), basis, through, chain, now_ms)
+            .map_err(|_| LogError::Unavailable)?;
+        let replies = futures::future::join_all(members.iter().map(|m| {
+            self.call(
+                m.keeper,
+                SegRequest::Floor {
+                    segment,
+                    seal: seal.clone(),
+                },
+            )
+        }))
+        .await;
+        let mut answered = false;
+        for reply in replies {
+            match reply {
+                Ok(SegReply::State(_))
+                | Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::NotFound)) => {
+                    answered = true
+                }
+                Ok(SegReply::Refused(SegRefusal::Forged)) => return Err(LogError::Corrupted),
+                _ => {}
+            }
+        }
+        if answered { Ok(()) } else { Err(LogError::Unavailable) }
     }
 
     /// The oldest epoch (day since the Unix epoch, by the keepers' clocks)
@@ -1936,6 +2142,10 @@ impl LogApi for Log {
 
     fn trim<'a>(&'a self, segment: &'a SegmentRef, through: Lsn) -> BoxFuture<'a, LogResult<()>> {
         Box::pin(Log::trim(self, segment, through))
+    }
+
+    fn seal_floor<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<()>> {
+        Box::pin(Log::seal_floor(self, db))
     }
 
     fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Fresh>> {

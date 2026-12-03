@@ -1224,6 +1224,14 @@ impl RootBasis {
         let basis = Self::read(&mut input, 0)?;
         input.0.is_empty().then_some(basis)
     }
+
+    /// Decodes one basis from the front of `bytes` ([`RootBasis::put`]'s
+    /// bytes) and returns it with the rest.
+    pub fn decode_prefix(bytes: &[u8]) -> Option<(Self, &[u8])> {
+        let mut input = Cursor(bytes);
+        let basis = Self::read(&mut input, 0)?;
+        Some((basis, input.0))
+    }
 }
 
 /// SHA-256 of a root reference's bytes (`Predecessor::Root.digest`).
@@ -1916,6 +1924,21 @@ pub trait LogApi: Send + Sync {
     /// Writer only: keepers may forget records at or below `through` (a
     /// root's `through`). `last_masking` survives.
     fn trim<'a>(&'a self, segment: &'a SegmentRef, through: Lsn) -> BoxFuture<'a, LogResult<()>>;
+
+    /// Attests the floor of the segment a parked head sealed, for a writer
+    /// that died between its parking CAS and its own trim: if the head is
+    /// `Cold` (or `End` with a root, not lost) and its `sealed` fence
+    /// certificate admits the recorded end exactly, an in-scope node signs
+    /// a floor at exactly that end with its identity and sends it, with
+    /// the certificate, to the segment's members, which then may forget
+    /// records at or below it (Logkeeper's cell-wide epoch forget needs
+    /// the fact, SPEC r4 §2.9). Idempotent; any in-scope node may call it.
+    /// The default does nothing: an implementation without keeper-held
+    /// epochs has nothing to attest.
+    fn seal_floor<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<()>> {
+        let _ = db;
+        Box::pin(async { Ok(()) })
+    }
 
     /// The fresh-read loop (SPEC r4 §4.1): re-read the head (never a cached
     /// `Cold`), query its segment, re-read on `fenced`, re-query until one

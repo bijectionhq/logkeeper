@@ -58,6 +58,37 @@ lane plan are in git history before `fe21f682`.
   the last batch end at or below `through` (the writer keeps
   `(last, chain)` of its untrimmed batches, at most 65 536), when this
   process still writes the segment.
+- **Floors of dead writers.** `Floor{segment, seal: FloorSeal}`, from
+  anyone in scope, carries a `FloorSeal{through, chain, proof}`:
+  - `Writer(signature)`: the writer's `TrimSeal` (what `Trim` carries);
+  - `Successor{walk, signature, signed_at_ms, identity}`: after its own
+    trim, `Log::trim` walks the segment's predecessors (once per writer,
+    at most 16 links, until a root, an empty predecessor or one no member
+    holds) and sends each whose recorded end is at or below `through` a
+    floor at that end: the `TrimSeal` message under the successor's
+    segment key, co-signed with the node identity (`Log::set_identity`)
+    under `"logkeeper/trim-successor/v1\0"`, with the walk (geneses,
+    newest first). The keeper checks the signature under `walk[0]`'s
+    segment key, the identity against the node `walk[0].writer_node`
+    names (node role, the segment's `{cell, pool}`), and that each
+    genesis's `Predecessor::Segment` names the next by id in the same
+    database with a quorum fence certificate admitting its end, the last
+    naming this segment at exactly `through` with `chain`. It does not
+    read the head;
+  - `Node{node, signed_at_ms, basis, signature}`: `Log::seal_floor(db)`
+    reads the head; for `Cold`, or `End` with a root or a declared loss,
+    whose `RootBasis` checks (`Head::check_basis`) and is
+    `Segment{segment, end, ..}` (or `Lost`, at `base − 1`), it signs with
+    the node identity under `"logkeeper/trim-node/v1\0"` over `segment ‖
+    through ‖ chain ‖ signed_at_ms` and sends the basis along. The keeper
+    takes it only at exactly the basis's end, on the segment the basis
+    names (`RootBasis::names`), with the basis checking at `through` and
+    `chain`.
+
+  A verified floor newer than the one held is kept, persisted in
+  `Trimmed`, published, and trims the keeper through it; anything else is
+  refused `Forged`. A writer that parks (or ends with a root) signs its
+  own `TrimSeal` at `E` right after its CAS and trims its members.
 - **Requests** (`SegRequest`): `Genesis`, `Append{segment, at, records,
   seal}`, `Beacon{segment, seal}`, `Fence`, `Query`, `Read`, `Describe`,
   `Repair{segment, at, records, seals}`, `Trim`, `Drop`.
@@ -162,10 +193,12 @@ lane plan are in git history before `fe21f682`.
      round;
   3. reads the manifests of its open days (days it sealed under and has
      not forgotten) and publishes its trim floors (`Segments::floors`:
-     the newest writer-signed trim per segment, with its genesis),
-     compacted: a segment's floor is dropped once every epoch this keeper
-     stored it under is forgotten here and no manifest of an open day
-     names it. Each floor comes from the WAL, so it is durable before it
+     the newest floor seal per segment, with its genesis), compacted: a
+     floor is kept until every day it covers is forgotten (the days this
+     keeper stored the segment under, and those of the open-day
+     manifests that name it; forgetting is cell-wide, so a day this
+     keeper sealed under is forgotten exactly when it is no longer open
+     here). Each floor comes from the WAL, so it is durable before it
      is published;
   4. publishes its hint (born, since, incarnation, forgotten), then marks
      the store announced;
@@ -182,8 +215,8 @@ lane plan are in git history before `fe21f682`.
   manifest's `signed_at_ms`, keeper role, the slot's node id) or a
   retirement through it, and every entry of `scope.pool` in those
   manifests (of keepers not retired through the day) is covered by some
-  keeper's floor whose `TrimSeal` verifies under the published genesis's
-  segment key, at or past its position. A retirement is void while a live
+  keeper's floor whose `FloorSeal` verifies against the published
+  genesis (`FloorSeal::verifies`, above), at or past its position. A retirement is void while a live
   hint of its keeper has `since ≤ through`. Expired hints block like live
   ones.
 - **Identity seam** (`stream::log::identity`). `IdentitySigner` signs
@@ -193,8 +226,11 @@ lane plan are in git history before `fe21f682`.
   the signer with its TLS private key (first of Ed25519, ECDSA P-256,
   P-384, RSA-PSS it supports); `transport::CaIdentityVerifier`
   (`NodeIdentity::identity_verifier()`) implements the verifier over the
-  CA roots. `TestIdentities` is an Ed25519 stand-in. Fence replies signed
-  with the TLS identity are meant to reuse this seam.
+  CA roots. `TestIdentities` is an Ed25519 stand-in.
+  `IdentityVerifier::verify_node(node, cell, pool, at_ms, context,
+  message, signature)` is the same check for a node-role certificate
+  scoped to `{cell, pool}` (successor and node floors); its default
+  trusts no node.
   Without hints a keeper never forgets an epoch, and keepers that
   advertise do not see it: a cell's keepers all advertise or none does.
 - **Retiring a keeper** whose disk is gone: `logkeeper retire --bucket
@@ -308,12 +344,12 @@ are not persisted).
 | Head record | `next::log::HeadRecord::bytes` | `"logkeeper/head/v7\0"`, format u16 = 7; `Cold` is root, through, chain 32, basis, last masking; `End` is end, root, chain 32, basis, successor, lost, `last_masking` u64; basis is a `RootBasis` | `v6` (geneses with links without `base`), `v5` (fence replies under member fence keys), `v4` (an optional `SealedEnd` instead of a basis), `v3` (no `sealed`), `v2` (no `chain`) |
 | Chain digest | `next::log::{chain_base, chain_step}` | base `SHA-256("logkeeper/chain/v1\0" ‖ segment u128)`; step `SHA-256(chain(p−1) ‖ record digest(p))` | new |
 | Batch seal | `next::log::BatchSeal` | Ed25519 under `segment_key` over `"logkeeper/batch/v1\0" ‖ segment u128 ‖ last u64 ‖ chain 32 ‖ commit u64`; bytes: last u64, chain 32, commit u64, signature 64 | new |
-| Segment wire body | `stream::log::wire` | first byte `0xF8` (segment links carry the old `base`). `Trim` (9) and the `Trimmed` event (4) end with an optional `TrimSeal` (u8 0 \| 1, then through u64, chain 32, signature 64). `SegState` ends with its fence reply: u8 0, or 1 and a fence reply (keeper u128, accepted u64, chain 32, at_ms u64, identity signature). `Append`/`Beacon` carry a seal and `Repair` its seals. `Records` carries the chain below the page and the page's seals. `SegState` carries the `tip` and `signed` seals. `Accepted` (0x82) carries `witnessed_us` i64 after `accepted`. Refusals 14 `Forged`, 15 `Expired`, 16 `Punctured{day u32}`. Events: `Accepted` (2) ends with `day` u32; `Trimmed` (4) ends with the chain at `through` (u8 0 \| 1, then 32 bytes) | `0xF7` (links without `base`), `0xF6` (fence key signatures), `0xF5` (roots without a basis), `0xF4` (no trim seal), `0xF3` (no fence reply), `0xF2` (no `Punctured`, no event day or trim chain) |
-| Segment WAL | `stream::log::store` | file magic `LKSEGW07` (segment links carry the old `base`); every event but `Accepted` as above; `Accepted` only as `SealedAccepted` (tag 6): segment u128, at u64, day u32, count u32, masking u8 × count, seals, `witnessed_us` i64, nonce 12, then the sealed payload (u32 length, ChaCha20-Poly1305 over `u32 len ‖ bytes` per record, tag appended). AAD `"logkeeper/wal/records/v1\0" ‖ segment ‖ at ‖ day ‖ count ‖ masking`. A plain `Accepted` (tag 2) in the WAL is refused | `LKSEGW06` (links without `base`), `LKSEGW05` (member fence keys), `LKSEGW04` (roots without a basis), `LKSEGW03` (no trim seals), `LKSEGW02` (records in clear) |
+| Segment wire body | `stream::log::wire` | first byte `0xF9` (floor seals). `Trim` (9) ends with an optional `TrimSeal` (u8 0 \| 1, then through u64, chain 32, signature 64). `Floor` (11): segment u128, then a `FloorSeal` (through u64, chain 32, u8 tag: 0 writer signature 64; 1 successor signature 64, signed_at_ms u64, identity signature, u8 count of walk geneses each u32 length and `SegmentGenesis::bytes`; 2 node u128, signed_at_ms u64, `RootBasis::put`, identity signature). The `Trimmed` event (4) ends with an optional `FloorSeal` (u8 0 \| 1). Segment links carry the old `base`. `SegState` ends with its fence reply: u8 0, or 1 and a fence reply (keeper u128, accepted u64, chain 32, at_ms u64, identity signature). `Append`/`Beacon` carry a seal and `Repair` its seals. `Records` carries the chain below the page and the page's seals. `SegState` carries the `tip` and `signed` seals. `Accepted` (0x82) carries `witnessed_us` i64 after `accepted`. Refusals 14 `Forged`, 15 `Expired`, 16 `Punctured{day u32}`. Events: `Accepted` (2) ends with `day` u32; `Trimmed` (4) ends with the chain at `through` (u8 0 \| 1, then 32 bytes) | `0xF8` (no `Floor`; `Trimmed` with a `TrimSeal`), `0xF7` (links without `base`), `0xF6` (fence key signatures), `0xF5` (roots without a basis), `0xF4` (no trim seal), `0xF3` (no fence reply), `0xF2` (no `Punctured`, no event day or trim chain) |
+| Segment WAL | `stream::log::store` | file magic `LKSEGW08` (`Trimmed` with a `FloorSeal`); every event but `Accepted` as above; `Accepted` only as `SealedAccepted` (tag 6): segment u128, at u64, day u32, count u32, masking u8 × count, seals, `witnessed_us` i64, nonce 12, then the sealed payload (u32 length, ChaCha20-Poly1305 over `u32 len ‖ bytes` per record, tag appended). AAD `"logkeeper/wal/records/v1\0" ‖ segment ‖ at ‖ day ‖ count ‖ masking`. A plain `Accepted` (tag 2) in the WAL is refused | `LKSEGW07` (`Trimmed` with a `TrimSeal`), `LKSEGW06` (links without `base`), `LKSEGW05` (member fence keys), `LKSEGW04` (roots without a basis), `LKSEGW03` (no trim seals), `LKSEGW02` (records in clear) |
 | WAL sealing key | `stream::log::epoch::SealKey` | HKDF-SHA256, salt `"logkeeper/wal/seal/v1"`, IKM the epoch key, info `keeper u128 ‖ cell length u8 ‖ cell ‖ pool ‖ day u32`, output a ChaCha20-Poly1305 key | new |
 | Keeper hint | `stream::log::hints::KeeperHint::bytes`, key `keeper/<cell>/<zone>/<hex(SHA-256(keeper))[..2]>/<keeper:032x>` | `"logkeeper/keeper-hint/v4\0"`, keeper u128, zone, address, formats (u16 count, u16 each), state u8 (0 `Serving`, 1 `Draining`), `expires_at_ms` u64, `free` u64, `day` u32, epochs (u16 count, then pool and oldest day u32 each), `born` u32, `since` u32, `incarnation` u64, `forgotten` u32 (0: none); strings are u16 length and UTF-8 | v3 (a 32-byte fence key after the address), v1, v2 |
 | Day manifest | `stream::log::hints::DayManifest::bytes`, key `keeper/<cell>/manifest/<day:010>/<keeper:032x>` | `"logkeeper/day-manifest/v2\0"`, keeper u128, day u32, `signed_at_ms` u64, u32 count, then per entry pool (u16 length, UTF-8), segment u128, highest position held of the day u64; then the identity signature over `"logkeeper/manifest/v1\0" ‖ cell (u16 length) ‖ keeper ‖ day ‖ signed_at_ms ‖ entries`. Written once the day is closed, from `since` on; rewritten only smaller | v1 (unsigned) |
-| Trim floors | `stream::log::hints::TrimFloors::bytes`, key `keeper/<cell>/floors/<keeper:032x>` | `"logkeeper/trim-floors/v2\0"`, keeper u128, u32 count of floors, each the genesis (u32 length, `SegmentGenesis::bytes`) and the `TrimSeal` (through u64, chain 32, Ed25519 signature 64 under the genesis's `segment_key` over `"logkeeper/trim/v1\0" ‖ segment u128 ‖ through u64 ‖ chain`). Rewritten every round from the WAL, compacted | v1 (unsigned floors, drops) |
+| Trim floors | `stream::log::hints::TrimFloors::bytes`, key `keeper/<cell>/floors/<keeper:032x>` | `"logkeeper/trim-floors/v3\0"`, keeper u128, u32 count of floors, each the genesis (u32 length, `SegmentGenesis::bytes`) and the `FloorSeal` (as on the wire; a writer's signature is Ed25519 under the genesis's `segment_key` over `"logkeeper/trim/v1\0" ‖ segment u128 ‖ through u64 ‖ chain`). Rewritten every round from the WAL, compacted | v2 (writer seals only), v1 (unsigned floors, drops) |
 | Retirement | `stream::log::hints::Retirement::bytes`, key `retire/<cell>/<keeper:032x>` (operator role only) | `"logkeeper/keeper-retire/v1\0"`, keeper u128, `through` u32 (`u32::MAX`: all), `at_ms` u64, evidence (u16 length, UTF-8, not empty) | under `keeper/<cell>/retire/` (ignored) |
 | Identity signature | `next::log::identity::IdentitySignature::put` (re-exported as `stream::log::identity`) | u8 count of certificates (u32 length, DER each, leaf first), TLS 1.3 scheme u16, signature (u16 length); it signs `context ‖ message` | new |
 | Keeper vouch state | `stream::log::store::Vouch`, `<data>/segments/epochs.state` | `"LKEPST01"`, incarnation u64, born u32, since u32, announced u8, closed u32, published u32, CRC32 of the preceding bytes; replaced by write, sync, rename, directory sync | new |
@@ -388,14 +424,19 @@ are not persisted).
   - **Upgrades.** v1 and v2 hints do not decode, so keepers that
     published only those are not seen by the gate. Phase 4 was never
     deployed; a cell upgrades all keepers at once.
-  - **Floors and drops.** Only a writer-signed trim covers. A record of
-    a segment dropped before its writer trimmed through it blocks the
-    forget of its day on every keeper still holding it, until that keeper
-    drops it too (its manifest then shrinks). A trim from a process that
-    no longer writes the segment carries no seal and trims locally only.
-    A floor is compacted against the manifests of the publishing keeper's
-    own open days: a manifest of a day it never sealed under can lose the
-    floor that covered it (liveness only, until the writer trims again).
+  - **Floors and drops.** Only a signed floor covers (writer, successor,
+    node). A record of a segment dropped on some members before any floor
+    reached them blocks the forget of its day on every keeper still
+    holding it, until that keeper drops it too or takes a floor (a
+    tombstone takes none). A floor is compacted against the manifests of
+    the publishing keeper's own open days: a manifest of a day it never
+    sealed under can lose the floor that covered it (liveness only).
+    A successor signs its predecessors once per writer and at most 16
+    links deep; a node floor covers at most a park's `E`, so records a
+    minority member accepted beyond `E` (never committed) still block
+    their day until that member drops the segment. Successor and node
+    floors trust any in-scope node certificate, as `seal_floor` does:
+    a compromised node can attest a floor; a keeper cannot.
   - **Manifest certificates.** A manifest's chain is checked at its
     `signed_at_ms`, so certificate renewal does not void it; there is no
     revocation check.

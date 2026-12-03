@@ -457,45 +457,29 @@ impl CaIdentityVerifier {
     }
 }
 
-impl crate::stream::log::identity::IdentityVerifier for CaIdentityVerifier {
-    fn verify_identity(
+impl CaIdentityVerifier {
+    /// What the leaf names, if its chain reaches the trust anchors at
+    /// `at_ms` and `signature` verifies under it over `context ‖ message`.
+    fn signed(
         &self,
-        keeper: journal_contract::next::log::KeeperId,
         at_ms: u64,
         context: &[u8],
         message: &[u8],
         signature: &crate::stream::log::identity::IdentitySignature,
-    ) -> bool {
-        let Some((leaf, intermediates)) = signature.chain.split_first() else {
-            return false;
-        };
+    ) -> Option<Named> {
+        let (leaf, intermediates) = signature.chain.split_first()?;
         let leaf = CertificateDer::from(leaf.as_slice());
         let intermediates: Vec<CertificateDer<'_>> = intermediates
             .iter()
             .map(|c| CertificateDer::from(c.as_slice()))
             .collect();
         let algorithms = NodeIdentity::provider().signature_verification_algorithms;
-        let Ok(parsed) = ParsedCertificate::try_from(&leaf) else {
-            return false;
-        };
+        let parsed = ParsedCertificate::try_from(&leaf).ok()?;
         let at = UnixTime::since_unix_epoch(Duration::from_millis(at_ms));
-        if verify_server_cert_signed_by_trust_anchor(
-            &parsed,
-            &self.roots,
-            &intermediates,
-            at,
-            algorithms.all,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        if !named(&leaf).is_ok_and(|n| n.node.0 == keeper.0 && matches!(n.caller.role, Role::Keeper)) {
-            return false;
-        }
-        let Ok(end_entity) = webpki::EndEntityCert::try_from(&leaf) else {
-            return false;
-        };
+        verify_server_cert_signed_by_trust_anchor(&parsed, &self.roots, &intermediates, at, algorithms.all)
+            .ok()?;
+        let named = named(&leaf).ok()?;
+        let end_entity = webpki::EndEntityCert::try_from(&leaf).ok()?;
         let scheme = SignatureScheme::from(signature.scheme);
         let message = crate::stream::log::identity::signed_message(context, message);
         algorithms
@@ -508,6 +492,39 @@ impl crate::stream::log::identity::IdentityVerifier for CaIdentityVerifier {
                     .verify_signature(*alg, &message, &signature.signature)
                     .is_ok()
             })
+            .then_some(named)
+    }
+}
+
+impl crate::stream::log::identity::IdentityVerifier for CaIdentityVerifier {
+    fn verify_identity(
+        &self,
+        keeper: journal_contract::next::log::KeeperId,
+        at_ms: u64,
+        context: &[u8],
+        message: &[u8],
+        signature: &crate::stream::log::identity::IdentitySignature,
+    ) -> bool {
+        self.signed(at_ms, context, message, signature)
+            .is_some_and(|n| n.node.0 == keeper.0 && matches!(n.caller.role, Role::Keeper))
+    }
+
+    fn verify_node(
+        &self,
+        node: journal_contract::next::log::KeeperId,
+        cell: &journal_contract::next::log::CellId,
+        pool: &journal_contract::next::log::PoolId,
+        at_ms: u64,
+        context: &[u8],
+        message: &[u8],
+        signature: &crate::stream::log::identity::IdentitySignature,
+    ) -> bool {
+        self.signed(at_ms, context, message, signature).is_some_and(|n| {
+            n.node.0 == node.0
+                && matches!(n.caller.role, Role::Node)
+                && n.caller.scope.cell == *cell
+                && n.caller.scope.pool == *pool
+        })
     }
 }
 

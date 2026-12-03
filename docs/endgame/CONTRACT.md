@@ -83,7 +83,8 @@ is no compatibility path.
 | `read(segment, from, max)` | anyone in scope | `Page{records, committed, sealed}`. Only committed records. `Trimmed{floor}` below the trim floor. |
 | `predecessor(segment)`, `genesis(id, members)` | anyone in scope | Walk older segments. `None` after a root. |
 | `fence(segment)` | anyone in scope | Fence a quorum, recover `E`, re-replicate it to a quorum. Returns the quorum's `FenceCertificate`; `E` is its `end()`. A non-writer gets `NotSilent{remaining_ms}` until the writer has been silent for `q` at a keeper. |
-| `trim(segment, through)` | writer | Keepers may forget records at or below a root's `through`. `last_masking` survives. Called only once the Announce naming that root is committed: the trim carries the writer's `TrimSeal` (segment key, over `"logkeeper/trim/v1\0" ‖ segment ‖ last batch end ≤ through ‖ chain there`), which attests it. |
+| `trim(segment, through)` | writer | Keepers may forget records at or below a root's `through`. `last_masking` survives. Called only once the Announce naming that root is committed: the trim carries the writer's `TrimSeal` (segment key, over `"logkeeper/trim/v1\0" ‖ segment ‖ last batch end ≤ through ‖ chain there`), which attests it. The root also covers every predecessor whose recorded end is at or below `through`: once, the writer sends each predecessor in its walk without a signed floor a successor floor (`TrimSeal` message under its own segment key, co-signed by its node's CA identity under `"logkeeper/trim-successor/v1\0"`, with the walk from its genesis down to that predecessor). A writer that parks (or ends with a root) signs its own floor at `E` right after its CAS. |
+| `seal_floor(db) -> LogResult<()>` | anyone in scope | For a writer that died between its parking CAS and its own floor: if the head is `Cold` (or `End` with a root or a declared loss) and its `RootBasis` checks and names a segment (`Segment{segment, end, ..}`, or `Lost` at `base − 1`), signs with the node's CA identity under `"logkeeper/trim-node/v1\0"` a floor of that segment at exactly that end, with the basis, and sends it to its members. Idempotent. The trait's default does nothing (an implementation without keeper-held epochs has nothing to attest). RTDB's `awake/<db>` timer calls it. |
 | `reseal(db)`, `needs_reseal(segment)` | writer | Self-seal onto a fresh segment when a member fenced, expired or lost the old one. |
 | `drop_segment(segment)` | anyone in scope | Hygiene. Refused (`NotFenced`, `Needed{through}`) unless `drop_admitted` holds (§5). |
 | `feed(db, from, max)` | anyone in scope | A change feed's next step (default `feed_via`): `Feed::Records{records, committed}` from the segment chain, or `Feed::History{floor}`: positions at or below `floor` are no longer on keepers; read them from the write-batch history (RTDB's roots). |
@@ -268,15 +269,21 @@ effect), `Corrupted`.
      under the context `"logkeeper/manifest/v1\0"`, or is retired
      through the day;
   2. every entry `(segment, p)` of those manifests is covered: some
-     keeper published (`keeper/<cell>/floors/<keeper>`) the writer's
-     `TrimSeal` of the segment through `p` or later, verified under the
-     segment key of the genesis published with it;
+     keeper published (`keeper/<cell>/floors/<keeper>`) a floor seal of
+     the segment through `p` or later that verifies against the genesis
+     published with it: the writer's `TrimSeal` under its segment key; a
+     successor's (signed under the successor's segment key and
+     co-signed by the node its genesis names as `writer_node`, whose
+     predecessor walk reaches the segment at exactly that end with a
+     valid quorum fence certificate on every link); or an in-scope
+     node's, at exactly the end a parked head's `RootBasis` recorded,
+     with that basis;
   3. the forgetting keeper holds none of the day and the day is at least
      two days old.
 
   No keeper can forge another's way out: an unsigned or mis-signed
-  manifest leaves its keeper unaccounted, a floor without the writer's
-  signature covers nothing, and retirements are read only from
+  manifest leaves its keeper unaccounted, a floor signed by neither the
+  writer, a successor's writer node nor an in-scope node covers nothing, and retirements are read only from
   `retire/<cell>/`, which the keeper role cannot write.
 
   A keeper that restarted empty vouches only for days after its restart

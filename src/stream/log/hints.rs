@@ -43,7 +43,7 @@ use sha2::{Digest, Sha256};
 use super::KeeperSet;
 use super::epoch::EpochScope;
 use super::identity::{IdentitySignature, IdentitySigner, IdentityVerifier};
-use super::keeper::{TRIM_SEAL_BYTES, TrimSeal};
+use super::keeper::FloorSeal;
 use super::register::RegisterError;
 use super::rules;
 use super::store::{EpochReport, SegmentStore};
@@ -517,23 +517,25 @@ pub fn manifest_prefix(cell: &str, day: u32) -> String {
 }
 
 /// One keeper's coverage facts (SPEC r4 §2.9): for each segment, the
-/// newest writer-signed trim it received ([`TrimSeal`]) with the segment's
-/// genesis, which names the segment key it verifies under. A trim seal is a
-/// fact about the segment's history (the writer signs only once the
-/// Announce naming the root is committed), so any keeper's verified floor
-/// covers every keeper's copy at or below it, and no keeper can forge one.
+/// newest floor seal it received ([`FloorSeal`]) with the segment's
+/// genesis, against which it verifies: the writer's own trim seal under
+/// the segment key, a successor writer's with its predecessor walk, or an
+/// in-scope node's with the parked head's fence certificate. A floor seal
+/// is a fact about the segment's history (each signer attests a committed
+/// root at or beyond it), so any keeper's verified floor covers every
+/// keeper's copy at or below it, and no keeper can forge one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrimFloors {
     pub keeper: KeeperId,
-    pub floors: Vec<(SegmentGenesis, TrimSeal)>,
+    pub floors: Vec<(SegmentGenesis, FloorSeal)>,
 }
 
-const FLOORS_TAG: &[u8] = b"logkeeper/trim-floors/v2\0";
+const FLOORS_TAG: &[u8] = b"logkeeper/trim-floors/v3\0";
 
 impl TrimFloors {
     /// The tag, keeper u128, a u32 count of floors, each the genesis (u32
-    /// length, `SegmentGenesis::bytes`) and the trim seal
-    /// (`TrimSeal::put`: through u64, chain 32 bytes, signature 64 bytes).
+    /// length, `SegmentGenesis::bytes`) and the floor seal
+    /// (`FloorSeal::put`).
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = FLOORS_TAG.to_vec();
         out.extend_from_slice(&self.keeper.0.to_be_bytes());
@@ -554,7 +556,8 @@ impl TrimFloors {
             .map(|_| {
                 let len = input.u32()? as usize;
                 let genesis = SegmentGenesis::decode(input.take(len)?)?;
-                let seal = TrimSeal::decode(input.take(TRIM_SEAL_BYTES)?)?;
+                let (seal, rest) = FloorSeal::take(input.0)?;
+                input.0 = rest;
                 Some((genesis, seal))
             })
             .collect::<Option<Vec<_>>>()?;
@@ -806,7 +809,7 @@ pub fn forget_admitted(view: &ForgetView<'_>, scope: &EpochScope, day: u32) -> b
     for floors in view.floors {
         for (genesis, seal) in &floors.floors {
             let segment = genesis.id();
-            if seal.verifies(genesis, segment) {
+            if seal.verifies(genesis, view.verifier) {
                 let floor = trimmed.entry(segment).or_insert(seal.through);
                 *floor = (*floor).max(seal.through);
             }
@@ -1240,9 +1243,9 @@ mod tests {
 
     /// The writer's trim seal of S through `through` (by `seed`'s key: 7 is
     /// the writer's).
-    fn trim_seal(seed: u8, through: u64) -> TrimSeal {
+    fn trim_seal(seed: u8, through: u64) -> FloorSeal {
         let signer = journal_contract::next::log::Signer::from_seed(&[seed; 32]);
-        TrimSeal::sign(&signer, s(), Lsn(through), [through as u8; 32])
+        crate::stream::log::keeper::TrimSeal::sign(&signer, s(), Lsn(through), [through as u8; 32]).into()
     }
 
     fn identities() -> &'static crate::stream::log::identity::TestIdentities {
@@ -1273,10 +1276,10 @@ mod tests {
         DayManifest::sign(signer, "c", D, entries, 1).unwrap()
     }
 
-    fn floors(keeper: u128, seals: &[TrimSeal]) -> TrimFloors {
+    fn floors(keeper: u128, seals: &[FloorSeal]) -> TrimFloors {
         TrimFloors {
             keeper: KeeperId(keeper),
-            floors: seals.iter().map(|seal| (segment(), *seal)).collect(),
+            floors: seals.iter().map(|seal| (segment(), seal.clone())).collect(),
         }
     }
 

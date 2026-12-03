@@ -196,7 +196,17 @@ impl MemoryKeepers {
         self.0.keepers.get(&keeper)?.lock().segments.state(segment)
     }
 
-    /// One keeper's writer-signed trim floors.
+    /// One keeper's manifest entries of `day` in `cell`: `(pool, segment,
+    /// last position held)` (`Segments::manifest`).
+    pub fn manifest(&self, keeper: KeeperId, cell: &str, day: u32) -> Vec<(String, SegmentId, journal_contract::next::log::Lsn)> {
+        self.0
+            .keepers
+            .get(&keeper)
+            .map(|k| k.lock().segments.manifest(cell, day))
+            .unwrap_or_default()
+    }
+
+    /// One keeper's floor seals.
     pub fn floors(&self, keeper: KeeperId) -> Vec<super::keeper::SignedFloor> {
         self.0
             .keepers

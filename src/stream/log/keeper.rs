@@ -35,9 +35,12 @@ use super::rules;
 
 use std::sync::Arc;
 
+use super::identity::IdentitySignature;
+
 use journal_contract::next::log::{
-    BatchSeal, CellId, Digest32, KeeperId, KeyDigest, Lsn, PoolId, Predecessor, Record, SegmentGenesis,
-    IdentitySigner, IdentityVerifier, SegmentId, Signature, SignedFenced, Signer, chain_base, chain_step, verify_signature,
+    BatchSeal, CellId, Digest32, IdentitySigner, IdentityVerifier, KeeperId,
+    KeyDigest, Lsn, PoolId, Predecessor, Record, RootBasis, SegmentGenesis, SegmentId, SegmentRef, Signature,
+    SignedFenced, Signer, chain_base, chain_step, verify_signature,
 };
 
 /// The writer's signed trim (SPEC r4 §2.9): under the segment key, over
@@ -110,13 +113,355 @@ impl TrimSeal {
     }
 }
 
-/// A coverage fact a keeper publishes: the newest writer-signed trim of a
-/// segment, with the genesis that names its segment key, and every epoch
-/// the keeper stored records of the segment under (for compaction).
+/// The context under which an in-scope node signs a [`FloorProof::Node`].
+pub const TRIM_NODE_CONTEXT: &[u8] = b"logkeeper/trim-node/v1\0";
+
+/// The context under which a successor's writer node co-signs a
+/// [`FloorProof::Successor`].
+pub const TRIM_SUCCESSOR_CONTEXT: &[u8] = b"logkeeper/trim-successor/v1\0";
+
+/// Most successor geneses a [`FloorProof::Successor`] walk may carry.
+pub const MAX_WALK: usize = 16;
+
+/// A coverage fact (SPEC r4 §2.9): every record of the segment at or below
+/// `through`, whose chain digest is `chain`, is durable in a root, as
+/// `proof` attests. No keeper can make one up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FloorSeal {
+    pub through: Lsn,
+    pub chain: Digest32,
+    pub proof: FloorProof,
+}
+
+/// Who attests a [`FloorSeal`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FloorProof {
+    /// The segment's own writer: a [`TrimSeal`] signature under its
+    /// segment key, made once the Announce naming the root is committed.
+    Writer(Signature),
+    /// A successor's writer, once it has an announced, committed root at
+    /// or beyond `through`: the [`TrimSeal`] message, signed under the
+    /// segment key of `walk[0]`. `walk` is that successor's predecessor
+    /// walk, newest first: each genesis's `Predecessor::Segment` names the
+    /// next one (the last names the segment itself, at exactly `through`
+    /// with `chain`), and its fence certificate admits that end on the
+    /// named genesis. A keeper checks the walk without reading the head.
+    ///
+    /// A genesis is not signed, so anyone holding a fence certificate
+    /// could make up a `walk[0]` under a key of its own: `identity` binds
+    /// it to its writer, the identity signature of the node
+    /// `walk[0].writer_node` names (node role, in the segment's scope)
+    /// under [`TRIM_SUCCESSOR_CONTEXT`] over [`FloorSeal::node_message`]
+    /// at `signed_at_ms`. No keeper can make one.
+    Successor {
+        walk: Vec<SegmentGenesis>,
+        signature: Signature,
+        signed_at_ms: u64,
+        identity: IdentitySignature,
+    },
+    /// An in-scope node that read a parked head (`Cold` or `End`) whose
+    /// [`RootBasis`] names the segment: `basis` is that head's, a
+    /// `Segment` basis whose quorum certificate admits exactly `through`
+    /// and `chain`, or a `Lost` one at `base − 1` with the base chain; and
+    /// `signature` the node's identity signature under
+    /// [`TRIM_NODE_CONTEXT`] over [`FloorSeal::node_message`] at
+    /// `signed_at_ms`.
+    Node {
+        node: KeeperId,
+        signed_at_ms: u64,
+        basis: RootBasis,
+        signature: IdentitySignature,
+    },
+}
+
+impl From<TrimSeal> for FloorSeal {
+    fn from(seal: TrimSeal) -> Self {
+        Self {
+            through: seal.through,
+            chain: seal.chain,
+            proof: FloorProof::Writer(seal.signature),
+        }
+    }
+}
+
+impl FloorSeal {
+    /// What a node signs: segment u128, through u64, chain 32 bytes,
+    /// signed_at_ms u64.
+    pub fn node_message(segment: SegmentId, through: Lsn, chain: &Digest32, signed_at_ms: u64) -> Vec<u8> {
+        let mut out = segment.0.to_be_bytes().to_vec();
+        out.extend_from_slice(&through.0.to_be_bytes());
+        out.extend_from_slice(chain);
+        out.extend_from_slice(&signed_at_ms.to_be_bytes());
+        out
+    }
+
+    /// A successor's seal of `segment` at its recorded end `through`:
+    /// `signer` holds the segment key of `walk[0]`, and `identity` is the
+    /// identity of the node that writes it.
+    pub fn successor(
+        signer: &Signer,
+        identity: &dyn IdentitySigner,
+        segment: SegmentId,
+        through: Lsn,
+        chain: Digest32,
+        walk: Vec<SegmentGenesis>,
+        signed_at_ms: u64,
+    ) -> std::io::Result<Self> {
+        let message = Self::node_message(segment, through, &chain, signed_at_ms);
+        Ok(Self {
+            through,
+            chain,
+            proof: FloorProof::Successor {
+                walk,
+                signature: Signature(signer.sign(&TrimSeal::message(segment, through, &chain))),
+                signed_at_ms,
+                identity: identity.sign_identity(TRIM_SUCCESSOR_CONTEXT, &message)?,
+            },
+        })
+    }
+
+    /// The segment a root's basis sealed and the end it recorded there:
+    /// a `Segment` basis's `end`, or a `Lost` one's `base − 1`.
+    pub fn sealed_by(basis: &RootBasis) -> Option<(SegmentId, Lsn)> {
+        match basis {
+            RootBasis::Segment { segment, end, .. } => Some((*segment, *end)),
+            RootBasis::Lost { segment, base, .. } => Some((*segment, Lsn(base.0.saturating_sub(1)))),
+            _ => None,
+        }
+    }
+
+    /// An in-scope node's seal of the segment a parked head's `basis`
+    /// sealed, at exactly its recorded end `through` (with the head's
+    /// `chain` there).
+    pub fn node(
+        identity: &dyn IdentitySigner,
+        basis: &RootBasis,
+        through: Lsn,
+        chain: Digest32,
+        signed_at_ms: u64,
+    ) -> std::io::Result<Self> {
+        let segment = Self::sealed_by(basis).map_or(SegmentId(0), |(segment, _)| segment);
+        let message = Self::node_message(segment, through, &chain, signed_at_ms);
+        Ok(Self {
+            through,
+            chain,
+            proof: FloorProof::Node {
+                node: identity.keeper(),
+                signed_at_ms,
+                basis: basis.clone(),
+                signature: identity.sign_identity(TRIM_NODE_CONTEXT, &message)?,
+            },
+        })
+    }
+
+    /// Whether `proof` attests this floor for the segment of `genesis`;
+    /// `verifier` checks a successor's and a node's identities (the cell
+    /// CA) and the fence certificates they rest on.
+    pub fn verifies(&self, genesis: &SegmentGenesis, verifier: &dyn IdentityVerifier) -> bool {
+        let segment = genesis.id();
+        let message = || TrimSeal::message(segment, self.through, &self.chain);
+        match &self.proof {
+            FloorProof::Writer(signature) => {
+                verify_signature(&genesis.segment_key, &message(), &signature.0)
+            }
+            FloorProof::Successor {
+                walk,
+                signature,
+                signed_at_ms,
+                identity,
+            } => {
+                walk.first().is_some_and(|first| {
+                    verify_signature(&first.segment_key, &message(), &signature.0)
+                        && verifier.verify_node(
+                            KeeperId(first.writer_node.0),
+                            &genesis.db.cell,
+                            &genesis.db.pool,
+                            *signed_at_ms,
+                            TRIM_SUCCESSOR_CONTEXT,
+                            &Self::node_message(segment, self.through, &self.chain, *signed_at_ms),
+                            identity,
+                        )
+                }) && walk_reaches(walk, genesis, self.through, &self.chain, verifier)
+            }
+            FloorProof::Node {
+                node,
+                signed_at_ms,
+                basis,
+                signature,
+            } => {
+                // Exactly the end the basis recorded, on this very segment.
+                Self::sealed_by(basis) == Some((segment, self.through))
+                    && basis.names(genesis)
+                    && basis.check(self.through, &self.chain, verifier).is_ok()
+                    && verifier.verify_node(
+                        *node,
+                        &genesis.db.cell,
+                        &genesis.db.pool,
+                        *signed_at_ms,
+                        TRIM_NODE_CONTEXT,
+                        &Self::node_message(segment, self.through, &self.chain, *signed_at_ms),
+                        signature,
+                    )
+            }
+        }
+    }
+
+    /// Canonical bytes: through u64, chain 32 bytes, then a u8 tag and
+    /// the proof: 0 the writer's signature (64 bytes); 1 the successor's
+    /// signature (64 bytes), signed_at_ms u64, the identity signature
+    /// (`IdentitySignature::put`), a u8 count and each walk genesis (u32
+    /// length, `SegmentGenesis::bytes`); 2 node u128, signed_at_ms u64,
+    /// the root basis (`RootBasis::put`) and the identity signature
+    /// (`IdentitySignature::put`).
+    pub fn put(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.through.0.to_be_bytes());
+        out.extend_from_slice(&self.chain);
+        match &self.proof {
+            FloorProof::Writer(signature) => {
+                out.push(0);
+                out.extend_from_slice(&signature.0);
+            }
+            FloorProof::Successor {
+                walk,
+                signature,
+                signed_at_ms,
+                identity,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&signature.0);
+                out.extend_from_slice(&signed_at_ms.to_be_bytes());
+                identity.put(out);
+                out.push(u8::try_from(walk.len()).unwrap_or(u8::MAX));
+                for genesis in walk.iter().take(usize::from(u8::MAX)) {
+                    let bytes = genesis.bytes();
+                    out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(0).to_be_bytes());
+                    out.extend_from_slice(&bytes);
+                }
+            }
+            FloorProof::Node {
+                node,
+                signed_at_ms,
+                basis,
+                signature,
+            } => {
+                out.push(2);
+                out.extend_from_slice(&node.0.to_be_bytes());
+                out.extend_from_slice(&signed_at_ms.to_be_bytes());
+                basis.put(out);
+                signature.put(out);
+            }
+        }
+    }
+
+    /// Reads one from the front of `bytes` ([`Self::put`]'s bytes),
+    /// returning the rest.
+    pub fn take(bytes: &[u8]) -> Option<(Self, &[u8])> {
+        fn split<const N: usize>(bytes: &[u8]) -> Option<([u8; N], &[u8])> {
+            let (head, rest) = bytes.split_at_checked(N)?;
+            Some((head.try_into().ok()?, rest))
+        }
+        let (through, rest) = split::<8>(bytes)?;
+        let (chain, rest) = split::<32>(rest)?;
+        let (&tag, rest) = rest.split_first()?;
+        let (proof, rest) = match tag {
+            0 => {
+                let (signature, rest) = split::<64>(rest)?;
+                (FloorProof::Writer(Signature(signature)), rest)
+            }
+            1 => {
+                let (signature, rest) = split::<64>(rest)?;
+                let (signed_at_ms, rest) = split::<8>(rest)?;
+                let (identity, rest) = IdentitySignature::take(rest)?;
+                let (&count, mut rest) = rest.split_first()?;
+                if usize::from(count) > MAX_WALK {
+                    return None;
+                }
+                let mut walk = Vec::with_capacity(usize::from(count));
+                for _ in 0..count {
+                    let (len, tail) = split::<4>(rest)?;
+                    let (genesis, tail) = tail.split_at_checked(u32::from_be_bytes(len) as usize)?;
+                    walk.push(SegmentGenesis::decode(genesis)?);
+                    rest = tail;
+                }
+                let proof = FloorProof::Successor {
+                    walk,
+                    signature: Signature(signature),
+                    signed_at_ms: u64::from_be_bytes(signed_at_ms),
+                    identity,
+                };
+                (proof, rest)
+            }
+            2 => {
+                let (node, rest) = split::<16>(rest)?;
+                let (signed_at_ms, rest) = split::<8>(rest)?;
+                let (basis, rest) = RootBasis::decode_prefix(rest)?;
+                let (signature, rest) = IdentitySignature::take(rest)?;
+                let proof = FloorProof::Node {
+                    node: KeeperId(u128::from_be_bytes(node)),
+                    signed_at_ms: u64::from_be_bytes(signed_at_ms),
+                    basis,
+                    signature,
+                };
+                (proof, rest)
+            }
+            _ => return None,
+        };
+        Some((
+            Self {
+                through: Lsn(u64::from_be_bytes(through)),
+                chain,
+                proof,
+            },
+            rest,
+        ))
+    }
+}
+
+/// Whether `walk` (newest first) is a predecessor walk that reaches
+/// `genesis` at exactly `end` with `chain`: every link a
+/// `Predecessor::Segment` of the same database naming the next genesis
+/// by id, whose fence certificate (a quorum's) admits its recorded end on
+/// that genesis.
+fn walk_reaches(
+    walk: &[SegmentGenesis],
+    genesis: &SegmentGenesis,
+    end: Lsn,
+    chain: &Digest32,
+    verifier: &dyn IdentityVerifier,
+) -> bool {
+    if walk.is_empty() || walk.len() > MAX_WALK {
+        return false;
+    }
+    walk.iter().enumerate().all(|(i, successor)| {
+        let next = walk.get(i + 1).unwrap_or(genesis);
+        let last = i + 1 == walk.len();
+        match &successor.predecessor {
+            Predecessor::Segment {
+                id,
+                end: recorded,
+                chain: at,
+                fence,
+                ..
+            } => {
+                successor.db == genesis.db
+                    && *id == next.id()
+                    && (!last || (recorded == &end && at == chain))
+                    && fence
+                        .admits(&SegmentRef::new(next.clone()), *recorded, at, false, verifier)
+                        .is_ok()
+            }
+            _ => false,
+        }
+    })
+}
+
+/// A coverage fact a keeper publishes: the newest [`FloorSeal`] of a
+/// segment, with the genesis it verifies against, and every epoch the
+/// keeper stored records of the segment under (for compaction).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedFloor {
     pub genesis: SegmentGenesis,
-    pub seal: TrimSeal,
+    pub seal: FloorSeal,
     pub touched: BTreeSet<u32>,
 }
 
@@ -190,6 +535,15 @@ pub enum SegRequest {
         through: Lsn,
         seal: Option<TrimSeal>,
     },
+    /// A coverage fact for the segment from someone other than its writer
+    /// (or its writer after a park): a successor's writer, or an in-scope
+    /// node that read a parked head ([`FloorProof`]). Verified, then kept
+    /// and published like a writer's trim seal, and the keeper trims
+    /// through it. Refused `Forged` unless it verifies.
+    Floor {
+        segment: SegmentId,
+        seal: FloorSeal,
+    },
     Drop {
         segment: SegmentId,
     },
@@ -208,6 +562,7 @@ impl SegRequest {
             | SegRequest::Read { segment, .. }
             | SegRequest::Describe { segment }
             | SegRequest::Trim { segment, .. }
+            | SegRequest::Floor { segment, .. }
             | SegRequest::Drop { segment } => *segment,
         }
     }
@@ -340,8 +695,8 @@ pub enum Event {
         /// The chain digest at `through`, so a replay whose trimmed records
         /// were punctured still knows the chain at the floor.
         chain: Option<Digest32>,
-        /// The writer's verified seal, when newer than the one held.
-        seal: Option<TrimSeal>,
+        /// The verified floor seal, when newer than the one held.
+        seal: Option<FloorSeal>,
     },
     Dropped {
         segment: SegmentId,
@@ -383,8 +738,8 @@ struct Live {
     /// Every epoch records of this segment were stored under here, trimmed
     /// or not.
     touched: BTreeSet<u32>,
-    /// The newest writer-signed trim received.
-    trim_seal: Option<TrimSeal>,
+    /// The newest verified floor seal received.
+    trim_seal: Option<FloorSeal>,
     /// Writer seals of batches ending in `(floor, accepted]`.
     seals: BTreeMap<Lsn, BatchSeal>,
     tip: Option<BatchSeal>,
@@ -471,18 +826,23 @@ impl Live {
         self.seals.retain(|last, _| *last > floor);
     }
 
-    /// Keeps `seal` if it is newer than the trim seal held.
-    fn note_trim_seal(&mut self, seal: Option<TrimSeal>) {
+    /// Whether `seal` is newer than the floor seal held.
+    fn newer(&self, seal: &FloorSeal) -> bool {
+        self.trim_seal.as_ref().is_none_or(|held| seal.through > held.through)
+    }
+
+    /// Keeps `seal` if it is newer than the floor seal held.
+    fn note_trim_seal(&mut self, seal: Option<FloorSeal>) {
         if let Some(seal) = seal
-            && self.trim_seal.is_none_or(|held| seal.through > held.through)
+            && self.newer(&seal)
         {
             self.trim_seal = Some(seal);
         }
     }
 
-    /// The coverage fact a tombstone keeps.
+    /// The coverage fact this segment publishes (a tombstone keeps it).
     fn signed_floor(&self) -> Option<Box<SignedFloor>> {
-        self.trim_seal.map(|seal| {
+        self.trim_seal.clone().map(|seal| {
             Box::new(SignedFloor {
                 genesis: self.genesis.clone(),
                 seal,
@@ -807,11 +1167,7 @@ impl Segments {
             .slots
             .values()
             .filter_map(|slot| match slot {
-                Slot::Live(live) => live.trim_seal.map(|seal| SignedFloor {
-                    genesis: live.genesis.clone(),
-                    seal,
-                    touched: live.touched.clone(),
-                }),
+                Slot::Live(live) => live.signed_floor().map(|floor| *floor),
                 Slot::Tombstone { floor, .. } => floor.as_deref().cloned(),
             })
             .collect();
@@ -1367,14 +1723,14 @@ impl Segments {
                 {
                     return refused(SegRefusal::Forged);
                 }
-                let seal = seal.filter(|s| live.trim_seal.is_none_or(|held| s.through > held.through));
+                let seal = seal.map(FloorSeal::from).filter(|s| live.newer(s));
                 let local = rules::trim_floor(live.floor.0, live.accepted.0, through.0).map(Lsn);
-                let Some(through) = local.or(seal.map(|_| live.floor)) else {
+                let Some(through) = local.or(seal.as_ref().map(|_| live.floor)) else {
                     return (SegReply::State(live.state()), Vec::new());
                 };
                 let chain = live.chain_at(through);
                 live.trim(through, chain);
-                live.note_trim_seal(seal);
+                live.note_trim_seal(seal.clone());
                 (
                     SegReply::State(live.state()),
                     vec![Event::Trimmed {
@@ -1382,6 +1738,35 @@ impl Segments {
                         through,
                         chain,
                         seal,
+                    }],
+                )
+            }
+            SegRequest::Floor { seal, .. } => {
+                if !writer && !scoped {
+                    return refused(SegRefusal::NotInScope);
+                }
+                if !seal.verifies(&live.genesis, self.verifier.as_deref().unwrap_or(&NoIdentities))
+                    || live.chain_at(seal.through).is_some_and(|c| c != seal.chain)
+                {
+                    return refused(SegRefusal::Forged);
+                }
+                if !live.newer(&seal) {
+                    return (SegReply::State(live.state()), Vec::new());
+                }
+                // Every record at or below `seal.through` is in a root: the
+                // keeper may forget them, as a writer's trim lets it.
+                let through = rules::trim_floor(live.floor.0, live.accepted.0, seal.through.0)
+                    .map_or(live.floor, Lsn);
+                let chain = live.chain_at(through);
+                live.trim(through, chain);
+                live.note_trim_seal(Some(seal.clone()));
+                (
+                    SegReply::State(live.state()),
+                    vec![Event::Trimmed {
+                        segment: id,
+                        through,
+                        chain,
+                        seal: Some(seal),
                     }],
                 )
             }

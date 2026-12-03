@@ -11,6 +11,9 @@
 //!   names `keeper` with the keeper role, and the signature verifies under
 //!   the leaf's key. Logkeeper's `transport::CaIdentityVerifier` implements
 //!   it.
+//! - [`IdentityVerifier::verify_node`] is the same check for a node-role
+//!   certificate scoped to a database's `{cell, pool}`: an in-scope node
+//!   attesting a floor (Logkeeper's `keeper::FloorProof`).
 //!
 //! It lives in the contract because fence certificates (SPEC r4 §7.1 step
 //! 6) are signed with it, and every reader of a certificate (the reference
@@ -25,7 +28,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Mutex;
 
-use super::{KeeperId, Signer, verify_signature};
+use super::{CellId, KeeperId, PoolId, Signer, verify_signature};
 
 /// A signature by a keeper's CA-bound identity key.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -114,6 +117,25 @@ pub trait IdentityVerifier: Send + Sync {
         message: &[u8],
         signature: &IdentitySignature,
     ) -> bool;
+
+    /// Whether `signature` is node `node`'s over `context ‖ message`: the
+    /// chain reaches the trust anchors at `at_ms`, the leaf names `node`
+    /// with the node role, scoped to `{cell, pool}`, and the signature
+    /// verifies under it. The default trusts no node.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_node(
+        &self,
+        node: KeeperId,
+        cell: &CellId,
+        pool: &PoolId,
+        at_ms: u64,
+        context: &[u8],
+        message: &[u8],
+        signature: &IdentitySignature,
+    ) -> bool {
+        let _ = (node, cell, pool, at_ms, context, message, signature);
+        false
+    }
 }
 
 /// The TLS 1.3 code of Ed25519.
@@ -128,7 +150,12 @@ const TEST_CERT: &[u8] = b"logkeeper/test-identity/v1\0";
 #[derive(Default)]
 pub struct TestIdentities {
     trusted: Mutex<HashMap<KeeperId, Vec<[u8; 32]>>>,
+    /// Node identities: the key and the `{cell, pool}` each is scoped to.
+    nodes: Mutex<HashMap<KeeperId, NodeScope>>,
 }
+
+/// A test node identity's key and the `{cell, pool}` it is scoped to.
+type NodeScope = ([u8; 32], CellId, PoolId);
 
 /// A keeper's test identity, from [`TestIdentities::issue`].
 pub struct TestIdentity {
@@ -156,6 +183,17 @@ impl TestIdentities {
         if !keys.contains(&key) {
             keys.push(key);
         }
+        identity
+    }
+
+    /// A trusted node-role identity for `node` in `{cell, pool}` (from a
+    /// seed distinct from any keeper's).
+    pub fn issue_node(&self, node: KeeperId, cell: CellId, pool: PoolId) -> TestIdentity {
+        let identity = Self::untrusted(node, 0x4e);
+        self.nodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(node, (identity.signer.public_key(), cell, pool));
         identity
     }
 
@@ -201,7 +239,44 @@ impl IdentitySigner for TestIdentity {
     }
 }
 
+/// The id and key a test certificate names, if `signature` verifies
+/// under that key over `context ‖ message`.
+fn test_signed(
+    context: &[u8],
+    message: &[u8],
+    signature: &IdentitySignature,
+) -> Option<(KeeperId, [u8; 32])> {
+    let rest = signature.chain.first()?.strip_prefix(TEST_CERT)?;
+    let (named, key) = rest.split_at(16.min(rest.len()));
+    let named = <[u8; 16]>::try_from(named).ok()?;
+    let key = <[u8; 32]>::try_from(key).ok()?;
+    let sig = <[u8; 64]>::try_from(signature.signature.as_slice()).ok()?;
+    (signature.scheme == ED25519 && verify_signature(&key, &signed_message(context, message), &sig))
+        .then_some((KeeperId(u128::from_be_bytes(named)), key))
+}
+
 impl IdentityVerifier for TestIdentities {
+    fn verify_node(
+        &self,
+        node: KeeperId,
+        cell: &CellId,
+        pool: &PoolId,
+        _at_ms: u64,
+        context: &[u8],
+        message: &[u8],
+        signature: &IdentitySignature,
+    ) -> bool {
+        test_signed(context, message, signature).is_some_and(|(named, key)| {
+            named == node
+                && self
+                    .nodes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&node)
+                    .is_some_and(|(k, c, p)| *k == key && c == cell && p == pool)
+        })
+    }
+
     fn verify_identity(
         &self,
         keeper: KeeperId,
@@ -266,5 +341,17 @@ mod tests {
             .sign_identity(b"ctx\0", b"m")
             .unwrap();
         assert!(!identities.verify_identity(KeeperId(2), 0, b"ctx\0", b"m", &claimed));
+        // A node identity verifies only as that node, in its scope.
+        let (cell, pool) = (CellId::new("c").unwrap(), PoolId::new("p").unwrap());
+        let node = identities
+            .issue_node(KeeperId(9), cell.clone(), pool.clone())
+            .sign_identity(b"ctx\0", b"m")
+            .unwrap();
+        assert!(identities.verify_node(KeeperId(9), &cell, &pool, 0, b"ctx\0", b"m", &node));
+        let other = PoolId::new("q").unwrap();
+        assert!(!identities.verify_node(KeeperId(9), &cell, &other, 0, b"ctx\0", b"m", &node));
+        assert!(!identities.verify_identity(KeeperId(9), 0, b"ctx\0", b"m", &node));
+        let keeper = identities.issue(KeeperId(1)).sign_identity(b"ctx\0", b"m").unwrap();
+        assert!(!identities.verify_node(KeeperId(1), &cell, &pool, 0, b"ctx\0", b"m", &keeper));
     }
 }

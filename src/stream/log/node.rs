@@ -163,8 +163,9 @@ impl NodeConfig {
         // Fence certificates are checked against the cell CA: each keeper
         // signs its replies with its TLS identity.
         let verifier = Arc::new(identity.identity_verifier());
+        let signer: Arc<dyn crate::stream::log::identity::IdentitySigner> = Arc::new(identity.clone());
         let transport = connect(identity, discovery);
-        Log::new(
+        let log = Log::new(
             Arc::new(TransportPort::new(transport)),
             registers,
             self.keeper_set()?,
@@ -173,7 +174,10 @@ impl NodeConfig {
             config,
             verifier,
         )
-        .map_err(invalid)
+        .map_err(invalid)?;
+        // `seal_floor` signs with the node's certificate.
+        log.set_identity(signer);
+        Ok(log)
     }
 
     /// The node's log over mTLS, with heads in the configured S3 bucket

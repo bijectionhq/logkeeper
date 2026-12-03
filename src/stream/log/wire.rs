@@ -11,17 +11,20 @@ use journal_contract::next::log::{
 };
 
 use super::keeper::{
-    Event, SegRefusal, SegReply, SegRequest, SegState, TRIM_SEAL_BYTES, TrimSeal, Unreadable,
+    Event, FloorSeal, SegRefusal, SegReply, SegRequest, SegState, TRIM_SEAL_BYTES, TrimSeal,
+    Unreadable,
 };
 
 /// Most records one message may carry.
 pub const MAX_RECORDS: u32 = 65_536;
 
-/// The first byte of every segment wire body and WAL event: 0xF8 for the
-/// linked-base format (a genesis's `Predecessor::Segment` names the old
-/// segment's `base`). 0xF7 (the identity-fence format: a fence reply carries
-/// `at_ms` and the keeper's CA-bound identity signature; members carry no
-/// key), 0xF6 (the
+/// The first byte of every segment wire body and WAL event: 0xF9 for the
+/// floor-seal format (`Floor` carries a [`FloorSeal`] from a successor's
+/// writer or an in-scope node, and `Trimmed` the [`FloorSeal`] kept).
+/// 0xF8 (the linked-base format: a genesis's `Predecessor::Segment` names
+/// the old segment's `base`), 0xF7 (the identity-fence format: a fence
+/// reply carries `at_ms` and the keeper's CA-bound identity signature;
+/// members carry no key), 0xF6 (the
 /// root-basis format), 0xF5 (the signed-trim format: `Trim` and `Trimmed` carry
 /// the writer's optional [`TrimSeal`]), 0xF4 (the fence-certificate format: a state carries the
 /// keeper's fence signature; geneses carry member fence keys and
@@ -29,7 +32,7 @@ pub const MAX_RECORDS: u32 = 65_536;
 /// (phase 4: the `Punctured` refusal, epoch-labelled and sealed `Accepted`
 /// events, `Trimmed` with its chain), 0xF2 (phase 2) and phase 1 bodies
 /// (which began with their tag) are refused.
-pub const VERSION: u8 = 0xF8;
+pub const VERSION: u8 = 0xF9;
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
@@ -47,6 +50,15 @@ impl Out {
         seal.put(&mut self.0);
     }
     fn option_trim_seal(&mut self, seal: &Option<TrimSeal>) {
+        match seal {
+            None => self.0.push(0),
+            Some(seal) => {
+                self.0.push(1);
+                seal.put(&mut self.0);
+            }
+        }
+    }
+    fn option_floor_seal(&mut self, seal: &Option<FloorSeal>) {
         match seal {
             None => self.0.push(0),
             Some(seal) => {
@@ -147,6 +159,18 @@ impl<'a> In<'a> {
         match self.u8()? {
             0 => Some(None),
             1 => Some(Some(TrimSeal::decode(self.take(TRIM_SEAL_BYTES)?)?)),
+            _ => None,
+        }
+    }
+    fn floor_seal(&mut self) -> Option<FloorSeal> {
+        let (seal, rest) = FloorSeal::take(self.0)?;
+        self.0 = rest;
+        Some(seal)
+    }
+    fn option_floor_seal(&mut self) -> Option<Option<FloorSeal>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some(self.floor_seal()?)),
             _ => None,
         }
     }
@@ -325,6 +349,11 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.u8(10);
             out.segment(*segment);
         }
+        SegRequest::Floor { segment, seal } => {
+            out.u8(11);
+            out.segment(*segment);
+            seal.put(&mut out.0);
+        }
     }
     out.0
 }
@@ -372,6 +401,10 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
         },
         10 => SegRequest::Drop {
             segment: input.segment()?,
+        },
+        11 => SegRequest::Floor {
+            segment: input.segment()?,
+            seal: input.floor_seal()?,
         },
         _ => return None,
     };
@@ -574,7 +607,7 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
             out.segment(*segment);
             out.lsn(*through);
             out.option_digest(chain);
-            out.option_trim_seal(seal);
+            out.option_floor_seal(seal);
         }
         Event::Dropped { segment } => {
             out.u8(5);
@@ -605,7 +638,7 @@ pub fn decode_event(bytes: &[u8]) -> Option<Event> {
             segment: input.segment()?,
             through: input.lsn()?,
             chain: input.option_digest()?,
-            seal: input.option_trim_seal()?,
+            seal: input.option_floor_seal()?,
         },
         5 => Event::Dropped {
             segment: input.segment()?,
@@ -755,8 +788,10 @@ pub fn decode_wal(bytes: &[u8]) -> Option<WalEntry> {
 mod tests {
     use super::*;
     use journal_contract::next::log::{
-        CellId, DbId, DbRef, KeeperId, LOG_FORMAT, Member, NodeId, PoolId, Predecessor, Signature,
+        CellId, DbId, DbRef, FenceCertificate, KeeperId, LOG_FORMAT, Member, NodeId, PoolId,
+        Predecessor, Signature,
     };
+    use crate::stream::log::keeper::FloorProof;
 
     fn seal(last: u64) -> BatchSeal {
         BatchSeal {
@@ -800,6 +835,40 @@ mod tests {
             through: Lsn(2),
             chain: [6; 32],
             signature: Signature([7; 64]),
+        };
+        let successor = FloorSeal {
+            through: Lsn(2),
+            chain: [6; 32],
+            proof: FloorProof::Successor {
+                walk: vec![genesis(), genesis()],
+                signature: Signature([3; 64]),
+                signed_at_ms: 5,
+                identity: crate::stream::log::identity::IdentitySignature {
+                    chain: vec![vec![8]],
+                    scheme: 0x0807,
+                    signature: vec![6; 64],
+                },
+            },
+        };
+        let node = FloorSeal {
+            through: Lsn(2),
+            chain: [6; 32],
+            proof: FloorProof::Node {
+                node: KeeperId(4),
+                signed_at_ms: 77,
+                basis: journal_contract::next::log::RootBasis::Segment {
+                    segment: s,
+                    base: Lsn(1),
+                    members: genesis().members,
+                    end: Lsn(2),
+                    certificate: FenceCertificate { replies: Vec::new() },
+                },
+                signature: crate::stream::log::identity::IdentitySignature {
+                    chain: vec![vec![1, 2, 3], vec![4]],
+                    scheme: 0x0807,
+                    signature: vec![5; 64],
+                },
+            },
         };
         let records = vec![
             Record::plain(Bytes::from_static(b"a")),
@@ -862,6 +931,18 @@ mod tests {
                 seal: Some(trim_seal),
             },
             SegRequest::Drop { segment: s },
+            SegRequest::Floor {
+                segment: s,
+                seal: FloorSeal::from(trim_seal),
+            },
+            SegRequest::Floor {
+                segment: s,
+                seal: successor.clone(),
+            },
+            SegRequest::Floor {
+                segment: s,
+                seal: node.clone(),
+            },
         ] {
             assert_eq!(decode_request(&encode_request(&request)), Some(request));
         }
@@ -903,7 +984,19 @@ mod tests {
                 segment: s,
                 through: Lsn(1),
                 chain: Some([5; 32]),
-                seal: Some(trim_seal),
+                seal: Some(FloorSeal::from(trim_seal)),
+            },
+            Event::Trimmed {
+                segment: s,
+                through: Lsn(2),
+                chain: Some([5; 32]),
+                seal: Some(successor),
+            },
+            Event::Trimmed {
+                segment: s,
+                through: Lsn(2),
+                chain: None,
+                seal: Some(node),
             },
             Event::Trimmed {
                 segment: s,
