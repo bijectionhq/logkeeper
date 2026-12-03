@@ -1198,6 +1198,10 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
         free: 100,
         day: 0,
         epochs: BTreeMap::new(),
+        born: 0,
+        since: 0,
+        incarnation: 0,
+        forgotten: 0,
     };
     let mut hints: Vec<KeeperHint> = live.iter().map(|m| hint(m.keeper, &m.zone)).collect();
     // A dead keeper per zone whose hints have not expired yet.

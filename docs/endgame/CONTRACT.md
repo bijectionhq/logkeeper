@@ -202,8 +202,29 @@ effect), `Corrupted`.
   keeper uses the key at most `min(L_key, valid_for)` after the call, so a
   forgotten key is usable for at most one `L_key` in all. `day` is
   days since the Unix epoch by the keeper's clock. `forget_epoch` deletes
-  the key for every keeper of the scope; Logkeeper calls it only once every
-  live keeper hint of the cell reports the day gone (§9).
+  the key for every keeper of the scope. Logkeeper calls it only when
+  `hints::forget_admitted` holds (coverage, not liveness):
+  1. every keeper with a hint (live or expired) whose `born` is at or
+     before the day has published its day manifest
+     (`keeper/<cell>/manifest/<day>/<keeper>`: each segment's highest
+     position held of the day), or is retired through the day;
+  2. every entry `(segment, p)` of those manifests is covered: some
+     keeper published the segment trimmed through `p` or later, or
+     dropped (`keeper/<cell>/floors/<keeper>`);
+  3. the forgetting keeper holds none of the day and the day is at least
+     two days old.
+
+  A keeper that restarted empty vouches only for days after its restart
+  (`since` in its hint) and seals under none before it. A keeper never
+  seals under a day older than the newest forgotten one: it learns that
+  day from the hints, or from a `Punctured` answer for its own day, and
+  moves past it without re-creating the key. A keeper whose disk is gone
+  is retired by an operator with evidence: `logkeeper retire --bucket
+  s3://B --cell C --keeper UUID --through DAY|all --evidence TEXT`
+  (`hints::retire`), which publishes `keeper/<cell>/retire/<keeper>`.
+  With `Config.hints` the keeper stores no record before its first hint is
+  published; every keeper of a cell advertises, or none does. No `head/`
+  access and no IAM change: everything is under `keeper/<cell>/`.
   The keeper is served with `transport::Config::serve_with_keys(…, keys)`.
 - **Q20.** `Log::oldest_epoch_held(segment)` is the oldest epoch of a
   record this writer appended and has not trimmed. A writer whose answer is
@@ -287,11 +308,16 @@ walk does not reach `S`), `BeyondEnd` (`p > E(S)`), `Fence`, `NoAnchor`.
   and every copy of those records is unreadable. Per-segment
   `segment_key`s are ephemeral; the writer holds the private half only in
   memory. Nothing else needs retiring.
-- **Cell-wide forgetting trusts live hints.** A day's key is forgotten
-  once every *live* keeper hint reports it gone. A keeper whose hint
-  expired (dead or partitioned) does not block; records it still holds of
-  that day are root-covered if their writer kept Q20, and are otherwise
-  lost with that keeper, as with any member loss.
+- **The cell-wide forget can wait on an operator.** A keeper that died
+  before publishing a day's manifest, or restarted empty before its
+  manifest of a day went out, blocks the forget of that day until it is
+  retired (`logkeeper retire`). A record held untrimmed past its epoch
+  (a writer that broke Q20) blocks it until trimmed. Both are liveness
+  only: the key stays, and so do the records.
+- **A retirement is the operator's word.** It is void while the keeper's
+  hint is live and vouches for a retired day; otherwise a retirement of a
+  keeper that is only partitioned, not lost, can forget a key its copies
+  still need.
 - **History proofs over a cold re-root.** A cold re-root (`Cold → Cold`,
   a catalog-only fold) moves `through` with no fence. Its `chain` is the
   caller's statement, and `sealed` is `None`. Proofs anchored on such a

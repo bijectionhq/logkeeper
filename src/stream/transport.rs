@@ -782,9 +782,13 @@ pub struct Config {
     #[serde(default)]
     pub epoch_keys: Option<PathBuf>,
     /// Advertise this keeper under `keeper/<cell>/` (SPEC r4 §5.1, §5.4),
-    /// with its epoch report, and forget epochs every live hint reports
-    /// gone (§2.9). Without it the keeper is reachable only through static
-    /// node configuration and never forgets an epoch.
+    /// with its epoch report, day manifests and trim floors, and forget
+    /// epochs whose every record is covered (§2.9, `forget_admitted`).
+    /// With it the keeper stores no record before its first hint is
+    /// published. Without it the keeper is reachable only through static
+    /// node configuration, never forgets an epoch, and is invisible to the
+    /// forget of keepers that advertise: a cell's keepers all advertise or
+    /// none does.
     #[serde(default)]
     pub hints: Option<HintConfig>,
     /// The keeper's fence key: a PKCS#8 Ed25519 private key that signs its
@@ -886,6 +890,9 @@ impl Config {
         if self.zone.is_empty() || self.zone.len() > usize::from(u8::MAX) {
             return Err(invalid("a keeper zone is 1 to 255 bytes"));
         }
+        if crate::stream::log::hints::RESERVED.contains(&self.zone.as_str()) {
+            return Err(invalid("a keeper zone may not be manifest, floors or retire"));
+        }
         let acceptor = identity.acceptor()?;
         let keeper = journal_contract::next::log::KeeperId(id.0);
         let fence_key = Arc::new(load_fence_key(
@@ -911,6 +918,7 @@ impl Config {
                     capacity: self.capacity,
                     expiry_ms: self.segment_expiry_secs.saturating_mul(1000),
                     fence_key: Some(Arc::clone(&fence_key)),
+                    announce_first: self.hints.is_some(),
                 },
                 Arc::clone(&cache),
             )

@@ -24,7 +24,7 @@ lane plan are in git history before `fe21f682`.
 | `src/stream/log/{wire,store}.rs` | Segment wire codec; the keeper's durable segment WAL, sealed at rest |
 | `src/stream/log/epoch.rs` | `EpochKeys` (RTDB's key home implements it), `Key32`, `MemoryEpochKeys`, `LocalEpochKeys`, `EpochCache`, `SealKey` |
 | `src/stream/log/admission.rs` | `Admission`: rate and in-flight pacing (L9) |
-| `src/stream/log/hints.rs` | `KeeperHint`, `HintStore` (`S3Hints`, `MemoryHints`), `keeper_set`, `epoch_released`, `Advertiser` |
+| `src/stream/log/hints.rs` | `KeeperHint`, `HintStore` (`S3Hints`, `MemoryHints`), `keeper_set`, `DayManifest`, `TrimFloors`, `Retirement` and `retire`, `forget_admitted`, `Advertiser` |
 | `src/stream/log/recovery.rs` | `ResealQueue`, `Log::reseal_paced` (zone loss) |
 | `src/stream/log/{port,net,memory}.rs` | `KeeperPort` and its mTLS (`net`) and in-process (`memory`, with faults) implementations |
 | `src/stream/log/register.rs` | `RegisterStore`: S3 conditional-put head registers, in-memory for tests |
@@ -46,7 +46,9 @@ lane plan are in git history before `fe21f682`.
   - `tip` (the newest seal) and `signed` (the highest verified commit).
 
   `Tombstone{accepted, chain}` answers `Fenced` with that end, signed
-  when it kept the chain there.
+  when it kept the chain there. A tombstone of a segment that held
+  records when it was dropped (an asked-for `Drop`: expiry drops only
+  segments that never held one) is a coverage fact for the epoch forget.
 - **Requests** (`SegRequest`): `Genesis`, `Append{segment, at, records,
   seal}`, `Beacon{segment, seal}`, `Fence`, `Query`, `Read`, `Describe`,
   `Repair{segment, at, records, seals}`, `Trim`, `Drop`.
@@ -104,15 +106,64 @@ lane plan are in git history before `fe21f682`.
     open.
   - `revalidate` (every `L_key`) re-asks for held epochs whose lease
     lapsed and drops the plaintext of a forgotten one from memory.
-- **Forgetting epochs.** `release_epochs` forgets a day this keeper sealed
-  under once it holds no record of it, the day is at least two days old
-  (so neither today's key nor the rollover fallback), and the cell-wide
-  rule admits it. With `Config.hints`, an `Advertiser` round every
-  `ttl/3` publishes the keeper's hint (with its epoch report: its day and
-  the oldest day held per pool), lists the cell's hints, and forgets a day
-  only when every live hint reports a day at least two past it and holds
-  nothing of that pool at or below it (`epoch_released`). Without hints a
-  keeper never forgets an epoch.
+- **What an incarnation vouches for** (`store::Vouch`, persisted in
+  `epochs.state` beside the WAL and lost with it):
+  - `incarnation`: random, drawn when the WAL starts afresh;
+  - `born`: the first day the keeper, in any incarnation, may have held a
+    record of. Carried over from the keeper's previous hint;
+  - `since`: the first day this incarnation vouches for. A fresh store
+    starts at today. If the hint already under its id names another
+    incarnation (it restarted empty), `since` becomes tomorrow. The store
+    never seals under a day before `since`, and before it the keeper is
+    `unknown`, never `none`. A WAL kept without its state file is treated
+    the same way;
+  - `announced`: its hint (with these) was published. With `Config.hints`
+    (`StoreSettings::announce_first`) no record is stored before;
+  - `closed`: days at or below are closed (never sealed under again). The
+    store's day never falls to a closed day, across restarts too;
+  - `published`: the manifests of `[since, published]` are out.
+- **Skew is liveness only.** The keeper's day is `max(its clock's day,
+  newest day in the WAL, since, closed + 1, newest forgotten day + 1)`.
+  It learns forgotten days from the hints (`forgotten`) and from its own
+  forgets. A `Punctured` answer for the day it is about to seal under
+  moves it past that day (up to 64 steps); it never re-creates a key. The
+  rollover fallback (yesterday's cached key) is used only for a day not
+  closed and not before `since`. A key looked up before its day closed is
+  refused at the decision (the caller retries).
+- **Forgetting epochs** (gated on coverage, not liveness). With
+  `Config.hints`, an `Advertiser` round every `ttl/3`:
+  1. lists the cell's hints and learns the newest forgotten day; before
+     this incarnation's first hint, carries `born` over from the previous
+     hint and moves `since` past a restart (`prepare_announce`);
+  2. closes every day at least two old (`close_days`, persisted first) and
+     publishes its day manifest for each closed day from `since` on
+     (`Segments::manifest`: per segment of the cell, the highest position
+     held of the day), at most 64 per round;
+  3. publishes its trim floors (`Segments::floors`: each live segment's
+     floor above its genesis, and each covering tombstone). Each comes
+     from the WAL, so it is durable before it is published;
+  4. publishes its hint (born, since, incarnation, forgotten), then marks
+     the store announced;
+  5. for each day it sealed under, holds none of, and is at least two days
+     old (`forget_candidates`): reads that day's manifests, every floor
+     and every retirement, and forgets the day when
+     `hints::forget_admitted` holds.
+
+  `forget_admitted(view, scope, day)` (the K8 law: forget only when a
+  coverage manifest exists) holds when some hint exists, every keeper with
+  a hint whose `born ≤ day` has a manifest of the day or a retirement
+  through it, and every entry of `scope.pool` in the manifests of keepers
+  not retired through the day is covered by some keeper's floor at or past
+  its position, or a drop. A retirement is void while a live hint of its
+  keeper has `since ≤ through`. Expired hints block like live ones.
+  Without hints a keeper never forgets an epoch, and keepers that
+  advertise do not see it: a cell's keepers all advertise or none does.
+- **Retiring a keeper** whose disk is gone: `logkeeper retire --bucket
+  s3://B --cell C --keeper UUID --through DAY|all --evidence TEXT`
+  (`hints::retire`) publishes a `Retirement`. `--through` is the day
+  before the keeper restarted empty, or `all` for one gone for good. It is
+  refused without evidence, or while the keeper's live hint vouches for a
+  day at or below `through`.
 - **Serving.** The keeper `Config` (JSON) has these fields: `keeper`,
   `listen`, `metrics_listen`, `data`, `zone`, `certificate`, `private_key`,
   `ca`, `sync_mode`, `quiet_ms`, `capacity`, `segment_expiry_secs`,
@@ -183,7 +234,9 @@ lane plan are in git history before `fe21f682`.
   each start admitted by an `Admission` (rate, burst, in flight). `Busy`
   sleeps `retry` and re-enters the heap at its weight.
 - **Keeper hints, node side.** `NodeConfig.keeper_hints` makes `connect`
-  return a `KeeperDirectory`; `refresh(&log)` lists `keeper/<cell>/`,
+  return a `KeeperDirectory`; `refresh(&log)` lists the zones under
+  `keeper/<cell>/` (skipping the reserved `manifest`, `floors` and
+  `retire`, which no keeper zone may be named) and their hints,
   updates the transport's address book (`HintDiscovery`) from live hints
   and installs `keeper_set` of the eligible ones. A member's fence key
   comes from its hint's `fence_key`, or from `ConfiguredKeeper.fence_key`.
@@ -206,7 +259,11 @@ read.
 | Segment wire body | `stream::log::wire` | first byte `0xF4`. `SegState` ends with its fence reply: u8 0, or 1, keeper u128, accepted u64, chain 32, signature 64. `Append`/`Beacon` carry a seal and `Repair` its seals. `Records` carries the chain below the page and the page's seals. `SegState` carries the `tip` and `signed` seals. `Accepted` (0x82) carries `witnessed_us` i64 after `accepted`. Refusals 14 `Forged`, 15 `Expired`, 16 `Punctured{day u32}`. Events: `Accepted` (2) ends with `day` u32; `Trimmed` (4) ends with the chain at `through` (u8 0 \| 1, then 32 bytes) | `0xF3` (no fence reply), `0xF2` (no `Punctured`, no event day or trim chain) |
 | Segment WAL | `stream::log::store` | file magic `LKSEGW03`; every event but `Accepted` as above; `Accepted` only as `SealedAccepted` (tag 6): segment u128, at u64, day u32, count u32, masking u8 × count, seals, `witnessed_us` i64, nonce 12, then the sealed payload (u32 length, ChaCha20-Poly1305 over `u32 len ‖ bytes` per record, tag appended). AAD `"logkeeper/wal/records/v1\0" ‖ segment ‖ at ‖ day ‖ count ‖ masking`. A plain `Accepted` (tag 2) in the WAL is refused | `LKSEGW02` (records in clear) |
 | WAL sealing key | `stream::log::epoch::SealKey` | HKDF-SHA256, salt `"logkeeper/wal/seal/v1"`, IKM the epoch key, info `keeper u128 ‖ cell length u8 ‖ cell ‖ pool ‖ day u32`, output a ChaCha20-Poly1305 key | new |
-| Keeper hint | `stream::log::hints::KeeperHint::bytes`, key `keeper/<cell>/<zone>/<hex(SHA-256(keeper))[..2]>/<keeper:032x>` | `"logkeeper/keeper-hint/v2\0"`, keeper u128, zone, address, fence key 32, formats (u16 count, u16 each), state u8 (0 `Serving`, 1 `Draining`), `expires_at_ms` u64, `free` u64, `day` u32, epochs (u16 count, then pool and oldest day u32 each); strings are u16 length and UTF-8 | `v1` (no fence key) |
+| Keeper hint | `stream::log::hints::KeeperHint::bytes`, key `keeper/<cell>/<zone>/<hex(SHA-256(keeper))[..2]>/<keeper:032x>` | `"logkeeper/keeper-hint/v3\0"`, keeper u128, zone, address, fence key (32 bytes), formats (u16 count, u16 each), state u8 (0 `Serving`, 1 `Draining`), `expires_at_ms` u64, `free` u64, `day` u32, epochs (u16 count, then pool and oldest day u32 each), `born` u32, `since` u32, `incarnation` u64, `forgotten` u32 (0: none); strings are u16 length and UTF-8 | v1, v2 |
+| Day manifest | `stream::log::hints::DayManifest::bytes`, key `keeper/<cell>/manifest/<day:010>/<keeper:032x>` | `"logkeeper/day-manifest/v1\0"`, keeper u128, day u32, u32 count, then per entry pool (u16 length, UTF-8), segment u128, highest position held of the day u64. Written once the day is closed, from `since` on; rewritten only smaller | new |
+| Trim floors | `stream::log::hints::TrimFloors::bytes`, key `keeper/<cell>/floors/<keeper:032x>` | `"logkeeper/trim-floors/v1\0"`, keeper u128, u32 count of `(segment u128, trimmed through u64)`, u32 count of dropped segments (u128 each). Rewritten every round from the WAL | new |
+| Retirement | `stream::log::hints::Retirement::bytes`, key `keeper/<cell>/retire/<keeper:032x>` | `"logkeeper/keeper-retire/v1\0"`, keeper u128, `through` u32 (`u32::MAX`: all), `at_ms` u64, evidence (u16 length, UTF-8, not empty) | new |
+| Keeper vouch state | `stream::log::store::Vouch`, `<data>/segments/epochs.state` | `"LKEPST01"`, incarnation u64, born u32, since u32, announced u8, closed u32, published u32, CRC32 of the preceding bytes; replaced by write, sync, rename, directory sync | new |
 | Local epoch keys (interim) | `stream::log::epoch::LocalEpochKeys` | `<dir>/<cell>/<pool>/<day>`: 32 key bytes, created with `create_new`; a zero-length file is a forgotten epoch; read on every call, so `valid_for` is `L_key` | new |
 | Keeper frame | `stream::kwire` | `u32 length ‖ "LKW1" ‖ body ‖ CRC32`, fragments tagged `0xff`; request tag 19 `Segment{body}`, reply tag 0xac `Segment{body}`; ALPN `logkeeper/kernel/2`. All rev-3 kernel tags are refused | rev-3 kernel tags 1–18, replies 0x80–0xab |
 | History export | `conformance::log_history` | JSONL: `{"version":5}`, then one serde `Call{invoked, returned, db, op, outcome}` per line | version 4 (heads without `chain`/`sealed`) |
@@ -262,13 +319,20 @@ read.
     after its call. A forgotten epoch's key is therefore usable for at most
     `L_key` after the forget, wherever it is cached. In-memory plaintext
     follows the keeper's lease (`revalidate`).
-  - **Expired hints do not block forgetting.** A keeper partitioned past
-    its hint's expiry may still hold that day's records; they are lost if
-    their writer did not flush within the epoch (Q20).
-  - **Clock skew.** Each keeper labels records with its own day; skew
-    beyond a day can make a keeper seal under an epoch others consider
-    released. The two-day margin of `epoch_released` absorbs skew below a
-    day.
+  - **The forget can wait on an operator.** A keeper that died (or
+    restarted empty) before publishing a day's manifest blocks that day's
+    forget until `logkeeper retire`; an untrimmed record (a writer that
+    broke Q20) blocks it until trimmed. Expired hints block like live
+    ones: liveness plays no part in the gate.
+  - **Clock skew is liveness only.** A slow keeper's day is pulled past
+    the newest forgotten day (hints, `Punctured`); a keeper's manifest of
+    a day exists only once it closed the day, so it never holds an
+    unlisted record of a forgotten day.
+  - **Upgrades.** v1 and v2 hints do not decode, so keepers that
+    published only those are not seen by the gate. Phase 4 was never
+    deployed; a cell upgrades all keepers at once.
+  - **Floors grow.** A keeper's floors object lists every trimmed live
+    segment and every covering tombstone, rewritten each round.
   - **`LocalEpochKeys`** keeps keys on the keeper's host. Production
     keepers run `serve_with_keys` with RTDB's `KeyHomeEpochKeys` (once it
     implements the trait).

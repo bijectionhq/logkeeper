@@ -459,9 +459,13 @@ enum Slot {
     Live(Box<Live>),
     /// A dropped segment: kept so a late append or genesis refuses (Q2).
     /// `chain` is the chain digest at `accepted`, when it was known.
+    /// `covers`: it held records when dropped, so the drop was asked for
+    /// (keeper expiry drops only segments that never held one) and stands
+    /// as a coverage fact for every position (SPEC r4 §2.9).
     Tombstone {
         accepted: Lsn,
         chain: Option<Digest32>,
+        covers: bool,
     },
 }
 
@@ -583,6 +587,51 @@ impl Segments {
         oldest
     }
 
+    /// The day-`day` manifest of `cell` (SPEC r4 §2.9): for every live
+    /// segment of the cell holding a record stored on `day`, its pool and
+    /// the highest such position.
+    pub fn manifest(&self, cell: &str, day: u32) -> Vec<(String, SegmentId, Lsn)> {
+        let mut entries: Vec<(String, SegmentId, Lsn)> = self
+            .slots
+            .values()
+            .filter_map(|slot| match slot {
+                Slot::Live(live)
+                    if live.days.contains_key(&day) && live.genesis.db.cell.to_string() == cell =>
+                {
+                    let last = live.records.iter().rposition(|held| held.day == day)?;
+                    Some((
+                        live.genesis.db.pool.to_string(),
+                        live.id,
+                        Lsn(live.floor.0 + 1 + last as u64),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// This keeper's coverage facts: the trim floor of every live segment
+    /// trimmed past its genesis, and every segment dropped while it held
+    /// records.
+    pub fn floors(&self) -> (Vec<(SegmentId, Lsn)>, Vec<SegmentId>) {
+        let mut trimmed = Vec::new();
+        let mut dropped = Vec::new();
+        for (id, slot) in &self.slots {
+            match slot {
+                Slot::Live(live) if live.floor > live.genesis.floor() => {
+                    trimmed.push((*id, live.floor));
+                }
+                Slot::Tombstone { covers: true, .. } => dropped.push(*id),
+                _ => {}
+            }
+        }
+        trimmed.sort();
+        dropped.sort();
+        (trimmed, dropped)
+    }
+
     /// The scope of a live segment.
     pub fn scope(&self, segment: SegmentId) -> Option<EpochScope> {
         self.genesis_of(segment).map(scope_of)
@@ -665,7 +714,14 @@ impl Segments {
             {
                 let accepted = live.accepted;
                 let chain = live.chain_at(accepted);
-                self.slots.insert(id, Slot::Tombstone { accepted, chain });
+                self.slots.insert(
+                    id,
+                    Slot::Tombstone {
+                        accepted,
+                        chain,
+                        covers: false,
+                    },
+                );
                 events.push(Event::Dropped { segment: id });
             }
         }
@@ -780,12 +836,27 @@ impl Segments {
                 }
             }
             Event::Dropped { segment } => {
-                let (accepted, chain) = match self.slots.get(&segment) {
-                    Some(Slot::Live(live)) => (live.accepted, live.chain_at(live.accepted)),
-                    Some(Slot::Tombstone { accepted, chain }) => (*accepted, *chain),
-                    None => (Lsn(0), None),
+                let (accepted, chain, covers) = match self.slots.get(&segment) {
+                    Some(Slot::Live(live)) => (
+                        live.accepted,
+                        live.chain_at(live.accepted),
+                        live.accepted > live.genesis.floor(),
+                    ),
+                    Some(Slot::Tombstone {
+                        accepted,
+                        chain,
+                        covers,
+                    }) => (*accepted, *chain, *covers),
+                    None => (Lsn(0), None, false),
                 };
-                self.slots.insert(segment, Slot::Tombstone { accepted, chain });
+                self.slots.insert(
+                    segment,
+                    Slot::Tombstone {
+                        accepted,
+                        chain,
+                        covers,
+                    },
+                );
             }
         }
     }
@@ -834,7 +905,9 @@ impl Segments {
         let id = request.segment();
         let live = match self.slots.get_mut(&id) {
             None => return refused(SegRefusal::NotFound),
-            Some(Slot::Tombstone { accepted, chain }) => {
+            Some(Slot::Tombstone {
+                accepted, chain, ..
+            }) => {
                 let (accepted, chain) = (*accepted, *chain);
                 return match request {
                     SegRequest::Fence { .. } => (
@@ -1092,11 +1165,13 @@ impl Segments {
                 }
                 let state = live.state();
                 let chain = live.chain_at(state.accepted);
+                let covers = live.accepted > live.genesis.floor();
                 self.slots.insert(
                     id,
                     Slot::Tombstone {
                         accepted: state.accepted,
                         chain,
+                        covers,
                     },
                 );
                 (
