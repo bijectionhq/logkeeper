@@ -42,8 +42,9 @@ reader_scope`. `Unauthorized` is definite.
 
 `View.writer` and `View.holder_node` report the key and node that claimed the
 current tenure, `View.released` and `View.released_to` its release,
-`View.writer_scope` the tail segment's writer scope, and `View.archived` the
-highest position confirmed on object storage. Under `Durability::Archived` an
+`View.writer_scope` the tail segment's writer scope, `View.archived` the
+highest position confirmed on object storage, and `View.fork` the log's fork
+basis from its root genesis (`GenesisSpec.fork`, SPEC §5.7). Under `Durability::Archived` an
 append returns only once `archived` covers it. `stamp(challenge)` returns
 `f+1` anchor-set time attestations over the challenge.
 
@@ -66,5 +67,5 @@ Enable the `conformance` feature and call `conformance::next::run` with
 three writer handles in the genesis `writer_scope` (nodes `fixture_node(0..3)`),
 a restart handle and a handle in `reader_scope` only, and a genesis factory
 (`conformance::next::fixture_genesis`, whose scopes are `fixture_scope` and
-`fixture_reader_scope`). Exported histories use the version 3 JSONL format
+`fixture_reader_scope`). Exported histories use the version 4 JSONL format
 that `contract/replay` reads.

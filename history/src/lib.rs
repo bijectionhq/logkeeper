@@ -16,7 +16,7 @@ pub mod stamp;
 use std::fmt;
 
 pub use journal_contract::{
-    BoxFuture, CellId, Durability, Epoch, Genesis, GenesisSpec, JournalError, JournalId, KeyDigest,
+    BoxFuture, CellId, Durability, Epoch, ForkBasis, Genesis, GenesisSpec, JournalError, JournalId, KeyDigest,
     Lsn, NodeId, Page, Placement, PoolId, Result, Scope, ShareKey, StreamConfig, StreamId,
     stream_id,
 };

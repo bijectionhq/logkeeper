@@ -287,6 +287,7 @@ pub(super) mod projected {
             released_to: live.released().flatten(),
             writer_scope: live.tail().writer_scope.clone(),
             archived: live.archived(),
+            fork: live.root().spec().fork,
         })
     }
 

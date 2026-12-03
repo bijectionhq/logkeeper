@@ -132,6 +132,36 @@ pub enum Durability {
     Archived,
 }
 
+/// Where a forked log starts (SPEC §5.7): the parent log, the parent
+/// position it was forked at (the parent's `Announce` at `at`), and the
+/// digest of the parent's top page (catalog root) at that position.
+///
+/// It is part of the child's root genesis, so of its log id. Keepers check
+/// only its shape ([`ForkBasis::well_formed`]); they never read the parent.
+/// Every later segment of the child carries it unchanged, and `View.fork`
+/// reports it, so a reader of the child learns its basis from the log.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ForkBasis {
+    pub parent: StreamId,
+    pub at: Lsn,
+    /// The parent's top-page (catalog root) digest at `at`.
+    pub image: [u8; 32],
+}
+
+impl ForkBasis {
+    /// The only check anyone but the forking caller makes: a nonzero parent
+    /// id and a position naming a record (`at ≥ 1`).
+    pub fn well_formed(&self) -> bool {
+        self.parent.0 != 0 && self.at.0 >= 1
+    }
+}
+
+/// Whether an optional fork basis is absent or well formed.
+pub fn fork_well_formed(fork: &Option<ForkBasis>) -> bool {
+    fork.as_ref().is_none_or(ForkBasis::well_formed)
+}
+
 /// What the caller chooses for a new log. Logkeeper fills in the ensemble,
 /// the roster position and `base = 0` (CONTRACT §3).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -154,6 +184,8 @@ pub struct GenesisSpec {
     pub max_record_bytes: u32,
     pub max_batch_bytes: u32,
     pub durability: Durability,
+    /// The basis of a forked log; `None` for a log created empty.
+    pub fork: Option<ForkBasis>,
 }
 
 /// The root of a virtual log: its home journal and the caller's spec.
@@ -170,7 +202,7 @@ pub struct Genesis {
 }
 
 /// Domain tag of the canonical root bytes.
-const GENESIS_TAG: &[u8] = b"logkeeper/log-genesis/v2\0";
+const GENESIS_TAG: &[u8] = b"logkeeper/log-genesis/v3\0";
 
 fn put_name(out: &mut Vec<u8>, name: &str) {
     out.push(u8::try_from(name.len()).expect("scope names are at most 255 bytes"));
@@ -180,6 +212,20 @@ fn put_name(out: &mut Vec<u8>, name: &str) {
 fn put_scope(out: &mut Vec<u8>, scope: &Scope) {
     put_name(out, scope.cell.as_str());
     put_name(out, scope.pool.as_str());
+}
+
+/// The canonical fork field shared by the root and segment encodings:
+/// u8 0, or 1 then parent u128, at u64, image 32 bytes.
+pub fn put_fork(out: &mut Vec<u8>, fork: &Option<ForkBasis>) {
+    match fork {
+        None => out.push(0),
+        Some(basis) => {
+            out.push(1);
+            out.extend_from_slice(&basis.parent.0.to_be_bytes());
+            out.extend_from_slice(&basis.at.0.to_be_bytes());
+            out.extend_from_slice(&basis.image);
+        }
+    }
 }
 
 struct Input<'a>(&'a [u8]);
@@ -220,6 +266,19 @@ impl<'a> Input<'a> {
         String::from_utf8(self.take(len)?.to_vec()).ok()
     }
 
+    /// `Some(None)` for no fork, `None` for malformed bytes.
+    fn fork(&mut self) -> Option<Option<ForkBasis>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some(ForkBasis {
+                parent: StreamId(self.u128()?),
+                at: Lsn(self.u64()?),
+                image: self.array()?,
+            })),
+            _ => None,
+        }
+    }
+
     fn scope(&mut self) -> Option<Scope> {
         Some(Scope {
             cell: CellId::new(self.name()?)?,
@@ -246,8 +305,9 @@ impl Genesis {
     /// Canonical bytes: tag, journal (u128), nonce (u128), writer scope,
     /// reader scope (each cell and pool as a u8 length and UTF-8 bytes),
     /// quota (u64), quiet (u64), share (u128), read fanout (u16), max record
-    /// (u32), max batch (u32), durability (u8: 0 Quorum, 1 Archived).
-    /// Integers are big-endian.
+    /// (u32), max batch (u32), durability (u8: 0 Quorum, 1 Archived), fork
+    /// (u8 0, or 1 then parent u128, at u64, image 32 bytes). Integers are
+    /// big-endian.
     pub fn bytes(&self) -> Vec<u8> {
         let spec = &self.spec;
         let mut out = GENESIS_TAG.to_vec();
@@ -265,6 +325,7 @@ impl Genesis {
             Durability::Quorum => 0,
             Durability::Archived => 1,
         });
+        put_fork(&mut out, &spec.fork);
         out
     }
 
@@ -289,6 +350,7 @@ impl Genesis {
                 1 => Durability::Archived,
                 _ => return None,
             },
+            fork: input.fork()?,
         };
         input.0.is_empty().then_some(Self { journal, spec })
     }
@@ -352,6 +414,9 @@ pub struct View {
     /// The highest virtual position whose slice is confirmed on object
     /// storage. Monotone.
     pub archived: Lsn,
+    /// The log's fork basis, from its root genesis (carried by every
+    /// segment); `None` for a log created empty.
+    pub fork: Option<ForkBasis>,
 }
 
 /// One anchor-set member's signed bound over a challenge.

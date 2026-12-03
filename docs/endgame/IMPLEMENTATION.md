@@ -264,10 +264,12 @@ and the caller follows `Observe`'s links.
 
 ### 2.1 Root genesis (`journal_contract::Genesis::bytes`, implemented)
 
-`"logkeeper/log-genesis/v1\0"`, journal u128, nonce u128, writer scope,
+`"logkeeper/log-genesis/v3\0"`, journal u128, nonce u128, writer scope,
 reader scope (each as cell then pool, each a u8 length plus UTF-8), quota
-u64, quiet u64, max record u32, max batch u32, durability u8 (0 Quorum, 1
-Archived). Big-endian. `decode` accepts exactly these bytes.
+u64, quiet u64, share u128, read fanout u16, max record u32, max batch u32,
+durability u8 (0 Quorum, 1 Archived), fork (u8 0, or 1 then parent u128,
+at u64, image 32 bytes). Big-endian. `decode` accepts exactly these bytes.
+See §8.4 for the fork basis.
 
 ### 2.2 Segment genesis (`history/src/attest/{encoding,fields}.rs`, lane E)
 
@@ -882,3 +884,27 @@ segment held by a writer it sends `Shed` to the overloaded keeper), deploy
 - Verus-only (`cfg(verus_keep_ghost)`) paths in `authority.rs`,
   `fields.rs` (new `roster_entries_bytes`), `kernel.rs` and `layout.rs`
   were edited without a type check.
+
+### 8.4 Fork basis in genesis (SPEC §5.7, CONTRACT §3)
+
+- `journal_contract::ForkBasis{parent: StreamId, at: Lsn, image: [u8; 32]}`
+  (`image` is the parent's top-page, catalog-root, digest at `at`) and
+  `GenesisSpec.fork: Option<ForkBasis>`. Root bytes are tag
+  `log-genesis/v3` with the fork field last (§2.1), so the basis is part
+  of the log id.
+- Kernel `Genesis.fork: Option<ForkBasis>`: the root's on `s₀`
+  (`first_segment`, `Genesis::root` round-trips it), copied unchanged by
+  `successor_genesis` and `placed`. Segment genesis tag `genesis/v4`: the
+  fork field (same layout as the root's) follows `config` (§2.2).
+- `authority::fork_ok` (shape only: `parent != 0 ∧ at ≥ 1`) is part of
+  `genesis_ok`, so keepers refuse a malformed basis at `Join` and never
+  read the parent. `extend_ok_in` adds `next.fork == g.fork` for every
+  extend, Writer or Custody, so the keeper (`valid_next`), the verifier
+  (`chain_link_ok`) and the archive walker all hold the basis fixed.
+- `View.fork` is the root's basis: the reference model reads
+  `live.root().spec().fork`, `Keepers` reads the tail genesis's. The
+  client and the reference model refuse `create` with a malformed basis
+  as `Unauthorized`. Conformance JSONL is version 4 (`"fork"` in views).
+- Not restated: the Verus shims for `ForkBasis` (`verification/verus/**`)
+  and `spec_fork_ok` in the kernel harnesses; the differential oracle's
+  genesis encoders.

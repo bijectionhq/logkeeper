@@ -7,7 +7,8 @@
 use crate::{KeeperId, Lsn, StreamId};
 
 pub use journal_contract::next::{
-    CellId, Durability, JournalId, KeyDigest, NodeId, PoolId, Scope, ShareKey, StreamConfig, Tenure,
+    CellId, Durability, ForkBasis, JournalId, KeyDigest, NodeId, PoolId, Scope, ShareKey,
+    StreamConfig, Tenure,
 };
 
 /// Fixed-width caller identity supplied by the transport: the SHA-256 of the
@@ -133,7 +134,7 @@ pub struct Prev {
 /// A segment's genesis. `StreamId(segment) = SHA-256(bytes)[..16]`.
 ///
 /// The first segment has `prev = None` and `base = 0`; its `journal`,
-/// `nonce`, scopes, limits and durability are the log's root
+/// `nonce`, scopes, limits, durability, config and fork are the log's root
 /// (`journal_contract::Genesis`), whose digest is the log id.
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Eq, PartialEq, Hash))]
 pub struct Genesis {
@@ -157,6 +158,10 @@ pub struct Genesis {
     /// predecessor's `Extend` (genesis config folded with its `Config`
     /// links). Install never reads the table for it (R-COMPLETENESS-12).
     pub config: StreamConfig,
+    /// The log's fork basis (SPEC §5.7): the root's for the first segment,
+    /// and the predecessor's, unchanged, for every later one (`extend_ok`).
+    /// Keepers check only its shape (`authority::fork_ok`).
+    pub fork: Option<ForkBasis>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -176,6 +181,7 @@ impl Genesis {
                     max_batch_bytes: self.params.max_batch_bytes,
                     durability: self.durability,
                     config: self.config.clone(),
+                    fork: self.fork,
                 },
             )
         })

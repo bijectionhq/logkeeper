@@ -694,6 +694,7 @@ mod tests {
             released_to: None,
             writer_scope: fixture_scope(),
             archived: Lsn(0),
+            fork: None,
         }))
     }
 

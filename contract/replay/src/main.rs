@@ -2,7 +2,7 @@ use bytes::Bytes;
 use journal_contract::{
     conformance::next::history::{Call, Op, linearizable},
     next::{
-        CellId, Epoch, Genesis, JournalError, JournalId, KeyDigest, Lsn, Mode, NodeId, Page,
+        CellId, Epoch, ForkBasis, Genesis, JournalError, JournalId, KeyDigest, Lsn, Mode, NodeId, Page,
         Placement, PoolId, Result, Scope, StreamId, Tenure, View,
     },
     spec::{Limits, Mut, Obs, Session, Value},
@@ -34,6 +34,23 @@ impl TryFrom<WireScope> for Scope {
             cell: CellId::new(name(scope.cell)?).ok_or_else(|| invalid("cell name"))?,
             pool: PoolId::new(name(scope.pool)?).ok_or_else(|| invalid("pool name"))?,
         })
+    }
+}
+
+#[derive(Deserialize)]
+struct WireFork {
+    parent: u128,
+    at: u64,
+    image: [u8; 32],
+}
+
+impl From<WireFork> for ForkBasis {
+    fn from(fork: WireFork) -> Self {
+        ForkBasis {
+            parent: StreamId(fork.parent),
+            at: Lsn(fork.at),
+            image: fork.image,
+        }
     }
 }
 
@@ -151,6 +168,7 @@ fn decode_result(value: &Json) -> io::Result<Result<Value>> {
             released_to: field::<Option<u128>>(value, "released_to")?.map(NodeId),
             writer_scope: field::<WireScope>(value, "writer_scope")?.try_into()?,
             archived: Lsn(field(value, "archived")?),
+            fork: field::<Option<WireFork>>(value, "fork")?.map(ForkBasis::from),
         })),
         "page" => Ok(Value::Page(Page {
             head: Lsn(field(value, "head")?),
@@ -186,10 +204,10 @@ fn decode_result(value: &Json) -> io::Result<Result<Value>> {
     })
 }
 
-/// Checks one version 3 JSONL row and returns the Rust verdict.
+/// Checks one version 4 JSONL row and returns the Rust verdict.
 pub fn replay_jsonl(line: &str) -> io::Result<bool> {
     let history: History = serde_json::from_str(line)?;
-    if history.version != 3 {
+    if history.version != 4 {
         return Err(invalid("unsupported contract history version"));
     }
     let stream = StreamId(history.stream);
@@ -214,7 +232,7 @@ pub fn replay_jsonl(line: &str) -> io::Result<bool> {
         })
         .collect();
     let calls = calls?;
-    // The limits are informative in version 3: the checker takes them from
+    // The limits are informative since version 3: the checker takes them from
     // the created genesis. A row whose envelope disagrees is malformed.
     let limits = Limits {
         max_record_bytes: history.limits.max_record,

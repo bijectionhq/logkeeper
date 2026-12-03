@@ -159,6 +159,19 @@ fn response(out: &mut String, result: &Result<Value>) -> fmt::Result {
                 Some(key) => bytes(out, key),
                 None => out.push_str("null"),
             }
+            out.push_str(",\"fork\":");
+            match &v.fork {
+                Some(basis) => {
+                    write!(
+                        out,
+                        "{{\"parent\":{},\"at\":{},\"image\":",
+                        basis.parent.0, basis.at.0
+                    )?;
+                    bytes(out, &basis.image);
+                    out.push('}');
+                }
+                None => out.push_str("null"),
+            }
             out.write_char('}')
         }
         Ok(Value::Page(page)) => {
@@ -216,7 +229,7 @@ pub fn export_jsonl(stream: StreamId, calls: &[Call], verdict: bool) -> String {
     let mut out = String::new();
     write!(
         &mut out,
-        "{{\"version\":3,\"stream\":{},\"limits\":{{\"max_record\":{},\"max_batch_bytes\":{},\"quota\":{}}},\"verdict\":{verdict},\"calls\":",
+        "{{\"version\":4,\"stream\":{},\"limits\":{{\"max_record\":{},\"max_batch_bytes\":{},\"quota\":{}}},\"verdict\":{verdict},\"calls\":",
         stream.0, limits.max_record_bytes, limits.max_append_bytes, limits.quota_bytes,
     ).unwrap();
     comma_separated(&mut out, &replay_order, |out, call| {

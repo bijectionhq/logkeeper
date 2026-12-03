@@ -2,12 +2,12 @@ use sha2::{Digest as _, Sha256};
 
 use super::body::body;
 use super::fields::{
-    ConfigBody, GenesisBody, GenesisHeader, LinkBody, LinkHeader, PrevBody, RosterEntryBody,
+    ConfigBody, ForkBody, GenesisBody, GenesisHeader, LinkBody, LinkHeader, PrevBody, RosterEntryBody,
     ScopeBody, put_genesis_body, put_link_body, take_genesis_body, take_link,
 };
 use super::framing::{GENESIS, LINK, finished, strip_tag};
 use crate::kernel::{
-    CellId, Durability, Ensemble, Genesis, Link as EntryLink, LinkKind, NodeId, PoolId, Prev,
+    CellId, Durability, Ensemble, ForkBasis, Genesis, Link as EntryLink, LinkKind, NodeId, PoolId, Prev,
     Scope, ShareKey, StreamConfig, Zone,
 };
 use crate::{Digest, LinkIndex, ProofError, StreamId};
@@ -76,7 +76,8 @@ fn decode_slots(slots: Vec<RosterEntryBody<'_>>) -> Result<Ensemble, ProofError>
 impl Genesis {
     /// Canonical segment-genesis bytes (`docs/endgame/IMPLEMENTATION.md`
     /// §2.2, then `config` as share key u128 and read fanout u16 after the
-    /// durability byte). Fails if `members.len() != n`, a zone or scope name
+    /// durability byte, then the fork basis: u8 0, or 1 then parent u128,
+    /// at u64, image 32 bytes). Fails if `members.len() != n`, a zone or scope name
     /// is empty or longer than 255 bytes, or `base` differs from
     /// `prev.base`.
     pub fn bytes(&self) -> Result<Vec<u8>, ProofError> {
@@ -104,6 +105,11 @@ impl Genesis {
                 Durability::Archived => 1,
             },
             config: config_body(&self.config),
+            fork: self.fork.map(|fork| ForkBody {
+                parent: fork.parent,
+                at: fork.at,
+                image: fork.image,
+            }),
         };
         let mut out = GENESIS.to_vec();
         if !put_genesis_body(&mut out, &body) {
@@ -152,6 +158,11 @@ impl Genesis {
                 _ => return Err(ProofError::Encoding),
             },
             config: decode_config(genesis.config),
+            fork: genesis.fork.map(|fork| ForkBasis {
+                parent: fork.parent,
+                at: fork.at,
+                image: fork.image,
+            }),
         })
     }
 

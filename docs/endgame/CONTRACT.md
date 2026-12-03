@@ -34,13 +34,35 @@ pub struct GenesisSpec {
     pub max_record_bytes: u32,
     pub max_batch_bytes: u32,
     pub durability: Durability,      // §6
+    pub fork: Option<ForkBasis>,     // SPEC §5.7; None for a log created empty
 }
 
 pub enum Durability { Quorum, Archived }
 pub struct StreamConfig { pub share: ShareKey, pub read_fanout: u16 }
 
+/// Where a forked log starts (SPEC §5.7).
+pub struct ForkBasis {
+    pub parent: StreamId,            // the parent log
+    pub at: Lsn,                     // the parent position forked at (its `Announce`)
+    pub image: [u8; 32],             // the parent's top-page (catalog root) digest at `at`
+}
+impl ForkBasis { pub fn well_formed(&self) -> bool; }  // parent != 0 && at >= 1
+pub fn fork_well_formed(fork: &Option<ForkBasis>) -> bool;
+
 impl Genesis { pub fn new(journal: JournalId, spec: GenesisSpec) -> Genesis; pub fn stream_id(&self) -> StreamId; }
 ```
+
+**The fork basis is part of the log id.** `fork` is in the canonical root
+bytes (after `durability`: u8 0, or 1 then parent u128, at u64, image 32
+bytes; tag `logkeeper/log-genesis/v3`), so a child's `StreamId` commits to
+its parent, position and image. Logkeeper copies it into the first segment's
+genesis, and every `Extend` must carry it unchanged.
+
+- **Keepers check only its shape** (`well_formed`): they never read the
+  parent, its position or its image. Whether the basis is true is the forking
+  caller's responsibility (RTDB's fork steps 1 to 3, SPEC §5.7).
+- `create` with a malformed basis refuses `Unauthorized` before any I/O.
+- **A reader of the child reads its basis from the log:** `View.fork` (§5).
 
 Logkeeper fills in what RTDB must not choose:
 - the ensemble: three voters for data journals (SPEC §5.4);
@@ -96,6 +118,7 @@ pub struct View {
     pub released_to: Option<NodeId>, // the addressee of that release, if any
     pub writer_scope: Scope,
     pub archived: Lsn,               // §6
+    pub fork: Option<ForkBasis>,     // §3: the root genesis's fork basis
 }
 ```
 

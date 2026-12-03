@@ -128,6 +128,7 @@ impl Anchor {
             reader_scope: scope,
             durability: Durability::Quorum,
             config: journal_config(),
+            fork: None,
         };
         let mut attestation_keys = BTreeSet::new();
         if !authority::genesis_ok(&genesis)

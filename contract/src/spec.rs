@@ -1168,7 +1168,8 @@ mod model {
     /// Who may attempt the mutation at all (SPEC P1, CONTRACT §5, §10). A
     /// refusal here is `Unauthorized`, which is definite.
     ///
-    /// - `create`: a node in the root's `writer_scope`.
+    /// - `create`: a node in the root's `writer_scope`, with a fork basis
+    ///   that is absent or well formed (its shape only; SPEC §5.7).
     /// - `claim`: `admits_claim` on the tail segment: Writer in
     ///   `writer_scope` (or the predecessor's at `epoch_floor`), Custody for
     ///   a steward of the tail's cell.
@@ -1187,7 +1188,8 @@ mod model {
         adopted: Option<Epoch>,
     ) -> bool {
         if let Mut::Create(genesis) = mutation {
-            return genesis.spec().writer_scope == caller.scope;
+            return genesis.spec().writer_scope == caller.scope
+                && crate::next::fork_well_formed(&genesis.spec().fork);
         }
         let Some(live) = stream.live() else {
             return true;

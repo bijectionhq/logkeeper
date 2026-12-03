@@ -13,19 +13,19 @@
 //! higher epoch follows it. A `Custody` tenure never appends a record, never
 //! commits `Config` or `End`, and its `Extend` keeps the journal, both scopes,
 //! `params`, durability and config, changing only members. Every `Extend`
-//! carries the config in force into its successor.
+//! carries the config in force and the log's fork basis into its successor.
 #![allow(unexpected_cfgs)]
 
 use super::Entry;
 #[cfg(not(verus_keep_ghost))]
 use super::{
-    Ensemble, Genesis, Link, LinkKind, Member, NodeId, Params, Prev, Q_CELL_MS, StreamConfig,
-    Tenure, Zone,
+    Ensemble, ForkBasis, Genesis, Link, LinkKind, Member, NodeId, Params, Prev, Q_CELL_MS,
+    StreamConfig, Tenure, Zone,
 };
 #[cfg(verus_keep_ghost)]
 use crate::types::{
-    Ensemble, Genesis, Link, LinkKind, Member, NodeId, Params, Prev, Q_CELL_MS, StreamConfig,
-    Tenure, Zone,
+    Ensemble, ForkBasis, Genesis, Link, LinkKind, Member, NodeId, Params, Prev, Q_CELL_MS,
+    StreamConfig, Tenure, Zone,
 };
 use crate::{LinkIndex, Lsn, StreamId};
 
@@ -323,6 +323,13 @@ verus! {
         config.read_fanout >= 1
     }
 
+    pub open spec fn spec_fork_ok(fork: Option<ForkBasis>) -> bool {
+        match fork {
+            None => true,
+            Some(basis) => basis.parent.0 != 0 && basis.at.0 >= 1,
+        }
+    }
+
     pub open spec fn spec_distinct(ensemble: Seq<(Member, Zone)>) -> bool {
         forall|i: int, j: int| 0 <= j < i < ensemble.len() ==>
             (#[trigger] ensemble[i]).0.keeper != (#[trigger] ensemble[j]).0.keeper
@@ -344,6 +351,7 @@ verus! {
             && spec_ensemble_ok(genesis.members@, genesis.params.n / 2)
             && genesis.base == spec_base(genesis)
             && spec_config_ok(genesis.config)
+            && spec_fork_ok(genesis.fork)
     }
 
     pub open spec fn spec_epoch_floor(genesis: Genesis) -> u64 {
@@ -366,6 +374,7 @@ verus! {
             && next.base == link.at
             && next.params == g.params
             && next.durability == g.durability
+            && next.fork == g.fork
             && spec_genesis_ok(next)
     }
 
@@ -492,6 +501,17 @@ pub fn config_ok(config: &StreamConfig) -> bool {
     config.read_fanout >= 1
 }
 
+/// The fork basis's shape (SPEC §5.7): absent, or a nonzero parent and a
+/// position naming a record. Keepers never read the parent; the basis is
+/// bound by the log id, which the forking caller computed.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_fork_ok(*fork)))]
+pub fn fork_ok(fork: &Option<ForkBasis>) -> bool {
+    match fork {
+        None => true,
+        Some(basis) => basis.parent.0 != 0 && basis.at.0 >= 1,
+    }
+}
+
 /// `base(g)`: the virtual position before the segment's first record.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_base(*genesis)))]
 pub fn base_of(genesis: &Genesis) -> Lsn {
@@ -502,7 +522,7 @@ pub fn base_of(genesis: &Genesis) -> Lsn {
 }
 
 /// `params_ok ∧ members.len() == n ∧ domain_ok(zones, n/2) ∧ distinct
-/// members ∧ base == prev.map_or(0, |p| p.base) ∧ config_ok`. Scope names
+/// members ∧ base == prev.map_or(0, |p| p.base) ∧ config_ok ∧ fork_ok`. Scope names
 /// are valid by construction of `CellId` and `PoolId`.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_genesis_ok(*genesis)))]
 pub fn genesis_ok(genesis: &Genesis) -> bool {
@@ -511,6 +531,7 @@ pub fn genesis_ok(genesis: &Genesis) -> bool {
         && ensemble_ok(&genesis.members, genesis.params.n / 2)
         && genesis.base.0 == base_of(genesis).0
         && config_ok(&genesis.config)
+        && fork_ok(&genesis.fork)
 }
 
 /// The voters of a segment: its members. An ensemble never changes inside
@@ -590,8 +611,8 @@ fn ensemble_ok(ensemble: &[(Member, Zone)], f: u8) -> bool {
 
 /// `extend_ok(g, self, link, next)` (annex 2 §2.2, VS0): `next.prev` binds
 /// this segment, the link's position and epoch, this segment's members and
-/// writer scope; `next` starts at the link's position, keeps `params` and
-/// durability, and is itself well formed. This is the part checkable from
+/// writer scope; `next` starts at the link's position, keeps `params`,
+/// durability and the fork basis, and is itself well formed. This is the part checkable from
 /// `g` alone; [`valid_next`] adds [`successor_keeps`] from the prefix (the
 /// config in force, and scopes and journal under a Custody tenure). Under
 /// a Writer tenure scopes and journal may change (a pool, cell or journal
@@ -630,6 +651,7 @@ pub fn extend_ok_in(
         && next.base == link.at
         && next.params == g.params
         && next.durability == g.durability
+        && next.fork == g.fork
         && genesis_ok(next)
 }
 
@@ -1026,6 +1048,7 @@ mod chain {
                     share: ShareKey(1),
                     read_fanout: 1,
                 },
+                fork: None,
             }
         }
 

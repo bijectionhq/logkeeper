@@ -797,6 +797,7 @@ pub(crate) mod machine_tests {
             reader_scope: scope(),
             durability: Durability::Quorum,
             config: StreamConfig::default(),
+            fork: None,
         }
     }
 

@@ -41,6 +41,7 @@ fn genesis_with(limits: Limits) -> Genesis {
             max_record_bytes: limits.max_record_bytes as u32,
             max_batch_bytes: limits.max_append_bytes as u32,
             durability: Durability::Quorum,
+            fork: None,
         },
     )
 }

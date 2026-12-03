@@ -69,6 +69,7 @@ fn genesis() -> Genesis {
         reader_scope: scope("r"),
         durability: Durability::Quorum,
         config: config(),
+        fork: None,
     }
 }
 

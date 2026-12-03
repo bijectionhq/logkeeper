@@ -124,6 +124,7 @@ pub fn successor_genesis(
         durability: tail.durability,
         // The holder rebinds it to the config in force at its `Extend`.
         config: tail.config.clone(),
+        fork: tail.fork,
     }
 }
 
@@ -149,6 +150,7 @@ fn placed(
         reader_scope,
         durability: tail.durability,
         config: tail.config.clone(),
+        fork: tail.fork,
     }
 }
 
@@ -173,6 +175,7 @@ fn first_segment(root: &Root, members: Ensemble, roster_at: Lsn) -> Option<Genes
         reader_scope: spec.reader_scope.clone(),
         durability: spec.durability,
         config: spec.config.clone(),
+        fork: spec.fork,
     })
 }
 
@@ -456,6 +459,11 @@ impl Keepers {
     // ---- create ---------------------------------------------------------
 
     async fn create_log(&self, root: Root) -> Result<StreamId> {
+        // SPEC §5.7: only the fork basis's shape is checked; keepers would
+        // refuse the segment genesis at `Join` (`genesis_ok`).
+        if !journal_contract::next::fork_well_formed(&root.spec().fork) {
+            return Err(JournalError::Unauthorized);
+        }
         let log = root.stream_id();
         let state = self.log(log);
         let mut fresh = false;
@@ -902,6 +910,7 @@ impl Keepers {
             released_to: view.released_to,
             writer_scope: tail.genesis.writer_scope.clone(),
             archived,
+            fork: tail.genesis.fork,
         })
     }
 

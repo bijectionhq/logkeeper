@@ -62,6 +62,7 @@ pub fn fixture_genesis(nonce: u128, limits: Limits) -> Genesis {
             max_record_bytes: u32::try_from(limits.max_record_bytes).unwrap_or(u32::MAX),
             max_batch_bytes: u32::try_from(limits.max_append_bytes).unwrap_or(u32::MAX),
             durability: Durability::Quorum,
+            fork: None,
         },
     )
 }

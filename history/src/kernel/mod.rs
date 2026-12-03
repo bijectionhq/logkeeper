@@ -6,6 +6,6 @@ pub mod types;
 
 pub use types::{
     ANCHOR_VOTERS, Ballot, Caller, CellId, DATA_VOTERS, Durability, Ensemble, Entry, ForgetFacts,
-    Genesis, IdentityId, JournalId, KeyDigest, Link, LinkKind, Maintenance, Member, NodeId, Params,
+    ForkBasis, Genesis, IdentityId, JournalId, KeyDigest, Link, LinkKind, Maintenance, Member, NodeId, Params,
     PoolId, Prev, Q_CELL_MS, Role, Scope, ShareKey, StreamConfig, Tenure, Zone,
 };

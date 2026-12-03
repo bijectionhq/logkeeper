@@ -423,6 +423,41 @@ pub(super) struct PrevBody<'a> {
     pub writer_scope: ScopeBody<'a>,
 }
 
+/// A fork basis as its fixed-width fields (SPEC §5.7): parent log id,
+/// parent position, parent top-page digest.
+#[derive(Clone, Copy)]
+pub(super) struct ForkBody {
+    pub parent: StreamId,
+    pub at: Lsn,
+    pub image: Digest,
+}
+
+/// u8 0, or 1 then parent u128, at u64, image 32 bytes: the same field as
+/// the root genesis (`journal_contract::put_fork`).
+fn put_optional_fork(out: &mut Vec<u8>, fork: Option<ForkBody>) {
+    match fork {
+        None => put_u8(out, 0),
+        Some(fork) => {
+            put_u8(out, 1);
+            put_u128(out, fork.parent.0);
+            put_u64(out, fork.at.0);
+            append(out, &fork.image);
+        }
+    }
+}
+
+fn take_optional_fork(input: &mut Body<'_>) -> Option<Option<ForkBody>> {
+    match input.u8()? {
+        0 => Some(None),
+        1 => Some(Some(ForkBody {
+            parent: StreamId(input.u128()?),
+            at: Lsn(input.u64()?),
+            image: input.array()?,
+        })),
+        _ => None,
+    }
+}
+
 /// A segment genesis (`docs/endgame/IMPLEMENTATION.md` §2.2).
 pub(super) struct GenesisBody<'a> {
     pub header: GenesisHeader,
@@ -434,6 +469,8 @@ pub(super) struct GenesisBody<'a> {
     pub durability: u8,
     /// The config in force at the segment's start.
     pub config: ConfigBody,
+    /// The log's fork basis, carried unchanged by every segment.
+    pub fork: Option<ForkBody>,
 }
 
 /// Writes the genesis body. Fails if `members` is not `n` long, a zone or
@@ -478,6 +515,7 @@ pub(super) fn put_genesis_body(out: &mut Vec<u8>, genesis: &GenesisBody<'_>) -> 
     }
     put_u8(out, genesis.durability);
     put_config(out, genesis.config);
+    put_optional_fork(out, genesis.fork);
     true
 }
 
@@ -514,6 +552,7 @@ pub(super) fn take_genesis_body<'a>(input: &mut Body<'a>) -> Option<GenesisBody<
         return None;
     }
     let config = take_config(input)?;
+    let fork = take_optional_fork(input)?;
     Some(GenesisBody {
         header,
         members,
@@ -522,6 +561,7 @@ pub(super) fn take_genesis_body<'a>(input: &mut Body<'a>) -> Option<GenesisBody<
         reader_scope,
         durability,
         config,
+        fork,
     })
 }
 
