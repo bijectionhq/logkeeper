@@ -246,6 +246,13 @@ lane plan are in git history before `fe21f682`.
 The current tag of each row replaces the one before it. No old version is
 read.
 
+Tombstones keep the live segment's `accepted`, `commit_seen` and
+`last_masking` (K4, K7: no reported scalar decreases across a drop). No
+format bump: a tombstone is never persisted as such. The WAL's `Dropped`
+event still carries only the segment, and replay rebuilds the tombstone
+from the live segment its earlier events rebuilt. `commit_seen` is
+volatile on restart for live segments and tombstones alike, as before.
+
 | Encoding | Where | Tag | Was |
 | --- | --- | --- | --- |
 | Record digest | `next::log::leaf_digest`, `journal_history::record_digest` | `"logkeeper/record/v1\0"`, then masking u8 (0 or 1), then bytes, under SHA-256 | `SHA-256(bytes)` |

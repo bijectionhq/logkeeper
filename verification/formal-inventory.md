@@ -40,10 +40,10 @@ the end.
 | K1 | An append is admitted iff the caller holds the writer key, ¬`fenced`, `at = accepted + 1`, the records chain onto the keeper's last, and the batch seal verifies | `admits_append`, `held_prefix` | **Unverified** | `rules::tests::k1_*`, `keeper::tests::appends_come_only_from_the_writer_and_stop_at_the_fence`, `law_tests` |
 | K2 | `fenced` is monotone; once fenced, no append is admitted and only repair changes `accepted` | `fenced_after`, `may_store`, `fence_wait` | **Unverified** | `rules::tests::k2_*`, `law_tests` |
 | K3 | A held position never changes bytes or masking bit | `held_prefix` (stores land above `accepted`); the byte comparison is Rust only | **Unverified** (Verus half), Tested | `law_tests` |
-| K4 | `last_masking` is the highest masking position ≤ `accepted`, or `masking_base`; monotone; survives trim | `masking_step` | **Unverified** | `rules::tests::k4_*`, `law_tests` |
+| K4 | `last_masking` is the highest masking position ≤ `accepted`, or `masking_base`; monotone, including across trim and drop | `masking_step` | **Unverified** | `rules::tests::k4_*`, `law_tests` |
 | K5 | Repair is accepted only as a chain-consistent continuation covered by a valid writer seal, never diverging from the keeper's prefix | `seal_covers`, `repair_keeps` | **Unverified** | `rules::tests::k5_*`, `keeper::tests::repair_*`, `law_tests` |
 | K6 | Trim removes only at or below the floor given; expiry applies only to an empty, never-appended segment; tombstones are permanent | `trim_floor`, `expires`; tombstones Rust only | **Unverified** (trim, expiry), Tested (tombstones) | `rules::tests::k6_*`, `keeper::tests::expiry_*`, `keeper::tests::a_dropped_segment_leaves_a_tombstone`, `law_tests` |
-| K7 | `commit_seen` is monotone | `commit_after` | **Unverified** | `rules::tests::k7_*`, `law_tests` |
+| K7 | `commit_seen` is monotone, including across a drop | `commit_after` | **Unverified** | `rules::tests::k7_*`, `law_tests` |
 | K8 | A keeper calls `forget_epoch(day)` only when some hint exists, every keeper whose hint is born by `day` has published its coverage manifest of `day` or is retired through it, and every `(S, p)` entry of the non-retired manifests is covered by some keeper's trim floor ≥ `p` or by a drop | `keeper_accounted`, `entry_covered`, `forget_admitted` (folded by `hints::forget_admitted`) | **Unverified** | `rules::tests::k8_*`, the forget tests of `hints` and `store` |
 | Q | The query combination is a pure function of the quorum (SPEC r4 §2.5): `fenced` = any; `target` = max `accepted`; `commit` = max(min `accepted`, max `commit_seen`); `last_masking` = max over records ≤ `target` | `summary_of`, `summary_join`, `answer` (used by `combine`) | **Unverified** | `rules::tests::q_combination_is_the_spec_table` |
 | W1 | The writer appends nothing before it observed its own head CAS succeed | `installs`, `writer_may_append` | **Unverified** | `rules::tests::w_*`, `tests::no_append_before_the_writers_own_cas` |
@@ -55,10 +55,11 @@ Notes on the statements as shipped:
   (`min(max(min accepted, max commit_seen), target)`); SPEC r4 §2.5 states it uncapped. The
   cap only lowers a value above `target`, which a fresh read would not use (it answers once
   `commit ≥ target`), so T2 is unaffected. The law states the shipped form.
-- **K4 and K7 on a tombstone.** A tombstone answers `last_masking = 0` and
-  `commit = accepted` (`keeper::tombstone`), so across a drop the reported values are not
-  monotone. Readers never answer from a fenced responder, so this does not reach T2; the laws
-  are stated over live segments.
+- **K4 and K7 across a drop.** A tombstone keeps the live segment's `accepted`,
+  `commit_seen` and `last_masking` (and reports `floor = accepted`), so no scalar a keeper
+  reports for a segment decreases when it is dropped, by `drop_segment` or by expiry. Verus
+  states K4 and K7 over the step rules; the carry-over into the tombstone is Rust-tested
+  (`law_tests`, `tests::a_tombstone_reports_no_scalar_below_its_live_segment`).
 - **K1 and the retry path.** A batch that overlaps held positions is compared there (K3) and
   only its suffix above `accepted` is admitted by K1; a batch wholly held is acknowledged
   without storing.

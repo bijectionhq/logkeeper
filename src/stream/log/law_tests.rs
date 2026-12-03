@@ -90,7 +90,18 @@ impl Written {
 
 /// One random run against one keeper. Returns how many steps changed
 /// `accepted`, so the caller can tell the runs exercised something.
-fn run(seed: u64) -> usize {
+/// The scalars a keeper reports for a segment.
+fn scalars(s: &SegState) -> [Lsn; 4] {
+    [s.accepted, s.commit, s.last_masking, s.floor]
+}
+
+#[derive(Default)]
+struct Drops {
+    expired: usize,
+    asked: usize,
+}
+
+fn run(seed: u64, drops: &mut Drops) -> usize {
     let mut g = Gen::new(seed);
     let base = 1 + g.below(5);
     let masking_base = g.below(base);
@@ -219,12 +230,12 @@ fn run(seed: u64) -> usize {
         log.extend(events);
         let after = keeper.state(id).unwrap();
 
-        // K6(c): a tombstone is permanent.
+        // K6(c): a tombstone is permanent, and reports what it kept.
         if dropped {
-            assert!(
-                after.fenced && after.accepted == before.accepted,
-                "tombstone moved"
-            );
+            assert!(after.fenced && scalars(&after) == scalars(&before), "tombstone moved");
+            if let SegReply::Fenced(answer) = &reply {
+                assert_eq!(scalars(answer), scalars(&before));
+            }
             if kind
                 == std::mem::discriminant(&SegRequest::Genesis {
                     genesis: g0.clone(),
@@ -239,7 +250,24 @@ fn run(seed: u64) -> usize {
             dropped = true;
             // K6(b): expiry only takes an empty segment; drop only a fenced one.
             assert!(before.accepted.0 == base - 1 || before.fenced);
+            if before.fenced {
+                drops.asked += 1;
+            } else {
+                drops.expired += 1;
+            }
+            // K4, K7 across the drop: the tombstone's query answer reports
+            // no scalar below the live segment's.
             assert_eq!(after.accepted, before.accepted);
+            let answer = keeper
+                .step(&caller(2), now, SegRequest::Query { segment: id })
+                .0;
+            let SegReply::Fenced(answer) = answer else {
+                panic!("a tombstone answers Fenced, got {answer:?}");
+            };
+            assert_eq!(answer, after);
+            for (b, a) in scalars(&before).iter().zip(scalars(&after)) {
+                assert!(a >= *b, "dropping lowered {before:?} to {after:?}");
+            }
             before = after;
             continue;
         }
@@ -319,6 +347,13 @@ fn run(seed: u64) -> usize {
 
 #[test]
 fn keeper_laws_hold_over_random_runs() {
-    let moved: usize = (0..300).map(run).sum();
+    let mut drops = Drops::default();
+    let moved: usize = (0..300).map(|seed| run(seed, &mut drops)).sum();
     assert!(moved > 600, "the runs stored too little: {moved}");
+    assert!(
+        drops.expired > 5 && drops.asked > 5,
+        "too few drops: {} by expiry, {} asked",
+        drops.expired,
+        drops.asked
+    );
 }

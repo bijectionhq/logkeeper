@@ -88,7 +88,8 @@ pub open spec fn highest_masking(last: u64, accepted: u64, bits: Seq<bool>) -> i
 /// K4: laying records one by one through `masking_step` leaves
 /// `last_masking` at the highest masking position at or below the new
 /// `accepted`, or at the base; it never decreases. (Trim never calls
-/// `masking_step`, so trimming keeps it.)
+/// `masking_step`, so trimming keeps it; a tombstone keeps it too, which
+/// the Rust tests check.)
 fn k4_last_masking_is_the_highest_masking_position(last: u64, accepted: u64, bits: &[bool])
     -> (out: u64)
     requires

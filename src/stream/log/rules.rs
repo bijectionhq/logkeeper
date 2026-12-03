@@ -117,7 +117,7 @@ pub fn fence_wait(writer: bool, fenced: bool, silent_ms: u64, quiet_ms: u64) -> 
 
 /// K4: `last_masking` after laying one record at `accepted + 1`: that
 /// position if the record masks, else unchanged. Monotone; trim never
-/// calls it, so trimming never lowers it.
+/// calls it, so trimming never lowers it, and a tombstone keeps it.
 #[cfg_attr(verus_keep_ghost, verus_spec(after =>
     requires
         last <= accepted,
@@ -221,7 +221,8 @@ pub fn expires(
 
 // ---- K7: commit ----------------------------------------------------------
 
-/// K7: `commit_seen` after a verified seal offering `offered`: monotone.
+/// K7: `commit_seen` after a verified seal offering `offered`: monotone
+/// (and a tombstone keeps it).
 #[cfg_attr(verus_keep_ghost, verus_spec(after => ensures
     after >= seen,
     after >= offered,

@@ -465,10 +465,14 @@ enum Slot {
     /// `covers`: it held records when dropped, so the drop was asked for
     /// (keeper expiry drops only segments that never held one) and stands
     /// as a coverage fact for every position (SPEC r4 §2.9).
+    /// `commit` and `last_masking` are the live segment's when dropped, so
+    /// no scalar a keeper reports ever decreases across a drop (K4, K7).
     Tombstone {
         accepted: Lsn,
         chain: Option<Digest32>,
         covers: bool,
+        commit: Lsn,
+        last_masking: Lsn,
     },
 }
 
@@ -501,12 +505,12 @@ pub const DEFAULT_EXPIRY_MS: u64 = 6 * 60 * 60 * 1000;
 /// The least expiry allowed, in multiples of `q`: expiry must be ≫ `q`.
 pub const MIN_EXPIRY_QUIETS: u64 = 60;
 
-fn tombstone(accepted: Lsn) -> SegState {
+fn tombstone(accepted: Lsn, commit: Lsn, last_masking: Lsn) -> SegState {
     SegState {
         fenced: true,
         accepted,
-        commit: accepted,
-        last_masking: Lsn(0),
+        commit,
+        last_masking,
         floor: accepted,
         tip: None,
         signed: None,
@@ -723,12 +727,15 @@ impl Segments {
             {
                 let accepted = live.accepted;
                 let chain = live.chain_at(accepted);
+                let (commit, last_masking) = (live.commit, live.last_masking);
                 self.slots.insert(
                     id,
                     Slot::Tombstone {
                         accepted,
                         chain,
                         covers: false,
+                        commit,
+                        last_masking,
                     },
                 );
                 events.push(Event::Dropped { segment: id });
@@ -757,7 +764,12 @@ impl Segments {
     pub fn state(&self, segment: SegmentId) -> Option<SegState> {
         match self.slots.get(&segment)? {
             Slot::Live(live) => Some(live.state()),
-            Slot::Tombstone { accepted, .. } => Some(tombstone(*accepted)),
+            Slot::Tombstone {
+                accepted,
+                commit,
+                last_masking,
+                ..
+            } => Some(tombstone(*accepted, *commit, *last_masking)),
         }
     }
 
@@ -845,27 +857,36 @@ impl Segments {
                 }
             }
             Event::Dropped { segment } => {
-                let (accepted, chain, covers) = match self.slots.get(&segment) {
-                    Some(Slot::Live(live)) => (
-                        live.accepted,
-                        live.chain_at(live.accepted),
-                        live.accepted > live.genesis.floor(),
-                    ),
+                let tombstone = match self.slots.get(&segment) {
+                    Some(Slot::Live(live)) => Slot::Tombstone {
+                        accepted: live.accepted,
+                        chain: live.chain_at(live.accepted),
+                        covers: live.accepted > live.genesis.floor(),
+                        commit: live.commit,
+                        last_masking: live.last_masking,
+                    },
                     Some(Slot::Tombstone {
                         accepted,
                         chain,
                         covers,
-                    }) => (*accepted, *chain, *covers),
-                    None => (Lsn(0), None, false),
-                };
-                self.slots.insert(
-                    segment,
-                    Slot::Tombstone {
-                        accepted,
-                        chain,
-                        covers,
+                        commit,
+                        last_masking,
+                    }) => Slot::Tombstone {
+                        accepted: *accepted,
+                        chain: *chain,
+                        covers: *covers,
+                        commit: *commit,
+                        last_masking: *last_masking,
                     },
-                );
+                    None => Slot::Tombstone {
+                        accepted: Lsn(0),
+                        chain: None,
+                        covers: false,
+                        commit: Lsn(0),
+                        last_masking: Lsn(0),
+                    },
+                };
+                self.slots.insert(segment, tombstone);
             }
         }
     }
@@ -915,22 +936,27 @@ impl Segments {
         let live = match self.slots.get_mut(&id) {
             None => return refused(SegRefusal::NotFound),
             Some(Slot::Tombstone {
-                accepted, chain, ..
+                accepted,
+                chain,
+                commit,
+                last_masking,
+                ..
             }) => {
-                let (accepted, chain) = (*accepted, *chain);
+                let chain = *chain;
+                let state = tombstone(*accepted, *commit, *last_masking);
                 return match request {
                     SegRequest::Fence { .. } => (
                         Self::fenced(
                             self.fence_key.as_deref(),
                             self.keeper,
                             id,
-                            tombstone(accepted),
+                            state,
                             chain,
                         ),
                         Vec::new(),
                     ),
                     SegRequest::Query { .. } | SegRequest::Drop { .. } => {
-                        (SegReply::Fenced(tombstone(accepted)), Vec::new())
+                        (SegReply::Fenced(state), Vec::new())
                     }
                     SegRequest::Append { .. } | SegRequest::Beacon { .. } => {
                         refused(SegRefusal::Expired)
@@ -1199,6 +1225,8 @@ impl Segments {
                         accepted: state.accepted,
                         chain,
                         covers,
+                        commit: state.commit,
+                        last_masking: state.last_masking,
                     },
                 );
                 (

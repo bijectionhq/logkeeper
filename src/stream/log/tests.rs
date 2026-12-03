@@ -1373,3 +1373,86 @@ async fn no_append_before_the_writers_own_cas() {
         Ok(Lsn(1))
     );
 }
+
+/// K4, K7 across a drop: a tombstone keeps the live segment's `accepted`,
+/// `commit_seen` and `last_masking`, so no scalar a keeper reports for a
+/// segment decreases when it is dropped, by `drop_segment` or by expiry.
+#[tokio::test(start_paused = true)]
+async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
+    use super::keeper::SegState;
+    let scalars = |s: &SegState| [s.accepted, s.commit, s.last_masking, s.floor];
+    let no_decrease = |before: &SegState, after: &SegState| {
+        assert!(after.fenced);
+        for (b, a) in scalars(before).iter().zip(scalars(after)) {
+            assert!(a >= *b, "{before:?} -> {after:?}");
+        }
+    };
+    let world = World::with_expiry(Q, EXPIRY);
+    let port = world.keepers.port(key(1), NodeId(1), cell(), pool());
+    let query = |segment| SegRequest::Query { segment };
+
+    // drop_segment.
+    let db = world.db(48);
+    let writer = world.log(1);
+    let first = wake(&writer, &db, 1).await;
+    let s1 = hot(&first);
+    let masking = Record::masking(Bytes::from_static(b"m"));
+    writer
+        .append(&s1, Lsn(1), vec![rec(b"a"), masking, rec(b"b")])
+        .await
+        .unwrap();
+    // Piggybacks commit 3.
+    writer.append(&s1, Lsn(4), vec![rec(b"c")]).await.unwrap();
+    let second = writer
+        .seal(&db, first.version, Next::Hot { writer: key(1) })
+        .await
+        .unwrap();
+    let s2 = hot(&second);
+    writer.append(&s2, Lsn(5), vec![rec(b"d")]).await.unwrap();
+    let chain = members(&s2)
+        .into_iter()
+        .find_map(|k| world.keepers.state(k, s2.id)?.tip)
+        .unwrap()
+        .chain;
+    writer
+        .seal(
+            &db,
+            second.version,
+            Next::Cold {
+                root: Bytes::from_static(b"r5"),
+                through: Lsn(5),
+                chain,
+                last_masking: Lsn(2),
+            },
+        )
+        .await
+        .unwrap();
+    let before: Vec<_> = members(&s1)
+        .into_iter()
+        .map(|k| (k, world.keepers.state(k, s1.id).unwrap()))
+        .collect();
+    assert!(before.iter().any(|(_, s)| s.last_masking == Lsn(2) && s.commit >= Lsn(3)));
+    writer.drop_segment(&s1).await.unwrap();
+    for (keeper, live) in &before {
+        let Ok(SegReply::Fenced(tomb)) = port.call(*keeper, query(s1.id)).await else {
+            panic!("expected a tombstone");
+        };
+        assert_eq!(tomb.accepted, live.accepted);
+        no_decrease(live, &tomb);
+    }
+
+    // Expiry.
+    let db = world.db(49);
+    let segment = hot(&wake(&writer, &db, 1).await);
+    let before: Vec<_> = members(&segment)
+        .into_iter()
+        .map(|k| (k, world.keepers.state(k, segment.id).unwrap()))
+        .collect();
+    tokio::time::sleep(EXPIRY + Q).await;
+    for (keeper, live) in &before {
+        let Ok(SegReply::Fenced(tomb)) = port.call(*keeper, query(segment.id)).await else {
+            panic!("expected a tombstone");
+        };
+        no_decrease(live, &tomb);
+    }
+}

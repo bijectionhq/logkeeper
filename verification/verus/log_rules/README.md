@@ -22,10 +22,10 @@ decisions, not the cryptography.
 | K1 append admitted iff writer, ¬fenced, `at = accepted + 1`, chain extends, seal valid | `admits_append`, `held_prefix` | `k1_admitted_append_meets_every_condition` | `rules::tests::k1_*`, `law_tests` |
 | K2 `fenced` monotone; once fenced no append, only repair moves `accepted` | `fenced_after`, `may_store`, `fence_wait` | `k2_fence_is_permanent_and_stops_appends`, `k2_outsiders_wait_for_silence` | `rules::tests::k2_*`, `law_tests` |
 | K3 a held position never changes bytes or masking bit | `held_prefix` (stores land above `accepted`) | `k3_stores_land_above_accepted` | `law_tests` (bytes and bit, by reads), `keeper::tests::appends_come_only_from_the_writer_and_stop_at_the_fence` |
-| K4 `last_masking` is the highest masking position ≤ `accepted`, or `masking_base`; monotone; survives trim | `masking_step` | `k4_last_masking_is_the_highest_masking_position` | `rules::tests::k4_*`, `law_tests` |
+| K4 `last_masking` is the highest masking position ≤ `accepted`, or `masking_base`; monotone, across trim and drop | `masking_step` | `k4_last_masking_is_the_highest_masking_position` | `rules::tests::k4_*`, `law_tests` |
 | K5 repair only as a sealed, chain-consistent continuation of the keeper's prefix | `seal_covers`, `repair_keeps` | `k5_repair_is_a_sealed_continuation`, `k5_cover_needs_chain_and_seal` | `rules::tests::k5_*`, `keeper::tests::repair_*`, `law_tests` |
 | K6 trim only at or below `through`; expiry only of an empty, never-appended segment; tombstones permanent | `trim_floor`, `expires` | `k6_trim_stays_at_or_below_through`, `k6_expiry_needs_an_empty_segment` | `rules::tests::k6_*`, `keeper::tests::expiry_*`, `keeper::tests::a_dropped_segment_leaves_a_tombstone`, `law_tests` |
-| K7 `commit_seen` monotone | `commit_after` | `k7_commit_seen_is_monotone` | `rules::tests::k7_*`, `law_tests` |
+| K7 `commit_seen` monotone, across a drop | `commit_after` | `k7_commit_seen_is_monotone` | `rules::tests::k7_*`, `law_tests` |
 | K8 `forget_epoch(day)` only when some hint exists, every keeper born by `day` published its manifest of `day` or is retired through it, and every manifest entry is dropped or trimmed through its held position | `keeper_accounted`, `entry_covered`, `forget_admitted` (through which `hints::forget_admitted` decides) | `k8_forget_needs_full_coverage` | `rules::tests::k8_*`, the `hints` and `store` forget tests |
 | Q query combination (SPEC r4 §2.5) | `summary_of`, `summary_join`, `answer` | `q_two`, `q_three` | `rules::tests::q_*` |
 | W no append before the writer's own CAS; self-seal on `Fenced`, `NotFound`, `Expired` | `installs`, `writer_may_append`, `break_on`, `needs_reseal` | `w_no_append_before_own_cas`, `w_self_seal_on_fenced_not_found_or_expired` | `rules::tests::w_*`, `tests::no_append_before_the_writers_own_cas`, `tests::partial_fence_liveness_*`, `tests::an_expired_empty_segment_makes_the_writer_self_seal` |
@@ -36,6 +36,10 @@ What Verus does not see, and Rust tests cover instead:
   (bytes and masking bit) with the offered ones; Verus sees only that
   stores start above `accepted`. `law_tests` re-reads every held position
   after every step of 300 random runs.
+- **K4 and K7 across a drop.** A tombstone keeps `accepted`,
+  `commit_seen` and `last_masking`; `law_tests` and
+  `tests::a_tombstone_reports_no_scalar_below_its_live_segment` check no
+  reported scalar decreases across a drop by expiry or `drop_segment`.
 - **K6(c), tombstones.** `Slot::Tombstone` is only ever replaced by
   another tombstone, and `Created` replays with `or_insert`; checked by
   `law_tests` and the keeper tests, not stated in Verus.

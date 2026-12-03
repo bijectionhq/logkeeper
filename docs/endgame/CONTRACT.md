@@ -146,7 +146,7 @@ is no compatibility path.
   successor adopts them (`adopt(…, end, chain, sealed, last_masking)`).
 - **Keeper expiry.** A segment with zero records and no append since
   genesis for the expiry period (default 6 h, at least 60 × `q`) is dropped
-  by its keepers to a tombstone `{fenced, accepted: base − 1}`.
+  by its keepers to a tombstone `{fenced, accepted: base − 1, commit_seen, last_masking}`.
   - An append or beacon to it fails with `LogError::Expired`, and
     `needs_reseal` turns true. The writer self-seals.
   - No data is at risk: `E = base − 1`.
