@@ -68,6 +68,16 @@ impl Seg {
         self.genesis.id()
     }
 
+    /// The same segment holding its first `n` records (the writer's view
+    /// earlier on).
+    fn clone_seg_to(&self, n: usize) -> Seg {
+        Seg {
+            genesis: self.genesis.clone(),
+            signer: Signer::from_seed(&[self.genesis.writer[0]; 32]),
+            records: self.records[..n].to_vec(),
+        }
+    }
+
     fn clone_genesis(&self) -> SegmentGenesis {
         self.genesis.clone()
     }
@@ -88,8 +98,14 @@ impl Seg {
     }
 
     fn seal_with(&self, signer: &Signer, last: u64) -> BatchSeal {
+        self.seal_committing(signer, last, last)
+    }
+
+    /// The writer's seal of the batch ending at `last`, signed when its
+    /// commit index was `commit`.
+    fn seal_committing(&self, signer: &Signer, last: u64, commit: u64) -> BatchSeal {
         let chain = self.chain(last);
-        let commit = Lsn(last);
+        let commit = Lsn(commit);
         BatchSeal {
             last: Lsn(last),
             chain,
@@ -157,6 +173,7 @@ impl Seg {
             seal: self.seal(sealed),
             walk,
             anchor,
+            fence: None,
         }
     }
 
@@ -487,4 +504,38 @@ fn a_link_whose_end_is_not_its_fence_certificates_is_refused() {
     proof.steps.clear();
     assert!(proof.verify(&db(), &cold(4, s2.chain(4))).is_ok());
     assert_eq!(proof.verify(&db(), &low), Err(ProofError::Fence));
+}
+
+#[test]
+fn a_proof_of_an_uncommitted_position_is_refused_even_in_the_head_segment() {
+    let mut s = Seg::new(1, 1, root_pred(0, EMPTY_CHAIN));
+    s.records = vec![rec(b"a"), rec(b"b"), rec(b"c")];
+    let head = Head::hot(s.genesis.clone());
+    // The writer signed [1, 3] while its commit index was 1: positions 2
+    // and 3 may have reached only a minority.
+    let mut proof = s.proof(2, 3, vec![], Anchor::Segment);
+    proof.seal = s.seal_committing(&s.signer, 3, 1);
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::Uncommitted));
+    let mut first = s.proof(1, 3, vec![], Anchor::Segment);
+    first.seal = proof.seal;
+    assert!(first.verify(&db(), &head).is_ok(), "1 ≤ commit");
+    // A later seal (a beacon) whose commit covers 2.
+    proof.seal = s.seal_committing(&s.signer, 3, 2);
+    assert!(proof.verify(&db(), &head).is_ok());
+    // Once S is fenced, a quorum certificate whose E reaches p shows it
+    // committed, even under the old seal.
+    proof.seal = s.seal_committing(&s.signer, 3, 1);
+    proof.fence = Some(s.fence());
+    assert!(proof.verify(&db(), &head).is_ok());
+    let bytes = proof.bytes();
+    assert_eq!(InclusionProof::decode(&bytes), Ok(proof.clone()));
+    // A certificate below p, or short of a quorum, does not.
+    let mut short = s.fence();
+    short.replies.truncate(1);
+    proof.fence = Some(short);
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::Uncommitted));
+    let mut low = s.clone_seg_to(1);
+    low.records.truncate(1);
+    proof.fence = Some(low.fence());
+    assert_eq!(proof.verify(&db(), &head), Err(ProofError::Uncommitted));
 }

@@ -20,7 +20,10 @@
 //!   and the seal verifies under `S`'s genesis `segment_key` (the key the
 //!   writer `genesis.writer` made for `S`); and
 //! - (b) either [`Anchor::Segment`]: the walk from the head reaches `S`, and
-//!   `p ≤ E(S)` when `S` is not the head's own segment; or [`Anchor::Root`]:
+//!   `p` is committed: `p ≤ E(S)` when `S` is not the head's own segment;
+//!   when it is, `p ≤ seal.commit` (the writer's commit index when it
+//!   signed), or `p ≤ E(S)` by a quorum fence certificate of `S` the proof
+//!   carries once `S` is fenced; or [`Anchor::Root`]:
 //!   the walk from the head reaches a root (the head's own `Cold`/`End`
 //!   root, or a `Predecessor::Root` on the walk), `p ≤ through`, and the
 //!   chain from `p` reaches the root's chain at `through`. A root the head
@@ -41,7 +44,7 @@ use sha2::{Digest as _, Sha256};
 use crate::verify_signature;
 
 /// The tag of [`InclusionProof::bytes`].
-pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v1\0";
+pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v2\0";
 
 /// Most chain steps or walk entries one proof may carry.
 pub const MAX_PROOF_ITEMS: usize = 1 << 20;
@@ -77,7 +80,7 @@ pub enum Anchor {
     Root,
 }
 
-/// A record's inclusion proof (format `logkeeper/proof/v1`).
+/// A record's inclusion proof (format `logkeeper/proof/v2`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InclusionProof {
@@ -99,6 +102,10 @@ pub struct InclusionProof {
     /// head's own segment or root.
     pub walk: Vec<SegmentGenesis>,
     pub anchor: Anchor,
+    /// A quorum fence certificate of `S`, for a record of the head's own
+    /// segment above `seal.commit` once `S` is fenced: `p ≤ E(S)`, its max
+    /// `accepted`. `None` otherwise.
+    pub fence: Option<FenceCertificate>,
 }
 
 /// Why a proof was refused.
@@ -119,6 +126,10 @@ pub enum ProofError {
     Unreachable,
     /// The record is past its segment's recorded end `E`.
     BeyondEnd,
+    /// The record of the head's own segment is not shown committed: above
+    /// the seal's `commit`, and no quorum fence certificate of the segment
+    /// reaches it.
+    Uncommitted,
     /// A recorded end's fence certificate does not hold: a forged or
     /// outside keeper signature, fewer than a quorum, or an `E` or chain
     /// other than the certificate's.
@@ -137,6 +148,7 @@ impl std::fmt::Display for ProofError {
             Self::Chain => "the chain does not reach the anchor's digest",
             Self::Unreachable => "the segment is not reachable from the head",
             Self::BeyondEnd => "the record is past its segment's recorded end",
+            Self::Uncommitted => "the record is not shown committed",
             Self::Fence => "a recorded end's fence certificate does not hold",
             Self::NoAnchor => "the head has no anchor for this proof",
         })
@@ -197,6 +209,20 @@ impl InclusionProof {
             && self.position > end
         {
             return Err(ProofError::BeyondEnd);
+        }
+        // The head's own segment: only committed positions. The writer's
+        // signed commit index covers `p`, or a quorum fenced `S` at or
+        // above it (the recovered end `E` holds every acknowledged append).
+        if end.is_none() && root.is_none() && self.position > self.seal.commit {
+            let fenced = self.fence.as_ref().is_some_and(|fence| {
+                matches!(
+                    fence.check(&SegmentRef::new(self.segment.clone())),
+                    Ok((e, _, true)) if self.position <= e
+                )
+            });
+            if !fenced {
+                return Err(ProofError::Uncommitted);
+            }
         }
         // The chain from the record, through the seal, to the root.
         let mut chain = step(&self.before, &leaf_digest(&self.record));
@@ -382,7 +408,8 @@ impl InclusionProof {
     /// genesis u32 length and bytes, before 32 bytes, the seal (112 bytes),
     /// steps (u32 count; each u8 0 and a leaf digest 32 bytes, or u8 1 and
     /// a genesis u32 length and bytes), walk (u32 count; each a genesis u32
-    /// length and bytes), anchor u8 (0 Segment, 1 Root).
+    /// length and bytes), anchor u8 (0 Segment, 1 Root), fence u8 0, or 1
+    /// and a fence certificate.
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = PROOF_TAG.to_vec();
         out.extend_from_slice(&self.position.0.to_be_bytes());
@@ -412,6 +439,13 @@ impl InclusionProof {
             Anchor::Segment => 0,
             Anchor::Root => 1,
         });
+        match &self.fence {
+            None => out.push(0),
+            Some(fence) => {
+                out.push(1);
+                fence.put(&mut out);
+            }
+        }
         out
     }
 
@@ -455,6 +489,15 @@ impl InclusionProof {
             1 => Anchor::Root,
             _ => return None,
         };
+        let fence = match input.u8()? {
+            0 => None,
+            1 => {
+                let (fence, rest) = FenceCertificate::decode_prefix(input.0)?;
+                input.0 = rest;
+                Some(fence)
+            }
+            _ => return None,
+        };
         Some(Self {
             position,
             record,
@@ -464,6 +507,7 @@ impl InclusionProof {
             seal,
             walk,
             anchor,
+            fence,
         })
     }
 }

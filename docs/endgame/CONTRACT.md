@@ -276,19 +276,25 @@ certificate against the older genesis (`ProofError::Fence`).
   `S`'s genesis `segment_key` (the key `genesis.writer` made for `S`);
   and
 - (b) either
-  - `Anchor::Segment`: the walk from the head reaches `S`, and `p ≤ E(S)`
-    when `S` is not the head's own segment; or
+  - `Anchor::Segment`: the walk from the head reaches `S`, and `p` is
+    committed. When `S` is not the head's own segment, `p ≤ E(S)`. When it
+    is, `p ≤ seal.commit`: the batch seal signs `(segment, last, chain,
+    commit)` with `commit` the writer's commit index at signing time, so a
+    later batch's seal or a beacon's covers earlier positions. Once `S` is
+    fenced, the proof may instead carry a quorum fence certificate of `S`
+    with `p ≤ E(S)`, its max `accepted`. Otherwise `Uncommitted`, even
+    while `S` is the head's segment; or
   - `Anchor::Root`: the walk reaches a root (the head's own `Cold`/`End`
     root, or a `Predecessor::Root` on the walk), `p ≤ through`, and the
     chain from `p` reaches the root's `chain` at `through`. Only a root the
     head reaches counts: a root no head names (a losing parker's, or one
     abandoned before its CAS) vouches for nothing.
 
-**Format** (`logkeeper/proof/v1`, big-endian):
+**Format** (`logkeeper/proof/v2`, big-endian):
 
 | Field | Bytes |
 | --- | --- |
-| tag | `"logkeeper/proof/v1\0"` |
+| tag | `"logkeeper/proof/v2\0"` |
 | `position` | u64 |
 | `record` | masking u8, then u32 length and bytes |
 | `segment` | `S`'s genesis, u32 length and canonical bytes |
@@ -297,6 +303,7 @@ certificate against the older genesis (`ProofError::Fence`).
 | `steps` | u32 count; each u8 0 and a 32-byte leaf digest, or u8 1 and a genesis (u32 length and bytes): the next segment, whose predecessor ends at the current position with the current chain |
 | `walk` | u32 count; each a genesis (u32 length and bytes): the geneses below the head's, newest first |
 | `anchor` | u8: 0 `Segment`, 1 `Root` |
+| `fence` | u8 0, or 1 and a fence certificate of `S` (u8 count; keeper u128, accepted u64, chain 32, signature 64 each) |
 
 Leaf digests are the masking-bound record digests (§2), so a flipped
 masking bit breaks the chain. A root-anchored proof of a record in an
@@ -306,7 +313,9 @@ with the distance from `p` to `through`.
 **Errors** (`ProofError`): `Encoding`, `Genesis` (another database, or
 malformed), `Seal` (a forged seal, or another writer's), `Chain` (the steps
 reach neither the seal's nor the root's chain), `Unreachable` (the head's
-walk does not reach `S`), `BeyondEnd` (`p > E(S)`), `Fence`, `NoAnchor`.
+walk does not reach `S`), `BeyondEnd` (`p > E(S)`), `Uncommitted` (the
+head's own segment, `p` above `seal.commit` and no quorum certificate
+reaching it), `Fence`, `NoAnchor`.
 
 ## 9. Known gaps
 
@@ -330,7 +339,7 @@ walk does not reach `S`), `BeyondEnd` (`p > E(S)`), `Fence`, `NoAnchor`.
   a catalog-only fold) moves `through` with no fence. Its `chain` is the
   caller's statement, and `sealed` is `None`. Proofs anchored on such a
   root trust RTDB's chain.
-- **Proofs of the hot segment's tail.** A record a writer sealed but that
-  reached only a minority verifies under `Anchor::Segment` while its
-  segment is the head's. After a failover records `E < p`, it no longer
-  verifies. A verifier that needs permanence waits for `p ≤ seal.commit`.
+- **Proofs of the hot segment's tail** are closed: a proof of the head's
+  own segment needs `p ≤ seal.commit` or a quorum fence certificate
+  reaching `p` (§8), so a record that reached only a minority never
+  verifies.

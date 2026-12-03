@@ -611,6 +611,14 @@ impl FenceCertificate {
         }
     }
 
+    /// Decodes one certificate from the front of `bytes` ([`Self::put`]'s
+    /// bytes) and returns it with the rest.
+    pub fn decode_prefix(bytes: &[u8]) -> Option<(Self, &[u8])> {
+        let mut input = Cursor(bytes);
+        let certificate = Self::read(&mut input)?;
+        Some((certificate, input.0))
+    }
+
     pub(crate) fn read(input: &mut Cursor<'_>) -> Option<Self> {
         let count = usize::from(input.u8()?);
         let replies = (0..count)
