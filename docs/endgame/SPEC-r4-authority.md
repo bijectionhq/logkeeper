@@ -367,6 +367,8 @@ Two of a segment's three keepers lost before a flush is a **declared loss (settl
 
 A new `DbId` keeps positions unambiguous: `D′` starts at `r + 1`, and nothing of `D` above `r` is ever read again.
 
+**The documented RPO.** Under the evidence premise (step 1), a declared loss loses the acknowledged writes above the newest root `R`: everything in `(r .. E]` that only the lost quorum held. Worse, the old writer may still be running against the lost members' twins it cannot tell apart, and may even acknowledge a write after the declaration; that write is lost too, because `D` is ended and nothing of it above `r` is read again. That is the RPO of a declared loss, by design; it is bounded by `U` and the flush cadence, and it is why the declaration is operator-only.
+
 **`D′` is a fork of `D`, and erasure follows the loss (review, 2026-12-03):**
 - An erasure in `D′` reaches `D`'s objects through the shared keyrings (IDEAL §6.2 step 4).
 - **Erasure scope follows `End{successor, lost}` links.** `D`'s descendants count as `D′`'s descendants for erasure, whether the erase is family-wide or not. A fork of `D` taken before the loss is therefore still in scope of an erase issued on `D′`.

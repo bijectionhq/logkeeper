@@ -373,8 +373,16 @@ certificate against the older genesis (`ProofError::Fence`).
 
 Leaf digests are the masking-bound record digests (§2), so a flipped
 masking bit breaks the chain. A root-anchored proof of a record in an
-older segment crosses segments by `Step::Genesis` hops. Its size grows
-with the distance from `p` to `through`.
+older segment crosses segments by `Step::Genesis` hops.
+
+**Proof size.** A root-anchored proof is linear in the distance from `p`
+to the root's `through`: one 32-byte leaf per position, plus a genesis per
+segment crossed, plus whatever the root's basis carries (a re-root's
+folded leaves, each fence reply's certificate chain). A proof of an old
+record under a much newer root can be large. The fix is a Merkle mountain
+range over the leaves, committed in roots, so a proof is logarithmic in
+that distance; it changes the root and proof formats (an L8 format bump)
+and is not done.
 
 **Errors** (`ProofError`): `Encoding`, `Genesis` (another database, or
 malformed), `Seal` (a forged seal, or another writer's), `Chain` (the steps
