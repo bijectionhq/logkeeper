@@ -6,10 +6,17 @@
 //! `Extend{next}`. Authorization comes from the transport's `Caller`
 //! (OD-SP1): a Writer promise needs a node inside `writer_scope` whose key
 //! is the ballot identity; writer requests are admitted only from that key.
+//!
+//! Claims have one kind of admission (OD-SP5, CONTRACT §10): a keeper
+//! promises iff the fence holds, the caller's scope admits the tenure
+//! (Writer: a node in `writer_scope`; Custody: a steward of the genesis
+//! cell, OD-SP11), and the current tenure either committed a `Release`
+//! addressed to the caller or to nobody, or has been quiet for the
+//! genesis's `q_W` at this keeper. `Guard` and `expect` do not exist.
 
 use journal_history::kernel::{
-    Ballot, Caller, Entry, ForgetFacts, Genesis, Guard, IdentityId, Link, LinkKind, Member, Role,
-    Scope, Tenure, Zone,
+    Ballot, Caller, Entry, ForgetFacts, Genesis, IdentityId, Link, LinkKind, Member, NodeId, Role,
+    Scope, StreamConfig, Tenure, Zone,
 };
 use journal_history::{KeeperId, LinkIndex, Lsn, StreamId};
 
@@ -43,6 +50,14 @@ pub struct Ctx {
     /// Keeper-wide, monotone. `Join` of an absent segment with
     /// `genesis.roster_at < create_floor` answers `Expired`.
     pub create_floor: Lsn,
+    /// `Q_cell`, the keeper's configured floor for every genesis's `q_W`
+    /// (SPEC P1, `Q_cell ≥ Λ/(1−ρ)` is a deploy gate). `Join` of an absent
+    /// segment whose `params.quiet_ms` is below it answers `QuietFloor`.
+    pub q_cell_ms: u64,
+    /// The keeper's reconciler asked this segment to move away (`Shed`),
+    /// and the mark has not expired. Reported by `Observe` so the live
+    /// writer's placement watch sees `Due::Overloaded` and extends itself.
+    pub overloaded: bool,
 }
 
 impl Ctx {
@@ -88,11 +103,11 @@ pub enum KRequest<P> {
     Join {
         genesis: Genesis,
     },
-    /// Admitted per `Genesis::admits_claim`, and needs
-    /// `b.epoch >= genesis.epoch_floor()`.
+    /// The one claim (OD-SP5). Admitted per `claim_admits`, needs
+    /// `b.epoch >= genesis.epoch_floor()` and the fence, and either a
+    /// release of the current tenure for this caller or `q_W` of quiet.
     Promise {
         b: Ballot,
-        guard: Guard,
     },
     Accept {
         b: Ballot,
@@ -144,6 +159,15 @@ pub enum KReply<P> {
         ended: bool,
         retained_bytes: u64,
         idle_ms: u64,
+        /// The node that claimed `promised` (`promised.node`, the claimer's
+        /// certificate node id). A redirect hint; it decides nothing.
+        holder_node: Option<NodeId>,
+        /// The tenure `promised` has a `Release` in this keeper's log.
+        released: bool,
+        /// That release's addressee, if it named one.
+        released_to: Option<NodeId>,
+        /// This keeper asks the segment's writer to move it (`Ctx::overloaded`).
+        overloaded: bool,
         /// Accepted links after `after_link`, in log order. `Extend` links
         /// carry the successor genesis (`named_segments`).
         links: Vec<Link>,
@@ -153,8 +177,11 @@ pub enum KReply<P> {
     Fenced {
         promised: Option<Ballot>,
     },
+    /// The current tenure is neither released for the caller nor quiet
+    /// for `quiet_ms` (the genesis `q_W`). `holder_node` names its claimer.
     Active {
         quiet_ms: u64,
+        holder_node: Option<NodeId>,
     },
     Unauthorized,
     NotMember,
@@ -170,6 +197,11 @@ pub enum KReply<P> {
         size: Lsn,
     },
     Busy,
+    /// Definite: `Join` of an absent segment whose `params.quiet_ms` is
+    /// below this keeper's `Q_cell`.
+    QuietFloor {
+        q_cell_ms: u64,
+    },
 }
 
 /// Outcomes of keeper services that use the wire refusal envelope.
@@ -201,6 +233,7 @@ pub(super) fn service_refusal(status: ServiceStatus) -> crate::stream::kwire::Re
 pub enum Delta<P> {
     None,
     Join(Sigma),
+    /// Record the promise; `b.node` is the claimer's node id.
     Promise(Ballot),
     Accept {
         start: u64,
@@ -279,7 +312,9 @@ fn names(ensemble: &[(Member, Zone)], member: Member) -> bool {
 #[cfg(verus_keep_ghost)]
 verus! {
     pub uninterp spec fn spec_in_scope(caller: Caller, scope: Scope) -> bool;
-    pub uninterp spec fn spec_journal_pool(caller: Caller, genesis: Genesis) -> bool;
+    pub uninterp spec fn spec_journal_steward(caller: Caller, genesis: Genesis) -> bool;
+    pub uninterp spec fn spec_genesis_steward(caller: Caller, genesis: Genesis) -> bool;
+    pub uninterp spec fn spec_same_node(left: NodeId, right: NodeId) -> bool;
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
@@ -288,17 +323,53 @@ fn in_scope(caller: &Caller, scope: &Scope) -> bool {
     caller.scope == *scope
 }
 
-/// The caller is this segment journal's pool manager.
+/// The caller is the steward serving this segment's journal (its
+/// certificate names the journal). It writes and reads the journal's own log.
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_journal_pool(*caller, *genesis)))]
-fn journal_pool(caller: &Caller, genesis: &Genesis) -> bool {
-    matches!(caller.role, Role::Pool) && caller.journal == Some(genesis.journal)
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_journal_steward(*caller, *genesis)))]
+fn journal_steward(caller: &Caller, genesis: &Genesis) -> bool {
+    matches!(caller.role, Role::Steward) && caller.journal == Some(genesis.journal)
+}
+
+/// The caller is a steward of the genesis cell (OD-SP11): the cell its
+/// writer scope names. Scope preservation keeps that cell under custody.
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_genesis_steward(*caller, *genesis)))]
+fn genesis_steward(caller: &Caller, genesis: &Genesis) -> bool {
+    matches!(caller.role, Role::Steward) && caller.scope.cell == genesis.writer_scope.cell
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_same_node(left, right)))]
+fn same_node(left: NodeId, right: NodeId) -> bool {
+    left == right
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub open spec fn spec_holder(promised: Option<Ballot>) -> Option<NodeId> {
+        match promised {
+            Some(p) => Some(p.node),
+            None => None,
+        }
+    }
+}
+
+/// The node that claimed the promised tenure: the ballot's node id, which
+/// claim admission bound to the claimer's certificate.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_holder(promised)))]
+fn holder(promised: Option<Ballot>) -> Option<NodeId> {
+    match promised {
+        Some(p) => Some(p.node),
+        None => None,
+    }
 }
 
 #[cfg(verus_keep_ghost)]
 verus! {
     pub open spec fn spec_same_ballot(left: Ballot, right: Ballot) -> bool {
         left.epoch == right.epoch && left.identity@ == right.identity@
+            && spec_same_node(left.node, right.node)
             && left.proposal == right.proposal && left.tenure == right.tenure
     }
 
@@ -323,15 +394,15 @@ verus! {
 
     /// OD-SP1, I4: who may claim `b` on this segment.
     pub open spec fn spec_claim_admits(genesis: Genesis, caller: Caller, b: Ballot) -> bool {
-        b.identity@ == caller.key@ && match (b.tenure, caller.role) {
+        b.identity@ == caller.key@ && spec_same_node(b.node, caller.node) && match (b.tenure, caller.role) {
             (Tenure::Writer, Role::Node) => spec_in_scope(caller, genesis.writer_scope)
                 || match genesis.prev {
                     Some(prev) => b.epoch == prev.epoch_floor && spec_in_scope(caller, prev.writer_scope),
                     None => false,
                 },
-            (Tenure::Writer, Role::Pool) => spec_journal_pool(caller, genesis)
+            (Tenure::Writer, Role::Steward) => spec_journal_steward(caller, genesis)
                 && spec_in_scope(caller, genesis.writer_scope),
-            (Tenure::Custody, Role::Pool) => spec_journal_pool(caller, genesis),
+            (Tenure::Custody, Role::Steward) => spec_genesis_steward(caller, genesis),
             _ => false,
         }
     }
@@ -342,7 +413,8 @@ verus! {
                 Some(prev) => spec_in_scope(caller, prev.writer_scope),
                 None => false,
             },
-            Role::Pool => spec_journal_pool(caller, genesis),
+            Role::Steward => spec_genesis_steward(caller, genesis)
+                || (spec_journal_steward(caller, genesis) && spec_in_scope(caller, genesis.writer_scope)),
             _ => false,
         }
     }
@@ -350,7 +422,7 @@ verus! {
     pub open spec fn spec_read_admits(genesis: Genesis, caller: Caller) -> bool {
         match caller.role {
             Role::Node => spec_in_scope(caller, genesis.writer_scope) || spec_in_scope(caller, genesis.reader_scope),
-            Role::Pool => spec_journal_pool(caller, genesis),
+            Role::Steward => spec_genesis_steward(caller, genesis) || spec_journal_steward(caller, genesis),
             Role::Repairer | Role::Keeper => true,
         }
     }
@@ -362,36 +434,33 @@ verus! {
         }
     }
 
-    pub open spec fn spec_guard_duration(guard: Guard) -> Option<u64> {
-        match guard {
-            Guard::None => None,
-            Guard::Quiet { ms } => Some(ms),
+    /// The current tenure released to `node`, or to nobody (OD-SP5).
+    /// `release` is the `Release` of the promised tenure in the keeper's
+    /// log: `Some(to)` when there is one.
+    pub open spec fn spec_released_for(release: Option<Option<NodeId>>, node: NodeId) -> bool {
+        match release {
+            Some(None) => true,
+            Some(Some(to)) => spec_same_node(to, node),
+            None => false,
         }
     }
 
-    pub open spec fn spec_writer_guard(guard: Option<u64>, idle_ms: u64) -> bool {
-        match guard {
-            None => true,
-            Some(ms) => idle_ms >= ms,
-        }
-    }
-
-    pub open spec fn spec_guard_admits(promised: Option<Ballot>, b: Ballot, guard: Option<u64>, idle_ms: u64, quiet_ms: u64) -> bool {
+    /// The release-or-quiet half of the one claim rule: no tenure yet, a
+    /// retry of the promised ballot, a release for this caller, or `q_W`
+    /// of quiet at this keeper.
+    pub open spec fn spec_quiet_admits(promised: Option<Ballot>, b: Ballot, release: Option<Option<NodeId>>,
+        node: NodeId, idle_ms: u64, quiet_ms: u64) -> bool
+    {
         promised.is_none() || spec_promised_matches(promised, b)
-            || (b.tenure == Tenure::Writer && spec_writer_guard(guard, idle_ms))
-            || idle_ms >= quiet_ms
+            || spec_released_for(release, node) || idle_ms >= quiet_ms
     }
 
-    pub open spec fn spec_guard_refusal_ms(b: Ballot, guard: Guard, quiet_ms: u64) -> u64 {
-        match (b.tenure, guard) {
-            (Tenure::Writer, Guard::Quiet { ms }) => ms,
-            _ => quiet_ms,
-        }
-    }
-
-    pub open spec fn spec_promise_admits(genesis: Genesis, promised: Option<Ballot>, b: Ballot, guard: Option<u64>, ctx: Ctx, quiet_ms: u64) -> bool {
+    pub open spec fn spec_promise_admits(genesis: Genesis, promised: Option<Ballot>, b: Ballot,
+        release: Option<Option<NodeId>>, ctx: Ctx) -> bool
+    {
         spec_claim_admits(genesis, ctx.caller, b) && b.epoch >= spec_epoch_floor(genesis)
-            && spec_fence_admits(promised, b) && spec_guard_admits(promised, b, guard, ctx.idle_ms, quiet_ms)
+            && spec_fence_admits(promised, b)
+            && spec_quiet_admits(promised, b, release, ctx.caller.node, ctx.idle_ms, genesis.params.quiet_ms)
     }
 
     /// `Accept`, `Fetch` and `Trim`: the peer holds the promised ballot.
@@ -404,6 +473,7 @@ verus! {
 fn same_ballot(left: Ballot, right: Ballot) -> bool {
     left.epoch == right.epoch
         && same_identity(&left.identity, &right.identity)
+        && same_node(left.node, right.node)
         && left.proposal == right.proposal
         && matches!(
             (left.tenure, right.tenure),
@@ -417,16 +487,17 @@ pub fn holds(ctx: &Ctx, b: Ballot) -> bool {
     same_identity(&b.identity, &ctx.caller.key)
 }
 
-/// OD-SP1 and I4: a Writer ballot from a node in `writer_scope`, or from the
-/// predecessor's writer scope at exactly `epoch_floor` (the mover of a
-/// cross-scope extend); a Custody ballot from this journal's pool. The
-/// journal's pool also writes its own journal log (roster records): a Writer
-/// ballot from the pool is admitted on a segment of its journal whose
-/// `writer_scope` is the pool's scope (the anchor's scope). The ballot
-/// identity is always the peer's key.
+/// OD-SP1, I4 and OD-SP11: a Writer ballot from a node in `writer_scope`, or
+/// from the predecessor's writer scope at exactly `epoch_floor` (the mover
+/// of a cross-scope extend); a Custody ballot from a steward of the genesis
+/// cell. The journal's steward also writes its own journal log (roster
+/// records): a Writer ballot from it is admitted on a segment of its
+/// journal whose `writer_scope` is the steward's scope (the anchor's scope).
+/// The ballot identity is always the peer's key and its node the peer's
+/// certificate node id.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_claim_admits(*genesis, *caller, b)))]
 pub fn claim_admits(genesis: &Genesis, caller: &Caller, b: Ballot) -> bool {
-    if !same_identity(&b.identity, &caller.key) {
+    if !same_identity(&b.identity, &caller.key) || !same_node(b.node, caller.node) {
         return false;
     }
     match (b.tenure, caller.role) {
@@ -437,10 +508,10 @@ pub fn claim_admits(genesis: &Genesis, caller: &Caller, b: Ballot) -> bool {
                     None => false,
                 }
         }
-        (Tenure::Writer, Role::Pool) => {
-            journal_pool(caller, genesis) && in_scope(caller, &genesis.writer_scope)
+        (Tenure::Writer, Role::Steward) => {
+            journal_steward(caller, genesis) && in_scope(caller, &genesis.writer_scope)
         }
-        (Tenure::Custody, Role::Pool) => journal_pool(caller, genesis),
+        (Tenure::Custody, Role::Steward) => genesis_steward(caller, genesis),
         _ => false,
     }
 }
@@ -456,20 +527,23 @@ pub fn create_admits_caller(genesis: &Genesis, caller: &Caller) -> bool {
                     None => false,
                 }
         }
-        Role::Pool => journal_pool(caller, genesis),
+        Role::Steward => {
+            genesis_steward(caller, genesis)
+                || (journal_steward(caller, genesis) && in_scope(caller, &genesis.writer_scope))
+        }
         Role::Repairer | Role::Keeper => false,
     }
 }
 
-/// Read admission: `writer_scope ∪ reader_scope`, this journal's pool, a
-/// repairer or another keeper.
+/// Read admission: `writer_scope ∪ reader_scope`, a steward of the genesis
+/// cell or of this journal, a repairer or another keeper.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_read_admits(*genesis, *caller)))]
 pub fn read_admits(genesis: &Genesis, caller: &Caller) -> bool {
     match caller.role {
         Role::Node => {
             in_scope(caller, &genesis.writer_scope) || in_scope(caller, &genesis.reader_scope)
         }
-        Role::Pool => journal_pool(caller, genesis),
+        Role::Steward => genesis_steward(caller, genesis) || journal_steward(caller, genesis),
         Role::Repairer | Role::Keeper => true,
     }
 }
@@ -486,13 +560,15 @@ pub fn floor_admits(g: &Genesis, b: &Ballot) -> bool {
 }
 
 /// Whether an absent copy may be created: not below the keeper's
-/// `create_floor`, this keeper is a voter, and the genesis is well formed.
+/// `create_floor`, this keeper is a voter, the genesis is well formed, and
+/// its `q_W` is at least the keeper's `Q_cell`.
 #[cfg(not(verus_keep_ghost))]
 pub fn create_admits(g: &Genesis, ctx: &Ctx) -> bool {
     g.roster_at >= ctx.create_floor
         && names(&g.members, ctx.member())
         && journal_history::kernel::authority::genesis_ok(g)
         && g.base.0 < u64::MAX
+        && g.params.quiet_ms >= ctx.q_cell_ms
 }
 
 /// `raise_create_floor(x)`: monotone, always safe.
@@ -529,36 +605,34 @@ fn fence_admits(promised: Option<Ballot>, b: Ballot) -> bool {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
-    spec_writer_guard(spec_guard_duration(guard), idle_ms)
-)))]
-fn writer_guard_admits(guard: Guard, idle_ms: u64) -> bool {
-    match guard {
-        Guard::None => true,
-        Guard::Quiet { ms } => idle_ms >= ms,
+/// OD-SP5: the release of the current tenure names this caller's node, or
+/// nobody.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_released_for(release, node)))]
+pub fn released_for(release: Option<Option<NodeId>>, node: NodeId) -> bool {
+    match release {
+        Some(None) => true,
+        Some(Some(to)) => same_node(to, node),
+        None => false,
     }
 }
 
-/// The q_W quiet guard and the custody quiet period (U3), unchanged.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_guard_admits(promised, b, spec_guard_duration(guard), idle_ms, quiet_ms)))]
-pub fn guard_admits(
+/// OD-SP5, the release-or-quiet half of the one claim rule, decided by this
+/// keeper atomically with its promise: no tenure yet, a retry of the
+/// promised ballot, a committed release of the current tenure for this
+/// caller, or `quiet_ms` (the genesis `q_W`) of quiet at this keeper.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == spec_quiet_admits(promised, b, release, node, idle_ms, quiet_ms)))]
+pub fn quiet_admits(
     promised: Option<Ballot>,
     b: Ballot,
-    guard: Guard,
+    release: Option<Option<NodeId>>,
+    node: NodeId,
     idle_ms: u64,
     quiet_ms: u64,
 ) -> bool {
     matches!(promised, None)
         || promised_matches(promised, b)
-        || (matches!(b.tenure, Tenure::Writer) && writer_guard_admits(guard, idle_ms))
+        || released_for(release, node)
         || idle_ms >= quiet_ms
-}
-
-/// KK8 restated: under Custody, every entry after the ballot's own `Seal` is
-/// an `Extend`.
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (!custody || !sealed || extend)))]
-fn tenure_admits(custody: bool, sealed: bool, extend: bool) -> bool {
-    !custody || !sealed || extend
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (
@@ -572,6 +646,13 @@ fn observe_activity(b: Option<Ballot>, promised: Option<Ballot>, ctx: &Ctx) -> b
         Some(b) => promised_matches(promised, b) && holds(ctx, b),
         None => false,
     }
+}
+
+/// KK8 restated (OD-SP11): under Custody, every entry after the ballot's own
+/// `Seal` is an `Extend` or its `Release`.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (!custody || !sealed || extend_or_release)))]
+fn custody_admits(custody: bool, sealed: bool, extend_or_release: bool) -> bool {
+    !custody || !sealed || extend_or_release
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (tenure == Tenure::Writer)))]
@@ -638,13 +719,14 @@ fn ballot_refusal<P>(promised: Option<Ballot>, b: Ballot, ctx: &Ctx) -> Option<K
 }
 
 /// Refusal order: Unauthorized > Fenced (epoch floor, then fence) > Active.
+/// `release` is the promised tenure's `Release` in this keeper's log.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out.is_none() == spec_promise_admits(*genesis, promised, b, spec_guard_duration(guard), *ctx, quiet_ms),
+    out.is_none() == spec_promise_admits(*genesis, promised, b, release, *ctx),
     out == (
     if !spec_claim_admits(*genesis, ctx.caller, b) { Some(KReply::<P>::Unauthorized) }
     else if !(b.epoch >= spec_epoch_floor(*genesis)) || !spec_fence_admits(promised, b) { Some(KReply::<P>::Fenced { promised }) }
-    else if !spec_guard_admits(promised, b, spec_guard_duration(guard), ctx.idle_ms, quiet_ms) {
-        Some(KReply::<P>::Active { quiet_ms: spec_guard_refusal_ms(b, guard, quiet_ms) })
+    else if !spec_quiet_admits(promised, b, release, ctx.caller.node, ctx.idle_ms, genesis.params.quiet_ms) {
+        Some(KReply::<P>::Active { quiet_ms: genesis.params.quiet_ms, holder_node: spec_holder(promised) })
     }
     else { None }
     ),
@@ -653,21 +735,24 @@ fn promise_refusal<P>(
     genesis: &Genesis,
     promised: Option<Ballot>,
     b: Ballot,
-    guard: Guard,
+    release: Option<Option<NodeId>>,
     ctx: &Ctx,
-    quiet_ms: u64,
 ) -> Option<KReply<P>> {
     if !claim_admits(genesis, &ctx.caller, b) {
         Some(KReply::Unauthorized)
     } else if !floor_admits(genesis, &b) || !fence_admits(promised, b) {
         Some(KReply::Fenced { promised })
-    } else if !guard_admits(promised, b, guard, ctx.idle_ms, quiet_ms) {
-        let reported_quiet_ms = match (b.tenure, guard) {
-            (Tenure::Writer, Guard::Quiet { ms }) => ms,
-            _ => quiet_ms,
-        };
+    } else if !quiet_admits(
+        promised,
+        b,
+        release,
+        ctx.caller.node,
+        ctx.idle_ms,
+        genesis.params.quiet_ms,
+    ) {
         Some(KReply::Active {
-            quiet_ms: reported_quiet_ms,
+            quiet_ms: genesis.params.quiet_ms,
+            holder_node: holder(promised),
         })
     } else {
         None
@@ -787,6 +872,9 @@ mod rules {
         fn entries(&self, from: u64, end: u64) -> Option<Vec<Entry<Record<P>>>>;
         /// Accepted links after `after_link`, and how many links lie in `log[..cut]`.
         fn links(&self, cut: u64, after_link: LinkIndex) -> Option<(Vec<Link>, u64)>;
+        /// The `Release` the tenure at `epoch` accepted, anywhere in the log:
+        /// `Some(to)` with its addressee.
+        fn release_of(&self, epoch: u64) -> Option<Option<NodeId>>;
         fn check_suffix(
             &self,
             state: &Sigma,
@@ -810,7 +898,10 @@ mod rules {
             spec fn end_at(&self, cut: u64) -> Option<Lsn>;
             spec fn prefix_at(&self, state: Sigma, end: u64, floor: Lsn) -> Option<(PrefixState, int)>;
             spec fn links_after(&self, cut: u64, after_link: LinkIndex) -> Option<(Seq<Link>, int)>;
+            spec fn release_in(&self, epoch: u64) -> Option<Option<NodeId>>;
 
+            fn release_of(&self, epoch: u64) -> (out: Option<Option<NodeId>>)
+                ensures out == self.release_in(epoch);
             fn len(&self) -> (out: u64)
                 ensures out == self.history().len();
             fn genesis_valid(&self, genesis: &Genesis) -> (out: bool)
@@ -874,7 +965,8 @@ mod rules {
 
         // Annex 2 §2.3 Join, in order: unauthorized caller; Gone; End
         // committed; live; below the create floor (Expired); not a voter;
-        // invalid genesis; create with the floor at `base + 1`.
+        // invalid genesis; `q_W` below `Q_cell`; create with the floor at
+        // `base + 1`.
         spec fn spec_join<P, L: StepLog<P>>(life: Life, log: &L, genesis: Genesis, ctx: Ctx) -> Step<P> {
             if !spec_create_admits_caller(genesis, ctx.caller) { spec_unchanged(KReply::Unauthorized) }
             else {
@@ -893,6 +985,8 @@ mod rules {
                             spec_unchanged(KReply::NotMember)
                         } else if !spec_genesis_ok(genesis) || genesis.base.0 == u64::MAX {
                             spec_unchanged(KReply::InvalidLink)
+                        } else if genesis.params.quiet_ms < ctx.q_cell_ms {
+                            spec_unchanged(KReply::QuietFloor { q_cell_ms: ctx.q_cell_ms })
                         } else {
                             (Delta::Join(Sigma { genesis, promised: None, synced: None, cut: 0,
                                 floor: Lsn((genesis.base.0 + 1) as u64) }),
@@ -916,7 +1010,8 @@ mod rules {
                     && (prefix.head + 1 < floor.0 ==> record is Leaf),
                 Entry::Link(link) => spec_valid_next(prefix, link)
                     && link.epoch <= b.epoch
-                    && (b.tenure == Tenure::Custody && prefix.epoch == Some(b.epoch) ==> link.kind is Extend),
+                    && (b.tenure == Tenure::Custody && prefix.epoch == Some(b.epoch)
+                        ==> link.kind is Extend || link.kind is Release),
             }
         }
 
@@ -1030,46 +1125,48 @@ mod rules {
             else { spec_unchanged(KReply::Fenced { promised: state.promised }) }
         }
 
-        // KK1, KK2, KK11, KK12, KK13, FloorAdmits. Guard evaluation can only
-        // replace an admitted unguarded Promise with an unchanged refusal.
-        spec fn spec_promise<P>(state: Sigma, b: Ballot, guard: Guard, ctx: Ctx, len: u64) -> Step<P> {
+        // KK1, KK2, KK11, KK12, KK13, FloorAdmits, OD-SP5. The release-or-quiet
+        // check can only replace an admitted Promise with an unchanged refusal.
+        spec fn spec_promise<P>(state: Sigma, b: Ballot, release: Option<Option<NodeId>>, ctx: Ctx, len: u64) -> Step<P> {
             if !spec_claim_admits(state.genesis, ctx.caller, b) { spec_unchanged(KReply::Unauthorized) }
             else if !(b.epoch >= spec_epoch_floor(state.genesis)) || !spec_fence_admits(state.promised, b) {
                 spec_unchanged(KReply::Fenced { promised: state.promised })
             }
-            else if !spec_guard_admits(state.promised, b, spec_guard_duration(guard), ctx.idle_ms, state.genesis.params.quiet_ms) {
-                spec_unchanged(KReply::Active {
-                    quiet_ms: spec_guard_refusal_ms(b, guard, state.genesis.params.quiet_ms),
-                })
+            else if !spec_quiet_admits(state.promised, b, release, ctx.caller.node, ctx.idle_ms, state.genesis.params.quiet_ms) {
+                spec_unchanged(KReply::Active { quiet_ms: state.genesis.params.quiet_ms, holder_node: spec_holder(state.promised) })
             } else {
-                (Delta::Promise(b), KReply::Promised { synced: state.synced, len, cut: state.cut, floor: state.floor }, true)
+                (Delta::Promise(b),
+                 KReply::Promised { synced: state.synced, len, cut: state.cut, floor: state.floor }, true)
             }
         }
 
-        spec fn unguarded_promise<P>(state: Sigma, b: Ballot, ctx: Ctx, len: u64) -> Step<P> {
+        spec fn fenced_promise<P>(state: Sigma, b: Ballot, ctx: Ctx, len: u64) -> Step<P> {
             if !spec_claim_admits(state.genesis, ctx.caller, b) { spec_unchanged(KReply::Unauthorized) }
             else if !(b.epoch >= spec_epoch_floor(state.genesis)) || !spec_fence_admits(state.promised, b) {
                 spec_unchanged(KReply::Fenced { promised: state.promised })
             }
             else {
-                (Delta::Promise(b), KReply::Promised { synced: state.synced, len, cut: state.cut, floor: state.floor }, true)
+                (Delta::Promise(b),
+                 KReply::Promised { synced: state.synced, len, cut: state.cut, floor: state.floor }, true)
             }
         }
 
-        // KK13. Removing the guard changes only a refusal that leaves the copy untouched.
-        spec fn guard_erases<P>(state: Sigma, b: Ballot, guard: Guard, ctx: Ctx, len: u64, out: Step<P>) -> bool {
-            out == unguarded_promise(state, b, ctx, len)
+        // KK13. Dropping the release-or-quiet check changes only a refusal
+        // that leaves the copy untouched.
+        spec fn quiet_erases<P>(state: Sigma, b: Ballot, ctx: Ctx, len: u64, out: Step<P>) -> bool {
+            out == fenced_promise(state, b, ctx, len)
                 || out == spec_unchanged(KReply::Active {
-                    quiet_ms: spec_guard_refusal_ms(b, guard, state.genesis.params.quiet_ms),
+                    quiet_ms: state.genesis.params.quiet_ms, holder_node: spec_holder(state.promised),
                 })
         }
 
         spec fn spec_live_step<P, L: StepLog<P>>(state: Sigma, log: &L, req: KRequest<P>, ctx: Ctx, out: Step<P>) -> bool {
             match req {
                 KRequest::Join { genesis } => out == spec_join(Life::Live(state), log, genesis, ctx),
-                KRequest::Promise { b, guard } => {
-                    out == spec_promise(state, b, guard, ctx, log.history().len() as u64)
-                        && guard_erases(state, b, guard, ctx, log.history().len() as u64, out)
+                KRequest::Promise { b } => {
+                    let release = match state.promised { Some(p) => log.release_in(p.epoch), None => None };
+                    out == spec_promise(state, b, release, ctx, log.history().len() as u64)
+                        && quiet_erases(state, b, ctx, log.history().len() as u64, out)
                         && (out.0 is Promise && state.promised.is_some() ==> state.promised.unwrap().epoch <= b.epoch)
                         && (out.0 is Promise && state.promised.is_some() && state.promised.unwrap().epoch == b.epoch
                             ==> spec_same_ballot(state.promised.unwrap(), b))
@@ -1123,12 +1220,19 @@ mod rules {
                             (Some((prefix, bytes)), Some((links, _))) => out.0 is None
                                 && out.2 == spec_observe_confirmation(ctx, state.promised, b)
                                 && match out.1 {
-                                    KReply::Observed { len, cut, floor, promised, synced, ended, retained_bytes, idle_ms, links: observed, .. } =>
+                                    KReply::Observed { len, cut, floor, promised, synced, ended, retained_bytes, idle_ms,
+                                        holder_node, released, released_to, overloaded, links: observed, .. } =>
                                         len == log.history().len() && cut == state.cut && floor == state.floor
                                         && promised == state.promised && synced == state.synced
                                         && ended == (log.end_at(state.cut) is Some)
                                         && retained_bytes as int == (if bytes <= u64::MAX { bytes } else { u64::MAX as int })
-                                        && idle_ms == ctx.idle_ms && observed@ == links,
+                                        && idle_ms == ctx.idle_ms && observed@ == links
+                                        && holder_node == spec_holder(state.promised) && overloaded == ctx.overloaded
+                                        && {
+                                            let release = match state.promised { Some(p) => log.release_in(p.epoch), None => None };
+                                            released == (release is Some)
+                                                && released_to == match release { Some(to) => to, None => None }
+                                        },
                                     _ => false,
                                 },
                             _ => out == spec_unchanged(KReply::InvalidLink),
@@ -1181,8 +1285,8 @@ mod rules {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         ensures
-            out == spec_promise(*state, b, guard, *ctx, len) && guard_erases(*state, b, guard, *ctx, len, out),
-            out.2 == spec_promise_admits(state.genesis, state.promised, b, spec_guard_duration(guard), *ctx, state.genesis.params.quiet_ms),
+            out == spec_promise(*state, b, release, *ctx, len) && quiet_erases(*state, b, *ctx, len, out),
+            out.2 == spec_promise_admits(state.genesis, state.promised, b, release, *ctx),
             out.2 ==> out.0 == Delta::<P>::Promise(b) && out.1 == (KReply::<P>::Promised {
                 synced: state.synced, len, cut: state.cut, floor: state.floor,
             }),
@@ -1191,15 +1295,16 @@ mod rules {
             out.2 && state.promised.is_some() && state.promised.unwrap().epoch == b.epoch
                 ==> spec_same_ballot(state.promised.unwrap(), b),
     ))]
-    fn promise_effect<P>(state: &Sigma, b: Ballot, guard: Guard, ctx: &Ctx, len: u64) -> Step<P> {
-        if let Some(reply) = promise_refusal(
-            &state.genesis,
-            state.promised,
-            b,
-            guard,
-            ctx,
-            state.genesis.params.quiet_ms,
-        ) {
+    fn promise_effect<P>(
+        state: &Sigma,
+        b: Ballot,
+        release: Option<Option<NodeId>>,
+        ctx: &Ctx,
+        len: u64,
+    ) -> Step<P> {
+        if let Some(reply) =
+            promise_refusal(&state.genesis, state.promised, b, release, ctx)
+        {
             return unchanged(reply);
         }
         (
@@ -1212,6 +1317,14 @@ mod rules {
             },
             true,
         )
+    }
+
+    /// The `Release` of the tenure `promised` in this keeper's log.
+    fn promised_release<P>(state: &Sigma, log: &impl StepLog<P>) -> Option<Option<NodeId>> {
+        match state.promised {
+            Some(p) => log.release_of(p.epoch),
+            None => None,
+        }
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
@@ -1234,7 +1347,10 @@ mod rules {
 
         match req {
             KRequest::Join { genesis } => join_case(life, log, genesis, &ctx),
-            KRequest::Promise { b, guard } => promise_effect(state, b, guard, &ctx, log.len()),
+            KRequest::Promise { b } => {
+                let release = promised_release(state, log);
+                promise_effect(state, b, release, &ctx, log.len())
+            }
             KRequest::Accept {
                 b,
                 start,
@@ -1298,6 +1414,7 @@ mod rules {
                 let committed_links = committed_total
                     .saturating_sub(after_link.0)
                     .min(links.len() as u64);
+                let release = promised_release(state, log);
                 (
                     Delta::None,
                     KReply::Observed {
@@ -1309,6 +1426,10 @@ mod rules {
                         ended: committed.ended,
                         retained_bytes: committed.retained_bytes,
                         idle_ms: ctx.idle_ms,
+                        holder_node: holder(state.promised),
+                        released: release.is_some(),
+                        released_to: release.flatten(),
+                        overloaded: ctx.overloaded,
                         links,
                         committed_links,
                     },
@@ -1345,6 +1466,13 @@ mod rules {
                 }
                 if !log.genesis_valid(&genesis) || genesis.base.0 == u64::MAX {
                     return unchanged(KReply::InvalidLink);
+                }
+                // SPEC P1: every genesis has `q_W ≥ Q_cell`, so no genesis can
+                // break the premise that closes a displaced holder's Λ view.
+                if genesis.params.quiet_ms < ctx.q_cell_ms {
+                    return unchanged(KReply::QuietFloor {
+                        q_cell_ms: ctx.q_cell_ms,
+                    });
                 }
                 let floor = Lsn(genesis.base.0 + 1);
                 (
@@ -1653,6 +1781,9 @@ mod transition {
         spec fn bounded_u64(value: int) -> u64 {
             if value <= u64::MAX { value as u64 } else { u64::MAX }
         }
+
+        /// The `Release` at `epoch` in `log`, if any.
+        pub(super) uninterp spec fn release_model<P>(log: Seq<Entry<Record<P>>>, epoch: u64) -> Option<Option<NodeId>>;
     }
 
     struct KeeperView<'a, L: ?Sized>(&'a L);
@@ -1726,6 +1857,10 @@ mod transition {
                         accepted_links(self.0, cut, after_link)
                     }
 
+                    fn release_of(&self, epoch: u64) -> Option<Option<NodeId>> {
+                        release_of(self.0, epoch)
+                    }
+
                     fn check_suffix(
                         &self,
                         state: &Sigma,
@@ -1778,6 +1913,9 @@ mod transition {
                 if end > self.0.history().len() { None }
                 else { prefix_model(state.genesis, self.0.history().take(end as int), floor) }
             }
+            closed spec fn release_in(&self, epoch: u64) -> Option<Option<NodeId>> {
+                release_model(self.0.history(), epoch)
+            }
             closed spec fn links_after(&self, cut: u64, after_link: LinkIndex) -> Option<(Seq<Link>, int)> {
                 let links = link_entries(self.0.history());
                 Some((links.skip(if after_link.0 <= links.len() { after_link.0 as int } else { links.len() as int }),
@@ -1800,9 +1938,29 @@ mod transition {
                     },
                 ) => a == b && same_tenure(*a_tenure, *b_tenure),
                 (LinkKind::Extend { next: a }, LinkKind::Extend { next: b }) => same_genesis(a, b),
-                (LinkKind::End, LinkKind::End) => true,
+                (LinkKind::End { dispose: a }, LinkKind::End { dispose: b }) => a == b,
+                (LinkKind::Release { to: a }, LinkKind::Release { to: b }) => match (a, b) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => same_node(*a, *b),
+                    _ => false,
+                },
+                (LinkKind::Config { config: a }, LinkKind::Config { config: b }) => {
+                    same_config(a, b)
+                }
                 _ => false,
             }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == (*left == *right)))]
+    fn same_config(left: &StreamConfig, right: &StreamConfig) -> bool {
+        left == right
+    }
+
+    #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == *config))]
+    fn copy_config(config: &StreamConfig) -> StreamConfig {
+        config.clone()
     }
 
     /// Structural genesis equality (successor geneses are compared whole).
@@ -1856,7 +2014,7 @@ mod transition {
             #[cfg(verus_keep_ghost)]
             proof! { extend_take(log.history(), i as int); }
             if let Some(LogEntry::Link(link)) = log.entry_at(i) {
-                if matches!(link.kind, LinkKind::End) {
+                if matches!(link.kind, LinkKind::End { .. }) {
                     #[cfg(verus_keep_ghost)]
                     proof! { first_end_persists(log.history(), i as int + 1, end as int); }
                     return Some(link.at);
@@ -1877,7 +2035,11 @@ mod transition {
             LinkKind::Extend { next } => LinkKind::Extend {
                 next: Box::new(copy_genesis(next)),
             },
-            LinkKind::End => LinkKind::End,
+            LinkKind::End { dispose } => LinkKind::End { dispose: *dispose },
+            LinkKind::Release { to } => LinkKind::Release { to: *to },
+            LinkKind::Config { config } => LinkKind::Config {
+                config: copy_config(config),
+            },
         };
         Link {
             epoch: link.epoch,
@@ -1974,6 +2136,33 @@ mod transition {
         Some((links, committed_links))
     }
 
+    /// The `Release` link the tenure at `epoch` accepted, if any. Links at
+    /// `epoch` are accepted only under the ballot promised at `epoch` (a
+    /// keeper's promise grows, and equal epochs mean the same ballot), so a
+    /// release at the promised epoch is that tenure's own. It counts once
+    /// accepted: its sender stopped serving before sending it (R-BREAK-7),
+    /// so a claim it admits never overlaps a serving holder.
+    #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == release_model(log.history(), epoch)))]
+    fn release_of(log: &(impl LogView + ?Sized), epoch: u64) -> Option<Option<NodeId>> {
+        let len = log.len();
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            if let Some(LogEntry::Link(link)) = log.entry_at(i) {
+                if link.epoch < epoch {
+                    return None;
+                }
+                if let LinkKind::Release { to } = &link.kind {
+                    if link.epoch == epoch {
+                        return Some(*to);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == bounded_u64(bytes as int)))]
     fn cap_bytes(bytes: u128) -> u64 {
         if bytes <= u64::MAX as u128 {
@@ -1986,6 +2175,90 @@ mod transition {
     struct Scan {
         prefix: Prefix,
         bytes: u128,
+        tenure: TenureState,
+    }
+
+    /// What the tenure in force at the end of a prefix may still append
+    /// (OD-SP5, OD-SP11, CONTRACT §10). Every entry is checked against the
+    /// tenure of the newest `Seal` before it, so entries a later claimer
+    /// adopts are judged by the tenure that wrote them:
+    ///
+    /// - after a `Release`, nothing until the next `Seal`: a sent release is
+    ///   irrevocable;
+    /// - a `Custody` tenure appends no record, `Config` or `End`; its
+    ///   `Extend` keeps `writer_scope`, `reader_scope`, `params` and
+    ///   `durability`, changing only members (and the roster binding);
+    /// - only a `Writer` tenure commits `Config` and `End`;
+    /// - every `Extend` carries the config in force to its successor, so a
+    ///   holder-committed `Config` is the only way the config changes.
+    struct TenureState {
+        tenure: Option<Tenure>,
+        released: bool,
+        config: StreamConfig,
+    }
+
+    impl TenureState {
+        #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+        fn from_genesis(genesis: &Genesis) -> Self {
+            Self {
+                tenure: None,
+                released: false,
+                config: copy_config(&genesis.config),
+            }
+        }
+
+        #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+        fn push_link(&mut self, link: &Link) {
+            match &link.kind {
+                LinkKind::Seal { tenure, .. } => {
+                    self.tenure = Some(*tenure);
+                    self.released = false;
+                }
+                LinkKind::Release { .. } => self.released = true,
+                LinkKind::Config { config } => self.config = copy_config(config),
+                LinkKind::Extend { .. } | LinkKind::End { .. } => {}
+            }
+        }
+
+        fn custody(&self) -> bool {
+            matches!(self.tenure, Some(Tenure::Custody))
+        }
+
+        fn writer(&self) -> bool {
+            matches!(self.tenure, Some(Tenure::Writer))
+        }
+
+        #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+        fn admits_record(&self) -> bool {
+            !self.released && !self.custody()
+        }
+
+        #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+        fn admits_link(&self, genesis: &Genesis, link: &Link) -> bool {
+            match &link.kind {
+                LinkKind::Seal { .. } => true,
+                LinkKind::Release { .. } => !self.released && self.tenure.is_some(),
+                LinkKind::Config { .. } | LinkKind::End { .. } => !self.released && self.writer(),
+                LinkKind::Extend { next } => {
+                    !self.released
+                        && same_config(&next.config, &self.config)
+                        && (!self.custody() || keeps_scopes(genesis, next))
+                }
+            }
+        }
+    }
+
+    /// A `Custody` extend changes only the members (R-BREAK-4) and their
+    /// roster binding: a steward can move a parked log between keepers of
+    /// its journal, never hand it to another pool, journal or cell, or
+    /// loosen its limits.
+    #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+    fn keeps_scopes(genesis: &Genesis, next: &Genesis) -> bool {
+        next.journal == genesis.journal
+            && next.writer_scope == genesis.writer_scope
+            && next.reader_scope == genesis.reader_scope
+            && next.params == genesis.params
+            && next.durability == genesis.durability
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
@@ -2012,6 +2285,7 @@ mod transition {
         let mut scan = Scan {
             prefix: Prefix::from_genesis(&state.genesis, self_id),
             bytes: 0,
+            tenure: TenureState::from_genesis(&state.genesis),
         };
         let mut i = 0;
         #[cfg(verus_keep_ghost)]
@@ -2053,7 +2327,10 @@ mod transition {
                         true
                     }
                 }
-                LogEntry::Link(link) => scan.prefix.push_link(link),
+                LogEntry::Link(link) => {
+                    scan.tenure.push_link(link);
+                    scan.prefix.push_link(link)
+                }
             };
             if !good {
                 #[cfg(verus_keep_ghost)]
@@ -2095,17 +2372,24 @@ mod transition {
     ) -> Result<(bool, bool), KReply<L::Payload>> {
         #[cfg(verus_keep_ghost)]
         proof! { reveal(suffix_entry_ok); }
-        if !tenure_admits(
+        if !custody_admits(
             matches!(b.tenure, Tenure::Custody),
             history.prefix.epoch == Some(b.epoch),
             matches!(
                 entry,
                 Entry::Link(Link {
-                    kind: LinkKind::Extend { .. },
+                    kind: LinkKind::Extend { .. } | LinkKind::Release { .. },
                     ..
                 })
             ),
         ) {
+            return Err(KReply::InvalidLink);
+        }
+        let admitted = match entry {
+            Entry::Record(_) => history.tenure.admits_record(),
+            Entry::Link(link) => history.tenure.admits_link(&state.genesis, link),
+        };
+        if !admitted {
             return Err(KReply::InvalidLink);
         }
         match entry {
@@ -2142,6 +2426,7 @@ mod transition {
                 if link.epoch > b.epoch || wrong_seal || !history.prefix.push_link(link) {
                     return Err(KReply::InvalidLink);
                 }
+                history.tenure.push_link(link);
                 Ok((false, false))
             }
         }
@@ -2329,9 +2614,9 @@ mod transition {
         while i < end {
             if let Some(LogEntry::Link(link)) = log.entry_at(i) {
                 match link.kind {
-                    LinkKind::End => return Some((link.at, true)),
+                    LinkKind::End { .. } => return Some((link.at, true)),
                     LinkKind::Extend { .. } => return Some((link.at, false)),
-                    LinkKind::Seal { .. } => {}
+                    LinkKind::Seal { .. } | LinkKind::Release { .. } | LinkKind::Config { .. } => {}
                 }
             }
             i += 1;

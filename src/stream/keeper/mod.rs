@@ -11,6 +11,14 @@
 //!
 //! There is no runtime roster move on a keeper: no `Reconfigure`, `Learn`,
 //! `Discard` or `Departed` path. A segment's ensemble is fixed by its genesis.
+//!
+//! Authority is one claim rule (OD-SP5): a keeper promises when the fence
+//! and scope hold and the current tenure committed a `Release` for the
+//! caller (or for anyone), or has been quiet for the genesis `q_W ≥ Q_cell`.
+//! Every ballot carries the claimer's certificate node id (`Ballot::node`);
+//! keepers report it, the release and its addressee in `Observe`. A genesis
+//! whose `q_W` is below the keeper's `Q_cell` (default
+//! `journal_history::kernel::Q_CELL_MS`) is refused at `Join`.
 
 pub mod archive;
 pub(crate) mod attest;
@@ -41,7 +49,8 @@ pub use engine::{
 };
 pub use kernel::{
     LogView, claim_admits, create_admits, create_admits_caller, floor_admits,
-    forget_leaves_admits, forget_segment_admits, holds, raised_create_floor, read_admits, step,
+    forget_leaves_admits, forget_segment_admits, holds, quiet_admits, raised_create_floor,
+    read_admits, released_for, step,
 };
 pub(crate) use wal_bytes::{decode_u128, encode_u128};
 

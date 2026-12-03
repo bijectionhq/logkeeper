@@ -2,7 +2,7 @@ use std::io;
 
 use journal_history::{
     Digest, KeeperId, Lsn,
-    kernel::{Ballot, Genesis, Link, LinkKind, Member, Tenure},
+    kernel::{Ballot, Genesis, Link, LinkKind, Member, NodeId, ShareKey, StreamConfig, Tenure},
 };
 
 use super::frame::{Decoder, Encoder, invalid};
@@ -25,6 +25,7 @@ pub(super) fn tenure(tag: u8) -> io::Result<Tenure> {
 pub(super) fn write_ballot(out: &mut Encoder, ballot: &Ballot) -> io::Result<()> {
     out.u64(ballot.epoch)?;
     out.put(&ballot.identity)?;
+    out.u128(ballot.node.0)?;
     out.u128(ballot.proposal)?;
     out.u8(tenure_tag(ballot.tenure))
 }
@@ -33,6 +34,7 @@ pub(super) fn read_ballot(input: &mut Decoder) -> io::Result<Ballot> {
     Ok(Ballot {
         epoch: input.u64()?,
         identity: input.fixed()?,
+        node: NodeId(input.u128()?),
         proposal: input.u128()?,
         tenure: tenure(input.u8()?)?,
     })
@@ -65,7 +67,18 @@ pub(super) fn write_link(out: &mut Encoder, link: &Link) -> io::Result<()> {
             out.u8(2)?;
             write_genesis(out, next)
         }
-        LinkKind::End => out.u8(3),
+        LinkKind::End { dispose } => {
+            out.u8(3)?;
+            out.u8(u8::from(*dispose))
+        }
+        LinkKind::Release { to } => {
+            out.u8(4)?;
+            out.option(to.as_ref(), write_node)
+        }
+        LinkKind::Config { config } => {
+            out.u8(5)?;
+            write_config(out, config)
+        }
     }
 }
 
@@ -80,7 +93,15 @@ pub(super) fn read_link(input: &mut Decoder) -> io::Result<Link> {
         2 => LinkKind::Extend {
             next: Box::new(read_genesis(input)?),
         },
-        3 => LinkKind::End,
+        3 => LinkKind::End {
+            dispose: input.flag()?,
+        },
+        4 => LinkKind::Release {
+            to: input.option(read_node)?,
+        },
+        5 => LinkKind::Config {
+            config: read_config(input)?,
+        },
         _ => return Err(invalid("invalid kwire link kind")),
     };
     Ok(Link { epoch, at, kind })
@@ -101,4 +122,26 @@ pub(super) fn write_genesis(out: &mut Encoder, genesis: &Genesis) -> io::Result<
 
 pub(super) fn read_genesis(input: &mut Decoder) -> io::Result<Genesis> {
     Genesis::decode(&input.blob()?).map_err(|_| invalid("invalid kwire genesis"))
+}
+
+/// A node id is the certificate's `urn:logkeeper:node` UUID, as u128.
+pub(super) fn write_node(out: &mut Encoder, node: &NodeId) -> io::Result<()> {
+    out.u128(node.0)
+}
+
+pub(super) fn read_node(input: &mut Decoder) -> io::Result<NodeId> {
+    Ok(NodeId(input.u128()?))
+}
+
+/// `StreamConfig`: the DRR share key (u128) and the read fan-out (u16).
+pub(super) fn write_config(out: &mut Encoder, config: &StreamConfig) -> io::Result<()> {
+    out.u128(config.share.0)?;
+    out.u16(config.read_fanout)
+}
+
+pub(super) fn read_config(input: &mut Decoder) -> io::Result<StreamConfig> {
+    Ok(StreamConfig {
+        share: ShareKey(input.u128()?),
+        read_fanout: input.u16()?,
+    })
 }

@@ -93,6 +93,17 @@ pub enum Request {
     Forget {
         stream: StreamId,
     },
+    /// Ask `stream`'s writer to extend it away from this keeper for
+    /// `for_ms` (0 clears the mark). The keeper reports the mark as
+    /// `Observed.overloaded`, which the live writer's placement watch reads
+    /// as `Due::Overloaded`: a custody move of a hot segment, which the
+    /// steward cannot claim, goes through the writer's own extend. Admitted
+    /// for the keeper's journal's `Pool` role and for stewards of its cell.
+    /// Volatile on the keeper; the reconciler renews what it still wants.
+    Shed {
+        stream: StreamId,
+        for_ms: u32,
+    },
 }
 
 impl Request {
@@ -168,6 +179,11 @@ pub enum Reply {
     Forgot {
         leaves_through: Lsn,
         segment: bool,
+    },
+    /// The remaining time of the segment's `Shed` mark; 0 when cleared or
+    /// when the keeper's mark table is full.
+    Shedding {
+        for_ms: u32,
     },
     Refused(Refusal),
 }

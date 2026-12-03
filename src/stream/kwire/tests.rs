@@ -5,8 +5,8 @@ use journal_history::{
     JournalId, KeeperId, LinkIndex, Lsn, Share, StreamId,
     attest::{Certificate, Committed, Leaf, Link as HistoryLink, RosterEntry, stamp::Stamp},
     kernel::{
-        Ballot, CellId, Durability, Entry, Genesis, Guard, Link, LinkKind, Member, Params, PoolId,
-        Prev, Scope, Tenure,
+        Ballot, CellId, Durability, Entry, Genesis, Link, LinkKind, Member, NodeId, Params, PoolId,
+        Prev, Scope, ShareKey, StreamConfig, Tenure,
     },
 };
 
@@ -24,6 +24,7 @@ const STREAM: StreamId = StreamId(0x1234);
 const BALLOT: Ballot = Ballot {
     epoch: 17,
     identity: [0xab; 32],
+    node: NodeId(0x77),
     proposal: 0x3456,
     tenure: Tenure::Custody,
 };
@@ -67,6 +68,14 @@ fn genesis() -> Genesis {
         writer_scope: scope("w"),
         reader_scope: scope("r"),
         durability: Durability::Quorum,
+        config: config(),
+    }
+}
+
+fn config() -> StreamConfig {
+    StreamConfig {
+        share: ShareKey(0x5eed),
+        read_fanout: 3,
     }
 }
 
@@ -110,7 +119,13 @@ fn links() -> Vec<Link> {
         LinkKind::Extend {
             next: Box::new(successor(Lsn(5))),
         },
-        LinkKind::End,
+        LinkKind::Config { config: config() },
+        LinkKind::Release { to: None },
+        LinkKind::Release {
+            to: Some(NodeId(0x4e)),
+        },
+        LinkKind::End { dispose: false },
+        LinkKind::End { dispose: true },
     ]
     .into_iter()
     .map(|kind| Link {
@@ -191,15 +206,8 @@ fn requests() -> Vec<Request> {
                 tenure: Tenure::Writer,
                 ..BALLOT
             },
-            guard: Guard::None,
         },
-        KRequest::Promise {
-            b: Ballot {
-                tenure: Tenure::Writer,
-                ..BALLOT
-            },
-            guard: Guard::Quiet { ms: u64::MAX },
-        },
+        KRequest::Promise { b: BALLOT },
         accept(Vec::new()),
         KRequest::Fetch {
             b: BALLOT,
@@ -266,6 +274,14 @@ fn requests() -> Vec<Request> {
         Request::RaiseCreateFloor { to: Lsn(0) },
         Request::RaiseCreateFloor { to: Lsn(42) },
         Request::Forget { stream: STREAM },
+        Request::Shed {
+            stream: STREAM,
+            for_ms: 30_000,
+        },
+        Request::Shed {
+            stream: STREAM,
+            for_ms: 0,
+        },
     ]);
     requests
 }
@@ -289,7 +305,14 @@ fn replies() -> Vec<Reply> {
             promised: Some(BALLOT),
         },
         KReply::Fenced { promised: None },
-        KReply::Active { quiet_ms: 10_000 },
+        KReply::Active {
+            quiet_ms: 10_000,
+            holder_node: None,
+        },
+        KReply::Active {
+            quiet_ms: 10_000,
+            holder_node: Some(NodeId(0x4e)),
+        },
         KReply::Unauthorized,
         KReply::NotMember,
         KReply::Expired,
@@ -298,6 +321,7 @@ fn replies() -> Vec<Reply> {
         KReply::InvalidLink,
         KReply::Ended { size: Lsn(10) },
         KReply::Busy,
+        KReply::QuietFloor { q_cell_ms: 10_000 },
     ];
     let mut replies: Vec<_> = kernel.into_iter().map(Reply::kernel).collect();
     let leaf = Leaf {
@@ -314,6 +338,10 @@ fn replies() -> Vec<Reply> {
                 ended: true,
                 retained_bytes: 10,
                 idle_ms: 13,
+                holder_node: Some(NodeId(0x4e)),
+                released: true,
+                released_to: None,
+                overloaded: true,
                 links: links(),
                 committed_links: 2,
             },
@@ -371,6 +399,7 @@ fn replies() -> Vec<Reply> {
             leaves_through: Lsn(7),
             segment: true,
         },
+        Reply::Shedding { for_ms: 29_000 },
         Reply::Refused(Refusal::NotFound),
         Reply::Refused(Refusal::Unauthorized),
         Reply::Refused(Refusal::Busy),
@@ -486,10 +515,7 @@ fn wal_preserves_the_shell_attachment_and_refuses_misrouting() {
     assert!(
         encode_request(&Request::Kernel {
             stream: STREAM,
-            kernel: KRequest::Promise {
-                b: BALLOT,
-                guard: Guard::None
-            },
+            kernel: KRequest::Promise { b: BALLOT },
             certified: Some(certified()),
         })
         .is_err()
@@ -518,26 +544,6 @@ fn accept_rejects_malformed_bodies_inside_valid_frames() {
     trailing.push(0);
     assert!(decode_wal_request(STREAM, Bytes::copy_from_slice(&trailing)).is_err());
     assert!(decode_request(frame_with_valid_checksum(&trailing)).is_err());
-}
-
-#[test]
-fn promise_rejects_an_unknown_guard_and_a_torn_quiet_value() {
-    let request = KRequest::Promise {
-        b: Ballot {
-            tenure: Tenure::Writer,
-            ..BALLOT
-        },
-        guard: Guard::Quiet { ms: 10_000 },
-    };
-    let body = encode_wal_request(STREAM, &request, None).unwrap();
-    let mut bad_guard = body.to_vec();
-    let guard_offset = bad_guard.len() - 9;
-    bad_guard[guard_offset] = 2;
-    assert!(decode_request(frame_with_valid_checksum(&bad_guard)).is_err());
-
-    let short = &body[..body.len() - 1];
-    assert!(decode_request(frame_with_valid_checksum(short)).is_err());
-    assert!(decode_wal_request(STREAM, body.slice(..body.len() - 1)).is_err());
 }
 
 fn frame_with_valid_checksum(body: &[u8]) -> Bytes {

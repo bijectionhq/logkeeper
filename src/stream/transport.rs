@@ -1,17 +1,24 @@
 //! The kernel wire over mutually authenticated TLS (ALPN `logkeeper/kernel/2`).
 //!
-//! Every node (database node, pool manager, repairer, keeper) holds one
+//! Every node (database node, steward, repairer, keeper) holds one
 //! certificate whose URI SANs name it (IMPLEMENTATION §2.5):
 //!
 //! - `urn:logkeeper:node:<uuid>`
 //! - `urn:logkeeper:cell:<cell>` and `urn:logkeeper:pool:<pool>`
-//! - `urn:logkeeper:role:<node|pool|repairer|keeper>`
-//! - for `pool` only, `urn:logkeeper:journal:<032x>`
+//! - `urn:logkeeper:role:<node|steward|repairer|keeper>`
+//! - optionally, and for `steward` only, `urn:logkeeper:journal:<032x>`
+//!
+//! A `steward` is the cell's reconciler (OD-SP11): it may claim `Custody`
+//! tenures on segments whose genesis names its cell. A steward whose
+//! certificate names a journal also writes that journal's own log, raises
+//! its keepers' create floors and requests forgetting.
 //!
 //! The keeper derives the request's [`Caller`] from the authenticated peer
 //! certificate alone (`caller`); no message carries an identity as proof.
 //! `Caller.key` is the SHA-256 of the certificate's SubjectPublicKeyInfo,
-//! which is also every ballot's identity (`Transport::identity_id`).
+//! which is also every ballot's identity (`Transport::identity_id`), and
+//! `Caller.node` is the certificate's node UUID, which every ballot must
+//! carry (`Ballot::node`) and keepers report as `holder_node`.
 //!
 //! Clients reach keepers through a [`Discovery`] (`<uuid>.<domain>:5448` in
 //! DNS deployments) and check that the answering certificate names the
@@ -31,7 +38,9 @@ use journal_contract::BoxFuture;
 use journal_history::{
     KeeperId,
     attest::{RosterEntry, stamp::Stamp},
-    kernel::{Caller, CellId, IdentityId, JournalId, KeyDigest, Member, PoolId, Role, Scope},
+    kernel::{
+        Caller, CellId, IdentityId, JournalId, KeyDigest, Member, NodeId, PoolId, Role, Scope,
+    },
 };
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
@@ -63,7 +72,8 @@ use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 use super::{
     archive::{Archive, ArchiveConfig},
     keeper::{
-        ArchiveDriver, HistoryKeys, KernelKeeper, KernelKeeperConfig, Outputs, metrics,
+        ArchiveDriver, HistoryKeys, KernelKeeper, KernelKeeperConfig, Outputs,
+        metrics,
     },
     kwire::{
         ALPN, Reply, Request, Transport, TransportError,
@@ -128,7 +138,7 @@ impl fmt::Display for CallerError {
             Self::Missing(kind) => write!(formatter, "missing urn:logkeeper:{kind} SAN"),
             Self::Duplicate(kind) => write!(formatter, "duplicate urn:logkeeper:{kind} SAN"),
             Self::Invalid(kind) => write!(formatter, "invalid urn:logkeeper:{kind} SAN"),
-            Self::Journal => formatter.write_str("a journal SAN belongs to pool certificates only"),
+            Self::Journal => formatter.write_str("a journal SAN belongs to steward certificates only"),
         }
     }
 }
@@ -204,7 +214,7 @@ pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
         cell: cell.ok_or(CallerError::Missing("cell"))?,
         pool: pool.ok_or(CallerError::Missing("pool"))?,
     };
-    if matches!(role, Role::Pool) != journal.is_some() {
+    if journal.is_some() && !matches!(role, Role::Steward) {
         return Err(CallerError::Journal);
     }
     Ok(Named {
@@ -214,6 +224,7 @@ pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
             role,
             scope,
             journal,
+            node: NodeId(node.0),
         },
     })
 }
@@ -236,7 +247,7 @@ fn parse_node(value: &str) -> Result<KeeperId, CallerError> {
 fn parse_role(value: &str) -> Result<Role, CallerError> {
     match value {
         "node" => Ok(Role::Node),
-        "pool" => Ok(Role::Pool),
+        "steward" => Ok(Role::Steward),
         "repairer" => Ok(Role::Repairer),
         "keeper" => Ok(Role::Keeper),
         _ => Err(CallerError::Invalid("role")),
@@ -709,6 +720,50 @@ pub struct Config {
     /// Run the in-keeper archive driver against the environment's store.
     #[serde(default)]
     pub archive: Option<ArchiveSection>,
+    /// `Q_cell`: the floor of every genesis's `q_W` this keeper admits. A
+    /// cell constant; `Q_cell ≥ Λ/(1−ρ)` is a deploy gate.
+    #[serde(default = "default_q_cell_ms")]
+    pub q_cell_ms: u64,
+    /// The stamp clock (L1-T).
+    #[serde(default)]
+    pub stamp: StampSection,
+}
+
+fn default_q_cell_ms() -> u64 {
+    journal_history::kernel::Q_CELL_MS
+}
+
+/// The `[stamp]` section: how this keeper bounds its realtime clock when it
+/// signs a challenge (`Stamp`, SPEC L1-T).
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StampSection {
+    /// Refuse to stamp when the clock's error bound exceeds this.
+    #[serde(default = "StampSection::default_max_error_ms")]
+    pub max_error_ms: u64,
+    /// Added to the kernel's error estimate on both sides. Where the kernel
+    /// keeps no estimate (not Linux), the whole bound.
+    #[serde(default = "StampSection::default_margin_ms")]
+    pub margin_ms: u64,
+}
+
+impl StampSection {
+    fn default_max_error_ms() -> u64 {
+        1_000
+    }
+
+    fn default_margin_ms() -> u64 {
+        5
+    }
+}
+
+impl Default for StampSection {
+    fn default() -> Self {
+        Self {
+            max_error_ms: Self::default_max_error_ms(),
+            margin_ms: Self::default_margin_ms(),
+        }
+    }
 }
 
 impl Config {
@@ -732,13 +787,15 @@ impl Config {
         }
         let tls_key = identity.public_key()?;
         let keys = HistoryKeys::open(&self.history_keys, &tls_key)?;
-        let outputs = Arc::new(NodeOutputs::new(id, &self.zone, keys)?);
+        let outputs = Arc::new(NodeOutputs::new(id, &self.zone, keys, self.stamp)?);
         let key = outputs.enrollment.member.key;
         let config = KernelKeeperConfig {
             keeper: id,
             key,
             journal: self.journal()?,
+            cell: identity.caller().scope.cell.clone(),
             reserve_bytes: self.reserve_bytes,
+            q_cell_ms: self.q_cell_ms,
         };
         let enrolled = self.identity.join("store_id").try_exists()?;
         let (keeper, engine) = if enrolled {
@@ -875,16 +932,18 @@ async fn serve_connection(
     Ok(())
 }
 
-/// A production keeper's outputs: its enrollment and history keys. It has
-/// no stamp clock mounted, so `Stamp` is refused.
+/// A production keeper's outputs: its enrollment, history keys and stamp
+/// clock.
 struct NodeOutputs {
+    keeper: KeeperId,
     enrollment: RosterEntry,
     possession: [u8; 64],
     keys: HistoryKeys,
+    clock: StampClock,
 }
 
 impl NodeOutputs {
-    fn new(keeper: KeeperId, zone: &str, keys: HistoryKeys) -> io::Result<Self> {
+    fn new(keeper: KeeperId, zone: &str, keys: HistoryKeys, stamp: StampSection) -> io::Result<Self> {
         if zone.is_empty() || zone.len() > u8::MAX as usize {
             return Err(invalid("a keeper zone is 1 to 255 bytes"));
         }
@@ -899,16 +958,25 @@ impl NodeOutputs {
         };
         let possession = super::journal::sign_possession(keeper, signer);
         Ok(Self {
+            keeper,
             enrollment,
             possession,
             keys,
+            clock: StampClock(stamp),
         })
     }
 }
 
 impl Outputs for NodeOutputs {
-    fn stamp(&self, _challenge: journal_history::Digest) -> Option<Stamp> {
-        None
+    /// L1-T: sign the challenge, this keeper and its clock bounds with the
+    /// roster attestation key (the enrolled member key). A verifier needs
+    /// `f + 1` of an anchor-set ensemble's stamps.
+    fn stamp(&self, challenge: journal_history::Digest) -> Option<Stamp> {
+        let bounds = self.clock.bounds()?;
+        let signer = self.keys.newest();
+        super::stamp::issue_stamp(self.keeper, challenge, bounds, |statement| {
+            Some(signer.sign(statement))
+        })
     }
 
     fn enrollment(&self) -> Option<(RosterEntry, [u8; 64])> {
@@ -918,6 +986,49 @@ impl Outputs for NodeOutputs {
     fn history_keys(&self) -> Option<&HistoryKeys> {
         Some(&self.keys)
     }
+}
+
+/// The keeper's realtime clock with an error bound, in microseconds since
+/// the Unix epoch. On Linux the bound is the kernel's NTP `maxerror` (as
+/// disciplined by chrony from the Amazon Time Sync Service) plus the
+/// configured margin, and an unsynchronized clock signs nothing. Elsewhere
+/// the margin is the whole bound.
+#[derive(Clone, Copy, Debug)]
+struct StampClock(StampSection);
+
+impl StampClock {
+    fn bounds(&self) -> Option<(i64, i64)> {
+        let margin = i64::try_from(self.0.margin_ms.checked_mul(1_000)?).ok()?;
+        let error = kernel_error_micros()?.checked_add(margin)?;
+        if error < 0 || error as u64 > self.0.max_error_ms.saturating_mul(1_000) {
+            return None;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        let now = i64::try_from(now.as_micros()).ok()?;
+        let lower = now.checked_sub(error)?;
+        let upper = now.checked_add(error)?;
+        (lower > 0).then_some((lower, upper))
+    }
+}
+
+/// The kernel's estimate of the realtime clock's maximum error.
+#[cfg(target_os = "linux")]
+fn kernel_error_micros() -> Option<i64> {
+    // SAFETY: `ntp_adjtime` with `modes = 0` only reads the kernel's clock
+    // state into the zeroed buffer.
+    let mut timex: libc::timex = unsafe { std::mem::zeroed() };
+    let state = unsafe { libc::ntp_adjtime(&mut timex) };
+    if state < 0 || state == libc::TIME_ERROR || timex.status & libc::STA_UNSYNC != 0 {
+        return None;
+    }
+    i64::try_from(timex.maxerror).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kernel_error_micros() -> Option<i64> {
+    Some(0)
 }
 
 /// Hosted segments and the keeper's reachability, for the exporter.

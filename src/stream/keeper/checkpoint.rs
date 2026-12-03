@@ -56,7 +56,7 @@ impl CheckpointMachine {
     }
 }
 
-const KERNEL_INDEX_MAGIC: &[u8; 8] = b"LKIDX007";
+const KERNEL_INDEX_MAGIC: &[u8; 8] = b"LKIDX008";
 const KERNEL_INDEX_BYTES: usize = KERNEL_INDEX_MAGIC.len() + FRAME_HEADER_BYTES + 16;
 
 fn checkpoint_rows_path(root: &Path, sequence: u64) -> PathBuf {
@@ -211,7 +211,7 @@ mod keeper_kernel_rows {
     use journal_history::{
         Lsn, StreamId,
         attest::{Certificate, CertifiedLink},
-        kernel::{Ballot, Entry, Genesis, Guard, Tenure},
+        kernel::{Ballot, Entry, Genesis, NodeId, Tenure},
         merkle::Frontier,
     };
     use parking_lot::Mutex;
@@ -269,6 +269,7 @@ mod keeper_kernel_rows {
     const FALLBACK_BALLOT: Ballot = Ballot {
         epoch: 0,
         identity: [0; 32],
+        node: NodeId(0),
         proposal: 0,
         tenure: Tenure::Writer,
     };
@@ -346,14 +347,7 @@ mod keeper_kernel_rows {
             )?;
             for b in [promised, synced] {
                 match b {
-                    Some(b) => write_request(
-                        writer,
-                        stream,
-                        KRequest::Promise {
-                            b,
-                            guard: Guard::None,
-                        },
-                    )?,
+                    Some(b) => write_request(writer, stream, KRequest::Promise { b })?,
                     None => write_frame(writer, &[0])?,
                 }
             }
@@ -753,10 +747,7 @@ mod keeper_kernel_rows {
             return Ok(None);
         }
         match parse_request(stream, frame)? {
-            KRequest::Promise {
-                b,
-                guard: Guard::None,
-            } => Ok(Some(b)),
+            KRequest::Promise { b } => Ok(Some(b)),
             _ => Err(invalid("LKKEEP06 invalid snapshot ballot")),
         }
     }

@@ -6,7 +6,7 @@ use vstd::prelude::*;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const ACCEPT_TAG: u8 = 3;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(super) const ACCEPT_HEADER_BYTES: usize = 102;
+pub(super) const ACCEPT_HEADER_BYTES: usize = 118;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) const SCALAR_BYTES: usize = 8;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -26,6 +26,7 @@ pub(super) struct AcceptHeader {
     pub stream: [u8; 16],
     pub epoch: [u8; 8],
     pub identity: [u8; 32],
+    pub node: [u8; 16],
     pub proposal: [u8; 16],
     pub tenure: u8,
     pub start: [u8; 8],
@@ -37,38 +38,41 @@ pub(super) struct AcceptHeader {
 #[cfg(verus_keep_ghost)]
 verus! {
 
-/// Accept tag, fixed fields in encode order, then entry tags, size field and leaf width.
+/// Accept tag, fixed fields in encode order (stream, epoch, identity, node,
+/// proposal, tenure, start, cut, floor, count), then entry tags, size field
+/// and leaf width.
 pub(super) open spec fn accept_layout() -> Seq<nat> {
-    seq![3nat, 16nat, 8nat, 32nat, 16nat, 1nat, 8nat, 8nat, 8nat, 4nat,
+    seq![3nat, 16nat, 8nat, 32nat, 16nat, 16nat, 1nat, 8nat, 8nat, 8nat, 4nat,
          1nat, 2nat, 3nat, 4nat, 32nat]
 }
 
 pub(super) open spec fn header_wire(h: AcceptHeader) -> Seq<u8> {
-    seq![accept_layout()[0] as u8] + h.stream@ + h.epoch@ + h.identity@ + h.proposal@
-        + seq![h.tenure] + h.start@ + h.cut@ + h.floor@ + h.count@
+    seq![accept_layout()[0] as u8] + h.stream@ + h.epoch@ + h.identity@ + h.node@
+        + h.proposal@ + seq![h.tenure] + h.start@ + h.cut@ + h.floor@ + h.count@
 }
 
 pub(super) open spec fn tag_ok(tag: u8, len: nat) -> bool {
-    tag == accept_layout()[10] || tag == accept_layout()[12]
-        || (tag == accept_layout()[11] && len == accept_layout()[14])
+    tag == accept_layout()[11] || tag == accept_layout()[13]
+        || (tag == accept_layout()[12] && len == accept_layout()[15])
 }
 
 pub(super) open spec fn header_fields_fit(h: AcceptHeader) -> bool {
     h.stream@.len() == accept_layout()[1]
         && h.epoch@.len() == accept_layout()[2]
         && h.identity@.len() == accept_layout()[3]
-        && h.proposal@.len() == accept_layout()[4]
-        && 1 == accept_layout()[5]
-        && h.start@.len() == accept_layout()[6]
-        && h.cut@.len() == accept_layout()[7]
-        && h.floor@.len() == accept_layout()[8]
-        && h.count@.len() == accept_layout()[9]
+        && h.node@.len() == accept_layout()[4]
+        && h.proposal@.len() == accept_layout()[5]
+        && 1 == accept_layout()[6]
+        && h.start@.len() == accept_layout()[7]
+        && h.cut@.len() == accept_layout()[8]
+        && h.floor@.len() == accept_layout()[9]
+        && h.count@.len() == accept_layout()[10]
 }
 
 pub(super) open spec fn header_size() -> nat {
     (1 + accept_layout()[1] + accept_layout()[2] + accept_layout()[3] + accept_layout()[4]
         + accept_layout()[5] + accept_layout()[6] + accept_layout()[7]
-        + accept_layout()[8] + accept_layout()[9]) as nat
+        + accept_layout()[8] + accept_layout()[9] + accept_layout()[10]) as nat
 }
 
 pub(super) proof fn header_wire_split(h: AcceptHeader, bytes: Seq<u8>, rest: Seq<u8>)
@@ -79,23 +83,25 @@ pub(super) proof fn header_wire_split(h: AcceptHeader, bytes: Seq<u8>, rest: Seq
         bytes.subrange(1, 17) == h.stream@,
         bytes.subrange(17, 25) == h.epoch@,
         bytes.subrange(25, 57) == h.identity@,
-        bytes.subrange(57, 73) == h.proposal@,
-        bytes[73] == h.tenure,
-        bytes.subrange(74, 82) == h.start@,
-        bytes.subrange(82, 90) == h.cut@,
-        bytes.subrange(90, 98) == h.floor@,
-        bytes.subrange(98, 102) == h.count@,
-        bytes.skip(102) == rest,
+        bytes.subrange(57, 73) == h.node@,
+        bytes.subrange(73, 89) == h.proposal@,
+        bytes[89] == h.tenure,
+        bytes.subrange(90, 98) == h.start@,
+        bytes.subrange(98, 106) == h.cut@,
+        bytes.subrange(106, 114) == h.floor@,
+        bytes.subrange(114, 118) == h.count@,
+        bytes.skip(118) == rest,
 {
     assert(bytes.subrange(1, 17) =~= h.stream@);
     assert(bytes.subrange(17, 25) =~= h.epoch@);
     assert(bytes.subrange(25, 57) =~= h.identity@);
-    assert(bytes.subrange(57, 73) =~= h.proposal@);
-    assert(bytes.subrange(74, 82) =~= h.start@);
-    assert(bytes.subrange(82, 90) =~= h.cut@);
-    assert(bytes.subrange(90, 98) =~= h.floor@);
-    assert(bytes.subrange(98, 102) =~= h.count@);
-    assert(bytes.skip(102) =~= rest);
+    assert(bytes.subrange(57, 73) =~= h.node@);
+    assert(bytes.subrange(73, 89) =~= h.proposal@);
+    assert(bytes.subrange(90, 98) =~= h.start@);
+    assert(bytes.subrange(98, 106) =~= h.cut@);
+    assert(bytes.subrange(106, 114) =~= h.floor@);
+    assert(bytes.subrange(114, 118) =~= h.count@);
+    assert(bytes.skip(118) =~= rest);
 }
 
 }
@@ -110,6 +116,7 @@ pub(super) fn write_accept_header(out: &mut Vec<u8>, header: AcceptHeader) {
     out.extend_from_slice(&header.stream);
     write_scalar(out, header.epoch);
     out.extend_from_slice(&header.identity);
+    out.extend_from_slice(&header.node);
     out.extend_from_slice(&header.proposal);
     out.push(header.tenure);
     write_scalar(out, header.start);
@@ -146,6 +153,7 @@ pub(super) fn read_accept_header(bytes: &[u8]) -> Option<(AcceptHeader, &[u8])> 
     let (stream, rest) = take(rest)?;
     let (epoch, rest) = take(rest)?;
     let (identity, rest) = take(rest)?;
+    let (node, rest) = take(rest)?;
     let (proposal, rest) = take(rest)?;
     let ([tenure], rest) = take(rest)?;
     let (start, rest) = take(rest)?;
@@ -156,6 +164,7 @@ pub(super) fn read_accept_header(bytes: &[u8]) -> Option<(AcceptHeader, &[u8])> 
         stream,
         epoch,
         identity,
+        node,
         proposal,
         tenure,
         start,
@@ -254,8 +263,8 @@ fn read_length(bytes: [u8; 4]) -> u32 {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(size => ensures
     match size {
-        Some(size) => len <= u32::MAX && size as nat == len as nat + 1 + accept_layout()[13],
-        None => len > u32::MAX || len as nat + 1 + accept_layout()[13] > usize::MAX,
+        Some(size) => len <= u32::MAX && size as nat == len as nat + 1 + accept_layout()[14],
+        None => len > u32::MAX || len as nat + 1 + accept_layout()[14] > usize::MAX,
     },
 ))]
 pub(super) fn entry_size(len: usize) -> Option<usize> {
@@ -269,7 +278,7 @@ pub(super) fn entry_size(len: usize) -> Option<usize> {
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (body@.len() <= u32::MAX && tag_ok(tag, body@.len())),
     ok ==> final(out)@ == old(out)@ + entry_wire(tag, body@),
-    ok ==> final(out)@.len() == old(out)@.len() + 1 + accept_layout()[13] + body@.len(),
+    ok ==> final(out)@.len() == old(out)@.len() + 1 + accept_layout()[14] + body@.len(),
     !ok ==> final(out)@ == old(out)@,
 ))]
 pub(super) fn write_entry(out: &mut Vec<u8>, tag: u8, body: &[u8]) -> bool {

@@ -515,7 +515,7 @@ mod kernel_path {
     use journal_history::{
         Digest, JournalId, KeeperId, Lsn, Signer, StreamId,
         attest::{Certificate, Leaf, RosterEntry, merkle, stamp::Stamp},
-        kernel::{Entry, ForgetFacts, Genesis, Link, LinkKind, Maintenance},
+        kernel::{CellId, Entry, ForgetFacts, Genesis, Link, LinkKind, Maintenance},
         merkle::Frontier,
     };
     use tokio::{
@@ -564,7 +564,14 @@ mod kernel_path {
         /// The journal whose roster enrolled this keeper. Its pool manager
         /// may raise `create_floor` and request forgetting.
         pub journal: JournalId,
+        /// The cell this keeper's certificate names: its stewards may mark
+        /// segments for shedding (`Shed`).
+        pub cell: CellId,
         pub reserve_bytes: u64,
+        /// `Q_cell`: `Join` refuses a genesis whose `q_W` is below it
+        /// (`QuietFloor`). A cell constant with `Q_cell ≥ Λ/(1−ρ)`, checked
+        /// as a deploy gate (SPEC P1, R-BREAK-4).
+        pub q_cell_ms: u64,
     }
 
     /// The mounted history signing keys belong to the node, beside its data.
@@ -658,7 +665,7 @@ mod kernel_path {
             let links = image.committed_links().cloned().collect::<Vec<_>>();
             let terminal = links
                 .iter()
-                .find(|link| matches!(link.kind, LinkKind::Extend { .. } | LinkKind::End))
+                .find(|link| matches!(link.kind, LinkKind::Extend { .. } | LinkKind::End { .. }))
                 .cloned();
             let certified = image
                 .store
@@ -1317,6 +1324,8 @@ mod kernel_path {
             keeper: config.keeper,
             key: config.key,
             journal: config.journal,
+            cell: config.cell.clone(),
+            q_cell_ms: config.q_cell_ms,
             learner_gaps: HashSet::new(),
             #[cfg(feature = "testing")]
             outputs: None,
@@ -1644,7 +1653,10 @@ mod kernel_path {
                     path,
                 }
             }
-            Request::Kernel { .. } | Request::RaiseCreateFloor { .. } | Request::Forget { .. } => {
+            Request::Kernel { .. }
+            | Request::RaiseCreateFloor { .. }
+            | Request::Forget { .. }
+            | Request::Shed { .. } => {
                 unreachable!("planned by the kernel")
             }
         };
@@ -1663,7 +1675,7 @@ mod kernel_path {
     fn ended(image: &Image) -> bool {
         image
             .committed_links()
-            .any(|link| matches!(link.kind, LinkKind::End))
+            .any(|link| matches!(link.kind, LinkKind::End { .. }))
     }
 
     /// Records from virtual position `from`, within this segment.

@@ -73,6 +73,10 @@ impl Encoder {
         self.put(&[value])
     }
 
+    pub fn u16(&mut self, value: u16) -> io::Result<()> {
+        self.put(&value.to_be_bytes())
+    }
+
     pub fn u32(&mut self, value: u32) -> io::Result<()> {
         self.put(&value.to_be_bytes())
     }
@@ -195,6 +199,10 @@ impl Decoder {
 
     pub fn u8(&mut self) -> io::Result<u8> {
         Ok(self.fixed::<1>()?[0])
+    }
+
+    pub fn u16(&mut self) -> io::Result<u16> {
+        Ok(u16::from_be_bytes(self.fixed()?))
     }
 
     pub fn u32(&mut self) -> io::Result<u32> {

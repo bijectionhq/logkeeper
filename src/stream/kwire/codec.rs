@@ -7,7 +7,7 @@ use bytes::Bytes;
 use journal_history::{
     KeeperId, LinkIndex, Lsn, StreamId,
     attest::{Certificate, Leaf, RosterEntry, stamp::Stamp},
-    kernel::{Ballot, Entry, Guard},
+    kernel::{Ballot, Entry, NodeId},
 };
 
 use super::{
@@ -88,6 +88,11 @@ pub(super) fn write_request_body(out: &mut Encoder, request: &Request) -> io::Re
             out.u8(16)?;
             out.u128(stream.0)?;
         }
+        Request::Shed { stream, for_ms } => {
+            out.u8(17)?;
+            out.u128(stream.0)?;
+            out.u32(*for_ms)?;
+        }
     }
     Ok(())
 }
@@ -143,6 +148,10 @@ pub(super) fn read_request_body(mut input: Decoder) -> io::Result<Request> {
         16 => Request::Forget {
             stream: StreamId(input.u128()?),
         },
+        17 => Request::Shed {
+            stream: StreamId(input.u128()?),
+            for_ms: input.u32()?,
+        },
         _ => return Err(invalid("unknown kwire request tag")),
     };
     input.finish()?;
@@ -195,16 +204,7 @@ fn write_kernel_request(
     out.u128(stream.0)?;
     match kernel {
         KRequest::Join { genesis } => write_genesis(out, genesis),
-        KRequest::Promise { b, guard } => {
-            write_ballot(out, b)?;
-            match guard {
-                Guard::None => out.u8(0),
-                Guard::Quiet { ms } => {
-                    out.u8(1)?;
-                    out.u64(*ms)
-                }
-            }
-        }
+        KRequest::Promise { b } => write_ballot(out, b),
         KRequest::Fetch { b, from, max } => {
             write_ballot(out, b)?;
             out.u64(*from)?;
@@ -236,11 +236,6 @@ fn read_kernel_request(
         },
         2 => KRequest::Promise {
             b: read_ballot(input)?,
-            guard: if input.flag()? {
-                Guard::Quiet { ms: input.u64()? }
-            } else {
-                Guard::None
-            },
         },
         4 => KRequest::Fetch {
             b: read_ballot(input)?,
@@ -282,6 +277,7 @@ fn write_accept(
         stream: stream.0.to_be_bytes(),
         epoch: b.epoch.to_be_bytes(),
         identity: b.identity,
+        node: b.node.0.to_be_bytes(),
         proposal: b.proposal.to_be_bytes(),
         tenure: tenure_tag(b.tenure),
         start: start.to_be_bytes(),
@@ -300,6 +296,7 @@ fn read_accept(input: &mut Decoder) -> io::Result<(StreamId, KRequest<Bytes>, Op
     let b = Ballot {
         epoch: u64::from_be_bytes(header.epoch),
         identity: header.identity,
+        node: NodeId(u128::from_be_bytes(header.node)),
         proposal: u128::from_be_bytes(header.proposal),
         tenure: tenure(header.tenure)?,
     };
@@ -433,6 +430,10 @@ pub(super) fn write_reply_body(out: &mut Encoder, reply: &Reply) -> io::Result<(
             out.u64(leaves_through.0)?;
             out.u8(u8::from(*segment))?;
         }
+        Reply::Shedding { for_ms } => {
+            out.u8(0xaa)?;
+            out.u32(*for_ms)?;
+        }
     }
     Ok(())
 }
@@ -443,7 +444,7 @@ pub fn decode_reply(frame: Bytes) -> io::Result<Reply> {
 
 pub(super) fn read_reply_body(mut input: Decoder) -> io::Result<Reply> {
     let reply = match input.u8()? {
-        tag @ 0x80..=0x8f => Reply::Kernel {
+        tag @ 0x80..=0x90 => Reply::Kernel {
             kernel: read_kernel_reply(tag, &mut input)?,
             shares: input.sequence(4, read_certificate)?,
         },
@@ -484,6 +485,9 @@ pub(super) fn read_reply_body(mut input: Decoder) -> io::Result<Reply> {
         0xa9 => Reply::Forgot {
             leaves_through: Lsn(input.u64()?),
             segment: input.flag()?,
+        },
+        0xaa => Reply::Shedding {
+            for_ms: input.u32()?,
         },
         _ => return Err(invalid("unknown kwire reply tag")),
     };
@@ -528,6 +532,10 @@ fn write_kernel_reply(out: &mut Encoder, kernel: &KReply<Bytes>) -> io::Result<(
             ended,
             retained_bytes,
             idle_ms,
+            holder_node,
+            released,
+            released_to,
+            overloaded,
             links,
             committed_links,
         } => {
@@ -540,6 +548,10 @@ fn write_kernel_reply(out: &mut Encoder, kernel: &KReply<Bytes>) -> io::Result<(
             out.u8(u8::from(*ended))?;
             out.u64(*retained_bytes)?;
             out.u64(*idle_ms)?;
+            out.option(holder_node.as_ref(), write_node)?;
+            out.u8(u8::from(*released))?;
+            out.option(released_to.as_ref(), write_node)?;
+            out.u8(u8::from(*overloaded))?;
             out.sequence(links, write_link)?;
             out.u64(*committed_links)
         }
@@ -547,9 +559,13 @@ fn write_kernel_reply(out: &mut Encoder, kernel: &KReply<Bytes>) -> io::Result<(
             out.u8(0x86)?;
             out.option(promised.as_ref(), write_ballot)
         }
-        KReply::Active { quiet_ms } => {
+        KReply::Active {
+            quiet_ms,
+            holder_node,
+        } => {
             out.u8(0x87)?;
-            out.u64(*quiet_ms)
+            out.u64(*quiet_ms)?;
+            out.option(holder_node.as_ref(), write_node)
         }
         KReply::Unauthorized => out.u8(0x88),
         KReply::NotMember => out.u8(0x89),
@@ -565,6 +581,10 @@ fn write_kernel_reply(out: &mut Encoder, kernel: &KReply<Bytes>) -> io::Result<(
             out.u64(size.0)
         }
         KReply::Busy => out.u8(0x8f),
+        KReply::QuietFloor { q_cell_ms } => {
+            out.u8(0x90)?;
+            out.u64(*q_cell_ms)
+        }
     }
 }
 
@@ -594,6 +614,10 @@ fn read_kernel_reply(tag: u8, input: &mut Decoder) -> io::Result<KReply<Bytes>> 
             ended: input.flag()?,
             retained_bytes: input.u64()?,
             idle_ms: input.u64()?,
+            holder_node: input.option(read_node)?,
+            released: input.flag()?,
+            released_to: input.option(read_node)?,
+            overloaded: input.flag()?,
             links: input.sequence(LINK_MIN_BYTES, read_link)?,
             committed_links: input.u64()?,
         },
@@ -602,6 +626,7 @@ fn read_kernel_reply(tag: u8, input: &mut Decoder) -> io::Result<KReply<Bytes>> 
         },
         0x87 => KReply::Active {
             quiet_ms: input.u64()?,
+            holder_node: input.option(read_node)?,
         },
         0x88 => KReply::Unauthorized,
         0x89 => KReply::NotMember,
@@ -613,6 +638,9 @@ fn read_kernel_reply(tag: u8, input: &mut Decoder) -> io::Result<KReply<Bytes>> 
             size: Lsn(input.u64()?),
         },
         0x8f => KReply::Busy,
+        0x90 => KReply::QuietFloor {
+            q_cell_ms: input.u64()?,
+        },
         _ => return Err(invalid("unknown kwire kernel reply tag")),
     })
 }

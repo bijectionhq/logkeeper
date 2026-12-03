@@ -29,28 +29,67 @@ pub(super) fn record_material_present(at: u64, floor: u64, has_payload: bool) ->
 
 /// Time is supplied by the shell in monotonic milliseconds. No clock or
 /// cached share is part of the durable image or of a snapshot row.
+///
+/// Besides each stream's last activity (the keeper-local `q_W` clock), the
+/// image holds the reconciler's `Shed` marks: until when this keeper asks a
+/// segment's writer to extend it away. Marks are volatile by design: a
+/// restart forgets them, and the reconciler renews what it still wants.
 #[cfg(not(verus_keep_ghost))]
 #[derive(Default)]
 #[cfg_attr(test, derive(Clone))]
-pub(super) struct ActivityImage(HashMap<StreamId, u64>);
+pub(super) struct ActivityImage {
+    touched: HashMap<StreamId, u64>,
+    shed: HashMap<StreamId, u64>,
+}
 
 #[cfg(not(verus_keep_ghost))]
 impl ActivityImage {
+    /// Most segments one keeper marks for shedding at once.
+    pub const SHED_MAX: usize = 65_536;
+
     pub fn recovered(streams: impl IntoIterator<Item = StreamId>, now: u64) -> Self {
-        Self(streams.into_iter().map(|stream| (stream, now)).collect())
+        Self {
+            touched: streams.into_iter().map(|stream| (stream, now)).collect(),
+            shed: HashMap::new(),
+        }
     }
 
     pub fn idle_ms(&self, stream: StreamId, now: u64) -> u64 {
-        self.0
+        self.touched
             .get(&stream)
             .map_or(0, |touched| now.saturating_sub(*touched))
     }
 
     pub fn record(&mut self, stream: StreamId, now: u64, activity: bool) {
         if activity {
-            let touched = self.0.entry(stream).or_insert(now);
+            let touched = self.touched.entry(stream).or_insert(now);
             *touched = activity_next(*touched, now, activity);
         }
+    }
+
+    /// Mark `stream` overloaded until `now + for_ms` (a later mark extends,
+    /// `for_ms = 0` clears). Returns the mark's remaining time; zero when
+    /// the table is full of live marks and the request was refused.
+    pub fn shed(&mut self, stream: StreamId, now: u64, for_ms: u32) -> u32 {
+        if for_ms == 0 {
+            self.shed.remove(&stream);
+            return 0;
+        }
+        if self.shed.len() >= Self::SHED_MAX && !self.shed.contains_key(&stream) {
+            self.shed.retain(|_, until| *until > now);
+            if self.shed.len() >= Self::SHED_MAX {
+                return 0;
+            }
+        }
+        let until = now.saturating_add(u64::from(for_ms));
+        let mark = self.shed.entry(stream).or_insert(until);
+        *mark = (*mark).max(until);
+        u32::try_from(mark.saturating_sub(now)).unwrap_or(u32::MAX)
+    }
+
+    /// The segment carries a live `Shed` mark.
+    pub fn overloaded(&self, stream: StreamId, now: u64) -> bool {
+        self.shed.get(&stream).is_some_and(|until| *until > now)
     }
 }
 
@@ -286,7 +325,7 @@ mod keeper_kernel {
                         unreachable!("kernel mutation requires a live copy")
                     };
                     match delta {
-                        Delta::Promise(ballot) => state.promised = Some(ballot),
+                        Delta::Promise(b) => state.promised = Some(b),
                         Delta::Accept {
                             start,
                             entries,

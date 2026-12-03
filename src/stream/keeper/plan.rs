@@ -104,7 +104,10 @@ mod keeper_kernel {
     use bytes::{Buf, BufMut, Bytes};
     use journal_history::{
         KeeperId, Lsn, StreamId,
-        kernel::{CellId, Entry, ForgetFacts, Genesis, JournalId, Maintenance, PoolId, Role, Scope},
+        kernel::{
+            CellId, Entry, ForgetFacts, Genesis, JournalId, Maintenance, NodeId, PoolId, Role,
+            Scope,
+        },
     };
     use tokio::sync::oneshot;
 
@@ -194,8 +197,8 @@ mod keeper_kernel {
             .ok_or(ServiceStatus::NotFound)
     }
 
-    /// A live copy the caller may read (`writer_scope ∪ reader_scope`, the
-    /// journal's pool, a repairer or a keeper).
+    /// A live copy the caller may read (`writer_scope ∪ reader_scope`, a
+    /// steward of the genesis cell or journal, a repairer or a keeper).
     pub(in crate::stream::keeper) fn readable_image<'a>(
         image: Option<&'a Image>,
         caller: &Caller,
@@ -256,9 +259,14 @@ mod keeper_kernel {
         pub reserve: u64,
         pub keeper: KeeperId,
         pub key: [u8; 32],
-        /// The journal whose roster enrolled this keeper. Its pool manager
-        /// raises `create_floor` and requests forgetting.
+        /// The journal whose roster enrolled this keeper. Its steward raises
+        /// `create_floor` and requests forgetting.
         pub journal: JournalId,
+        /// The cell this keeper's certificate names. Its stewards may mark
+        /// segments for shedding.
+        pub cell: CellId,
+        /// `Q_cell`: the floor of every genesis's `q_W` on this keeper.
+        pub q_cell_ms: u64,
         pub learner_gaps: HashSet<StreamId>,
         #[cfg(feature = "testing")]
         pub outputs: Option<std::sync::Arc<dyn crate::stream::keeper::engine::Outputs>>,
@@ -266,8 +274,17 @@ mod keeper_kernel {
         pub sample_idle_once_per_round: bool,
     }
 
-    fn journal_pool(caller: &Caller, journal: JournalId) -> bool {
-        matches!(caller.role, Role::Pool) && caller.journal == Some(journal)
+    /// The steward serving the keeper's journal (its `roster` class): it
+    /// raises the create floor and requests forgetting.
+    fn journal_steward(caller: &Caller, journal: JournalId) -> bool {
+        matches!(caller.role, Role::Steward) && caller.journal == Some(journal)
+    }
+
+    /// The keeper's reconciler: the steward of its journal, or a steward of
+    /// its cell (the custody class).
+    fn reconciler(caller: &Caller, input: &RoundInput) -> bool {
+        journal_steward(caller, input.journal)
+            || (matches!(caller.role, Role::Steward) && caller.scope.cell == input.cell)
     }
 
     pub(in crate::stream::keeper) fn plan_round(
@@ -320,7 +337,7 @@ mod keeper_kernel {
                     certified,
                 } => (stream, kernel, certified),
                 Request::RaiseCreateFloor { to } => {
-                    if !journal_pool(&caller, input.journal) {
+                    if !journal_steward(&caller, input.journal) {
                         plan.round.hold(
                             response,
                             Output::Reply(Reply::Refused(kernel::service_refusal(
@@ -346,8 +363,36 @@ mod keeper_kernel {
                     );
                     continue;
                 }
+                Request::Shed { stream, for_ms } => {
+                    // A writer-visible overload (`Due::Overloaded`): the
+                    // custody class cannot claim a hot segment, so it asks
+                    // the segment's own writer to extend it away. Volatile:
+                    // the mark only changes what `Observe` reports.
+                    if !reconciler(&caller, &input) {
+                        plan.round.hold(
+                            response,
+                            Output::Reply(Reply::Refused(kernel::service_refusal(
+                                ServiceStatus::Unauthorized,
+                            ))),
+                        );
+                        continue;
+                    }
+                    let live = matches!(
+                        images.get(&stream).map(|image| &image.meta),
+                        Some(Life::Live(_))
+                    );
+                    let reply = if live {
+                        Reply::Shedding {
+                            for_ms: activity.shed(stream, input.now, for_ms),
+                        }
+                    } else {
+                        Reply::Refused(kernel::service_refusal(ServiceStatus::NotFound))
+                    };
+                    plan.round.hold(response, Output::Reply(reply));
+                    continue;
+                }
                 Request::Forget { stream } => {
-                    if !journal_pool(&caller, input.journal)
+                    if !journal_steward(&caller, input.journal)
                         && !matches!(caller.role, Role::Keeper)
                     {
                         plan.round.hold(
@@ -402,6 +447,8 @@ mod keeper_kernel {
                 idle_ms: decision_activity.idle_ms(stream, input.now),
                 below_reserve: false,
                 create_floor: *create_floor,
+                q_cell_ms: input.q_cell_ms,
+                overloaded: decision_activity.overloaded(stream, input.now),
             };
             let vacant = Image::default();
             let before = image.unwrap_or(&vacant);
@@ -750,8 +797,8 @@ mod keeper_kernel {
                     }
                     _ => Err(invalid("LKKEEP06 segment maintenance under the keeper stream")),
                 },
-                // A damaged floor raise only refuses fewer creates; the pool
-                // manager raises it again.
+                // A damaged floor raise only refuses fewer creates; the
+                // journal's steward raises it again.
                 Entry06::Lose => Ok(()),
                 Entry06::Operation(_) => {
                     Err(invalid("LKKEEP06 kernel operation under the keeper stream"))
@@ -847,7 +894,7 @@ mod keeper_kernel {
     fn role_code(role: Role) -> u8 {
         match role {
             Role::Node => 0,
-            Role::Pool => 1,
+            Role::Steward => 1,
             Role::Repairer => 2,
             Role::Keeper => 3,
         }
@@ -875,10 +922,15 @@ mod keeper_kernel {
         Ok(name)
     }
 
-    /// The logged context: the caller (key, role, scope, journal) and the
-    /// keeper inputs `step` read. The segment id is the frame's stream.
+    /// Fixed tail of the logged context after the caller's journal: node,
+    /// keeper, keeper key, idle, reserve flag, create floor, `Q_cell` and
+    /// the shed flag.
+    const CONTEXT_TAIL: usize = 16 + 16 + 32 + 8 + 1 + 8 + 8 + 1;
+
+    /// The logged context: the caller (key, role, scope, journal, node) and
+    /// the keeper inputs `step` read. The segment id is the frame's stream.
     fn encode_context(ctx: &Ctx) -> io::Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(32 + 1 + 2 * 256 + 17 + 16 + 32 + 8 + 1 + 8);
+        let mut out = Vec::with_capacity(32 + 1 + 2 * 256 + 17 + CONTEXT_TAIL);
         out.put_slice(&ctx.caller.key);
         out.put_u8(role_code(ctx.caller.role));
         put_name(&mut out, ctx.caller.scope.cell.as_str())?;
@@ -890,11 +942,14 @@ mod keeper_kernel {
             }
             None => out.put_u8(0),
         }
+        out.put_u128(ctx.caller.node.0);
         out.put_u128(ctx.keeper.0);
         out.put_slice(&ctx.key);
         out.put_u64(ctx.idle_ms);
         out.put_u8(u8::from(ctx.below_reserve));
         out.put_u64(ctx.create_floor.0);
+        out.put_u64(ctx.q_cell_ms);
+        out.put_u8(u8::from(ctx.overloaded));
         Ok(out)
     }
 
@@ -907,7 +962,7 @@ mod keeper_kernel {
         context.copy_to_slice(&mut key);
         let role = match context.get_u8() {
             0 => Role::Node,
-            1 => Role::Pool,
+            1 => Role::Steward,
             2 => Role::Repairer,
             3 => Role::Keeper,
             _ => return Err(invalid("invalid LKKEEP06 caller role")),
@@ -924,9 +979,10 @@ mod keeper_kernel {
             1 if context.len() >= 16 => Some(JournalId(context.get_u128())),
             _ => return Err(invalid("invalid LKKEEP06 caller journal")),
         };
-        if context.len() != 16 + 32 + 8 + 1 + 8 {
+        if context.len() != CONTEXT_TAIL {
             return Err(short());
         }
+        let node = NodeId(context.get_u128());
         let keeper = KeeperId(context.get_u128());
         let mut keeper_key = [0; 32];
         context.copy_to_slice(&mut keeper_key);
@@ -937,12 +993,19 @@ mod keeper_kernel {
             _ => return Err(invalid("invalid LKKEEP06 reserve flag")),
         };
         let create_floor = Lsn(context.get_u64());
+        let q_cell_ms = context.get_u64();
+        let overloaded = match context.get_u8() {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid("invalid LKKEEP06 shed flag")),
+        };
         Ok(Ctx {
             caller: Caller {
                 key,
                 role,
                 scope: Scope { cell, pool },
                 journal,
+                node,
             },
             stream,
             keeper,
@@ -950,6 +1013,8 @@ mod keeper_kernel {
             idle_ms,
             below_reserve,
             create_floor,
+            q_cell_ms,
+            overloaded,
         })
     }
 
