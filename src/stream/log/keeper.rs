@@ -464,8 +464,13 @@ fn tombstone(accepted: Lsn, commit: Lsn, last_masking: Lsn) -> SegState {
     }
 }
 
+/// Whether `caller` may act on a segment of `genesis` without being its
+/// writer: same cell and same pool (IDEAL L7). A reserved pool (`keepers`,
+/// `control`) names no database, so no segment is in its scope.
 fn in_scope(caller: &Caller, genesis: &SegmentGenesis) -> bool {
-    caller.cell == genesis.db.cell && caller.pool == genesis.db.pool
+    caller.cell == genesis.db.cell
+        && caller.pool == genesis.db.pool
+        && !genesis.db.pool.is_reserved()
 }
 
 impl Segments {

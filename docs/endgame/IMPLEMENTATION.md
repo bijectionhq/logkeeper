@@ -61,8 +61,8 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
 - `proof.rs` & `proof/tests.rs` — `InclusionProof` (`PROOF_TAG = v12`),
   checkpoint-anchored verification, fork-only descent (`D_FORK = 8`), read-floor
   history window checks, and refusal tests.
-- `kernel.rs` — `Caller`, `CellId`, `PoolId`, `NodeId`, `KeeperId`, `KeyDigest`,
-  `Role`, `Scope`.
+- `kernel.rs` — `Caller { key, node, scope }`, `CellId`, `PoolId`, `NodeId`,
+  `KeeperId`, `KeyDigest`, `Scope` (no `Role`: IDEAL L7).
 
 ### `logkeeper` (`src/`)
 - `main.rs` — CLI entry point: `logkeeper keeper --config FILE` (only subcommand;
@@ -71,6 +71,17 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   `ReloadingIdentity` (content-fingerprinted hot reload of `cert`/`key`/`ca` for
   both `TlsAcceptor` and `IdentitySigner`/`IdentityVerifier`), `CaIdentityVerifier`,
   `Config::serve`, `connect`, `Transport::renew`, Prometheus `/metrics`.
+  Identity (IDEAL L7): `named` reads only the `urn:logkeeper:{node,cell,pool}`
+  URI SANs and skips a `urn:logkeeper:role:` SAN. A keeper is a `keepers`-pool
+  certificate (`Named::is_keeper`, `PoolId::KEEPERS`): `serve`, the acceptor,
+  `ReloadingIdentity`, `KeeperVerifier` and `Client::open` refuse any other.
+  `serve_connection` closes a connection whose certificate names another cell
+  (`admit`); each segment request is then authorized by the writer key or by
+  `keeper::in_scope` (the genesis's cell and pool, never a reserved pool). The
+  wire has no keeper-only or admin request, so `keepers` and `control` get
+  nothing more. `CaIdentityVerifier::verify_identity` (fence replies, manifests)
+  accepts only a `keepers`-pool leaf naming the keeper; `verify_node`
+  (attestations) only a leaf of the database's `{cell, pool}` naming the node.
 - `stream/kwire/` — frame codec (`VERSION = 2`), continuations (`0xff`),
   segment tags (`0x20`, `0xa0`), refusal of retired rev-3 tags.
 - `stream/log/mod.rs` — `Log` implementing `LogApi`: parallel `K_S` creation in

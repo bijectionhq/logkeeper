@@ -38,8 +38,9 @@ locals {
   repository   = "${local.registry}/${var.image_repository_name}"
   registry_arn = "arn:${local.partition}:ecr:${local.region}:${local.account}:repository/${var.image_repository_name}"
   keeper_image = "${local.repository}@${var.image_digest}"
-  # The keepers' certificate pool. Keepers serve every pool of the cell; the
-  # pool in their certificate scopes nothing.
+  # The keepers' certificate pool: the reserved pool `keepers` is what makes
+  # a certificate a keeper's (IDEAL L7). Keepers serve every database pool of
+  # their cell; no database lives in `keepers`.
   keeper_pool = "keepers"
 }
 

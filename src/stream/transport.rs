@@ -5,16 +5,22 @@
 //!
 //! - `urn:logkeeper:node:<uuid>`
 //! - `urn:logkeeper:cell:<cell>` and `urn:logkeeper:pool:<pool>`
-//! - `urn:logkeeper:role:<node|repairer|keeper>`
+//!
+//! That triple is the whole identity (IDEAL L7): a certificate names who is
+//! speaking, never what it may do. Keepers are the reserved pool `keepers`
+//! (`PoolId::KEEPERS`). A `urn:logkeeper:role:` SAN means nothing and is
+//! ignored.
 //!
 //! The keeper derives the request's [`Caller`] from the authenticated peer
 //! certificate alone (`caller`); no message carries an identity as proof.
+//! It serves only callers of its own cell; what a caller may do to a
+//! segment follows from the segment's pool (`keeper::in_scope`).
 //! `Caller.key` is the SHA-256 of the certificate's SubjectPublicKeyInfo
 //! (`Transport::identity_id`), and `Caller.node` is the certificate's node UUID.
 //!
 //! Clients reach keepers through a [`Discovery`] (`<uuid>.<domain>:5448` in
 //! DNS deployments) and check that the answering certificate names the
-//! keeper they asked for with the `keeper` role.
+//! keeper they asked for in the `keepers` pool.
 
 use std::{
     collections::HashMap,
@@ -30,7 +36,7 @@ use logkeeper_contract::BoxFuture;
 use logkeeper_contract::next::log::SignKind;
 use logkeeper_history::{
     KeeperId,
-    kernel::{Caller, CellId, IdentityId, KeyDigest, NodeId, PoolId, Role, Scope},
+    kernel::{Caller, CellId, IdentityId, KeyDigest, NodeId, PoolId, Scope},
 };
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest as _, Sha256};
@@ -142,6 +148,13 @@ pub struct Named {
     pub caller: Caller,
 }
 
+impl Named {
+    /// Whether the certificate is a keeper's: its pool is `keepers`.
+    pub fn is_keeper(&self) -> bool {
+        self.caller.scope.pool.is_keepers()
+    }
+}
+
 /// The [`Caller`] of an authenticated peer certificate (§2.5).
 pub fn caller(peer: &CertificateDer<'_>) -> Result<Caller, CallerError> {
     named(peer).map(|named| named.caller)
@@ -162,7 +175,6 @@ pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
     let mut node = None;
     let mut cell = None;
     let mut pool = None;
-    let mut role = None;
     for name in &san.value.general_names {
         let GeneralName::URI(uri) = name else {
             continue;
@@ -186,12 +198,12 @@ pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
                 "pool",
                 PoolId::new(value).ok_or(CallerError::Invalid("pool"))?,
             )?,
-            "role" => set(&mut role, "role", parse_role(value)?)?,
+            // Retired: a certificate names no role (IDEAL L7). Ignored.
+            "role" => {}
             _ => return Err(CallerError::Invalid("kind")),
         }
     }
     let node = node.ok_or(CallerError::Missing("node"))?;
-    let role = role.ok_or(CallerError::Missing("role"))?;
     let scope = Scope {
         cell: cell.ok_or(CallerError::Missing("cell"))?,
         pool: pool.ok_or(CallerError::Missing("pool"))?,
@@ -200,7 +212,6 @@ pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
         node,
         caller: Caller {
             key,
-            role,
             scope,
             node: NodeId(node.0),
         },
@@ -220,15 +231,6 @@ fn parse_node(value: &str) -> Result<KeeperId, CallerError> {
         return Err(CallerError::Invalid("node"));
     }
     Ok(KeeperId(id.as_u128()))
-}
-
-fn parse_role(value: &str) -> Result<Role, CallerError> {
-    match value {
-        "node" => Ok(Role::Node),
-        "repairer" => Ok(Role::Repairer),
-        "keeper" => Ok(Role::Keeper),
-        _ => Err(CallerError::Invalid("role")),
-    }
 }
 
 /// This node's certificate chain, private key and trust anchors.
@@ -358,8 +360,8 @@ impl NodeIdentity {
     }
 
     fn acceptor(&self) -> io::Result<TlsAcceptor> {
-        if !matches!(self.named.caller.role, Role::Keeper) {
-            return Err(invalid("a keeper serves with a keeper-role certificate"));
+        if !self.named.is_keeper() {
+            return Err(invalid("a keeper serves with a `keepers`-pool certificate"));
         }
         let provider = Self::provider();
         let verifier =
@@ -427,13 +429,12 @@ impl NodeIdentity {
 ///
 /// Re-reads the PEM certificate, private key, and CA bundle whenever their bytes
 /// change on disk. Refuses any reload that fails to parse, fails TLS validation,
-/// or changes `(node, role, scope)`, keeping the last valid identity active.
+/// or changes `(node, scope)`, keeping the last valid identity active.
 pub struct ReloadingIdentity {
     cert: PathBuf,
     key: PathBuf,
     ca: PathBuf,
     expected_node: KeeperId,
-    expected_role: Role,
     expected_scope: Scope,
     current: RwLock<IdentitySnapshot>,
 }
@@ -460,14 +461,13 @@ impl ReloadingIdentity {
         let key_bytes = std::fs::read(&key)?;
         let ca_bytes = std::fs::read(&ca)?;
         let identity = NodeIdentity::from_pem_bytes(&cert_bytes, &key_bytes, &ca_bytes)?;
-        let acceptor = if matches!(identity.caller().role, Role::Keeper) {
+        let acceptor = if identity.named.is_keeper() {
             Some(identity.acceptor()?)
         } else {
             let _ = identity.connector()?;
             None
         };
         let expected_node = identity.node();
-        let expected_role = identity.caller().role;
         let expected_scope = identity.caller().scope.clone();
         let fingerprint = pem_fingerprint(&cert_bytes, &key_bytes, &ca_bytes);
         Ok(Self {
@@ -475,7 +475,6 @@ impl ReloadingIdentity {
             key,
             ca,
             expected_node,
-            expected_role,
             expected_scope,
             current: RwLock::new(IdentitySnapshot {
                 identity,
@@ -490,13 +489,13 @@ impl ReloadingIdentity {
         self.current.read().identity.clone()
     }
 
-    /// The currently active TLS acceptor (keeper role only).
+    /// The currently active TLS acceptor (`keepers` pool only).
     pub fn acceptor(&self) -> io::Result<TlsAcceptor> {
         self.current
             .read()
             .acceptor
             .clone()
-            .ok_or_else(|| invalid("a keeper serves with a keeper-role certificate"))
+            .ok_or_else(|| invalid("a keeper serves with a `keepers`-pool certificate"))
     }
 
     /// Check the certificate, private key, and CA files on disk; if their bytes
@@ -515,14 +514,13 @@ impl ReloadingIdentity {
         }
         let identity = NodeIdentity::from_pem_bytes(&cert_bytes, &key_bytes, &ca_bytes)?;
         if identity.node() != self.expected_node
-            || identity.caller().role != self.expected_role
             || identity.caller().scope != self.expected_scope
         {
             return Err(invalid(
-                "reloaded certificate must keep the same node, role, cell, and pool",
+                "reloaded certificate must keep the same node, cell, and pool",
             ));
         }
-        let acceptor = if matches!(self.expected_role, Role::Keeper) {
+        let acceptor = if self.expected_scope.pool.is_keepers() {
             Some(identity.acceptor()?)
         } else {
             let _ = identity.connector()?;
@@ -587,7 +585,7 @@ impl crate::stream::log::identity::IdentityVerifier for ReloadingIdentity {
 
 /// [`IdentityVerifier`](crate::stream::log::identity::IdentityVerifier)
 /// over the cell's CA: the chain must reach the trust anchors at the
-/// signing time, the leaf must carry the keeper role and name the keeper,
+/// signing time, the leaf must be in the `keepers` pool and name the keeper,
 /// and the signature must verify under the leaf's key in the scheme given.
 #[derive(Clone, Debug)]
 pub struct CaIdentityVerifier {
@@ -651,7 +649,7 @@ impl crate::stream::log::identity::IdentityVerifier for CaIdentityVerifier {
         signature: &crate::stream::log::identity::IdentitySignature,
     ) -> bool {
         self.signed(at_ms, kind, bytes, signature)
-            .is_some_and(|n| n.node.0 == keeper.0 && matches!(n.caller.role, Role::Keeper))
+            .is_some_and(|n| n.node.0 == keeper.0 && n.is_keeper())
     }
 
     fn verify_node(
@@ -666,15 +664,14 @@ impl crate::stream::log::identity::IdentityVerifier for CaIdentityVerifier {
     ) -> bool {
         self.signed(at_ms, kind, bytes, signature).is_some_and(|n| {
             n.node.0 == node.0
-                && matches!(n.caller.role, Role::Node)
                 && n.caller.scope.cell == *cell
                 && n.caller.scope.pool == *pool
         })
     }
 }
 
-/// A keeper's server certificate must chain to the trust anchors and carry
-/// the `keeper` role. Which keeper it names is checked after the handshake
+/// A keeper's server certificate must chain to the trust anchors and be in
+/// the `keepers` pool. Which keeper it names is checked after the handshake
 /// against the keeper the client dialed.
 #[derive(Debug)]
 struct KeeperVerifier {
@@ -700,7 +697,7 @@ impl ServerCertVerifier for KeeperVerifier {
             self.algorithms.all,
         )?;
         match named(end_entity) {
-            Ok(named) if matches!(named.caller.role, Role::Keeper) => {
+            Ok(named) if named.is_keeper() => {
                 Ok(ServerCertVerified::assertion())
             }
             _ => Err(CertificateError::NotValidForName.into()),
@@ -896,7 +893,7 @@ impl Client {
             .and_then(|chain| chain.first())
             .and_then(|leaf| named(leaf).ok());
         match answered {
-            Some(named) if named.node == keeper && matches!(named.caller.role, Role::Keeper) => {
+            Some(named) if named.node == keeper && named.is_keeper() => {
                 Ok((generation, channel))
             }
             _ => Err(TransportError::Protocol(
@@ -940,7 +937,7 @@ impl Client {
     /// finish on their connections, which then close; every connection
     /// opened afterwards presents the new chain. Active segments and
     /// sessions are untouched, because the caller keepers derive (key
-    /// digest, node, role, scope) is the same.
+    /// digest, node, scope) is the same.
     fn renew_identity(&self, identity: NodeIdentity) -> io::Result<()> {
         let renewed = identity.caller();
         if renewed.key != self.caller.key {
@@ -952,7 +949,7 @@ impl Client {
         if *renewed != self.caller {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a renewal names the same node, cell, pool and role",
+                "a renewal names the same node, cell and pool",
             ));
         }
         // Build before swapping: a bad chain leaves the current one in use.
@@ -1105,8 +1102,14 @@ impl Config {
         )?);
         let identity = reloading.current();
         let id = KeeperId(self.keeper.as_u128());
-        if identity.node() != id || !matches!(identity.caller().role, Role::Keeper) {
+        if identity.node() != id || !identity.named.is_keeper() {
             return Err(invalid("configured keeper does not match its certificate"));
+        }
+        let cell = identity.caller().scope.cell.clone();
+        if let Some(hints) = &self.hints
+            && hints.cell != cell.as_str()
+        {
+            return Err(invalid("hints.cell must equal the certificate's cell"));
         }
         if self.zone.is_empty() || self.zone.len() > usize::from(u8::MAX) {
             return Err(invalid("a keeper zone is 1 to 255 bytes"));
@@ -1209,8 +1212,9 @@ impl Config {
                         continue;
                     };
                     let segments = Arc::clone(&segments);
+                    let cell = cell.clone();
                     connections.spawn(async move {
-                        let _ = serve_connection(socket, acceptor, segments).await;
+                        let _ = serve_connection(socket, acceptor, &cell, segments).await;
                     });
                 }
             }
@@ -1219,6 +1223,21 @@ impl Config {
         background.shutdown().await;
         result
     }
+}
+
+/// The connection-level gate (IDEAL L7): every segment-wire request is a
+/// writer's or reader's, allowed to a caller of the keeper's own cell; the
+/// segment's pool then decides each request (`keeper::in_scope`). The keeper
+/// has no keeper-only and no admin requests, so no pool (not `keepers`, not
+/// `control`) is granted anything more.
+fn admit(cell: &CellId, caller: &Caller) -> io::Result<()> {
+    if caller.scope.cell != *cell {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the peer certificate names another cell",
+        ));
+    }
+    Ok(())
 }
 
 /// Live segments, for the exporter.
@@ -1234,12 +1253,14 @@ fn render_metrics(segments: &SegmentStore) -> String {
     out
 }
 
-/// One authenticated connection: derive the caller once, then decide its
-/// segment requests concurrently and answer them in order. Any other
-/// request closes the connection.
+/// One authenticated connection: derive the caller once, refuse it unless
+/// it is of this keeper's `cell`, then decide its segment requests
+/// concurrently and answer them in order. Any other request closes the
+/// connection.
 async fn serve_connection(
     socket: TcpStream,
     acceptor: TlsAcceptor,
+    cell: &CellId,
     segments: Arc<SegmentStore>,
 ) -> io::Result<()> {
     socket.set_nodelay(true)?;
@@ -1256,6 +1277,7 @@ async fn serve_connection(
         .and_then(|chain| chain.first())
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no peer certificate"))?;
     let caller = caller(leaf)?;
+    admit(cell, &caller)?;
     let (mut read, mut write) = tokio::io::split(channel);
     let (queue, mut requests) = mpsc::channel(SERVER_PIPELINE);
     let receive = async {
@@ -1345,17 +1367,30 @@ mod identity_tests {
         (Issuer::new(params, key), roots)
     }
 
-    fn keeper(issuer: &Issuer<'_, KeyPair>, roots: &RootCertStore, id: u128, role: &str) -> NodeIdentity {
+    /// A certificate in cell `c` and `pool` (`keepers` for a keeper).
+    fn keeper(issuer: &Issuer<'_, KeyPair>, roots: &RootCertStore, id: u128, pool: &str) -> NodeIdentity {
+        issue(issuer, roots, id, "c", pool, &[])
+    }
+
+    /// A certificate naming `{cell, pool, node}` and any `extra` URI SANs.
+    fn issue(
+        issuer: &Issuer<'_, KeyPair>,
+        roots: &RootCertStore,
+        id: u128,
+        cell: &str,
+        pool: &str,
+        extra: &[&str],
+    ) -> NodeIdentity {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::default();
         let uuid = uuid::Uuid::from_u128(id);
         params.subject_alt_names = [
             format!("urn:logkeeper:node:{uuid}"),
-            "urn:logkeeper:cell:c".into(),
-            "urn:logkeeper:pool:p".into(),
-            format!("urn:logkeeper:role:{role}"),
+            format!("urn:logkeeper:cell:{cell}"),
+            format!("urn:logkeeper:pool:{pool}"),
         ]
         .into_iter()
+        .chain(extra.iter().map(|uri| (*uri).to_owned()))
         .map(|uri| SanType::URI(uri.try_into().unwrap()))
         .collect();
         params.extended_key_usages = vec![
@@ -1378,7 +1413,7 @@ mod identity_tests {
     #[test]
     fn identity_signatures_verify_only_for_the_named_keeper_under_the_cells_ca() {
         let (issuer, roots) = ca();
-        let one = keeper(&issuer, &roots, 1, "keeper");
+        let one = keeper(&issuer, &roots, 1, PoolId::KEEPERS);
         let verifier = one.identity_verifier();
         let k1 = logkeeper_contract::next::log::KeeperId(1);
         let k2 = logkeeper_contract::next::log::KeeperId(2);
@@ -1393,12 +1428,12 @@ mod identity_tests {
         let last = tampered.signature.len() - 1;
         tampered.signature[last] ^= 1;
         assert!(!verifier.verify_identity(k1, now, SignKind::Fenced, b"m", &tampered));
-        // Another CA's keeper, or a non-keeper role, does not count.
+        // Another CA's keeper, or a certificate outside the `keepers` pool, does not count.
         let (other_issuer, other_roots) = ca();
-        let stranger = keeper(&other_issuer, &other_roots, 1, "keeper");
+        let stranger = keeper(&other_issuer, &other_roots, 1, PoolId::KEEPERS);
         let foreign = stranger.sign(SignKind::Fenced, b"m").unwrap();
         assert!(!verifier.verify_identity(k1, now, SignKind::Fenced, b"m", &foreign));
-        let node = keeper(&issuer, &roots, 1, "node");
+        let node = keeper(&issuer, &roots, 1, "p");
         let by_node = node.sign(SignKind::Fenced, b"m").unwrap();
         assert!(!verifier.verify_identity(k1, now, SignKind::Fenced, b"m", &by_node));
     }
@@ -1410,7 +1445,7 @@ mod identity_tests {
             PoolId, Predecessor, SegmentGenesis, SegmentRef, SignedFenced, chain_base,
         };
         let (issuer, roots) = ca();
-        let (one, two) = (keeper(&issuer, &roots, 1, "keeper"), keeper(&issuer, &roots, 2, "keeper"));
+        let (one, two) = (keeper(&issuer, &roots, 1, PoolId::KEEPERS), keeper(&issuer, &roots, 2, PoolId::KEEPERS));
         let verifier = one.identity_verifier();
         let segment = SegmentRef::new(SegmentGenesis {
             format: LOG_FORMAT,
@@ -1443,7 +1478,7 @@ mod identity_tests {
         };
         assert_eq!(old.check(&segment, &verifier), Ok((Lsn(0), base, true)));
         // Keeper 1 renews: a new certificate under a new key.
-        let renewed = keeper(&issuer, &roots, 1, "keeper");
+        let renewed = keeper(&issuer, &roots, 1, PoolId::KEEPERS);
         let fresh = FenceCertificate {
             replies: vec![sign(&renewed, at + 1), sign(&two, at + 1)],
         };
@@ -1456,11 +1491,11 @@ mod identity_tests {
             replies: vec![sign(&one, 1_000), sign(&two, at)],
         };
         assert!(early.check(&segment, &verifier).is_err());
-        // A node (not keeper) certificate, or another CA's keeper, signs
-        // no fence reply.
-        let node = keeper(&issuer, &roots, 1, "node");
+        // A node certificate (pool `p`, not `keepers`), or another CA's
+        // keeper, signs no fence reply.
+        let node = keeper(&issuer, &roots, 1, "p");
         let (other_issuer, other_roots) = ca();
-        let stranger = keeper(&other_issuer, &other_roots, 1, "keeper");
+        let stranger = keeper(&other_issuer, &other_roots, 1, PoolId::KEEPERS);
         for impostor in [node, stranger] {
             let forged = FenceCertificate {
                 replies: vec![sign(&impostor, at), sign(&two, at)],
@@ -1483,7 +1518,6 @@ mod identity_tests {
     fn cert_pem(
         issuer: &Issuer<'_, KeyPair>,
         id: u128,
-        role: &str,
         pool: &str,
     ) -> (String, String) {
         let key = KeyPair::generate().unwrap();
@@ -1493,7 +1527,6 @@ mod identity_tests {
             format!("urn:logkeeper:node:{uuid}"),
             "urn:logkeeper:cell:c".into(),
             format!("urn:logkeeper:pool:{pool}"),
-            format!("urn:logkeeper:role:{role}"),
         ]
         .into_iter()
         .map(|uri| SanType::URI(uri.try_into().unwrap()))
@@ -1514,7 +1547,7 @@ mod identity_tests {
         let ca_path = dir.path().join("ca.pem");
 
         let (issuer, ca_pem_str, _) = ca_pem();
-        let (cert1, key1) = cert_pem(&issuer, 1, "keeper", "p");
+        let (cert1, key1) = cert_pem(&issuer, 1, PoolId::KEEPERS);
         std::fs::write(&ca_path, &ca_pem_str).unwrap();
         std::fs::write(&cert_path, &cert1).unwrap();
         std::fs::write(&key_path, &key1).unwrap();
@@ -1527,7 +1560,7 @@ mod identity_tests {
         assert!(!reloading.reload().unwrap());
 
         // Renewed cert + new key for the same keeper swaps cleanly.
-        let (cert2, key2) = cert_pem(&issuer, 1, "keeper", "p");
+        let (cert2, key2) = cert_pem(&issuer, 1, PoolId::KEEPERS);
         std::fs::write(&cert_path, &cert2).unwrap();
         std::fs::write(&key_path, &key2).unwrap();
         assert!(reloading.reload().unwrap());
@@ -1543,10 +1576,9 @@ mod identity_tests {
         let sig_still = reloading.sign(SignKind::Fenced, b"still").unwrap();
         assert_eq!(sig_still.chain, sig2.chain);
 
-        // Wrong node UUID, wrong role, or wrong pool are all refused, keeping sig2's identity.
-        for (bad_id, bad_role, bad_pool) in [(2, "keeper", "p"), (1, "node", "p"), (1, "keeper", "q")]
-        {
-            let (bad_cert, bad_key) = cert_pem(&issuer, bad_id, bad_role, bad_pool);
+        // Wrong node UUID or wrong pool are refused, keeping sig2's identity.
+        for (bad_id, bad_pool) in [(2, PoolId::KEEPERS), (1, "p")] {
+            let (bad_cert, bad_key) = cert_pem(&issuer, bad_id, bad_pool);
             std::fs::write(&cert_path, &bad_cert).unwrap();
             std::fs::write(&key_path, &bad_key).unwrap();
             assert!(reloading.reload().is_err());
@@ -1575,7 +1607,7 @@ mod identity_tests {
         std::fs::create_dir_all(&data_dir).unwrap();
 
         let (issuer, ca_pem_str, roots) = ca_pem();
-        let (cert1, key1) = cert_pem(&issuer, 10, "keeper", "p");
+        let (cert1, key1) = cert_pem(&issuer, 10, PoolId::KEEPERS);
         std::fs::write(&ca_path, &ca_pem_str).unwrap();
         std::fs::write(&cert_path, &cert1).unwrap();
         std::fs::write(&key_path, &key1).unwrap();
@@ -1601,7 +1633,7 @@ mod identity_tests {
         };
         let server = tokio::spawn(cfg.serve(listener, stop.clone()));
 
-        let client_id = keeper(&issuer, &roots, 99, "node");
+        let client_id = keeper(&issuer, &roots, 99, "p");
         let discovery = Arc::new(StaticDiscovery::new([(
             KeeperId(10),
             addr.to_string(),
@@ -1647,7 +1679,7 @@ mod identity_tests {
         assert!(first_sig.verifies(s1, &verifier));
 
         // 2. Rotate keeper cert & key on disk (brand-new keypair for the same keeper UUID).
-        let (cert2, key2) = cert_pem(&issuer, 10, "keeper", "p");
+        let (cert2, key2) = cert_pem(&issuer, 10, PoolId::KEEPERS);
         std::fs::write(&cert_path, &cert2).unwrap();
         std::fs::write(&key_path, &key2).unwrap();
 
@@ -1707,5 +1739,228 @@ mod identity_tests {
 
         stop.cancel();
         server.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn identity_is_cell_pool_node_and_a_role_san_is_ignored() {
+        let (issuer, roots) = ca();
+        let plain = issue(&issuer, &roots, 7, "c", "p", &[]);
+        assert_eq!(plain.node(), KeeperId(7));
+        assert_eq!(plain.caller().scope.cell.as_str(), "c");
+        assert_eq!(plain.caller().scope.pool.as_str(), "p");
+        assert!(!plain.named.is_keeper());
+        // A leftover role SAN changes nothing: it neither grants keeper
+        // standing nor is required.
+        let claims = issue(&issuer, &roots, 7, "c", "p", &["urn:logkeeper:role:keeper"]);
+        assert_eq!(claims.caller().scope, plain.caller().scope);
+        assert_eq!(claims.node(), plain.node());
+        assert!(!claims.named.is_keeper());
+        assert!(claims.acceptor().is_err());
+        let keeper = issue(&issuer, &roots, 8, "c", PoolId::KEEPERS, &["urn:logkeeper:role:node"]);
+        assert!(keeper.named.is_keeper());
+        assert!(keeper.acceptor().is_ok());
+    }
+
+    #[test]
+    fn node_attestations_verify_only_from_the_databases_pool() {
+        let (issuer, roots) = ca();
+        let verifier = keeper(&issuer, &roots, 1, PoolId::KEEPERS).identity_verifier();
+        let (c, p, q) = (
+            CellId::new("c").unwrap(),
+            PoolId::new("p").unwrap(),
+            PoolId::new("q").unwrap(),
+        );
+        let keepers = PoolId::new(PoolId::KEEPERS).unwrap();
+        let node = logkeeper_contract::next::log::KeeperId(5);
+        let now = now_ms();
+        let attest = |identity: &NodeIdentity| identity.sign(SignKind::Attestation, b"a").unwrap();
+        let in_p = attest(&keeper(&issuer, &roots, 5, "p"));
+        assert!(verifier.verify_node(node, &c, &p, now, SignKind::Attestation, b"a", &in_p));
+        assert!(!verifier.verify_node(node, &c, &q, now, SignKind::Attestation, b"a", &in_p));
+        let other_cell = CellId::new("d").unwrap();
+        assert!(!verifier.verify_node(node, &other_cell, &p, now, SignKind::Attestation, b"a", &in_p));
+        // A keeper's certificate attests for no database of another pool.
+        let by_keeper = attest(&keeper(&issuer, &roots, 5, PoolId::KEEPERS));
+        assert!(!verifier.verify_node(node, &c, &p, now, SignKind::Attestation, b"a", &by_keeper));
+        assert!(verifier.verify_node(node, &c, &keepers, now, SignKind::Attestation, b"a", &by_keeper));
+    }
+
+    #[tokio::test]
+    async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
+        use crate::stream::log::keeper::{SegRefusal, SegReply, SegRequest};
+        use crate::stream::log::net::TransportPort;
+        use crate::stream::log::port::KeeperPort;
+        use logkeeper_contract::next::log::{
+            DbId, DbRef, KeeperId as ContractKeeperId, LOG_FORMAT, Lsn, Member, NodeId,
+            Predecessor, SegmentGenesis,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, ca_pem_str, roots) = ca_pem();
+        let (cert, key) = cert_pem(&issuer, 10, PoolId::KEEPERS);
+        let paths = ["keeper.pem", "keeper.key", "ca.pem"].map(|name| dir.path().join(name));
+        for (path, body) in paths.iter().zip([&cert, &key, &ca_pem_str]) {
+            std::fs::write(path, body).unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let [certificate, private_key, ca_path] = paths;
+        let server = tokio::spawn(
+            Config {
+                keeper: uuid::Uuid::from_u128(10),
+                listen: addr,
+                metrics_listen: None,
+                data: dir.path().join("data"),
+                zone: "z1".into(),
+                certificate,
+                private_key,
+                ca: ca_path,
+                sync_mode: SyncMode::Fsync,
+                quiet_ms: 100,
+                capacity: 128,
+                segment_expiry_secs: 3600,
+                hints: None,
+                identity_reload_ms: 1000,
+            }
+            .serve(listener, stop.clone()),
+        );
+        let port = |identity: &NodeIdentity| {
+            TransportPort::new(connect(
+                identity.clone(),
+                Arc::new(StaticDiscovery::new([(KeeperId(10), addr.to_string())])),
+            ))
+        };
+        let genesis = |writer: &NodeIdentity, pool: &str, nonce: u128| SegmentGenesis {
+            format: LOG_FORMAT,
+            db: DbRef {
+                cell: CellId::new("c").unwrap(),
+                pool: PoolId::new(pool).unwrap(),
+                db: DbId(1),
+            },
+            writer: writer.key_digest(),
+            writer_node: NodeId(writer.node().0),
+            segment_key: [3; 32],
+            base: Lsn(1),
+            predecessor: Predecessor::Empty,
+            members: (10..=12)
+                .map(|k| Member {
+                    keeper: ContractKeeperId(k),
+                    zone: format!("z{}", k - 9),
+                })
+                .collect(),
+            masking_base: Lsn(0),
+            nonce,
+        };
+        let k10 = ContractKeeperId(10);
+
+        // A node certificate with no role SAN: writer and reader in its cell.
+        let writer = issue(&issuer, &roots, 20, "c", "p", &[]);
+        let writer_port = port(&writer);
+        let g = genesis(&writer, "p", 1);
+        let segment = g.id();
+        assert_eq!(
+            writer_port.call(k10, SegRequest::Genesis { genesis: g }).await,
+            Ok(SegReply::Created)
+        );
+        // A reader of the same cell and pool, also without a role SAN.
+        let reader = issue(&issuer, &roots, 21, "c", "p", &[]);
+        assert!(matches!(
+            port(&reader).call(k10, SegRequest::Query { segment }).await,
+            Ok(SegReply::State(_))
+        ));
+        // Same cell, another pool: the segment's pool decides.
+        let stranger = issue(&issuer, &roots, 22, "c", "q", &[]);
+        assert_eq!(
+            port(&stranger).call(k10, SegRequest::Query { segment }).await,
+            Ok(SegReply::Refused(SegRefusal::NotInScope))
+        );
+        // Another cell: refused before any request, even for its own pool.
+        let foreign = issue(&issuer, &roots, 23, "d", "p", &[]);
+        assert!(port(&foreign).call(k10, SegRequest::Query { segment }).await.is_err());
+        // Another keeper (pool `keepers`) gets no data-plane standing, and
+        // no database lives in a reserved pool.
+        let peer = issue(&issuer, &roots, 11, "c", PoolId::KEEPERS, &[]);
+        let peer_port = port(&peer);
+        assert_eq!(
+            peer_port.call(k10, SegRequest::Query { segment }).await,
+            Ok(SegReply::Refused(SegRefusal::NotInScope))
+        );
+        for reserved in [PoolId::KEEPERS, PoolId::CONTROL] {
+            assert_eq!(
+                peer_port
+                    .call(k10, SegRequest::Genesis { genesis: genesis(&peer, reserved, 2) })
+                    .await,
+                Ok(SegReply::Refused(SegRefusal::NotInScope))
+            );
+        }
+
+        stop.cancel();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, ca_pem_str, roots) = ca_pem();
+        // Even with a `role:keeper` SAN, pool `p` is not a keeper.
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        params.subject_alt_names = [
+            format!("urn:logkeeper:node:{}", uuid::Uuid::from_u128(10)),
+            "urn:logkeeper:cell:c".into(),
+            "urn:logkeeper:pool:p".into(),
+            "urn:logkeeper:role:keeper".into(),
+        ]
+        .into_iter()
+        .map(|uri| SanType::URI(uri.try_into().unwrap()))
+        .collect();
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let certificate = params.signed_by(&key, &issuer).unwrap();
+        let paths = ["node.pem", "node.key", "ca.pem"].map(|name| dir.path().join(name));
+        for (path, body) in paths
+            .iter()
+            .zip([certificate.pem(), key.serialize_pem(), ca_pem_str])
+        {
+            std::fs::write(path, body).unwrap();
+        }
+        let [certificate, private_key, ca_path] = paths;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let refused = Config {
+            keeper: uuid::Uuid::from_u128(10),
+            listen: addr,
+            metrics_listen: None,
+            data: dir.path().join("data"),
+            zone: "z1".into(),
+            certificate,
+            private_key,
+            ca: ca_path,
+            sync_mode: SyncMode::Fsync,
+            quiet_ms: 100,
+            capacity: 128,
+            segment_expiry_secs: 3600,
+            hints: None,
+            identity_reload_ms: 1000,
+        }
+        .serve(listener, CancellationToken::new())
+        .await;
+        assert!(refused.is_err());
+        // A client refuses a server answering with a node-pool certificate.
+        let node = keeper(&issuer, &roots, 10, "p");
+        let verifier = KeeperVerifier {
+            roots: Arc::new(roots),
+            algorithms: NodeIdentity::provider().signature_verification_algorithms,
+        };
+        let name = ServerName::try_from("logkeeper").unwrap();
+        let leaf = node.chain[0].clone();
+        assert!(
+            verifier
+                .verify_server_cert(&leaf, &[], &name, &[], UnixTime::now())
+                .is_err()
+        );
     }
 }

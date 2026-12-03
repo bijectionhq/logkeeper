@@ -77,6 +77,26 @@ scope_name!(
     PoolId
 );
 
+impl PoolId {
+    /// The reserved pool of keepers: the only certificates that serve the
+    /// segment wire and sign fence replies.
+    pub const KEEPERS: &'static str = "keepers";
+    /// The reserved pool of control-plane principals. Keepers grant it
+    /// nothing: they have no admin surface.
+    pub const CONTROL: &'static str = "control";
+
+    /// Whether this is the reserved `keepers` pool.
+    pub fn is_keepers(&self) -> bool {
+        self.0 == Self::KEEPERS
+    }
+
+    /// Whether this pool is reserved (`keepers`, `control`) and so names no
+    /// database: no segment lives in it.
+    pub fn is_reserved(&self) -> bool {
+        self.0 == Self::KEEPERS || self.0 == Self::CONTROL
+    }
+}
+
 /// An isolation scope: the cell and pool a certificate names.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

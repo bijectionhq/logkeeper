@@ -43,12 +43,14 @@ Use Rust 1.94.1 or newer. The images are built as in [`deploy/README.md`](../dep
 ```
 
 - `keeper` must equal the certificate's `urn:logkeeper:node` UUID, and the certificate's
-  role must be `keeper`. The keeper refuses to start otherwise.
+  pool must be the reserved pool `keepers`. The keeper refuses to start otherwise.
 - `journal` is the journal whose roster enrolled this keeper. Its steward may raise the
   keeper's create floor and request forgetting.
 - `certificate`, `private_key` and `ca` are the keeper's mutual TLS 1.3 identity (ALPN
   `logkeeper/kernel/2`). Every caller presents a certificate with
-  `urn:logkeeper:{node,cell,pool,role}` URI SANs, plus `urn:logkeeper:journal` for a steward.
+  `urn:logkeeper:{node,cell,pool}` URI SANs and nothing more: a certificate names who is
+  speaking, never what it may do (a leftover `urn:logkeeper:role` SAN is ignored). A keeper
+  closes any connection whose certificate names another cell.
   Keepers admit a caller by the scopes in each segment's genesis, never by an allowlist:
   - `node`: `Writer` claims inside the genesis `writer_scope`, and reads inside
     `writer_scope ∪ reader_scope`. After a claim, writer requests are accepted only from the

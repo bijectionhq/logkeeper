@@ -52,15 +52,14 @@ imds() {
     curl -sf -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1"
 }
 
-# Certificate SANs name the keeper, its cell and pool and its role, never a
-# database (`transport::named`). The cell is the one the keeper advertises
-# under.
+# Certificate SANs name {cell, pool, node} and nothing else, never a role or
+# a database (`transport::named`, IDEAL L7). Keepers are the reserved pool
+# `keepers`; the cell is the one the keeper advertises under.
 keeper_sans() {
-    local id=$1 deployment=$2 cell pool
+    local id=$1 deployment=$2 cell
     cell=$(jq -er '.cell' "$deployment")
-    pool=$(jq -er '.pool' "$deployment")
-    printf 'URI:urn:logkeeper:node:%s,URI:urn:logkeeper:cell:%s,URI:urn:logkeeper:pool:%s,URI:urn:logkeeper:role:keeper' \
-        "$id" "$cell" "$pool"
+    printf 'URI:urn:logkeeper:node:%s,URI:urn:logkeeper:cell:%s,URI:urn:logkeeper:pool:keepers' \
+        "$id" "$cell"
 }
 
 # Whether `certificate` is past `percent` of its lifetime. A keeper reads its

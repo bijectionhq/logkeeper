@@ -74,6 +74,24 @@ The five rulings below govern the §0 API across Logkeeper and RTDB:
   key home in parallel with keeper genesis for `Next::Hot`), and performs the
   head CAS from `expected`. A writer installs and appends to a segment only
   after observing its own CAS win.
+- **Identity (IDEAL L7):** a peer is exactly the `{cell, pool, node}` its
+  CA-issued certificate names (`urn:logkeeper:cell`, `pool`, `node` URI
+  SANs). A certificate names who is speaking, never what it may do: there is
+  no role SAN, and a leftover `urn:logkeeper:role:` SAN is ignored.
+  - **Keepers** are the reserved pool `keepers`; `control` is reserved too.
+    Neither names a database, so no segment is ever in their scope.
+  - **Writer and reader requests** reach a keeper only from a certificate of
+    the keeper's own cell; any other cell's connection is closed. Each request
+    is then authorized by the segment: its writer key, or a caller whose pool
+    is the segment's pool (`NotInScope` otherwise).
+  - **Keeper-only requests:** the keeper wire has none (repair is the
+    fencing writer's, and fence replies are signed in the keeper's own
+    reply), and no admin surface, so neither `keepers` nor `control` is
+    granted anything on it.
+  - **Signatures:** a fence reply (`SignKind::Fenced`) counts only under a
+    `keepers`-pool certificate naming that keeper; a node attestation
+    (`SignKind::Attestation`) only under a certificate of the database's
+    `{cell, pool}` naming that node.
 
 ---
 

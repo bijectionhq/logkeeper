@@ -1,16 +1,16 @@
 //! A keeper's or node's CA-bound identity as a signer (`IDEAL.md` §0.3 item 2):
-//! the key of its mTLS certificate, whose `urn:logkeeper:node` names the node
-//! and whose `role` is `keeper` or `node`.
+//! the key of its mTLS certificate, which names `{cell, pool, node}` and
+//! nothing else (IDEAL L7). Keepers are the reserved pool `keepers`.
 //!
 //! - [`IdentitySigner::sign`] signs `(kind, bytes)` using [`SignKind`] and
 //!   returns an [`IdentitySignature`]: the certificate chain (leaf first), the
 //!   TLS 1.3 signature scheme and the signature.
 //! - [`IdentityVerifier::verify_identity`] accepts a keeper signature only if
 //!   the chain reaches the cell's trust anchors at `at_ms`, the leaf names
-//!   `keeper` with the keeper role, and the signature verifies under the leaf's
+//!   `keeper` in the `keepers` pool, and the signature verifies under the leaf's
 //!   key for `(kind, bytes)`.
-//! - [`IdentityVerifier::verify_node`] is the same check for a node-role
-//!   certificate scoped to `{cell, pool}` (`SignKind::Attestation`).
+//! - [`IdentityVerifier::verify_node`] is the same check for a node
+//!   certificate of the database's `{cell, pool}` (`SignKind::Attestation`).
 
 use std::collections::HashMap;
 use std::io;
@@ -92,8 +92,8 @@ pub trait IdentitySigner: Send + Sync {
 /// Checks keeper and node CA-identity signatures against the cell's trust anchors.
 pub trait IdentityVerifier: Send + Sync {
     /// Whether `signature` is `keeper`'s over `(kind, bytes)`: the chain
-    /// reaches the trust anchors at `at_ms`, the leaf names `keeper` with the
-    /// keeper role, and the signature verifies under it.
+    /// reaches the trust anchors at `at_ms`, the leaf names `keeper` in the
+    /// `keepers` pool, and the signature verifies under it.
     fn verify_identity(
         &self,
         keeper: KeeperId,
@@ -104,8 +104,8 @@ pub trait IdentityVerifier: Send + Sync {
     ) -> bool;
 
     /// Whether `signature` is `node`'s over `(kind, bytes)`: the chain reaches
-    /// the trust anchors at `at_ms`, the leaf names `node` with the node role
-    /// scoped to `{cell, pool}`, and the signature verifies under it.
+    /// the trust anchors at `at_ms`, the leaf names `node` in `{cell, pool}`,
+    /// and the signature verifies under it.
     #[allow(clippy::too_many_arguments)]
     fn verify_node(
         &self,
@@ -170,7 +170,7 @@ impl TestIdentities {
         identity
     }
 
-    /// A trusted node-role identity for `node` in `{cell, pool}`.
+    /// A trusted node identity for `node` in `{cell, pool}`.
     pub fn issue_node(&self, node: KeeperId, cell: CellId, pool: PoolId) -> TestIdentity {
         let identity = Self::untrusted(node, 0x4e);
         self.nodes

@@ -71,7 +71,7 @@ mod tests {
         CellId, DbId, DbRef, Head, Lsn, Member, Next, PoolId, Record,
     };
     use logkeeper_contract::segment_keys::MemorySegmentKeys;
-    use logkeeper_history::kernel::{Caller, Role, Scope};
+    use logkeeper_history::kernel::{Caller, Scope};
     use parking_lot::Mutex;
 
     use super::*;
@@ -150,7 +150,6 @@ mod tests {
         let caller = Caller {
             key: [1; 32],
             node: logkeeper_history::kernel::NodeId(1),
-            role: Role::Node,
             scope: Scope {
                 cell: cell.clone(),
                 pool: pool.clone(),

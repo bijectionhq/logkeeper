@@ -171,6 +171,11 @@ variable "node_pools" {
     condition     = alltrue([for pool in var.node_pools : can(regex("^[a-z0-9][a-z0-9-]{0,62}$", pool))])
     error_message = "Pools are 1–63 lowercase letters, digits or hyphens."
   }
+
+  validation {
+    condition     = length(setintersection(var.node_pools, ["keepers", "control"])) == 0
+    error_message = "`keepers` and `control` are reserved pools and name no database."
+  }
 }
 
 variable "role_trust" {

@@ -1,6 +1,6 @@
-# Keeper certificates name {node, cell, pool, role} and never a database
-# (transport::named): urn:logkeeper:node:<uuid>, urn:logkeeper:cell:<cell>,
-# urn:logkeeper:pool:keepers, urn:logkeeper:role:keeper. A keeper mints its
+# Keeper certificates name {node, cell, pool} and never a role or a database
+# (transport::named, IDEAL L7): urn:logkeeper:node:<uuid>,
+# urn:logkeeper:cell:<cell>, urn:logkeeper:pool:keepers. A keeper mints its
 # own key on its instance store and requests its own certificate from the
 # cell's CA. That identity is its only signing key: it serves mTLS with it
 # and signs fence replies (SignedFenced) with it; there is no fence key.

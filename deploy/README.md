@@ -186,8 +186,8 @@ together (`keeper-config.sh --update` rewrites the example).
 
 - **Launch.** At first boot the host formats the instance store, mints the
   keeper's UUID and TLS key there, has the cell CA issue its certificate
-  (`urn:logkeeper:node:<uuid>`, `cell:<cell>`, `pool:keepers`,
-  `role:keeper`), tags the instance `LogkeeperId=<uuid>` and starts the
+  (`urn:logkeeper:node:<uuid>`, `cell:<cell>`, `pool:keepers`; no role
+  SAN), tags the instance `LogkeeperId=<uuid>` and starts the
   keeper. The keeper publishes its hint before it stores any record, and
   nodes place new segments on it from then on.
 - **Loss.** A failed instance is replaced by its group. The replacement is a

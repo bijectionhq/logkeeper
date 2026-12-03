@@ -7,25 +7,14 @@ pub use logkeeper_contract::next::{CellId, KeyDigest, NodeId, PoolId, Scope};
 /// authenticated peer certificate's SubjectPublicKeyInfo.
 pub type IdentityId = KeyDigest;
 
-/// The role a certificate names. Only the transport sets it, from the
-/// authenticated certificate.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum Role {
-    /// A database node or worker: writes and reads in its scope.
-    Node,
-    /// A repairer: may read any segment in its scope.
-    Repairer,
-    /// A keeper.
-    Keeper,
-}
-
 /// The authenticated peer of one request, derived from its mTLS session.
+/// A certificate names who is speaking (`{cell, pool, node}`), never what
+/// it may do: what a caller may do follows from its cell and pool.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Caller {
     pub key: KeyDigest,
     /// The node id the certificate names (`urn:logkeeper:node:<uuid>`).
     pub node: NodeId,
-    pub role: Role,
     /// The cell and pool the certificate names.
     pub scope: Scope,
 }
