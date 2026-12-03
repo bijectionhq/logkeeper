@@ -208,7 +208,7 @@ seal(next) = fence and recover → prepare next → CAS(head)
 | S3 | If `h = Cold{R}`: there is nothing to fence; `E = R.through` | A parked database has no segment |
 | S4 | If `h = End{…}`: no seal. `End` is terminal | — |
 | S5 | `next = Hot{S′, w′}`: `S′`'s genesis exists on at least a quorum of its members, with `writer = w′`, `scope` = this pool, `base = E + 1`, `predecessor` = `S` and `E` (or `R`), and `masking_base` = `last_masking` at `E` | The successor continues exactly at the recorded end |
-| S6 | `next = Cold{R′}`: `R′` is written, with its pages and keyring, and **`R′.through = E`** exactly | A parked database must lose nothing and invent nothing |
+| S6 | `next = Cold{R′}`: `R′` is written, with its pages and keyring. From `Hot`: **`R′.through = E`** exactly. From `Cold{R}`: `R′.through ≥ R.through` (a catalog-only root such as a cold `Restored` consumes positions with no segment; the next genesis has `base = R′.through + 1`) | A parked database must lose nothing and invent nothing; positions stay monotone |
 | S7 | `next = End{…}`: `end = E`; for a pool move, `successor.root` is written with `through = E` | The successor pool rebuilds its head from this value alone |
 | S8 | `CAS(head, If-Match: e, next)` | **The only decision** |
 
