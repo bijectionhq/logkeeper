@@ -37,7 +37,7 @@ pub use reference::{MemoryLog, MemoryLogWorld};
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper refuses a format it does not know.
-pub const LOG_FORMAT: u16 = 6;
+pub const LOG_FORMAT: u16 = 7;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -114,9 +114,12 @@ pub enum Predecessor {
     /// the old writer signed, so the new writer can check it (step 0).
     /// `fence` is the quorum's signed fence replies: `end` is their max
     /// `accepted` and `chain` its chain, so `E` is bound to what the
-    /// keepers held (SPEC r4 §7.1 step 6).
+    /// keepers held (SPEC r4 §7.1 step 6). `base` is the old segment's
+    /// base, so a reader without the old genesis (a keeper checking a
+    /// successor) knows its floor `base − 1 ≤ end`.
     Segment {
         id: SegmentId,
+        base: Lsn,
         end: Lsn,
         members: Vec<Member>,
         chain: Digest32,
@@ -152,7 +155,7 @@ pub struct SegmentGenesis {
     pub nonce: u128,
 }
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v10\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v11\0";
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     let len = u8::try_from(value.len()).unwrap_or(u8::MAX);
@@ -260,6 +263,7 @@ impl SegmentGenesis {
             }
             Predecessor::Segment {
                 id,
+                base,
                 end,
                 members,
                 chain,
@@ -268,6 +272,7 @@ impl SegmentGenesis {
             } => {
                 out.push(2);
                 out.extend_from_slice(&id.0.to_be_bytes());
+                out.extend_from_slice(&base.0.to_be_bytes());
                 out.extend_from_slice(&end.0.to_be_bytes());
                 put_members(&mut out, members);
                 out.extend_from_slice(chain);
@@ -312,6 +317,7 @@ impl SegmentGenesis {
                 },
                 2 => Predecessor::Segment {
                     id: SegmentId(input.u128()?),
+                    base: Lsn(input.u64()?),
                     end: Lsn(input.u64()?),
                     members: input.members()?,
                     chain: input.array()?,
@@ -360,11 +366,22 @@ impl SegmentGenesis {
             Predecessor::Empty => self.base == Lsn(1),
             Predecessor::Root { through, .. } => through.0.checked_add(1) == Some(self.base.0),
             Predecessor::Segment {
-                end, members, seal, ..
+                base,
+                end,
+                members,
+                seal,
+                ..
             } => {
+                // Contiguous: the old segment held `(base − 1 .. end]`, and
+                // only an empty one (`end = base − 1`) has no seal.
                 end.0.checked_add(1) == Some(self.base.0)
+                    && base.0 >= 1
+                    && base.0 - 1 <= end.0
                     && members.len() == MEMBERS
-                    && seal.is_none_or(|seal| seal.last == *end)
+                    && match seal {
+                        None => end.0 == base.0 - 1,
+                        Some(seal) => seal.last == *end && end.0 >= base.0,
+                    }
             }
         };
         self.format == LOG_FORMAT
@@ -1354,7 +1371,7 @@ pub struct HeadRecord {
     pub head: Head,
 }
 
-const HEAD_TAG: &[u8] = b"logkeeper/head/v6\0";
+const HEAD_TAG: &[u8] = b"logkeeper/head/v7\0";
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -2103,6 +2120,7 @@ mod tests {
             base: Lsn(11),
             predecessor: Predecessor::Segment {
                 id: SegmentId(9),
+                base: Lsn(5),
                 end: Lsn(10),
                 members: vec![member(1, "a"), member(2, "b"), member(3, "c")],
                 chain: [6; 32],

@@ -314,6 +314,7 @@ impl LogApi for MemoryLog {
                         // trusted by construction.
                         Predecessor::Segment {
                             id: segment.id,
+                            base: segment.genesis.base,
                             end,
                             members: segment.genesis.members.clone(),
                             chain,

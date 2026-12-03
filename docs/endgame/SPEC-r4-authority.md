@@ -81,7 +81,7 @@ A genesis is created at the keepers before any head names the segment. `SegmentI
 | `writer` | `KeyDigest` | The only key whose `append` keepers admit. The writer's `NodeId` is carried beside it as a hint and decides nothing |
 | `scope` | `{cell, pool}` | Who may create, read and fence (after silence). Also the IAM pool of the head |
 | `base` | `Lsn` | The position of the segment's first record. Positions are virtual and run on across segments |
-| `predecessor` | `Empty \| Root{digest, through} \| Segment{id, end}` | What the segment continues. `base = through + 1` or `end + 1` |
+| `predecessor` | `Empty \| Root{digest, through, chain, basis} \| Segment{id, base, end, members, chain, seal, fence}` | What the segment continues. `base = through + 1` or `end + 1` |
 | `members` | `[KeeperId; 3]` | One keeper per zone, chosen by hash (§5.4). **Fixed for the life of the segment** |
 | `masking_base` | `Lsn` | `last_masking` of the history at `base − 1`, carried from the predecessor or the root |
 | `nonce` | `u128` | Makes the id unique when two sealers prepare the same continuation |
@@ -214,11 +214,11 @@ seal(next) = fence and recover → prepare next → CAS(head)
 | S8 | `CAS(head, If-Match: e, next)` | **The only decision** |
 
 **The keeper's predecessor check (genesis time).** A keeper creates a segment only over a predecessor whose evidence holds, and otherwise refuses the genesis (`Forged`):
-- `Predecessor::Segment{id, end, members, chain, fence}`: `fence` is a fence certificate of `id` from a **quorum** of `members`, each reply signed by that member's CA-bound identity under a certificate that chained to the cell CA at the reply's signed time, whose max `accepted` is `end` with chain `chain`. A minority certificate never qualifies here, even for an empty segment: a declared loss continues through a root (§3.3), not a segment link.
+- `Predecessor::Segment{id, base, end, members, chain, fence}`: the link is contiguous (`base − 1 ≤ end`, the new segment's base is `end + 1`, and only an empty old segment, `end = base − 1`, has no writer seal), and `fence` is a fence certificate of `id` from a **quorum** of `members`, none below the old floor `base − 1`, each reply signed by that member's CA-bound identity under a certificate that chained to the cell CA at the reply's signed time, whose max `accepted` is `end` with chain `chain`. A minority certificate never qualifies here, even for an empty segment: a declared loss continues through a root (§3.3), not a segment link.
 - `Predecessor::Root{through, chain, basis}`: `basis` (a `RootBasis`: create's empty root, a park's quorum certificate, a declared loss's minority certificate with its evidence, a re-root's previous root and folded leaves, or a fork's parent root) admits `through` and `chain`.
 - `Predecessor::Empty` needs nothing.
 
-So a sealer that skipped or forged its fence cannot get a successor onto a quorum, and S5 holds at the keepers, not only at the writer. The keeper does not know the old segment's base, so it bounds the replies from below by 0; the quorum and the max still bind `E`. The successor's writer checks the rest (the seal at `E`, and no signed commit above `E` on a quorum).
+So a sealer that skipped or forged its fence cannot get a successor onto a quorum, and S5 holds at the keepers, not only at the writer. The link names the old segment's `base`, so the keeper checks the replies against its exact floor. The successor's writer checks the rest (the seal at `E`, and no signed commit above `E` on a quorum).
 
 **After the CAS.**
 - **The winner** with `next = Hot{S′, w′}` tells `w′`. `w′` reads the head and only then appends (the writer rule, §2.3).

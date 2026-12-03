@@ -35,7 +35,7 @@ is no compatibility path.
   zone}` names a keeper; it signs with its CA-bound identity (§3), so the
   genesis names no key. Its `SegmentGenesis`
   names `base`, `predecessor` (`Empty`, `Root{digest, through, chain, basis}`, or
-  `Segment{id, end, members, chain, seal, fence}`) and `masking_base`. The
+  `Segment{id, base, end, members, chain, seal, fence}`, where `base` is the old segment's) and `masking_base`. The
   id is the digest of the genesis.
 - **Positions** (`Lsn`) run on across segments: `base = E + 1` of the
   predecessor.
@@ -136,7 +136,7 @@ is no compatibility path.
     Otherwise `InvalidFence`.
   - Keepers check a genesis's predecessor before creating it (SPEC r4
     §3.2): a `Segment` link needs a quorum certificate admitting its `end`
-    and `chain`, a `Root` a basis admitting its `through` and `chain`.
+    and `chain` above the old floor `base − 1` it names, and contiguity, a `Root` a basis admitting its `through` and `chain`.
     Otherwise the genesis is refused (`Forged`; `Log` sees `Corrupted`).
     The keeper's `StoreSettings.verifier` is the cell CA's
     (`CaIdentityVerifier`); a keeper without one takes no certificate.
@@ -303,7 +303,7 @@ effect), `Corrupted`.
   with a rate and an in-flight bound). `Busy` requeues and never fails.
 - `conformance::log::run` is the suite every `LogApi` must pass.
   `conformance::log_history` records a history (`Recorder`), exports it as
-  JSONL (header `{"version":7}`, one `Call` per line), and checks it
+  JSONL (header `{"version":8}`, one `Call` per line), and checks it
   (`check`: one winner per head version, T1(a), T1(b), T2(i), T2(iii)).
   `contract/replay` (`contract-check`) checks an export from stdin.
 
@@ -329,7 +329,7 @@ does not admit it): an orphan root under another root's genuine
 certificate, a stripped basis, an `End` whose `lost` disagrees with its
 basis.
 
-**The walk.** Each genesis carries its predecessor: `Segment{id, end,
+**The walk.** Each genesis carries its predecessor: `Segment{id, base, end,
 chain, seal, fence}` or `Root{digest, through, chain, basis}`. A segment id is the
 digest of its genesis, so the head's genesis authenticates every older
 genesis the proof supplies. Each `Segment` link must satisfy its fence

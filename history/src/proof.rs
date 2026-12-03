@@ -47,7 +47,7 @@ use sha2::{Digest as _, Sha256};
 use crate::verify_signature;
 
 /// The tag of [`InclusionProof::bytes`].
-pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v4\0";
+pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v5\0";
 
 /// Most chain steps or walk entries one proof may carry.
 pub const MAX_PROOF_ITEMS: usize = 1 << 20;
@@ -83,7 +83,7 @@ pub enum Anchor {
     Root,
 }
 
-/// A record's inclusion proof (format `logkeeper/proof/v4`).
+/// A record's inclusion proof (format `logkeeper/proof/v5`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InclusionProof {
@@ -265,12 +265,17 @@ impl InclusionProof {
                     let continues = match &genesis.predecessor {
                         Predecessor::Segment {
                             id,
+                            base,
                             end,
                             chain: c,
                             fence,
                             ..
                         } => {
-                            if *id == current && *end == at && *c == chain {
+                            if *id == current
+                                && *base == current_genesis.base
+                                && *end == at
+                                && *c == chain
+                            {
                                 fenced(fence, current_genesis, *end, c, verifier)?;
                                 true
                             } else {
@@ -386,6 +391,7 @@ impl InclusionProof {
         for genesis in &self.walk {
             let Predecessor::Segment {
                 id,
+                base,
                 end: e,
                 chain,
                 fence,
@@ -394,7 +400,7 @@ impl InclusionProof {
             else {
                 return Err(ProofError::Unreachable);
             };
-            if genesis.id() != *id {
+            if genesis.id() != *id || genesis.base != *base {
                 return Err(ProofError::Unreachable);
             }
             if genesis.db != *db {
@@ -434,7 +440,7 @@ impl InclusionProof {
         }
     }
 
-    /// Canonical bytes (big-endian): the tag `"logkeeper/proof/v4\0"`,
+    /// Canonical bytes (big-endian): the tag `"logkeeper/proof/v5\0"`,
     /// position u64, masking u8, record u32 length and bytes, the segment
     /// genesis u32 length and bytes, before 32 bytes, the seal (112 bytes),
     /// steps (u32 count; each u8 0 and a leaf digest 32 bytes, or u8 1 and

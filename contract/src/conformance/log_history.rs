@@ -27,7 +27,7 @@ use crate::next::log::{
 };
 
 /// The export format's version.
-pub const VERSION: u8 = 7;
+pub const VERSION: u8 = 8;
 
 /// One operation on one database.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

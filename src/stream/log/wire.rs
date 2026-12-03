@@ -17,9 +17,11 @@ use super::keeper::{
 /// Most records one message may carry.
 pub const MAX_RECORDS: u32 = 65_536;
 
-/// The first byte of every segment wire body and WAL event: 0xF7 for the
-/// identity-fence format (a fence reply carries `at_ms` and the keeper's
-/// CA-bound identity signature; members carry no key). 0xF6 (the
+/// The first byte of every segment wire body and WAL event: 0xF8 for the
+/// linked-base format (a genesis's `Predecessor::Segment` names the old
+/// segment's `base`). 0xF7 (the identity-fence format: a fence reply carries
+/// `at_ms` and the keeper's CA-bound identity signature; members carry no
+/// key), 0xF6 (the
 /// root-basis format), 0xF5 (the signed-trim format: `Trim` and `Trimmed` carry
 /// the writer's optional [`TrimSeal`]), 0xF4 (the fence-certificate format: a state carries the
 /// keeper's fence signature; geneses carry member fence keys and
@@ -27,7 +29,7 @@ pub const MAX_RECORDS: u32 = 65_536;
 /// (phase 4: the `Punctured` refusal, epoch-labelled and sealed `Accepted`
 /// events, `Trimmed` with its chain), 0xF2 (phase 2) and phase 1 bodies
 /// (which began with their tag) are refused.
-pub const VERSION: u8 = 0xF7;
+pub const VERSION: u8 = 0xF8;
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;

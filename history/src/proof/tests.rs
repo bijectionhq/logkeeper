@@ -174,6 +174,7 @@ impl Seg {
         let end = self.end();
         Predecessor::Segment {
             id: self.id(),
+            base: self.genesis.base,
             end: Lsn(end),
             members: self.genesis.members.clone(),
             chain: self.chain(end),

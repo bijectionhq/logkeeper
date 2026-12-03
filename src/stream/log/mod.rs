@@ -665,6 +665,7 @@ impl Log {
                         RootBasis::sealed(segment, end, certificate.clone()),
                         Predecessor::Segment {
                             id: segment.id,
+                            base: segment.genesis.base,
                             end,
                             members: segment.genesis.members.clone(),
                             chain,

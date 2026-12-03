@@ -640,21 +640,28 @@ impl IdentityVerifier for NoIdentities {
 /// whose max `accepted` is the link's `end` with its `chain`; a minority
 /// certificate never qualifies (a declared loss continues through a
 /// `Root` whose basis is `Lost`). A `Root`'s basis must admit its
-/// `through` and `chain`. The old segment's base is not in the link, so
-/// its floor is taken as 0: the quorum and the max still bind `E`.
+/// `through` and `chain`. The link names the old segment's `base`, so the
+/// replies are checked against its floor `base − 1` exactly; contiguity
+/// (`base − 1 ≤ end`, `end + 1` the new base, a seal unless empty) is the
+/// genesis's shape ([`SegmentGenesis::well_formed`]).
 pub fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn IdentityVerifier) -> bool {
     match &genesis.predecessor {
         Predecessor::Empty => true,
         Predecessor::Segment {
             id,
+            base,
             end,
             members,
             chain,
             fence,
             ..
-        } => fence
-            .admits_for(*id, Lsn(0), members, *end, chain, false, verifier)
-            .is_ok(),
+        } => {
+            base.0 >= 1
+                && base.0 - 1 <= end.0
+                && fence
+                    .admits_for(*id, Lsn(base.0 - 1), members, *end, chain, false, verifier)
+                    .is_ok()
+        }
         Predecessor::Root {
             through,
             chain,
@@ -1566,9 +1573,11 @@ mod tests {
             EMPTY_CHAIN, FenceCertificate, RootBasis, identity::TestIdentities,
         };
         let ids = Arc::new(TestIdentities::new());
-        let old = genesis(1);
+        // The old segment: base 4, empty (its floor 3 is its end).
+        let mut old = genesis(1);
+        old.base = Lsn(4);
         let old_id = old.id();
-        let chain = [6; 32];
+        let chain = chain_base(old_id);
         let reply = |k: u128, accepted: u64, chain| {
             SignedFenced::sign(&ids.issue(KeeperId(k)), old_id, Lsn(accepted), chain, 1_000).unwrap()
         };
@@ -1581,14 +1590,16 @@ mod tests {
             g.predecessor = predecessor;
             g
         };
-        let link = |end: u64, fence: FenceCertificate| Predecessor::Segment {
+        let link_at = |base: u64, end: u64, fence: FenceCertificate| Predecessor::Segment {
             id: old_id,
+            base: Lsn(base),
             end: Lsn(end),
             members: old.members.clone(),
             chain,
             seal: None,
             fence,
         };
+        let link = |end: u64, fence| link_at(4, end, fence);
         let create = |keeper: &mut Segments, g: SegmentGenesis| {
             keeper.step(&caller(1), 0, SegRequest::Genesis { genesis: g }).0
         };
@@ -1604,7 +1615,9 @@ mod tests {
         for (nonce, bad) in [
             (10, link(3, forged)),
             (11, link(3, minority)),
-            (12, link(2, quorum.clone())),
+            // A link claiming a later base: the replies sit below its
+            // floor, which the keeper now knows exactly.
+            (12, link_at(5, 4, quorum.clone())),
             (13, link(3, impostor)),
             (
                 14,
@@ -1621,6 +1634,15 @@ mod tests {
                 g.base = Lsn(end.0 + 1);
             }
             assert_eq!(create(&mut keeper, g), SegReply::Refused(SegRefusal::Forged), "nonce {nonce}");
+        }
+        // Not contiguous: an end below the old floor, or an unsealed end
+        // above it, is not a genesis's shape.
+        for (nonce, bad) in [(15, link(2, quorum.clone())), (16, link_at(2, 3, quorum.clone()))] {
+            let mut g = successor(nonce, bad);
+            if let Predecessor::Segment { end, .. } = &g.predecessor {
+                g.base = Lsn(end.0 + 1);
+            }
+            assert_eq!(create(&mut keeper, g), SegReply::Refused(SegRefusal::Malformed), "nonce {nonce}");
         }
         assert_eq!(create(&mut keeper, successor(20, link(3, quorum.clone()))), SegReply::Created);
         let mut first = genesis(21);

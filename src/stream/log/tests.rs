@@ -948,6 +948,7 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
         genesis.nonce += 1;
         genesis.predecessor = Predecessor::Segment {
             id: segment.id,
+            base: segment.genesis.base,
             end: Lsn(end),
             members: segment.genesis.members.clone(),
             chain: seal.chain,
