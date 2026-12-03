@@ -248,7 +248,7 @@ mod machine {
     }
 
     /// Committed coordinates observed during one journal operation.
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy)]
     pub(crate) struct ObserveFrontier {
         cut: u64,
         floor: Lsn,

@@ -8,7 +8,7 @@ use journal_history::{
 };
 
 /// The enrolled, non-retired keepers of one journal at a log position.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Roster {
     /// The journal log position of the last record folded in; a segment
     /// placed from this roster carries it as `roster_at`.
@@ -18,6 +18,12 @@ pub struct Roster {
     /// for none): the roster class restates the roster every
     /// `snapshot_every` records after it.
     pub snapshot_at: Lsn,
+}
+
+impl Default for Roster {
+    fn default() -> Self {
+        Self::initial(&[])
+    }
 }
 
 impl Roster {

@@ -605,24 +605,12 @@ impl Keepers {
         failure: Failure,
     ) -> JournalError {
         match failure {
-            // A fence is reported only with the excluding seal's coordinates.
-            Failure::Fenced(_) => match self
-                .observe_tail(log, state, ObserveMode::Linearizable(None))
-                .await
-            {
-                Ok(view) => match (view.epoch, view.tenure) {
-                    (Some(epoch), Some(tenure))
-                        if epoch > ballot.epoch || (epoch == ballot.epoch && !view.mine) =>
-                    {
-                        JournalError::Fenced {
-                            current: Epoch(epoch),
-                            tenure,
-                        }
-                    }
-                    _ => JournalError::Unavailable,
-                },
-                Err(_) => JournalError::Unavailable,
-            },
+            // Confirm an excluding seal and attribute a same-epoch seal to
+            // the requesting ballot before deciding whether it excludes it.
+            Failure::Fenced(_) => {
+                self.confirm_refusal(log, state, ballot, failure, None, None)
+                    .await
+            }
             // `Active` changed nothing; it is reported only with the genesis
             // `q_W` and an observed older tenure not released to this node.
             Failure::Active { quiet_ms } => {
