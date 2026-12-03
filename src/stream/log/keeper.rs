@@ -183,12 +183,17 @@ pub enum SegRefusal {
     NotFenced,
     Full,
     NotFound,
+    /// A read below the trim floor: `floor` is the highest trimmed
+    /// position, the first readable one is `floor + 1`.
     Trimmed {
         floor: Lsn,
     },
     /// A batch whose seal does not verify under the segment key or does not
     /// match the chain, or repair records no writer seal covers.
     Forged,
+    /// An append or beacon to a segment this keeper dropped (keeper expiry,
+    /// or `Drop` after a fence).
+    Expired,
 }
 
 /// A durable change. The shell persists it before replying.
@@ -611,6 +616,9 @@ impl Segments {
                     | SegRequest::Query { .. }
                     | SegRequest::Drop { .. } => {
                         (SegReply::Fenced(tombstone(accepted)), Vec::new())
+                    }
+                    SegRequest::Append { .. } | SegRequest::Beacon { .. } => {
+                        refused(SegRefusal::Expired)
                     }
                     _ => refused(SegRefusal::Fenced),
                 };
@@ -1131,7 +1139,7 @@ mod tests {
             keeper
                 .step(&caller(1), 0, writer.append(vec![rec(b"late")], Lsn(0)))
                 .0,
-            SegReply::Refused(SegRefusal::Fenced)
+            SegReply::Refused(SegRefusal::Expired)
         );
     }
 
@@ -1313,7 +1321,7 @@ mod tests {
         assert!(keeper.state(empty.id()).unwrap().fenced);
         assert!(!keeper.state(full.id()).unwrap().fenced);
         assert!(!keeper.state(young.id()).unwrap().fenced);
-        // The writer's append to the expired segment is refused as fenced.
+        // The writer's append to the expired segment is refused as expired.
         assert_eq!(
             keeper
                 .step(
@@ -1322,7 +1330,7 @@ mod tests {
                     TestWriter::new(1, &empty).append(vec![rec(b"x")], Lsn(0))
                 )
                 .0,
-            SegReply::Refused(SegRefusal::Fenced)
+            SegReply::Refused(SegRefusal::Expired)
         );
         assert_eq!(
             keeper.expire(90_000),

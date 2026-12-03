@@ -1023,7 +1023,7 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
     }
     assert_eq!(
         writer.append(&segment, Lsn(1), vec![rec(b"a")]).await,
-        Err(LogError::Fenced)
+        Err(LogError::Expired)
     );
     assert!(writer.needs_reseal(segment.id));
     let moved = writer.reseal(&db).await.unwrap();

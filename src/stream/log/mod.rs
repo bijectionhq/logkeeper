@@ -320,6 +320,7 @@ fn refusal_error(refusal: SegRefusal) -> LogError {
         SegRefusal::FormatUnsupported => LogError::FormatUnsupported,
         SegRefusal::Trimmed { floor } => LogError::Trimmed { floor },
         SegRefusal::Forged => LogError::Corrupted,
+        SegRefusal::Expired => LogError::Expired,
         SegRefusal::NotMember
         | SegRefusal::Malformed
         | SegRefusal::Conflict { .. }
@@ -1169,16 +1170,18 @@ impl Log {
             .collect();
         let mut acks = Vec::new();
         let mut fenced = false;
+        let mut expired = false;
         while let Some((keeper, reply)) = pending.next().await {
             match reply {
                 Ok(Ok(SegReply::Accepted {
                     accepted: held,
                     witnessed_us,
                 })) if held >= last => acks.push((keeper, witnessed_us)),
-                // An expired segment (`NotFound` or its tombstone) is fenced
-                // for the writer: it self-seals (SPEC r4 §5.5).
-                Ok(Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::NotFound))) => {
-                    fenced = true
+                Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => fenced = true,
+                // An expired segment (`NotFound` or its tombstone): the
+                // writer self-seals as for a fence (SPEC r4 §5.5).
+                Ok(Ok(SegReply::Refused(SegRefusal::Expired | SegRefusal::NotFound))) => {
+                    expired = true
                 }
                 _ => writer.degraded.store(true, Ordering::Relaxed),
             }
@@ -1193,9 +1196,12 @@ impl Log {
                     let Some(writer) = rest.upgrade() else { return };
                     match reply {
                         Ok(Ok(SegReply::Accepted { .. })) => {}
-                        Ok(Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::NotFound))) => {
+                        Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => {
                             writer.mark(LogError::Fenced)
                         }
+                        Ok(Ok(SegReply::Refused(
+                            SegRefusal::Expired | SegRefusal::NotFound,
+                        ))) => writer.mark(LogError::Expired),
                         _ => writer.degraded.store(true, Ordering::Relaxed),
                     }
                 }
@@ -1203,6 +1209,8 @@ impl Log {
         }
         if fenced {
             writer.mark(LogError::Fenced);
+        } else if expired {
+            writer.mark(LogError::Expired);
         }
         if acks.len() >= QUORUM {
             let mut state = writer.state.lock();
@@ -1216,6 +1224,8 @@ impl Log {
         } else {
             let error = if fenced {
                 LogError::Fenced
+            } else if expired {
+                LogError::Expired
             } else {
                 LogError::Unavailable
             };
@@ -1641,11 +1651,15 @@ async fn beacons(writer: Arc<Writer>, config: LogConfig) {
         for receiver in strong.send(&request) {
             let watch = Arc::downgrade(strong);
             tokio::spawn(async move {
-                if let Ok(Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::NotFound))) =
-                    receiver.await
-                    && let Some(writer) = watch.upgrade()
-                {
-                    writer.mark(LogError::Fenced);
+                let error = match receiver.await {
+                    Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => LogError::Fenced,
+                    Ok(Ok(SegReply::Refused(SegRefusal::Expired | SegRefusal::NotFound))) => {
+                        LogError::Expired
+                    }
+                    _ => return,
+                };
+                if let Some(writer) = watch.upgrade() {
+                    writer.mark(error);
                 }
             });
         }

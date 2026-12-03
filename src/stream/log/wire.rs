@@ -331,6 +331,7 @@ fn encode_refusal(out: &mut Out, refusal: SegRefusal) {
             out.lsn(floor);
         }
         SegRefusal::Forged => out.u8(14),
+        SegRefusal::Expired => out.u8(15),
     }
 }
 
@@ -356,6 +357,7 @@ fn decode_refusal(input: &mut In<'_>) -> Option<SegRefusal> {
             floor: input.lsn()?,
         },
         14 => SegRefusal::Forged,
+        15 => SegRefusal::Expired,
         _ => return None,
     })
 }
@@ -628,6 +630,7 @@ mod tests {
                 seals: vec![seal(1)],
             },
             SegReply::Refused(SegRefusal::Forged),
+            SegReply::Refused(SegRefusal::Expired),
             SegReply::Described { genesis: genesis() },
             SegReply::Refused(SegRefusal::NotSilent { remaining_ms: 5 }),
             SegReply::Refused(SegRefusal::Trimmed { floor: Lsn(2) }),

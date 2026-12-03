@@ -958,10 +958,17 @@ pub enum LogError {
     StaleRoot {
         through: Lsn,
     },
-    /// Below the segment's trim floor.
+    /// Below the segment's trim floor. `floor` is the highest trimmed
+    /// position: the first readable one is `floor + 1`.
     Trimmed {
         floor: Lsn,
     },
+    /// The segment is gone at the members that answered an append or a
+    /// beacon: a keeper expired it (zero records, idle for the expiry
+    /// period, SPEC r4 §5.5) or never held it. For the writer it is a fence
+    /// (`needs_reseal` turns true): self-seal onto a fresh segment. Nothing
+    /// was accepted, so nothing is at risk (`E = base − 1`).
+    Expired,
     TooLarge {
         max: usize,
     },
