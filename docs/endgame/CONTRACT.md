@@ -124,6 +124,22 @@ pub struct View {
 }
 ```
 
+## 5a. Masking records and `last_masking`
+
+RTDB's fast read path must know whether any record below the head changes answers at older cuts (erases, revocations, key destruction, floor raises). Logkeeper carries one opaque bit per record and nothing else: it never learns which rows.
+
+```rust
+pub struct Record { pub bytes: Bytes, pub masking: bool }   // `masking` is in clear in the frame header
+fn append(&self, stream: StreamId, epoch: Epoch, records: Vec<Record>) -> BoxFuture<'_, Result<Lsn>>;
+
+pub struct View { /* … */ pub last_masking: Lsn }           // highest position ≤ head whose record has `masking`; Lsn(0) if none
+```
+
+- **Atomic with the head.** `last_masking` comes from the same probe as `head`, in both modes, so it is never stale relative to the head it is reported with, including across a writer change. A watermark published separately would not be sound.
+- **Computed over committed records.** A quorum probe reports the maximum over the responding keepers, capped at the reported head. Every committed masking record is on at least one member of any quorum, so none is missed. Over-reporting (from an uncommitted tail record later truncated) is conservative: it only disables the fast path.
+- **Survives segments and trim.** Each keeper keeps the value as a scalar per segment, not by scanning records, so trimming never lowers it. A successor segment's genesis carries the predecessor's `last_masking` at the boundary (`masking_base`), and the virtual value is the max of the base and the segment's own.
+- **Mode.** In `Acknowledged` mode it is as fresh as the head it accompanies.
+
 ## 6. Archive cut and `ack_after_archive`
 
 - **`View.archived`** is the highest virtual position whose slice is confirmed on object storage. It is monotone.
