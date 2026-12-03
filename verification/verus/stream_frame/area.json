@@ -1,0 +1,48 @@
+{
+  "summary": "Verify the keeper frame primitives: fixed-field splitting and the length and checksum checks that reject a torn or corrupt frame.",
+  "flags": [
+    "--crate-type=lib",
+    "--no-external-by-default",
+    "--verify-module",
+    "layout",
+    "--verify-module",
+    "laws"
+  ],
+  "min_verified_functions": 5,
+  "controls": {
+    "frame-accepts-any-checksum": {
+      "mutate": [
+        {
+          "file": "src/stream/kwire/layout.rs",
+          "find": "    committed_crc == computed_crc\n",
+          "replace": "    true\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/kwire/layout.rs",
+          "function": "checksum_matches",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 4
+    },
+    "frame-accepts-a-short-length": {
+      "mutate": [
+        {
+          "file": "src/stream/kwire/layout.rs",
+          "find": "    declared as usize == actual\n",
+          "replace": "    declared as usize <= actual\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/kwire/layout.rs",
+          "function": "length_matches",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 4
+    }
+  }
+}

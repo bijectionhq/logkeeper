@@ -1,5 +1,0 @@
-{
-  "src/stream/kwire/layout.rs": {
-    "accept_layout": "Logkeeper.StreamWAL.acceptLayout"
-  }
-}

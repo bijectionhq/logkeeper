@@ -1,6 +1,0 @@
-{
-  "src/stream/keeper/attest.rs": {
-    "true_of": "Logkeeper.Attest.TrueOf",
-    "may_destroy_key": "Logkeeper.Attest.mayDestroyKey"
-  }
-}

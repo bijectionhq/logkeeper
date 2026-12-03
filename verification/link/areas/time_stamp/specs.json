@@ -1,6 +1,0 @@
-{
-  "verification/verus/time_stamp/laws.rs": {
-    "spec_admitted": null,
-    "spec_accept_bound": {"reference": "Logkeeper.Time.acceptBound", "theorem": "link_accept_bound"}
-  }
-}

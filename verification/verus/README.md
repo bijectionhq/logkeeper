@@ -6,7 +6,7 @@ toolchain and Z3. Run from the Logkeeper checkout root.
 
 ```sh
 tools=/Users/sachaichbiah/code/codesign-agents/tools
-python3 verification/verus/run.py --verus "$tools/verus" stream_keeper
+python3 verification/verus/run.py --verus "$tools/verus" stream_frame
 ```
 
 Omit the area name to run every area, or pass several area names to run them
@@ -50,11 +50,11 @@ python3 verification/link/run.py
 
 The area READMEs describe the checked production functions and Lean mappings.
 
-- [Stream chain](stream_chain/README.md)
-- [Stream keeper](stream_keeper/README.md)
-- [Stream proposer](stream_proposer/area.json)
-- [Stream WAL](stream_wal/README.md)
-- [Stream WAL replay](stream_wal_replay/README.md)
-- [Append wire decoding](stream_append_wire/README.md)
-- [Stream writer](stream_writer/README.md)
-- [Stream append batches](stream_append_batch/README.md)
+Areas: `history_encoding`, `history_merkle`, `history_rules` and
+`kernel_authority` (the `journal-history` proof library), and
+[`stream_frame`](stream_frame/README.md) (the keeper wire's frames). The
+areas of the rev-3 keeper kernel, proposer, writer, WAL, repairers,
+signed time and the rev-3 contract model were deleted with that code in
+phase 2. The r4 segment keeper (`src/stream/log/keeper.rs`) has no Verus
+area yet; its append, fence and masking rules are covered by Rust tests.
+

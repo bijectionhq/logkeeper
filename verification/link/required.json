@@ -1,14 +1,5 @@
 {
   "required": {
-    "contract_spec": [
-      "link_arg_ok",
-      "link_decide_create",
-      "link_decide_end",
-      "link_decide_put",
-      "link_decide_seal",
-      "link_decide_trim",
-      "link_holds"
-    ],
     "history_merkle": [
       "link_consistency_roots",
       "link_inclusion_root",
@@ -32,86 +23,6 @@
       "link_rank",
       "link_valid_next",
       "link_voters"
-    ],
-    "kernel_holder": [
-      "link_holder_barrier_ready",
-      "link_holder_chosen",
-      "link_holder_refusal"
-    ],
-    "kernel_keeper": [
-      "link_accept_admits",
-      "link_authorized",
-      "link_discard_admits",
-      "link_fetch_admits",
-      "link_guard_admits",
-      "link_join_case",
-      "link_observe_activity",
-      "link_promise_admits",
-      "link_role_allows",
-      "link_step",
-      "link_tenure_admits",
-      "link_trim_admits"
-    ],
-    "kernel_outcome": [
-      "link_fenced_current",
-      "link_outcome_classify",
-      "link_reports_active"
-    ],
-    "kernel_seal": [
-      "link_seal_phase_next",
-      "link_seal_report"
-    ],
-    "stream_accept_wire": [
-      "link_accept_layout"
-    ],
-    "stream_chain": [
-      "link_true_of"
-    ],
-    "stream_checkpoint": [
-      "link_checkpoint_step"
-    ],
-    "stream_durable": [
-      "link_gate_advance",
-      "link_gate_halt",
-      "link_gate_release",
-      "link_may_discard",
-      "link_reserve_admits"
-    ],
-    "stream_proposer": [
-      "link_observe_result",
-      "link_ticket_measure"
-    ],
-    "stream_repair": [
-      "link_decide_reports",
-      "link_decide_retries",
-      "link_decide_seals",
-      "link_due"
-    ],
-    "stream_wal": [
-      "link_append_reader",
-      "link_append_wal_writer",
-      "link_append_writer",
-      "link_checksum_matches",
-      "link_classify",
-      "link_decode_word32",
-      "link_durable_end_wire",
-      "link_encode_word32",
-      "link_extent_fits",
-      "link_extent_wire",
-      "link_fragment_wire",
-      "link_frame_body_fits",
-      "link_frame_decode_wire",
-      "link_frame_wire",
-      "link_next_record_at",
-      "link_place_extent",
-      "link_publication",
-      "link_replay_routes",
-      "link_replayable_prefix",
-      "link_round_publication",
-      "link_stream_index_wire"
-    ],
-    "time_stamp": [
-      "link_accept_bound"
     ]
   },
   "pending": {}

@@ -1,5 +1,0 @@
-{
-  "src/stream/keeper/checkpoint_bytes.rs": {
-    "checkpoint_step": "Logkeeper.StreamWAL.publishEvent"
-  }
-}
