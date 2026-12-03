@@ -168,8 +168,10 @@ impl Engine {
     }
 
     fn handle(self: &Arc<Self>, caller: Principal) -> Handle {
-        let sequence = self.next_session.fetch_add(1, Ordering::Relaxed);
-        assert_ne!(sequence, u64::MAX, "reference journal exhausted session IDs");
+        let sequence = self
+            .next_session
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("reference journal exhausted session IDs");
         let proposal = (u128::from(self.generation) << 64) | u128::from(sequence);
         Handle {
             engine: Arc::clone(self),
