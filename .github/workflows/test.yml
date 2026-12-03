@@ -91,18 +91,15 @@ jobs:
       - name: Check the Verus to Lean link
         if: matrix.check == 'lean'
         run: python3 verification/link/run.py
-      - name: Check the Lean package and its controls
+      - name: Build the Lean package (the IDEAL §0 model and its theorems)
         if: matrix.check == 'lean'
-        run: python3 verification/119-stream-journal/run.py --lean-only
+        working-directory: verification/lean
+        run: lake build
       - name: Audit Lean axioms and imports
-        if: matrix.check == 'lean' && hashFiles('verification/lean/audit_axioms.py') != ''
-        run: python3 verification/lean/audit_axioms.py
-      - name: Replay the simulated keeper in Lean
         if: matrix.check == 'lean'
-        run: python3 verification/lean/run_stream_traces.py --seeds 500
-      - name: Check the stream I/O controls
-        if: matrix.check == 'lean'
-        run: python3 verification/lean/run_stream_io_controls.py
+        run: |
+          python3 verification/lean/audit_axioms.py
+          python3 verification/lean/audit_axioms.py --selftest
 
       - uses: actions/setup-java@v4
         if: matrix.check == 'tla' || matrix.check == 'takeover'

@@ -1,6 +1,6 @@
 # Formal verification inventory
 
-2026-12-03, revision 4. This inventory lists what is machine-checked for the r4 log
+2026-12-04, revision 4. This inventory lists what is machine-checked for the r4 log
 (`docs/endgame/SPEC-r4-authority.md` §2 and §7, `docs/endgame/CONTRACT.md` rev 4), what is
 written but not yet checked, and what remains. The rev-3 rows (J1 to J6, C1 to C6, R1, R2) and
 the Verus areas they cited (`stream_keeper`, `stream_writer`, `stream_proposer`,
@@ -16,6 +16,7 @@ code in phase 2; they remain in the git history.
 | **Pending** | The spec is written; the shipped code it governs has not landed, so the function is a stub (`external_body`) and nothing calls it. |
 | **Not started** | Named, with no spec or model yet. |
 | **Tested** | Checked by Rust unit, property or integration tests only. |
+| **Proved (Lean, abstract model)** | A Lean theorem over the abstract §0 model in `verification/lean/Logkeeper/Ideal`, with no `sorry` and no declared axiom. It is not linked to the shipped code. |
 | **Premise** | Stated assumption, not proved. |
 
 ## Verus areas
@@ -68,19 +69,79 @@ Notes on the statements as shipped:
 
 | ID | Property | Status | Evidence |
 | --- | --- | --- | --- |
-| P1 | r4 proof-walk model: a verified proof implies the record is in history | **Not started**, unverified | None yet. It replaces the deleted rev-3 Lean `Attest` model (`Attest/Exec.lean`, `attest_exec`) |
+| P1 | r4 proof-walk model: a verified proof implies the record is in history | **Proved (Lean, abstract model)** | `p1_proof_walk_sound` (below) |
 | F1 | Keeper wire frames reject torn or corrupt input | Shipped-verified | `stream_frame` |
-| T1, T2 | One writer at a time; fresh reads are linearizable (SPEC r4 §7) | Not restated | The TLA+ findings in SPEC r4 §7.2; the Lean and TLC models below are rev-3 |
+| T1, T2 | One writer at a time; fresh reads are linearizable (SPEC r4 §7) | **Proved (Lean, abstract model)**: T1(a), T1(b), T1(c), T2(i), T2(iii) | The theorems below; the TLA+ findings in SPEC r4 §7.2 |
+
+## Lean abstract §0 model
+
+`verification/lean/Logkeeper/Ideal` models one database under IDEAL §0 and SPEC r4 §2 to §4:
+keepers with per-segment `accepted`, `fenced`, `commit_seen` and a chain (the writer's chain
+cut at `accepted`); segments with a writer key and a member list of any length `n`, quorum
+`> n/2`; a head register `Hot`/`Cold`/`End` whose CAS is one atomic step and bumps the
+version; `seal` = fence certificate on a quorum, `E` = its max `accepted`, the next value
+prepared at `E` (a genesis with `base = E + 1` and the chain at `E`, or a root with
+`through = E`), then the CAS; appends admitted by K1/K2 and the writer rule; the fresh-read
+rule; `Checkpoint { through, chain, root, evidence: Committed | Sealed }`; drop only with a
+verified checkpoint with `through ≥ E(S)`. `lake build` checks it and
+`verification/lean/audit_axioms.py` (CI, `proofs (lean)`) rejects `sorry`, `admit`, declared
+axioms and dependencies beyond `propext`, `Classical.choice` and `Quot.sound`.
+
+| ID | Theorem (`Logkeeper.Ideal.*`) | Statement | Status |
+| --- | --- | --- | --- |
+| Q | `quorum_intersect` | Two quorums of one member list share a member (general `n`, quorum `> n/2`) | **Proved (Lean, abstract model)** |
+| T1(a) | `t1a_acked_le_end`, `t1a_acked_in_history` | An acknowledged append on a segment later replaced by a seal is `≤` the `E` that seal recorded; it is the history's record at its position | **Proved (Lean, abstract model)** |
+| T1(b) | `t1b_acked_positions_unique` | Acknowledged appends of different segments of one database never share a position | **Proved (Lean, abstract model)** |
+| T1(c) | `t1c_committed_le_end` | Every record committed on a sealed segment `S` (held by a quorum, including after the CAS) is `≤ E(S)` | **Proved (Lean, abstract model)** |
+| T2(i) | `t2i_fresh_read_covers_acks` | A fresh read answers at a cut `≥` every append acknowledged before it was invoked, under the one reader rule (a response received after invocation, from an all-unfenced quorum, with `commit ≥ target`), with stale cached `Hot` heads allowed and `Cold` read by a strong GET | **Proved (Lean, abstract model)** |
+| T2(iii) | `t2iii_fresh_reads_monotone` | A fresh read invoked after another returned answers at a cut at least as large | **Proved (Lean, abstract model)** |
+| Drop | `drop_safe`, `drop_requires_cover` | Dropping `S` happens only with a verified checkpoint whose `through ≥ E(S)`, and then every record committed on `S` is at or below `through` and equals the checkpoint root's record | **Proved (Lean, abstract model)** |
+| P1 | `p1_proof_walk_sound` | A record verified by chain extension from its position `p` to a verified checkpoint's `through` is the history's record at `p`, and `p` is sealed history or committed on the current segment | **Proved (Lean, abstract model)** |
+
+`Logkeeper.Ideal.Example.run` is a concrete reachable run (wake, write, commit on 2 of 3,
+acknowledge, fence, seal) showing the hypotheses are satisfiable.
+
+**What the model covers and does not.**
+- It is an abstract transition system, **not linked to the shipped Rust code**: nothing
+  checks that `Segments::step`, `Log` or the reader implement these steps. The Verus `log_rules`
+  laws (K1 to K7, Q, W1, W2) are the bridge on the code side and are unverified.
+- Not modelled: re-replication and `repair` (the successor takes `E` and its chain from the
+  certificate), trim, restore, fork, re-root, pool moves and adopt (the reachability check is
+  `Adopt.tla`'s), keys and encryption (§0.1), liveness and timers, crashes and restarts
+  (`commit_seen` across a restart, K7). Fence replies and batch seals are facts only their
+  signer's step creates, so signatures are unforgeable by construction.
+- **Declared loss is not a step.** T1 is proved for runs without it, which is the exception
+  SPEC r4 §7.2 names. A `Sealed` checkpoint counts only with the certificate the winning CAS
+  recorded; a loser's certificate is not evidence here.
+- The reader's quorum responses are snapshots taken after invocation (the reader sends its
+  queries after it is invoked); the two answer steps together are `commit ≥ target` for
+  `commit = max(min accepted, max commit_seen)`.
 
 ## Models not yet restated for r4
 
-The Lean package (`verification/lean`: `Kernel`, `DurableAcceptor`, `PrefixAgreement`,
-`JournalRefinement`, `Stream*`), the TLC studies (`119-stream-journal`, `117-shared-wal`,
-`118-holds-vs-grace`, `29-read-index`) and the trace replay model the writer-driven rev-3
-journal. None is linked to r4 code; restating them for the segment chain is open
-(`verification/README.md`).
+The TLC studies (`119-stream-journal`, `117-shared-wal`, `118-holds-vs-grace`,
+`29-read-index`) model the writer-driven rev-3 journal and are not linked to r4 code. The
+rev-3 Lean models (`Kernel`, `Legacy` with `DurableAcceptor`, `PrefixAgreement`,
+`JournalRefinement` and `Stream*`, `Contract`, `Takeover`, `Streams`, `StreamWAL`,
+`StreamTrace`, `Liveness`, `Time`) and their drivers (`run_stream_traces.py`,
+`run_stream_io_controls.py`, `run_contract_histories.py`, `run_decide_replay.py`,
+`run_w7_lean_controls.py`) were deleted on 2026-12-04 and replaced by the §0 model above;
+they remain in the git history.
 
 ## Premises stated, not proved
+
+Premises of the Lean §0 model (each an explicit hypothesis or a modelling choice, never an
+`axiom`):
+- **H-inj** (`ChainInjective H`): the chain step `H(prev, record)` is injective in both
+  arguments, the symbolic stand-in for SHA-256 collision resistance. A hypothesis of every
+  theorem; P1 and drop safety use it directly, T1 and T2 through the invariant (the keepers'
+  predecessor check compares chain digests).
+- **A-obj-cas**: the head CAS and the strongly consistent GET are atomic steps.
+- **Unforgeable signatures**: a fence reply or batch seal exists only if its signer's step
+  produced it.
+- **No declared loss** in the runs the theorems cover.
+
+Premises of the shipped system:
 
 Cryptographic hash and signature security (SHA-256 collision resistance; Ed25519 for batch
 seals and fence certificates); filesystem and directory sync semantics; a strongly consistent

@@ -79,33 +79,13 @@ def under(name, branch):
     return name == branch or name.startswith(branch + ".")
 
 
-def forbidden_path(module, imports, forbidden, via=None):
-    paths = [(module,)]
-    seen = {module, via}
-    while paths:
-        path = paths.pop()
-        for dependency in imports.get(path[-1], []):
-            if dependency in seen:
-                continue
-            next_path = (*path, dependency)
-            if forbidden(dependency):
-                return " → ".join(next_path)
-            seen.add(dependency)
-            paths.append(next_path)
-    return None
-
-
 def import_violations(imports):
+    # The section 0 model is self-contained: it imports only the Lean core and itself.
     for module, dependencies in imports.items():
-        if under(module, "Logkeeper.Contract"):
+        if under(module, "Logkeeper.Ideal"):
             for dependency in dependencies:
-                if not any(under(dependency, name) for name in ("Std", "Logkeeper.Contract")):
-                    yield f"{module} may only import Std and other Contract modules ({dependency})"
-        if under(module, "Logkeeper.Kernel"):
-            forbidden = ("Logkeeper.Takeover.Clock", "Logkeeper.Liveness", "Logkeeper.Time")
-            path = forbidden_path(module, imports, lambda name: any(under(name, x) for x in forbidden))
-            if path:
-                yield f"Kernel boundary violation: {path}"
+                if under(dependency, "Logkeeper") and not under(dependency, "Logkeeper.Ideal"):
+                    yield f"Ideal boundary violation: {module} → {dependency}"
 
 
 def audit_built_modules(lake, modules, sources_to_parse):
@@ -134,24 +114,24 @@ def audit_built_modules(lake, modules, sources_to_parse):
     return dict(json.loads(row) for row in rows), int(total)
 
 
-def check_kernel_import_control(lake):
+def check_ideal_import_control(lake):
     with tempfile.TemporaryDirectory(prefix="logkeeper-axioms-nx1-") as directory:
         root = Path(directory)
         for file in ("lakefile.toml", "lake-manifest.json", "lean-toolchain", "audit_axioms.py"):
             shutil.copyfile(HERE / file, root / file)
-        # A stand-in for a module the kernel must not import (Logkeeper.Time).
-        kernel = root / "Logkeeper/Kernel"
-        kernel.mkdir(parents=True)
-        (root / "Logkeeper/Time.lean").write_text("def controlStamp : Nat := 0\n", encoding="utf-8")
-        (root / "Logkeeper.lean").write_text("import Logkeeper.Time\n", encoding="utf-8")
-        (kernel / "NX1.lean").write_text("import Logkeeper.Time\n", encoding="utf-8")
+        # A stand-in for a module outside the model that an Ideal module must not import.
+        ideal = root / "Logkeeper/Ideal"
+        ideal.mkdir(parents=True)
+        (root / "Logkeeper/Outside.lean").write_text("def controlOutside : Nat := 0\n", encoding="utf-8")
+        (root / "Logkeeper.lean").write_text("import Logkeeper.Outside\n", encoding="utf-8")
+        (ideal / "NX1.lean").write_text("import Logkeeper.Outside\n", encoding="utf-8")
 
         subprocess.run([lake, "build"], cwd=root, check=True)
         result = subprocess.run(
             [sys.executable, "audit_axioms.py", "--lake", lake], cwd=root,
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
         )
-        expected = "Kernel boundary violation: Logkeeper.Kernel.NX1 → Logkeeper.Time"
+        expected = "Ideal boundary violation: Logkeeper.Ideal.NX1 → Logkeeper.Outside"
         if result.returncode != 1 or result.stdout.strip() != expected:
             raise SystemExit(f"NX1: expected {expected}\n{result.stdout}")
         print(f"NX1 rejected by audit_axioms.py: {expected}")
@@ -163,7 +143,7 @@ def main():
     parser.add_argument("--selftest", action="store_true", help="run the NX1 forbidden-import control")
     args = parser.parse_args()
     if args.selftest:
-        check_kernel_import_control(args.lake)
+        check_ideal_import_control(args.lake)
         return
     library = [HERE / "Logkeeper.lean", *sorted((HERE / "Logkeeper").rglob("*.lean"))]
     standalone = sorted(set(HERE.glob("*.lean")) - set(library))
