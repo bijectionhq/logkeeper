@@ -30,6 +30,7 @@ pub use super::{BoxFuture, CellId, KeyDigest, Lsn, NodeId, PoolId, Record};
 mod keys;
 mod reference;
 
+pub mod ideal;
 pub mod identity;
 pub use identity::{IdentitySignature, IdentitySigner, IdentityVerifier};
 pub use keys::{Signer, verify_signature};

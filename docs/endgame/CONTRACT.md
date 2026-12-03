@@ -595,3 +595,32 @@ object holds: that is trusted at the writer's level, like the root bytes.
   own segment needs `p ≤ seal.commit` or a quorum fence certificate
   reaching `p` (§8), so a record that reached only a minority never
   verifies.
+
+## §0 interface (staging)
+
+The `IDEAL.md` §0 target interface is on main as an additive module,
+`journal_contract::next::log::ideal` (`contract/src/next/log/ideal.rs`).
+Nothing uses it yet. The §0 cutover moves its types into
+`next::log` and deletes the types they replace. Until then, consumers
+code against the module. It holds:
+
+- `SegmentHeader`: a genesis with `predecessor` replaced by
+  `predecessor_digest`. A segment's id is the first 16 bytes of
+  `SHA-256("logkeeper/segment/v17\0" ‖ header bytes)`, so a genesis's id
+  is its header's id.
+- `Checkpoint { db, through, chain, root, last_masking, evidence }`, where
+  the evidence is `Committed { genesis, batch_seal }` or
+  `Sealed { genesis, fence_certificate }`. One check verifies it:
+  `Checkpoint::verify(verifier, fetch)`.
+- `RootBasis::{Empty, Checkpoint, Fork, Reroot, Lost}` and the §0
+  `Predecessor`, `SegmentGenesis`, `Head`, `Next` and `Fresh`.
+- `SignKind`, the closed set of signature kinds. Each kind has one
+  context, `"logkeeper/<kind>/v1\0"`. Batch and Checkpoint signatures use
+  the segment writer key. Fenced and Attestation signatures use the CA
+  identity key.
+- `SegmentKeys`, for `K_S` at `keys/<domain>/seg/<segment>`, wrapped under
+  the pool KEK at `keys/<domain>/kek/<pool>`. Also the
+  `seal_record_payload` and `open_record_payload` helpers and
+  `ciphertext_leaf`.
+- `IdealLogApi`, which adds `drop_segment` (refused unless
+  `coverage.through ≥ E(S)`, see `drop_admitted`) and the `D_seg` roll.
