@@ -3,6 +3,7 @@
 use journal_history::{
     ProofError, StreamId,
     attest::{Anchor, Authority, VerifiedChain, verify_authority},
+    kernel::{Ballot, LinkKind, Tenure},
 };
 
 use crate::stream::proposer::seal::Known;
@@ -37,5 +38,23 @@ impl Basis {
 
     pub(crate) fn known(&self) -> Known {
         self.known.clone()
+    }
+
+    /// The newest certified seal that excludes this ballot.
+    pub(super) fn fencing_tenure(&self, ballot: Ballot) -> Option<Tenure> {
+        self.known
+            .links
+            .iter()
+            .rev()
+            .find_map(|link| match link.kind {
+                LinkKind::Seal { proposal, tenure }
+                    if link.epoch > ballot.epoch
+                        || (link.epoch == ballot.epoch
+                            && (proposal != ballot.proposal || tenure != ballot.tenure)) =>
+                {
+                    Some(tenure)
+                }
+                _ => None,
+            })
     }
 }

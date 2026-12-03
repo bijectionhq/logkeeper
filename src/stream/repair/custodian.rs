@@ -57,7 +57,7 @@ impl Custodian {
     }
 
     pub(super) async fn seal(&self, attempt: &mut Attempt) -> SealResult {
-        match self.0.seal(&mut attempt.election).await {
+        match self.0.seal(&mut attempt.election, attempt.ballot).await {
             Ok(holder) => {
                 attempt.holder = Some(holder);
                 SealResult::Sealed

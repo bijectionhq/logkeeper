@@ -97,7 +97,11 @@ impl Driver {
         }
     }
 
-    pub(super) async fn seal(&self, election: &mut Election) -> Result<OpenCustody, SealResult> {
+    pub(super) async fn seal(
+        &self,
+        election: &mut Election,
+        ballot: Ballot,
+    ) -> Result<OpenCustody, SealResult> {
         let mut calls = election.calls.take().ok_or(SealResult::Unavailable)?;
         let result = drive_round(&mut calls, |event| election.seal.advance(event)).await;
         match result {
@@ -115,6 +119,16 @@ impl Driver {
             RoundStop::Resolved(SealOutcome::Refused(Failure::Unauthorized)) => {
                 Err(SealResult::Unauthorized)
             }
+            RoundStop::Locate => match self
+                .authority(election.stream)
+                .await
+                .and_then(|basis| basis.fencing_tenure(ballot))
+            {
+                Some(tenure) => Err(SealResult::Fenced {
+                    custody: tenure == Tenure::Custody,
+                }),
+                None => Err(SealResult::Unavailable),
+            },
             _ => {
                 election.calls = Some(calls);
                 Err(SealResult::Unavailable)
