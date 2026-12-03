@@ -37,9 +37,8 @@ use futures::{StreamExt, stream::FuturesOrdered};
 use journal_contract::BoxFuture;
 use journal_history::{
     KeeperId, Lsn,
-    attest::{RosterEntry, stamp::Stamp},
     kernel::{
-        Caller, CellId, IdentityId, JournalId, KeyDigest, Member, NodeId, PoolId, Role, Scope,
+        Caller, CellId, IdentityId, JournalId, KeyDigest, NodeId, PoolId, Role, Scope,
     },
 };
 use parking_lot::{Mutex, RwLock};
@@ -70,11 +69,9 @@ use tokio_util::sync::CancellationToken;
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 use super::{
-    archive::{Archive, ArchiveConfig},
-    keeper::{
-        ArchiveDriver, HistoryKeys, KernelKeeper, KernelKeeperConfig, Outputs,
-        metrics,
-    },
+    archive::Archive,
+    keeper::{KernelKeeper, metrics},
+    log::store::SegmentStore,
     kwire::{
         ALPN, KReply, KRequest, Reply, Request, Transport, TransportError,
         codec::{read_reply, read_request, write_reply, write_request},
@@ -750,25 +747,8 @@ impl Transport for Client {
 // Keeper server
 // ---------------------------------------------------------------------------
 
-/// The `[archive]` section: this region's archive store comes from the
-/// environment (lane C); the section paces the in-keeper driver.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ArchiveSection {
-    /// The region's archive bucket. Absent: `LOGKEEPER_ARCHIVE_BUCKET`.
-    #[serde(default)]
-    pub bucket: Option<String>,
-    #[serde(default)]
-    pub period_secs: Option<u64>,
-    #[serde(default)]
-    pub follower_delay_ms: Option<u64>,
-    /// `H_arch` in seconds. Refused below one hour, a sanity floor only.
-    /// Absent: `archive::DEFAULT_HORIZON` (a week).
-    #[serde(default)]
-    pub horizon_secs: Option<u64>,
-}
-
-/// A keeper process's configuration.
+/// A keeper process's configuration (SPEC r4 §2): the keeper serves the
+/// segment wire from a durable [`SegmentStore`] under `<data>/segments`.
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -778,93 +758,25 @@ pub struct Config {
     /// Prometheus text at `/metrics` over plain HTTP, normally loopback.
     #[serde(default)]
     pub metrics_listen: Option<SocketAddr>,
-    /// The enrollment mount: `store_id` and the keeper's history keys.
-    pub identity: PathBuf,
-    /// The data mount: WAL, checkpoints and leaf ledgers.
+    /// The data mount: the segment WAL.
     pub data: PathBuf,
-    /// This keeper's failure domain, as enrolled in its journal's roster.
+    /// This keeper's zone. Geneses must name it under this zone (Q6(d)).
     pub zone: String,
-    /// The journal whose roster enrolled this keeper (`032x`). Its pool
-    /// manager may raise the create floor and request forgetting.
-    pub journal: String,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
     pub ca: PathBuf,
-    /// Ed25519 PKCS#8 history keys, newest last.
-    pub history_keys: Vec<PathBuf>,
-    /// Free space below which only record-free requests are admitted.
-    #[serde(default)]
-    pub reserve_bytes: u64,
     #[serde(default)]
     pub sync_mode: SyncMode,
-    /// Run the in-keeper archive driver against the environment's store.
-    #[serde(default)]
-    pub archive: Option<ArchiveSection>,
-    /// `Q_cell`: the floor of every genesis's `q_W` this keeper admits. A
-    /// cell constant; `Q_cell ≥ Λ/(1−ρ)` is a deploy gate.
-    #[serde(default = "default_q_cell_ms")]
-    pub q_cell_ms: u64,
-    /// The stamp clock (L1-T).
-    #[serde(default)]
-    pub stamp: StampSection,
-    /// Serve the segment wire (SPEC r4 §2) from `<data>/segments`.
-    #[serde(default)]
-    pub segments: Option<SegmentsSection>,
-}
-
-/// The `[segments]` section: the r4 segment store beside the kernel.
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SegmentsSection {
     /// `q`: writer silence before a non-writer fence is admitted. A cell
-    /// constant; writers use the same value (`LogConfig::quiet`).
+    /// constant; writers use the same value (`NodeConfig::quiet_ms`).
     pub quiet_ms: u64,
     /// Most live segments held (`Full` beyond).
-    #[serde(default = "SegmentsSection::default_capacity")]
+    #[serde(default = "default_capacity")]
     pub capacity: usize,
 }
 
-impl SegmentsSection {
-    fn default_capacity() -> usize {
-        1 << 20
-    }
-}
-
-fn default_q_cell_ms() -> u64 {
-    journal_history::kernel::Q_CELL_MS
-}
-
-/// The `[stamp]` section: how this keeper bounds its realtime clock when it
-/// signs a challenge (`Stamp`, SPEC L1-T).
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StampSection {
-    /// Refuse to stamp when the clock's error bound exceeds this.
-    #[serde(default = "StampSection::default_max_error_ms")]
-    pub max_error_ms: u64,
-    /// Added to the kernel's error estimate on both sides. Where the kernel
-    /// keeps no estimate (not Linux), the whole bound.
-    #[serde(default = "StampSection::default_margin_ms")]
-    pub margin_ms: u64,
-}
-
-impl StampSection {
-    fn default_max_error_ms() -> u64 {
-        1_000
-    }
-
-    fn default_margin_ms() -> u64 {
-        5
-    }
-}
-
-impl Default for StampSection {
-    fn default() -> Self {
-        Self {
-            max_error_ms: Self::default_max_error_ms(),
-            margin_ms: Self::default_margin_ms(),
-        }
-    }
+fn default_capacity() -> usize {
+    1 << 20
 }
 
 impl Config {
@@ -872,12 +784,8 @@ impl Config {
         serde_json::from_slice(&std::fs::read(path)?).map_err(display_error)
     }
 
-    fn journal(&self) -> io::Result<JournalId> {
-        parse_journal(&self.journal).map_err(io::Error::from)
-    }
-
-    /// Open (or, on fresh mounts, enroll) the keeper and serve the kernel
-    /// wire on `listener` until `stop`.
+    /// Open the segment store and serve the segment wire on `listener`
+    /// until `stop`.
     pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
         self.sync_mode.install();
         let identity =
@@ -886,92 +794,31 @@ impl Config {
         if identity.node() != id || !matches!(identity.caller().role, Role::Keeper) {
             return Err(invalid("configured keeper does not match its certificate"));
         }
-        let tls_key = identity.public_key()?;
-        let keys = HistoryKeys::open(&self.history_keys, &tls_key)?;
-        let outputs = Arc::new(NodeOutputs::new(id, &self.zone, keys, self.stamp)?);
-        let key = outputs.enrollment.member.key;
-        let config = KernelKeeperConfig {
-            keeper: id,
-            key,
-            journal: self.journal()?,
-            cell: identity.caller().scope.cell.clone(),
-            reserve_bytes: self.reserve_bytes,
-            q_cell_ms: self.q_cell_ms,
-        };
-        let enrolled = self.identity.join("store_id").try_exists()?;
-        let (keeper, engine) = if enrolled {
-            KernelKeeper::reopen(&self.identity, &self.data, config, outputs).await?
-        } else {
-            KernelKeeper::enroll(&self.identity, &self.data, config, outputs).await?
-        };
+        if self.zone.is_empty() || self.zone.len() > usize::from(u8::MAX) {
+            return Err(invalid("a keeper zone is 1 to 255 bytes"));
+        }
         let acceptor = identity.acceptor()?;
-        let segments = match self.segments {
-            Some(section) => Some(Arc::new(crate::stream::log::store::SegmentStore::open(
-                &self.data.join("segments"),
-                journal_contract::next::log::KeeperId(id.0),
-                &self.zone,
-                section.quiet_ms,
-                section.capacity,
-            )?)),
-            None => None,
-        };
+        let segments = Arc::new(SegmentStore::open(
+            &self.data.join("segments"),
+            journal_contract::next::log::KeeperId(id.0),
+            &self.zone,
+            self.quiet_ms,
+            self.capacity,
+        )?);
 
         let mut background = JoinSet::new();
         if let Some(address) = self.metrics_listen {
             let listener = TcpListener::bind(address).await?;
-            let keeper = keeper.clone();
+            let segments = Arc::clone(&segments);
             let stop = stop.clone();
             background.spawn(async move {
                 metrics::serve(listener, stop, move || {
-                    let keeper = keeper.clone();
-                    async move { render_metrics(&keeper).await }
+                    let segments = Arc::clone(&segments);
+                    async move { render_metrics(&segments) }
                 })
                 .await;
-                Ok(())
+                Ok::<_, io::Error>(())
             });
-        }
-        // The archive store also decides first segments' roots (`Create`).
-        let mut roots = None;
-        if let Some(section) = &self.archive {
-            let store = match &section.bucket {
-                Some(bucket) => crate::stream::archive::bucket_store(bucket).await?,
-                None => crate::stream::archive::environment_store()
-                    .await?
-                    .ok_or_else(|| invalid("an archive section needs an archive bucket"))?,
-            };
-            let mut archive_config = ArchiveConfig::default();
-            if let Some(ms) = section.follower_delay_ms {
-                archive_config.follower_delay = Duration::from_millis(ms);
-            }
-            if let Some(secs) = section.horizon_secs {
-                // A sanity floor, not a retention guarantee: restore does not
-                // read the archive (RTDB restores by an as-of fork), so
-                // `H_arch` only has to outlast a slow collector pass, clock
-                // skew and a lagging archive reader. An hour also catches a
-                // value written in minutes or days by mistake.
-                const MIN_HORIZON_SECS: u64 = 60 * 60;
-                if secs < MIN_HORIZON_SECS {
-                    return Err(invalid(format!(
-                        "[archive] horizon_secs = {secs} is below the {MIN_HORIZON_SECS} s \
-                         sanity floor"
-                    )));
-                }
-                let horizon = Duration::from_secs(secs);
-                archive_config.horizon = horizon;
-            }
-            let archive = Arc::new(Archive::keeper(store, id, archive_config));
-            roots = Some(Roots {
-                archive: Arc::clone(&archive),
-                keeper: id,
-            });
-            let mut driver = ArchiveDriver::default();
-            if let Some(secs) = section.period_secs {
-                driver.period = Duration::from_secs(secs.max(1));
-            }
-            let peers = connect(identity.clone(), environment_discovery()?);
-            let keeper = keeper.clone();
-            let stop = stop.clone();
-            background.spawn(async move { driver.run(keeper, archive, peers, stop).await });
         }
 
         let mut connections = JoinSet::new();
@@ -992,34 +839,43 @@ impl Config {
                         continue;
                     };
                     let acceptor = acceptor.clone();
-                    let keeper = keeper.clone();
-                    let roots = roots.clone();
-                    let segments = segments.clone();
+                    let segments = Arc::clone(&segments);
                     connections.spawn(async move {
-                        let _ = serve_connection(socket, acceptor, keeper, roots, segments).await;
+                        let _ = serve_connection(socket, acceptor, segments).await;
                     });
                 }
             }
         };
         connections.shutdown().await;
         background.shutdown().await;
-        drop(keeper);
-        let _ = engine.await;
         result
     }
+}
+
+/// Live segments, for the exporter.
+fn render_metrics(segments: &SegmentStore) -> String {
+    let mut out = String::new();
+    metrics::gauge(&mut out, "logkeeper_up", "Whether the keeper answers.", 1);
+    metrics::gauge(
+        &mut out,
+        "logkeeper_segments_live",
+        "Live segments this keeper holds.",
+        segments.live() as u64,
+    );
+    out
 }
 
 /// This keeper's archive store, which writes the root of every log whose
 /// first segment it is asked to join (IMPLEMENTATION §8.7).
 #[derive(Clone)]
-pub(crate) struct Roots {
+pub struct Roots {
     pub(crate) archive: Arc<Archive>,
     pub(crate) keeper: KeeperId,
 }
 
 /// One request: `Create` decides the root first, everything else goes to
 /// the keeper as is.
-pub(crate) async fn answer(
+pub async fn answer(
     keeper: &KernelKeeper,
     roots: Option<&Roots>,
     caller: Caller,
@@ -1070,14 +926,12 @@ pub(crate) async fn answer(
 }
 
 /// One authenticated connection: derive the caller once, then decide its
-/// requests concurrently (the keeper groups them into rounds) and answer
-/// them in order.
+/// segment requests concurrently and answer them in order. Any other
+/// request closes the connection.
 async fn serve_connection(
     socket: TcpStream,
     acceptor: TlsAcceptor,
-    keeper: KernelKeeper,
-    roots: Option<Roots>,
-    segments: Option<Arc<crate::stream::log::store::SegmentStore>>,
+    segments: Arc<SegmentStore>,
 ) -> io::Result<()> {
     socket.set_nodelay(true)?;
     let channel = timeout(FRAME_TIMEOUT, acceptor.accept(socket)).await??;
@@ -1110,19 +964,18 @@ async fn serve_connection(
         loop {
             tokio::select! {
                 request = requests.recv(), if open && running.len() < SERVER_PIPELINE => match request {
-                    Some(request) => {
-                        let keeper = keeper.clone();
-                        let roots = roots.clone();
+                    Some(Request::Segment { body }) => {
                         let caller = caller.clone();
-                        let segments = segments.clone();
+                        let segments = Arc::clone(&segments);
                         running.push_back(async move {
-                            match request {
-                                Request::Segment { body } => {
-                                    answer_segment(segments, &caller, body).await
-                                }
-                                request => answer(&keeper, roots.as_ref(), caller, request).await,
-                            }
+                            answer_segment(Some(segments), &caller, body).await
                         });
+                    }
+                    Some(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "keepers serve the segment wire only",
+                        ));
                     }
                     None => open = false,
                 },
@@ -1170,136 +1023,4 @@ pub(crate) async fn answer_segment(
         Ok(Err(error)) => Err(TransportError::Protocol(error.to_string())),
         Err(error) => Err(TransportError::Protocol(error.to_string())),
     }
-}
-
-/// A production keeper's outputs: its enrollment, history keys and stamp
-/// clock.
-struct NodeOutputs {
-    keeper: KeeperId,
-    enrollment: RosterEntry,
-    possession: [u8; 64],
-    keys: HistoryKeys,
-    clock: StampClock,
-}
-
-impl NodeOutputs {
-    fn new(keeper: KeeperId, zone: &str, keys: HistoryKeys, stamp: StampSection) -> io::Result<Self> {
-        if zone.is_empty() || zone.len() > u8::MAX as usize {
-            return Err(invalid("a keeper zone is 1 to 255 bytes"));
-        }
-        let signer = keys.newest();
-        let enrollment = RosterEntry {
-            member: Member {
-                keeper,
-                key: signer.public_key(),
-            },
-            zone: zone.to_owned(),
-            attestation: None,
-        };
-        let possession = super::journal::sign_possession(keeper, signer);
-        Ok(Self {
-            keeper,
-            enrollment,
-            possession,
-            keys,
-            clock: StampClock(stamp),
-        })
-    }
-}
-
-impl Outputs for NodeOutputs {
-    /// L1-T: sign the challenge, this keeper and its clock bounds with the
-    /// roster attestation key (the enrolled member key). A verifier needs
-    /// `f + 1` of an anchor-set ensemble's stamps.
-    fn stamp(&self, challenge: journal_history::Digest) -> Option<Stamp> {
-        let bounds = self.clock.bounds()?;
-        let signer = self.keys.newest();
-        super::stamp::issue_stamp(self.keeper, challenge, bounds, |statement| {
-            Some(signer.sign(statement))
-        })
-    }
-
-    fn enrollment(&self) -> Option<(RosterEntry, [u8; 64])> {
-        Some((self.enrollment.clone(), self.possession))
-    }
-
-    fn history_keys(&self) -> Option<&HistoryKeys> {
-        Some(&self.keys)
-    }
-}
-
-/// The keeper's realtime clock with an error bound, in microseconds since
-/// the Unix epoch. On Linux the bound is the kernel's NTP `maxerror` (as
-/// disciplined by chrony from the Amazon Time Sync Service) plus the
-/// configured margin, and an unsynchronized clock signs nothing. Elsewhere
-/// the margin is the whole bound.
-#[derive(Clone, Copy, Debug)]
-struct StampClock(StampSection);
-
-impl StampClock {
-    fn bounds(&self) -> Option<(i64, i64)> {
-        let margin = i64::try_from(self.0.margin_ms.checked_mul(1_000)?).ok()?;
-        let error = kernel_error_micros()?.checked_add(margin)?;
-        if error < 0 || error as u64 > self.0.max_error_ms.saturating_mul(1_000) {
-            return None;
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?;
-        let now = i64::try_from(now.as_micros()).ok()?;
-        let lower = now.checked_sub(error)?;
-        let upper = now.checked_add(error)?;
-        (lower > 0).then_some((lower, upper))
-    }
-}
-
-/// The kernel's estimate of the realtime clock's maximum error.
-#[cfg(target_os = "linux")]
-fn kernel_error_micros() -> Option<i64> {
-    // SAFETY: `ntp_adjtime` with `modes = 0` only reads the kernel's clock
-    // state into the zeroed buffer.
-    let mut timex: libc::timex = unsafe { std::mem::zeroed() };
-    let state = unsafe { libc::ntp_adjtime(&mut timex) };
-    if state < 0 || state == libc::TIME_ERROR || timex.status & libc::STA_UNSYNC != 0 {
-        return None;
-    }
-    i64::try_from(timex.maxerror).ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn kernel_error_micros() -> Option<i64> {
-    Some(0)
-}
-
-/// Hosted segments and the keeper's reachability, for the exporter.
-async fn render_metrics(keeper: &KernelKeeper) -> String {
-    use super::keeper::SegmentSource as _;
-
-    let mut out = String::new();
-    let (up, hosted, forgotten_leaves) = match keeper.source().await {
-        Ok(source) => {
-            let streams = source.streams();
-            let forgotten = streams
-                .iter()
-                .filter_map(|stream| source.committed(*stream))
-                .map(|view| view.forgotten.0.saturating_sub(view.base.0))
-                .sum::<u64>();
-            (1, streams.len() as u64, forgotten)
-        }
-        Err(_) => (0, 0, 0),
-    };
-    metrics::gauge(&mut out, "logkeeper_up", "Whether the keeper engine answers.", up);
-    metrics::gauge(
-        &mut out,
-        "logkeeper_segments_hosted",
-        "Segment copies this keeper holds.",
-        hosted,
-    );
-    metrics::gauge(
-        &mut out,
-        "logkeeper_leaves_forgotten",
-        "Leaves dropped by forget_leaves across hosted segments.",
-        forgotten_leaves,
-    );
-    out
 }

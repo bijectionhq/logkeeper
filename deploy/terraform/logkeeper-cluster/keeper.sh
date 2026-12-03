@@ -127,17 +127,17 @@ prepare_keeper() {
         cp "$history" "$runtime/${history##*/}"
         keys+=("/etc/logkeeper/${history##*/}")
     done
-    # The keeper's configuration (`transport::Config`, deny_unknown_fields).
-    # Its store identity and WAL live on the instance store mount.
+    # The keeper's configuration (`transport::Config`, deny_unknown_fields):
+    # the r4 segment store on the instance store mount. `quiet_ms` is the
+    # cell's writer silence `q`; nodes use the same value.
     jq --arg keeper "$id" --arg zone "$zone" '{
-        keeper: $keeper, listen, zone: $zone, journal,
-        identity: "/var/lib/logkeeper/identity", data: "/var/lib/logkeeper/data",
+        keeper: $keeper, listen, zone: $zone,
+        data: "/var/lib/logkeeper/data",
         certificate: "/etc/logkeeper/certificate.pem",
         private_key: "/etc/logkeeper/private-key.pem",
         ca: "/etc/logkeeper/ca.pem",
-        history_keys: $ARGS.positional,
-        archive: {bucket: .archive_bucket}
-    } + (if .metrics_listen then {metrics_listen} else {} end)' "$deployment" --args "${keys[@]}" > "$runtime/keeper.json"
+        quiet_ms: (.quiet_ms // 1000)
+    } + (if .metrics_listen then {metrics_listen} else {} end)' "$deployment" > "$runtime/keeper.json"
     echo "Keeper $id in $zone"
 }
 

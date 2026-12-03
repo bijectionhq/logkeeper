@@ -17,6 +17,8 @@
 pub mod keeper;
 pub mod memory;
 pub mod net;
+#[cfg(feature = "stream")]
+pub mod node;
 pub mod port;
 pub mod register;
 pub mod store;
