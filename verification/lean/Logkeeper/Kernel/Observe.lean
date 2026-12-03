@@ -91,6 +91,10 @@ abbrev Transition (Payload : Type) := State × List (Effect Payload)
 
 variable {Payload : Type}
 
+def Sample.onWire (sample : Sample) (idleMs : Nat) : KReply Payload :=
+  .observed sample.len sample.cut sample.floor sample.promised sample.synced sample.ended
+    sample.retainedBytes idleMs sample.links
+
 def start (genesis : Genesis) (known : List Link) (mode : Mode) (retries : Nat) : State :=
   { genesis, known, mode, retries,
     observedCut := (known.getLast?.map (fun link => link.at + known.length)).getD 0 }
@@ -243,13 +247,16 @@ private theorem noteObservation_slots (state : State) (sample : Sample) :
   cases mode : state.mode <;> simp only [noteObservation, mode]
   split <;> rfl
 
+private def decodeAnswer (reply : Option (KReply Payload)) : Answer :=
+  match reply with
+  | some (.observed len cut floor promised synced ended retainedBytes _ links) =>
+        Answer.observed ⟨len, cut, floor, promised, synced, ended, retainedBytes, links⟩
+  | _ => .refused ((reply.map Outcome.refusal).getD .unavailable)
+
 private def receive (state : State) (rpc : Nat) (keeper : KeeperId)
     (reply : Option (KReply Payload)) : State :=
   if state.slots keeper ≠ some (.pending rpc) then state else
-    let answer := match reply with
-      | some (.observed len cut floor promised synced ended retainedBytes _ links) =>
-        Answer.observed ⟨len, cut, floor, promised, synced, ended, retainedBytes, links⟩
-      | _ => .refused ((reply.map Outcome.refusal).getD .unavailable)
+    let answer := decodeAnswer reply
     let next := { state with slots := Outcome.put state.slots keeper (some (.answered answer)) }
     match answer with
     | .refused _ => next
@@ -304,6 +311,216 @@ def advance (state : State) (event : Event Payload) : Transition Payload :=
     | .expired rpc keeper => (receive state rpc keeper (none : Option (KReply Payload)), [])
     | .evaluate => evaluate state
     | .exhaust => settle state .unavailable
+
+private theorem contact_keeps_samples (state : State) (source keeper : KeeperId) (sample : Sample)
+    (seen : samples (contact (Payload := Payload) state source).1 keeper = some sample) :
+    samples state keeper = some sample := by
+  unfold contact at seen
+  split at seen
+  · exact seen
+  · by_cases same : keeper = source
+    · simp [samples, Outcome.put, same] at seen
+    · simpa [samples, Outcome.put, same] using seen
+
+private theorem receive_sample_origin (state : State) (rpc : Nat) (source keeper : KeeperId)
+    (wire : Option (KReply Payload)) (sample : Sample)
+    (seen : samples (receive state rpc source wire) keeper = some sample) :
+    samples state keeper = some sample ∨
+      (keeper = source ∧ ∃ idle, wire = some (sample.onWire idle)) := by
+  have slots : (receive state rpc source wire).slots =
+      if state.slots source ≠ some (.pending rpc) then state.slots
+      else Outcome.put state.slots source (some (.answered (decodeAnswer wire))) := by
+    unfold receive
+    split
+    · rfl
+    · cases answer : decodeAnswer wire with
+      | refused reason => rfl
+      | observed copy =>
+        dsimp only
+        split <;> exact noteObservation_slots _ _
+  by_cases pending : state.slots source = some (.pending rpc)
+  · simp only [samples, slots, ite_eq_right (not_not_intro pending)] at seen
+    by_cases same : keeper = source
+    · subst keeper
+      cases wire with
+      | none => simp [Outcome.put, decodeAnswer] at seen
+      | some reply =>
+        cases reply <;> simp [Outcome.put, decodeAnswer] at seen
+        case observed len cut floor promised synced ended retained idle supplied =>
+          subst sample
+          exact .inr ⟨rfl, idle, rfl⟩
+    · exact .inl (by
+        unfold Outcome.put at seen
+        rw [ite_eq_right same] at seen
+        exact seen)
+  · exact .inl (by simpa only [samples, slots, ite_eq_left pending] using seen)
+
+private theorem retry_keeps_samples (state : State) (phase : Phase) (keeper : KeeperId) (sample : Sample)
+    (seen : samples (retry (Payload := Payload) state phase).1 keeper = some sample) :
+    samples state keeper = some sample := by
+  unfold retry at seen
+  split at seen
+  · exact seen
+  · simp [samples] at seen
+
+private theorem evaluate_keeps_samples (state : State) (keeper : KeeperId) (sample : Sample)
+    (seen : samples (evaluate (Payload := Payload) state).1 keeper = some sample) :
+    samples state keeper = some sample := by
+  unfold evaluate at seen
+  repeat' first | exact seen | exact retry_keeps_samples _ _ _ _ seen | split at seen
+
+/-- An Observe transition either retains a sample or records its matching
+reply. Retry and evaluation never synthesize sample data. -/
+theorem advance_sample_origin (state : State) (event : Event Payload) (keeper : KeeperId) (sample : Sample)
+    (seen : samples (advance state event).1 keeper = some sample) :
+    samples state keeper = some sample ∨ ∃ rpc idle, event = .reply rpc keeper (sample.onWire idle) := by
+  unfold advance at seen
+  split at seen
+  · exact .inl seen
+  · cases event with
+    | contact source => exact .inl (contact_keeps_samples state source keeper sample seen)
+    | reply rpc source reply =>
+      rcases receive_sample_origin state rpc source keeper (some reply) sample seen with prior | ⟨rfl, idle, wire⟩
+      · exact .inl prior
+      · exact .inr ⟨rpc, idle, by rw [Option.some.inj wire]⟩
+    | expired rpc source =>
+      rcases receive_sample_origin state rpc source keeper none sample seen with prior | ⟨_, _, impossible⟩
+      · exact .inl prior
+      · contradiction
+    | evaluate => exact .inl (evaluate_keeps_samples state keeper sample seen)
+    | exhaust => exact .inl seen
+
+/-- A new verified basis starts with an empty set of samples. -/
+theorem restart_no_sample (state : State) (known : List Link) (retries : Nat) (keeper : KeeperId) :
+    samples (restart state known retries) keeper = none := rfl
+
+private theorem receive_keeps_known (state : State) (rpc : Nat) (source : KeeperId)
+    (wire : Option (KReply Payload)) : (receive state rpc source wire).known = state.known := by
+  have noted (reader : State) (sample : Sample) : (noteObservation reader sample).known = reader.known := by
+    unfold noteObservation
+    split <;> try rfl
+    split <;> rfl
+  unfold receive
+  split
+  · rfl
+  · cases decodeAnswer wire with
+    | refused => rfl
+    | observed sample =>
+      dsimp only
+      split <;> exact noted _ _
+
+private theorem retry_keeps_known (state : State) (phase : Phase) :
+    (retry (Payload := Payload) state phase).1.known = state.known := by
+  unfold retry
+  split <;> rfl
+
+/-- The basis used for a sample stays fixed until an explicit restart
+clears the slots and installs a new verified basis. -/
+theorem advance_keeps_known (state : State) (event : Event Payload) :
+    (advance state event).1.known = state.known := by
+  by_cases done : state.phase = .done
+  · simp [advance, done]
+  · simp only [advance, ite_eq_right done]
+    cases event with
+    | contact keeper =>
+      change (contact (Payload := Payload) state keeper).1.known = _
+      unfold contact
+      split <;> rfl
+    | reply rpc keeper wire => exact receive_keeps_known state rpc keeper (some wire)
+    | expired rpc keeper => exact receive_keeps_known state (Payload := Payload) rpc keeper none
+    | evaluate =>
+      change (evaluate (Payload := Payload) state).1.known = _
+      unfold evaluate
+      repeat' first | rfl | exact retry_keeps_known (Payload := Payload) _ _ | split
+    | exhaust => rfl
+
+/-- Every outstanding slot belongs to a keeper contacted in this round. -/
+def SlotsContacted (state : State) : Prop :=
+  ∀ keeper slot, state.slots keeper = some slot → keeper ∈ state.contacted
+
+private theorem put_preserves_slot_contacts (state : State) (source : KeeperId) (slot : Slot)
+    (contacted : source ∈ state.contacted) (prior : SlotsContacted state) :
+    SlotsContacted {state with slots := Outcome.put state.slots source (some slot)} := by
+  intro keeper saved found
+  by_cases same : keeper = source
+  · exact same.symm ▸ contacted
+  · apply prior keeper saved
+    simpa [Outcome.put, same] using found
+
+private theorem contact_preserves_slot_contacts (state : State) (keeper : KeeperId)
+    (prior : SlotsContacted state) : SlotsContacted (contact (Payload := Payload) state keeper).1 := by
+  unfold contact
+  split
+  · exact prior
+  · let listed := {state with contacted := keeper :: state.contacted}
+    have retained : SlotsContacted listed := fun member slot found =>
+      List.mem_cons_of_mem _ (prior member slot found)
+    exact put_preserves_slot_contacts listed keeper (.pending state.nextRpc) List.mem_cons_self retained
+
+private theorem note_preserves_slot_contacts (state : State) (sample : Sample) (prior : SlotsContacted state) :
+    SlotsContacted (noteObservation state sample) := by
+  unfold noteObservation
+  split <;> try exact prior
+  split <;> exact prior
+
+private theorem receive_preserves_slot_contacts (state : State) (rpc : Nat) (keeper : KeeperId)
+    (wire : Option (KReply Payload)) (prior : SlotsContacted state) :
+    SlotsContacted (receive state rpc keeper wire) := by
+  unfold receive
+  split
+  · exact prior
+  · rename_i pending
+    have matching : state.slots keeper = some (.pending rpc) := by
+      by_cases existsSlot : state.slots keeper = some (.pending rpc)
+      · exact existsSlot
+      · exact False.elim (pending existsSlot)
+    have contacted := prior keeper (.pending rpc) matching
+    have updated := put_preserves_slot_contacts state keeper (.answered (decodeAnswer wire)) contacted prior
+    cases parsed : decodeAnswer wire with
+    | refused reason => simpa only [parsed] using updated
+    | observed sample =>
+      have retained := note_preserves_slot_contacts _ sample (by simpa only [parsed] using updated)
+      dsimp only
+      split <;> exact retained
+
+private theorem retry_preserves_slot_contacts (state : State) (phase : Phase) (prior : SlotsContacted state) :
+    SlotsContacted (retry (Payload := Payload) state phase).1 := by
+  unfold retry
+  split
+  · exact prior
+  · intro keeper slot found
+    contradiction
+
+theorem start_slots_contacted (genesis : Genesis) (known : List Link) (mode : Mode) (retries : Nat) :
+    SlotsContacted (start genesis known mode retries) := by
+  intro keeper slot found
+  contradiction
+
+theorem restart_slots_contacted (state : State) (known : List Link) (retries : Nat) :
+    SlotsContacted (restart state known retries) := by
+  intro keeper slot found
+  contradiction
+
+theorem advance_preserves_slot_contacts (state : State) (event : Event Payload) (prior : SlotsContacted state) :
+    SlotsContacted (advance state event).1 := by
+  by_cases done : state.phase = .done
+  · simpa only [advance, ite_eq_left done] using prior
+  · simp only [advance, ite_eq_right done]
+    cases event with
+    | contact keeper => exact contact_preserves_slot_contacts (Payload := Payload) state keeper prior
+    | reply rpc keeper wire => exact receive_preserves_slot_contacts state rpc keeper (some wire) prior
+    | expired rpc keeper => exact receive_preserves_slot_contacts (Payload := Payload) state rpc keeper none prior
+    | evaluate =>
+      change SlotsContacted (evaluate (Payload := Payload) state).1
+      unfold evaluate
+      repeat' first | exact prior | exact retry_preserves_slot_contacts (Payload := Payload) _ _ prior | split
+    | exhaust => exact prior
+
+theorem sample_comes_from_contacted_keeper {state : State} (prior : SlotsContacted state)
+    {keeper : KeeperId} {sample : Sample} (seen : samples state keeper = some sample) : keeper ∈ state.contacted := by
+  cases found : state.slots keeper with
+  | none => simp [samples, found] at seen
+  | some selected => exact prior keeper selected found
 
 theorem observed_reply_keeps_sample (state : State) (rpc : Nat) (keeper : KeeperId)
     (sample : Sample) (idle : Nat) (active : state.phase ≠ .done)

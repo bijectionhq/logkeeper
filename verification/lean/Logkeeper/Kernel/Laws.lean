@@ -2763,25 +2763,43 @@ theorem observe_snapshots_monotone {g : Genesis} {s t : System Payload} {keeper 
       using published.length_le
   exact ⟨cut, floor⟩
 
-def Observe.Sample.onWire (sample : Observe.Sample) (idleMs : Nat) : KReply Payload :=
-  .observed sample.len sample.cut sample.floor sample.promised sample.synced sample.ended
-    sample.retainedBytes idleMs sample.links
+theorem atomic_observe_sample_with_idle (life : Life Payload) (caller : Option Ballot) (afterLink : Nat)
+    (ctx : Ctx) (sample : Observe.Sample) {idle : Nat}
+    (answer : (Keeper.step life (.observe caller afterLink) ctx).2.1 = sample.onWire idle) :
+    ∃ image, life = .live image ∧ sample = observeSnapshot image afterLink ∧ idle = ctx.idleMs := by
+  cases life with
+  | live image =>
+      cases sample
+      simp only [Keeper.step, Keeper.stepWithGuard, Keeper.observe, Observe.Sample.onWire,
+        KReply.observed.injEq] at answer
+      rcases answer with ⟨len, cut, floor, promised, synced, ended, retained, exactIdle, exactLinks⟩
+      refine ⟨image, rfl, ?_, exactIdle.symm⟩
+      simp only [observeSnapshot, Observe.Sample.mk.injEq]
+      exact ⟨len.symm, cut.symm, floor.symm, promised.symm, synced.symm, ended.symm,
+        retained.symm, exactLinks.symm⟩
+  | absent | gone | departed => cases sample <;> contradiction
 
 theorem atomic_observe_sample (life : Life Payload) (caller : Option Ballot) (afterLink : Nat)
     (ctx : Ctx) (sample : Observe.Sample)
     (answer : (Keeper.step life (.observe caller afterLink) ctx).2.1 = sample.onWire ctx.idleMs) :
     ∃ image, life = .live image ∧ sample = observeSnapshot image afterLink := by
-  cases life with
-  | live image =>
-      refine ⟨image, rfl, ?_⟩
-      cases sample
-      simp only [Keeper.step, Keeper.stepWithGuard, Keeper.observe, Observe.Sample.onWire,
-        KReply.observed.injEq, true_and] at answer
-      rcases answer with ⟨len, cut, floor, promised, synced, ended, retained, exactLinks⟩
-      simp only [observeSnapshot, Observe.Sample.mk.injEq]
-      exact ⟨len.symm, cut.symm, floor.symm, promised.symm, synced.symm, ended.symm,
-        retained.symm, exactLinks.symm⟩
-  | absent | gone | departed => cases sample <;> contradiction
+  obtain ⟨image, live, snapshot, _⟩ := atomic_observe_sample_with_idle life caller afterLink ctx sample answer
+  exact ⟨image, live, snapshot⟩
+
+/-- The on-wire idle field is the value supplied to the actual keeper step. -/
+theorem observed_receipt_uses_context_idle {g : Genesis} {s : System Payload} {d : Delivery Payload} {afterLink : Nat}
+    (reached : Reachable g s) (recorded : d ∈ s.delivered) (caller : Option Ballot)
+    (sent : d.message.request = .observe caller afterLink) (sample : Observe.Sample) {idle : Nat}
+    (answer : d.answer = sample.onWire idle) : d.answer = sample.onWire d.message.context.idleMs := by
+  obtain ⟨before, _, _, actual, _⟩ := delivery_origin reached recorded
+  have observed : (Keeper.step (before.images d.message.context.keeper) d.message.request d.message.context).2.1 =
+      sample.onWire idle := by
+    change (Delivery.step d.message (before.images d.message.context.keeper)).answer = _
+    rw [← actual]
+    exact answer
+  rw [sent] at observed
+  obtain ⟨_, _, _, exactIdle⟩ := atomic_observe_sample_with_idle _ caller afterLink _ sample observed
+  rwa [exactIdle] at answer
 
 /-- The scan uses fields from one actual Observe delivery. Keepers can lose
 the returned image while the response is in transit. -/
