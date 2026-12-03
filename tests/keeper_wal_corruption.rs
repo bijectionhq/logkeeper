@@ -476,11 +476,7 @@ mod kernel_recovery {
         kernel
     }
 
-    async fn committed(
-        keeper: &KernelKeeper,
-        genesis: Genesis,
-        payload: &'static [u8],
-    ) -> StreamId {
+    async fn prepare_commit(keeper: &KernelKeeper, genesis: Genesis) -> StreamId {
         let stream = genesis.stream_id().unwrap();
         assert_eq!(
             kernel_call(
@@ -506,6 +502,10 @@ mod kernel_recovery {
             .await,
             KReply::Promised { .. }
         ));
+        stream
+    }
+
+    async fn accept(keeper: &KernelKeeper, stream: StreamId, payload: &'static [u8]) {
         let seal = Link {
             epoch: BALLOT.epoch,
             at: Lsn(0),
@@ -532,7 +532,27 @@ mod kernel_recovery {
             .await,
             KReply::Accepted { len: 2 }
         );
+    }
+
+    async fn committed(
+        keeper: &KernelKeeper,
+        genesis: Genesis,
+        payload: &'static [u8],
+    ) -> StreamId {
+        let stream = prepare_commit(keeper, genesis).await;
+        accept(keeper, stream, payload).await;
         stream
+    }
+
+    fn damage_payload(path: &Path) -> Option<Vec<u8>> {
+        let original = fs::read(path).unwrap();
+        let at = original
+            .windows(VICTIM.len())
+            .position(|bytes| bytes == VICTIM)?;
+        let mut damaged = original.clone();
+        damaged[at + VICTIM.len() / 2] ^= 0x80;
+        fs::write(path, damaged).unwrap();
+        Some(original)
     }
 
     fn corrupt_payload(directory: &Path, extension: &str) -> (PathBuf, Vec<u8>) {
@@ -541,14 +561,7 @@ mod kernel_recovery {
             if path.extension().is_none_or(|suffix| suffix != extension) {
                 continue;
             }
-            let original = fs::read(&path).unwrap();
-            if let Some(at) = original
-                .windows(VICTIM.len())
-                .position(|bytes| bytes == VICTIM)
-            {
-                let mut damaged = original.clone();
-                damaged[at + VICTIM.len() / 2] ^= 0x80;
-                fs::write(&path, damaged).unwrap();
+            if let Some(original) = damage_payload(&path) {
                 return (path, original);
             }
         }
@@ -663,17 +676,39 @@ mod kernel_recovery {
         );
     }
 
-    async fn recovery_after_media_damage(trim: bool) {
+    enum Damage {
+        WalBody,
+        FirstFrame,
+        LedgerGap,
+    }
+
+    async fn recovery_after_media_damage(damage: Damage) {
         let fixture = tempfile::tempdir().unwrap();
         let identity = fixture.path().join("identity");
         let data = fixture.path().join("data");
-        let (keeper, run) =
+        let (mut keeper, mut run) =
             KernelKeeper::enroll(&identity, &data, config(KEEPER), Arc::new(NoOutputs))
                 .await
                 .unwrap();
-        let victim = committed(&keeper, genesis(1), VICTIM).await;
         let neighbour = committed(&keeper, genesis(2), NEIGHBOUR).await;
-        if trim {
+        let victim = prepare_commit(&keeper, genesis(1)).await;
+        let first = if matches!(damage, Damage::FirstFrame) {
+            drop(keeper);
+            run.await.unwrap().unwrap();
+            (keeper, run) =
+                KernelKeeper::reopen(&identity, &data, config(KEEPER), Arc::new(NoOutputs))
+                    .await
+                    .unwrap();
+            let segment = data.join("segments/00000000000000000001.seg");
+            assert_eq!(fs::metadata(&segment).unwrap().len(), 0);
+            Some(segment)
+        } else {
+            None
+        };
+        // The victim's Accept occupies the first frame of the newly rolled
+        // segment in the FirstFrame case.
+        accept(&keeper, victim, VICTIM).await;
+        if matches!(damage, Damage::LedgerGap) {
             assert_eq!(
                 kernel_call(
                     &keeper,
@@ -690,10 +725,14 @@ mod kernel_recovery {
         drop(keeper);
         run.await.unwrap().unwrap();
 
-        let (path, original) = if trim {
-            remove_leaf(&data, victim)
-        } else {
-            corrupt_payload(&data.join("segments"), "seg")
+        let (path, original) = match damage {
+            Damage::WalBody => corrupt_payload(&data.join("segments"), "seg"),
+            Damage::FirstFrame => {
+                let path = first.unwrap();
+                let original = damage_payload(&path).expect("victim in the segment's first frame");
+                (path, original)
+            }
+            Damage::LedgerGap => remove_leaf(&data, victim),
         };
         let (keeper, run) =
             KernelKeeper::reopen(&identity, &data, config(KEEPER), Arc::new(NoOutputs))
@@ -717,12 +756,17 @@ mod kernel_recovery {
 
     #[tokio::test]
     async fn kernel_wal_body_damage_durably_loses_only_the_affected_stream() {
-        within(recovery_after_media_damage(false)).await;
+        within(recovery_after_media_damage(Damage::WalBody)).await;
+    }
+
+    #[tokio::test]
+    async fn kernel_first_frame_damage_durably_loses_only_the_affected_stream() {
+        within(recovery_after_media_damage(Damage::FirstFrame)).await;
     }
 
     #[tokio::test]
     async fn kernel_ledger_gap_durably_loses_only_the_affected_stream() {
-        within(recovery_after_media_damage(true)).await;
+        within(recovery_after_media_damage(Damage::LedgerGap)).await;
     }
 
     #[tokio::test]

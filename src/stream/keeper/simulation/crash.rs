@@ -338,7 +338,11 @@ mod kernel {
         time::Duration,
     };
 
-    use bytes::{BufMut, BytesMut};
+    use bytes::{BufMut, Bytes, BytesMut};
+    use journal_history::{
+        Lsn,
+        kernel::{Ballot, Entry, Guard, Link, LinkKind},
+    };
     use sha2::{Digest, Sha256};
     use tokio::sync::oneshot;
 
@@ -346,11 +350,15 @@ mod kernel {
         keeper::{
             checkpoint::open_checkpoint06,
             engine::Engine,
-            plan::RoundPlan,
+            kernel::{IdentityClass, JoinRole, KReply, KRequest, Life, Record},
+            plan::{Caller, RoundInput, RoundPlan, Work, apply_replayed, plan_round},
+            sigma::{ActivityImage, Images},
             store_id::StoreMount,
             wal::{Output, ScheduledIo, WalIo},
             wal_replay::Entry06,
         },
+        kwire::{Reply, Request},
+        proposer::seal::machine_tests::{ballot, genesis},
         testing::dst::{Outcome, Quiescence, Scheduler},
         wire::{KeeperId, StreamId},
     };
@@ -366,8 +374,30 @@ mod kernel {
 
     const PAYLOAD_BYTES: usize = 48;
     const ROW_BYTES: usize = 16 + PAYLOAD_BYTES;
+    const RESERVE: u64 = 1024 * 1024;
     type FixtureRecord = (StreamId, [u8; PAYLOAD_BYTES]);
     type EntryDigest = (StreamId, [u8; 32]);
+    type RecordDigests = BTreeMap<StreamId, Vec<[u8; 32]>>;
+    type KernelOperation = (StreamId, KRequest<Bytes>);
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum ReserveRefusal {
+        Promise,
+        LinkOnlyAccept,
+    }
+
+    impl ReserveRefusal {
+        fn refuses(self, request: &KRequest<Bytes>) -> bool {
+            match (self, request) {
+                (Self::Promise, KRequest::Promise { .. }) => true,
+                (Self::LinkOnlyAccept, KRequest::Accept { entries, .. }) => {
+                    !entries.is_empty()
+                        && entries.iter().all(|entry| matches!(entry, Entry::Link(_)))
+                }
+                _ => false,
+            }
+        }
+    }
 
     fn records(seed: u64, round: u64) -> [FixtureRecord; 2] {
         let mut entropy = seed ^ round;
@@ -471,6 +501,172 @@ mod kernel {
         expected
     }
 
+    fn seal_link(ballot: Ballot, head: Lsn) -> Entry<Record<Bytes>> {
+        Entry::Link(Link {
+            epoch: ballot.epoch,
+            at: head,
+            kind: LinkKind::Seal {
+                proposal: ballot.proposal,
+                tenure: ballot.tenure,
+            },
+        })
+    }
+
+    fn plan_requests(
+        images: &mut Images,
+        free: u64,
+        refuse_from_reserve: Option<ReserveRefusal>,
+        requests: impl IntoIterator<Item = KernelOperation>,
+    ) -> (RoundPlan<Reply>, Vec<oneshot::Receiver<Reply>>) {
+        let mut replies = Vec::new();
+        let mut refused = Vec::new();
+        let work = requests.into_iter().filter_map(|(stream, kernel)| {
+            let (response, receive) = oneshot::channel();
+            replies.push(receive);
+            if free < RESERVE && refuse_from_reserve.is_some_and(|fault| fault.refuses(&kernel)) {
+                refused.push(response);
+                return None;
+            }
+            let identity = match &kernel {
+                KRequest::Join { genesis, .. } => genesis.creator,
+                KRequest::Accept { b, .. } | KRequest::Promise { b, .. } => b.identity,
+                _ => unreachable!("fixture sends only Join, Promise and Accept"),
+            };
+            Some(Work::Request {
+                caller: Caller {
+                    identity,
+                    class: IdentityClass::Writer,
+                },
+                request: Request::kernel(stream, kernel),
+                response,
+            })
+        });
+        let mut plan = plan_round(
+            images,
+            &mut ActivityImage::default(),
+            work,
+            RoundInput {
+                now: 0,
+                free,
+                reserve: RESERVE,
+                keeper: KEEPER,
+                key: [1; 32],
+                learner_gaps: Default::default(),
+                sample_idle_once_per_round: false,
+            },
+            |_, _| unreachable!("fixture sends only kernel requests"),
+        )
+        .unwrap();
+        for response in refused {
+            plan.round
+                .hold(response, Output::Reply(Reply::kernel(KReply::Busy)));
+        }
+        // The WAL observer recovers the kernel projection. Its floor is 1,
+        // so the fixture never needs independently persisted trim leaves.
+        (plan.round, replies)
+    }
+
+    fn accept_records(
+        seed: u64,
+        round: u64,
+        streams: [StreamId; 2],
+        expected: &mut RecordDigests,
+    ) -> [KernelOperation; 2] {
+        let b = ballot(1);
+        std::array::from_fn(|i| {
+            let stream = streams[i];
+            let (_, payload) = records(seed, round)[i];
+            expected
+                .entry(stream)
+                .or_default()
+                .push(Sha256::digest(payload).into());
+            let start = if round == 1 { 0 } else { 2 };
+            let mut entries = Vec::new();
+            if round == 1 {
+                entries.push(seal_link(b, Lsn(0)));
+            }
+            entries.push(Entry::Record(Record::Payload(Bytes::copy_from_slice(
+                &payload,
+            ))));
+            (
+                stream,
+                KRequest::Accept {
+                    b,
+                    start,
+                    cut: start + entries.len() as u64,
+                    entries,
+                    floor: Lsn(1),
+                },
+            )
+        })
+    }
+
+    fn recovered_images(image: &Path, drop_record_bytes: bool) -> Images {
+        let root = image.join("data");
+        let mut wal =
+            WalIo::open(&image.join("identity"), &root, KEEPER, StoreMount::Reopen).unwrap();
+        let mut images = Images::default();
+        let losses = wal
+            .recover(0, Default::default(), |stream, entry| {
+                apply_replayed(KEEPER, &mut images, stream, entry)
+            })
+            .unwrap();
+        assert!(losses.is_empty(), "a power cut lost streams {losses:?}");
+        if drop_record_bytes {
+            for image in images.values_mut() {
+                let Life::Live(state) = &image.meta else {
+                    continue;
+                };
+                let mut lsn = 0;
+                for entry in &mut image.entries {
+                    let Entry::Record(record) = entry else {
+                        continue;
+                    };
+                    lsn += 1;
+                    if lsn >= state.floor.0
+                        && let Record::Payload(bytes) = record
+                    {
+                        *record = Record::Leaf(Sha256::digest(bytes.as_ref()).into());
+                    }
+                }
+            }
+        }
+        images
+    }
+
+    fn check_records(images: &Images, expected: &RecordDigests) -> Result<(), RecordDigests> {
+        let mut recovered = RecordDigests::new();
+        let mut leaves_only = RecordDigests::new();
+        for (&stream, image) in images {
+            let Life::Live(state) = &image.meta else {
+                panic!("stream {stream:?} must still be live");
+            };
+            let mut lsn = 0;
+            for entry in &image.entries[..state.cut as usize] {
+                let Entry::Record(record) = entry else {
+                    continue;
+                };
+                lsn += 1;
+                if lsn < state.floor.0 {
+                    continue;
+                }
+                match record {
+                    Record::Payload(bytes) => recovered
+                        .entry(stream)
+                        .or_default()
+                        .push(Sha256::digest(bytes.as_ref()).into()),
+                    Record::Leaf(leaf) => leaves_only.entry(stream).or_default().push(*leaf),
+                }
+            }
+        }
+        if leaves_only.is_empty() {
+            assert_eq!(&recovered, expected);
+            Ok(())
+        } else {
+            Err(leaves_only)
+        }
+    }
+
     fn runtime(quiescence: &Quiescence) -> tokio::runtime::Runtime {
         let mut builder = tokio::runtime::Builder::new_current_thread();
         quiescence.install(&mut builder);
@@ -512,39 +708,84 @@ mod kernel {
         }
     }
 
-    fn sampled_power_cuts(seed: u64, fail_sync: bool) {
+    fn sampled_power_cuts(seed: u64, fail_sync: bool, drop_record_bytes: bool) -> usize {
         let quiescence = Quiescence::default();
         runtime(&quiescence).block_on(async {
             let store = tempfile::tempdir().unwrap();
             let root = store.path();
             let mut engine = fresh_engine(root).await;
-            let original = committed_round(&mut engine, &records(seed, 1)).await;
+            let mut images = Images::default();
+            let mut join = Vec::new();
+            let streams = std::array::from_fn(|i| {
+                let mut g = genesis();
+                g.nonce += i as u128;
+                let stream = g.stream_id().unwrap();
+                join.push((
+                    stream,
+                    KRequest::Join {
+                        genesis: g,
+                        role: JoinRole::Create,
+                    },
+                ));
+                join.push((
+                    stream,
+                    KRequest::Promise {
+                        b: ballot(1),
+                        guard: Guard::None,
+                    },
+                ));
+                stream
+            });
+            let mut original = RecordDigests::new();
+            join.extend(accept_records(seed, 1, streams, &mut original));
+            let (first, initial_replies) = plan_requests(&mut images, u64::MAX, None, join);
+            engine.run_round(first, |_| Ok(())).await.unwrap();
+            for reply in initial_replies.into_iter().skip(4) {
+                assert_eq!(
+                    reply.await.unwrap(),
+                    Reply::kernel(KReply::Accepted { len: 2 })
+                );
+            }
             let baseline_marker = fs::read(root.join(MARKER)).unwrap();
-            let (second, appended, mut replies) = admitted(&records(seed, 2));
             let mut both = original.clone();
-            both.extend(appended.iter().copied());
+            let second_requests = accept_records(seed, 2, streams, &mut both);
+            let (second, mut replies) = plan_requests(&mut images, u64::MAX, None, second_requests);
             let mut disk = CrashDisk::default();
             snapshot(root, Path::new(""), &mut disk).unwrap();
             let (mut scheduler, io) = Scheduler::new(seed, quiescence);
             engine.wal.schedule(ScheduledIo::new(KEEPER, io));
             let mut phases = Vec::new();
             let mut choices = 0;
+            let mut rejected = 0;
             let mut published = false;
-            let mut check = |disk: &CrashDisk, step: &str, required: &[EntryDigest]| {
+            let mut check = |disk: &CrashDisk, step: &str, published: bool| {
                 choices += disk
                     .visit_crashes(seed, |image| {
                         let marker = fs::read(image.join(MARKER)).unwrap();
                         let prefix = if marker == baseline_marker {
+                            assert!(
+                                !published,
+                                "published end disappeared: seed {seed}, effect {step}"
+                            );
                             &original
                         } else {
                             &both
                         };
-                        let recovered = reopen(image);
-                        assert_eq!(&recovered, prefix, "seed {seed}, effect {step}");
-                        assert!(
-                            recovered.starts_with(required),
-                            "released entries disappeared: seed {seed}, effect {step}"
-                        );
+                        let recovered = recovered_images(image, drop_record_bytes);
+                        match check_records(&recovered, prefix) {
+                            Ok(()) => (),
+                            Err(leaves) => {
+                                assert!(
+                                    drop_record_bytes,
+                                    "seed {seed}, effect {step} lost record bytes"
+                                );
+                                assert_eq!(
+                                    &leaves, prefix,
+                                    "the mutant should retain all the leaves"
+                                );
+                                rejected += 1;
+                            }
+                        }
                     })
                     .unwrap();
             };
@@ -579,7 +820,7 @@ mod kernel {
                                 "reply released or dropped at unexpected effect {step}"
                             );
                         }
-                        check(&disk, step, if published { &both } else { &original });
+                        check(&disk, step, published);
                     },
                 )
                 .await
@@ -606,22 +847,204 @@ mod kernel {
                 );
             } else {
                 result.unwrap();
-                for (reply, expected) in replies.into_iter().zip(appended) {
-                    assert_eq!(reply.await.unwrap(), expected);
+                for reply in replies {
+                    assert_eq!(
+                        reply.await.unwrap(),
+                        Reply::kernel(KReply::Accepted { len: 3 })
+                    );
                 }
                 assert!(published);
                 assert!(phases.iter().any(|phase| phase == "wal.marker_renamed"));
-                check(&disk, "after release", &both);
+                check(&disk, "after release", true);
             }
             assert!(choices > phases.len(), "no unsynced bytes were explored");
-        });
+            if drop_record_bytes {
+                assert_eq!(
+                    rejected, choices,
+                    "a leaf-only image passed the byte oracle"
+                );
+            }
+            rejected
+        })
     }
 
     #[test]
     fn kernel_recovery_preserves_replies_at_every_wal_effect() {
         for seed in [11, 23, 71] {
-            sampled_power_cuts(seed, false);
-            sampled_power_cuts(seed, true);
+            assert_eq!(sampled_power_cuts(seed, false, false), 0);
+            assert_eq!(sampled_power_cuts(seed, true, false), 0);
+        }
+    }
+
+    #[test]
+    fn control_nd22() {
+        assert!(sampled_power_cuts(11, false, true) > 0);
+    }
+
+    async fn full_disk_after_writer_loss(
+        mutant: Option<ReserveRefusal>,
+    ) -> Result<(), (ReserveRefusal, Reply)> {
+        let store = tempfile::tempdir().unwrap();
+        let root = store.path();
+        let mut engine = fresh_engine(root).await;
+        let mut images = Images::default();
+        let g = genesis();
+        let stream = g.stream_id().unwrap();
+        let b = ballot(1);
+        let payload = Bytes::from_static(b"acknowledged by the lost writer");
+        let (initial, replies) = plan_requests(
+            &mut images,
+            u64::MAX,
+            None,
+            [
+                (
+                    stream,
+                    KRequest::Join {
+                        genesis: g,
+                        role: JoinRole::Create,
+                    },
+                ),
+                (
+                    stream,
+                    KRequest::Promise {
+                        b,
+                        guard: Guard::None,
+                    },
+                ),
+                (
+                    stream,
+                    KRequest::Accept {
+                        b,
+                        start: 0,
+                        entries: vec![
+                            seal_link(b, Lsn(0)),
+                            Entry::Record(Record::Payload(payload.clone())),
+                        ],
+                        cut: 2,
+                        floor: Lsn(1),
+                    },
+                ),
+            ],
+        );
+        engine.run_round(initial, |_| Ok(())).await.unwrap();
+        assert_eq!(
+            replies.into_iter().last().unwrap().await.unwrap(),
+            Reply::kernel(KReply::Accepted { len: 2 })
+        );
+        drop(engine);
+
+        let (mut engine, mut images) = Engine::open(
+            &root.join("identity"),
+            &root.join("data"),
+            KEEPER,
+            StoreMount::Reopen,
+            |rows| {
+                assert!(rows.is_none());
+                Ok((Images::default(), Default::default()))
+            },
+            |images, stream, entry| apply_replayed(KEEPER, images, stream, entry),
+        )
+        .await
+        .unwrap();
+        let successor = Ballot {
+            identity: [5; 32],
+            ..ballot(2)
+        };
+        // The store is below the admission threshold, with space still
+        // available for the reserved WAL operations.
+        let free = 512 * 1024;
+        for (stage, request) in [
+            (
+                ReserveRefusal::Promise,
+                KRequest::Promise {
+                    b: successor,
+                    guard: Guard::None,
+                },
+            ),
+            (
+                ReserveRefusal::LinkOnlyAccept,
+                KRequest::Accept {
+                    b: successor,
+                    start: 2,
+                    entries: vec![seal_link(successor, Lsn(1))],
+                    cut: 3,
+                    floor: Lsn(1),
+                },
+            ),
+        ] {
+            let (plan, mut replies) = plan_requests(&mut images, free, mutant, [(stream, request)]);
+            engine.run_round(plan, |_| Ok(())).await.unwrap();
+            let reply = replies.pop().unwrap().await.unwrap();
+            let accepted = match stage {
+                ReserveRefusal::Promise => matches!(
+                    &reply,
+                    Reply::Kernel {
+                        kernel: KReply::Promised {
+                            len: 2,
+                            cut: 2,
+                            floor: Lsn(1),
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                ReserveRefusal::LinkOnlyAccept => {
+                    reply == Reply::kernel(KReply::Accepted { len: 3 })
+                }
+            };
+            if !accepted {
+                return Err((stage, reply));
+            }
+        }
+
+        let (plan, mut replies) = plan_requests(
+            &mut images,
+            free,
+            mutant,
+            [(
+                stream,
+                KRequest::Accept {
+                    b: successor,
+                    start: 3,
+                    entries: vec![Entry::Record(Record::Payload(Bytes::from_static(
+                        b"new record",
+                    )))],
+                    cut: 4,
+                    floor: Lsn(1),
+                },
+            )],
+        );
+        assert!(
+            plan.entries.is_empty(),
+            "a record append must preserve the reserve"
+        );
+        engine.run_round(plan, |_| Ok(())).await.unwrap();
+        assert_eq!(
+            replies.pop().unwrap().await.unwrap(),
+            Reply::kernel(KReply::Busy)
+        );
+        drop(engine);
+
+        let recovered = recovered_images(root, false);
+        let image = &recovered[&stream];
+        let Life::Live(state) = &image.meta else {
+            panic!("successor must recover a live stream");
+        };
+        assert_eq!(state.promised, Some(successor));
+        assert_eq!(state.synced, Some(successor));
+        assert_eq!(state.cut, 3);
+        assert_eq!(image.payload(1).unwrap(), Some(payload));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_nk16() {
+        assert_eq!(full_disk_after_writer_loss(None).await, Ok(()));
+        for mutant in [ReserveRefusal::Promise, ReserveRefusal::LinkOnlyAccept] {
+            assert_eq!(
+                full_disk_after_writer_loss(Some(mutant)).await,
+                Err((mutant, Reply::kernel(KReply::Busy)))
+            );
         }
     }
 

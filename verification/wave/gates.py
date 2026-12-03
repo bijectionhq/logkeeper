@@ -144,7 +144,22 @@ W3 = stages(
     ), ("stream_durable", "stream_checkpoint", "stream_wal", "stream_wal_replay")),
     **{"sim-ops": Gate((
         cargo("--features", "testing", "--test", "keeper_wal_corruption"),
-        *root_tests("stream::keeper::simulation::crash", release=True, simulator=True),
+        cargo("--features", "testing", "--lib", "--test", "keeper_wal_corruption",
+              "--", "kernel_loss", "kernel_first_frame_damage_", "kernel_damaged_page_",
+              "kernel_ledger_gap_", "--test-threads=1", required_tests=(
+                  "body_damage_between_frames_of_another_stream_in_the_same_round",
+                  "a_damaged_middle_fragment_loses_its_stream_and_preserves_its_neighbour",
+                  "kernel_first_frame_damage_durably_loses_only_the_affected_stream",
+                  "kernel_damaged_page_cannot_supply_salvage_after_losing_another_member",
+                  "kernel_ledger_gap_durably_loses_only_the_affected_stream",
+              )),
+        cargo("--features", "testing", "--release", "--lib", "--",
+              "stream::keeper::simulation::crash", "--test-threads=1", required_tests=(
+                  "kernel_recovery_preserves_replies_at_every_wal_effect",
+                  "control_nd22",
+                  "control_nk16",
+              )),
+        *root_tests("startup_refuses_a_data_mount_that_cannot_full_sync"),
         Command(("bash", "deploy/tests/bootstrap.sh")),
     ))},
 )

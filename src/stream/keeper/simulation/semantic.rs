@@ -561,6 +561,55 @@ mod kernel_loss {
         .await
     }
 
+    async fn assert_durable_loss(root: &Path, intact: &[Bytes]) -> io::Result<()> {
+        for _ in 0..2 {
+            let (reopened, images) = open(root, StoreMount::Reopen).await?;
+            assert!(matches!(images[&DAMAGED], Life::Gone));
+            assert!(matches!(&images[&INTACT], Life::Live(records) if records == intact));
+            drop(reopened);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn body_damage_between_frames_of_another_stream_in_the_same_round() -> io::Result<()> {
+        let store = tempfile::tempdir()?;
+        let (mut engine, _) = open(store.path(), StoreMount::Enroll).await?;
+        let before = b"before the damaged frame";
+        let victim = b"body with intact routing header";
+        let after = b"after the damaged frame";
+        let mut round = RoundPlan::default();
+        for (stream, payload) in [
+            (INTACT, before.as_slice()),
+            (DAMAGED, victim.as_slice()),
+            (INTACT, after.as_slice()),
+        ] {
+            let mut entry = vec![1];
+            entry.extend_from_slice(payload);
+            round.entries.push_back((stream, Bytes::from(entry)));
+        }
+        let (send, receive) = oneshot::channel();
+        round.hold(send, Output::Reply(()));
+        engine.run_round(round, |_| Ok(())).await?;
+        receive.await.unwrap();
+        assert_eq!(engine.wal.cover().sequence, 0);
+        drop(engine);
+
+        let segment = store.path().join("data/segments/00000000000000000000.seg");
+        let mut bytes = fs::read(&segment)?;
+        let at = bytes
+            .windows(victim.len())
+            .position(|window| window == victim)
+            .unwrap();
+        bytes[at] ^= 0x40;
+        fs::write(segment, bytes)?;
+        assert_durable_loss(
+            store.path(),
+            &[Bytes::from_static(before), Bytes::from_static(after)],
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn a_damaged_middle_fragment_loses_its_stream_and_preserves_its_neighbour()
     -> io::Result<()> {
@@ -595,14 +644,6 @@ mod kernel_loss {
         bytes[payload] ^= 0x40;
         fs::write(middle, bytes)?;
 
-        for _ in 0..2 {
-            let (reopened, images) = open(store.path(), StoreMount::Reopen).await?;
-            assert!(matches!(images[&DAMAGED], Life::Gone));
-            assert!(
-                matches!(&images[&INTACT], Life::Live(records) if records == &[Bytes::from_static(NEIGHBOUR)])
-            );
-            drop(reopened);
-        }
-        Ok(())
+        assert_durable_loss(store.path(), &[Bytes::from_static(NEIGHBOUR)]).await
     }
 }
