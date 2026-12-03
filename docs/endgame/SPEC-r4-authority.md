@@ -139,7 +139,7 @@ The reader asks all three members and uses the first quorum `Q` to answer. Each 
 | --- | --- | --- |
 | `fenced` | **True if any responder in `Q` is fenced** | A successor commits only after a fence at a quorum `F`. `Q ∩ F ≠ ∅`, so a completed fence is always seen. Requiring all responders, or a majority of them, could read a deposed segment after the successor had acknowledged writes: a stale read |
 | `target` | **Max of `accepted` over `Q`** | An acknowledged write is on 2 of 3 members, so on at least one responder. `target` ≥ every write acknowledged before the read began. The min would miss them |
-| `commit` | **The highest position known committed:** the min of `accepted` over `Q` (a position every member of a quorum holds is committed), or the max `commit_seen` over `Q`, whichever is higher | `target` can include records accepted by one keeper only. Those may be lost by a later fence, so a reader must never expose them. `commit` is what lets it check |
+| `commit` | **The highest position known committed, capped at `target`:** `commit = min(max(min accepted, max commit_seen), target)` over `Q`. The min of `accepted` is a position every member of a quorum holds, so committed; the max `commit_seen` is the writer's own commit index | `target` can include records accepted by one keeper only. Those may be lost by a later fence, so a reader must never expose them. `commit` is what lets it check. The cap is equivalent for T2: a reader tests only `commit ≥ target`, and `min(c, target) ≥ target` iff `c ≥ target`. It keeps `commit` a position in the history the answer is at |
 | `last_masking` | **Max over `Q` among records ≤ `target`** | A committed masking record is on a quorum, so some responder reports it. Taking the max never misses one. A responder's masking record above `target` cannot exist (`target` is the max `accepted`); the cap keeps the field a position in the history the answer is at. Over-reporting from an uncommitted record only disables a cache (conservative) |
 
 **A reader answers only from an all-unfenced quorum.** `fenced` stays "any responder", so a quorum that includes a fenced keeper never answers. A reader may instead wait for the third member and answer from a quorum whose members are all unfenced (§4.1, §9 Q1).
@@ -162,7 +162,7 @@ The reader asks all three members and uses the first quorum `Q` to answer. Each 
 ### 2.7 Trim and drop
 
 - `trim(S, through)` (writer only) lets keepers forget records at or below a root's `through`. `last_masking` is a scalar and survives.
-- `drop(S)` (any in-scope process) deletes a **fenced** segment, keeping a tombstone `{id, fenced, accepted}` until its head entry is gone (§5.5). A segment is dropped when no head names it and its records are covered: by the successor's root (`root.through ≥ E(S)`), by a `Cold` root, or by `End`.
+- `drop(S)` (any in-scope process) deletes a **fenced** segment, keeping a tombstone `{id, fenced, accepted, commit_seen, last_masking}` until its head entry is gone (§5.5). A segment is dropped when no head names it and its records are covered: by the successor's root (`root.through ≥ E(S)`), by a `Cold` root, or by `End`.
 
 ### 2.8 Refusals
 
@@ -495,7 +495,7 @@ Within a pool, IAM cannot tell one node from another, so any node of a pool can 
 | Kind | Armed at | On fire |
 | --- | --- | --- |
 | `orphan/<S>` | Before any seal over `Hot{S}` (failover, takeover, self-seal) | Fence `S`; re-read the head and fail over if it still names `S`. A sealed `S` is not dropped: it is the tail of the failover above it |
-| *(keeper expiry)* | Keeper-local, no timer | A segment with zero records and no append since genesis for an idle period of **hours** (≫ `q`) is dropped, leaving a tombstone `{id, fenced: true, accepted: base − 1}`. Replaces `orphan/<S′>`. Bounded by activity (L9). A writer that meets `NotFound` or the tombstone on its first append treats it as `Fenced` and self-seals; no data is at risk since `E = base − 1` |
+| *(keeper expiry)* | Keeper-local, no timer | A segment with zero records and no append since genesis for an idle period of **hours** (≫ `q`) is dropped, leaving a tombstone `{id, fenced: true, accepted: base − 1, commit_seen, last_masking}`. Replaces `orphan/<S′>`. Bounded by activity (L9). A writer that meets `NotFound` or the tombstone on its first append treats it as `Fenced` and self-seals; no data is at risk since `E = base − 1` |
 | `awake/<db>` | Before a wake's CAS (timer before decision) | Re-read the head. `Hot` and the writer silent: request failover then park. Writer alive: re-arm later (a new key), delete this one. Not `Hot` (the wake lost, or the database parked or ended): delete it |
 | `unbound/<db>`, `fork/<C>` | Before create or fork | §3.3 |
 | `dispose/<db>` | Before a drop | Disposal (§6.4) |
