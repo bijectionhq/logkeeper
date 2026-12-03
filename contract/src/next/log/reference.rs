@@ -16,7 +16,7 @@ use std::{
 use bytes::Bytes;
 
 use super::{
-    BoxFuture, CellId, DbRef, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError,
+    Appended, BoxFuture, TimeWitness, CellId, DbRef, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError,
     LogResult, Lsn, Member, Next, NodeId, Page, PoolId, Predecessor, Query, Record, SegmentGenesis,
     SegmentId, SegmentRef, Versioned, root_digest,
 };
@@ -334,6 +334,7 @@ impl LogApi for MemoryLog {
                         }),
                         successor,
                         lost,
+                        last_masking: masking,
                     }
                 }
             };
@@ -366,7 +367,7 @@ impl LogApi for MemoryLog {
         segment: &'a SegmentRef,
         at: Lsn,
         records: Vec<Record>,
-    ) -> BoxFuture<'a, LogResult<Lsn>> {
+    ) -> BoxFuture<'a, LogResult<Appended>> {
         Box::pin(async move {
             if segment.genesis.writer != self.key
                 || !self
@@ -392,11 +393,21 @@ impl LogApi for MemoryLog {
                 });
             }
             if records.is_empty() {
-                return Ok(state.end());
+                return Ok(Appended {
+                    end: state.end(),
+                    witnessed: TimeWitness::default(),
+                });
             }
             state.records.extend(records);
             state.last_heard = Instant::now();
-            Ok(state.end())
+            // The reference's two acking members witness its own clock.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+            Ok(Appended {
+                end: state.end(),
+                witnessed: TimeWitness::of(vec![(KeeperId(1), now), (KeeperId(2), now)]),
+            })
         })
     }
 

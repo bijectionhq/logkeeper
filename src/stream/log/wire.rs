@@ -364,9 +364,13 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
     let mut out = Out::default();
     match reply {
         SegReply::Created => out.u8(0x81),
-        SegReply::Accepted { accepted } => {
+        SegReply::Accepted {
+            accepted,
+            witnessed_us,
+        } => {
             out.u8(0x82);
             out.lsn(*accepted);
+            out.u64(*witnessed_us as u64);
         }
         SegReply::Fenced(state) => {
             out.u8(0x83);
@@ -411,6 +415,7 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
         0x81 => SegReply::Created,
         0x82 => SegReply::Accepted {
             accepted: input.lsn()?,
+            witnessed_us: input.u64()? as i64,
         },
         0x83 => SegReply::Fenced(input.state()?),
         0x84 => SegReply::State(input.state()?),
@@ -462,12 +467,14 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
             at,
             records,
             seals,
+            witnessed_us,
         } => {
             out.u8(2);
             out.segment(*segment);
             out.lsn(*at);
             out.records(records.iter());
             out.seals(seals);
+            out.u64(*witnessed_us as u64);
         }
         Event::Fenced { segment } => {
             out.u8(3);
@@ -497,6 +504,7 @@ pub fn decode_event(bytes: &[u8]) -> Option<Event> {
             at: input.lsn()?,
             records: input.records()?,
             seals: input.seals()?,
+            witnessed_us: input.u64()? as i64,
         },
         3 => Event::Fenced {
             segment: input.segment()?,
@@ -607,7 +615,10 @@ mod tests {
         }
         for reply in [
             SegReply::Created,
-            SegReply::Accepted { accepted: Lsn(3) },
+            SegReply::Accepted {
+                accepted: Lsn(3),
+                witnessed_us: -5,
+            },
             SegReply::Fenced(state),
             SegReply::State(state),
             SegReply::Records {
@@ -630,6 +641,7 @@ mod tests {
                 at: Lsn(1),
                 records,
                 seals: vec![seal(2)],
+                witnessed_us: 1_700_000_000_000_000,
             },
             Event::Fenced { segment: s },
             Event::Trimmed {

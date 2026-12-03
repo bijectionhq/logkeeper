@@ -112,7 +112,7 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
     ));
     assert_eq!(
         log.append(&segment, Lsn(1), vec![record(b"a"), record(b"b")])
-            .await,
+            .await.map(|a| a.end),
         Ok(Lsn(2))
     );
     assert_eq!(
@@ -120,7 +120,7 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
         Err(LogError::Gap { accepted: Lsn(2) })
     );
     assert_eq!(
-        log.append(&segment, Lsn(3), vec![record(b"c")]).await,
+        log.append(&segment, Lsn(3), vec![record(b"c")]).await.map(|a| a.end),
         Ok(Lsn(3))
     );
     let query = log.query(&segment).await.unwrap();
@@ -159,7 +159,7 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
         None
     );
     assert_eq!(
-        log.append(&successor, Lsn(4), vec![record(b"d")]).await,
+        log.append(&successor, Lsn(4), vec![record(b"d")]).await.map(|a| a.end),
         Ok(Lsn(4))
     );
     let sealed = log.read(&segment, Lsn(1), 10).await.unwrap();
@@ -254,7 +254,7 @@ pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
     assert_eq!(
         winner_log
             .append(&segment, Lsn(1), vec![record(b"yes")])
-            .await,
+            .await.map(|a| a.end),
         Ok(Lsn(1))
     );
 }
@@ -582,9 +582,17 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         )
         .await
         .unwrap();
-    log.append(&hot(&woke), Lsn(1), vec![record(b"a")])
+    let appended = log
+        .append(
+            &hot(&woke),
+            Lsn(1),
+            vec![Record::masking(Bytes::from_static(b"a"))],
+        )
         .await
         .unwrap();
+    assert_eq!(appended.end, Lsn(1));
+    assert!(appended.witnessed.acks.len() >= crate::next::log::QUORUM);
+    assert!(appended.witnessed.lo <= appended.witnessed.hi);
     let moved = log
         .seal(
             &db,
@@ -598,26 +606,36 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         )
         .await
         .unwrap();
-    let (root, end) = match moved.value {
+    let (root, end, last_masking) = match moved.value {
         Head::End {
             root: Some(root),
             end,
+            last_masking,
             ..
-        } => (root, end),
+        } => (root, end, last_masking),
         other => panic!("expected End with a root, got {other:?}"),
     };
     assert_eq!(end, Lsn(1));
+    assert_eq!(
+        last_masking,
+        Lsn(1),
+        "End carries the recovered last_masking"
+    );
     let target = harness.db(211);
-    let adopted = log.adopt(&target, root.clone(), end, Lsn(0)).await.unwrap();
+    let adopted = log
+        .adopt(&target, root.clone(), end, last_masking)
+        .await
+        .unwrap();
     assert!(matches!(
         adopted.value,
         Head::Cold {
             through: Lsn(1),
+            last_masking: Lsn(1),
             ..
         }
     ));
     assert_eq!(
-        log.adopt(&target, root, end, Lsn(0)).await,
+        log.adopt(&target, root, end, last_masking).await,
         Err(LogError::Exists)
     );
     // A cold drop records the current root.
@@ -639,6 +657,32 @@ pub async fn a_pool_move_repairs_forward_from_end<H: LogHarness>(harness: &H) {
         .await
         .unwrap();
     assert!(matches!(dropped.value, Head::End { root: Some(ref r), .. } if r.as_ref() == b"keep"));
+    // From Cold, End carries the root's last_masking.
+    let parked = log
+        .adopt(&harness.db(213), Bytes::from_static(b"m"), Lsn(5), Lsn(3))
+        .await
+        .unwrap();
+    let ended = log
+        .seal(
+            &harness.db(213),
+            parked.version,
+            Next::End {
+                root: None,
+                successor: None,
+                lost: false,
+                evidence: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        ended.value,
+        Head::End {
+            end: Lsn(5),
+            last_masking: Lsn(3),
+            ..
+        }
+    ));
 }
 
 /// The head carries its segment's genesis; older segments are reached

@@ -103,7 +103,9 @@ impl SegmentStore {
     pub fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
         let now_ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut state = self.state.lock();
-        let (reply, events) = state.segments.step(caller, now_ms, request);
+        let (reply, events) = state
+            .segments
+            .step_witnessed(caller, now_ms, wall_us(), request);
         if !events.is_empty() {
             let mut out = Vec::new();
             for event in &events {
@@ -123,6 +125,13 @@ impl SegmentStore {
     pub fn live(&self) -> usize {
         self.state.lock().segments.live()
     }
+}
+
+/// The wall clock in µs since the Unix epoch: the append witness only.
+pub(crate) fn wall_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
 }
 
 fn corrupt(what: &str) -> io::Error {
@@ -191,7 +200,10 @@ mod tests {
                         .append(vec![Record::plain(Bytes::from_static(b"a"))], Lsn(0)),
                 )
                 .unwrap();
-            assert_eq!(reply, SegReply::Accepted { accepted: Lsn(1) });
+            assert!(matches!(
+                reply,
+                SegReply::Accepted { accepted: Lsn(1), witnessed_us } if witnessed_us > 0
+            ));
         }
         // A crash mid-frame.
         let path = dir.path().join("segments.wal");

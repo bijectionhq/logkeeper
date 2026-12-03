@@ -172,7 +172,7 @@ async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
             Err(LogError::NotWriter)
         );
         assert_eq!(
-            winner_log.append(&segment, Lsn(1), vec![rec(b"y")]).await,
+            winner_log.append(&segment, Lsn(1), vec![rec(b"y")]).await.map(|a| a.end),
             Ok(Lsn(1))
         );
     }
@@ -459,7 +459,7 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
 
     // The writer's append commits on m1, m2; m0 refuses Fenced.
     assert_eq!(
-        writer.append(&segment, Lsn(2), vec![rec(b"b")]).await,
+        writer.append(&segment, Lsn(2), vec![rec(b"b")]).await.map(|a| a.end),
         Ok(Lsn(2))
     );
     for _ in 0..4 {
@@ -475,7 +475,7 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
     let successor = hot(&resealed);
     assert_eq!(successor.genesis.base, Lsn(3));
     assert_eq!(
-        writer.append(&successor, Lsn(3), vec![rec(b"c")]).await,
+        writer.append(&successor, Lsn(3), vec![rec(b"c")]).await.map(|a| a.end),
         Ok(Lsn(3))
     );
     match reader.fresh(&db).await.unwrap() {
@@ -806,5 +806,46 @@ fn the_chain_leaf_is_the_history_record_digest() {
             journal_contract::next::log::leaf_digest(&record),
             journal_history::attest::record_digest(&record.bytes, record.masking)
         );
+    }
+}
+
+/// Keeper-witnessed time: an append reports each acking keeper's wall
+/// clock and their interval; a keeper with a skewed clock changes nothing
+/// about acceptance.
+#[tokio::test(start_paused = true)]
+async fn appends_report_keeper_witnessed_time_and_skew_changes_nothing() {
+    let world = World::new(Q);
+    let db = world.db(42);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    let m = members(&segment);
+    let appended = writer
+        .append(&segment, Lsn(1), vec![rec(b"a")])
+        .await
+        .unwrap();
+    assert_eq!(appended.end, Lsn(1));
+    let w = &appended.witnessed;
+    assert!(w.acks.len() >= 2);
+    assert!(w.acks.iter().all(|(k, _)| m.contains(k)));
+    assert_eq!(w.lo, w.acks.iter().map(|(_, t)| *t).min().unwrap());
+    assert_eq!(w.hi, w.acks.iter().map(|(_, t)| *t).max().unwrap());
+    assert!(w.lo > 0 && w.lo <= w.hi);
+
+    // One keeper's clock is a day ahead, another's an hour behind: every
+    // append is still accepted at the same positions.
+    world.keepers.skew(m[0], 86_400_000_000);
+    world.keepers.skew(m[1], -3_600_000_000);
+    for at in 2..=4u64 {
+        let appended = writer
+            .append(&segment, Lsn(at), vec![rec(b"x")])
+            .await
+            .unwrap();
+        assert_eq!(appended.end, Lsn(at));
+        assert!(appended.witnessed.hi - appended.witnessed.lo >= 3_600_000_000);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for keeper in m {
+        assert_eq!(world.keepers.state(keeper, segment.id).unwrap().accepted, Lsn(4));
     }
 }

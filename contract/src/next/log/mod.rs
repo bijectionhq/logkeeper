@@ -539,11 +539,16 @@ pub enum Head {
     /// (Q10). `successor` names the database that continues the history (a
     /// pool move or a declared loss); `lost` marks a declared loss (a CAS
     /// without a quorum fence).
+    ///
+    /// `last_masking` is the history's at `end` (the recovered segment's,
+    /// or the parked root's), so a pool move's successor `adopt`s it and
+    /// the exact-cut fast path survives the move.
     End {
         end: Lsn,
         root: Option<Bytes>,
         successor: Option<(PoolId, DbId)>,
         lost: bool,
+        last_masking: Lsn,
     },
 }
 
@@ -595,7 +600,7 @@ pub struct HeadRecord {
     pub head: Head,
 }
 
-const HEAD_TAG: &[u8] = b"logkeeper/head/v1\0";
+const HEAD_TAG: &[u8] = b"logkeeper/head/v2\0";
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -606,7 +611,8 @@ impl HeadRecord {
     /// Tag, format u16, db, version u64, nonce u128, then the value: u8 1
     /// Hot (genesis u32-length-prefixed, writer 32 bytes), 2 Cold (root
     /// u32-length-prefixed, through u64, last masking u64), 3 End (end u64,
-    /// root u8 0 | 1 u32-length-prefixed, successor u8 0 | 1 pool and db u128, lost u8).
+    /// root u8 0 | 1 u32-length-prefixed, successor u8 0 | 1 pool and db u128, lost u8,
+    /// last masking u64).
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = HEAD_TAG.to_vec();
         out.extend_from_slice(&LOG_FORMAT.to_be_bytes());
@@ -636,6 +642,7 @@ impl HeadRecord {
                 root,
                 successor,
                 lost,
+                last_masking,
             } => {
                 out.push(3);
                 out.extend_from_slice(&end.0.to_be_bytes());
@@ -655,6 +662,7 @@ impl HeadRecord {
                     }
                 }
                 out.push(u8::from(*lost));
+                out.extend_from_slice(&last_masking.0.to_be_bytes());
             }
         }
         out
@@ -708,6 +716,7 @@ impl HeadRecord {
                     1 => true,
                     _ => return None,
                 },
+                last_masking: Lsn(input.u64()?),
             },
             _ => return None,
         };
@@ -869,6 +878,38 @@ pub struct Page {
     pub sealed: bool,
 }
 
+/// Keeper-witnessed wall time of one append: each acking keeper's local
+/// clock (µs since the Unix epoch) when it acknowledged. Witness only: no
+/// keeper refuses, reorders or delays an append on it, and it plays no
+/// part in safety. A writer that wants it in its history records the
+/// interval in a later batch's bytes.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct TimeWitness {
+    /// Min and max of `acks`' times.
+    pub lo: i64,
+    pub hi: i64,
+    /// The quorum that acknowledged, with each keeper's time.
+    pub acks: Vec<(KeeperId, i64)>,
+}
+
+impl TimeWitness {
+    /// The witness of `acks` (`lo = hi = 0` when there are none).
+    pub fn of(acks: Vec<(KeeperId, i64)>) -> Self {
+        let lo = acks.iter().map(|(_, t)| *t).min().unwrap_or(0);
+        let hi = acks.iter().map(|(_, t)| *t).max().unwrap_or(0);
+        Self { lo, hi, acks }
+    }
+}
+
+/// A committed append: its last position and the keeper-witnessed time.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Appended {
+    pub end: Lsn,
+    pub witnessed: TimeWitness,
+}
+
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LogError {
@@ -978,13 +1019,14 @@ pub trait LogApi: Send + Sync {
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
 
     /// Writer only, after its own CAS. Returns the last position, committed
-    /// at a quorum.
+    /// at a quorum, with the acking keepers' witnessed times. An empty batch
+    /// returns `at − 1` with no witness.
     fn append<'a>(
         &'a self,
         segment: &'a SegmentRef,
         at: Lsn,
         records: Vec<Record>,
-    ) -> BoxFuture<'a, LogResult<Lsn>>;
+    ) -> BoxFuture<'a, LogResult<Appended>>;
 
     /// One fresh-read query.
     fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<Query>>;
@@ -1097,12 +1139,14 @@ mod tests {
                 root: Some(Bytes::from_static(b"r")),
                 successor: Some((PoolId::new("q").unwrap(), DbId(3))),
                 lost: true,
+                last_masking: Lsn(7),
             },
             Head::End {
                 end: Lsn(0),
                 root: None,
                 successor: None,
                 lost: false,
+                last_masking: Lsn(0),
             },
         ] {
             let record = HeadRecord {

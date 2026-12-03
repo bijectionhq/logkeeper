@@ -34,9 +34,9 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use journal_contract::BoxFuture;
 use journal_contract::next::log::{
-    BatchSeal, CellId, DbRef, Digest32, Head, HeadRecord, HeadVersion, KeeperId, KeyDigest,
+    Appended, BatchSeal, CellId, DbRef, Digest32, Head, HeadRecord, HeadVersion, KeeperId, KeyDigest,
     LOG_FORMAT, LogApi, LogError, LogResult, Lsn, Member, Next, Page, PoolId, Predecessor, QUORUM,
-    Query, Record, SegmentGenesis, SegmentId, SegmentRef, Signature, Versioned, chain_base,
+    Query, Record, SegmentGenesis, SegmentId, SegmentRef, Signature, TimeWitness, Versioned, chain_base,
     chain_step, root_digest,
 };
 use journal_history::Signer;
@@ -645,6 +645,9 @@ impl Log {
                 }),
                 successor,
                 lost,
+                // The recovered segment's, or the parked root's (`masking`
+                // is the head's `last_masking` when cold).
+                last_masking: masking,
             },
         };
         // S8: the decision.
@@ -1094,7 +1097,7 @@ impl Log {
         segment: &SegmentRef,
         at: Lsn,
         records: Vec<Record>,
-    ) -> LogResult<Lsn> {
+    ) -> LogResult<Appended> {
         let writer = self
             .inner
             .writers
@@ -1121,7 +1124,10 @@ impl Log {
                 });
             }
             if records.is_empty() {
-                return Ok(Lsn(at.0 - 1));
+                return Ok(Appended {
+                    end: Lsn(at.0 - 1),
+                    witnessed: TimeWitness::default(),
+                });
             }
             let last = Lsn(at.0 + records.len() as u64 - 1);
             state.chain = records
@@ -1138,23 +1144,30 @@ impl Log {
             };
             (last, writer.send(&request))
         };
-        let mut pending: FuturesUnordered<_> = receivers.into_iter().collect();
-        let mut accepted = 0;
+        let mut pending: FuturesUnordered<_> = receivers
+            .into_iter()
+            .zip(segment.genesis.members.iter().map(|m| m.keeper))
+            .map(|(receiver, keeper)| async move { (keeper, receiver.await) })
+            .collect();
+        let mut acks = Vec::new();
         let mut fenced = false;
-        while let Some(reply) = pending.next().await {
+        while let Some((keeper, reply)) = pending.next().await {
             match reply {
-                Ok(Ok(SegReply::Accepted { accepted: held })) if held >= last => accepted += 1,
+                Ok(Ok(SegReply::Accepted {
+                    accepted: held,
+                    witnessed_us,
+                })) if held >= last => acks.push((keeper, witnessed_us)),
                 Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => fenced = true,
                 _ => writer.degraded.store(true, Ordering::Relaxed),
             }
-            if accepted >= QUORUM {
+            if acks.len() >= QUORUM {
                 break;
             }
         }
         if !pending.is_empty() {
             let rest = Arc::downgrade(&writer);
             tokio::spawn(async move {
-                while let Some(reply) = pending.next().await {
+                while let Some((_, reply)) = pending.next().await {
                     let Some(writer) = rest.upgrade() else { return };
                     match reply {
                         Ok(Ok(SegReply::Accepted { .. })) => {}
@@ -1169,12 +1182,15 @@ impl Log {
         if fenced {
             writer.mark(LogError::Fenced);
         }
-        if accepted >= QUORUM {
+        if acks.len() >= QUORUM {
             let mut state = writer.state.lock();
             state.commit = state.commit.max(last);
             drop(state);
             writer.notify.notify_one();
-            Ok(last)
+            Ok(Appended {
+                end: last,
+                witnessed: TimeWitness::of(acks),
+            })
         } else {
             let error = if fenced {
                 LogError::Fenced
@@ -1610,7 +1626,7 @@ impl LogApi for Log {
         segment: &'a SegmentRef,
         at: Lsn,
         records: Vec<Record>,
-    ) -> BoxFuture<'a, LogResult<Lsn>> {
+    ) -> BoxFuture<'a, LogResult<Appended>> {
         Box::pin(Log::append(self, segment, at, records))
     }
 

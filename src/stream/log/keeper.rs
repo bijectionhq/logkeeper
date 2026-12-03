@@ -140,6 +140,9 @@ pub enum SegReply {
     Created,
     Accepted {
         accepted: Lsn,
+        /// This keeper's wall clock when it acknowledged, µs since the Unix
+        /// epoch. Witness only: it decides nothing.
+        witnessed_us: i64,
     },
     /// The fence took (or had taken) effect here.
     Fenced(SegState),
@@ -201,6 +204,8 @@ pub enum Event {
         records: Vec<Record>,
         /// The verified writer seals of batches ending within the records.
         seals: Vec<BatchSeal>,
+        /// This keeper's wall clock when it stored them (audit only).
+        witnessed_us: i64,
     },
     Fenced {
         segment: SegmentId,
@@ -466,6 +471,7 @@ impl Segments {
                 at,
                 records,
                 seals,
+                ..
             } => {
                 if let Some(Slot::Live(live)) = self.slots.get_mut(&segment)
                     && let Ok(skip) = live.extension(at, &records)
@@ -495,12 +501,26 @@ impl Segments {
         }
     }
 
-    /// Decides one request. Returns the reply and the events to persist
-    /// (already applied to the state) before the reply is sent.
+    /// [`Segments::step_witnessed`] with a wall clock at zero.
     pub fn step(
         &mut self,
         caller: &Caller,
         now_ms: u64,
+        request: SegRequest,
+    ) -> (SegReply, Vec<Event>) {
+        self.step_witnessed(caller, now_ms, 0, request)
+    }
+
+    /// Decides one request. Returns the reply and the events to persist
+    /// (already applied to the state) before the reply is sent. `now_ms`
+    /// is the keeper's monotonic clock (silence); `wall_us` its wall clock,
+    /// which an append ack and its event carry as a witness and nothing
+    /// else reads.
+    pub fn step_witnessed(
+        &mut self,
+        caller: &Caller,
+        now_ms: u64,
+        wall_us: i64,
         request: SegRequest,
     ) -> (SegReply, Vec<Event>) {
         let refused = |refusal| (SegReply::Refused(refusal), Vec::new());
@@ -552,6 +572,7 @@ impl Segments {
                     return (
                         SegReply::Accepted {
                             accepted: live.accepted,
+                            witnessed_us: wall_us,
                         },
                         Vec::new(),
                     );
@@ -565,12 +586,14 @@ impl Segments {
                 (
                     SegReply::Accepted {
                         accepted: live.accepted,
+                        witnessed_us: wall_us,
                     },
                     vec![Event::Accepted {
                         segment: id,
                         at: from,
                         records: new,
                         seals: vec![seal],
+                        witnessed_us: wall_us,
                     }],
                 )
             }
@@ -649,6 +672,7 @@ impl Segments {
                         at: from,
                         records: new,
                         seals: covered,
+                        witnessed_us: wall_us,
                     }],
                 )
             }
@@ -884,7 +908,7 @@ mod tests {
             let request = signer.append(vec![rec(b"r"); count as usize], Lsn(0));
             assert_eq!(
                 keeper.step(&writer, 0, request).0,
-                SegReply::Accepted { accepted }
+                SegReply::Accepted { accepted, witnessed_us: 0 }
             );
             next = accepted.0 + 1;
         }
@@ -944,12 +968,12 @@ mod tests {
         );
         assert_eq!(
             keeper.step(&caller(1), 0, append(1, rec(b"a"))).0,
-            SegReply::Accepted { accepted: Lsn(1) }
+            SegReply::Accepted { accepted: Lsn(1), witnessed_us: 0 }
         );
         // A retry with the same bytes is idempotent; other bytes conflict.
         assert_eq!(
             keeper.step(&caller(1), 0, append(1, rec(b"a"))).0,
-            SegReply::Accepted { accepted: Lsn(1) }
+            SegReply::Accepted { accepted: Lsn(1), witnessed_us: 0 }
         );
         assert_eq!(
             keeper.step(&caller(1), 0, append(1, rec(b"z"))).0,

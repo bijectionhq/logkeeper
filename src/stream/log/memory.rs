@@ -26,7 +26,12 @@ struct Faults {
     down: HashSet<KeeperId>,
     cut: HashSet<(KeyDigest, KeeperId)>,
     drop_beacons: u32,
+    /// Per-keeper wall clock skew, µs.
+    skew: HashMap<KeeperId, i64>,
 }
+
+/// The simulated wall clock at the epoch, µs since the Unix epoch.
+const WALL_BASE_US: i64 = 1_800_000_000_000_000;
 
 struct Inner {
     keepers: HashMap<KeeperId, Mutex<Keeper>>,
@@ -134,6 +139,11 @@ impl MemoryKeepers {
         }
     }
 
+    /// Skews `keeper`'s wall clock by `us` (the append witness only).
+    pub fn skew(&self, keeper: KeeperId, us: i64) {
+        self.0.faults.lock().skew.insert(keeper, us);
+    }
+
     /// Drops the next `n` beacons on every link.
     pub fn drop_beacons(&self, n: u32) {
         self.0.faults.lock().drop_beacons = n;
@@ -185,7 +195,11 @@ impl MemoryKeepers {
         let cell = self.0.keepers.get(&keeper).ok_or(PortError::Unreachable)?;
         let now = self.now_ms();
         let mut k = cell.lock();
-        let (reply, events) = k.segments.step(caller, now, request);
+        let skew = self.0.faults.lock().skew.get(&keeper).copied().unwrap_or(0);
+        let wall = WALL_BASE_US
+            + i64::try_from(self.0.epoch.elapsed().as_micros()).unwrap_or(i64::MAX / 2)
+            + skew;
+        let (reply, events) = k.segments.step_witnessed(caller, now, wall, request);
         k.wal.extend(events);
         Ok(reply)
     }
