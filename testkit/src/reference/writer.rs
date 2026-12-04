@@ -87,6 +87,11 @@ impl MemoryLog {
         records: Vec<Record>,
     ) -> BoxFuture<'a, WriteResult<Appended>> {
         Box::pin(async move {
+            // A keeper expired the segment (the `expire` test hook): the
+            // tombstone answers `Expired` before `Fenced`.
+            if segment.genesis.writer == self.key && self.lock().hooks.expired(segment.id) {
+                return Err(Refusal::Expired.into());
+            }
             // A seal over a held writer fences its segment: its appends are
             // definitely `Fenced`, before anything else.
             if segment.genesis.writer == self.key
@@ -114,13 +119,18 @@ impl MemoryLog {
             let mut world = self.lock();
             let lifetime = world.segment_lifetime;
             let max_records = world.max_segment_records;
+            // The fault hooks: an age on the set keeper clock, and a send no
+            // quorum acknowledges (`lose_quorum`, `limit_appends`).
+            let age = world.hooks.age(segment.id);
+            let unacknowledged = world.hooks.append_fault(segment.id, &self.key);
+            let acks = [KeeperId(1), KeeperId(2)].map(|keeper| (keeper, world.hooks.keeper_micros(keeper)));
             let state = world
                 .segments
                 .get_mut(&segment.id)
                 .ok_or(Refusal::NotFound)?;
             if state.dropped
                 || roll_due(
-                    state.created_at.elapsed(),
+                    age.unwrap_or_else(|| state.created_at.elapsed()),
                     state.encryptions,
                     lifetime,
                     max_records,
@@ -145,6 +155,9 @@ impl MemoryLog {
                     witnessed: TimeWitness::default(),
                 });
             }
+            if let Some(error) = unacknowledged {
+                return Err(error);
+            }
             let mut sealed = Vec::with_capacity(records.len());
             for (i, record) in records.into_iter().enumerate() {
                 state.encryptions = state.encryptions.saturating_add(1);
@@ -167,13 +180,11 @@ impl MemoryLog {
             let chain = state.chain(segment.id);
             state.batch_ends.push(end);
             state.last_heard = Instant::now();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+            world.hooks.appended(segment.id, &self.key);
             Ok(Appended {
                 end,
                 chain,
-                witnessed: TimeWitness::of(vec![(KeeperId(1), now), (KeeperId(2), now)]),
+                witnessed: TimeWitness::of(acks.to_vec()),
             })
         })
     }
@@ -253,8 +264,12 @@ impl MemoryLog {
                 world.segments.get(&segment).is_none_or(|state| {
                     state.fenced
                         || state.dropped
+                        || world.hooks.degraded(segment)
                         || roll_due(
-                            state.created_at.elapsed(),
+                            world
+                                .hooks
+                                .age(segment)
+                                .unwrap_or_else(|| state.created_at.elapsed()),
                             state.encryptions,
                             world.segment_lifetime,
                             world.max_segment_records,

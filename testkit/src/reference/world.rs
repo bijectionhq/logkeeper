@@ -6,6 +6,7 @@ use std::{
 
 use logkeeper_contract::{DbRef, Digest32, Head, KeeperId, Lsn, Record, SegmentGenesis, SegmentId};
 
+use super::faults::Hooks;
 use crate::{MemorySegmentKeys, TestIdentities, TestIdentity};
 
 pub(super) struct Segment {
@@ -67,6 +68,8 @@ pub struct MemoryLogWorld {
     pub(super) identities: Arc<TestIdentities>,
     pub(super) signers: HashMap<KeeperId, TestIdentity>,
     pub(super) segment_keys: Arc<MemorySegmentKeys>,
+    /// The test fault models (`faults.rs`); empty unless a test set one.
+    pub(super) hooks: Hooks,
 }
 
 impl MemoryLogWorld {

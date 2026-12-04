@@ -16,6 +16,7 @@ use logkeeper_contract::{
 use crate::{MemorySegmentKeys, TestIdentities};
 
 mod clock;
+mod faults;
 mod heads;
 mod hooks;
 mod maintenance;
@@ -58,6 +59,7 @@ impl MemoryLog {
             identities,
             signers,
             segment_keys: Arc::new(MemorySegmentKeys::new()),
+            hooks: Default::default(),
         }))
     }
 
@@ -106,8 +108,14 @@ impl MemoryLog {
     ) -> ReadResult<(Lsn, Lsn, Digest32, FenceCertificate)> {
         let quiet = world.quiet;
         let signers = &world.signers;
+        let hooks = &mut world.hooks;
         let segment = world.segments.get_mut(&id).ok_or(Refusal::NotFound)?;
-        if segment.genesis.writer != self.key && !segment.fenced {
+        // `lose_quorum`: the surviving member fences; no quorum answers.
+        if hooks.lost_quorum(id) {
+            segment.fenced = true;
+            return Err(Refusal::Unreachable);
+        }
+        if segment.genesis.writer != self.key && !segment.fenced && !hooks.silent(&segment.genesis.writer) {
             let silent = segment.last_heard.elapsed();
             if silent < quiet {
                 let remaining = quiet - silent;
@@ -118,18 +126,26 @@ impl MemoryLog {
                 });
             }
         }
+        // `accept_on_minority`: the fence adopts the minority's records.
+        let adopted = hooks.take_minority(id);
+        if !adopted.is_empty() {
+            segment.records.extend(adopted);
+            let end = segment.end();
+            segment.batch_ends.push(end);
+        }
         segment.fenced = true;
         let end = segment.end();
         let chain = segment.chain(id);
+        let hooks = &*hooks;
         let certificate = FenceCertificate {
             replies: segment
                 .genesis
                 .members
                 .iter()
-                .take(logkeeper_contract::QUORUM)
+                .take(hooks.fence_replies(id))
                 .map(|m| {
                     let signer = signers.get(&m.keeper).ok_or(Refusal::Unreachable)?;
-                    SignedFenced::sign(signer, id, end, chain, now_ms())
+                    SignedFenced::sign(signer, id, end, chain, hooks.keeper_ms(m.keeper))
                         .map_err(|_| Refusal::Unreachable)
                 })
                 .collect::<ReadResult<_>>()?,
@@ -147,12 +163,6 @@ fn members() -> Vec<Member> {
             zone: zone.to_owned(),
         })
         .collect()
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The reference writer: the capability to write one segment of the

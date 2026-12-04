@@ -33,6 +33,15 @@ impl MemorySegmentKeys {
         matches!(self.entries.lock().get(&segment), Some(Entry::Live { .. }))
     }
 
+    /// `segment`'s live key, read synchronously (the reference world's
+    /// fault hooks seal records outside an async call).
+    pub(crate) fn live_key(&self, segment: SegmentId) -> Option<Key32> {
+        match self.entries.lock().get(&segment) {
+            Some(Entry::Live { key, .. }) => Some(key.clone()),
+            _ => None,
+        }
+    }
+
     /// Whether `segment`'s key was deleted (tombstoned).
     pub fn is_deleted(&self, segment: SegmentId) -> bool {
         matches!(self.entries.lock().get(&segment), Some(Entry::Deleted))

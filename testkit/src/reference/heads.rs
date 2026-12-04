@@ -122,22 +122,31 @@ impl MemoryLog {
                 if let Head::Cold { .. } = &current {
                     current.check_basis(db, verifier.as_ref(), Some(roots.as_ref()))?;
                 }
-                // Fence a hot head (the reference world always reaches a
-                // quorum), and the law again over what it recovered.
+                // Fence a hot head, and the law again over what it recovered
+                // (`NoQuorum` only under the `lose_quorum` test hook).
                 let mut fenced = None;
+                let mut lost = None;
                 if let law::Transition::Fence = transition {
                     let Head::Hot { genesis, .. } = &current else {
                         return Err(Refusal::Corrupted.into());
                     };
                     let segment = SegmentRef::new(genesis.clone());
-                    let (end, masking, chain, certificate) = self.fence_locked(&mut world, segment.id)?;
-                    let recovered = law::Recovered::Fenced(law::Cut {
-                        through: end.0,
-                        chain,
-                    });
-                    transition = law::transition(head_shape, next_shape, recovered)
-                        .map_err(|refusal| Refusal::from_law(refusal, &observed, chain))?;
-                    fenced = Some((segment, end, masking, chain, certificate));
+                    match self.seal_fence(&mut world, &segment)? {
+                        Some((end, masking, chain, certificate)) => {
+                            let recovered = law::Recovered::Fenced(law::Cut {
+                                through: end.0,
+                                chain,
+                            });
+                            transition = law::transition(head_shape, next_shape, recovered)
+                                .map_err(|refusal| Refusal::from_law(refusal, &observed, chain))?;
+                            fenced = Some((segment, end, masking, chain, certificate));
+                        }
+                        None => {
+                            transition = law::transition(head_shape, next_shape, law::Recovered::NoQuorum)
+                                .map_err(|refusal| Refusal::from_law(refusal, &observed, EMPTY_CHAIN))?;
+                            lost = Some(segment);
+                        }
+                    }
                 }
                 // Carry out the transition.
                 let value = match (transition, next) {
@@ -224,6 +233,7 @@ impl MemoryLog {
                                 dropped: false,
                             },
                         );
+                        world.hooks.born(segment.id);
                         Head::hot(segment.genesis.clone())
                     }
                     (
@@ -382,11 +392,30 @@ impl MemoryLog {
                         }
                         _ => return Err(Refusal::Corrupted.into()),
                     },
-                    // The reference world's fence always reaches a quorum, so
-                    // it never declares a loss (`NotLost` above).
+                    // A declared loss: no fence quorum (the `lose_quorum` test
+                    // hook); else the law answered `NotLost` above.
+                    (
+                        law::Transition::DeclareLoss,
+                        Next::End(Ending::Lost {
+                            evidence,
+                            durable,
+                            successor,
+                        }),
+                    ) => {
+                        let Some(segment) = &lost else {
+                            return Err(Refusal::Corrupted.into());
+                        };
+                        MemoryLog::declared_loss(&world, segment, evidence, durable, successor, fetched_root.take())
+                    }
                     _ => return Err(Refusal::Corrupted.into()),
                 };
                 // CAS.
+                if let Some(segment) = &lost {
+                    self.owned
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&segment.id);
+                }
                 if let Some((segment, end, ..)) = &fenced {
                     world.ends.insert(segment.id, *end);
                     self.owned

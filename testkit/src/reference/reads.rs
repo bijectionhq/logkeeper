@@ -25,9 +25,11 @@ impl MemoryLog {
             let world = self.lock();
             let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
             let end = state.end();
+            // `accept_on_minority`: one member holds records above `end`.
+            let target = Lsn(end.0 + world.hooks.minority_len(segment.id));
             Ok(Query {
                 fenced: state.fenced,
-                target: end,
+                target,
                 commit: end,
                 last_masking: state.last_masking(end),
             })

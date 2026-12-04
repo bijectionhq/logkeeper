@@ -13,13 +13,12 @@ impl MemoryLog {
                 return Err(Refusal::NotInScope);
             }
             let world = self.lock();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
             let answers = members()
                 .iter()
                 .map(|m| {
                     let signer = world.signers.get(&m.keeper).ok_or(Refusal::Unreachable)?;
+                    // Each keeper's clock (the `set_time` and `skew` test hooks).
+                    let now = world.hooks.keeper_micros(m.keeper);
                     SignedWitness::sign(signer, &scope.cell, &m.zone, now, &nonce)
                         .map_err(|_| Refusal::Unreachable)
                 })

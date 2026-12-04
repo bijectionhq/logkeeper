@@ -10,7 +10,14 @@ impl MemoryLog {
         Box::pin(async move {
             self.scoped(segment.db())?;
             let mut world = self.lock();
-            Ok(self.fence_locked(&mut world, segment.id)?.3)
+            match self.fence_locked(&mut world, segment.id) {
+                Ok(fenced) => Ok(fenced.3),
+                // `lose_quorum`: the fence was sent and reached no quorum.
+                Err(Refusal::Unreachable) if world.hooks.lost_quorum(segment.id) => {
+                    Err(WriteError::unknown(UnknownCause::Keepers))
+                }
+                Err(refusal) => Err(refusal.into()),
+            }
         })
     }
 
