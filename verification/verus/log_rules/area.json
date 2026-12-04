@@ -14,8 +14,25 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 166,
+  "min_verified_functions": 171,
   "controls": {
+    "recovery-bound-ignores-digest": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "    if seal_link(verified_through, held.last, held.previous_last, linked) {",
+          "replace": "    if seal_link(verified_through, held.last, held.previous_last, true) {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "recovery_bound",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 170
+    },
     "equivocation-unknown-as-definite": {
       "mutate": [
         {

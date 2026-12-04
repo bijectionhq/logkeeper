@@ -2177,4 +2177,239 @@ fn held_equivocation_evidence(
     None
 }
 
+// ---- EQUIV-RECOVER bound on the quorum-held chain --------------------------
+
+open spec fn recovery_link_at(
+    seals: Seq<ModeledSeal>,
+    index: int,
+    anchor: u64,
+    anchor_chain: u64,
+) -> bool {
+    let (through, chain) = if index == 0 {
+        (anchor, anchor_chain)
+    } else {
+        (seals[index - 1].span.last, seals[index - 1].chain)
+    };
+    seals[index].span.previous_last == through
+        && through < seals[index].span.last
+        && seals[index].previous == chain
+}
+
+open spec fn verified_recovery_prefix(
+    seals: Seq<ModeledSeal>,
+    count: int,
+    anchor: u64,
+    anchor_chain: u64,
+    through: u64,
+    chain: u64,
+) -> bool {
+    &&& 0 <= count <= seals.len()
+    &&& if count == 0 {
+        through == anchor && chain == anchor_chain
+    } else {
+        through == seals[count - 1].span.last && chain == seals[count - 1].chain
+    }
+    &&& forall|i: int| 0 <= i < count ==> #[trigger] recovery_link_at(seals, i, anchor, anchor_chain)
+}
+
+proof fn extend_recovery_prefix(
+    seals: Seq<ModeledSeal>,
+    index: int,
+    anchor: u64,
+    anchor_chain: u64,
+    through: u64,
+    chain: u64,
+)
+    requires
+        verified_recovery_prefix(seals, index, anchor, anchor_chain, through, chain),
+        index < seals.len(),
+        seals[index].span.previous_last == through,
+        through < seals[index].span.last,
+        seals[index].previous == chain,
+    ensures
+        verified_recovery_prefix(
+            seals, index + 1, anchor, anchor_chain, seals[index].span.last, seals[index].chain,
+        ),
+{
+    assert(recovery_link_at(seals, index, anchor, anchor_chain));
+    assert forall|i: int| 0 <= i < index + 1
+        implies #[trigger] recovery_link_at(seals, i, anchor, anchor_chain) by {
+        if i >= index {
+            assert(i == index);
+        }
+    };
+}
+
+open spec fn recovery_prefix_holds(seals: Seq<ModeledSeal>, count: int, position: u64) -> bool {
+    exists|i: int| 0 <= i < count && #[trigger] span_holds(seals[i].span, position)
+}
+
+proof fn recovery_prefix_covers(
+    seals: Seq<ModeledSeal>,
+    count: int,
+    anchor: u64,
+    anchor_chain: u64,
+    through: u64,
+    chain: u64,
+    position: u64,
+)
+    requires
+        verified_recovery_prefix(seals, count, anchor, anchor_chain, through, chain),
+        anchor < position <= through,
+    ensures
+        recovery_prefix_holds(seals, count, position),
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+    assert(count > 0);
+    let spans = Seq::new(count as nat, |i: int| seals[i].span);
+    assert(spans[0].previous_last == anchor) by {
+        assert(recovery_link_at(seals, 0, anchor, anchor_chain));
+    };
+    assert(spans[count - 1].last == through);
+    assert forall|i: int| 1 <= i < spans.len()
+        implies #[trigger] adjacent_spans(spans[i - 1], spans[i]) by {
+        assert(recovery_link_at(seals, i, anchor, anchor_chain));
+    };
+    chain_of_links(spans, position);
+    let i = choose|i: int| 0 <= i < spans.len() && span_holds(spans[i], position);
+    assert(span_holds(seals[i].span, position));
+}
+
+open spec fn member_confirms_held_end(
+    seals: Seq<ModeledSeal>,
+    count: usize,
+    anchor: u64,
+    anchor_chain: u64,
+    held: ModeledSeal,
+) -> bool {
+    &&& 0 < count <= seals.len()
+    &&& verified_recovery_prefix(seals, count as int, anchor, anchor_chain, held.span.last, held.chain)
+    &&& seals[count as int - 1].span.previous_last == held.span.previous_last
+    &&& seals[count as int - 1].previous == held.previous
+}
+
+/// Flatten the ciphertext-verified pages returned by `read_seal_page` for
+/// one keeper. The invariant is preserved at every seal, including links
+/// crossing a page boundary. An incomplete read can supply a prefix only.
+fn read_held_chain_model(
+    anchor: u64,
+    anchor_chain: u64,
+    held: ModeledSeal,
+    seals: &[ModeledSeal],
+) -> (out: Option<(u64, usize)>)
+    ensures
+        match out {
+            None => true,
+            Some((bound, count)) => {
+                &&& bound == held.span.last
+                &&& member_confirms_held_end(seals@, count, anchor, anchor_chain, held)
+                &&& forall|position: u64| anchor < position <= bound
+                    ==> #[trigger] recovery_prefix_holds(seals@, count as int, position)
+            },
+        },
+{
+    let mut through = anchor;
+    let mut chain = anchor_chain;
+    let mut index = 0usize;
+    while index < seals.len()
+        invariant
+            verified_recovery_prefix(seals@, index as int, anchor, anchor_chain, through, chain),
+        decreases seals@.len() - index,
+    {
+        let seal = seals[index];
+        if seal.span.last == held.span.last {
+            let bound = recovery_bound(through, held.span, held.previous == chain);
+            if let Some(bound) = bound {
+                let admission = reseal_refusal_is_evidence(held, seal);
+                if let ResealAdmission::Admit = admission {
+                    let count = index + 1;
+                    proof {
+                        assert(bound == held.span.last);
+                        assert(!seals_conflict(held, seal));
+                        assert(seal.span.previous_last == held.span.previous_last);
+                        assert(seal.previous == held.previous && seal.chain == held.chain);
+                        extend_recovery_prefix(seals@, index as int, anchor, anchor_chain, through, chain);
+                        assert forall|position: u64| anchor < position <= bound
+                            implies #[trigger] recovery_prefix_holds(seals@, count as int, position) by {
+                            recovery_prefix_covers(
+                                seals@, count as int, anchor, anchor_chain, bound, held.chain, position,
+                            );
+                        };
+                    }
+                    return Some((bound, count));
+                }
+            }
+            return None;
+        }
+        if seal.span.last > held.span.previous_last || !seal_link(
+            through, seal.span.last, seal.span.previous_last, seal.previous == chain,
+        ) {
+            return None;
+        }
+        proof {
+            extend_recovery_prefix(seals@, index as int, anchor, anchor_chain, through, chain);
+        }
+        through = seal.span.last;
+        chain = seal.chain;
+        index += 1;
+    }
+    None
+}
+
+struct MemberRecoveryPages<'a> {
+    keeper: u128,
+    seals: &'a [ModeledSeal],
+}
+
+/// One reply stream per distinct genesis member, in completion order.
+/// A competing history at the same end cannot count unless it independently
+/// establishes the entire chain and ends with the supplied batch.
+fn recovery_quorum_confirms_held(
+    anchor: u64,
+    anchor_chain: u64,
+    held: ModeledSeal,
+    members: &[MemberRecoveryPages<'_>],
+) -> (out: Option<(u64, usize, usize, usize, usize)>)
+    requires
+        members@.len() == 3,
+        forall|i: int, j: int| 0 <= i < j < members@.len()
+            ==> (#[trigger] members@[i]).keeper != (#[trigger] members@[j]).keeper,
+    ensures
+        match out {
+            None => true,
+            Some((bound, first, first_count, second, second_count)) => {
+                &&& bound == held.span.last
+                &&& first < second < members@.len()
+                &&& members@[first as int].keeper != members@[second as int].keeper
+                &&& member_confirms_held_end(members@[first as int].seals@, first_count, anchor, anchor_chain, held)
+                &&& member_confirms_held_end(members@[second as int].seals@, second_count, anchor, anchor_chain, held)
+            },
+        },
+{
+    let mut first: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < members.len()
+        invariant
+            i <= members@.len(),
+            forall|a: int, b: int| 0 <= a < b < members@.len()
+                ==> (#[trigger] members@[a]).keeper != (#[trigger] members@[b]).keeper,
+            match first {
+                None => true,
+                Some((j, count)) => j < i
+                    && member_confirms_held_end(members@[j as int].seals@, count, anchor, anchor_chain, held),
+            },
+        decreases members@.len() - i,
+    {
+        let seals = members[i].seals;
+        if let Some((bound, count)) = read_held_chain_model(anchor, anchor_chain, held, seals) {
+            if let Some((j, first_count)) = first {
+                return Some((bound, j, first_count, i, count));
+            }
+            first = Some((i, count));
+        }
+        i += 1;
+    }
+    None
+}
+
 } // verus!
