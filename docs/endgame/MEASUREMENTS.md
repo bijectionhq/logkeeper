@@ -47,3 +47,47 @@ Isolates keeper mTLS + WAL `F_FULLFSYNC` + crypto cost from local disk `KeyHome`
 2. **Fresh read costs 1 mTLS quorum RTT with zero disk writes:** ~154–173 µs p50 locally. In production, add 1 S3 head GET (when not reusing a `Hot` segment handle via `Log::query`) plus 1 keeper quorum RTT.
 3. **Segment roll (`reseal`) costs 2 keeper WAL rounds (`Fence` + `Genesis`) in parallel with `K_S` creation + 1 head CAS:** 22.19 ms p50 for the two keeper `F_FULLFSYNC` rounds (`MemoryKeyBucket`), plus ~10.5 ms when the two local `FileKeyBucket` writes contend on the same SSD. In production, the `K_S` dual-bucket S3 PUT runs in parallel with keeper genesis (zero KMS calls per segment), followed by one S3 conditional PUT (~10–30 ms).
 4. **Segment drop (`drop_segment`) is fail-closed in two sequential steps:** ~9.2 ms for the dual-bucket `K_S` tombstone (`RKX1`) followed by ~10.2 ms for the 3× keeper `Drop` WAL tombstone (19.34 ms p50 combined on local NVMe).
+
+---
+
+## Fault-Injection Chaos Campaign (`tests/chaos_log.rs`)
+
+**Date:** 2026-12-04  
+**Command:** `CARGO_INCREMENTAL=0 LOGKEEPER_CHAOS_SEEDS=15000 cargo test --release --locked --test chaos_log -- --nocapture`  
+**Machine:** Apple M6 (12 cores, 24 GiB RAM), macOS `Darwin 27.0.0` (arm64), `rustc 1.99.0` (`--release`)
+
+Drives real `Log` clients against real `Segments` keeper state machines (`MemoryKeepers`, alternating 3-keeper and 6-keeper 3-zone clusters) through crashes, restarts with and without single-keeper WAL loss, asymmetric partitions, delays, negative/positive clock skews, paused/stale writers resuming after successor fencing, concurrent reseal/handover races, checkpointing, trim, drop, write-free witness queries, and two-keeper permanent declared loss.
+
+| Metric | Count (seeds `0..15000`) |
+| --- | ---: |
+| Seeds verified (0 violations) | 15,000 (16.53 s, 907.2 seeds/s) |
+| Acknowledged appends verified durable | 109,911 |
+| Linearizable fresh reads (`log_history::check` + direct) | 56,190 |
+| Winning seals / handovers | 49,949 |
+| Concurrent seal / handover races | 81,515 |
+| Stale / paused writer resume attempts | 57,129 |
+| Keeper crashes & WAL-preserving restarts | 29,823 |
+| Single-keeper WAL wipes (`restart_without_wal`) | 3,109 |
+| Asymmetric link partitions injected | 23,734 |
+| Verified `Checkpoint`s checked against keeper ciphertext WALs | 55,012 |
+| Dropped segments (`K_S` deleted + `Punctured` read verified) | 18,743 |
+| Write-free `witness` rounds (per-keeper monotonicity verified) | 42,988 |
+| Two-keeper declared losses (`RootBasis::Lost`) | 664 |
+
+### Violations found and fixed during the campaign
+
+1. **Seed 42 (`85bf1e57`):** `Log::trim` trimmed ahead of a lagging or offline keeper, allowing the two ahead keepers to reclaim `(m, through]` while the third keeper was at `accepted = m`; a subsequent single-keeper WAL loss left the lagging keeper unrepairable (`Trimmed`). Fixed by bounding `Log::trim` to `min(coverage.through, min_accepted)` across all three members.
+2. **Seed 0 (`a6a8e989`):** `Log::read` on a dropped segment whose successor was also dropped returned `Err(LogError::Fenced)` when `recorded_end` could not walk past the tombstoned successor. Fixed to check `segment_keys.get` for `SegmentKeyError::Punctured` before returning `LogError::Fenced`.
+3. **Seed 561 (`b4164b5f`):** `Log::drop_segment` returned `Err(LogError::NotFenced)` **after** permanently deleting `K_S` when a lagging minority keeper had missed the earlier quorum fence while offline. Fixed to treat lagging-keeper `NotFenced` on `Drop` as hygiene (fencing + dropping that minority keeper and returning `Ok(())` once `admit_drop` and `K_S` deletion succeeded), and hardened `Log::drop_orphans` to fail closed on incomplete predecessor walks.
+
+---
+
+## Fuzz Campaign (`fuzz/fuzz_targets/segment_request.rs`)
+
+**Date:** 2026-12-04  
+**Command:** `ASAN_OPTIONS=symbolize=0 fuzz/target/aarch64-apple-darwin/release/segment_request fuzz/corpus/segment_request -print_funcs=0 -max_total_time=600 -print_final_stats=1`  
+**Toolchain:** `nightly-2026-06-28-aarch64-apple-darwin` (ASan + `sancov`, 45 seeded inputs)
+
+- **Runs:** 2,861,954 in 601 s (4,761 exec/s avg)
+- **Coverage:** `cov: 1959`, `ft: 6233`, 2,823 new corpus units (reduced corpus: 703 inputs / 562 KB), peak RSS 475 MB
+- **Findings:** 0 crashes, 0 timeouts, 0 ASan errors
