@@ -34,6 +34,14 @@ class LedgerTests(unittest.TestCase):
         self.assertIn("Failing test:", rows[-1].text)
         self.assertEqual(rows[-1].section, "Regressions")
 
+    def test_rtdb_subject_with_inline_code(self):
+        row, = read_ledger(
+            "## Per commit\n- `tidy(bindings): the JVM tests alias the native namespace as `native`` "
+            "(eg-s6/b2): not run; run the JVM binding tests.", "rtdb",
+        )
+        self.assertEqual(row.label, "tidy(bindings): the JVM tests alias the native namespace as `native`")
+        self.assertEqual(row.text, "not run; run the JVM binding tests.")
+
     def test_bijection_multiline_commit_metadata(self):
         rows = read_ledger(fixture("bijection"), "bijection")
         row = next(row for row in rows if "cargo test -p host --lib native::usage" in row.text)

@@ -109,7 +109,7 @@ def make_plan(repo: Path, since: str, head: str, layout: str | None) -> dict:
     no_check_owed = []
 
     def add(source_id: str, source: Source, cwd: str = "."):
-        commands, left = normalize(source.text, cwd)
+        commands, left = normalize(source.text, cwd, layout)
         sources[source_id] = asdict(source)
         if not commands and not left:
             no_check_owed.append(source_id)
@@ -120,6 +120,9 @@ def make_plan(repo: Path, since: str, head: str, layout: str | None) -> dict:
         for command in commands:
             if layout == "rtdb" and command.argv[0] == "cargo" and command.cwd == ".":
                 command = replace(command, cwd="rust")
+            if layout == "logkeeper" and command.argv[0] == "cargo" and command.cwd == ".":
+                if "logkeeper-fuzz" in command.argv:
+                    command = replace(command, cwd="fuzz")
             # Repeated e2e scenarios retain the largest number of owed runs.
             key = replace(command, repeat=1)
             step = steps.setdefault(key, Step(command))

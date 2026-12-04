@@ -6,7 +6,7 @@ import re
 import shlex
 
 PHASES = (
-    "lint and gates", "check", "clippy", "unit tests", "integration tests",
+    "preparation", "lint and gates", "check", "clippy", "unit tests", "integration tests",
     "chaos and fuzz", "proofs", "e2e",
 )
 
@@ -23,12 +23,14 @@ class Command:
         argv = self.argv
         joined = " ".join(argv).lower()
         if argv[0] == "cargo":
-            operation = argv[1]
+            operation = argv[2] if argv[1].startswith("+") else argv[1]
             if operation in {"check", "clippy"}:
                 return operation
             if operation in {"metadata", "deny", "tree"}:
                 return "lint and gates"
-            if operation == "fuzz" or operation == "test" and re.search(r"chaos|\bfuzz", joined):
+            if operation == "update":
+                return "preparation"
+            if operation == "fuzz" or operation in {"test", "run"} and re.search(r"chaos|\bfuzz", joined):
                 return "chaos and fuzz"
             if operation == "test":
                 if re.search(r"\be2e\b|--test scenarios\b", joined):
@@ -61,7 +63,7 @@ WORD = re.compile(r"[\w./:@+,=%-]+", re.ASCII)
 REQUIRED_ARG = re.compile(r"\$\{(LOGKEEPER_SOURCE|LEAN_BIN|PROOF_OUTPUT):\?\}(/[\w-]+)?")
 ENV_NAME = r"(?:RUST_MIN_STACK|RUST_BACKTRACE|RUST_LOG|BIJECTION_LOCAL_EXECUTION|VERUS_Z3_PATH|PYTHONDONTWRITEBYTECODE)"
 PACKAGE = re.compile(r"\b(?:logkeeper(?:-[\w-]+)?|rtdb-[\w-]+|keyhome)\b", re.ASCII)
-CARGO = r"cargo\s+(?:check|clippy|test|build|doc|fuzz|metadata|deny|tree|update)\b"
+CARGO = r"cargo\s+(?:\+[\w.-]+\s+)?(?:check|clippy|test|build|doc|fuzz|metadata|deny|tree|update|run)\b"
 RUNNER = r"(?:python3?(?=\s)|sh(?=\s)|bash(?=\s)|(?:/[\w./-]+/\.elan/bin/)?lake(?=\s)|lean(?=\s)|tlc(?=\s)|java(?=\s)|verus(?=\s)|just(?=\s)|crate-graph(?=\s)|terraform(?=\s)|dev/[\w./-]+\.sh)"
 PREFIX = re.compile(rf"(?<![\w./-])(?:{ENV_NAME}=[^\s]+\s+)*(?:{CARGO}|{RUNNER}|cd\s+)")
 # Bare commands end at prose punctuation. Quoted code still goes through shlex and validation.
@@ -69,9 +71,11 @@ BARE_END = re.compile(r"\s*&&\s*|;|[()]|,(?=\s|$)|\.(?=\s|$)|\s+and\s+(?=(?:carg
 INLINE = re.compile(r"`([^`]+)`")
 OPS = re.compile(r"\b(check|clippy|test)\b", re.IGNORECASE)
 NO_DEBT = re.compile(
-    r"^(?:none\b|nothing\b|docs only\b|documentation only\b|no (?:rust )?packages\b|"
-    r"no rust changed\b|no code\b|no source changes?\b|"
-    r"check, clippy(?: and|,) test: (?:none|no packages)\b)", re.IGNORECASE,
+    r"(?:none|nothing(?: else)? to (?:build|compile|run)|(?:docs|documentation)(?: and (?:the )?"
+    r"(?:spec|concepts table|proof task))? only|numbering only|no (?:rust )?packages(?: to check, clippy or test)?|"
+    r"no (?:rust changed|code|source changes?)|no cargo check or test filters apply to this inventory-only edit|"
+    r"(?:cargo check/test filters|check, clippy(?: and|,) test): (?:none|no packages))"
+    r"(?:\s*\([^()]*(?:\([^()]*\)[^()]*)*\))?[.!]?", re.IGNORECASE,
 )
 STATUS = re.compile(
     r"\s*\(?(?:built:\s*no|not built|not compiled|nothing (?:was compiled|to compile|to run)|"
@@ -83,6 +87,9 @@ STATUS = re.compile(
 def cargo(argv: list[str]) -> tuple[str, ...] | None:
     if len(argv) < 2:
         return None
+    if re.fullmatch(r"\+[\w.-]+", argv[1]):
+        normalized = cargo([argv[0], *argv[2:]])
+        return (argv[0], argv[1], *normalized[1:]) if normalized else None
     verb = argv[1]
     if verb == "fuzz":
         if len(argv) >= 3 and argv[2] in {"run", "build", "list", "coverage"}:
@@ -112,7 +119,7 @@ def cargo(argv: list[str]) -> tuple[str, ...] | None:
             filters.append(token)
         else:
             return None
-    if verb not in {"check", "clippy", "build", "doc", "metadata", "test", "tree", "update"}:
+    if verb not in {"check", "clippy", "build", "doc", "metadata", "test", "tree", "update", "run"}:
         return None
     result = ["cargo", verb, *sorted(switches)]
     for key, values in sorted(options.items()):
@@ -157,7 +164,8 @@ def command(text: str, cwd: str) -> Command | None:
                 return None
         else:
             script = next((arg for arg in args if not arg.startswith("-")), "")
-            known_directory = script.startswith(("verification/", "tools/", "dev/")) or cwd.startswith("verification/")
+            known_directory = script.startswith(("verification/", "tools/", "dev/", "rust/release/", "rust/conformance/"))
+            known_directory = known_directory or cwd.startswith("verification/")
             known_script = script.endswith(".py") or script == "tools/crate-graph/crate-graph"
             if not (safe_directory(script) and known_directory and known_script):
                 return None
@@ -192,7 +200,7 @@ def command(text: str, cwd: str) -> Command | None:
 
 
 def code_command(text: str, cwd: str) -> Command | None:
-    if re.match(r"(?:verification|tools|dev)/[\w./-]+\.py(?:\s|$)", text):
+    if re.match(r"(?:verification|tools|dev)/[\w./-]+\.py\s+-", text):
         text = f"python3 {text}"
     return command(text, cwd)
 
@@ -258,28 +266,27 @@ def explicit(text: str, cwd: str) -> tuple[list[Command], str]:
 def cargo_shorthand(text: str, cwd: str) -> tuple[list[Command], str]:
     """Expand package-based check/clippy/test lists used by Logkeeper's split lanes."""
     clean = text.replace("`", "").strip()
-    if not clean or not (
-        PACKAGE.match(clean) or OPS.match(clean) or clean.startswith("cargo ")
-    ):
+    if not clean or not (PACKAGE.match(clean) or OPS.match(clean)):
         return [], text
     commands = []
     packages = []
     # Semicolons inside parentheses belong to their feature/target annotation.
     remaining = []
-    for clause in re.split(r";\s*(?![^()]*\))", clean):
+    for original in re.split(r";\s*(?![^()]*\))", text):
+        clause = original.replace("`", "")
         operation_text = re.sub(r"\b(?:for|including) (?:check and clippy|check, clippy and test)\b", "", clause)
         operations = list(dict.fromkeys(match.lower() for match in OPS.findall(operation_text)))
         names = list(dict.fromkeys(PACKAGE.findall(clause)))
         if names:
             packages = names
-        if not operations or not packages:
-            remaining.append(clause)
+        if not operations or not packages or re.search(CARGO, clause):
+            remaining.append(original)
             continue
         for operation in operations:
             args = ["cargo", operation]
             for package in packages:
                 args += ["-p", package]
-            if re.search(r"all[- ]features", clause):
+            if re.search(r"all[- ](?:targets and )?features", clause):
                 args += ["--all-features"]
             if re.search(r"all[- ]targets", clause) and (
                 operation != "test" or not re.search(r"for check and clippy", clause)
@@ -290,6 +297,8 @@ def cargo_shorthand(text: str, cwd: str) -> tuple[list[Command], str]:
                 variants = [("--features", "tls"), ("--no-default-features",)]
             for flags in variants:
                 commands.append(cargo_step([*args, *flags], cwd))
+            if operation == "test" and "including deploy_config" in clause:
+                commands.append(cargo_step([*args, "--test", "deploy_config"], cwd))
     return commands, "; ".join(remaining)
 
 
@@ -305,26 +314,66 @@ WITH_FILTERS = re.compile(
     rf"`(cargo test [^`]+)`\s+(?:filtered to|with) ({FILTER_LIST})(?:\s+separately)?"
 )
 WITH_TARGETS = re.compile(
-    r"`(cargo test [^`]+ --test [\w-]+)`((?:,\s*|\s+and\s+)`--test [\w-]+`"
-    r"(?:(?:,\s*(?:and\s+)?|\s+and\s+)`--test [\w-]+`)*)"
+    r"`(cargo test [^`]+?)( --(?:lib|test [\w-]+))`(?: with)?"
+    r"((?:(?:,\s*(?:and\s+)?|\s+(?:and\s+)?)`--test [\w-]+(?: [\w:]+)?`)+)"
+    r"(?: separately)?"
 )
+ONLY_TARGETS = re.compile(r"`(cargo test [^`]+)` with ((?:`--test [\w-]+`(?:,\s*(?:and\s+)?|\s+and\s+)?)+) separately")
 WITH_FEATURES = re.compile(
     r"`(cargo check [^`]+)`(?:, the same with| with and without) `(--features [^`]+)`"
 )
 WITH_REPEAT = re.compile(r"`(cargo test [^`]+)`\s+\(?[x×](\d+)\)?")
+BARE_FILTERS = re.compile(
+    rf"`(cargo test [^`]+)`\s+(?:,\s*)?(?:and the |filters |the )?"
+    rf"({FILTER_LIST})(?:\s+filter(?:s)?|\s+separately)(?!\w)"
+)
+PLAIN_TARGETS = re.compile(r"`(cargo test [^`]+ --test [\w-]+)`\s+filters ({})".format(FILTER_LIST))
+ADJACENT_FILTERS = re.compile(
+    rf"`(cargo test [^`]+)`((?:(?:,\s*(?:and\s+)?|\s+and\s+)(?:the )?{FILTER})+)(?:\s+filters?)?"
+    r"(?=[.;,]|$)"
+)
+PACKAGE_FLAGS = re.compile(
+    r"`(cargo check(?: --locked)?) -p [^`]+`((?:(?:,\s*|\s+and\s+)`-p [^`]+`)+)"
+)
 
 
 def expand_rtdb(text: str) -> str:
     """Expand modifiers beside the Cargo invocation they refer to."""
+    text = PLAIN_TARGETS.sub(lambda m: f"`{m[1]}` with {m[2]}", text)
     text = WITH_FILTERS.sub(
-        lambda m: "; ".join(f"`{m[1]} {name}`" for name in INLINE.findall(m[2])), text,
+        lambda m: test_filters(m[1], INLINE.findall(m[2]), keep_original=False), text,
     )
     text = WITH_TARGETS.sub(
-        lambda m: "; ".join([f"`{m[1]}`", *(
-            f"`{m[1].rsplit(' --test ', 1)[0]} {target}`" for target in INLINE.findall(m[2])
+        lambda m: "; ".join([f"`{m[1]}{m[2]}`", *(
+            f"`{m[1]} {target}`" for target in INLINE.findall(m[3])
         )]), text,
     )
+    text = ONLY_TARGETS.sub(lambda m: "; ".join(f"`{m[1]} {target}`" for target in INLINE.findall(m[2])), text)
+    text = BARE_FILTERS.sub(lambda m: test_filters(m[1], INLINE.findall(m[2]), keep_original=True), text)
+    text = ADJACENT_FILTERS.sub(lambda m: test_filters(m[1], INLINE.findall(m[2]), keep_original=True), text)
+    text = PACKAGE_FLAGS.sub(lambda m: "; ".join([
+        m[0][:m.start(2) - m.start()], *(f"`{m[1]} {flags}`" for flags in INLINE.findall(m[2])),
+    ]), text)
     return WITH_FEATURES.sub(lambda m: f"`{m[1]}`; `{m[1]} {m[2]}`", text)
+
+
+def test_filters(invocation: str, filters: list[str], *, keep_original: bool) -> str:
+    """Use the preceding Cargo scope, replacing its filter for each named case."""
+    args = shlex.split(invocation)
+    base = args[:2]
+    harness = []
+    iterator = iter(args[2:])
+    for arg in iterator:
+        if arg == "--":
+            harness = [arg, *iterator]
+            break
+        if arg.startswith("-"):
+            base.append(arg)
+            if ALIASES.get(arg, arg) in VALUES:
+                base.append(next(iterator, ""))
+    variants = [f"`{invocation}`"] if keep_original else []
+    variants.extend(f"`{shlex.join([*base, name, *harness])}`" for name in filters)
+    return "; ".join(variants)
 
 
 def package_list(text: str, cwd: str) -> tuple[list[Command], str]:
@@ -343,19 +392,127 @@ def package_list(text: str, cwd: str) -> tuple[list[Command], str]:
     return [cargo_step([*step.argv, *args], cwd) for step in steps], match[2][names.end():].strip(" ,.;")
 
 
-def normalize(text: str, cwd: str = ".") -> tuple[list[Command], str]:
+PROOF_LOOP = re.compile(
+    r"(`?)for proof in ([\w ]+); do (BIJECTION_LOCAL_EXECUTION=owner-authorized PYTHONDONTWRITEBYTECODE=1 "
+    r'python3 )"verification/lean/\$proof\.py" --lean "\$\{LEAN_BIN:\?\}" '
+    r'--output "\$\{PROOF_OUTPUT:\?\}/\$proof" \|\| exit; done\1'
+)
+LEAN_PASS = (
+    Command(("lake", "build"), "verification/lean"),
+    Command(("python3", "audit_axioms.py"), "verification/lean"),
+    Command(("python3", "audit_axioms.py", "--selftest"), "verification/lean"),
+    Command(("python3", "Logkeeper/Streams/run_ideal_controls.py"), "verification/lean"),
+)
+BIJECTION_SCRIPTS = {
+    "check_ownership.py": "verification/inventory/check_ownership.py",
+    "evidence_fresh.py": "verification/gate/evidence_fresh.py",
+    "stalerefs.py": "verification/gate/stalerefs.py",
+    "test_rule_contract.py": "tools/stack/build/cargo/test_rule_contract.py",
+    "test_config.py": "tools/stack/build/cargo/test_config.py",
+}
+RTDB_PYTHON_TESTS = {
+    "test_matrix_plan.py": "rust/release",
+    "test_verify_matrix.py": "rust/release",
+    "test_build.py": "rust/release",
+    "test_run_clients.py": "rust/conformance",
+}
+RTDB_SCENARIOS = {
+    "the across-roll e2e scenario": "a_session_reads_on_across_a_roll_on_its_node",
+    "the erasure scenario with its fork child": "an_erased_entity_reads_absent_at_every_cut_in_the_issuer_and_a_fork_child",
+    "Joint M4 e2e": "",
+    "the e2e scenarios": "",
+    "run the scenarios": "",
+}
+RTDB_NATIVE_FILTERS = re.compile(rf"the node native ({FILTER_LIST}) filters")
+
+
+def expand_ledger(text: str, layout: str) -> str:
+    """Expand repo-specific references only when the ledger gives their scope."""
+    if layout == "logkeeper":
+        text = text.replace("Lean `Step.endCold`", "`cd verification/lean && lake build Logkeeper.Ideal.Term`")
+        text = text.replace("the reference conformance run (`the_reference_log_conforms`) and `logkeeper`'s tests over `MemoryLog`",
+                            "`cargo test -p logkeeper-testkit --all-features the_reference_log_conforms`; "
+                            "`cargo test -p logkeeper --all-features --test log`")
+        text = text.replace(
+            "test logkeeper-law (`segment::tests`), `tests/log` (`orphan_gc`, `drop_and_keys`), "
+            "`tests/chaos_log.rs` with and without `key-home`",
+            "`cargo test -p logkeeper-law segment::tests`; `cargo test -p logkeeper --test log orphan_gc`; "
+            "`cargo test -p logkeeper --test log drop_and_keys`; `cargo test -p logkeeper --features stream --test chaos_log`; "
+            "`cargo test -p logkeeper --features key-home --test chaos_log`",
+        )
+        text = text.replace(
+            "test the same packages (`--all-features`), `tests/chaos_log.rs` with and without `key-home`",
+            "test the same packages (`--all-features`); `cargo test -p logkeeper --features stream --test chaos_log`; "
+            "`cargo test -p logkeeper --features key-home --test chaos_log`",
+        )
+        text = re.sub(
+            r"(?:the )?Verus(?: proof)?(?: area)? (?:`?(?:log_rules|SCALE-S[1-8]-[\w-]+)`?|(?=\(Codex lane, PROOF-TASKS))"
+            r"(?:, `SCALE-S[1-8]-[\w-]+`)*",
+            "`python3 verification/verus/run.py log_rules` ", text,
+        )
+        text = text.replace("and the other `tools/crate-graph` tests",
+                            "; `python3 -I -m unittest discover -s tools/crate-graph/tests -t tools/crate-graph`")
+        text = re.sub(r"fuzz seeds build \(`fuzz/`\)", "`cargo fuzz build`", text)
+        text = re.sub(
+            r"(`cargo test -p logkeeper --test scale`) \(gating; with `--features stream` for the member-lookup test\)",
+            r"\1; `cargo test -p logkeeper --features stream --test scale`", text,
+        )
+    if layout == "bijection":
+        for script, path in BIJECTION_SCRIPTS.items():
+            text = re.sub(rf"`{re.escape(script)}( --[\w-]+)?`", lambda m: f"`python3 {path}{m[1] or ''}`", text)
+        text = re.sub(r"stack build/cargo policy tests \(([^)]+)\)", r"\1", text)
+        text = text.replace("`verification/verus/check_bindings.py`", "`python3 verification/verus/check_bindings.py`")
+    if layout == "rtdb":
+        text = PROOF_LOOP.sub(lambda m: "; ".join(
+            f'{m[3]}verification/lean/{proof}.py --lean "${{LEAN_BIN:?}}" --output "${{PROOF_OUTPUT:?}}/{proof}"'
+            for proof in m[2].split()
+        ), text)
+        text = re.sub(r"\b(?:full `verification/run.py` sweep|`verification/run.py`'s rust-system-time-replay case)",
+                      lambda m: "`python3 verification/run.py" + (" --native-replay`" if "replay case" in m[0] else "`"), text)
+        text = text.replace("the change-feed and view-cache shell gates",
+                            "`python3 verification/rtdb/shell_gate.py change-feed view-cache`")
+        text = RTDB_NATIVE_FILTERS.sub(lambda m: "; ".join(
+            f"`cargo test --locked -p rtdb-node --features testing --test native {name}`" for name in INLINE.findall(m[1])
+        ), text)
+        for wording, name in RTDB_SCENARIOS.items():
+            suffix = f" {name}" if name else ""
+            count = r"(?= ×\d+)" if wording != "the erasure scenario with its fork child" else ""
+            text = re.sub(re.escape(wording) + count, f"`cargo test --locked -p rtdb-e2e --test scenarios{suffix}`", text)
+        text = re.sub(r"the e2e scenario filters (?=`cargo test)", "", text)
+        text = re.sub(
+            r"`(cargo check .+?)` \((rtdb-[\w-]+) with `(--features [\w,-]+)`\)",
+            lambda m: f"`{m[1]} {m[3].replace('--features ', f'--features {m[2]}/')}`", text,
+        )
+        text = re.sub(
+            rf"`(cargo check (?:--locked )?)(-p [^`]+)`, the same for ({FILTER_LIST}) with `(--features [^`]+)`",
+            lambda m: (f"`{m[1]}{m[2]}`; `{m[1]}"
+                       f"{' '.join('-p ' + name for name in INLINE.findall(m[3]))}"
+                       f"{' --tests' if '--tests' in m[2] else ''} {m[4]}`"), text,
+        )
+        text = re.sub(
+            r"`cargo check (--locked )?-p rtdb-db -p rtdb-multi -p rtdb-e2e --tests` \(and the `LostEnd` doctest\)",
+            r"`cargo check \1-p rtdb-db -p rtdb-multi -p rtdb-e2e --tests`; `cargo test \1-p rtdb-db --doc LostEnd`", text,
+        )
+        for script, directory in RTDB_PYTHON_TESTS.items():
+            text = text.replace(f"`{script}`", f"`python3 {directory}/{script}`")
+        text = re.sub(r"the Python release matrix, build and packaged provenance unit tests in ", "", text)
+        text = re.sub(r"`cargo update --offline -p logkeeper-contract`(?= after seeding)", "an offline Cargo update", text)
+    return text
+
+
+def normalize(text: str, cwd: str = ".", layout: str = "") -> tuple[list[Command], str]:
     """Return executable steps plus unresolved prose for review."""
     if re.match(r"^`[^`]+` ran on the change\b|^ran `[^`]+`.*nothing else to run", text, re.IGNORECASE):
         return [], ""
+    if layout == "logkeeper" and text.strip() == "the Lean final pass below":
+        return list(LEAN_PASS), ""
+    text = expand_ledger(text, layout)
     status_text = re.sub(r"(?:;\s*)?\bbuilt:\s*no\s*$", "", text, flags=re.IGNORECASE)
-    if re.search(r"\bcargo (?:check|clippy|test)\s+-", status_text):
-        commands, remaining = package_list(status_text, cwd)
-        if commands:
-            return commands, remaining
-    else:
-        shorthand, remaining = cargo_shorthand(status_text, cwd)
-        if shorthand:
-            return shorthand, remaining
+    commands, remaining = package_list(status_text, cwd)
+    if not commands:
+        commands, remaining = cargo_shorthand(status_text, cwd)
+    if commands:
+        status_text = remaining
     shorthand = re.fullmatch(r"\s*Verus(?: areas?)?\s+`?([\w-]+)`?\s*[.;]?", text, re.IGNORECASE)
     if shorthand and shorthand[1] not in {"proof", "proofs"}:
         return [Command(("python3", "verification/verus/run.py", shorthand[1]), cwd)], ""
@@ -364,7 +521,8 @@ def normalize(text: str, cwd: str = ".") -> tuple[list[Command], str]:
         cfg = shorthand[1]
         return [Command(("tlc", "-config", cfg, str(PurePosixPath(cfg).with_suffix(".tla"))), cwd)], ""
     expanded = expand_rtdb(status_text)
-    commands, remaining = explicit(expanded, cwd)
+    extracted, remaining = explicit(expanded, cwd)
+    commands.extend(extracted)
     for match in WITH_REPEAT.finditer(expanded):
         step = command(match[1], cwd)
         if step in commands and step.phase == "e2e" and int(match[2]) > 1:
@@ -378,9 +536,9 @@ def normalize(text: str, cwd: str = ".") -> tuple[list[Command], str]:
         )
     else:
         remaining = STATUS.sub("", status_text)
-        if NO_DEBT.match(remaining) and not PREFIX.search(remaining):
+        if NO_DEBT.fullmatch(remaining.strip(" \t;,.")):
             remaining = ""
     remaining = re.sub(r"\s+", " ", remaining).strip(" \t:;,.()")
-    if commands and remaining in {"and", "then", "then run"}:
+    if commands and re.fullmatch(r"(?:[\s,;.:()]+|\b(?:and|then|run|check|deferred)\b)*", remaining, re.IGNORECASE):
         remaining = ""
     return commands, remaining

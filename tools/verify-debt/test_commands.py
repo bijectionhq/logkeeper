@@ -115,3 +115,69 @@ class CommandTests(unittest.TestCase):
         )
         self.assertEqual(rest, "")
         self.assertEqual(steps[0].env, ("VERUS_Z3_PATH=/Users/sachaichbiah/.local/verus/z3",))
+
+    def test_logkeeper_maps_proof_references_and_retains_test_filters(self):
+        cases = {
+            "the Lean final pass below": ("python3", "audit_axioms.py", "--selftest"),
+            "Lean `Step.endCold` (PROOF-TASKS `API1-c9-lean-endcold`)": ("lake", "build", "Logkeeper.Ideal.Term"),
+            "none (docs only); the proof tasks owe Verus `log_rules`": ("python3", "verification/verus/run.py", "log_rules"),
+            "Verus `SCALE-S3-witness-reuse`, `SCALE-S3-witness-sampling`": ("python3", "verification/verus/run.py", "log_rules"),
+            "`cargo test -p logkeeper --test scale` (gating; with `--features stream` for the member-lookup test)": (
+                "cargo", "test", "--features", "stream", "-p", "logkeeper", "--test", "scale",
+            ),
+            "`cargo +nightly fuzz run hint_v6 -- -runs=1000`": (
+                "cargo", "+nightly", "fuzz", "run", "hint_v6", "--", "-runs=1000",
+            ),
+        }
+        for wording, argv in cases.items():
+            with self.subTest(wording=wording):
+                steps, _ = normalize(wording, layout="logkeeper")
+                self.assertIn(argv, [step.argv for step in steps])
+
+    def test_rtdb_expands_adjacent_scope_and_filter_lists(self):
+        cases = (
+            ("`cargo test --locked -p rtdb-format --test xtdb_refusal`, `--test source_classification`",
+             ["xtdb_refusal", "source_classification"]),
+            ("`cargo test --locked -p rtdb-index fold_meta` and `catalog::pages`", ["fold_meta", "catalog::pages"]),
+            ("`cargo test --locked -p rtdb-base` with `--test allocation_scope`, `--test memory` separately",
+             ["allocation_scope", "memory"]),
+            ("`cargo test --locked -p rtdb-e2e --test scenarios` filters `a_parks_drop_verifies`, `segment` and `erased_entity`",
+             ["a_parks_drop_verifies", "segment", "erased_entity"]),
+        )
+        for wording, filters in cases:
+            with self.subTest(wording=wording):
+                steps, rest = normalize(wording, layout="rtdb")
+                self.assertEqual([step.argv[-1] for step in steps], filters)
+                self.assertEqual(rest, "")
+
+    def test_rtdb_named_e2e_and_proof_loop(self):
+        steps, rest = normalize("the across-roll e2e scenario ×5", layout="rtdb")
+        self.assertEqual(rest, "")
+        self.assertEqual(steps[0].argv[-1], "a_session_reads_on_across_a_roll_on_its_node")
+        self.assertEqual(steps[0].repeat, 5)
+        steps, rest = normalize(
+            'for proof in ordinary_store_selection ordinary_store_bound_supply; do '
+            'BIJECTION_LOCAL_EXECUTION=owner-authorized PYTHONDONTWRITEBYTECODE=1 '
+            'python3 "verification/lean/$proof.py" --lean "${LEAN_BIN:?}" '
+            '--output "${PROOF_OUTPUT:?}/$proof" || exit; done', layout="rtdb",
+        )
+        self.assertEqual(rest, "")
+        self.assertEqual([step.argv[-1] for step in steps], [
+            "${PROOF_OUTPUT:?}/ordinary_store_selection", "${PROOF_OUTPUT:?}/ordinary_store_bound_supply",
+        ])
+
+    def test_bijection_named_lints_and_stale_evidence_inventory(self):
+        steps, _ = normalize(
+            "stack build/cargo policy tests (`test_rule_contract.py`, `test_config.py`); "
+            "`check_ownership.py --check`; `verification/verus/check_bindings.py`; "
+            "`stalerefs.py --check`; `just stack lint llm-wiki`", layout="bijection",
+        )
+        self.assertEqual([step.argv[1] for step in steps], [
+            "tools/stack/build/cargo/test_rule_contract.py", "tools/stack/build/cargo/test_config.py",
+            "verification/inventory/check_ownership.py", "verification/verus/check_bindings.py",
+            "verification/gate/stalerefs.py", "stack",
+        ])
+        steps, rest = normalize("Re-pin at the final pass. Run `evidence_fresh.py --stale-only` for the list.",
+                                layout="bijection")
+        self.assertEqual(steps[0].argv[-2:], ("verification/gate/evidence_fresh.py", "--stale-only"))
+        self.assertIn("Re-pin", rest)
