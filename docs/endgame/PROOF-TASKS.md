@@ -661,7 +661,7 @@ mutation-controls: Ignore the pool-independent identity check or a filter when m
 
 ## SPLIT-source A settled split refuses source operations before sending
 
-status: written 8c07836dbaf078fb4aff9765284d35b1bb06cd40
+status: written f6ca19973f4de368d1c0b4c984b532d7f3b8b0b1
 files: src/log/{mod,heads/seal,writer_host,maintenance}.rs; testkit/src/reference/{heads,writer,maintenance,world}.rs
 obligation: A source call invoked after a committed split observes the irreversible split or
   refuses before sending if the authority read fails. Appends, fences and seals that observe
