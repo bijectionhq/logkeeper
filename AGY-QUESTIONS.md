@@ -1,5 +1,9 @@
 # Questions raised during IDEAL §0 hard cutover
 
+> **Historical record (2026-12-04).** These notes cite the hard-cutover tree.
+> See the [current contract](docs/endgame/CONTRACT.md) and
+> [API-v1 migration](docs/endgame/API-v1.md) for the public interface.
+
 ## 1. Constant-size `SegmentHeader` inside `CheckpointEvidence` to avoid unbounded genesis nesting
 
 - **Location:** `IDEAL.md:45-62`, `contract/src/next/log/mod.rs` (`Checkpoint`, `CheckpointEvidence`, `SegmentGenesis`)

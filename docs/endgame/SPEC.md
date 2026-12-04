@@ -457,11 +457,11 @@ disk by content SHA-256 fingerprint (`identity_reload_ms`, default 1000 ms):
 | `HeadRecord` tag | `"logkeeper/head/v14\0"` (TERM-v1: `End.cause`) | `<= v13` |
 | `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `<= v12` |
 | `kwire` frame version | `VERSION = 2` | `!= 2` |
-| Segment wire / WAL version | `wire::VERSION = 0xF1` (exact match) | every other value (`0xF2..=0xFF` were used before) |
-| Keeper WAL magic | `b"LKSEGW15"` | `<= LKSEGW14` |
+| Segment wire / WAL version | `logkeeper_proto::wire::VERSION = 0xEF` (exact match) | every other value |
+| Keeper WAL magic | `b"LKSEGW17"` | `LKSEGW16` and older |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
-| Conformance history export | `log_history::VERSION = 16` (next kinds `hot`, `park`, `reroot`, `moved`, `lost`, `terminal`; failures as `WriteError`) | `<= 15` |
+| Conformance history export | `logkeeper_testkit::conformance::VERSION = 16` (next kinds `hot`, `park`, `reroot`, `moved`, `lost`, `terminal`; failures as `WriteError`) | `<= 15` |
 
 **Vocabulary (§0.3 item 3 & §12):** `log`, `writer`, `database id`, `segment`,
 `Publish`, `witness`, and custody-group names replace all banned legacy terms.

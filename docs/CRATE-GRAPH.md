@@ -457,7 +457,7 @@ A split that buys none of these is not made. Nine production crates and one dev-
 | Crate | One job | Depends on |
 |---|---|---|
 | `logkeeper-law` | Pure safety rules (genesis_step, installs, cas outcome, committed_verdict, certificate_admits, drop_covers, roll_due, masking_bound, witness median, fence quorum) | nothing: no async, no I/O; Verus proves the shipped crate |
-| `logkeeper-contract` | Vocabulary: head, segment, checkpoint, basis {Empty, Checkpoint, Fork, Reroot, Lost}, sign(SignKind), identity {Caller, Scope, KeeperId}, keys (sealed format, K_S paths), api (LogApi), error | law; no tokio, no I/O |
+| `logkeeper-contract` | Vocabulary: head, segment, checkpoint, basis {Empty, Checkpoint, Fork, Reroot, Lost}, sign(SignKind), identity {Caller, Scope, KeeperId}, keys (sealed format, K_S paths), api and role traits, error | law; no tokio, no I/O |
 | `logkeeper-proto` | Wire: SegRequest/SegReply/SegRefusal/SegState/Event, kwire frame and codec, versioning | contract; fuzzed, no tokio |
 | `logkeeper-net` | TLS, certificate (NodeIdentity), connections, Transport trait | proto |
 | `keyhome` | K_S, pool KEK, lineage, custody, KMS/bucket adapters behind features | contract |
@@ -489,7 +489,7 @@ flowchart TB
         LAW["<b>logkeeper-law</b><br/>genesis_step · installs · cas_outcome<br/>committed_verdict · certificate_admits<br/>drop_covers · roll_due · masking_bound<br/>witness_median · fence quorum"]
     end
     subgraph VOCAB["Vocabulary: changes rarely, no tokio, no I/O"]
-        CONTRACT["<b>logkeeper-contract</b><br/>head · segment · checkpoint<br/>basis {Empty, Checkpoint, Fork, Reroot, Lost}<br/>sign(SignKind) · identity {Caller, Scope, KeeperId}<br/>keys (sealed format, K_S paths) · api (LogApi) · error"]
+        CONTRACT["<b>logkeeper-contract</b><br/>head · segment · checkpoint<br/>basis {Empty, Checkpoint, Fork, Reroot, Lost}<br/>sign(SignKind) · identity {Caller, Scope, KeeperId}<br/>keys (sealed format, K_S paths) · api and role traits · error"]
     end
     subgraph PLUMB["Shared plumbing"]
         PROTO["<b>logkeeper-proto</b><br/>SegRequest · SegReply · SegRefusal<br/>SegState · Event · kwire frame/codec<br/>versioning · <i>fuzzed, no tokio</i>"]
@@ -586,7 +586,7 @@ but it never gates. The IDs are those of `crate-graph/rules/endgame.json`.
 | R4 | **`history`'s closure is exactly {contract, law}** | `R4` | when law exists (wave 2) |
 | R5 | **No production closure contains `testkit`**: it is a dev-dependency everywhere | `R5`: no member depends on it except as a dev-dependency. `R5b` (gates since wave 5; reported only before): the `fixtures-out-of-production` module rule has no violating edge. keyhome's `MemoryKms`, `MemoryKeyBucket`, `FileKms` and `FileKeyBucket` are production code (RTDB's standalone mode), so edges into keyhome are exempt (`except_to`, with its reason) | when testkit exists (wave 1) |
 | R6 | **One owner per concept.** Identity types are defined only in contract, wire types only in proto, certificate types only in net | `R6a`: `Caller`, `Scope`, `KeeperId`, `IdentityId`, `NodeId` and `KeyDigest` are defined in contract and nowhere else, and the module rules `one-keeper-id` and `caller-not-in-history` hold. `R6b`: `SegRequest`, `SegReply`, `SegRefusal`, `SegState` and `Event` likewise in proto. `R6c`: `NodeIdentity`, `Named` and `CallerError` likewise in net | `R6a` now; `R6b` and `R6c` when proto and net exist (wave 3) |
-| R7 | **Narrow surfaces.** Each crate has a deliberate root facade, and no `stream::` or `next::` namespace remains | `R7a`: no library module path holds a `stream` or `next` segment. `R7b`: every `pub` item that something outside its crate names is exported at the crate root, or by a namespace the rule declares with its reason (`namespaces`: proto's `wire` and `kwire`, the test kit's `conformance` and `fuzzing`) | wave 5 |
+| R7 | **Narrow surfaces.** Each crate has a deliberate root facade, and the old stream and next namespaces are gone | `R7a`: no library module path holds a `stream` or `next` segment. `R7b`: every `pub` item that something outside its crate names is exported at the crate root, or by a namespace the rule declares with its reason (`namespaces`: proto's `wire` and `kwire`, the test kit's `conformance` and `fuzzing`) | wave 5 |
 | R8 | **Shape.** Depth ≤ 4, zero module cycles, and no `pub` item that nothing outside its crate names | `R8a`: the longest dependency chain between production crates has at most 4 edges (see below). `R8b`: no module cycle over production use edges. `R8c` (a measured count with a target of 0, reported, never gates): `pub` items nothing outside their crate names, over the production crates, less those the rule declares API with a reason (`api`: named by RTDB, or deliberate) | `R8a` now; `R8b` and `R8c` at wave 5 |
 
 **R8a's limit is the design's own longest chain.** The target diagram's longest chains are
@@ -600,7 +600,7 @@ logkeeper → net → proto → contract → law, and the scorecard prints it.
 
 ### 10.5 Module → crate migration map
 
-| From (today) | To |
+| Before the crate split | Wave destinations |
 |---|---|
 | `contract/src/rules.rs`, `src/stream/log/rules.rs` | `logkeeper-law` |
 | `contract/src/next/log/mod.rs` | `logkeeper-contract`, split into head, segment, checkpoint, basis, sign, identity, keys and api |
@@ -710,6 +710,9 @@ Wave 5 narrowed the surfaces; nothing moved between crates:
 4. Fill in the wave's row in §10.6, the RTDB rows in §10.9, and the scorecard in §10.8.
 
 ### 10.8 Status
+
+This section records the wave 5 snapshot. See the [implementation map](endgame/IMPLEMENTATION.md)
+for the current source layout.
 
 Measured with `tools/crate-graph/run.sh --enforce endgame` after wave 5 at `1863d6e8` (exit 0): 10 of 10 target
 crates exist and all 15 rules pass (R8c is report-only); none is pending. The vendored tool
@@ -850,9 +853,10 @@ R8c  pass (report)    no pub item unnamed outside its crate
 
 ### 10.9 RTDB migration
 
-RTDB's `origin/main` pins `logkeeper` at `8b0f5fa7`, before wave 1, and migrates once, now that wave 5 has
-landed. This is the final layout: no old path is kept as a re-export. Every path below is from `8b0f5fa7` and
-goes to its final place at `1863d6e8` or later; item names never changed, so every migration is a path swap.
+The source paths below come from RTDB's pre-wave-1 pin `8b0f5fa7`. The destinations
+use the crate facades established by wave 5 (`1863d6e8`), with the later
+[API-v1 changes](endgame/API-v1.md#1-what-changes-in-one-page) noted for the log roles
+and outcomes. For the private module layout, see the [implementation map](endgame/IMPLEMENTATION.md).
 The tables were generated, not written by hand: the module graph of `8b0f5fa7` (`tools/crate-graph/run.sh -r
 8b0f5fa7`) lists every public item at its defining module, and each is looked up among the final crate roots
 and the four declared namespaces (§10.8).
@@ -905,7 +909,8 @@ and the four declared namespaces (§10.8).
 | `logkeeper_contract::conformance::log` | `LogHarness`, `run` | `logkeeper_testkit::conformance::{..}` |
 | `logkeeper_contract::conformance::log_history` | `Call`, `Op`, `Outcome`, `Recorder`, `VERSION`, `check` | `logkeeper_testkit::conformance::{..}` |
 | `logkeeper_contract::next` | `Caller`, `ForkBasis`, `IdentityId`, `KeyDigest`, `MAX_SCOPE_NAME`, `NodeId`, `Record`, `Scope` | `logkeeper_contract::{..}` |
-| `logkeeper_contract::next::log` | `Answer`, `Appended`, `BATCH_SEAL_BYTES`, `BatchSeal`, `Checkpoint`, `CheckpointError`, `CheckpointEvidence`, `DbId`, `DbRef`, `Digest32`, `DurablePoint`, `EMPTY_CHAIN`, `Feed`, `FenceCertificate`, `FetchedRoot`, `Fresh`, `Head`, `HeadRecord`, `HeadVersion`, `KeeperId`, `LOG_FORMAT`, `LogApi`, `LogError`, `LogResult`, `LossEvidence`, `MAX_WITNESS_STEP`, `MEMBERS`, `Member`, `Next`, `NoRoots`, `Page`, `Predecessor`, `QUORUM`, `Query`, `RootBasis`, `RootFetch`, `SegmentGenesis`, `SegmentHeader`, `SegmentId`, `SegmentRef`, `Signature`, `SignedFenced`, `SignedWitness`, `TimeWitness`, `Versioned`, `Witnessed`, `admit_drop`, `chain_base`, `chain_fold`, `chain_fold_leaves`, `chain_link`, `chain_step`, `check_drop`, `drop_admitted`, `feed_via`, `fork_chain`, `leaf_digest`, `root_digest` | `logkeeper_contract::{..}` |
+| `logkeeper_contract::next::log` | `Answer`, `Appended`, `BATCH_SEAL_BYTES`, `BatchSeal`, `Checkpoint`, `CheckpointError`, `CheckpointEvidence`, `DbId`, `DbRef`, `Digest32`, `DurablePoint`, `EMPTY_CHAIN`, `Feed`, `FenceCertificate`, `FetchedRoot`, `Fresh`, `Head`, `HeadRecord`, `HeadVersion`, `KeeperId`, `LOG_FORMAT`, `LossEvidence`, `MAX_WITNESS_STEP`, `MEMBERS`, `Member`, `Next`, `NoRoots`, `Page`, `Predecessor`, `QUORUM`, `Query`, `RootBasis`, `RootFetch`, `SegmentGenesis`, `SegmentHeader`, `SegmentId`, `SegmentRef`, `Signature`, `SignedFenced`, `SignedWitness`, `TimeWitness`, `Versioned`, `Witnessed`, `admit_drop`, `chain_base`, `chain_fold`, `chain_fold_leaves`, `chain_link`, `chain_step`, `check_drop`, `drop_admitted`, `feed_via`, `fork_chain`, `leaf_digest`, `root_digest` | `logkeeper_contract::{..}` |
+| `logkeeper_contract::next::log` | `LogApi`, `LogError`, `LogResult` | [`logkeeper_contract` role traits and read/write results](endgame/API-v1.md#1-what-changes-in-one-page) |
 | `logkeeper_contract::next::log::identity` | `ED25519`, `IdentitySignature`, `IdentitySigner`, `IdentityVerifier`, `signed_message` | `logkeeper_contract::{..}` |
 | `logkeeper_contract::next::log::identity` | `TestIdentities`, `TestIdentity` | `logkeeper_testkit::{..}` |
 | `logkeeper_contract::segment_keys` | `D_SEG`, `Key32`, `L_KEY`, `MASKING_LEN`, `MAX_SEGMENT_RECORDS`, `PAYLOAD_TAG`, `SegmentKey`, `SegmentKeyError`, `SegmentKeys`, `ciphertext_leaf`, `kek_path`, `open_record_payload`, `payload_aad`, `roll_due`, `seal_record_payload`, `seal_record_payload_with_nonce`, `sealed_masking`, `segment_key_path` | `logkeeper_contract::{..}` |
@@ -949,7 +954,9 @@ and the four declared namespaces (§10.8).
 | `logkeeper_contract::conformance::log` | `a_declared_loss_needs_evidence`, `a_feed_walks_down_to_the_history`, `a_pool_move_and_fork_use_one_checkpoint`, `a_witness_is_write_free_signed_and_nonce_bound`, `a_writer_checkpoints_a_cut_in_its_sealed_predecessor`, `cold_reroots_move_strictly_forward_and_collapse`, `concurrent_seals_one_wins`, `create_is_create_only`, `drop_segment_requires_verified_covering_checkpoint`, `end_is_terminal`, `fence_is_seen_by_query`, `fresh_genesis_and_reseal_through_the_api`, `handover_checkpoints_verify_before_fencing`, `head_versions_rise_by_one_per_cas`, `masking_survives_parking`, `non_writer_fence_waits_for_silence`, `outsiders_are_refused`, `park_requires_through_equal_end`, `predecessors_are_walkable`, `seal_from_a_stale_version_conflicts`, `wake_append_query_read` | not public: run every scenario with `logkeeper_testkit::conformance::run` |
 | `logkeeper_contract::next::log` | `has_quorum_loss`, `put_db` | crate-private; use `LossEvidence`'s methods |
 
-What RTDB names today (a grep of `rtdb/rust` at `origin/main`, 2026-12-04), as a check of the tables above:
+#### Historical RTDB import snapshot
+
+What RTDB named before migration (a grep of `rtdb/rust` at `origin/main`, 2026-12-04):
 `logkeeper_contract::next::log::{HeadRecord, Head, D_SEG, DbId, ..}` and `as contract` (`e2e`, `rtdb-logkeeper`),
 `logkeeper_contract::segment_keys::SegmentKey` (`e2e`), `logkeeper_contract::next::Scope` (`e2e`),
 `logkeeper_contract::next::log::identity::TestIdentities` (`rtdb-logkeeper` tests),
