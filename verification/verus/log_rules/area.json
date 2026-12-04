@@ -14,7 +14,7 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 161,
+  "min_verified_functions": 164,
   "controls": {
     "resign-equivocates": {
       "mutate": [
@@ -92,7 +92,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 160
+      "min_verified_functions": 163
     },
     "held-past-accepted": {
       "mutate": [

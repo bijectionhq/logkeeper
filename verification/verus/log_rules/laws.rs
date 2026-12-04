@@ -1700,7 +1700,7 @@ struct CheckedSealValues {
     held_previous: Option<u64>,
     tip: u64,
     held_tip: Option<u64>,
-    /// The held same-end seal, if any, compared by `BatchSeal::equivocates`.
+    /// The held same-end seal, if any, compared by `Live::reseal_conflict`.
     held_seal_conflicts: Option<bool>,
 }
 
@@ -1714,10 +1714,8 @@ open spec fn held_digest_differs(held: Option<u64>, signed: u64) -> bool {
     (held is Some) && held != Some(signed)
 }
 
-open spec fn compares_same_end_seal(path: KeeperSealPath, values: CheckedSealValues) -> bool {
-    path == KeeperSealPath::Beacon || (path == KeeperSealPath::DuplicateAppend
-        && values.held_previous == Some(values.previous)
-        && values.held_tip == Some(values.tip))
+open spec fn compares_same_end_seal(path: KeeperSealPath) -> bool {
+    path == KeeperSealPath::Beacon || path == KeeperSealPath::DuplicateAppend
 }
 
 /// Models the comparison branches reached after the caller's validation and
@@ -1735,12 +1733,12 @@ fn held_equivocation_refusal<State>(
     ensures
         (out is Some) <==> (reached_checks
             && (held_digest_differs(values.held_previous, values.previous)
-                || (compares_same_end_seal(path, values) && values.held_seal_conflicts == Some(true))
+                || (compares_same_end_seal(path) && values.held_seal_conflicts == Some(true))
                 || (path == KeeperSealPath::Beacon && held_digest_differs(values.held_tip, values.tip)))),
         match out {
             Some((compared, after, events)) => after == before && events == 0 && match compared {
                 ComparedSealValue::Previous => held_digest_differs(values.held_previous, values.previous),
-                ComparedSealValue::SameEndSeal => compares_same_end_seal(path, values)
+                ComparedSealValue::SameEndSeal => compares_same_end_seal(path)
                     && values.held_seal_conflicts == Some(true),
                 ComparedSealValue::Tip => path == KeeperSealPath::Beacon
                     && held_digest_differs(values.held_tip, values.tip),
@@ -1751,6 +1749,15 @@ fn held_equivocation_refusal<State>(
     if !reached_checks {
         return None;
     }
+    let same_end_seal = match path {
+        KeeperSealPath::Beacon | KeeperSealPath::DuplicateAppend => true,
+        _ => false,
+    };
+    if same_end_seal {
+        if let Some(true) = values.held_seal_conflicts {
+            return Some((ComparedSealValue::SameEndSeal, before, 0));
+        }
+    }
     let (held_previous, previous_matches) = match values.held_previous {
         Some(held) => (true, held == values.previous),
         None => (false, false),
@@ -1758,23 +1765,6 @@ fn held_equivocation_refusal<State>(
     let previous = previous_admission(held_previous, previous_matches);
     if let PreviousAdmission::Equivocation = previous {
         return Some((ComparedSealValue::Previous, before, 0));
-    }
-    let tip_matches = match values.held_tip {
-        Some(held) => held == values.tip,
-        None => false,
-    };
-    let same_end_seal = match path {
-        KeeperSealPath::Beacon => true,
-        KeeperSealPath::DuplicateAppend => match previous {
-            PreviousAdmission::Admit => tip_matches,
-            _ => false,
-        },
-        _ => false,
-    };
-    if same_end_seal {
-        if let Some(true) = values.held_seal_conflicts {
-            return Some((ComparedSealValue::SameEndSeal, before, 0));
-        }
     }
     if let KeeperSealPath::Beacon = path {
         if let Some(held) = values.held_tip {
@@ -1976,6 +1966,66 @@ fn modeled_seals_equivocate(a: ModeledSeal, b: ModeledSeal) -> (conflict: bool)
         a.span, b.span, a.previous == b.previous, a.chain == b.chain,
         b.previous == a.chain, a.previous == b.chain,
     )
+}
+
+/// At a shared seal end, the keeper's refusal and the two-seal evidence
+/// predicate make the same decision. Commit is outside both comparisons.
+fn reseal_refusal_is_evidence(held: ModeledSeal, sent: ModeledSeal) -> (admission: ResealAdmission)
+    requires
+        held.span.last == sent.span.last,
+    ensures
+        (admission == ResealAdmission::Equivocation) == seals_conflict(held, sent),
+        (admission == ResealAdmission::Admit) == !seals_conflict(held, sent),
+{
+    let admission = reseal_admission(
+        held.span.previous_last, sent.span.previous_last,
+        held.previous == sent.previous, held.chain == sent.chain,
+    );
+    let evidence = modeled_seals_equivocate(held, sent);
+    assert((admission == ResealAdmission::Equivocation) == evidence);
+    admission
+}
+
+/// This gate runs after signature verification in Beacon and duplicate
+/// Append. On success the caller can continue to its other checks and note
+/// the seal. On refusal it returns the original seal and no event, and
+/// preserves the record, seal and commit state at entry to the gate.
+fn held_reseal_step<State>(held: ModeledSeal, sent: ModeledSeal, before: State)
+    -> (out: Result<State, (ModeledSeal, State, usize)>)
+    requires
+        held.span.last == sent.span.last,
+    ensures
+        match out {
+            Ok(after) => !seals_conflict(held, sent) && after == before,
+            Err((evidence, after, events)) =>
+                evidence == held && seals_conflict(evidence, sent) && after == before && events == 0,
+        },
+{
+    match reseal_refusal_is_evidence(held, sent) {
+        ResealAdmission::Admit => Ok(before),
+        ResealAdmission::Equivocation => Err((held, before, 0)),
+    }
+}
+
+/// RTDB P29: base -> A@1 -> B@2 cannot be re-signed as base -> B@2
+/// after the keeper holds the original seal ending at 2.
+fn base_to_b_reseal_is_refused(base: u64, a: u64, b: u64)
+    requires
+        base != a,
+{
+    let held = ModeledSeal {
+        span: SealSpan { previous_last: 1, last: 2 },
+        previous: a, chain: b, commit: 1,
+    };
+    let sent = ModeledSeal {
+        span: SealSpan { previous_last: 0, last: 2 },
+        previous: base, chain: b, commit: 2,
+    };
+    let out = held_reseal_step(held, sent, ());
+    assert(out is Err);
+    let sent_with_same_start = ModeledSeal { span: held.span, ..sent };
+    let out = held_reseal_step(held, sent_with_same_start, ());
+    assert(out is Err);
 }
 
 open spec fn seal_is_from_batch(
