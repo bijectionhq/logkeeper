@@ -42,10 +42,10 @@ const MAX_FRAME: u32 = 256 << 20;
 /// The segment WAL format magic, bumped with every `wire::VERSION` (its
 /// events start with that byte; `LKSEGW17` goes with `0xEF`). Older magics
 /// are refused.
-pub const MAGIC: &[u8; 8] = b"LKSEGW17";
+pub(crate) const MAGIC: &[u8; 8] = b"LKSEGW17";
 
 /// The magic of the keeper's last-signed-witness-time file.
-pub const WITNESS_MAGIC: &[u8; 8] = b"LKWITN01";
+pub(crate) const WITNESS_MAGIC: &[u8; 8] = b"LKWITN01";
 
 /// A wall clock in µs since the Unix epoch.
 pub type WallClock = Arc<dyn Fn() -> i64 + Send + Sync>;

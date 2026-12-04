@@ -12,7 +12,8 @@
 //! Any panic is a finding. [`seeds`] are encoded valid calls, so a fuzzer
 //! (or [`mutate`]) starts from requests that reach deep paths.
 
-use logkeeper_keeper::{Caller, Segments};
+use logkeeper_contract::Caller;
+use logkeeper_keeper::Segments;
 use logkeeper_proto::{Event, SegRequest, SegState};
 use logkeeper::sign_seal;
 use logkeeper_proto::wire;

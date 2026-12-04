@@ -1,22 +1,18 @@
 //! History proofs for Logkeeper databases (`IDEAL.md` §0.2, `docs/endgame/CONTRACT.md`).
 //!
-//! A proof ([`proof::InclusionProof`]) shows a record is in a database's
-//! history. Proofs anchor on the newest [`Checkpoint`] reachable from the head
+//! A proof ([`InclusionProof`]) shows a record is in a database's
+//! history. Proofs anchor on the newest `logkeeper_contract::Checkpoint` reachable from the head
 //! (or on a hot segment for uncommitted-to-root hot records) and extend the
 //! chain. Inherited records descend only across fork boundaries, bounded by
 //! [`D_FORK`], and are proved directly through the parent checkpoint with
 //! `p <= cap`.
+//!
+//! It names the contract's vocabulary (`logkeeper_contract::{Checkpoint, KeeperId,
+//! Lsn, RootFetch, ..}`) and re-exports none of it: one owner per concept.
 
-pub mod kernel;
-pub mod proof;
-
-pub use logkeeper_contract::{SignKind, Signer, verify_signature};
-pub use logkeeper_contract::{KeyDigest, Lsn};
+mod proof;
 
 pub use proof::{
-    Anchor, D_FORK, FetchedRoot, InclusionProof, NoRoots, ProofError, RootFetch, Step, Verified,
-    record_digest,
+    Anchor, D_FORK, InclusionProof, MAX_PROOF_ITEMS, PROOF_TAG, ProofError, Step, Verified,
+    leaf_steps, record_digest,
 };
-
-/// A keeper's identity: the contract's. A wiped keeper always takes a new one.
-pub use logkeeper_contract::KeeperId;

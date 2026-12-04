@@ -48,7 +48,7 @@ use logkeeper_law as law;
 
 /// Who is calling, from the authenticated peer: its key, its node and the
 /// `{cell, pool}` its certificate names. The transport derives it.
-pub use logkeeper_contract::Caller;
+pub(crate) use logkeeper_contract::Caller;
 
 use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 
@@ -243,7 +243,7 @@ impl IdentityVerifier for NoIdentities {
 /// Whether a genesis's predecessor evidence holds (verified by keepers at
 /// genesis time without object-store access; root existence is verified by
 /// nodes and proof verifiers via `Checkpoint::verify`).
-pub fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn IdentityVerifier) -> bool {
+pub(crate) fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn IdentityVerifier) -> bool {
     match &genesis.predecessor {
         Predecessor::Empty => true,
         Predecessor::Checkpoint(cp) => {
@@ -296,13 +296,13 @@ pub fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn IdentityVerifi
 /// (beyond the monotonic time elapsed since that signature) before it refuses
 /// to sign a witness (`Unavailable`), and how far above the median a witness
 /// answer may be and still count: ten minutes.
-pub use logkeeper_contract::MAX_WITNESS_STEP;
+pub(crate) use logkeeper_contract::MAX_WITNESS_STEP;
 
 /// The default keeper expiry: six hours.
 pub const DEFAULT_EXPIRY_MS: u64 = 6 * 60 * 60 * 1000;
 
 /// The least expiry allowed, in multiples of `q`: expiry must be >> `q`.
-pub const MIN_EXPIRY_QUIETS: u64 = 60;
+pub(crate) const MIN_EXPIRY_QUIETS: u64 = 60;
 
 fn tombstone(accepted: Lsn, commit: Lsn, last_masking: Lsn) -> SegState {
     SegState {

@@ -8,15 +8,16 @@
 //! signatures) reaches it as the boolean or byte the caller computed. The
 //! crate has no dependencies, no async and no I/O (CRATE-GRAPH rule R3).
 //!
-//! - [`segment`]: the keeper's step and the writer (K1 to K7, Q, W1 to W3,
+//! - `segment`: the keeper's step and the writer (K1 to K7, Q, W1 to W3,
 //!   witness time);
-//! - [`acceptance`]: the contract's acceptance rules (checkpoint, fence
+//! - `acceptance`: the contract's acceptance rules (checkpoint, fence
 //!   certificate, drop, roll, masking binding, witness inliers).
 //!
-//! Both are re-exported here, so a caller names `logkeeper_law::installs`.
+//! Both modules are private and re-exported whole here, so a caller names
+//! `logkeeper_law::installs`: every rule is the crate's API.
 
-pub mod acceptance;
-pub mod segment;
+mod acceptance;
+mod segment;
 
 pub use acceptance::*;
 pub use segment::*;

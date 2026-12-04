@@ -19,7 +19,7 @@ use logkeeper_contract::{
     Predecessor, Record, RootBasis, RootFetch, Scope, SegmentRef, SignedFenced, Versioned,
     fork_chain, root_digest,
 };
-use logkeeper_testkit::conformance::log::{LogHarness, run};
+use logkeeper_testkit::conformance::{LogHarness, run};
 use logkeeper_testkit::{MemoryKeepers, MemorySegmentKeys};
 use parking_lot::Mutex;
 
@@ -1636,7 +1636,7 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
 #[cfg(feature = "stream")]
 #[tokio::test(start_paused = true)]
 async fn an_exported_history_replays_and_checks() {
-    use logkeeper_testkit::conformance::log_history::{Call, Recorder, VERSION, check};
+    use logkeeper_testkit::conformance::{Call, Recorder, VERSION, check};
 
     let world = World::new(Q);
     let db = world.db(44);

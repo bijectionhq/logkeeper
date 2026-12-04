@@ -25,7 +25,7 @@
 //! Invariants asserted on every seed:
 //! 1. Durability: no acknowledged append is lost unless a declared loss names it.
 //! 2. Linearizability: fresh reads are linearizable against acknowledged appends
-//!    (checked directly and via `log_history::check`).
+//!    (checked directly and via `conformance::check`).
 //! 3. Single writer: at most one writer per segment is ever acknowledged.
 //! 4. Checkpoint fidelity: every verified `Checkpoint` matches the exact sealed
 //!    ciphertext bytes held by keepers (`chain` and `last_masking`).
@@ -68,7 +68,7 @@ use logkeeper_contract::{
 use logkeeper_testkit::MemoryKeepers;
 #[cfg(not(feature = "key-home"))]
 use logkeeper_testkit::MemorySegmentKeys;
-use logkeeper_testkit::conformance::log_history::{self, Call, Op, Outcome};
+use logkeeper_testkit::conformance::{self, Call, Op, Outcome};
 use parking_lot::Mutex;
 
 const Q: Duration = Duration::from_millis(60);
@@ -2389,7 +2389,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
             }
         }
 
-        if let Err(violations) = log_history::check(&calls) {
+        if let Err(violations) = conformance::check(&calls) {
             panic!(
                 "seed {seed}: log_history linearizability violation:\n{}",
                 violations.join("\n")

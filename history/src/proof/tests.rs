@@ -12,7 +12,7 @@ use logkeeper_contract::{
 use logkeeper_testkit::TestIdentities;
 
 use super::*;
-use crate::Signer;
+use logkeeper_contract::{FetchedRoot, Signer};
 
 fn db() -> DbRef {
     DbRef {

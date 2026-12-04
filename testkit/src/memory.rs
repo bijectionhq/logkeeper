@@ -6,7 +6,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use logkeeper_keeper::{Caller, DEFAULT_EXPIRY_MS, Segments};
+use logkeeper_contract::Caller;
+use logkeeper_keeper::{DEFAULT_EXPIRY_MS, Segments};
 use logkeeper::{KeeperPort, PortError};
 use logkeeper_proto::{Event, SegReply, SegRequest, SegState};
 use logkeeper_contract::BoxFuture;

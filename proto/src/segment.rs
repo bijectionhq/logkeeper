@@ -1,7 +1,7 @@
 //! The segment-wire vocabulary (`IDEAL.md` §0): the requests a writer sends a
 //! keeper, the replies and refusals it gets back, a keeper's view of one
 //! segment, and the durable events a keeper persists. The keeper state machine
-//! (`logkeeper_keeper::core`) decides them; the codec ([`crate::wire`])
+//! (`logkeeper_keeper::Segments`) decides them; the codec ([`crate::wire`])
 //! encodes them; ports and adapters carry them. This module depends on the
 //! contract only.
 

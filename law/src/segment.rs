@@ -1,6 +1,6 @@
 //! The keeper's and the writer's rules as pure functions over scalars
 //! (`IDEAL.md` §0, SPEC §2.2, §5). The keeper's step
-//! (`logkeeper_keeper::core`) and the writer (`logkeeper::Log`)
+//! (`logkeeper_keeper::Segments`) and the writer (`logkeeper::Log`)
 //! decide through them, so each law names one function a Verus spec states
 //! pre- and postconditions over (`verification/verus/log_rules`). The
 //! contract's rules (checkpoint acceptance, drop, roll, masking binding)

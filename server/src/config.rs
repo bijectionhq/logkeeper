@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{hints, metrics};
 
-pub use logkeeper_keeper::SyncMode;
+use logkeeper_keeper::SyncMode;
 
 /// Connections one keeper serves at once.
 const CONNECTIONS: usize = 4096;
@@ -46,7 +46,7 @@ fn default_identity_reload_ms() -> u64 {
 /// A keeper's store as the connection's [`SegmentService`]: it decides each
 /// segment-wire request with the store, which persists it before the reply.
 #[derive(Clone)]
-pub struct KeeperService(pub Arc<SegmentStore>);
+pub(crate) struct KeeperService(pub(crate) Arc<SegmentStore>);
 
 impl SegmentService for KeeperService {
     fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {

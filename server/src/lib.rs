@@ -1,17 +1,22 @@
 //! The keeper binary's library (SPEC r4 §2): what the `logkeeper keeper`
 //! process wires together around a `logkeeper_keeper::SegmentStore`.
 //!
-//! - [`config`]: the keeper's [`Config`] (read from JSON, unknown fields
-//!   refused) and [`Config::serve`]: the segment store, the identity reload,
-//!   hint and metrics tasks, and the accept loop over `logkeeper-net`.
-//! - [`hints`]: the keeper's advertising round.
-//! - [`metrics`]: the Prometheus exporter.
+//! - the keeper's [`Config`] (read from JSON, unknown fields refused; its
+//!   [`HintConfig`], and its `sync_mode`, a `logkeeper_keeper::SyncMode`) and
+//!   [`Config::serve`]: the segment store, the identity reload, hint and
+//!   metrics tasks, and the accept loop over `logkeeper-net`, which reaches
+//!   the store through `logkeeper_net::SegmentService`;
+//! - `hints`: the keeper's advertising round;
+//! - `metrics`: the Prometheus exporter.
+//!
+//! The modules are private; this root is the API: the binary runs
+//! [`Config::serve`] and nothing else.
 //!
 //! Server side only: it never links `keyhome` or the `logkeeper` client
 //! (CRATE-GRAPH R1, R2).
 
-pub mod config;
-pub mod hints;
-pub mod metrics;
+mod config;
+mod hints;
+mod metrics;
 
-pub use config::{Config, HintConfig, KeeperService, SyncMode};
+pub use config::{Config, HintConfig};
