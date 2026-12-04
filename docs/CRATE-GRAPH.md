@@ -969,8 +969,8 @@ advertisement), any `HintStore` it implements and any `KeeperHint` it builds cha
 | `logkeeper` hint readers | `keeper_set(&[KeeperHint], now)` | adds `node_hints`, `read_bucket`, `bucket_rank`, `RankedHint`, `keeper_set_ranked`; `KeeperDirectory::refresh` reads through `node_hints` |
 | `logkeeper::KeeperSet` | `members` field, `choose` | `Candidate` (member, load, capacity, bucket rank), `KeeperSet::ranked`, `members()`, `choose_scored`; `KeeperSet::new` and `choose` keep their signatures |
 | `logkeeper::LogConfig` | | adds `node_buckets` (`NODE_BUCKETS` = 3) and `witness_reuse` (`WITNESS_REUSE` = 1 s) |
-| `logkeeper::NodeConfig` | | adds optional `node_buckets`, `hint_buckets`, `witness_reuse_ms`; `segment_keys.key_prefix` must be `keys/<domain>/db/` |
-| `logkeeper_server::HintConfig` | | adds `buckets` (default `HINT_BUCKETS`; must equal the nodes' `hint_buckets`) |
+| `logkeeper::NodeConfig` | | adds optional `node_buckets`, `hint_buckets` (removed in v1.1), `witness_reuse_ms`; `segment_keys.key_prefix` must be `keys/<domain>/db/` |
+| `logkeeper_server::HintConfig` | | adds `buckets` (default `HINT_BUCKETS`; must equal the nodes' `hint_buckets`; removed in v1.1) |
 | `logkeeper_contract::Clock` | `witness` | `witness` unchanged in meaning (always fresh, now `QUORUM + 1` zones); adds `bounded_time(scope)` with a default; new `WITNESS_REUSE`, `WITNESS_DRIFT_PPM` |
 | `Log` | | adds `node()`, `bounded_time(scope)` |
 | `logkeeper_testkit` | | adds `CountingPort`, `CountingHints`, `CountingRegisters`, `CountingSegmentKeys`, `Counts`, `request_kind` |
@@ -994,6 +994,32 @@ Per-database key paths and orphan collection ([SCALE-v1](endgame/SCALE-v1.md) S4
 
 `logkeeper::KeyHomeConfig.key_prefix` must now be `keys/<domain>/db/` (was `keys/<domain>/seg/`; a startup check
 only, naming no key path): RTDB's node configuration changes its `segment_keys.key_prefix` accordingly.
+
+#### SCALE-v1.1 delta (2026-12-04)
+
+Splitting buckets, draining keepers and no listings ([SCALE-v1](endgame/SCALE-v1.md) S6–S8; `637be42a`,
+`d84c4c4f`, `ca3660e5`, `6178a071`, `27e742cb`, built, unverified). RTDB's hint configuration, any `HintStore` it
+implements, any `KeeperHint`, `Candidate` or keeper `Config` it builds, and any exhaustive match on `SegRefusal`
+change:
+
+| Item | Before (S1–S3) | Now |
+|---|---|---|
+| Hint path | `hint/<cell>/<zone>/<bucket>/...`, `bucket = h(keeper) mod HINT_BUCKETS` | `hint/<cell>/<zone>/b<p>/<keeper:032x>` and `.../b<p>/_members`, `p` the bucket's bit prefix in a trie over `hint_hash(keeper)` (root `b`); nothing deployed, no migration |
+| `logkeeper_proto` hint items | `HINT_BUCKETS`, `hint_bucket`, `hint_key_in`, `hint_members_key_of`, `hint_members_key(cell, zone, u32)`, `BucketMembers::{bytes, decode}` | removed; adds `HintBucket`, `hint_hash`, `BucketSummary::{Leaf, Split}` (`logkeeper/hint-bucket/v1`), `bucket_step`, `BucketStep`, `leaf_write`, `LeafWrite`, `MAX_BUCKET_MEMBERS` (64), `HINT_HASH_BITS`, `MAX_BUCKET_READS`, `hint_object_key`, `BucketMembers::partition`; `hint_key(cell, bucket, hint)`, `hint_members_key(cell, zone, bucket)` and `hint_bucket_prefix(cell, zone, bucket)` take a `HintBucket`. `logkeeper-proto` now depends on `logkeeper-law` |
+| `KeeperHint` | tag `v5`, `state: HintState::{Serving, Draining}` mid-record | tag `v6`, `HintState::{Active, Draining}` (`Active` is the `Default`), the state an optional one-byte trailer after `capacity` (absent: `Active`) |
+| `SegRefusal` | 16 codes | adds `Draining` (wire code 17): definite, nothing created; the client maps it to `Refusal::Full` |
+| `logkeeper::HintStore` | `put`, `get`, `get_prefix`, `children`, `publish_in(cell, hint, buckets, now_ms)`, `publish` | `put`, `get`, `publish_at(cell, hint, now_ms)` (split-aware), `publish`; `get_prefix`, `children` and the `Objects` alias are removed (a refresh issues GETs only) |
+| `logkeeper` hint readers | `node_hints(store, cell, node, node_buckets, buckets, now)`, `read_bucket`, `bucket_rank` | `node_hints(store, cell, zones, node, node_buckets, &mut BucketDepths, now)`, `read_leaf`, `node_target`, `BucketDepths`; `read_bucket` and `bucket_rank` removed |
+| Member address lookup | a node resolved only its own leaves' keepers, so it could not reach a member of a segment another node placed (RTDB worked around it with one GET of that keeper's hint per zone) | `HintDiscovery::with_lookup(Arc<MemberLookup>)`, `HintDiscovery::set_zones`, `MemberLookup`, `resolve_member`: one GET of the hint object at the zone's cached depth, or a walk to its leaf (`law::member_lookup`, ≤ `law::MEMBER_LOOKUP_READS` GETs per zone), cached until the hint expires. RTDB's workaround is no longer needed |
+| `logkeeper::Candidate` | member, load, capacity, rank | adds `state: HintState`; `choose` skips `Draining` (`law::placeable`). A struct literal must name it |
+| `logkeeper::LogConfig` | `witness_reuse` set by `new` and read by the clock, but not declared | declares `witness_reuse` (default `WITNESS_REUSE`, set by `NodeConfig.witness_reuse_ms`); the crate did not compile before (found by RTDB's re-pin) |
+| `logkeeper::NodeConfig` | `hint_buckets` | `hint_buckets` removed; adds `zones` (the cell's zones, default the distinct zones of `keepers`, required with `keeper_hints`) and `zones()` |
+| `logkeeper_server::HintConfig` | `buckets` | removed |
+| `logkeeper_server::Config` | | adds `draining` (default false); `SIGUSR1` enters draining at run time |
+| `logkeeper_server::Advertiser` | `buckets`, `update_members` | `buckets` replaced by `depth: Arc<AtomicU32>` (start `Arc::default()`); `update_members` replaced by `find_leaf`, `update_leaf`; `publish_local(root, cell, hint, now_ms)` |
+| `logkeeper_keeper` | | `Segments::{set_draining, draining}`, `SegmentStore::{set_draining, draining}` |
+| `logkeeper_law` | | adds `bucket_prefix`, `split_side`, `child_prefix`, `split_child`, `leaf_splits`, `bucket_walk`, `BucketSeen`, `BucketWalk`, `HINT_HASH_BITS`, `MAX_BUCKET_READS`, `member_lookup`, `MEMBER_LOOKUP_READS`, `placeable`, `draining_refuses` |
+| `logkeeper_testkit` | `CountingHints` counts `get_prefix`, `children` | counts `get`, `put`, `publish`; adds `MemoryKeepers::drain` |
 
 #### Historical RTDB import snapshot
 

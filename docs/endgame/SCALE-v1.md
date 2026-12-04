@@ -1,6 +1,6 @@
 # SCALE-v1: constant per-operation cost in the size of the cell
 
-Status: approved by the owner 2026-12-04; S1–S5 built (unverified): written and landed, nothing compiled, run or
+Status: approved by the owner 2026-12-04; S1–S5 and v1.1's S6–S8 built (unverified): written and landed, nothing compiled, run or
 proved until the final pass (`VERIFY-DEBT.md`; `docs/endgame/TRACE.md` § SCALE-v1).
 
 ## Rule (normative)
@@ -120,6 +120,12 @@ per-operation count is equal (or within the stated bound) across sizes.
 
 ## SCALE-v1.1: bounded bucket size, draining keepers, no listings (owner-approved 2026-12-04)
 
+Built (unverified): `637be42a`, `d84c4c4f` (S6), `ca3660e5` (S7), `6178a071` (member address lookup), `27e742cb`
+(S8), `e18c0c15` (tests). A node caches one depth per hash point per zone (the leaves of one zone can sit at
+different depths, so a single per-zone depth would cost extra GETs whenever two targets differ); its zones come
+from `NodeConfig.zones` (S8 removes the zone listing). Proof tasks: PROOF-TASKS `SCALE-S6-split-membership`,
+`SCALE-S6-descent`, `SCALE-S7-choose-active`, `SCALE-S7-draining-definite`.
+
 v1 fixes the *number* of hint objects a node reads, but with a fixed `HINT_BUCKETS` each bucket summary grows with
 keepers / B, a drained-but-alive keeper can still be chosen, and an empty bucket costs a LIST. v1.1 removes all three.
 
@@ -157,6 +163,8 @@ keepers / B, a drained-but-alive keeper can still be chosen, and an empty bucket
 ### RTDB delta
 - Hint paths gain the `b<prefix>` bucket naming; `HINT_BUCKETS` / `NodeConfig.hint_buckets` / `HintConfig.buckets`
   are removed. `KeeperHint` gains `state`; `SegRefusal` gains `Draining`. `HintStore::children` is removed.
+  Itemized in [CRATE-GRAPH §10.9](../CRATE-GRAPH.md) "SCALE-v1.1 delta": also `HintStore::get_prefix`, the proto
+  bucket API (`HintBucket`, `BucketSummary`), `NodeConfig.zones`, `Candidate.state`, server `Config.draining`.
 - `LogConfig` now declares `witness_reuse` (default `WITNESS_REUSE`, set by `NodeConfig.witness_reuse_ms`): `LogConfig::new`
   and the clock read it but the struct lacked it, so the crate did not compile (found by RTDB's re-pin).
 - Member address lookup (found by RTDB's re-pin): a node resolved only the keepers of its own leaves, so it could not

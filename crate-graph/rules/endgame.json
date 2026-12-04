@@ -114,7 +114,7 @@
      {"items": ["Anchor", "D_FORK", "InclusionProof", "MAX_PROOF_ITEMS", "PROOF_TAG", "ProofError", "Step", "Verified", "leaf_steps"],
       "why": "deliberate: the offline verifier's API for auditors; inside the workspace only tests name record_digest"}],
     "logkeeper": [
-     {"items": ["HintStore", "MemoryHints", "Objects", "S3Hints", "S3Registers"],
+     {"items": ["HintStore", "MemoryHints", "S3Hints", "S3Registers"],
       "why": "deliberate: the hint-listing seam and the object-store backends a host wires a Log to (RTDB brings its own register store)"},
      {"items": ["NodeConfig", "KeyHomeConfig", "ConfiguredKeeper", "HintDiscovery", "KeeperDirectory"],
       "why": "deliberate: feature stream's node wiring from configuration, for a host that does not build its Log by hand"}],

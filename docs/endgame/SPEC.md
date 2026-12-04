@@ -237,14 +237,22 @@ anything beyond the writer and in-scope requests below.
 
 ### 2.3 Liveness Hints
 
-Keepers optionally publish `KeeperHint` (`"logkeeper/keeper-hint/v5\0"`, TTL
-default 30 s, republished every `TTL / 3`) under `hint/<cell>/<zone>/<bucket>/<keeper>`
-in the registers bucket, `bucket = h(keeper) mod HINT_BUCKETS`, and keep the bucket's
-summary `hint/<cell>/<zone>/<bucket>/_members` current by compare-and-set, best effort
-([SCALE-v1](SCALE-v1.md) S1; built, unverified). Hints are pure liveness metadata (never
-authority): a node reads a fixed number of buckets per zone and picks 3 keepers across
-3 distinct zones by rendezvous hash; stale hints (or a stale summary) fail genesis and
-retry.
+Keepers optionally publish `KeeperHint` (`"logkeeper/keeper-hint/v6\0"`, TTL
+default 30 s, republished every `TTL / 3`; state `Active` or `Draining`, an optional
+trailer defaulting to `Active`) in the registers bucket. A zone's buckets form a binary
+trie over `h(keeper)` bits (extendible hashing, [SCALE-v1](SCALE-v1.md) S6): a bucket is
+named by its bit prefix, `hint/<cell>/<zone>/b<p>/`, and its summary `.../_members`
+(`"logkeeper/hint-bucket/v1\0"`) is either a leaf of at most `MAX_BUCKET_MEMBERS` (64)
+hints or `Split{depth}`. A keeper keeps its leaf current by compare-and-set, best effort;
+one that would overfill its leaf writes both children, then sets the parent to `Split`;
+buckets never merge. Summaries are always written, an empty leaf too, and nothing is
+listed (S8). Hints are pure liveness metadata (never authority): a node walks to the
+leaves of `NODE_BUCKETS` hash points per zone from cached depths (one GET each in steady
+state) and picks 3 keepers across 3 distinct zones by rendezvous hash, never a
+`Draining` one; stale hints (or a stale summary) fail genesis and retry. A draining
+keeper refuses genesis `SegRefusal::Draining` (definite) and serves the segments it holds
+(S7). A node resolves a member of a segment another node placed by its hint object or a
+walk to its leaf, cached until the hint expires (built, unverified).
 
 ---
 

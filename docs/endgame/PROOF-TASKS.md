@@ -252,3 +252,82 @@ question: SCALE-v1 §S3 and this obligation require `Unreachable` whenever fewer
   example, all sampled keepers can refuse a foreign cell, leaving zero inliers. The existing
   foreign-cell regression expects `NotInScope` (tests/log/witness.rs:131–134). Should the contract
   preserve this refusal precedence or should the caller and regression change to `Unreachable`?
+
+## SCALE-S6-split-membership Splitting a leaf puts every member in exactly one child, the one its hash descends to
+status: todo
+files: law/src/scale.rs (`bucket_prefix`, `split_side`, `child_prefix`, `split_child`, `leaf_splits`, spec fns
+  `prefix_of`, `side_of`); proto/src/hint.rs (`BucketMembers::partition`, `leaf_write`, `HintBucket`);
+  verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/SCALE-v1.md S6
+obligation: Verify, as shipped, the written `ensures` of `bucket_prefix` (`out == prefix_of(hash, depth)` for
+  `depth <= 64`), `split_side` (`out == side_of(hash, depth)` for `depth < 64`), `child_prefix` (no overflow for
+  `prefix < 2^63`) and `leaf_splits` (`out == (members > max && depth < 64)`); then `split_child`'s: for every
+  `hash` and `depth < 64`, `split_child(hash, depth) == prefix_of(hash, depth + 1)` and its `>> 1` is
+  `prefix_of(hash, depth)` (bit-vector reasoning: `(hash >> (64 - d)) << 1 | ((hash >> (63 - d)) & 1) == hash >>
+  (63 - d)`, with `d == 0` separately). State and prove the membership law `split_partitions`: for any member
+  set `M` of a depth-`d` leaf (every hash with `prefix_of(h, d) == p`), the sets `{h in M | !side_of(h, d)}` and
+  `{h in M | side_of(h, d)}` are disjoint, their union is `M`, and each `h` lies in the child whose prefix is
+  `prefix_of(h, d + 1)`. Add the S6 functions to the `log_rules` area and raise `min_verified_functions`.
+maps-to: logkeeper_law::{bucket_prefix, split_side, child_prefix, split_child, leaf_splits}; callers
+  `BucketMembers::partition`, `leaf_write`, `HintBucket::{of, child, holds}` (proto/src/hint.rs),
+  `update_leaf` (server/src/hints.rs)
+mutation-controls: split-wrong-bit: file law/src/scale.rs, find `(hash >> ((63 - depth) as u64)) & 1 == 1` replace
+  `63` with `62`, expect `{file: law/src/scale.rs, function: split_child, category: postcondition not
+  satisfied}`; split-at-bound: find `members > max && depth < HINT_HASH_BITS` replace `>` with `>=`, expect
+  `{file: law/src/scale.rs, function: leaf_splits, category: postcondition not satisfied}`.
+
+## SCALE-S6-descent A bucket walk terminates within MAX_BUCKET_READS and finds the target's leaf
+status: todo
+files: law/src/scale.rs (`bucket_walk`, `BucketSeen`, `BucketWalk`, `MAX_BUCKET_READS`, `member_lookup`,
+  `MEMBER_LOOKUP_READS`, spec fn `walk_measure`); proto/src/hint.rs (`bucket_step`); src/hints.rs (`walk`,
+  `read_leaf`, `resolve_member`); server/src/hints.rs (`find_leaf`); verification/verus/log_rules/{proof.rs,
+  area.json}; docs/endgame/SCALE-v1.md S6
+obligation: (1) Verify, as shipped, `bucket_walk`'s `ensures`: a `Leaf` is `Found`; a `Split` at `depth < 64`
+  reads `depth + 1` descending, at 64 is `Empty`; a `Missing` while ascending at `depth > 0` reads `depth - 1`
+  ascending, else `Empty`; and every `Read { depth: d', descending: x }` has `d' <= 64` and `0 <=
+  walk_measure(d', x) < walk_measure(depth, descending)`. Conclude `walk_terminates`: from any start depth `<= 64`
+  and any sequence of answers, a walk makes at most `MAX_BUCKET_READS` (130) reads. (2) Prove `walk_finds_leaf`
+  over a model of a zone's trie (a set of nodes closed under parent, each `Leaf` or `Split{depth}` with both
+  children present, as written children-first): from any cached depth `c <= 64`, if the trie holds a leaf on
+  `target`'s path, the walk ends `Found` at that leaf (the bucket `prefix_of(target, d)` for the leaf's depth
+  `d`); if the zone has no root it ends `Empty` at the root. (3) `member_lookup`'s `ensures` (the direct depth is
+  `min(cached, 64)`, a walk follows iff the direct GET missed), so a lookup is at most `MEMBER_LOOKUP_READS` GETs
+  per zone.
+maps-to: logkeeper_law::{bucket_walk, member_lookup}; callers `bucket_step` (proto/src/hint.rs), `walk`,
+  `resolve_member` (src/hints.rs), `find_leaf` (server/src/hints.rs)
+mutation-controls: walk-reascends: file law/src/scale.rs, find `if descending || depth == 0 {` replace with `if depth
+  == 0 {`, expect `{file: law/src/scale.rs, function: bucket_walk, category: postcondition not satisfied}`;
+  walk-past-width: find `if depth < HINT_HASH_BITS {` replace `<` with `<=`, expect the same diagnostic.
+
+## SCALE-S7-choose-active Placement never returns a Draining keeper
+status: todo
+files: law/src/scale.rs (`placeable`); src/log/mod.rs (`KeeperSet::choose_scored`, `Candidate.state`);
+  src/hints.rs (`keeper_set_ranked`, `keeper_set`); verification/verus/log_rules/{proof.rs, area.json};
+  docs/endgame/SCALE-v1.md S7
+obligation: Verify, as shipped, `placeable`'s `ensures` (`out == (active && !excluded)`, `!active ==> !out`). Extend
+  the placement law of SCALE-S2-prefer-second (`choose_one_per_zone`, over a model of `choose_scored`) with
+  `choose_active`: every member of a `Some` result is a candidate whose state is `Active` and that is not in
+  `exclude`; a zone whose candidates are all `Draining` or excluded contributes no member.
+maps-to: logkeeper_law::placeable; caller `KeeperSet::choose_scored` (src/log/mod.rs)
+mutation-controls: choose-draining: file law/src/scale.rs, find `    active && !excluded\n}` replace with `
+  !excluded\n}`, expect `{file: law/src/scale.rs, function: placeable, category: postcondition not satisfied}`.
+
+## SCALE-S7-draining-definite A Draining genesis refusal is definite: the keeper records nothing
+status: todo
+files: law/src/scale.rs (`draining_refuses`); keeper/src/core/genesis.rs (`Segments::genesis`);
+  keeper/src/core/mod.rs (`Segments::{set_draining, draining}`); src/log/genesis.rs (`Log::prepare`);
+  src/log/mod.rs (`refusal_error`); verification/verus/log_rules/{proof.rs, area.json};
+  docs/endgame/SCALE-v1.md S7
+obligation: (1) Verify, as shipped, `draining_refuses`'s `ensures` (`out == (draining && !already_live)`). (2) Prove
+  over the keeper step model (`Segments::genesis`, as `law_tests.rs` models other steps) `draining_definite`: when
+  the keeper is draining and holds no slot for the genesis's segment, `genesis` returns
+  `Refused(SegRefusal::Draining)` with an empty event list, so its state is unchanged and no later read, fence or
+  append finds the segment there; a slot it already holds live still answers `Created` (idempotent retry). (3)
+  On the client, a `Draining` reply is definite: `Log::prepare` excludes the keeper and retries
+  (`refusal_error` maps it to `Refusal::Full`, never to an unknown outcome), so it never contributes to the
+  `QUORUM` of created members a head is installed on.
+maps-to: logkeeper_law::draining_refuses; callers `Segments::genesis` (keeper/src/core/genesis.rs), `Log::prepare`
+  (src/log/genesis.rs)
+mutation-controls: draining-not-refused: file law/src/scale.rs, find `    draining && !already_live\n}` replace with
+  `    false\n}`, expect `{file: law/src/scale.rs, function: draining_refuses, category: postcondition not
+  satisfied}`; caller control: keeper/src/core/tests.rs `a_draining_keeper_refuses_new_segments_and_serves_its_own`
+  fails if the refusal is removed from `Segments::genesis`.
