@@ -422,7 +422,7 @@ question: In a live keeper holding seals for `(0,1]` and `(1,3]`, Beacon can rec
   `held: None` unless the supplied pair demonstrates the disagreement?
 
 ## HEADS-lean-batch-payload Model the `SignKind::Batch` payload with `previous_last` and `previous`
-status: claimed: codex-logkeeper 2026-12-04T16:28:44+0100
+status: written 1393d792378b6e4c4229ee57c33deef9ef9a9896
 files: verification/lean/Logkeeper/Ideal/System.lean (`Evidence.committed`, the batch seal); contract/src/segment.rs
   (`BatchSeal::payload`, `BATCH_SEAL_BYTES`); contract/src/sign.rs (`SignKind::Batch` context
   `logkeeper/batch/v2\0`); docs/endgame/HEADS-v1.md H1, H7
