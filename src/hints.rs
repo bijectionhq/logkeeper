@@ -22,6 +22,10 @@
 //! Keepers still refuse a genesis without three distinct zones, by their own
 //! certificates.
 //!
+//! No listing (S8): keepers always write their summaries, an empty leaf
+//! too, and a missing summary reads as empty (or "ascend" during a walk).
+//! A node's zones come from its configuration.
+//!
 //! The record's format is `logkeeper-proto`'s (`KeeperHint`, `HintState`,
 //! `BucketSummary`); the keeper's publishing round is `logkeeper-server`'s.
 
@@ -35,34 +39,19 @@ use parking_lot::Mutex;
 use logkeeper_proto::{
     BucketMembers, BucketStep, BucketSummary, HINT_HASH_BITS, HintBucket, KeeperHint, LeafWrite,
     MAX_BUCKET_READS, bucket_step, hint_hash, hint_key, hint_members_key, hint_object_key,
-    hint_prefix, leaf_write,
+    leaf_write,
 };
 
 use crate::log::{Candidate, KeeperSet, rank_score};
 use crate::register::RegisterError;
 
-pub type Objects = Vec<(String, Vec<u8>)>;
-
 /// Where keepers publish hints and nodes read them.
 pub trait HintStore: Send + Sync {
     fn put<'a>(&'a self, key: String, bytes: Vec<u8>) -> BoxFuture<'a, Result<(), RegisterError>>;
 
-    /// One object's bytes (one GET), `None` if it does not exist.
+    /// One object's bytes (one GET), `None` if it does not exist. The
+    /// only read: hints are never listed (S8).
     fn get<'a>(&'a self, key: String) -> BoxFuture<'a, Result<Option<Vec<u8>>, RegisterError>>;
-
-    /// Every object under `prefix` (a LIST of that prefix and a GET of each
-    /// object). Not used to read hints.
-    fn get_prefix<'a>(
-        &'a self,
-        prefix: String,
-    ) -> BoxFuture<'a, Result<Objects, RegisterError>>;
-
-    /// The names of the immediate "directories" under `prefix` (a LIST with
-    /// delimiter `/`): a node lists `hint/<cell>/` for the cell's zones.
-    fn children<'a>(
-        &'a self,
-        prefix: String,
-    ) -> BoxFuture<'a, Result<Vec<String>, RegisterError>>;
 
     /// Joins `hint` to its leaf at `now_ms` (walking from the root, splitting
     /// a leaf it would overfill: children first, then the parent's `Split`,
@@ -230,44 +219,6 @@ impl HintStore for MemoryHints {
         Box::pin(async move { Ok(self.hints.lock().get(&key).cloned()) })
     }
 
-    fn get_prefix<'a>(
-        &'a self,
-        prefix: String,
-    ) -> BoxFuture<'a, Result<Objects, RegisterError>> {
-        Box::pin(async move {
-            Ok(self
-                .hints
-                .lock()
-                .range(prefix.clone()..)
-                .take_while(|(key, _)| key.starts_with(&prefix))
-                .map(|(key, bytes)| (key.clone(), bytes.clone()))
-                .collect())
-        })
-    }
-
-    fn children<'a>(
-        &'a self,
-        prefix: String,
-    ) -> BoxFuture<'a, Result<Vec<String>, RegisterError>> {
-        Box::pin(async move {
-            let mut names: Vec<String> = Vec::new();
-            for key in self
-                .hints
-                .lock()
-                .range(prefix.clone()..)
-                .map(|(key, _)| key)
-                .take_while(|key| key.starts_with(&prefix))
-            {
-                if let Some((name, _)) = key[prefix.len()..].split_once('/') {
-                    if names.last().map(String::as_str) != Some(name) {
-                        names.push(name.to_owned());
-                    }
-                }
-            }
-            Ok(names)
-        })
-    }
-
     fn publish_at<'a>(
         &'a self,
         cell: &'a str,
@@ -339,27 +290,29 @@ pub struct RankedHint {
     pub rank: u32,
 }
 
-/// S6: the live hints `node` reads in `cell`: per zone (one delimiter LIST
-/// of `hint/<cell>/`), the leaves of its `node_buckets` hash points
-/// ([`node_target`], [`read_leaf`]), each walked from its cached depth in
-/// `depths` and the depth found left there. Two points in one leaf read it
-/// twice but count it once. In steady state, `node_buckets` GETs per zone.
+/// S6, S8: the live hints `node` reads in `cell`: per zone of `zones` (the
+/// cell's zones, from configuration: nothing is listed), the leaves of its
+/// `node_buckets` hash points ([`node_target`], [`read_leaf`]), each walked
+/// from its cached depth in `depths` and the depth found left there. Two
+/// points in one leaf read it twice but count it once. GETs only: in steady
+/// state exactly `node_buckets` per zone.
 pub async fn node_hints(
     store: &dyn HintStore,
     cell: &str,
+    zones: &[String],
     node: NodeId,
     node_buckets: usize,
     depths: &mut BucketDepths,
     now_ms: u64,
 ) -> Result<Vec<RankedHint>, RegisterError> {
-    let zones = store.children(hint_prefix(cell)).await?;
     let mut out = Vec::new();
     for zone in zones {
-        let cached = depths.zone(&zone, node_buckets);
+        let zone = zone.as_str();
+        let cached = depths.zone(zone, node_buckets);
         let mut leaves: Vec<HintBucket> = Vec::new();
         for (i, depth) in cached.iter_mut().enumerate() {
-            let target = node_target(node, &zone, i);
-            let (leaf, members) = read_leaf(store, cell, &zone, target, *depth, now_ms).await?;
+            let target = node_target(node, zone, i);
+            let (leaf, members) = read_leaf(store, cell, zone, target, *depth, now_ms).await?;
             *depth = leaf.depth();
             if members.is_empty() || leaves.contains(&leaf) {
                 continue;
@@ -513,7 +466,7 @@ mod s3 {
     use aws_sdk_s3::primitives::ByteStream;
     use logkeeper_contract::BoxFuture;
 
-    use super::{HintStore, Objects};
+    use super::HintStore;
     use crate::register::RegisterError;
 
     #[derive(Clone, Debug)]
@@ -546,26 +499,6 @@ mod s3 {
     }
 
     impl S3Hints {
-        async fn keys(&self, prefix: &str) -> Result<Vec<String>, RegisterError> {
-            let mut keys = Vec::new();
-            let mut pages = self
-                .client
-                .list_objects_v2()
-                .bucket(&self.bucket)
-                .prefix(prefix)
-                .into_paginator()
-                .send();
-            while let Some(page) = pages.next().await {
-                let page = page.map_err(failed)?;
-                keys.extend(
-                    page.contents()
-                        .iter()
-                        .filter_map(|o| o.key().map(str::to_owned)),
-                );
-            }
-            Ok(keys)
-        }
-
         async fn object(&self, key: &str) -> Result<Option<Vec<u8>>, RegisterError> {
             let output = match self.client.get_object().bucket(&self.bucket).key(key).send().await {
                 Ok(output) => output,
@@ -605,56 +538,11 @@ mod s3 {
             })
         }
 
-        fn get_prefix<'a>(
-            &'a self,
-            prefix: String,
-        ) -> BoxFuture<'a, Result<Objects, RegisterError>> {
-            Box::pin(async move {
-                let mut keys = self.keys(&prefix).await?;
-                keys.sort();
-                let mut out = Vec::with_capacity(keys.len());
-                for key in keys {
-                    // An object deleted between LIST and GET is skipped.
-                    if let Some(bytes) = self.object(&key).await? {
-                        out.push((key, bytes));
-                    }
-                }
-                Ok(out)
-            })
-        }
-
         fn get<'a>(
             &'a self,
             key: String,
         ) -> BoxFuture<'a, Result<Option<Vec<u8>>, RegisterError>> {
             Box::pin(async move { self.object(&key).await })
-        }
-
-        fn children<'a>(
-            &'a self,
-            prefix: String,
-        ) -> BoxFuture<'a, Result<Vec<String>, RegisterError>> {
-            Box::pin(async move {
-                let mut names = Vec::new();
-                let mut pages = self
-                    .client
-                    .list_objects_v2()
-                    .bucket(&self.bucket)
-                    .prefix(&prefix)
-                    .delimiter("/")
-                    .into_paginator()
-                    .send();
-                while let Some(page) = pages.next().await {
-                    let page = page.map_err(failed)?;
-                    names.extend(page.common_prefixes().iter().filter_map(|common| {
-                        common
-                            .prefix()
-                            .and_then(|p| p.strip_prefix(prefix.as_str()))
-                            .map(|p| p.trim_end_matches('/').to_owned())
-                    }));
-                }
-                Ok(names)
-            })
         }
     }
 }
@@ -668,13 +556,11 @@ mod tests {
 
     use super::*;
 
-    /// Counts requests: GETs, prefix reads and zone listings.
+    /// Counts GETs (the only read a `HintStore` has, S8).
     #[derive(Default)]
     struct Counting {
         inner: MemoryHints,
         gets: AtomicUsize,
-        prefixes: AtomicUsize,
-        listings: AtomicUsize,
     }
 
     impl HintStore for Counting {
@@ -684,14 +570,6 @@ mod tests {
         fn get<'a>(&'a self, key: String) -> BoxFuture<'a, Result<Option<Vec<u8>>, RegisterError>> {
             self.gets.fetch_add(1, Ordering::Relaxed);
             self.inner.get(key)
-        }
-        fn get_prefix<'a>(&'a self, prefix: String) -> BoxFuture<'a, Result<Objects, RegisterError>> {
-            self.prefixes.fetch_add(1, Ordering::Relaxed);
-            self.inner.get_prefix(prefix)
-        }
-        fn children<'a>(&'a self, prefix: String) -> BoxFuture<'a, Result<Vec<String>, RegisterError>> {
-            self.listings.fetch_add(1, Ordering::Relaxed);
-            self.inner.children(prefix)
         }
         fn publish_at<'a>(
             &'a self,
@@ -704,13 +582,14 @@ mod tests {
     }
 
     impl Counting {
-        fn reset(&self) -> (usize, usize, usize) {
-            (
-                self.gets.swap(0, Ordering::Relaxed),
-                self.prefixes.swap(0, Ordering::Relaxed),
-                self.listings.swap(0, Ordering::Relaxed),
-            )
+        /// GETs since the last reset, as a one-tuple for `.0`.
+        fn reset(&self) -> (usize,) {
+            (self.gets.swap(0, Ordering::Relaxed),)
         }
+    }
+
+    fn zones(n: u128) -> Vec<String> {
+        (0..n).map(|z| format!("z{z}")).collect()
     }
 
     fn hint(k: u128, zones: u128) -> KeeperHint {
@@ -763,12 +642,11 @@ mod tests {
                 assert!(leaves.iter().all(|(_, n)| *n <= MAX_BUCKET_MEMBERS), "{keepers}: {leaves:?}");
             }
             let mut depths = BucketDepths::default();
-            let read = node_hints(&store, "c", NodeId(5), 3, &mut depths, 1).await.unwrap();
-            let (first, prefixes, listings) = store.reset();
-            assert_eq!((prefixes, listings), (0, 1));
+            let read = node_hints(&store, "c", &zones(3), NodeId(5), 3, &mut depths, 1).await.unwrap();
+            let (first,) = store.reset();
             assert!(first >= 3 * 3);
-            let again = node_hints(&store, "c", NodeId(5), 3, &mut depths, 1).await.unwrap();
-            let (gets, _, _) = store.reset();
+            let again = node_hints(&store, "c", &zones(3), NodeId(5), 3, &mut depths, 1).await.unwrap();
+            let (gets,) = store.reset();
             assert_eq!(gets, 3 * 3, "{keepers} keepers: one GET per target");
             assert_eq!(again, read);
             let mut per_zone: HashMap<String, BTreeSet<u32>> = HashMap::new();
@@ -808,14 +686,14 @@ mod tests {
     async fn a_split_between_refreshes_is_followed() {
         let store = cell(60, 1).await;
         let mut depths = BucketDepths::default();
-        let before = node_hints(&store, "c", NodeId(5), 1, &mut depths, 1).await.unwrap();
+        let before = node_hints(&store, "c", &zones(1), NodeId(5), 1, &mut depths, 1).await.unwrap();
         assert_eq!(before.len(), 60);
         assert_eq!(depths.zone("z0", 1)[0], 0);
         for k in 61..=80 {
             store.publish_at("c", &hint(k, 1), 0).await.unwrap();
         }
         store.reset();
-        let after = node_hints(&store, "c", NodeId(5), 1, &mut depths, 1).await.unwrap();
+        let after = node_hints(&store, "c", &zones(1), NodeId(5), 1, &mut depths, 1).await.unwrap();
         assert!(!after.is_empty() && after.len() <= MAX_BUCKET_MEMBERS);
         assert!(depths.zone("z0", 1)[0] >= 1);
         assert!(store.reset().0 >= 2, "the root's Split, then the child");
@@ -833,7 +711,6 @@ mod tests {
         assert_eq!(first.address, "h:1234");
         let cold = store.reset().0;
         assert!(cold <= 3 * law::MEMBER_LOOKUP_READS as usize, "{cold} GETs");
-        assert_eq!(store.reset().1, 0, "no listing");
         assert_eq!(lookup.hint(KeeperId(1_234), 1).await.unwrap(), Some(first));
         assert_eq!(store.reset().0, 0, "cached until the hint's TTL");
         // Steady state: from the depth of its leaf, where its last renew

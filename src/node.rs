@@ -175,6 +175,11 @@ pub struct NodeConfig {
     pub keepers: Vec<ConfiguredKeeper>,
     #[serde(default)]
     pub keeper_hints: bool,
+    /// The cell's zones, where the node reads keeper hints (SCALE-v1.1 S8:
+    /// nothing is listed, so the node is told its zones). Default: the
+    /// distinct zones of `keepers`. Required with `keeper_hints`.
+    #[serde(default)]
+    pub zones: Vec<String>,
     /// `b`: hash points targeted per zone, one leaf read each (default
     /// `NODE_BUCKETS` = 3, SCALE-v1 S1, v1.1 S6).
     #[serde(default)]
@@ -225,6 +230,27 @@ impl NodeConfig {
         }
         config.validate().map_err(invalid)?;
         Ok(config)
+    }
+
+    /// The cell's zones: `zones`, or else the distinct zones of `keepers`;
+    /// sorted, without duplicates.
+    pub fn zones(&self) -> Vec<String> {
+        let mut zones: Vec<String> = if self.zones.is_empty() {
+            self.keepers.iter().map(|keeper| keeper.zone.clone()).collect()
+        } else {
+            self.zones.clone()
+        };
+        zones.sort();
+        zones.dedup();
+        zones
+    }
+
+    fn hint_zones(&self) -> io::Result<Vec<String>> {
+        let zones = self.zones();
+        if zones.is_empty() {
+            return Err(invalid("keeper hints need the cell's zones (`zones`, or `keepers`)"));
+        }
+        Ok(zones)
     }
 
     pub fn bucket(&self) -> io::Result<&str> {
@@ -343,7 +369,9 @@ impl NodeConfig {
             )
         }));
         if let Some(hints) = &hints {
-            discovery = discovery.with_lookup(Arc::new(MemberLookup::new(hints.clone(), self.cell.clone())));
+            let lookup = MemberLookup::new(hints.clone(), self.cell.clone());
+            lookup.set_zones(self.hint_zones()?);
+            discovery = discovery.with_lookup(Arc::new(lookup));
         }
         let discovery = Arc::new(discovery);
         let transport = connect(identity, discovery.clone());
@@ -382,7 +410,7 @@ impl NodeConfig {
             hints,
             discovery,
             depths: Mutex::default(),
-            zones: Mutex::default(),
+            zones: self.hint_zones()?,
         };
         directory.refresh(&log).await?;
         Ok((log, Some(directory)))
@@ -408,7 +436,11 @@ impl NodeConfig {
                     hint.address.clone(),
                 )
             }))
-            .with_lookup(Arc::new(MemberLookup::new(hints.clone(), self.cell.clone()))),
+            .with_lookup(Arc::new({
+                let lookup = MemberLookup::new(hints.clone(), self.cell.clone());
+                lookup.set_zones(self.hint_zones()?);
+                lookup
+            })),
         );
         let log = self.connect_over(identity, registers, segment_keys, discovery.clone(), roots)?;
         Ok((
@@ -418,7 +450,7 @@ impl NodeConfig {
                 hints,
                 discovery,
                 depths: Mutex::default(),
-                zones: Mutex::default(),
+                zones: self.hint_zones()?,
             },
         ))
     }
@@ -481,14 +513,14 @@ pub struct KeeperDirectory {
     discovery: Arc<HintDiscovery>,
     /// Where each of this node's hash points last found its leaf (S6).
     depths: Mutex<BucketDepths>,
-    /// The zones seen so far: where a member lookup searches.
-    zones: Mutex<Vec<String>>,
+    /// The cell's zones (S8: from configuration, never listed).
+    zones: Vec<String>,
 }
 
 impl KeeperDirectory {
-    /// Reads the leaves of this node's hash points (SCALE-v1.1 S6: in steady
-    /// state `node_buckets × zones` summary GETs, walking from the depths
-    /// the last refresh found), learns their live keepers' addresses, and
+    /// Reads the leaves of this node's hash points in the configured zones
+    /// (SCALE-v1.1 S6, S8: GETs only, in steady state `node_buckets × zones`,
+    /// walking from the depths the last refresh found), learns their live keepers' addresses, and
     /// places new segments on their eligible keepers. Returns how many are
     /// eligible.
     pub async fn refresh(&self, log: &Log) -> io::Result<usize> {
@@ -497,6 +529,7 @@ impl KeeperDirectory {
         let read = node_hints(
             self.hints.as_ref(),
             &self.cell,
+            &self.zones,
             log.node(),
             log.config().node_buckets,
             &mut depths,
@@ -505,14 +538,7 @@ impl KeeperDirectory {
         .await
         .map_err(|error| io::Error::other(format!("keeper hints: {error:?}")))?;
         *self.depths.lock() = depths;
-        {
-            let mut zones: Vec<String> = self.zones.lock().clone();
-            zones.extend(read.iter().map(|ranked| ranked.hint.zone.clone()));
-            zones.sort();
-            zones.dedup();
-            *self.zones.lock() = zones.clone();
-            self.discovery.set_zones(zones);
-        }
+
         {
             let mut addresses = self.discovery.addresses.lock();
             for ranked in read.iter().filter(|ranked| ranked.hint.live(now)) {

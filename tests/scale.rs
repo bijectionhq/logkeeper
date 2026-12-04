@@ -165,6 +165,17 @@ impl Cell {
         cost
     }
 
+    /// The cell's zones, as a node is configured with them (S8).
+    fn zones(&self) -> Vec<String> {
+        self.memory
+            .members()
+            .into_iter()
+            .map(|m| m.zone)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     /// Lets every lane deliver what the operation sent (paused clock).
     async fn settle(&self) {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -186,6 +197,7 @@ async fn workload(keepers: u128, other_dbs: u128) -> BTreeMap<&'static str, Cost
     let read = node_hints(
         cell.hints.as_ref(),
         "cell",
+        &cell.zones(),
         cell.log.node(),
         cell.log.config().node_buckets,
         &mut BucketDepths::default(),
@@ -281,13 +293,11 @@ async fn workload(keepers: u128, other_dbs: u128) -> BTreeMap<&'static str, Cost
 fn assert_table_bounds(costs: &BTreeMap<&'static str, Cost>, label: &str) {
     let zones = usize::try_from(ZONES).unwrap();
     let refresh = &costs["refresh"];
-    assert_eq!(n(refresh, "hints.children"), 1, "{label}: one zone listing");
+    assert_eq!(n(refresh, "hints.children") + n(refresh, "hints.get_prefix"), 0, "{label}: no listing");
     assert!(
         n(refresh, "hints.get") <= (NODE_BUCKETS + 2) * zones,
         "{label}: refresh GETs {refresh:?}"
     );
-    // An empty bucket has no summary: its fallback is one bucket listing.
-    assert!(n(refresh, "hints.get_prefix") <= n(refresh, "hints.get"), "{label}: {refresh:?}");
     let scored = n(&costs["placement"], "scored");
     assert!(scored >= zones && scored <= 2 * zones, "{label}: scored {scored}");
     assert_eq!(n(&costs["append"], "keeper.append"), 3, "{label}: append to 3 members");
@@ -365,7 +375,7 @@ async fn per_operation_cost_is_constant_in_the_number_of_databases() {
 #[tokio::test(start_paused = true)]
 async fn a_large_cells_node_holds_only_its_buckets() {
     let cell = Cell::new(1_000, 0).await;
-    let read = node_hints(cell.hints.as_ref(), "cell", NodeId(1), NODE_BUCKETS, &mut BucketDepths::default(), NOW_MS)
+    let read = node_hints(cell.hints.as_ref(), "cell", &cell.zones(), NodeId(1), NODE_BUCKETS, &mut BucketDepths::default(), NOW_MS)
         .await
         .unwrap();
     let keepers: HashSet<KeeperId> = read.iter().map(|r| r.hint.keeper).collect();
@@ -417,7 +427,7 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
     use logkeeper::{HintDiscovery, MemberLookup};
 
     let mut a = Cell::new(1_000, 0).await;
-    let read_a = node_hints(a.hints.as_ref(), "cell", NodeId(1), NODE_BUCKETS, &mut BucketDepths::default(), NOW_MS)
+    let read_a = node_hints(a.hints.as_ref(), "cell", &a.zones(), NodeId(1), NODE_BUCKETS, &mut BucketDepths::default(), NOW_MS)
         .await
         .unwrap();
     a.log.set_keepers(keeper_set_ranked(&read_a, NOW_MS));
@@ -440,7 +450,7 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
     let (b, read_b) = {
         let mut found = None;
         for n in 2..200u128 {
-            let read = node_hints(a.hints.as_ref(), "cell", NodeId(n), NODE_BUCKETS, &mut BucketDepths::default(), NOW_MS)
+            let read = node_hints(a.hints.as_ref(), "cell", &a.zones(), NodeId(n), NODE_BUCKETS, &mut BucketDepths::default(), NOW_MS)
                 .await
                 .unwrap();
             let known: HashSet<KeeperId> = read.iter().map(|r| r.hint.keeper).collect();

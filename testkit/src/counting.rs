@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use logkeeper::{
-    Condition, HintStore, KeeperPort, Objects, PortError, RegisterError, RegisterStore, Tag,
+    Condition, HintStore, KeeperPort, PortError, RegisterError, RegisterStore, Tag,
 };
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
@@ -107,7 +107,8 @@ impl KeeperPort for CountingPort {
     }
 }
 
-/// A [`HintStore`] counting `get`, `get_prefix`, `children` and `put`.
+/// A [`HintStore`] counting `get`, `put` and `publish` (a hint store has no
+/// listing, SCALE-v1.1 S8).
 pub struct CountingHints {
     inner: Arc<dyn HintStore>,
     pub counts: Counts,
@@ -131,19 +132,6 @@ impl HintStore for CountingHints {
     fn get<'a>(&'a self, key: String) -> BoxFuture<'a, Result<Option<Vec<u8>>, RegisterError>> {
         self.counts.add("get");
         self.inner.get(key)
-    }
-
-    fn get_prefix<'a>(&'a self, prefix: String) -> BoxFuture<'a, Result<Objects, RegisterError>> {
-        self.counts.add("get_prefix");
-        self.inner.get_prefix(prefix)
-    }
-
-    fn children<'a>(
-        &'a self,
-        prefix: String,
-    ) -> BoxFuture<'a, Result<Vec<String>, RegisterError>> {
-        self.counts.add("children");
-        self.inner.children(prefix)
     }
 
     fn publish_at<'a>(

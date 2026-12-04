@@ -47,7 +47,7 @@ pub use admission::Pacing;
 #[cfg(feature = "s3")]
 pub use hints::S3Hints;
 pub use hints::{
-    BucketDepths, HintStore, MemberLookup, MemoryHints, Objects, RankedHint, keeper_set,
+    BucketDepths, HintStore, MemberLookup, MemoryHints, RankedHint, keeper_set,
     keeper_set_ranked, node_hints, node_target, read_leaf, resolve_member,
 };
 pub use log::{Candidate, KeeperSet, Log, LogConfig, NODE_BUCKETS};
