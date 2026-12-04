@@ -176,6 +176,96 @@ pub trait Reads: Send + Sync {
     fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>> {
         Box::pin(feed_via(self, db, from, max))
     }
+
+    /// HEADS-v1 H3: one query round of `segment`'s members. The verified
+    /// writer seal (`genesis.segment_key`, `SignKind::Batch`) with the
+    /// highest `last` at or below the quorum's committed position
+    /// (`Query::commit`), from the responders' tip and signed seals: the
+    /// seal at `target` once the quorum is all unfenced and `commit >=
+    /// target`. `None` for an empty segment; `Corrupted` if records are
+    /// held but no verifying seal is. Never fences, seals or writes.
+    fn latest_seal<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<BatchSeal>>>;
+
+    /// HEADS-v1 H4: the seals of batches ending in `(after, committed]`,
+    /// ascending, at most `max`, from one keeper read. Each is verified
+    /// and its chain checked against the records read; consecutive seals
+    /// link (`BatchSeal::links_onto`), else `Corrupted` (equivocation
+    /// evidence). `Trimmed { base }` when `after + 1` is below a keeper's
+    /// base. Page with `after = ` the last seal's `last`.
+    fn seals_after<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        after: Lsn,
+        max: usize,
+    ) -> BoxFuture<'a, ReadResult<Vec<BatchSeal>>>;
+
+    /// HEADS-v1 H9: the writer's seal of the batch holding `at`
+    /// (`previous_last < at <= last <= committed`), read from the keepers,
+    /// of a live or fenced segment not yet dropped. `Trimmed { base }` once
+    /// `at` is below a keeper's base, `Punctured` once the segment is
+    /// dropped, `NotFound` above `committed` or below `genesis.base`. The
+    /// seal's own `commit` field may be below `last`.
+    fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>>;
+
+    /// HEADS-v1 H5: `head` of each of `dbs`, at most
+    /// [`HEADS_CONCURRENCY`] at once, answers in input order.
+    fn heads<'a>(
+        &'a self,
+        dbs: &'a [DbRef],
+    ) -> BoxFuture<'a, Vec<ReadResult<Option<Versioned<Head>>>>> {
+        join_bounded(dbs.iter().map(|db| self.head(db)).collect(), HEADS_CONCURRENCY)
+    }
+}
+
+/// HEADS-v1 H5: most `head` reads [`Reads::heads`] runs at once.
+pub const HEADS_CONCURRENCY: usize = 32;
+
+/// Runs `futures` at most `bound` at once (at least one) and returns their
+/// outputs in input order. Executor-free: it polls the running futures
+/// itself, so the contract needs no runtime.
+pub fn join_bounded<'a, T: Send + 'a>(
+    futures: Vec<BoxFuture<'a, T>>,
+    bound: usize,
+) -> BoxFuture<'a, Vec<T>> {
+    use std::task::Poll;
+    let total = futures.len();
+    let bound = bound.max(1);
+    let mut queue = futures.into_iter().enumerate();
+    let mut running: Vec<(usize, BoxFuture<'a, T>)> = Vec::new();
+    let mut out: Vec<Option<T>> = (0..total).map(|_| None).collect();
+    let mut done = 0;
+    Box::pin(std::future::poll_fn(move |cx| {
+        loop {
+            while running.len() < bound {
+                match queue.next() {
+                    Some(next) => running.push(next),
+                    None => break,
+                }
+            }
+            let mut progressed = false;
+            let mut i = 0;
+            while i < running.len() {
+                if let Poll::Ready(value) = running[i].1.as_mut().poll(cx) {
+                    let (index, _) = running.swap_remove(i);
+                    out[index] = Some(value);
+                    done += 1;
+                    progressed = true;
+                } else {
+                    i += 1;
+                }
+            }
+            if done == total {
+                return Poll::Ready(
+                    out.iter_mut()
+                        .map(|value| value.take().expect("every future finished"))
+                        .collect(),
+                );
+            }
+            if !progressed {
+                return Poll::Pending;
+            }
+        }
+    }))
 }
 
 /// The capability to write one segment, returned only by
@@ -208,6 +298,14 @@ pub trait Writer: Send + Sync {
     /// SPEC §3.3 "Capturing a cut's evidence", for this writer's segment:
     /// `Uncommitted { commit }` until `through` is committed.
     fn committed_seal(&self, through: Lsn) -> ReadResult<BatchSeal>;
+
+    /// HEADS-v1 H8: a fresh writer seal of the batch holding `at`
+    /// (`previous_last < at <= last`), in this writer's segment (`commit`
+    /// = the writer's commit; `Uncommitted { commit }` while below `last`)
+    /// or in a sealed predecessor whose signer it still holds (`commit =
+    /// E(P)`). `Needed { through: E(P) }` in a predecessor this process did
+    /// not write; `NotFound` otherwise (an evicted batch end included).
+    fn committed_seal_holding(&self, at: Lsn) -> ReadResult<BatchSeal>;
 
     /// A member fenced, expired or degraded the segment, or `D_seg` or `2^30`
     /// was reached.

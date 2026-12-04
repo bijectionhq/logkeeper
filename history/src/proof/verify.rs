@@ -53,7 +53,7 @@ fn check_record_seal(proof: &InclusionProof, min_position: Lsn) -> Result<Segmen
         return Err(ProofError::Genesis);
     }
     // The writer's batch seal (`SignKind::Batch`) covers the record.
-    let payload = BatchSeal::payload(segment, proof.seal.last, &proof.seal.chain, proof.seal.commit);
+    let payload = proof.seal.payload_of(segment);
     if !verify_signature(
         &proof.segment.segment_key,
         SignKind::Batch,

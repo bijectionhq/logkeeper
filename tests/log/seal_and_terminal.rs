@@ -80,7 +80,7 @@ async fn a_head_of_another_format_is_refused_before_any_fence() {
     // Rewrite the register under the previous head format's tag.
     let key = head_key(&db);
     let (bytes, tag) = world.registers.get(&key).await.unwrap().unwrap();
-    let mut old = b"logkeeper/head/v13\0".to_vec();
+    let mut old = b"logkeeper/head/v14\0".to_vec();
     old.extend_from_slice(&bytes[logkeeper_contract::HEAD_TAG.len()..]);
     world
         .registers

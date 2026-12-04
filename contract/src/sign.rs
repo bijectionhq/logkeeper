@@ -1,6 +1,6 @@
 //! One signing operation (`IDEAL.md` §0.3 item 2): every signature takes a
 //! closed [`SignKind`] enum, and each kind maps to one domain-separated
-//! context string `"logkeeper/<kind>/v1\0"`.
+//! context string `"logkeeper/<kind>/v<n>\0"` (`v2` for `Batch` since HEADS-v1, `v1` for the rest).
 //!
 //! Two keys exist:
 //! - the segment writer key ([`Signer`], Ed25519), for [`SignKind::Batch`] and
@@ -35,10 +35,11 @@ pub enum SignKind {
 }
 
 impl SignKind {
-    /// The unique NUL-terminated context prefix `"logkeeper/<kind>/v1\0"`.
+    /// The unique NUL-terminated context prefix `"logkeeper/<kind>/v<n>\0"`.
     pub const fn context(self) -> &'static [u8] {
         match self {
-            Self::Batch => b"logkeeper/batch/v1\0",
+            // HEADS-v1: the seal payload gained `previous_last` and `previous`.
+            Self::Batch => b"logkeeper/batch/v2\0",
             Self::Checkpoint => b"logkeeper/checkpoint/v1\0",
             Self::Fenced => b"logkeeper/fenced/v1\0",
             Self::Attestation => b"logkeeper/attestation/v1\0",
@@ -220,7 +221,8 @@ mod tests {
         ];
         for (i, &a) in kinds.iter().enumerate() {
             assert!(a.context().starts_with(b"logkeeper/"));
-            assert!(a.context().ends_with(b"/v1\0"));
+            let version: &[u8] = if a == SignKind::Batch { b"/v2\0" } else { b"/v1\0" };
+            assert!(a.context().ends_with(version));
             let sig = signer.sign(a, b"payload");
             assert!(verify_signature(&key, a, b"payload", &sig));
             for (j, &b) in kinds.iter().enumerate() {

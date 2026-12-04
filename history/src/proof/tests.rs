@@ -124,9 +124,14 @@ impl Seg {
     fn seal_committing(&self, signer: &Signer, last: u64, commit: u64) -> BatchSeal {
         let chain = self.chain(last);
         let commit = Lsn(commit);
-        let payload = BatchSeal::payload(self.id(), Lsn(last), &chain, commit);
+        // One batch from the segment's base (HEADS-v1: `previous_last`, `previous`).
+        let (previous_last, previous) = (self.genesis.base.0 - 1, chain_base(self.id()));
+        let payload =
+            BatchSeal::payload(self.id(), Lsn(last), Lsn(previous_last), &previous, &chain, commit);
         BatchSeal {
             last: Lsn(last),
+            previous_last: Lsn(previous_last),
+            previous,
             chain,
             commit,
             signature: Signature(signer.sign(SignKind::Batch, &payload)),
@@ -136,9 +141,13 @@ impl Seg {
     /// The writer's checkpoint seal (`SignKind::Checkpoint`) at `last`.
     fn checkpoint_seal(&self, signer: &Signer, last: u64) -> BatchSeal {
         let chain = self.chain(last);
-        let payload = BatchSeal::payload(self.id(), Lsn(last), &chain, Lsn(last));
+        let (previous_last, previous) = (self.genesis.base.0 - 1, chain_base(self.id()));
+        let payload =
+            BatchSeal::payload(self.id(), Lsn(last), Lsn(previous_last), &previous, &chain, Lsn(last));
         BatchSeal {
             last: Lsn(last),
+            previous_last: Lsn(previous_last),
+            previous,
             chain,
             commit: Lsn(last),
             signature: Signature(signer.sign(SignKind::Checkpoint, &payload)),
@@ -728,8 +737,8 @@ fn proofs_round_trip_and_refuse_old_version_tag() {
         InclusionProof::decode(&bytes[..bytes.len() - 1]),
         Err(ProofError::Encoding)
     );
-    // Old v12 tag is refused (hard cutover).
-    let mut v12 = b"logkeeper/proof/v12\0".to_vec();
+    // The old v13 tag is refused (hard cutover).
+    let mut v12 = b"logkeeper/proof/v13\0".to_vec();
     v12.extend_from_slice(&bytes[PROOF_TAG.len()..]);
     assert_eq!(InclusionProof::decode(&v12), Err(ProofError::Encoding));
     // The record is encoded as its sealed bytes alone; a leading byte that

@@ -93,7 +93,8 @@ impl AsRef<[u8]> for Record {
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper or node refuses any format it does not know.
-pub const LOG_FORMAT: u16 = 14;
+/// HEADS-v1: 15 (seals carry `previous_last` and `previous`).
+pub const LOG_FORMAT: u16 = 15;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -275,31 +276,63 @@ pub fn chain_link(previous: &Digest32, leaf: &Digest32) -> Digest32 {
     hasher.finalize().into()
 }
 
-/// The segment writer's Ed25519 signature over `(segment, last, chain, commit)`.
-/// Signed with [`SignKind::Batch`] for append/beacon batches, and with
-/// [`SignKind::Checkpoint`] for [`CheckpointEvidence::Committed`].
+/// The segment writer's Ed25519 signature over `(segment, last,
+/// previous_last, previous, chain, commit)` (HEADS-v1 H1). Signed with
+/// [`SignKind::Batch`] for append and beacon batches and for the
+/// `CheckpointEvidence::Committed` seal.
+///
+/// The seals of a segment form a hash chain: `previous_last` is the last
+/// position of the previous batch (`base - 1` for the first) and `previous`
+/// the chain digest there (`chain_base(segment)` for the first), so a seal's
+/// batch is `(previous_last, last]`. The empty beacon of a segment with no
+/// batch has `previous_last == last == base - 1` and `previous == chain ==
+/// chain_base(segment)`. Re-signing a batch end keeps both.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BatchSeal {
     pub last: Lsn,
+    pub previous_last: Lsn,
+    pub previous: Digest32,
     pub chain: Digest32,
     pub commit: Lsn,
     pub signature: Signature,
 }
 
-/// Size of a [`BatchSeal`]'s canonical bytes.
-pub const BATCH_SEAL_BYTES: usize = 8 + 32 + 8 + 64;
+/// Size of a [`BatchSeal`]'s canonical bytes:
+/// `last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ signature`.
+pub const BATCH_SEAL_BYTES: usize = 8 + 8 + 32 + 32 + 8 + 64;
 
 impl BatchSeal {
     /// Canonical payload bytes (without the [`SignKind`] prefix):
-    /// `segment u128 ‖ last u64 ‖ chain 32 ‖ commit u64`.
-    pub fn payload(segment: SegmentId, last: Lsn, chain: &Digest32, commit: Lsn) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 + 8 + 32 + 8);
+    /// `segment u128 ‖ last u64 ‖ previous_last u64 ‖ previous 32 ‖ chain 32 ‖ commit u64`.
+    pub fn payload(
+        segment: SegmentId,
+        last: Lsn,
+        previous_last: Lsn,
+        previous: &Digest32,
+        chain: &Digest32,
+        commit: Lsn,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + 8 + 8 + 32 + 32 + 8);
         out.extend_from_slice(&segment.0.to_be_bytes());
         out.extend_from_slice(&last.0.to_be_bytes());
+        out.extend_from_slice(&previous_last.0.to_be_bytes());
+        out.extend_from_slice(previous);
         out.extend_from_slice(chain);
         out.extend_from_slice(&commit.0.to_be_bytes());
         out
+    }
+
+    /// This seal's own payload for `segment`.
+    pub fn payload_of(&self, segment: SegmentId) -> Vec<u8> {
+        Self::payload(
+            segment,
+            self.last,
+            self.previous_last,
+            &self.previous,
+            &self.chain,
+            self.commit,
+        )
     }
 
     /// Signs a batch, beacon, or committed-checkpoint seal with [`SignKind::Batch`].
@@ -307,12 +340,16 @@ impl BatchSeal {
         signer: &Signer,
         segment: SegmentId,
         last: Lsn,
+        previous_last: Lsn,
+        previous: Digest32,
         chain: Digest32,
         commit: Lsn,
     ) -> Self {
-        let payload = Self::payload(segment, last, &chain, commit);
+        let payload = Self::payload(segment, last, previous_last, &previous, &chain, commit);
         Self {
             last,
+            previous_last,
+            previous,
             chain,
             commit,
             signature: Signature(signer.sign(SignKind::Batch, &payload)),
@@ -322,17 +359,60 @@ impl BatchSeal {
     /// Whether this seal verifies under `genesis.segment_key` for `genesis.id()`
     /// with [`SignKind::Batch`].
     pub fn verifies_batch(&self, genesis: &SegmentHeader) -> bool {
-        let payload = Self::payload(genesis.id(), self.last, &self.chain, self.commit);
         verify_signature(
             &genesis.segment_key,
             SignKind::Batch,
-            &payload,
+            &self.payload_of(genesis.id()),
             &self.signature.0,
+        )
+    }
+
+    /// HEADS-v1 H1: whether this seal's span is well formed for a segment
+    /// based at `base` (`logkeeper_law::seal_span_valid`).
+    pub fn span_valid(&self, base: Lsn) -> bool {
+        logkeeper_law::seal_span_valid(base.0, self.previous_last.0, self.last.0)
+    }
+
+    /// HEADS-v1 H8, H9: whether this seal's batch holds `at`
+    /// (`previous_last < at <= last`).
+    pub fn holds(&self, at: Lsn) -> bool {
+        logkeeper_law::seal_holds(self.previous_last.0, self.last.0, at.0)
+    }
+
+    /// HEADS-v1 H4: whether this seal links onto `before`, the seal of the
+    /// batch just before it (`logkeeper_law::seal_link`).
+    pub fn links_onto(&self, before: &BatchSeal) -> bool {
+        logkeeper_law::seal_link(
+            before.last.0,
+            self.last.0,
+            self.previous_last.0,
+            self.previous == before.chain,
+        )
+    }
+
+    /// HEADS-v1 H7: whether this seal and `other` equivocate
+    /// (`logkeeper_law::seals_equivocate`). Meaningful only for two seals of
+    /// one segment that both verified under its writer key; the caller
+    /// checks both.
+    pub fn equivocates(&self, other: &BatchSeal) -> bool {
+        let span = |seal: &BatchSeal| logkeeper_law::SealSpan {
+            previous_last: seal.previous_last.0,
+            last: seal.last.0,
+        };
+        logkeeper_law::seals_equivocate(
+            span(self),
+            span(other),
+            self.previous == other.previous,
+            self.chain == other.chain,
+            other.previous == self.chain,
+            self.previous == other.chain,
         )
     }
 
     pub fn put(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.last.0.to_be_bytes());
+        out.extend_from_slice(&self.previous_last.0.to_be_bytes());
+        out.extend_from_slice(&self.previous);
         out.extend_from_slice(&self.chain);
         out.extend_from_slice(&self.commit.0.to_be_bytes());
         out.extend_from_slice(&self.signature.0);
@@ -341,6 +421,8 @@ impl BatchSeal {
     pub(crate) fn read(input: &mut Cursor<'_>) -> Option<Self> {
         Some(Self {
             last: Lsn(input.u64()?),
+            previous_last: Lsn(input.u64()?),
+            previous: input.array()?,
             chain: input.array()?,
             commit: Lsn(input.u64()?),
             signature: Signature(input.array()?),

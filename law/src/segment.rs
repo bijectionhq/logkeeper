@@ -25,6 +25,7 @@
 //! | W append outcome | [`append_outcome`] |
 //! | W3 `K_S` at genesis | [`genesis_step`], [`after_cas`], [`orphan_deletable`], [`listed_orphan_deletable`] |
 //! | T witness time | [`witness_time`] |
+//! | H HEADS-v1 seal chain | [`previous_admission`], [`previous_held`], [`seal_span_valid`], [`seal_holds`], [`seal_link`], [`seals_equivocate`] |
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -203,6 +204,146 @@ pub fn repair_keeps(
     match top {
         Some(top) if top >= from && top - from < len => Some(top - from + 1),
         _ => None,
+    }
+}
+
+// ---- H: HEADS-v1 seal hash chain -----------------------------------------
+
+/// HEADS-v1 H2: what a keeper does with a seal's `previous` (the chain
+/// digest it names at the batch's `at - 1`).
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum PreviousAdmission {
+    /// The keeper holds its chain at `at - 1` and `previous` equals it.
+    Admit,
+    /// The keeper holds its chain at `at - 1` and `previous` differs: a
+    /// definite refusal (`SegRefusal::Equivocated`), equivocation evidence.
+    Equivocation,
+    /// The keeper does not hold its chain at `at - 1` (not yet, or trimmed):
+    /// never a definite refusal.
+    NotYet,
+}
+
+/// HEADS-v1 H2: the keeper's admission of a seal's `previous`. `held` is
+/// whether the keeper holds its chain at the batch's `at - 1`; `matches`
+/// whether `previous` equals it (meaningless unless `held`).
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (out == PreviousAdmission::Admit) == (held && matches),
+    (out == PreviousAdmission::Equivocation) == (held && !matches),
+    (out == PreviousAdmission::NotYet) == !held,
+))]
+pub fn previous_admission(held: bool, matches: bool) -> PreviousAdmission {
+    if !held {
+        PreviousAdmission::NotYet
+    } else if matches {
+        PreviousAdmission::Admit
+    } else {
+        PreviousAdmission::Equivocation
+    }
+}
+
+/// HEADS-v1 H2: whether a keeper with records `[base, accepted]` (its chain
+/// held at `base - 1` too) holds its chain at `at - 1`. With
+/// [`held_prefix`]: an append that passed the position check
+/// (`held_prefix(accepted, at, len).is_some()`) and starts at or above
+/// `base` always finds `at - 1` held, so a contiguous append never lacks
+/// `at - 1` (the "not yet" case is `Gap`, decided before).
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (base as int <= at as int && at as int <= accepted as int + 1 && 1 <= at),
+    // `held_prefix(accepted, at, len)` is `Some` iff `at <= accepted + 1`
+    // (its own `ensures`): every append it admits at or above base holds `at - 1`.
+    (at as int <= accepted as int + 1 && base <= at && 1 <= at) ==> out,
+))]
+pub fn previous_held(base: u64, accepted: u64, at: u64, len: u64) -> bool {
+    let _ = len;
+    at >= 1 && base <= at && (at <= accepted || at - accepted == 1)
+}
+
+/// HEADS-v1 H1: the span `(previous_last, last]` of one writer seal.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub struct SealSpan {
+    pub previous_last: u64,
+    pub last: u64,
+}
+
+/// HEADS-v1 H1: a seal of a segment based at `base` is well formed iff its
+/// batch starts at or above `base` (`previous_last >= base - 1`) and is not
+/// empty, except the empty beacon of a segment with no batch
+/// (`previous_last == last == base - 1`).
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (previous_last as int >= base as int - 1
+        && (previous_last < last
+            || (previous_last == last && last as int == base as int - 1)))
+))]
+pub fn seal_span_valid(base: u64, previous_last: u64, last: u64) -> bool {
+    let starts = previous_last >= base || base - previous_last == 1;
+    starts && (previous_last < last || (previous_last == last && last < base && base - last == 1))
+}
+
+/// HEADS-v1 H8, H9: whether the seal spanning `(previous_last, last]` holds
+/// position `at`.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (previous_last < at && at <= last)
+))]
+pub fn seal_holds(previous_last: u64, last: u64, at: u64) -> bool {
+    previous_last < at && at <= last
+}
+
+/// HEADS-v1 H4: whether a seal spanning `(previous_last, last]` links onto
+/// the seal before it in a segment's ascending list, ending at `prev_last`:
+/// it starts where that one ends, ends later, and `linked` (its `previous`
+/// equals the earlier seal's `chain`).
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (previous_last == prev_last && prev_last < last && linked)
+))]
+pub fn seal_link(prev_last: u64, last: u64, previous_last: u64, linked: bool) -> bool {
+    previous_last == prev_last && prev_last < last && linked
+}
+
+/// HEADS-v1 H7: two seals of one segment, both verifying under its writer
+/// key, with spans `a` and `b`, equivocate iff (1) they end at one position
+/// and differ in `previous_last`, `previous` or `chain`; or (2) one starts
+/// where the other ends and its `previous` is not the other's `chain`
+/// (`b_follows_a`: `b.previous == a.chain`; `a_follows_b` likewise); or (3)
+/// their spans overlap without being equal. Honest batches partition a
+/// segment and a re-signature keeps span, `previous` and `chain`, so an
+/// honest writer's two seals never equivocate, whatever their `commit`.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == if a.last == b.last {
+        !(a.previous_last == b.previous_last && same_previous && same_chain)
+    } else if b.previous_last == a.last {
+        !b_follows_a
+    } else if a.previous_last == b.last {
+        !a_follows_b
+    } else {
+        (if a.previous_last > b.previous_last { a.previous_last } else { b.previous_last })
+            < (if a.last < b.last { a.last } else { b.last })
+    },
+    (a.last == b.last && a.previous_last == b.previous_last && same_previous && same_chain) ==> !out,
+))]
+pub fn seals_equivocate(
+    a: SealSpan,
+    b: SealSpan,
+    same_previous: bool,
+    same_chain: bool,
+    b_follows_a: bool,
+    a_follows_b: bool,
+) -> bool {
+    if a.last == b.last {
+        !(a.previous_last == b.previous_last && same_previous && same_chain)
+    } else if b.previous_last == a.last {
+        !b_follows_a
+    } else if a.previous_last == b.last {
+        !a_follows_b
+    } else {
+        let start = if a.previous_last > b.previous_last {
+            a.previous_last
+        } else {
+            b.previous_last
+        };
+        let end = if a.last < b.last { a.last } else { b.last };
+        start < end
     }
 }
 
@@ -1068,5 +1209,65 @@ mod tests {
         // A sent batch every member refused for another reason is still
         // unknown: `Unreachable` is definite only when nothing was sent.
         assert_eq!(append_outcome(true, false, false, false), AppendOutcome::Unknown);
+    }
+
+    #[test]
+    fn heads_previous_admission_is_definite_only_when_held() {
+        assert_eq!(previous_admission(true, true), PreviousAdmission::Admit);
+        assert_eq!(previous_admission(true, false), PreviousAdmission::Equivocation);
+        assert_eq!(previous_admission(false, true), PreviousAdmission::NotYet);
+        assert_eq!(previous_admission(false, false), PreviousAdmission::NotYet);
+    }
+
+    #[test]
+    fn heads_a_contiguous_append_holds_its_previous() {
+        // Every append that passes the position check and starts at or
+        // above base finds `at - 1` held.
+        for base in 1..6u64 {
+            for accepted in (base - 1)..10 {
+                for at in 1..14u64 {
+                    for len in 1..4u64 {
+                        if held_prefix(accepted, at, len).is_some() && at >= base {
+                            assert!(previous_held(base, accepted, at, len), "{base} {accepted} {at} {len}");
+                        }
+                    }
+                }
+            }
+        }
+        // Past `accepted + 1` it is a gap, not held; below base, trimmed.
+        assert!(!previous_held(1, 4, 6, 1));
+        assert_eq!(held_prefix(4, 6, 1), None);
+        assert!(!previous_held(5, 7, 3, 1));
+    }
+
+    #[test]
+    fn heads_seal_spans_links_and_equivocation() {
+        // Spans: a batch, or the empty beacon at base - 1 only.
+        assert!(seal_span_valid(1, 0, 3));
+        assert!(seal_span_valid(1, 0, 0));
+        assert!(!seal_span_valid(5, 3, 7));
+        assert!(!seal_span_valid(1, 4, 4));
+        assert!(!seal_span_valid(1, 5, 4));
+        assert!(seal_holds(4, 7, 5) && seal_holds(4, 7, 7));
+        assert!(!seal_holds(4, 7, 4) && !seal_holds(4, 7, 8));
+        // Links: start where the previous ends, end later, chain on.
+        assert!(seal_link(4, 7, 4, true));
+        assert!(!seal_link(4, 7, 4, false));
+        assert!(!seal_link(4, 7, 3, true));
+        assert!(!seal_link(7, 7, 7, true));
+        let span = |previous_last, last| SealSpan { previous_last, last };
+        // Same end: any difference equivocates; a re-signature does not.
+        assert!(!seals_equivocate(span(2, 5), span(2, 5), true, true, false, false));
+        assert!(seals_equivocate(span(2, 5), span(2, 5), false, true, false, false));
+        assert!(seals_equivocate(span(2, 5), span(2, 5), true, false, false, false));
+        assert!(seals_equivocate(span(2, 5), span(3, 5), true, true, false, false));
+        // Adjacent: the later must chain onto the earlier.
+        assert!(!seals_equivocate(span(2, 5), span(5, 9), false, false, true, false));
+        assert!(seals_equivocate(span(2, 5), span(5, 9), false, false, false, false));
+        assert!(!seals_equivocate(span(5, 9), span(2, 5), false, false, false, true));
+        // Overlapping but unequal spans equivocate; disjoint ones do not.
+        assert!(seals_equivocate(span(2, 5), span(3, 9), false, false, false, false));
+        assert!(seals_equivocate(span(2, 9), span(4, 6), false, false, false, false));
+        assert!(!seals_equivocate(span(2, 5), span(6, 9), false, false, false, false));
     }
 }

@@ -336,3 +336,98 @@ mutation-controls: draining-not-refused: file law/src/scale.rs, find `    draini
   `    false\n}`, expect `{file: law/src/scale.rs, function: draining_refuses, category: postcondition not
   satisfied}`; caller control: keeper/src/core/tests.rs `a_draining_keeper_refuses_new_segments_and_serves_its_own`
   fails if the refusal is removed from `Segments::genesis`.
+
+## HEADS-H2-previous-admission A keeper refuses a wrong `previous` definitely only when it holds `at - 1`; a contiguous append always holds it
+status: todo
+files: law/src/segment.rs (`PreviousAdmission`, `previous_admission`, `previous_held`, `held_prefix`, `seal_span_valid`);
+  keeper/src/core/{append.rs, fence.rs, live.rs} (`Segments::{append, beacon, repair}`, `Live::{admit_previous,
+  evidence}`); verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/HEADS-v1.md H1, H2
+obligation: (1) Verify, as shipped, the `ensures` of `previous_admission` (`Admit` iff `held && matches`,
+  `Equivocation` iff `held && !matches`, `NotYet` iff `!held`), of `previous_held` (`out == (base <= at <= accepted
+  + 1 && 1 <= at)`), and of `seal_span_valid`. (2) Prove `contiguous_holds_previous`: for all `base, accepted, at,
+  len` with `base <= accepted + 1`, `held_prefix(accepted, at, len) is Some && base <= at && 1 <= at ==>
+  previous_held(base, accepted, at, len)`, stated with `held_prefix`'s own `ensures`. So the "not yet" case of an
+  append is exactly `Gap`, decided before the `previous` check. (3) Over the keeper step model (as `law_tests.rs`
+  models the other steps), an Append, Beacon or Repair answered `Refused(Equivocated { .. })` returns no event
+  and leaves the state unchanged, and is answered only when the keeper's chain at `seal.previous_last` was held
+  and differs from `seal.previous`.
+maps-to: logkeeper_law::{previous_admission, previous_held, seal_span_valid}; callers `Segments::{append, beacon,
+  repair}` (keeper/src/core/{append.rs, fence.rs})
+mutation-controls: admit-mismatch: file law/src/segment.rs, find `    } else if matches {\n        PreviousAdmission::Admit`
+  replace with `    } else if true {\n        PreviousAdmission::Admit`, expect `{file: law/src/segment.rs, function:
+  previous_admission, category: postcondition not satisfied}`; held-past-accepted: find `(at <= accepted || at -
+  accepted == 1)` replace with `(at <= accepted || at - accepted <= 2)`, expect `{file: law/src/segment.rs,
+  function: previous_held, category: postcondition not satisfied}`; caller control: keeper/src/core/tests.rs
+  `a_keeper_refuses_a_wrong_previous_definitely` fails if the check is removed from `Segments::append`.
+
+## HEADS-H4-seal-link Seals that link pairwise form one hash chain under the writer key
+status: todo
+files: law/src/segment.rs (`seal_link`, `seal_holds`); contract/src/segment.rs (`BatchSeal::{links_onto, holds}`);
+  src/log/reads.rs (`Log::seals_after`, `checked_seals`); testkit/src/reference/reads.rs (`MemoryLog::seals_after`);
+  verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/HEADS-v1.md H4
+obligation: (1) Verify, as shipped, `seal_link`'s `ensures` (`out == (previous_last == prev_last && prev_last <
+  last && linked)`) and `seal_holds`'s (`out == (previous_last < at && at <= last)`). (2) Prove `chain_of_links`:
+  for a sequence of spans `s[0..n]` with `seal_link(s[i-1].last, s[i].last, s[i].previous_last, _)` for all `i >=
+  1`, the spans are strictly ascending and disjoint, and every position in `(s[0].previous_last, s[n-1].last]` is
+  held by exactly one `s[i]` (`seal_holds`). (3) State, as a model lemma over abstract digests, that if each link's
+  `linked` is `s[i].previous == s[i-1].chain`, then `s[n-1].chain` determines every earlier `chain` up to a hash
+  collision (the chain is a hash chain).
+maps-to: logkeeper_law::{seal_link, seal_holds}; callers `BatchSeal::{links_onto, holds}` (contract/src/segment.rs),
+  `Log::{seals_after, seal_holding}` (src/log/reads.rs)
+mutation-controls: link-without-start: file law/src/segment.rs, find `    previous_last == prev_last && prev_last <
+  last && linked\n}` replace with `    prev_last < last && linked\n}`, expect `{file: law/src/segment.rs, function:
+  seal_link, category: postcondition not satisfied}`; holds-inclusive-start: find `    previous_last < at && at
+  <= last\n}` replace with `    previous_last <= at && at <= last\n}`, expect `{file: law/src/segment.rs, function:
+  seal_holds, category: postcondition not satisfied}`.
+
+## HEADS-H7-equivocation Two seals of one writer key that disagree about a position are evident from the two seals alone
+status: todo
+files: law/src/segment.rs (`SealSpan`, `seals_equivocate`); contract/src/segment.rs (`BatchSeal::equivocates`);
+  verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/HEADS-v1.md H7
+obligation: (1) Verify, as shipped, `seals_equivocate`'s `ensures`. (2) Prove `honest_never_equivocates`: model an
+  honest writer as a partition of `(base - 1, end]` into batches, each with its `(previous_last, last, previous,
+  chain)` where `previous` is the chain at `previous_last` and `chain` the chain at `last`; any two seals it signs
+  (a seal is one batch, re-signed with any `commit`) give `seals_equivocate(..) == false`. (3) Prove
+  `disagreement_is_evident`: if two seals' spans are not equal and not disjoint, or they share `last` and differ
+  in `previous_last`, `previous` or `chain`, or one starts at the other's end with `previous` different from the
+  other's `chain`, then `seals_equivocate(..) == true`, so no honest writer signed both. (4) Over the keeper
+  model, a keeper's `Equivocated { held: Some(h) }` reply with the requester's seal `s` gives `h.equivocates(s)`
+  or `s.links_onto`-failure evidence (`h` ends at `s.previous_last` with `h.chain != s.previous`).
+maps-to: logkeeper_law::seals_equivocate; caller `BatchSeal::equivocates` (contract/src/segment.rs)
+mutation-controls: resign-equivocates: file law/src/segment.rs, find `        !(a.previous_last == b.previous_last &&
+  same_previous && same_chain)\n    } else if b.previous_last == a.last {` replace with `        !(same_previous &&
+  same_chain)\n    } else if b.previous_last == a.last {`, expect `{file: law/src/segment.rs, function:
+  seals_equivocate, category: postcondition not satisfied}`; overlap-missed: find `        start < end\n    }`
+  replace with `        start + 1 < end\n    }`, expect the same diagnostic.
+
+## HEADS-lean-batch-payload Model the `SignKind::Batch` payload with `previous_last` and `previous`
+status: todo
+files: verification/lean/Logkeeper/Ideal/System.lean (`Evidence.committed`, the batch seal); contract/src/segment.rs
+  (`BatchSeal::payload`, `BATCH_SEAL_BYTES`); contract/src/sign.rs (`SignKind::Batch` context
+  `logkeeper/batch/v2\0`); docs/endgame/HEADS-v1.md H1, H7
+obligation: The Lean model has no byte-level seal yet: `Evidence.committed S` stands for "the writer's batch seal
+  at exactly `through`". Add a `BatchSeal` structure `{ last, previousLast, previous, chain, commit }` signed over
+  `(segment, last, previousLast, previous, chain, commit)` under `Batch` (injective payload: two seals with the
+  same signature bytes under one key agree on every field), make `Evidence.committed` carry it, and restate
+  the checkpoint-acceptance theorems with it (`last = through`, `chain` the chain at `through`, `commit ≥
+  through`). Prove `seal_chain_injective`: two accepted seals of one segment with equal `last` and equal
+  `chain` have equal `previous` (or they equivocate, H7). Re-run every Lean theorem that names
+  `Evidence.committed`.
+maps-to: Lean `Logkeeper.Ideal.System.Evidence`, `Checkpoint`; Rust `BatchSeal::payload`, `Checkpoint::verify_evidence`
+mutation-controls: none (Lean); payload-order control: changing the field order in `BatchSeal::payload` must break
+  contract/tests/log.rs `seal_chain_links_and_a_forged_chain_equivocates` (signature verification).
+
+## HEADS-reverify-seal-areas Re-run the Verus areas and TRACE rows that bind seal checks
+status: todo
+files: verification/verus/log_rules/{proof.rs, laws.rs, area.json}; law/src/segment.rs (`seal_covers`,
+  `repair_keeps`, `admits_append`); law/src/acceptance.rs (the checkpoint and committed-seal rules);
+  keeper/src/core/{append.rs, fence.rs}; docs/endgame/TRACE.md § HEADS-v1
+obligation: No existing Verus-bound function changed its signature: `seal_covers`, `repair_keeps`, `admits_append`
+  and the acceptance rules keep their scalar inputs, and their callers now also pass seals that carry
+  `previous_last` and `previous`. Re-run `log_rules` in full (`python3 verification/verus/run.py log_rules`) with
+  its controls. Its `min_verified_functions` must rise by the six HEADS functions (`previous_admission`,
+  `previous_held`, `seal_span_valid`, `seal_holds`, `seal_link`, `seals_equivocate`); raise the floor in
+  `area.json` once the run shows the new count. Then mark the TRACE § HEADS-v1 rows "verified" with the run's
+  commit.
+maps-to: verification/verus/log_rules (whole area)
+mutation-controls: the area's existing controls, unchanged; plus those of HEADS-H2, HEADS-H4 and HEADS-H7.

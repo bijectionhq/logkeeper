@@ -106,6 +106,7 @@ pub use segment::{
     leaf_digest, sealed_masking,
 };
 pub use roles::{
-    Clock, Heads, Maintenance, Reads, ResealFailed, Sealed, Writer, admit_drop, feed_via,
+    Clock, HEADS_CONCURRENCY, Heads, Maintenance, Reads, ResealFailed, Sealed, Writer, admit_drop,
+    feed_via, join_bounded,
 };
 pub use sign::{SignKind, Signature, Signer, signed_bytes, verify_signature};
