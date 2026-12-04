@@ -14,7 +14,7 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 115,
+  "min_verified_functions": 123,
   "controls": {
     "reuse-shift-not-widen": {
       "mutate": [

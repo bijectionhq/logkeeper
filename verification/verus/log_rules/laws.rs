@@ -5,7 +5,7 @@
 
 use super::acceptance::{
     certificate_admits, committed_verdict, drop_covers, drop_end, fence_end, masking_bound,
-    masking_of, roll_due, witness_inliers, CommittedVerdict,
+    masking_of, roll_due, times_at_most, witness_inliers, CommittedVerdict,
 };
 use super::head::{
     transition, EndKind, EndingShape, HeadShape, NextShape, Recovered, Refusal, Transition,
@@ -935,6 +935,309 @@ fn witness_reuse_bounded(lo: i64, hi: i64, elapsed: u64, reuse: u64, ppm: u64, m
     if let Some(window) = witness_reuse(lo, hi, elapsed, reuse, ppm, max_step) {
         assert(window.hi as int - hi as int <= max_step as int);
         assert(window.hi as int - window.lo as int <= max_step as int);
+    }
+}
+
+// ---- SCALE-v1 witness sampling --------------------------------------------
+
+/// The caller uses a limit of three for the distinct zone list and two for
+/// the keepers in each picked zone. Source indices break score ties.
+fn witness_pick_prefix(scores: &[u64], taken: Vec<bool>, limit: usize) -> (picks: Vec<usize>)
+    requires
+        taken@.len() == scores@.len(),
+        forall|i: int| 0 <= i < taken@.len() ==> !(#[trigger] taken@[i]),
+    ensures
+        picks@.len() == if scores@.len() < limit { scores@.len() } else { limit as nat },
+        picks@.no_duplicates(),
+        forall|i: int| 0 <= i < picks@.len() ==> (#[trigger] picks@[i]) < scores@.len(),
+{
+    let n = scores.len();
+    let passes = if n < limit { n } else { limit };
+    rendezvous_walk_is_a_ranking(scores, taken, passes)
+}
+
+spec fn witness_request_count(attempts: Seq<nat>) -> nat
+    decreases attempts.len(),
+{
+    if attempts.len() == 0 {
+        0
+    } else {
+        witness_request_count(attempts.drop_last()) + attempts.last()
+    }
+}
+
+/// Each selected zone stops at its first valid reply or after two attempts.
+proof fn witness_request_bound(attempts: Seq<nat>)
+    requires
+        attempts.len() <= 3,
+        forall|i: int| 0 <= i < attempts.len() ==> #[trigger] attempts[i] <= 2,
+    ensures
+        witness_request_count(attempts) <= 2 * attempts.len(),
+        witness_request_count(attempts) <= 6,
+    decreases attempts.len(),
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+    reveal_with_fuel(witness_request_count, 2);
+    if attempts.len() > 0 {
+        let prior = attempts.drop_last();
+        assert forall|i: int| 0 <= i < prior.len() implies #[trigger] prior[i] <= 2 by {
+            assert(prior[i] == attempts[i]);
+        };
+        assert(attempts.last() == attempts[attempts.len() - 1]);
+        witness_request_bound(prior);
+    }
+}
+
+struct WitnessSample {
+    zone: usize,
+    keeper: u128,
+}
+
+open spec fn sample_has_keeper(answers: Seq<WitnessSample>, keeper: u128) -> bool {
+    exists|i: int| 0 <= i < answers.len() && (#[trigger] answers[i]).keeper == keeper
+}
+
+open spec fn distinct_witness_samples(answers: Seq<WitnessSample>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < answers.len()
+        ==> (#[trigger] answers[i]).zone != (#[trigger] answers[j]).zone
+            && answers[i].keeper != answers[j].keeper
+}
+
+/// Per-zone reply validation has already checked the requested cell, nonce,
+/// keeper and zone. The join appends only replies from a new keeper.
+open spec fn count_witness_reply(
+    prior: Seq<WitnessSample>,
+    reply: Option<WitnessSample>,
+) -> Seq<WitnessSample> {
+    match reply {
+        Some(answer) if !sample_has_keeper(prior, answer.keeper) => prior.push(answer),
+        _ => prior,
+    }
+}
+
+proof fn witness_join_keeps_distinct_answers(
+    prior: Seq<WitnessSample>,
+    reply: Option<WitnessSample>,
+    picks: Seq<usize>,
+    zone_index: int,
+)
+    requires
+        0 <= zone_index < picks.len(),
+        picks.no_duplicates(),
+        prior.len() <= zone_index,
+        distinct_witness_samples(prior),
+        forall|i: int| #![trigger prior[i]]
+            0 <= i < prior.len() ==> exists|j: int| 0 <= j < zone_index
+                && (#[trigger] picks[j]) == prior[i].zone,
+        reply is Some ==> (reply->0).zone == picks[zone_index],
+    ensures
+        count_witness_reply(prior, reply).len() <= zone_index + 1,
+        distinct_witness_samples(count_witness_reply(prior, reply)),
+        forall|i: int| #![trigger count_witness_reply(prior, reply)[i]]
+            0 <= i < count_witness_reply(prior, reply).len()
+            ==> exists|j: int| 0 <= j <= zone_index
+                && (#[trigger] picks[j]) == count_witness_reply(prior, reply)[i].zone,
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+    let next = count_witness_reply(prior, reply);
+    if let Some(answer) = reply {
+        if !sample_has_keeper(prior, answer.keeper) {
+            assert(next == prior.push(answer));
+            assert(next[prior.len() as int] == answer);
+            assert forall|i: int, j: int| 0 <= i < j < next.len()
+                implies (#[trigger] next[i]).zone != (#[trigger] next[j]).zone
+                    && next[i].keeper != next[j].keeper by {
+                assert(next[i] == prior[i]);
+                if j < prior.len() {
+                    assert(next[j] == prior[j]);
+                } else {
+                    assert(j == prior.len());
+                    assert(next[j] == answer);
+                    let z = choose|z: int| 0 <= z < zone_index && picks[z] == prior[i].zone;
+                    assert(picks[z] != picks[zone_index]);
+                    if prior[i].keeper == answer.keeper {
+                        assert(sample_has_keeper(prior, answer.keeper));
+                    }
+                }
+            };
+        }
+    }
+    assert(next.len() <= prior.len() + 1);
+    assert forall|i: int| #![trigger next[i]]
+        0 <= i < next.len()
+        implies exists|j: int| 0 <= j <= zone_index && (#[trigger] picks[j]) == next[i].zone
+        by {
+        if i < prior.len() {
+            assert(next[i] == prior[i]);
+            let j = choose|j: int| 0 <= j < zone_index && picks[j] == prior[i].zone;
+            assert(0 <= j <= zone_index && picks[j] == next[i].zone);
+        } else {
+            assert(reply is Some);
+            assert(i == prior.len());
+            assert(next[i] == reply->0);
+            assert(picks[zone_index] == next[i].zone);
+        }
+    };
+}
+
+spec fn witness_extents(times: Seq<i64>) -> (i64, i64)
+    decreases times.len(),
+{
+    if times.len() <= 1 {
+        (times[0], times[0])
+    } else {
+        let (lo, hi) = witness_extents(times.drop_last());
+        let t = times.last();
+        (if t < lo { t } else { lo }, if t > hi { t } else { hi })
+    }
+}
+
+proof fn witness_extents_are_min_and_max(times: Seq<i64>)
+    requires
+        times.len() > 0,
+    ensures
+        times.contains(witness_extents(times).0),
+        times.contains(witness_extents(times).1),
+        forall|i: int| 0 <= i < times.len()
+            ==> witness_extents(times).0 <= #[trigger] times[i] <= witness_extents(times).1,
+    decreases times.len(),
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+    reveal_with_fuel(witness_extents, 2);
+    if times.len() == 1 {
+        assert(times.contains(times[0]));
+    } else {
+        let prior = times.drop_last();
+        witness_extents_are_min_and_max(prior);
+        let (lo, hi) = witness_extents(prior);
+        let low_index = choose|i: int| 0 <= i < prior.len() && prior[i] == lo;
+        let high_index = choose|i: int| 0 <= i < prior.len() && prior[i] == hi;
+        assert(times[low_index] == lo && times[high_index] == hi);
+        assert(times.contains(lo) && times.contains(hi));
+        assert(times.contains(times.last()));
+        assert forall|i: int| 0 <= i < times.len()
+            implies witness_extents(times).0 <= #[trigger] times[i] <= witness_extents(times).1 by {
+            if i < prior.len() {
+                assert(times[i] == prior[i]);
+            } else {
+                assert(times[i] == times.last());
+            }
+        };
+    }
+}
+
+enum WitnessRefusal {
+    NotInScope,
+    Unreachable,
+}
+
+/// After filtering the counted answers by the mask from the law, the
+/// number of inlier times equals the number of distinct inlier zones.
+open spec fn witness_sample_result(inliers: Seq<i64>, refused: bool)
+    -> Result<(i64, i64), WitnessRefusal>
+{
+    if inliers.len() >= 2 {
+        Ok(witness_extents(inliers))
+    } else if refused {
+        Err(WitnessRefusal::NotInScope)
+    } else {
+        Err(WitnessRefusal::Unreachable)
+    }
+}
+
+proof fn witness_sampling_result(inliers: Seq<i64>, refused: bool)
+    ensures
+        (witness_sample_result(inliers, refused) is Ok) <==> inliers.len() >= 2,
+        (witness_sample_result(inliers, refused) == Err(WitnessRefusal::NotInScope))
+            <==> inliers.len() < 2 && refused,
+        (witness_sample_result(inliers, refused) == Err(WitnessRefusal::Unreachable))
+            <==> inliers.len() < 2 && !refused,
+        match witness_sample_result(inliers, refused) {
+            Ok((lo, hi)) => inliers.contains(lo) && inliers.contains(hi)
+                && forall|i: int| 0 <= i < inliers.len() ==> lo <= #[trigger] inliers[i] <= hi,
+            Err(_) => true,
+        },
+{
+    if inliers.len() >= 2 {
+        witness_extents_are_min_and_max(inliers);
+    }
+}
+
+fn witness_samples_keep_inliers(times: &[i64], max_step: i64)
+    requires
+        times@.len() <= 3,
+        max_step >= 0,
+{
+    match witness_inliers(times, max_step) {
+        None => assert(times@.len() == 0),
+        Some(inliers) => {
+            let median = times[inliers.median];
+            assert(forall|i: int| 0 <= i < times@.len() ==> (#[trigger] inliers.keep@[i])
+                == (times@[i] as int <= median as int + max_step as int));
+            assert(forall|i: int| 0 <= i < times@.len()
+                && (forall|j: int| 0 <= j < times@.len() ==> times@[i] <= times@[j])
+                ==> inliers.keep@[i]);
+        },
+    }
+}
+
+proof fn count_at_most_for_three(times: Seq<i64>, bound: i64)
+    requires
+        times.len() == 3,
+    ensures
+        times_at_most(times, bound)
+            == (if times[0] <= bound { 1nat } else { 0nat })
+                + (if times[1] <= bound { 1nat } else { 0nat })
+                + (if times[2] <= bound { 1nat } else { 0nat }),
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+    reveal_with_fuel(times_at_most, 4);
+    let first_two = times.drop_last();
+    let first = first_two.drop_last();
+    assert(first_two.len() == 2 && first.len() == 1 && first.drop_last().len() == 0);
+    assert(times.last() == times[2]);
+    assert(first_two.last() == times[1]);
+    assert(first.last() == times[0]);
+}
+
+/// The middle of three answers is the lower median, in any arrival order.
+fn witness_drops_one_stuck_answer(
+    times: &[i64],
+    max_step: i64,
+    first: usize,
+    second: usize,
+    stuck: usize,
+)
+    requires
+        times@.len() == 3,
+        max_step >= 0,
+        first < 3 && second < 3 && stuck < 3,
+        first != second && first != stuck && second != stuck,
+        times@[first as int] <= times@[second as int],
+        times@[stuck as int] as int > times@[second as int] as int + max_step as int,
+{
+    match witness_inliers(times, max_step) {
+        None => assert(false),
+        Some(inliers) => {
+            let middle = times[second];
+            let median = times[inliers.median];
+            proof {
+                assert(first == 0 || first == 1 || first == 2);
+                assert(second == 0 || second == 1 || second == 2);
+                assert(stuck == 0 || stuck == 1 || stuck == 2);
+                count_at_most_for_three(times@, middle);
+                assert(times_at_most(times@, middle) >= 2);
+                assert(median <= middle);
+                if median < middle {
+                    count_at_most_for_three(times@, median);
+                    assert(times_at_most(times@, median) <= 1);
+                    assert(times_at_most(times@, median) >= 2);
+                    assert(false);
+                }
+            }
+            assert(inliers.keep@[first as int] && inliers.keep@[second as int]);
+            assert(!inliers.keep@[stuck as int]);
+        },
     }
 }
 
