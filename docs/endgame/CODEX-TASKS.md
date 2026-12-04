@@ -23,6 +23,13 @@ tasks rather than editing old ones.
   - `python3 -I tools/crate-graph/crate-graph endgame --enforce` (uses `cargo metadata` only). It must
     stay at 15/15.
   - `sh .githooks/pre-push`.
+- **How to land (MANDATORY; never stop because a push was rejected):** after each commit run
+  `sh /Users/sachaichbiah/code/logkeeper/tools/land.sh sh .githooks/pre-push` (RTDB lanes:
+  `sh /Users/sachaichbiah/code/logkeeper/tools/land.sh dev/lint-vocabulary.sh`). It fetches, rebases, merges the
+  append-only ledgers (VERIFY-DEBT.md, PROOF-TASKS.md, CODEX-TASKS.md) automatically by keeping both sides, refuses
+  conflict markers, runs the gate, pushes, and retries until it lands. Exit 0 = landed. Exit 2 = a real code conflict:
+  resolve those files (keep others' newer code, re-apply your change), `git add`, `git rebase --continue`, run it
+  again. Exit 3 = gate failed: fix, commit, run again. A non-fast-forward rejection is never a reason to stop.
 - **Land on main progressively.** One small commit per step, pushed as soon as its gates pass. Rebase
   before every push: other lanes push to main all the time.
 - **Every commit message:**
