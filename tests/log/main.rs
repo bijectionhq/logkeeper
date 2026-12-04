@@ -10,6 +10,7 @@ mod drop_and_keys;
 mod expiry;
 mod fence_and_recovery;
 mod genesis;
+mod orphan_gc;
 mod placement_and_hints;
 mod pool_move;
 mod reads_and_feeds;

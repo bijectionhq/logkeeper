@@ -430,10 +430,11 @@ impl Log {
                 .sealed_predecessors(&installed, hot.as_ref(), old_writer.as_deref())
                 .await;
             let writer = self.install(segment, signer, data_key, predecessors);
-            // Winning CAS for `installed`: safe to delete orphaned K_S of `db`
-            // strictly below (or competing at) `installed` and outside its chain.
+            // Winning CAS for `installed`: the orphaned K_S of `db` that
+            // KS-ORPHAN-v1 decides (listed from `db`'s prefix, outside the
+            // chain, their CAS decided below the new head) are deleted.
             if after.delete_orphans {
-                self.drop_orphans(db, &installed).await;
+                self.drop_orphans(db, &installed, current.version).await;
             }
             return Ok(Sealed::Hot {
                 head,

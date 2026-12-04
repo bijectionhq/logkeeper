@@ -305,9 +305,13 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
         .map(|(_, seg, _)| seg)
         .find(|seg| *seg != s_ambig.id && *seg != s_before.id && *seg != s_won.id)
         .expect("loser prepared an orphan segment");
+    // The loser's failed CAS deleted nothing (`orphan_gc.rs` checks a failed
+    // or ambiguous CAS deletes no key); the winner's own winning seal may
+    // already have collected the loser's K_S (KS-ORPHAN-v1: it expected the
+    // version the winner moved past, and no head names it).
     assert!(
-        world.segment_keys.has_live(orphan_id),
-        "failed CAS MUST NOT delete K_S on the genesis path"
+        world.segment_keys.has_live(orphan_id) || world.segment_keys.is_deleted(orphan_id),
+        "the loser's K_S was created"
     );
 
     // Winner crashes (stops beacons); after silence, the loser wins a CAS

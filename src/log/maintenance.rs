@@ -1,12 +1,13 @@
 mod fence;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use logkeeper_contract::{
-    BoxFuture, Checkpoint, DbRef, FenceCertificate, Head, Lsn, Maintenance, Predecessor, QUORUM,
-    Refusal, SegmentId, SegmentRef, UnknownCause, WriteError, WriteResult, admit_drop,
+    BoxFuture, Checkpoint, CheckpointEvidence, DbRef, DurablePoint, FenceCertificate, Head,
+    HeadVersion, ListedSegmentKey, Lsn, Maintenance, Predecessor, QUORUM, Refusal, RootBasis,
+    SegmentId, SegmentRef, UnknownCause, WriteError, WriteResult, admit_drop,
 };
 use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
@@ -181,60 +182,136 @@ impl Log {
             .push((segment, base));
     }
 
-    /// After a winning CAS installs `installed` for `db`, deletes orphaned
-    /// `K_S` keys of `db` whose `base <= installed.genesis.base` and that are
-    /// not in `installed`'s predecessor chain. Fails closed: any key whose
-    /// delete fails stays recorded for retry on the next install.
-    pub(super) async fn drop_orphans(&self, db: &DbRef, installed: &SegmentRef) {
-        let candidates = match self.inner.orphans.lock().remove(db) {
-            Some(list) if !list.is_empty() => list,
-            _ => return,
+    /// After a winning CAS from head version `expected` installed `installed`
+    /// for `db` (so the head is now at `expected + 1`), deletes the orphaned
+    /// `K_S` of `db` (KS-ORPHAN-v1, SCALE-v1 S4).
+    ///
+    /// Candidates come from listing `db`'s own key prefix
+    /// (`keys/<domain>/db/<db>/seg/`), so keys left by a crashed or restarted
+    /// process are found too; the in-process records only add a base check.
+    /// A listing alone never licenses a delete: a key is deleted only if
+    /// [`law::listed_orphan_deletable`] holds — no head, root or checkpoint
+    /// reached from `installed` names it, its envelope records the version
+    /// its CAS expected and that version is below the head, and it is at or
+    /// above the version floor of a chain walk that stopped early — and, where
+    /// this process recorded its base, [`law::orphan_deletable`] holds too.
+    /// Fails closed: a failed listing deletes nothing, and a key whose delete
+    /// fails stays for the next winning CAS.
+    pub(super) async fn drop_orphans(&self, db: &DbRef, installed: &SegmentRef, expected: HeadVersion) {
+        let recorded: HashMap<SegmentId, Lsn> = self
+            .inner
+            .orphans
+            .lock()
+            .remove(db)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let listed = match self.inner.segment_keys.list(db).await {
+            Ok(listed) => listed,
+            Err(_) => {
+                self.keep_orphans(db, recorded.into_iter().collect());
+                return;
+            }
         };
-        let mut chain_ids = HashSet::new();
-        chain_ids.insert(installed.id);
+        let head = expected.0.saturating_add(1);
+        // Nothing listed could pass the version test: no chain walk needed.
+        let maybe = |key: &ListedSegmentKey| {
+            key.segment != installed.id && key.expected.is_some_and(|v| v.0 < head)
+        };
+        if !listed.iter().any(maybe) {
+            let live: HashSet<SegmentId> = listed.iter().map(|key| key.segment).collect();
+            self.keep_orphans(
+                db,
+                recorded.into_iter().filter(|(id, _)| live.contains(id)).collect(),
+            );
+            return;
+        }
+        // Every segment a head, root or checkpoint reached from `installed`
+        // names: the walked chain and the checkpoints it carries.
+        let mut named = HashSet::new();
+        named.insert(installed.id);
+        // The segments the walk itself reached, newest first.
+        let mut walked = vec![installed.id];
         let mut cursor = installed.clone();
-        // If the predecessor walk cannot reach the origin (e.g. an intermediate
-        // segment is temporarily unreachable or already dropped), fail closed
-        // for any candidate below `walked_floor`: it might lie in the unwalked
-        // tail of the head chain after an earlier ambiguous CAS.
-        let mut walked_floor: Option<Lsn> = None;
-        while let Predecessor::Segment { id, base, .. } = &cursor.genesis.predecessor {
-            chain_ids.insert(*id);
-            match self.predecessor(&cursor).await {
-                Ok(Some(older)) => cursor = older,
-                _ => {
-                    walked_floor = Some(*base);
-                    break;
+        let complete = loop {
+            name_checkpoints(&cursor.genesis.predecessor, &mut named);
+            match &cursor.genesis.predecessor {
+                Predecessor::Empty => break true,
+                Predecessor::Segment { id, .. } => {
+                    named.insert(*id);
+                    walked.push(*id);
+                    match self.predecessor(&cursor).await {
+                        Ok(Some(older)) => cursor = older,
+                        // Unreachable or dropped: the rest is not walked.
+                        _ => break false,
+                    }
                 }
+                // Woken from a parked or re-rooted head: the chain below the
+                // checkpoint or root is not walked.
+                Predecessor::Checkpoint(_) | Predecessor::Root { .. } => break false,
             }
-        }
+        };
+        // Where the walk stopped early, every unwalked chain segment was
+        // installed before any walked one, so its CAS expected less than any
+        // walked segment's: the lowest such version known (the installed
+        // segment's at worst) is the floor. Checkpoint-named segments do not
+        // set it: a declared loss's durable checkpoint may name a segment
+        // older than unwalked chain segments.
+        let expected_of: HashMap<SegmentId, HeadVersion> = listed
+            .iter()
+            .filter_map(|key| key.expected.map(|v| (key.segment, v)))
+            .collect();
+        let floor = (!complete).then(|| {
+            walked
+                .iter()
+                .filter_map(|id| expected_of.get(id).map(|v| v.0))
+                .chain(std::iter::once(expected.0))
+                .min()
+                .unwrap_or(expected.0)
+        });
         let mut remaining = Vec::new();
-        for (orphan_id, orphan_base) in candidates {
-            let in_chain = chain_ids.contains(&orphan_id);
-            if !in_chain && walked_floor.is_some_and(|floor| orphan_base < floor) {
-                remaining.push((orphan_id, orphan_base));
+        for key in listed {
+            if key.segment == installed.id {
                 continue;
             }
-            if !law::orphan_deletable(in_chain, orphan_base.0, installed.genesis.base.0) {
-                // In the head chain (e.g. after an earlier ambiguous CAS):
-                // NEVER delete its K_S, nor keep it as a candidate. Above the
-                // installed base: keep it for a later install.
-                if !in_chain {
-                    remaining.push((orphan_id, orphan_base));
+            let deletable = law::listed_orphan_deletable(
+                named.contains(&key.segment),
+                key.expected.is_some(),
+                key.expected.map_or(0, |v| v.0),
+                head,
+                floor.is_some(),
+                floor.unwrap_or(0),
+            ) && recorded.get(&key.segment).is_none_or(|base| {
+                law::orphan_deletable(false, base.0, installed.genesis.base.0)
+            });
+            if !deletable {
+                // A named key is never a candidate again; any other is kept
+                // for a later install.
+                if !named.contains(&key.segment)
+                    && let Some(base) = recorded.get(&key.segment)
+                {
+                    remaining.push((key.segment, *base));
                 }
                 continue;
             }
-            if self.inner.segment_keys.delete(db, orphan_id).await.is_err() {
-                remaining.push((orphan_id, orphan_base));
+            if self.inner.segment_keys.delete(db, key.segment).await.is_err()
+                && let Some(base) = recorded.get(&key.segment)
+            {
+                remaining.push((key.segment, *base));
             }
         }
-        if !remaining.is_empty() {
+        self.keep_orphans(db, remaining);
+    }
+
+    /// Puts `orphans` back among `db`'s in-process orphan records.
+    fn keep_orphans(&self, db: &DbRef, orphans: Vec<(SegmentId, Lsn)>) {
+        if !orphans.is_empty() {
             self.inner
                 .orphans
                 .lock()
                 .entry(db.clone())
                 .or_default()
-                .extend(remaining);
+                .extend(orphans);
         }
     }
 
@@ -285,6 +362,41 @@ impl Log {
             .delete(db, orphan.id)
             .await
             .map_err(|e| after_send(segment_key_error(e), UnknownCause::Keepers))
+    }
+}
+
+/// Adds to `named` every segment a checkpoint carried by `predecessor` names:
+/// a park's or wake's checkpoint, a handover checkpoint, and the checkpoints
+/// of a root's basis (KS-ORPHAN-v1: no root or checkpoint may name a deleted
+/// orphan).
+fn name_checkpoints(predecessor: &Predecessor, named: &mut HashSet<SegmentId>) {
+    match predecessor {
+        Predecessor::Empty => {}
+        Predecessor::Checkpoint(cp) => name_checkpoint(cp, named),
+        Predecessor::Segment { checkpoint, .. } => {
+            if let Some(cp) = checkpoint {
+                name_checkpoint(cp, named);
+            }
+        }
+        Predecessor::Root { basis, .. } => match basis {
+            RootBasis::Empty => {}
+            RootBasis::Checkpoint(cp) => name_checkpoint(cp, named),
+            RootBasis::Fork { parent, .. } => name_checkpoint(parent, named),
+            RootBasis::Reroot { prev, .. } => name_checkpoint(prev, named),
+            RootBasis::Lost { durable, .. } => match durable {
+                DurablePoint::Empty => {}
+                DurablePoint::Fork { parent, .. } => name_checkpoint(parent, named),
+                DurablePoint::Checkpoint(cp) => name_checkpoint(cp, named),
+            },
+        },
+    }
+}
+
+fn name_checkpoint(cp: &Checkpoint, named: &mut HashSet<SegmentId>) {
+    match &cp.evidence {
+        CheckpointEvidence::Committed { genesis, .. } | CheckpointEvidence::Sealed { genesis, .. } => {
+            named.insert(genesis.id());
+        }
     }
 }
 
