@@ -87,6 +87,7 @@ impl MemoryLog {
         records: Vec<Record>,
     ) -> BoxFuture<'a, WriteResult<Appended>> {
         Box::pin(async move {
+            self.lock().check_split_open(segment.db())?;
             // A keeper expired the segment (the `expire` test hook): the
             // tombstone answers `Expired` before `Fenced`.
             if segment.genesis.writer == self.key && self.lock().hooks.expired(segment.id) {
@@ -122,6 +123,7 @@ impl MemoryLog {
                     _ => Refusal::Unreachable,
                 })?;
             let mut world = self.lock();
+            world.check_split_open(segment.db())?;
             let lifetime = world.segment_lifetime;
             let max_records = world.max_segment_records;
             // The fault hooks: an age on the set keeper clock, and a send no
@@ -426,9 +428,10 @@ impl Writer for MemoryWriter {
                                 .segments
                                 .get(&self.segment.id)
                                 .is_some_and(|state| state.fenced);
+                            let ended = matches!(error.definite(), Some(Refusal::Ended { .. }));
                             Err(ResealFailed {
                                 error,
-                                writer: (!fenced).then_some(self as Box<dyn Writer>),
+                                writer: (!fenced && !ended).then_some(self as Box<dyn Writer>),
                             })
                         }
                     }

@@ -161,10 +161,14 @@ fn wal_round_trips_and_refuses_old_magic() {
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
+        (wal_name(1), [b"LKSEGW21".as_slice(), &[0xED], &1u64.to_be_bytes()].concat()),
+        ("checkpoint".into(), [b"LKCUT002".as_slice(), &[0xED]].concat()),
+        ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT02".as_slice(), &[0xED]].concat()),
         (wal_name(1), [b"LKSEGW20".as_slice(), &[0xEE], &1u64.to_be_bytes()].concat()),
         ("checkpoint".into(), [b"LKCUT001".as_slice(), &[0xEE]].concat()),
     ] {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("slots")).unwrap();
         std::fs::write(dir.path().join(name), old).unwrap();
         let err = SegmentStore::open(dir.path(), settings()).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);

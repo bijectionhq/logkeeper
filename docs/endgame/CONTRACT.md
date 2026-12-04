@@ -78,7 +78,7 @@ with the design partner's conditions:
     keeper holds records. `basis: RootBasis` is non-optional.
   - `Head::End { end, root, chain, basis, cause, last_masking }`:
     ended. `cause` is `EndCause::Moved`, `EndCause::Lost` or
-    `EndCause::Terminal`. The cause is `Lost` exactly when `basis` is `RootBasis::Lost`.
+    `EndCause::Terminal` or `EndCause::Split`. The cause is `Lost` exactly when `basis` is `RootBasis::Lost`.
 - **Segment** has a fixed writer key digest (`writer`), a fresh Ed25519
   `segment_key`, a fresh 256-bit data key `K_S` stored in the key home, and
   `MEMBERS = 3` keepers across three distinct zones (`QUORUM = 2`).
@@ -355,7 +355,7 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 | `Reads` | `head(db)` | in scope | Strongly consistent register GET. Never cached. |
 | `Heads` | `create(db, root)` | in scope | Create-only `Cold { root, through: 0, chain: EMPTY_CHAIN, basis: Empty, last_masking: 0 }` at `HeadVersion(1)`. |
 | `Heads` | `adopt(db, root, through, chain, basis, last_masking, after)` | in scope | Create-only `Cold` at `after + 1` (pool move or fork). Checks `Head::check_basis` including `Checkpoint::verify` via the log's `RootFetch`; the basis checkpoint must name the same database (`cp.db.same_database(db)`: same cell and id, any pool), so a pool move adopts the old pool's checkpoint. |
-| `Heads` | `seal(db, expected, next) -> Sealed` | in scope | `logkeeper_law::transition` decides (API-v1 §3, §4.1); refusals that need no `E` come before any fence. `Next::Hot { checkpoint }`: fences Hot (if any), creates `K_S` in parallel with keeper genesis, CASes the head and returns `Sealed::Hot { head, writer }`, the only `Writer` of the new segment (the writer is always the sealer). `Next::Park` (Hot→Cold at exactly `E`) builds `RootBasis::Checkpoint(Sealed)`; `Next::Reroot` (Cold→Cold, at least one leaf) builds `RootBasis::Reroot`. `Next::End(Ending)`: `Moved { to, checkpoint }` (from Hot with a checkpoint exact at `E`, from Cold with none), `Lost { evidence, durable, successor }` (only from Hot when the fence reaches no quorum, else `NotLost`; `durable` or the birth basis, Ruling 5), `Terminal { expected_end, memo }` (TERM-v1: exact at `E` or the cold `through`, else `EndMismatch { actual }`; memo at most 64 bytes, else `MemoTooLarge { len }`). Every seal of an `End` head is `Ended { current }`. |
+| `Heads` | `seal(db, expected, next) -> Sealed` | in scope | `logkeeper_law::transition` decides (API-v1 §3, §4.1); refusals that need no `E` come before any fence. `Next::Hot { checkpoint }`: fences Hot (if any), creates `K_S` in parallel with keeper genesis, CASes the head and returns `Sealed::Hot { head, writer }`, the only `Writer` of the new segment (the writer is always the sealer). `Next::Park` (Hot→Cold at exactly `E`) builds `RootBasis::Checkpoint(Sealed)`; `Next::Reroot` (Cold→Cold, at least one leaf) builds `RootBasis::Reroot`. `Next::End(Ending)`: `Moved { to, checkpoint }` (from Hot with a checkpoint exact at `E`, from Cold with none), `Lost { evidence, durable, successor }` (only from Hot when the fence reaches no quorum, else `NotLost`; `durable` or the birth basis, Ruling 5), `Terminal { expected_end, memo }` (TERM-v1: exact at `E` or the cold `through`, else `EndMismatch { actual }`; memo at most 64 bytes, else `MemoTooLarge { len }`). `Split { successors, expected_end }` seals the same exact cut with bounded ordered successor metadata ([Split ending](HEADS-v1.md#split-ending)). Every seal of an `End` head is `Ended { current }`. |
 | `Writer` | `append(at, records)` | the writer | Seals payloads under `K_S` (random nonce), sends ciphertext to a quorum, returns `Appended { end, chain, witnessed }`. Definite only if nothing was sent (`Gap`, `TooLarge`, roll due: `Expired`, broken or degraded: `Fenced`/`Expired`/`Unreachable`) or every member refused it (`Fenced`, else `Expired`); otherwise `Unknown(Append)`, a post-send `Fenced` with a member that may hold the batch included: reseal, and the batch landed iff the recovered `E >= last`. |
 | `Writer` | `checkpoint(through, root, last_masking)` | the writer | Returns `Checkpoint` for `through`. In the writer's segment (`through >= base`): `Committed`, the writer's `SignKind::Batch` `BatchSeal` at committed batch end `through` (`NotFound` if not a batch end, `Uncommitted { commit }` if not committed). In a sealed predecessor `P` of the writer's own chain (`Predecessor::Segment` links, at most 64; `P.base <= through <= E(P)`, else `NotFound`): at `through == E(P)`, `Sealed` with the link's quorum fence certificate; below `E(P)`, `Committed` with `P`'s writer seal (`commit = E(P)`) at a batch end of `P`, only if this process wrote `P` (self-seal / roll), else `Needed { through: E(P) }`. `last_masking` outside `[masking_base, through]` of the named segment is `InvalidBasis`. Verified by the unchanged `Checkpoint::verify` (SPEC §3.3). |
 | `Writer` | `committed_seal(through)` | the writer | Returns the `BatchSeal` `checkpoint` would put in `Committed` evidence for batch end `through` of the writer's segment: signed by the segment's writer key (`SignKind::Batch`), `last = through`, chain at `through`, `commit >= through`. `NotFound` if not a batch end, `Uncommitted { commit }` until committed. No keeper call. The caller keeps it with a pending cut; after a roll or failover any writer builds the cut's checkpoint with `Checkpoint::committed_from(P's header, through, seal.chain, root, last_masking, seal)`, which `Checkpoint::verify` accepts unchanged (SPEC §3.3). |
@@ -425,14 +425,14 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 
 | Artifact | New Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 16` (feed-key genesis) | `<= 15` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 17` (split cutover) | `<= 16` |
 | `BatchSeal` | `last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ signature`, `BATCH_SEAL_BYTES = 152`, signed under `"logkeeper/batch/v2\0"` (HEADS-v1) | 112-byte seals, `batch/v1` |
 | Sealed record / payload AAD | `masking u8 ‖ nonce ‖ ct ‖ tag`, `"logkeeper/payload/v2\0"` | `nonce ‖ ct ‖ tag`, `v1` |
 | `SegmentId` hash tag | `"logkeeper/segment/v18\0"` | `<= v17` |
-| `HeadRecord` tag | `"logkeeper/head/v16\0"` (feed-key head) | `<= v15` |
-| `InclusionProof` tag | `"logkeeper/proof/v15\0"` (feed-key segment header) | `<= v14` |
-| Segment wire / WAL version | `wire::VERSION = 0xED` (exact match) | every other value (`0xEE..=0xFF` were used before) |
-| Keeper WAL and checkpoints | `LKSEGW21`, `LKCUT002`, `LKSLOT02` | Every earlier tag |
+| `HeadRecord` tag | `"logkeeper/head/v17\0"` (split ending) | `<= v16` |
+| `InclusionProof` tag | `"logkeeper/proof/v16\0"` | `<= v15` |
+| Segment wire / WAL version | `wire::VERSION = 0xEC` (exact match) | every other value |
+| Keeper WAL and checkpoints | `LKSEGW22`, `LKCUT003`, `LKSLOT03` | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
-| Conformance history export | `log_history::VERSION = 16` | `<= 15` |
+| Conformance history export | `log_history::VERSION = 17` | `<= 16` |

@@ -99,7 +99,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_request(&req);
         assert_eq!(bytes[0], VERSION);
         assert_eq!(decode_request(&bytes), Some(req));
-        for older in [0xEE, 0xFE, 0xFF] {
+        for older in [0xED, 0xEE, 0xFE, 0xFF] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_request(&old), None, "old {older:#x} version refused");
@@ -183,7 +183,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_reply(&rep);
         assert_eq!(decode_reply(&bytes), Some(rep));
         // The version before HEADS-v1 (0xEF, 112-byte seals) and older are refused.
-        for older in [0xEE, 0xEF, 0xFE] {
+        for older in [0xED, 0xEE, 0xEF, 0xFE] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_reply(&old), None);
@@ -211,7 +211,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_event(&ev);
         assert_eq!(decode_event(&bytes), Some(ev));
         let mut old = bytes.clone();
-        old[0] = 0xEE;
+        old[0] = 0xED;
         assert_eq!(decode_event(&old), None);
     }
 

@@ -143,7 +143,7 @@ Each segment is named by `SegmentId` = first 16 bytes of
 `SHA-256("logkeeper/segment/v18\0" ‖ header.bytes())`, where `SegmentHeader`
 carries:
 
-- `format: u16` (`LOG_FORMAT = 16`; older formats are refused)
+- `format: u16` (`LOG_FORMAT = 17`; older formats are refused)
 - `db: DbRef` (`cell`, `pool`, `db`)
 - `feed_key: FeedKey`, the immutable birth key bound to the segment id
 - `writer: KeyDigest` (writer mTLS SPKI SHA-256)
@@ -379,12 +379,12 @@ Every `Cold` or `End` head carries a non-optional `RootBasis`:
 ## 4. Head Register & Lifecycle (`seal`)
 
 One register object per database at `head/<pool>/<hh>/<db>` holds a
-`HeadRecord` (`"logkeeper/head/v16\0"`):
+`HeadRecord` (`"logkeeper/head/v17\0"`):
 
 - `Head::Hot { segment, writer, genesis }`
 - `Head::Cold { root, through, chain, basis, last_masking }`
 - `Head::End { end, root, chain, basis, cause, last_masking }`, where
-  `cause: EndCause = Moved { to } | Lost { successor } | Terminal { last, memo }`
+  `cause: EndCause = Moved { to } | Lost { successor } | Terminal { last, memo } | Split { successors }`
   (§9.2)
 
 Transitions (§9 states the rules; API-v1.md §3 the full table):
@@ -417,6 +417,7 @@ Transitions (§9 states the rules; API-v1.md §3 the full table):
     newest checkpoint or `None` to fall back to the birth basis (`Empty` or
     `Fork`).
   - `Next::End(Ending::Terminal { expected_end, memo })`: TERM-v1 (§9.2).
+  - `Next::End(Ending::Split { successors, expected_end })`: [Split ending](HEADS-v1.md#split-ending).
 - **`Writer::reseal(checkpoint: Option<Checkpoint>)`:** Writer self-seal onto
   fresh members and a fresh `K_S` (for `D_seg` / `2^30` rolls or member
   degradation), consuming the writer. Hygiene only — never a second reader rule.
@@ -449,7 +450,7 @@ backing off exponentially on unchanged fenced heads up to `fresh_deadline`.
 
 ## 6. History Proofs (`logkeeper-history`)
 
-`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v15\0"`):
+`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v16\0"`):
 - **Masking:** `proof.record.masking` must equal the sealed record's byte 0
   (`ProofError::Masking`); the leaf then binds it.
 - **Anchor:** `Anchor::Segment` (walk from `Head::Hot` to the record's segment)
@@ -507,19 +508,19 @@ forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#
 
 | Artifact | Current Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 16` | `<= 15` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 17` | `<= 16` |
 | `BatchSeal` | 152 bytes, `last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ signature` (HEADS-v1) | 112-byte seals |
 | Payload AAD tag | `"logkeeper/payload/v2\0"` (`masking u8 ‖ nonce ‖ ct ‖ tag`) | `v1` (`nonce ‖ ct ‖ tag`) |
 | `SegmentId` hash tag | `"logkeeper/segment/v18\0"` | `<= v17` |
-| `HeadRecord` tag | `"logkeeper/head/v16\0"` | `<= v15` |
-| `InclusionProof` tag | `"logkeeper/proof/v15\0"` | `<= v14` |
+| `HeadRecord` tag | `"logkeeper/head/v17\0"` | `<= v16` |
+| `InclusionProof` tag | `"logkeeper/proof/v16\0"` | `<= v15` |
 | `kwire` frame version | `VERSION = 2` | `!= 2` |
-| Segment wire / WAL version | `logkeeper_proto::wire::VERSION = 0xED` (exact match) | every other value |
-| Keeper WAL magic | `LKSEGW21` | Legacy file and older generations |
-| Keeper manifest and slot images | `LKCUT002`, `LKSLOT02` | Every earlier tag |
+| Segment wire / WAL version | `logkeeper_proto::wire::VERSION = 0xEC` (exact match) | every other value |
+| Keeper WAL magic | `LKSEGW22` | Legacy file and older generations |
+| Keeper manifest and slot images | `LKCUT003`, `LKSLOT03` | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
-| Conformance history export | `logkeeper_testkit::conformance::VERSION = 16` (next kinds `hot`, `park`, `reroot`, `moved`, `lost`, `terminal`; failures as `WriteError`) | `<= 15` |
+| Conformance history export | `logkeeper_testkit::conformance::VERSION = 17` (adds the `split` next kind) | `<= 16` |
 
 **Vocabulary (§0.3 item 3 & §12):** `log`, `writer`, `database id`, `segment`,
 `Publish`, `witness`, and custody-group names replace all banned legacy terms.

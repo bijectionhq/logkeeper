@@ -15,11 +15,28 @@ impl InclusionProof {
         verifier: &dyn IdentityVerifier,
         roots: &dyn RootFetch,
     ) -> Result<(Option<Lsn>, Option<RootAnchor>, usize), ProofError> {
-        // TERM-v1 (API-v1 §2.6): a terminal end from Hot anchors at its fenced
-        // final segment, capped at `end`, exactly as a hot genesis does.
-        let mut terminal_end = None;
+        // Terminal and split ends from Hot anchor at the fenced final
+        // segment, capped at the recorded end.
+        let mut final_end = None;
+        let mut walk_start = 0;
         let top = match head {
             Head::Hot { genesis, .. } => genesis,
+            Head::End { end, root: None, cause: EndCause::Split { .. }, .. } => {
+                let header = head.split_segment().ok_or(ProofError::NoAnchor)?;
+                head.check_basis(db, verifier, None)
+                    .map_err(|error| map_checkpoint_err(error, false))?;
+                final_end = Some(*end);
+                if header.id() == segment {
+                    &self.segment
+                } else {
+                    let top = self.walk.first().ok_or(ProofError::Unreachable)?;
+                    if top.id() != header.id() || !top.well_formed() {
+                        return Err(ProofError::Genesis);
+                    }
+                    walk_start = 1;
+                    top
+                }
+            }
             Head::End {
                 end,
                 cause:
@@ -28,7 +45,7 @@ impl InclusionProof {
                     },
                 ..
             } => {
-                terminal_end = Some(*end);
+                final_end = Some(*end);
                 &**last
             }
             Head::Cold {
@@ -68,7 +85,7 @@ impl InclusionProof {
         // For Hot heads, walk `self.walk` along `Predecessor::Segment` links of `db`
         // (stopping when a link does not match, in case trailing entries belong to
         // fork descent below a parked child).
-        let mut walk_count = 0;
+        let mut walk_count = walk_start;
         if self.anchor == Anchor::Segment {
             walk_count = self.walk.len();
         } else {
@@ -85,9 +102,8 @@ impl InclusionProof {
                 cursor = next;
             }
         }
-        let (current, end) = walk_segments(db, top, &self.walk[..walk_count], verifier)?;
-        // Not walked below a terminal end's final segment: that segment ends at `end`.
-        let end = end.or(terminal_end);
+        let (current, end) = walk_segments(db, top, &self.walk[walk_start..walk_count], verifier)?;
+        let end = end.or(final_end);
         match self.anchor {
             Anchor::Segment => {
                 if current.id() == segment {

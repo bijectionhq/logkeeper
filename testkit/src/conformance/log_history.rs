@@ -28,7 +28,7 @@ use logkeeper_contract::{
 };
 
 /// The export format's version.
-pub const VERSION: u8 = 16;
+pub const VERSION: u8 = 17;
 
 /// One operation on one database.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -39,7 +39,7 @@ pub enum Op {
         through: Lsn,
     },
     /// A seal from `expected`; `kind` is `"hot"`, `"park"`, `"reroot"`,
-    /// `"moved"`, `"lost"` or `"terminal"`.
+    /// `"moved"`, `"lost"`, `"terminal"` or `"split"`.
     Seal {
         expected: HeadVersion,
         kind: String,
@@ -273,6 +273,7 @@ impl Recorder {
             Next::End(Ending::Moved { .. }) => "moved",
             Next::End(Ending::Lost { .. }) => "lost",
             Next::End(Ending::Terminal { .. }) => "terminal",
+            Next::End(Ending::Split { .. }) => "split",
         }
         .to_owned();
         let invoked = self.tick();

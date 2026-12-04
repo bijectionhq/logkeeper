@@ -26,9 +26,9 @@ crate, `proto::` is `logkeeper_proto`, `keeper::` is `logkeeper_keeper`. All are
 
 | Today | API-v1 |
 | --- | --- |
-| `Head::End { .., successor: Option<(PoolId, DbId)>, lost: bool, .. }` | `Head::End { .., cause: EndCause, .. }`, where `EndCause = Moved { to } \| Lost { successor } \| Terminal { last, memo }` |
+| `Head::End { .., successor: Option<(PoolId, DbId)>, lost: bool, .. }` | `Head::End { .., cause: EndCause, .. }`, where `EndCause = Moved { to } \| Lost { successor } \| Terminal { last, memo } \| Split { successors }` |
 | `Next::Cold { root, through, chain, leaves, last_masking }` | `Next::Park { root, through, chain, last_masking }` (Hot→Cold) and `Next::Reroot { root, through, chain, leaves, last_masking }` (Cold→Cold) |
-| `Next::End { root, successor, lost, evidence, durable }` | `Next::End(Ending)`, where `Ending = Moved { to, checkpoint } \| Lost { evidence, durable, successor } \| Terminal { expected_end, memo }` |
+| `Next::End { root, successor, lost, evidence, durable }` | `Next::End(Ending)`, where `Ending = Moved { to, checkpoint } \| Lost { evidence, durable, successor } \| Terminal { expected_end, memo } \| Split { successors, expected_end }` |
 | `Next::Hot { writer, checkpoint }` | `Next::Hot { checkpoint }`: the writer is always the sealer (§9, OQ-4) |
 | `seal`'s decisions are spread over `Log::seal` and `MemoryLog::seal` | One pure `law::transition(head, next, recovered) -> Result<Transition, law::Refusal>`, verified by Verus over the full table; both implementations only carry out its effects |
 | `seal(Hot)` installs a writer inside the `Log`; anyone with the `Log` and a `SegmentRef` may call `append` | `seal(Hot)` returns the `Writer` capability (`Box<dyn Writer>`): not `Clone` or `Copy`, zeroizes its keys on `Drop`, and is the only way to append |
@@ -60,7 +60,7 @@ compute itself (signatures, SHA-256 folds, checkpoint verification). It has no d
 /// Why a head ended.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
-pub enum EndKind { Moved, Lost, Terminal }
+pub enum EndKind { Moved, Lost, Terminal, Split }
 
 /// A position and the chain digest there.
 #[derive(Clone, Copy)]
@@ -87,6 +87,7 @@ pub enum EndingShape {
     /// `evidence_covers`: `LossEvidence::covers` over the hot segment's members.
     Lost { evidence_covers: bool },
     Terminal { expected_end: u64 },
+    Split { expected_end: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -173,9 +174,11 @@ a `dyn Writer`.
 #### `head` (`contract/src/head.rs`)
 
 ```rust
-pub const HEAD_TAG: &[u8] = b"logkeeper/head/v14\0";          // was v13
+pub const HEAD_TAG: &[u8] = b"logkeeper/head/v17\0";
 /// Most bytes a terminal seal's memo may carry.
 pub const MAX_TERMINAL_MEMO: usize = 64;
+pub const MAX_SPLIT_SUCCESSORS: usize = 16;
+pub const MAX_SPLIT_FILTER_BYTES: usize = 256;
 
 pub enum Head {
     Hot { segment: SegmentId, writer: KeyDigest, genesis: SegmentGenesis },
@@ -200,6 +203,7 @@ pub enum EndCause {
     /// `Hot` (reads walk down from it), `None` when it was `Cold`. `memo` is the
     /// caller's, at most `MAX_TERMINAL_MEMO` bytes, never interpreted.
     Terminal { last: Option<Box<SegmentGenesis>>, memo: Bytes },
+    Split { successors: Vec<(DbRef, Bytes)> },
 }
 
 pub enum Next {
@@ -223,6 +227,7 @@ pub enum Ending {
     Lost { evidence: LossEvidence, durable: Option<Checkpoint>, successor: Option<(PoolId, DbId)> },
     /// TERM-v1.
     Terminal { expected_end: Lsn, memo: Bytes },
+    Split { successors: Vec<(DbRef, Bytes)>, expected_end: Lsn },
 }
 ```
 
@@ -230,13 +235,16 @@ pub enum Ending {
 (tag byte `3`) become `end u64 ‖ root opt ‖ chain 32 ‖ basis ‖ cause ‖ last_masking u64`, where `cause` is:
 - `1 ‖ pool str ‖ db u128` for `Moved`;
 - `2 ‖ opt(pool str ‖ db u128)` for `Lost`;
-- `3 ‖ opt(u32 len ‖ genesis) ‖ u16 len ‖ memo` for `Terminal`.
+- `3 ‖ opt(u32 len ‖ genesis) ‖ u16 len ‖ memo` for `Terminal`;
+- `4 ‖ u8 count ‖ (db_ref ‖ u32 length ‖ filter_bytes)[count]` for `Split`. A `db_ref` is the canonical
+  cell and pool strings (each `u8 length ‖ UTF-8 bytes`) followed by the `u128` database id.
 
-`decode` refuses (returns `None`) in four cases:
+`decode` refuses (returns `None`) for:
 - a memo longer than `MAX_TERMINAL_MEMO`;
 - a `last` whose `db` differs from the record's;
 - a `last` whose `base > end + 1`;
-- any other cause byte.
+- a split count or filter over its bound, a duplicate or parent identity, or a truncated split;
+- any other cause byte. Old head tags and log formats are refused as well.
 
 `Head::End`'s `lost: bool` is gone. The invariant it carried becomes `Head::check_basis`:
 `matches!(cause, EndCause::Lost { .. }) == basis.is_lost()`, else `UnprovenLoss`.
@@ -487,10 +495,10 @@ The role traits group the methods by operation:
 | `fence`, `trim`, `drop_segment` | `Maintenance` |
 | `witness` | `Clock` |
 
-Feed-key genesis is a hard cutover to `LOG_FORMAT = 16`. `SegmentGenesis`,
+Feed-key genesis was a hard cutover to `LOG_FORMAT = 16`. Split endings advance it to 17. `SegmentGenesis`,
 `SegmentHeader` and `HeadRecord` encode the key immediately after the database reference as a u8
 length followed by the bytes. Old formats are refused. Segment IDs use `logkeeper/segment/v18\0`,
-head records use `logkeeper/head/v16\0`, and inclusion proofs use `logkeeper/proof/v15\0`.
+head records use `logkeeper/head/v17\0`, and inclusion proofs use `logkeeper/proof/v16\0`.
 
 `Box<dyn Writer>` cannot be cloned, because `dyn Writer` does not implement `Clone`. A `compile_fail` doctest
 on `Writer` pins this:
@@ -570,8 +578,7 @@ pub trait LogHarness {
 }
 ```
 
-`log_history::VERSION` goes from 14 to 15: the exported next kinds become `"hot" | "park" | "reroot" | "moved" |
-"lost" | "terminal"`.
+`log_history::VERSION` is 17. Exported next kinds include `"split"`.
 
 ### 2.5 `logkeeper-contract::sign`: zeroizing `Signer` (§9, OQ-5)
 
@@ -596,9 +603,10 @@ signatures are standard, so this changes no bytes on the wire or at rest. `Signe
 
 - `history`: `InclusionProof` anchoring (`InclusionProof::resolve_anchor`) treats `Head::End { cause: EndCause::Terminal { last:
   Some(g), .. }, end, .. }` as a segment anchor. It walks from `g` (capped at `end`) exactly as from
-  `Head::Hot { genesis: g }`. A rootless `End` of any other cause stays `ProofError::NoAnchor`. `PROOF_TAG` is
-  unchanged: proof bytes do not embed heads.
-- `keeper`, `proto`, `server`: **no change** (§4.5).
+  `Head::Hot { genesis: g }`. A rootless split anchors from its verified sealed checkpoint header. A proof
+  of an earlier segment begins its walk with the full genesis matching that header.
+- Keeper fence and repair requests follow §4.5. Segment wire version `0xEC` and proof tag v16 require
+  log format 17. Keeper WAL generations use `LKSEGW22` and checkpoint files use `LKCUT003` and `LKSLOT03`.
 
 ---
 
@@ -638,6 +646,8 @@ this table and total over all inputs, with no panics and no overflow (§6).
 | `End(Moved{checkpoint: Some((E, chain_E))})` | `Fenced(E, chain_E)` | `Ok(End { kind: Moved, end: E })` |
 | `End(Terminal{expected_end: x})`, `x != E` | `Fenced(E, _)` | `Err(EndMismatch { actual: E })` |
 | `End(Terminal{expected_end: E})` | `Fenced(E, _)` | `Ok(End { kind: Terminal, end: E })` |
+| `End(Split{expected_end: x})`, `x != E` | `Fenced(E, _)` | `Err(EndMismatch { actual: E })` |
+| `End(Split{expected_end: E})` | `Fenced(E, _)` | `Ok(End { kind: Split, end: E })` |
 
 `Reroot` × `Fenced` is unreachable after the first row, but the function still answers it
 (`Err(InvalidBasis)`); totality is proved, not assumed.
@@ -661,6 +671,8 @@ this table and total over all inputs, with no panics and no overflow (§6).
 | `End(Lost{..})` | `NotRun` | `Err(UnprovenLoss)`: a cold head has nothing to lose |
 | `End(Terminal{expected_end: x})`, `x != T` | `NotRun` | `Err(EndMismatch { actual: T })` |
 | `End(Terminal{expected_end: T})` | `NotRun` | `Ok(End { kind: Terminal, end: T })` |
+| `End(Split{expected_end: x})`, `x != T` | `NotRun` | `Err(EndMismatch { actual: T })` |
+| `End(Split{expected_end: T})` | `NotRun` | `Ok(End { kind: Split, end: T })` |
 
 The `Reroot` rows keep `RootBasis::fold`'s order (`StaleRoot`, count, chain, basis).
 
@@ -709,9 +721,12 @@ The Lean head model (`verification/lean/Logkeeper/Ideal/System.lean`, `Step`) ha
    - another db → `Definite(Corrupted)`;
    - register `Busy` → `Definite(Busy)`;
    - unreachable → `Definite(Unreachable)`.
-3. **Version.** `current.version != expected` → `Definite(HeadMoved { current })`.
+3. **Version.** An observed split gives `Definite(Ended { current })` even with a stale version.
+   Otherwise `current.version != expected` gives `Definite(HeadMoved { current })`.
 4. **Validate the inputs** (contract checks, before any fence):
    - A terminal memo longer than `MAX_TERMINAL_MEMO` → `MemoTooLarge { len }`.
+   - A split list or filter over its respective limit → `TooLarge { max }`. A repeated or parent
+     database identity → `InvalidBasis`.
    - The handover, moved and durable checkpoints must verify: `same_database`, then `Checkpoint::verify`
      (giving `InvalidBasis`, `InvalidFence`, `RootUnavailable` or `ForkParent`). `verify`'s `FetchedRoot.bytes`
      become the `End.root` of `Moved` and of `Lost` with `durable`.
@@ -741,13 +756,14 @@ The Lean head model (`verification/lean/Logkeeper/Ideal/System.lean`, `Step`) ha
      `End { cause: Lost { successor }, basis: Lost { durable, evidence } }`.
 9. **CAS** from `expected` (`If-Match`), followed by `law::after_cas` as today:
    - `Won`: if `Install`, return `Sealed::Hot { head, writer }`, else `Sealed::Settled(head)`.
-   - `Lost`: re-read and return `Definite(HeadMoved { current })`.
+   - `Lost`: re-read and return `Definite(Ended { current })` for a settled split, else `Definite(HeadMoved { current })`.
    - `Ambiguous`, settled by the nonce re-read: as `Won` or `Lost`.
    - `Ambiguous` and still unsettled: `Unknown(Register)`, with the prepared segment recorded as an orphan, never
      installed.
 10. **After a won CAS over a Hot head**, the old segment's recovered end goes into `Inner::ends`. A process that
     held that segment's writer core removes it from `writers`; the core's handle, if alive, now refuses
-    `Definite(Fenced)`.
+    `Definite(Fenced)` after an ordinary fence. Append checks for a split before sending and gives
+    `Definite(Ended { current })` if it finds one.
 
 ### 4.2 The terminal `End` head
 
@@ -836,8 +852,8 @@ The other ends, for completeness (behaviour as today unless marked):
   - `proto`: `SegRequest`, `SegReply`, `SegRefusal`, `SegState` and `Event` are unchanged; `wire::VERSION`
     stays `0xEF`.
   - `keeper`: the WAL `MAGIC` stays `LKSEGW17`, and `Segments::decide`/`step` are unchanged.
-- The only format change is the head register's: `HEAD_TAG` v13 → v14, a hard cutover (L8). Older head records
-  decode to `None` and are refused `FormatUnsupported`.
+- TERM-v1 originally changed only the head register, from v13 to v14. The split cutover is described in
+  [Split ending](HEADS-v1.md#split-ending). Unsupported head records are refused `FormatUnsupported`.
 
 ### 4.6 Disposal happens only on Drop
 
@@ -890,6 +906,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | | `Reads::head` | R | `contract/tests/log.rs::head_records_and_five_root_bases_round_trip` | — |
 | `Moved{current}` → `HeadMoved{current}` | `Heads::seal` (version check, or CAS lost); `Writer::reseal` | D | `testkit/src/conformance/log/heads.rs::seal_from_a_stale_version_conflicts`; `tests/log/seal_and_terminal.rs::t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty` | — |
 | `Ended` → `Ended{current}` | `Heads::seal`, `Writer::reseal` (head is `End`) | D | `testkit/src/conformance/log/terminal.rs::end_is_terminal`; *`…::a_wake_of_a_terminal_head_is_refused_ended`* (c2) | — |
+| `Ended { current }` (split) | `Heads::seal`, `Writer::{append, reseal}`, `Maintenance::fence` | D | `testkit/src/conformance/log/split.rs::a_hot_split_settles_and_closes_the_source` | Check `Ending::settled_by` for an earlier split attempt. |
 | `TailBeyondRoot{end}` → same | `Heads::seal` (`Park` or `Moved` below `E`) | D | `tests/log/seal_and_terminal.rs::park_refuses_a_root_below_the_adopted_tail` | — |
 | `RootBeyondTail{end}` → same | `Heads::seal` (`Park` or `Moved` above `E`) | D | `testkit/src/conformance/log/checkpoint.rs::park_requires_through_equal_end` | — |
 | `UnprovenLoss` → same | `Heads::seal` (`Lost` without covering evidence, or from a non-Hot head); `Heads::adopt` (`check_basis`) | C | `testkit/src/conformance/log/heads.rs::a_declared_loss_needs_evidence` | — |
@@ -906,6 +923,8 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | | `Writer::checkpoint` (a failover predecessor below `E`) | C | `tests/log/checkpoint.rs::after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end` | — |
 | `Expired` → same | `Writer::append` (roll due before sending, or every member definitely refused with an expiry among them) | D | `tests/log/append_and_outcome.rs::a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch`; `tests/log/append_and_outcome.rs::every_member_expiring_is_expired` | — |
 | `TooLarge{max}` → same | `Writer::append` (more than `MAX_APPEND_RECORDS`, before sending) | C | *`tests/log/append_and_outcome.rs::an_oversized_batch_is_too_large_and_sends_nothing`* (c5) | — |
+| `TooLarge { max }` (split) | `Heads::seal` (list or filter over its bound) | D | `testkit/src/conformance/log/split.rs::invalid_split_successors_are_refused_before_any_fence` | — |
+| `InvalidBasis` (split) | `Heads::seal` (duplicate or parent identity) | D | Same split conformance case | — |
 | `CursorExpired { interval, floor, incarnation }` | `PoolFeed::advances` | R | `conformance::run_advances` | Reconcile the interval from per-database cuts and resume at the returned floor. |
 | `Punctured` → same | `Reads::read` (`Reads::feed` turns it into `History`) | R | `tests/log/drop_and_keys.rs::reading_dropped_segment_after_successor_drop_returns_punctured` | — |
 | `Busy` → same | `Heads::*` (register put `409`/`429`/`503`: "nothing happened", `register.rs`; key-home `Busy` at genesis, before the CAS) | D | `tests/log/register.rs::register_throttling_is_busy_and_ambiguity_is_settled` | — |
@@ -919,7 +938,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | | `Reads::*`, `Clock::witness` → `Unreachable` | R | `tests/log/witness.rs::a_witness_refuses_when_no_quorum_survives_the_drop` | — |
 | `Corrupted` → same | `Heads::seal` (a fence answer inconsistent; `admit`: a successor below a signed commit) | D | `tests/log/genesis.rs::a_successor_below_a_signed_commit_is_refused_by_the_new_writer` | — |
 | | `Reads::{head, read}`, `Clock::witness` (a forged answer, a key home corrupt) | R | `tests/log/fence_and_recovery.rs::a_malicious_repairer_cannot_inject_records` | — |
-| *(new)* `EndMismatch{actual}` | `Heads::seal` (`Terminal`) | D | *`testkit/src/conformance/log/terminal.rs::a_terminal_seal_with_another_end_is_refused_end_mismatch`* (c2) | — |
+| *(new)* `EndMismatch{actual}` | `Heads::seal` (`Terminal` or `Split`) | D | *`testkit/src/conformance/log/terminal.rs::a_terminal_seal_with_another_end_is_refused_end_mismatch`* (c2) | — |
 | *(new)* `MemoTooLarge { len }` | `Heads::seal` (memo over `MAX_TERMINAL_MEMO`, before fencing) | D | `testkit/src/conformance/log/terminal.rs::a_terminal_memo_over_the_limit_is_too_large` | — |
 | *(new)* `Exhausted` | `Heads::seal` (`Install` at `u64::MAX`) | D | *`law/src/head.rs::tests::position_space_exhaustion_is_refused_not_overflowed`* (c1) | — |
 | *(new, HEADS-v1)* `Equivocated { held, sent }` | `Writer::append`: no quorum acknowledged, every member refused the sent batch, and some refused `Equivocated` (`law::append_equivocation` is `Definite`). Later appends on that writer refuse `Fenced` | D | Every member refused, so no member stored anything of this call: *`testkit/src/conformance/log/writer.rs::a_forged_resign_is_a_definite_equivocation`* (each member refuses, `held.equivocates(&sent)`, then `Fenced`); *`tests/log/append_and_outcome.rs::every_member_equivocating_is_definite_and_later_appends_refuse`* (no member's WAL gains an event from the call). The positions may hold the other key holder's records (HEADS-v1, "Equivocation reaches the writer") | — |
@@ -931,8 +950,8 @@ fence or genesis without quorum is unknown even when the head is unchanged.
 ### 5.2 Append outcome rule (normative, replaces CONTRACT §3 "`Expired`")
 
 `Writer::append` is **Definite** in exactly two cases:
-- it sent nothing (`Gap`, `TooLarge`, a roll due, the writer already broken or degraded, or payload sealing
-  failed);
+- it sent nothing (`Ended` for a split, `Gap`, `TooLarge`, a roll due, the writer already broken or degraded,
+  a head read failure, or payload sealing failed);
 - every member answered a refusal, so none can hold the batch, AND that refusal is `Fenced` or `Expired`: the
   outcome is `Fenced` if any member answered `Fenced`, else `Expired` if any answered `NotFound` or `Expired`.
   A sent batch that every member refused for any other reason is `Unknown` (conservative; design partner,
@@ -967,7 +986,8 @@ head chain as described in [HEADS-v1](HEADS-v1.md#keeper-tombstone-retirement).
 ### 5.3 Replay after `Unknown`
 
 - **Append.**
-  1. Call `Writer::reseal`, which fences and recovers `E`.
+  1. Call `Writer::reseal`, which fences and recovers `E`. An ended head returns `Ended` without a writer;
+     for a split, use its recorded cut or the retained segment evidence when the append was to a predecessor.
   2. The batch `[at, last]` landed iff `E >= last`. It landed nowhere iff `E < at`. A keeper accepts a batch
      whole and repair moves whole sealed batches, so `at <= E < last` cannot happen.
   3. Append at `E + 1` on the new writer only what did not land.
@@ -1160,6 +1180,9 @@ RTDB mirrors the contract in `rust/crates/logkeeper/src/log.rs` (`rtdb-logkeeper
 | `db/src/multi/flush.rs:367` | `seat.log.committed_seal(&seat.segment, head)` becomes `seat.writer.committed_seal(head)` |
 | roll logic (`needs_reseal`, `reseal`) | `writer.needs_reseal()`, `writer.reseal(checkpoint)` (consumes; on `ResealFailed { writer: Some(w) }` keep `w`) |
 | `logkeeper/src/db_log.rs` `log_error` | Map `Refusal` and `WriteError`: `Definite(Fenced)` → `DbLogError::Fenced`; `Unknown(_)` → `DbLogError::Unavailable` (an outcome-unknown class); `Definite(Unreachable)` → `DbLogError::Unavailable` with "nothing applied"; `HeadMoved` → `DbLogError::Unavailable` as `Moved` is today; `EndMismatch`, `Exhausted`, `Uncommitted` → `DbLogError::Unavailable` |
+
+The RTDB split-terminal integration is listed under [Split ending](HEADS-v1.md#split-ending) and
+[the crate graph delta](../CRATE-GRAPH.md#split-ending-delta).
 
 ### 8.5 What `rtdb.adapter.v1.seal_terminal` maps to
 

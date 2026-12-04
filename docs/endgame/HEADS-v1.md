@@ -363,6 +363,47 @@ signature alone can accompany an out-of-order commit observation on a lagging ke
 retired cursors require the H4 read or archive evidence. The feed never changes the quorum rules for a
 committed cut. See [SCALE-v1](SCALE-v1.md#pool-change-feed-keeper-side).
 
+## Split ending
+
+Bijection SC-SCALE-9 can close a source database with
+`Heads::seal(db, expected, Next::End(Ending::Split { successors, expected_end }))`.
+The ordered `Vec<(DbRef, Bytes)>` records up to `MAX_SPLIT_SUCCESSORS = 16` successors with at most
+`MAX_SPLIT_FILTER_BYTES = 256` opaque bytes per filter. Bounds include zero. Successors must have
+distinct database identities (cell and database id), all different from the parent, regardless of
+pool placement or filter. The sealer checks these inputs before any keeper fence. A bound violation
+gives `Definite(TooLarge { max })` with the applicable limit. A duplicate or self-reference gives
+`Definite(InvalidBasis)`. RTDB supplies the filters and owns their meaning and the children’s lifecycle.
+
+Like a terminal seal, a hot split fences a quorum and recovers its cut. A parked split uses the
+stored cut and carries forward its root, basis and masking position. Either form settles only at
+`expected_end`, with `EndMismatch { actual }` on a mismatch. A successful CAS records
+`Head::End { cause: EndCause::Split { successors }, .. }` and returns `Sealed::Settled`.
+The hot form has no root and carries a sealed checkpoint with the final segment header and fence
+certificate. `Head::split_segment()` returns that header. Feeds can retrieve the full genesis from
+its members. An inclusion proof for an earlier segment starts its walk with the matching final
+genesis, and records past the sealed end are refused. A parked split follows its existing root basis.
+
+A split is irrevocable. Once observed, `Heads::seal` returns `Definite(Ended { current })` even with
+a stale expected version. `Writer::append` and `Maintenance::fence` check the source head before
+sending to keepers, including on a node that did not seal it. `Writer::reseal` returns `Ended` without
+a writer. Failure to read the head refuses the write before any keeper request. A call already in
+flight can overlap the split. Quorum fencing bounds its effects and existing ambiguous append
+outcomes still apply.
+
+For `Unknown(Register)`, re-read the head and apply `Ending::settled_by`. It compares the final
+position and the complete ordered list of refs and filter bytes. If the head is still at the
+expected version, retry the same split. A hot fence without a quorum follows terminal
+`Unknown(Keepers)` handling. The split creates no segment and deletes no keys.
+
+Contract package version `0.2.0` uses `LOG_FORMAT = 17` and head tag `logkeeper/head/v17\0`.
+The split is cause tag 4, encoded as a count byte and ordered pairs of canonical `DbRef` and
+length-prefixed filter bytes. Old head values are refused as `FormatUnsupported`. The same log
+format cutover uses proof v16, segment wire `0xEC`, WAL `LKSEGW22`, and keeper checkpoints
+`LKCUT003` and `LKSLOT03`. Their decoders refuse earlier versions.
+
+See [API-v1](API-v1.md#3-the-transition-table-lawtransition) for transition and outcome rows and
+[the RTDB delta](../CRATE-GRAPH.md#split-ending-delta) for integration names.
+
 ## H10. Equivocation of `previous_last`
 
 `previous_last` is signed, so two seals at one `last` with different `previous_last` equivocate (H7).

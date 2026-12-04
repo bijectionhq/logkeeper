@@ -5,7 +5,8 @@ use std::{
 };
 
 use logkeeper_contract::{
-    BatchSeal, DbRef, Digest32, FeedKey, Head, KeeperId, Lsn, Record, SegmentGenesis, SegmentId,
+    BatchSeal, DbRef, Digest32, FeedKey, Head, HeadVersion, KeeperId, Lsn, ReadResult, Record,
+    Refusal, SegmentGenesis, SegmentId, Versioned,
 };
 
 use logkeeper_keeper::AdvanceFeed;
@@ -114,6 +115,17 @@ pub struct MemoryLogWorld {
 }
 
 impl MemoryLogWorld {
+    pub(super) fn check_split_open(&self, db: &DbRef) -> ReadResult<()> {
+        if let Some((head, version, _)) = self.heads.get(db)
+            && head.end_kind() == Some(logkeeper_law::EndKind::Split)
+        {
+            return Err(Refusal::Ended {
+                current: Box::new(Versioned { value: head.clone(), version: HeadVersion(*version) }),
+            });
+        }
+        Ok(())
+    }
+
     pub fn identities(&self) -> Arc<TestIdentities> {
         self.identities.clone()
     }

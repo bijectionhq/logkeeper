@@ -80,9 +80,10 @@ SCALE-v1 bounds both, and removes the one cell-wide listing in key handling.
 
 | Operation | Requests / objects | Depends on |
 |---|---|---|
-| append | 3 members | constant |
+| append | 1 strongly consistent head GET and up to 3 members | constant |
 | seal (Hot) | genesis to 3 + fence 3 + head CAS + K_S create | constant |
-| fence / repair | 3 members | constant |
+| public fence | 1 strongly consistent head GET and up to 3 members | constant |
+| repair | 3 members | constant |
 | read / feed page | members of the segments read, head GET | that db's size |
 | checkpoint | local + head | constant |
 | witness | ≤ 2 × (QUORUM + 1); `bounded_time` ≤ 1 round per WITNESS_REUSE | constant |

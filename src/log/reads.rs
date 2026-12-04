@@ -180,6 +180,14 @@ impl Log {
         }
         let mut cursor = match head.value {
             Head::Hot { genesis, .. } => genesis,
+            ref split @ Head::End { root: None, cause: EndCause::Split { .. }, .. } => {
+                let header = split.split_segment().ok_or(Refusal::Corrupted)?;
+                match self.genesis(header.id(), &header.members).await {
+                    Ok(last) => last.genesis,
+                    Err(Refusal::NotFound) => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            }
             // TERM-v1 (API-v1 §4.4): the fenced final segment ends at `end`,
             // and its predecessors are walked exactly as from a hot genesis.
             Head::End {

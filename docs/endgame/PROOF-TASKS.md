@@ -630,3 +630,47 @@ obligation: From a successful birth, every successful CAS of that head preserves
 maps-to: `Log::adopt_keyed`, `Log::seal_steps`, `Log::prepare`, `SegmentHeader::{put, id}`
 mutation-controls: Remove the feed key from the canonical segment header or rederive the key from
   database id while waking. The binding or preservation obligation must fail, respectively.
+
+## SPLIT-transition A split seals exactly the terminal cut
+
+status: todo
+files: law/src/head.rs; contract/src/verify.rs; src/log/heads/seal.rs; testkit/src/reference/heads.rs
+obligation: For Hot, Split has the same pre-fence and no-quorum effects as Terminal and can settle
+  only at the quorum's recovered cut. For Cold, it can settle only at the parked cut without a
+  fence. The effect carries the Split kind. Once settled, every next shape is refused Ended.
+  The client and the reference retain the fence certificate or parked basis at that cut.
+maps-to: `transition`, `split_end`, `Log::seal_steps`, `MemoryLog::seal`
+mutation-controls: Admit an expected end different from the recovered cut, or allow a split to wake.
+
+## SPLIT-successors Bounded successor metadata survives the head CAS and replay
+
+status: todo
+files: contract/src/{head,verify}.rs; src/log/heads/seal.rs; testkit/src/reference/heads.rs
+obligation: A split with an oversized list or filter, repeated identity or parent identity cannot
+  fence a segment or change the head. For a settled split, the head codec preserves the ordered
+  refs and opaque bytes, and replay recognizes exactly the same cut and pairs. The current head
+  decoder refuses earlier formats, malformed records and split metadata outside its bounds.
+maps-to: `Ending::{check_metadata, settled_by}`, `HeadRecord::{bytes, decode}`
+mutation-controls: Ignore the pool-independent identity check or a filter when matching replay.
+
+## SPLIT-source A settled split refuses source operations before sending
+
+status: todo
+files: src/log/{mod,heads/seal,writer_host,maintenance}.rs; testkit/src/reference/{heads,writer,maintenance,world}.rs
+obligation: A source call invoked after a committed split observes the irreversible split or
+  refuses before sending if the authority read fails. Appends, fences and seals that observe
+  the split return definite Ended with the current head. Reseal yields no writer. For calls
+  that overlap the split, fencing and quorum intersection preserve the cut and an ambiguous
+  keeper outcome remains Unknown when a keeper may hold what was sent.
+maps-to: `Log::check_split_open`, `Log::{writer_append, fence, seal_steps, reseal_handle}`
+mutation-controls: Remove the append authority check or let an ended reseal return its writer.
+
+## SPLIT-anchor The fenced split header anchors its final segment
+
+status: todo
+files: contract/src/{head,roles}.rs; src/log/reads.rs; history/src/proof/anchor.rs
+obligation: A rootless split anchors only at the genesis whose id is bound by the sealed checkpoint.
+  Feed and proof walks use valid predecessor links. The final segment's committed cut is capped at
+  the split end, and a parked split admits proofs through its carried root basis.
+maps-to: `Head::split_segment`, `feed_via`, `Log::find_recorded_end`, `InclusionProof::resolve_anchor`
+mutation-controls: Ignore the genesis id at the proof's first walk entry or the split end cap.

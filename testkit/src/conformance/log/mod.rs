@@ -13,6 +13,7 @@ mod drop;
 mod heads;
 mod reads;
 mod seals;
+mod split;
 mod support;
 mod terminal;
 mod witness;
@@ -50,6 +51,9 @@ pub async fn run<H: LogHarness>(harness: &H) {
     terminal::a_wake_of_a_terminal_head_is_refused_ended(harness).await;
     terminal::a_terminal_seal_disposes_of_nothing(harness).await;
     terminal::a_terminal_memo_over_the_limit_is_too_large(harness).await;
+    split::a_hot_split_settles_and_closes_the_source(harness).await;
+    split::a_parked_split_carries_the_exact_cut(harness).await;
+    split::invalid_split_successors_are_refused_before_any_fence(harness).await;
     checkpoint::a_move_from_hot_needs_a_checkpoint_at_the_end(harness).await;
     checkpoint::park_with_another_chain_is_a_chain_mismatch(harness).await;
     writer::a_handover_whose_root_does_not_fetch_is_refused_before_fencing(harness).await;

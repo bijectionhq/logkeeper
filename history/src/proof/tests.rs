@@ -738,10 +738,9 @@ fn proofs_round_trip_and_refuse_old_version_tag() {
         InclusionProof::decode(&bytes[..bytes.len() - 1]),
         Err(ProofError::Encoding)
     );
-    // The old v13 tag is refused (hard cutover).
-    let mut v12 = b"logkeeper/proof/v13\0".to_vec();
-    v12.extend_from_slice(&bytes[PROOF_TAG.len()..]);
-    assert_eq!(InclusionProof::decode(&v12), Err(ProofError::Encoding));
+    let mut old = b"logkeeper/proof/v15\0".to_vec();
+    old.extend_from_slice(&bytes[PROOF_TAG.len()..]);
+    assert_eq!(InclusionProof::decode(&old), Err(ProofError::Encoding));
     // The record is encoded as its sealed bytes alone; a leading byte that
     // is no masking bit does not decode.
     let mut bad = proof.clone();
@@ -1453,4 +1452,26 @@ fn a_record_of_a_terminal_log_proves_through_its_last_segment() {
         s2.proof(4, end, vec![], Anchor::Segment).verify(&db(), &lost, ids()),
         Err(ProofError::NoAnchor)
     );
+}
+
+#[test]
+fn split_proofs_are_anchored_by_the_fenced_header() {
+    let (s1, mut s2) = failover();
+    let end = s2.end();
+    let head = Head::End {
+        end: Lsn(end),
+        root: None,
+        chain: s2.chain(end),
+        basis: s2.basis_at(end),
+        cause: EndCause::Split { successors: Vec::new() },
+        last_masking: Lsn(0),
+    };
+    assert!(s2.proof(4, end, vec![], Anchor::Segment).verify(&db(), &head, ids()).is_ok());
+    let walk = vec![s2.genesis.clone(), s1.genesis.clone()];
+    assert!(s1.proof(2, 3, walk, Anchor::Segment).verify(&db(), &head, ids()).is_ok());
+    let missing = s1.proof(2, 3, vec![s1.genesis.clone()], Anchor::Segment);
+    assert_eq!(missing.verify(&db(), &head, ids()), Err(ProofError::Genesis));
+    s2.records.push(rec(b"minority"));
+    let above = s2.proof(end + 1, end + 1, vec![], Anchor::Segment);
+    assert_eq!(above.verify(&db(), &head, ids()), Err(ProofError::BeyondEnd));
 }

@@ -44,7 +44,7 @@ pub enum Refusal {
     HeadMoved {
         current: Box<Versioned<Head>>,
     },
-    /// The head is `End`: every seal of it is refused, a wake included.
+    /// The head is `End`. A settled split also refuses appends and fences.
     Ended {
         current: Box<Versioned<Head>>,
     },
@@ -93,8 +93,8 @@ pub enum Refusal {
     Punctured,
     Busy,
     Corrupted,
-    /// TERM-v1: the recovered (or parked) end is `actual`, not the
-    /// terminal seal's `expected_end`. The head is unchanged.
+    /// The recovered (or parked) end differs from the terminal or split
+    /// seal's `expected_end`. The head is unchanged.
     EndMismatch {
         actual: Lsn,
     },

@@ -93,7 +93,8 @@ pub use error::{ReadResult, Refusal, Unknown, UnknownCause, WriteError, WriteRes
 pub use feed_key::{FeedKey, MAX_FEED_KEY_BYTES};
 pub use genesis::{SegmentGenesis, SegmentRef};
 pub use head::{
-    EndCause, Ending, HEAD_TAG, Head, HeadRecord, HeadVersion, MAX_TERMINAL_MEMO, Next, Versioned,
+    EndCause, Ending, HEAD_TAG, Head, HeadRecord, HeadVersion, MAX_SPLIT_FILTER_BYTES,
+    MAX_SPLIT_SUCCESSORS, MAX_TERMINAL_MEMO, Next, Versioned,
 };
 pub use identity::{
     Caller, CellId, DbId, DbRef, ED25519, IdentityId, IdentitySignature, IdentitySigner,

@@ -211,9 +211,10 @@ impl Log {
     /// The only authority act (`IDEAL.md` §0.2, Rulings 1-5; API-v1 §4.1).
     /// `law::transition` decides; this only carries out its effect:
     ///
-    /// 1. scope; 2. read the head; 3. version (`HeadMoved`);
+    /// 1. scope; 2. read the head; 3. version (`Ended` for an observed split,
+    ///    `HeadMoved` for other stale versions);
     /// 4. the law over the unfenced head (`Ended`, and every refusal that
-    ///    needs no `E`, before any fence), then the inputs: the memo's size,
+    ///    needs no `E`, before any fence), then the ending metadata,
     ///    every given checkpoint (`same_database`, `Checkpoint::verify`), a
     ///    cold head's basis;
     /// 5. fence and recover a hot head (`NoQuorum` when no quorum answers),

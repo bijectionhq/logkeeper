@@ -12,8 +12,8 @@ use crate::core::{Live, Segments, Slot};
 use super::{advance_checkpoint, durability};
 use super::format::{Frame, corrupt, frame, publish, read_frame, required_frame};
 
-const CUT_MAGIC: &[u8; 8] = b"LKCUT002";
-const SLOT_MAGIC: &[u8; 8] = b"LKSLOT02";
+const CUT_MAGIC: &[u8; 8] = b"LKCUT003";
+const SLOT_MAGIC: &[u8; 8] = b"LKSLOT03";
 const PAGE_BYTES: usize = 1 << 20;
 
 pub(super) type SlotCuts = HashMap<SegmentId, u64>;

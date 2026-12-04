@@ -1099,6 +1099,21 @@ The RTDB pool-feed lane handles discovery, authorization, fallback and serving p
 replaces the full name sweep cited by audit-2 finding 2 (C11). See
 [SCALE-v1](endgame/SCALE-v1.md#pool-change-feed-keeper-side).
 
+#### Split ending delta
+
+The RTDB `split-terminal` lane can use these names directly from `logkeeper_contract`.
+
+| Boundary | RTDB integration |
+|---|---|
+| Seal request | `Next::End(Ending::Split { successors: Vec<(DbRef, Bytes)>, expected_end: Lsn })` through `Heads::seal`. The expected cut serves the same role as on `Terminal`. |
+| Settled head | `Head::End { cause: EndCause::Split { successors }, end, .. }`. Match `root: Some(_)` to identify a parked split. For a hot split, `Head::split_segment()` exposes the final segment header in the sealed basis. |
+| Refusals | `MAX_SPLIT_SUCCESSORS = 16`, `MAX_SPLIT_FILTER_BYTES = 256`. Excess gives `Definite(TooLarge { max })`. Duplicate or parent identity gives `Definite(InvalidBasis)`. Every subsequent append, fence or seal observes `Definite(Ended { current })` when the split is visible. |
+| Replay | Re-read the head after `Unknown` and use `Ending::settled_by` with the same cut, list order and bytes. `Writer::reseal` returns `Ended` without a writer. |
+| Formats | Contract package `0.2.0`, `LOG_FORMAT = 17`, head v17, inclusion proof v16, segment wire `0xEC`, keeper WAL `LKSEGW22`, keeper checkpoints `LKCUT003` and `LKSLOT03`. Earlier formats are refused. |
+| Testkit | `MemoryLog` and `FaultLog` exercise split through the existing role traits. Fault injection uses `LogCall::Seal`, with no new harness method. |
+
+See [Split ending](endgame/HEADS-v1.md#split-ending) for the persistence and final-cut rules.
+
 #### Historical RTDB import snapshot
 
 What RTDB named before migration (a grep of `rtdb/rust` at `origin/main`, 2026-12-04):

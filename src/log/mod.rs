@@ -483,6 +483,16 @@ impl Log {
         Ok(Some((record, tag)))
     }
 
+    /// Detect a settled split even when a different node won its CAS.
+    async fn check_split_open(&self, db: &DbRef) -> ReadResult<()> {
+        if let Some(current) = self.head(db).await?
+            && current.value.end_kind() == Some(law::EndKind::Split)
+        {
+            return Err(Refusal::Ended { current: Box::new(current) });
+        }
+        Ok(())
+    }
+
 }
 
 #[cfg(test)]

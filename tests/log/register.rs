@@ -61,12 +61,13 @@ async fn register_throttling_is_busy_and_ambiguity_is_settled() {
 
 /// A register store over `inner` with switchable faults: `fail_get` fails
 /// every read (`RegisterError::Failed`); `ambiguous_put` answers every put
-/// `Ambiguous` without writing it, and from then on fails every read, so
-/// the nonce re-read cannot settle it.
+/// `Ambiguous` and from then on fails reads, so the nonce re-read cannot
+/// settle it. `commit_ambiguous` controls whether the put takes effect.
 struct FaultyRegisters {
     inner: Arc<MemoryRegisters>,
     fail_get: std::sync::atomic::AtomicBool,
     ambiguous_put: std::sync::atomic::AtomicBool,
+    commit_ambiguous: std::sync::atomic::AtomicBool,
     put_tried: std::sync::atomic::AtomicBool,
 }
 
@@ -76,6 +77,7 @@ impl FaultyRegisters {
             inner,
             fail_get: Default::default(),
             ambiguous_put: Default::default(),
+            commit_ambiguous: Default::default(),
             put_tried: Default::default(),
         })
     }
@@ -107,6 +109,12 @@ impl RegisterStore for FaultyRegisters {
         use std::sync::atomic::Ordering::Relaxed;
         if self.ambiguous_put.load(Relaxed) {
             self.put_tried.store(true, Relaxed);
+            if self.commit_ambiguous.load(Relaxed) {
+                return Box::pin(async move {
+                    self.inner.put(key, bytes, condition).await?;
+                    Err(logkeeper::RegisterError::Ambiguous)
+                });
+            }
             return Box::pin(async { Err(logkeeper::RegisterError::Ambiguous) });
         }
         self.inner.put(key, bytes, condition)
@@ -174,4 +182,29 @@ async fn an_ambiguous_cas_that_never_settles_is_unknown() {
             .unwrap(),
     );
     assert_eq!(woke.version, HeadVersion(cold.version.0 + 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_split_is_settled_by_the_committed_head() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let world = World::new(Q);
+    let db = world.db(99);
+    let registers = FaultyRegisters::over(world.registers.clone());
+    let log = world.log_over(1, registers.clone());
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let ending = Ending::Split {
+        expected_end: Lsn(0),
+        successors: vec![(world.db(100), Bytes::from_static(b"opaque"))],
+    };
+    let next = Next::End(ending.clone());
+    registers.commit_ambiguous.store(true, Relaxed);
+    registers.ambiguous_put.store(true, Relaxed);
+    assert_eq!(log.seal(&db, cold.version, next.clone()).await,
+        Err(WriteError::unknown(UnknownCause::Register)));
+    let other = world.log(2);
+    let observed = other.head(&db).await.unwrap().unwrap();
+    assert!(ending.settled_by(&observed.value));
+    assert_eq!(other.seal(&db, cold.version, next).await,
+        Err(WriteError::Definite(Refusal::Ended { current: Box::new(observed) })));
 }

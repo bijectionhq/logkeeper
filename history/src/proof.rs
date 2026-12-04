@@ -26,7 +26,7 @@ mod verify;
 /// The tag of [`InclusionProof::bytes`] (bumped when the record's masking
 /// bit moved into its sealed bytes, v13, and when the seal gained
 /// `previous_last` and `previous`, HEADS-v1 v14).
-pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v15\0";
+pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v16\0";
 
 /// Most chain steps or walk entries one proof may carry.
 pub const MAX_PROOF_ITEMS: usize = 1 << 20;
@@ -63,7 +63,7 @@ pub enum Anchor {
     Root,
 }
 
-/// A record's inclusion proof (format `logkeeper/proof/v15`).
+/// A record's inclusion proof (format `logkeeper/proof/v16`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InclusionProof {

@@ -52,6 +52,7 @@ impl Log {
     ) -> WriteResult<Appended> {
         let writer = writer.clone();
         let segment = &writer.segment;
+        self.check_split_open(segment.db()).await?;
         // The handle's keys: absent once it dropped (nothing may seal then).
         let (signer, data_key) = {
             let secrets = writer.secrets.lock();
@@ -352,6 +353,9 @@ impl Log {
                         error: Refusal::Corrupted.into(),
                         writer: None,
                     }),
+                    Err(error) if matches!(error.definite(), Some(Refusal::Ended { .. })) => {
+                        Err(ResealFailed { error, writer: None })
+                    }
                     Err(error) if sent => Err(ResealFailed {
                         error: after_send(error, UnknownCause::Keepers),
                         writer: None,

@@ -15,11 +15,11 @@ use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
 use super::{Log, after_send, segment_key_error};
 
 impl Log {
-    /// Fences `segment` at a quorum and recovers its end. Idempotent: an
-    /// outcome that reached no quorum after the fence was sent is
-    /// `Unknown(Keepers)`; retry.
+    /// Fences `segment` at a quorum and recovers its end. A settled split
+    /// returns `Ended` before sending. Otherwise the fence is idempotent and
+    /// a sent fence without a quorum returns `Unknown(Keepers)`.
     pub async fn fence(&self, segment: &SegmentRef) -> WriteResult<FenceCertificate> {
-        self.scoped(segment.db())?;
+        self.check_split_open(segment.db()).await?;
         if let Some(writer) = self.inner.writers.lock().get(&segment.id).and_then(Weak::upgrade) {
             writer.mark(Refusal::Fenced);
         }

@@ -94,8 +94,8 @@ impl AsRef<[u8]> for Record {
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper or node refuses any format it does not know.
-/// HEADS-v1: 15 (seals carry `previous_last` and `previous`).
-pub const LOG_FORMAT: u16 = 16;
+/// Split endings use format 17.
+pub const LOG_FORMAT: u16 = 17;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;

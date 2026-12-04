@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use logkeeper_contract::{
     BatchSeal, BoxFuture, Checkpoint, DbRef, Digest32, EMPTY_CHAIN, EndCause, Ending, FeedKey, Head, HeadVersion,
-    Heads, Key32, KeyedHeads, LOG_FORMAT, Lsn, MAX_TERMINAL_MEMO, NO_ROOT, Next, Predecessor, Refusal,
+    Heads, Key32, KeyedHeads, LOG_FORMAT, Lsn, NO_ROOT, Next, Predecessor, Refusal,
     RootBasis, Sealed, SegmentGenesis, SegmentId, SegmentKeys, SegmentRef, UnknownCause, Versioned,
     WriteError, WriteResult, root_digest,
 };
@@ -97,7 +97,7 @@ impl MemoryLog {
                     value: current.clone(),
                     version: HeadVersion(version),
                 };
-                if version != expected.0 {
+                if version != expected.0 && current.end_kind() != Some(law::EndKind::Split) {
                     return Err(Refusal::HeadMoved {
                         current: Box::new(observed),
                     }.into());
@@ -113,10 +113,8 @@ impl MemoryLog {
                 };
                 let mut transition = law::transition(head_shape, next_shape, law::Recovered::NotRun)
                     .map_err(|refusal| Refusal::from_law(refusal, &observed, fold))?;
-                if let Next::End(Ending::Terminal { memo, .. }) = &next
-                    && memo.len() > MAX_TERMINAL_MEMO
-                {
-                    return Err(Refusal::MemoTooLarge { len: memo.len() }.into());
+                if let Next::End(ending) = &next {
+                    ending.check_metadata(db)?;
                 }
                 let given = match &next {
                     Next::Hot {
@@ -381,47 +379,57 @@ impl MemoryLog {
                             kind: law::EndKind::Terminal,
                             ..
                         },
-                        Next::End(Ending::Terminal { memo, .. }),
-                    ) => match (&current, &fenced) {
-                        (
-                            Head::Cold {
-                                root,
-                                through,
-                                chain,
-                                basis,
-                                last_masking,
-                            },
-                            _,
-                        ) => Head::End {
-                            end: *through,
-                            root: Some(root.clone()),
-                            chain: *chain,
-                            basis: basis.clone(),
-                            cause: EndCause::Terminal { last: None, memo },
-                            last_masking: *last_masking,
-                        },
-                        (Head::Hot { .. }, Some((segment, end, masking, recovered, certificate))) => {
-                            Head::End {
-                                end: *end,
-                                root: None,
-                                chain: *recovered,
-                                basis: RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
-                                    segment,
-                                    *end,
-                                    *recovered,
-                                    NO_ROOT,
-                                    *masking,
-                                    certificate.clone(),
-                                ))),
-                                cause: EndCause::Terminal {
-                                    last: Some(Box::new(segment.genesis.clone())),
-                                    memo,
+                        Next::End(ending @ Ending::Terminal { .. }),
+                    ) | (
+                        law::Transition::End { kind: law::EndKind::Split, .. },
+                        Next::End(ending @ Ending::Split { .. }),
+                    ) => {
+                        let cause = |last: Option<&SegmentRef>| match ending {
+                            Ending::Terminal { memo, .. } => Ok(EndCause::Terminal {
+                                last: last.map(|segment| Box::new(segment.genesis.clone())),
+                                memo,
+                            }),
+                            Ending::Split { successors, .. } => Ok(EndCause::Split { successors }),
+                            _ => Err(Refusal::Corrupted),
+                        };
+                        match (&current, &fenced) {
+                            (
+                                Head::Cold {
+                                    root,
+                                    through,
+                                    chain,
+                                    basis,
+                                    last_masking,
                                 },
-                                last_masking: *masking,
+                                _,
+                            ) => Head::End {
+                                end: *through,
+                                root: Some(root.clone()),
+                                chain: *chain,
+                                basis: basis.clone(),
+                                cause: cause(None)?,
+                                last_masking: *last_masking,
+                            },
+                            (Head::Hot { .. }, Some((segment, end, masking, recovered, certificate))) => {
+                                Head::End {
+                                    end: *end,
+                                    root: None,
+                                    chain: *recovered,
+                                    basis: RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
+                                        segment,
+                                        *end,
+                                        *recovered,
+                                        NO_ROOT,
+                                        *masking,
+                                        certificate.clone(),
+                                    ))),
+                                    cause: cause(Some(segment))?,
+                                    last_masking: *masking,
+                                }
                             }
+                            _ => return Err(Refusal::Corrupted.into()),
                         }
-                        _ => return Err(Refusal::Corrupted.into()),
-                    },
+                    }
                     // A declared loss: no fence quorum (the `lose_quorum` test
                     // hook); else the law answered `NotLost` above.
                     (

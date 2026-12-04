@@ -2,7 +2,7 @@ use std::sync::Weak;
 
 use logkeeper_contract::{
     Checkpoint, DbRef, DurablePoint, EMPTY_CHAIN, EndCause, Ending, Head, HeadRecord, HeadVersion,
-    Lsn, MAX_TERMINAL_MEMO, NO_ROOT, Next, Predecessor, Refusal, RootBasis, Sealed, SegmentRef,
+    Lsn, NO_ROOT, Next, Predecessor, Refusal, RootBasis, Sealed, SegmentRef,
     Versioned, WriteResult, chain_fold_leaves, root_digest,
 };
 use logkeeper_law as law;
@@ -29,8 +29,9 @@ impl Log {
             value: current.head.clone(),
             version: current.version,
         };
-        // 3. Version.
-        if current.version != expected {
+        // 3. Version. A settled split reaches the law's Ended refusal even
+        // for an older expected version.
+        if current.version != expected && current.head.end_kind() != Some(law::EndKind::Split) {
             return Err(Refusal::HeadMoved {
                 current: Box::new(observed),
             }.into());
@@ -46,10 +47,8 @@ impl Log {
         let mut transition = law::transition(head_shape, next_shape, law::Recovered::NotRun)
             .map_err(|refusal| Refusal::from_law(refusal, &observed, fold))?;
         // The inputs, before any fence.
-        if let Next::End(Ending::Terminal { memo, .. }) = &next
-            && memo.len() > MAX_TERMINAL_MEMO
-        {
-            return Err(Refusal::MemoTooLarge { len: memo.len() }.into());
+        if let Next::End(ending) = &next {
+            ending.check_metadata(db)?;
         }
         let given = match &next {
             Next::Hot {
@@ -282,50 +281,60 @@ impl Log {
                     kind: law::EndKind::Terminal,
                     ..
                 },
-                Next::End(Ending::Terminal { memo, .. }),
-            ) => match &current.head {
-                // TERM-v1 from Cold: exact on `through`; root and basis carry over.
-                Head::Cold {
-                    root,
-                    through,
-                    chain,
-                    basis,
-                    last_masking,
-                } => Head::End {
-                    end: *through,
-                    root: Some(root.clone()),
-                    chain: *chain,
-                    basis: basis.clone(),
-                    cause: EndCause::Terminal { last: None, memo },
-                    last_masking: *last_masking,
-                },
-                // TERM-v1 from Hot: at the quorum-fenced end, rootless; reads
-                // walk down from `last`, the fenced final segment.
-                Head::Hot { .. } => {
-                    let (Some(segment), Some(r)) = (&hot, &fenced) else {
-                        return Err(Refusal::Corrupted.into());
-                    };
-                    Head::End {
-                        end: r.end,
-                        root: None,
-                        chain: r.chain,
-                        basis: RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
-                            segment,
-                            r.end,
-                            r.chain,
-                            NO_ROOT,
-                            r.masking,
-                            r.certificate.clone(),
-                        ))),
-                        cause: EndCause::Terminal {
-                            last: Some(Box::new(segment.genesis.clone())),
-                            memo,
-                        },
-                        last_masking: r.masking,
+                Next::End(ending @ Ending::Terminal { .. }),
+            ) | (
+                law::Transition::End { kind: law::EndKind::Split, .. },
+                Next::End(ending @ Ending::Split { .. }),
+            ) => {
+                let cause = |last: Option<&SegmentRef>| match ending {
+                    Ending::Terminal { memo, .. } => Ok(EndCause::Terminal {
+                        last: last.map(|segment| Box::new(segment.genesis.clone())),
+                        memo,
+                    }),
+                    Ending::Split { successors, .. } => Ok(EndCause::Split { successors }),
+                    _ => Err(Refusal::Corrupted),
+                };
+                match &current.head {
+                    // TERM-v1 from Cold: exact on `through`; root and basis carry over.
+                    Head::Cold {
+                        root,
+                        through,
+                        chain,
+                        basis,
+                        last_masking,
+                    } => Head::End {
+                        end: *through,
+                        root: Some(root.clone()),
+                        chain: *chain,
+                        basis: basis.clone(),
+                        cause: cause(None)?,
+                        last_masking: *last_masking,
+                    },
+                    // Closing a hot head records the quorum-fenced cut and
+                    // checkpoint without a root.
+                    Head::Hot { .. } => {
+                        let (Some(segment), Some(r)) = (&hot, &fenced) else {
+                            return Err(Refusal::Corrupted.into());
+                        };
+                        Head::End {
+                            end: r.end,
+                            root: None,
+                            chain: r.chain,
+                            basis: RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
+                                segment,
+                                r.end,
+                                r.chain,
+                                NO_ROOT,
+                                r.masking,
+                                r.certificate.clone(),
+                            ))),
+                            cause: cause(Some(segment))?,
+                            last_masking: r.masking,
+                        }
                     }
+                    Head::End { .. } => return Err(Refusal::Corrupted.into()),
                 }
-                Head::End { .. } => return Err(Refusal::Corrupted.into()),
-            },
+            }
             (
                 law::Transition::DeclareLoss,
                 Next::End(Ending::Lost {
@@ -398,12 +407,16 @@ impl Log {
                 Ok(Some((record, _))) => record,
                 _ => current,
             };
-            return Err(Refusal::HeadMoved {
-                current: Box::new(Versioned {
-                    value: now.head,
-                    version: now.version,
-                }),
-            }.into());
+            let current = Box::new(Versioned {
+                value: now.head,
+                version: now.version,
+            });
+            let refusal = if current.value.end_kind() == Some(law::EndKind::Split) {
+                Refusal::Ended { current }
+            } else {
+                Refusal::HeadMoved { current }
+            };
+            return Err(refusal.into());
         }
         // 8. After a won CAS over a hot head, its recovered end is recorded and
         // a writer this process held for it stops.

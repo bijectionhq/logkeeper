@@ -8,9 +8,9 @@
 //!
 //! | Operation | Bound |
 //! |---|---|
-//! | append | 3 members |
+//! | append | 1 head GET and 3 members |
 //! | seal (Hot) | genesis to 3 + fence 3 + head CAS + K_S create |
-//! | fence | 3 members |
+//! | fence | 1 head GET and 3 members |
 //! | witness | ≤ 2 × (QUORUM + 1); `bounded_time` ≤ 1 round per WITNESS_REUSE |
 //! | placement (choose) | ≤ 2 × zones scored |
 //! | hint refresh (per node) | steady state exactly NODE_BUCKETS × zones GETs, no listing (S6, S8) |
@@ -244,8 +244,10 @@ async fn workload(keepers: u128, other_dbs: u128) -> BTreeMap<&'static str, Cost
         writer.append(Lsn(at), vec![rec(b"x")]).await.unwrap();
         cell.settle().await;
         let cost = cell.take();
-        let entry = append.entry("keeper.append".into()).or_default();
-        *entry = (*entry).max(n(&cost, "keeper.append"));
+        for kind in ["register.get", "keeper.append"] {
+            let entry = append.entry(kind.into()).or_default();
+            *entry = (*entry).max(n(&cost, kind));
+        }
     }
     costs.insert("append", append);
 
@@ -308,6 +310,7 @@ fn assert_table_bounds(costs: &BTreeMap<&'static str, Cost>, label: &str) {
     let scored = n(&costs["placement"], "scored");
     assert!(scored >= zones && scored <= 2 * zones, "{label}: scored {scored}");
     assert_eq!(n(&costs["append"], "keeper.append"), 3, "{label}: append to 3 members");
+    assert_eq!(n(&costs["append"], "register.get"), 1, "{label}: append checks the head");
     let seal = &costs["seal_cold"];
     assert_eq!(n(seal, "keeper.genesis"), 3, "{label}: {seal:?}");
     assert_eq!(n(seal, "keys.create"), 1, "{label}: {seal:?}");
@@ -319,6 +322,7 @@ fn assert_table_bounds(costs: &BTreeMap<&'static str, Cost>, label: &str) {
     assert_eq!(n(reseal, "register.put"), 1, "{label}: {reseal:?}");
     assert!(n(reseal, "keys.list") <= 1, "{label}: one listing of the db's prefix {reseal:?}");
     assert!((2..=3).contains(&n(&costs["fence"], "keeper.fence")), "{label}: {:?}", costs["fence"]);
+    assert_eq!(n(&costs["fence"], "register.get"), 1, "{label}: fence checks the head");
     let witness = n(&costs["witness"], "keeper.witness");
     assert_eq!(witness, QUORUM + 1, "{label}: one keeper per zone, none failing");
     assert!(witness <= 2 * (QUORUM + 1));

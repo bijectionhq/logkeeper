@@ -29,6 +29,7 @@ pub enum EndKind {
     Moved,
     Lost,
     Terminal,
+    Split,
 }
 
 /// A position and the chain digest there.
@@ -60,6 +61,7 @@ pub enum EndingShape {
     /// `evidence_covers`: `LossEvidence::covers` over the hot segment's members.
     Lost { evidence_covers: bool },
     Terminal { expected_end: u64 },
+    Split { expected_end: u64 },
 }
 
 /// The shape of the requested next head.
@@ -185,6 +187,21 @@ fn terminal_end(expected_end: u64, end: u64) -> Result<Transition, Refusal> {
     }
 }
 
+/// A split closes at the same exact cut as a terminal seal.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    if expected_end != end {
+        out == Err::<Transition, Refusal>(Refusal::EndMismatch { actual: end })
+    } else {
+        out == Ok::<Transition, Refusal>(Transition::End { kind: EndKind::Split, end: end })
+    }
+))]
+fn split_end(expected_end: u64, end: u64) -> Result<Transition, Refusal> {
+    match terminal_end(expected_end, end) {
+        Ok(_) => Ok(Transition::End { kind: EndKind::Split, end }),
+        Err(refusal) => Err(refusal),
+    }
+}
+
 /// §3.3: a re-root of a cold head at `cold` to `through`, in
 /// `RootBasis::fold`'s order: stale, leaf count, chain, basis.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
@@ -275,6 +292,11 @@ fn reroot(cold: u64, checkpointed: bool, through: u64, leaves: u64, fold_matches
                     } else {
                         out == Ok::<Transition, Refusal>(Transition::End { kind: EndKind::Terminal, end: e.through })
                     },
+                    NextShape::End(EndingShape::Split { expected_end }) => if expected_end != e.through {
+                        out == Err::<Transition, Refusal>(Refusal::EndMismatch { actual: e.through })
+                    } else {
+                        out == Ok::<Transition, Refusal>(Transition::End { kind: EndKind::Split, end: e.through })
+                    },
                     // `Reroot` and `Moved` without a checkpoint were refused above.
                     _ => out == Err::<Transition, Refusal>(Refusal::InvalidBasis),
                 },
@@ -316,6 +338,11 @@ fn reroot(cold: u64, checkpointed: bool, through: u64, leaves: u64, fold_matches
                         out == Err::<Transition, Refusal>(Refusal::EndMismatch { actual: through })
                     } else {
                         out == Ok::<Transition, Refusal>(Transition::End { kind: EndKind::Terminal, end: through })
+                    },
+                    EndingShape::Split { expected_end } => if expected_end != through {
+                        out == Err::<Transition, Refusal>(Refusal::EndMismatch { actual: through })
+                    } else {
+                        out == Ok::<Transition, Refusal>(Transition::End { kind: EndKind::Split, end: through })
                     },
                 },
             },
@@ -364,6 +391,7 @@ pub fn transition(head: HeadShape, next: NextShape, recovered: Recovered) -> Res
                         Err(refusal) => Err(refusal),
                     },
                     NextShape::End(EndingShape::Terminal { expected_end }) => terminal_end(expected_end, e.through),
+                    NextShape::End(EndingShape::Split { expected_end }) => split_end(expected_end, e.through),
                     _ => Err(Refusal::InvalidBasis),
                 },
             },
@@ -382,6 +410,7 @@ pub fn transition(head: HeadShape, next: NextShape, recovered: Recovered) -> Res
                 }
                 NextShape::End(EndingShape::Lost { .. }) => Err(Refusal::UnprovenLoss),
                 NextShape::End(EndingShape::Terminal { expected_end }) => terminal_end(expected_end, through),
+                NextShape::End(EndingShape::Split { expected_end }) => split_end(expected_end, through),
             },
             _ => Err(Refusal::Inconsistent),
         },
@@ -421,6 +450,10 @@ mod tests {
         NextShape::End(EndingShape::Terminal { expected_end })
     }
 
+    fn split(expected_end: u64) -> NextShape {
+        NextShape::End(EndingShape::Split { expected_end })
+    }
+
     fn reroot_to(through: u64, leaves: u64, fold_matches: bool) -> NextShape {
         NextShape::Reroot { through, leaves, fold_matches }
     }
@@ -442,11 +475,38 @@ mod tests {
             terminal(E),
             terminal(T),
             terminal(0),
+            split(E),
+            split(T),
+            split(0),
         ]
     }
 
     fn all_recovered() -> Vec<Recovered> {
         vec![Recovered::NotRun, fenced(), Recovered::Fenced(at(T, OTHER)), Recovered::NoQuorum]
+    }
+
+    #[test]
+    fn split_matches_terminal_admission_and_is_irrevocable() {
+        for head in [HeadShape::Hot, cold(true), cold(false)] {
+            for recovered in all_recovered() {
+                for expected in [T - 1, T, E, E + 1] {
+                    let expected_transition = transition(head, terminal(expected), recovered)
+                        .map(|effect| match effect {
+                            Transition::End { kind: EndKind::Terminal, end } => {
+                                Transition::End { kind: EndKind::Split, end }
+                            }
+                            other => other,
+                        });
+                    assert_eq!(transition(head, split(expected), recovered), expected_transition);
+                }
+            }
+        }
+        let ended = HeadShape::End { kind: EndKind::Split, end: E };
+        for next in all_nexts() {
+            for recovered in all_recovered() {
+                assert_eq!(transition(ended, next, recovered), Err(Refusal::Ended { kind: EndKind::Split }));
+            }
+        }
     }
 
     #[test]

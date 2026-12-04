@@ -432,6 +432,13 @@ pub async fn feed_via<L: Reads + ?Sized>(
     let head = log.head(db).await?.ok_or(Refusal::NotFound)?;
     let mut segment = match head.value {
         Head::Hot { genesis, .. } => SegmentRef::new(genesis),
+        ref split @ Head::End { end, root: None, cause: EndCause::Split { .. }, .. } => {
+            if from > end {
+                return Ok(Feed::Records { records: Vec::new(), committed: end });
+            }
+            let header = split.split_segment().ok_or(Refusal::Corrupted)?;
+            log.genesis(header.id(), &header.members).await?
+        }
         // TERM-v1 (API-v1 §4.4): a terminal end from Hot keeps its fenced
         // final segment; feeds walk down from it, and `read` caps at `end`.
         Head::End {

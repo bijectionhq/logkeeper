@@ -11,7 +11,10 @@ use crate::basis::{DurablePoint, FetchedRoot, RootBasis, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointError, CheckpointEvidence, fork_chain, root_digest};
 use crate::error::{ReadResult, Refusal};
 use crate::genesis::SegmentRef;
-use crate::head::{EndCause, Ending, Head, Next, Versioned};
+use crate::head::{
+    EndCause, Ending, Head, MAX_SPLIT_FILTER_BYTES, MAX_SPLIT_SUCCESSORS, MAX_TERMINAL_MEMO,
+    Next, Versioned, distinct_split_successors,
+};
 use crate::identity::{DbRef, IdentityVerifier, Member};
 use crate::segment::{
     BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, Lsn, QUORUM, SegmentHeader, SegmentId,
@@ -488,6 +491,7 @@ impl EndCause {
             EndCause::Moved { .. } => law::EndKind::Moved,
             EndCause::Lost { .. } => law::EndKind::Lost,
             EndCause::Terminal { .. } => law::EndKind::Terminal,
+            EndCause::Split { .. } => law::EndKind::Split,
         }
     }
 }
@@ -544,15 +548,43 @@ impl Next {
                     expected_end: expected_end.0,
                 })
             }
+            Next::End(Ending::Split { expected_end, .. }) => {
+                law::NextShape::End(law::EndingShape::Split { expected_end: expected_end.0 })
+            }
         }
     }
 }
 
 impl Ending {
+    /// Validates opaque ending metadata before sending a fence.
+    /// Split bounds return `TooLarge`; a duplicate or parent identity
+    /// returns `InvalidBasis`.
+    pub fn check_metadata(&self, parent: &DbRef) -> ReadResult<()> {
+        match self {
+            Ending::Terminal { memo, .. } if memo.len() > MAX_TERMINAL_MEMO => {
+                Err(Refusal::MemoTooLarge { len: memo.len() })
+            }
+            Ending::Split { successors, .. } => {
+                if successors.len() > MAX_SPLIT_SUCCESSORS {
+                    return Err(Refusal::TooLarge { max: MAX_SPLIT_SUCCESSORS });
+                }
+                if successors.iter().any(|(_, filter)| filter.len() > MAX_SPLIT_FILTER_BYTES) {
+                    return Err(Refusal::TooLarge { max: MAX_SPLIT_FILTER_BYTES });
+                }
+                if !distinct_split_successors(parent, successors) {
+                    return Err(Refusal::InvalidBasis);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Whether `head` already records this ending: the replay test after a
     /// seal whose outcome is unknown (API-v1 §5.3).
     /// - `Terminal`: `End { cause: Terminal { memo }, end }` with
     ///   `end == expected_end` and the same memo;
+    /// - `Split`: the same expected end and ordered successor refs and filters;
     /// - `Moved`: `End { cause: Moved { to } }` with the same `to`;
     /// - `Lost`: `End { cause: Lost { successor } }` with the same successor.
     pub fn settled_by(&self, head: &Head) -> bool {
@@ -566,6 +598,10 @@ impl Ending {
                     memo: recorded, ..
                 },
             ) => end == expected_end && memo == recorded,
+            (
+                Ending::Split { expected_end, successors },
+                EndCause::Split { successors: recorded },
+            ) => end == expected_end && successors == recorded,
             (Ending::Moved { to, .. }, EndCause::Moved { to: recorded }) => to == recorded,
             (
                 Ending::Lost { successor, .. },

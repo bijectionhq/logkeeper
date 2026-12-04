@@ -415,7 +415,7 @@ fn head_records_and_five_root_bases_round_trip() {
         let encoded = record.bytes();
         assert_eq!(HeadRecord::decode(&encoded), Some(record.clone()));
         // L8: old HEAD_TAG and unknown LOG_FORMAT are refused.
-        let mut old_tag = b"logkeeper/head/v15\0".to_vec();
+        let mut old_tag = b"logkeeper/head/v16\0".to_vec();
         old_tag.extend_from_slice(&encoded[HEAD_TAG.len()..]);
         assert_eq!(HeadRecord::decode(&old_tag), None);
         for bad_fmt in [LOG_FORMAT - 1, LOG_FORMAT + 1] {
@@ -540,8 +540,52 @@ fn head_records_round_trip_every_end_cause() {
     let mut unknown = records[1].bytes();
     let cause_at = unknown.len() - 8 - 1 - 1;
     assert_eq!(unknown[cause_at], 2);
-    unknown[cause_at] = 4;
+    unknown[cause_at] = 5;
     assert_eq!(HeadRecord::decode(&unknown), None, "an unknown cause byte");
+}
+
+#[test]
+fn split_head_encoding_bounds_the_ordered_successors() {
+    let g = genesis();
+    let successors: Vec<_> = (0..MAX_SPLIT_SUCCESSORS)
+        .map(|i| {
+            let child = DbRef { db: DbId(100 + i as u128), ..g.db.clone() };
+            (child, Bytes::from(vec![i as u8; MAX_SPLIT_FILTER_BYTES]))
+        })
+        .collect();
+    let record = |successors| HeadRecord {
+        db: g.db.clone(),
+        feed_key: g.feed_key.clone(),
+        version: HeadVersion(2),
+        nonce: 5,
+        head: Head::End {
+            end: Lsn(0),
+            root: Some(Bytes::from_static(b"r")),
+            chain: EMPTY_CHAIN,
+            basis: RootBasis::Empty,
+            cause: EndCause::Split { successors },
+            last_masking: Lsn(0),
+        },
+    };
+    let ordered = record(successors.clone());
+    let bytes = ordered.bytes();
+    assert_eq!(HeadRecord::decode(&bytes), Some(ordered.clone()));
+    assert!(HeadRecord::decode(&bytes[..bytes.len() - 9]).is_none());
+    let mut extra = successors.clone();
+    extra.push((DbRef { db: DbId(1000), ..g.db.clone() }, Bytes::new()));
+    let first = successors[0].clone();
+    for invalid in [
+        extra,
+        vec![first.clone(), first.clone()],
+        vec![(g.db.clone(), Bytes::new())],
+        vec![(first.0, Bytes::from(vec![0; MAX_SPLIT_FILTER_BYTES + 1]))],
+    ] {
+        assert!(HeadRecord::decode(&record(invalid).bytes()).is_none());
+    }
+
+    let mut other_filter = successors;
+    other_filter[0].1 = Bytes::new();
+    assert!(!Ending::Split { expected_end: Lsn(0), successors: other_filter }.settled_by(&ordered.head));
 }
 
 /// TM1: an `End` head's cause is `Lost` iff its basis is `RootBasis::Lost`;
