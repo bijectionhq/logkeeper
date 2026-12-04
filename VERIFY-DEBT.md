@@ -61,6 +61,12 @@ passed.
 | G2 claim | claim the server config split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (documentation only) |
 | G2 service | move `KeeperService` and its trait impl | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-server` (all targets and features) |
 
+## Codex G5
+
+| Commit | Change | Checks run | Checks owed |
+|---|---|---|---|
+| G5 claim (`codex-g5`) | Claim the `InclusionProof` split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | `cargo check`, `cargo clippy` and `cargo test` for `logkeeper-history` in the final pass |
+
 ## Lean final pass: `K_S` lifecycle and TERM-v1
 
 Written without running Lean (owner directive). From `verification/lean`, run:
