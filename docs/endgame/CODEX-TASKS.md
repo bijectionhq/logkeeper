@@ -60,7 +60,7 @@ done-when:
 - the gates pass.
 
 ## G2 Split `logkeeper-server`'s config module
-status: claimed codex-g2
+status: landed ed06b99e
 files: `server/src/config.rs` (834 lines), `server/src/lib.rs`, `server/src/main.rs`
 today: `config.rs` mixes four things:
 - the data types `Config` (`:61`) and `HintConfig` (`:99`) with their serde defaults;
