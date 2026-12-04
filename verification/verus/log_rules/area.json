@@ -14,8 +14,30 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 164,
+  "min_verified_functions": 166,
   "controls": {
+    "equivocation-unknown-as-definite": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "    } else if any_held {\n        EquivocationReport::Unknown\n    } else {",
+          "replace": "    } else if false {\n        EquivocationReport::Unknown\n    } else {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "append_equivocation",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "law/src/segment.rs",
+          "function": "append_equivocation",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 165
+    },
     "resign-equivocates": {
       "mutate": [
         {

@@ -342,6 +342,24 @@ fn append_outcome_definite_only_if_nothing_held(
     assert(outcome == AppendOutcome::DefiniteUnreachable ==> !sent);
 }
 
+/// Without a quorum, an observed equivocation takes precedence over the
+/// ordinary outcome. Both decisions use the same possible-holder flag.
+fn append_equivocation_definite_only_if_nothing_held(
+    sent: bool,
+    any_held: bool,
+    any_equivocated: bool,
+    any_fenced: bool,
+    any_expired: bool,
+) {
+    let report = append_equivocation(sent, any_held, any_equivocated);
+    let fallback = append_outcome(sent, any_held, any_fenced, any_expired);
+
+    assert(report == EquivocationReport::Definite ==> !sent || !any_held);
+    assert(sent && any_equivocated ==> report != EquivocationReport::NotSeen);
+    assert(report == EquivocationReport::NotSeen && fallback != AppendOutcome::Unknown
+        ==> !sent || !any_held);
+}
+
 // ---- W3: the segment key at genesis -------------------------------------
 
 /// W3: a segment reaches the head CAS only from a `Ready` genesis, and a
