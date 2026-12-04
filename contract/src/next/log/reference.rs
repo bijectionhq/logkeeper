@@ -323,7 +323,7 @@ impl LogApi for MemoryLog {
                         },
                         Head::Hot { .. },
                     ) => {
-                        if cp.db != *db {
+                        if !cp.db.same_database(db) {
                             return Err(LogError::InvalidBasis);
                         }
                         cp.verify(verifier.as_ref(), roots.as_ref())?;

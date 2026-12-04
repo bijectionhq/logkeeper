@@ -46,6 +46,17 @@ The five rulings below govern the §0 API across Logkeeper and RTDB:
   - **Version guarantee:** `create` writes `HeadVersion(1)`, `adopt(..., after)`
     writes `after + 1`, and every winning `seal(db, expected, next)` writes
     `expected + 1`. A refused seal writes nothing.
+  - **Database identity (`DbRef::same_database`):** a database is its
+    `(cell, db)`; `pool` is placement, not identity (database ids are unique
+    per cell and never reused, and the head register's location fixes the
+    pool). Wherever a checkpoint is matched against the database it is a basis
+    for (`Head::check_basis`/`RootBasis::check`, `adopt`, `seal`'s handover and
+    durable checkpoints, `Predecessor::Checkpoint` and handover checkpoints in a
+    genesis, history proofs), only `cell` and `db` must match, so a pool move
+    adopts the old pool's `Checkpoint` as the new pool's basis. A checkpoint's
+    own evidence stays exact: `genesis.db == checkpoint.db` (full `DbRef`, pool
+    included), as is a trim or drop coverage against its segment
+    (`coverage.db == *segment.db()`).
   - `Head::Hot { segment, writer, genesis }`: awake; one segment, one writer.
   - `Head::Cold { root, through, chain, basis, last_masking }`: parked; no
     keeper holds records. `basis: RootBasis` is non-optional.
@@ -246,7 +257,8 @@ pub enum CheckpointEvidence {
 
 Returns `Result<FetchedRoot, CheckpointError>` (with `impl From<CheckpointError> for LogError`):
 
-1. Checks `genesis.well_formed()`, `genesis.db == self.db` (`WrongDb`), and
+1. Checks `genesis.well_formed()`, `genesis.db == self.db` (`WrongDb`; the
+   full `DbRef`, pool included: the evidence is about the segment's own scope), and
    `genesis.masking_base <= self.last_masking <= self.through` (`Malformed`).
 2. Checks cryptographic evidence:
    - `Committed`: `genesis.base <= through` (`Malformed`),
@@ -306,7 +318,7 @@ pub enum RootBasis {
 | `set_root_fetch(roots)` | node | Installs `Arc<dyn RootFetch>` for `Checkpoint::verify` (forks, re-roots, handover checkpoints, durable loss, `drop_segment`). Fail-closed (`RootUnavailable`) when unset. |
 | `head(db)` | in scope | Strongly consistent register GET. Never cached. |
 | `create(db, root)` | in scope | Create-only `Cold { root, through: 0, chain: EMPTY_CHAIN, basis: Empty, last_masking: 0 }` at `HeadVersion(1)`. |
-| `adopt(db, root, through, chain, basis, last_masking, after)` | in scope | Create-only `Cold` at `after + 1` (pool move or fork). Checks `Head::check_basis` including `Checkpoint::verify` via `RootFetch`. |
+| `adopt(db, root, through, chain, basis, last_masking, after)` | in scope | Create-only `Cold` at `after + 1` (pool move or fork). Checks `Head::check_basis` including `Checkpoint::verify` via `RootFetch`; the basis checkpoint must name the same database (`cp.db.same_database(db)`: same cell and id, any pool), so a pool move adopts the old pool's checkpoint. |
 | `seal(db, expected, next)` | in scope / writer | `Next::Hot { writer, checkpoint: Option<Checkpoint> }`: fences Hot (if any), creates `K_S` in parallel with keeper genesis, CASes head. `Next::Cold { root, through, chain, leaves, last_masking }`: from Hot builds `RootBasis::Checkpoint(Sealed)`; from Cold builds `RootBasis::Reroot`. `Next::End { root, successor, lost, evidence, durable: Option<Checkpoint> }`: terminal; `lost: true` refuses `NotLost` if a quorum answers, otherwise records `RootBasis::Lost` with `durable` or birth basis (Ruling 5). |
 | `append(segment, at, records)` | installed writer | Seals payloads under `K_S` (random nonce), sends ciphertext to quorum, returns `Appended { end, chain, witnessed }`. Refuses `Expired` after `D_seg`. |
 | `query(segment)` | in scope | Queries all 3 members and returns as soon as a quorum answers; if ANY responder in that quorum is fenced (including 1 fenced + 1 unfenced), returns `fenced: true` at once without waiting for the third. |
@@ -354,11 +366,11 @@ pub enum RootBasis {
     (`ProofError::Masking`); the leaf then binds the bit.
   - Verifies the record's ciphertext leaf digest and `BatchSeal` (`SignKind::Batch`) under `segment.segment_key`.
   - Refuses any `position < min_position` with `ProofError::HistoryWindow`.
-  - **Own records (`segment.db == db`):** anchors on the newest verified
+  - **Own records (`segment.db.same_database(db)`, any pool):** anchors on the newest verified
     `Checkpoint` reachable from `head` (for `Anchor::Root`) or a segment along
     the predecessor walk (for `Anchor::Segment`), extending the ciphertext chain
     to `(through, chain)`.
-  - **Inherited records (`segment.db != db`, Ruling 1):** descends strictly
+  - **Inherited records (another cell or database id, Ruling 1):** descends strictly
     across fork boundaries (bounded by `D_FORK = 8`), checking `position <= cap`
     at every fork (`BeyondEnd` above cap) and verifying each parent `Checkpoint`
     via `Checkpoint::verify(verifier, roots)`, then verifies the record directly

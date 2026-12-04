@@ -185,6 +185,135 @@ async fn the_log_conforms_to_the_contract() {
     run(&World::new(Q)).await;
 }
 
+/// A pool move: the database ends in `pool` naming `(pool-b, D)` as its
+/// successor, and `pool-b` adopts `D` with the ended head's `Checkpoint`
+/// basis (taken in `pool`). A checkpoint's database identity is its cell and
+/// id; the pool is placement, so the adoption is accepted and the database
+/// wakes and appends in its new pool. Another cell or database id is refused.
+#[tokio::test(start_paused = true)]
+async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
+    let world = World::new(Q);
+    let pool_b = PoolId::new("pool-b").unwrap();
+    let db = world.db(40);
+    let moved_db = DbRef {
+        pool: pool_b.clone(),
+        ..db.clone()
+    };
+    let old = world.log(1);
+    let head = wake(&old, &db, 1).await;
+    let app = old
+        .append(&hot(&head), Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .await
+        .unwrap();
+    let ended = old
+        .seal(
+            &db,
+            head.version,
+            Next::End {
+                root: Some(Bytes::from_static(b"r@2")),
+                successor: Some((pool_b.clone(), db.db)),
+                lost: false,
+                evidence: None,
+                durable: None,
+            },
+        )
+        .await
+        .unwrap();
+    let Head::End {
+        end,
+        root: Some(root),
+        chain,
+        basis: basis @ RootBasis::Checkpoint(_),
+        last_masking,
+        ..
+    } = ended.value.clone()
+    else {
+        panic!("expected an End with a Checkpoint basis, got {:?}", ended.value)
+    };
+    assert_eq!((end, chain), (Lsn(2), app.chain));
+    assert_eq!(basis.checkpoint().unwrap().db, db, "the checkpoint names the old pool");
+    world
+        .roots
+        .put(root.clone(), db.clone(), end, chain, basis.clone());
+
+    let new = world.log_in(2, pool_b.clone());
+    let verifier = world.keepers.identities();
+    let adopted = Head::Cold {
+        root: root.clone(),
+        through: end,
+        chain,
+        basis: basis.clone(),
+        last_masking,
+    };
+    // Another database id in the new pool, or the same id in another cell,
+    // is not the checkpoint's database.
+    let other_db = DbRef {
+        db: DbId(41),
+        ..moved_db.clone()
+    };
+    let other_cell = DbRef {
+        cell: CellId::new("cell-b").unwrap(),
+        ..moved_db.clone()
+    };
+    for other in [&other_db, &other_cell] {
+        assert_eq!(
+            adopted.check_basis(other, &*verifier, Some(world.roots.as_ref())),
+            Err(LogError::InvalidBasis)
+        );
+    }
+    assert_eq!(
+        new.adopt(
+            &other_db,
+            root.clone(),
+            end,
+            chain,
+            basis.clone(),
+            last_masking,
+            ended.version
+        )
+        .await,
+        Err(LogError::InvalidBasis)
+    );
+
+    // The same database in the new pool is accepted.
+    assert_eq!(
+        adopted.check_basis(&moved_db, &*verifier, Some(world.roots.as_ref())),
+        Ok(())
+    );
+    let cold = new
+        .adopt(
+            &moved_db,
+            root.clone(),
+            end,
+            chain,
+            basis.clone(),
+            last_masking,
+            ended.version,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cold.version, HeadVersion(ended.version.0 + 1));
+    let woke = new
+        .seal(
+            &moved_db,
+            cold.version,
+            Next::Hot {
+                writer: key(2),
+                checkpoint: None,
+            },
+        )
+        .await
+        .unwrap();
+    let segment = hot(&woke);
+    assert_eq!(segment.db(), &moved_db);
+    assert_eq!(segment.genesis.base, Lsn(3));
+    assert!(matches!(
+        &segment.genesis.predecessor,
+        Predecessor::Checkpoint(cp) if cp.db == db
+    ));
+    new.append(&segment, Lsn(3), vec![rec(b"c")]).await.unwrap();
+}
+
 /// T1 and the empty loser: of two concurrent seals from one version,
 /// exactly one CAS wins; the loser's prepared segment holds nothing and is
 /// fenced; only the winner can append.
@@ -518,7 +647,7 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
         ..
     } = succ_basis
     {
-        // Same-db adoption check: `check_basis` verifies `cp.db == db`; for a
+        // Same-db adoption check: `check_basis` verifies `cp.db.same_database(db)`; for a
         // cross-db fork child test, adopt a fork child from `cp`, wake it, lose
         // 2 keepers without flushing, and verify Ruling 5 keeps `DurablePoint::Fork`.
         assert_eq!(inner.db, db);

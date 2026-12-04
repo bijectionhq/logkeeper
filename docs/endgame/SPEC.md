@@ -14,7 +14,13 @@
 > Correctness never waits for a rewrite.**
 
 Logkeeper provides a totally ordered, durable, fenced log per database
-`DbRef = { cell, pool, db }`:
+`DbRef = { cell, pool, db }`. A database's identity is `(cell, db)`
+(`DbRef::same_database`); `pool` is placement (ids are unique per cell and
+never reused, and the head register's location fixes the pool). Every match
+of a checkpoint against the database it is a basis for compares only `cell`
+and `db`, so a pool move adopts the old pool's checkpoint; a checkpoint's own
+evidence (`genesis.db == checkpoint.db`) and trim/drop coverage against a
+segment compare the full `DbRef`. Its guarantees:
 
 - **T1 (Single writer & unique history).** One head register per database
   (`head/<pool>/<hh>/<db>`) decides authority via compare-and-set inside `seal`.
@@ -127,17 +133,17 @@ carries:
 
 `SegmentGenesis` replaces `predecessor_digest` with the full `Predecessor`:
 - `Empty` (`base == 1`)
-- `Checkpoint(Box<Checkpoint>)` (`cp.db == db`, `base == cp.through + 1`)
+- `Checkpoint(Box<Checkpoint>)` (`cp.db.same_database(db)`, `base == cp.through + 1`)
 - `Root { digest, through, chain, basis }` (`base == through + 1`; used for
   `Fork`, `Reroot`, and `Lost` roots)
 - `Segment { id, base, end, members, chain, seal, fence, checkpoint: Option<Box<Checkpoint>> }`
   (`base == end + 1`, quorum `fence` admits `(end, chain)`, optional handover
-  `checkpoint` has `cp.db == db && cp.through <= end`)
+  `checkpoint` has `cp.db.same_database(db) && cp.through <= end`)
 
 **Why `Predecessor::Root` is kept alongside `Predecessor::Checkpoint`.** A
 `Predecessor::Checkpoint(cp)` requires a `Checkpoint` of the database's own
 `db` at `cp.through == base - 1`. Three `RootBasis` cold heads have no such
-checkpoint when woken: (1) a `Fork { parent, cap }` child has `parent.db != db`,
+checkpoint when woken: (1) a `Fork { parent, cap }` child's `parent` is another database,
 `cap <= parent.through`, and chain `fork_chain(parent, cap)` with no segment or
 checkpoint of `db` yet; (2) a `Reroot { prev, leaves }` advances
 `through = prev.through + leaves.len()` cold-to-cold with no segment or
@@ -237,7 +243,8 @@ Checkpoint {
 
 Returns `Result<FetchedRoot, CheckpointError>`:
 
-1. **Header & bounds:** `genesis.well_formed()`, `genesis.db == db` (`WrongDb`),
+1. **Header & bounds:** `genesis.well_formed()`, `genesis.db == db` (`WrongDb`;
+   full `DbRef`, pool included),
    `genesis.masking_base <= last_masking <= through` (`Malformed`).
 2. **Cryptographic evidence (`verify_evidence`):**
    - `Committed`: `through >= genesis.base` (`Malformed`), `batch_seal` verifies
@@ -287,7 +294,9 @@ Transitions:
   `last_masking = 0`.
 - **`adopt(db, root, through, chain, basis, last_masking, after)`:** Create-only
   `Head::Cold` at `after + 1` (for fork children or pool-move successors) after
-  checking `Head::check_basis` including `Checkpoint::verify`.
+  checking `Head::check_basis` including `Checkpoint::verify`. The basis
+  checkpoint must name the same database (`cp.db.same_database(db)`), so a
+  pool-move successor adopts the old pool's checkpoint.
 - **`seal(db, expected, next)`:**
   - `Next::Hot { writer, checkpoint: Option<Checkpoint> }`: fences & recovers
     the current hot segment (if any), prepares a new segment (fresh `K_S` +
@@ -340,10 +349,10 @@ backing off exponentially on unchanged fenced heads up to `fresh_deadline`.
 - **Anchor:** `Anchor::Segment` (walk from `Head::Hot` to the record's segment)
   or `Anchor::Root` (newest verified `Checkpoint` / root reachable from the
   head).
-- **Own records (`segment.db == db`):** Chain steps (`Step::Leaf` and
+- **Own records (`segment.db.same_database(db)`, any pool):** Chain steps (`Step::Leaf` and
   `Step::Genesis`) extend from `position` through `seal` to the anchor's
   `(through, chain)`.
-- **Inherited records (`segment.db != db`):** Descend strictly across fork
+- **Inherited records (another cell or database id):** Descend strictly across fork
   boundaries (`RootBasis::Fork { parent, cap }`), bounded by `D_FORK = 8`,
   verifying `parent` via `Checkpoint::verify(verifier, roots)` and proving the
   record directly against `parent` with `position <= cap`.

@@ -1301,3 +1301,83 @@ fn a_record_forty_handovers_back_verifies_against_the_newest_checkpoint() {
         Err(ProofError::Chain)
     );
 }
+
+/// A pool move: the database ends in pool `pool` and is adopted into
+/// `pool-b` with the old pool's checkpoint as its basis. Records written in
+/// the old pool stay the database's own (same cell and id; the pool is
+/// placement), anchored by the moved head, its next segment, and a later
+/// checkpoint taken in the new pool.
+#[test]
+fn proofs_anchor_across_a_database_moved_to_another_pool() {
+    let (s1, s2) = failover();
+    let cp = s2.sealed_checkpoint(5, b"root", 0);
+    let mut roots = DbRoots::new();
+    roots.insert(b"root", db(), 5, cp.chain, RootBasis::Checkpoint(Box::new(cp.clone())));
+    let moved = DbRef {
+        pool: PoolId::new("pool-b").unwrap(),
+        ..db()
+    };
+
+    // A record of S1, crossing into S2, up to the moved checkpoint.
+    let mut proof = s1.proof(2, 3, vec![], Anchor::Root);
+    proof
+        .steps
+        .push(Step::Genesis(Box::new(s2.genesis.clone())));
+    proof.steps.extend(s2.rest(3));
+
+    // (1) The adopted cold head in the new pool.
+    let adopted = Head::Cold {
+        root: Bytes::from_static(b"root"),
+        through: Lsn(5),
+        chain: cp.chain,
+        basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+        last_masking: Lsn(0),
+    };
+    assert!(proof.verify_with(&moved, &adopted, ids(), &roots, Lsn(0)).is_ok());
+
+    // (2) Woken in the new pool from `Predecessor::Checkpoint(cp)`.
+    let mut s3 = Seg::new(3, 6, Predecessor::Checkpoint(Box::new(cp.clone())));
+    s3.genesis.db = moved.clone();
+    s3.records = vec![rec(b"f"), rec(b"g")];
+    assert!(s3.genesis.well_formed());
+    assert!(
+        proof
+            .verify_with(&moved, &Head::hot(s3.genesis.clone()), ids(), &roots, Lsn(0))
+            .is_ok()
+    );
+
+    // (3) Parked again in the new pool: the S1 record crosses S2 and S3.
+    let cp3 = s3.sealed_checkpoint(7, b"root3", 0);
+    roots.insert(
+        b"root3",
+        moved.clone(),
+        7,
+        cp3.chain,
+        RootBasis::Checkpoint(Box::new(cp3.clone())),
+    );
+    let parked = Head::Cold {
+        root: Bytes::from_static(b"root3"),
+        through: Lsn(7),
+        chain: cp3.chain,
+        basis: RootBasis::Checkpoint(Box::new(cp3)),
+        last_masking: Lsn(0),
+    };
+    let mut across = proof.clone();
+    across
+        .steps
+        .push(Step::Genesis(Box::new(s3.genesis.clone())));
+    across.steps.extend(s3.rest(5));
+    assert!(across.verify_with(&moved, &parked, ids(), &roots, Lsn(0)).is_ok());
+
+    // Another cell, or another database id, is still refused.
+    let other_cell = DbRef {
+        cell: CellId::new("cell-b").unwrap(),
+        ..moved.clone()
+    };
+    assert!(proof.verify_with(&other_cell, &adopted, ids(), &roots, Lsn(0)).is_err());
+    let other_db = DbRef {
+        db: DbId(8),
+        ..moved
+    };
+    assert!(proof.verify_with(&other_db, &adopted, ids(), &roots, Lsn(0)).is_err());
+}

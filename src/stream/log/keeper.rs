@@ -447,7 +447,7 @@ pub fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn IdentityVerifi
     match &genesis.predecessor {
         Predecessor::Empty => true,
         Predecessor::Checkpoint(cp) => {
-            cp.db == genesis.db
+            cp.db.same_database(&genesis.db)
                 && cp.through == genesis.predecessor_end()
                 && cp.last_masking == genesis.masking_base
                 && cp.verify_evidence(verifier).is_ok()
@@ -468,7 +468,7 @@ pub fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn IdentityVerifi
                     .admits_for(*id, Lsn(base.0 - 1), members, *end, chain, false, verifier)
                     .is_ok()
                 && checkpoint.as_ref().is_none_or(|cp| {
-                    cp.db == genesis.db
+                    cp.db.same_database(&genesis.db)
                         && cp.through <= *end
                         && cp.verify_evidence(verifier).is_ok()
                 })

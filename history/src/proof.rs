@@ -4,10 +4,12 @@
 //! - **Anchor:** the newest [`Checkpoint`] reachable from the head (for
 //!   [`Anchor::Root`]), or a segment reachable along the head's predecessor
 //!   walk (for [`Anchor::Segment`]).
-//! - **Own records (`segment.db == db`):** the chain steps extend from
-//!   `position` through `seal` to the anchor's `(through, chain)` (crossing
-//!   segments of `db` via [`Step::Genesis`]).
-//! - **Inherited records (`segment.db != db`, Ruling 1):** a fork child starts
+//! - **Own records (`segment.db.same_database(db)`: same cell and database
+//!   id; the pool is placement, so a moved database's records stay its
+//!   own):** the chain steps extend from `position` through `seal` to the
+//!   anchor's `(through, chain)` (crossing segments of `db` via
+//!   [`Step::Genesis`]).
+//! - **Inherited records (another database id, Ruling 1):** a fork child starts
 //!   a fresh chain seeded by `fork_chain(parent, cap)`. The cap is only a read
 //!   filter, so inherited records are proved directly through the parent
 //!   checkpoint with `position <= cap`, descending only across fork boundaries
@@ -216,7 +218,7 @@ fn walk_segments<'a>(
         if genesis.id() != *id || genesis.base != *base {
             return Err(ProofError::Unreachable);
         }
-        if genesis.db != *db {
+        if !genesis.db.same_database(db) {
             return Err(ProofError::Genesis);
         }
         fenced(fence, genesis, *e, chain, verifier)?;
@@ -244,7 +246,7 @@ fn descend_forks(
 ) -> Result<RootAnchor, ProofError> {
     let mut current = start;
     let mut forks = 0usize;
-    while current.db != *target_db {
+    while !current.db.same_database(target_db) {
         match current.basis {
             RootBasis::Fork { parent, cap } => {
                 if position > cap {
@@ -284,7 +286,7 @@ fn descend_forks(
                 // Consume geneses from `walk` starting at `cp.genesis().id()`
                 // until we reach a `Predecessor::Root` or `Predecessor::Checkpoint`.
                 let first = walk.get(*walk_pos).ok_or(ProofError::Unreachable)?;
-                if first.db != current.db || first.id() != cp.genesis().id() {
+                if !first.db.same_database(&current.db) || first.id() != cp.genesis().id() {
                     return Err(ProofError::Unreachable);
                 }
                 *walk_pos += 1;
@@ -302,7 +304,7 @@ fn descend_forks(
                             let next_gen = walk.get(*walk_pos).ok_or(ProofError::Unreachable)?;
                             if next_gen.id() != *id
                                 || next_gen.base != *base
-                                || next_gen.db != current.db
+                                || !next_gen.db.same_database(&current.db)
                             {
                                 return Err(ProofError::Unreachable);
                             }
@@ -394,7 +396,7 @@ impl InclusionProof {
 
         let target = match root_anchor {
             None => {
-                if self.segment.db != *db {
+                if !self.segment.db.same_database(db) {
                     return Err(ProofError::Genesis);
                 }
                 if walk_pos != self.walk.len() {
@@ -403,7 +405,7 @@ impl InclusionProof {
                 None
             }
             Some(anchor) => {
-                let anchor = if self.segment.db != anchor.db {
+                let anchor = if !self.segment.db.same_database(&anchor.db) {
                     descend_forks(
                         anchor,
                         &self.segment.db,
@@ -464,7 +466,7 @@ impl InclusionProof {
                     if target.is_none() || !sealed {
                         return Err(ProofError::Chain);
                     }
-                    if !genesis.well_formed() || genesis.db != self.segment.db {
+                    if !genesis.well_formed() || !genesis.db.same_database(&self.segment.db) {
                         return Err(ProofError::Genesis);
                     }
                     let continues = match &genesis.predecessor {
@@ -488,7 +490,7 @@ impl InclusionProof {
                             }
                         }
                         Predecessor::Checkpoint(cp) => {
-                            if cp.db == self.segment.db && cp.through == at && cp.chain == chain {
+                            if cp.db.same_database(&self.segment.db) && cp.through == at && cp.chain == chain {
                                 cp.verify(verifier, roots)
                                     .map_err(|e| map_checkpoint_err(e, false))?;
                                 true
@@ -625,7 +627,7 @@ impl InclusionProof {
             }
             Head::End { root: None, .. } => return Err(ProofError::NoAnchor),
         };
-        if top.db != *db {
+        if !top.db.same_database(db) {
             return Err(ProofError::Genesis);
         }
         // For Hot heads, walk `self.walk` along `Predecessor::Segment` links of `db`
@@ -641,7 +643,7 @@ impl InclusionProof {
                 let Predecessor::Segment { id, .. } = &cursor.predecessor else {
                     break;
                 };
-                if next.db != *db || next.id() != *id {
+                if !next.db.same_database(db) || next.id() != *id {
                     break;
                 }
                 walk_count += 1;
@@ -659,7 +661,7 @@ impl InclusionProof {
             }
             Anchor::Root => match &current.predecessor {
                 Predecessor::Checkpoint(cp) => {
-                    if cp.db != *db {
+                    if !cp.db.same_database(db) {
                         return Err(ProofError::Basis);
                     }
                     let anchor = verify_checkpoint_anchor(cp, verifier, roots, false)?;
@@ -669,7 +671,7 @@ impl InclusionProof {
                     checkpoint: Some(cp),
                     ..
                 } => {
-                    if cp.db != *db {
+                    if !cp.db.same_database(db) {
                         return Err(ProofError::Basis);
                     }
                     let anchor = verify_checkpoint_anchor(cp, verifier, roots, false)?;

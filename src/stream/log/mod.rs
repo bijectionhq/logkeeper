@@ -744,7 +744,7 @@ impl Log {
                 },
                 Head::Hot { .. },
             ) => {
-                if cp.db != *db {
+                if !cp.db.same_database(db) {
                     return Err(LogError::InvalidBasis);
                 }
                 cp.verify(self.verifier(), roots.as_ref())?;
@@ -777,7 +777,7 @@ impl Log {
             }
             if let Some(cp) = durable {
                 if !*lost
-                    || cp.db != *db
+                    || !cp.db.same_database(db)
                     || !root.as_deref().is_some_and(|r| cp.names(r))
                 {
                     return Err(LogError::InvalidBasis);

@@ -71,6 +71,17 @@ pub struct DbRef {
     pub db: DbId,
 }
 
+impl DbRef {
+    /// Whether `self` and `other` name the same database: the same cell and
+    /// database id. The pool is placement, not identity (database ids are
+    /// unique per cell and never reused, and the head register's location
+    /// fixes the pool), so a checkpoint taken in one pool is a valid basis
+    /// for the same database adopted into another (a pool move).
+    pub fn same_database(&self, other: &DbRef) -> bool {
+        self.cell == other.cell && self.db == other.db
+    }
+}
+
 /// A keeper's id (the UUID of its certificate).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -362,7 +373,8 @@ pub enum CheckpointError {
     /// The header is not well formed, or `last_masking` is outside
     /// `[masking_base, through]`, or `through < base` for a committed one.
     Malformed,
-    /// `genesis.db != db`.
+    /// `genesis.db != self.db` (the checkpoint's evidence is about another
+    /// segment scope, pool included).
     WrongDb,
     /// The batch seal does not verify under `genesis.segment_key`
     /// with [`SignKind::Batch`].
@@ -840,7 +852,7 @@ impl SegmentGenesis {
         let continues = match &self.predecessor {
             Predecessor::Empty => self.base == Lsn(1),
             Predecessor::Checkpoint(cp) => {
-                cp.db == self.db && cp.through.0.checked_add(1) == Some(self.base.0)
+                cp.db.same_database(&self.db) && cp.through.0.checked_add(1) == Some(self.base.0)
             }
             Predecessor::Root { through, .. } => through.0.checked_add(1) == Some(self.base.0),
             Predecessor::Segment {
@@ -853,7 +865,7 @@ impl SegmentGenesis {
             } => {
                 checkpoint
                     .as_ref()
-                    .is_none_or(|c| c.db == self.db && c.through <= *end)
+                    .is_none_or(|c| c.db.same_database(&self.db) && c.through <= *end)
                     && end.0.checked_add(1) == Some(self.base.0)
                     && base.0 >= 1
                     && base.0 - 1 <= end.0
@@ -1362,7 +1374,7 @@ impl RootBasis {
                 }
             }
             RootBasis::Checkpoint(cp) => {
-                if cp.db != *db
+                if !cp.db.same_database(db)
                     || cp.through != through
                     || cp.chain != *chain
                     || cp.last_masking != last_masking
@@ -1387,7 +1399,7 @@ impl RootBasis {
                 check_checkpoint(parent, verifier, fetch, true)
             }
             RootBasis::Reroot { prev, leaves } => {
-                if prev.db != *db || leaves.is_empty() {
+                if !prev.db.same_database(db) || leaves.is_empty() {
                     return Err(LogError::InvalidBasis);
                 }
                 let folded = u64::try_from(leaves.len()).ok();
@@ -1423,7 +1435,7 @@ impl RootBasis {
                         check_checkpoint(parent, verifier, fetch, true)
                     }
                     DurablePoint::Checkpoint(cp) => {
-                        if cp.db != *db
+                        if !cp.db.same_database(db)
                             || cp.through != through
                             || cp.chain != *chain
                             || cp.last_masking != last_masking
@@ -1882,7 +1894,7 @@ pub struct Versioned<T> {
 pub enum Next {
     /// A new segment with `base = E + 1`. `checkpoint` (from `Hot` only,
     /// Ruling 3) is the handover [`Checkpoint`] verified by `Checkpoint::verify`
-    /// with `checkpoint.db == db` and `checkpoint.through <= E`.
+    /// with `checkpoint.db.same_database(db)` and `checkpoint.through <= E`.
     Hot {
         writer: KeyDigest,
         checkpoint: Option<Checkpoint>,
