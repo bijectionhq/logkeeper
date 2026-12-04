@@ -124,7 +124,9 @@ def make_plan(repo: Path, since: str, head: str, layout: str | None) -> dict:
                 unparsed.append({"source": source_id, "reason": reason, "text": left})
         for command in commands:
             if layout == "rtdb" and command.argv[0] == "cargo" and command.cwd == ".":
-                command = replace(command, cwd="rust")
+                manifest = command.argv.index("--manifest-path") + 1 if "--manifest-path" in command.argv else None
+                if manifest is None or not command.argv[manifest].startswith("rust/"):
+                    command = replace(command, cwd="rust")
             if layout == "logkeeper" and command.argv[0] == "cargo" and command.cwd == ".":
                 if "logkeeper-fuzz" in command.argv:
                     command = replace(command, cwd="fuzz")

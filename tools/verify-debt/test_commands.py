@@ -206,6 +206,20 @@ class CommandTests(unittest.TestCase):
             ("terraform", "-chdir=aws/terraform/rtdb-cluster", "test"),
         ])
 
+    def test_jvm_binding_checks_keep_the_native_library_as_a_required_argument(self):
+        steps, rest = normalize(
+            "run the JVM binding tests that load `xtdb.rust-test`, `xtdb.rust.corpus` and "
+            "`xtdb.rust.property-corpus` once Gradle is allowed", layout="rtdb",
+        )
+        self.assertEqual(rest, "")
+        build, gradle = steps
+        self.assertEqual(build.argv[-4:], ("--manifest-path", "rust/Cargo.toml", "-p", "rtdb-ffi"))
+        self.assertEqual(gradle.argv, (
+            "sh", "./gradlew", "-Dxtdb.native.library=${RTDB_NATIVE_LIBRARY:?}",
+            ":bindings:xtdb-rust-bindings:test", ":bindings:xtdb-rust-bindings:integration-test", "--continue",
+        ))
+        self.assertEqual((build.phase, gradle.phase), ("check", "integration tests"))
+
     def test_notes_preserve_constraints_and_unhandled_argv(self):
         wording = "Bisect: 7b43db44ab does not compile on its own; a final-pass bisect skips it."
         steps, rest = normalize(wording, layout="rtdb")

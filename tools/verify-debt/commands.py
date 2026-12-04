@@ -41,6 +41,8 @@ class Command:
             return "check"
         if argv[0] in {"lake", "lean", "tlc", "java", "verus"}:
             return "proofs"
+        if argv[:2] == ("sh", "./gradlew"):
+            return "integration tests"
         if "--static" not in argv and (
             self.cwd.startswith("verification/") or "verification/" in joined
         ) and "check_bindings.py" not in joined:
@@ -60,7 +62,10 @@ VALUES = set("""
 """.split())
 ALIASES = {"-F": "--features", "-j": "--jobs", "-p": "--package", "-i": "--invert"}
 WORD = re.compile(r"[\w./:@+,=%-]+", re.ASCII)
-REQUIRED_ARG = re.compile(r"\$\{(LOGKEEPER_SOURCE|LEAN_BIN|PROOF_OUTPUT):\?\}(/[\w-]+)?")
+REQUIRED_ARG = re.compile(
+    r"\$\{(?:LOGKEEPER_SOURCE|LEAN_BIN|PROOF_OUTPUT):\?\}(?:/[\w-]+)?|"
+    r"-Dxtdb\.native\.library=\$\{RTDB_NATIVE_LIBRARY:\?\}"
+)
 ENV_NAME = r"(?:RUST_MIN_STACK|RUST_BACKTRACE|RUST_LOG|BIJECTION_LOCAL_EXECUTION|VERUS_Z3_PATH|PYTHONDONTWRITEBYTECODE)"
 PACKAGE = re.compile(r"\b(?:logkeeper(?:-[\w-]+)?|rtdb-[\w-]+|keyhome)\b", re.ASCII)
 CARGO = r"cargo\s+(?:\+[\w.-]+\s+)?(?:check|clippy|test|build|doc|fuzz|metadata|deny|tree|update|run)\b"
@@ -174,7 +179,8 @@ def command(text: str, cwd: str) -> Command | None:
                 return None
         argv = ("python3", *args)
     elif executable in {"sh", "bash"}:
-        script = args[1] if args[:1] == ["-n"] and len(args) > 1 else args[0] if args else ""
+        script_args = args[1:] if args[:1] == ["-n"] else args
+        script = script_args[0] if script_args else ""
         if not safe_directory(script) or not (
             script.endswith(".sh") or script in {".githooks/pre-push", "./gradlew"}
         ):
@@ -543,6 +549,12 @@ def expand_ledger(text: str, layout: str) -> str:
             f"`cargo test --locked -p {m[3]} --lib {m[4]}`",
             *(f"`cargo test --locked -p {m[5]} --test scenarios {name}`" for name in (m[6], m[7])),
         ]), text)
+        text = text.replace(
+            "run the JVM binding tests that load `xtdb.rust-test`, `xtdb.rust.corpus` and `xtdb.rust.property-corpus` once Gradle is allowed",
+            '`cargo +1.94.1 build --manifest-path rust/Cargo.toml --locked -p rtdb-ffi`; '
+            '`sh ./gradlew "-Dxtdb.native.library=${RTDB_NATIVE_LIBRARY:?}" '
+            ':bindings:xtdb-rust-bindings:test :bindings:xtdb-rust-bindings:integration-test --continue`',
+        )
         text = PROOF_LOOP.sub(lambda m: "; ".join(
             f'{m[3]}verification/lean/{proof}.py --lean "${{LEAN_BIN:?}}" --output "${{PROOF_OUTPUT:?}}/{proof}"'
             for proof in m[2].split()
@@ -567,10 +579,14 @@ def expand_ledger(text: str, layout: str) -> str:
             "`cargo check --locked -p rtdb-flight-sql --features dst --tests`; "
             "`cargo test --locked -p rtdb-flight-sql --features dst adapter`"
         ))
+        node_suites = "; ".join([
+            *(f"`cargo test --locked -p rtdb-node --features testing --test {target}`"
+              for target in ("native", "series", "search", "ordered", "session")),
+            "`cargo test --locked -p rtdb-pgwire --test protocol`",
+        ])
         text = text.replace("the node suites `native`, `series`, `search`, `ordered` and `session` and the pgwire `protocol` suite",
-                            "; ".join(f"`cargo test --locked -p rtdb-node --features testing --test {target}`"
-                                      for target in ("native", "series", "search", "ordered", "session")) +
-                            "; `cargo test --locked -p rtdb-pgwire --test protocol`")
+                            node_suites)
+        text = re.sub(r"^node suites on placed Multi \(eg-s5/sqlwrite\):", f"{node_suites}; node suites on placed Multi (eg-s5/sqlwrite):", text)
         text = re.sub(
             rf"`(cargo test [^`]+)` \(({FILTER_LIST})\)",
             lambda m: test_filters(m[1], INLINE.findall(m[2]), keep_original=True), text,
@@ -703,6 +719,7 @@ CONTEXT = {
         r"the what-if of `tools/crate-graph/modgraph\.py`|for any test that still `put`s a sealed family|"
         r"`bind_source` and `unbind_source` are defined ahead of service|the race test `two_issuers_racing_on_one_leaf|"
         r"badab51ca1 deleted the impl|the decode refusal over the bumped floor",
+        r"node suites on placed Multi \(eg-s5/sqlwrite\):|proof P\d+\b",
     ),
 }
 
@@ -731,6 +748,10 @@ def note_kind(text: str, remaining: str, layout: str, section: str, has_commands
             return "Ignored tests and prerequisites"
         if re.fullmatch(r"see VERIFY-DEBT sources-\d+|none; PROOF-TASKS text only", remaining):
             return "Ledger and proof references"
+        if re.search(r"^cargo check/test filters: none .*See P26 in `PROOF-TASKS\.md`", remaining, re.IGNORECASE):
+            return "Ledger and proof references"
+        if re.match(r"^S2 \(`skipped-txs/`\)|^`66a664fca3` seal_terminal proto: no serving side yet", remaining):
+            return "Historical result or limitation"
     if has_commands and any(re.match(pattern, remaining, re.IGNORECASE) for pattern in CONTEXT.get(layout, ())):
         return "Check context"
     return None
