@@ -28,7 +28,7 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   `MAX_SEGMENT_RECORDS` (`2^30`), `PAYLOAD_TAG`, `kek_path`, `segment_key_path`,
   `payload_aad`, `seal_record_payload`, `seal_record_payload_with_nonce`,
   `open_record_payload`, `ciphertext_leaf`, `sealed_masking`, `roll_due`.
-- `next/log/keys.rs` — closed `SignKind::{Batch, Checkpoint, Fenced, Attestation}`,
+- `next/log/keys.rs` — closed `SignKind::{Batch, Checkpoint, Fenced, Attestation, Witness}`,
   `Signer::sign(kind, bytes)`, `signed_bytes`, `verify_signature`.
 - `next/log/identity.rs` — `IdentitySigner::sign(kind, bytes)`,
   `IdentityVerifier`, `IdentitySignature`, `TestIdentities`.
@@ -36,11 +36,13 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   `SegmentRef`, `Checkpoint`, `CheckpointEvidence::{Committed, Sealed}`,
   `CheckpointError`, `Checkpoint::verify` / `verify_evidence`, `fork_chain`,
   `DurablePoint`, 5-variant `RootBasis`, `Predecessor`, `Head`, `HeadRecord`,
-  `Next`, `Appended`, `Page`, `Query`, `Answer`, `Fresh`, `Feed`, `LogApi`,
+  `Next`, `Appended`, `TimeWitness`, `SignedWitness` (`SignKind::Witness`
+  over `cell ‖ keeper ‖ zone ‖ at_us ‖ nonce`), `Witnessed` (+ `check`),
+  `Page`, `Query`, `Answer`, `Fresh`, `Feed`, `LogApi` (incl. `witness`),
   `drop_admitted`, `check_drop`, `admit_drop`, `feed_via`.
 - `next/log/reference.rs` — `MemoryLog` & `MemoryLogWorld` (in-memory reference
   implementation with per-segment keys, `D_seg` / `max_segment_records` rolling,
-  and guarded `drop_segment`).
+  guarded `drop_segment`, and `witness` signed by the three test keepers).
 - `conformance/log.rs` — `check_log` conformance suite run against both
   `MemoryLog` and real `Log`.
 - `conformance/log_history.rs` — deterministic history export & linearizability
@@ -88,17 +90,23 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   `prepare`, AES-256-GCM sealing in `append`, `D_seg` + `max_segment_records`
   enforcement, `read` decryption via `SegmentKeys`, `query` & `fresh` (single
   reader rule with exponential backoff on unchanged fenced head), `seal`,
-  `reseal`, `checkpoint`, `drop_segment` (deletes `K_S` before keeper drop).
+  `reseal`, `checkpoint`, `drop_segment` (deletes `K_S` before keeper drop),
+  `witness` (one `Witness` round to every keeper in the `KeeperSet` the hints
+  fill; keeps verified answers naming the listed keeper and zone; needs
+  `QUORUM` distinct zones; no write, no segment).
 - `stream/log/keeper.rs` — ciphertext-only `Segments` state machine (zero keys,
   zero key-home access), `BatchSeal` verification (`SignKind::Batch`),
   `SignedFenced` signing (`SignKind::Fenced`), `Checkpoint::verify_evidence` on
-  genesis predecessors.
+  genesis predecessors, and `Witness` (answered before any segment lookup or
+  expiry, no event; `SignedWitness` under the keeper identity, only to a
+  caller of the keeper's own cell, set by `with_cell` /
+  `StoreSettings::cell`, else `NotInScope`).
 - `stream/log/rules.rs` — pure decision functions for keeper laws K1–K7, writer
   rules, and query combination (K8 deleted).
-- `stream/log/store.rs` — durable WAL (`MAGIC = b"LKSEGW15"`, CRC-32 framed,
+- `stream/log/store.rs` — durable WAL (`MAGIC = b"LKSEGW16"`, CRC-32 framed,
   crash-safe truncation of torn tail frames).
 - `stream/log/wire.rs` — canonical `SegRequest`, `SegReply`, `Event` encoding
-  (`wire::VERSION = 0xF1`).
+  (`wire::VERSION = 0xF0`; request `11` = `Witness`, reply `0x88` = `Witnessed`).
 - `stream/log/hints.rs` — `KeeperHint` (`v5`), `Advertiser`, `S3Hints`,
   `keeper_set`.
 - `stream/log/node.rs` — `NodeConfig`, `KeyHomeConfig` (`keys/<domain>/seg/`),
@@ -165,6 +173,6 @@ the field is kept, since plaintext records share the type):
 | --- | --- | --- |
 | `SegmentGenesis.format` | `LOG_FORMAT = 14` | 13 (masking bit outside the sealed bytes) |
 | Payload AAD tag | `"logkeeper/payload/v2\0"` | `v1` (`nonce ‖ ct ‖ tag`) |
-| Segment wire / WAL event version | `wire::VERSION = 0xF1` (exact match) | `0xFF` (masking u8 before each record); `0xF2..=0xFE` earlier |
-| Keeper WAL magic | `LKSEGW15` | `LKSEGW14` and older |
+| Segment wire / WAL event version | `wire::VERSION = 0xF0` (exact match; adds `Witness`) | `0xF1` (no `Witness`); `0xFF` (masking u8 before each record); `0xF2..=0xFE` earlier |
+| Keeper WAL magic | `LKSEGW16` | `LKSEGW15` and older |
 | `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `v12` (masking u8 apart from the record) |

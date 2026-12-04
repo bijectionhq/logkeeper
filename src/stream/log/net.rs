@@ -134,6 +134,7 @@ mod tests {
             settings.capacity = 64;
             settings.identity = Some(Arc::new(identities().issue(m.keeper)));
             settings.verifier = Some(identities());
+            settings.cell = CellId::new("cell");
             let store = SegmentStore::open(&dir.join(format!("{}", m.keeper.0)), settings).unwrap();
             stores.insert(m.keeper, Arc::new(store));
         }
@@ -239,5 +240,33 @@ mod tests {
         assert_eq!(page.records[1].1.bytes.as_ref(), b"m");
         assert!(page.records[1].1.masking);
         assert_eq!(page.chain, appended.chain);
+    }
+
+    /// `witness` over the segment wire: signed, encoded, decoded and
+    /// verified, and no keeper file grows.
+    #[tokio::test]
+    async fn a_witness_crosses_the_wire_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = |k: u128| {
+            std::fs::metadata(dir.path().join(format!("{k}")).join("segments.wal"))
+                .unwrap()
+                .len()
+        };
+        let log = log(
+            open(dir.path()),
+            Arc::new(MemoryRegisters::new()),
+            Arc::new(MemorySegmentKeys::new()),
+        );
+        let before: Vec<u64> = (1..=3).map(wal).collect();
+        let scope = Scope {
+            cell: CellId::new("cell").unwrap(),
+            pool: PoolId::new("pool").unwrap(),
+        };
+        let witnessed = log.witness(&scope, [3; 32]).await.unwrap();
+        assert_eq!(witnessed.answers.len(), 3);
+        assert!(0 < witnessed.time.lo && witnessed.time.lo <= witnessed.time.hi);
+        assert!(witnessed.check(&scope.cell, &[3; 32], identities().as_ref()).is_ok());
+        assert!(witnessed.check(&scope.cell, &[4; 32], identities().as_ref()).is_err());
+        assert_eq!((1..=3).map(wal).collect::<Vec<_>>(), before);
     }
 }

@@ -36,7 +36,7 @@ pub use crate::segment_keys::{
     roll_due, seal_record_payload, seal_record_payload_with_nonce, sealed_masking,
     segment_key_path,
 };
-pub use super::{BoxFuture, CellId, KeyDigest, Lsn, NodeId, PoolId, Record};
+pub use super::{BoxFuture, CellId, KeyDigest, Lsn, NodeId, PoolId, Record, Scope};
 
 mod keys;
 mod reference;
@@ -2017,6 +2017,129 @@ impl TimeWitness {
     }
 }
 
+/// One keeper's clock reading, signed under its CA-bound identity
+/// (`SignKind::Witness`) for one cell and one caller nonce. It reads no
+/// segment state and writes nothing.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SignedWitness {
+    pub keeper: KeeperId,
+    /// The zone this keeper's certificate names, as the keeper states it.
+    pub zone: String,
+    /// The keeper's wall clock when it answered, µs since the Unix epoch.
+    pub at_us: i64,
+    pub signature: identity::IdentitySignature,
+}
+
+impl SignedWitness {
+    /// `cell (u16 length ‖ bytes) ‖ keeper u128 ‖ zone (u16 length ‖ bytes)
+    /// ‖ at_us i64 ‖ nonce 32`.
+    pub fn message(
+        cell: &CellId,
+        keeper: KeeperId,
+        zone: &str,
+        at_us: i64,
+        nonce: &[u8; 32],
+    ) -> Vec<u8> {
+        fn put(out: &mut Vec<u8>, text: &str) {
+            out.extend_from_slice(&u16::try_from(text.len()).unwrap_or(u16::MAX).to_be_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+        let mut out = Vec::with_capacity(2 + cell.as_str().len() + 16 + 2 + zone.len() + 8 + 32);
+        put(&mut out, cell.as_str());
+        out.extend_from_slice(&keeper.0.to_be_bytes());
+        put(&mut out, zone);
+        out.extend_from_slice(&at_us.to_be_bytes());
+        out.extend_from_slice(nonce);
+        out
+    }
+
+    pub fn sign(
+        signer: &dyn IdentitySigner,
+        cell: &CellId,
+        zone: &str,
+        at_us: i64,
+        nonce: &[u8; 32],
+    ) -> std::io::Result<Self> {
+        let keeper = signer.keeper();
+        let message = Self::message(cell, keeper, zone, at_us, nonce);
+        Ok(Self {
+            keeper,
+            zone: zone.to_owned(),
+            at_us,
+            signature: signer.sign(SignKind::Witness, &message)?,
+        })
+    }
+
+    /// Whether this is `keeper`'s signature over `(cell, keeper, zone, at_us,
+    /// nonce)`, by an identity valid at `at_us`.
+    pub fn verifies(&self, cell: &CellId, nonce: &[u8; 32], verifier: &dyn IdentityVerifier) -> bool {
+        let message = Self::message(cell, self.keeper, &self.zone, self.at_us, nonce);
+        let at_ms = u64::try_from(self.at_us.max(0) / 1000).unwrap_or(0);
+        verifier.verify_identity(
+            self.keeper,
+            at_ms,
+            SignKind::Witness,
+            &message,
+            &self.signature,
+        )
+    }
+}
+
+/// What [`LogApi::witness`] returns: keeper-witnessed time (`lo = min`,
+/// `hi = max` over the answers) and the signed answers behind it.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Witnessed {
+    pub time: TimeWitness,
+    pub answers: Vec<SignedWitness>,
+}
+
+impl Witnessed {
+    /// The time of `answers`.
+    pub fn of(answers: Vec<SignedWitness>) -> Self {
+        Self {
+            time: TimeWitness::of(answers.iter().map(|a| (a.keeper, a.at_us)).collect()),
+            answers,
+        }
+    }
+
+    /// The number of distinct zones among `answers`.
+    pub fn zones(answers: &[SignedWitness]) -> usize {
+        answers
+            .iter()
+            .map(|a| a.zone.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
+    /// A verifier's check: every answer is a distinct keeper's verified
+    /// signature for `(cell, nonce)`, the answers span at least [`QUORUM`]
+    /// distinct zones, and `time` is theirs. Returns the time.
+    pub fn check(
+        &self,
+        cell: &CellId,
+        nonce: &[u8; 32],
+        verifier: &dyn IdentityVerifier,
+    ) -> LogResult<TimeWitness> {
+        let keepers: std::collections::HashSet<KeeperId> =
+            self.answers.iter().map(|a| a.keeper).collect();
+        if keepers.len() != self.answers.len()
+            || !self.answers.iter().all(|a| a.verifies(cell, nonce, verifier))
+        {
+            return Err(LogError::Corrupted);
+        }
+        if Self::zones(&self.answers) < QUORUM {
+            return Err(LogError::Unavailable);
+        }
+        let time = TimeWitness::of(self.answers.iter().map(|a| (a.keeper, a.at_us)).collect());
+        if time != self.time {
+            return Err(LogError::Corrupted);
+        }
+        Ok(time)
+    }
+}
+
 /// A committed append: its last position, the ciphertext chain digest at `end`,
 /// and the keeper-witnessed time.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -2194,6 +2317,18 @@ pub trait LogApi: Send + Sync {
         segment: &'a SegmentRef,
         coverage: &'a Checkpoint,
     ) -> BoxFuture<'a, LogResult<()>>;
+
+    /// Keeper-witnessed wall time for `scope.cell`, with no write and no
+    /// segment: one round to the cell's keepers, each answering its clock
+    /// signed over `(cell, keeper, zone, at_us, nonce)` (`SignKind::Witness`).
+    /// Needs verified answers from [`QUORUM`] distinct zones, else
+    /// `Unavailable`; a scope of another cell than the caller's is
+    /// `NotInScope`. Any pool of the cell may ask (`control` included).
+    fn witness<'a>(
+        &'a self,
+        scope: &'a Scope,
+        nonce: [u8; 32],
+    ) -> BoxFuture<'a, LogResult<Witnessed>>;
 
     fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, LogResult<Feed>> {
         Box::pin(feed_via(self, db, from, max))

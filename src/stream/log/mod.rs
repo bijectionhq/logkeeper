@@ -7,7 +7,8 @@
 //! - [`port`]: how a [`Log`] reaches a keeper; [`memory`] provides in-process
 //!   keepers with scripted faults.
 //! - [`Log`]: one node's handle: `head`, `create`, `adopt`, `seal`, `append`,
-//!   `query`, `read`, `fence`, `trim`, `checkpoint`, `drop_segment`, plus
+//!   `query`, `read`, `fence`, `trim`, `checkpoint`, `drop_segment`,
+//!   `witness` (keeper-signed time, no segment, no write), plus
 //!   [`Log::fresh`] (one reader rule, §0.3) and [`Log::reseal`] (writer
 //!   self-seal / `D_seg` roll).
 //!
@@ -58,9 +59,9 @@ use logkeeper_contract::next::log::{
     Appended, BatchSeal, CellId, Checkpoint, D_SEG, DbRef, Digest32, DurablePoint, EMPTY_CHAIN,
     Feed, FenceCertificate, Head, HeadRecord, HeadVersion, IdentityVerifier, KeeperId, Key32,
     KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn, MAX_SEGMENT_RECORDS, Member, Next,
-    NoRoots, Page, PoolId, Predecessor, QUORUM, Query, Record, RootBasis, RootFetch,
-    SegmentGenesis, SegmentId, SegmentKeyError, SegmentKeys, SegmentRef, Signer, TimeWitness,
-    Versioned, admit_drop, chain_base, chain_step, feed_via, fork_chain, open_record_payload,
+    NoRoots, Page, PoolId, Predecessor, QUORUM, Query, Record, RootBasis, RootFetch, Scope,
+    SegmentGenesis, SegmentId, SegmentKeyError, SegmentKeys, SegmentRef, SignedWitness, Signer,
+    TimeWitness, Versioned, Witnessed, admit_drop, chain_base, chain_step, feed_via, fork_chain, open_record_payload,
     roll_due, root_digest, seal_record_payload,
 };
 pub use logkeeper_contract::next::log::Fresh;
@@ -2143,6 +2144,46 @@ impl Log {
         }
         Ok(())
     }
+
+    /// Keeper-witnessed wall time for `scope.cell`, with no write and no
+    /// segment: one round to every keeper the directory lists. An answer
+    /// counts only if it verifies for `(scope.cell, nonce)` under the
+    /// keeper's identity and names the keeper and zone listed. Needs answers
+    /// from [`QUORUM`] distinct zones; `lo`/`hi` are their min/max.
+    pub async fn witness(&self, scope: &Scope, nonce: [u8; 32]) -> LogResult<Witnessed> {
+        let members = self.inner.keepers.lock().members.clone();
+        let replies = futures::future::join_all(members.iter().map(|member| async move {
+            let request = SegRequest::Witness {
+                cell: scope.cell.clone(),
+                nonce,
+            };
+            (member, self.call(member.keeper, request).await)
+        }))
+        .await;
+        let mut answers: Vec<SignedWitness> = Vec::new();
+        let mut refused = false;
+        for (member, reply) in replies {
+            match reply {
+                Ok(SegReply::Witnessed(answer))
+                    if answer.keeper == member.keeper
+                        && answer.zone == member.zone
+                        && !answers.iter().any(|a| a.keeper == answer.keeper)
+                        && answer.verifies(&scope.cell, &nonce, self.verifier()) =>
+                {
+                    answers.push(answer);
+                }
+                Ok(SegReply::Refused(SegRefusal::NotInScope)) => refused = true,
+                _ => {}
+            }
+        }
+        if Witnessed::zones(&answers) >= QUORUM {
+            Ok(Witnessed::of(answers))
+        } else if refused {
+            Err(LogError::NotInScope)
+        } else {
+            Err(LogError::Unavailable)
+        }
+    }
 }
 
 async fn lane(
@@ -2366,5 +2407,13 @@ impl LogApi for Log {
         coverage: &'a Checkpoint,
     ) -> BoxFuture<'a, LogResult<()>> {
         Box::pin(Log::drop_segment(self, segment, coverage))
+    }
+
+    fn witness<'a>(
+        &'a self,
+        scope: &'a Scope,
+        nonce: [u8; 32],
+    ) -> BoxFuture<'a, LogResult<Witnessed>> {
+        Box::pin(Log::witness(self, scope, nonce))
     }
 }

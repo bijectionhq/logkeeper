@@ -24,6 +24,11 @@
 //!   `through`, advancing the lowest retained position `base`; `Drop` drops a
 //!   fenced segment to a tombstone (the dropper deletes `K_S` first after
 //!   verifying a covering `Checkpoint`).
+//! - **Witness**: reads no segment and writes nothing. A caller of this
+//!   keeper's own cell, naming that cell, gets the keeper's wall clock signed
+//!   over `(cell, keeper, zone, at_us, nonce)` ([`SignedWitness`],
+//!   `SignKind::Witness`); any other caller, or a keeper that knows no cell
+//!   or has no identity, refuses (`NotInScope`, `NotFound`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -31,7 +36,7 @@ use std::sync::Arc;
 use logkeeper_contract::next::log::{
     BatchSeal, CellId, Digest32, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId,
     KeyDigest, LOG_FORMAT, Lsn, PoolId, Predecessor, Record, SegmentGenesis, SegmentId, SignKind,
-    SignedFenced, chain_base, chain_step, verify_signature,
+    SignedFenced, SignedWitness, chain_base, chain_step, verify_signature,
 };
 
 use super::rules;
@@ -108,12 +113,20 @@ pub enum SegRequest {
     Drop {
         segment: SegmentId,
     },
+    /// This keeper's signed wall clock for `cell` and the caller's `nonce`.
+    /// Touches no segment.
+    Witness {
+        cell: CellId,
+        nonce: [u8; 32],
+    },
 }
 
 impl SegRequest {
-    /// The segment a request names (its genesis's id for `Genesis`).
-    pub fn segment(&self) -> SegmentId {
-        match self {
+    /// The segment a request names (its genesis's id for `Genesis`); `None`
+    /// for `Witness`, which names none.
+    pub fn segment(&self) -> Option<SegmentId> {
+        Some(match self {
+            SegRequest::Witness { .. } => return None,
             SegRequest::Genesis { genesis } => genesis.id(),
             SegRequest::Append { segment, .. }
             | SegRequest::Beacon { segment, .. }
@@ -124,7 +137,7 @@ impl SegRequest {
             | SegRequest::Describe { segment }
             | SegRequest::Trim { segment, .. }
             | SegRequest::Drop { segment } => *segment,
-        }
+        })
     }
 }
 
@@ -178,6 +191,8 @@ pub enum SegReply {
     Described {
         genesis: SegmentGenesis,
     },
+    /// This keeper's signed clock reading (`SignKind::Witness`).
+    Witnessed(SignedWitness),
     Refused(SegRefusal),
 }
 
@@ -386,6 +401,8 @@ enum Slot {
 pub struct Segments {
     keeper: KeeperId,
     zone: String,
+    /// The cell this keeper's certificate names: the only cell it witnesses for.
+    cell: Option<CellId>,
     quiet_ms: u64,
     capacity: usize,
     expiry_ms: u64,
@@ -498,6 +515,7 @@ impl Segments {
         Self {
             keeper,
             zone: zone.into(),
+            cell: None,
             quiet_ms,
             capacity,
             expiry_ms: DEFAULT_EXPIRY_MS.max(quiet_ms.saturating_mul(MIN_EXPIRY_QUIETS)),
@@ -516,6 +534,27 @@ impl Segments {
     pub fn with_identity(mut self, identity: Arc<dyn IdentitySigner>) -> Self {
         self.identity = Some(identity);
         self
+    }
+
+    /// The cell this keeper's certificate names (`Witness` answers only it).
+    pub fn with_cell(mut self, cell: CellId) -> Self {
+        self.cell = Some(cell);
+        self
+    }
+
+    /// `Witness`: no segment state, no event. Refuses a caller or a named
+    /// cell other than this keeper's own.
+    fn witness(&self, caller: &Caller, cell: &CellId, nonce: &[u8; 32], wall_us: i64) -> SegReply {
+        if caller.cell != *cell || self.cell.as_ref() != Some(cell) {
+            return SegReply::Refused(SegRefusal::NotInScope);
+        }
+        let Some(identity) = self.identity.as_deref() else {
+            return SegReply::Refused(SegRefusal::NotFound);
+        };
+        match SignedWitness::sign(identity, cell, &self.zone, wall_us, nonce) {
+            Ok(signed) => SegReply::Witnessed(signed),
+            Err(_) => SegReply::Refused(SegRefusal::NotFound),
+        }
     }
 
     fn fenced(
@@ -715,6 +754,10 @@ impl Segments {
         wall_us: i64,
         request: SegRequest,
     ) -> (SegReply, Vec<Event>) {
+        if let SegRequest::Witness { cell, nonce } = &request {
+            // Touches no segment state: not even expiry runs.
+            return (self.witness(caller, cell, nonce, wall_us), Vec::new());
+        }
         let expired = self.expire(now_ms);
         let (reply, mut events) = self.decide(caller, now_ms, wall_us, request);
         if !expired.is_empty() {
@@ -731,10 +774,16 @@ impl Segments {
         request: SegRequest,
     ) -> (SegReply, Vec<Event>) {
         let refused = |refusal| (SegReply::Refused(refusal), Vec::new());
-        if let SegRequest::Genesis { genesis } = request {
-            return self.genesis(caller, now_ms, genesis);
+        match request {
+            SegRequest::Genesis { genesis } => return self.genesis(caller, now_ms, genesis),
+            SegRequest::Witness { cell, nonce } => {
+                return (self.witness(caller, &cell, &nonce, wall_us), Vec::new());
+            }
+            _ => {}
         }
-        let id = request.segment();
+        let Some(id) = request.segment() else {
+            return refused(SegRefusal::Malformed);
+        };
         let live = match self.slots.get_mut(&id) {
             None => return refused(SegRefusal::NotFound),
             Some(Slot::Tombstone {
@@ -771,7 +820,9 @@ impl Segments {
             return refused(SegRefusal::NotInScope);
         }
         match request {
-            SegRequest::Genesis { .. } => unreachable!("handled above"),
+            SegRequest::Genesis { .. } | SegRequest::Witness { .. } => {
+                unreachable!("handled in decide")
+            }
             SegRequest::Append {
                 at, records, seal, ..
             } => {
@@ -1306,5 +1357,52 @@ mod tests {
         assert!(matches!(k1.step(&other, 2_000, SegRequest::Drop { segment: g1.id() }).0, SegReply::Fenced(_)));
         // Late append refuses Expired
         assert_eq!(k1.step(&w, 2_000, req).0, SegReply::Refused(SegRefusal::Expired));
+    }
+
+    #[test]
+    fn a_witness_is_signed_for_the_keepers_own_cell_only_and_touches_nothing() {
+        let ids = Arc::new(TestIdentities::new());
+        let c1 = CellId::new("c1").unwrap();
+        let witness = |cell: &CellId, nonce: u8| SegRequest::Witness {
+            cell: cell.clone(),
+            nonce: [nonce; 32],
+        };
+        // A keeper that knows no cell, or has no identity, answers nothing.
+        let mut bare = Segments::new(KeeperId(1), "a", 1_000, 16).with_identity(Arc::new(ids.issue(KeeperId(1))));
+        assert_eq!(
+            bare.step_witnessed(&caller(1, "p1"), 0, 5, witness(&c1, 1)).0,
+            SegReply::Refused(SegRefusal::NotInScope)
+        );
+        let mut anonymous = Segments::new(KeeperId(1), "a", 1_000, 16).with_cell(c1.clone());
+        assert_eq!(
+            anonymous.step_witnessed(&caller(1, "p1"), 0, 5, witness(&c1, 1)).0,
+            SegReply::Refused(SegRefusal::NotFound)
+        );
+
+        let mut k = Segments::new(KeeperId(1), "a", 1_000, 16)
+            .with_identity(Arc::new(ids.issue(KeeperId(1))))
+            .with_cell(c1.clone());
+        let (reply, events) = k.step_witnessed(&caller(1, "control"), 0, 1_234_567, witness(&c1, 1));
+        assert!(events.is_empty());
+        let SegReply::Witnessed(answer) = reply else {
+            panic!("expected a witness, got {reply:?}");
+        };
+        assert_eq!((answer.keeper, answer.zone.as_str(), answer.at_us), (KeeperId(1), "a", 1_234_567));
+        assert!(answer.verifies(&c1, &[1; 32], ids.as_ref()));
+        assert!(!answer.verifies(&c1, &[2; 32], ids.as_ref()));
+        assert!(k.list().is_empty());
+
+        // A caller of another cell, or naming another cell, is refused.
+        let c2 = CellId::new("c2").unwrap();
+        let foreign = Caller {
+            cell: c2.clone(),
+            ..caller(1, "p1")
+        };
+        for (who, cell) in [(&foreign, &c2), (&foreign, &c1), (&caller(1, "p1"), &c2)] {
+            assert_eq!(
+                k.step_witnessed(who, 0, 5, witness(cell, 1)),
+                (SegReply::Refused(SegRefusal::NotInScope), Vec::new())
+            );
+        }
     }
 }

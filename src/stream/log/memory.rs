@@ -45,6 +45,42 @@ struct Inner {
     expiry_ms: u64,
     /// The keepers' test identities (stand-ins for CA-bound keys).
     identities: Arc<TestIdentities>,
+    /// The cell the keepers' certificates name (`Witness` answers only it).
+    cell: Option<CellId>,
+}
+
+impl Inner {
+    /// A fresh state machine for `keeper`, as configured.
+    fn segments(&self, keeper: KeeperId) -> Result<Segments, String> {
+        let segments = Segments::new(
+            keeper,
+            zone_of(&self.members, keeper),
+            self.quiet_ms,
+            usize::MAX,
+        )
+        .with_expiry(self.expiry_ms)?
+        .with_identity(identity(&self.identities, keeper))
+        .with_verifier(self.identities.clone());
+        Ok(match &self.cell {
+            Some(cell) => segments.with_cell(cell.clone()),
+            None => segments,
+        })
+    }
+
+    /// `self` with every keeper's state machine rebuilt (before any use).
+    fn rebuilt(mut self) -> Result<Self, String> {
+        let fresh = self
+            .keepers
+            .keys()
+            .map(|keeper| Ok((*keeper, self.segments(*keeper)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        for (keeper, segments) in fresh {
+            if let Some(k) = self.keepers.get_mut(&keeper) {
+                k.get_mut().segments = segments;
+            }
+        }
+        Ok(self)
+    }
 }
 
 /// An in-process keeper's identity, as its fence-reply signer.
@@ -89,26 +125,23 @@ impl MemoryKeepers {
             quiet_ms,
             expiry_ms: super::keeper::DEFAULT_EXPIRY_MS,
             identities,
+            cell: None,
         }))
     }
 
     /// The same keepers with keeper expiry `expiry_ms` (call before use).
     pub fn with_expiry(self, expiry_ms: u64) -> Result<Self, String> {
         let mut inner = Arc::try_unwrap(self.0).map_err(|_| "keepers already shared".to_owned())?;
-        for (keeper, cell) in &mut inner.keepers {
-            let k = cell.get_mut();
-            k.segments = Segments::new(
-                *keeper,
-                zone_of(&inner.members, *keeper),
-                inner.quiet_ms,
-                usize::MAX,
-            )
-            .with_expiry(expiry_ms)?
-            .with_identity(identity(&inner.identities, *keeper))
-            .with_verifier(inner.identities.clone());
-        }
         inner.expiry_ms = expiry_ms;
-        Ok(Self(Arc::new(inner)))
+        Ok(Self(Arc::new(inner.rebuilt()?)))
+    }
+
+    /// The same keepers with certificates naming `cell`: they answer
+    /// `Witness` for it alone (call before use).
+    pub fn in_cell(self, cell: CellId) -> Result<Self, String> {
+        let mut inner = Arc::try_unwrap(self.0).map_err(|_| "keepers already shared".to_owned())?;
+        inner.cell = Some(cell);
+        Ok(Self(Arc::new(inner.rebuilt()?)))
     }
 
     /// The verifier of these keepers' identities.
@@ -156,16 +189,7 @@ impl MemoryKeepers {
         let now = self.now_ms();
         if let Some(cell) = self.0.keepers.get(&keeper) {
             let mut k = cell.lock();
-            let mut segments = Segments::new(
-                keeper,
-                zone_of(&self.0.members, keeper),
-                self.0.quiet_ms,
-                usize::MAX,
-            )
-            .with_expiry(self.0.expiry_ms)
-            .expect("checked by with_expiry")
-            .with_identity(identity(&self.0.identities, keeper))
-            .with_verifier(self.0.identities.clone());
+            let mut segments = self.0.segments(keeper).expect("checked by with_expiry");
             for event in k.wal.clone() {
                 segments.replay(event, now);
             }

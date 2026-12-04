@@ -4,9 +4,9 @@
 //! leaves. On open the file is replayed; a torn last frame (a crash mid-write)
 //! is truncated, any other damage refuses to open.
 //!
-//! File: the magic [`MAGIC`] (`LKSEGW15`), then frames
+//! File: the magic [`MAGIC`] (`LKSEGW16`), then frames
 //! `u32 length ‖ u32 crc32(body) ‖ body`, body = `wire::encode_event`. A file
-//! with any older magic (`LKSEGW14` or earlier) refuses to open (hard cutover).
+//! with any older magic (`LKSEGW15` or earlier) refuses to open (hard cutover).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use logkeeper_contract::next::log::KeeperId;
+use logkeeper_contract::next::log::{CellId, KeeperId};
 use parking_lot::Mutex;
 
 use super::identity::{IdentitySigner, IdentityVerifier};
@@ -25,9 +25,10 @@ use crate::stream::durability;
 /// Largest frame body accepted on replay.
 const MAX_FRAME: u32 = 256 << 20;
 
-/// The segment WAL format magic (bumped when a record's masking bit moved
-/// into its sealed bytes' leading byte). Older magics are refused.
-pub const MAGIC: &[u8; 8] = b"LKSEGW15";
+/// The segment WAL format magic, bumped with every `wire::VERSION` (its
+/// events start with that byte; `LKSEGW16` goes with `0xF0`). Older magics
+/// are refused.
+pub const MAGIC: &[u8; 8] = b"LKSEGW16";
 
 /// A wall clock in µs since the Unix epoch.
 pub type WallClock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -45,6 +46,9 @@ pub struct StoreSettings {
     /// Checks genesis predecessors (fence certificates and checkpoints) against
     /// the cell CA.
     pub verifier: Option<Arc<dyn IdentityVerifier>>,
+    /// The cell the keeper's certificate names: the only cell it answers
+    /// `Witness` for (none: it answers no `Witness`).
+    pub cell: Option<CellId>,
 }
 
 impl StoreSettings {
@@ -57,6 +61,7 @@ impl StoreSettings {
             expiry_ms: super::keeper::DEFAULT_EXPIRY_MS,
             identity: None,
             verifier: None,
+            cell: None,
         }
     }
 }
@@ -71,6 +76,7 @@ impl std::fmt::Debug for StoreSettings {
             .field("expiry_ms", &self.expiry_ms)
             .field("identity", &self.identity.as_ref().map(|i| i.keeper()))
             .field("verifier", &self.verifier.is_some())
+            .field("cell", &self.cell)
             .finish()
     }
 }
@@ -122,6 +128,9 @@ impl SegmentStore {
         }
         if let Some(verifier) = &settings.verifier {
             segments = segments.with_verifier(Arc::clone(verifier));
+        }
+        if let Some(cell) = &settings.cell {
+            segments = segments.with_cell(cell.clone());
         }
         if bytes.is_empty() {
             file.write_all(MAGIC)?;

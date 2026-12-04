@@ -13,8 +13,9 @@ use bytes::Bytes;
 use crate::next::log::{
     BatchSeal, Checkpoint, CheckpointEvidence, DbRef, Digest32, EMPTY_CHAIN, Feed, FetchedRoot,
     Fresh, Head, HeadVersion, LogApi, LogError, LogResult, LossEvidence, Lsn, Next, Predecessor,
-    Record, RootBasis, RootFetch, SegmentRef, SignKind, Signature, Signer, Versioned, chain_base,
-    chain_fold_leaves, fork_chain, leaf_digest, root_digest, verify_signature,
+    QUORUM, Record, RootBasis, RootFetch, Scope, SegmentRef, SignKind, Signature, Signer,
+    Versioned, Witnessed, chain_base, chain_fold_leaves, fork_chain, leaf_digest, root_digest,
+    verify_signature,
 };
 
 /// A source of handles for one world.
@@ -50,6 +51,7 @@ pub async fn run<H: LogHarness>(harness: &H) {
     handover_checkpoints_verify_before_fencing(harness).await;
     drop_segment_requires_verified_covering_checkpoint(harness).await;
     a_feed_walks_down_to_the_history(harness).await;
+    a_witness_is_write_free_signed_and_nonce_bound(harness).await;
 }
 
 fn record(bytes: &'static [u8]) -> Record {
@@ -1488,6 +1490,84 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
     assert_eq!(
         reader.feed(&db, Lsn(2), 16).await,
         Ok(Feed::History { through: Lsn(3) })
+    );
+}
+
+/// `witness`: keeper-witnessed time with no database, no segment and no
+/// write; every answer is a keeper's signature over `(cell, keeper, zone,
+/// at_us, nonce)`, a quorum of zones is needed, a replay under another
+/// nonce or cell fails, and a scope of another cell is refused.
+pub async fn a_witness_is_write_free_signed_and_nonce_bound<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(300);
+    let scope = Scope {
+        cell: db.cell.clone(),
+        pool: db.pool.clone(),
+    };
+    let nonce = [0x5a; 32];
+    let verifier = harness.verifier();
+    let witnessed = log.witness(&scope, nonce).await.unwrap();
+    let time = &witnessed.time;
+    assert!(0 < time.lo && time.lo <= time.hi);
+    assert_eq!(time.acks.len(), witnessed.answers.len());
+    assert!(Witnessed::zones(&witnessed.answers) >= QUORUM);
+    assert_eq!(
+        witnessed.check(&scope.cell, &nonce, verifier.as_ref()),
+        Ok(time.clone())
+    );
+    // Nothing was written: the database still has no head.
+    assert_eq!(log.head(&db).await, Ok(None));
+
+    // A replay under another nonce, or for another cell, does not verify.
+    let other = crate::next::CellId::new("another-cell").unwrap();
+    assert!(witnessed.answers.iter().all(|a| {
+        a.verifies(&scope.cell, &nonce, verifier.as_ref())
+            && !a.verifies(&scope.cell, &[0xa5; 32], verifier.as_ref())
+            && !a.verifies(&other, &nonce, verifier.as_ref())
+    }));
+    assert_eq!(
+        witnessed.check(&scope.cell, &[0xa5; 32], verifier.as_ref()),
+        Err(LogError::Corrupted)
+    );
+    // A stated time that is not the answers' is refused.
+    let mut moved = witnessed.clone();
+    moved.time.hi += 1;
+    assert_eq!(
+        moved.check(&scope.cell, &nonce, verifier.as_ref()),
+        Err(LogError::Corrupted)
+    );
+    // An answer's clock is bound by its signature.
+    let mut forged = witnessed.clone();
+    forged.answers[0].at_us += 1;
+    let forged = Witnessed::of(forged.answers);
+    assert_eq!(
+        forged.check(&scope.cell, &nonce, verifier.as_ref()),
+        Err(LogError::Corrupted)
+    );
+    // One zone is not a quorum.
+    let one = Witnessed::of(witnessed.answers[..1].to_vec());
+    assert_eq!(
+        one.check(&scope.cell, &nonce, verifier.as_ref()),
+        Err(LogError::Unavailable)
+    );
+    // A duplicated keeper is refused.
+    let mut twice = witnessed.answers.clone();
+    twice.push(twice[0].clone());
+    assert_eq!(
+        Witnessed::of(twice).check(&scope.cell, &nonce, verifier.as_ref()),
+        Err(LogError::Corrupted)
+    );
+
+    // Any pool of the cell may ask; another cell is refused.
+    let elsewhere = harness.outsider().witness(&scope, nonce).await.unwrap();
+    assert!(elsewhere.check(&scope.cell, &nonce, verifier.as_ref()).is_ok());
+    let foreign = Scope {
+        cell: other,
+        pool: scope.pool.clone(),
+    };
+    assert_eq!(
+        log.witness(&foreign, nonce).await,
+        Err(LogError::NotInScope)
     );
 }
 

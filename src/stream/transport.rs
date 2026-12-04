@@ -1126,6 +1126,7 @@ impl Config {
                 expiry_ms: self.segment_expiry_secs.saturating_mul(1000),
                 identity: Some(Arc::clone(&reloading) as Arc<dyn crate::stream::log::identity::IdentitySigner>),
                 verifier: Some(Arc::clone(&reloading) as Arc<dyn crate::stream::log::identity::IdentityVerifier>),
+                cell: Some(cell.clone()),
             },
         )?);
 

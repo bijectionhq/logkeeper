@@ -11,7 +11,7 @@ use logkeeper_contract::conformance::log::{LogHarness, run};
 use logkeeper_contract::next::log::{
     Answer, CellId, Checkpoint, DbId, DbRef, DurablePoint, Feed, FenceCertificate, FetchedRoot,
     Head, HeadVersion, KeeperId, LogError, LogResult, LossEvidence, Lsn, Next, NodeId, PoolId,
-    Predecessor, Record, RootBasis, RootFetch, SegmentRef, SignedFenced, Versioned,
+    Predecessor, Record, RootBasis, RootFetch, Scope, SegmentRef, SignedFenced, Versioned,
     fork_chain, root_digest,
 };
 use logkeeper_contract::segment_keys::MemorySegmentKeys;
@@ -71,7 +71,9 @@ fn key(n: u8) -> [u8; 32] {
 
 impl World {
     fn new(quiet: Duration) -> Self {
-        let keepers = MemoryKeepers::new(6, 3, u64::try_from(quiet.as_millis()).unwrap());
+        let keepers = MemoryKeepers::new(6, 3, u64::try_from(quiet.as_millis()).unwrap())
+            .in_cell(cell())
+            .unwrap();
         let mut config = LogConfig::new(quiet);
         config.call_timeout = Duration::from_millis(200);
         config.retries = 1;
@@ -89,6 +91,8 @@ impl World {
         let mut world = Self::new(quiet);
         world.keepers = MemoryKeepers::new(6, 3, u64::try_from(quiet.as_millis()).unwrap())
             .with_expiry(u64::try_from(expiry.as_millis()).unwrap())
+            .unwrap()
+            .in_cell(cell())
             .unwrap();
         world
     }
@@ -2561,4 +2565,85 @@ async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
     writer.drop_segment(&s1, &cp).await.unwrap();
     assert!(world.segment_keys.is_deleted(s1.id));
     assert_eq!(writer.read(&s1, Lsn(1), 10).await, Err(LogError::Punctured));
+}
+
+/// `witness`: keeper-signed time with no database, no segment and no
+/// write. It spans every answering keeper's clock, needs a quorum of
+/// distinct zones, and keepers refuse a caller of another cell.
+#[tokio::test(start_paused = true)]
+async fn a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothing() {
+    let world = World::new(Q);
+    let log = world.log(1);
+    let verifier = world.keepers.identities();
+    let scope = Scope {
+        cell: cell(),
+        pool: pool(),
+    };
+    let nonce = [7; 32];
+    let witnessed = log.witness(&scope, nonce).await.unwrap();
+    assert_eq!(witnessed.answers.len(), world.keepers.members().len());
+    assert!(witnessed.time.lo <= witnessed.time.hi);
+    assert_eq!(
+        witnessed.check(&cell(), &nonce, verifier.as_ref()),
+        Ok(witnessed.time.clone())
+    );
+    assert_eq!(
+        witnessed.check(&cell(), &[8; 32], verifier.as_ref()),
+        Err(LogError::Corrupted)
+    );
+
+    // `lo`/`hi` are the min/max of the keepers' own clocks.
+    world.keepers.skew(KeeperId(1), 3_600_000_000);
+    let skewed = log.witness(&scope, nonce).await.unwrap();
+    assert!(skewed.time.hi - skewed.time.lo >= 3_600_000_000);
+    assert_eq!(
+        skewed.time.hi,
+        skewed.answers.iter().map(|a| a.at_us).max().unwrap()
+    );
+
+    // Nothing was written anywhere.
+    for member in world.keepers.members() {
+        assert!(world.keepers.wal(member.keeper).is_empty());
+    }
+    assert!(world.keepers.all().is_empty());
+
+    // Zones z0 = {1, 4}, z1 = {2, 5}, z2 = {3, 6}: two zones answer, one does not.
+    world.keepers.stop(KeeperId(1));
+    world.keepers.stop(KeeperId(4));
+    let two = log.witness(&scope, nonce).await.unwrap();
+    assert_eq!(two.answers.len(), 4);
+    world.keepers.stop(KeeperId(2));
+    world.keepers.stop(KeeperId(5));
+    assert_eq!(
+        log.witness(&scope, nonce).await,
+        Err(LogError::Unavailable)
+    );
+    for k in [1, 2, 4, 5] {
+        world.keepers.restart(KeeperId(k));
+    }
+    assert!(log.witness(&scope, nonce).await.is_ok());
+
+    // A node of another cell is refused by the keepers, whichever cell it names.
+    let other = CellId::new("other").unwrap();
+    let foreign = Log::new(
+        world.keepers.port(key(9), NodeId(9), other.clone(), pool()),
+        world.registers.clone(),
+        world.segment_keys.clone(),
+        KeeperSet::new(world.keepers.members()),
+        other.clone(),
+        pool(),
+        world.config.clone(),
+        world.keepers.identities(),
+    )
+    .unwrap();
+    let foreign_scope = Scope {
+        cell: other,
+        pool: pool(),
+    };
+    assert_eq!(
+        foreign.witness(&foreign_scope, nonce).await,
+        Err(LogError::NotInScope)
+    );
+    assert_eq!(foreign.witness(&scope, nonce).await, Err(LogError::NotInScope));
+    assert_eq!(log.witness(&foreign_scope, nonce).await, Err(LogError::NotInScope));
 }

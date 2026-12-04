@@ -93,7 +93,11 @@ The five rulings below govern the §0 API across Logkeeper and RTDB:
   - **Signatures:** a fence reply (`SignKind::Fenced`) counts only under a
     `keepers`-pool certificate naming that keeper; a node attestation
     (`SignKind::Attestation`) only under a certificate of the database's
-    `{cell, pool}` naming that node.
+    `{cell, pool}` naming that node; a witness answer (`SignKind::Witness`)
+    only under a `keepers`-pool certificate naming that keeper.
+  - **Witness:** a keeper answers `Witness { cell, nonce }` only to a caller
+    of its own cell naming its own cell (any pool, `control` included), else
+    `NotInScope`. It reads no segment and persists nothing.
 
 ---
 
@@ -292,6 +296,7 @@ pub enum RootBasis {
 | `checkpoint(segment, through, root, last_masking)` | writer | Returns `Checkpoint` (`CheckpointEvidence::Committed`) backed by the writer's `SignKind::Batch` `BatchSeal` at committed batch end `through`. |
 | `drop_segment(segment, coverage: &Checkpoint)` | successor writer / parker / drop timer | Verifies `coverage` (`through >= E(S)`), confirms fenced & non-active, deletes `K_S` first (fails closed on delete error), then asks keepers to drop bytes. |
 | `feed(db, from, max)` | in scope | Change feed (`Feed::Records` or `Feed::History { through }`). |
+| `witness(scope, nonce)` | any pool of `scope.cell` | Keeper-witnessed wall time with no write, no database and no segment: one round to every keeper the hints list. Each answer is a `SignedWitness { keeper, zone, at_us, signature }` over `cell ‖ keeper ‖ zone ‖ at_us ‖ nonce` (`SignKind::Witness`); one that does not verify, or names another keeper or zone than listed, is dropped. Returns `Witnessed { time: TimeWitness { lo = min, hi = max, acks }, answers }` once answers span `QUORUM` distinct zones, else `Unavailable`; `NotInScope` if the keepers refuse the caller's cell. A verifier replays the check with `Witnessed::check(cell, nonce, verifier)`: distinct keepers, every signature for its own `nonce` (a replay under another nonce or cell fails, `Corrupted`), `QUORUM` zones (`Unavailable`), `time` recomputed. |
 
 ---
 
@@ -307,6 +312,7 @@ pub enum RootBasis {
    - `SignKind::Checkpoint` → `"logkeeper/checkpoint/v1\0"` (segment writer key)
    - `SignKind::Fenced` → `"logkeeper/fenced/v1\0"` (keeper CA identity key)
    - `SignKind::Attestation` → `"logkeeper/attestation/v1\0"` (node CA identity key)
+   - `SignKind::Witness` → `"logkeeper/witness/v1\0"` (keeper CA identity key)
 
    Two keys exist: the ephemeral per-segment Ed25519 `segment_key`, and the
    node/keeper CA-bound mTLS identity key.
@@ -345,8 +351,8 @@ pub enum RootBasis {
 | `SegmentId` hash tag | `"logkeeper/segment/v17\0"` | `<= v16` |
 | `HeadRecord` tag | `"logkeeper/head/v13\0"` | `<= v12` |
 | `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `<= v12` |
-| Segment wire / WAL version | `wire::VERSION = 0xF1` (exact match) | every other value (`0xF2..=0xFF` were used before) |
-| Keeper WAL magic | `b"LKSEGW15"` | `LKSEGW14` and older |
+| Segment wire / WAL version | `wire::VERSION = 0xF0` (exact match; adds `Witness`/`Witnessed`) | every other value (`0xF1..=0xFF` were used before) |
+| Keeper WAL magic | `b"LKSEGW16"` | `LKSEGW15` and older |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
 | Conformance history export | `log_history::VERSION = 14` | `<= 13` |

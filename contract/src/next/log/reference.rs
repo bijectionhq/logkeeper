@@ -19,8 +19,8 @@ use super::{
     Appended, BatchSeal, BoxFuture, CellId, Checkpoint, DbRef, Digest32, EMPTY_CHAIN,
     FenceCertificate, Fresh, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError,
     LogResult, Lsn, Member, Next, NodeId, NoRoots, Page, PoolId, Predecessor, Query, Record,
-    RootBasis, RootFetch, SegmentGenesis, SegmentId, SegmentRef, SignedFenced, TimeWitness,
-    Versioned, admit_drop, root_digest,
+    RootBasis, RootFetch, Scope, SegmentGenesis, SegmentId, SegmentRef, SignedFenced,
+    SignedWitness, TimeWitness, Versioned, Witnessed, admit_drop, root_digest,
     identity::{TestIdentities, TestIdentity},
 };
 
@@ -960,6 +960,31 @@ impl LogApi for MemoryLog {
                 state.dropped = true;
             }
             Ok(())
+        })
+    }
+
+    fn witness<'a>(
+        &'a self,
+        scope: &'a Scope,
+        nonce: [u8; 32],
+    ) -> BoxFuture<'a, LogResult<Witnessed>> {
+        Box::pin(async move {
+            if scope.cell != self.cell {
+                return Err(LogError::NotInScope);
+            }
+            let world = self.lock();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+            let answers = members()
+                .iter()
+                .map(|m| {
+                    let signer = world.signers.get(&m.keeper).ok_or(LogError::Unavailable)?;
+                    SignedWitness::sign(signer, &scope.cell, &m.zone, now, &nonce)
+                        .map_err(|_| LogError::Unavailable)
+                })
+                .collect::<LogResult<Vec<_>>>()?;
+            Ok(Witnessed::of(answers))
         })
     }
 }

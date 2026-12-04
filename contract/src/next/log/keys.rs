@@ -6,7 +6,8 @@
 //! - the segment writer key ([`Signer`], Ed25519), for [`SignKind::Batch`] and
 //!   [`SignKind::Checkpoint`];
 //! - the node/keeper CA identity key ([`super::identity::IdentitySigner`]),
-//!   for [`SignKind::Fenced`] and [`SignKind::Attestation`].
+//!   for [`SignKind::Fenced`], [`SignKind::Attestation`] and
+//!   [`SignKind::Witness`].
 
 use ring::{
     rand::SystemRandom,
@@ -24,6 +25,8 @@ pub enum SignKind {
     Fenced,
     /// Node's CA-identity attestation.
     Attestation,
+    /// Keeper's CA-identity clock reading (`SignedWitness`).
+    Witness,
 }
 
 impl SignKind {
@@ -34,6 +37,7 @@ impl SignKind {
             Self::Checkpoint => b"logkeeper/checkpoint/v1\0",
             Self::Fenced => b"logkeeper/fenced/v1\0",
             Self::Attestation => b"logkeeper/attestation/v1\0",
+            Self::Witness => b"logkeeper/witness/v1\0",
         }
     }
 }
@@ -121,6 +125,7 @@ mod tests {
             SignKind::Checkpoint,
             SignKind::Fenced,
             SignKind::Attestation,
+            SignKind::Witness,
         ];
         for (i, &a) in kinds.iter().enumerate() {
             assert!(a.context().starts_with(b"logkeeper/"));

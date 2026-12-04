@@ -6,8 +6,8 @@
 
 use bytes::Bytes;
 use logkeeper_contract::next::log::{
-    BATCH_SEAL_BYTES, BatchSeal, IdentitySignature, KeeperId, Lsn, Record, SegmentGenesis,
-    SegmentId, SignedFenced,
+    BATCH_SEAL_BYTES, BatchSeal, CellId, IdentitySignature, KeeperId, Lsn, Record,
+    SegmentGenesis, SegmentId, SignedFenced, SignedWitness,
 };
 
 use super::keeper::{Event, SegRefusal, SegReply, SegRequest, SegState};
@@ -17,10 +17,11 @@ pub const MAX_RECORDS: u32 = 65_536;
 
 /// The first byte of every segment wire body and WAL event. Matched exactly:
 /// every other value is refused. Versions `0xF2..=0xFF` were used in turn up
-/// to IDEAL §0 (`0xFF`); the byte now counts down from `0xF1`, which carries
-/// a record as its sealed bytes alone (`masking u8 ‖ nonce ‖ ct ‖ tag`, the
-/// masking bit derived from the leading byte, not encoded apart).
-pub const VERSION: u8 = 0xF1;
+/// to IDEAL §0 (`0xFF`); the byte now counts down. `0xF1` carried a record as
+/// its sealed bytes alone (`masking u8 ‖ nonce ‖ ct ‖ tag`, the masking bit
+/// derived from the leading byte, not encoded apart); `0xF0` adds the
+/// segment-free `Witness` request and its `Witnessed` reply.
+pub const VERSION: u8 = 0xF0;
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
@@ -168,6 +169,14 @@ impl<'a> In<'a> {
     fn genesis(&mut self) -> Option<SegmentGenesis> {
         SegmentGenesis::decode(&self.blob()?)
     }
+    fn text(&mut self) -> Option<String> {
+        String::from_utf8(self.blob()?.to_vec()).ok()
+    }
+    fn signature(&mut self) -> Option<IdentitySignature> {
+        let (signature, rest) = IdentitySignature::take(self.0)?;
+        self.0 = rest;
+        Some(signature)
+    }
     fn records(&mut self) -> Option<Vec<Record>> {
         let count = self.u32()?;
         if count > MAX_RECORDS {
@@ -274,6 +283,11 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.u8(10);
             out.segment(*segment);
         }
+        SegRequest::Witness { cell, nonce } => {
+            out.u8(11);
+            out.blob(cell.as_str().as_bytes());
+            out.0.extend_from_slice(nonce);
+        }
     }
     out.0
 }
@@ -320,6 +334,10 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
         },
         10 => SegRequest::Drop {
             segment: input.segment()?,
+        },
+        11 => SegRequest::Witness {
+            cell: CellId::new(input.text()?)?,
+            nonce: input.digest()?,
         },
         _ => return None,
     };
@@ -429,6 +447,13 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
             out.u8(0x87);
             encode_refusal(&mut out, *refusal);
         }
+        SegReply::Witnessed(witness) => {
+            out.u8(0x88);
+            out.u128(witness.keeper.0);
+            out.blob(witness.zone.as_bytes());
+            out.u64(witness.at_us as u64);
+            witness.signature.put(&mut out.0);
+        }
     }
     out.0
 }
@@ -468,6 +493,12 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
             genesis: input.genesis()?,
         },
         0x87 => SegReply::Refused(decode_refusal(&mut input)?),
+        0x88 => SegReply::Witnessed(SignedWitness {
+            keeper: KeeperId(input.u128()?),
+            zone: input.text()?,
+            at_us: input.u64()? as i64,
+            signature: input.signature()?,
+        }),
         _ => return None,
     };
     input.done(reply)
@@ -720,5 +751,24 @@ mod tests {
 
         // FenceCertificate smoke check for import usage
         let _ = FenceCertificate { replies: vec![] };
+    }
+
+    #[test]
+    fn witness_requests_and_replies_round_trip() {
+        let request = SegRequest::Witness {
+            cell: CellId::new("c1").unwrap(),
+            nonce: [9; 32],
+        };
+        assert_eq!(decode_request(&encode_request(&request)), Some(request));
+        let ids = logkeeper_contract::next::log::identity::TestIdentities::new();
+        let reply = SegReply::Witnessed(
+            SignedWitness::sign(&ids.issue(KeeperId(4)), &CellId::new("c1").unwrap(), "z", -5, &[9; 32])
+                .unwrap(),
+        );
+        let bytes = encode_reply(&reply);
+        assert_eq!(decode_reply(&bytes), Some(reply));
+        let mut old = bytes.clone();
+        old[0] = 0xF1;
+        assert_eq!(decode_reply(&old), None);
     }
 }
