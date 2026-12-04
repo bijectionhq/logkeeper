@@ -28,8 +28,8 @@ code in phase 2; they remain in the git history.
 ## IDEAL §0 segment keeper, writer and contract laws (`log_rules`)
 
 Each law is a pure function that the shipped code decides through: in `law/src/segment.rs`
-for the keeper's step function (`Segments::step`, `keeper/src/core/mod.rs`) and the writer
-(`Log`, `src/log.rs`), in `law/src/acceptance.rs` for `Checkpoint::verify_evidence`,
+for the keeper's step function (`Segments::step`, `keeper/src/core/mod.rs`) and the client's writer host
+(`Log::writer_append`, `src/log/writer_host.rs`), in `law/src/acceptance.rs` for `Checkpoint::verify_evidence`,
 `FenceCertificate::admits_for`, `drop_admitted`, `roll_due` and the masking binding
 (`sealed_masking`, `Record::masking_matches_sealed`). Each carries a Verus spec, a law in
 `verification/verus/log_rules/laws.rs`, controls in `area.json` that mutate it and must fail at

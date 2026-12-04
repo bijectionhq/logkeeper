@@ -122,7 +122,7 @@ obligation: Verify, as shipped, `pub fn append_outcome(sent: bool, any_held: boo
   name) `append_outcome_definite_only_if_nothing_held(sent, any_held, any_fenced, any_expired)`: for every
   input, `append_outcome(..)` is not `Unknown` implies `!sent || !any_held`, and is `DefiniteUnreachable`
   implies `!sent`. Raise `min_verified_functions` by 2 (the function and the law), counted on the run.
-maps-to: logkeeper_law::append_outcome (law/src/segment.rs); its caller `logkeeper::Log::append` (src/log.rs)
+maps-to: logkeeper_law::append_outcome (law/src/segment.rs); its caller `Log::writer_append` (src/log/writer_host.rs)
 mutation-controls: append-unknown-as-definite: file law/src/segment.rs, find `    } else if any_held {\n
   AppendOutcome::Unknown\n    } else if any_fenced {` replace `    } else if any_fenced {` (ignores `any_held`),
   expect `{file: law/src/segment.rs, function: append_outcome, category: postcondition not satisfied}`;
