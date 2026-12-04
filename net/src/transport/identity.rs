@@ -24,7 +24,10 @@ use tokio_rustls::{
 };
 use x509_parser::parse_x509_certificate;
 
-use super::{CaIdentityVerifier, KeeperVerifier, provider};
+use super::{
+    provider,
+    verify::{CaIdentityVerifier, KeeperVerifier},
+};
 use crate::certificate::{CA_ENV, NodeIdentity, display_error, invalid, named};
 
 impl Clone for NodeIdentity {

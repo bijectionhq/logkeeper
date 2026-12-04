@@ -81,7 +81,7 @@ Private modules; the root (`lib.rs`) re-exports the vocabulary, so every item is
 
 ### `logkeeper` (`src/`)
 Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::KeeperPort`, ...).
-- `net/src/transport.rs` (`logkeeper-net`) and `server/src/serve.rs` (`Config::serve`) — mTLS 1.3 (`ALPN = logkeeper/kernel/2`), `NodeIdentity`,
+- `net/src/transport/` (`logkeeper-net`) and `server/src/serve.rs` (`Config::serve`) — mTLS 1.3 (`ALPN = logkeeper/kernel/2`), `NodeIdentity`,
   `ReloadingIdentity` (content-fingerprinted hot reload of `cert`/`key`/`ca` for
   both `TlsAcceptor` and `IdentitySigner`/`IdentityVerifier`), `CaIdentityVerifier`,
   `Config::serve`, `connect`, `Transport::renew`, Prometheus `/metrics`.
