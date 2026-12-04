@@ -64,9 +64,6 @@ tokio = { version = "1", features = ["test-util"] }
 unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(tokio_unstable)", "cfg(verus_keep_ghost)"] }
 
-# `stream-measure` (verification/measure/main.rs) drove the fixed-slot
-# legacy transport; it returns once restated over `Keepers` (IMPLEMENTATION
-# Status).
 [[example]]
 name = "delay-proxy"
 path = "verification/measure/delay_proxy.rs"

@@ -6,18 +6,9 @@
 
 ---
 
-## Status of `verification/measure/main.rs` (`stream-measure`)
+## IDEAL §0 Measurement Harness (`verification/measure/log_measure.rs`)
 
-The legacy `verification/measure/main.rs` (`stream-measure`) harness **cannot compile or run locally** against `main`:
-
-- It imports `logkeeper::stream::{transport::{Credentials, TcpTransport}, wire::KeeperId}` and client role SANs (`urn:logkeeper:client:writer`), which belonged to the pre-§0 fixed-slot keeper transport deleted during the IDEAL §0 hard cutover.
-- Its `[[example]]` entry is intentionally disabled in `Cargo.toml` (`# stream-measure (verification/measure/main.rs) drove the fixed-slot legacy transport; it returns once restated over Keepers`).
-
----
-
-## IDEAL §0 Local Measurement Harness (`verification/measure/log_measure.rs`)
-
-To measure the shipped IDEAL §0 stack locally, `verification/measure/log_measure.rs` (`cargo run --release --features key-home --example log-measure`) drives:
+`verification/measure/log_measure.rs` (`cargo run --release --features key-home --example log-measure`) drives:
 
 - **3 live mTLS keeper servers** (`transport::Config::serve`) on loopback (`127.0.0.1`), 3 distinct zones (`z1`, `z2`, `z3`), full mTLS `{cell, pool, node}` certificate verification, and production `SyncMode::Full` (`F_FULLFSYNC` on Apple platforms) to `segments.wal` on local NVMe.
 - **Real `keyhome::SegmentKeys`** over a dual-bucket unversioned `KeyHome` (both `FileKeyBucket` + `FileKms` on disk and `MemoryKeyBucket` + `MemoryKms` to isolate key-home I/O from keeper WAL I/O), with the pool KEK cached per node (**0 KMS calls per segment**).
