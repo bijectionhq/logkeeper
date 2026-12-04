@@ -81,7 +81,7 @@ Private modules; the root (`lib.rs`) re-exports the vocabulary, so every item is
 
 ### `logkeeper` (`src/`)
 Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::KeeperPort`, ...).
-- `net/src/transport.rs` (`logkeeper-net`) and `server/src/config.rs` (`Config::serve`) — mTLS 1.3 (`ALPN = logkeeper/kernel/2`), `NodeIdentity`,
+- `net/src/transport.rs` (`logkeeper-net`) and `server/src/serve.rs` (`Config::serve`) — mTLS 1.3 (`ALPN = logkeeper/kernel/2`), `NodeIdentity`,
   `ReloadingIdentity` (content-fingerprinted hot reload of `cert`/`key`/`ca` for
   both `TlsAcceptor` and `IdentitySigner`/`IdentityVerifier`), `CaIdentityVerifier`,
   `Config::serve`, `connect`, `Transport::renew`, Prometheus `/metrics`.
@@ -159,7 +159,8 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
 ### `logkeeper-server` (`server/src/`)
 - `main.rs` (binary `logkeeper`) — CLI entry point: `logkeeper keeper --config FILE` (only subcommand;
   `logkeeper retire` deleted).
-- `config.rs` — `Config`, `HintConfig`, `Config::serve` (store, identity reload, hint and metrics tasks, accept loop over `logkeeper_net::serve_connection`).
+- `config.rs` — `Config`, `HintConfig`, serde defaults and `Config::read`.
+- `serve.rs` — `Config::serve` (store, identity reload, hint and metrics tasks, accept loop over `logkeeper_net::serve_connection`).
 - `service.rs` — `KeeperService` (the store as `logkeeper_net::SegmentService`).
 - `hints.rs` — `Advertiser`, `S3Hints` (publishing), `publish_local`.
 - `metrics.rs` — the `/metrics` HTTP exporter and `render_metrics`.

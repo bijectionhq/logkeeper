@@ -642,8 +642,8 @@ Wave 4 split the keeper and the server out of the client:
   law, contract and proto only; `SyncMode` reads from JSON under its feature `serde`.
 - `logkeeper-server` (`server/`) is the binary, still named `logkeeper` (`[[bin]] name = "logkeeper"`), with
   the same CLI (`keeper --config FILE [--parent-stdin]`, `--build-revision`, `--verify-image-revision`) and
-  environment. Its library holds `config` (`Config`, `HintConfig`, `Config::serve`, `render_metrics`, all from
-  `src/stream/transport.rs`), `metrics` and `hints` (the publishing side, below). `net`'s `SegmentService` is
+  environment. Its library holds `config` (`Config`, `HintConfig`), `serve` (`Config::serve`), `metrics`
+  (including `render_metrics`), and `hints` (the publishing side, below). `net`'s `SegmentService` is
   implemented on `service::KeeperService(Arc<SegmentStore>)`: both the trait and the store are foreign to the
   server, so a newtype carries the impl, and the keeper does not link net. `tests/deploy_config.rs` moved with
   it. `deploy/` stays at the root: external Terraform sources `//deploy/terraform/logkeeper-cluster` by path.

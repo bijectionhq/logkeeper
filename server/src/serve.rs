@@ -1,0 +1,217 @@
+//! The keeper process's serving loop (SPEC r4 §2): its [`Config`], the
+//! segment store it opens, the identity reload, hint and metrics tasks, and
+//! the accept loop that hands each connection to
+//! `logkeeper_net::serve_connection` with the store as its
+//! [`SegmentService`] ([`KeeperService`]).
+//!
+//! TLS, certificates and connections are `logkeeper-net`'s; the state
+//! machine and its store are `logkeeper-keeper`'s.
+
+use std::{io, sync::Arc, time::Duration};
+
+use logkeeper_contract::{CellId, IdentitySigner, IdentityVerifier, KeeperId};
+use logkeeper_keeper::{SegmentStore, StoreSettings};
+use logkeeper_net::{NodeIdentity, ReloadingIdentity, SegmentService, serve_connection};
+use tokio::{net::TcpListener, task::JoinSet};
+use tokio_util::sync::CancellationToken;
+
+use crate::{config::Config, hints, metrics, service::KeeperService};
+
+/// Connections one keeper serves at once.
+const CONNECTIONS: usize = 4096;
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+impl Config {
+    /// Open the segment store (ciphertext only, zero keys) and serve the
+    /// segment wire on `listener` until `stop`, hot-reloading the identity
+    /// whenever its certificate, private key, or CA files change on disk.
+    pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
+        self.sync_mode.install();
+        let reloading = Arc::new(ReloadingIdentity::load(
+            self.certificate.clone(),
+            self.private_key.clone(),
+            self.ca.clone(),
+        )?);
+        let identity = reloading.current();
+        let (id, cell) = validate_identity(&self, &identity)?;
+        let _ = reloading.acceptor()?;
+        let keeper = logkeeper_contract::KeeperId(id.0);
+        let segments = open_store(&self, keeper, &reloading, &cell)?;
+
+        let mut background = JoinSet::new();
+        start_reload(self.identity_reload_ms, &reloading, &stop, &mut background);
+        start_hints(&self, keeper, &listener, &segments, &stop, &mut background).await?;
+        metrics::start_metrics(self.metrics_listen, &segments, &stop, &mut background).await?;
+
+        accept_connections(&listener, &reloading, &segments, &cell, &stop, &mut background).await
+    }
+}
+
+fn validate_identity(config: &Config, identity: &NodeIdentity) -> io::Result<(KeeperId, CellId)> {
+    let id = KeeperId(config.keeper.as_u128());
+    if identity.node() != id || !identity.is_keeper() {
+        return Err(invalid("configured keeper does not match its certificate"));
+    }
+    let cell = identity.caller().scope.cell.clone();
+    if let Some(hints) = &config.hints
+        && hints.cell != cell.as_str()
+    {
+        return Err(invalid("hints.cell must equal the certificate's cell"));
+    }
+    if config.zone.is_empty() || config.zone.len() > usize::from(u8::MAX) {
+        return Err(invalid("a keeper zone is 1 to 255 bytes"));
+    }
+    Ok((id, cell))
+}
+
+fn open_store(
+    config: &Config,
+    keeper: KeeperId,
+    reloading: &Arc<ReloadingIdentity>,
+    cell: &CellId,
+) -> io::Result<Arc<SegmentStore>> {
+    Ok(Arc::new(SegmentStore::open(
+        &config.data.join("segments"),
+        StoreSettings {
+            keeper,
+            zone: config.zone.clone(),
+            quiet_ms: config.quiet_ms,
+            capacity: config.capacity,
+            expiry_ms: config.segment_expiry_secs.saturating_mul(1000),
+            identity: Some(Arc::clone(reloading) as Arc<dyn IdentitySigner>),
+            verifier: Some(Arc::clone(reloading) as Arc<dyn IdentityVerifier>),
+            cell: Some(cell.clone()),
+        },
+    )?))
+}
+
+fn start_reload(
+    identity_reload_ms: u64,
+    reloading: &Arc<ReloadingIdentity>,
+    stop: &CancellationToken,
+    background: &mut JoinSet<io::Result<()>>,
+) {
+    let reloading = Arc::clone(reloading);
+    let stop = stop.clone();
+    let period = Duration::from_millis(identity_reload_ms.max(10));
+    background.spawn(async move {
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return Ok::<_, io::Error>(()),
+                () = tokio::time::sleep(period) => {
+                    let _ = reloading.reload();
+                }
+            }
+        }
+    });
+}
+
+async fn start_hints(
+    config: &Config,
+    keeper: KeeperId,
+    listener: &TcpListener,
+    segments: &Arc<SegmentStore>,
+    stop: &CancellationToken,
+    background: &mut JoinSet<io::Result<()>>,
+) -> io::Result<()> {
+    if let Some(hints) = config.hints.clone() {
+        use hints::{Advertiser, S3Hints};
+        use logkeeper_proto::HintState;
+        let (store, address) = match (&hints.bucket, &hints.directory, hints.advertise) {
+            (Some(bucket), None, Some(address)) => {
+                let bucket = bucket.strip_prefix("s3://")
+                    .filter(|bucket| !bucket.is_empty() && !bucket.contains('/'))
+                    .ok_or_else(|| invalid("hints.bucket must be s3://<bucket>"))?;
+                (Some(S3Hints::from_env(bucket.to_owned()).await), address)
+            }
+            (None, Some(directory), None) => {
+                let address = listener.local_addr()?;
+                if !directory.is_absolute() || !address.ip().is_loopback() {
+                    return Err(invalid("hints.directory requires an absolute path and a loopback listener"));
+                }
+                (None, address.to_string())
+            }
+            _ => return Err(invalid("a keeper hint requires either a bucket and advertise address or a file directory")),
+        };
+        let directory = hints.directory;
+        let advertiser = Advertiser {
+            cell: hints.cell,
+            keeper,
+            zone: config.zone.clone(),
+            address,
+            state: HintState::Serving,
+            ttl_ms: hints.ttl_secs.max(3).saturating_mul(1000),
+            capacity: config.capacity,
+        };
+        let segments = Arc::clone(segments);
+        let stop = stop.clone();
+        background.spawn(async move {
+            let period = Duration::from_millis(advertiser.ttl_ms / 3);
+            loop {
+                let now_ms = u64::try_from(logkeeper_keeper::wall_us() / 1000).unwrap_or(0);
+                if let Some(directory) = &directory {
+                    let hint = advertiser.hint(&segments, now_ms);
+                    let directory = directory.clone();
+                    let cell = advertiser.cell.clone();
+                    tokio::task::spawn_blocking(move || {
+                        hints::publish_local(&directory, &cell, &hint)
+                    }).await.map_err(io::Error::other)??;
+                } else if let Some(store) = &store {
+                    let _ = advertiser.round(store, &segments, now_ms).await;
+                }
+                tokio::select! {
+                    () = stop.cancelled() => return Ok::<_, io::Error>(()),
+                    () = tokio::time::sleep(period) => {}
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn accept_connections(
+    listener: &TcpListener,
+    reloading: &ReloadingIdentity,
+    segments: &Arc<SegmentStore>,
+    cell: &CellId,
+    stop: &CancellationToken,
+    background: &mut JoinSet<io::Result<()>>,
+) -> io::Result<()> {
+    let mut connections = JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            () = stop.cancelled() => break Ok(()),
+            Some(done) = background.join_next(), if !background.is_empty() => {
+                match done {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => break Err(error),
+                    Err(error) => break Err(io::Error::other(error)),
+                }
+            }
+            _ = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept(), if connections.len() < CONNECTIONS => {
+                let Ok((socket, _)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let Ok(acceptor) = reloading.acceptor() else {
+                    continue;
+                };
+                let service = Arc::new(KeeperService(Arc::clone(segments))) as Arc<dyn SegmentService>;
+                let cell = cell.clone();
+                connections.spawn(async move {
+                    let _ = serve_connection(socket, acceptor, &cell, service).await;
+                });
+            }
+        }
+    };
+    connections.shutdown().await;
+    background.shutdown().await;
+    result
+}
+
+#[cfg(test)]
+mod serve_tests;
