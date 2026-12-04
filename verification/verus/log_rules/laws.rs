@@ -186,30 +186,35 @@ fn k5_cover_needs_chain_and_seal(from: u64, len: u64, last: u64, chain_matches: 
 // ---- K6 ------------------------------------------------------------------
 
 /// K6(a): a trim (the writer's, under a verified covering checkpoint whose
-/// `through` it passes) reclaims only positions at or below that `through`
-/// and at or below `accepted`: the new lowest retained position is
-/// `min(through, accepted) + 1`, and only above the old one.
+/// `through` it passes) refuses `Overflow` when `through + 1` would overflow
+/// `u64` (no saturation); otherwise it reclaims only positions at or below
+/// that `through` and at or below `accepted`, advancing the lowest retained
+/// position `base` strictly upward to `min(through, accepted) + 1`.
 fn k6_trim_reclaims_only_covered_positions(base: u64, accepted: u64, through: u64) {
     match trim_base(base, accepted, through) {
-        Some(to) => {
+        TrimOutcome::Advance(to) => {
+            assert(through < u64::MAX);
             assert(base < to);
             assert(to - 1 <= through && to - 1 <= accepted);
         },
-        None => assert(through as int + 1 <= base || accepted as int + 1 <= base
-            || base == u64::MAX),
+        TrimOutcome::Unchanged => {
+            assert(through < u64::MAX);
+            assert(through as int + 1 <= base || accepted as int + 1 <= base);
+        },
+        TrimOutcome::Overflow => assert(through == u64::MAX),
     }
 }
 
 /// K6(a): the retained base never decreases, over any sequence of trims.
 fn k6_retained_base_never_decreases(base: u64, accepted: u64, first: u64, second: u64) {
     let once = match trim_base(base, accepted, first) {
-        Some(to) => to,
-        None => base,
+        TrimOutcome::Advance(to) => to,
+        TrimOutcome::Unchanged | TrimOutcome::Overflow => base,
     };
     assert(once >= base);
     let twice = match trim_base(once, accepted, second) {
-        Some(to) => to,
-        None => once,
+        TrimOutcome::Advance(to) => to,
+        TrimOutcome::Unchanged | TrimOutcome::Overflow => once,
     };
     assert(twice >= once && twice >= base);
 }

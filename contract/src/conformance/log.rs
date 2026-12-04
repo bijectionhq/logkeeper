@@ -1458,6 +1458,10 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
     let mut wrong_db = cp2.clone();
     wrong_db.db = harness.db(99);
     assert_eq!(log.trim(&s1, &wrong_db).await, Err(LogError::InvalidBasis));
+    // Overflowing `through` (u64::MAX, where through + 1 would overflow) is refused on trim.
+    let mut overflow = cp2.clone();
+    overflow.through = Lsn(u64::MAX);
+    assert_eq!(log.trim(&s1, &overflow).await, Err(LogError::InvalidBasis));
     // Verified checkpoint trims prefix <= 2 (lowest retained position base = 3).
     log.trim(&s1, &cp2).await.unwrap();
     assert_eq!(

@@ -301,7 +301,12 @@ impl Live {
     }
 
     fn trim(&mut self, through: Lsn) {
-        let new_base = Lsn(through.min(self.accepted).0.saturating_add(1));
+        let rules::TrimOutcome::Advance(new_base) =
+            rules::trim_base(self.base.0, self.accepted.0, through.0)
+        else {
+            return;
+        };
+        let new_base = Lsn(new_base);
         while self.base < new_base {
             self.records.pop_front().expect("a record per position");
             self.base_chain = self.chains.pop_front().expect("a chain per record");
@@ -970,10 +975,14 @@ impl Segments {
                 if !writer {
                     return refused(SegRefusal::NotWriter);
                 }
-                let Some(new_base) =
-                    rules::trim_base(live.base.0, live.accepted.0, through.0)
-                else {
-                    return (SegReply::State(live.state()), Vec::new());
+                let new_base = match rules::trim_base(live.base.0, live.accepted.0, through.0) {
+                    rules::TrimOutcome::Advance(to) => to,
+                    rules::TrimOutcome::Unchanged => {
+                        return (SegReply::State(live.state()), Vec::new());
+                    }
+                    rules::TrimOutcome::Overflow => {
+                        return refused(SegRefusal::Malformed);
+                    }
                 };
                 let covered = Lsn(new_base - 1);
                 live.trim(covered);
@@ -1215,6 +1224,20 @@ mod tests {
         assert!(!k2.state(g1.id()).unwrap().fenced);
         // The same key in the segment's cell and pool is the writer.
         assert!(matches!(k1.step(&w, 10, req.clone()).0, SegReply::Accepted { accepted: Lsn(1), .. }));
+        // Trim at u64::MAX refuses Malformed (no saturation) and leaves base unchanged.
+        assert_eq!(
+            k1.step(
+                &w,
+                10,
+                SegRequest::Trim {
+                    segment: g1.id(),
+                    through: Lsn(u64::MAX),
+                }
+            )
+            .0,
+            SegReply::Refused(SegRefusal::Malformed)
+        );
+        assert_eq!(k1.state(g1.id()).unwrap().base, Lsn(1));
         // Forged checkpoint seal refused on append (SignKind::Checkpoint != SignKind::Batch)
         let bad_append = SegRequest::Append {
             segment: g1.id(),

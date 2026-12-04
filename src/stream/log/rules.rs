@@ -204,26 +204,50 @@ pub fn repair_keeps(
 
 // ---- K6: trim and expiry -------------------------------------------------
 
-/// K6(a): the lowest retained position `base` a `trim(through)` moves to, if
-/// it moves: reclaims positions `<= through` (capped at `accepted`), so
-/// `new_base = min(through, accepted) + 1`, only upward.
+/// Outcome of K6(a) [`trim_base`]: checked arithmetic, no saturation at `u64::MAX`.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum TrimOutcome {
+    /// Advance the lowest retained position `base` to `to` (`min(through, accepted) + 1`).
+    Advance(u64),
+    /// Already at or past the covered prefix; `base` is unchanged.
+    Unchanged,
+    /// `through == u64::MAX` (`through + 1` would overflow `u64`): invalid position.
+    Overflow,
+}
+
+/// K6(a): the lowest retained position `base` a `trim(through)` moves to:
+/// refuses [`TrimOutcome::Overflow`] when `through + 1` would overflow `u64`
+/// (no saturation), otherwise reclaims positions `<= through` (capped at
+/// `accepted`), advancing `base` strictly upward to `min(through, accepted) + 1`.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     match out {
-        Some(to) => base < to && to <= through + 1 && to <= accepted + 1,
-        // At `u64::MAX` the base saturates: a trim through the last
-        // representable position leaves `base` at `u64::MAX`.
-        None => (if through < accepted { through } else { accepted }) + 1 <= base
-            || base == u64::MAX,
+        TrimOutcome::Overflow => through == u64::MAX,
+        TrimOutcome::Advance(to) => through < u64::MAX
+            && base < to
+            && to <= through + 1
+            && to <= accepted + 1
+            && (to == through + 1 || to == accepted + 1),
+        TrimOutcome::Unchanged => through < u64::MAX
+            && (if through < accepted { through } else { accepted }) + 1 <= base,
     }
 ))]
-pub fn trim_base(base: u64, accepted: u64, through: u64) -> Option<u64> {
+pub fn trim_base(base: u64, accepted: u64, through: u64) -> TrimOutcome {
     let covered = if through < accepted {
         through
     } else {
         accepted
     };
-    let to = covered.saturating_add(1);
-    if to <= base { None } else { Some(to) }
+    if through == u64::MAX || covered == u64::MAX {
+        TrimOutcome::Overflow
+    } else {
+        let to = covered + 1;
+        if to <= base {
+            TrimOutcome::Unchanged
+        } else {
+            TrimOutcome::Advance(to)
+        }
+    }
 }
 
 /// K6(b): keeper expiry drops a segment only if it is still the one created
@@ -600,8 +624,15 @@ mod tests {
         for _ in 0..20_000 {
             let (base, accepted, through) = (g.pos().max(1), g.pos(), g.pos());
             match trim_base(base, accepted, through) {
-                Some(to) => assert!(base < to && to <= through.saturating_add(1) && to <= accepted.saturating_add(1)),
-                None => assert!(through.min(accepted).saturating_add(1) <= base),
+                TrimOutcome::Overflow => assert_eq!(through, u64::MAX),
+                TrimOutcome::Advance(to) => {
+                    assert!(through < u64::MAX);
+                    assert!(base < to && to <= through + 1 && to <= accepted.saturating_add(1));
+                }
+                TrimOutcome::Unchanged => {
+                    assert!(through < u64::MAX);
+                    assert!(through.min(accepted) < base);
+                }
             }
             let (now, created, expiry) = (g.pos(), g.pos(), g.pos());
             let (same, acc, gf) = (g.bool(), g.below(3), g.below(3));
@@ -610,6 +641,14 @@ mod tests {
                 same && acc == gf && now.checked_sub(created).is_some_and(|age| age >= expiry)
             );
         }
+        // No saturation: through == u64::MAX is always refused with Overflow.
+        assert_eq!(trim_base(1, 10, u64::MAX), TrimOutcome::Overflow);
+        assert_eq!(trim_base(u64::MAX, u64::MAX, u64::MAX), TrimOutcome::Overflow);
+        assert_eq!(trim_base(u64::MAX, u64::MAX, u64::MAX - 1), TrimOutcome::Unchanged);
+        assert_eq!(
+            trim_base(u64::MAX - 1, u64::MAX, u64::MAX - 1),
+            TrimOutcome::Advance(u64::MAX)
+        );
     }
 
     #[test]

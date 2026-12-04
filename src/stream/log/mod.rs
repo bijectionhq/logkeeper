@@ -2080,7 +2080,7 @@ impl Log {
         if segment.genesis.writer != self.key() {
             return Err(LogError::NotWriter);
         }
-        if coverage.db != *segment.db() {
+        if coverage.db != *segment.db() || coverage.through.0.checked_add(1).is_none() {
             return Err(LogError::InvalidBasis);
         }
         let roots = self.roots();

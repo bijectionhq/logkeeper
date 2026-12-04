@@ -796,7 +796,7 @@ impl LogApi for MemoryLog {
             if segment.genesis.writer != self.key {
                 return Err(LogError::NotWriter);
             }
-            if coverage.db != *segment.db() {
+            if coverage.db != *segment.db() || coverage.through.0.checked_add(1).is_none() {
                 return Err(LogError::InvalidBasis);
             }
             let verifier = self.lock().identities.clone();
@@ -807,8 +807,13 @@ impl LogApi for MemoryLog {
                 .segments
                 .get_mut(&segment.id)
                 .ok_or(LogError::NotFound)?;
-            let covered = coverage.through.min(state.end());
-            state.base = state.base.max(Lsn(covered.0.saturating_add(1)));
+            let new_base = coverage
+                .through
+                .min(state.end())
+                .0
+                .checked_add(1)
+                .ok_or(LogError::InvalidBasis)?;
+            state.base = state.base.max(Lsn(new_base));
             Ok(())
         })
     }

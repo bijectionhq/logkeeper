@@ -66,8 +66,9 @@ uses `assume`, `admit` or `external_body`.
 
 SV = Shipped-verified (Verus). K8 (forget, epoch keys, manifests, floors) was deleted with
 §0.1 and has no law. The first Verus run found `trim_base`'s spec (685567a0) false at
-`u64::MAX`, where `base` saturates; the spec now states that case (`base == u64::MAX`) and the
-code is unchanged.
+`u64::MAX`, where `base` used to saturate; `trim_base` now uses checked arithmetic and refuses
+`TrimOutcome::Overflow` (`SegRefusal::Malformed` / `LogError::InvalidBasis`) when `through + 1`
+would overflow `u64` (no saturation).
 
 Notes on the statements as shipped:
 

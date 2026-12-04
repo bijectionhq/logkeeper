@@ -198,10 +198,11 @@ anything beyond the writer and in-scope requests below.
 - **K6 (Trim & empty expiry):** `Trim` reclaims a prefix covered by a verified
   `Checkpoint` (`coverage.db == *segment.db()`, `Checkpoint::verify`), advancing
   the keeper's lowest retained position `base` (initialized to `genesis.base`)
-  at most to `min(coverage.through, accepted) + 1`. A read below `base` is a
-  typed refusal (`SegRefusal::Trimmed { base }` / `LogError::Trimmed { base }`).
-  Empty segments untouched for `segment_expiry_secs` (at least `60 * q`) expire
-  to a tombstone.
+  at most to `min(coverage.through, accepted) + 1` using checked arithmetic
+  (no saturation: `through == u64::MAX` is refused as `Malformed` / `InvalidBasis`).
+  A read below `base` is a typed refusal (`SegRefusal::Trimmed { base }` /
+  `LogError::Trimmed { base }`). Empty segments untouched for
+  `segment_expiry_secs` (at least `60 * q`) expire to a tombstone.
 - **K7 (Monotone commit):** `commit` seen from writer seals/beacons never
   decreases on a live keeper (across a keeper restart it recovers from persisted
   seals).
