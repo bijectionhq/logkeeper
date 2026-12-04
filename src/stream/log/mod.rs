@@ -1187,6 +1187,33 @@ impl Log {
         if last_masking < segment.genesis.masking_base || last_masking > through {
             return Err(LogError::InvalidBasis);
         }
+        let seal = Self::own_committed_seal(&writer, through)?;
+        Ok(Checkpoint::committed(
+            segment,
+            through,
+            seal.chain,
+            root,
+            last_masking,
+            seal,
+        ))
+    }
+
+    /// The writer's committed seal for its own batch end `through`
+    /// ([`LogApi::committed_seal`]): `NotWriter` unless this process writes
+    /// `segment`, `NotFound` off a batch end of `segment`, `Unavailable`
+    /// until `through` is committed.
+    pub fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<BatchSeal> {
+        let writer = self
+            .inner
+            .writers
+            .lock()
+            .get(&segment.id)
+            .cloned()
+            .ok_or(LogError::NotWriter)?;
+        Self::own_committed_seal(&writer, through)
+    }
+
+    fn own_committed_seal(writer: &Writer, through: Lsn) -> LogResult<BatchSeal> {
         let state = writer.state.lock();
         let (last, chain) = state
             .ends
@@ -1197,14 +1224,12 @@ impl Log {
         if state.commit < last {
             return Err(LogError::Unavailable);
         }
-        let seal = sign_seal(&writer.signer, segment.id, last, chain, state.commit);
-        Ok(Checkpoint::committed(
-            segment,
-            through,
+        Ok(sign_seal(
+            &writer.signer,
+            writer.segment.id,
+            last,
             chain,
-            root,
-            last_masking,
-            seal,
+            state.commit,
         ))
     }
 
@@ -2675,6 +2700,10 @@ impl LogApi for Log {
         last_masking: Lsn,
     ) -> LogResult<Checkpoint> {
         Log::checkpoint(self, segment, through, root, last_masking)
+    }
+
+    fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<BatchSeal> {
+        Log::committed_seal(self, segment, through)
     }
 
     fn drop_segment<'a>(

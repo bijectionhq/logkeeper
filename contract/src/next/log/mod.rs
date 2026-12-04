@@ -456,6 +456,36 @@ impl Checkpoint {
         }
     }
 
+    /// Constructs a `Committed` checkpoint from a segment's header and a seal
+    /// its writer produced earlier — typically [`LogApi::committed_seal`],
+    /// captured by the caller with a pending cut while that writer was alive.
+    /// Anyone holding the header (e.g. a successor writer after failover,
+    /// from the predecessor walk) can build it; it verifies under
+    /// [`Self::verify`] iff `seal.last == through`, `seal.chain == chain`,
+    /// `seal.commit >= through`, and the seal verifies under
+    /// `header.segment_key`. Same as [`Self::committed`] with
+    /// `segment.genesis.header()`.
+    pub fn committed_from(
+        header: SegmentHeader,
+        through: Lsn,
+        chain: Digest32,
+        root: Digest32,
+        last_masking: Lsn,
+        seal: BatchSeal,
+    ) -> Self {
+        Self {
+            db: header.db.clone(),
+            through,
+            chain,
+            root,
+            last_masking,
+            evidence: CheckpointEvidence::Committed {
+                genesis: header,
+                batch_seal: seal,
+            },
+        }
+    }
+
     /// The segment header named by this checkpoint's evidence.
     pub fn genesis(&self) -> &SegmentHeader {
         match &self.evidence {
@@ -2355,6 +2385,17 @@ pub trait LogApi: Send + Sync {
         root: Digest32,
         last_masking: Lsn,
     ) -> LogResult<Checkpoint>;
+
+    /// Writer only: the seal `checkpoint` would put in `Committed` evidence
+    /// for the batch end `through` of `segment` (this writer's current
+    /// segment): signed by `segment`'s writer key (`SignKind::Batch`),
+    /// `last = through`, the chain at `through`, `commit >= through`.
+    /// `NotFound` if `through` is not a batch end of `segment`,
+    /// `Unavailable` until it is committed, `NotWriter` if this is not
+    /// `segment`'s writer. A caller keeps it with a pending cut, so that any
+    /// later writer can build the checkpoint with
+    /// [`Checkpoint::committed_from`] even after this writer is gone.
+    fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<BatchSeal>;
 
     /// Deletes `K_S` from the key home, then asks keepers to drop `segment`'s
     /// bytes. Refuses unless `segment` is fenced, not needed by the head, and

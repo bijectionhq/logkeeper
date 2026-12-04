@@ -1464,6 +1464,28 @@ pub async fn a_writer_checkpoints_a_cut_in_its_sealed_predecessor<H: LogHarness>
         log.drop_segment(&s1, &below).await,
         Err(LogError::Needed { through: Lsn(3) })
     );
+    // A seal captured at cut time builds the same verifying checkpoint
+    // without the writer (`committed_from` over S1's header).
+    assert_eq!(log.committed_seal(&s1, Lsn(1)), Err(LogError::NotWriter));
+    let s3 = hot(&log.reseal(&db, None).await.unwrap());
+    let cut3 = log
+        .append(&s3, Lsn(4), vec![record(b"d")])
+        .await
+        .unwrap();
+    log.append(&s3, Lsn(5), vec![record(b"e")]).await.unwrap();
+    assert_eq!(log.committed_seal(&s3, Lsn(3)), Err(LogError::NotFound));
+    let seal = log.committed_seal(&s3, Lsn(4)).unwrap();
+    assert_eq!((seal.last, seal.chain), (Lsn(4), cut3.chain));
+    let built = crate::next::log::Checkpoint::committed_from(
+        s3.genesis.header(),
+        Lsn(4),
+        seal.chain,
+        root_digest(b"p@4"),
+        Lsn(0),
+        seal,
+    );
+    put(&built, b"p@4", cut3.chain);
+    assert!(built.verify_evidence(harness.verifier().as_ref()).is_ok());
     assert_eq!(log.drop_segment(&s1, &at_end).await, Ok(()));
 }
 

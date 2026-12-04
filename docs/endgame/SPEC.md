@@ -288,6 +288,17 @@ no keeper call.
   - `last_masking` in `[P.masking_base, through]` (`InvalidBasis`); the result
     passes `verify_evidence` (else `Needed { through: E(P) }`).
 
+**Capturing a cut's evidence: `committed_seal(segment, through)`.** Writer
+only, synchronous: the seal `checkpoint` would use for its own batch end
+`through` (`last = through`, chain at `through`, `commit >= through`, signed
+by `segment`'s writer key; `NotFound` off a batch end, `Unavailable` until
+committed). A caller that resumes a pending cut across writers (RTDB) keeps
+this seal with the cut at cut time. Any later writer, after a roll or a
+failover, builds the checkpoint as
+`Checkpoint::committed_from(P's header, through, seal.chain, root, last_masking, seal)`
+(`P`'s header from the predecessor walk); it verifies unchanged. This closes
+the failover case above with no cost on the append path.
+
 Such checkpoints are ordinary `Sealed`/`Committed` checkpoints over `P`'s
 header: `Checkpoint::verify` is unchanged, and `drop_segment(P, cp)` admits
 one with `through >= E(P)`. One checkpoint through `E` covers every empty

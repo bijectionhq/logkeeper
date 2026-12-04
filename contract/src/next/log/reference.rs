@@ -957,6 +957,31 @@ impl LogApi for MemoryLog {
         })
     }
 
+    fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<BatchSeal> {
+        if segment.genesis.writer != self.key
+            || !self
+                .owned
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&segment.id)
+        {
+            return Err(LogError::NotWriter);
+        }
+        let world = self.lock();
+        let state = world.segments.get(&segment.id).ok_or(LogError::NotFound)?;
+        if through < state.genesis.base || !state.batch_ends.contains(&through) {
+            return Err(LogError::NotFound);
+        }
+        let chain = state.chain_at(segment.id, through);
+        Ok(BatchSeal::sign_batch(
+            &state.signer,
+            segment.id,
+            through,
+            chain,
+            state.end(),
+        ))
+    }
+
     fn checkpoint(
         &self,
         segment: &SegmentRef,

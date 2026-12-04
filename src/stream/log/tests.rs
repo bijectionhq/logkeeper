@@ -3297,9 +3297,11 @@ async fn checkpoint_covers_a_batch_end_below_the_end_of_a_self_sealed_predecesso
 
 /// The writer dies right after its cut at a batch end below `E(S1)`; another
 /// node seals S1 and installs S2. The batch seals S1's keepers hold carry
-/// `commit < last` (signed before their own batch was acknowledged), so no
-/// `Committed` evidence exists for the cut: the successor refuses `Needed`
-/// naming `E(S1)`, and checkpoints through `E(S1)` with `Sealed` evidence.
+/// `commit < last` (signed before their own batch was acknowledged), so they
+/// are no `Committed` evidence and `checkpoint` refuses `Needed { E(S1) }`.
+/// The seal the caller captured with `committed_seal` at cut time is: the
+/// successor builds a verifying checkpoint from it with `committed_from`,
+/// which covers S1 only through the cut; the one through `E(S1)` drops S1.
 #[tokio::test(start_paused = true)]
 async fn after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end() {
     let world = World::new(Q);
@@ -3331,6 +3333,16 @@ async fn after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end() {
         );
         assert!(seals.iter().all(|s| s.commit < s.last));
     }
+    // At cut time (cut at 1, below the eventual E = 2) the caller captures
+    // the writer's committed seal with its pending cut.
+    assert_eq!(writer.committed_seal(&s1, Lsn(3)), Err(LogError::NotFound));
+    assert_eq!(
+        world.log(3).committed_seal(&s1, Lsn(1)),
+        Err(LogError::NotWriter)
+    );
+    let captured = writer.committed_seal(&s1, Lsn(1)).unwrap();
+    assert_eq!(captured.last, Lsn(1));
+    assert!(captured.commit >= Lsn(1));
     drop(writer);
     tokio::time::sleep(Q * 2).await;
     let other = world.log(2);
@@ -3352,6 +3364,31 @@ async fn after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end() {
         other.checkpoint(&s2, Lsn(1), [0; 32], Lsn(0)),
         Err(LogError::Needed { through: end })
     );
+    // The successor builds the cut's checkpoint itself from the captured
+    // seal and S1's header (from the predecessor walk).
+    let pred = other.predecessor(&s2).await.unwrap().unwrap();
+    assert_eq!(pred.id, s1.id);
+    let below = Checkpoint::committed_from(
+        pred.genesis.header(),
+        Lsn(1),
+        captured.chain,
+        root_digest(b"root@1"),
+        Lsn(0),
+        captured,
+    );
+    put_root(&world, &below, b"root@1");
+    below
+        .verify(world.keepers.identities().as_ref(), world.roots.as_ref())
+        .unwrap();
+    // It covers S1 only through 1 < E(S1) = 2.
+    assert_eq!(
+        other.drop_segment(&s1, &below).await,
+        Err(LogError::Needed { through: end })
+    );
+    // A seal for another position does not verify as this cut's evidence.
+    let mut forged = below.clone();
+    forged.through = Lsn(2);
+    assert!(forged.verify_evidence(world.keepers.identities().as_ref()).is_err());
     let cp = other
         .checkpoint(&s2, end, root_digest(b"root@E"), Lsn(0))
         .unwrap();
