@@ -60,10 +60,11 @@ async fn an_orphan_from_a_crashed_process_is_collected_by_the_next_winning_seal(
     assert_eq!(world.segment_keys.shared_data_key(), None, "KEYREUSE-v1");
 }
 
-/// A register that takes the CAS and then reports it ambiguous.
+/// A register that takes the CAS, reports it ambiguous, and loses the subsequent reads.
 struct AmbiguousRegisters {
     inner: Arc<MemoryRegisters>,
     ambiguous: AtomicBool,
+    awaiting_recall: AtomicBool,
 }
 
 impl RegisterStore for AmbiguousRegisters {
@@ -71,6 +72,9 @@ impl RegisterStore for AmbiguousRegisters {
         &'a self,
         key: &'a str,
     ) -> logkeeper_contract::BoxFuture<'a, Result<Option<(Bytes, Tag)>, RegisterError>> {
+        if self.ambiguous.load(Ordering::Relaxed) && self.awaiting_recall.load(Ordering::Relaxed) {
+            return Box::pin(async { Err(RegisterError::Failed("recall unavailable".into())) });
+        }
         self.inner.get(key)
     }
 
@@ -83,6 +87,7 @@ impl RegisterStore for AmbiguousRegisters {
         Box::pin(async move {
             let tag = self.inner.put(key, body, condition).await?;
             if self.ambiguous.load(Ordering::Relaxed) {
+                self.awaiting_recall.store(true, Ordering::Relaxed);
                 return Err(RegisterError::Ambiguous);
             }
             Ok(tag)
@@ -98,6 +103,7 @@ async fn an_ambiguous_cas_deletes_nothing() {
     let regs = Arc::new(AmbiguousRegisters {
         inner: world.registers.clone(),
         ambiguous: AtomicBool::new(false),
+        awaiting_recall: AtomicBool::new(false),
     });
     let log = Log::new(
         world.keepers.port(key(1), NodeId(1), cell(), pool()),
@@ -129,6 +135,8 @@ async fn an_ambiguous_cas_deletes_nothing() {
     );
     assert_eq!(world.segment_keys.deletes(), deletes, "an ambiguous CAS deletes no K_S");
     assert!(world.segment_keys.has_live(orphan));
+    assert!(regs.awaiting_recall.load(Ordering::Relaxed), "the CAS landed");
+    regs.ambiguous.store(false, Ordering::Relaxed);
     let landed = hot(&log.head(&db).await.unwrap().unwrap());
     assert!(world.segment_keys.has_live(landed.id), "its own K_S stays");
 }

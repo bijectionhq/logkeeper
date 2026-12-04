@@ -27,7 +27,8 @@ use keyhome::{
 use logkeeper::TransportPort;
 use logkeeper::MemoryRegisters;
 use logkeeper::{KeeperSet, Log, LogConfig};
-use logkeeper_server::{Config, SyncMode};
+use logkeeper_keeper::SyncMode;
+use logkeeper_server::Config;
 use logkeeper_net::{NodeIdentity, StaticDiscovery, connect};
 use logkeeper_contract::{
     CellId, DbId, DbRef, Digest32, FetchedRoot, Head, KeeperId as ContractKeeperId, Lsn, Member,
@@ -220,7 +221,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
             identity,
             Arc::new(StaticDiscovery::new(discovery_entries.clone())),
         )));
-        let log = Log::new(
+        Log::new(
             port,
             registers,
             keys,

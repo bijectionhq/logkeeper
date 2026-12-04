@@ -552,7 +552,7 @@ mod tests {
     use std::collections::{BTreeSet, HashMap};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use logkeeper_proto::{HintState, MAX_BUCKET_MEMBERS};
+    use logkeeper_proto::{HintState, MAX_BUCKET_MEMBERS, MEMBERS_OBJECT};
 
     use super::*;
 

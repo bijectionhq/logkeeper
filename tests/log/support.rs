@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use logkeeper::MemoryRegisters;
 use logkeeper::{KeeperPort, KeeperSet, Log, LogConfig};
 use logkeeper_contract::{
     CellId, DbId, DbRef, FetchedRoot, Head, KeeperId, Lsn, Next, NodeId, PoolId, Record,

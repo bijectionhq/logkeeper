@@ -490,8 +490,8 @@ mod tests {
     #[test]
     fn choose_takes_one_member_per_zone_and_scores_two_per_zone() {
         let set = KeeperSet::ranked(
-            (1..=60u128)
-                .map(|k| candidate(k, &format!("z{}", k % 4), k % 7, 10, 0))
+            (1..=60u64)
+                .map(|k| candidate(u128::from(k), &format!("z{}", k % 4), k % 7, 10, 0))
                 .collect(),
         );
         for nonce in 0..50u128 {

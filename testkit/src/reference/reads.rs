@@ -69,11 +69,12 @@ impl MemoryLog {
                     .ok_or(Refusal::NotFound)?;
                 let recorded = world.ends.get(&segment.id).copied();
                 let committed = recorded.unwrap_or_else(|| state.end());
+                let from = from.max(state.genesis.base);
                 if from < state.base {
                     return Err(Refusal::Trimmed { base: state.base });
                 }
                 let base = state.genesis.base.0;
-                let start = from.0.max(base);
+                let start = from.0;
                 let raw: Vec<(Lsn, Record)> = (start..=committed.0)
                     .take(max)
                     .map(|at| (Lsn(at), state.records[(at - base) as usize].clone()))
