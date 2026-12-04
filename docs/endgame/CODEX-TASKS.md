@@ -263,3 +263,19 @@ arbitrary bytes without panic; if it decodes, re-encode and decode again to the 
 `batch_seal`, also check `span_valid`/`holds`/`links_onto`/`equivocates` never panic on decoded inputs. Add seed
 corpora built from the encoders. Register them in `fuzz/Cargo.toml`. Do NOT run cargo fuzz (no builds).
 done-when: four targets with seeds; gates pass.
+
+## G13 Make the final-pass planner parse every ledger entry
+status: todo
+files: `tools/verify-debt/` (`plan.py`, `sources.py`, `commands.py`, their tests and fixtures)
+today: `plan.py` leaves entries unparsed: 56 for Logkeeper (`--since 8b0f5fa7`) and 347 for RTDB
+(`--repo /Users/sachaichbiah/code/rtdb --head origin/main --since 155dd9f37d --format rtdb`). Each unparsed entry is
+a deferred check the final pass would silently skip.
+target: run both commands (python only), read the "unparsed" sections, and extend the normaliser so every entry maps
+to concrete commands (cargo check/test/clippy with package and test filters, Verus areas, Lean, link, TLC cfgs,
+e2e scenarios, wiki/lint steps, crate-graph/stale-refs/persisted checks, terraform fmt/validate). Entries that are
+genuinely not commands ("none (documentation)", "built: no" alone) are classified as "no check owed" explicitly,
+not left unparsed. Add a fixture test per new pattern, using small real samples. Also run it on Bijection
+(`--repo /Users/sachaichbiah/code/bijection --head origin/main --format bijection`, pick `--since` as the first
+VERIFY-DEBT commit there) and include its patterns.
+done-when: 0 unparsed entries for all three repos (or each remaining one listed in the README as a known gap with a
+reason); `python3 -I -m unittest discover -s tools/verify-debt` passes; gates pass.
