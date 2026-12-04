@@ -92,6 +92,7 @@ passed.
 | G5 codec | Move the proof codec and byte reader | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-history` (all targets and features) |
 | G5 verifier | Move verification and extract the record and seal checks, anchor check, and chain step walk | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-history` (all targets and features) |
 | G5 anchors | Move anchor resolution and extract the checkpoint predecessor walk | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-history` (all targets and features) |
+| G5 landed (`7a973752`) | Record completion of the `InclusionProof` split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-history` (all targets and features) in the final pass |
 
 ## Lean final pass: `K_S` lifecycle and TERM-v1
 

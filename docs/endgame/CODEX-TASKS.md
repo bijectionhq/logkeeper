@@ -122,7 +122,7 @@ done-when:
 - the gates pass.
 
 ## G5 history: make `InclusionProof` reviewable
-status: claimed codex-g5
+status: landed 7a973752
 files: `history/src/proof.rs` (874 lines), `history/src/lib.rs`
 today:
 - One `impl InclusionProof` block holds `verify` (`:347`), `verify_with` (`:358`, about 210 lines),
