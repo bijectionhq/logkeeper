@@ -177,3 +177,26 @@ keepers / B, a drained-but-alive keeper can still be chosen, and an empty bucket
 - Split preserves membership: every member of a split leaf is in exactly one child.
 - Descent terminates and finds the leaf for `t` (bounded by hash width).
 - `choose` never returns a `Draining` hint; a `Draining` genesis refusal is definite.
+
+
+## Keeper WAL and group commit (audit-2 S8)
+
+Closes findings 4 and 5 of Bijection's RTDB and Logkeeper cell-scale audit 2. A keeper writes versioned,
+numbered WAL files and periodically checkpoints changed slots. Each slot image records its covered WAL
+generation. The keeper publishes a cut only after every changed image is durable, then removes covered
+WAL files. Startup loads the live and retained tombstone images, then streams the remaining WAL frames.
+A partially published set of images can be ahead of the cut. Replay skips the covered prefix for each
+such slot and still applies keeper-wide retirement-floor updates. Only an incomplete frame in the active
+tail can be truncated.
+
+Every write window (2 ms) shares one WAL data sync. Mutations decide in order against staged state. The
+keeper publishes events to a separate read view after the sync and then releases their replies. Queries,
+reads and describes can use the previous durable view while the new group is syncing. Witness files use
+their own synchronization. A failed WAL write or sync stops mutation admission until reopen.
+
+A generation rotates at a group boundary after 64 MiB or every 30 s of pending checkpoint work.
+Checkpoint I/O runs in a background worker and visits only slot IDs changed since the preceding cut.
+The keeper charges its capacity using an incremental live-slot count. Empty-slot and tombstone
+retirement use deadline-ordered indexes on a keeper timer. An idle database with a settled checkpoint
+has no recurring slot I/O or replay work during another database's operations. Head resolution on a
+missing slot reads only that database's chain. See [HEADS-v1](HEADS-v1.md#keeper-tombstone-retirement).

@@ -1,0 +1,259 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::Path;
+
+use logkeeper_contract::{Lsn, SegmentId, chain_step};
+use logkeeper_proto::{SegReply, wire};
+
+use crate::core::{Live, Segments, Slot};
+
+use super::durability;
+use super::format::{Frame, corrupt, frame, publish, read_frame, required_frame};
+
+const CUT_MAGIC: &[u8; 8] = b"LKCUT001";
+const SLOT_MAGIC: &[u8; 8] = b"LKSLOT01";
+const PAGE_BYTES: usize = 1 << 20;
+
+pub(super) type SlotCuts = HashMap<SegmentId, u64>;
+
+pub(super) struct Checkpoint {
+    pub cut: u64,
+    pub floor: u64,
+    pub slots: Vec<(SegmentId, Option<Slot>)>,
+}
+
+impl Checkpoint {
+    pub(super) fn load(dir: &Path, segments: &mut Segments) -> io::Result<(u64, SlotCuts)> {
+        let (cut, floor) = read_cut(dir)?;
+        segments.restore_genesis_floor(floor);
+        let mut cuts = HashMap::new();
+        for entry in fs::read_dir(dir.join("slots"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or_else(|| corrupt("invalid slot file name"))?;
+            if name.ends_with(".tmp") {
+                continue;
+            }
+            let id = name.strip_suffix(".snap")
+                .and_then(|hex| u128::from_str_radix(hex, 16).ok())
+                .map(SegmentId)
+                .filter(|id| name == slot_name(*id))
+                .ok_or_else(|| corrupt("invalid slot file name"))?;
+            let (generation, slot) = read_slot(&entry.path(), id)?;
+            if generation > cut {
+                cuts.insert(id, generation);
+            }
+            if let Some(slot) = slot {
+                segments.restore_slot(id, slot);
+            } else if generation <= cut {
+                // A crash after publication may leave only this deletion marker.
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok((cut, cuts))
+    }
+
+    pub(super) fn save(self, dir: &Path) -> io::Result<()> {
+        let slots = dir.join("slots");
+        for (id, slot) in &self.slots {
+            publish(&slots, &slot_name(*id), |file| {
+                write_slot(&mut BufWriter::new(file), self.cut, slot.as_ref())
+            })?;
+        }
+        // Every slot image must be durable before this cut can hide any WAL.
+        publish(dir, "checkpoint", |file| {
+            let mut body = self.cut.to_be_bytes().to_vec();
+            body.extend_from_slice(&self.floor.to_be_bytes());
+            file.write_all(CUT_MAGIC)?;
+            file.write_all(&[wire::VERSION])?;
+            frame(file, &body)
+        })?;
+        for (id, slot) in self.slots {
+            if slot.is_none() {
+                fs::remove_file(slots.join(slot_name(id)))?;
+            }
+        }
+        durability::sync_directory(&slots)
+    }
+}
+
+fn slot_name(id: SegmentId) -> String {
+    format!("{:032x}.snap", id.0)
+}
+
+fn read_cut(dir: &Path) -> io::Result<(u64, u64)> {
+    let mut file = match File::open(dir.join("checkpoint")) {
+        Ok(file) => BufReader::new(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(e),
+    };
+    read_magic(&mut file, CUT_MAGIC, "unsupported checkpoint format")?;
+    let body = required_frame(&mut file)?;
+    let fields: [u8; 16] = body.try_into().map_err(|_| corrupt("invalid checkpoint cut"))?;
+    require_eof(&mut file)?;
+    Ok((word(&fields[..8]), word(&fields[8..])))
+}
+
+fn write_slot(out: &mut impl Write, cut: u64, slot: Option<&Slot>) -> io::Result<()> {
+    out.write_all(SLOT_MAGIC)?;
+    out.write_all(&[wire::VERSION])?;
+    let mut header = cut.to_be_bytes().to_vec();
+    match slot {
+        None => {
+            header.push(0);
+            frame(out, &header)?;
+        }
+        Some(Slot::Tombstone { issued_ms, accepted, chain, commit, last_masking }) => {
+            header.push(1);
+            for word in [*issued_ms, accepted.0, commit.0, last_masking.0] {
+                header.extend_from_slice(&word.to_be_bytes());
+            }
+            header.extend_from_slice(chain);
+            frame(out, &header)?;
+        }
+        Some(Slot::Live(live)) => {
+            header.push(2);
+            header.extend_from_slice(&live.base_chain);
+            frame(out, &header)?;
+            frame(out, &live.genesis.bytes())?;
+            let state = SegReply::State(live.state());
+            frame(out, &wire::encode_reply(&state))?;
+            let mut records = live.records.iter().enumerate().peekable();
+            while records.peek().is_some() {
+                let mut bytes = 0;
+                let mut entries = Vec::new();
+                let mut seals = Vec::new();
+                while bytes < PAGE_BYTES && let Some((i, record)) = records.next() {
+                    let at = Lsn(live.base.0 + i as u64);
+                    bytes += record.bytes.len() + 192;
+                    entries.push((at, record.clone()));
+                    seals.extend(live.seals.get(&at).copied());
+                }
+                let SegReply::State(state) = state.clone() else { unreachable!() };
+                let page = SegReply::Records { state, chain: [0; 32], records: entries, seals };
+                frame(out, &wire::encode_reply(&page))?;
+            }
+        }
+    }
+    // An explicit footer distinguishes complete images from truncated ones.
+    frame(out, &[])?;
+    out.flush()
+}
+
+fn read_slot(path: &Path, id: SegmentId) -> io::Result<(u64, Option<Slot>)> {
+    let mut input = BufReader::new(File::open(path)?);
+    read_magic(&mut input, SLOT_MAGIC, "unsupported slot checkpoint format")?;
+    let header = required_frame(&mut input)?;
+    let (generation, kind) = header.split_at_checked(8).ok_or_else(|| corrupt("invalid slot header"))?;
+    let generation = word(generation);
+    if generation == 0 {
+        return Err(corrupt("invalid slot generation"));
+    }
+    let slot = match kind {
+        [0] => None,
+        [1, fields @ ..] if fields.len() == 64 => Some(Slot::Tombstone {
+            issued_ms: word(&fields[..8]),
+            accepted: Lsn(word(&fields[8..16])),
+            commit: Lsn(word(&fields[16..24])),
+            last_masking: Lsn(word(&fields[24..32])),
+            chain: fields[32..].try_into().expect("fixed width"),
+        }),
+        [2, base_chain @ ..] if base_chain.len() == 32 => {
+            let slot = read_live(&mut input, id, base_chain.try_into().expect("fixed width"))?;
+            require_eof(&mut input)?;
+            return Ok((generation, Some(slot)));
+        }
+        _ => return Err(corrupt("invalid checkpoint slot tag")),
+    };
+    if !required_frame(&mut input)?.is_empty() {
+        return Err(corrupt("invalid checkpoint footer"));
+    }
+    require_eof(&mut input)?;
+    Ok((generation, slot))
+}
+
+fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::Result<Slot> {
+    let genesis = logkeeper_contract::SegmentGenesis::decode(&required_frame(input)?)
+        .filter(|g| g.well_formed() && g.id() == id && g.format == logkeeper_contract::LOG_FORMAT)
+        .ok_or_else(|| corrupt("invalid checkpoint genesis"))?;
+    let Some(SegReply::State(state)) = wire::decode_reply(&required_frame(input)?) else {
+        return Err(corrupt("invalid checkpoint segment state"));
+    };
+    if state.base < genesis.base || state.base.0 - 1 > state.accepted.0 || state.fence.is_some() {
+        return Err(corrupt("invalid checkpoint range"));
+    }
+    let mut chain = base_chain;
+    let mut next = state.base.0;
+    let mut records = VecDeque::new();
+    let mut chains = VecDeque::new();
+    let mut seals = BTreeMap::new();
+    loop {
+        let page = required_frame(input)?;
+        if page.is_empty() {
+            break;
+        }
+        let Some(SegReply::Records { records: entries, seals: page_seals, .. }) =
+            wire::decode_reply(&page)
+        else {
+            return Err(corrupt("invalid checkpoint record page"));
+        };
+        let start = next;
+        for (at, record) in entries {
+            if at.0 != next || at > state.accepted {
+                return Err(corrupt("noncontiguous checkpoint records"));
+            }
+            chain = chain_step(&chain, &record);
+            records.push_back(record);
+            chains.push_back(chain);
+            next = next.checked_add(1).ok_or_else(|| corrupt("checkpoint position overflow"))?;
+        }
+        for seal in page_seals {
+            if !(start..next).contains(&seal.last.0) || seals.insert(seal.last, seal).is_some() {
+                return Err(corrupt("checkpoint seal outside its page"));
+            }
+        }
+    }
+    if next - 1 != state.accepted.0 {
+        return Err(corrupt("checkpoint records end before accepted"));
+    }
+    Ok(Slot::Live(Box::new(Live {
+        id,
+        genesis,
+        records,
+        chains,
+        base_chain,
+        seals,
+        tip: state.tip,
+        signed: state.signed,
+        base: state.base,
+        accepted: state.accepted,
+        commit: state.commit,
+        fenced: state.fenced,
+        last_masking: state.last_masking,
+        last_heard: 0,
+        created: 0,
+    })))
+}
+
+fn read_magic(input: &mut impl Read, magic: &[u8; 8], error: &str) -> io::Result<()> {
+    let mut bytes = [0; 9];
+    input.read_exact(&mut bytes).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof { corrupt(error) } else { e }
+    })?;
+    if &bytes[..8] != magic || bytes[8] != wire::VERSION {
+        return Err(corrupt(error));
+    }
+    Ok(())
+}
+
+fn require_eof(input: &mut impl Read) -> io::Result<()> {
+    match read_frame(input)? {
+        Frame::Eof => Ok(()),
+        _ => Err(corrupt("trailing checkpoint data")),
+    }
+}
+
+fn word(bytes: &[u8]) -> u64 {
+    u64::from_be_bytes(bytes.try_into().expect("fixed width"))
+}

@@ -160,12 +160,24 @@ impl Log {
     }
 
     async fn recorded_end(&self, segment: &SegmentRef) -> ReadResult<Option<Lsn>> {
-        if let Some(end) = self.inner.ends.lock().get(&segment.id) {
-            return Ok(Some(*end));
+        let cached = self.inner.ends.lock().get(&segment.id).copied();
+        if cached.is_some() {
+            return Ok(cached);
         }
+        self.find_recorded_end(segment).await
+    }
+
+    pub(super) async fn find_recorded_end(&self, segment: &SegmentRef) -> ReadResult<Option<Lsn>> {
         let Some(head) = self.head(segment.db()).await? else {
             return Ok(None);
         };
+        if let Some(checkpoint) = head.value.checkpoint()
+            && let logkeeper_contract::CheckpointEvidence::Sealed { genesis, .. } = &checkpoint.evidence
+            && genesis.id() == segment.id
+            && checkpoint.verify_evidence(self.verifier()).is_ok()
+        {
+            return Ok(Some(checkpoint.through));
+        }
         let mut cursor = match head.value {
             Head::Hot { genesis, .. } => genesis,
             // TERM-v1 (API-v1 §4.4): the fenced final segment ends at `end`,
@@ -188,22 +200,22 @@ impl Log {
             _ => return Ok(None),
         };
         for _ in 0..64 {
-            let (id, end, members) = match &cursor.predecessor {
-                Predecessor::Segment {
-                    id, end, members, ..
-                } => (*id, *end, members.clone()),
-                _ => return Ok(None),
+            let Predecessor::Segment { id, base, end, chain, members, fence, .. } = &cursor.predecessor
+            else {
+                return Ok(None);
             };
-            self.inner.ends.lock().insert(id, end);
-            if id == segment.id {
-                return Ok(Some(end));
+            let before = base.0.checked_sub(1).map(Lsn).ok_or(Refusal::Corrupted)?;
+            fence.admits_for(*id, before, members, *end, chain, false, self.verifier())?;
+            self.inner.ends.lock().insert(*id, *end);
+            if *id == segment.id {
+                return Ok(Some(*end));
             }
             let mut next = None;
-            for member in &members {
+            for member in members {
                 if let Ok(SegReply::Described { genesis }) = self
-                    .call(member.keeper, SegRequest::Describe { segment: id })
+                    .call(member.keeper, SegRequest::Describe { segment: *id })
                     .await
-                    && genesis.id() == id
+                    && genesis.id() == *id
                 {
                     next = Some(genesis);
                     break;

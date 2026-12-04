@@ -159,6 +159,7 @@ impl Log {
         let mut acks = Vec::new();
         let mut fenced = false;
         let mut expired = false;
+        let mut missing = false;
         // Whether some member may hold this batch: it accepted (even below
         // `last`), or its reply never came back, so it may have stored the
         // batch unseen. Only when every member definitely refused is
@@ -177,6 +178,9 @@ impl Log {
                 });
                 equivocation = Some(equivocation.flatten().or(evidence));
             }
+            if matches!(reply, Ok(Ok(SegReply::Refused(SegRefusal::NotFound)))) {
+                missing = true;
+            }
             match law::break_on(member_answer(&reply, last)) {
                 None => {
                     if let Ok(Ok(SegReply::Accepted { witnessed_us, .. })) = reply {
@@ -184,7 +188,9 @@ impl Log {
                     }
                 }
                 Some(law::Break::Fenced) => fenced = true,
-                Some(law::Break::Expired) => expired = true,
+                Some(law::Break::Expired) => {
+                    expired |= matches!(reply, Ok(Ok(SegReply::Refused(SegRefusal::Expired))));
+                }
                 Some(law::Break::Degraded) => writer.degraded.store(true, Ordering::Relaxed),
             }
             if acks.len() >= QUORUM {
@@ -207,9 +213,14 @@ impl Log {
                 }
             });
         }
+        // A missing slot carries no fence evidence. On the slow path, use
+        // the database's own head chain to recognize a retired segment.
+        if acks.len() < QUORUM && missing && !fenced {
+            fenced = matches!(self.find_recorded_end(segment).await, Ok(Some(_)));
+        }
         if fenced {
             writer.mark(Refusal::Fenced);
-        } else if expired {
+        } else if expired || (missing && acks.len() >= QUORUM) {
             writer.mark(Refusal::Expired);
         }
         if acks.len() >= QUORUM {

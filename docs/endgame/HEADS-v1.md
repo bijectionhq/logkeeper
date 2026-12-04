@@ -162,7 +162,7 @@ fenced segment with no recorded end uses the quorum's `commit`. The segment may 
 Answers:
 
 - `Trimmed { base }` once `at` is below a keeper's base;
-- `Punctured` once the segment is dropped (every member answering is a tombstone, or `K_S` is gone);
+- `Punctured` on keeper tombstone evidence or a deleted `K_S`; a missing keeper slot alone carries no evidence;
 - `NotFound` when `at` is above `committed` or below `genesis.base`.
 
 The seal is the one the keepers stored with the batch, so its `commit` field may be below `last`. Its
@@ -199,6 +199,36 @@ What the code keeps, checked against it:
 - An arbitrary cut `c` with `previous_last < c < last` has no chain digest at `c` in any seal. After a drop, no
   keeper holds the records that would prove it. Only a receipt that captured the seal holding `c` before the drop
   proves which batch held `c`.
+
+## Keeper tombstone retirement
+
+The keeper retains a tombstone for a dropped or expired empty slot while the original Genesis could
+still be admitted. The segment ID binds all 128 bits of the Genesis nonce. Its high 64 bits give the
+Unix issue time in milliseconds and its low 64 bits are random. For an absent ID, a keeper accepts
+this time only if it is newer than its durable retirement floor, younger than `D_SEG` (24 h), and
+at most `MAX_WITNESS_STEP` (10 min) ahead of the keeper's wall clock. An idempotent retry to a live
+slot uses the slot already held. Empty-slot expiry keeps its existing bound of at least `60 × q`.
+
+When a tombstone's Genesis is `D_SEG` old or already below the floor, the keeper durably raises the
+floor to at least that issue time and removes the tombstone. The two effects share a WAL record.
+The floor also survives checkpoint and WAL pruning. An append to an absent ID returns local
+`NotFound`. Replaying the original Genesis returns `Expired` even after a clock rollback or
+restart. Changing the issue time changes the ID and invalidates the old segment's batch signatures
+for it. A member that retains its fenced slot still refuses append, and any member of the fence
+quorum that removed it cannot recreate it. Quorum intersection preserves the fenced end.
+Collection advances with the keeper's wall clock and runs on a keeper timer, including when
+clients are idle. A clock rollback can delay collection or Genesis admission, while the
+durable floor keeps earlier retirements effective.
+
+A client treats a member's `NotFound` as a missing slot. After an append that received no quorum
+and encountered a missing slot, it reads that database's head and checks the named segment chain
+or the head's sealed checkpoint. A verified fence for the old segment (including an archived
+fence certificate when retained by the caller) supplies the retired end. The append is definitely
+`Fenced` only if every member definitely refused the call. If the head still names the segment
+or the reachable evidence does not settle it, the client retains the unknown outcome unless
+another definite refusal settles the call. Resolving it uses the usual reseal and recovered-end
+rule. A client never recreates a missing ID. This retirement rule leaves the SEALREC-v1 anchor
+set unchanged.
 
 ## Continuation seal at a fenced end
 

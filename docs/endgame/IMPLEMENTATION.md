@@ -170,10 +170,13 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   the store). `witness_last` / `with_witness_last` carry `last` across a
   restart; the first signature of an incarnation is bounded below only.
   `MAX_WITNESS_STEP` is the contract's (`logkeeper_contract::MAX_WITNESS_STEP`).
-- `store.rs` (`logkeeper_keeper`) — durable WAL (`MAGIC = b"LKSEGW18"`, CRC-32 framed,
-  crash-safe truncation of torn tail frames), and `<dir>/witness`
-  (`LKWITN01 ‖ i64 at_us ‖ crc32`, replaced atomically and synced before a
-  `Witnessed` reply leaves; damaged refuses to open).
+- `store/{wal,checkpoint,commit}.rs` — `LKSEGW20` generation files, `LKCUT001`
+  checkpoint cuts and `LKSLOT01` slot images. Formats also bind the segment
+  wire version. Group commit syncs the WAL before publishing the durable read
+  view and acknowledging writes. Startup replays only the uncovered generation
+  tail. See [SCALE-v1](SCALE-v1.md#keeper-wal-and-group-commit-audit-2-s8).
+- `store/witness.rs` — `<dir>/witness` (`LKWITN01 ‖ i64 at_us ‖ crc32`),
+  replaced atomically and synced before a `Witnessed` reply leaves.
   `SegmentStore::witness_ahead_us` / `witness_stuck`: how far `last` is ahead
   of the wall clock, and whether by more than `MAX_WITNESS_STEP`; checked at
   open, after each `Witnessed` reply and at each scrape, with an incident

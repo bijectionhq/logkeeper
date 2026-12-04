@@ -262,7 +262,7 @@ mod tests {
     async fn a_witness_crosses_the_wire_and_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let wal = |k: u128| {
-            std::fs::metadata(dir.path().join(format!("{k}")).join("segments.wal"))
+            std::fs::metadata(dir.path().join(format!("{k}")).join("wal-00000000000000000001"))
                 .unwrap()
                 .len()
         };

@@ -1,0 +1,423 @@
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use logkeeper_contract::{
+    CellId, D_SEG, DbId, DbRef, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Scope,
+    SegmentGenesis,
+};
+
+use super::checkpoint::Checkpoint;
+use super::wal::{header, remove_covered, wal_name};
+use super::*;
+use crate::core::TestWriter;
+
+const WALL_US: i64 = 1_800_000_000_000_000;
+const WAIT: Duration = Duration::from_secs(8);
+
+fn genesis() -> SegmentGenesis {
+    SegmentGenesis {
+        format: LOG_FORMAT,
+        db: DbRef {
+            cell: CellId::new("c1").unwrap(),
+            pool: PoolId::new("p1").unwrap(),
+            db: DbId(1),
+        },
+        writer: [1; 32],
+        writer_node: NodeId(1),
+        segment_key: TestWriter::key(1),
+        base: Lsn(1),
+        predecessor: Predecessor::Empty,
+        members: ["a", "b", "c"]
+            .into_iter()
+            .zip(1u128..)
+            .map(|(z, k)| Member {
+                keeper: KeeperId(k),
+                zone: z.to_owned(),
+            })
+            .collect(),
+        masking_base: Lsn(0),
+        nonce: ((WALL_US / 1_000) as u128) << 64 | 1,
+    }
+}
+
+fn settings() -> StoreSettings {
+    StoreSettings::new(KeeperId(1), "a", 1_000)
+}
+
+fn caller() -> Caller {
+    Caller {
+        key: [1; 32],
+        node: NodeId(1),
+        scope: Scope { cell: CellId::new("c1").unwrap(), pool: PoolId::new("p1").unwrap() },
+    }
+}
+
+fn open(dir: &Path) -> SegmentStore {
+    SegmentStore::open_with_clock(dir, settings(), Arc::new(|| WALL_US)).unwrap()
+}
+
+fn step(store: &SegmentStore, request: SegRequest) -> SegReply {
+    store.step(&caller(), request).unwrap()
+}
+
+fn create(store: &SegmentStore, genesis: &SegmentGenesis) {
+    assert_eq!(step(store, SegRequest::Genesis { genesis: genesis.clone() }), SegReply::Created);
+}
+
+fn query(store: &SegmentStore, genesis: &SegmentGenesis) -> SegReply {
+    step(store, SegRequest::Query { segment: genesis.id() })
+}
+
+fn records(store: &SegmentStore, genesis: &SegmentGenesis, from: u64) -> SegReply {
+    step(store, SegRequest::Read { segment: genesis.id(), from: Lsn(from), max: 10 })
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for keeper");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn wal_round_trips_and_refuses_old_magic() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let g = genesis();
+    let caller = Caller {
+        key: [1; 32],
+        node: logkeeper_contract::NodeId(1),
+        scope: logkeeper_contract::Scope {
+            cell: CellId::new("c1").unwrap(),
+            pool: PoolId::new("p1").unwrap(),
+        },
+    };
+    assert_eq!(
+        store
+            .step(&caller, SegRequest::Genesis { genesis: g.clone() })
+            .unwrap(),
+        SegReply::Created
+    );
+    let mut tw = TestWriter::new(1, &g);
+    let req = tw.append(vec![logkeeper_testkit::sealed_fixture(false, b"ciphertext")], Lsn(0));
+    assert!(matches!(
+        store.step(&caller, req).unwrap(),
+        SegReply::Accepted { accepted: Lsn(1), .. }
+    ));
+    drop(store);
+
+    // Reopen replays the segment and its ciphertext record.
+    let reopened = open(dir.path());
+    assert_eq!(reopened.live(), 1);
+    let SegReply::Records { records, .. } = reopened
+        .step(
+            &caller,
+            SegRequest::Read {
+                segment: g.id(),
+                from: Lsn(1),
+                max: 10,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected records");
+    };
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].1.bytes.as_ref(), b"\0ciphertext");
+
+    for (name, magic) in [
+        ("segments.wal".to_owned(), b"LKSEGW18"),
+        (wal_name(1), b"LKSEGW18"),
+        ("checkpoint".to_owned(), b"LKCUT000"),
+    ] {
+        let old_dir = tempfile::tempdir().unwrap();
+        std::fs::write(old_dir.path().join(name), magic).unwrap();
+        let err = SegmentStore::open(old_dir.path(), settings()).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("unsupported"));
+    }
+}
+
+/// The last signed witness time survives a restart: a keeper whose clock
+/// is now behind it signs that time again, never an earlier one; a
+/// damaged witness file refuses to open.
+#[test]
+fn the_last_witness_time_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids = Arc::new(logkeeper_testkit::TestIdentities::new());
+    let cell = CellId::new("c1").unwrap();
+    let mut settings = StoreSettings::new(KeeperId(1), "a", 1_000);
+    settings.identity = Some(Arc::new(ids.issue(KeeperId(1))));
+    settings.cell = Some(cell.clone());
+    let wall = Arc::new(AtomicI64::new(1_800_000_000_000_000));
+    let clock: WallClock = {
+        let wall = Arc::clone(&wall);
+        Arc::new(move || wall.load(Ordering::SeqCst))
+    };
+    let caller = Caller {
+        key: [1; 32],
+        node: logkeeper_contract::NodeId(1),
+        scope: logkeeper_contract::Scope {
+            cell: cell.clone(),
+            pool: PoolId::new("control").unwrap(),
+        },
+    };
+    let witness = |store: &SegmentStore| {
+        let request = SegRequest::Witness {
+            cell: cell.clone(),
+            nonce: [3; 32],
+        };
+        match store.step(&caller, request).unwrap() {
+            SegReply::Witnessed(answer) => answer.at_us,
+            other => panic!("expected a witness, got {other:?}"),
+        }
+    };
+
+    let store = SegmentStore::open_with_clock(dir.path(), settings.clone(), Arc::clone(&clock))
+        .unwrap();
+    let signed = witness(&store);
+    assert_eq!(signed, 1_800_000_000_000_000);
+    drop(store);
+
+    // The clock went back an hour across the restart.
+    wall.store(signed - 3_600_000_000, Ordering::SeqCst);
+    let store = SegmentStore::open_with_clock(dir.path(), settings.clone(), Arc::clone(&clock))
+        .unwrap();
+    assert_eq!(witness(&store), signed);
+    // Nothing went to the segment WAL.
+    drop(store);
+    assert_eq!(
+        std::fs::read(dir.path().join(wal_name(1))).unwrap(),
+        header(1).to_vec()
+    );
+
+    let mut damaged = std::fs::read(dir.path().join("witness")).unwrap();
+    damaged[10] ^= 1;
+    std::fs::write(dir.path().join("witness"), damaged).unwrap();
+    assert!(SegmentStore::open_with_clock(dir.path(), settings, clock).is_err());
+}
+
+#[test]
+fn restores_trimmed_snapshot_and_tail_after_a_torn_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = genesis();
+    let mut writer = TestWriter::new(1, &g);
+    let store = open(dir.path());
+    create(&store, &g);
+    let append = |writer: &mut TestWriter, bytes| {
+        writer.append(vec![logkeeper_testkit::sealed_fixture(false, bytes)], Lsn(0))
+    };
+    step(&store, append(&mut writer, b"trimmed"));
+    step(&store, writer.trim());
+    step(&store, append(&mut writer, b"checkpointed"));
+    step(&store, writer.beacon(Lsn(2)));
+    let checkpointed = records(&store, &g, 2);
+    drop(store);
+
+    let mut segments = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let mut wal = Wal::open(dir.path(), &mut segments).unwrap();
+    wal.rotate().unwrap();
+    let image = Checkpoint {
+        cut: 1,
+        floor: segments.genesis_floor(),
+        slots: vec![(g.id(), segments.slot(g.id()).cloned())],
+    };
+    image.save(dir.path()).unwrap();
+    remove_covered(dir.path(), 0, 1).unwrap();
+    assert!(!dir.path().join(wal_name(1)).exists());
+    drop(wal);
+
+    let store = open(dir.path());
+    assert_eq!(records(&store, &g, 2), checkpointed);
+    step(&store, append(&mut writer, b"tail"));
+    let expected = records(&store, &g, 2);
+    drop(store);
+
+    let tail = dir.path().join(wal_name(2));
+    let before = tail.metadata().unwrap().len();
+    OpenOptions::new().append(true).open(&tail).unwrap()
+        .write_all(&[0, 0, 0, 16, 0, 0, 0, 0, 99]).unwrap();
+    let store = open(dir.path());
+    assert_eq!(records(&store, &g, 2), expected);
+    assert_eq!(tail.metadata().unwrap().len(), before);
+}
+
+#[test]
+fn partial_checkpoint_publication_skips_each_covered_slot_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = genesis();
+    let mut other = g.clone();
+    other.nonce += 1;
+    let store = open(dir.path());
+    create(&store, &g);
+    create(&store, &other);
+    let append = |genesis: &SegmentGenesis| {
+        TestWriter::new(1, genesis).append(
+            vec![logkeeper_testkit::sealed_fixture(false, b"data")],
+            Lsn(0),
+        )
+    };
+    step(&store, append(&g));
+    step(&store, append(&other));
+    step(&store, SegRequest::Fence { segment: g.id() });
+    step(&store, SegRequest::Drop { segment: g.id() });
+    let dropped = query(&store, &g);
+    let untouched = records(&store, &other, 1);
+    drop(store);
+
+    let mut slots = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let mut wal = Wal::open(dir.path(), &mut slots).unwrap();
+    wal.rotate().unwrap();
+    Checkpoint {
+        cut: 1,
+        floor: 0,
+        slots: vec![(g.id(), slots.slot(g.id()).cloned())],
+    }.save(dir.path()).unwrap();
+    // Model power loss after installing this slot image and before the
+    // checkpoint cut and other slot image were published.
+    std::fs::remove_file(dir.path().join("checkpoint")).unwrap();
+    drop(wal);
+    let store = open(dir.path());
+    assert_eq!(query(&store, &g), dropped);
+    assert_eq!(records(&store, &other, 1), untouched);
+    assert!(dir.path().join(wal_name(1)).exists());
+}
+
+#[test]
+fn expired_tombstones_cannot_be_recreated_even_after_clock_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock_us = Arc::new(AtomicI64::new(WALL_US));
+    let clock: WallClock = {
+        let clock_us = Arc::clone(&clock_us);
+        Arc::new(move || clock_us.load(Ordering::SeqCst))
+    };
+    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
+    let g = genesis();
+    create(&store, &g);
+    let append = TestWriter::new(1, &g).append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"late")],
+        Lsn(0),
+    );
+    step(&store, SegRequest::Fence { segment: g.id() });
+    step(&store, SegRequest::Drop { segment: g.id() });
+    let retry = SegRequest::Genesis { genesis: g.clone() };
+    assert_eq!(step(&store, retry.clone()), SegReply::Refused(SegRefusal::Fenced));
+    assert_eq!(step(&store, append.clone()), SegReply::Refused(SegRefusal::Expired));
+
+    clock_us.store(WALL_US + D_SEG.as_micros() as i64, Ordering::SeqCst);
+    wait_until(|| query(&store, &g) == SegReply::Refused(SegRefusal::NotFound));
+    drop(store);
+    // Force checkpoint and deletion of the WAL carrying the cutoff.
+    let mut slots = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let mut wal = Wal::open(dir.path(), &mut slots).unwrap();
+    assert!(slots.slot(g.id()).is_none());
+    wal.rotate().unwrap();
+    Checkpoint { cut: 1, floor: slots.genesis_floor(), slots: vec![(g.id(), None)] }
+        .save(dir.path()).unwrap();
+    remove_covered(dir.path(), 0, 1).unwrap();
+    drop(wal);
+
+    clock_us.store(WALL_US, Ordering::SeqCst);
+    let store = SegmentStore::open_with_clock(dir.path(), settings(), clock).unwrap();
+    assert_eq!(step(&store, retry), SegReply::Refused(SegRefusal::Expired));
+    assert_eq!(step(&store, append), SegReply::Refused(SegRefusal::NotFound));
+    let mut fresh = g;
+    fresh.nonce += 1 << 64;
+    create(&store, &fresh);
+}
+
+#[test]
+fn a_group_is_ordered_and_reads_during_fsync_see_only_synced_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let armed = Arc::new(AtomicBool::new(false));
+    let (sync_started, started) = mpsc::channel();
+    let (release, sync_release) = mpsc::channel();
+    let before_sync = {
+        let armed = Arc::clone(&armed);
+        let sync_release = Mutex::new(sync_release);
+        Arc::new(move || {
+            if armed.load(Ordering::SeqCst) {
+                sync_started.send(()).map_err(io::Error::other)?;
+                sync_release.lock().recv_timeout(WAIT).map_err(io::Error::other)?;
+            }
+            Ok(())
+        })
+    };
+    let store = Arc::new(SegmentStore::open_inner(
+        dir.path(), settings(), Arc::new(|| WALL_US), Some(before_sync),
+    ).unwrap());
+    let g = genesis();
+    create(&store, &g);
+    armed.store(true, Ordering::SeqCst);
+
+    let mut writer = TestWriter::new(1, &g);
+    let mut submit = |value| {
+        let request = writer.append(
+            vec![logkeeper_testkit::sealed_fixture(false, &[value])], Lsn(0),
+        );
+        let store = Arc::clone(&store);
+        let (reply, result) = mpsc::channel();
+        let task = thread::spawn(move || {
+            reply.send(step(&store, request)).unwrap();
+        });
+        (result, task)
+    };
+    let (first, t1) = submit(1);
+    started.recv_timeout(WAIT).unwrap();
+    let (second, t2) = submit(2);
+    wait_until(|| store.commit.pending() == 1);
+    let (third, t3) = submit(3);
+    wait_until(|| store.commit.pending() == 2);
+    assert!(first.try_recv().is_err());
+    assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty()));
+
+    release.send(()).unwrap();
+    started.recv_timeout(WAIT).unwrap();
+    assert!(matches!(first.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(1), .. }));
+    assert!(second.try_recv().is_err());
+    assert!(third.try_recv().is_err());
+    assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.len() == 1));
+
+    release.send(()).unwrap();
+    assert!(matches!(second.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(2), .. }));
+    assert!(matches!(third.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(3), .. }));
+    for task in [t1, t2, t3] {
+        task.join().unwrap();
+    }
+    assert!(started.try_recv().is_err(), "two queued appends shared one sync");
+    let expected = records(&store, &g, 1);
+    drop(store);
+    assert_eq!(records(&open(dir.path()), &g, 1), expected);
+}
+
+#[test]
+fn failed_sync_never_publishes_or_acknowledges_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let fail = Arc::new(AtomicBool::new(false));
+    let before_sync = {
+        let fail = Arc::clone(&fail);
+        Arc::new(move || {
+            if fail.load(Ordering::SeqCst) {
+                return Err(io::Error::other("simulated failed WAL sync"));
+            }
+            Ok(())
+        })
+    };
+    let store = SegmentStore::open_inner(
+        dir.path(), settings(), Arc::new(|| WALL_US), Some(before_sync),
+    ).unwrap();
+    let g = genesis();
+    create(&store, &g);
+    fail.store(true, Ordering::SeqCst);
+    let request = TestWriter::new(1, &g).append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"unsynced")],
+        Lsn(0),
+    );
+    assert!(store.step(&caller(), request.clone()).is_err());
+    assert!(store.step(&caller(), request).is_err());
+    assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty()));
+}

@@ -29,6 +29,8 @@ pub struct SegmentGenesis {
     /// `last_masking` of the history at `base - 1`.
     pub masking_base: Lsn,
     /// Makes the id unique when two sealers prepare the same continuation.
+    /// On keeper admission the high 64 bits give the Unix issue time in ms.
+    /// The low 64 bits are random, and the complete value is bound by the id.
     pub nonce: u128,
 }
 

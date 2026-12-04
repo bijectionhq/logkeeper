@@ -4,31 +4,32 @@ use logkeeper_contract::{BatchSeal, Digest32, Lsn, Record, SegmentGenesis, Segme
 use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegState, seal_verifies};
 
-pub(super) struct Live {
-    pub(super) id: SegmentId,
-    pub(super) genesis: SegmentGenesis,
+#[derive(Clone)]
+pub(crate) struct Live {
+    pub(crate) id: SegmentId,
+    pub(crate) genesis: SegmentGenesis,
     /// Ciphertext records `[base, accepted]`.
-    pub(super) records: VecDeque<Record>,
+    pub(crate) records: VecDeque<Record>,
     /// The chain digest at each held position, beside `records`.
-    pub(super) chains: VecDeque<Digest32>,
+    pub(crate) chains: VecDeque<Digest32>,
     /// The chain digest at `base - 1`.
-    pub(super) base_chain: Digest32,
+    pub(crate) base_chain: Digest32,
     /// Writer seals of batches ending in `[base, accepted]`.
-    pub(super) seals: BTreeMap<Lsn, BatchSeal>,
-    pub(super) tip: Option<BatchSeal>,
-    pub(super) signed: Option<BatchSeal>,
+    pub(crate) seals: BTreeMap<Lsn, BatchSeal>,
+    pub(crate) tip: Option<BatchSeal>,
+    pub(crate) signed: Option<BatchSeal>,
     /// Lowest retained position (initialized to `genesis.base`; advances on `Trim`).
-    pub(super) base: Lsn,
-    pub(super) accepted: Lsn,
-    pub(super) commit: Lsn,
-    pub(super) fenced: bool,
-    pub(super) last_masking: Lsn,
-    pub(super) last_heard: u64,
-    pub(super) created: u64,
+    pub(crate) base: Lsn,
+    pub(crate) accepted: Lsn,
+    pub(crate) commit: Lsn,
+    pub(crate) fenced: bool,
+    pub(crate) last_masking: Lsn,
+    pub(crate) last_heard: u64,
+    pub(crate) created: u64,
 }
 
 impl Live {
-    pub(super) fn state(&self) -> SegState {
+    pub(crate) fn state(&self) -> SegState {
         SegState {
             fenced: self.fenced,
             accepted: self.accepted,

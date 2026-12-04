@@ -549,3 +549,36 @@ async fn an_equivocation_beside_a_quorum_still_compromises_the_writer() {
     );
     world.assert_none_above(&segment, Lsn(3));
 }
+
+#[tokio::test(start_paused = true)]
+async fn missing_slots_use_the_head_chain_to_distinguish_a_fence() {
+    let world = World::new(Q);
+    let (writer, port) = world.expiring_log(1);
+    let (head, old_writer) = wake(&writer, &world.db(91), 1).await;
+    let segment = hot(&head);
+
+    // A separate node instance of the writer can seal without mutating
+    // old_writer's local state. The successor contains the quorum certificate.
+    let coordinator = world.log(1);
+    let (new_head, new_writer) = hot_parts(
+        coordinator.seal(segment.db(), head.version, Next::Hot { checkpoint: None })
+            .await.unwrap(),
+    );
+    let next = hot(&new_head);
+    port.missing.lock().extend(members(&segment));
+    assert_eq!(
+        old_writer.append(Lsn(1), vec![rec(b"late")]).await,
+        Err(WriteError::Definite(Refusal::Fenced)),
+    );
+
+    let db = world.db(92);
+    port.missing.lock().clear();
+    let (head, current) = wake(&writer, &db, 1).await;
+    port.missing.lock().extend(members(&hot(&head)));
+    assert_eq!(
+        current.append(Lsn(1), vec![rec(b"unresolved")]).await,
+        Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append })),
+    );
+    assert_ne!(segment.id, next.id);
+    drop(new_writer);
+}

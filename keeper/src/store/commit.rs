@@ -1,0 +1,302 @@
+use std::collections::HashMap;
+use std::io;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use logkeeper_contract::{Caller, SegmentId};
+use logkeeper_proto::{SegReply, SegRequest};
+use parking_lot::{Condvar, Mutex, RwLock};
+
+use crate::core::Segments;
+
+use super::change::Change;
+use super::checkpoint::Checkpoint;
+use super::wal::{Wal, remove_covered};
+
+const GROUP_WINDOW: Duration = Duration::from_millis(2);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+const SEGMENT_BYTES: u64 = 64 << 20;
+const MAINTENANCE_BATCH: usize = 128;
+
+/// A wall clock in µs since the Unix epoch.
+pub type WallClock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+#[cfg(test)]
+pub(super) type SyncHook = Option<Arc<dyn Fn() -> io::Result<()> + Send + Sync>>;
+#[cfg(not(test))]
+pub(super) type SyncHook = ();
+
+struct Queue {
+    decided: Segments,
+    pending: Vec<(Change, u64)>,
+    pending_ids: HashMap<SegmentId, u64>,
+    latest: u64,
+    durable: u64,
+    failed: Option<(io::ErrorKind, String)>,
+    closing: bool,
+}
+
+impl Queue {
+    fn push(&mut self, change: Change, now_ms: u64) {
+        self.latest += 1;
+        self.pending_ids.insert(change.id(), self.latest);
+        self.pending.push((change, now_ms));
+    }
+
+    fn result(&self) -> io::Result<()> {
+        if let Some((kind, message)) = &self.failed {
+            return Err(io::Error::new(*kind, message.clone()));
+        }
+        Ok(())
+    }
+
+    fn maintain(&mut self, now_ms: u64, wall_us: i64) -> bool {
+        let expired = self.decided.expire_due(now_ms, MAINTENANCE_BATCH);
+        let retired = self.decided.tombstones_due(wall_us, MAINTENANCE_BATCH);
+        let more = expired.len() == MAINTENANCE_BATCH || retired.len() == MAINTENANCE_BATCH;
+        for event in expired {
+            self.push(Change::Segment(event), now_ms);
+        }
+        for (issued_ms, id) in retired {
+            self.push(Change::Forget { id, issued_ms }, now_ms);
+        }
+        more
+    }
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    changed: Condvar,
+    published: RwLock<Segments>,
+    started_at: Instant,
+    clock: WallClock,
+    #[cfg(test)]
+    before_sync: SyncHook,
+}
+
+pub(super) struct Committer {
+    shared: Arc<Shared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Committer {
+    pub(super) fn start(
+        initial: Segments,
+        wal: Wal,
+        clock: WallClock,
+        before_sync: SyncHook,
+    ) -> io::Result<Self> {
+        #[cfg(not(test))]
+        let () = before_sync;
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue {
+                decided: initial.clone(),
+                pending: Vec::new(),
+                pending_ids: HashMap::new(),
+                latest: 0,
+                durable: 0,
+                failed: None,
+                closing: false,
+            }),
+            changed: Condvar::new(),
+            published: RwLock::new(initial),
+            started_at: Instant::now(),
+            clock,
+            #[cfg(test)]
+            before_sync,
+        });
+        let writer = Arc::clone(&shared);
+        let worker = thread::Builder::new().name("keeper-wal".into()).spawn(move || {
+            if let Err(e) = run(&writer, wal) {
+                let mut queue = writer.queue.lock();
+                queue.failed = Some((e.kind(), e.to_string()));
+                eprintln!("logkeeper keeper: WAL persistence stopped: {e}");
+                writer.changed.notify_all();
+            }
+        })?;
+        Ok(Self { shared, worker: Some(worker) })
+    }
+
+    pub(super) fn read(&self, caller: &Caller, request: SegRequest) -> SegReply {
+        self.shared.published.read().read_durable(caller, request)
+    }
+
+    pub(super) fn decide(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
+        let id = request.segment().expect("a mutation names a segment");
+        let shared = &self.shared;
+        let mut queue = shared.queue.lock();
+        queue.result()?;
+        let now_ms = elapsed_ms(shared.started_at);
+        let wall_us = (shared.clock)();
+        let before = queue.decided.signed(id);
+        let (reply, events) = queue.decided.durable_step(caller, now_ms, wall_us, request);
+        if events.is_empty() {
+            if let Some(seal) = queue.decided.signed(id).filter(|seal| Some(*seal) != before) {
+                queue.push(Change::Note { id, seal }, now_ms);
+            }
+        } else {
+            for event in events {
+                queue.push(Change::Segment(event), now_ms);
+            }
+        }
+        if let Some(ticket) = queue.pending_ids.get(&id).copied() {
+            shared.changed.notify_all();
+            while queue.durable < ticket {
+                queue.result()?;
+                shared.changed.wait(&mut queue);
+            }
+        }
+        Ok(reply)
+    }
+
+    pub(super) fn live(&self) -> usize {
+        self.shared.published.read().live()
+    }
+
+    pub(super) fn set_draining(&self, draining: bool) {
+        self.shared.queue.lock().decided.set_draining(draining);
+    }
+
+    pub(super) fn draining(&self) -> bool {
+        self.shared.queue.lock().decided.draining()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending(&self) -> usize {
+        self.shared.queue.lock().pending.len()
+    }
+}
+
+impl Drop for Committer {
+    fn drop(&mut self) {
+        self.shared.queue.lock().closing = true;
+        self.shared.changed.notify_all();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn run(shared: &Shared, wal: Wal) -> io::Result<()> {
+    let mut checkpoint = None;
+    let result = run_batches(shared, wal, &mut checkpoint);
+    // Keep ownership of the store directory until every checkpoint writer has
+    // stopped, including when a later WAL sync fails.
+    let completion = checkpoint.map(finished).transpose();
+    result.and(completion.map(|_| ()))
+}
+
+fn run_batches(
+    shared: &Shared,
+    mut wal: Wal,
+    checkpoint: &mut Option<JoinHandle<io::Result<u64>>>,
+) -> io::Result<()> {
+    let mut maintenance_at = Instant::now() + MAINTENANCE_INTERVAL;
+    let mut checkpoint_at = Instant::now() + CHECKPOINT_INTERVAL;
+    loop {
+        let mut queue = shared.queue.lock();
+        if Instant::now() >= maintenance_at && !queue.closing {
+            let now_ms = elapsed_ms(shared.started_at);
+            let more = queue.maintain(now_ms, (shared.clock)());
+            maintenance_at = Instant::now();
+            if !more {
+                maintenance_at += MAINTENANCE_INTERVAL;
+            }
+        }
+
+        if queue.pending.is_empty() {
+            if queue.closing {
+                return Ok(());
+            }
+            shared.changed.wait_until(&mut queue, maintenance_at);
+        }
+        if !queue.pending.is_empty() {
+            let deadline = Instant::now() + GROUP_WINDOW;
+            while !queue.closing && Instant::now() < deadline {
+                shared.changed.wait_until(&mut queue, deadline);
+            }
+            let changes = std::mem::take(&mut queue.pending);
+            let ticket = queue.latest;
+            drop(queue);
+            flush(shared, &mut wal, changes, ticket)?;
+        } else {
+            drop(queue);
+        }
+
+        if checkpoint.as_ref().is_some_and(|job| job.is_finished()) {
+            wal.checkpointed = finished(checkpoint.take().expect("completed job"))?;
+        }
+        if wal.bytes >= SEGMENT_BYTES || (wal.bytes > 0 && Instant::now() >= checkpoint_at) {
+            wal.rotate()?;
+        }
+        let cut = wal.generation - 1;
+        if checkpoint.is_none() && cut > wal.checkpointed {
+            // The active generation must also be covered by the images if it
+            // has already published changes. Cut it before capturing state.
+            if wal.bytes > 0 {
+                wal.rotate()?;
+            }
+            *checkpoint = Some(start_checkpoint(shared, &mut wal)?);
+            checkpoint_at = Instant::now() + CHECKPOINT_INTERVAL;
+        }
+    }
+}
+
+fn flush(shared: &Shared, wal: &mut Wal, changes: Vec<(Change, u64)>, ticket: u64) -> io::Result<()> {
+    wal.write(&changes)?;
+    #[cfg(test)]
+    if let Some(before_sync) = &shared.before_sync {
+        before_sync()?;
+    }
+    wal.sync()?;
+    let mut ids = Vec::with_capacity(changes.len());
+    let mut forgotten = Vec::new();
+    for (change, now_ms) in changes {
+        ids.push(change.id());
+        if let Change::Forget { id, issued_ms } = &change {
+            forgotten.push((*id, *issued_ms));
+        }
+        change.apply(&mut shared.published.write(), now_ms);
+    }
+    let mut queue = shared.queue.lock();
+    // Only advance admission's floor after the retirement is durable. While
+    // syncing, the original tombstone still blocks recreating this id.
+    for (id, issued_ms) in forgotten {
+        queue.decided.forget(id, issued_ms);
+    }
+    queue.durable = ticket;
+    for id in ids {
+        if queue.pending_ids.get(&id).is_some_and(|seen| *seen <= ticket) {
+            queue.pending_ids.remove(&id);
+        }
+    }
+    shared.changed.notify_all();
+    Ok(())
+}
+
+fn start_checkpoint(shared: &Shared, wal: &mut Wal) -> io::Result<JoinHandle<io::Result<u64>>> {
+    let cut = wal.generation - 1;
+    let floor = shared.published.read().genesis_floor();
+    let slots = wal.dirty.drain().map(|id| {
+        let slot = shared.published.read().slot(id).cloned();
+        (id, slot)
+    }).collect();
+    let image = Checkpoint { cut, floor, slots };
+    let dir = wal.dir.clone();
+    let previous = wal.checkpointed;
+    thread::Builder::new().name("keeper-checkpoint".into()).spawn(move || {
+        image.save(&dir)?;
+        remove_covered(&dir, previous, cut)?;
+        Ok(cut)
+    })
+}
+
+fn finished(job: JoinHandle<io::Result<u64>>) -> io::Result<u64> {
+    job.join().map_err(|_| io::Error::other("keeper checkpoint worker panicked"))?
+}
+
+pub(super) fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}

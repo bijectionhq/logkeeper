@@ -37,6 +37,7 @@
 
 mod append;
 mod apply;
+mod retention;
 mod fence;
 mod genesis;
 mod live;
@@ -44,7 +45,7 @@ mod read;
 mod trim;
 mod witness;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use logkeeper_contract::{
@@ -60,12 +61,14 @@ pub(crate) use logkeeper_contract::Caller;
 
 use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
 
-use live::Live;
+pub(crate) use live::Live;
 
-enum Slot {
+#[derive(Clone)]
+pub(crate) enum Slot {
     Live(Box<Live>),
-    /// A dropped segment: kept so a late append or genesis refuses.
+    /// A dropped segment, retained while its genesis could still be admitted.
     Tombstone {
+        issued_ms: u64,
         accepted: Lsn,
         chain: Digest32,
         commit: Lsn,
@@ -74,6 +77,7 @@ enum Slot {
 }
 
 /// Every segment one keeper holds.
+#[derive(Clone)]
 pub struct Segments {
     keeper: KeeperId,
     zone: String,
@@ -86,7 +90,10 @@ pub struct Segments {
     /// persisted: the shell sets it from configuration or a signal.
     draining: bool,
     expiry_ms: u64,
-    young: VecDeque<(u64, SegmentId)>,
+    young: BTreeSet<(u64, SegmentId)>,
+    dropped: BTreeSet<(u64, SegmentId)>,
+    live_count: usize,
+    genesis_floor: u64,
     slots: HashMap<SegmentId, Slot>,
     identity: Option<Arc<dyn IdentitySigner>>,
     verifier: Option<Arc<dyn IdentityVerifier>>,
@@ -200,7 +207,10 @@ impl Segments {
             capacity,
             draining: false,
             expiry_ms: DEFAULT_EXPIRY_MS.max(quiet_ms.saturating_mul(MIN_EXPIRY_QUIETS)),
-            young: VecDeque::new(),
+            young: BTreeSet::new(),
+            dropped: BTreeSet::new(),
+            live_count: 0,
+            genesis_floor: 0,
             slots: HashMap::new(),
             identity: None,
             verifier: None,
@@ -283,7 +293,7 @@ impl Segments {
             Ok(live) => live,
             Err(decision) => return decision,
         };
-        match request {
+        let decision = match request {
             SegRequest::Genesis { .. } | SegRequest::Witness { .. } => {
                 unreachable!("handled in decide")
             }
@@ -302,7 +312,11 @@ impl Segments {
             SegRequest::Describe { .. } => Self::describe(live, writer, scoped),
             SegRequest::Trim { through, .. } => Self::trim(live, writer, through),
             SegRequest::Drop { .. } => self.drop_segment(id, writer, scoped),
+        };
+        if matches!(decision.1.as_slice(), [Event::Accepted { .. }]) {
+            self.untrack_populated(id);
         }
+        decision
     }
 
     // Resolve missing and tombstoned slots before checking live-segment authority.
@@ -321,6 +335,7 @@ impl Segments {
                 chain,
                 commit,
                 last_masking,
+                ..
             }) => {
                 let chain = *chain;
                 let state = tombstone(*accepted, *commit, *last_masking);

@@ -545,3 +545,49 @@ must violate the refusal postcondition.
 The client uses this at `src/log/recovery_bound.rs::Log::read_held_chain` after checking each member's seal
 pages against its ciphertext. Show that any successful `Log::recovery_bound` has this witness on distinct
 keepers forming a quorum, even when another member serves a different signed history at the same end.
+
+## S8-checkpoint-replay Keeper WAL cut and checkpoint replay
+
+status: todo
+
+Files: `keeper/src/store/{wal,checkpoint,format}.rs`, SCALE-v1 "Keeper WAL and group commit".
+
+Show that at every crash point, loading CRC-checked slot images and replaying uncovered frames
+recovers a prefix containing all acknowledged events. Include a crash after a subset of the slot
+renames, after the cut rename but before the directory sync, and during covered-generation
+unlink. An early slot image skips covered events only for its own ID. Its deletion marker
+must remain until the global cut is durable. Commit floors replay independently of the
+per-slot skip. A complete frame with a bad checksum or a gap in the uncovered generations
+refuses startup. Move generation unlink ahead of cut publication as a negative control.
+
+## S8-tombstone-retirement A retired ID cannot admit a late append
+
+status: todo
+
+Files: `keeper/src/core/retention.rs`, `keeper/src/store/{change,commit,checkpoint,wal}.rs`,
+`src/log/{genesis,reads,writer_host}.rs`, HEADS-v1 "Keeper tombstone retirement".
+
+For each absent slot admitted by Genesis, prove that its time is inside the admission window
+and greater than the durable retirement floor. Dropping the tombstone durably includes its
+issue time in that floor. Replaying the same Genesis is refused after retirement, including
+with wall-clock rollback and after deleting covered WAL generations. A different issue time
+commits to a different segment ID and cannot authorize an old batch. Compose the local rule
+with quorum intersection and SEALREC-v1. At steady wall-clock progress the tombstone becomes
+eligible at issue time plus `D_SEG` or earlier if the durable floor advances past it. On a
+missing slot, prove that the client only derives `Fenced` from fence evidence and keeps a
+post-send ambiguous outcome whenever a member may have stored the append. Remove the floor
+comparison as a negative control.
+
+## S8-group-commit Group sync covers acknowledgements and read publication
+
+status: todo
+
+Files: `keeper/src/store/{commit,wal,witness}.rs`, SCALE-v1 "Keeper WAL and group commit".
+
+Show that the decision order, WAL order and published event order agree. Every reply that
+observes a pending same-slot change waits for the ticket covering it, including a duplicate
+that generated no event. A successful data sync covers every event through its batch ticket.
+A failed write or sync publishes none of the batch and stops later decisions. A read
+linearizes at a published prefix and takes no lock used during WAL or witness I/O. Show that
+a witness reply announces only a durably written time or the same already durable time.
+Move read publication before data sync as a negative control.

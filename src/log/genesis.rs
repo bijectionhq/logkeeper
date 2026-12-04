@@ -43,7 +43,12 @@ impl Log {
         // `Unreachable` after a genesis request into `Unknown`.
         let mut exclude = HashSet::new();
         let mut last_error = Refusal::Unreachable;
-        let nonce = random_nonce();
+        let placement_nonce = random_nonce();
+        let issued_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Refusal::Unreachable)?
+            .as_millis();
+        let nonce = (issued_ms << 64) | u128::from(placement_nonce as u64);
         for attempt in 0..GENESIS_ATTEMPTS {
             // A fresh writer key and data key per attempt: an attempt that
             // loses leaves an orphan K_S, and that K_S must wrap a key that
@@ -51,7 +56,7 @@ impl Log {
             // key), so dropping the installed segment's K_S erases it.
             let signer = Signer::generate();
             let data_key = Key32::random().map_err(|_| Refusal::Unreachable)?;
-            let Some(members) = self.inner.keepers.lock().choose(nonce, &exclude) else {
+            let Some(members) = self.inner.keepers.lock().choose(placement_nonce, &exclude) else {
                 return Err(last_error);
             };
             let genesis = SegmentGenesis {

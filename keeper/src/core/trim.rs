@@ -17,12 +17,19 @@ impl Segments {
     }
 
     pub fn expire(&mut self, now_ms: u64) -> Vec<Event> {
+        self.expire_due(now_ms, usize::MAX)
+    }
+
+    pub(crate) fn expire_due(&mut self, now_ms: u64, limit: usize) -> Vec<Event> {
         let mut events = Vec::new();
-        while let Some((created, id)) = self.young.front().copied() {
+        while events.len() < limit {
+            let Some((created, id)) = self.young.first().copied() else {
+                break;
+            };
             if now_ms.saturating_sub(created) < self.expiry_ms {
                 break;
             }
-            self.young.pop_front();
+            self.young.remove(&(created, id));
             if let Some(Slot::Live(live)) = self.slots.get(&id)
                 && law::expires(
                     now_ms,
@@ -33,21 +40,9 @@ impl Segments {
                     live.genesis.predecessor_end().0,
                 )
             {
-                let accepted = live.accepted;
-                let chain = live
-                    .chain_at(accepted)
-                    .expect("chain at accepted is held");
-                let (commit, last_masking) = (live.commit, live.last_masking);
-                self.slots.insert(
-                    id,
-                    Slot::Tombstone {
-                        accepted,
-                        chain,
-                        commit,
-                        last_masking,
-                    },
-                );
-                events.push(Event::Dropped { segment: id });
+                let event = Event::Dropped { segment: id };
+                self.replay(event.clone(), now_ms);
+                events.push(event);
             }
         }
         events
@@ -93,19 +88,8 @@ impl Segments {
             return refused(SegRefusal::NotFenced);
         }
         let state = live.state();
-        let chain = live.chain_at(state.accepted).expect("chain held");
-        self.slots.insert(
-            id,
-            Slot::Tombstone {
-                accepted: state.accepted,
-                chain,
-                commit: state.commit,
-                last_masking: state.last_masking,
-            },
-        );
-        (
-            SegReply::Fenced(state),
-            vec![Event::Dropped { segment: id }],
-        )
+        let event = Event::Dropped { segment: id };
+        self.replay(event.clone(), 0);
+        (SegReply::Fenced(state), vec![event])
     }
 }

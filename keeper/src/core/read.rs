@@ -1,14 +1,40 @@
 use logkeeper_contract::{Lsn, Record, SegmentGenesis, SegmentId};
-use logkeeper_proto::{Event, SegRefusal, SegReply, SegState};
+use logkeeper_law as law;
+use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
 
-use super::{Segments, Slot, live::Live, refused, tombstone};
+use super::{Caller, Segments, Slot, in_scope, live::Live, refused, tombstone};
 
 impl Segments {
     pub fn live(&self) -> usize {
-        self.slots
-            .values()
-            .filter(|slot| matches!(slot, Slot::Live(_)))
-            .count()
+        self.live_count
+    }
+
+    /// The published state is immutable to queries while a batch is syncing.
+    pub(crate) fn read_durable(&self, caller: &Caller, request: SegRequest) -> SegReply {
+        let id = request.segment().expect("a read names a segment");
+        let live = match self.slots.get(&id) {
+            None => return SegReply::Refused(SegRefusal::NotFound),
+            Some(Slot::Tombstone { accepted, commit, last_masking, .. }) => {
+                return if matches!(request, SegRequest::Query { .. }) {
+                    SegReply::Fenced(tombstone(*accepted, *commit, *last_masking))
+                } else {
+                    SegReply::Refused(SegRefusal::Fenced)
+                };
+            }
+            Some(Slot::Live(live)) => live,
+        };
+        let scoped = in_scope(caller, &live.genesis);
+        let key = caller.key == live.genesis.writer;
+        let writer = law::writer_authorized(key, scoped);
+        if key && !writer {
+            return SegReply::Refused(SegRefusal::NotInScope);
+        }
+        match request {
+            SegRequest::Query { .. } => Self::query(live, writer, scoped).0,
+            SegRequest::Read { from, max, .. } => Self::read(live, writer, scoped, from, max).0,
+            SegRequest::Describe { .. } => Self::describe(live, writer, scoped).0,
+            _ => unreachable!("only read requests use the published state"),
+        }
     }
 
     pub fn state(&self, segment: SegmentId) -> Option<SegState> {

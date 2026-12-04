@@ -209,6 +209,7 @@ pub(super) struct ExpiringPort {
     inner: Arc<dyn KeeperPort>,
     pub(super) expire: Mutex<std::collections::HashSet<KeeperId>>,
     pub(super) fence: Mutex<std::collections::HashSet<KeeperId>>,
+    pub(super) missing: Mutex<std::collections::HashSet<KeeperId>>,
     pub(super) full: std::sync::atomic::AtomicBool,
 }
 
@@ -236,6 +237,11 @@ impl KeeperPort for ExpiringPort {
                 Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Fenced))
             });
         }
+        if matches!(request, SegRequest::Append { .. }) && self.missing.lock().contains(&keeper) {
+            return Box::pin(async {
+                Ok(SegReply::Refused(logkeeper_proto::SegRefusal::NotFound))
+            });
+        }
         if matches!(request, SegRequest::Genesis { .. })
             && self.full.load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -253,6 +259,7 @@ impl World {
                 .port(key(n), NodeId(u128::from(n)), cell(), pool()),
             expire: Mutex::new(Default::default()),
             fence: Mutex::new(Default::default()),
+            missing: Mutex::new(Default::default()),
             full: std::sync::atomic::AtomicBool::new(false),
         });
         let log = Log::new(

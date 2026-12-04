@@ -861,7 +861,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 
 | `LogError` variant → API-v1 | APIs that return it | Class | "Nothing happened" test | Unknown replay safety |
 | --- | --- | --- | --- | --- |
-| `Fenced` → `Fenced` | `Writer::append`: the writer is already broken by a fence, or every member definitely refused and some refusal is `Fenced` | D | *`tests/log/append_and_outcome.rs::a_fenced_writer_refuses_definitely_before_sending`* (c5): no keeper's `accepted` moves | — |
+| `Fenced` → `Fenced` | `Writer::append`: the writer is already broken by a fence, or every member definitely refused and a member or the database's head chain established the fence | D | *`tests/log/append_and_outcome.rs::a_fenced_writer_refuses_definitely_before_sending`* (c5): no keeper's `accepted` moves | — |
 | | `Writer::append`: a member answered `Fenced` while another may hold the batch | **U** (was `Fenced`) | *`tests/log/append_and_outcome.rs::a_fenced_reply_with_a_minority_accept_is_unknown`* (c5) | Resolve by `reseal`: the batch landed iff the recovered `E >= last`. Re-append at `E + 1` only if `E < at` (§5.3) |
 | | `Reads::read` (fenced, no recorded end) | R | — | — |
 | `NotWriter` → `NotWriter` | `Maintenance::trim` (not this node's segment); a keeper's append refusal (internal: degrades) | C | `testkit/src/conformance/log/heads.rs::outsiders_are_refused` | — |
@@ -945,6 +945,10 @@ The function returns:
 - `sent && any_held` → `Unknown`;
 - otherwise `Definite(Break::Fenced)` if `any_fenced`, else `Definite(Break::Expired)` if `any_expired`, else
   `Unknown`.
+
+A keeper's `NotFound` after tombstone retirement says that its slot is absent.
+On the no-quorum path, the client resolves that response through the database's
+head chain as described in [HEADS-v1](HEADS-v1.md#keeper-tombstone-retirement).
 
 ### 5.3 Replay after `Unknown`
 

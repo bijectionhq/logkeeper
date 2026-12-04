@@ -128,7 +128,8 @@ segment compare the full `DbRef`. Its guarantees:
     (permanent tombstone in both key-home buckets). If deleting `K_S` fails,
     the segment is not reported dropped, keeper bytes are not dropped, and the
     drop retries. Only once `K_S` is deleted does `drop_segment` ask keepers to
-    drop ciphertext bytes to a tombstone. Even if a minority keeper was offline
+    drop ciphertext bytes to a bounded tombstone. Retirement follows
+    [HEADS-v1](HEADS-v1.md#keeper-tombstone-retirement). Even if a minority keeper was offline
     and retained stray ciphertext bytes, subsequent reads refuse
     `Refusal::Punctured` once any cached `K_S` expires after `L_KEY`.
 
@@ -246,10 +247,13 @@ anything beyond the writer and in-scope requests below.
   (no saturation: `through == u64::MAX` is refused as `Malformed` / `InvalidBasis`).
   A read below `base` is a typed refusal (`SegRefusal::Trimmed { base }` /
   `Refusal::Trimmed { base }`). Empty segments untouched for
-  `segment_expiry_secs` (at least `60 * q`) expire to a tombstone.
+  `segment_expiry_secs` (at least `60 * q`) expire to a tombstone. The keeper
+  retires a tombstone once the original Genesis is barred by its durable
+  retirement floor. A quorum fence still fixes the end after retirement.
 - **K7 (Monotone commit):** `commit` seen from writer seals/beacons never
-  decreases on a live keeper (across a keeper restart it recovers from persisted
-  seals).
+  decreases on a live keeper. An accepted re-signature that changes the
+  committed state is durable before reply. Reads serve only the published
+  durable state. The keeper recovers from slot checkpoints plus the WAL tail.
 
 ### 2.3 Liveness Hints
 
