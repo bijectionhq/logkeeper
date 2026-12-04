@@ -16,6 +16,8 @@ tasks rather than editing old ones.
   reading that every `use`, `super::` and `crate::` path resolves from the new location, and that `cfg`
   and macro attributes moved with their items.
 - **Static gates only, run before every push:**
+  - `sh .githooks/pre-push`, which also refuses committed merge-conflict markers. After every rebase, also run
+    `git grep -nE '^(<<<<<<<|=======|>>>>>>>)( |$)'`: nothing compiles, so nothing else would catch them.
   - `python3 verification/verus/run.py --static`, the proof-binding check (text only). If it names a
     moved item, update the binding in the same commit.
   - `python3 -I tools/crate-graph/crate-graph endgame --enforce` (uses `cargo metadata` only). It must
