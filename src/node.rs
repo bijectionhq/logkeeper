@@ -11,11 +11,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::{CellId, KeeperId, Member, PoolId};
+use logkeeper_contract::{CellId, KeeperId, Member, NodeId, PoolId};
 use logkeeper_contract::{RootFetch, SegmentKeys};
 use parking_lot::Mutex;
 
 use crate::hints::{BucketDepths, HintStore, MemberLookup, S3Hints, keeper_set_ranked, node_hints};
+use logkeeper_proto::KeeperHint;
 use crate::net::TransportPort;
 use crate::register::{RegisterStore, S3Registers};
 use crate::log::{KeeperSet, Log, LogConfig};
@@ -405,13 +406,7 @@ impl NodeConfig {
         let Some(hints) = hints else {
             return Ok((log, None));
         };
-        let directory = KeeperDirectory {
-            cell: self.cell.clone(),
-            hints,
-            discovery,
-            depths: Mutex::default(),
-            zones: self.hint_zones()?,
-        };
+        let directory = KeeperDirectory::new(hints, self.cell.clone(), self.hint_zones()?, discovery);
         directory.refresh(&log).await?;
         Ok((log, Some(directory)))
     }
@@ -445,23 +440,22 @@ impl NodeConfig {
         let log = self.connect_over(identity, registers, segment_keys, discovery.clone(), roots)?;
         Ok((
             log,
-            KeeperDirectory {
-                cell: self.cell.clone(),
-                hints,
-                discovery,
-                depths: Mutex::default(),
-                zones: self.hint_zones()?,
-            },
+            KeeperDirectory::new(hints, self.cell.clone(), self.hint_zones()?, discovery),
         ))
     }
 }
 
-/// Keeper addresses: the configured ones, those of this node's own leaves
-/// (learned at each refresh), and, for a member of a segment another node
-/// placed, a [`MemberLookup`] of its hint (S6 member lookup: at most
-/// `MEMBER_LOOKUP_READS` GETs per zone once, cached until the hint expires).
+/// Keeper addresses: the configured ones (the seed, kept for the
+/// discovery's life), those learned from hints ([`HintDiscovery::learn`]:
+/// a [`KeeperDirectory`] refresh learns its leaves' live keepers, each kept
+/// until its hint expires, as the member lookup caches), and, for a member
+/// of a segment another node placed, a [`MemberLookup`] of its hint (S6
+/// member lookup: at most `MEMBER_LOOKUP_READS` GETs per zone once, cached
+/// until the hint expires). A live learned address wins over the seed's.
 pub struct HintDiscovery {
     addresses: Mutex<HashMap<KeeperId, String>>,
+    /// Learned hints, by keeper: the address is used while the hint is live.
+    learned: Mutex<HashMap<KeeperId, KeeperHint>>,
     lookup: Option<Arc<MemberLookup>>,
 }
 
@@ -469,7 +463,27 @@ impl HintDiscovery {
     pub fn new(seed: impl IntoIterator<Item = (KeeperId, String)>) -> Self {
         Self {
             addresses: Mutex::new(seed.into_iter().collect()),
+            learned: Mutex::default(),
             lookup: None,
+        }
+    }
+
+    /// Records the addresses `hints` name (for example a refresh's, or
+    /// hints the caller read itself), each until its hint expires
+    /// (`KeeperHint::live`), as the member lookup caches. A keeper already
+    /// learned keeps the hint that expires later. Expired hints are
+    /// ignored by [`Discovery::locate`], which then falls back to the seed
+    /// and the member lookup.
+    pub fn learn(&self, hints: impl IntoIterator<Item = KeeperHint>) {
+        let mut learned = self.learned.lock();
+        for hint in hints {
+            let older = matches!(
+                learned.get(&hint.keeper),
+                Some(known) if known.expires_at_ms > hint.expires_at_ms
+            );
+            if !older {
+                learned.insert(hint.keeper, hint);
+            }
         }
     }
 
@@ -489,7 +503,14 @@ impl HintDiscovery {
 
 impl Discovery for HintDiscovery {
     fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<String>> {
-        let known = self.addresses.lock().get(&keeper).cloned();
+        let now = now_ms();
+        let learned = self
+            .learned
+            .lock()
+            .get(&keeper)
+            .filter(|hint| hint.live(now))
+            .map(|hint| hint.address.clone());
+        let known = learned.or_else(|| self.addresses.lock().get(&keeper).cloned());
         Box::pin(async move {
             if let Some(address) = known {
                 return Ok(address);
@@ -498,7 +519,7 @@ impl Discovery for HintDiscovery {
             let Some(lookup) = &self.lookup else {
                 return Err(not_found());
             };
-            match lookup.hint(keeper, now_ms()).await {
+            match lookup.hint(keeper, now).await {
                 Ok(Some(hint)) => Ok(hint.address),
                 Ok(None) => Err(not_found()),
                 Err(error) => Err(io::Error::other(format!("keeper hint lookup: {error:?}"))),
@@ -507,17 +528,61 @@ impl Discovery for HintDiscovery {
     }
 }
 
+/// A cell's keeper directory: refreshes a log's placement set from the
+/// hints of its node's leaves and teaches the shared [`HintDiscovery`] their
+/// addresses.
+///
+/// One directory per cell, shared by every log of that cell (RTDB: one log
+/// per pool). Build the discovery once ([`HintDiscovery::new`] with the
+/// configured keepers, [`HintDiscovery::with_lookup`] with a
+/// [`MemberLookup`] over the same `HintStore` and cell, and the cell's
+/// zones), give it to each pool log's transport
+/// (`logkeeper_net::connect(identity, discovery.clone())`), build the
+/// directory with [`KeeperDirectory::new`] over the same discovery, and
+/// call [`KeeperDirectory::refresh`] for each log on a timer: every refresh
+/// [`HintDiscovery::learn`]s its leaves' addresses, so every log sharing
+/// the discovery reaches every keeper any of them learned. No separate
+/// per-pool discovery is needed. `NodeConfig::connect` and
+/// `NodeConfig::connect_with_hints` build the same thing for one log.
 pub struct KeeperDirectory {
     cell: String,
     hints: Arc<dyn HintStore>,
     discovery: Arc<HintDiscovery>,
-    /// Where each of this node's hash points last found its leaf (S6).
-    depths: Mutex<BucketDepths>,
+    /// Where each node's hash points last found their leaves (S6), by node:
+    /// logs sharing this directory may run as different nodes.
+    depths: Mutex<HashMap<NodeId, BucketDepths>>,
     /// The cell's zones (S8: from configuration, never listed).
     zones: Vec<String>,
 }
 
 impl KeeperDirectory {
+    /// A directory for `cell`, reading hints from `hints` in `zones` (the
+    /// cell's zones, from configuration: nothing is listed, S8) and
+    /// teaching `discovery` what each refresh reads. `discovery` is the one
+    /// the logs' transports locate keepers through; give it a
+    /// [`MemberLookup`] over `hints` and `cell` (and the same zones) so
+    /// those logs also reach members of segments other nodes placed.
+    pub fn new(
+        hints: Arc<dyn HintStore>,
+        cell: impl Into<String>,
+        zones: Vec<String>,
+        discovery: Arc<HintDiscovery>,
+    ) -> Self {
+        Self {
+            cell: cell.into(),
+            hints,
+            discovery,
+            depths: Mutex::default(),
+            zones,
+        }
+    }
+
+    /// The discovery this directory teaches: hand it to each log's
+    /// transport.
+    pub fn discovery(&self) -> &Arc<HintDiscovery> {
+        &self.discovery
+    }
+
     /// Reads the leaves of this node's hash points in the configured zones
     /// (SCALE-v1.1 S6, S8: GETs only, in steady state `node_buckets × zones`,
     /// walking from the depths the last refresh found), learns their live keepers' addresses, and
@@ -525,26 +590,26 @@ impl KeeperDirectory {
     /// eligible.
     pub async fn refresh(&self, log: &Log) -> io::Result<usize> {
         let now = now_ms();
-        let mut depths = self.depths.lock().clone();
+        let node = log.node();
+        let mut depths = self.depths.lock().get(&node).cloned().unwrap_or_default();
         let read = node_hints(
             self.hints.as_ref(),
             &self.cell,
             &self.zones,
-            log.node(),
+            node,
             log.config().node_buckets,
             &mut depths,
             now,
         )
         .await
         .map_err(|error| io::Error::other(format!("keeper hints: {error:?}")))?;
-        *self.depths.lock() = depths;
+        self.depths.lock().insert(node, depths);
 
-        {
-            let mut addresses = self.discovery.addresses.lock();
-            for ranked in read.iter().filter(|ranked| ranked.hint.live(now)) {
-                addresses.insert(ranked.hint.keeper, ranked.hint.address.clone());
-            }
-        }
+        self.discovery.learn(
+            read.iter()
+                .filter(|ranked| ranked.hint.live(now))
+                .map(|ranked| ranked.hint.clone()),
+        );
         let eligible = read.iter().filter(|ranked| ranked.hint.eligible(now)).count();
         log.set_keepers(keeper_set_ranked(&read, now));
         Ok(eligible)
