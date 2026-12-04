@@ -5,3 +5,5 @@ mod laws;
 mod segment;
 #[path = "../../../law/src/acceptance.rs"]
 mod acceptance;
+#[path = "../../../law/src/head.rs"]
+mod head;

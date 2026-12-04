@@ -1,5 +1,5 @@
 {
-  "summary": "Verify the IDEAL §0 keeper laws K1 to K7, the query combination Q and the writer laws W1, W2 over law/src/segment.rs, and the contract's checkpoint acceptance, drop, roll and masking-binding rules and the witness inliers over law/src/acceptance.rs (the logkeeper-law crate's own source files).",
+  "summary": "Verify the IDEAL §0 keeper, query and writer laws, contract acceptance rules and witness inliers, and the API-v1 seal table over the logkeeper-law crate's own source files.",
   "flags": [
     "--crate-type=lib",
     "--no-external-by-default",
@@ -8,10 +8,131 @@
     "--verify-module",
     "acceptance",
     "--verify-module",
+    "head",
+    "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 92,
+  "min_verified_functions": 102,
   "controls": {
+    "terminal-wakes": {
+      "mutate": [
+        {
+          "file": "law/src/head.rs",
+          "find": "        HeadShape::End { kind, .. } => Err(Refusal::Ended { kind }),",
+          "replace": "        HeadShape::End { kind, .. } => match next {\n            NextShape::Hot { .. } => Ok(Transition::Install { base: 0 }),\n            _ => Err(Refusal::Ended { kind }),\n        },"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/head.rs",
+          "function": "transition",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 101
+    },
+    "terminal-any-end": {
+      "mutate": [
+        {
+          "file": "law/src/head.rs",
+          "find": "    if expected_end != end {\n        Err(Refusal::EndMismatch { actual: end })\n    } else {\n        Ok(Transition::End { kind: EndKind::Terminal, end })\n    }",
+          "replace": "    Ok(Transition::End { kind: EndKind::Terminal, end })"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/head.rs",
+          "function": "terminal_end",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 101
+    },
+    "loss-after-quorum": {
+      "mutate": [
+        {
+          "file": "law/src/head.rs",
+          "find": "                        Recovered::Fenced(_) => Err(Refusal::NotLost),",
+          "replace": "                        Recovered::Fenced(_) => Ok(Transition::DeclareLoss),"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/head.rs",
+          "function": "transition",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 101
+    },
+    "park-off-the-end": {
+      "mutate": [
+        {
+          "file": "law/src/head.rs",
+          "find": "    } else if given.through > recovered.through {\n        Err(Refusal::RootBeyondTail { end: recovered.through })\n",
+          "replace": ""
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/head.rs",
+          "function": "cut_at_end",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 101
+    },
+    "reroot-stale": {
+      "mutate": [
+        {
+          "file": "law/src/head.rs",
+          "find": "    if through <= cold {\n        Err(Refusal::StaleRoot",
+          "replace": "    if through < cold {\n        Err(Refusal::StaleRoot"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/head.rs",
+          "function": "reroot",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 101
+    },
+    "fence-a-cold-head": {
+      "mutate": [
+        {
+          "file": "law/src/head.rs",
+          "find": "            Recovered::NotRun => match next {\n                NextShape::Hot { handover: Some(_) } => Err(Refusal::InvalidBasis),",
+          "replace": "            Recovered::NotRun => Ok(Transition::Fence),\n            Recovered::NoQuorum => match next {\n                NextShape::Hot { handover: Some(_) } => Err(Refusal::InvalidBasis),"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/head.rs",
+          "function": "transition",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 101
+    },
+    "install-overflows": {
+      "mutate": [
+        {
+          "file": "law/src/head.rs",
+          "find": "    if end >= u64::MAX - 1 {\n        Err(Refusal::Exhausted)",
+          "replace": "    if end >= u64::MAX {\n        Err(Refusal::Exhausted)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/head.rs",
+          "function": "install_at",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 101
+    },
     "append-after-fence": {
       "mutate": [
         {

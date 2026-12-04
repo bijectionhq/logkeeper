@@ -21,7 +21,7 @@ The `ensures` a source lane writes on a function is its statement of the table, 
 strengthen or restate it, but must keep the function's behaviour.
 
 ## API1-c1-transition-total The seal table: `law::transition` is total and equal to API-v1 §3
-status: todo
+status: claimed: codex-logkeeper 2026-12-04T13:03:39+0100
 files: law/src/head.rs; verification/verus/log_rules/{proof.rs, laws.rs, area.json}; docs/endgame/API-v1.md §3, §6
 obligation: Add `#[path = "../../../law/src/head.rs"] mod head;` to `proof.rs` and `--verify-module head` to
   `area.json`. Verify, as shipped, `fn transition(head: HeadShape, next: NextShape, recovered: Recovered) ->

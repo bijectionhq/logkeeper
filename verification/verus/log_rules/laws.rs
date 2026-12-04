@@ -1,11 +1,14 @@
 //! The IDEAL §0 keeper and writer laws (K1 to K7, Q, W1, W2) and the
 //! contract's acceptance rules (checkpoint, drop, roll, masking binding,
-//! writer scope) over the shipped pure rules of the `logkeeper-law` crate,
-//! `law/src/segment.rs` and `law/src/acceptance.rs`.
+//! writer scope) and the head seal table over the shipped pure rules of
+//! the `logkeeper-law` crate.
 
 use super::acceptance::{
     certificate_admits, committed_verdict, drop_covers, drop_end, fence_end, masking_bound,
     masking_of, roll_due, witness_inliers, CommittedVerdict,
+};
+use super::head::{
+    transition, EndKind, EndingShape, HeadShape, NextShape, Recovered, Refusal, Transition,
 };
 use super::segment::*;
 use vstd::prelude::*;
@@ -517,6 +520,66 @@ fn drop_admitted_only_with_coverage_of_e(
 fn roll_due_iff_a_bound_is_reached(age_ns: u128, records: u64, d_seg_ns: u128, max_records: u64) {
     let due = roll_due(age_ns, records, d_seg_ns, max_records);
     assert(due <==> (age_ns >= d_seg_ns || records >= max_records));
+}
+
+// ---- The head seal table (API-v1 §3) --------------------------------------
+
+/// Every request against an ended head is refused with its recorded cause.
+fn ended_is_absorbing(kind: EndKind, end: u64, next: NextShape, recovered: Recovered) {
+    let result = transition(HeadShape::End { kind, end }, next, recovered);
+    assert(result == Err::<Transition, Refusal>(Refusal::Ended { kind }));
+}
+
+/// A terminal seal ends at the requested cut, which is the recovered end
+/// of a hot head or the parked cut of a cold head.
+fn terminal_end_is_exact(head: HeadShape, next: NextShape, recovered: Recovered) {
+    let result = transition(head, next, recovered);
+    if let Ok(Transition::End { kind: EndKind::Terminal, end }) = result {
+        assert(next == NextShape::End(EndingShape::Terminal { expected_end: end }));
+        match head {
+            HeadShape::Hot => match recovered {
+                Recovered::Fenced(cut) => assert(cut.through == end),
+                _ => assert(false),
+            },
+            HeadShape::Cold { through, .. } => {
+                assert(recovered == Recovered::NotRun);
+                assert(through == end);
+            },
+            HeadShape::End { .. } => assert(false),
+        }
+    }
+}
+
+/// A fence is requested only before recovery on a hot head.
+fn fence_only_from_hot(head: HeadShape, next: NextShape, recovered: Recovered) {
+    let result = transition(head, next, recovered);
+    assert(result == Ok::<Transition, Refusal>(Transition::Fence)
+        ==> head == HeadShape::Hot && recovered == Recovered::NotRun);
+}
+
+/// Declared loss requires a hot head, covering evidence and no fence quorum.
+fn loss_only_without_quorum(head: HeadShape, next: NextShape, recovered: Recovered) {
+    let result = transition(head, next, recovered);
+    assert((result == Ok::<Transition, Refusal>(Transition::DeclareLoss)) <==>
+        (head == HeadShape::Hot
+            && next == NextShape::End(EndingShape::Lost { evidence_covers: true })
+            && recovered == Recovered::NoQuorum));
+}
+
+/// An installed base is one past the cut and stays in the position space.
+fn install_base_is_end_plus_one(head: HeadShape, next: NextShape, recovered: Recovered) {
+    let result = transition(head, next, recovered);
+    if let Ok(Transition::Install { base }) = result {
+        assert(base < u64::MAX);
+        match head {
+            HeadShape::Hot => match recovered {
+                Recovered::Fenced(cut) => assert(base as int == cut.through as int + 1),
+                _ => assert(false),
+            },
+            HeadShape::Cold { through, .. } => assert(base as int == through as int + 1),
+            HeadShape::End { .. } => assert(false),
+        }
+    }
 }
 
 } // verus!
