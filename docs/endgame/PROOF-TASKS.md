@@ -375,7 +375,7 @@ question: Does the held-and-different antecedent apply specifically to refusals 
   after the contract-and-law commit `fc8c8db8`, so the precise refusal branches are not yet on main.
 
 ## HEADS-H4-seal-link Seals that link pairwise form one hash chain under the writer key
-status: claimed: codex-logkeeper 2026-12-04T16:20:43+0100
+status: written be600c2178a249fb4549ba4f045b06d03cbb14e4
 files: law/src/segment.rs (`seal_link`, `seal_holds`); contract/src/segment.rs (`BatchSeal::{links_onto, holds}`);
   src/log/reads.rs (`Log::seals_after`, `checked_seals`); testkit/src/reference/reads.rs (`MemoryLog::seals_after`);
   verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/HEADS-v1.md H4
