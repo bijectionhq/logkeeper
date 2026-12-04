@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use logkeeper_contract::{DbRef, Head, Refusal, Versioned, WriteError, WriteResult};
+use logkeeper_contract::{DbRef, Head, Next, Refusal, Sealed, WriteError, WriteResult};
 
 use crate::log::Log;
 use crate::admission::{Admission, Pacing};
@@ -91,18 +91,38 @@ impl ResealQueue {
 }
 
 impl Log {
-    /// The writer's self-seal of every database in `dbs` (a zone loss),
-    /// largest `unflushed` first, paced by `queue` (SPEC r4 §5.6).
+    /// The self-seal of every database in `dbs` whose head this node writes
+    /// (a zone loss), largest `unflushed` first, paced by `queue` (SPEC r4
+    /// §5.6). Each seals `Next::Hot` from the head's current version and
+    /// returns the new segment's only writer; a writer the caller still holds
+    /// for the old segment is fenced by it. An ended head is `Ended`, a head
+    /// this node does not write is `NotWriter`.
     pub async fn reseal_paced(
         &self,
         queue: &ResealQueue,
         dbs: Vec<DbRef>,
         unflushed: impl Fn(&DbRef) -> u64,
-    ) -> Vec<(DbRef, WriteResult<Versioned<Head>>)> {
+    ) -> Vec<(DbRef, WriteResult<Sealed>)> {
         queue
             .run(dbs, unflushed, |db| {
                 let log = self.clone();
-                async move { log.reseal(&db, None).await }
+                async move {
+                    let head = match log.head(&db).await {
+                        Ok(Some(head)) => head,
+                        Ok(None) => return Err(WriteError::Definite(Refusal::NotFound)),
+                        Err(refusal) => return Err(WriteError::Definite(refusal)),
+                    };
+                    match &head.value {
+                        Head::Hot { writer, .. } if *writer == log.key() => {
+                            log.seal(&db, head.version, Next::Hot { checkpoint: None })
+                                .await
+                        }
+                        Head::End { .. } => Err(WriteError::Definite(Refusal::Ended {
+                            current: Box::new(head.clone()),
+                        })),
+                        _ => Err(WriteError::Definite(Refusal::NotWriter)),
+                    }
+                }
             })
             .await
     }

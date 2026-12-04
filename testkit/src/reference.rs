@@ -17,11 +17,12 @@ use logkeeper_contract::{
 
 use logkeeper_contract::{
     Appended, BatchSeal, BoxFuture, CellId, Checkpoint, DbRef, Digest32, EMPTY_CHAIN, EndCause,
-    Ending, FenceCertificate, Fresh, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi,
+    Ending, FenceCertificate, Fresh, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT,
     Lsn, MAX_TERMINAL_MEMO, Member, NO_ROOT, Next, NodeId, Page, PoolId, Predecessor, Query,
-    ReadResult, Record, Refusal, RootBasis, RootFetch, Scope, SegmentGenesis, SegmentId,
-    SegmentRef, SignedFenced, SignedWitness, TimeWitness, UnknownCause, Versioned, Witnessed,
-    WriteError, WriteResult, admit_drop, root_digest,
+    ReadResult, Record, Refusal, ResealFailed, RootBasis, RootFetch, Scope, Sealed,
+    SegmentGenesis, SegmentId, SegmentRef, SignedFenced, SignedWitness, TimeWitness,
+    UnknownCause, Versioned, Witnessed, WriteError, WriteResult, Writer, admit_drop, root_digest,
+    Clock, Heads, Maintenance, Reads,
 };
 
 use logkeeper_law as law;
@@ -306,7 +307,8 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-impl LogApi for MemoryLog {
+/// The reference log's operations; the role-trait impls below delegate here.
+impl MemoryLog {
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>> {
         Box::pin(async move {
             self.scoped(db)?;
@@ -365,7 +367,7 @@ impl LogApi for MemoryLog {
         db: &'a DbRef,
         expected: HeadVersion,
         next: Next,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+    ) -> BoxFuture<'a, WriteResult<Sealed>> {
         // API-v1 §4.1, in `Log::seal`'s order; `law::transition` decides.
         Box::pin(async move {
             self.scoped(db)?;
@@ -375,7 +377,7 @@ impl LogApi for MemoryLog {
                 (w.segment_keys.clone(), w.identities.clone())
             };
             let mut created_key: Option<(PoolId, SegmentId, Key32)> = None;
-            let result = {
+            let result: WriteResult<Versioned<Head>> = {
                 let mut world = self.lock();
                 let (current, version) = world.heads.get(db).cloned().ok_or(Refusal::NotFound)?;
                 let observed = Versioned {
@@ -715,6 +717,7 @@ impl LogApi for MemoryLog {
                     version: HeadVersion(version + 1),
                 })
             };
+            let head = result?;
             if let Some((pool, seg_id, key)) = created_key {
                 // The reference world installed the head already: a failed
                 // key create leaves the outcome unknown.
@@ -723,7 +726,19 @@ impl LogApi for MemoryLog {
                     .await
                     .map_err(|_| WriteError::unknown(UnknownCause::Keepers))?;
             }
-            result
+            Ok(match &head.value {
+                Head::Hot { genesis, .. } => {
+                    let segment = SegmentRef::new(genesis.clone());
+                    Sealed::Hot {
+                        head,
+                        writer: Box::new(MemoryWriter {
+                            log: self.clone(),
+                            segment,
+                        }),
+                    }
+                }
+                _ => Sealed::Settled(head),
+            })
         })
     }
 
@@ -734,6 +749,13 @@ impl LogApi for MemoryLog {
         records: Vec<Record>,
     ) -> BoxFuture<'a, WriteResult<Appended>> {
         Box::pin(async move {
+            // A seal over a held writer fences its segment: its appends are
+            // definitely `Fenced`, before anything else.
+            if segment.genesis.writer == self.key
+                && self.lock().segments.get(&segment.id).is_some_and(|state| state.fenced)
+            {
+                return Err(Refusal::Fenced.into());
+            }
             if segment.genesis.writer != self.key
                 || !self
                     .owned
@@ -1003,26 +1025,6 @@ impl LogApi for MemoryLog {
         })
     }
 
-    fn reseal<'a>(
-        &'a self,
-        db: &'a DbRef,
-        checkpoint: Option<Checkpoint>,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        Box::pin(async move {
-            let head = self.head(db).await?.ok_or(Refusal::NotFound)?;
-            match &head.value {
-                Head::Hot { writer, .. } if *writer == self.key => {
-                    self.seal(db, head.version, Next::Hot { checkpoint }).await
-                }
-                // TERM-v1: an ended head is never resealed.
-                Head::End { .. } => Err(Refusal::Ended {
-                    current: Box::new(head.clone()),
-                }.into()),
-                _ => Err(Refusal::NotWriter.into()),
-            }
-        })
-    }
-
     fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> ReadResult<BatchSeal> {
         if segment.genesis.writer != self.key
             || !self
@@ -1156,5 +1158,186 @@ impl LogApi for MemoryLog {
                 .collect::<ReadResult<Vec<_>>>()?;
             Ok(Witnessed::of(answers))
         })
+    }
+}
+
+impl Heads for MemoryLog {
+    fn create<'a>(&'a self, db: &'a DbRef, root: Bytes) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+        MemoryLog::create(self, db, root)
+    }
+
+    fn adopt<'a>(
+        &'a self,
+        db: &'a DbRef,
+        root: Bytes,
+        through: Lsn,
+        chain: Digest32,
+        basis: RootBasis,
+        last_masking: Lsn,
+        after: HeadVersion,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+        MemoryLog::adopt(self, db, root, through, chain, basis, last_masking, after)
+    }
+
+    fn seal<'a>(
+        &'a self,
+        db: &'a DbRef,
+        expected: HeadVersion,
+        next: Next,
+    ) -> BoxFuture<'a, WriteResult<Sealed>> {
+        MemoryLog::seal(self, db, expected, next)
+    }
+}
+
+impl Reads for MemoryLog {
+    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>> {
+        MemoryLog::head(self, db)
+    }
+
+    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Fresh>> {
+        MemoryLog::fresh(self, db)
+    }
+
+    fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>> {
+        MemoryLog::query(self, segment)
+    }
+
+    fn read<'a>(&'a self, segment: &'a SegmentRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Page>> {
+        MemoryLog::read(self, segment, from, max)
+    }
+
+    fn predecessor<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<SegmentRef>>> {
+        MemoryLog::predecessor(self, segment)
+    }
+
+    fn genesis<'a>(&'a self, segment: SegmentId, members: &'a [Member]) -> BoxFuture<'a, ReadResult<SegmentRef>> {
+        MemoryLog::genesis(self, segment, members)
+    }
+}
+
+impl Maintenance for MemoryLog {
+    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, WriteResult<FenceCertificate>> {
+        MemoryLog::fence(self, segment)
+    }
+
+    fn trim<'a>(&'a self, segment: &'a SegmentRef, coverage: &'a Checkpoint) -> BoxFuture<'a, WriteResult<()>> {
+        MemoryLog::trim(self, segment, coverage)
+    }
+
+    fn drop_segment<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        coverage: &'a Checkpoint,
+    ) -> BoxFuture<'a, WriteResult<()>> {
+        MemoryLog::drop_segment(self, segment, coverage)
+    }
+}
+
+impl Clock for MemoryLog {
+    fn witness<'a>(&'a self, scope: &'a Scope, nonce: [u8; 32]) -> BoxFuture<'a, ReadResult<Witnessed>> {
+        MemoryLog::witness(self, scope, nonce)
+    }
+}
+
+/// The reference writer: the capability to write one segment of the
+/// reference world, returned only by `seal(Next::Hot)` and `reseal`.
+struct MemoryWriter {
+    log: MemoryLog,
+    segment: SegmentRef,
+}
+
+impl Writer for MemoryWriter {
+    fn segment(&self) -> &SegmentRef {
+        &self.segment
+    }
+
+    fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>> {
+        self.log.append(&self.segment, at, records)
+    }
+
+    fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint> {
+        self.log.checkpoint(&self.segment, through, root, last_masking)
+    }
+
+    fn committed_seal(&self, through: Lsn) -> ReadResult<BatchSeal> {
+        self.log.committed_seal(&self.segment, through)
+    }
+
+    fn needs_reseal(&self) -> bool {
+        self.log.needs_reseal(self.segment.id)
+    }
+
+    fn reseal(
+        self: Box<Self>,
+        checkpoint: Option<Checkpoint>,
+    ) -> BoxFuture<'static, Result<Box<dyn Writer>, ResealFailed>> {
+        Box::pin(async move {
+            let log = self.log.clone();
+            let db = self.segment.db().clone();
+            let head = match log.head(&db).await {
+                Ok(Some(head)) => head,
+                Ok(None) => {
+                    return Err(ResealFailed {
+                        error: Refusal::NotFound.into(),
+                        writer: Some(self as Box<dyn Writer>),
+                    });
+                }
+                Err(refusal) => {
+                    return Err(ResealFailed {
+                        error: refusal.into(),
+                        writer: Some(self as Box<dyn Writer>),
+                    });
+                }
+            };
+            match &head.value {
+                // TERM-v1: an ended head is never resealed.
+                Head::End { .. } => Err(ResealFailed {
+                    error: Refusal::Ended {
+                        current: Box::new(head.clone()),
+                    }
+                    .into(),
+                    writer: None,
+                }),
+                Head::Hot { segment, .. } if *segment == self.segment.id => {
+                    match log.seal(&db, head.version, Next::Hot { checkpoint }).await {
+                        Ok(Sealed::Hot { writer, .. }) => Ok(writer),
+                        Ok(Sealed::Settled(_)) => Err(ResealFailed {
+                            error: Refusal::Corrupted.into(),
+                            writer: None,
+                        }),
+                        Err(error) => {
+                            // The writer is returned only if no fence ran.
+                            let fenced = log
+                                .lock()
+                                .segments
+                                .get(&self.segment.id)
+                                .is_some_and(|state| state.fenced);
+                            Err(ResealFailed {
+                                error,
+                                writer: (!fenced).then_some(self as Box<dyn Writer>),
+                            })
+                        }
+                    }
+                }
+                _ => Err(ResealFailed {
+                    error: Refusal::HeadMoved {
+                        current: Box::new(head.clone()),
+                    }
+                    .into(),
+                    writer: Some(self as Box<dyn Writer>),
+                }),
+            }
+        })
+    }
+}
+
+impl Drop for MemoryWriter {
+    fn drop(&mut self) {
+        // The capability is gone: nothing writes this segment any more.
+        self.log
+            .owned
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.segment.id);
     }
 }

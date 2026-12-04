@@ -18,8 +18,8 @@ use logkeeper_contract::{
     FenceCertificate, FetchedRoot, Head, HeadVersion, KeeperId, LossEvidence, ReadResult, Refusal,
     Unknown, UnknownCause, WriteError,
     Lsn, NO_ROOT, Next, NoRoots, NodeId, PoolId,
-    Predecessor, Record, RootBasis, RootFetch, Scope, SegmentRef, SignedFenced, Versioned,
-    fork_chain, root_digest,
+    Predecessor, Record, ResealFailed, RootBasis, RootFetch, Scope, Sealed, SegmentRef,
+    SignedFenced, Versioned, Writer, fork_chain, root_digest,
 };
 use logkeeper_testkit::conformance::{LogHarness, run};
 use logkeeper_testkit::{MemoryKeepers, MemorySegmentKeys};
@@ -175,11 +175,28 @@ fn hot(head: &Versioned<Head>) -> SegmentRef {
     }
 }
 
-async fn wake(log: &Log, db: &DbRef, _n: u8) -> Versioned<Head> {
+/// The head and the only writer a `seal(Next::Hot)` installed.
+fn hot_parts(sealed: Sealed) -> (Versioned<Head>, Box<dyn Writer>) {
+    match sealed.into_parts() {
+        (head, Some(writer)) => (head, writer),
+        (head, None) => panic!("expected a hot seal, got {head:?}"),
+    }
+}
+
+/// Creates `db` and wakes it on `log`: the hot head and its only writer.
+/// Keep the writer bound for as long as the segment must beacon.
+async fn wake(log: &Log, db: &DbRef, _n: u8) -> (Versioned<Head>, Box<dyn Writer>) {
     let cold = log.create(db, Bytes::from_static(b"root")).await.unwrap();
-    log.seal(db, cold.version, Next::Hot { checkpoint: None })
-        .await
-        .unwrap()
+    hot_parts(
+        log.seal(db, cold.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    )
+}
+
+/// The head a seal installed, its writer (if any) dropped.
+fn sealed_head(result: logkeeper_contract::WriteResult<Sealed>) -> Versioned<Head> {
+    result.unwrap().into_head()
 }
 
 fn members(segment: &SegmentRef) -> Vec<KeeperId> {
@@ -206,15 +223,15 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
         ..db.clone()
     };
     let old = world.log(1);
-    let head = wake(&old, &db, 1).await;
-    let app = old
-        .append(&hot(&head), Lsn(1), vec![rec(b"a"), rec(b"b")])
+    let (head, w) = wake(&old, &db, 1).await;
+    let app = w
+        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
         .await
         .unwrap();
     // RTDB parks before it moves: park at `E`, then end the cold head as a
     // move (its root and basis carry over).
-    let parked = old
-        .seal(
+    let parked = sealed_head(
+        old.seal(
             &db,
             head.version,
             Next::Park {
@@ -224,8 +241,8 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
                 last_masking: Lsn(0),
             },
         )
-        .await
-        .unwrap();
+        .await,
+    );
     let Head::Cold {
         root: parked_root,
         through: parked_through,
@@ -243,8 +260,8 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
         parked_chain,
         parked_basis,
     );
-    let ended = old
-        .seal(
+    let ended = sealed_head(
+        old.seal(
             &db,
             parked.version,
             Next::End(Ending::Moved {
@@ -252,8 +269,8 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
                 checkpoint: None,
             }),
         )
-        .await
-        .unwrap();
+        .await,
+    );
     let Head::End {
         end,
         root: Some(root),
@@ -328,8 +345,8 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
         .await
         .unwrap();
     assert_eq!(cold.version, HeadVersion(ended.version.0 + 1));
-    let woke = new
-        .seal(
+    let (woke, moved_writer) = hot_parts(
+        new.seal(
             &moved_db,
             cold.version,
             Next::Hot {
@@ -337,15 +354,17 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
             },
         )
         .await
-        .unwrap();
+        .unwrap(),
+    );
     let segment = hot(&woke);
+    assert_eq!(moved_writer.segment(), &segment);
     assert_eq!(segment.db(), &moved_db);
     assert_eq!(segment.genesis.base, Lsn(3));
     assert!(matches!(
         &segment.genesis.predecessor,
         Predecessor::Checkpoint(cp) if cp.db == db
     ));
-    new.append(&segment, Lsn(3), vec![rec(b"c")]).await.unwrap();
+    moved_writer.append(Lsn(3), vec![rec(b"c")]).await.unwrap();
 }
 
 /// T1 and the empty loser: of two concurrent seals from one version,
@@ -362,11 +381,13 @@ async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
             a.seal(&db, cold.version, Next::Hot { checkpoint: None }),
             b.seal(&db, cold.version, Next::Hot { checkpoint: None }),
         );
-        let (winner, loser, winner_log, loser_log) = match (ra, rb) {
-            (Ok(head), Err(WriteError::Definite(Refusal::HeadMoved { .. }))) => (head, 2u8, a, b),
-            (Err(WriteError::Definite(Refusal::HeadMoved { .. })), Ok(head)) => (head, 1u8, b, a),
+        let (sealed, loser, winner_log) = match (ra, rb) {
+            (Ok(sealed), Err(WriteError::Definite(Refusal::HeadMoved { .. }))) => (sealed, 2u8, a),
+            (Err(WriteError::Definite(Refusal::HeadMoved { .. })), Ok(sealed)) => (sealed, 1u8, b),
             other => panic!("round {round}: exactly one seal must win: {other:?}"),
         };
+        // Only the winner holds a writer: the loser's seal returned none.
+        let (winner, winner_writer) = hot_parts(sealed);
         let segment = hot(&winner);
         assert_eq!(winner_log.head(&db).await.unwrap(), Some(winner.clone()));
         // Every other segment of this database is the loser's: empty, fenced.
@@ -393,12 +414,8 @@ async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
             );
         }
         assert_eq!(
-            loser_log.append(&segment, Lsn(1), vec![rec(b"x")]).await,
-            Err(WriteError::Definite(Refusal::NotWriter))
-        );
-        assert_eq!(
-            winner_log
-                .append(&segment, Lsn(1), vec![rec(b"y")])
+            winner_writer
+                .append(Lsn(1), vec![rec(b"y")])
                 .await
                 .map(|a| a.end),
             Ok(Lsn(1))
@@ -414,10 +431,9 @@ async fn a_fence_on_a_surviving_minority_refuses() {
     let world = World::new(Q);
     let db = world.db(1);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    writer
-        .append(&segment, Lsn(1), vec![rec(b"a"), rec(b"b"), rec(b"c")])
+    w.append(Lsn(1), vec![rec(b"a"), rec(b"b"), rec(b"c")])
         .await
         .unwrap();
     let m = members(&segment);
@@ -443,10 +459,12 @@ async fn a_fence_on_a_surviving_minority_refuses() {
     world.keepers.restart(m[1]);
     world.keepers.restart(m[2]);
     tokio::time::sleep(Q * 2).await;
-    let moved = other
-        .seal(&db, head.version, Next::Hot { checkpoint: None })
-        .await
-        .unwrap();
+    let (moved, _w2) = hot_parts(
+        other
+            .seal(&db, head.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    );
     let successor = hot(&moved);
     assert_eq!(
         successor.genesis.base,
@@ -466,10 +484,10 @@ async fn losing_two_keepers_is_a_declared_loss() {
     let world = World::new(Q);
     let db = world.db(2);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    writer
-        .append(&segment, Lsn(1), vec![rec(b"a")])
+    w
+        .append(Lsn(1), vec![rec(b"a")])
         .await
         .unwrap();
     let m = members(&segment);
@@ -511,7 +529,8 @@ async fn losing_two_keepers_is_a_declared_loss() {
     let ended = writer
         .seal(&db, head.version, lost(named(&m[..2])))
         .await
-        .unwrap();
+        .unwrap()
+        .into_head();
     let Head::End {
         cause: EndCause::Lost { .. },
         end: Lsn(0),
@@ -560,22 +579,22 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     let world = World::new(Q);
     let db = world.db(2);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     let records = [rec(b"a"), rec(b"b"), rec(b"c"), rec(b"d")];
-    let a1 = writer
-        .append(&segment, Lsn(1), records[..2].to_vec())
+    let a1 = w
+        .append(Lsn(1), records[..2].to_vec())
         .await
         .unwrap();
-    let a2 = writer
-        .append(&segment, Lsn(3), records[2..3].to_vec())
+    let a2 = w
+        .append(Lsn(3), records[2..3].to_vec())
         .await
         .unwrap();
     let r = Lsn(3);
     let chain = a2.chain;
     let root = Bytes::from_static(b"root@3");
-    let cp = writer
-        .checkpoint(&segment, r, root_digest(&root), Lsn(0))
+    let cp = w
+        .checkpoint(r, root_digest(&root), Lsn(0))
         .unwrap();
     assert_eq!((cp.through, cp.chain), (r, chain));
     world.roots.put(
@@ -586,13 +605,13 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
         RootBasis::Checkpoint(Box::new(cp.clone())),
     );
     assert_eq!(
-        writer.checkpoint(&segment, Lsn(1), root_digest(&root), Lsn(0)),
+        w.checkpoint(Lsn(1), root_digest(&root), Lsn(0)),
         Err(Refusal::NotFound),
         "1 is no batch end"
     );
     // Acknowledged above the root, then two keepers are lost.
-    writer
-        .append(&segment, Lsn(4), records[3..].to_vec())
+    w
+        .append(Lsn(4), records[3..].to_vec())
         .await
         .unwrap();
     let m = members(&segment);
@@ -641,7 +660,8 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     let ended = writer
         .seal(&db, head.version, declare(Some(cp.clone())))
         .await
-        .unwrap();
+        .unwrap()
+        .into_head();
     let Head::End {
         cause: EndCause::Lost { .. },
         end,
@@ -693,19 +713,21 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     // Restart stopped keepers so child can wake onto fresh members.
     world.keepers.restart(m[0]);
     world.keepers.restart(m[1]);
-    let child_hot = writer
-        .seal(
-            &child_db,
-            child_cold.version,
-            Next::Hot {
-                checkpoint: None,
-            },
-        )
-        .await
-        .unwrap();
+    let (child_hot, child_w) = hot_parts(
+        writer
+            .seal(
+                &child_db,
+                child_cold.version,
+                Next::Hot {
+                    checkpoint: None,
+                },
+            )
+            .await
+            .unwrap(),
+    );
     let child_seg = hot(&child_hot);
-    writer
-        .append(&child_seg, Lsn(3), vec![rec(b"unflushed")])
+    child_w
+        .append(Lsn(3), vec![rec(b"unflushed")])
         .await
         .unwrap();
     let cm = members(&child_seg);
@@ -725,7 +747,8 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
             }),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .into_head();
     let Head::End {
         cause: EndCause::Lost { successor: None },
         end: child_end,
@@ -762,10 +785,10 @@ async fn a_head_of_another_format_is_refused_before_any_fence() {
     let world = World::new(Q);
     let db = world.db(46);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    writer
-        .append(&segment, Lsn(1), vec![rec(b"a")])
+    w
+        .append(Lsn(1), vec![rec(b"a")])
         .await
         .unwrap();
     // Rewrite the register under the previous head format's tag.
@@ -822,9 +845,9 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
         }
     };
     let db = world.db(40);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    let a1 = writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let a1 = w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     let chain = a1.chain;
     let parked = writer
         .seal(
@@ -838,7 +861,8 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .into_head();
     let Head::Cold { basis, .. } = parked.value.clone() else {
         panic!()
     };
@@ -937,18 +961,18 @@ async fn t2_a_reader_never_answers_an_uncommitted_target() {
     let world = World::new(Q);
     let db = world.db(3);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    writer
-        .append(&segment, Lsn(1), vec![rec(b"a")])
+    w
+        .append(Lsn(1), vec![rec(b"a")])
         .await
         .unwrap();
     let m = members(&segment);
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);
     assert_eq!(
-        writer
-            .append(&segment, Lsn(2), vec![rec(b"only-one")])
+        w
+            .append(Lsn(2), vec![rec(b"only-one")])
             .await,
         Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append }))
     );
@@ -958,7 +982,9 @@ async fn t2_a_reader_never_answers_an_uncommitted_target() {
     );
     world.keepers.restart(m[1]);
     world.keepers.restart(m[2]);
-    drop(writer); // the writer dies
+    // The writer dies: its handle (which keeps its log alive) and its log.
+    drop(w);
+    drop(writer);
 
     let reader = world.log(3);
     for _ in 0..8 {
@@ -983,10 +1009,12 @@ async fn t2_a_reader_never_answers_an_uncommitted_target() {
     tokio::time::sleep(Q * 2).await;
     let other = world.log(2);
     let current = other.head(&db).await.unwrap().unwrap();
-    let moved = other
-        .seal(&db, current.version, Next::Hot { checkpoint: None })
-        .await
-        .unwrap();
+    let (moved, _w2) = hot_parts(
+        other
+            .seal(&db, current.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    );
     let recorded = hot(&moved).genesis.predecessor_end();
     assert!(
         recorded == Lsn(1) || recorded == Lsn(2),
@@ -1019,9 +1047,9 @@ async fn t2_a_read_after_an_ack_sees_it() {
     let world = World::new(Q);
     let db = world.db(8);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     let reader = world.log(2);
     let target = |fresh: ReadResult<Fresh>| match fresh {
         Ok(Fresh::Hot { query, .. }) => query.target,
@@ -1029,10 +1057,10 @@ async fn t2_a_read_after_an_ack_sees_it() {
     };
     assert_eq!(target(reader.fresh(&db).await), Lsn(1));
     // The ack lands between the two reads.
-    writer.append(&segment, Lsn(2), vec![rec(b"b")]).await.unwrap();
+    w.append(Lsn(2), vec![rec(b"b")]).await.unwrap();
     assert_eq!(target(reader.fresh(&db).await), Lsn(2));
     // Concurrent reads invoked after the ack all see it.
-    writer.append(&segment, Lsn(3), vec![rec(b"c")]).await.unwrap();
+    w.append(Lsn(3), vec![rec(b"c")]).await.unwrap();
     let (x, y) = tokio::join!(reader.fresh(&db), reader.fresh(&db));
     assert!(target(x) >= Lsn(3) && target(y) >= Lsn(3));
 }
@@ -1044,10 +1072,10 @@ async fn t2_a_fenced_quorum_sends_the_reader_back_to_the_head() {
     let world = World::new(Q);
     let db = world.db(4);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    writer
-        .append(&segment, Lsn(1), vec![rec(b"a")])
+    w
+        .append(Lsn(1), vec![rec(b"a")])
         .await
         .unwrap();
     let reader = world.log(3);
@@ -1055,16 +1083,18 @@ async fn t2_a_fenced_quorum_sends_the_reader_back_to_the_head() {
         Fresh::Hot { query, .. } => assert_eq!(query.target, Lsn(1)),
         other => panic!("unexpected {other:?}"),
     }
-    let moved = writer
-        .seal(&db, head.version, Next::Hot { checkpoint: None })
-        .await
-        .unwrap();
+    let (moved, w_next) = hot_parts(
+        writer
+            .seal(&db, head.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    );
     let query = reader.query(&segment).await.unwrap();
     assert!(query.fenced);
     assert_eq!(query.answerable(Lsn(1)), Answer::Reread);
     let successor = hot(&moved);
-    writer
-        .append(&successor, Lsn(2), vec![rec(b"b")])
+    w_next
+        .append(Lsn(2), vec![rec(b"b")])
         .await
         .unwrap();
     match reader.fresh(&db).await.unwrap() {
@@ -1084,10 +1114,10 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
     let world = World::new(Q);
     let db = world.db(5);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    writer
-        .append(&segment, Lsn(1), vec![rec(b"a")])
+    w
+        .append(Lsn(1), vec![rec(b"a")])
         .await
         .unwrap();
     let m = members(&segment);
@@ -1114,8 +1144,8 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
     // m0, it self-seals onto a new segment, and both writes and reads go on.
     let reader = world.log(3);
     assert_eq!(
-        writer
-            .append(&segment, Lsn(2), vec![rec(b"b")])
+        w
+            .append(Lsn(2), vec![rec(b"b")])
             .await
             .map(|a| a.end),
         Ok(Lsn(2))
@@ -1123,18 +1153,18 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
     for _ in 0..4 {
         tokio::task::yield_now().await;
     }
-    assert!(writer.needs_reseal(segment.id));
+    assert!(w.needs_reseal());
     assert_eq!(
-        writer.append(&segment, Lsn(3), vec![rec(b"c")]).await,
+        w.append(Lsn(3), vec![rec(b"c")]).await,
         Err(WriteError::Definite(Refusal::Fenced))
     );
     // Self-seal: fence as writer, recover, new members, CAS.
-    let resealed = writer.reseal(&db, None).await.unwrap();
-    let successor = hot(&resealed);
+    let w_next = w.reseal(None).await.unwrap();
+    let successor = w_next.segment().clone();
     assert_eq!(successor.genesis.base, Lsn(3));
     assert_eq!(
-        writer
-            .append(&successor, Lsn(3), vec![rec(b"c")])
+        w_next
+            .append(Lsn(3), vec![rec(b"c")])
             .await
             .map(|a| a.end),
         Ok(Lsn(3))
@@ -1156,18 +1186,18 @@ async fn park_refuses_a_root_below_the_adopted_tail() {
     let world = World::new(Q);
     let db = world.db(6);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    writer
-        .append(&segment, Lsn(1), vec![rec(b"a")])
+    w
+        .append(Lsn(1), vec![rec(b"a")])
         .await
         .unwrap();
     let m = members(&segment);
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);
     assert_eq!(
-        writer
-            .append(&segment, Lsn(2), vec![rec(b"timed-out")])
+        w
+            .append(Lsn(2), vec![rec(b"timed-out")])
             .await,
         Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append }))
     );
@@ -1184,7 +1214,7 @@ async fn park_refuses_a_root_below_the_adopted_tail() {
         writer.seal(&db, head.version, park(1)).await,
         Err(WriteError::Definite(Refusal::TailBeyondRoot { end: Lsn(2) }))
     );
-    let parked = writer.seal(&db, head.version, park(2)).await.unwrap();
+    let parked = writer.seal(&db, head.version, park(2)).await.unwrap().into_head();
     assert!(matches!(
         parked.value,
         Head::Cold {
@@ -1202,10 +1232,10 @@ async fn one_dropped_beacon_does_not_let_a_fence_in() {
     let world = World::new(quiet);
     let db = world.db(7);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    writer
-        .append(&segment, Lsn(1), vec![rec(b"a")])
+    w
+        .append(Lsn(1), vec![rec(b"a")])
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1219,7 +1249,7 @@ async fn one_dropped_beacon_does_not_let_a_fence_in() {
             other => panic!("a live writer looked silent: {other:?}"),
         }
     }
-    assert!(!writer.needs_reseal(segment.id));
+    assert!(!w.needs_reseal());
 }
 
 #[test]
@@ -1268,7 +1298,8 @@ async fn register_throttling_is_busy_and_ambiguity_is_settled() {
             }),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .into_head();
     assert!(matches!(
         ended.value,
         Head::End {
@@ -1286,22 +1317,26 @@ async fn reads_of_old_segments_stop_at_the_recorded_end() {
     let world = World::new(Q);
     let db = world.db(9);
     let writer = world.log(1);
-    let first = wake(&writer, &db, 1).await;
+    let (first, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&first);
-    writer
-        .append(&s1, Lsn(1), vec![rec(b"a"), rec(b"b")])
+    w1
+        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
         .await
         .unwrap();
-    let second = writer
-        .seal(&db, first.version, Next::Hot { checkpoint: None })
-        .await
-        .unwrap();
+    let (second, w2) = hot_parts(
+        writer
+            .seal(&db, first.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    );
     let s2 = hot(&second);
-    writer.append(&s2, Lsn(3), vec![rec(b"c")]).await.unwrap();
-    let third = writer
-        .seal(&db, second.version, Next::Hot { checkpoint: None })
-        .await
-        .unwrap();
+    w2.append(Lsn(3), vec![rec(b"c")]).await.unwrap();
+    let (third, _w3) = hot_parts(
+        writer
+            .seal(&db, second.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    );
     let reader = world.log(5);
     let page = reader.read(&s1, Lsn(1), 10).await.unwrap();
     assert!(page.sealed);
@@ -1321,18 +1356,19 @@ async fn a_malicious_repairer_cannot_inject_records() {
     let world = World::new(Q);
     let db = world.db(40);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    writer
-        .append(&segment, Lsn(1), vec![rec(b"a"), rec(b"b")])
+    w
+        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
         .await
         .unwrap();
     let m = members(&segment);
     world.keepers.stop(m[2]);
-    writer
-        .append(&segment, Lsn(3), vec![rec(b"c")])
+    w
+        .append(Lsn(3), vec![rec(b"c")])
         .await
         .unwrap();
+    drop(w);
     drop(writer);
     // Let the writer's lane to the stopped member give up first.
     tokio::time::sleep(Q).await;
@@ -1405,7 +1441,8 @@ async fn a_malicious_repairer_cannot_inject_records() {
     let moved = other
         .seal(&db, head.version, Next::Hot { checkpoint: None })
         .await
-        .unwrap();
+        .unwrap()
+        .into_head();
     assert_eq!(hot(&moved).genesis.base, Lsn(4));
     let page = other.read(&segment, Lsn(1), 16).await.unwrap();
     assert_eq!(
@@ -1425,16 +1462,17 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     let world = World::new(Q);
     let db = world.db(41);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     for (at, bytes) in [(1, b"a"), (2, b"b"), (3, b"c")] {
-        writer
-            .append(&segment, Lsn(at), vec![rec(bytes)])
+        w
+            .append(Lsn(at), vec![rec(bytes)])
             .await
             .unwrap();
     }
     // A beacon carries the signed commit index 3.
     tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(w);
     drop(writer);
     tokio::time::sleep(Q * 2).await;
     let m = members(&segment);
@@ -1575,28 +1613,28 @@ async fn appends_report_keeper_witnessed_time_and_skew_changes_nothing() {
     let world = World::new(Q);
     let db = world.db(42);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     let m = members(&segment);
-    let appended = writer
-        .append(&segment, Lsn(1), vec![rec(b"a")])
+    let appended = w
+        .append(Lsn(1), vec![rec(b"a")])
         .await
         .unwrap();
     assert_eq!(appended.end, Lsn(1));
-    let w = &appended.witnessed;
-    assert!(w.acks.len() >= 2);
-    assert!(w.acks.iter().all(|(k, _)| m.contains(k)));
-    assert_eq!(w.lo, w.acks.iter().map(|(_, t)| *t).min().unwrap());
-    assert_eq!(w.hi, w.acks.iter().map(|(_, t)| *t).max().unwrap());
-    assert!(w.lo > 0 && w.lo <= w.hi);
+    let witnessed = &appended.witnessed;
+    assert!(witnessed.acks.len() >= 2);
+    assert!(witnessed.acks.iter().all(|(k, _)| m.contains(k)));
+    assert_eq!(witnessed.lo, witnessed.acks.iter().map(|(_, t)| *t).min().unwrap());
+    assert_eq!(witnessed.hi, witnessed.acks.iter().map(|(_, t)| *t).max().unwrap());
+    assert!(witnessed.lo > 0 && witnessed.lo <= witnessed.hi);
 
     // One keeper's clock is a day ahead, another's an hour behind: every
     // append is still accepted at the same positions.
     world.keepers.skew(m[0], 86_400_000_000);
     world.keepers.skew(m[1], -3_600_000_000);
     for at in 2..=4u64 {
-        let appended = writer
-            .append(&segment, Lsn(at), vec![rec(b"x")])
+        let appended = w
+            .append(Lsn(at), vec![rec(b"x")])
             .await
             .unwrap();
         assert_eq!(appended.end, Lsn(at));
@@ -1618,15 +1656,15 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
     let world = World::new(Q);
     let db = world.db(43);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&head);
-    let a2 = writer
-        .append(&s1, Lsn(1), vec![rec(b"a"), rec(b"b")])
+    let a2 = w1
+        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
         .await
         .unwrap();
     let root2 = Bytes::from_static(b"r2");
-    let cp2 = writer
-        .checkpoint(&s1, Lsn(2), root_digest(&root2), Lsn(0))
+    let cp2 = w1
+        .checkpoint(Lsn(2), root_digest(&root2), Lsn(0))
         .unwrap();
     world.roots.put(
         root2,
@@ -1635,9 +1673,11 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
         a2.chain,
         RootBasis::Checkpoint(Box::new(cp2.clone())),
     );
-    let moved = writer.reseal(&db, None).await.unwrap();
+    let w2 = w1.reseal(None).await.unwrap();
+    let moved = writer.head(&db).await.unwrap().unwrap();
     let s2 = hot(&moved);
-    let a3 = writer.append(&s2, Lsn(3), vec![rec(b"c")]).await.unwrap();
+    assert_eq!(w2.segment(), &s2);
+    let a3 = w2.append(Lsn(3), vec![rec(b"c")]).await.unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     let reader = world.log(2);
@@ -1679,7 +1719,8 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .into_head();
     assert!(matches!(parked.value, Head::Cold { .. }));
     assert_eq!(
         reader.feed(&db, Lsn(2), 16).await.unwrap(),
@@ -1703,13 +1744,14 @@ async fn an_exported_history_replays_and_checks() {
         .create(&a, &db, Bytes::from_static(b"r"))
         .await
         .unwrap();
-    let woke = recorder
-        .seal(&a, &db, cold.version, Next::Hot { checkpoint: None })
-        .await
-        .unwrap();
-    let s1 = hot(&woke);
+    let (woke, writer_a) = hot_parts(
+        recorder
+            .seal(&a, &db, cold.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    );
     recorder
-        .append(&a, &s1, Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .append(writer_a.as_ref(), Lsn(1), vec![rec(b"a"), rec(b"b")])
         .await
         .unwrap();
     recorder
@@ -1721,15 +1763,18 @@ async fn an_exported_history_replays_and_checks() {
         })
         .await
         .unwrap();
+    // Node a dies: its writer (which keeps its log alive) and its log.
+    drop(writer_a);
     drop(a);
     tokio::time::sleep(Q * 2).await;
-    let failed_over = recorder
-        .seal(&b, &db, woke.version, Next::Hot { checkpoint: None })
-        .await
-        .unwrap();
-    let s2 = hot(&failed_over);
+    let (failed_over, writer_b) = hot_parts(
+        recorder
+            .seal(&b, &db, woke.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    );
     let a3 = recorder
-        .append(&b, &s2, Lsn(3), vec![rec(b"c")])
+        .append(writer_b.as_ref(), Lsn(3), vec![rec(b"c")])
         .await
         .unwrap();
     recorder
@@ -1745,7 +1790,8 @@ async fn an_exported_history_replays_and_checks() {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .into_head();
 
     let mut export = format!("{{\"version\":{VERSION}}}\n");
     for call in recorder.calls() {
@@ -1771,7 +1817,7 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
     let world = World::with_expiry(Q, EXPIRY);
     let db = world.db(45);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     tokio::time::sleep(EXPIRY + Q).await;
     for keeper in members(&segment) {
@@ -1779,17 +1825,17 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
         assert!(state.fenced && state.accepted == segment.genesis.predecessor_end());
     }
     assert_eq!(
-        writer.append(&segment, Lsn(1), vec![rec(b"a")]).await,
+        w.append(Lsn(1), vec![rec(b"a")]).await,
         Err(WriteError::Definite(Refusal::Expired))
     );
-    assert!(writer.needs_reseal(segment.id));
-    let moved = writer.reseal(&db, None).await.unwrap();
-    let fresh = hot(&moved);
+    assert!(w.needs_reseal());
+    let w_fresh = w.reseal(None).await.unwrap();
+    let fresh = w_fresh.segment().clone();
     assert_ne!(fresh.id, segment.id);
     assert_eq!(fresh.genesis.base, Lsn(1));
     assert_eq!(
-        writer
-            .append(&fresh, Lsn(1), vec![rec(b"a")])
+        w_fresh
+            .append(Lsn(1), vec![rec(b"a")])
             .await
             .map(|a| a.end),
         Ok(Lsn(1))
@@ -1814,9 +1860,10 @@ async fn a_segment_with_a_record_is_never_expired() {
     let world = World::with_expiry(Q, EXPIRY);
     let db = world.db(46);
     let writer = world.log(1);
-    let segment = hot(&wake(&writer, &db, 1).await);
-    writer
-        .append(&segment, Lsn(1), vec![rec(b"a")])
+    let (woke, w) = wake(&writer, &db, 1).await;
+    let segment = hot(&woke);
+    w
+        .append(Lsn(1), vec![rec(b"a")])
         .await
         .unwrap();
     tokio::time::sleep(EXPIRY * 3).await;
@@ -1825,8 +1872,8 @@ async fn a_segment_with_a_record_is_never_expired() {
         assert!(!state.fenced && state.accepted == Lsn(1));
     }
     assert_eq!(
-        writer
-            .append(&segment, Lsn(2), vec![rec(b"b")])
+        w
+            .append(Lsn(2), vec![rec(b"b")])
             .await
             .map(|a| a.end),
         Ok(Lsn(2))
@@ -1839,14 +1886,15 @@ async fn a_segment_younger_than_the_expiry_is_kept() {
     let world = World::with_expiry(Q, EXPIRY);
     let db = world.db(47);
     let writer = world.log(1);
-    let segment = hot(&wake(&writer, &db, 1).await);
+    let (woke, w) = wake(&writer, &db, 1).await;
+    let segment = hot(&woke);
     tokio::time::sleep(EXPIRY / 2).await;
     for keeper in members(&segment) {
         assert!(!world.keepers.state(keeper, segment.id).unwrap().fenced);
     }
     assert_eq!(
-        writer
-            .append(&segment, Lsn(1), vec![rec(b"a")])
+        w
+            .append(Lsn(1), vec![rec(b"a")])
             .await
             .map(|a| a.end),
         Ok(Lsn(1))
@@ -1891,10 +1939,11 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
     for n in 1..=24 {
         let db = world.db(n);
         let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
-        let hot = log
-            .seal(&db, cold.version, Next::Hot { checkpoint: None })
-            .await
-            .unwrap();
+        let (hot, w) = hot_parts(
+            log.seal(&db, cold.version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap(),
+        );
         let segment = hot.value.segment().unwrap();
         let members: HashSet<KeeperId> = segment.genesis.members.iter().map(|m| m.keeper).collect();
         assert_eq!(members.len(), 3);
@@ -1910,7 +1959,7 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
         if first.iter().any(|m| dead.contains(&m.keeper)) {
             picked_dead_first += 1;
         }
-        log.append(&segment, Lsn(1), vec![rec(b"x")]).await.unwrap();
+        w.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
     }
     assert!(picked_dead_first > 0, "the hash did pick a dead keeper first, and fell over");
 }
@@ -1927,14 +1976,18 @@ async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
     world.keepers = MemoryKeepers::new(8, 4, u64::try_from(Q.as_millis()).unwrap());
     let log = world.log(1);
     let mut segments = Vec::new();
+    // The writers stay held (and beaconing) until the zone loss reseals.
+    let mut writers = Vec::new();
     for n in 1..=8 {
         let db = world.db(n);
         let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
-        let hot = log
-            .seal(&db, cold.version, Next::Hot { checkpoint: None })
-            .await
-            .unwrap();
+        let (hot, writer) = hot_parts(
+            log.seal(&db, cold.version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap(),
+        );
         segments.push((db, hot.value.segment().unwrap()));
+        writers.push(writer);
     }
     let lost = segments[0].1.genesis.members[0].zone.clone();
     let dead: HashSet<KeeperId> = world
@@ -1968,8 +2021,10 @@ async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
         .await;
     assert_eq!(done.len(), affected.len());
     for (db, result) in done {
-        let head = result.unwrap();
+        // Each reseal returns the new segment's only writer.
+        let (head, writer) = hot_parts(result.unwrap());
         let segment = head.value.segment().unwrap();
+        assert_eq!(writer.segment(), &segment);
         assert!(
             segment.genesis.members.iter().all(|m| !dead.contains(&m.keeper)),
             "{db:?} left the lost zone"
@@ -1988,10 +2043,14 @@ async fn no_append_before_the_writers_own_cas() {
     let db = world.db(47);
     let (winner, loser) = (world.log(1), world.log(2));
     let cold = winner.create(&db, Bytes::from_static(b"root")).await.unwrap();
-    let won = winner
-        .seal(&db, cold.version, Next::Hot { checkpoint: None })
-        .await
-        .unwrap();
+    let (won, w) = hot_parts(
+        winner
+            .seal(&db, cold.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    );
+    // The CAS loser gets no writer at all (API-v1 condition 3): it cannot
+    // even ask to append, so no keeper hears of it.
     assert!(matches!(
         loser
             .seal(&db, cold.version, Next::Hot { checkpoint: None })
@@ -1999,20 +2058,13 @@ async fn no_append_before_the_writers_own_cas() {
         Err(WriteError::Definite(Refusal::HeadMoved { .. }))
     ));
     let segment = hot(&won);
-    assert_eq!(
-        loser
-            .append(&segment, Lsn(1), vec![rec(b"x")])
-            .await
-            .map(|a| a.end),
-        Err(WriteError::Definite(Refusal::NotWriter))
-    );
     for keeper in members(&segment) {
         let state = world.keepers.state(keeper, segment.id).unwrap();
         assert_eq!(state.accepted, segment.genesis.predecessor_end());
     }
     assert_eq!(
-        winner
-            .append(&segment, Lsn(1), vec![rec(b"a")])
+        w
+            .append(Lsn(1), vec![rec(b"a")])
             .await
             .map(|a| a.end),
         Ok(Lsn(1))
@@ -2039,21 +2091,23 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
     // drop_segment.
     let db = world.db(48);
     let writer = world.log(1);
-    let first = wake(&writer, &db, 1).await;
+    let (first, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&first);
     let masking = Record::masking(Bytes::from_static(b"m"));
-    writer
-        .append(&s1, Lsn(1), vec![rec(b"a"), masking, rec(b"b")])
+    w1
+        .append(Lsn(1), vec![rec(b"a"), masking, rec(b"b")])
         .await
         .unwrap();
     // Piggybacks commit 3.
-    writer.append(&s1, Lsn(4), vec![rec(b"c")]).await.unwrap();
-    let second = writer
-        .seal(&db, first.version, Next::Hot { checkpoint: None })
-        .await
-        .unwrap();
+    w1.append(Lsn(4), vec![rec(b"c")]).await.unwrap();
+    let (second, w2) = hot_parts(
+        writer
+            .seal(&db, first.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    );
     let s2 = hot(&second);
-    writer.append(&s2, Lsn(5), vec![rec(b"d")]).await.unwrap();
+    w2.append(Lsn(5), vec![rec(b"d")]).await.unwrap();
     let chain = members(&s2)
         .into_iter()
         .find_map(|k| world.keepers.state(k, s2.id)?.tip)
@@ -2071,7 +2125,8 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .into_head();
     let Head::Cold {
         basis: RootBasis::Checkpoint(cp),
         ..
@@ -2102,7 +2157,8 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
 
     // Expiry.
     let db = world.db(49);
-    let segment = hot(&wake(&writer, &db, 1).await);
+    let (woke, w) = wake(&writer, &db, 1).await;
+    let segment = hot(&woke);
     let before: Vec<_> = members(&segment)
         .into_iter()
         .map(|k| (k, world.keepers.state(k, segment.id).unwrap()))
@@ -2126,13 +2182,14 @@ async fn a_keeper_restart_lowers_beacon_commit_and_readers_wait() {
     let world = World::new(Q);
     let db = world.db(50);
     let writer = world.log(1);
-    let segment = hot(&wake(&writer, &db, 1).await);
+    let (woke, w) = wake(&writer, &db, 1).await;
+    let segment = hot(&woke);
     let m = members(&segment);
     // Position 1 commits on m0 and m1 (m2 never gets it); its seal
     // carries commit 0.
     world.keepers.cut(key(1), m[2], true);
-    writer
-        .append(&segment, Lsn(1), vec![rec(b"a")])
+    w
+        .append(Lsn(1), vec![rec(b"a")])
         .await
         .unwrap();
     // The writer's beacon brings commit 1 to m0 and m1.
@@ -2185,12 +2242,12 @@ async fn the_root_fetch_is_fixed_at_construction() {
     let world = World::new(Q);
     let writer = world.log(1);
     let db = world.db(49);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    let app = writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let app = w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     let root = Bytes::from_static(b"r@1");
-    let cp = writer
-        .checkpoint(&segment, Lsn(1), root_digest(&root), Lsn(0))
+    let cp = w
+        .checkpoint(Lsn(1), root_digest(&root), Lsn(0))
         .unwrap();
     world.roots.put(
         root,
@@ -2247,15 +2304,15 @@ async fn a_terminal_seal_ignores_a_minority_record_above_the_end() {
     let world = World::new(Q);
     let db = world.db(47);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     let m = members(&segment);
-    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     // Position 2 reaches m0 only: no quorum acknowledges it.
     world.keepers.cut(key(1), m[1], true);
     world.keepers.cut(key(1), m[2], true);
-    assert!(writer
-        .append(&segment, Lsn(2), vec![rec(b"minority")])
+    assert!(w
+        .append(Lsn(2), vec![rec(b"minority")])
         .await
         .is_err());
     assert_eq!(world.keepers.state(m[0], segment.id).unwrap().accepted, Lsn(2));
@@ -2273,7 +2330,8 @@ async fn a_terminal_seal_ignores_a_minority_record_above_the_end() {
             }),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .into_head();
     assert!(matches!(ended.value, Head::End { end: Lsn(1), .. }));
     world.keepers.cut(key(2), m[0], false);
     world.keepers.cut(key(1), m[1], false);
@@ -2307,10 +2365,10 @@ async fn a_terminal_log_stays_readable_until_dropped() {
     let world = World::new(Q);
     let db = world.db(48);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    let app = writer
-        .append(&segment, Lsn(1), vec![rec(b"a"), rec(b"b")])
+    let app = w
+        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
         .await
         .unwrap();
     let ended = writer
@@ -2323,7 +2381,8 @@ async fn a_terminal_log_stays_readable_until_dropped() {
             }),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .into_head();
     assert!(world.segment_keys.has_live(segment.id));
     for keeper in members(&segment) {
         assert_eq!(world.keepers.state(keeper, segment.id).unwrap().accepted, Lsn(2));
@@ -2372,13 +2431,11 @@ async fn keepers_store_ciphertext_only_and_never_see_plaintext() {
     let world = World::new(Q);
     let db = world.db(60);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     let secret = b"TOP-SECRET-CUSTOMER-PII-1234567890";
-    let a1 = writer
-        .append(
-            &segment,
-            Lsn(1),
+    let a1 = w
+        .append(Lsn(1),
             vec![
                 Record::plain(Bytes::from_static(secret)),
                 Record::plain(Bytes::from_static(secret)),
@@ -2429,24 +2486,24 @@ async fn writer_rolls_segment_and_key_every_d_seg() {
     world.config.segment_lifetime = Duration::from_secs(3600);
     let db = world.db(61);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&head);
-    writer.append(&s1, Lsn(1), vec![rec(b"before")]).await.unwrap();
-    assert!(!writer.needs_reseal(s1.id));
+    w1.append(Lsn(1), vec![rec(b"before")]).await.unwrap();
+    assert!(!w1.needs_reseal());
 
     tokio::time::sleep(Duration::from_secs(3600)).await;
-    assert!(writer.needs_reseal(s1.id));
+    assert!(w1.needs_reseal());
     assert_eq!(
-        writer.append(&s1, Lsn(2), vec![rec(b"too-late")]).await,
+        w1.append(Lsn(2), vec![rec(b"too-late")]).await,
         Err(WriteError::Definite(Refusal::Expired))
     );
 
-    let rolled = writer.reseal(&db, None).await.unwrap();
-    let s2 = hot(&rolled);
+    let w2 = w1.reseal(None).await.unwrap();
+    let s2 = w2.segment().clone();
     assert_ne!(s2.id, s1.id);
     assert_eq!(s2.genesis.base, Lsn(2));
-    assert!(!writer.needs_reseal(s2.id));
-    let a2 = writer.append(&s2, Lsn(2), vec![rec(b"after")]).await.unwrap();
+    assert!(!w2.needs_reseal());
+    let a2 = w2.append(Lsn(2), vec![rec(b"after")]).await.unwrap();
     assert_eq!(a2.end, Lsn(2));
 }
 
@@ -2460,15 +2517,15 @@ async fn drop_requires_covering_checkpoint_and_deletes_segment_key() {
     let world = World::new(Q);
     let db = world.db(62);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&head);
-    let a1 = writer.append(&s1, Lsn(1), vec![rec(b"one")]).await.unwrap();
-    let _a2 = writer.append(&s1, Lsn(2), vec![rec(b"two")]).await.unwrap();
+    let a1 = w1.append(Lsn(1), vec![rec(b"one")]).await.unwrap();
+    let _a2 = w1.append(Lsn(2), vec![rec(b"two")]).await.unwrap();
 
     // Flush checkpoint at 1 (below E(s1) = 2).
     let root1 = Bytes::from_static(b"root@1");
-    let cp1 = writer
-        .checkpoint(&s1, Lsn(1), root_digest(&root1), Lsn(0))
+    let cp1 = w1
+        .checkpoint(Lsn(1), root_digest(&root1), Lsn(0))
         .unwrap();
     world.roots.put(
         root1,
@@ -2479,8 +2536,8 @@ async fn drop_requires_covering_checkpoint_and_deletes_segment_key() {
     );
     // Flush checkpoint at 2 (covers E(s1) = 2).
     let root2 = Bytes::from_static(b"root@2");
-    let cp2 = writer
-        .checkpoint(&s1, Lsn(2), root_digest(&root2), Lsn(0))
+    let cp2 = w1
+        .checkpoint(Lsn(2), root_digest(&root2), Lsn(0))
         .unwrap();
     world.roots.put(
         root2,
@@ -2497,7 +2554,7 @@ async fn drop_requires_covering_checkpoint_and_deletes_segment_key() {
     ));
 
     // Roll onto s2 so s1 is fenced with E(s1) = 2.
-    let _moved = writer.reseal(&db, Some(cp2.clone())).await.unwrap();
+    let _w2 = w1.reseal(Some(cp2.clone())).await.unwrap();
 
     // Checkpoint with through < E(s1) refuses Needed and keeps K_S alive.
     assert!(matches!(
@@ -2543,9 +2600,9 @@ async fn single_reader_rule_one_fenced_plus_one_unfenced_is_fenced_at_once() {
     let world = World::new(Q);
     let db = world.db(64);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&head);
-    writer.append(&s1, Lsn(1), vec![rec(b"one")]).await.unwrap();
+    w1.append(Lsn(1), vec![rec(b"one")]).await.unwrap();
     let m = members(&s1);
 
     // Fence m[0] only (partial fence). Delay m[2] (unfenced) by 10s so m[0]
@@ -2576,9 +2633,9 @@ async fn single_reader_rule_one_fenced_plus_one_unfenced_is_fenced_at_once() {
 
     // Once the writer self-seals onto s2, fresh reads answer immediately from s2.
     world.keepers.delay(m[2], Duration::ZERO);
-    let moved = writer.reseal(&db, None).await.unwrap();
-    let s2 = hot(&moved);
-    writer.append(&s2, Lsn(2), vec![rec(b"two")]).await.unwrap();
+    let w2 = w1.reseal(None).await.unwrap();
+    let s2 = w2.segment().clone();
+    w2.append(Lsn(2), vec![rec(b"two")]).await.unwrap();
     match reader.fresh(&db).await.unwrap() {
         Fresh::Hot { segment, query, .. } => {
             assert_eq!(segment, s2);
@@ -2597,36 +2654,36 @@ async fn writer_rolls_segment_and_key_at_max_segment_records() {
     world.config.max_segment_records = 3;
     let db = world.db(63);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&head);
 
-    assert!(!writer.needs_reseal(s1.id));
-    writer
-        .append(&s1, Lsn(1), vec![rec(b"r1"), rec(b"r2")])
+    assert!(!w1.needs_reseal());
+    w1
+        .append(Lsn(1), vec![rec(b"r1"), rec(b"r2")])
         .await
         .unwrap();
-    assert!(!writer.needs_reseal(s1.id));
+    assert!(!w1.needs_reseal());
     // A batch that would exceed max_segment_records is refused before sealing.
     assert_eq!(
-        writer
-            .append(&s1, Lsn(3), vec![rec(b"r3"), rec(b"r4")])
+        w1
+            .append(Lsn(3), vec![rec(b"r3"), rec(b"r4")])
             .await,
         Err(WriteError::Definite(Refusal::Expired))
     );
-    assert!(writer.needs_reseal(s1.id));
+    assert!(w1.needs_reseal());
 
     // Resealing installs a fresh segment with a fresh K_S and accepts new records.
-    let rolled = writer.reseal(&db, None).await.unwrap();
-    let s2 = hot(&rolled);
+    let w2 = w1.reseal(None).await.unwrap();
+    let s2 = w2.segment().clone();
     assert_ne!(s1.id, s2.id);
-    assert!(!writer.needs_reseal(s2.id));
-    writer
-        .append(&s2, Lsn(3), vec![rec(b"r3"), rec(b"r4"), rec(b"r5")])
+    assert!(!w2.needs_reseal());
+    w2
+        .append(Lsn(3), vec![rec(b"r3"), rec(b"r4"), rec(b"r5")])
         .await
         .unwrap();
-    assert!(writer.needs_reseal(s2.id));
+    assert!(w2.needs_reseal());
     assert_eq!(
-        writer.append(&s2, Lsn(6), vec![rec(b"r6")]).await,
+        w2.append(Lsn(6), vec![rec(b"r6")]).await,
         Err(WriteError::Definite(Refusal::Expired))
     );
     let page = writer.read(&s2, Lsn(3), 10).await.unwrap();
@@ -2644,7 +2701,7 @@ async fn max_segment_records_counts_unacknowledged_encryptions() {
     world.config.max_segment_records = 2;
     let db = world.db(65);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&head);
     let m = members(&s1);
 
@@ -2653,17 +2710,17 @@ async fn max_segment_records_counts_unacknowledged_encryptions() {
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);
     assert_eq!(
-        writer
-            .append(&s1, Lsn(1), vec![rec(b"u1"), rec(b"u2")])
+        w1
+            .append(Lsn(1), vec![rec(b"u1"), rec(b"u2")])
             .await,
         Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append }))
     );
     // Zero positions were committed, yet 2 encryptions occurred under K_S -> must roll!
-    assert!(writer.needs_reseal(s1.id));
+    assert!(w1.needs_reseal());
     world.keepers.restart(m[1]);
     world.keepers.restart(m[2]);
     assert_eq!(
-        writer.append(&s1, Lsn(1), vec![rec(b"u3")]).await,
+        w1.append(Lsn(1), vec![rec(b"u3")]).await,
         Err(WriteError::Definite(Refusal::Expired))
     );
 }
@@ -2769,8 +2826,8 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
     // 2. Failed CAS (`Moved`): w2 races against w1 using stale version `cold.version`
     //    while w1 advances the head. First capture what K_S keys exist before & after.
     tokio::time::sleep(Q * 2).await;
-    let moved_by_w1 = w1
-        .seal(
+    let (moved_by_w1, _held_by_w1) = hot_parts(
+        w1.seal(
             &db,
             installed.version,
             Next::Hot {
@@ -2778,7 +2835,8 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
             },
         )
         .await
-        .unwrap();
+        .unwrap(),
+    );
     let s_winner = hot(&moved_by_w1);
     assert!(world.segment_keys.has_live(s_winner.id));
     // s_ambig was in the head chain of s_winner -> s_ambig's K_S MUST stay live!
@@ -2808,11 +2866,12 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
             }
         ),
     );
-    let (loser_log, winner_log, winner_head) = match (r1, r2) {
+    let (loser_log, winner_log, winner_sealed) = match (r1, r2) {
         (Ok(h), Err(WriteError::Definite(Refusal::HeadMoved { .. }))) => (w2, w1, h),
         (Err(WriteError::Definite(Refusal::HeadMoved { .. })), Ok(h)) => (w1, w2, h),
         other => panic!("expected one win and one Moved, got {other:?}"),
     };
+    let (winner_head, winner_writer) = hot_parts(winner_sealed);
     let s_won = hot(&winner_head);
     assert_ne!(s_won.id, s_before.id);
     // Find the loser's orphan segment id from the keeper state (it is fenced and not s_won/s_before/s_ambig).
@@ -2830,18 +2889,21 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
 
     // Winner crashes (stops beacons); after silence, the loser wins a CAS
     // installing `s_next`, and `drop_orphans` deletes the orphaned K_S below it.
+    drop(winner_writer);
     drop(winner_log);
     tokio::time::sleep(Q * 2).await;
-    let next_head = loser_log
-        .seal(
-            &db,
-            winner_head.version,
-            Next::Hot {
-                checkpoint: None,
-            },
-        )
-        .await
-        .unwrap();
+    let (next_head, _w_next) = hot_parts(
+        loser_log
+            .seal(
+                &db,
+                winner_head.version,
+                Next::Hot {
+                    checkpoint: None,
+                },
+            )
+            .await
+            .unwrap(),
+    );
     let s_next = hot(&next_head);
     assert!(world.segment_keys.has_live(s_next.id));
     assert!(
@@ -2917,12 +2979,12 @@ async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
     .unwrap();
 
     let db = world.db(67);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&head);
-    let a1 = writer.append(&s1, Lsn(1), vec![rec(b"keep-me")]).await.unwrap();
+    let a1 = w1.append(Lsn(1), vec![rec(b"keep-me")]).await.unwrap();
     let root = Bytes::from_static(b"root@1");
-    let cp = writer
-        .checkpoint(&s1, Lsn(1), root_digest(&root), Lsn(0))
+    let cp = w1
+        .checkpoint(Lsn(1), root_digest(&root), Lsn(0))
         .unwrap();
     world.roots.put(
         root,
@@ -2931,7 +2993,7 @@ async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
         a1.chain,
         RootBasis::Checkpoint(Box::new(cp.clone())),
     );
-    let _rolled = writer.reseal(&db, Some(cp.clone())).await.unwrap();
+    let _w2 = w1.reseal(Some(cp.clone())).await.unwrap();
 
     // Delete fails -> drop_segment fails closed (`Unknown(Keepers)`: the delete was
     // sent; retry) and keepers keep bytes.
@@ -3255,12 +3317,14 @@ async fn fresh_never_trusts_a_cached_cold_head() {
     }
 
     // Another node wakes the database and appends LSN 1.
-    let hot_head = writer
-        .seal(&db, cold.version, Next::Hot { checkpoint: None })
-        .await
-        .unwrap();
+    let (hot_head, w) = hot_parts(
+        writer
+            .seal(&db, cold.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    );
     let seg = hot(&hot_head);
-    writer.append(&seg, Lsn(1), vec![rec(b"woke")]).await.unwrap();
+    w.append(Lsn(1), vec![rec(b"woke")]).await.unwrap();
 
     // Reader's next fresh read re-reads the head register and sees Hot @ Lsn(1).
     match reader.fresh(&db).await.unwrap() {
@@ -3286,23 +3350,23 @@ async fn trim_does_not_strand_lagging_keeper_on_single_keeper_wal_loss() {
     let writer = world.log(1);
     let successor = world.log(2);
 
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let seg = hot(&head);
     let k0 = seg.genesis.members[0].keeper;
     let k1 = seg.genesis.members[1].keeper;
 
     // Append LSN 1 to all three keepers.
-    writer.append(&seg, Lsn(1), vec![rec(b"one")]).await.unwrap();
+    w.append(Lsn(1), vec![rec(b"one")]).await.unwrap();
     // Isolate k0 while appending LSNs 2..=3 to {k1, k2}, then flush a
     // checkpoint at LSN 3 and call `trim`.
     world.keepers.stop(k0);
-    let a2 = writer
-        .append(&seg, Lsn(2), vec![rec(b"two"), rec(b"three")])
+    let a2 = w
+        .append(Lsn(2), vec![rec(b"two"), rec(b"three")])
         .await
         .unwrap();
     let root = Bytes::from_static(b"root@3");
-    let cp = writer
-        .checkpoint(&seg, Lsn(3), root_digest(&root), Lsn(0))
+    let cp = w
+        .checkpoint(Lsn(3), root_digest(&root), Lsn(0))
         .unwrap();
     world.roots.put(
         root,
@@ -3318,6 +3382,7 @@ async fn trim_does_not_strand_lagging_keeper_on_single_keeper_wal_loss() {
     // tail repair onto k0 succeeds.
     world.keepers.restart(k0);
     world.keepers.restart_without_wal(k1);
+    drop(w);
     drop(writer);
     tokio::time::sleep(Q * 2).await;
 
@@ -3330,7 +3395,8 @@ async fn trim_does_not_strand_lagging_keeper_on_single_keeper_wal_loss() {
             },
         )
         .await
-        .expect("tail repair onto lagging keeper must succeed after single-keeper WAL loss");
+        .expect("tail repair onto lagging keeper must succeed after single-keeper WAL loss")
+        .into_head();
     assert_eq!(hot(&moved).genesis.base, Lsn(4));
 }
 
@@ -3344,16 +3410,16 @@ async fn reading_dropped_segment_after_successor_drop_returns_punctured() {
     let writer = world.log(1);
     let reader = world.log(2);
 
-    let h1 = wake(&writer, &db, 1).await;
+    let (h1, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&h1);
-    writer.append(&s1, Lsn(1), vec![rec(b"s1")]).await.unwrap();
+    w1.append(Lsn(1), vec![rec(b"s1")]).await.unwrap();
 
-    let h2 = writer.reseal(&db, None).await.unwrap();
-    let s2 = hot(&h2);
-    let a2 = writer.append(&s2, Lsn(2), vec![rec(b"s2")]).await.unwrap();
+    let w2 = w1.reseal(None).await.unwrap();
+    let s2 = w2.segment().clone();
+    let a2 = w2.append(Lsn(2), vec![rec(b"s2")]).await.unwrap();
     let root = Bytes::from_static(b"root@2");
-    let cp2 = writer
-        .checkpoint(&s2, Lsn(2), root_digest(&root), Lsn(0))
+    let cp2 = w2
+        .checkpoint(Lsn(2), root_digest(&root), Lsn(0))
         .unwrap();
     world.roots.put(
         root,
@@ -3362,7 +3428,7 @@ async fn reading_dropped_segment_after_successor_drop_returns_punctured() {
         a2.chain,
         RootBasis::Checkpoint(Box::new(cp2.clone())),
     );
-    let _h3 = writer.reseal(&db, Some(cp2.clone())).await.unwrap();
+    let _w3 = w2.reseal(Some(cp2.clone())).await.unwrap();
 
     // Drop both s1 and s2; a fresh reader with no cached `ends` cannot walk
     // through tombstoned s2 to reach s1, yet `read(&s1, ..)` must report Punctured.
@@ -3383,12 +3449,12 @@ async fn drop_segment_succeeds_and_fences_lagging_minority_keeper() {
     let writer = world.log(1);
     let reader = world.log(2);
 
-    let h1 = wake(&writer, &db, 1).await;
+    let (h1, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&h1);
-    let a1 = writer.append(&s1, Lsn(1), vec![rec(b"s1")]).await.unwrap();
+    let a1 = w1.append(Lsn(1), vec![rec(b"s1")]).await.unwrap();
     let root = Bytes::from_static(b"root@1");
-    let cp1 = writer
-        .checkpoint(&s1, Lsn(1), root_digest(&root), Lsn(0))
+    let cp1 = w1
+        .checkpoint(Lsn(1), root_digest(&root), Lsn(0))
         .unwrap();
     world.roots.put(
         root,
@@ -3402,7 +3468,7 @@ async fn drop_segment_succeeds_and_fences_lagging_minority_keeper() {
     // saw the fence on s1.
     let lagging = s1.genesis.members[0].keeper;
     world.keepers.stop(lagging);
-    let _h2 = writer.reseal(&db, Some(cp1.clone())).await.unwrap();
+    let _w2 = w1.reseal(Some(cp1.clone())).await.unwrap();
 
     // Lagging keeper returns (still `fenced == false` for s1!).
     world.keepers.restart(lagging);
@@ -3437,23 +3503,25 @@ async fn checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor() {
     let world = World::new(Q);
     let db = world.db(81);
     let writer = world.log(1);
-    let s1 = hot(&wake(&writer, &db, 1).await);
-    writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
-    let end = writer
-        .append(&s1, Lsn(2), vec![rec(b"b"), rec(b"c")])
+    let (woke, w1) = wake(&writer, &db, 1).await;
+    let s1 = hot(&woke);
+    w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let end = w1
+        .append(Lsn(2), vec![rec(b"b"), rec(b"c")])
         .await
         .unwrap();
     // The cut is taken at 3; the writer then rolls before checkpointing it.
-    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
+    let w2 = w1.reseal(None).await.unwrap();
+    let s2 = w2.segment().clone();
     assert_eq!(s2.genesis.base, Lsn(4));
     // S2's own path still refuses positions it does not hold.
     assert_eq!(
-        writer.checkpoint(&s2, Lsn(4), [0; 32], Lsn(0)),
+        w2.checkpoint(Lsn(4), [0; 32], Lsn(0)),
         Err(Refusal::NotFound)
     );
     let root = Bytes::from_static(b"root@3");
-    let cp = writer
-        .checkpoint(&s2, Lsn(3), root_digest(&root), Lsn(0))
+    let cp = w2
+        .checkpoint(Lsn(3), root_digest(&root), Lsn(0))
         .unwrap();
     let CheckpointEvidence::Sealed { genesis, .. } = &cp.evidence else {
         panic!("expected Sealed evidence, got {:?}", cp.evidence);
@@ -3480,18 +3548,20 @@ async fn checkpoint_covers_a_batch_end_below_the_end_of_a_self_sealed_predecesso
     let world = World::new(Q);
     let db = world.db(82);
     let writer = world.log(1);
-    let s1 = hot(&wake(&writer, &db, 1).await);
-    let cut = writer
-        .append(&s1, Lsn(1), vec![rec(b"a"), rec(b"b")])
+    let (woke, w1) = wake(&writer, &db, 1).await;
+    let s1 = hot(&woke);
+    let cut = w1
+        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
         .await
         .unwrap();
-    writer
-        .append(&s1, Lsn(3), vec![rec(b"c"), rec(b"d")])
+    w1
+        .append(Lsn(3), vec![rec(b"c"), rec(b"d")])
         .await
         .unwrap();
-    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
-    let cp = writer
-        .checkpoint(&s2, Lsn(2), root_digest(b"root@2"), Lsn(0))
+    let w2 = w1.reseal(None).await.unwrap();
+    let s2 = w2.segment().clone();
+    let cp = w2
+        .checkpoint(Lsn(2), root_digest(b"root@2"), Lsn(0))
         .unwrap();
     let CheckpointEvidence::Committed {
         genesis,
@@ -3512,29 +3582,27 @@ async fn checkpoint_covers_a_batch_end_below_the_end_of_a_self_sealed_predecesso
     );
     // Not a batch end of S1.
     assert_eq!(
-        writer.checkpoint(&s2, Lsn(3), [0; 32], Lsn(0)),
+        w2.checkpoint(Lsn(3), [0; 32], Lsn(0)),
         Err(Refusal::NotFound)
     );
     // Outside the chain (below S1's base).
     assert_eq!(
-        writer.checkpoint(&s2, Lsn(0), [0; 32], Lsn(0)),
+        w2.checkpoint(Lsn(0), [0; 32], Lsn(0)),
         Err(Refusal::NotFound)
     );
     // Past the committed head.
     assert_eq!(
-        writer.checkpoint(&s2, Lsn(9), [0; 32], Lsn(0)),
+        w2.checkpoint(Lsn(9), [0; 32], Lsn(0)),
         Err(Refusal::NotFound)
     );
     // `last_masking` outside `[masking_base, through]`.
     assert_eq!(
-        writer.checkpoint(&s2, Lsn(2), [0; 32], Lsn(3)),
+        w2.checkpoint(Lsn(2), [0; 32], Lsn(3)),
         Err(Refusal::InvalidBasis)
     );
-    // Only the current writer of S2 may checkpoint through it.
-    assert_eq!(
-        world.log(2).checkpoint(&s2, Lsn(2), [0; 32], Lsn(0)),
-        Err(Refusal::NotWriter)
-    );
+    // Only the writer of S2 can checkpoint through it: another node holds
+    // no `Writer` for S2 at all (API-v1 condition 3).
+    assert_eq!(w2.segment(), &s2);
 }
 
 /// The writer dies right after its cut at a batch end below `E(S1)`; another
@@ -3549,9 +3617,10 @@ async fn after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end() {
     let world = World::new(Q);
     let db = world.db(83);
     let writer = world.log(1);
-    let s1 = hot(&wake(&writer, &db, 1).await);
-    writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
-    writer.append(&s1, Lsn(2), vec![rec(b"b")]).await.unwrap();
+    let (woke, w1) = wake(&writer, &db, 1).await;
+    let s1 = hot(&woke);
+    w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w1.append(Lsn(2), vec![rec(b"b")]).await.unwrap();
     // Every keeper stores the seal of every batch end, each with commit < last.
     for keeper in members(&s1) {
         let Ok(SegReply::Records { seals, .. }) = world
@@ -3577,32 +3646,34 @@ async fn after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end() {
     }
     // At cut time (cut at 1, below the eventual E = 2) the caller captures
     // the writer's committed seal with its pending cut.
-    assert_eq!(writer.committed_seal(&s1, Lsn(3)), Err(Refusal::NotFound));
-    assert_eq!(
-        world.log(3).committed_seal(&s1, Lsn(1)),
-        Err(Refusal::NotWriter)
-    );
-    let captured = writer.committed_seal(&s1, Lsn(1)).unwrap();
+    assert_eq!(w1.committed_seal(Lsn(3)), Err(Refusal::NotFound));
+    // (Another node holds no `Writer` for S1, so it cannot ask at all.)
+    let captured = w1.committed_seal(Lsn(1)).unwrap();
     assert_eq!(captured.last, Lsn(1));
     assert!(captured.commit >= Lsn(1));
+    // The writer dies: its handle and its log.
+    drop(w1);
     drop(writer);
     tokio::time::sleep(Q * 2).await;
     let other = world.log(2);
     let current = other.head(&db).await.unwrap().unwrap();
-    let s2 = hot(&other
-        .seal(
-            &db,
-            current.version,
-            Next::Hot {
-                checkpoint: None,
-            },
-        )
-        .await
-        .unwrap());
+    let (taken, w2) = hot_parts(
+        other
+            .seal(
+                &db,
+                current.version,
+                Next::Hot {
+                    checkpoint: None,
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    let s2 = hot(&taken);
     let end = s2.genesis.predecessor_end();
     assert_eq!(end, Lsn(2));
     assert_eq!(
-        other.checkpoint(&s2, Lsn(1), [0; 32], Lsn(0)),
+        w2.checkpoint(Lsn(1), [0; 32], Lsn(0)),
         Err(Refusal::Needed { through: end })
     );
     // The successor builds the cut's checkpoint itself from the captured
@@ -3624,14 +3695,14 @@ async fn after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end() {
     // It covers S1 only through 1 < E(S1) = 2.
     assert_eq!(
         other.drop_segment(&s1, &below).await,
-        Err(WriteError::Definite(Refusal::Needed { through: end })))
+        Err(WriteError::Definite(Refusal::Needed { through: end }))
     );
     // A seal for another position does not verify as this cut's evidence.
     let mut forged = below.clone();
     forged.through = Lsn(2);
     assert!(forged.verify_evidence(world.keepers.identities().as_ref()).is_err());
-    let cp = other
-        .checkpoint(&s2, end, root_digest(b"root@E"), Lsn(0))
+    let cp = w2
+        .checkpoint(end, root_digest(b"root@E"), Lsn(0))
         .unwrap();
     put_root(&world, &cp, b"root@E");
     other.drop_segment(&s1, &cp).await.unwrap();
@@ -3646,20 +3717,22 @@ async fn empty_self_sealed_segments_do_not_block_coverage() {
     let world = World::new(Q);
     let db = world.db(84);
     let writer = world.log(1);
-    let s1 = hot(&wake(&writer, &db, 1).await);
-    writer
-        .append(&s1, Lsn(1), vec![rec(b"a"), rec(b"b")])
+    let (woke, w1) = wake(&writer, &db, 1).await;
+    let s1 = hot(&woke);
+    w1
+        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
         .await
         .unwrap();
     let mut chain = vec![s1.clone()];
+    let mut current = w1;
     for _ in 0..3 {
-        let next = hot(&writer.reseal(&db, None).await.unwrap());
+        current = current.reseal(None).await.unwrap();
+        let next = current.segment().clone();
         assert_eq!(next.genesis.base, Lsn(3), "an empty segment keeps base");
         chain.push(next);
     }
-    let last = chain.last().unwrap().clone();
-    let cp = writer
-        .checkpoint(&last, Lsn(2), root_digest(b"root@2"), Lsn(0))
+    let cp = current
+        .checkpoint(Lsn(2), root_digest(b"root@2"), Lsn(0))
         .unwrap();
     assert_eq!(cp.genesis().id(), s1.id);
     put_root(&world, &cp, b"root@2");
@@ -3675,12 +3748,13 @@ async fn a_trim_below_a_pending_cut_keeps_its_seal_readable() {
     let world = World::new(Q);
     let db = world.db(85);
     let writer = world.log(1);
-    let s1 = hot(&wake(&writer, &db, 1).await);
-    let first = writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
-    writer.append(&s1, Lsn(2), vec![rec(b"b")]).await.unwrap();
-    writer.append(&s1, Lsn(3), vec![rec(b"c")]).await.unwrap();
-    let cp = writer
-        .checkpoint(&s1, Lsn(1), root_digest(b"root@1"), Lsn(0))
+    let (woke, w1) = wake(&writer, &db, 1).await;
+    let s1 = hot(&woke);
+    let first = w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w1.append(Lsn(2), vec![rec(b"b")]).await.unwrap();
+    w1.append(Lsn(3), vec![rec(b"c")]).await.unwrap();
+    let cp = w1
+        .checkpoint(Lsn(1), root_digest(b"root@1"), Lsn(0))
         .unwrap();
     assert_eq!(cp.chain, first.chain);
     put_root(&world, &cp, b"root@1");
@@ -3706,9 +3780,10 @@ async fn a_trim_below_a_pending_cut_keeps_its_seal_readable() {
     }
     assert!(holding >= 2, "a quorum holds the seal at 2");
     // And the writer still checkpoints through it after a roll.
-    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
-    let cp2 = writer
-        .checkpoint(&s2, Lsn(2), root_digest(b"root@2"), Lsn(0))
+    let w2 = w1.reseal(None).await.unwrap();
+    let s2 = w2.segment().clone();
+    let cp2 = w2
+        .checkpoint(Lsn(2), root_digest(b"root@2"), Lsn(0))
         .unwrap();
     put_root(&world, &cp2, b"root@2");
     cp2.verify(world.keepers.identities().as_ref(), world.roots.as_ref())
@@ -3720,17 +3795,17 @@ async fn a_trim_below_a_pending_cut_keeps_its_seal_readable() {
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);
     assert_eq!(
-        writer.append(&s2, Lsn(4), vec![rec(b"d")]).await,
+        w2.append(Lsn(4), vec![rec(b"d")]).await,
         Err(WriteError::Unknown(Unknown {
             cause: UnknownCause::Append
         }))
     );
     assert_eq!(
-        writer.committed_seal(&s2, Lsn(4)),
+        w2.committed_seal(Lsn(4)),
         Err(Refusal::Uncommitted { commit: Lsn(3) })
     );
     assert_eq!(
-        writer.checkpoint(&s2, Lsn(4), root_digest(b"root@4"), Lsn(0)),
+        w2.checkpoint(Lsn(4), root_digest(b"root@4"), Lsn(0)),
         Err(Refusal::Uncommitted { commit: Lsn(3) })
     );
 }
@@ -3814,23 +3889,25 @@ async fn a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch() {
     world.config.max_segment_records = 2;
     let db = world.db(80);
     let writer = world.log(1);
-    let s1 = hot(&wake(&writer, &db, 1).await);
-    writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let (woke, w1) = wake(&writer, &db, 1).await;
+    let s1 = hot(&woke);
+    w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     assert_eq!(
-        writer
-            .append(&s1, Lsn(2), vec![rec(b"b"), rec(b"c")])
+        w1
+            .append(Lsn(2), vec![rec(b"b"), rec(b"c")])
             .await,
         Err(WriteError::Definite(Refusal::Expired))
     );
     for keeper in members(&s1) {
         assert_eq!(world.keepers.state(keeper, s1.id).unwrap().accepted, Lsn(1));
     }
-    assert!(writer.needs_reseal(s1.id));
-    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
+    assert!(w1.needs_reseal());
+    let w2 = w1.reseal(None).await.unwrap();
+    let s2 = w2.segment().clone();
     assert_eq!(s2.genesis.base, Lsn(2));
     assert_eq!(
-        writer
-            .append(&s2, Lsn(2), vec![rec(b"b"), rec(b"c")])
+        w2
+            .append(Lsn(2), vec![rec(b"b"), rec(b"c")])
             .await
             .map(|a| a.end),
         Ok(Lsn(3))
@@ -3844,23 +3921,25 @@ async fn every_member_expiring_is_expired() {
     let world = World::new(Q);
     let db = world.db(81);
     let (writer, port) = world.expiring_log(1);
-    let s1 = hot(&wake(&writer, &db, 1).await);
-    writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let (woke, w1) = wake(&writer, &db, 1).await;
+    let s1 = hot(&woke);
+    w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     port.expire.lock().extend(members(&s1));
     assert_eq!(
-        writer.append(&s1, Lsn(2), vec![rec(b"b")]).await,
+        w1.append(Lsn(2), vec![rec(b"b")]).await,
         Err(WriteError::Definite(Refusal::Expired))
     );
     for keeper in members(&s1) {
         assert_eq!(world.keepers.state(keeper, s1.id).unwrap().accepted, Lsn(1));
     }
-    assert!(writer.needs_reseal(s1.id));
+    assert!(w1.needs_reseal());
     port.expire.lock().clear();
-    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
+    let w2 = w1.reseal(None).await.unwrap();
+    let s2 = w2.segment().clone();
     assert_eq!(s2.genesis.base, Lsn(2));
     assert_eq!(
-        writer
-            .append(&s2, Lsn(2), vec![rec(b"b")])
+        w2
+            .append(Lsn(2), vec![rec(b"b")])
             .await
             .map(|a| a.end),
         Ok(Lsn(2))
@@ -3875,18 +3954,20 @@ async fn a_minority_accept_among_expiries_is_unknown() {
     let world = World::new(Q);
     let db = world.db(82);
     let (writer, port) = world.expiring_log(1);
-    let s1 = hot(&wake(&writer, &db, 1).await);
-    writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let (woke, w1) = wake(&writer, &db, 1).await;
+    let s1 = hot(&woke);
+    w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     let m = members(&s1);
     port.expire.lock().extend([m[1], m[2]]);
     assert_eq!(
-        writer.append(&s1, Lsn(2), vec![rec(b"b")]).await,
+        w1.append(Lsn(2), vec![rec(b"b")]).await,
         Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append }))
     );
     assert_eq!(world.keepers.state(m[0], s1.id).unwrap().accepted, Lsn(2));
-    assert!(writer.needs_reseal(s1.id));
+    assert!(w1.needs_reseal());
     port.expire.lock().clear();
-    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
+    let w2 = w1.reseal(None).await.unwrap();
+    let s2 = w2.segment().clone();
     let landed = s2.genesis.base == Lsn(3);
     assert!(landed || s2.genesis.base == Lsn(2), "{:?}", s2.genesis.base);
     let page = writer.read(&s1, Lsn(1), 10).await.unwrap();
@@ -3894,14 +3975,14 @@ async fn a_minority_accept_among_expiries_is_unknown() {
     if landed {
         assert_eq!(held, vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")]);
         assert_eq!(
-            writer.append(&s2, Lsn(2), vec![rec(b"b")]).await,
+            w2.append(Lsn(2), vec![rec(b"b")]).await,
             Err(WriteError::Definite(Refusal::Gap { accepted: Lsn(2) }))
         );
     } else {
         assert_eq!(held, vec![Bytes::from_static(b"a")]);
         assert_eq!(
-            writer
-                .append(&s2, Lsn(2), vec![rec(b"b")])
+            w2
+                .append(Lsn(2), vec![rec(b"b")])
                 .await
                 .map(|a| a.end),
             Ok(Lsn(2))
@@ -3926,7 +4007,7 @@ async fn a_genesis_retry_leaves_an_orphan_k_s_that_decrypts_nothing() {
     let mut installed = Vec::new();
     for n in 0..16u128 {
         let db = world.db(7000 + n);
-        installed.push(hot(&wake(&writer, &db, 1).await).id);
+        installed.push(hot(&wake(&writer, &db, 1).await.0).id);
     }
     let created = world.segment_keys.created();
     let orphans: Vec<_> = created
@@ -4051,11 +4132,12 @@ async fn a_fenced_writer_refuses_definitely_before_sending() {
     let world = World::new(Q);
     let db = world.db(90);
     let writer = world.log(1);
-    let segment = hot(&wake(&writer, &db, 1).await);
-    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let (woke, w) = wake(&writer, &db, 1).await;
+    let segment = hot(&woke);
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     writer.fence(&segment).await.unwrap();
     assert_eq!(
-        writer.append(&segment, Lsn(2), vec![rec(b"b")]).await,
+        w.append(Lsn(2), vec![rec(b"b")]).await,
         Err(WriteError::Definite(Refusal::Fenced))
     );
     world.assert_none_above(&segment, Lsn(1));
@@ -4070,22 +4152,24 @@ async fn a_fenced_reply_with_a_minority_accept_is_unknown() {
     let world = World::new(Q);
     let db = world.db(91);
     let (writer, port) = world.expiring_log(1);
-    let s1 = hot(&wake(&writer, &db, 1).await);
-    writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let (woke, w1) = wake(&writer, &db, 1).await;
+    let s1 = hot(&woke);
+    w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     let m = members(&s1);
     port.fence.lock().insert(m[1]);
     port.expire.lock().insert(m[2]);
     assert_eq!(
-        writer.append(&s1, Lsn(2), vec![rec(b"b")]).await,
+        w1.append(Lsn(2), vec![rec(b"b")]).await,
         Err(WriteError::Unknown(Unknown {
             cause: UnknownCause::Append
         }))
     );
     assert_eq!(world.keepers.state(m[0], s1.id).unwrap().accepted, Lsn(2));
-    assert!(writer.needs_reseal(s1.id));
+    assert!(w1.needs_reseal());
     port.fence.lock().clear();
     port.expire.lock().clear();
-    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
+    let w2 = w1.reseal(None).await.unwrap();
+    let s2 = w2.segment().clone();
     let end = s2.genesis.predecessor_end();
     let landed = end >= Lsn(2);
     assert!(landed || end == Lsn(1), "{end:?}");
@@ -4100,19 +4184,20 @@ async fn append_out_of_turn_is_a_gap_and_sends_nothing() {
     let world = World::new(Q);
     let db = world.db(92);
     let writer = world.log(1);
-    let segment = hot(&wake(&writer, &db, 1).await);
-    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let (woke, w) = wake(&writer, &db, 1).await;
+    let segment = hot(&woke);
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     for at in [Lsn(1), Lsn(3), Lsn(9)] {
         assert_eq!(
-            writer.append(&segment, at, vec![rec(b"x")]).await,
+            w.append(at, vec![rec(b"x")]).await,
             Err(WriteError::Definite(Refusal::Gap { accepted: Lsn(1) }))
         );
     }
     world.assert_none_above(&segment, Lsn(1));
-    assert!(!writer.needs_reseal(segment.id));
+    assert!(!w.needs_reseal());
     assert_eq!(
-        writer
-            .append(&segment, Lsn(2), vec![rec(b"b")])
+        w
+            .append(Lsn(2), vec![rec(b"b")])
             .await
             .map(|a| a.end),
         Ok(Lsn(2))
@@ -4147,17 +4232,18 @@ async fn an_oversized_batch_is_too_large_and_sends_nothing() {
     let world = World::new(Q);
     let db = world.db(94);
     let writer = world.log(1);
-    let segment = hot(&wake(&writer, &db, 1).await);
-    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let (woke, w) = wake(&writer, &db, 1).await;
+    let segment = hot(&woke);
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     let max = logkeeper_contract::MAX_APPEND_RECORDS;
     assert_eq!(
-        writer
-            .append(&segment, Lsn(2), vec![rec(b"x"); max + 1])
+        w
+            .append(Lsn(2), vec![rec(b"x"); max + 1])
             .await,
         Err(WriteError::Definite(Refusal::TooLarge { max }))
     );
     world.assert_none_above(&segment, Lsn(1));
-    assert!(!writer.needs_reseal(segment.id));
+    assert!(!w.needs_reseal());
 }
 
 /// `Unreachable`, class D, the append half: a writer broken by an earlier
@@ -4168,22 +4254,23 @@ async fn a_degraded_writer_refuses_definitely_before_sending() {
     let world = World::new(Q);
     let db = world.db(95);
     let writer = world.log(1);
-    let segment = hot(&wake(&writer, &db, 1).await);
-    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let (woke, w) = wake(&writer, &db, 1).await;
+    let segment = hot(&woke);
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     let m = members(&segment);
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);
     assert_eq!(
-        writer.append(&segment, Lsn(2), vec![rec(b"b")]).await,
+        w.append(Lsn(2), vec![rec(b"b")]).await,
         Err(WriteError::Unknown(Unknown {
             cause: UnknownCause::Append
         }))
     );
     world.keepers.restart(m[1]);
     world.keepers.restart(m[2]);
-    assert!(writer.needs_reseal(segment.id));
+    assert!(w.needs_reseal());
     assert_eq!(
-        writer.append(&segment, Lsn(3), vec![rec(b"c")]).await,
+        w.append(Lsn(3), vec![rec(b"c")]).await,
         Err(WriteError::Definite(Refusal::Unreachable))
     );
     world.assert_none_above(&segment, Lsn(2));
@@ -4198,9 +4285,9 @@ async fn a_seal_whose_fence_reaches_no_quorum_is_unknown_and_writes_nothing() {
     let world = World::new(Q);
     let db = world.db(96);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     let m = members(&segment);
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);
@@ -4225,9 +4312,9 @@ async fn a_seal_whose_register_is_unreachable_sends_nothing() {
     let world = World::new(Q);
     let db = world.db(97);
     let writer = world.log(1);
-    let head = wake(&writer, &db, 1).await;
+    let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     tokio::time::sleep(Q * 2).await;
     let registers = FaultyRegisters::over(world.registers.clone());
     registers
@@ -4271,9 +4358,228 @@ async fn an_ambiguous_cas_that_never_settles_is_unknown() {
     registers.put_tried.store(false, Relaxed);
     let now = world.log(2).head(&db).await.unwrap().unwrap();
     assert_eq!(now, cold, "the ambiguous put never landed");
-    let woke = writer
-        .seal(&db, now.version, Next::Hot { checkpoint: None })
+    let (woke, _writer) = hot_parts(
+        writer
+            .seal(&db, now.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(woke.version, HeadVersion(cold.version.0 + 1));
+}
+
+// ---- API-v1 conditions 3 and 4: the Writer capability (c7) ----
+
+/// API-v1 condition 3: `seal(Next::Hot)` returns the head and the only
+/// writer of its segment, and appends go through that writer alone and
+/// land; every other next (a park, a terminal end) returns
+/// `Sealed::Settled`, and a seal over the held writer fences it.
+#[tokio::test(start_paused = true)]
+async fn seal_hot_returns_the_only_writer() {
+    let world = World::new(Q);
+    let db = world.db(99);
+    let log = world.log(1);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let sealed = log
+        .seal(&db, cold.version, Next::Hot { checkpoint: None })
         .await
         .unwrap();
-    assert_eq!(woke.version, HeadVersion(cold.version.0 + 1));
+    assert!(matches!(&sealed, Sealed::Hot { .. }));
+    let (head, writer) = hot_parts(sealed);
+    let segment = hot(&head);
+    assert_eq!(writer.segment(), &segment);
+    assert_eq!(log.head(&db).await.unwrap(), Some(head.clone()));
+    let appended = writer
+        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .await
+        .unwrap();
+    assert_eq!(appended.end, Lsn(2));
+    let holding = members(&segment)
+        .into_iter()
+        .filter(|k| world.keepers.state(*k, segment.id).unwrap().accepted == Lsn(2))
+        .count();
+    assert!(holding >= 2, "a quorum holds the writer's batch");
+
+    let parked = log
+        .seal(
+            &db,
+            head.version,
+            Next::Park {
+                root: Bytes::from_static(b"r@2"),
+                through: Lsn(2),
+                chain: appended.chain,
+                last_masking: Lsn(0),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(&parked, Sealed::Settled(h) if matches!(h.value, Head::Cold { through: Lsn(2), .. })));
+    // The park fenced the writer's segment: its handle refuses definitely.
+    assert_eq!(
+        writer.append(Lsn(3), vec![rec(b"c")]).await,
+        Err(WriteError::Definite(Refusal::Fenced))
+    );
+    let parked = parked.into_head();
+    let Head::Cold {
+        root,
+        through,
+        chain,
+        basis,
+        ..
+    } = parked.value.clone()
+    else {
+        panic!("expected a parked head, got {:?}", parked.value)
+    };
+    world.roots.put(root, db.clone(), through, chain, basis);
+    let ended = log
+        .seal(
+            &db,
+            parked.version,
+            Next::End(Ending::Terminal {
+                expected_end: Lsn(2),
+                memo: Bytes::new(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ended, Sealed::Settled(_)));
+}
+
+/// A seal over a writer this process holds marks it fenced before it fences
+/// the segment: the held writer's next append is `Definite(Fenced)` before
+/// anything is sent (no keeper's `accepted` moves), and it needs a reseal;
+/// the new writer appends at `E + 1`.
+#[tokio::test(start_paused = true)]
+async fn a_seal_over_a_held_writer_makes_its_appends_definitely_fenced() {
+    let world = World::new(Q);
+    let db = world.db(100);
+    let log = world.log(1);
+    let (head, held) = wake(&log, &db, 1).await;
+    let segment = hot(&head);
+    held.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let (_next, successor) = hot_parts(
+        log.seal(&db, head.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        held.append(Lsn(2), vec![rec(b"late")]).await,
+        Err(WriteError::Definite(Refusal::Fenced))
+    );
+    world.assert_none_above(&segment, Lsn(1));
+    assert!(held.needs_reseal());
+    assert_eq!(
+        successor
+            .append(Lsn(2), vec![rec(b"b")])
+            .await
+            .map(|a| a.end),
+        Ok(Lsn(2))
+    );
+}
+
+/// Dropping a writer stops its beacons and does not fence its segment: right
+/// after the drop the segment is unfenced, and after `2q` of silence another
+/// node fences and seals it without `NotSilent` (a live writer's beacons, every
+/// `q/3`, would refuse it). The keys the drop zeroizes are observable only
+/// indirectly here: the handle takes its core's secrets on drop (`src/writer.rs`)
+/// and `Signer` is `ZeroizeOnDrop` (the compile-time bound in
+/// `contract/src/sign.rs::tests::a_signer_is_zeroize_on_drop`).
+#[tokio::test(start_paused = true)]
+async fn a_dropped_writer_zeroizes_its_keys_and_stops_beaconing() {
+    let world = World::new(Q);
+    let db = world.db(101);
+    let log = world.log(1);
+    let (head, writer) = wake(&log, &db, 1).await;
+    let segment = hot(&head);
+    writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    drop(writer);
+    let reader = world.log(3);
+    assert!(
+        !reader.query(&segment).await.unwrap().fenced,
+        "dropping a writer does not fence its segment"
+    );
+    for keeper in members(&segment) {
+        assert!(!world.keepers.state(keeper, segment.id).unwrap().fenced);
+    }
+    tokio::time::sleep(Q * 2).await;
+    let other = world.log(2);
+    let (moved, _successor) = hot_parts(
+        other
+            .seal(&db, head.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(hot(&moved).genesis.predecessor_end(), Lsn(1));
+}
+
+/// `Writer::reseal` returns its writer when the refusal was decided before
+/// any fence request was sent: a handover checkpoint whose root does not
+/// fetch is `RootUnavailable`, nothing is fenced, the head is unchanged, and
+/// the returned writer keeps appending at the next position.
+#[tokio::test(start_paused = true)]
+async fn a_refused_reseal_before_the_fence_returns_the_writer() {
+    let world = World::new(Q);
+    let db = world.db(102);
+    let log = world.log(1);
+    let (head, writer) = wake(&log, &db, 1).await;
+    let segment = hot(&head);
+    writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    // Its root was never flushed: the handover cannot verify.
+    let cp = writer
+        .checkpoint(Lsn(1), root_digest(b"never-flushed"), Lsn(0))
+        .unwrap();
+    let ResealFailed { error, writer } = writer.reseal(Some(cp)).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            WriteError::Definite(Refusal::RootUnavailable | Refusal::InvalidBasis)
+        ),
+        "{error:?}"
+    );
+    let writer = writer.expect("refused before any fence: the writer comes back");
+    assert_eq!(writer.segment(), &segment);
+    assert!(!writer.needs_reseal());
+    for keeper in members(&segment) {
+        assert!(!world.keepers.state(keeper, segment.id).unwrap().fenced);
+    }
+    assert_eq!(log.head(&db).await.unwrap(), Some(head));
+    assert_eq!(
+        writer
+            .append(Lsn(2), vec![rec(b"b")])
+            .await
+            .map(|a| a.end),
+        Ok(Lsn(2))
+    );
+}
+
+/// TM3: a terminal head is never resealed. The writer of the final segment
+/// (fenced by the terminal seal) asks to reseal and gets
+/// `Definite(Ended { current })` and no writer back; the head stays ended.
+#[tokio::test(start_paused = true)]
+async fn a_reseal_of_a_terminal_head_is_ended_and_returns_no_writer() {
+    let world = World::new(Q);
+    let db = world.db(103);
+    let log = world.log(1);
+    let (head, writer) = wake(&log, &db, 1).await;
+    writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let ended = log
+        .seal(
+            &db,
+            head.version,
+            Next::End(Ending::Terminal {
+                expected_end: Lsn(1),
+                memo: Bytes::new(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_head();
+    let failed = writer.reseal(None).await.unwrap_err();
+    assert_eq!(
+        failed.error,
+        WriteError::Definite(Refusal::Ended {
+            current: Box::new(ended.clone())
+        })
+    );
+    assert!(failed.writer.is_none());
+    assert_eq!(log.head(&db).await.unwrap(), Some(ended));
 }

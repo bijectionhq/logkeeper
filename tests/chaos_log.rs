@@ -62,8 +62,8 @@ use logkeeper_contract::{
     CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint, EndCause, Ending, FetchedRoot, Fresh,
     Head, HeadRecord, HeadVersion, KeeperId, Key32, KeyDigest, LossEvidence, Lsn,
     MAX_WITNESS_STEP, Next, NodeId, PoolId, Predecessor, Record, RootBasis, RootFetch, Scope,
-    Refusal, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys, SegmentRef, WriteError,
-    chain_base, chain_fold_leaves,
+    Refusal, Sealed, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys, SegmentRef, Versioned,
+    WriteError, Writer, chain_base, chain_fold_leaves,
     chain_step, fork_chain, root_digest,
 };
 use logkeeper_testkit::MemoryKeepers;
@@ -738,6 +738,16 @@ fn pool() -> PoolId {
     PoolId::new("p").expect("pool")
 }
 
+/// Keeps the writer a seal returned (the only capability to append to its
+/// segment), by segment, and gives back the head the seal installed.
+fn keep_writer(writers: &mut HashMap<SegmentId, Box<dyn Writer>>, sealed: Sealed) -> Versioned<Head> {
+    let (head, writer) = sealed.into_parts();
+    if let Some(writer) = writer {
+        writers.insert(writer.segment().id, writer);
+    }
+    head
+}
+
 fn hot_seg(head: &Head) -> Option<SegmentRef> {
     match head {
         Head::Hot { genesis, .. } => Some(SegmentRef::new(genesis.clone())),
@@ -1056,6 +1066,9 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         assert!(matches!(still_cold.value, Head::Cold { .. }));
     }
 
+    // Every writer a seal handed this test, by segment: a stale one stays
+    // held so its appends can be checked refused.
+    let mut writers: HashMap<SegmentId, Box<dyn Writer>> = HashMap::new();
     let inv = next_tick();
     let initial_hot = nodes[0]
         .seal(
@@ -1067,6 +1080,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         )
         .await
         .expect("initial wake");
+    let initial_hot = keep_writer(&mut writers, initial_hot);
     calls.push(Call {
         invoked: inv,
         returned: next_tick(),
@@ -1120,9 +1134,11 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     if seed % 25 == 24
         && let Some(seg) = active_seg.clone()
     {
-        let _ = nodes[0]
-            .append(&seg, Lsn(1), vec![Record::plain(b"unflushed".to_vec())])
-            .await;
+        if let Some(writer) = writers.get(&seg.id) {
+            let _ = writer
+                .append(Lsn(1), vec![Record::plain(b"unflushed".to_vec())])
+                .await;
+        }
         let k0 = seg.genesis.members[0].keeper;
         let k1 = seg.genesis.members[1].keeper;
         keepers.stop(k0);
@@ -1146,7 +1162,8 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
             .await
             .unwrap_or_else(|e| {
                 panic!("seed {seed}: never-flushed declared loss refused: {e:?}")
-            });
+            })
+            .into_head();
         match &lost.value {
             Head::End {
                 cause: EndCause::Lost { successor: None },
@@ -1178,6 +1195,11 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 let Some(seg) = active_seg.clone() else {
                     continue;
                 };
+                // No writer when the seal that installed the segment was
+                // ambiguous (it landed, but no capability came back).
+                if !writers.contains_key(&seg.id) {
+                    continue;
+                }
                 let w_idx = active_writer_idx;
                 let batch_len = 1 + rng.below(3);
                 let mut batch = Vec::with_capacity(batch_len);
@@ -1198,7 +1220,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 }
                 let at = active_next_lsn;
                 let inv = next_tick();
-                let res = nodes[w_idx].append(&seg, at, batch.clone()).await;
+                let res = writers[&seg.id].append(at, batch.clone()).await;
                 let ret = next_tick();
                 match res {
                     Ok(app) => {
@@ -1242,8 +1264,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                 .find(|(_, r)| r.masking)
                                 .map(|(p, _)| *p)
                                 .unwrap_or(Lsn(0));
-                            if let Ok(cp) = nodes[w_idx].checkpoint(
-                                &seg,
+                            if let Ok(cp) = writers[&seg.id].checkpoint(
                                 app.end,
                                 root_digest(&root_bytes),
                                 last_masking,
@@ -1359,9 +1380,15 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     counts.stale_writer_attempts += 1;
                     let is_superseded = superseded_segments.contains_key(&old_seg.id);
                     let inv = next_tick();
-                    let res = nodes[w_idx]
-                        .append(&old_seg, old_lsn, vec![Record::plain(b"stale".to_vec())])
-                        .await;
+                    let res = match writers.get(&old_seg.id) {
+                        Some(writer) => {
+                            writer
+                                .append(old_lsn, vec![Record::plain(b"stale".to_vec())])
+                                .await
+                        }
+                        // Never held (an ambiguous install): nothing can append.
+                        None => Err(WriteError::Definite(Refusal::NotWriter)),
+                    };
                     let ret = next_tick();
                     match res {
                         Ok(app) => {
@@ -1550,7 +1577,8 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         active_seg = Some(new_seg);
                     }
                     // Record winning seal outcome if caller saw Ok.
-                    if let Ok(h) = ra.or(rb) {
+                    if let Ok(sealed) = ra.or(rb) {
+                        let h = keep_writer(&mut writers, sealed);
                         calls.push(Call {
                             invoked: inv,
                             returned: ret,
@@ -1623,7 +1651,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     )
                     .await
                 {
-                    Ok(h) => h,
+                    Ok(h) => h.into_head(),
                     Err(_) => continue,
                 };
                 calls.push(Call {
@@ -1698,7 +1726,8 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             },
                         )
                         .await
-                        .unwrap_or_else(|e| panic!("seed {seed}: cold reroot failed: {e:?}"));
+                        .unwrap_or_else(|e| panic!("seed {seed}: cold reroot failed: {e:?}"))
+                        .into_head();
                     calls.push(Call {
                         invoked: inv,
                         returned: next_tick(),
@@ -1752,6 +1781,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     )
                     .await
                     .unwrap_or_else(|e| panic!("seed {seed}: wake after park failed: {e:?}"));
+                let woke = keep_writer(&mut writers, woke);
                 calls.push(Call {
                     invoked: inv,
                     returned: next_tick(),
@@ -1775,13 +1805,15 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 // Stale pre-park writer IMMEDIATELY resumes and tries append, trim, and stale seal:
                 // ALL MUST BE REFUSED!
                 counts.stale_writer_attempts += 1;
-                assert!(
-                    nodes[pre_park_writer]
-                        .append(&pre_park_seg, pre_park_lsn, vec![Record::plain(b"pre-park".to_vec())])
-                        .await
-                        .is_err(),
-                    "seed {seed}: stale pre-park writer append succeeded!"
-                );
+                if let Some(writer) = writers.get(&pre_park_seg.id) {
+                    assert!(
+                        writer
+                            .append(pre_park_lsn, vec![Record::plain(b"pre-park".to_vec())])
+                            .await
+                            .is_err(),
+                        "seed {seed}: stale pre-park writer append succeeded!"
+                    );
+                }
                 assert!(
                     nodes[pre_park_writer]
                         .seal(
@@ -1873,11 +1905,12 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     )
                     .await
                     .unwrap_or_else(|e| panic!("seed {seed}: fork child wake failed: {e:?}"));
+                let child_hot = keep_writer(&mut writers, child_hot);
                 let c_seg = hot_seg(&child_hot.value).expect("child Hot");
                 assert_eq!(c_seg.genesis.base, Lsn(cap.0 + 1));
                 assert_eq!(c_seg.genesis.masking_base, f_mask);
-                let _ = nodes[1]
-                    .append(&c_seg, Lsn(cap.0 + 1), vec![Record::plain(b"child".to_vec())])
+                let _ = writers[&c_seg.id]
+                    .append(Lsn(cap.0 + 1), vec![Record::plain(b"child".to_vec())])
                     .await
                     .expect("child append");
 
@@ -1904,7 +1937,8 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         .await
                         .unwrap_or_else(|e| {
                             panic!("seed {seed}: never-flushed fork declared loss refused: {e:?}")
-                        });
+                        })
+                        .into_head();
                     match &lost_child.value {
                         Head::End {
                             cause: EndCause::Lost { successor: None },
@@ -2181,7 +2215,8 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         .await
                         .unwrap_or_else(|e| {
                             panic!("seed {seed}: declared loss refused unexpectedly: {e:?}")
-                        });
+                        })
+                        .into_head();
                     calls.push(Call {
                         invoked: inv,
                         returned: next_tick(),
@@ -2291,7 +2326,8 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
             Err(_) => {
                 tokio::time::sleep(Q + Duration::from_millis(20)).await;
                 let head = nodes[2].head(&db).await.expect("head").expect("exists");
-                let _ = nodes[2]
+                // Keep the recovery writer alive while the fresh read runs.
+                let _recovery = nodes[2]
                     .seal(
                         &db,
                         head.version,

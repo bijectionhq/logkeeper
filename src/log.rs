@@ -1,16 +1,17 @@
-//! [`Log`]: one node's handle on its databases' logs (`IDEAL.md` §0):
-//! `head`, `create`, `adopt`, `seal`, `append`, `query`, `read`, `fence`,
-//! `trim`, `checkpoint`, `drop_segment`, `witness` (keeper-signed time, no
-//! segment, no write), plus [`Log::fresh`] (one reader rule, §0.3) and
-//! [`Log::reseal`] (writer self-seal / `D_seg` roll); its [`LogConfig`], the
-//! [`KeeperSet`] it chooses members from, and [`sign_seal`].
-//!
+//! [`Log`]: one node's handle on its databases' logs (`IDEAL.md` §0,
+//! API-v1): the role traits `Heads` (`create`, `adopt`, `seal`), `Reads`
+//! (`head`, `fresh`, `query`, `read`, `predecessor`, `genesis`, `feed`),
+//! `Maintenance` (`fence`, `trim`, `drop_segment`) and `Clock` (`witness`:
+//! keeper-signed time, no segment, no write). `seal(Next::Hot)` returns the
+//! segment's only `Writer` (`crate::writer`), through which every append,
+//! checkpoint and self-seal goes. Also its [`LogConfig`] and the
+//! [`KeeperSet`] it chooses members from.//!
 //! **Safety needs no clock.** Silence (`q`), beacons, `D_seg`, and timeouts
 //! only decide how fast things happen.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -20,8 +21,8 @@ use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
     Appended, BatchSeal, CellId, Checkpoint, D_SEG, DbRef, Digest32, DurablePoint, EMPTY_CHAIN,
     EndCause, Ending, Feed, FenceCertificate, Head, HeadRecord, HeadVersion, IdentityVerifier,
-    KeeperId, Key32, KeyDigest, LOG_FORMAT, LogApi, Lsn, MAX_SEGMENT_RECORDS, ReadResult, Refusal,
-    UnknownCause, WriteError, WriteResult,
+    Clock, Heads, KeeperId, Key32, KeyDigest, LOG_FORMAT, Lsn, MAX_SEGMENT_RECORDS, Maintenance,
+    Reads, ReadResult, Refusal, ResealFailed, Sealed, UnknownCause, WriteError, WriteResult, Writer,
     MAX_TERMINAL_MEMO, Member, NO_ROOT, Next, Page, PoolId, Predecessor, QUORUM, Query, Record, RootBasis, RootFetch, Scope,
     SegmentGenesis, SegmentId, SegmentKeyError, SegmentKeys, SegmentRef, SignedWitness, Signer,
     TimeWitness, Versioned, Witnessed, admit_drop, chain_base, chain_fold_leaves, chain_step, feed_via, fork_chain, open_record_payload,
@@ -37,6 +38,10 @@ use tokio_util::sync::CancellationToken;
 
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 use crate::port::{KeeperPort, PortError};
+use crate::writer::{
+    Job, MAX_BATCH_ENDS, MAX_PREDECESSORS, SealedPredecessor, Secrets, WriterCore,
+    WriterHandle, WriterHost, WriterState, sign_seal,
+};
 use crate::register::{self, Condition, RegisterError, RegisterStore, head_key};
 
 /// Most records one repair or read page carries.
@@ -163,19 +168,6 @@ struct Recovered {
     certificate: FenceCertificate,
 }
 
-type Job = (SegRequest, oneshot::Sender<Result<SegReply, PortError>>);
-
-/// Signs one batch seal (`SignKind::Batch`) with a segment writer key.
-pub fn sign_seal(
-    signer: &Signer,
-    segment: SegmentId,
-    last: Lsn,
-    chain: Digest32,
-    commit: Lsn,
-) -> BatchSeal {
-    BatchSeal::sign_batch(signer, segment, last, chain, commit)
-}
-
 /// The prefix of ciphertext `records` (laid after `chain`) that a verified
 /// writer batch seal covers.
 fn verified_prefix(
@@ -205,83 +197,6 @@ fn verified_prefix(
         .unwrap_or(0)
 }
 
-struct WriterState {
-    next: Lsn,
-    /// Ciphertext chain digest at `next - 1`.
-    chain: Digest32,
-    commit: Lsn,
-    broken: Option<Refusal>,
-    beaconed: Lsn,
-    last_activity: Instant,
-    /// `(last, chain)` of every untrimmed batch this writer sealed, oldest first.
-    ends: Arc<BatchEnds>,
-    /// Total AES-256-GCM record encryptions performed under this segment's `K_S`,
-    /// including unacknowledged or failed appends (`IDEAL.md` §0.1, `2^30` bound).
-    encryptions: u64,
-}
-
-const MAX_BATCH_ENDS: usize = 1 << 16;
-
-/// `(last, chain)` of a writer's untrimmed batch ends, oldest first.
-type BatchEnds = std::collections::VecDeque<(Lsn, Digest32)>;
-
-/// Most sealed predecessors a writer remembers for [`Log::checkpoint`] (the
-/// predecessor walk limit, as in `recorded_end`).
-const MAX_PREDECESSORS: usize = 64;
-
-/// A sealed predecessor in a writer's own chain, remembered at install so
-/// [`Log::checkpoint`] can cover a cut taken in it (RTDB resumes a pending cut
-/// across a self-seal or roll).
-#[derive(Clone)]
-struct SealedPredecessor {
-    segment: SegmentRef,
-    /// Its recorded end `E` and the chain at `E`, from the successor's link.
-    end: Lsn,
-    chain: Digest32,
-    /// The link's quorum fence certificate, which proves `(end, chain)`.
-    fence: FenceCertificate,
-    /// The predecessor's own writer key and batch ends, kept only when this
-    /// process wrote it (a self-seal), so a batch end below `E` can be
-    /// covered by a `Committed` seal of that writer.
-    own: Option<(Arc<Signer>, Arc<BatchEnds>)>,
-}
-
-/// One segment this process writes: installed by its own winning CAS.
-struct Writer {
-    segment: SegmentRef,
-    signer: Arc<Signer>,
-    /// Sealed predecessors of `segment`, newest first.
-    predecessors: Vec<SealedPredecessor>,
-    /// Per-segment data key `K_S` used to seal every payload before `append`.
-    data_key: Key32,
-    created_at: Instant,
-    state: Mutex<WriterState>,
-    lanes: Vec<mpsc::UnboundedSender<Job>>,
-    notify: Notify,
-    stop: CancellationToken,
-    degraded: AtomicBool,
-}
-
-impl Writer {
-    fn mark(&self, error: Refusal) {
-        let mut state = self.state.lock();
-        if state.broken.is_none() || error == Refusal::Fenced {
-            state.broken = Some(error);
-        }
-    }
-
-    fn send(&self, request: &SegRequest) -> Vec<oneshot::Receiver<Result<SegReply, PortError>>> {
-        self.lanes
-            .iter()
-            .map(|lane| {
-                let (tx, rx) = oneshot::channel();
-                let _ = lane.send((request.clone(), tx));
-                rx
-            })
-            .collect()
-    }
-}
-
 struct Inner {
     port: Arc<dyn KeeperPort>,
     registers: Arc<dyn RegisterStore>,
@@ -290,7 +205,9 @@ struct Inner {
     cell: CellId,
     pool: PoolId,
     config: LogConfig,
-    writers: Mutex<HashMap<SegmentId, Arc<Writer>>>,
+    /// Cores of the writers this process holds, by segment. Weak: a core
+    /// lives only as long as its `WriterHandle` (and its tasks, briefly).
+    writers: Mutex<HashMap<SegmentId, Weak<WriterCore>>>,
     ends: Mutex<HashMap<SegmentId, Lsn>>,
     /// Prepared segments whose Hot CAS failed or was ambiguous (or whose
     /// genesis did not complete). `K_S` is never deleted on the genesis path;
@@ -305,7 +222,7 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        for writer in self.writers.lock().values() {
+        for writer in self.writers.lock().values().filter_map(Weak::upgrade) {
             writer.stop.cancel();
         }
     }
@@ -724,7 +641,7 @@ impl Log {
         db: &DbRef,
         expected: HeadVersion,
         next: Next,
-    ) -> WriteResult<Versioned<Head>> {
+    ) -> WriteResult<Sealed> {
         // Once a fence or genesis request left this process, an
         // `Unreachable` is no longer definite (API-v1 §5.1, the design
         // partner's condition on `Unreachable`).
@@ -744,7 +661,7 @@ impl Log {
         expected: HeadVersion,
         next: Next,
         sent: &mut bool,
-    ) -> WriteResult<Versioned<Head>> {
+    ) -> WriteResult<Sealed> {
         // 1. Scope.
         self.scoped(db)?;
         let roots = self.roots();
@@ -812,7 +729,7 @@ impl Log {
                 return Err(Refusal::Corrupted.into());
             };
             let segment = SegmentRef::new(genesis.clone());
-            if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
+            if let Some(writer) = self.inner.writers.lock().get(&segment.id).and_then(Weak::upgrade) {
                 writer.mark(Refusal::Fenced);
             }
             *sent = true;
@@ -1136,11 +1053,17 @@ impl Log {
             if let Some(r) = &fenced {
                 self.inner.ends.lock().insert(old.id, r.end);
             }
-            if let Some(writer) = self.inner.writers.lock().remove(&old.id) {
+            // The old core stops; its handle, if alive, now refuses
+            // `Definite(Fenced)` (it was marked before the fence).
+            if let Some(writer) = self.inner.writers.lock().remove(&old.id).and_then(|w| w.upgrade()) {
                 writer.stop.cancel();
                 old_writer = Some(writer);
             }
         }
+        let head = Versioned {
+            value: record.head,
+            version: record.version,
+        };
         if let Some((segment, signer, data_key)) = prepared
             && law::installs(true, won)
         {
@@ -1148,62 +1071,36 @@ impl Log {
             let predecessors = self
                 .sealed_predecessors(&installed, hot.as_ref(), old_writer.as_deref())
                 .await;
-            self.install(segment, signer, data_key, predecessors);
+            let writer = self.install(segment, signer, data_key, predecessors);
             // Winning CAS for `installed`: safe to delete orphaned K_S of `db`
             // strictly below (or competing at) `installed` and outside its chain.
             if after.delete_orphans {
                 self.drop_orphans(db, &installed).await;
             }
+            return Ok(Sealed::Hot {
+                head,
+                writer: Box::new(writer),
+            });
         }
-        Ok(Versioned {
-            value: record.head,
-            version: record.version,
-        })
-    }
-
-    /// Writer self-seal (`IDEAL.md` §0.1 `D_seg` roll & hygiene, Ruling 3):
-    /// seals the head onto fresh members and a fresh key `K_S`, carrying an
-    /// optional handover [`Checkpoint`].
-    pub async fn reseal(
-        &self,
-        db: &DbRef,
-        checkpoint: Option<Checkpoint>,
-    ) -> WriteResult<Versioned<Head>> {
-        let head = self.head(db).await?.ok_or(Refusal::NotFound)?;
-        match &head.value {
-            Head::Hot { writer, .. } if *writer == self.key() => {
-                self.seal(db, head.version, Next::Hot { checkpoint }).await
-            }
-            // TERM-v1: an ended head is never resealed.
-            Head::End { .. } => Err(Refusal::Ended {
-                current: Box::new(head.clone()),
-            }.into()),
-            _ => Err(Refusal::NotWriter.into()),
-        }
+        Ok(Sealed::Settled(head))
     }
 
     /// Whether the writer should self-seal its segment: a member fenced it,
     /// was lost, `D_seg` (`segment_lifetime`) elapsed, or `max_segment_records`
     /// (`2^30`) encryptions have been performed under `K_S`.
-    pub fn needs_reseal(&self, segment: SegmentId) -> bool {
-        self.inner.writers.lock().get(&segment).is_some_and(|w| {
-            let state = w.state.lock();
-            let expired = roll_due(
-                w.created_at.elapsed(),
-                state.encryptions,
-                self.inner.config.segment_lifetime,
-                self.inner.config.max_segment_records,
-            );
-            expired
-                || law::needs_reseal(
-                    state.broken.is_some(),
-                    w.degraded.load(Ordering::Relaxed),
-                )
-        })
+    fn writer_needs_reseal(&self, w: &WriterCore) -> bool {
+        let state = w.state.lock();
+        let expired = roll_due(
+            w.created_at.elapsed(),
+            state.encryptions,
+            self.inner.config.segment_lifetime,
+            self.inner.config.max_segment_records,
+        );
+        expired || law::needs_reseal(state.broken.is_some(), w.is_degraded())
     }
 
     /// Produces a [`Checkpoint`] for a cut at `through`, under the authority
-    /// of the writer of `segment` (this process's installed segment):
+    /// of the writer of the writer's segment:
     ///
     /// - `through >= segment.base`: `through` must be a batch end of `segment`
     ///   (`NotFound` otherwise) with `commit >= through` (`Uncommitted`
@@ -1225,27 +1122,21 @@ impl Log {
     /// `last_masking` must lie in `[masking_base, through]` of the segment
     /// the evidence names (`InvalidBasis` otherwise). Every result verifies
     /// under [`Checkpoint::verify_evidence`].
-    pub fn checkpoint(
+    fn writer_checkpoint(
         &self,
-        segment: &SegmentRef,
+        writer: &WriterCore,
         through: Lsn,
         root: Digest32,
         last_masking: Lsn,
     ) -> ReadResult<Checkpoint> {
-        let writer = self
-            .inner
-            .writers
-            .lock()
-            .get(&segment.id)
-            .cloned()
-            .ok_or(Refusal::NotWriter)?;
-        if through < writer.segment.genesis.base {
-            return self.checkpoint_predecessor(&writer, through, root, last_masking);
+        let segment = &writer.segment;
+        if through < segment.genesis.base {
+            return self.checkpoint_predecessor(writer, through, root, last_masking);
         }
         if last_masking < segment.genesis.masking_base || last_masking > through {
             return Err(Refusal::InvalidBasis);
         }
-        let seal = Self::own_committed_seal(&writer, through)?;
+        let seal = Self::own_committed_seal(writer, through)?;
         Ok(Checkpoint::committed(
             segment,
             through,
@@ -1256,22 +1147,8 @@ impl Log {
         ))
     }
 
-    /// The writer's committed seal for its own batch end `through`
-    /// ([`LogApi::committed_seal`]): `NotWriter` unless this process writes
-    /// `segment`, `NotFound` off a batch end of `segment`, `Uncommitted`
-    /// until `through` is committed.
-    pub fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> ReadResult<BatchSeal> {
-        let writer = self
-            .inner
-            .writers
-            .lock()
-            .get(&segment.id)
-            .cloned()
-            .ok_or(Refusal::NotWriter)?;
-        Self::own_committed_seal(&writer, through)
-    }
-
-    fn own_committed_seal(writer: &Writer, through: Lsn) -> ReadResult<BatchSeal> {
+    fn own_committed_seal(writer: &WriterCore, through: Lsn) -> ReadResult<BatchSeal> {
+        let signer = writer.signer().ok_or(Refusal::NotWriter)?;
         let state = writer.state.lock();
         let (last, chain) = state
             .ends
@@ -1285,7 +1162,7 @@ impl Log {
             });
         }
         Ok(sign_seal(
-            &writer.signer,
+            &signer,
             writer.segment.id,
             last,
             chain,
@@ -1293,18 +1170,82 @@ impl Log {
         ))
     }
 
-    /// [`Self::checkpoint`] for a `through` in a sealed predecessor.
+    /// `Writer::reseal` (`IDEAL.md` §0.1 `D_seg` roll & hygiene, Ruling 3):
+    /// seals the head onto fresh members and a fresh key `K_S`, carrying an
+    /// optional handover [`Checkpoint`], from the head's current version.
+    /// Refusals decided before any fence request was sent return the handle;
+    /// an `End` head is `Ended { current }` and returns none.
+    async fn reseal_handle(
+        &self,
+        handle: WriterHandle,
+        checkpoint: Option<Checkpoint>,
+    ) -> Result<Box<dyn Writer>, ResealFailed> {
+        let keep = |error: WriteError, handle: WriterHandle| ResealFailed {
+            error,
+            writer: Some(Box::new(handle) as Box<dyn Writer>),
+        };
+        let db = handle.core.segment.db().clone();
+        let head = match self.head(&db).await {
+            Ok(Some(head)) => head,
+            Ok(None) => return Err(keep(Refusal::NotFound.into(), handle)),
+            Err(refusal) => return Err(keep(refusal.into(), handle)),
+        };
+        match &head.value {
+            // TERM-v1: an ended head is never resealed.
+            Head::End { .. } => Err(ResealFailed {
+                error: Refusal::Ended {
+                    current: Box::new(head.clone()),
+                }
+                .into(),
+                writer: None,
+            }),
+            Head::Hot { segment, .. } if *segment == handle.core.segment.id => {
+                let mut sent = false;
+                match self
+                    .seal_steps(&db, head.version, Next::Hot { checkpoint }, &mut sent)
+                    .await
+                {
+                    // The old handle drops here: its keys are zeroized.
+                    Ok(Sealed::Hot { writer, .. }) => Ok(writer),
+                    Ok(Sealed::Settled(_)) => Err(ResealFailed {
+                        error: Refusal::Corrupted.into(),
+                        writer: None,
+                    }),
+                    Err(error) if sent => Err(ResealFailed {
+                        error: after_send(error, UnknownCause::Keepers),
+                        writer: None,
+                    }),
+                    Err(error) => Err(keep(error, handle)),
+                }
+            }
+            // Another seal moved the head past this writer's segment.
+            _ => Err(keep(
+                Refusal::HeadMoved {
+                    current: Box::new(head.clone()),
+                }
+                .into(),
+                handle,
+            )),
+        }
+    }
+
+    /// `Writer::checkpoint` for a `through` in a sealed predecessor.
     fn checkpoint_predecessor(
         &self,
-        writer: &Writer,
+        writer: &WriterCore,
         through: Lsn,
         root: Digest32,
         last_masking: Lsn,
     ) -> ReadResult<Checkpoint> {
         let pred = writer
+            .secrets
+            .lock()
+            .as_ref()
+            .ok_or(Refusal::NotWriter)?
             .predecessors
             .iter()
             .find(|p| p.segment.genesis.base <= through && through <= p.end)
+            .cloned()
             .ok_or(Refusal::NotFound)?;
         if last_masking < pred.segment.genesis.masking_base || last_masking > through {
             return Err(Refusal::InvalidBasis);
@@ -1644,7 +1585,7 @@ impl Log {
         &self,
         installed: &SegmentRef,
         old: Option<&SegmentRef>,
-        old_writer: Option<&Writer>,
+        old_writer: Option<&WriterCore>,
     ) -> Vec<SealedPredecessor> {
         let Some(old) = old else {
             return Vec::new();
@@ -1669,10 +1610,21 @@ impl Log {
             return Vec::new();
         };
         let mut predecessors = Vec::new();
-        if let Some(writer) = old_writer {
-            first.own = Some((writer.signer.clone(), writer.state.lock().ends.clone()));
+        // The old writer's keys, while its handle lives (a self-seal).
+        let own = old_writer.and_then(|writer| {
+            let secrets = writer.secrets.lock();
+            secrets.as_ref().map(|secrets| {
+                (
+                    secrets.signer.clone(),
+                    writer.state.lock().ends.clone(),
+                    secrets.predecessors.clone(),
+                )
+            })
+        });
+        if let Some((signer, ends, older)) = own {
+            first.own = Some((signer, ends));
             predecessors.push(first);
-            predecessors.extend(writer.predecessors.iter().cloned());
+            predecessors.extend(older);
         } else {
             predecessors.push(first);
             let mut cursor = old.clone();
@@ -1697,7 +1649,7 @@ impl Log {
         signer: Signer,
         data_key: Key32,
         predecessors: Vec<SealedPredecessor>,
-    ) {
+    ) -> WriterHandle {
         let stop = CancellationToken::new();
         let lanes = segment
             .genesis
@@ -1717,11 +1669,13 @@ impl Log {
             .collect();
         let pred_end = segment.genesis.predecessor_end();
         let now = Instant::now();
-        let writer = Arc::new(Writer {
+        let writer = Arc::new(WriterCore {
             segment: segment.clone(),
-            signer: Arc::new(signer),
-            predecessors,
-            data_key,
+            secrets: Mutex::new(Some(Secrets {
+                signer: Arc::new(signer),
+                data_key,
+                predecessors,
+            })),
             created_at: now,
             state: Mutex::new(WriterState {
                 next: segment.genesis.base,
@@ -1739,7 +1693,14 @@ impl Log {
             degraded: AtomicBool::new(false),
         });
         tokio::spawn(beacons(writer.clone(), self.inner.config.clone()));
-        self.inner.writers.lock().insert(segment.id, writer);
+        self.inner
+            .writers
+            .lock()
+            .insert(segment.id, Arc::downgrade(&writer));
+        WriterHandle {
+            host: Arc::new(self.clone()),
+            core: writer,
+        }
     }
 
     // ---- fence --------------------------------------------------------
@@ -1926,7 +1887,7 @@ impl Log {
     /// `Unknown(Keepers)`; retry.
     pub async fn fence(&self, segment: &SegmentRef) -> WriteResult<FenceCertificate> {
         self.scoped(segment.db())?;
-        if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
+        if let Some(writer) = self.inner.writers.lock().get(&segment.id).and_then(Weak::upgrade) {
             writer.mark(Refusal::Fenced);
         }
         self.fence_recover(segment)
@@ -1948,21 +1909,22 @@ impl Log {
     /// answered `Fenced` (else `Expired`): then no keeper holds it. Every
     /// other failure is `Unknown(Append)`, a post-send `Fenced` with a member
     /// that may hold the batch included: reseal, and the recovered end `E`
-    /// tells whether
-    /// the batch landed. Either way the writer is marked for reseal.
-    pub async fn append(
+    /// tells whether the batch landed. Either way the writer is marked for
+    /// reseal. `Writer::append` of the handle over `writer`.
+    async fn writer_append(
         &self,
-        segment: &SegmentRef,
+        writer: &Arc<WriterCore>,
         at: Lsn,
         records: Vec<Record>,
     ) -> WriteResult<Appended> {
-        let writer = self
-            .inner
-            .writers
-            .lock()
-            .get(&segment.id)
-            .cloned()
-            .ok_or(Refusal::NotWriter)?;
+        let writer = writer.clone();
+        let segment = &writer.segment;
+        // The handle's keys: absent once it dropped (nothing may seal then).
+        let (signer, data_key) = {
+            let secrets = writer.secrets.lock();
+            let secrets = secrets.as_ref().ok_or(Refusal::NotWriter)?;
+            (secrets.signer.clone(), secrets.data_key.clone())
+        };
         if records.len() > logkeeper_contract::MAX_APPEND_RECORDS {
             return Err(Refusal::TooLarge {
                 max: logkeeper_contract::MAX_APPEND_RECORDS,
@@ -2007,7 +1969,7 @@ impl Log {
                 state.encryptions = state.encryptions.saturating_add(1);
                 let pos = Lsn(at.0 + i as u64);
                 let ct = seal_record_payload(
-                    &writer.data_key,
+                    &data_key,
                     segment.id,
                     pos,
                     record.masking,
@@ -2026,7 +1988,7 @@ impl Log {
             let batch_chain = state.chain;
             state.next = Lsn(last.0 + 1);
             state.last_activity = Instant::now();
-            let seal = sign_seal(&writer.signer, segment.id, last, batch_chain, state.commit);
+            let seal = sign_seal(&signer, segment.id, last, batch_chain, state.commit);
             let ends = Arc::make_mut(&mut state.ends);
             if ends.len() == MAX_BATCH_ENDS {
                 ends.pop_front();
@@ -2523,7 +2485,7 @@ impl Log {
         }))
         .await;
         if replies.iter().any(|r| matches!(r, Ok(SegReply::State(_)))) {
-            if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
+            if let Some(writer) = self.inner.writers.lock().get(&segment.id).and_then(Weak::upgrade) {
                 let mut state = writer.state.lock();
                 let ends = Arc::make_mut(&mut state.ends);
                 while ends.get(1).is_some_and(|(last, _)| *last <= through) {
@@ -2669,7 +2631,7 @@ async fn lane(
     }
 }
 
-async fn beacons(writer: Arc<Writer>, config: LogConfig) {
+async fn beacons(writer: Arc<WriterCore>, config: LogConfig) {
     loop {
         let idle_at = writer.state.lock().last_activity + config.beacon_interval;
         let notified = tokio::select! {
@@ -2681,6 +2643,10 @@ async fn beacons(writer: Arc<Writer>, config: LogConfig) {
             tokio::time::sleep(config.beacon_delay).await;
         }
         let strong = &writer;
+        // The handle dropped: no key signs any more.
+        let Some(signer) = strong.signer() else {
+            return;
+        };
         let request = {
             let mut state = strong.state.lock();
             let now = Instant::now();
@@ -2701,7 +2667,7 @@ async fn beacons(writer: Arc<Writer>, config: LogConfig) {
             SegRequest::Beacon {
                 segment: strong.segment.id,
                 seal: sign_seal(
-                    &strong.signer,
+                    &signer,
                     strong.segment.id,
                     Lsn(state.next.0 - 1),
                     state.chain,
@@ -2727,11 +2693,7 @@ async fn beacons(writer: Arc<Writer>, config: LogConfig) {
     }
 }
 
-impl LogApi for Log {
-    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>> {
-        Box::pin(Log::head(self, db))
-    }
-
+impl Heads for Log {
     fn create<'a>(
         &'a self,
         db: &'a DbRef,
@@ -2767,28 +2729,22 @@ impl LogApi for Log {
         db: &'a DbRef,
         expected: HeadVersion,
         next: Next,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+    ) -> BoxFuture<'a, WriteResult<Sealed>> {
         Box::pin(Log::seal(self, db, expected, next))
     }
+}
 
-    fn append<'a>(
-        &'a self,
-        segment: &'a SegmentRef,
-        at: Lsn,
-        records: Vec<Record>,
-    ) -> BoxFuture<'a, WriteResult<Appended>> {
-        Box::pin(Log::append(self, segment, at, records))
+impl Reads for Log {
+    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>> {
+        Box::pin(Log::head(self, db))
+    }
+
+    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Fresh>> {
+        Box::pin(Log::fresh(self, db))
     }
 
     fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>> {
         Box::pin(Log::query(self, segment))
-    }
-
-    fn predecessor<'a>(
-        &'a self,
-        segment: &'a SegmentRef,
-    ) -> BoxFuture<'a, ReadResult<Option<SegmentRef>>> {
-        Box::pin(Log::predecessor(self, segment))
     }
 
     fn read<'a>(
@@ -2800,6 +2756,23 @@ impl LogApi for Log {
         Box::pin(Log::read(self, segment, from, max))
     }
 
+    fn predecessor<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+    ) -> BoxFuture<'a, ReadResult<Option<SegmentRef>>> {
+        Box::pin(Log::predecessor(self, segment))
+    }
+
+    fn genesis<'a>(
+        &'a self,
+        segment: SegmentId,
+        members: &'a [Member],
+    ) -> BoxFuture<'a, ReadResult<SegmentRef>> {
+        Box::pin(Log::genesis(self, segment, members))
+    }
+}
+
+impl Maintenance for Log {
     fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, WriteResult<FenceCertificate>> {
         Box::pin(Log::fence(self, segment))
     }
@@ -2812,44 +2785,6 @@ impl LogApi for Log {
         Box::pin(Log::trim(self, segment, coverage))
     }
 
-    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Fresh>> {
-        Box::pin(Log::fresh(self, db))
-    }
-
-    fn genesis<'a>(
-        &'a self,
-        segment: SegmentId,
-        members: &'a [Member],
-    ) -> BoxFuture<'a, ReadResult<SegmentRef>> {
-        Box::pin(Log::genesis(self, segment, members))
-    }
-
-    fn reseal<'a>(
-        &'a self,
-        db: &'a DbRef,
-        checkpoint: Option<Checkpoint>,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        Box::pin(Log::reseal(self, db, checkpoint))
-    }
-
-    fn needs_reseal(&self, segment: SegmentId) -> bool {
-        Log::needs_reseal(self, segment)
-    }
-
-    fn checkpoint(
-        &self,
-        segment: &SegmentRef,
-        through: Lsn,
-        root: Digest32,
-        last_masking: Lsn,
-    ) -> ReadResult<Checkpoint> {
-        Log::checkpoint(self, segment, through, root, last_masking)
-    }
-
-    fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> ReadResult<BatchSeal> {
-        Log::committed_seal(self, segment, through)
-    }
-
     fn drop_segment<'a>(
         &'a self,
         segment: &'a SegmentRef,
@@ -2857,12 +2792,58 @@ impl LogApi for Log {
     ) -> BoxFuture<'a, WriteResult<()>> {
         Box::pin(Log::drop_segment(self, segment, coverage))
     }
+}
 
+impl Clock for Log {
     fn witness<'a>(
         &'a self,
         scope: &'a Scope,
         nonce: [u8; 32],
     ) -> BoxFuture<'a, ReadResult<Witnessed>> {
         Box::pin(Log::witness(self, scope, nonce))
+    }
+}
+
+/// A [`WriterHandle`] reaches the log that installed it through this.
+impl WriterHost for Log {
+    fn append<'a>(
+        &'a self,
+        core: &'a Arc<WriterCore>,
+        at: Lsn,
+        records: Vec<Record>,
+    ) -> BoxFuture<'a, WriteResult<Appended>> {
+        Box::pin(self.writer_append(core, at, records))
+    }
+
+    fn checkpoint(&self, core: &WriterCore, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint> {
+        self.writer_checkpoint(core, through, root, last_masking)
+    }
+
+    fn committed_seal(&self, core: &WriterCore, through: Lsn) -> ReadResult<BatchSeal> {
+        Self::own_committed_seal(core, through)
+    }
+
+    fn needs_reseal(&self, core: &WriterCore) -> bool {
+        self.writer_needs_reseal(core)
+    }
+
+    fn reseal(
+        &self,
+        handle: WriterHandle,
+        checkpoint: Option<Checkpoint>,
+    ) -> BoxFuture<'static, Result<Box<dyn Writer>, ResealFailed>> {
+        let log = self.clone();
+        Box::pin(async move { log.reseal_handle(handle, checkpoint).await })
+    }
+
+    fn release(&self, segment: SegmentId) {
+        let mut writers = self.inner.writers.lock();
+        // Only a core that no handle holds any more is forgotten.
+        if writers
+            .get(&segment)
+            .is_some_and(|core| core.upgrade().is_none_or(|core| core.released()))
+        {
+            writers.remove(&segment);
+        }
     }
 }

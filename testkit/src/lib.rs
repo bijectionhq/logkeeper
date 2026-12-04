@@ -2,8 +2,9 @@
 //! except as a `[dev-dependencies]` entry (`docs/CRATE-GRAPH.md`, rule R5).
 //!
 //! - [`MemoryLog`]: the reference implementation of the log contract
-//!   (`logkeeper_contract::LogApi`), one in-memory world.
-//! - [`conformance`]: the suite any `LogApi` implementation runs, and the
+//!   (`logkeeper_contract`'s role traits `Heads`, `Reads`, `Maintenance`,
+//!   `Clock`, and its `Writer`), one in-memory world.
+//! - [`conformance`]: the suite any implementation of the roles runs, and the
 //!   history recorder and checker behind its export.
 //! - [`MemoryKeepers`]: in-process Logkeeper keepers (real `Segments` state
 //!   machines) behind a [`MemoryPort`], with scripted faults.

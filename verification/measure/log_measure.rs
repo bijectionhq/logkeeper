@@ -31,7 +31,7 @@ use logkeeper_server::{Config, SyncMode};
 use logkeeper_net::{NodeIdentity, StaticDiscovery, connect};
 use logkeeper_contract::{
     CellId, DbId, DbRef, Digest32, FetchedRoot, Head, KeeperId as ContractKeeperId, Lsn, Member,
-    Next, PoolId, Record, RootBasis, RootFetch, SegmentRef, root_digest,
+    Next, PoolId, Record, RootBasis, RootFetch, SegmentRef, Writer, root_digest,
 };
 use parking_lot::Mutex;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType};
@@ -247,14 +247,17 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         .create(&db, Bytes::from_static(b"empty"))
         .await
         .expect("create");
-    let head = writer
+    let (head, seg_writer) = writer
         .seal(
             &db,
             cold.version,
             Next::Hot { checkpoint: None },
         )
         .await
-        .expect("wake");
+        .expect("wake")
+        .into_parts();
+    // The segment's only writer: every append, checkpoint and roll goes through it.
+    let mut seg_writer: Box<dyn Writer> = seg_writer.expect("a wake installs a writer");
     let mut seg = hot_seg(&head.value);
     let mut next_lsn = Lsn(1);
 
@@ -262,8 +265,8 @@ async fn run_suite(label: &str, file_keyhome: bool) {
 
     // Warmup connections and pool KEK cache.
     for _ in 0..20 {
-        writer
-            .append(&seg, next_lsn, vec![Record::plain(vec![0xAA; 256])])
+        seg_writer
+            .append(next_lsn, vec![Record::plain(vec![0xAA; 256])])
             .await
             .expect("warmup append");
         next_lsn.0 += 1;
@@ -280,8 +283,8 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         let t0 = Instant::now();
         for _ in 0..iters {
             let s = Instant::now();
-            writer
-                .append(&seg, next_lsn, vec![Record::plain(payload.clone())])
+            seg_writer
+                .append(next_lsn, vec![Record::plain(payload.clone())])
                 .await
                 .expect("append 1x256B");
             samples.push(s.elapsed());
@@ -298,8 +301,8 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         let t0 = Instant::now();
         for _ in 0..iters {
             let s = Instant::now();
-            writer
-                .append(&seg, next_lsn, vec![Record::plain(payload.clone())])
+            seg_writer
+                .append(next_lsn, vec![Record::plain(payload.clone())])
                 .await
                 .expect("append 1x4KiB");
             samples.push(s.elapsed());
@@ -317,8 +320,8 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         for _ in 0..iters {
             let batch: Vec<Record> = (0..32).map(|_| Record::plain(payload.clone())).collect();
             let s = Instant::now();
-            writer
-                .append(&seg, next_lsn, batch)
+            seg_writer
+                .append(next_lsn, batch)
                 .await
                 .expect("append 32x256B");
             samples.push(s.elapsed());
@@ -350,16 +353,16 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         let mut drop_total = Duration::ZERO;
         for i in 0..iters {
             // Write one record on the current segment so checkpoint covers E(S).
-            let app = writer
-                .append(&seg, next_lsn, vec![Record::plain(vec![0x44; 256])])
+            let app = seg_writer
+                .append(next_lsn, vec![Record::plain(vec![0x44; 256])])
                 .await
                 .expect("pre-roll append");
             let end_lsn = next_lsn;
             next_lsn.0 += 1;
 
             let root = Bytes::from(format!("root-roll-{i}"));
-            let cp = writer
-                .checkpoint(&seg, end_lsn, root_digest(&root), Lsn(0))
+            let cp = seg_writer
+                .checkpoint(end_lsn, root_digest(&root), Lsn(0))
                 .expect("checkpoint");
             roots.put(
                 root,
@@ -371,12 +374,12 @@ async fn run_suite(label: &str, file_keyhome: bool) {
 
             let old_seg = seg.clone();
             let s_roll = Instant::now();
-            let new_head = writer
-                .reseal(&db, Some(cp.clone()))
+            seg_writer = seg_writer
+                .reseal(Some(cp.clone()))
                 .await
                 .expect("reseal");
             roll_samples.push(s_roll.elapsed());
-            seg = hot_seg(&new_head.value);
+            seg = seg_writer.segment().clone();
 
             let s_drop = Instant::now();
             writer

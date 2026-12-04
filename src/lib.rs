@@ -1,6 +1,9 @@
 //! The logkeeper client: database logs over chains of segments (SPEC r4,
-//! `IDEAL.md` §0). The contract it implements, `logkeeper_contract::LogApi`,
-//! and its vocabulary are `logkeeper-contract`'s (`docs/endgame/CONTRACT.md`).
+//! `IDEAL.md` §0). The contract it implements (the role traits
+//! `logkeeper_contract::{Heads, Reads, Writer, Maintenance, Clock}`) and its
+//! vocabulary are `logkeeper-contract`'s (`docs/endgame/CONTRACT.md`,
+//! API-v1). `Log::seal(Next::Hot)` returns the only `Box<dyn Writer>` of the
+//! new segment.
 //!
 //! A database's authority is one head register in object storage, written
 //! by compare-and-set. A hot head names a segment with a fixed writer and
@@ -37,12 +40,14 @@ mod node;
 mod port;
 mod recovery;
 mod register;
+mod writer;
 
 pub use admission::Pacing;
 #[cfg(feature = "s3")]
 pub use hints::S3Hints;
 pub use hints::{HintStore, MemoryHints, Objects, keeper_set};
-pub use log::{KeeperSet, Log, LogConfig, sign_seal};
+pub use log::{KeeperSet, Log, LogConfig};
+pub use writer::sign_seal;
 pub use net::TransportPort;
 #[cfg(feature = "stream")]
 pub use node::{ConfiguredKeeper, HintDiscovery, KeeperDirectory, KeyHomeConfig, NodeConfig};

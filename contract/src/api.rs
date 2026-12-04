@@ -1,21 +1,18 @@
-//! The log API ([`LogApi`]) and what it answers: [`Query`], [`Page`],
-//! [`Appended`], [`Fresh`], the [`Feed`] (and [`feed_via`]), the keepers'
-//! time witnesses ([`TimeWitness`], [`SignedWitness`], [`Witnessed`]), and
-//! the drop gate ([`check_drop`], [`admit_drop`]).
+//! What the log's role traits answer: [`Query`], [`Page`],
+//! [`Appended`], [`Fresh`], the [`Feed`], the keepers' time witnesses
+//! ([`TimeWitness`], [`SignedWitness`], [`Witnessed`]), and the drop check
+//! ([`check_drop`]).
 
-use crate::basis::{Predecessor, RootBasis, RootFetch};
-use bytes::Bytes;
+use crate::basis::RootFetch;
 use logkeeper_law as law;
 use std::{future::Future, pin::Pin};
 
-use crate::checkpoint::{Checkpoint, CheckpointEvidence, drop_admitted};
-use crate::error::{ReadResult, Refusal, WriteResult};
+use crate::checkpoint::{Checkpoint, drop_admitted};
+use crate::error::{ReadResult, Refusal};
 use crate::genesis::SegmentRef;
-use crate::head::{EndCause, Head, HeadVersion, Next, Versioned};
-use crate::identity::{
-    CellId, DbRef, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, Member, Scope,
-};
-use crate::segment::{BatchSeal, Digest32, FenceCertificate, Lsn, QUORUM, Record, SegmentId};
+use crate::head::{Head, Versioned};
+use crate::identity::{CellId, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId};
+use crate::segment::{Digest32, Lsn, QUORUM, Record};
 use crate::sign::SignKind;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -171,7 +168,7 @@ impl SignedWitness {
 /// refuses to sign: ten minutes.
 pub const MAX_WITNESS_STEP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-/// What [`LogApi::witness`] returns: keeper-witnessed time (`lo = min`,
+/// What `Clock::witness` returns: keeper-witnessed time (`lo = min`,
 /// `hi = max` over the [`Witnessed::inliers`]) and every signed answer
 /// behind it.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -279,144 +276,6 @@ pub enum Fresh {
     Settled(Versioned<Head>),
 }
 
-/// The log interface (`Log` in Logkeeper, `MemoryLog` as the reference).
-/// The [`RootFetch`] that [`Checkpoint::verify`] uses is fixed when an
-/// implementation is constructed (API-v1 condition 4).
-pub trait LogApi: Send + Sync {
-    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>>;
-
-    fn create<'a>(
-        &'a self,
-        db: &'a DbRef,
-        root: Bytes,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
-
-    #[allow(clippy::too_many_arguments)]
-    fn adopt<'a>(
-        &'a self,
-        db: &'a DbRef,
-        root: Bytes,
-        through: Lsn,
-        chain: Digest32,
-        basis: RootBasis,
-        last_masking: Lsn,
-        after: HeadVersion,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
-
-    fn seal<'a>(
-        &'a self,
-        db: &'a DbRef,
-        expected: HeadVersion,
-        next: Next,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
-
-    fn append<'a>(
-        &'a self,
-        segment: &'a SegmentRef,
-        at: Lsn,
-        records: Vec<Record>,
-    ) -> BoxFuture<'a, WriteResult<Appended>>;
-
-    fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>>;
-
-    fn predecessor<'a>(
-        &'a self,
-        segment: &'a SegmentRef,
-    ) -> BoxFuture<'a, ReadResult<Option<SegmentRef>>>;
-
-    fn read<'a>(
-        &'a self,
-        segment: &'a SegmentRef,
-        from: Lsn,
-        max: usize,
-    ) -> BoxFuture<'a, ReadResult<Page>>;
-
-    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, WriteResult<FenceCertificate>>;
-
-    /// Reclaims a prefix of `segment` covered by a verified [`Checkpoint`]
-    /// (`coverage.db == *segment.db()`, `Checkpoint::verify`), advancing the
-    /// keepers' lowest retained position `base` up to `min(coverage.through, accepted) + 1`.
-    fn trim<'a>(
-        &'a self,
-        segment: &'a SegmentRef,
-        coverage: &'a Checkpoint,
-    ) -> BoxFuture<'a, WriteResult<()>>;
-
-    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Fresh>>;
-
-    fn genesis<'a>(
-        &'a self,
-        segment: SegmentId,
-        members: &'a [Member],
-    ) -> BoxFuture<'a, ReadResult<SegmentRef>>;
-
-    /// Writer self-seal onto a fresh segment, optionally carrying a handover
-    /// [`Checkpoint`] (Ruling 3).
-    fn reseal<'a>(
-        &'a self,
-        db: &'a DbRef,
-        checkpoint: Option<Checkpoint>,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
-
-    /// True when the writer must self-seal: a member fenced, expired, or
-    /// degraded, or the segment reached `D_seg` (`segment_lifetime`).
-    fn needs_reseal(&self, segment: SegmentId) -> bool;
-
-    /// Writer only: a [`Checkpoint`] for the durable root digest `root` and
-    /// `last_masking` at `through`, which is either a committed batch end of
-    /// `segment` (`Committed`, a fresh writer `BatchSeal`), or lies in a
-    /// sealed predecessor `P` of `segment`'s own chain (at most 64 links):
-    /// `through == E(P)` gives `Sealed` with the link's quorum fence
-    /// certificate; a batch end below `E(P)` gives `Committed` with `P`'s
-    /// writer seal (`commit = E(P)`) only if this writer wrote `P`, else
-    /// `Needed { through: E(P) }`. `NotFound` outside the chain or off a
-    /// batch end; `InvalidBasis` if `last_masking` is outside
-    /// `[masking_base, through]` of the named segment (SPEC §3.3).
-    fn checkpoint(
-        &self,
-        segment: &SegmentRef,
-        through: Lsn,
-        root: Digest32,
-        last_masking: Lsn,
-    ) -> ReadResult<Checkpoint>;
-
-    /// Writer only: the seal `checkpoint` would put in `Committed` evidence
-    /// for the batch end `through` of `segment` (this writer's current
-    /// segment): signed by `segment`'s writer key (`SignKind::Batch`),
-    /// `last = through`, the chain at `through`, `commit >= through`.
-    /// `NotFound` if `through` is not a batch end of `segment`,
-    /// `Uncommitted { commit }` until it is committed, `NotWriter` if this is not
-    /// `segment`'s writer. A caller keeps it with a pending cut, so that any
-    /// later writer can build the checkpoint with
-    /// [`Checkpoint::committed_from`] even after this writer is gone.
-    fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> ReadResult<BatchSeal>;
-
-    /// Deletes `K_S` from the key home, then asks keepers to drop `segment`'s
-    /// bytes. Refuses unless `segment` is fenced, not needed by the head, and
-    /// `coverage` passes [`Checkpoint::verify`] for `segment.db()` with
-    /// `coverage.through >= E(S)` (`IDEAL.md` §0.1, §0.2).
-    fn drop_segment<'a>(
-        &'a self,
-        segment: &'a SegmentRef,
-        coverage: &'a Checkpoint,
-    ) -> BoxFuture<'a, WriteResult<()>>;
-
-    /// Keeper-witnessed wall time for `scope.cell`, with no write and no
-    /// segment: one round to the cell's keepers, each answering its clock
-    /// signed over `(cell, keeper, zone, at_us, nonce)` (`SignKind::Witness`).
-    /// Needs verified answers from [`QUORUM`] distinct zones, else
-    /// `Unreachable`; a scope of another cell than the caller's is
-    /// `NotInScope`. Any pool of the cell may ask (`control` included).
-    fn witness<'a>(
-        &'a self,
-        scope: &'a Scope,
-        nonce: [u8; 32],
-    ) -> BoxFuture<'a, ReadResult<Witnessed>>;
-
-    fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>> {
-        Box::pin(feed_via(self, db, from, max))
-    }
-}
 
 /// One step of a change feed.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -432,68 +291,6 @@ pub enum Feed {
     },
 }
 
-pub async fn feed_via<L: LogApi + ?Sized>(
-    log: &L,
-    db: &DbRef,
-    from: Lsn,
-    max: usize,
-) -> ReadResult<Feed> {
-    let head = log.head(db).await?.ok_or(Refusal::NotFound)?;
-    let mut segment = match head.value {
-        Head::Hot { genesis, .. } => SegmentRef::new(genesis),
-        // TERM-v1 (API-v1 §4.4): a terminal end from Hot keeps its fenced
-        // final segment; feeds walk down from it, and `read` caps at `end`.
-        Head::End {
-            end,
-            cause:
-                EndCause::Terminal {
-                    last: Some(last), ..
-                },
-            ..
-        } => {
-            if from > end {
-                return Ok(Feed::Records {
-                    records: Vec::new(),
-                    committed: end,
-                });
-            }
-            SegmentRef::new(*last)
-        }
-        Head::Cold { through, .. } | Head::End { end: through, .. } => {
-            return Ok(if from <= through {
-                Feed::History { through }
-            } else {
-                Feed::Records {
-                    records: Vec::new(),
-                    committed: through,
-                }
-            });
-        }
-    };
-    while from < segment.genesis.base {
-        match log.predecessor(&segment).await? {
-            Some(older) => segment = older,
-            None => {
-                return Ok(Feed::History {
-                    through: segment.genesis.predecessor_end(),
-                });
-            }
-        }
-    }
-    match log.read(&segment, from, max).await {
-        Ok(page) => Ok(Feed::Records {
-            records: page.records,
-            committed: page.committed,
-        }),
-        Err(Refusal::Trimmed { base }) => Ok(Feed::History {
-            through: Lsn(base.0.saturating_sub(1)),
-        }),
-        Err(Refusal::Punctured) => Ok(Feed::History {
-            through: segment.genesis.predecessor_end(),
-        }),
-        Err(error) => Err(error),
-    }
-}
 
 /// Whole drop check before deleting `K_S`: `coverage` is of `segment.db()`,
 /// [`drop_admitted`], and [`Checkpoint::verify`] succeeds. Returns
@@ -517,63 +314,3 @@ pub fn check_drop(
         .map_err(Into::into)
 }
 
-/// The full async drop guard (`IDEAL.md` §0.1, §0.2) used by [`LogApi::drop_segment`]:
-/// confirms `segment` is fenced and not the active head, determines `E(S)`,
-/// and runs [`check_drop`].
-pub async fn admit_drop<L: LogApi + ?Sized>(
-    log: &L,
-    segment: &SegmentRef,
-    coverage: &Checkpoint,
-    verifier: &dyn IdentityVerifier,
-    fetch: &dyn RootFetch,
-) -> ReadResult<()> {
-    let db = segment.db();
-    if coverage.db != *db {
-        return Err(Refusal::InvalidBasis);
-    }
-    coverage.verify(verifier, fetch)?;
-    let head = log.head(db).await?.ok_or(Refusal::NotFound)?;
-    let mut recorded_end = None;
-    if let Head::Hot { genesis, .. } = &head.value {
-        let mut current = SegmentRef::new(genesis.clone());
-        loop {
-            if current.id == segment.id {
-                return Err(Refusal::Needed {
-                    through: coverage.through,
-                });
-            }
-            match &current.genesis.predecessor {
-                Predecessor::Empty | Predecessor::Checkpoint(_) | Predecessor::Root { .. } => {
-                    break;
-                }
-                Predecessor::Segment { id, end, .. } if *id == segment.id => {
-                    recorded_end = Some(*end);
-                    break;
-                }
-                Predecessor::Segment { .. } => match log.predecessor(&current).await {
-                    Ok(Some(older)) => current = older,
-                    Ok(None) | Err(Refusal::NotFound) => break,
-                    Err(e) => return Err(e),
-                },
-            }
-        }
-    }
-    let query = log.query(segment).await?;
-    if !query.fenced {
-        return Err(Refusal::NotFenced);
-    }
-    let sealed_through = matches!(
-        &coverage.evidence,
-        CheckpointEvidence::Sealed { genesis, .. } if genesis.id() == segment.id
-    )
-    .then_some(coverage.through.0);
-    let end = Lsn(law::drop_end(
-        recorded_end.map(|e: Lsn| e.0),
-        sealed_through,
-        query.target.0,
-    ));
-    if !drop_admitted(coverage, end) {
-        return Err(Refusal::Needed { through: end });
-    }
-    Ok(())
-}

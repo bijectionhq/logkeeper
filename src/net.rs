@@ -206,10 +206,11 @@ mod tests {
             )
             .await
             .unwrap();
+        let (woke, writer) = woke.into_parts();
+        let writer = writer.expect("a wake installs a writer");
         let segment = woke.value.segment().unwrap();
-        let appended = first
+        let appended = writer
             .append(
-                &segment,
                 Lsn(1),
                 vec![
                     Record::plain(Bytes::from_static(b"a")),
@@ -218,6 +219,8 @@ mod tests {
             )
             .await
             .unwrap();
+        // The writer holds the first log alive: drop both.
+        drop(writer);
         drop(first);
         // Every keeper restarts from its file (no keys needed on keepers).
         let second = log(open(dir.path()), registers, keys);
@@ -235,7 +238,8 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+            .into_head();
         assert!(matches!(
             parked.value,
             Head::Cold {

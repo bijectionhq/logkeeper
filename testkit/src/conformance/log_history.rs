@@ -22,8 +22,8 @@
 use std::collections::HashMap;
 
 use logkeeper_contract::{
-    Appended, DbRef, EndCause, Ending, Head, HeadVersion, LogApi, Lsn, Next, ReadResult,
-    Record, SegmentId, WriteError, WriteResult,
+    Appended, DbRef, EndCause, Ending, Head, HeadVersion, Heads, Lsn, Next, ReadResult, Sealed,
+    Record, SegmentId, WriteError, WriteResult, Writer,
     Versioned,
 };
 
@@ -193,7 +193,7 @@ fn check_db(db: &DbRef, calls: &[&Call], violations: &mut Vec<String>) {
     }
 }
 
-/// Records calls against a [`LogApi`] with one logical clock.
+/// Records calls against a log's [`Heads`] and [`Writer`]s with one logical clock.
 #[derive(Default)]
 pub struct Recorder {
     clock: std::sync::atomic::AtomicU64,
@@ -240,9 +240,16 @@ impl Recorder {
         }
     }
 
+    fn sealed(result: &WriteResult<Sealed>) -> Outcome {
+        match result {
+            Ok(sealed) => Outcome::Head(sealed.head().clone()),
+            Err(error) => Outcome::Failed(error.clone()),
+        }
+    }
+
     pub async fn create(
         &self,
-        log: &dyn LogApi,
+        log: &dyn Heads,
         db: &DbRef,
         root: bytes::Bytes,
     ) -> WriteResult<Versioned<Head>> {
@@ -254,11 +261,11 @@ impl Recorder {
 
     pub async fn seal(
         &self,
-        log: &dyn LogApi,
+        log: &dyn Heads,
         db: &DbRef,
         expected: HeadVersion,
         next: Next,
-    ) -> WriteResult<Versioned<Head>> {
+    ) -> WriteResult<Sealed> {
         let kind = match &next {
             Next::Hot { .. } => "hot",
             Next::Park { .. } => "park",
@@ -274,25 +281,25 @@ impl Recorder {
             invoked,
             db,
             Op::Seal { expected, kind },
-            Self::head(&result),
+            Self::sealed(&result),
         );
         result
     }
 
     pub async fn append(
         &self,
-        log: &dyn LogApi,
-        segment: &logkeeper_contract::SegmentRef,
+        writer: &dyn Writer,
         at: Lsn,
         records: Vec<Record>,
     ) -> WriteResult<Appended> {
+        let segment = writer.segment();
         let op = Op::Append {
             segment: segment.id,
             at,
             count: records.len() as u64,
         };
         let invoked = self.tick();
-        let result = log.append(segment, at, records).await;
+        let result = writer.append(at, records).await;
         let outcome = match &result {
             Ok(appended) => Outcome::Appended(appended.end),
             Err(error) => Outcome::Failed(error.clone()),
@@ -321,7 +328,7 @@ impl Recorder {
 mod tests {
     use super::*;
     use crate::MemoryLog;
-    use logkeeper_contract::{CellId, DbId, PoolId, SegmentRef};
+    use logkeeper_contract::{CellId, DbId, PoolId, Reads, SegmentRef};
 
     fn db() -> DbRef {
         DbRef {
@@ -352,18 +359,20 @@ mod tests {
             .create(&log, &db, bytes::Bytes::from_static(b"r"))
             .await
             .unwrap();
-        let hot = recorder
+        let (hot, writer) = recorder
             .seal(&log, &db, cold.version, Next::Hot { checkpoint: None })
             .await
-            .unwrap();
-        let segment = hot.value.segment().map(|s: SegmentRef| s).unwrap();
+            .unwrap()
+            .into_parts();
+        let writer = writer.unwrap();
+        let segment: SegmentRef = writer.segment().clone();
         recorder
-            .append(&log, &segment, Lsn(1), vec![Record::plain(&b"a"[..])])
+            .append(writer.as_ref(), Lsn(1), vec![Record::plain(&b"a"[..])])
             .await
             .unwrap();
         recorder
             .fresh(&db, async {
-                let query = log.query(&segment).await?;
+                let query = Reads::query(&log, &segment).await?;
                 Ok(query.target)
             })
             .await

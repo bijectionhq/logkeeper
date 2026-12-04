@@ -1,29 +1,36 @@
 //! The log contract: the whole interface a consumer of Logkeeper sees
-//! (`IDEAL.md` §0, `docs/endgame/CONTRACT.md`). Everything is named at the
-//! crate root: `logkeeper_contract::Checkpoint`, `logkeeper_contract::LogApi`.
+//! (`IDEAL.md` §0, `docs/endgame/CONTRACT.md`, API-v1). Everything is named
+//! at the crate root: `logkeeper_contract::Checkpoint`,
+//! `logkeeper_contract::Heads`.
 //!
 //! A database is a log: a chain of segments. Each segment has one writer key,
 //! one per-segment data key `K_S` in the key home (`keys/<domain>/seg/<segment>`),
 //! and three fixed members, one per zone. One register per database,
 //! `head/<pool>/<hh>/<db>`, decides who writes; its compare-and-set inside
-//! [`LogApi::seal`] is the only authority act, and no clock takes part in it.
+//! [`Heads::seal`] is the only authority act, and no clock takes part in it.
+//! The role traits split the interface (API-v1 conditions 3 and 4):
 //!
-//! - [`LogApi::append`]: seals record payloads under `K_S` (random nonce) and
+//! - [`Heads::seal`]: `logkeeper_law::transition` decides; fence and recover,
+//!   prepare `next`, CAS the head. `Next::Hot` returns the only [`Writer`].
+//! - [`Writer::append`]: seals record payloads under `K_S` (random nonce) and
 //!   appends ciphertext in one keeper round trip. Returns [`Appended`] with the
 //!   ciphertext chain digest at `end`.
-//! - [`LogApi::query`]: one fresh-read keeper round trip. One reader rule: a
+//! - [`Reads::query`]: one fresh-read keeper round trip. One reader rule: a
 //!   fresh read answers only from a response, received after it was invoked,
 //!   from a quorum that is all unfenced and shows `commit >= target`
 //!   ([`Query::answerable`]).
-//! - [`LogApi::fence`]: stop appends at a quorum and recover the end `E`,
+//! - [`Maintenance::fence`]: stop appends at a quorum and recover the end `E`,
 //!   re-replicated to a quorum. A minority refuses.
-//! - [`LogApi::seal`]: fence and recover, prepare `next`, CAS the head.
 //! - [`Checkpoint`]: the single proof that history of `db` up to `through`
 //!   (with `chain`, `last_masking`) is durable in `root`, verified by one check
 //!   [`Checkpoint::verify`].
-//! - [`LogApi::drop_segment`]: requires a verified [`Checkpoint`] covering
+//! - [`Maintenance::drop_segment`]: requires a verified [`Checkpoint`] covering
 //!   `through >= E(S)` on a fenced segment, deletes `K_S`, then asks keepers
 //!   to drop their bytes.
+//! - [`Clock::witness`]: keeper-witnessed time, with no write.
+//!
+//! Reads return [`ReadResult`]; writes return [`WriteResult`], whose
+//! [`WriteError`] is `Definite` or `Unknown`.
 //!
 //! The modules are private; the root re-exports the API. Each module names
 //! only the modules listed before it, so the module graph has no cycle
@@ -40,10 +47,13 @@
 //! - `head`: the head register's value and record;
 //! - `error`: [`Refusal`], [`WriteError`] and the read and write results;
 //! - `verify`: the checks that answer with a [`Refusal`];
-//! - `api`: [`LogApi`], its answers, time witnesses and the drop gate;
+//! - `api`: what the roles answer, time witnesses and the drop check;
 //! - `keys`: per-segment data keys (`K_S`): the sealed record format, key-home
 //!   paths and the [`SegmentKeys`] seam, implemented by `keyhome::SegmentKeys`
-//!   and `logkeeper_testkit::MemorySegmentKeys`.
+//!   and `logkeeper_testkit::MemorySegmentKeys`;
+//! - `roles`: the role traits [`Heads`], [`Reads`], [`Writer`],
+//!   [`Maintenance`] and [`Clock`], what a seal installed ([`Sealed`],
+//!   [`ResealFailed`]), and [`feed_via`] and [`admit_drop`].
 //!
 //! The reference `MemoryLog`, the conformance suite and the test fixtures
 //! live in the dev-only `logkeeper-testkit` crate.
@@ -57,13 +67,14 @@ mod genesis;
 mod head;
 mod identity;
 mod keys;
+mod roles;
 mod segment;
 mod sign;
 mod verify;
 
 pub use api::{
-    Answer, Appended, BoxFuture, Feed, Fresh, LogApi, MAX_WITNESS_STEP, Page, Query, SignedWitness,
-    TimeWitness, Witnessed, admit_drop, check_drop, feed_via,
+    Answer, Appended, BoxFuture, Feed, Fresh, MAX_WITNESS_STEP, Page, Query, SignedWitness,
+    TimeWitness, Witnessed, check_drop,
 };
 pub use basis::{
     DurablePoint, FetchedRoot, ForkBasis, LossEvidence, NoRoots, Predecessor, RootBasis, RootFetch,
@@ -92,5 +103,8 @@ pub use segment::{
     MAX_APPEND_RECORDS, MEMBERS, QUORUM, Record, SegmentHeader, SegmentId, SignedFenced,
     chain_base, chain_fold, chain_fold_leaves, chain_link, chain_step, ciphertext_leaf,
     leaf_digest, sealed_masking,
+};
+pub use roles::{
+    Clock, Heads, Maintenance, Reads, ResealFailed, Sealed, Writer, admit_drop, feed_via,
 };
 pub use sign::{SignKind, Signature, Signer, signed_bytes, verify_signature};

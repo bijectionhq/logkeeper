@@ -1,0 +1,380 @@
+//! The role traits (API-v1 §2.2, conditions 3 and 4): [`Heads`] (authority
+//! acts on the head register), [`Reads`], [`Writer`] (the capability to
+//! write one segment), [`Maintenance`] (keeper-side hygiene and fencing) and
+//! [`Clock`] (keeper-witnessed time); what a seal installed ([`Sealed`]) and a
+//! failed reseal ([`ResealFailed`]); and the helpers generic over a log,
+//! [`feed_via`] and [`admit_drop`].
+//!
+//! Every trait is object-safe: a consumer holds `Arc<dyn Reads>` or
+//! `Box<dyn Writer>` over either implementation (`logkeeper::Log`,
+//! `logkeeper_testkit::MemoryLog`).
+
+use std::fmt;
+
+use bytes::Bytes;
+use logkeeper_law as law;
+
+use crate::api::{Appended, BoxFuture, Feed, Fresh, Page, Query, Witnessed};
+use crate::basis::{Predecessor, RootBasis, RootFetch};
+use crate::checkpoint::{Checkpoint, CheckpointEvidence, drop_admitted};
+use crate::error::{ReadResult, Refusal, WriteError, WriteResult};
+use crate::genesis::SegmentRef;
+use crate::head::{EndCause, Head, HeadVersion, Next, Versioned};
+use crate::identity::{DbRef, IdentityVerifier, Member, Scope};
+use crate::segment::{BatchSeal, Digest32, FenceCertificate, Lsn, Record, SegmentId};
+
+// ---- What a seal installed --------------------------------------------------
+
+/// What a seal installed.
+#[allow(clippy::large_enum_variant)]
+pub enum Sealed {
+    /// `Next::Hot`: the head, and the only capability to write its segment.
+    Hot {
+        head: Versioned<Head>,
+        writer: Box<dyn Writer>,
+    },
+    /// Every other `Next`.
+    Settled(Versioned<Head>),
+}
+
+impl Sealed {
+    /// The head the seal installed.
+    pub fn head(&self) -> &Versioned<Head> {
+        match self {
+            Sealed::Hot { head, .. } | Sealed::Settled(head) => head,
+        }
+    }
+
+    /// The head, dropping a writer (which zeroizes its keys).
+    pub fn into_head(self) -> Versioned<Head> {
+        match self {
+            Sealed::Hot { head, .. } | Sealed::Settled(head) => head,
+        }
+    }
+
+    /// The head and the writer, if the seal installed one.
+    pub fn into_parts(self) -> (Versioned<Head>, Option<Box<dyn Writer>>) {
+        match self {
+            Sealed::Hot { head, writer } => (head, Some(writer)),
+            Sealed::Settled(head) => (head, None),
+        }
+    }
+}
+
+impl fmt::Debug for Sealed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Sealed::Hot { head, writer } => formatter
+                .debug_struct("Hot")
+                .field("head", head)
+                .field("writer", writer)
+                .finish(),
+            Sealed::Settled(head) => formatter.debug_tuple("Settled").field(head).finish(),
+        }
+    }
+}
+
+/// Two seal results are equal when they installed the same head and, for
+/// `Hot`, a writer of the same segment (tests compare results this way; a
+/// writer itself is never compared or copied).
+impl PartialEq for Sealed {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Sealed::Hot { head: a, writer: x }, Sealed::Hot { head: b, writer: y }) => {
+                a == b && x.segment().id == y.segment().id
+            }
+            (Sealed::Settled(a), Sealed::Settled(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// A failed [`Writer::reseal`]. `writer` is returned only when the refusal
+/// was decided before any fence request was sent, so the segment is still
+/// writable; never for an `Ended` head.
+pub struct ResealFailed {
+    pub error: WriteError,
+    pub writer: Option<Box<dyn Writer>>,
+}
+
+impl fmt::Debug for ResealFailed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResealFailed")
+            .field("error", &self.error)
+            .field("writer", &self.writer)
+            .finish()
+    }
+}
+
+impl fmt::Debug for dyn Writer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Writer")
+            .field("segment", &self.segment().id)
+            .finish_non_exhaustive()
+    }
+}
+
+// ---- The five role traits ---------------------------------------------------
+
+/// Authority acts on the head register. Each is a write.
+pub trait Heads: Send + Sync {
+    /// Creates `head = Cold { root, through: 0, basis: Empty }`, create-only.
+    fn create<'a>(&'a self, db: &'a DbRef, root: Bytes) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
+
+    /// Creates `head = Cold { root, through, chain, basis, last_masking }`
+    /// create-only (a pool-move successor or a fork child).
+    #[allow(clippy::too_many_arguments)]
+    fn adopt<'a>(
+        &'a self,
+        db: &'a DbRef,
+        root: Bytes,
+        through: Lsn,
+        chain: Digest32,
+        basis: RootBasis,
+        last_masking: Lsn,
+        after: HeadVersion,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
+
+    /// The only authority act (API-v1 §3, §4): `logkeeper_law::transition`
+    /// decides; `Next::Hot` returns the only [`Writer`] of the new segment.
+    fn seal<'a>(
+        &'a self,
+        db: &'a DbRef,
+        expected: HeadVersion,
+        next: Next,
+    ) -> BoxFuture<'a, WriteResult<Sealed>>;
+}
+
+/// Everything that reads the register or the keepers. Nothing here writes.
+pub trait Reads: Send + Sync {
+    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>>;
+
+    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Fresh>>;
+
+    fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>>;
+
+    fn read<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        from: Lsn,
+        max: usize,
+    ) -> BoxFuture<'a, ReadResult<Page>>;
+
+    fn predecessor<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+    ) -> BoxFuture<'a, ReadResult<Option<SegmentRef>>>;
+
+    fn genesis<'a>(
+        &'a self,
+        segment: SegmentId,
+        members: &'a [Member],
+    ) -> BoxFuture<'a, ReadResult<SegmentRef>>;
+
+    fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>> {
+        Box::pin(feed_via(self, db, from, max))
+    }
+}
+
+/// The capability to write one segment, returned only by
+/// [`Heads::seal`]`(Next::Hot)` and [`Writer::reseal`]. Not `Clone`, not
+/// `Copy`. Dropping it zeroizes its signer, its data key `K_S` and the
+/// signers of its own sealed predecessors, and stops its beacons. Dropping
+/// it does not fence the segment. Holding it never implies liveness: any
+/// member may have fenced the segment, and only an `append` or
+/// `needs_reseal` tells.
+///
+/// A writer cannot be cloned:
+///
+/// ```rust,compile_fail
+/// fn twice(w: Box<dyn logkeeper_contract::Writer>) -> (Box<dyn logkeeper_contract::Writer>, Box<dyn logkeeper_contract::Writer>) {
+///     (w.clone(), w)
+/// }
+/// ```
+pub trait Writer: Send + Sync {
+    fn segment(&self) -> &SegmentRef;
+
+    /// Seals payloads under `K_S` and appends at `at` (API-v1 §5.2 classifies
+    /// every outcome).
+    fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>>;
+
+    /// SPEC §3.3: a [`Checkpoint`] for the durable root digest `root` and
+    /// `last_masking` at `through`, a committed batch end of this writer's
+    /// segment or a point in one of its sealed predecessors.
+    fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint>;
+
+    /// SPEC §3.3 "Capturing a cut's evidence", for this writer's segment:
+    /// `Uncommitted { commit }` until `through` is committed.
+    fn committed_seal(&self, through: Lsn) -> ReadResult<BatchSeal>;
+
+    /// A member fenced, expired or degraded the segment, or `D_seg` or `2^30`
+    /// was reached.
+    fn needs_reseal(&self) -> bool;
+
+    /// Self-seal onto a fresh segment and `K_S`, consuming this writer.
+    fn reseal(
+        self: Box<Self>,
+        checkpoint: Option<Checkpoint>,
+    ) -> BoxFuture<'static, Result<Box<dyn Writer>, ResealFailed>>;
+}
+
+/// Keeper-side hygiene and fencing. Each is idempotent.
+pub trait Maintenance: Send + Sync {
+    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, WriteResult<FenceCertificate>>;
+
+    /// Reclaims a prefix of `segment` covered by a verified [`Checkpoint`]
+    /// (`coverage.db == *segment.db()`, `Checkpoint::verify`), advancing the
+    /// keepers' lowest retained position up to `min(coverage.through, accepted) + 1`.
+    fn trim<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        coverage: &'a Checkpoint,
+    ) -> BoxFuture<'a, WriteResult<()>>;
+
+    /// Deletes `K_S` from the key home, then asks keepers to drop `segment`'s
+    /// bytes. Refuses unless `segment` is fenced, not needed by the head, and
+    /// `coverage` passes [`Checkpoint::verify`] for `segment.db()` with
+    /// `coverage.through >= E(S)` (`IDEAL.md` §0.1, §0.2).
+    fn drop_segment<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        coverage: &'a Checkpoint,
+    ) -> BoxFuture<'a, WriteResult<()>>;
+}
+
+/// Keeper-witnessed time. Writes nothing.
+pub trait Clock: Send + Sync {
+    /// Keeper-witnessed wall time for `scope.cell`: verified answers from a
+    /// quorum of distinct zones, else `Unreachable`; another cell is
+    /// `NotInScope`.
+    fn witness<'a>(&'a self, scope: &'a Scope, nonce: [u8; 32]) -> BoxFuture<'a, ReadResult<Witnessed>>;
+}
+
+// ---- Helpers generic over a log ---------------------------------------------
+
+pub async fn feed_via<L: Reads + ?Sized>(
+    log: &L,
+    db: &DbRef,
+    from: Lsn,
+    max: usize,
+) -> ReadResult<Feed> {
+    let head = log.head(db).await?.ok_or(Refusal::NotFound)?;
+    let mut segment = match head.value {
+        Head::Hot { genesis, .. } => SegmentRef::new(genesis),
+        // TERM-v1 (API-v1 §4.4): a terminal end from Hot keeps its fenced
+        // final segment; feeds walk down from it, and `read` caps at `end`.
+        Head::End {
+            end,
+            cause:
+                EndCause::Terminal {
+                    last: Some(last), ..
+                },
+            ..
+        } => {
+            if from > end {
+                return Ok(Feed::Records {
+                    records: Vec::new(),
+                    committed: end,
+                });
+            }
+            SegmentRef::new(*last)
+        }
+        Head::Cold { through, .. } | Head::End { end: through, .. } => {
+            return Ok(if from <= through {
+                Feed::History { through }
+            } else {
+                Feed::Records {
+                    records: Vec::new(),
+                    committed: through,
+                }
+            });
+        }
+    };
+    while from < segment.genesis.base {
+        match log.predecessor(&segment).await? {
+            Some(older) => segment = older,
+            None => {
+                return Ok(Feed::History {
+                    through: segment.genesis.predecessor_end(),
+                });
+            }
+        }
+    }
+    match log.read(&segment, from, max).await {
+        Ok(page) => Ok(Feed::Records {
+            records: page.records,
+            committed: page.committed,
+        }),
+        Err(Refusal::Trimmed { base }) => Ok(Feed::History {
+            through: Lsn(base.0.saturating_sub(1)),
+        }),
+        Err(Refusal::Punctured) => Ok(Feed::History {
+            through: segment.genesis.predecessor_end(),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// The full async drop guard (`IDEAL.md` §0.1, §0.2) used by
+/// [`Maintenance::drop_segment`]: confirms `segment` is fenced and not the
+/// active head, determines `E(S)`, and admits the drop as
+/// [`crate::check_drop`] does.
+pub async fn admit_drop<L: Reads + ?Sized>(
+    log: &L,
+    segment: &SegmentRef,
+    coverage: &Checkpoint,
+    verifier: &dyn IdentityVerifier,
+    fetch: &dyn RootFetch,
+) -> ReadResult<()> {
+    let db = segment.db();
+    if coverage.db != *db {
+        return Err(Refusal::InvalidBasis);
+    }
+    coverage.verify(verifier, fetch)?;
+    let head = log.head(db).await?.ok_or(Refusal::NotFound)?;
+    let mut recorded_end = None;
+    if let Head::Hot { genesis, .. } = &head.value {
+        let mut current = SegmentRef::new(genesis.clone());
+        loop {
+            if current.id == segment.id {
+                return Err(Refusal::Needed {
+                    through: coverage.through,
+                });
+            }
+            match &current.genesis.predecessor {
+                Predecessor::Empty | Predecessor::Checkpoint(_) | Predecessor::Root { .. } => {
+                    break;
+                }
+                Predecessor::Segment { id, end, .. } if *id == segment.id => {
+                    recorded_end = Some(*end);
+                    break;
+                }
+                Predecessor::Segment { .. } => match log.predecessor(&current).await {
+                    Ok(Some(older)) => current = older,
+                    Ok(None) | Err(Refusal::NotFound) => break,
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+    }
+    let query = log.query(segment).await?;
+    if !query.fenced {
+        return Err(Refusal::NotFenced);
+    }
+    let sealed_through = matches!(
+        &coverage.evidence,
+        CheckpointEvidence::Sealed { genesis, .. } if genesis.id() == segment.id
+    )
+    .then_some(coverage.through.0);
+    let end = Lsn(law::drop_end(
+        recorded_end.map(|e: Lsn| e.0),
+        sealed_through,
+        query.target.0,
+    ));
+    if !drop_admitted(coverage, end) {
+        return Err(Refusal::Needed { through: end });
+    }
+    Ok(())
+}

@@ -81,7 +81,7 @@ impl Checkpoint {
     }
 
     /// Constructs a `Committed` checkpoint from a segment's header and a seal
-    /// its writer produced earlier — typically [`LogApi::committed_seal`],
+    /// its writer produced earlier — typically [`crate::Writer::committed_seal`],
     /// captured by the caller with a pending cut while that writer was alive.
     /// Anyone holding the header (e.g. a successor writer after failover,
     /// from the predecessor walk) can build it; it verifies under
