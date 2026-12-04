@@ -14,8 +14,42 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 123,
+  "min_verified_functions": 130,
   "controls": {
+    "split-wrong-bit": {
+      "mutate": [
+        {
+          "file": "law/src/scale.rs",
+          "find": "    child_prefix(bucket_prefix(hash, depth), split_side(hash, depth))",
+          "replace": "    child_prefix(bucket_prefix(hash, depth), split_side(hash, (depth + 1) % 64))"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/scale.rs",
+          "function": "split_child",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 129
+    },
+    "split-at-bound": {
+      "mutate": [
+        {
+          "file": "law/src/scale.rs",
+          "find": "members > max && depth < HINT_HASH_BITS",
+          "replace": "members >= max && depth < HINT_HASH_BITS"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/scale.rs",
+          "function": "leaf_splits",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 129
+    },
     "reuse-shift-not-widen": {
       "mutate": [
         {

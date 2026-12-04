@@ -278,6 +278,38 @@ pub open spec fn side_of(hash: u64, depth: u32) -> bool {
     (hash >> ((63 - depth) as u64)) & 1 == 1
 }
 
+/// Peeling the last bit of the child gives the parent, including the root.
+pub proof fn split_prefix_bits(hash: u64, depth: u32)
+    requires
+        depth < 64,
+    ensures
+        prefix_of(hash, depth) < 0x8000_0000_0000_0000u64,
+        prefix_of(hash, (depth + 1) as u32) >> 1u64 == prefix_of(hash, depth),
+        prefix_of(hash, (depth + 1) as u32)
+            == ((prefix_of(hash, depth) << 1u64) | (if side_of(hash, depth) { 1u64 } else { 0u64 })),
+{
+    let parent = prefix_of(hash, depth);
+    let child = prefix_of(hash, (depth + 1) as u32);
+    let shift = (63 - depth) as u64;
+    assert(child == hash >> shift);
+    if depth == 0 {
+        assert(child >> 1u64 == parent) by (bit_vector)
+            requires parent == 0 && child == hash >> 63u64;
+    } else {
+        let parent_shift = (64 - depth) as u64;
+        assert(child >> 1u64 == parent) by (bit_vector)
+            requires shift < 63 && parent_shift == (shift + 1) as u64
+                && parent == hash >> parent_shift && child == hash >> shift;
+    }
+    assert(child >> 1u64 < 0x8000_0000_0000_0000u64) by (bit_vector);
+    let side = side_of(hash, depth);
+    let bit = if side { 1u64 } else { 0u64 };
+    assert(bit == (child & 1u64)) by (bit_vector)
+        requires side == (child & 1u64 == 1) && bit == (if side { 1u64 } else { 0u64 });
+    assert(((parent << 1u64) | bit) == child) by (bit_vector)
+        requires parent == child >> 1u64 && bit == (child & 1u64);
+}
+
 /// What a walk has left: ascending, a step down in depth, then the
 /// descent; descending, the depth still to go.
 pub open spec fn walk_measure(depth: u32, descending: bool) -> int {
@@ -323,8 +355,14 @@ pub fn split_side(hash: u64, depth: u32) -> bool {
         prefix < 0x8000_0000_0000_0000u64,
     ensures
         out == ((prefix << 1u64) | (if side { 1u64 } else { 0u64 })),
+        out >> 1u64 == prefix,
 ))]
 pub fn child_prefix(prefix: u64, side: bool) -> u64 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((((prefix << 1u64) | (if side { 1u64 } else { 0u64 })) >> 1u64) == prefix)
+            by (bit_vector) requires prefix < 0x8000_0000_0000_0000u64;
+    }
     (prefix << 1u64) | (if side { 1u64 } else { 0u64 })
 }
 
@@ -341,6 +379,10 @@ pub fn child_prefix(prefix: u64, side: bool) -> u64 {
         out >> 1u64 == prefix_of(hash, depth),
 ))]
 pub fn split_child(hash: u64, depth: u32) -> u64 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        split_prefix_bits(hash, depth);
+    }
     child_prefix(bucket_prefix(hash, depth), split_side(hash, depth))
 }
 

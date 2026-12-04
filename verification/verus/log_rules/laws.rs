@@ -10,7 +10,7 @@ use super::acceptance::{
 use super::head::{
     transition, EndKind, EndingShape, HeadShape, NextShape, Recovered, Refusal, Transition,
 };
-use super::scale::{drift_bound, rendezvous_best, witness_reuse};
+use super::scale::{drift_bound, prefix_of, rendezvous_best, side_of, split_prefix_bits, witness_reuse};
 use super::segment::*;
 use vstd::prelude::*;
 
@@ -1239,6 +1239,47 @@ fn witness_drops_one_stuck_answer(
             assert(!inliers.keep@[stuck as int]);
         },
     }
+}
+
+// ---- SCALE-v1.1 hint bucket splits ----------------------------------------
+
+open spec fn split_members(members: Set<u64>, depth: u32, side: bool) -> Set<u64> {
+    Set::new(|hash: u64| members.contains(hash) && side_of(hash, depth) == side)
+}
+
+/// The publisher puts each member exactly in the child that its hash names.
+proof fn split_partitions(members: Set<u64>, depth: u32, parent: u64)
+    requires
+        depth < 64,
+        forall|h: u64| #[trigger] members.contains(h) ==> prefix_of(h, depth) == parent,
+    ensures
+        split_members(members, depth, false).intersect(split_members(members, depth, true))
+            =~= Set::<u64>::empty(),
+        split_members(members, depth, false).union(split_members(members, depth, true)) =~= members,
+        forall|h: u64| #[trigger] split_members(members, depth, false).contains(h)
+            ==> prefix_of(h, (depth + 1) as u32) == (parent << 1u64),
+        forall|h: u64| #[trigger] split_members(members, depth, true).contains(h)
+            ==> prefix_of(h, (depth + 1) as u32) == ((parent << 1u64) | 1u64),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let low = split_members(members, depth, false);
+    let high = split_members(members, depth, true);
+    assert(low.intersect(high) =~= Set::<u64>::empty());
+    assert(low.union(high) =~= members);
+
+    assert forall|h: u64| #[trigger] low.contains(h)
+        implies prefix_of(h, (depth + 1) as u32) == (parent << 1u64) by {
+        split_prefix_bits(h, depth);
+        assert(members.contains(h) && !side_of(h, depth));
+        assert(prefix_of(h, depth) == parent);
+        assert((parent << 1u64) | 0u64 == (parent << 1u64)) by (bit_vector);
+    };
+    assert forall|h: u64| #[trigger] high.contains(h)
+        implies prefix_of(h, (depth + 1) as u32) == ((parent << 1u64) | 1u64) by {
+        split_prefix_bits(h, depth);
+        assert(members.contains(h) && side_of(h, depth));
+        assert(prefix_of(h, depth) == parent);
+    };
 }
 
 } // verus!
