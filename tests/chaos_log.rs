@@ -21,6 +21,8 @@
 //!   `RootBasis::Reroot { prev, leaves }`, and `RootBasis::Lost` with
 //!   `durable` equal to the birth basis (`Empty` or `Fork`) for never-flushed
 //!   databases.
+//! - (e) Writer seals (HEADS-v1): clients read seals mid-run and after healing,
+//!   and a rogue holder of a writer key sends equivocating seals to keepers.
 //!
 //! Invariants asserted on every seed:
 //! 1. Durability: no acknowledged append is lost unless a declared loss names it.
@@ -41,6 +43,27 @@
 //!    linearizable `1, 2, ...` version sequence; strong read-after-write GETs).
 //! 9. One data key per `K_S` (KEYREUSE-v1): every data key handed to the key
 //!    home names one segment only, so an orphan `K_S` decrypts nothing.
+//! 10. (H-a) Seal chain (HEADS-v1 H3, H4, H7, H9): every writer seal a client is
+//!     handed (`latest_seal`, `seals_after`, `seal_holding`,
+//!     `Writer::committed_seal_holding`, a `Committed` checkpoint's seal)
+//!     verifies under its segment's writer key with a valid span, consecutive
+//!     seals of a page link (`BatchSeal::links_onto`), and no two seals observed
+//!     for one segment, nor one of them and an acknowledged batch, equivocate
+//!     (`BatchSeal::equivocates`); none of those reads answers `Corrupted`. Only
+//!     a segment whose equivocation was injected on purpose (H-b) is exempt.
+//! 11. (H-b) Equivocation is refused (HEADS-v1 H1, H2): on one seed in three a
+//!     misbehaving holder of a segment writer key, on a raw `KeeperPort`,
+//!     re-signs a held batch end with another `previous`, `previous_last` or
+//!     `chain`, or appends a batch whose `previous` forks the chain; every keeper
+//!     holding the batch refuses it `Equivocated { held: Some(_) }`, the evidence
+//!     and the forged seal equivocate, and no keeper's state or WAL changes.
+//! 12. (H-c) Exact-batch anchoring (HEADS-v1 H6, H8, H9): at random committed
+//!     positions `T` above the trim base, `Writer::committed_seal_holding(T)`,
+//!     `seal_holding(T)` and `seals_after(T - 1, 1)` name the exact acknowledged
+//!     batch holding `T` (`previous_last`, `last`, `previous`, `chain`).
+//!
+//! Each invariant is checked by a named helper whose panic message starts with
+//! the seed and the invariant (`seed N: H-a violation — ...`).
 //!
 //! Run 1,000,000 seeds in release mode with real `keyhome`:
 //!   CARGO_INCREMENTAL=0 LOGKEEPER_CHAOS_SEEDS=1000000 \
@@ -58,15 +81,17 @@ use logkeeper::{
 };
 use logkeeper::{KeeperSet, Log, LogConfig};
 use logkeeper_contract::BoxFuture;
+use logkeeper::KeeperPort;
 use logkeeper_contract::{
-    CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint, EndCause, Ending, FetchedRoot, Fresh,
-    Head, HeadRecord, HeadVersion, KeeperId, Key32, KeyDigest, LossEvidence, Lsn,
-    MAX_WITNESS_STEP, Next, NodeId, PoolId, Predecessor, Record, RootBasis, RootFetch, Scope,
-    ListedSegmentKey, Refusal, Sealed, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
-    SegmentRef, Versioned,
-    WriteError, Writer, chain_base, chain_fold_leaves,
-    chain_step, fork_chain, root_digest,
+    BatchSeal, CellId, Checkpoint, CheckpointEvidence, DbId, DbRef, Digest32, DurablePoint,
+    EndCause, Ending, FetchedRoot, Fresh, Head, HeadRecord, HeadVersion, KeeperId, Key32,
+    KeyDigest, LOG_FORMAT, LossEvidence, Lsn, MAX_WITNESS_STEP, Member, Next, NodeId, PoolId,
+    Predecessor, Record, RootBasis, RootFetch, Scope, ListedSegmentKey, Refusal, Sealed,
+    SegmentGenesis, SegmentHeader, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
+    SegmentRef, Signature, Signer, Versioned, WriteError, Writer, chain_base, chain_fold,
+    chain_fold_leaves, chain_step, fork_chain, root_digest,
 };
+use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
 use logkeeper_testkit::MemoryKeepers;
 #[cfg(not(feature = "key-home"))]
 use logkeeper_testkit::MemorySegmentKeys;
@@ -806,6 +831,9 @@ struct ChaosTotals {
     forks_ok: AtomicU64,
     reroots_ok: AtomicU64,
     birth_lost_ok: AtomicU64,
+    seals_observed: AtomicU64,
+    holding_agreed: AtomicU64,
+    equivocations_refused: AtomicU64,
 }
 
 impl ChaosTotals {
@@ -846,6 +874,12 @@ impl ChaosTotals {
         self.reroots_ok.fetch_add(l.reroots_ok, Ordering::Relaxed);
         self.birth_lost_ok
             .fetch_add(l.birth_lost_ok, Ordering::Relaxed);
+        self.seals_observed
+            .fetch_add(l.seals_observed, Ordering::Relaxed);
+        self.holding_agreed
+            .fetch_add(l.holding_agreed, Ordering::Relaxed);
+        self.equivocations_refused
+            .fetch_add(l.equivocations_refused, Ordering::Relaxed);
     }
 }
 
@@ -874,6 +908,12 @@ struct LocalCounts {
     forks_ok: u64,
     reroots_ok: u64,
     birth_lost_ok: u64,
+    /// H-a: seals a client was handed and checked.
+    seals_observed: u64,
+    /// H-c: `seal_holding` or `seals_after` answers checked against the exact batch.
+    holding_agreed: u64,
+    /// H-b: equivocating seals a keeper refused with evidence.
+    equivocations_refused: u64,
 }
 
 /// Checks Invariant 4: a verified `Checkpoint` matches the exact sealed bytes
@@ -980,6 +1020,487 @@ fn snapshot_keeper_wals(
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+// ---- HEADS-v1 seals: ledger and checks (H-a, H-b, H-c) ----------------------
+
+/// One batch an honest writer of this seed had acknowledged by a quorum:
+/// `(previous_last, last]` (its `last` is the ledger's key) and the chain
+/// digest at `last`.
+#[derive(Clone, Copy, Debug)]
+struct TruthBatch {
+    previous_last: Lsn,
+    chain: Digest32,
+}
+
+/// The most distinct seals kept per segment for the pairwise H-a check.
+const MAX_OBSERVED_SEALS: usize = 512;
+
+/// HEADS-v1 ground truth (the acknowledged batches) and every distinct writer
+/// seal a client was handed, by segment.
+#[derive(Default)]
+struct SealLedger {
+    /// Per segment: its `genesis.base` and its acknowledged batches by `last`.
+    truth: HashMap<SegmentId, (Lsn, BTreeMap<Lsn, TruthBatch>)>,
+    /// Every distinct seal a client read, by segment.
+    observed: HashMap<SegmentId, Vec<BatchSeal>>,
+    /// Segments whose equivocation this seed injected on purpose (H-b).
+    injected: HashSet<SegmentId>,
+    /// The highest checkpoint each segment was trimmed with: H-c picks above it.
+    trimmed: HashMap<SegmentId, Lsn>,
+}
+
+impl SealLedger {
+    /// A quorum acknowledged `(at - 1, end]` of `segment` with chain `chain`.
+    fn note_batch(&mut self, segment: &SegmentRef, at: Lsn, end: Lsn, chain: Digest32) {
+        let (_, batches) = self
+            .truth
+            .entry(segment.id)
+            .or_insert_with(|| (segment.genesis.base, BTreeMap::new()));
+        batches.insert(
+            end,
+            TruthBatch {
+                previous_last: Lsn(at.0 - 1),
+                chain,
+            },
+        );
+    }
+
+    fn note_trim(&mut self, segment: SegmentId, through: Lsn) {
+        let floor = self.trimmed.entry(segment).or_insert(Lsn(0));
+        *floor = (*floor).max(through);
+    }
+
+    /// The chain of `segment` at `previous_last`, when known: `chain_base` at
+    /// `base - 1`, else the acknowledged batch ending there.
+    fn previous_of(&self, segment: SegmentId, previous_last: Lsn) -> Option<Digest32> {
+        let (base, batches) = self.truth.get(&segment)?;
+        if previous_last.0.checked_add(1) == Some(base.0) {
+            return Some(chain_base(segment));
+        }
+        batches.get(&previous_last).map(|batch| batch.chain)
+    }
+
+    /// The acknowledged batch of `segment` holding `at`: its `last`, the
+    /// batch, and its `previous` when known.
+    fn holding(&self, segment: SegmentId, at: Lsn) -> Option<(Lsn, TruthBatch, Option<Digest32>)> {
+        let (_, batches) = self.truth.get(&segment)?;
+        let (&last, &batch) = batches.range(at..).next()?;
+        (batch.previous_last < at).then(|| (last, batch, self.previous_of(segment, batch.previous_last)))
+    }
+
+    /// The highest acknowledged batch end of `segment`.
+    fn top(&self, segment: SegmentId) -> Option<Lsn> {
+        self.truth
+            .get(&segment)
+            .and_then(|(_, batches)| batches.keys().next_back().copied())
+    }
+
+    /// The acknowledged batches whose `previous` is known, as the seals an
+    /// honest writer signed for them (the signature is not compared).
+    fn truth_seals(&self, segment: SegmentId) -> Vec<BatchSeal> {
+        let Some((_, batches)) = self.truth.get(&segment) else {
+            return Vec::new();
+        };
+        batches
+            .iter()
+            .filter_map(|(&last, batch)| {
+                Some(BatchSeal {
+                    last,
+                    previous_last: batch.previous_last,
+                    previous: self.previous_of(segment, batch.previous_last)?,
+                    chain: batch.chain,
+                    commit: last,
+                    signature: Signature([0; 64]),
+                })
+            })
+            .collect()
+    }
+
+    /// A random position of an acknowledged batch of `segment` above the
+    /// checkpoint it was last trimmed with.
+    fn pick_target(&self, segment: SegmentId, rng: &mut Rng) -> Option<Lsn> {
+        let (_, batches) = self.truth.get(&segment)?;
+        let floor = self.trimmed.get(&segment).copied().unwrap_or(Lsn(0));
+        let above: Vec<(Lsn, TruthBatch)> = batches
+            .range(Lsn(floor.0 + 1)..)
+            .map(|(&last, &batch)| (last, batch))
+            .collect();
+        if above.is_empty() {
+            return None;
+        }
+        let (last, batch) = above[rng.below(above.len())];
+        let lo = batch.previous_last.max(floor).0 + 1;
+        Some(Lsn(lo + rng.below((last.0 - lo + 1) as usize) as u64))
+    }
+
+    /// H-a: `seal`, handed to a client by `source`, of the segment `header`
+    /// names, verifies under its writer key with a valid span, and
+    /// equivocates with no acknowledged batch and no seal observed before.
+    fn observe(&mut self, seed: u64, source: &str, header: &SegmentHeader, seal: &BatchSeal) {
+        let id = header.id();
+        assert!(
+            seal.verifies_batch(header),
+            "seed {seed}: H-a violation — {source} handed a seal of {id:?} that does not verify: {seal:?}"
+        );
+        assert!(
+            seal.span_valid(header.base),
+            "seed {seed}: H-a violation — {source} handed a seal of {id:?} with an invalid span: {seal:?}"
+        );
+        if self.injected.contains(&id) {
+            return;
+        }
+        for truth in self.truth_seals(id) {
+            assert!(
+                !truth.equivocates(seal),
+                "seed {seed}: H-a violation — {source} handed a seal of {id:?} that equivocates with the acknowledged batch ({:?}, {:?}]: {seal:?}",
+                truth.previous_last,
+                truth.last
+            );
+        }
+        let seen = self.observed.entry(id).or_default();
+        if seen.contains(seal) {
+            return;
+        }
+        for other in seen.iter() {
+            assert!(
+                !other.equivocates(seal),
+                "seed {seed}: H-a violation — two seals observed for {id:?} equivocate ({source}): {other:?} and {seal:?}"
+            );
+        }
+        if seen.len() < MAX_OBSERVED_SEALS {
+            seen.push(*seal);
+        }
+    }
+
+    /// H-a for one page of seals: each observed, and consecutive ones link.
+    fn observe_page(&mut self, seed: u64, source: &str, header: &SegmentHeader, seals: &[BatchSeal]) {
+        for seal in seals {
+            self.observe(seed, source, header, seal);
+        }
+        for pair in seals.windows(2) {
+            assert!(
+                pair[1].links_onto(&pair[0]),
+                "seed {seed}: H-a violation — consecutive seals from {source} of {:?} do not link: {:?} then {:?}",
+                header.id(),
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+}
+
+/// H-a: a client read of honest seals never finds equivocation evidence.
+fn assert_not_corrupted<T: std::fmt::Debug>(seed: u64, source: &str, segment: SegmentId, res: &Result<T, Refusal>) {
+    assert!(
+        !matches!(res, Err(Refusal::Corrupted)),
+        "seed {seed}: H-a violation — {source} of {segment:?} answered Corrupted (equivocation evidence) over an honest writer's seals"
+    );
+}
+
+/// H-a over `latest_seal` and a random page of `seals_after` of `segment`,
+/// read through `node`. Refusals other than `Corrupted` are the faults'.
+async fn check_seal_reads(
+    seed: u64,
+    seals: &mut SealLedger,
+    node: &Log,
+    segment: &SegmentRef,
+    rng: &mut Rng,
+    counts: &mut LocalCounts,
+) {
+    let header = segment.genesis.header();
+    let latest = node.latest_seal(segment).await;
+    assert_not_corrupted(seed, "latest_seal", segment.id, &latest);
+    if let Ok(Some(seal)) = latest {
+        seals.observe(seed, "latest_seal", &header, &seal);
+        counts.seals_observed += 1;
+    }
+    let empty = segment.genesis.predecessor_end();
+    let top = seals.top(segment.id).unwrap_or(empty).max(empty);
+    let after = Lsn(empty.0 + rng.below((top.0 - empty.0 + 1) as usize) as u64);
+    let max = 1 + rng.below(6);
+    let page = node.seals_after(segment, after, max).await;
+    assert_not_corrupted(seed, "seals_after", segment.id, &page);
+    if let Ok(page) = page {
+        assert!(
+            page.len() <= max && page.first().is_none_or(|first| first.last > after),
+            "seed {seed}: H-a violation — seals_after({after:?}, {max}) of {:?} answered outside its range: {page:?}",
+            segment.id
+        );
+        seals.observe_page(seed, "seals_after", &header, &page);
+        counts.seals_observed += page.len() as u64;
+    }
+}
+
+/// H-c: at `at`, a position of an acknowledged batch of `segment` above its
+/// trim base, the writer's `committed_seal_holding` (which must answer: the
+/// batch is committed and its end held), the keepers' `seal_holding` and
+/// `seals_after(at - 1, 1)` (when they answer) all name that exact batch.
+async fn check_seal_holding(
+    seed: u64,
+    seals: &mut SealLedger,
+    node: &Log,
+    writer: &dyn Writer,
+    segment: &SegmentRef,
+    at: Lsn,
+    counts: &mut LocalCounts,
+) {
+    let Some((last, batch, previous)) = seals.holding(segment.id, at) else {
+        return;
+    };
+    let header = segment.genesis.header();
+    let exact = |source: &str, seal: &BatchSeal| {
+        assert!(
+            seal.holds(at)
+                && seal.last == last
+                && seal.previous_last == batch.previous_last
+                && seal.chain == batch.chain
+                && previous.is_none_or(|previous| seal.previous == previous),
+            "seed {seed}: H-c violation — {source}({at:?}) of {:?} answered {seal:?}, not the acknowledged batch ({:?}, {last:?}] with chain {:?} and previous {previous:?}",
+            segment.id,
+            batch.previous_last,
+            batch.chain
+        );
+    };
+
+    let own = writer.committed_seal_holding(at).unwrap_or_else(|e| {
+        panic!(
+            "seed {seed}: H-c violation — the writer of {:?} refused committed_seal_holding({at:?}) of an acknowledged batch: {e:?}",
+            segment.id
+        )
+    });
+    seals.observe(seed, "committed_seal_holding", &header, &own);
+    exact("committed_seal_holding", &own);
+    assert!(
+        own.commit >= own.last,
+        "seed {seed}: H-c violation — committed_seal_holding({at:?}) carries commit {:?} below its end {:?}",
+        own.commit,
+        own.last
+    );
+
+    let held = node.seal_holding(segment, at).await;
+    assert_not_corrupted(seed, "seal_holding", segment.id, &held);
+    if let Ok(seal) = held {
+        seals.observe(seed, "seal_holding", &header, &seal);
+        exact("seal_holding", &seal);
+        counts.holding_agreed += 1;
+    }
+
+    let page = node.seals_after(segment, Lsn(at.0 - 1), 1).await;
+    assert_not_corrupted(seed, "seals_after", segment.id, &page);
+    if let Ok(page) = page {
+        assert!(
+            page.len() <= 1,
+            "seed {seed}: H-c violation — seals_after({:?}, 1) answered {} seals",
+            Lsn(at.0 - 1),
+            page.len()
+        );
+        if let Some(seal) = page.first() {
+            seals.observe(seed, "seals_after", &header, seal);
+            exact("seals_after", seal);
+            counts.holding_agreed += 1;
+        }
+    }
+}
+
+/// The rogue writer's key and node (H-b): no chaos node uses them.
+const ROGUE: u8 = 0xE7;
+
+/// H-b: a misbehaving holder of a segment writer key, on a raw `KeeperPort`.
+/// It creates its own segment on one keeper per zone, appends two honest
+/// batches A = `(0, 1]` and B = `(1, last]`, then sends one forged seal that
+/// equivocates with A or B: B re-signed with another `previous`, B re-signed
+/// over the base, a duplicate Append of B signed over another chain, A
+/// re-signed over another chain, or a next batch whose `previous` is not B's
+/// chain. Every keeper holding both batches (and reached) refuses it
+/// `Equivocated { held: Some(evidence) }`, the evidence is one of the honest
+/// seals it was given and equivocates with the forged seal, and its state and
+/// WAL are unchanged. Keepers that are down, cut or dropped the message are
+/// skipped (the seal never reached them).
+async fn inject_equivocation(
+    seed: u64,
+    keepers: &MemoryKeepers,
+    seals: &mut SealLedger,
+    rng: &mut Rng,
+    counts: &mut LocalCounts,
+) {
+    let port = keepers.port(key_of(ROGUE), NodeId(u128::from(ROGUE)), cell(), pool());
+    let mut by_zone: BTreeMap<String, Vec<Member>> = BTreeMap::new();
+    for member in keepers.members() {
+        by_zone.entry(member.zone.clone()).or_default().push(member);
+    }
+    let members: Vec<Member> = by_zone
+        .into_values()
+        .map(|mut zone| {
+            let i = rng.below(zone.len());
+            zone.swap_remove(i)
+        })
+        .take(3)
+        .collect();
+    if members.len() < 3 {
+        return;
+    }
+    let signer = Signer::from_seed(&rng.nonce32());
+    let genesis = SegmentGenesis {
+        format: LOG_FORMAT,
+        db: DbRef {
+            cell: cell(),
+            pool: pool(),
+            db: DbId((1u128 << 100) | u128::from(seed)),
+        },
+        writer: key_of(ROGUE),
+        writer_node: NodeId(u128::from(ROGUE)),
+        segment_key: signer.public_key(),
+        base: Lsn(1),
+        predecessor: Predecessor::Empty,
+        members: members.clone(),
+        masking_base: Lsn(0),
+        nonce: u128::from(rng.next_u64()),
+    };
+    let header = genesis.header();
+    let id = genesis.id();
+    seals.injected.insert(id);
+    for member in &members {
+        let _ = port
+            .call(
+                member.keeper,
+                SegRequest::Genesis {
+                    genesis: genesis.clone(),
+                },
+            )
+            .await;
+    }
+
+    let record = |tag: u8, i: u64| {
+        let mut body = seed.to_le_bytes().to_vec();
+        body.push(tag);
+        body.extend_from_slice(&i.to_le_bytes());
+        logkeeper_testkit::sealed_fixture(false, &body)
+    };
+    let base = chain_base(id);
+    let first = record(b'a', 0);
+    let chain_a = chain_step(&base, &first);
+    let seal_a = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), base, chain_a, Lsn(0));
+    let batch_b: Vec<Record> = (0..1 + rng.below(2) as u64).map(|i| record(b'b', i)).collect();
+    let chain_b = chain_fold(chain_a, &batch_b);
+    let last_b = Lsn(1 + batch_b.len() as u64);
+    let seal_b = BatchSeal::sign_batch(&signer, id, last_b, Lsn(1), chain_a, chain_b, Lsn(1));
+    for member in &members {
+        let _ = port
+            .call(
+                member.keeper,
+                SegRequest::Append {
+                    segment: id,
+                    at: Lsn(1),
+                    records: vec![first.clone()],
+                    seal: seal_a,
+                },
+            )
+            .await;
+        let _ = port
+            .call(
+                member.keeper,
+                SegRequest::Append {
+                    segment: id,
+                    at: Lsn(2),
+                    records: batch_b.clone(),
+                    seal: seal_b,
+                },
+            )
+            .await;
+    }
+
+    let junk = rng.nonce32();
+    let sign = |last: Lsn, previous_last: Lsn, previous: Digest32, chain: Digest32| {
+        BatchSeal::sign_batch(&signer, id, last, previous_last, previous, chain, last)
+    };
+    let beacon = |seal: BatchSeal| SegRequest::Beacon { segment: id, seal };
+    let (kind, request, forged, honest) = match rng.below(5) {
+        0 => {
+            let forged = sign(last_b, Lsn(1), junk, chain_b);
+            ("B re-signed with another previous", beacon(forged), forged, seal_b)
+        }
+        1 => {
+            let forged = sign(last_b, Lsn(0), base, chain_b);
+            ("B re-signed over the base", beacon(forged), forged, seal_b)
+        }
+        2 => {
+            let forged = sign(last_b, Lsn(1), chain_a, junk);
+            let request = SegRequest::Append {
+                segment: id,
+                at: Lsn(2),
+                records: batch_b.clone(),
+                seal: forged,
+            };
+            ("a duplicate Append of B over another chain", request, forged, seal_b)
+        }
+        3 => {
+            let forged = sign(Lsn(1), Lsn(0), base, junk);
+            ("A re-signed over another chain", beacon(forged), forged, seal_a)
+        }
+        _ => {
+            let next = record(b'c', 0);
+            let last = Lsn(last_b.0 + 1);
+            let forged = sign(last, last_b, junk, chain_step(&chain_b, &next));
+            let request = SegRequest::Append {
+                segment: id,
+                at: last,
+                records: vec![next],
+                seal: forged,
+            };
+            ("a next batch forking the chain after B", request, forged, seal_b)
+        }
+    };
+    assert!(
+        forged.verifies_batch(&header)
+            && forged.equivocates(&honest)
+            && honest.equivocates(&forged),
+        "seed {seed}: H-b setup — the forged seal ({kind}) must verify and equivocate with {honest:?}: {forged:?}"
+    );
+
+    for member in &members {
+        let keeper = member.keeper;
+        let Some(before) = keepers.state(keeper, id) else {
+            continue;
+        };
+        if before.fenced || before.accepted < last_b {
+            continue;
+        }
+        let wal_before = keepers.wal(keeper).len();
+        let reply = port.call(keeper, request.clone()).await;
+        assert_eq!(
+            keepers.state(keeper, id).as_ref(),
+            Some(&before),
+            "seed {seed}: H-b violation — keeper {keeper:?} changed its state on an equivocating seal ({kind})"
+        );
+        assert_eq!(
+            keepers.wal(keeper).len(),
+            wal_before,
+            "seed {seed}: H-b violation — keeper {keeper:?} persisted an equivocating seal ({kind})"
+        );
+        match reply {
+            // Never delivered: a stopped keeper, a cut link or a dropped beacon.
+            Err(_) => {}
+            Ok(SegReply::Refused(SegRefusal::Equivocated {
+                held: Some(evidence),
+            })) => {
+                assert!(
+                    evidence == seal_a || evidence == seal_b,
+                    "seed {seed}: H-b violation — keeper {keeper:?} gave evidence it was never sent ({kind}): {evidence:?}"
+                );
+                assert!(
+                    evidence.verifies_batch(&header)
+                        && evidence.equivocates(&forged)
+                        && forged.equivocates(&evidence),
+                    "seed {seed}: H-b violation — keeper {keeper:?}'s evidence {evidence:?} does not equivocate with the forged seal {forged:?} ({kind})"
+                );
+                counts.equivocations_refused += 1;
+            }
+            Ok(other) => panic!(
+                "seed {seed}: H-b violation — keeper {keeper:?} holding {honest:?} answered {other:?} to an equivocating seal ({kind}): {forged:?}"
+            ),
         }
     }
 }
@@ -1153,6 +1674,10 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     let mut root_seq: u64 = 0;
     let mut forked_child_checked = false;
     let mut parked_once = false;
+    // HEADS-v1 (H-a, H-b, H-c): their own generator, so the scenario each
+    // seed drew before them is unchanged.
+    let mut hrng = Rng::new(seed ^ 0x4845_4144_535f_7631);
+    let mut seal_ledger = SealLedger::default();
 
     // (d) On 1 in 25 seeds, immediately test `Lost.durable == DurablePoint::Empty`
     // on a never-flushed created database (before any checkpoint exists).
@@ -1208,9 +1733,16 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     }
 
     let steps = 20 + rng.below(14);
+    // H-b: on one seed in three a rogue writer equivocates at a random step.
+    let rogue_step = (seed % 3 == 1).then(|| hrng.below(steps));
+    let mut rogue_done = false;
     for step in 0..steps {
         if declared_loss_durable.is_some() {
             break;
+        }
+        if rogue_step == Some(step) {
+            inject_equivocation(seed, &keepers, &mut seal_ledger, &mut hrng, &mut counts).await;
+            rogue_done = true;
         }
         let action = rng.below(100);
 
@@ -1261,6 +1793,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             segment_writers.insert(seg.id, nodes[w_idx].key());
                         }
                         ledger.lock().note_append(seg.id, app.end);
+                        seal_ledger.note_batch(&seg, at, app.end, app.chain);
                         for (j, rec) in batch.into_iter().enumerate() {
                             let pos = Lsn(at.0 + j as u64);
                             if let Some(prev) = acked.insert(pos, rec.clone()) {
@@ -1305,6 +1838,12 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                     .unwrap_or_else(|e| {
                                         panic!("seed {seed}: checkpoint verify failed: {e:?}")
                                     });
+                                if let CheckpointEvidence::Committed { genesis, batch_seal } =
+                                    &cp.evidence
+                                {
+                                    seal_ledger.observe(seed, "checkpoint", genesis, batch_seal);
+                                    counts.seals_observed += 1;
+                                }
                                 verify_checkpoint_matches_keeper_bytes(
                                     seed,
                                     &keepers,
@@ -1317,6 +1856,24 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                 latest_cp_root = Some((root_bytes, app.end, app.chain));
                                 latest_cp = Some(cp.clone());
                                 verified_checkpoints.push(cp);
+                            }
+                        }
+                        // H-a and H-c mid-run, under whatever faults are armed.
+                        if hrng.chance(1, 3) {
+                            let reader = &nodes[hrng.below(nodes.len())];
+                            check_seal_reads(seed, &mut seal_ledger, reader, &seg, &mut hrng, &mut counts)
+                                .await;
+                            if let Some(t) = seal_ledger.pick_target(seg.id, &mut hrng) {
+                                check_seal_holding(
+                                    seed,
+                                    &mut seal_ledger,
+                                    reader,
+                                    &*writers[&seg.id],
+                                    &seg,
+                                    t,
+                                    &mut counts,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1428,6 +1985,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                 segment_writers.insert(old_seg.id, nodes[w_idx].key());
                             }
                             ledger.lock().note_append(old_seg.id, app.end);
+                            seal_ledger.note_batch(&old_seg, old_lsn, app.end, app.chain);
                             acked.insert(old_lsn, Record::plain(b"stale".to_vec()));
                             high_water_acked = high_water_acked.max(app.end);
                             if active_seg.as_ref().map(|s| s.id) == Some(old_seg.id) {
@@ -2074,6 +2632,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 if let Some(cp) = latest_cp.clone() {
                     if let Some(seg) = active_seg.clone() {
                         let _ = nodes[active_writer_idx].trim(&seg, &cp).await;
+                        seal_ledger.note_trim(seg.id, cp.through);
                     }
                     for seg in known_segments.clone() {
                         if dropped_segments.contains(&seg.id) {
@@ -2342,6 +2901,34 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         }
     }
 
+    // H-b: a rogue writer that the loop never reached equivocates now.
+    if rogue_step.is_some() && !rogue_done {
+        inject_equivocation(seed, &keepers, &mut seal_ledger, &mut hrng, &mut counts).await;
+    }
+
+    // H-a and H-c after healing, on the active segment while its writer is held.
+    if declared_loss_durable.is_none()
+        && let Some(seg) = active_seg.clone()
+        && !dropped_segments.contains(&seg.id)
+        && let Some(writer) = writers.get(&seg.id)
+    {
+        check_seal_reads(seed, &mut seal_ledger, &nodes[2], &seg, &mut hrng, &mut counts).await;
+        for _ in 0..3 {
+            if let Some(t) = seal_ledger.pick_target(seg.id, &mut hrng) {
+                check_seal_holding(
+                    seed,
+                    &mut seal_ledger,
+                    &nodes[2],
+                    &**writer,
+                    &seg,
+                    t,
+                    &mut counts,
+                )
+                .await;
+            }
+        }
+    }
+
     // Check durability & linearizability after healing (I1 & I2).
     if let Some(durable_through) = declared_loss_durable {
         assert!(durable_through <= covered_by_checkpoint || durable_through == Lsn(0));
@@ -2497,7 +3084,7 @@ fn seeded_fault_injection_chaos() {
 
     let elapsed = started.elapsed();
     eprintln!(
-        "CHAOS_RESULT seeds={} elapsed={:.2}s ({:.1} seeds/s) appends_ok={} fresh_ok={} seals_ok={} races={} stale_writer={} crashes={} wal_wipes={} partitions={} checkpoints={} drops={} witnesses={} declared_losses={} reg_ambig_ok={} reg_ambig_fail={} reg_5xx={} key_create_faults={} key_del_fail_closed={} kms_outages={} secondary_outages={} parks_wakes={} forks={} reroots={} birth_lost={}",
+        "CHAOS_RESULT seeds={} elapsed={:.2}s ({:.1} seeds/s) appends_ok={} fresh_ok={} seals_ok={} races={} stale_writer={} crashes={} wal_wipes={} partitions={} checkpoints={} drops={} witnesses={} declared_losses={} reg_ambig_ok={} reg_ambig_fail={} reg_5xx={} key_create_faults={} key_del_fail_closed={} kms_outages={} secondary_outages={} parks_wakes={} forks={} reroots={} birth_lost={} seals_observed={} holding_agreed={} equivocations_refused={}",
         totals.seeds.load(Ordering::Relaxed),
         elapsed.as_secs_f64(),
         totals.seeds.load(Ordering::Relaxed) as f64 / elapsed.as_secs_f64().max(1e-6),
@@ -2524,6 +3111,9 @@ fn seeded_fault_injection_chaos() {
         totals.forks_ok.load(Ordering::Relaxed),
         totals.reroots_ok.load(Ordering::Relaxed),
         totals.birth_lost_ok.load(Ordering::Relaxed),
+        totals.seals_observed.load(Ordering::Relaxed),
+        totals.holding_agreed.load(Ordering::Relaxed),
+        totals.equivocations_refused.load(Ordering::Relaxed),
     );
 }
 
