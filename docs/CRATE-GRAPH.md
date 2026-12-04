@@ -11,6 +11,9 @@ outputs or from reading the cited source.
 Reproduce: `tools/crate-graph/run.sh -r 6967d1ff1c5` writes every output below into `target/crate-graph/`.
 File names in brackets, such as [13], refer to those outputs.
 
+**Status (2026-12-04):** fixes 1, 3 and 4 of §7 are done, in `f5ad3d8e`, `0ef7d29d` and `d7c84aeb`. §9 records
+the metrics after them. Sections 0–8 describe the tree at `6967d1ff1c5` and are not rewritten.
+
 ---
 
 ## 0. Verdict
@@ -365,10 +368,10 @@ format.
 
 | # | Fix | Effect |
 |---|---|---|
-| 1 | **One identity vocabulary, in the contract.**<br>• Delete `logkeeper_history::KeeperId` (`history/src/lib.rs:23`) and use the contract's.<br>• Move `kernel::{Caller, IdentityId}` (`history/src/kernel.rs`) next to `KeyDigest`/`Scope` in the contract, or into `transport`.<br>• Merge `keeper::Caller` (`keeper.rs:64`) with it, and delete the conversion at `transport.rs:1373` | • `logkeeper` drops its normal dependency on `logkeeper-history`; it keeps a dev dependency for `record_digest` in `tests.rs:1507`.<br>• History becomes a pure consumer-side library.<br>• 5 conversion sites go (`node.rs:259,313,371`, `net.rs:44`, `transport.rs:1373`).<br>• The `caller-not-in-history` and `one-keeper-id` rules pass |
+| 1 | **Done in `f5ad3d8e`.** **One identity vocabulary, in the contract.**<br>• Delete `logkeeper_history::KeeperId` (`history/src/lib.rs:23`) and use the contract's.<br>• Move `kernel::{Caller, IdentityId}` (`history/src/kernel.rs`) next to `KeyDigest`/`Scope` in the contract, or into `transport`.<br>• Merge `keeper::Caller` (`keeper.rs:64`) with it, and delete the conversion at `transport.rs:1373` | • `logkeeper` drops its normal dependency on `logkeeper-history`; it keeps a dev dependency for `record_digest` in `tests.rs:1507`.<br>• History becomes a pure consumer-side library.<br>• 5 conversion sites go (`node.rs:259,313,371`, `net.rs:44`, `transport.rs:1373`).<br>• The `caller-not-in-history` and `one-keeper-id` rules pass |
 | 2 | **Take the reference implementation and the fixtures out of the interface.** Put `next/log/reference.rs` (`MemoryLog`), `TestIdentities` (`identity.rs:125-275`) and `MemorySegmentKeys` (`segment_keys.rs:284-360`) behind one feature such as `reference`, alongside `conformance`, or in a `logkeeper-contract-testkit` crate. Gate `stream::log::memory` the same way | • About 50 KB stops compiling into the keeper.<br>• The contract crate becomes the interface.<br>• `fixtures-out-of-production` passes |
-| 3 | **Give the segment-wire vocabulary its own module.** Move `SegRequest`, `SegReply`, `SegRefusal`, `SegState`, `Event` and `wire::MAX_RECORDS` out of `keeper.rs` into `stream::log::proto` or similar. `keeper`, `wire`, `port`, `net`, `memory` and `store` depend on it | • Breaks `keeper` ⇄ `wire`.<br>• `keeper`'s fan-in drops from 8 to 3 (`memory`, `store` and `fuzzing` need `Segments`).<br>• The 1,260-line state machine is no longer what every adapter imports |
-| 4 | **Break `kwire` ⇄ `transport`.** Remove the defaulted `Transport::renew(NodeIdentity)` (`src/stream/kwire/mod.rs:63-71`) from the kwire trait. Either renewal becomes a method of transport's concrete client, or `renew` takes a kwire-owned type | • `kwire` becomes the layer under `transport`.<br>• `net` stops reaching `transport` transitively |
+| 3 | **Done in `0ef7d29d`.** **Give the segment-wire vocabulary its own module.** Move `SegRequest`, `SegReply`, `SegRefusal`, `SegState`, `Event` and `wire::MAX_RECORDS` out of `keeper.rs` into `stream::log::proto` or similar. `keeper`, `wire`, `port`, `net`, `memory` and `store` depend on it | • Breaks `keeper` ⇄ `wire`.<br>• `keeper`'s fan-in drops from 8 to 3 (`memory`, `store` and `fuzzing` need `Segments`).<br>• The 1,260-line state machine is no longer what every adapter imports |
+| 4 | **Done in `d7c84aeb`.** **Break `kwire` ⇄ `transport`.** Remove the defaulted `Transport::renew(NodeIdentity)` (`src/stream/kwire/mod.rs:63-71`) from the kwire trait. Either renewal becomes a method of transport's concrete client, or `renew` takes a kwire-owned type | • `kwire` becomes the layer under `transport`.<br>• `net` stops reaching `transport` transitively |
 | 5 | **Shrink and flatten `logkeeper`'s `pub` surface.**<br>• Make the 9 `stream::log` children nothing outside names `pub(crate)`. Keep `pub` what the bin, tests, examples, fuzz or other repositories use: `keeper` (or `proto`, after fix 3), `memory` (gated), `net`, `node`, `register`, `fuzzing`, `transport`, `durability`.<br>• Re-export the API at the crate root, as `keyhome` does, and drop the `stream::` level | • The 139 `pub` items shrink toward the 18 named outside today, plus the `node` API.<br>• The module tree states the API |
 | 6 | **Split `Log`** (`src/stream/log/mod.rs:445`, 46 methods and 2,077 lines). Make submodules for append and seal, fence and recovery (`recovery.rs` already holds part), checkpoint and drop, and keeper-set config | `stream/log/mod.rs` shrinks from 2,740 lines to a facade |
 | 7 | **Split `contract/src/next/log/mod.rs`** (2,579 production lines). Make `chain` (digest math, lines 961–993), `root` (`root_digest`, `RootFetch`, lines 1624–1642), `api` (`LogApi`, line 2291) and `drop` (admission, lines 2491+). Move `sealed_masking` from `segment_keys` to `Record`'s module | • The top hub becomes several small hubs.<br>• Breaks `next` ⇄ `segment_keys` |
@@ -388,3 +391,33 @@ change what downstream repositories import, so they need a heads-up to consumers
 - In run 13, "named outside" covers this repository only. Other repositories that link `logkeeper` by path may
   name more of the `pub` surface.
 - Module line counts are a module's own lines: its file or inline body, minus its inline children.
+
+---
+
+## 9. After fixes 1, 3 and 4
+
+Measured with `tools/crate-graph/run.sh -r d7c84aeb`. None of the three changes the wire format or removes a
+public path: every moved item is re-exported where it was.
+
+| Fix | Commit | What moved |
+|---|---|---|
+| 1 | `f5ad3d8e` | `Caller` and `IdentityId` moved to `logkeeper_contract::next`, beside `KeyDigest`, `NodeId` and `Scope`. The contract is the one module below every user: the transport derives a caller, the keeper (log core, which may not name the transport) decides on it, and `kwire` names `IdentityId`. `keeper::Caller` is now a re-export of that type, so it carries `node` and `scope: {cell, pool}`. `logkeeper_history::KeeperId` and `logkeeper_history::kernel` re-export the contract's types. The 5 conversion sites are gone. `logkeeper-history` is a dev-dependency of `logkeeper` (for `record_digest` in `tests.rs`), and `stream` no longer enables `logkeeper-history/serde` |
+| 3 | `0ef7d29d` | `stream::log::proto` (210 lines, contract-only) holds `SegRequest`, `SegReply`, `SegRefusal`, `SegState`, `Event`, `seal_verifies` and `MAX_RECORDS`. `keeper` and `wire` re-export them, because those paths are public and RTDB names `keeper::{SegRefusal, SegReply, SegRequest}` |
+| 4 | `d7c84aeb` | `stream::certificate` (267 lines, `stream` feature) holds `NodeIdentity` with its loading and naming methods, plus `Named`, `named`, `caller`, `CallerError` and `CA_ENV`. It names neither kwire nor transport. The transport keeps `connector`/`acceptor` in its own `impl NodeIdentity` and re-exports the moved items. `Transport::renew` keeps its signature and default, because RTDB calls it on `dyn Transport` |
+
+| Metric | Before (`262667ae`) | After (`d7c84aeb`) |
+|---|---|---|
+| Crate edges | `logkeeper → logkeeper-history` normal | dev only (1 ref, `record_digest`) |
+| `logkeeper` code closure | 1,060 KB | 985 KB |
+| Module cycles, ancestor edges excluded | 5 | 3: `kwire::codec` ⇄ `kwire::frame`, `contract::next` ⇄ `segment_keys`, keyhome's `home → keyring → lineage` |
+| Module cycles, all production edges | 4 | 3 |
+| `stream::log::keeper` production users | 8, 1,260 lines | 4: `memory`, `store`, `fuzzing` (`Segments`), and `transport` (`DEFAULT_EXPIRY_MS`); 1,061 lines |
+| `stream::log::proto` production users | — | 9 |
+| `stream::transport` | 1,391 lines, fan-in 3 | 1,149 lines, fan-in 2, fan-out 15 |
+| `logkeeper` modules (pub-reachable) | 26 (22) | 28 (24) |
+| `logkeeper` `pub` items incl. re-exported (named outside) | 139 (18) | 138 (18) |
+| `logkeeper` `pub use` | 10 | 24 |
+| Rules violated (run 13 output) | 6 rules, 14 edges, counting the 2 fuzz-harness edges §2.5 treats as by design | 2 rules, 6 edges: `fixtures-out-of-production` (4, fix 2) and `production-not-fuzzing` (2: the fuzz harness edges, by design) |
+
+`caller-not-in-history`, `one-keeper-id`, `keeper-not-codec` and `kwire-not-transport` now pass.
+`stream::log::net` no longer reaches `transport` through `kwire`.
