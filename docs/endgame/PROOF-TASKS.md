@@ -304,7 +304,7 @@ mutation-controls: walk-reascends: file law/src/scale.rs, find `if descending ||
   walk-past-width: find `if depth < HINT_HASH_BITS {` replace `<` with `<=`, expect the same diagnostic.
 
 ## SCALE-S7-choose-active Placement never returns a Draining keeper
-status: todo
+status: claimed: codex-logkeeper 2026-12-04T16:16:26+0100
 files: law/src/scale.rs (`placeable`); src/log/mod.rs (`KeeperSet::choose_scored`, `Candidate.state`);
   src/hints.rs (`keeper_set_ranked`, `keeper_set`); verification/verus/log_rules/{proof.rs, area.json};
   docs/endgame/SCALE-v1.md S7

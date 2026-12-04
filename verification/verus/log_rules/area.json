@@ -14,8 +14,30 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 138,
+  "min_verified_functions": 140,
   "controls": {
+    "choose-draining": {
+      "mutate": [
+        {
+          "file": "law/src/scale.rs",
+          "find": "    active && !excluded\n}",
+          "replace": "    !excluded\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/scale.rs",
+          "function": "placeable",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "law/src/scale.rs",
+          "function": "placeable",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 139
+    },
     "walk-reascends": {
       "mutate": [
         {
