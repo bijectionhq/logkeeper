@@ -1358,15 +1358,15 @@ pub(crate) async fn answer_segment(
     caller: &Caller,
     body: bytes::Bytes,
 ) -> Result<Reply, TransportError> {
-    use crate::stream::log::{keeper, wire};
+    use crate::stream::log::{proto, wire};
     let refused = |refusal| Reply::Segment {
-        body: wire::encode_reply(&keeper::SegReply::Refused(refusal)).into(),
+        body: wire::encode_reply(&proto::SegReply::Refused(refusal)).into(),
     };
     let Some(store) = segments else {
-        return Ok(refused(keeper::SegRefusal::NotFound));
+        return Ok(refused(proto::SegRefusal::NotFound));
     };
     let Some(request) = wire::decode_request(&body) else {
-        return Ok(refused(keeper::SegRefusal::Malformed));
+        return Ok(refused(proto::SegRefusal::Malformed));
     };
     let caller = caller.clone();
     match tokio::task::spawn_blocking(move || store.step(&caller, request)).await {
@@ -1621,7 +1621,7 @@ mod identity_tests {
 
     #[tokio::test]
     async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
-        use crate::stream::log::keeper::{SegReply, SegRequest};
+        use crate::stream::log::proto::{SegReply, SegRequest};
         use crate::stream::log::net::TransportPort;
         use crate::stream::log::port::KeeperPort;
         use logkeeper_contract::next::log::{
@@ -1817,7 +1817,7 @@ mod identity_tests {
 
     #[tokio::test]
     async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
-        use crate::stream::log::keeper::{SegRefusal, SegReply, SegRequest};
+        use crate::stream::log::proto::{SegRefusal, SegReply, SegRequest};
         use crate::stream::log::net::TransportPort;
         use crate::stream::log::port::KeeperPort;
         use logkeeper_contract::next::log::{
@@ -2002,7 +2002,7 @@ mod metrics_tests {
     use logkeeper_contract::next::log::{CellId, KeeperId, PoolId};
 
     use super::*;
-    use crate::stream::log::keeper::{Caller, SegReply, SegRequest};
+    use crate::stream::log::proto::{SegReply, SegRequest};
     use crate::stream::log::store::{StoreSettings, WallClock};
 
     /// A keeper whose persisted last witness time is more than

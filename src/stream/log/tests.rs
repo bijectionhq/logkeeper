@@ -17,7 +17,7 @@ use logkeeper_contract::next::log::{
 use logkeeper_contract::segment_keys::MemorySegmentKeys;
 use parking_lot::Mutex;
 
-use super::keeper::{Event, SegReply, SegRequest};
+use super::proto::{Event, SegReply, SegRequest};
 use super::memory::MemoryKeepers;
 use super::port::KeeperPort;
 use super::register::{MemoryRegisters, RegisterFaults};
@@ -1323,7 +1323,7 @@ async fn a_malicious_repairer_cannot_inject_records() {
     flipped.masking = true;
     assert_eq!(
         attacker.call(m[2], repair(flipped)).await,
-        Ok(SegReply::Refused(super::keeper::SegRefusal::Malformed))
+        Ok(SegReply::Refused(super::proto::SegRefusal::Malformed))
     );
     // Flipped consistently (bit and leading byte): the leaf, so the chain,
     // no longer meets the writer's seal.
@@ -1334,7 +1334,7 @@ async fn a_malicious_repairer_cannot_inject_records() {
     for forged in [super::sealed_fixture(false, b"evil"), relabelled] {
         assert_eq!(
             attacker.call(m[2], repair(forged)).await,
-            Ok(SegReply::Refused(super::keeper::SegRefusal::Forged))
+            Ok(SegReply::Refused(super::proto::SegRefusal::Forged))
         );
     }
     assert_eq!(
@@ -1748,7 +1748,7 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
             }
         )
         .await,
-        Ok(SegReply::Refused(super::keeper::SegRefusal::Fenced))
+        Ok(SegReply::Refused(super::proto::SegRefusal::Fenced))
     );
 }
 
@@ -1967,7 +1967,7 @@ async fn no_append_before_the_writers_own_cas() {
 /// segment decreases when it is dropped, by `drop_segment` or by expiry.
 #[tokio::test(start_paused = true)]
 async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
-    use super::keeper::SegState;
+    use super::proto::SegState;
     let scalars = |s: &SegState| [s.accepted, s.commit, s.last_masking, s.base];
     let no_decrease = |before: &SegState, after: &SegState| {
         assert!(after.fenced);
@@ -3498,7 +3498,7 @@ impl KeeperPort for ExpiringPort {
     ) -> logkeeper_contract::BoxFuture<'_, Result<SegReply, super::port::PortError>> {
         if matches!(request, SegRequest::Append { .. }) && self.expire.lock().contains(&keeper) {
             return Box::pin(async {
-                Ok(SegReply::Refused(super::keeper::SegRefusal::Expired))
+                Ok(SegReply::Refused(super::proto::SegRefusal::Expired))
             });
         }
         self.inner.call(keeper, request)

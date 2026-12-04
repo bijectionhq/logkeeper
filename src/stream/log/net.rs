@@ -7,7 +7,7 @@ use std::sync::Arc;
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::next::log::{KeeperId, KeyDigest, NodeId};
 
-use super::keeper::{SegReply, SegRequest};
+use super::proto::{SegReply, SegRequest};
 use super::port::{KeeperPort, PortError};
 use super::wire;
 use crate::stream::kwire::{Reply, Request, Transport, TransportError};

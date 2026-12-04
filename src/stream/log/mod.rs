@@ -28,6 +28,7 @@ pub mod net;
 #[cfg(feature = "stream")]
 pub mod node;
 pub mod port;
+pub mod proto;
 pub mod recovery;
 pub mod register;
 pub mod rules;
@@ -71,7 +72,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use keeper::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
+use proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 use port::{KeeperPort, PortError};
 use register::{Condition, RegisterError, RegisterStore, head_key};
 

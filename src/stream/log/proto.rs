@@ -1,0 +1,210 @@
+//! The segment-wire vocabulary (`IDEAL.md` §0): the requests a writer sends a
+//! keeper, the replies and refusals it gets back, a keeper's view of one
+//! segment, and the durable events a keeper persists. The keeper state machine
+//! ([`super::keeper`]) decides them; the codec ([`super::wire`]) encodes them;
+//! ports and adapters carry them. This module depends on the contract only.
+
+use logkeeper_contract::next::log::{
+    BatchSeal, CellId, Digest32, KeeperId, Lsn, Record, SegmentGenesis, SegmentId, SignKind,
+    SignedFenced, SignedWitness, verify_signature,
+};
+
+/// Most records one message may carry.
+pub const MAX_RECORDS: u32 = 65_536;
+
+/// Whether `seal` is the segment writer's batch signature (`SignKind::Batch`)
+/// for `segment`.
+pub fn seal_verifies(genesis: &SegmentGenesis, segment: SegmentId, seal: &BatchSeal) -> bool {
+    let payload = BatchSeal::payload(segment, seal.last, &seal.chain, seal.commit);
+    verify_signature(
+        &genesis.segment_key,
+        SignKind::Batch,
+        &payload,
+        &seal.signature.0,
+    )
+}
+
+/// One request on the segment wire.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SegRequest {
+    Genesis {
+        genesis: SegmentGenesis,
+    },
+    Append {
+        segment: SegmentId,
+        at: Lsn,
+        records: Vec<Record>,
+        /// The writer's `SignKind::Batch` signature of the batch.
+        seal: BatchSeal,
+    },
+    /// The writer's commit index alone, signed at its last position; also
+    /// proves the writer is alive.
+    Beacon {
+        segment: SegmentId,
+        seal: BatchSeal,
+    },
+    Fence {
+        segment: SegmentId,
+    },
+    Repair {
+        segment: SegmentId,
+        at: Lsn,
+        records: Vec<Record>,
+        /// The writer's seals of the batches the records belong to.
+        seals: Vec<BatchSeal>,
+    },
+    Query {
+        segment: SegmentId,
+    },
+    Read {
+        segment: SegmentId,
+        from: Lsn,
+        max: u32,
+    },
+    /// The segment's genesis, for walking predecessors.
+    Describe {
+        segment: SegmentId,
+    },
+    /// Keepers may release ciphertext bytes at or below `through` (local hygiene).
+    Trim {
+        segment: SegmentId,
+        through: Lsn,
+    },
+    /// Drops a fenced segment's bytes to a tombstone (hygiene after `K_S` deletion).
+    Drop {
+        segment: SegmentId,
+    },
+    /// This keeper's signed wall clock for `cell` and the caller's `nonce`.
+    /// Touches no segment.
+    Witness {
+        cell: CellId,
+        nonce: [u8; 32],
+    },
+}
+
+impl SegRequest {
+    /// The segment a request names (its genesis's id for `Genesis`); `None`
+    /// for `Witness`, which names none.
+    pub fn segment(&self) -> Option<SegmentId> {
+        Some(match self {
+            SegRequest::Witness { .. } => return None,
+            SegRequest::Genesis { genesis } => genesis.id(),
+            SegRequest::Append { segment, .. }
+            | SegRequest::Beacon { segment, .. }
+            | SegRequest::Fence { segment }
+            | SegRequest::Repair { segment, .. }
+            | SegRequest::Query { segment }
+            | SegRequest::Read { segment, .. }
+            | SegRequest::Describe { segment }
+            | SegRequest::Trim { segment, .. }
+            | SegRequest::Drop { segment } => *segment,
+        })
+    }
+}
+
+/// A keeper's view of one segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegState {
+    pub fenced: bool,
+    pub accepted: Lsn,
+    pub commit: Lsn,
+    pub last_masking: Lsn,
+    /// Lowest retained position (`genesis.base` initially; advances on `Trim`).
+    pub base: Lsn,
+    /// The writer's seal of the batch ending at `accepted` (`None` while empty).
+    pub tip: Option<BatchSeal>,
+    /// The writer-signed seal with the highest commit index seen here.
+    pub signed: Option<BatchSeal>,
+    /// On a `Fenced` reply: this keeper's signed fence reply (`SignKind::Fenced`)
+    /// over `accepted` and the chain digest there.
+    pub fence: Option<SignedFenced>,
+}
+
+impl SegState {
+    /// The signed fence reply of `keeper`, if this state carries one for its own `accepted`.
+    pub fn signed_fenced(&self, keeper: KeeperId) -> Option<SignedFenced> {
+        self.fence
+            .clone()
+            .filter(|f| f.keeper == keeper && f.accepted == self.accepted)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SegReply {
+    Created,
+    Accepted {
+        accepted: Lsn,
+        /// This keeper's wall clock when it acknowledged, µs since Unix epoch.
+        /// Witness only: it decides nothing.
+        witnessed_us: i64,
+    },
+    /// The fence took (or had taken) effect here.
+    Fenced(SegState),
+    State(SegState),
+    Records {
+        state: SegState,
+        /// The chain digest just below the first record.
+        chain: Digest32,
+        records: Vec<(Lsn, Record)>,
+        /// The writer's seals of batches ending within the page.
+        seals: Vec<BatchSeal>,
+    },
+    Described {
+        genesis: SegmentGenesis,
+    },
+    /// This keeper's signed clock reading (`SignKind::Witness`).
+    Witnessed(SignedWitness),
+    Refused(SegRefusal),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegRefusal {
+    Fenced,
+    NotWriter,
+    NotSilent { remaining_ms: u64 },
+    NotInScope,
+    NotMember,
+    Malformed,
+    FormatUnsupported,
+    Gap { accepted: Lsn },
+    Conflict { at: Lsn },
+    NotFenced,
+    Full,
+    NotFound,
+    /// The requested read position is below the lowest retained position `base`.
+    Trimmed { base: Lsn },
+    Forged,
+    Expired,
+    /// The keeper's clock jumped more than [`MAX_WITNESS_STEP`](logkeeper_contract::next::log::MAX_WITNESS_STEP) past its last
+    /// signed witness time: it signs no witness.
+    Unavailable,
+}
+
+/// A durable change. The shell persists it before replying.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Created {
+        genesis: SegmentGenesis,
+    },
+    Accepted {
+        segment: SegmentId,
+        at: Lsn,
+        records: Vec<Record>,
+        /// The verified writer seals of batches ending within the records.
+        seals: Vec<BatchSeal>,
+        /// This keeper's wall clock when it stored them (witness only).
+        witnessed_us: i64,
+    },
+    Fenced {
+        segment: SegmentId,
+    },
+    Trimmed {
+        segment: SegmentId,
+        through: Lsn,
+    },
+    Dropped {
+        segment: SegmentId,
+    },
+}

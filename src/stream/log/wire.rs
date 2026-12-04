@@ -10,10 +10,8 @@ use logkeeper_contract::next::log::{
     SegmentGenesis, SegmentId, SignedFenced, SignedWitness,
 };
 
-use super::keeper::{Event, SegRefusal, SegReply, SegRequest, SegState};
-
-/// Most records one message may carry.
-pub const MAX_RECORDS: u32 = 65_536;
+pub use super::proto::MAX_RECORDS;
+use super::proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
 
 /// The first byte of every segment wire body and WAL event. Matched exactly:
 /// every other value is refused. Versions `0xF2..=0xFF` were used in turn up

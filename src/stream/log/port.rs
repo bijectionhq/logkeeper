@@ -5,7 +5,7 @@
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::next::log::{KeeperId, KeyDigest, NodeId};
 
-use super::keeper::{SegReply, SegRequest};
+use super::proto::{SegReply, SegRequest};
 
 /// A failed delivery. It may have taken effect.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -31,7 +31,8 @@ use logkeeper_contract::next::log::{CellId, KeeperId};
 use parking_lot::Mutex;
 
 use super::identity::{IdentitySigner, IdentityVerifier};
-use super::keeper::{Caller, SegRefusal, SegReply, SegRequest, Segments};
+use super::keeper::{Caller, Segments};
+use super::proto::{SegRefusal, SegReply, SegRequest};
 use super::wire;
 use crate::stream::durability;
 

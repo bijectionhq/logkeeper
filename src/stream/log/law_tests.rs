@@ -12,9 +12,8 @@ use logkeeper_contract::next::log::{
     Predecessor, Record, SegmentGenesis, SegmentRef, Signer, chain_base, root_digest,
 };
 
-use super::keeper::{
-    Caller, Event, SegRefusal, SegReply, SegRequest, SegState, Segments, TestWriter,
-};
+use super::keeper::{Caller, Segments, TestWriter};
+use super::proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
 
 struct Gen(u64);
 

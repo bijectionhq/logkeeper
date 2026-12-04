@@ -17,7 +17,8 @@ use logkeeper_contract::next::log::{
     SegmentGenesis, SegmentId, Signer, chain_base, chain_step,
 };
 
-use super::keeper::{Caller, SegRequest, SegState, Segments};
+use super::keeper::{Caller, Segments};
+use super::proto::{SegRequest, SegState};
 use super::wire;
 
 const QUIET_MS: u64 = 10;
@@ -97,7 +98,7 @@ fn history() -> Vec<Vec<Record>> {
 
 /// A keeper holding segment 1 (records 1 and 2) and an empty segment 2,
 /// with the events that built it.
-fn keeper() -> (Segments, Vec<super::keeper::Event>, [SegmentId; 2]) {
+fn keeper() -> (Segments, Vec<super::proto::Event>, [SegmentId; 2]) {
     let mut keeper = Segments::new(KeeperId(1), "a", QUIET_MS, 8);
     let (one, two) = (genesis(1), genesis(2));
     let ids = [one.id(), two.id()];

@@ -13,7 +13,8 @@ use logkeeper_contract::next::log::{
 };
 use parking_lot::Mutex;
 
-use super::keeper::{Caller, Event, SegReply, SegRequest, SegState, Segments};
+use super::keeper::{Caller, Segments};
+use super::proto::{Event, SegReply, SegRequest, SegState};
 use super::port::{KeeperPort, PortError};
 
 struct Keeper {

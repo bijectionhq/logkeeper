@@ -50,7 +50,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use logkeeper::stream::log::keeper::Event;
+use logkeeper::stream::log::proto::Event;
 use logkeeper::stream::log::memory::MemoryKeepers;
 use logkeeper::stream::log::register::{
     Condition, MemoryRegisters, RegisterError, RegisterStore, Tag,
