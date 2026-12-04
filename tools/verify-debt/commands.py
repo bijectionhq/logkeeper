@@ -63,7 +63,7 @@ CARGO = r"cargo\s+(?:check|clippy|test|build|doc|fuzz|metadata|deny)\b"
 RUNNER = r"(?:python3?(?=\s)|sh(?=\s)|bash(?=\s)|lake(?=\s)|lean(?=\s)|tlc(?=\s)|java(?=\s)|verus(?=\s)|just(?=\s)|crate-graph(?=\s)|dev/[\w./-]+\.sh)"
 PREFIX = re.compile(rf"(?<![\w./-])(?:(?:RUST_MIN_STACK|RUST_BACKTRACE|RUST_LOG|BIJECTION_LOCAL_EXECUTION)=[^\s]+\s+)*(?:{CARGO}|{RUNNER}|cd\s+)")
 # Bare commands end at prose punctuation. Quoted code still goes through shlex and validation.
-BARE_END = re.compile(r"\s*&&\s*|;|[(),](?=\s|$)|\.(?=\s|$)|\s+and\s+(?=(?:cargo|python3|lake)\s)")
+BARE_END = re.compile(r"\s*&&\s*|;|[()]|,(?=\s|$)|\.(?=\s|$)|\s+and\s+(?=(?:cargo|python3|lake)\s)")
 INLINE = re.compile(r"`([^`]+)`")
 OPS = re.compile(r"\b(check|clippy|test)\b", re.IGNORECASE)
 NO_DEBT = re.compile(
@@ -181,6 +181,12 @@ def command(text: str, cwd: str) -> Command | None:
     return Command(tuple(argv), cwd, tuple(env))
 
 
+def code_command(text: str, cwd: str) -> Command | None:
+    if re.fullmatch(r"(?:verification|tools|dev)/[\w./-]+\.py\s+--[^\s]+(?:\s+[^\s]+)*", text):
+        text = f"python3 {text}"
+    return command(text, cwd)
+
+
 def split_clauses(text: str) -> list[str]:
     """Split semicolons and command chains outside quoted code or argument strings."""
     pattern = r"`[^`]*`|(?<!\w)'[^']*'|\"[^\"]*\"|&&|;"
@@ -208,7 +214,7 @@ def explicit(text: str, cwd: str) -> tuple[list[Command], str]:
                     nested, leftover = explicit(candidate, cwd)
                     commands.extend(nested)
                     clause_remainder.append(leftover)
-                elif item := command(candidate, cwd):
+                elif item := code_command(candidate, cwd):
                     commands.append(item)
                 else:
                     clause_remainder.append(f"`{chunk}`")
@@ -218,6 +224,8 @@ def explicit(text: str, cwd: str) -> tuple[list[Command], str]:
                 clause_remainder.append(chunk[position:match.start()])
                 end = BARE_END.search(chunk, match.end())
                 stop = end.start() if end else len(chunk)
+                if match[0] == "dev/lint-vocabulary.sh":
+                    stop = match.end()
                 raw = chunk[match.start():stop].strip().rstrip(".,)")
                 position = max(stop, match.end())
                 if raw.startswith("cd ") and safe_directory(raw[3:]):
@@ -247,6 +255,7 @@ def cargo_shorthand(text: str, cwd: str) -> tuple[list[Command], str]:
     commands = []
     packages = []
     # Semicolons inside parentheses belong to their feature/target annotation.
+    remaining = []
     for clause in re.split(r";\s*(?![^()]*\))", clean):
         operation_text = re.sub(r"\b(?:for|including) (?:check and clippy|check, clippy and test)\b", "", clause)
         operations = list(dict.fromkeys(match.lower() for match in OPS.findall(operation_text)))
@@ -254,7 +263,8 @@ def cargo_shorthand(text: str, cwd: str) -> tuple[list[Command], str]:
         if names:
             packages = names
         if not operations or not packages:
-            return [], text
+            remaining.append(clause)
+            continue
         for operation in operations:
             args = ["cargo", operation]
             for package in packages:
@@ -270,7 +280,7 @@ def cargo_shorthand(text: str, cwd: str) -> tuple[list[Command], str]:
                 variants = [("--features", "tls"), ("--no-default-features",)]
             for flags in variants:
                 commands.append(cargo_step([*args, *flags], cwd))
-    return commands, ""
+    return commands, "; ".join(remaining)
 
 
 def cargo_step(args: list[str], cwd: str) -> Command:
@@ -328,7 +338,7 @@ def normalize(text: str, cwd: str = ".") -> tuple[list[Command], str]:
     if re.match(r"^`[^`]+` ran on the change\b", text):
         return [], ""
     status_text = re.sub(r"(?:;\s*)?\bbuilt:\s*no\s*$", "", text, flags=re.IGNORECASE)
-    if NO_DEBT.match(status_text) and not re.search(r"`(?:cargo|python3|just|sh|lake)\b", status_text):
+    if NO_DEBT.match(status_text) and not re.search(r"`(?:cargo\s+\w+|(?:python3|just|sh|lake)\s+)", status_text):
         return [], ""
     if re.search(r"\bcargo (?:check|clippy|test)\s+-", status_text):
         commands, remaining = package_list(status_text, cwd)
