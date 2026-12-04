@@ -12,7 +12,9 @@ Reproduce: `tools/crate-graph/run.sh -r 6967d1ff1c5` writes every output below i
 File names in brackets, such as [13], refer to those outputs.
 
 **Status (2026-12-04):** fixes 1, 3 and 4 of §7 are done, in `f5ad3d8e`, `0ef7d29d` and `d7c84aeb`. §9 records
-the metrics after them. Sections 0–8 describe the tree at `6967d1ff1c5` and are not rewritten.
+the metrics after them. Sections 0–8 describe the tree at `6967d1ff1c5` and are not rewritten. §10 sets the
+endgame: 9 production crates and a dev-only test kit, rules R1–R8 checked by `run.sh --enforce endgame`, and
+the 5 waves that get there.
 
 ---
 
@@ -421,3 +423,267 @@ public path: every moved item is re-exported where it was.
 
 `caller-not-in-history`, `one-keeper-id`, `keeper-not-codec` and `kwire-not-transport` now pass.
 `stream::log::net` no longer reaches `transport` through `kwire`.
+
+---
+
+## 10. Target (endgame)
+
+This is where the crate graph is going, written as a measured target. `tools/crate-graph/rules/endgame.json`
+holds the target crates, the waves, the module → crate map and the rules below. `metrics/endgame.py` scores
+them, and `run.sh` prints the scorecard at the end of every run ([18]). See §10.7 for how a wave gates on it.
+
+### 10.1 Principle
+
+Split a crate only where the split buys one of three things:
+
+- **a distinct consumer**: RTDB, an auditor and the deploy each link only what they use;
+- **a trust property**: what the keepers never link (keys, the client), and what the safety proofs cover;
+- **stability**: vocabulary that changes rarely, kept apart from code that changes often.
+
+A split that buys none of these is not made. Nine production crates and one dev-only test kit meet that bar.
+
+### 10.2 Target crates
+
+| Crate | One job | Depends on |
+|---|---|---|
+| `logkeeper-law` | Pure safety rules (genesis_step, installs, cas outcome, committed_verdict, certificate_admits, drop_covers, roll_due, masking_bound, witness median, fence quorum) | nothing: no async, no I/O; Verus proves the shipped crate |
+| `logkeeper-contract` | Vocabulary: head, segment, checkpoint, basis {Empty, Checkpoint, Fork, Reroot, Lost}, sign(SignKind), identity {Caller, Scope, KeeperId}, keys (sealed format, K_S paths), api (LogApi), error | law; no tokio, no I/O |
+| `logkeeper-proto` | Wire: SegRequest/SegReply/SegRefusal/SegState/Event, kwire frame and codec, versioning | contract; fuzzed, no tokio |
+| `logkeeper-net` | TLS, certificate (NodeIdentity), connections, Transport trait | proto |
+| `keyhome` | K_S, pool KEK, lineage, custody, KMS/bucket adapters behind features | contract |
+| `logkeeper-history` | Offline verifier of history, feed and checkpoint proofs | contract, law only |
+| `logkeeper-keeper` | Server core: segments state machine, store + WAL, durability, recovery, admission, witness signing | law, contract, proto |
+| `logkeeper` | Client: Log (writer, reader, feed, checkpoint), head register, hints and placement | law, contract, proto, net |
+| `logkeeper-server` | Binary: config, env, metrics, wiring | keeper, net |
+| `logkeeper-testkit` | MemoryLog reference, MemoryKeepers, MemorySegmentKeys, TestIdentities, conformance, chaos and fuzz harnesses | all; dev-dependency ONLY |
+
+Consumers:
+
+- RTDB imports only `logkeeper`, `logkeeper-contract` and `keyhome`, plus `logkeeper-testkit` as a
+  dev-dependency.
+- Auditors use `logkeeper-history`.
+- The deploy runs `logkeeper-server`.
+
+### 10.3 Diagram
+
+```mermaid
+flowchart TB
+    subgraph USERS["Consumers"]
+        direction LR
+        RTDB["<b>RTDB</b><br/>db · multi · adapter<br/><i>imports: logkeeper, contract, keyhome</i>"]
+        RTDBT["<b>RTDB tests / e2e</b>"]
+        AUD["<b>Auditor / stateless reader</b><br/>verifies feeds & checkpoints"]
+        OPS["<b>Deploy</b><br/>keeper fleet, one per zone"]
+    end
+    subgraph TCB["Trusted core: no deps · no async · no I/O · Verus proves the shipped crate"]
+        LAW["<b>logkeeper-law</b><br/>genesis_step · installs · cas_outcome<br/>committed_verdict · certificate_admits<br/>drop_covers · roll_due · masking_bound<br/>witness_median · fence quorum"]
+    end
+    subgraph VOCAB["Vocabulary: changes rarely, no tokio, no I/O"]
+        CONTRACT["<b>logkeeper-contract</b><br/>head · segment · checkpoint<br/>basis {Empty, Checkpoint, Fork, Reroot, Lost}<br/>sign(SignKind) · identity {Caller, Scope, KeeperId}<br/>keys (sealed format, K_S paths) · api (LogApi) · error"]
+    end
+    subgraph PLUMB["Shared plumbing"]
+        PROTO["<b>logkeeper-proto</b><br/>SegRequest · SegReply · SegRefusal<br/>SegState · Event · kwire frame/codec<br/>versioning · <i>fuzzed, no tokio</i>"]
+        NET["<b>logkeeper-net</b><br/>TLS · certificate (NodeIdentity)<br/>connections · Transport trait"]
+    end
+    subgraph CLIENT["Client side: holds keys, sees plaintext"]
+        LOG["<b>logkeeper</b> (client)<br/>Log: writer · reader · feed · checkpoint<br/>register (head CAS) · hints/placement<br/>witness · roll/reseal"]
+        KEYHOME["<b>keyhome</b><br/>K_S · pool KEK · lineage · custody<br/>adapters: aws-kms · files · object-store"]
+    end
+    subgraph SERVER["Server side: ciphertext only, holds no keys"]
+        KEEPER["<b>logkeeper-keeper</b><br/>segments state machine (decide)<br/>store + WAL · durability · recovery<br/>admission · witness signing"]
+        BIN["<b>logkeeper-server</b> (bin)<br/>config · env · metrics · wiring"]
+    end
+    subgraph VERIFY["Minimal verifier: closure = {contract, law}"]
+        HIST["<b>logkeeper-history</b><br/>history / feed / checkpoint proofs"]
+    end
+    subgraph DEV["Dev-only: never in a production closure"]
+        TESTKIT["<b>logkeeper-testkit</b><br/>MemoryLog (reference) · MemoryKeepers<br/>MemorySegmentKeys · TestIdentities<br/>conformance suite · chaos · fuzz"]
+    end
+    subgraph EXT["Outside the process"]
+        S3H[("Object storage<br/>head registers (CAS)")]
+        S3K[("Key bucket<br/>keys/&lt;domain&gt;/seg/&lt;S&gt;")]
+        KMS[("KMS<br/>wraps pool KEK")]
+        NVME[("Keeper NVMe<br/>ciphertext WAL")]
+    end
+    CONTRACT --> LAW
+    PROTO --> CONTRACT
+    NET --> PROTO
+    KEYHOME --> CONTRACT
+    HIST --> CONTRACT
+    HIST --> LAW
+    LOG --> NET
+    LOG --> PROTO
+    LOG --> CONTRACT
+    LOG --> LAW
+    KEEPER --> PROTO
+    KEEPER --> CONTRACT
+    KEEPER --> LAW
+    BIN --> KEEPER
+    BIN --> NET
+    RTDB --> LOG
+    RTDB --> CONTRACT
+    RTDB --> KEYHOME
+    AUD --> HIST
+    OPS --> BIN
+    TESTKIT -.-> LOG
+    TESTKIT -.-> KEEPER
+    TESTKIT -.-> KEYHOME
+    TESTKIT -.-> CONTRACT
+    RTDBT -.->|dev-dependency| TESTKIT
+    LOG ==>|"kwire over TLS"| BIN
+    LOG ==>|"CAS heads"| S3H
+    KEYHOME ==>|"create-only K_S"| S3K
+    KEYHOME ==>|"wrap / unwrap KEK"| KMS
+    KEEPER ==>|"append · fsync"| NVME
+    KEEPER --x|"✗ R1 keepers hold no keys"| KEYHOME
+    KEEPER --x|"✗ R2 server never links client"| LOG
+    LOG --x|"✗ R2 client never links server"| KEEPER
+    LAW --x|"✗ R3 law has no deps"| CONTRACT
+    HIST --x|"✗ R4 verifier stays minimal"| PROTO
+    BIN --x|"✗ R5 no test code ships"| TESTKIT
+    classDef core fill:#1f3b2c,stroke:#3fb950,color:#e6ffe6,stroke-width:2px
+    classDef vocab fill:#1d2f4a,stroke:#58a6ff,color:#e6f0ff
+    classDef plumb fill:#2a2a3d,stroke:#a371f7,color:#f0e6ff
+    classDef client fill:#3d2a1a,stroke:#f0883e,color:#fff0e0
+    classDef server fill:#3d1a1f,stroke:#f85149,color:#ffe6e6
+    classDef verify fill:#1a3d3b,stroke:#39c5bb,color:#e0fffb
+    classDef dev fill:#2d2d2d,stroke:#8b949e,color:#c9d1d9,stroke-dasharray:5 5
+    classDef ext fill:#111,stroke:#666,color:#bbb
+    classDef user fill:#24292f,stroke:#d29922,color:#fff8e0
+    class LAW core
+    class CONTRACT vocab
+    class PROTO,NET plumb
+    class LOG,KEYHOME client
+    class KEEPER,BIN server
+    class HIST verify
+    class TESTKIT dev
+    class S3H,S3K,KMS,NVME ext
+    class RTDB,RTDBT,AUD,OPS user
+```
+
+### 10.4 Rules
+
+A closure follows normal and build dependencies between workspace members, optional ones included. Each
+rule ends **pass**, **fail** or **pending**, with its evidence. A rule is pending while a crate it needs is
+not a workspace member, or while the wave that turns it on is not done. A pending rule is still measured,
+but it never gates. The IDs are those of `rules/endgame.json`.
+
+| # | Rule | Checked as | Turns on |
+|---|---|---|---|
+| R1 | **Keepers hold no keys.** | `R1`: the closures of `logkeeper-keeper` and `logkeeper-server` hold neither `keyhome` nor `logkeeper` | when keeper and server exist (wave 4) |
+| R2 | **Client and server never link each other.** | `R2a`: the closure of `logkeeper` holds neither keeper nor server. `R2b`: the closures of keeper and server do not hold `logkeeper` | when keeper exists (wave 4) |
+| R3 | **`law` has no dependencies**, internal or external, beyond `core` and `std`; no tokio | `R3`: no normal or build dependency at all; no tokio of any kind; no `async`, `tokio` or `std::{fs,net,io,thread,process}` in its non-test source | when law exists (wave 2) |
+| R4 | **`history`'s closure is exactly {contract, law}** | `R4` | when law exists (wave 2) |
+| R5 | **No production closure contains `testkit`**: it is a dev-dependency everywhere | `R5`: no member depends on it except as a dev-dependency. `R5b` (reported, never gates): the `fixtures-out-of-production` module rule has no violating edge | when testkit exists (wave 1) |
+| R6 | **One owner per concept.** Identity types are defined only in contract, wire types only in proto, certificate types only in net | `R6a`: `Caller`, `Scope`, `KeeperId`, `IdentityId`, `NodeId` and `KeyDigest` are defined in contract and nowhere else, and the module rules `one-keeper-id` and `caller-not-in-history` hold. `R6b`: `SegRequest`, `SegReply`, `SegRefusal`, `SegState` and `Event` likewise in proto. `R6c`: `NodeIdentity`, `Named` and `CallerError` likewise in net | `R6a` now; `R6b` and `R6c` when proto and net exist (wave 3) |
+| R7 | **Narrow surfaces.** Each crate has a deliberate root facade, and no `stream::` or `next::` namespace remains | `R7a`: no library module path holds a `stream` or `next` segment. `R7b`: every `pub` item that something outside its crate names is exported at the crate root | wave 5 |
+| R8 | **Shape.** Depth ≤ 4, zero module cycles, and no `pub` item that nothing outside its crate names | `R8a`: the longest dependency chain has at most 4 edges. `R8b`: no module cycle over production use edges. `R8c` (a measured count with a target of 0, reported, never gates): `pub` items nothing outside their crate names, over the production crates | `R8a` now; `R8b` and `R8c` at wave 5 |
+
+### 10.5 Module → crate migration map
+
+| From (today) | To |
+|---|---|
+| `contract/src/rules.rs`, `src/stream/log/rules.rs` | `logkeeper-law` |
+| `contract/src/next/log/mod.rs` | `logkeeper-contract`, split into head, segment, checkpoint, basis, sign, identity, keys and api |
+| `contract/src/next/log/reference.rs`, `contract/src/conformance/`, `test_support`, `MemorySegmentKeys`, `TestIdentities`, `src/stream/log/{memory,fuzzing}` | `logkeeper-testkit` |
+| `src/stream/log/{proto,wire}`, `src/stream/kwire` | `logkeeper-proto` |
+| `src/stream/{transport,certificate}`, `src/stream/log/net` | `logkeeper-net` |
+| `src/stream/log/{keeper,store,recovery,admission}`, `src/stream/durability` | `logkeeper-keeper` |
+| `src/stream/log/{mod (Log),register,hints,node}` | `logkeeper` |
+| `src/main.rs`, `src/stream/metrics`, deploy config | `logkeeper-server` |
+
+`rules/endgame.json` holds this map as module paths (`map`, longest prefix wins) and items (`items`). A
+module no entry names stays in its own crate when that crate is a target crate: `keyhome`, `history`, and in
+`logkeeper` the `port` client seam. One entry is not in the list above: `src/stream/log/identity.rs`, a 5-line
+shim of the contract's identity, maps to the contract, which means: delete it. The scorecard lists every
+production module with its lines, where it is and where it goes; progress is the share of those lines already
+in their target crate.
+
+### 10.6 Waves
+
+| Wave | Content | Turns on | Status | Commit |
+|---|---|---|---|---|
+| 1 | `logkeeper-testkit` | R5, R5b | in progress | |
+| 2 | `logkeeper-law`: one copy of the rules; Verus moves to the real crate | R3, R4 | todo | |
+| 3 | `logkeeper-proto` + `logkeeper-net` | R6b, R6c | todo | |
+| 4 | keeper + server split | R1, R2 | todo | |
+| 5 | surfaces: `pub(crate)`, facades, drop `stream::` and `next::` | R7, R8b, R8c | todo | |
+
+### 10.7 How a wave gates
+
+1. Land the wave's crates and moves. A new crate turns on the rules that require it.
+2. Set the wave's `status` to `"done"` in `tools/crate-graph/rules/endgame.json`. That turns on the rules
+   gated on the wave.
+3. Run `tools/crate-graph/run.sh --enforce endgame`. It exits 1 when an enforced rule that is not pending
+   fails, and names the rules on its last line. Push only on exit 0.
+   `run.sh --enforce endgame --wave <n>` scores as if waves 1..n were done, which shows what is left before
+   marking a wave done.
+4. Fill in the wave's row in §10.6, the RTDB rows in §10.9, and the scorecard in §10.8.
+
+### 10.8 Status
+
+Measured with `tools/crate-graph/run.sh --enforce endgame -r ec241d43` (exit 0): 4 of 10 target crates exist,
+2 rules pass (R6a, R8a), none fails, 13 are pending. 51.5% of the mapped production lines (10,369 of 20,129;
+test modules left out) already sit in their target crate.
+
+| Target crate | Exists | Lines in place | Lines to move in |
+|---|---|---:|---:|
+| `logkeeper-law` | no | 0 | 1,215 |
+| `logkeeper-contract` | yes | 3,609 | 5 (the `identity` shim) |
+| `logkeeper-proto` | no | 0 | 1,290 |
+| `logkeeper-net` | no | 0 | 1,474 |
+| `keyhome` | yes | 1,886 | 0 |
+| `logkeeper-history` | yes | 903 | 0 |
+| `logkeeper-keeper` | no | 0 | 1,842 |
+| `logkeeper` | yes | 3,971 | 0 |
+| `logkeeper-server` | no | 0 | 192 (`main.rs`, `metrics`) |
+| `logkeeper-testkit` | no | 0 | 3,742 |
+
+The rules part of the scorecard [18]:
+
+```text
+== RULES (status: pass | fail | pending; 'report' = measured, never gates)
+R1   pending          keepers hold no keys  -- waits for logkeeper-keeper, logkeeper-server
+                     now: pass, no crate of logkeeper-keeper, logkeeper-server yet
+R2a  pending          the client never links the keeper  -- waits for logkeeper-keeper
+                     now: pass, closures: logkeeper = {keyhome, logkeeper-contract}
+R2b  pending          keeper and server never link the client  -- waits for logkeeper-keeper
+                     now: pass, no crate of logkeeper-keeper, logkeeper-server yet
+R3   pending          law has no dependencies, no async, no I/O  -- waits for logkeeper-law
+                     now: fail, logkeeper-law is not a member
+R4   pending          the verifier's closure is exactly {contract, law}  -- waits for logkeeper-law
+                     now: fail, logkeeper-history closure = {logkeeper-contract}, want {logkeeper-contract, logkeeper-law}
+R5   pending          testkit is dev-only everywhere  -- waits for logkeeper-testkit
+                     now: pass, dev-dependency of: nobody
+R5b  pending (report) no fixture is named by a production module  -- waits for logkeeper-testkit
+                     now: fail, fixtures-out-of-production: 4 violating edges
+R6a  pass             identity types are defined only in the contract
+                     6 items, all defined in logkeeper-contract only; one-keeper-id: 0 violating edges; caller-not-in-history: 0 violating edges
+R6b  pending          wire types are defined only in proto  -- waits for logkeeper-proto
+                     now: fail, defined outside logkeeper-proto: SegRequest in logkeeper::stream::log::proto, SegReply in logkeeper::stream::log::proto, SegRefusal in logkeeper::stream::log::proto, SegState in logkeeper::stream::log::proto, Event in logkeeper::stream::log::proto; not defined in logkeeper-proto: SegRequest, SegReply, SegRefusal, SegState, Event
+R6c  pending          certificate types are defined only in net  -- waits for logkeeper-net
+                     now: fail, defined outside logkeeper-net: NodeIdentity in logkeeper::stream::certificate, Named in logkeeper::stream::certificate, CallerError in logkeeper::stream::certificate; not defined in logkeeper-net: NodeIdentity, Named, CallerError
+R7a  pending          no stream:: or next:: namespace  -- waits for wave 5
+                     now: fail, 32 modules under logkeeper::stream, logkeeper_contract::next
+R7b  pending          each crate's root is its facade  -- waits for wave 5
+                     now: fail, items named outside but not at the root: keyhome 0, logkeeper 18, logkeeper_contract 77, logkeeper_history 0
+R8a  pass             crate depth at most 4
+                     depth 2, max 4
+R8b  pending          zero module cycles  -- waits for wave 5
+                     now: fail, 3 cycles: keyhome::home -> keyhome::keyring -> keyhome::lineage; logkeeper_contract::next -> logkeeper_contract::next::log -> logkeeper_contract::next::log::identity -> logkeeper_contract::segment_keys; logkeeper::stream::kwire::codec -> logkeeper::stream::kwire::frame
+R8c  pending (report) no pub item unnamed outside its crate  -- waits for wave 5
+                     now: fail, 193 unnamed pub items (target 0): keyhome 18, logkeeper 120, logkeeper-contract 45, logkeeper-history 10
+```
+
+### 10.9 RTDB migration
+
+Old import path → new path, filled in by each wave as it lands. A moved item keeps its old path as a
+re-export until RTDB has moved, and the "Old path removed" column records when it goes.
+
+| Wave | Old import path | New import path | Old path removed |
+|---|---|---|---|
+| 1 | | | |
+| 2 | | | |
+| 3 | | | |
+| 4 | | | |
+| 5 | | | |

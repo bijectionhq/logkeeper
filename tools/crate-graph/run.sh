@@ -2,23 +2,37 @@
 # Run every crate-graph and module-graph analysis on a Logkeeper revision. Compiles nothing: the only
 # cargo call is `cargo metadata --no-deps --offline`.
 #
-# usage: tools/crate-graph/run.sh [-C <repo>] [-r <rev>] [<out-dir>]
+# usage: tools/crate-graph/run.sh [-C <repo>] [-r <rev>] [--enforce endgame] [--wave <n>] [<out-dir>]
 #   -C <repo>   the git checkout to read (default: the checkout holding this script)
 #   -r <rev>    the revision to analyse (default: HEAD); its tree is exported with `git archive`, so the
 #               working tree's uncommitted changes are never measured
+#   --enforce endgame   exit 1 when an enforced endgame rule that is not pending fails (rules/endgame.json)
+#   --wave <n>  score the endgame as if waves 1..n were done (to try a wave before marking it done)
 #   <out-dir>   where outputs go (default: <repo>/target/crate-graph)
 #
 # The analysis scripts are always the ones beside this file, whatever revision is analysed.
+# The run ends by printing the endgame scorecard (18-endgame.txt).
 set -euo pipefail
 
 TOOLS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$TOOLS/../..
 REV=HEAD
+ENFORCE=""
+WAVE=""
+ARGS=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --enforce) [ "${2:-}" = endgame ] || { echo "--enforce takes: endgame" >&2; exit 2; }; ENFORCE=--enforce; shift 2 ;;
+    --wave) WAVE="--wave ${2:?--wave takes a number}"; shift 2 ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+set -- ${ARGS[@]+"${ARGS[@]}"}
 while getopts "C:r:h" opt; do
   case $opt in
     C) REPO=$OPTARG ;;
     r) REV=$OPTARG ;;
-    *) sed -n '2,11p' "${BASH_SOURCE[0]}"; exit 2 ;;
+    *) sed -n '2,15p' "${BASH_SOURCE[0]}"; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
@@ -68,3 +82,11 @@ step 16-deaditems-api.txt  $PY "$TOOLS/tools/deaditems.py" metadata.json $SCOPE 
 step 17-deaditems-bins.txt $PY "$TOOLS/tools/deaditems.py" metadata.json $SCOPE --json 17-deaditems-bins.json
 echo "$SHA" > "$OUT/REVISION"
 echo "outputs for $SHA in $OUT"
+# The endgame scorecard: rules, target crates, waves and the module -> crate map of rules/endgame.json.
+# Without --enforce it never fails the run; with it, the run's status is the gate's.
+echo "== 18-endgame.txt"
+GATE=0
+$PY "$TOOLS/metrics/endgame.py" metadata.json 13-modgraph.json "$TOOLS/rules/endgame.json" $WAVE $ENFORCE \
+    --json 18-endgame.json > 18-endgame.txt || GATE=$?
+cat 18-endgame.txt
+exit $GATE

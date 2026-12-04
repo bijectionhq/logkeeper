@@ -101,6 +101,7 @@ class Mod:
         self.impls = []          # (segs, pos)
         self.pub_uses = 0
         self.pub_bindings = set()
+        self.pub_globs = []      # `pub use path::*` at module level
         self.pub_methods = 0
 
     @property
@@ -248,6 +249,7 @@ class Crate:
                     if vis == 'pub':
                         m.pub_uses += 1
                         if alias not in ('*', '_'): m.pub_bindings.add(alias or segs[-1])
+                        if alias == '*': m.pub_globs.append(segs)
         masked = mask_spans(st, uses)
         for p in PATH.finditer(masked, a, b):
             if not m.own(p.start()): continue
@@ -468,7 +470,8 @@ def main():
         out['modules'].append({'id': m.id, 'file': m.site(m.region[0]), 'lines': m.lines(), 'fan_in': sorted(rin[m.id]),
                                'fan_out': sorted(prod[m.id]), 'vis': m.vis, 'public': m.public(), 'state': st, 'bin_reached': m.id in live_bin, 'cfg': m.cfg,
                                'test': m.test, 'items': len(m.items),
-                               'pub_items': sum(1 for k, v, p in m.items.values() if v == 'pub')})
+                               'pub_items': sum(1 for k, v, p in m.items.values() if v == 'pub'),
+                               'defs': {n: [k, v] for n, (k, v, p) in sorted(m.items.items())}})
     pr("  (vis*: reachable as pub from the crate root; in/out: distinct modules, production use edges;"
        " bins: reached from a bin target, not only through an --api-root)")
 
@@ -534,6 +537,20 @@ def main():
         if sm.crate != tm.crate and (e['refs'] or e['test_refs']):
             ext_mods[t].add(s)
             for it in e['items']: ext_items[t].add(it)
+    def exports(m, seen):
+        """What `m` makes nameable as `m::Item`: (defining module, item) pairs from its pub items and pub use,
+        and the modules it re-exports whole with `pub use path::*` (their macro-made items included)."""
+        if m.id in seen: return set()
+        seen.add(m.id)
+        ex = {(m.id, n) for n, (k, v, p) in m.items.items() if v == 'pub'}
+        for n in m.pub_bindings:
+            r = resolve(m, m.bindings[n], crates)
+            if r and r[1]: ex.add((r[0].id, r[1]))
+            ex.add((None, n))
+        for g in m.pub_globs:
+            r = resolve(m, g, crates)
+            if r and r[1] is None: ex |= {(r[0].id, '*')} | exports(r[0], seen)
+        return ex
     for c in sorted((c for c in crates.values() if c.kind == 'lib'), key=lambda c: c.name):
         pubm = [m for m in c.mods if m.public() and not m.test]
         surface = {(m.id, n) for m in pubm for n, (k, v, p) in m.items.items() if v == 'pub'}
@@ -550,6 +567,11 @@ def main():
              'pub_use': sum(m.pub_uses for m in pubm), 'pub_methods': sum(m.pub_methods for m in c.mods if not m.test),
              'pub_modules_never_named_outside': [m.id for m in pubm if not ext_mods[m.id] and m.parent is not None],
              'pub_items_never_named_outside_by_module': dict(unused_by_mod.most_common())}
+        # Facade: items something outside the crate names that the crate root does not export.
+        at_root = exports(c.root, set())
+        root_names = {n for _, n in at_root}
+        s['named_outside_not_at_root'] = sorted(f'{t}::{n}' for t, n in used_items
+                                                if (t, n) not in at_root and (t, '*') not in at_root and n not in root_names)
         out['surface'][c.name] = s
         pr(f"{c.name}: modules={s['modules']} pub-reachable={s['pub_modules']} (named outside: {s['pub_modules_named_outside']}); "
            f"pub items incl. re-exported={s['pub_items']} (named outside: {s['pub_items_named_outside']}); pub use={s['pub_use']}; pub methods={s['pub_methods']}")

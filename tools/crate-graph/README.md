@@ -14,6 +14,8 @@ Everything here reads source text and `cargo metadata --no-deps`. Nothing is com
 tools/crate-graph/run.sh                     # HEAD of this checkout -> target/crate-graph/
 tools/crate-graph/run.sh -r origin/main      # another revision (exported with git archive)
 tools/crate-graph/run.sh -C ../other -r v1 /tmp/out
+tools/crate-graph/run.sh --enforce endgame   # also exit 1 when an active endgame rule fails (the wave gate)
+tools/crate-graph/run.sh --enforce endgame --wave 3   # score as if waves 1..3 were done
 ```
 
 The script exports the revision's tree into `<out>/tree`, runs `cargo metadata --no-deps --offline` on it,
@@ -40,18 +42,40 @@ scripts that run are always the ones beside `run.sh`, whatever revision is analy
 | `15-deadmods.txt/.json` | `tools/deadmods.py` | Dead and test-only top-level modules, orphan files |
 | `16-deaditems-api.txt` | `tools/deaditems.py` | Dead items when every `pub` item is API (so: dead private items) |
 | `17-deaditems-bins.txt` | `tools/deaditems.py` | Items that no bin, test or harness reaches |
+| `18-endgame.txt/.json` | `metrics/endgame.py` | The endgame scorecard for `rules/endgame.json`: each rule `pass`, `fail` or `pending` with its evidence, each target crate present or not, the waves, the module → target-crate map and the progress percentage. `run.sh` prints it at the end |
 
 `rules/crates.json` and `rules/modules.json` are Logkeeper's policy, not part of the tools. Edit them as the
 intended layering changes.
+
+## Endgame gate
+
+`rules/endgame.json` is the target crate graph of `docs/CRATE-GRAPH.md` ("Target (endgame)"): the 10 target
+crates, the 5 waves, the module → crate map and rules R1–R8. A rule is **pending** while a crate it `requires`
+is not a workspace member, or while its `wave` is not marked `"done"`. A pending rule is still measured (the
+scorecard prints the result after "now:") but never gates. Rules with `"enforce": false` (R5b, R8c) are reported
+and never gate.
+
+A wave agent, before pushing:
+
+1. lands its crates and moves (a new crate turns on the rules that `require` it);
+2. sets its wave's `status` to `"done"` in `rules/endgame.json` (this turns on rules gated on that wave);
+3. runs `tools/crate-graph/run.sh --enforce endgame` on its commit (`-r <rev>` for another revision) and
+   pushes only on exit 0;
+4. updates the waves table and the scorecard in `docs/CRATE-GRAPH.md`.
+
+`--wave <n>` scores as if waves 1..n were done, to see what a wave still has to fix before marking it done.
+Without `--enforce`, the scorecard never changes the exit status.
 
 ## Tests
 
 ```sh
 python3 -I tools/crate-graph/tools/test_deadmods.py    # prints PASS or FAIL
 python3 -I tools/crate-graph/tools/test_deaditems.py
+python3 -I tools/crate-graph/tools/test_endgame.py
 ```
 
-They run the tools on `tools/deadmods_fixture/`. `run.sh` passes `--ignore-dir tools/crate-graph` so the
+The first two run the tools on `tools/deadmods_fixture/`; `test_endgame.py` builds a synthetic workspace and
+modgraph run, and checks every endgame rule kind for pass, fail and pending, and the `--enforce` exit status. `run.sh` passes `--ignore-dir tools/crate-graph` so the
 fixture is never read as Logkeeper code.
 
 ## What changed from the study
@@ -73,13 +97,17 @@ fixture is never read as Logkeeper code.
 - New: `tools/modgraph.py`. With 4 crates the crate graph has 5 edges; the structure is in the module graph.
   It resolves paths at every module depth (re-exports and globs followed) and reports hubs, per-module uses,
   cycles, the `pub` surface and what of it anything outside the crate names, liveness from bins / tests /
-  fuzz harnesses, and rule violations with their sites. See its docstring.
+  fuzz harnesses, and rule violations with their sites. See its docstring. Its JSON also lists each module's
+  item definitions (`defs`) and, per crate, the items named from outside that the crate root does not export
+  (`named_outside_not_at_root`), which the endgame rules R6 and R7 read.
+- New: `metrics/endgame.py` and `rules/endgame.json`, in place of the study's `endgame_gap.py`: the target
+  crate graph as rules that pass, fail or wait (pending) for the crates and waves they need.
 
 ## Not installed
 
 - `metrics/endgame_gap.py`, `metrics/zone_map.py`, `metrics/boundaries_check_v1_pre_zones.py`: they read the
-  Bijection zone map and endgame rule files; there is no Logkeeper equivalent. `rules/crates.json` with
-  `boundaries_check.py` covers the crate layering.
+  Bijection zone map and endgame rule files. `rules/crates.json` with `boundaries_check.py` covers today's
+  crate layering, and `metrics/endgame.py` with `rules/endgame.json` the target.
 - `metrics/wide_structs.py`: not in the requested set.
 
 At 4 crates, `analyze.py`, `global.py`, `whatif.py` and `longest_chain.py` print a few lines each (depth 2,
