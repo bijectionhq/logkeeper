@@ -16,15 +16,13 @@
 //!   up to [`D_FORK`] = 8.
 
 use logkeeper_contract::{
-    BatchSeal, Checkpoint, DbRef, Digest32, DurablePoint, FenceCertificate, Head,
-    IdentityVerifier, LogError, Lsn, Predecessor, Record, RootBasis, SegmentGenesis, SegmentId,
-    SegmentRef, SignKind, chain_base, leaf_digest,
+    BatchSeal, Checkpoint, DbRef, Digest32, DurablePoint, FenceCertificate, Head, IdentityVerifier,
+    LogError, Lsn, Predecessor, Record, RootBasis, RootFetch, SegmentGenesis, SegmentId, SegmentRef,
+    leaf_digest,
 };
-use sha2::{Digest as _, Sha256};
-
-use logkeeper_contract::{NoRoots, RootFetch, verify_signature};
 
 mod codec;
+mod verify;
 
 /// The tag of [`InclusionProof::bytes`] (bumped when the record's masking
 /// bit moved into its sealed bytes: the bit is no longer encoded apart).
@@ -147,13 +145,6 @@ pub fn leaf_steps<'a>(records: impl IntoIterator<Item = &'a Record>) -> Vec<Step
         .into_iter()
         .map(|record| Step::Leaf(leaf_digest(record)))
         .collect()
-}
-
-fn step_chain(chain: &Digest32, leaf: &Digest32) -> Digest32 {
-    let mut hasher = Sha256::new();
-    hasher.update(chain);
-    hasher.update(leaf);
-    hasher.finalize().into()
 }
 
 /// A verified root/checkpoint anchor for one database.
@@ -345,231 +336,6 @@ fn descend_forks(
 }
 
 impl InclusionProof {
-    /// Checks the proof against `head` with `NoRoots` and minimum position `0`.
-    pub fn verify(
-        &self,
-        db: &DbRef,
-        head: &Head,
-        verifier: &dyn IdentityVerifier,
-    ) -> Result<Verified, ProofError> {
-        self.verify_with(db, head, verifier, &NoRoots, Lsn(0))
-    }
-
-    /// Checks the proof against `head`, fetching checkpoint roots through
-    /// `roots` and refusing any record below `min_position` (`HistoryWindow`).
-    pub fn verify_with(
-        &self,
-        db: &DbRef,
-        head: &Head,
-        verifier: &dyn IdentityVerifier,
-        roots: &dyn RootFetch,
-        min_position: Lsn,
-    ) -> Result<Verified, ProofError> {
-        if self.position < min_position {
-            return Err(ProofError::HistoryWindow);
-        }
-        // The leaf binds the masking bit only as the sealed bytes' leading byte.
-        if !self.record.masking_matches_sealed() {
-            return Err(ProofError::Masking);
-        }
-        let segment = self.segment.id();
-        if !self.segment.well_formed() {
-            return Err(ProofError::Genesis);
-        }
-        // (a) Writer's batch seal (`SignKind::Batch`) covers the record.
-        let payload =
-            BatchSeal::payload(segment, self.seal.last, &self.seal.chain, self.seal.commit);
-        if !verify_signature(
-            &self.segment.segment_key,
-            SignKind::Batch,
-            &payload,
-            &self.seal.signature.0,
-        ) {
-            return Err(ProofError::Seal);
-        }
-        if self.position < self.segment.base || self.seal.last < self.position {
-            return Err(ProofError::Chain);
-        }
-
-        // (b) Resolve the anchor from `head`.
-        let (end, root_anchor, mut walk_pos) = self.resolve_anchor(db, head, segment, verifier, roots)?;
-
-        let target = match root_anchor {
-            None => {
-                if !self.segment.db.same_database(db) {
-                    return Err(ProofError::Genesis);
-                }
-                if walk_pos != self.walk.len() {
-                    return Err(ProofError::Unreachable);
-                }
-                None
-            }
-            Some(anchor) => {
-                let anchor = if !self.segment.db.same_database(&anchor.db) {
-                    descend_forks(
-                        anchor,
-                        &self.segment.db,
-                        self.position,
-                        &self.walk,
-                        &mut walk_pos,
-                        verifier,
-                        roots,
-                    )?
-                } else {
-                    anchor
-                };
-                if walk_pos != self.walk.len() {
-                    return Err(ProofError::Unreachable);
-                }
-                if self.position > anchor.through {
-                    return Err(ProofError::BeyondEnd);
-                }
-                Some((anchor.through, anchor.chain))
-            }
-        };
-
-        if let Some(end) = end
-            && self.position > end
-        {
-            return Err(ProofError::BeyondEnd);
-        }
-
-        // Head's own segment: must be committed (`position <= seal.commit` or quorum fence).
-        if end.is_none() && target.is_none() && self.position > self.seal.commit {
-            let fenced_ok = self.fence.as_ref().is_some_and(|fence| {
-                matches!(
-                    fence.check(&SegmentRef::new(self.segment.clone()), verifier),
-                    Ok((e, _, true)) if self.position <= e
-                )
-            });
-            if !fenced_ok {
-                return Err(ProofError::Uncommitted);
-            }
-        }
-
-        // (c) Extend the chain within `self.segment.db` from `self.position`
-        // through `self.seal` to `target`.
-        let mut chain = step_chain(&self.before, &leaf_digest(&self.record));
-        let mut at = self.position;
-        let mut current = segment;
-        let mut current_genesis = &self.segment;
-        let mut sealed = self.seal.last == at && self.seal.chain == chain;
-        let mut rooted = target == Some((at, chain));
-
-        for next in &self.steps {
-            match next {
-                Step::Leaf(leaf) => {
-                    at = Lsn(at.0.checked_add(1).ok_or(ProofError::Chain)?);
-                    chain = step_chain(&chain, leaf);
-                }
-                Step::Genesis(genesis) => {
-                    if target.is_none() || !sealed {
-                        return Err(ProofError::Chain);
-                    }
-                    if !genesis.well_formed() || !genesis.db.same_database(&self.segment.db) {
-                        return Err(ProofError::Genesis);
-                    }
-                    let continues = match &genesis.predecessor {
-                        Predecessor::Segment {
-                            id,
-                            base,
-                            end,
-                            chain: c,
-                            fence,
-                            ..
-                        } => {
-                            if *id == current
-                                && *base == current_genesis.base
-                                && *end == at
-                                && *c == chain
-                            {
-                                fenced(fence, current_genesis, *end, c, verifier)?;
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        Predecessor::Checkpoint(cp) => {
-                            if cp.db.same_database(&self.segment.db) && cp.through == at && cp.chain == chain {
-                                cp.verify(verifier, roots)
-                                    .map_err(|e| map_checkpoint_err(e, false))?;
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        Predecessor::Root {
-                            through,
-                            chain: c,
-                            basis,
-                            ..
-                        } => {
-                            if *through == at && *c == chain {
-                                let last_masking = match basis {
-                                    RootBasis::Checkpoint(cp) => cp.last_masking,
-                                    RootBasis::Reroot { prev, .. } => prev.last_masking,
-                                    RootBasis::Fork { parent, cap } => parent.last_masking.min(*cap),
-                                    RootBasis::Lost {
-                                        durable: DurablePoint::Checkpoint(cp),
-                                        ..
-                                    } => cp.last_masking,
-                                    RootBasis::Lost {
-                                        durable: DurablePoint::Fork { parent, cap },
-                                        ..
-                                    } => parent.last_masking.min(*cap),
-                                    RootBasis::Empty
-                                    | RootBasis::Lost {
-                                        durable: DurablePoint::Empty,
-                                        ..
-                                    } => Lsn(0),
-                                };
-                                basis
-                                    .check(
-                                        &self.segment.db,
-                                        *through,
-                                        c,
-                                        last_masking,
-                                        None,
-                                        verifier,
-                                        Some(roots),
-                                    )
-                                    .map_err(|e| map_checkpoint_err(e, false))?;
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        Predecessor::Empty => false,
-                    };
-                    if !continues {
-                        return Err(ProofError::Chain);
-                    }
-                    current = genesis.id();
-                    current_genesis = genesis;
-                    chain = chain_base(current);
-                }
-            }
-            if current == segment && self.seal.last == at {
-                sealed = self.seal.chain == chain;
-                if !sealed {
-                    return Err(ProofError::Chain);
-                }
-            }
-            if target == Some((at, chain)) {
-                rooted = true;
-            }
-        }
-
-        if !sealed || (target.is_some() && !rooted) {
-            return Err(ProofError::Chain);
-        }
-        Ok(Verified {
-            position: self.position,
-            segment,
-            anchor: self.anchor,
-        })
-    }
-
     fn resolve_anchor(
         &self,
         db: &DbRef,
