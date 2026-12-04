@@ -50,6 +50,7 @@ pub async fn run<H: LogHarness>(harness: &H) {
     fresh_genesis_and_reseal_through_the_api(harness).await;
     handover_checkpoints_verify_before_fencing(harness).await;
     drop_segment_requires_verified_covering_checkpoint(harness).await;
+    a_writer_checkpoints_a_cut_in_its_sealed_predecessor(harness).await;
     a_feed_walks_down_to_the_history(harness).await;
     a_witness_is_write_free_signed_and_nonce_bound(harness).await;
 }
@@ -1395,6 +1396,75 @@ pub async fn drop_segment_requires_verified_covering_checkpoint<H: LogHarness>(h
         Err(LogError::Punctured | LogError::NotFound | LogError::Unavailable)
     ));
     let _ = chain_base(s1.id);
+}
+
+/// `checkpoint` over a sealed predecessor of the writer's own chain: a cut
+/// at `E(S1)` is `Sealed` (the link's quorum fence certificate), a batch end
+/// below `E(S1)` is `Committed` (S1's writer seal, this handle wrote S1);
+/// both verify, and the one through `E(S1)` drops S1. A position that is not
+/// a batch end, or below the chain, is `NotFound`.
+pub async fn a_writer_checkpoints_a_cut_in_its_sealed_predecessor<H: LogHarness>(harness: &H) {
+    use crate::next::log::CheckpointEvidence;
+    let log = harness.node(1);
+    let roots = Roots::default();
+    log.set_root_fetch(Arc::new(roots.clone()));
+    let db = harness.db(252);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let first = log
+        .seal(
+            &db,
+            cold.version,
+            Next::Hot {
+                writer: harness.key(1),
+                checkpoint: None,
+            },
+        )
+        .await
+        .unwrap();
+    let s1 = hot(&first);
+    let cut = log.append(&s1, Lsn(1), vec![record(b"a")]).await.unwrap();
+    let end = log
+        .append(&s1, Lsn(2), vec![record(b"b"), record(b"c")])
+        .await
+        .unwrap();
+    let s2 = hot(&log.reseal(&db, None).await.unwrap());
+    let put = |cp: &crate::next::log::Checkpoint, bytes: &'static [u8], chain| {
+        roots.put(FetchedRoot {
+            bytes: Bytes::from_static(bytes),
+            db: db.clone(),
+            through: cp.through,
+            chain,
+            basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+        });
+    };
+    let below = log
+        .checkpoint(&s2, Lsn(1), root_digest(b"p@1"), Lsn(0))
+        .unwrap();
+    assert!(matches!(
+        below.evidence,
+        CheckpointEvidence::Committed { .. }
+    ));
+    assert_eq!(below.genesis().id(), s1.id);
+    put(&below, b"p@1", cut.chain);
+    let at_end = log
+        .checkpoint(&s2, Lsn(3), root_digest(b"p@3"), Lsn(0))
+        .unwrap();
+    assert!(matches!(at_end.evidence, CheckpointEvidence::Sealed { .. }));
+    assert_eq!(at_end.genesis().id(), s1.id);
+    put(&at_end, b"p@3", end.chain);
+    assert_eq!(
+        log.checkpoint(&s2, Lsn(2), [0; 32], Lsn(0)),
+        Err(LogError::NotFound)
+    );
+    assert_eq!(
+        log.checkpoint(&s2, Lsn(0), [0; 32], Lsn(0)),
+        Err(LogError::NotFound)
+    );
+    assert_eq!(
+        log.drop_segment(&s1, &below).await,
+        Err(LogError::Needed { through: Lsn(3) })
+    );
+    assert_eq!(log.drop_segment(&s1, &at_end).await, Ok(()));
 }
 
 pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {

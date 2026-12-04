@@ -112,6 +112,8 @@ pub struct MemoryLog {
     cell: CellId,
     pool: PoolId,
     owned: Arc<Mutex<HashSet<SegmentId>>>,
+    /// Every segment this handle installed as writer (kept after it is sealed).
+    authored: Arc<Mutex<HashSet<SegmentId>>>,
     roots: Arc<Mutex<Option<Arc<dyn RootFetch>>>>,
 }
 
@@ -150,8 +152,78 @@ impl MemoryLog {
             cell,
             pool,
             owned: Arc::default(),
+            authored: Arc::default(),
             roots: Arc::default(),
         }
+    }
+
+    /// `checkpoint` for a `through` in a sealed predecessor of `segment`'s
+    /// chain (at most 64 links): `Sealed` with the link's fence certificate
+    /// at `E`; below `E`, `Committed` with the predecessor writer's seal
+    /// (`commit = E`) only if this handle wrote it, else `Needed { E }`.
+    fn checkpoint_predecessor(
+        &self,
+        world: &MemoryLogWorld,
+        segment: &SegmentRef,
+        through: Lsn,
+        root: Digest32,
+        last_masking: Lsn,
+    ) -> LogResult<Checkpoint> {
+        let mut cursor = segment.genesis.clone();
+        for _ in 0..64 {
+            let Predecessor::Segment {
+                id,
+                end,
+                chain,
+                fence,
+                ..
+            } = &cursor.predecessor
+            else {
+                break;
+            };
+            let Some(pred) = world.segments.get(id) else {
+                break;
+            };
+            if pred.genesis.base <= through && through <= *end {
+                if last_masking < pred.genesis.masking_base || last_masking > through {
+                    return Err(LogError::InvalidBasis);
+                }
+                let pred_ref = SegmentRef::new(pred.genesis.clone());
+                if through == *end {
+                    return Ok(Checkpoint::sealed(
+                        &pred_ref,
+                        through,
+                        *chain,
+                        root,
+                        last_masking,
+                        fence.clone(),
+                    ));
+                }
+                let authored = self
+                    .authored
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(id);
+                if !authored {
+                    return Err(LogError::Needed { through: *end });
+                }
+                if !pred.batch_ends.contains(&through) {
+                    return Err(LogError::NotFound);
+                }
+                let at = pred.chain_at(*id, through);
+                let seal = BatchSeal::sign_batch(&pred.signer, *id, through, at, *end);
+                return Ok(Checkpoint::committed(
+                    &pred_ref,
+                    through,
+                    at,
+                    root,
+                    last_masking,
+                    seal,
+                ));
+            }
+            cursor = pred.genesis.clone();
+        }
+        Err(LogError::NotFound)
     }
 
     fn scoped(&self, db: &DbRef) -> LogResult<()> {
@@ -564,6 +636,10 @@ impl LogApi for MemoryLog {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(segment.id);
+                    self.authored
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(segment.id);
                 }
                 world.heads.insert(db.clone(), (value.clone(), version + 1));
                 Ok(Versioned {
@@ -899,6 +975,9 @@ impl LogApi for MemoryLog {
         }
         let world = self.lock();
         let state = world.segments.get(&segment.id).ok_or(LogError::NotFound)?;
+        if through < state.genesis.base {
+            return self.checkpoint_predecessor(&world, segment, through, root, last_masking);
+        }
         if !state.batch_ends.contains(&through) {
             return Err(LogError::NotFound);
         }

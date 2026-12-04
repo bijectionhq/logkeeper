@@ -3173,3 +3173,266 @@ async fn drop_segment_succeeds_and_fences_lagging_minority_keeper() {
     assert!(world.keepers.state(lagging, s1.id).unwrap().fenced);
     assert_eq!(reader.read(&s1, Lsn(1), 16).await, Err(LogError::Punctured));
 }
+
+/// Registers a root for `cp` so `Checkpoint::verify` can fetch it.
+fn put_root(world: &World, cp: &Checkpoint, bytes: &'static [u8]) {
+    world.roots.put(
+        Bytes::from_static(bytes),
+        cp.db.clone(),
+        cp.through,
+        cp.chain,
+        RootBasis::Checkpoint(Box::new(cp.clone())),
+    );
+}
+
+/// `checkpoint` over a sealed predecessor (RTDB resumes a pending cut across
+/// a self-seal): a roll at `E(S1) = 3`, then `checkpoint(S2, 3)` is `Sealed`
+/// over S1's header with the link's quorum fence certificate, verifies, and
+/// lets `drop_segment(S1)` delete `K_S`.
+#[tokio::test(start_paused = true)]
+async fn checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor() {
+    use logkeeper_contract::next::log::CheckpointEvidence;
+    let world = World::new(Q);
+    let db = world.db(81);
+    let writer = world.log(1);
+    let s1 = hot(&wake(&writer, &db, 1).await);
+    writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let end = writer
+        .append(&s1, Lsn(2), vec![rec(b"b"), rec(b"c")])
+        .await
+        .unwrap();
+    // The cut is taken at 3; the writer then rolls before checkpointing it.
+    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
+    assert_eq!(s2.genesis.base, Lsn(4));
+    // S2's own path still refuses positions it does not hold.
+    assert_eq!(
+        writer.checkpoint(&s2, Lsn(4), [0; 32], Lsn(0)),
+        Err(LogError::NotFound)
+    );
+    let root = Bytes::from_static(b"root@3");
+    let cp = writer
+        .checkpoint(&s2, Lsn(3), root_digest(&root), Lsn(0))
+        .unwrap();
+    let CheckpointEvidence::Sealed { genesis, .. } = &cp.evidence else {
+        panic!("expected Sealed evidence, got {:?}", cp.evidence);
+    };
+    assert_eq!(genesis.id(), s1.id);
+    assert_eq!(cp.chain, end.chain);
+    put_root(&world, &cp, b"root@3");
+    cp.verify(world.keepers.identities().as_ref(), world.roots.as_ref())
+        .unwrap();
+    writer.drop_segment(&s1, &cp).await.unwrap();
+    assert_eq!(
+        world.log(2).read(&s1, Lsn(1), 10).await,
+        Err(LogError::Punctured)
+    );
+}
+
+/// A cut below `E(S1)` at a batch end of S1 is `Committed` with S1's own
+/// writer seal when this process wrote S1 (a self-seal); it verifies, and
+/// covers only through `through`. Not a batch end, below the chain, or past
+/// the committed head is refused.
+#[tokio::test(start_paused = true)]
+async fn checkpoint_covers_a_batch_end_below_the_end_of_a_self_sealed_predecessor() {
+    use logkeeper_contract::next::log::CheckpointEvidence;
+    let world = World::new(Q);
+    let db = world.db(82);
+    let writer = world.log(1);
+    let s1 = hot(&wake(&writer, &db, 1).await);
+    let cut = writer
+        .append(&s1, Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .await
+        .unwrap();
+    writer
+        .append(&s1, Lsn(3), vec![rec(b"c"), rec(b"d")])
+        .await
+        .unwrap();
+    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
+    let cp = writer
+        .checkpoint(&s2, Lsn(2), root_digest(b"root@2"), Lsn(0))
+        .unwrap();
+    let CheckpointEvidence::Committed {
+        genesis,
+        batch_seal,
+    } = &cp.evidence
+    else {
+        panic!("expected Committed evidence, got {:?}", cp.evidence);
+    };
+    assert_eq!(genesis.id(), s1.id);
+    assert_eq!((batch_seal.last, batch_seal.chain), (Lsn(2), cut.chain));
+    put_root(&world, &cp, b"root@2");
+    cp.verify(world.keepers.identities().as_ref(), world.roots.as_ref())
+        .unwrap();
+    // It covers S1 only through 2 < E(S1) = 4.
+    assert_eq!(
+        writer.drop_segment(&s1, &cp).await,
+        Err(LogError::Needed { through: Lsn(4) })
+    );
+    // Not a batch end of S1.
+    assert_eq!(
+        writer.checkpoint(&s2, Lsn(3), [0; 32], Lsn(0)),
+        Err(LogError::NotFound)
+    );
+    // Outside the chain (below S1's base).
+    assert_eq!(
+        writer.checkpoint(&s2, Lsn(0), [0; 32], Lsn(0)),
+        Err(LogError::NotFound)
+    );
+    // Past the committed head.
+    assert_eq!(
+        writer.checkpoint(&s2, Lsn(9), [0; 32], Lsn(0)),
+        Err(LogError::NotFound)
+    );
+    // `last_masking` outside `[masking_base, through]`.
+    assert_eq!(
+        writer.checkpoint(&s2, Lsn(2), [0; 32], Lsn(3)),
+        Err(LogError::InvalidBasis)
+    );
+    // Only the current writer of S2 may checkpoint through it.
+    assert_eq!(
+        world.log(2).checkpoint(&s2, Lsn(2), [0; 32], Lsn(0)),
+        Err(LogError::NotWriter)
+    );
+}
+
+/// The writer dies right after its cut at a batch end below `E(S1)`; another
+/// node seals S1 and installs S2. The batch seals S1's keepers hold carry
+/// `commit < last` (signed before their own batch was acknowledged), so no
+/// `Committed` evidence exists for the cut: the successor refuses `Needed`
+/// naming `E(S1)`, and checkpoints through `E(S1)` with `Sealed` evidence.
+#[tokio::test(start_paused = true)]
+async fn after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end() {
+    let world = World::new(Q);
+    let db = world.db(83);
+    let writer = world.log(1);
+    let s1 = hot(&wake(&writer, &db, 1).await);
+    writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    writer.append(&s1, Lsn(2), vec![rec(b"b")]).await.unwrap();
+    // Every keeper stores the seal of every batch end, each with commit < last.
+    for keeper in members(&s1) {
+        let Ok(SegReply::Records { seals, .. }) = world
+            .keepers
+            .port(key(1), NodeId(1), cell(), pool())
+            .call(
+                keeper,
+                SegRequest::Read {
+                    segment: s1.id,
+                    from: Lsn(1),
+                    max: 10,
+                },
+            )
+            .await
+        else {
+            panic!("expected records");
+        };
+        assert_eq!(
+            seals.iter().map(|s| s.last).collect::<Vec<_>>(),
+            [Lsn(1), Lsn(2)]
+        );
+        assert!(seals.iter().all(|s| s.commit < s.last));
+    }
+    drop(writer);
+    tokio::time::sleep(Q * 2).await;
+    let other = world.log(2);
+    let current = other.head(&db).await.unwrap().unwrap();
+    let s2 = hot(&other
+        .seal(
+            &db,
+            current.version,
+            Next::Hot {
+                writer: key(2),
+                checkpoint: None,
+            },
+        )
+        .await
+        .unwrap());
+    let end = s2.genesis.predecessor_end();
+    assert_eq!(end, Lsn(2));
+    assert_eq!(
+        other.checkpoint(&s2, Lsn(1), [0; 32], Lsn(0)),
+        Err(LogError::Needed { through: end })
+    );
+    let cp = other
+        .checkpoint(&s2, end, root_digest(b"root@E"), Lsn(0))
+        .unwrap();
+    put_root(&world, &cp, b"root@E");
+    other.drop_segment(&s1, &cp).await.unwrap();
+}
+
+/// Repeated self-seals with no appends make empty segments (`base = E + 1`
+/// each time). They hold no position, so a cut in the last non-empty
+/// segment is found past them, and one checkpoint through `E` covers the
+/// non-empty segment and every empty one.
+#[tokio::test(start_paused = true)]
+async fn empty_self_sealed_segments_do_not_block_coverage() {
+    let world = World::new(Q);
+    let db = world.db(84);
+    let writer = world.log(1);
+    let s1 = hot(&wake(&writer, &db, 1).await);
+    writer
+        .append(&s1, Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .await
+        .unwrap();
+    let mut chain = vec![s1.clone()];
+    for _ in 0..3 {
+        let next = hot(&writer.reseal(&db, None).await.unwrap());
+        assert_eq!(next.genesis.base, Lsn(3), "an empty segment keeps base");
+        chain.push(next);
+    }
+    let last = chain.last().unwrap().clone();
+    let cp = writer
+        .checkpoint(&last, Lsn(2), root_digest(b"root@2"), Lsn(0))
+        .unwrap();
+    assert_eq!(cp.genesis().id(), s1.id);
+    put_root(&world, &cp, b"root@2");
+    for segment in &chain[..3] {
+        writer.drop_segment(segment, &cp).await.unwrap();
+    }
+}
+
+/// A trim below a pending cut leaves the cut's batch seal readable from the
+/// keepers: trim removes seals only below its covering checkpoint.
+#[tokio::test(start_paused = true)]
+async fn a_trim_below_a_pending_cut_keeps_its_seal_readable() {
+    let world = World::new(Q);
+    let db = world.db(85);
+    let writer = world.log(1);
+    let s1 = hot(&wake(&writer, &db, 1).await);
+    let first = writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    writer.append(&s1, Lsn(2), vec![rec(b"b")]).await.unwrap();
+    writer.append(&s1, Lsn(3), vec![rec(b"c")]).await.unwrap();
+    let cp = writer
+        .checkpoint(&s1, Lsn(1), root_digest(b"root@1"), Lsn(0))
+        .unwrap();
+    assert_eq!(cp.chain, first.chain);
+    put_root(&world, &cp, b"root@1");
+    writer.trim(&s1, &cp).await.unwrap();
+    // The pending cut at 2 (above the newest checkpoint) keeps its seal.
+    let port = world.keepers.port(key(1), NodeId(1), cell(), pool());
+    let mut holding = 0;
+    for keeper in members(&s1) {
+        if let Ok(SegReply::Records { seals, .. }) = port
+            .call(
+                keeper,
+                SegRequest::Read {
+                    segment: s1.id,
+                    from: Lsn(2),
+                    max: 10,
+                },
+            )
+            .await
+            && seals.iter().any(|s| s.last == Lsn(2))
+        {
+            holding += 1;
+        }
+    }
+    assert!(holding >= 2, "a quorum holds the seal at 2");
+    // And the writer still checkpoints through it after a roll.
+    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
+    let cp2 = writer
+        .checkpoint(&s2, Lsn(2), root_digest(b"root@2"), Lsn(0))
+        .unwrap();
+    put_root(&world, &cp2, b"root@2");
+    cp2.verify(world.keepers.identities().as_ref(), world.roots.as_ref())
+        .unwrap();
+}

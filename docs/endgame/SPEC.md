@@ -261,6 +261,39 @@ Returns `Result<FetchedRoot, CheckpointError>`:
    `root_digest(&fetched.bytes) == root`, `fetched.through == through`, and
    `fetched.chain == chain` (`RootMismatch` otherwise).
 
+### 3.3 Producing One: `checkpoint(segment, through, root, last_masking)`
+
+Writer only (`NotWriter` unless this process writes `segment`). Synchronous:
+no keeper call.
+
+- **`through >= segment.base`** (own segment): `through` is a batch end of
+  `segment` (`NotFound`), `commit >= through` (`Unavailable`); evidence
+  `Committed { segment's header, a fresh writer seal (commit = writer's commit) }`.
+- **`through < segment.base`** (a sealed predecessor `P` of the writer's own
+  chain, reached through `Predecessor::Segment` links from `segment`, at most
+  64; remembered at install): `P.base <= through <= E(P)`, else `NotFound`
+  (outside the chain; an empty segment, `base = E + 1`, holds no position).
+  - `through == E(P)`: `Sealed { P's header, the successor link's quorum
+    fence certificate }`, which already proves `(E, chain at E)`; no new
+    signature.
+  - `through < E(P)`: `Committed { P's header, seal }` with a seal by `P`'s
+    own writer key, `last = through`, `chain` at `through`, `commit = E(P)`
+    (never above `E`, which `admit` would refuse). Only when this process
+    wrote `P` (a self-seal or roll keeps `P`'s writer key and batch ends);
+    `through` must be one of `P`'s batch ends (`NotFound`). A predecessor
+    this process did not write (failover) refuses `Needed { through: E(P) }`:
+    the batch seals `P`'s keepers hold carry `commit < last` (each is signed
+    before its own batch is acknowledged), so none is `Committed` evidence
+    for a position below `E`, and only `E(P)` is provable.
+  - `last_masking` in `[P.masking_base, through]` (`InvalidBasis`); the result
+    passes `verify_evidence` (else `Needed { through: E(P) }`).
+
+Such checkpoints are ordinary `Sealed`/`Committed` checkpoints over `P`'s
+header: `Checkpoint::verify` is unchanged, and `drop_segment(P, cp)` admits
+one with `through >= E(P)`. One checkpoint through `E` covers every empty
+segment sealed after it (repeated self-seals with no appends leave
+`base = E + 1` each time).
+
 Keepers have no object-store access and run `verify_evidence(verifier)` at
 genesis.
 

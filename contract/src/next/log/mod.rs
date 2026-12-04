@@ -2338,9 +2338,16 @@ pub trait LogApi: Send + Sync {
     /// degraded, or the segment reached `D_seg` (`segment_lifetime`).
     fn needs_reseal(&self, segment: SegmentId) -> bool;
 
-    /// Writer only: signs a [`Checkpoint`] (`CheckpointEvidence::Committed`,
-    /// `SignKind::Checkpoint`) at the committed batch end `through` for the
-    /// durable root digest `root` and `last_masking`.
+    /// Writer only: a [`Checkpoint`] for the durable root digest `root` and
+    /// `last_masking` at `through`, which is either a committed batch end of
+    /// `segment` (`Committed`, a fresh writer `BatchSeal`), or lies in a
+    /// sealed predecessor `P` of `segment`'s own chain (at most 64 links):
+    /// `through == E(P)` gives `Sealed` with the link's quorum fence
+    /// certificate; a batch end below `E(P)` gives `Committed` with `P`'s
+    /// writer seal (`commit = E(P)`) only if this writer wrote `P`, else
+    /// `Needed { through: E(P) }`. `NotFound` outside the chain or off a
+    /// batch end; `InvalidBasis` if `last_masking` is outside
+    /// `[masking_base, through]` of the named segment (SPEC §3.3).
     fn checkpoint(
         &self,
         segment: &SegmentRef,

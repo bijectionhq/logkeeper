@@ -250,7 +250,7 @@ struct WriterState {
     beaconed: Lsn,
     last_activity: Instant,
     /// `(last, chain)` of every untrimmed batch this writer sealed, oldest first.
-    ends: std::collections::VecDeque<(Lsn, Digest32)>,
+    ends: Arc<BatchEnds>,
     /// Total AES-256-GCM record encryptions performed under this segment's `K_S`,
     /// including unacknowledged or failed appends (`IDEAL.md` §0.1, `2^30` bound).
     encryptions: u64,
@@ -258,10 +258,36 @@ struct WriterState {
 
 const MAX_BATCH_ENDS: usize = 1 << 16;
 
+/// `(last, chain)` of a writer's untrimmed batch ends, oldest first.
+type BatchEnds = std::collections::VecDeque<(Lsn, Digest32)>;
+
+/// Most sealed predecessors a writer remembers for [`Log::checkpoint`] (the
+/// predecessor walk limit, as in `recorded_end`).
+const MAX_PREDECESSORS: usize = 64;
+
+/// A sealed predecessor in a writer's own chain, remembered at install so
+/// [`Log::checkpoint`] can cover a cut taken in it (RTDB resumes a pending cut
+/// across a self-seal or roll).
+#[derive(Clone)]
+struct SealedPredecessor {
+    segment: SegmentRef,
+    /// Its recorded end `E` and the chain at `E`, from the successor's link.
+    end: Lsn,
+    chain: Digest32,
+    /// The link's quorum fence certificate, which proves `(end, chain)`.
+    fence: FenceCertificate,
+    /// The predecessor's own writer key and batch ends, kept only when this
+    /// process wrote it (a self-seal), so a batch end below `E` can be
+    /// covered by a `Committed` seal of that writer.
+    own: Option<(Arc<Signer>, Arc<BatchEnds>)>,
+}
+
 /// One segment this process writes: installed by its own winning CAS.
 struct Writer {
     segment: SegmentRef,
-    signer: Signer,
+    signer: Arc<Signer>,
+    /// Sealed predecessors of `segment`, newest first.
+    predecessors: Vec<SealedPredecessor>,
     /// Per-segment data key `K_S` used to seal every payload before `append`.
     data_key: Key32,
     created_at: Instant,
@@ -1043,19 +1069,24 @@ impl Log {
                 }),
             });
         }
-        if let Some(old) = hot {
+        let mut old_writer = None;
+        if let Some(old) = &hot {
             if recovered {
                 self.inner.ends.lock().insert(old.id, end);
             }
             if let Some(writer) = self.inner.writers.lock().remove(&old.id) {
                 writer.stop.cancel();
+                old_writer = Some(writer);
             }
         }
         if let Some((segment, signer, data_key)) = prepared
             && rules::installs(true, won)
         {
             let installed = segment.clone();
-            self.install(segment, signer, data_key);
+            let predecessors = self
+                .sealed_predecessors(&installed, hot.as_ref(), old_writer.as_deref())
+                .await;
+            self.install(segment, signer, data_key, predecessors);
             // Winning CAS for `installed`: safe to delete orphaned K_S of `db`
             // strictly below (or competing at) `installed` and outside its chain.
             if after.delete_orphans {
@@ -1113,8 +1144,29 @@ impl Log {
         })
     }
 
-    /// Produces a [`Checkpoint`] (`CheckpointEvidence::Committed`, signed under
-    /// `SignKind::Checkpoint`) for a committed batch end `through` of `segment`.
+    /// Produces a [`Checkpoint`] for a cut at `through`, under the authority
+    /// of the writer of `segment` (this process's installed segment):
+    ///
+    /// - `through >= segment.base`: `through` must be a batch end of `segment`
+    ///   (`NotFound` otherwise) with `commit >= through` (`Unavailable`
+    ///   otherwise); `CheckpointEvidence::Committed` with a fresh writer seal
+    ///   (`SignKind::Batch`, `commit` = the writer's commit).
+    /// - `through < segment.base`: `through` must lie in `[base, E]` of a
+    ///   sealed predecessor `P` of `segment`'s own chain (reached through
+    ///   `Predecessor::Segment` links, at most [`MAX_PREDECESSORS`];
+    ///   `NotFound` otherwise; empty segments hold no position). If
+    ///   `through == E(P)`, the evidence is `Sealed { P's header, the link's
+    ///   quorum fence certificate }`. If `through < E(P)`, it is
+    ///   `Committed { P's header, seal }` with a seal by `P`'s own writer key
+    ///   (`last = through`, `commit = E(P)`), available only when this process
+    ///   wrote `P` (a self-seal): `through` must be one of its batch ends
+    ///   (`NotFound` otherwise); a predecessor this process did not write
+    ///   refuses `Needed { through: E(P) }` (only `E(P)` is provable), since
+    ///   the batch seals its keepers hold carry `commit < last`.
+    ///
+    /// `last_masking` must lie in `[masking_base, through]` of the segment
+    /// the evidence names (`InvalidBasis` otherwise). Every result verifies
+    /// under [`Checkpoint::verify_evidence`].
     pub fn checkpoint(
         &self,
         segment: &SegmentRef,
@@ -1129,6 +1181,9 @@ impl Log {
             .get(&segment.id)
             .cloned()
             .ok_or(LogError::NotWriter)?;
+        if through < writer.segment.genesis.base {
+            return self.checkpoint_predecessor(&writer, through, root, last_masking);
+        }
         if last_masking < segment.genesis.masking_base || last_masking > through {
             return Err(LogError::InvalidBasis);
         }
@@ -1151,6 +1206,58 @@ impl Log {
             last_masking,
             seal,
         ))
+    }
+
+    /// [`Self::checkpoint`] for a `through` in a sealed predecessor.
+    fn checkpoint_predecessor(
+        &self,
+        writer: &Writer,
+        through: Lsn,
+        root: Digest32,
+        last_masking: Lsn,
+    ) -> LogResult<Checkpoint> {
+        let pred = writer
+            .predecessors
+            .iter()
+            .find(|p| p.segment.genesis.base <= through && through <= p.end)
+            .ok_or(LogError::NotFound)?;
+        if last_masking < pred.segment.genesis.masking_base || last_masking > through {
+            return Err(LogError::InvalidBasis);
+        }
+        let checkpoint = if through == pred.end {
+            Checkpoint::sealed(
+                &pred.segment,
+                through,
+                pred.chain,
+                root,
+                last_masking,
+                pred.fence.clone(),
+            )
+        } else {
+            let Some((signer, ends)) = &pred.own else {
+                return Err(LogError::Needed { through: pred.end });
+            };
+            let Some((last, chain)) = ends.iter().find(|(last, _)| *last == through).copied()
+            else {
+                // A batch end evicted from the bounded list is unknown, not absent.
+                return Err(
+                    if ends.front().is_some_and(|(oldest, _)| *oldest > through) {
+                        LogError::Needed { through: pred.end }
+                    } else {
+                        LogError::NotFound
+                    },
+                );
+            };
+            // Everything through `E(P)` is decided by the quorum fence, so
+            // `commit = E(P)` (never above it: `admit` refuses a seal whose
+            // commit exceeds the recorded end).
+            let seal = sign_seal(signer, pred.segment.id, last, chain, pred.end);
+            Checkpoint::committed(&pred.segment, through, chain, root, last_masking, seal)
+        };
+        checkpoint
+            .verify_evidence(self.verifier())
+            .map_err(|_| LogError::Needed { through: pred.end })?;
+        Ok(checkpoint)
     }
 
     fn record_orphan(&self, db: &DbRef, segment: SegmentId, base: Lsn) {
@@ -1421,7 +1528,69 @@ impl Log {
         Err(last_error)
     }
 
-    fn install(&self, segment: SegmentRef, signer: Signer, data_key: Key32) {
+    /// The sealed predecessors of a just-installed segment, newest first: the
+    /// one it continues (`old`, with its link's end, chain and quorum fence
+    /// certificate), then — if this process wrote `old` — the ones `old`'s
+    /// writer remembered, else a best-effort walk of the older links. At most
+    /// [`MAX_PREDECESSORS`]; the walk stops at the first unreachable segment.
+    async fn sealed_predecessors(
+        &self,
+        installed: &SegmentRef,
+        old: Option<&SegmentRef>,
+        old_writer: Option<&Writer>,
+    ) -> Vec<SealedPredecessor> {
+        let Some(old) = old else {
+            return Vec::new();
+        };
+        let entry = |segment: &SegmentRef, link: &Predecessor| match link {
+            Predecessor::Segment {
+                id,
+                end,
+                chain,
+                fence,
+                ..
+            } if *id == segment.id => Some(SealedPredecessor {
+                segment: segment.clone(),
+                end: *end,
+                chain: *chain,
+                fence: fence.clone(),
+                own: None,
+            }),
+            _ => None,
+        };
+        let Some(mut first) = entry(old, &installed.genesis.predecessor) else {
+            return Vec::new();
+        };
+        let mut predecessors = Vec::new();
+        if let Some(writer) = old_writer {
+            first.own = Some((writer.signer.clone(), writer.state.lock().ends.clone()));
+            predecessors.push(first);
+            predecessors.extend(writer.predecessors.iter().cloned());
+        } else {
+            predecessors.push(first);
+            let mut cursor = old.clone();
+            while predecessors.len() < MAX_PREDECESSORS {
+                let Ok(Some(older)) = self.predecessor(&cursor).await else {
+                    break;
+                };
+                let Some(next) = entry(&older, &cursor.genesis.predecessor) else {
+                    break;
+                };
+                predecessors.push(next);
+                cursor = older;
+            }
+        }
+        predecessors.truncate(MAX_PREDECESSORS);
+        predecessors
+    }
+
+    fn install(
+        &self,
+        segment: SegmentRef,
+        signer: Signer,
+        data_key: Key32,
+        predecessors: Vec<SealedPredecessor>,
+    ) {
         let stop = CancellationToken::new();
         let lanes = segment
             .genesis
@@ -1443,7 +1612,8 @@ impl Log {
         let now = Instant::now();
         let writer = Arc::new(Writer {
             segment: segment.clone(),
-            signer,
+            signer: Arc::new(signer),
+            predecessors,
             data_key,
             created_at: now,
             state: Mutex::new(WriterState {
@@ -1453,7 +1623,7 @@ impl Log {
                 broken: None,
                 beaconed: pred_end,
                 last_activity: now,
-                ends: std::collections::VecDeque::new(),
+                ends: Arc::default(),
                 encryptions: 0,
             }),
             lanes,
@@ -1729,10 +1899,11 @@ impl Log {
             state.next = Lsn(last.0 + 1);
             state.last_activity = Instant::now();
             let seal = sign_seal(&writer.signer, segment.id, last, batch_chain, state.commit);
-            if state.ends.len() == MAX_BATCH_ENDS {
-                state.ends.pop_front();
+            let ends = Arc::make_mut(&mut state.ends);
+            if ends.len() == MAX_BATCH_ENDS {
+                ends.pop_front();
             }
-            state.ends.push_back((last, batch_chain));
+            ends.push_back((last, batch_chain));
             let request = SegRequest::Append {
                 segment: segment.id,
                 at,
@@ -2183,8 +2354,9 @@ impl Log {
         if replies.iter().any(|r| matches!(r, Ok(SegReply::State(_)))) {
             if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
                 let mut state = writer.state.lock();
-                while state.ends.get(1).is_some_and(|(last, _)| *last <= through) {
-                    state.ends.pop_front();
+                let ends = Arc::make_mut(&mut state.ends);
+                while ends.get(1).is_some_and(|(last, _)| *last <= through) {
+                    ends.pop_front();
                 }
             }
             Ok(())
