@@ -1,0 +1,24 @@
+#!/bin/sh
+# Versioned pre-push gate. Enable once per clone with:
+#   git config core.hooksPath .githooks
+# It checks the working tree's proof bindings statically (no Verus, no cargo build) and the committed
+# HEAD's crate graph against the enforced endgame rules (cargo metadata only). Bypass with --no-verify.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+
+echo "pre-push: Verus static binding check" >&2
+python3 -I verification/verus/test_check_bindings.py >/dev/null 2>&1 || {
+  echo "pre-push: check_bindings self-tests failed; run python3 -I verification/verus/test_check_bindings.py" >&2
+  exit 1
+}
+python3 -I verification/verus/check_bindings.py
+
+echo "pre-push: crate-graph enforce endgame" >&2
+log=$(mktemp "${TMPDIR:-/tmp}/logkeeper-crate-graph.XXXXXX")
+if ! tools/crate-graph/run.sh --enforce endgame >"$log" 2>&1; then
+  tail -n 40 "$log" >&2
+  echo "pre-push: crate-graph enforce failed; full output in $log" >&2
+  exit 1
+fi
+tail -n 1 "$log" >&2
+rm -f "$log"

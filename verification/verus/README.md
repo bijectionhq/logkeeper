@@ -16,6 +16,35 @@ The runner saves each command, stdout and stderr, the area manifest and
 SHA-256 hashes of the baseline inputs under `verification/verus/.results/`.
 Use `--evidence PATH` to choose a fresh output directory.
 
+## Static binding check
+
+`check_bindings.py` fails in under a second, without Verus or cargo, when a
+rename or move breaks a proof binding:
+
+- a file that `proof.rs` binds through `mod`, `#[path]` or `include!` is missing;
+- `--verify-module` or a `use super::<module>` in the harness names an
+  undeclared module, or an imported item is not defined exactly once;
+- a control edit targets a missing or non-harness file, or its `find` text does
+  not occur exactly once (edits apply in order, as in the runner);
+- an expected diagnostic's `function` is not defined exactly once in its file;
+- a link registry (`verification/link`: `specs.json`, `controls.json`,
+  `inventory.md`) names a missing file, function or type, or a control's
+  `find` text does not occur exactly once.
+
+```sh
+python3 -I verification/verus/check_bindings.py       # or: run.py --static
+python3 -I verification/verus/test_check_bindings.py  # its self-tests
+```
+
+`run.py` runs it before any Verus case. The versioned pre-push hook
+`.githooks/pre-push` runs it with its self-tests and
+`tools/crate-graph/run.sh --enforce endgame` (about 10 seconds in all).
+Enable the hook once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
 ## Area layout
 
 - `proof.rs` includes shipped Rust as the `production` module through relative

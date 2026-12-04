@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 
 
@@ -171,7 +172,12 @@ def main():
     parser.add_argument("areas", nargs="*", metavar="AREA", help="area names (default: all areas)")
     parser.add_argument("--verus", default="verus", help="Verus executable or shared launcher")
     parser.add_argument("--evidence", type=Path, help="fresh output directory (default: .results/run-*)")
+    parser.add_argument("--static", action="store_true", help="only run the static binding check (no Verus)")
     args = parser.parse_args()
+    # Fail fast, before any Verus case, when a rename or move broke a binding.
+    status = subprocess.run([sys.executable, "-I", str(AREAS / "check_bindings.py")]).returncode
+    if status or args.static:
+        parser.exit(status)
     manifests = {path.parent.name: path for path in sorted(AREAS.glob("*/area.json"))}
     unknown = set(args.areas) - manifests.keys()
     if unknown:
