@@ -254,7 +254,7 @@ question: SCALE-v1 §S3 and this obligation require `Unreachable` whenever fewer
   preserve this refusal precedence or should the caller and regression change to `Unreachable`?
 
 ## SCALE-S6-split-membership Splitting a leaf puts every member in exactly one child, the one its hash descends to
-status: claimed: codex-logkeeper 2026-12-04T16:12:03+0100
+status: written 8b01dff15377b8609b2aa27ff33878114e7fc426
 files: law/src/scale.rs (`bucket_prefix`, `split_side`, `child_prefix`, `split_child`, `leaf_splits`, spec fns
   `prefix_of`, `side_of`); proto/src/hint.rs (`BucketMembers::partition`, `leaf_write`, `HintBucket`);
   verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/SCALE-v1.md S6
