@@ -22,7 +22,7 @@ are evidence of equivocation that anyone can check without the records.
   of a segment with no batch yet (`last = base - 1`) carries `previous_last = last` and `previous = chain =
   chain_base(segment)` (an empty batch).
 - Signed payload (`SignKind::Batch`): `segment u128 ‖ last u64 ‖ previous_last u64 ‖ previous 32 ‖ chain 32 ‖
-  commit u64` (96 bytes).
+  commit u64` (104 bytes, before the signing context).
 - Canonical encoding (`BatchSeal::put`, `BatchSeal::read`, `decode`): `last ‖ previous_last ‖ previous ‖ chain ‖
   commit ‖ signature`; **`BATCH_SEAL_BYTES = 8 + 8 + 32 + 32 + 8 + 64 = 152`**.
 - `BatchSeal::sign_batch(signer, segment, last, previous_last, previous, chain, commit)`; `logkeeper::sign_seal`

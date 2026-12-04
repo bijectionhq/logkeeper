@@ -574,6 +574,49 @@ fn an_end_cause_disagreeing_with_its_basis_is_refused() {
     }
 }
 
+#[test]
+fn batch_seal_payload_and_signature_match_known_answer() {
+    const CONTEXT: &[u8] = b"logkeeper/batch/v2\0";
+    // Segment, last, previous_last, previous, chain, commit in signing order.
+    const PAYLOAD: &[u8; 104] = b"\
+        \x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\
+        \x21\x22\x23\x24\x25\x26\x27\x28\
+        \x11\x12\x13\x14\x15\x16\x17\x18\
+        0123456789abcdef0123456789abcdef\
+        ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef\
+        \x19\x1a\x1b\x1c\x1d\x1e\x1f\x20";
+    // OpenSSL Ed25519 over CONTEXT followed by PAYLOAD, from seed [0x42; 32].
+    const PUBLIC_KEY: [u8; 32] = [
+        0x21, 0x52, 0xf8, 0xd1, 0x9b, 0x79, 0x1d, 0x24, 0x45, 0x32, 0x42, 0xe1, 0x5f, 0x2e, 0xab,
+        0x6c, 0xb7, 0xcf, 0xfa, 0x7b, 0x6a, 0x5e, 0xd3, 0x00, 0x97, 0x96, 0x0e, 0x06, 0x98, 0x81,
+        0xdb, 0x12,
+    ];
+    const SIGNATURE: [u8; 64] = [
+        0x16, 0x47, 0xda, 0xcc, 0x72, 0xc0, 0x64, 0xcf, 0xbf, 0x8e, 0xbd, 0x0f, 0x4d, 0x7c, 0x9d,
+        0x91, 0xfc, 0xd3, 0x31, 0x9a, 0xb5, 0xac, 0x4d, 0xa8, 0x45, 0xa8, 0x0a, 0xa6, 0xce, 0xd1,
+        0x6f, 0x21, 0x94, 0x96, 0xe9, 0x02, 0x98, 0x23, 0xd7, 0x70, 0x79, 0xa1, 0x96, 0x55, 0x53,
+        0xdc, 0xfa, 0x88, 0x09, 0x44, 0xb3, 0x36, 0x76, 0x47, 0x7d, 0xba, 0x4a, 0x65, 0x19, 0x0d,
+        0xff, 0xd6, 0xf8, 0x0e,
+    ];
+
+    let signer = Signer::from_seed(&[0x42; 32]);
+    let segment = SegmentId(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+    let seal = BatchSeal::sign_batch(
+        &signer,
+        segment,
+        Lsn(0x2122_2324_2526_2728),
+        Lsn(0x1112_1314_1516_1718),
+        *b"0123456789abcdef0123456789abcdef",
+        *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef",
+        Lsn(0x191a_1b1c_1d1e_1f20),
+    );
+    assert_eq!(SignKind::Batch.context(), CONTEXT);
+    assert_eq!(seal.payload_of(segment).as_slice(), PAYLOAD);
+    assert_eq!(signer.public_key(), PUBLIC_KEY);
+    assert_eq!(seal.signature.0, SIGNATURE);
+    assert!(verify_signature(&PUBLIC_KEY, SignKind::Batch, PAYLOAD, &SIGNATURE));
+}
+
 /// HEADS-v1 H1, H7: the seal is 152 bytes, round-trips, links onto the seal
 /// of the batch before it, and two seals of one writer key that disagree
 /// about a position equivocate, decided from the two seals alone.
