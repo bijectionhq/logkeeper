@@ -210,3 +210,36 @@ drop, witness), `run` and `LogHarness` unchanged at `logkeeper_testkit::conforma
 `MemoryLog`'s role-trait impls one per module (`heads`, `reads`, `writer`, `maintenance`, `clock`) and the world
 state in `reference/world.rs`. Public testkit surface (wave-5 facade) unchanged.
 done-when: no file over ~500 lines; conformance case names unchanged (TRACE cites them); gates pass.
+
+## G10 Stale-reference sweep after the crate-graph and API-v1 cutovers
+status: todo
+files: every `*.md` and Rust doc/comment in the repo, except dated historical records (`docs/CRATE-GRAPH.md` §2–§9,
+`docs/endgame/drafts/`, `DECISIONS.md` history rows, `CHANGELOG*`, `VERIFY-DEBT.md` rows, `tools/crate-graph/` which
+is vendored)
+today: ~330 hits for retired paths and names: `stream::`, `next::log`, `src/stream/…`, `contract/src/next/…`,
+`LogError`, `LogResult`, `LogApi`, `set_root_fetch`, `Unavailable` (as a log error), `Next::Cold`, `End{successor,
+lost}`, plus pre-split file paths (`src/stream/log/keeper.rs`, `transport.rs`, `kwire/`, `tests/log.rs` before G8,
+`reference.rs` before G9, `keeper/src/core.rs` before G6, `src/log.rs` before G7).
+target: each live reference points at today's path or name (use `docs/CRATE-GRAPH.md` §10.9 and
+`docs/endgame/API-v1.md` for the mapping); TRACE.md / IMPLEMENTATION.md / CONTRACT.md / SPEC.md / READMEs / operator
+guide / rustdoc links all resolve. Text only: no code change. Add `tools/stale-refs.py` (python -I, no deps) that
+greps for the retired set and fails on live hits outside the exempt list, and call it from `.githooks/pre-push`.
+done-when: `tools/stale-refs.py` reports 0 live hits; gates pass.
+
+## G11 A final-pass planner for VERIFY-DEBT
+status: todo
+files: new `tools/verify-debt/` (python -I, stdlib only), `.githooks/` untouched
+today: build/test/prove are deferred; `VERIFY-DEBT.md` (Logkeeper, ~180 lines) and every commit's `Verify:` trailer
+record what is owed, in free text. RTDB (`VERIFY-DEBT.md` "Per commit" lines) and Bijection (`VERIFY-DEBT.md`) keep
+similar ledgers in their own formats.
+target: `tools/verify-debt/plan.py --repo <path> --since <rev> [--format logkeeper|rtdb|bijection]` reads the ledger
+and the `Verify:` trailers of every commit in `<rev>..HEAD`, normalises them into commands (cargo check/test/clippy
+with package and test filters, Verus areas, Lean, link, TLC cfgs, e2e scenarios, lint/gates), dedups, orders them
+cheap-to-expensive (check → clippy → unit tests → integration → chaos/fuzz → proofs → e2e), and groups them by commit
+range so a failure can be bisected to the commits that owe it. Output: a markdown plan and a JSON plan; `--emit-sh`
+writes a shell script that runs the plan with per-step logs and stops at the first failure. It must RUN NOTHING
+itself (no cargo, no provers). Unit tests with fixture ledgers for all three formats (copy small real samples from
+RTDB `VERIFY-DEBT.md` and Bijection's, read-only, via `git show origin/main:VERIFY-DEBT.md` in those repos at
+/Users/sachaichbiah/code/rtdb and /Users/sachaichbiah/code/bijection).
+done-when: plan.py produces a plan for Logkeeper since 8b0f5fa7 and for RTDB since 155dd9f37d with no unparsed rows
+(or an explicit "unparsed" section listing them); its tests pass with `python3 -I -m unittest`; gates pass.
