@@ -1,3 +1,4 @@
+import Logkeeper.Ideal.Theorems
 import Logkeeper.Ideal.Term
 
 /-!
