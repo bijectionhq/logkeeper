@@ -237,7 +237,7 @@ pub enum RootBasis {
         prev: Box<Checkpoint>,
         leaves: Vec<Digest32>,
     },
-    /// Declared loss (`End { lost: true }` and any pool-move successor adopting
+    /// Declared loss (`End { cause: EndCause::Lost { .. } }` and any pool-move successor adopting
     /// it): the durable point that survived (newest checkpoint, or birth basis
     /// `Empty`/`Fork` if never flushed, Ruling 5) plus operator [`LossEvidence`].
     Lost {

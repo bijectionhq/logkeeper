@@ -14,8 +14,9 @@ use logkeeper::{MemoryRegisters, RegisterFaults};
 use logkeeper::{KeeperSet, Log, LogConfig};
 use logkeeper_contract::Fresh;
 use logkeeper_contract::{
-    Answer, CellId, Checkpoint, DbId, DbRef, DurablePoint, Feed, FenceCertificate, FetchedRoot,
-    Head, HeadVersion, KeeperId, LogError, LogResult, LossEvidence, Lsn, Next, NodeId, PoolId,
+    Answer, CellId, Checkpoint, DbId, DbRef, DurablePoint, EndCause, Ending, Feed,
+    FenceCertificate, FetchedRoot, Head, HeadVersion, KeeperId, LogError, LogResult, LossEvidence,
+    Lsn, Next, NodeId, PoolId,
     Predecessor, Record, RootBasis, RootFetch, Scope, SegmentRef, SignedFenced, Versioned,
     fork_chain, root_digest,
 };
@@ -169,9 +170,9 @@ fn hot(head: &Versioned<Head>) -> SegmentRef {
     }
 }
 
-async fn wake(log: &Log, db: &DbRef, n: u8) -> Versioned<Head> {
+async fn wake(log: &Log, db: &DbRef, _n: u8) -> Versioned<Head> {
     let cold = log.create(db, Bytes::from_static(b"root")).await.unwrap();
-    log.seal(db, cold.version, Next::Hot { writer: key(n), checkpoint: None })
+    log.seal(db, cold.version, Next::Hot { checkpoint: None })
         .await
         .unwrap()
 }
@@ -205,17 +206,46 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
         .append(&hot(&head), Lsn(1), vec![rec(b"a"), rec(b"b")])
         .await
         .unwrap();
-    let ended = old
+    // RTDB parks before it moves: park at `E`, then end the cold head as a
+    // move (its root and basis carry over).
+    let parked = old
         .seal(
             &db,
             head.version,
-            Next::End {
-                root: Some(Bytes::from_static(b"r@2")),
-                successor: Some((pool_b.clone(), db.db)),
-                lost: false,
-                evidence: None,
-                durable: None,
+            Next::Park {
+                root: Bytes::from_static(b"r@2"),
+                through: Lsn(2),
+                chain: app.chain,
+                last_masking: Lsn(0),
             },
+        )
+        .await
+        .unwrap();
+    let Head::Cold {
+        root: parked_root,
+        through: parked_through,
+        chain: parked_chain,
+        basis: parked_basis,
+        ..
+    } = parked.value.clone()
+    else {
+        panic!("expected a parked head, got {:?}", parked.value)
+    };
+    world.roots.put(
+        parked_root,
+        db.clone(),
+        parked_through,
+        parked_chain,
+        parked_basis,
+    );
+    let ended = old
+        .seal(
+            &db,
+            parked.version,
+            Next::End(Ending::Moved {
+                to: (pool_b.clone(), db.db),
+                checkpoint: None,
+            }),
         )
         .await
         .unwrap();
@@ -224,8 +254,8 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
         root: Some(root),
         chain,
         basis: basis @ RootBasis::Checkpoint(_),
+        cause: EndCause::Moved { .. },
         last_masking,
-        ..
     } = ended.value.clone()
     else {
         panic!("expected an End with a Checkpoint basis, got {:?}", ended.value)
@@ -298,7 +328,6 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
             &moved_db,
             cold.version,
             Next::Hot {
-                writer: key(2),
                 checkpoint: None,
             },
         )
@@ -325,12 +354,12 @@ async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
         let (a, b) = (world.log(1), world.log(2));
         let cold = a.create(&db, Bytes::from_static(b"r")).await.unwrap();
         let (ra, rb) = tokio::join!(
-            a.seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None }),
-            b.seal(&db, cold.version, Next::Hot { writer: key(2), checkpoint: None }),
+            a.seal(&db, cold.version, Next::Hot { checkpoint: None }),
+            b.seal(&db, cold.version, Next::Hot { checkpoint: None }),
         );
         let (winner, loser, winner_log, loser_log) = match (ra, rb) {
-            (Ok(head), Err(LogError::Moved { .. })) => (head, 2u8, a, b),
-            (Err(LogError::Moved { .. }), Ok(head)) => (head, 1u8, b, a),
+            (Ok(head), Err(LogError::HeadMoved { .. })) => (head, 2u8, a, b),
+            (Err(LogError::HeadMoved { .. }), Ok(head)) => (head, 1u8, b, a),
             other => panic!("round {round}: exactly one seal must win: {other:?}"),
         };
         let segment = hot(&winner);
@@ -394,7 +423,7 @@ async fn a_fence_on_a_surviving_minority_refuses() {
     assert_eq!(other.fence(&segment).await, Err(LogError::Unavailable));
     assert_eq!(
         other
-            .seal(&db, head.version, Next::Hot { writer: key(2), checkpoint: None })
+            .seal(&db, head.version, Next::Hot { checkpoint: None })
             .await,
         Err(LogError::Unavailable)
     );
@@ -410,7 +439,7 @@ async fn a_fence_on_a_surviving_minority_refuses() {
     world.keepers.restart(m[2]);
     tokio::time::sleep(Q * 2).await;
     let moved = other
-        .seal(&db, head.version, Next::Hot { writer: key(2), checkpoint: None })
+        .seal(&db, head.version, Next::Hot { checkpoint: None })
         .await
         .unwrap();
     let successor = hot(&moved);
@@ -446,30 +475,28 @@ async fn losing_two_keepers_is_a_declared_loss() {
             .seal(
                 &db,
                 head.version,
-                Next::End {
-                    root: None,
-                    successor: None,
-                    lost: false,
-                    evidence: None,
-                    durable: None,
-                }
+                Next::End(Ending::Terminal {
+                    expected_end: Lsn(1),
+                    memo: Bytes::new(),
+                })
             )
             .await,
         Err(LogError::Unavailable),
         "without the declaration a minority fence refuses"
     );
-    let lost = |evidence| Next::End {
-        root: None,
-        successor: Some((pool(), DbId(3))),
-        lost: true,
-        evidence,
-        durable: None,
+    let lost = |evidence| {
+        Next::End(Ending::Lost {
+            evidence,
+            durable: None,
+            successor: Some((pool(), DbId(3))),
+        })
     };
     let named = |keepers: &[KeeperId]| LossEvidence {
         keepers: keepers.to_vec(),
         statement: Bytes::from_static(b"terminated"),
     };
-    for evidence in [None, Some(named(&m[..1])), Some(named(&[m[0], m[0]]))] {
+    // (A loss without evidence is no longer expressible: `Ending::Lost` requires it.)
+    for evidence in [named(&m[..1]), named(&[m[0], m[0]])] {
         assert_eq!(
             writer.seal(&db, head.version, lost(evidence)).await,
             Err(LogError::UnprovenLoss),
@@ -477,11 +504,11 @@ async fn losing_two_keepers_is_a_declared_loss() {
         );
     }
     let ended = writer
-        .seal(&db, head.version, lost(Some(named(&m[..2]))))
+        .seal(&db, head.version, lost(named(&m[..2])))
         .await
         .unwrap();
     let Head::End {
-        lost: true,
+        cause: EndCause::Lost { .. },
         end: Lsn(0),
         chain,
         basis,
@@ -566,16 +593,18 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     let m = members(&segment);
     world.keepers.stop(m[0]);
     world.keepers.stop(m[1]);
-    let evidence = Some(LossEvidence {
+    let evidence = LossEvidence {
         keepers: m[..2].to_vec(),
         statement: Bytes::from_static(b"terminated"),
-    });
-    let declare = |durable: Option<Checkpoint>, root: Option<Bytes>, lost: bool| Next::End {
-        root,
-        successor: Some((pool(), DbId(3))),
-        lost,
-        evidence: if lost { evidence.clone() } else { None },
-        durable,
+    };
+    // The durable checkpoint is verified against its fetched root, whose
+    // bytes become the ended head's root.
+    let declare = |durable: Option<Checkpoint>| {
+        Next::End(Ending::Lost {
+            evidence: evidence.clone(),
+            durable,
+            successor: Some((pool(), DbId(3))),
+        })
     };
     let mut bad_chain = cp.clone();
     bad_chain.chain = [7; 32];
@@ -596,33 +625,20 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     for entry in [bad_chain, wrong_key, wrong_through] {
         assert_eq!(
             writer
-                .seal(&db, head.version, declare(Some(entry), Some(root.clone()), true))
+                .seal(&db, head.version, declare(Some(entry)))
                 .await,
             Err(LogError::InvalidBasis)
         );
     }
-    assert_eq!(
-        writer
-            .seal(
-                &db,
-                head.version,
-                declare(Some(cp.clone()), Some(Bytes::from_static(b"other")), true)
-            )
-            .await,
-        Err(LogError::InvalidBasis)
-    );
-    assert_eq!(
-        writer
-            .seal(&db, head.version, declare(Some(cp.clone()), Some(root.clone()), false))
-            .await,
-        Err(LogError::InvalidBasis)
-    );
+    // (A caller-given root beside `durable`, and a durable checkpoint without
+    // a declared loss, are no longer expressible: the root is the one
+    // `durable`'s verification fetched, and `durable` exists only in `Lost`.)
     let ended = writer
-        .seal(&db, head.version, declare(Some(cp.clone()), Some(root.clone()), true))
+        .seal(&db, head.version, declare(Some(cp.clone())))
         .await
         .unwrap();
     let Head::End {
-        lost: true,
+        cause: EndCause::Lost { .. },
         end,
         chain: ended_chain,
         basis,
@@ -677,7 +693,6 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
             &child_db,
             child_cold.version,
             Next::Hot {
-                writer: key(1),
                 checkpoint: None,
             },
         )
@@ -695,21 +710,19 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
         .seal(
             &child_db,
             child_hot.version,
-            Next::End {
-                root: Some(child_root),
-                successor: None,
-                lost: true,
-                evidence: Some(LossEvidence {
+            Next::End(Ending::Lost {
+                evidence: LossEvidence {
                     keepers: cm[..2].to_vec(),
                     statement: Bytes::from_static(b"two-az-loss"),
-                }),
+                },
                 durable: None,
-            },
+                successor: None,
+            }),
         )
         .await
         .unwrap();
     let Head::End {
-        lost: true,
+        cause: EndCause::Lost { successor: None },
         end: child_end,
         basis: child_basis,
         ..
@@ -733,6 +746,49 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
         ),
         Ok(())
     );
+}
+
+/// API-v1 §5.1 (`FormatUnsupported`, class D): a head record of another
+/// format is refused before any fence. The hot segment's keepers are not
+/// fenced and the register keeps its bytes.
+#[tokio::test(start_paused = true)]
+async fn a_head_of_another_format_is_refused_before_any_fence() {
+    use logkeeper::{Condition, RegisterStore, head_key};
+    let world = World::new(Q);
+    let db = world.db(46);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    writer
+        .append(&segment, Lsn(1), vec![rec(b"a")])
+        .await
+        .unwrap();
+    // Rewrite the register under the previous head format's tag.
+    let key = head_key(&db);
+    let (bytes, tag) = world.registers.get(&key).await.unwrap().unwrap();
+    let mut old = b"logkeeper/head/v13\0".to_vec();
+    old.extend_from_slice(&bytes[logkeeper_contract::HEAD_TAG.len()..]);
+    world
+        .registers
+        .put(&key, Bytes::from(old.clone()), Condition::Matches(tag))
+        .await
+        .unwrap();
+    tokio::time::sleep(Q * 2).await;
+    let other = world.log(2);
+    assert_eq!(
+        other
+            .seal(&db, head.version, Next::Hot { checkpoint: None })
+            .await,
+        Err(LogError::FormatUnsupported)
+    );
+    for keeper in members(&segment) {
+        assert!(
+            !world.keepers.state(keeper, segment.id).unwrap().fenced,
+            "{keeper:?} was fenced"
+        );
+    }
+    let (after, _) = world.registers.get(&key).await.unwrap().unwrap();
+    assert_eq!(after.as_ref(), old.as_slice(), "the register is unchanged");
 }
 
 #[tokio::test]
@@ -769,11 +825,10 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
         .seal(
             &db,
             head.version,
-            Next::Cold {
+            Next::Park {
                 root: Bytes::from_static(b"r@1"),
                 through: Lsn(1),
                 chain,
-                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
@@ -822,10 +877,7 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
             .seal(
                 &target0,
                 cur0.version,
-                Next::Hot {
-                    writer: key(1),
-                    checkpoint: None
-                }
+                Next::Hot { checkpoint: None }
             )
             .await,
         Err(LogError::InvalidBasis)
@@ -838,34 +890,36 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
             .seal(
                 &target1,
                 cur1.version,
-                Next::Hot {
-                    writer: key(1),
-                    checkpoint: None
-                }
+                Next::Hot { checkpoint: None }
             )
             .await,
         Err(LogError::InvalidFence)
     );
 
-    let end = |basis, lost| Head::End {
+    let end = |basis, cause| Head::End {
         end: Lsn(1),
         root: Some(Bytes::from_static(b"r@1")),
         chain,
         basis,
-        successor: None,
-        lost,
+        cause,
         last_masking: Lsn(0),
     };
+    let terminal = || EndCause::Terminal {
+        last: None,
+        memo: Bytes::new(),
+    };
     assert_eq!(
-        end(minority_cp(&db), false).check_basis(&db, &*world.keepers.identities(), None),
+        end(minority_cp(&db), terminal()).check_basis(&db, &*world.keepers.identities(), None),
         Err(LogError::InvalidFence)
     );
+    // A `Lost` cause over a basis that is not `Lost`.
     assert_eq!(
-        end(basis.clone(), true).check_basis(&db, &*world.keepers.identities(), None),
+        end(basis.clone(), EndCause::Lost { successor: None })
+            .check_basis(&db, &*world.keepers.identities(), None),
         Err(LogError::UnprovenLoss)
     );
     assert_eq!(
-        end(basis, false).check_basis(&db, &*world.keepers.identities(), None),
+        end(basis, terminal()).check_basis(&db, &*world.keepers.identities(), None),
         Ok(())
     );
 }
@@ -925,7 +979,7 @@ async fn t2_a_reader_never_answers_an_uncommitted_target() {
     let other = world.log(2);
     let current = other.head(&db).await.unwrap().unwrap();
     let moved = other
-        .seal(&db, current.version, Next::Hot { writer: key(2), checkpoint: None })
+        .seal(&db, current.version, Next::Hot { checkpoint: None })
         .await
         .unwrap();
     let recorded = hot(&moved).genesis.predecessor_end();
@@ -997,7 +1051,7 @@ async fn t2_a_fenced_quorum_sends_the_reader_back_to_the_head() {
         other => panic!("unexpected {other:?}"),
     }
     let moved = writer
-        .seal(&db, head.version, Next::Hot { writer: key(1), checkpoint: None })
+        .seal(&db, head.version, Next::Hot { checkpoint: None })
         .await
         .unwrap();
     let query = reader.query(&segment).await.unwrap();
@@ -1115,11 +1169,10 @@ async fn park_refuses_a_root_below_the_adopted_tail() {
     world.keepers.restart(m[1]);
     world.keepers.restart(m[2]);
     let chain = world.keepers.state(m[0], segment.id).unwrap().tip.unwrap().chain;
-    let park = |through| Next::Cold {
+    let park = |through| Next::Park {
         root: Bytes::from_static(b"root@1"),
         through: Lsn(through),
         chain,
-        leaves: Vec::new(),
         last_masking: Lsn(0),
     };
     assert_eq!(
@@ -1188,13 +1241,10 @@ async fn register_throttling_is_busy_and_ambiguity_is_settled() {
         log.seal(
             &db,
             cold.version,
-            Next::End {
-                root: None,
-                successor: None,
-                lost: false,
-                evidence: None,
-                durable: None,
-            }
+            Next::End(Ending::Terminal {
+                expected_end: Lsn(0),
+                memo: Bytes::new(),
+            })
         )
         .await,
         Err(LogError::Busy)
@@ -1207,17 +1257,20 @@ async fn register_throttling_is_busy_and_ambiguity_is_settled() {
         .seal(
             &db,
             cold.version,
-            Next::End {
-                root: None,
-                successor: None,
-                lost: false,
-                evidence: None,
-                durable: None,
-            },
+            Next::End(Ending::Terminal {
+                expected_end: Lsn(0),
+                memo: Bytes::new(),
+            }),
         )
         .await
         .unwrap();
-    assert!(matches!(ended.value, Head::End { .. }));
+    assert!(matches!(
+        ended.value,
+        Head::End {
+            cause: EndCause::Terminal { last: None, .. },
+            ..
+        }
+    ));
     assert!(world.registers.keys()[0].starts_with("head/pool/"));
 }
 
@@ -1235,13 +1288,13 @@ async fn reads_of_old_segments_stop_at_the_recorded_end() {
         .await
         .unwrap();
     let second = writer
-        .seal(&db, first.version, Next::Hot { writer: key(1), checkpoint: None })
+        .seal(&db, first.version, Next::Hot { checkpoint: None })
         .await
         .unwrap();
     let s2 = hot(&second);
     writer.append(&s2, Lsn(3), vec![rec(b"c")]).await.unwrap();
     let third = writer
-        .seal(&db, second.version, Next::Hot { writer: key(1), checkpoint: None })
+        .seal(&db, second.version, Next::Hot { checkpoint: None })
         .await
         .unwrap();
     let reader = world.log(5);
@@ -1345,7 +1398,7 @@ async fn a_malicious_repairer_cannot_inject_records() {
     // An honest seal recovers E = 3 with the writer's own record.
     let other = world.log(2);
     let moved = other
-        .seal(&db, head.version, Next::Hot { writer: key(2), checkpoint: None })
+        .seal(&db, head.version, Next::Hot { checkpoint: None })
         .await
         .unwrap();
     assert_eq!(hot(&moved).genesis.base, Lsn(4));
@@ -1613,11 +1666,10 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
         .seal(
             &db,
             moved.version,
-            Next::Cold {
+            Next::Park {
                 root: Bytes::from_static(b"r3"),
                 through: Lsn(3),
                 chain: a3.chain,
-                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
@@ -1647,7 +1699,7 @@ async fn an_exported_history_replays_and_checks() {
         .await
         .unwrap();
     let woke = recorder
-        .seal(&a, &db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
+        .seal(&a, &db, cold.version, Next::Hot { checkpoint: None })
         .await
         .unwrap();
     let s1 = hot(&woke);
@@ -1667,7 +1719,7 @@ async fn an_exported_history_replays_and_checks() {
     drop(a);
     tokio::time::sleep(Q * 2).await;
     let failed_over = recorder
-        .seal(&b, &db, woke.version, Next::Hot { writer: key(2), checkpoint: None })
+        .seal(&b, &db, woke.version, Next::Hot { checkpoint: None })
         .await
         .unwrap();
     let s2 = hot(&failed_over);
@@ -1680,11 +1732,10 @@ async fn an_exported_history_replays_and_checks() {
             &b,
             &db,
             failed_over.version,
-            Next::Cold {
+            Next::Park {
                 root: Bytes::from_static(b"r3"),
                 through: Lsn(3),
                 chain: a3.chain,
-                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
@@ -1836,7 +1887,7 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
         let db = world.db(n);
         let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
         let hot = log
-            .seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
+            .seal(&db, cold.version, Next::Hot { checkpoint: None })
             .await
             .unwrap();
         let segment = hot.value.segment().unwrap();
@@ -1875,7 +1926,7 @@ async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
         let db = world.db(n);
         let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
         let hot = log
-            .seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
+            .seal(&db, cold.version, Next::Hot { checkpoint: None })
             .await
             .unwrap();
         segments.push((db, hot.value.segment().unwrap()));
@@ -1933,14 +1984,14 @@ async fn no_append_before_the_writers_own_cas() {
     let (winner, loser) = (world.log(1), world.log(2));
     let cold = winner.create(&db, Bytes::from_static(b"root")).await.unwrap();
     let won = winner
-        .seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
+        .seal(&db, cold.version, Next::Hot { checkpoint: None })
         .await
         .unwrap();
     assert!(matches!(
         loser
-            .seal(&db, cold.version, Next::Hot { writer: key(2), checkpoint: None })
+            .seal(&db, cold.version, Next::Hot { checkpoint: None })
             .await,
-        Err(LogError::Moved { .. })
+        Err(LogError::HeadMoved { .. })
     ));
     let segment = hot(&won);
     assert_eq!(
@@ -1993,7 +2044,7 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
     // Piggybacks commit 3.
     writer.append(&s1, Lsn(4), vec![rec(b"c")]).await.unwrap();
     let second = writer
-        .seal(&db, first.version, Next::Hot { writer: key(1), checkpoint: None })
+        .seal(&db, first.version, Next::Hot { checkpoint: None })
         .await
         .unwrap();
     let s2 = hot(&second);
@@ -2007,11 +2058,10 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
         .seal(
             &db,
             second.version,
-            Next::Cold {
+            Next::Park {
                 root: Bytes::from_static(b"r5"),
                 through: Lsn(5),
                 chain,
-                leaves: Vec::new(),
                 last_masking: Lsn(2),
             },
         )
@@ -2504,7 +2554,6 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
             &db,
             cold.version,
             Next::Hot {
-                writer: key(1),
                 checkpoint: None,
             }
         )
@@ -2531,7 +2580,6 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
             &db,
             installed.version,
             Next::Hot {
-                writer: key(1),
                 checkpoint: None,
             },
         )
@@ -2555,7 +2603,6 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
             &db,
             before_orphan.version,
             Next::Hot {
-                writer: key(1),
                 checkpoint: None,
             }
         ),
@@ -2563,14 +2610,13 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
             &db,
             before_orphan.version,
             Next::Hot {
-                writer: key(2),
                 checkpoint: None,
             }
         ),
     );
     let (loser_log, winner_log, winner_head) = match (r1, r2) {
-        (Ok(h), Err(LogError::Moved { .. })) => (w2, w1, h),
-        (Err(LogError::Moved { .. }), Ok(h)) => (w1, w2, h),
+        (Ok(h), Err(LogError::HeadMoved { .. })) => (w2, w1, h),
+        (Err(LogError::HeadMoved { .. }), Ok(h)) => (w1, w2, h),
         other => panic!("expected one win and one Moved, got {other:?}"),
     };
     let s_won = hot(&winner_head);
@@ -2597,7 +2643,6 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
             &db,
             winner_head.version,
             Next::Hot {
-                writer: loser_log.key(),
                 checkpoint: None,
             },
         )
@@ -2977,7 +3022,7 @@ async fn failed_k_s_create_never_installs_segment_as_head() {
         .unwrap();
 
     let err = writer
-        .seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
+        .seal(&db, cold.version, Next::Hot { checkpoint: None })
         .await
         .unwrap_err();
     assert_eq!(err, LogError::Unavailable);
@@ -3014,7 +3059,7 @@ async fn fresh_never_trusts_a_cached_cold_head() {
 
     // Another node wakes the database and appends LSN 1.
     let hot_head = writer
-        .seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
+        .seal(&db, cold.version, Next::Hot { checkpoint: None })
         .await
         .unwrap();
     let seg = hot(&hot_head);
@@ -3084,7 +3129,6 @@ async fn trim_does_not_strand_lagging_keeper_on_single_keeper_wal_loss() {
             &db,
             head.version,
             Next::Hot {
-                writer: key(2),
                 checkpoint: Some(cp),
             },
         )
@@ -3353,7 +3397,6 @@ async fn after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end() {
             &db,
             current.version,
             Next::Hot {
-                writer: key(2),
                 checkpoint: None,
             },
         )

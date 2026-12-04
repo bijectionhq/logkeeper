@@ -16,6 +16,14 @@ use std::fmt;
 
 const FORK_CHAIN_TAG: &[u8] = b"logkeeper/fork-chain/v1\0";
 
+/// The root digest of a `Sealed` checkpoint built without a root (a rootless
+/// `End`, such as a terminal seal from `Hot`): it names no root object, so
+/// only [`Checkpoint::verify_evidence`] applies to it. To cover a drop of
+/// that segment, the dropper flushes a root at `E` and re-wraps the same
+/// evidence with that root's digest: the `Sealed` evidence binds
+/// `(E, chain)`, not the root (API-v1 §4.6).
+pub const NO_ROOT: Digest32 = [0; 32];
+
 /// The single proof that history of `db` through `through` (with chain digest
 /// `chain` and `last_masking`) is durable in the root object digesting to
 /// `root` (`IDEAL.md` §0.2, Design Partner Ruling 2). Verified by [`Checkpoint::verify`].

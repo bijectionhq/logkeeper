@@ -11,8 +11,9 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    BatchSeal, Checkpoint, CheckpointEvidence, DbRef, Digest32, EMPTY_CHAIN, Feed, FetchedRoot,
-    Fresh, Head, HeadVersion, LogApi, LogError, LogResult, LossEvidence, Lsn, Next, Predecessor,
+    BatchSeal, Checkpoint, CheckpointEvidence, DbId, DbRef, Digest32, EMPTY_CHAIN, EndCause,
+    Ending, Feed, FetchedRoot, Fresh, Head, HeadVersion, LogApi, LogError, LogResult, LossEvidence,
+    Lsn, MAX_TERMINAL_MEMO, NO_ROOT, Next, Predecessor,
     QUORUM, Record, RootBasis, RootFetch, Scope, SegmentRef, SignKind, Signature, Signer,
     Versioned, Witnessed, chain_base, chain_fold_leaves, fork_chain, leaf_digest, root_digest,
     verify_signature,
@@ -53,6 +54,15 @@ pub async fn run<H: LogHarness>(harness: &H) {
     a_writer_checkpoints_a_cut_in_its_sealed_predecessor(harness).await;
     a_feed_walks_down_to_the_history(harness).await;
     a_witness_is_write_free_signed_and_nonce_bound(harness).await;
+    a_terminal_seal_from_hot_records_the_final_cut(harness).await;
+    a_terminal_seal_from_cold_records_the_parked_cut(harness).await;
+    a_terminal_seal_with_another_end_is_refused_end_mismatch(harness).await;
+    a_wake_of_a_terminal_head_is_refused_ended(harness).await;
+    a_terminal_seal_disposes_of_nothing(harness).await;
+    a_terminal_memo_over_the_limit_is_too_large(harness).await;
+    a_move_from_hot_needs_a_checkpoint_at_the_end(harness).await;
+    park_with_another_chain_is_a_chain_mismatch(harness).await;
+    a_handover_whose_root_does_not_fetch_is_refused_before_fencing(harness).await;
 }
 
 fn record(bytes: &'static [u8]) -> Record {
@@ -156,7 +166,6 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -199,7 +208,6 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
             &db,
             head.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -239,7 +247,6 @@ pub async fn seal_from_a_stale_version_conflicts<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -249,31 +256,18 @@ pub async fn seal_from_a_stale_version_conflicts<H: LogHarness>(harness: &H) {
         .seal(
             &db,
             cold.version,
-            Next::End {
-                root: None,
-                successor: None,
-                lost: false,
-                evidence: None,
-                durable: None,
-            },
+            Next::End(Ending::Terminal {
+                expected_end: Lsn(0),
+                memo: Bytes::new(),
+            }),
         )
         .await
     {
-        Err(LogError::Moved { current }) => assert_eq!(*current, woke),
+        Err(LogError::HeadMoved { current }) => assert_eq!(*current, woke),
         other => panic!("stale seal: {other:?}"),
     }
-    assert_eq!(
-        log.seal(
-            &db,
-            woke.version,
-            Next::Hot {
-                writer: harness.key(2),
-                checkpoint: None,
-            }
-        )
-        .await,
-        Err(LogError::NotWriter)
-    );
+    // The stale seal changed nothing.
+    assert_eq!(log.head(&db).await.unwrap(), Some(woke));
 }
 
 pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
@@ -285,7 +279,6 @@ pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         ),
@@ -293,15 +286,14 @@ pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(2),
                 checkpoint: None,
             },
         ),
     )
     .await;
     let (winner, winner_log, loser_log, loser_key) = match (&ra, &rb) {
-        (Ok(head), Err(LogError::Moved { .. })) => (head.clone(), &a, &b, harness.key(2)),
-        (Err(LogError::Moved { .. }), Ok(head)) => (head.clone(), &b, &a, harness.key(1)),
+        (Ok(head), Err(LogError::HeadMoved { .. })) => (head.clone(), &a, &b, harness.key(2)),
+        (Err(LogError::HeadMoved { .. }), Ok(head)) => (head.clone(), &b, &a, harness.key(1)),
         other => panic!("exactly one seal must win: {other:?}"),
     };
     assert_eq!(a.head(&db).await.unwrap(), Some(winner.clone()));
@@ -333,7 +325,6 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -349,11 +340,10 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
         .await
         .unwrap();
     let chain = app2.chain;
-    let park = |through| Next::Cold {
+    let park = |through| Next::Park {
         root: Bytes::from_static(b"r1"),
         through: Lsn(through),
         chain,
-        leaves: Vec::new(),
         last_masking: Lsn(0),
     };
     assert_eq!(
@@ -369,11 +359,10 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
         log.seal(
             &db,
             head.version,
-            Next::Cold {
+            Next::Park {
                 root: Bytes::from_static(b"r1"),
                 through: Lsn(2),
                 chain: app1.chain,
-                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
@@ -396,7 +385,6 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
             &db,
             parked.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -418,7 +406,6 @@ pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -452,13 +439,10 @@ pub async fn end_is_terminal<H: LogHarness>(harness: &H) {
         .seal(
             &db,
             cold.version,
-            Next::End {
-                root: None,
-                successor: None,
-                lost: false,
-                evidence: None,
-                durable: None,
-            },
+            Next::End(Ending::Terminal {
+                expected_end: Lsn(0),
+                memo: Bytes::new(),
+            }),
         )
         .await
         .unwrap();
@@ -466,7 +450,7 @@ pub async fn end_is_terminal<H: LogHarness>(harness: &H) {
         ended.value,
         Head::End {
             end: Lsn(0),
-            lost: false,
+            cause: EndCause::Terminal { last: None, .. },
             ..
         }
     ));
@@ -475,13 +459,37 @@ pub async fn end_is_terminal<H: LogHarness>(harness: &H) {
             &db,
             ended.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             }
         )
         .await,
-        Err(LogError::Ended)
+        Err(LogError::Ended {
+            current: Box::new(ended.clone())
+        })
     );
+    // Every other next is refused too, and the head never moves.
+    for next in [
+        Next::End(Ending::Terminal {
+            expected_end: Lsn(0),
+            memo: Bytes::new(),
+        }),
+        Next::End(Ending::Moved {
+            to: (db.pool.clone(), DbId(161)),
+            checkpoint: None,
+        }),
+        Next::Park {
+            root: Bytes::from_static(b"r"),
+            through: Lsn(0),
+            chain: EMPTY_CHAIN,
+            last_masking: Lsn(0),
+        },
+    ] {
+        assert!(matches!(
+            log.seal(&db, ended.version, next).await,
+            Err(LogError::Ended { .. })
+        ));
+    }
+    assert_eq!(log.head(&db).await.unwrap(), Some(ended));
 }
 
 pub async fn non_writer_fence_waits_for_silence<H: LogHarness>(harness: &H) {
@@ -493,7 +501,6 @@ pub async fn non_writer_fence_waits_for_silence<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -511,7 +518,6 @@ pub async fn non_writer_fence_waits_for_silence<H: LogHarness>(harness: &H) {
                     &db,
                     head.version,
                     Next::Hot {
-                        writer: harness.key(2),
                         checkpoint: None,
                     }
                 )
@@ -543,7 +549,6 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -574,11 +579,10 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
         .seal(
             &db,
             head.version,
-            Next::Cold {
+            Next::Park {
                 root: Bytes::from_static(b"r1"),
                 through: Lsn(3),
                 chain: app.chain,
-                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
@@ -598,7 +602,6 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
             &db,
             parked.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -618,7 +621,6 @@ pub async fn cold_reroots_move_strictly_forward_and_collapse<H: LogHarness>(harn
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -633,11 +635,10 @@ pub async fn cold_reroots_move_strictly_forward_and_collapse<H: LogHarness>(harn
         .seal(
             &db,
             woke.version,
-            Next::Cold {
+            Next::Park {
                 root: Bytes::from_static(b"r@2"),
                 through: Lsn(2),
                 chain: parked_chain,
-                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
@@ -645,7 +646,7 @@ pub async fn cold_reroots_move_strictly_forward_and_collapse<H: LogHarness>(harn
         .unwrap();
     roots.record_head(&db, &parked.value);
     let folded1 = vec![leaf_digest(&record(b"c"))];
-    let reroot = |through, chain, leaves: &Vec<Digest32>| Next::Cold {
+    let reroot = |through, chain, leaves: &Vec<Digest32>| Next::Reroot {
         root: Bytes::from_static(b"restored"),
         through: Lsn(through),
         chain,
@@ -709,7 +710,6 @@ pub async fn cold_reroots_move_strictly_forward_and_collapse<H: LogHarness>(harn
             &db,
             restored2.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -740,7 +740,6 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -855,7 +854,6 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
             &child_db,
             forked.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -864,18 +862,17 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
     assert_eq!(hot(&woke_child).genesis.base, Lsn(3));
     assert_eq!(hot(&woke_child).genesis.masking_base, Lsn(1));
 
-    // Pool move via End with root.
+    // Pool move from Hot: the flush checkpoint is exact at E = 3, and its
+    // fetched root becomes the End's root.
+    let target = harness.db(211);
     let moved = log
         .seal(
             &db,
             woke.version,
-            Next::End {
-                root: Some(Bytes::from_static(b"r@3")),
-                successor: None,
-                lost: false,
-                evidence: None,
-                durable: None,
-            },
+            Next::End(Ending::Moved {
+                to: (target.pool.clone(), target.db),
+                checkpoint: Some(flush_cp.clone()),
+            }),
         )
         .await
         .unwrap();
@@ -888,10 +885,11 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
             chain,
             basis: basis @ RootBasis::Checkpoint(_),
             last_masking,
-            ..
-        } => (root, end, chain, basis, last_masking),
-        other => panic!("expected End with Checkpoint basis, got {other:?}"),
+            cause: EndCause::Moved { to },
+        } if to == (target.pool.clone(), target.db) => (root, end, chain, basis, last_masking),
+        other => panic!("expected a moved End with a Checkpoint basis, got {other:?}"),
     };
+    assert_eq!(root, flush_root_bytes);
     assert_eq!(end, Lsn(3));
     assert_eq!(chain, app.chain);
     assert_eq!(last_masking, Lsn(1));
@@ -906,7 +904,6 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
     {
         fence_certificate.replies[0].signature.signature[0] ^= 1;
     }
-    let target = harness.db(211);
     assert_eq!(
         log.adopt(
             &target,
@@ -967,7 +964,6 @@ pub async fn head_versions_rise_by_one_per_cas<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -979,11 +975,10 @@ pub async fn head_versions_rise_by_one_per_cas<H: LogHarness>(harness: &H) {
         .await
         .unwrap();
     assert_eq!(log.head(&db).await.unwrap().unwrap().version, HeadVersion(2));
-    let park = |through| Next::Cold {
+    let park = |through| Next::Park {
         root: Bytes::from_static(b"r@1"),
         through: Lsn(through),
         chain: app.chain,
-        leaves: Vec::new(),
         last_masking: Lsn(0),
     };
     assert!(log.seal(&db, woke.version, park(2)).await.is_err());
@@ -996,7 +991,6 @@ pub async fn head_versions_rise_by_one_per_cas<H: LogHarness>(harness: &H) {
             &db,
             parked.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -1014,7 +1008,6 @@ pub async fn predecessors_are_walkable<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -1028,7 +1021,6 @@ pub async fn predecessors_are_walkable<H: LogHarness>(harness: &H) {
             &db,
             first.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -1047,7 +1039,6 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -1059,24 +1050,29 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
         keepers: members.iter().take(n).map(|m| m.keeper).collect(),
         statement: Bytes::from_static(b"terminated"),
     };
-    let end = |lost, evidence| Next::End {
-        root: None,
-        successor: None,
-        lost,
-        evidence,
-        durable: None,
+    let lost = |evidence, durable| {
+        Next::End(Ending::Lost {
+            evidence,
+            durable,
+            successor: None,
+        })
     };
-    for next in [
-        end(true, None),
-        end(true, Some(evidence(1))),
-        end(false, Some(evidence(2))),
-    ] {
+    // Evidence that does not cover a lost quorum: refused before any fence.
+    for keepers in [0, 1] {
         assert_eq!(
-            log.seal(&db, woke.version, next).await,
+            log.seal(&db, woke.version, lost(evidence(keepers), None)).await,
             Err(LogError::UnprovenLoss)
         );
     }
-    // A durable checkpoint comes only with a declared loss.
+    // A loss from a cold head: nothing to lose.
+    let other_db = harness.db(231);
+    let other = log.create(&other_db, Bytes::from_static(b"r")).await.unwrap();
+    assert_eq!(
+        log.seal(&other_db, other.version, lost(evidence(2), None)).await,
+        Err(LogError::UnprovenLoss)
+    );
+    assert_eq!(log.head(&other_db).await.unwrap(), Some(other));
+    // A durable checkpoint is verified before any fence.
     let fake_cp = Checkpoint::committed(
         &seg,
         seg.genesis.base,
@@ -1090,35 +1086,23 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
             signature: Signature([0; 64]),
         },
     );
+    assert!(matches!(
+        log.seal(&db, woke.version, lost(evidence(2), Some(fake_cp))).await,
+        Err(LogError::InvalidBasis | LogError::RootUnavailable)
+    ));
+    assert_eq!(log.head(&db).await.unwrap().unwrap().version, woke.version);
+    // Quorum still reachable -> NotLost, and the head is unchanged (class D).
     assert_eq!(
-        log.seal(
-            &db,
-            woke.version,
-            Next::End {
-                root: Some(Bytes::from_static(b"r")),
-                successor: None,
-                lost: false,
-                evidence: None,
-                durable: Some(fake_cp),
-            }
-        )
-        .await,
-        Err(LogError::InvalidBasis)
-    );
-    // Quorum still reachable -> NotLost.
-    assert_eq!(
-        log.seal(&db, woke.version, end(true, Some(evidence(2))))
-            .await,
+        log.seal(&db, woke.version, lost(evidence(2), None)).await,
         Err(LogError::NotLost)
     );
-    assert_eq!(log.head(&db).await.unwrap().unwrap().version, woke.version);
+    assert_eq!(log.head(&db).await.unwrap(), Some(woke.clone()));
     let failed_over = harness
         .node(2)
         .seal(
             &db,
             woke.version,
             Next::Hot {
-                writer: harness.key(2),
                 checkpoint: None,
             },
         )
@@ -1141,7 +1125,6 @@ pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: 
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -1227,7 +1210,6 @@ pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -1274,11 +1256,10 @@ pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H
         .seal(
             &db,
             resealed.version,
-            Next::Cold {
+            Next::Park {
                 root: Bytes::from_static(b"r3"),
                 through: Lsn(3),
                 chain: app.chain,
-                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
@@ -1300,7 +1281,6 @@ pub async fn drop_segment_requires_verified_covering_checkpoint<H: LogHarness>(h
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -1338,7 +1318,6 @@ pub async fn drop_segment_requires_verified_covering_checkpoint<H: LogHarness>(h
             &db,
             first.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -1362,11 +1341,10 @@ pub async fn drop_segment_requires_verified_covering_checkpoint<H: LogHarness>(h
         .seal(
             &db,
             second.version,
-            Next::Cold {
+            Next::Park {
                 root: Bytes::from_static(b"r@3"),
                 through: Lsn(3),
                 chain: app3.chain,
-                leaves: Vec::new(),
                 last_masking: Lsn(0),
             },
         )
@@ -1415,7 +1393,6 @@ pub async fn a_writer_checkpoints_a_cut_in_its_sealed_predecessor<H: LogHarness>
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -1507,7 +1484,6 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
             &db,
             cold.version,
             Next::Hot {
-                writer: harness.key(1),
                 checkpoint: None,
             },
         )
@@ -1569,11 +1545,10 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
     log.seal(
         &db,
         second.version,
-        Next::Cold {
+        Next::Park {
             root: Bytes::from_static(b"r3"),
             through: Lsn(3),
             chain: app3.chain,
-            leaves: Vec::new(),
             last_masking: Lsn(0),
         },
     )
@@ -1660,6 +1635,359 @@ pub async fn a_witness_is_write_free_signed_and_nonce_bound<H: LogHarness>(harne
     assert_eq!(
         log.witness(&foreign, nonce).await,
         Err(LogError::NotInScope)
+    );
+}
+
+// ---- TERM-v1 (API-v1 §4, §7 c2) ---------------------------------------------
+
+/// Wakes `db` on `log`, appends `records` at 1 and returns the hot head, its
+/// segment and the append.
+async fn hot_with<L: LogApi + ?Sized>(
+    log: &L,
+    db: &DbRef,
+    records: Vec<Record>,
+) -> (Versioned<Head>, SegmentRef, logkeeper_contract::Appended) {
+    let cold = log.create(db, Bytes::from_static(b"r")).await.unwrap();
+    let woke = log
+        .seal(db, cold.version, Next::Hot { checkpoint: None })
+        .await
+        .unwrap();
+    let segment = hot(&woke);
+    let app = log.append(&segment, Lsn(1), records).await.unwrap();
+    (woke, segment, app)
+}
+
+fn terminal(expected_end: u64, memo: &'static [u8]) -> Next {
+    Next::End(Ending::Terminal {
+        expected_end: Lsn(expected_end),
+        memo: Bytes::from_static(memo),
+    })
+}
+
+/// TM2: from Hot, the terminal seal fences the segment at a quorum and
+/// records the final cut `E`: rootless, `last` is the fenced segment, the
+/// basis is a `Sealed` checkpoint at `E` over `NO_ROOT`, the memo as given.
+pub async fn a_terminal_seal_from_hot_records_the_final_cut<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(300);
+    let (woke, segment, app) = hot_with(
+        &log,
+        &db,
+        vec![Record::masking(Bytes::from_static(b"m")), record(b"b")],
+    )
+    .await;
+    let memo: &'static [u8] = b"\x01ids-cuts-and-digests";
+    let ended = log.seal(&db, woke.version, terminal(2, memo)).await.unwrap();
+    assert_eq!(ended.version, HeadVersion(woke.version.0 + 1));
+    match &ended.value {
+        Head::End {
+            end,
+            root,
+            chain,
+            basis,
+            cause: EndCause::Terminal {
+                last: Some(last),
+                memo: recorded,
+            },
+            last_masking,
+        } => {
+            assert_eq!(*end, Lsn(2));
+            assert_eq!(*root, None);
+            assert_eq!(*chain, app.chain);
+            assert_eq!(**last, segment.genesis);
+            assert_eq!(&recorded[..], memo);
+            assert_eq!(*last_masking, Lsn(1));
+            match basis {
+                RootBasis::Checkpoint(cp) => {
+                    assert_eq!((cp.through, cp.chain, cp.root), (Lsn(2), app.chain, NO_ROOT));
+                    assert!(matches!(cp.evidence, CheckpointEvidence::Sealed { .. }));
+                    assert_eq!(cp.verify_evidence(&*harness.verifier()), Ok(()));
+                }
+                other => panic!("expected a sealed checkpoint basis, got {other:?}"),
+            }
+        }
+        other => panic!("expected a terminal End, got {other:?}"),
+    }
+    assert!(log.query(&segment).await.unwrap().fenced);
+    assert_eq!(
+        ended.value.check_basis(&db, &*harness.verifier(), None),
+        Ok(())
+    );
+    assert_eq!(log.head(&db).await.unwrap(), Some(ended));
+}
+
+/// TM2: from Cold, the terminal seal is exact on `through`; the cold root,
+/// chain, basis and masking carry over, and `last` is `None`.
+pub async fn a_terminal_seal_from_cold_records_the_parked_cut<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let roots = Roots::default();
+    log.set_root_fetch(Arc::new(roots.clone()));
+    let db = harness.db(301);
+    let (woke, _, app) = hot_with(&log, &db, vec![record(b"a")]).await;
+    let parked = log
+        .seal(
+            &db,
+            woke.version,
+            Next::Park {
+                root: Bytes::from_static(b"r@1"),
+                through: Lsn(1),
+                chain: app.chain,
+                last_masking: Lsn(0),
+            },
+        )
+        .await
+        .unwrap();
+    roots.record_head(&db, &parked.value);
+    let Head::Cold {
+        root,
+        through,
+        chain,
+        basis,
+        last_masking,
+    } = parked.value.clone()
+    else {
+        panic!("expected a parked head");
+    };
+    let ended = log.seal(&db, parked.version, terminal(1, b"")).await.unwrap();
+    assert_eq!(
+        ended.value,
+        Head::End {
+            end: through,
+            root: Some(root),
+            chain,
+            basis,
+            cause: EndCause::Terminal {
+                last: None,
+                memo: Bytes::new(),
+            },
+            last_masking,
+        }
+    );
+    assert_eq!(ended.version, HeadVersion(parked.version.0 + 1));
+}
+
+/// TM2, class D: a terminal seal whose expected end is not the recovered
+/// (Hot) or parked (Cold) end is refused `EndMismatch { actual }`, and the
+/// head is unchanged.
+pub async fn a_terminal_seal_with_another_end_is_refused_end_mismatch<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(302);
+    let (woke, _, _) = hot_with(&log, &db, vec![record(b"a"), record(b"b")]).await;
+    for expected in [0, 1, 3] {
+        assert_eq!(
+            log.seal(&db, woke.version, terminal(expected, b"")).await,
+            Err(LogError::EndMismatch { actual: Lsn(2) })
+        );
+        assert_eq!(log.head(&db).await.unwrap(), Some(woke.clone()));
+    }
+    let cold_db = harness.db(303);
+    let cold = log.create(&cold_db, Bytes::from_static(b"r")).await.unwrap();
+    assert_eq!(
+        log.seal(&cold_db, cold.version, terminal(5, b"")).await,
+        Err(LogError::EndMismatch { actual: Lsn(0) })
+    );
+    assert_eq!(log.head(&cold_db).await.unwrap(), Some(cold));
+}
+
+/// TM3, class D: a terminal head is irrevocable. A wake (from any node), a
+/// reseal and every other seal are refused `Ended { current }`, and the head
+/// never moves.
+pub async fn a_wake_of_a_terminal_head_is_refused_ended<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(304);
+    let (woke, _, _) = hot_with(&log, &db, vec![record(b"a")]).await;
+    let ended = log.seal(&db, woke.version, terminal(1, b"")).await.unwrap();
+    for node in [1, 2] {
+        assert_eq!(
+            harness
+                .node(node)
+                .seal(&db, ended.version, Next::Hot { checkpoint: None })
+                .await,
+            Err(LogError::Ended {
+                current: Box::new(ended.clone())
+            })
+        );
+    }
+    assert_eq!(
+        log.reseal(&db, None).await,
+        Err(LogError::Ended {
+            current: Box::new(ended.clone())
+        })
+    );
+    assert!(matches!(
+        log.seal(&db, ended.version, terminal(1, b"")).await,
+        Err(LogError::Ended { .. })
+    ));
+    assert_eq!(log.head(&db).await.unwrap(), Some(ended));
+}
+
+/// TM5: a terminal seal disposes of nothing. The final segment's records
+/// still read back (its `K_S` was not deleted and its keepers keep its
+/// bytes), capped at the final cut.
+pub async fn a_terminal_seal_disposes_of_nothing<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(305);
+    let (woke, segment, app) = hot_with(&log, &db, vec![record(b"a"), record(b"b")]).await;
+    let ended = log.seal(&db, woke.version, terminal(2, b"")).await.unwrap();
+    assert!(matches!(ended.value, Head::End { end: Lsn(2), .. }));
+    let page = log.read(&segment, Lsn(1), 10).await.unwrap();
+    assert_eq!(
+        page.records
+            .iter()
+            .map(|(at, r)| (at.0, r.bytes.clone()))
+            .collect::<Vec<_>>(),
+        vec![(1, Bytes::from_static(b"a")), (2, Bytes::from_static(b"b"))]
+    );
+    assert_eq!(page.committed, Lsn(2));
+    assert!(page.sealed);
+    assert_eq!(page.chain, app.chain);
+}
+
+/// TM7, class D: a terminal memo over `MAX_TERMINAL_MEMO` bytes is refused
+/// `MemoTooLarge { len }` before any fence: the head is unchanged and the
+/// writer keeps appending. A memo of exactly the limit is accepted.
+pub async fn a_terminal_memo_over_the_limit_is_too_large<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(306);
+    let (woke, segment, _) = hot_with(&log, &db, vec![record(b"a")]).await;
+    let over = Bytes::from(vec![1; MAX_TERMINAL_MEMO + 1]);
+    assert_eq!(
+        log.seal(
+            &db,
+            woke.version,
+            Next::End(Ending::Terminal {
+                expected_end: Lsn(1),
+                memo: over,
+            }),
+        )
+        .await,
+        Err(LogError::MemoTooLarge {
+            len: MAX_TERMINAL_MEMO + 1
+        })
+    );
+    assert_eq!(log.head(&db).await.unwrap(), Some(woke.clone()));
+    assert!(!log.query(&segment).await.unwrap().fenced);
+    assert_eq!(
+        log.append(&segment, Lsn(2), vec![record(b"b")])
+            .await
+            .map(|a| a.end),
+        Ok(Lsn(2))
+    );
+    let limit = Bytes::from(vec![2; MAX_TERMINAL_MEMO]);
+    let ended = log
+        .seal(
+            &db,
+            woke.version,
+            Next::End(Ending::Terminal {
+                expected_end: Lsn(2),
+                memo: limit.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        &ended.value,
+        Head::End { cause: EndCause::Terminal { memo, .. }, .. } if *memo == limit
+    ));
+}
+
+/// API-v1 §3.2: a move from Hot needs a checkpoint exact at `E`. Without
+/// one it is refused `InvalidBasis` before any fence (the writer keeps
+/// appending); one below `E` is `TailBeyondRoot { end: E }`, head unchanged.
+pub async fn a_move_from_hot_needs_a_checkpoint_at_the_end<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let roots = Roots::default();
+    log.set_root_fetch(Arc::new(roots.clone()));
+    let db = harness.db(307);
+    let (woke, segment, app) = hot_with(&log, &db, vec![record(b"a")]).await;
+    let to = (db.pool.clone(), DbId(308));
+    assert_eq!(
+        log.seal(
+            &db,
+            woke.version,
+            Next::End(Ending::Moved {
+                to: to.clone(),
+                checkpoint: None,
+            }),
+        )
+        .await,
+        Err(LogError::InvalidBasis)
+    );
+    assert!(!log.query(&segment).await.unwrap().fenced);
+    let app2 = log.append(&segment, Lsn(2), vec![record(b"b")]).await.unwrap();
+    assert_eq!(app2.end, Lsn(2));
+    let root = Bytes::from_static(b"r@1");
+    let cp = log
+        .checkpoint(&segment, Lsn(1), root_digest(&root), Lsn(0))
+        .unwrap();
+    roots.put(FetchedRoot {
+        bytes: root,
+        db: db.clone(),
+        through: Lsn(1),
+        chain: app.chain,
+        basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+    });
+    assert_eq!(
+        log.seal(
+            &db,
+            woke.version,
+            Next::End(Ending::Moved {
+                to,
+                checkpoint: Some(cp),
+            }),
+        )
+        .await,
+        Err(LogError::TailBeyondRoot { end: Lsn(2) })
+    );
+    assert_eq!(log.head(&db).await.unwrap(), Some(woke));
+}
+
+/// `ChainMismatch`, class D: a park at `E` with another chain is refused with
+/// the recovered chain, and the head is unchanged.
+pub async fn park_with_another_chain_is_a_chain_mismatch<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(309);
+    let (woke, _, app) = hot_with(&log, &db, vec![record(b"a")]).await;
+    assert_eq!(
+        log.seal(
+            &db,
+            woke.version,
+            Next::Park {
+                root: Bytes::from_static(b"r@1"),
+                through: Lsn(1),
+                chain: [9; 32],
+                last_masking: Lsn(0),
+            },
+        )
+        .await,
+        Err(LogError::ChainMismatch { chain: app.chain })
+    );
+    assert_eq!(log.head(&db).await.unwrap(), Some(woke));
+}
+
+/// `RootUnavailable`, class D: a handover checkpoint whose root does not
+/// fetch is refused before any fence: the head is unchanged, the segment is
+/// not fenced and the writer keeps appending.
+pub async fn a_handover_whose_root_does_not_fetch_is_refused_before_fencing<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    log.set_root_fetch(Arc::new(Roots::default()));
+    let db = harness.db(310);
+    let (woke, segment, _) = hot_with(&log, &db, vec![record(b"a")]).await;
+    let cp = log
+        .checkpoint(&segment, Lsn(1), root_digest(b"never-flushed"), Lsn(0))
+        .unwrap();
+    assert_eq!(
+        log.seal(&db, woke.version, Next::Hot { checkpoint: Some(cp) })
+            .await,
+        Err(LogError::RootUnavailable)
+    );
+    assert_eq!(log.head(&db).await.unwrap(), Some(woke));
+    assert!(!log.query(&segment).await.unwrap().fenced);
+    assert_eq!(
+        log.append(&segment, Lsn(2), vec![record(b"b")])
+            .await
+            .map(|a| a.end),
+        Ok(Lsn(2))
     );
 }
 

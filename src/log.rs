@@ -19,11 +19,11 @@ use futures::stream::FuturesUnordered;
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
     Appended, BatchSeal, CellId, Checkpoint, D_SEG, DbRef, Digest32, DurablePoint, EMPTY_CHAIN,
-    Feed, FenceCertificate, Head, HeadRecord, HeadVersion, IdentityVerifier, KeeperId, Key32,
-    KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn, MAX_SEGMENT_RECORDS, Member, Next,
-    NoRoots, Page, PoolId, Predecessor, QUORUM, Query, Record, RootBasis, RootFetch, Scope,
+    EndCause, Ending, Feed, FenceCertificate, Head, HeadRecord, HeadVersion, IdentityVerifier,
+    KeeperId, Key32, KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn, MAX_SEGMENT_RECORDS,
+    MAX_TERMINAL_MEMO, Member, NO_ROOT, Next, NoRoots, Page, PoolId, Predecessor, QUORUM, Query, Record, RootBasis, RootFetch, Scope,
     SegmentGenesis, SegmentId, SegmentKeyError, SegmentKeys, SegmentRef, SignedWitness, Signer,
-    TimeWitness, Versioned, Witnessed, admit_drop, chain_base, chain_step, feed_via, fork_chain, open_record_payload,
+    TimeWitness, Versioned, Witnessed, admit_drop, chain_base, chain_fold_leaves, chain_step, feed_via, fork_chain, open_record_payload,
     roll_due, root_digest, seal_record_payload,
 };
 use logkeeper_contract::Fresh;
@@ -699,195 +699,162 @@ impl Log {
 
     // ---- seal ---------------------------------------------------------
 
-    /// The only authority act (`IDEAL.md` §0.2, Rulings 1-5): fence and
-    /// recover the head's segment, prepare `next`, CAS the head from `expected`.
+    /// The only authority act (`IDEAL.md` §0.2, Rulings 1-5; API-v1 §4.1).
+    /// `law::transition` decides; this only carries out its effect:
+    ///
+    /// 1. scope; 2. read the head; 3. version (`HeadMoved`);
+    /// 4. the law over the unfenced head (`Ended`, and every refusal that
+    ///    needs no `E`, before any fence), then the inputs: the memo's size,
+    ///    every given checkpoint (`same_database`, `Checkpoint::verify`), a
+    ///    cold head's basis;
+    /// 5. fence and recover a hot head (`NoQuorum` when no quorum answers),
+    ///    and the law again over what it recovered;
+    /// 6. carry out the transition (prepare and admit a segment, or build
+    ///    the cold or ended head) and CAS it from `expected`.
     pub async fn seal(
         &self,
         db: &DbRef,
         expected: HeadVersion,
         next: Next,
     ) -> LogResult<Versioned<Head>> {
+        // 1. Scope.
         self.scoped(db)?;
         let roots = self.roots();
+        // 2. Read the head, strongly consistent.
         let (current, tag) = self.read_head(db).await?.ok_or(LogError::NotFound)?;
+        let observed = Versioned {
+            value: current.head.clone(),
+            version: current.version,
+        };
+        // 3. Version.
         if current.version != expected {
-            return Err(LogError::Moved {
-                current: Box::new(Versioned {
-                    value: current.head,
-                    version: current.version,
-                }),
+            return Err(LogError::HeadMoved {
+                current: Box::new(observed),
             });
         }
-        if let Next::Hot { writer, .. } = &next
-            && *writer != self.key()
+        // 4. The law over the unfenced head: an `End` head, and every refusal
+        // that needs no `E`, before anything else.
+        let head_shape = current.head.shape();
+        let next_shape = next.shape(&current.head);
+        let fold = match (&current.head, &next) {
+            (Head::Cold { chain, .. }, Next::Reroot { leaves, .. }) => chain_fold_leaves(*chain, leaves),
+            _ => EMPTY_CHAIN,
+        };
+        let mut transition = law::transition(head_shape, next_shape, law::Recovered::NotRun)
+            .map_err(|refusal| LogError::from_law(refusal, &observed, fold))?;
+        // The inputs, before any fence.
+        if let Next::End(Ending::Terminal { memo, .. }) = &next
+            && memo.len() > MAX_TERMINAL_MEMO
         {
-            return Err(LogError::NotWriter);
+            return Err(LogError::MemoTooLarge { len: memo.len() });
         }
-        // Handover checkpoint (`Next::Hot.checkpoint`, Ruling 3): verified via
-        // `Checkpoint::verify` before fencing.
-        let checkpoint = match (&next, &current.head) {
-            (
-                Next::Hot {
-                    checkpoint: Some(cp),
-                    ..
-                },
-                Head::Hot { .. },
-            ) => {
-                if !cp.db.same_database(db) {
-                    return Err(LogError::InvalidBasis);
-                }
-                cp.verify(self.verifier(), roots.as_ref())?;
-                Some(Box::new(cp.clone()))
+        let given = match &next {
+            Next::Hot {
+                checkpoint: Some(cp),
             }
-            (
-                Next::Hot {
-                    checkpoint: Some(_),
-                    ..
-                },
-                _,
-            ) => return Err(LogError::InvalidBasis),
+            | Next::End(Ending::Moved {
+                checkpoint: Some(cp),
+                ..
+            })
+            | Next::End(Ending::Lost {
+                durable: Some(cp), ..
+            }) => Some(cp),
             _ => None,
         };
-        // Validate declared-loss inputs before fencing.
-        if let Next::End {
-            lost,
-            evidence,
-            durable,
-            root,
-            ..
-        } = &next
-        {
-            let covered = match (&current.head, evidence) {
-                (Head::Hot { genesis, .. }, Some(evidence)) => evidence.covers(&genesis.members),
-                (_, _) => false,
-            };
-            if *lost != evidence.is_some() || (*lost && !covered) {
-                return Err(LogError::UnprovenLoss);
+        // `verify`'s fetched bytes become the `End.root` of `Moved` from Hot
+        // and of `Lost` with `durable`.
+        let mut fetched_root = None;
+        if let Some(cp) = given {
+            if !cp.db.same_database(db) {
+                return Err(LogError::InvalidBasis);
             }
-            if let Some(cp) = durable {
-                if !*lost
-                    || !cp.db.same_database(db)
-                    || !root.as_deref().is_some_and(|r| cp.names(r))
-                {
-                    return Err(LogError::InvalidBasis);
-                }
-                cp.verify(self.verifier(), roots.as_ref())?;
-            }
+            fetched_root = Some(cp.verify(self.verifier(), roots.as_ref())?.bytes);
         }
-        let (loss_evidence, durable_cp) = match &next {
-            Next::End {
-                lost: true,
-                evidence: Some(evidence),
-                durable,
-                ..
-            } => (Some(evidence.clone()), durable.clone()),
-            _ => (None, None),
-        };
-        let declared_loss = loss_evidence.is_some();
-        let mut recovered = true;
-        let (end, masking, recovered_chain, recovered_cert, cold_basis, predecessor, hot) =
-            match &current.head {
-                Head::End { .. } => return Err(LogError::Ended),
-                Head::Cold {
-                    root,
-                    through,
-                    chain,
-                    basis,
-                    last_masking,
-                } => {
-                    current
-                        .head
-                        .check_basis(db, self.verifier(), Some(roots.as_ref()))?;
-                    let predecessor = match basis {
-                        RootBasis::Empty => Predecessor::Empty,
-                        RootBasis::Checkpoint(cp) => Predecessor::Checkpoint(cp.clone()),
-                        _ => Predecessor::Root {
-                            digest: root_digest(root),
-                            through: *through,
-                            chain: *chain,
-                            basis: basis.clone(),
-                        },
-                    };
-                    (
-                        *through,
-                        *last_masking,
-                        *chain,
-                        None,
-                        Some(basis.clone()),
-                        predecessor,
-                        None,
-                    )
-                }
-                Head::Hot { genesis, .. } => {
-                    let segment = &SegmentRef::new(genesis.clone());
-                    if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
-                        writer.mark(LogError::Fenced);
-                    }
-                    match self.fence_recover(segment).await {
-                        Ok(_) if declared_loss => return Err(LogError::NotLost),
-                        Ok(Recovered { end, .. })
-                            if checkpoint.as_ref().is_some_and(|c| c.through > end) =>
-                        {
-                            return Err(LogError::InvalidBasis);
-                        }
-                        Ok(Recovered {
-                            end,
-                            masking,
-                            chain,
-                            seal,
-                            certificate,
-                        }) => (
-                            end,
-                            masking,
-                            chain,
-                            Some(certificate.clone()),
-                            None,
-                            Predecessor::Segment {
-                                id: segment.id,
-                                base: segment.genesis.base,
-                                end,
-                                members: segment.genesis.members.clone(),
-                                chain,
-                                seal,
-                                fence: certificate,
-                                checkpoint,
-                            },
-                            Some(segment.clone()),
-                        ),
-                        // Declared loss exception (Ruling 5): quorum unreachable.
-                        Err(LogError::Unavailable) if declared_loss => {
-                            recovered = false;
-                            let evidence = loss_evidence.clone().ok_or(LogError::UnprovenLoss)?;
-                            let (durable, end, chain, masking) = match durable_cp {
-                                Some(cp) => {
-                                    let t = cp.through;
-                                    let c = cp.chain;
-                                    let m = cp.last_masking;
-                                    (DurablePoint::Checkpoint(Box::new(cp)), t, c, m)
-                                }
-                                None => self.birth_durable_point(segment).await?,
-                            };
-                            let basis = RootBasis::Lost { durable, evidence };
-                            (
-                                end,
-                                masking,
-                                chain,
-                                None,
-                                Some(basis),
-                                Predecessor::Empty,
-                                Some(segment.clone()),
-                            )
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-            };
+        if let Head::Cold { .. } = &current.head {
+            current
+                .head
+                .check_basis(db, self.verifier(), Some(roots.as_ref()))?;
+        }
 
+        // 5. Fence a hot head, and the law again over what it recovered.
+        let mut hot = None;
+        let mut fenced = None;
+        if let law::Transition::Fence = transition {
+            let Head::Hot { genesis, .. } = &current.head else {
+                return Err(LogError::Corrupted);
+            };
+            let segment = SegmentRef::new(genesis.clone());
+            if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
+                writer.mark(LogError::Fenced);
+            }
+            let recovered = match self.fence_recover(&segment).await {
+                Ok(recovered) => Some(recovered),
+                // No quorum answered the fence.
+                Err(LogError::Unavailable) => None,
+                Err(error) => return Err(error),
+            };
+            let (shape, compared) = match &recovered {
+                Some(r) => (
+                    law::Recovered::Fenced(law::Cut {
+                        through: r.end.0,
+                        chain: r.chain,
+                    }),
+                    r.chain,
+                ),
+                None => (law::Recovered::NoQuorum, EMPTY_CHAIN),
+            };
+            transition = law::transition(head_shape, next_shape, shape)
+                .map_err(|refusal| LogError::from_law(refusal, &observed, compared))?;
+            hot = Some(segment);
+            fenced = recovered;
+        }
+
+        // 6. Carry out the transition. Nothing below decides: a `next` that
+        // does not fit the transition is a broken law, never a panic.
         let mut prepared = None;
-        let value = match next {
-            Next::Hot { writer, .. } => {
+        let value = match (transition, next) {
+            (law::Transition::Install { base }, Next::Hot { checkpoint }) => {
+                let (masking, predecessor) = match (&current.head, &hot, &fenced) {
+                    (
+                        Head::Cold {
+                            root,
+                            through,
+                            chain,
+                            basis,
+                            last_masking,
+                        },
+                        _,
+                        _,
+                    ) => {
+                        let predecessor = match basis {
+                            RootBasis::Empty => Predecessor::Empty,
+                            RootBasis::Checkpoint(cp) => Predecessor::Checkpoint(cp.clone()),
+                            _ => Predecessor::Root {
+                                digest: root_digest(root),
+                                through: *through,
+                                chain: *chain,
+                                basis: basis.clone(),
+                            },
+                        };
+                        (*last_masking, predecessor)
+                    }
+                    (Head::Hot { .. }, Some(segment), Some(r)) => (
+                        r.masking,
+                        Predecessor::Segment {
+                            id: segment.id,
+                            base: segment.genesis.base,
+                            end: r.end,
+                            members: segment.genesis.members.clone(),
+                            chain: r.chain,
+                            seal: r.seal.clone(),
+                            fence: r.certificate.clone(),
+                            checkpoint: checkpoint.map(Box::new),
+                        },
+                    ),
+                    _ => return Err(LogError::Corrupted),
+                };
                 let (segment, signer, data_key) =
-                    self.prepare(db, end, predecessor, masking).await?;
+                    self.prepare(db, Lsn(base), predecessor, masking).await?;
                 if let Some(old) = &hot
                     && let Err(error) = self.admit(&segment.genesis, old).await
                 {
@@ -896,105 +863,203 @@ impl Log {
                     return Err(error);
                 }
                 prepared = Some((segment.clone(), signer, data_key));
-                Head::Hot {
-                    segment: segment.id,
-                    writer,
-                    genesis: segment.genesis.clone(),
+                Head::hot(segment.genesis.clone())
+            }
+            (
+                law::Transition::Park { through },
+                Next::Park {
+                    root,
+                    chain,
+                    last_masking,
+                    ..
+                },
+            ) => {
+                let (Some(segment), Some(r)) = (&hot, &fenced) else {
+                    return Err(LogError::Corrupted);
+                };
+                let through = Lsn(through);
+                let final_masking = last_masking.max(r.masking).min(through);
+                let cp = Checkpoint::sealed(
+                    segment,
+                    r.end,
+                    r.chain,
+                    root_digest(&root),
+                    final_masking,
+                    r.certificate.clone(),
+                );
+                Head::Cold {
+                    root,
+                    through,
+                    chain,
+                    basis: RootBasis::Checkpoint(Box::new(cp)),
+                    last_masking: final_masking,
                 }
             }
-            Next::Cold {
-                root,
-                through,
-                chain,
-                leaves,
-                last_masking,
-            } => {
-                let final_masking = last_masking.max(masking).min(through);
-                let basis = if let Some(prev_basis) = cold_basis {
-                    RootBasis::fold(end, recovered_chain, &prev_basis, through, chain, leaves)?
-                } else {
-                    if through < end {
-                        return Err(LogError::TailBeyondRoot { end });
-                    }
-                    if through > end {
-                        return Err(LogError::RootBeyondTail { end });
-                    }
-                    if chain != recovered_chain {
-                        return Err(LogError::ChainMismatch {
-                            chain: recovered_chain,
-                        });
-                    }
-                    if !leaves.is_empty() {
-                        return Err(LogError::InvalidBasis);
-                    }
-                    let hot_seg = hot.as_ref().expect("hot segment");
-                    let cert = recovered_cert.expect("quorum fence certificate");
-                    let cp = Checkpoint::sealed(
-                        hot_seg,
-                        end,
-                        recovered_chain,
-                        root_digest(&root),
-                        final_masking,
-                        cert,
-                    );
-                    RootBasis::Checkpoint(Box::new(cp))
+            (
+                law::Transition::Reroot { .. },
+                Next::Reroot {
+                    root,
+                    through,
+                    chain,
+                    leaves,
+                    last_masking,
+                },
+            ) => {
+                let Head::Cold {
+                    through: prev_through,
+                    chain: prev_chain,
+                    basis: prev_basis,
+                    last_masking: prev_masking,
+                    ..
+                } = &current.head
+                else {
+                    return Err(LogError::Corrupted);
                 };
+                let basis =
+                    RootBasis::fold(*prev_through, *prev_chain, prev_basis, through, chain, leaves)?;
                 Head::Cold {
                     root,
                     through,
                     chain,
                     basis,
-                    last_masking: final_masking,
+                    last_masking: last_masking.max(*prev_masking).min(through),
                 }
             }
-            Next::End {
-                root: given,
-                successor,
-                ..
-            } => {
-                let resolved_root = given.or_else(|| match &current.head {
-                    Head::Cold { root, .. } => Some(root.clone()),
-                    _ => None,
-                });
-                let basis = if let Some(basis) = cold_basis {
-                    if matches!(
-                        &basis,
-                        RootBasis::Lost {
-                            durable: DurablePoint::Checkpoint(cp),
-                            ..
-                        } if !resolved_root.as_deref().is_some_and(|r| cp.names(r))
-                    ) {
-                        return Err(LogError::InvalidBasis);
+            (
+                law::Transition::End {
+                    kind: law::EndKind::Moved,
+                    ..
+                },
+                Next::End(Ending::Moved { to, checkpoint }),
+            ) => match (&current.head, checkpoint) {
+                (
+                    Head::Cold {
+                        root,
+                        through,
+                        chain,
+                        basis,
+                        last_masking,
+                    },
+                    None,
+                ) => Head::End {
+                    end: *through,
+                    root: Some(root.clone()),
+                    chain: *chain,
+                    basis: basis.clone(),
+                    cause: EndCause::Moved { to },
+                    last_masking: *last_masking,
+                },
+                (Head::Hot { .. }, Some(cp)) => {
+                    let (Some(segment), Some(r)) = (&hot, &fenced) else {
+                        return Err(LogError::Corrupted);
+                    };
+                    let masking = cp.last_masking.max(r.masking).min(r.end);
+                    Head::End {
+                        end: r.end,
+                        root: fetched_root.take(),
+                        chain: r.chain,
+                        basis: RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
+                            segment,
+                            r.end,
+                            r.chain,
+                            cp.root,
+                            masking,
+                            r.certificate.clone(),
+                        ))),
+                        cause: EndCause::Moved { to },
+                        last_masking: masking,
                     }
-                    basis
-                } else {
-                    let hot_seg = hot.as_ref().expect("hot segment");
-                    let cert = recovered_cert.expect("quorum fence certificate");
-                    let cp = Checkpoint::sealed(
-                        hot_seg,
-                        end,
-                        recovered_chain,
-                        resolved_root.as_deref().map(root_digest).unwrap_or([0; 32]),
-                        masking,
-                        cert,
-                    );
-                    RootBasis::Checkpoint(Box::new(cp))
+                }
+                _ => return Err(LogError::Corrupted),
+            },
+            (
+                law::Transition::End {
+                    kind: law::EndKind::Terminal,
+                    ..
+                },
+                Next::End(Ending::Terminal { memo, .. }),
+            ) => match &current.head {
+                // TERM-v1 from Cold: exact on `through`; root and basis carry over.
+                Head::Cold {
+                    root,
+                    through,
+                    chain,
+                    basis,
+                    last_masking,
+                } => Head::End {
+                    end: *through,
+                    root: Some(root.clone()),
+                    chain: *chain,
+                    basis: basis.clone(),
+                    cause: EndCause::Terminal { last: None, memo },
+                    last_masking: *last_masking,
+                },
+                // TERM-v1 from Hot: at the quorum-fenced end, rootless; reads
+                // walk down from `last`, the fenced final segment.
+                Head::Hot { .. } => {
+                    let (Some(segment), Some(r)) = (&hot, &fenced) else {
+                        return Err(LogError::Corrupted);
+                    };
+                    Head::End {
+                        end: r.end,
+                        root: None,
+                        chain: r.chain,
+                        basis: RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
+                            segment,
+                            r.end,
+                            r.chain,
+                            NO_ROOT,
+                            r.masking,
+                            r.certificate.clone(),
+                        ))),
+                        cause: EndCause::Terminal {
+                            last: Some(Box::new(segment.genesis.clone())),
+                            memo,
+                        },
+                        last_masking: r.masking,
+                    }
+                }
+                Head::End { .. } => return Err(LogError::Corrupted),
+            },
+            (
+                law::Transition::DeclareLoss,
+                Next::End(Ending::Lost {
+                    evidence,
+                    durable,
+                    successor,
+                }),
+            ) => {
+                // Declared loss (Ruling 5): no fence quorum; the durable point
+                // is `durable`, else the birth basis.
+                let Some(segment) = &hot else {
+                    return Err(LogError::Corrupted);
+                };
+                let (point, end, chain, masking) = match durable {
+                    Some(cp) => {
+                        let (through, chain, masking) = (cp.through, cp.chain, cp.last_masking);
+                        (DurablePoint::Checkpoint(Box::new(cp)), through, chain, masking)
+                    }
+                    None => self.birth_durable_point(segment).await?,
                 };
                 Head::End {
                     end,
-                    root: resolved_root,
-                    chain: recovered_chain,
-                    lost: basis.is_lost(),
-                    basis,
-                    successor,
+                    root: fetched_root.take(),
+                    chain,
+                    basis: RootBasis::Lost {
+                        durable: point,
+                        evidence,
+                    },
+                    cause: EndCause::Lost { successor },
                     last_masking: masking,
                 }
             }
+            _ => return Err(LogError::Corrupted),
         };
 
+        // 7. CAS from `expected`.
         let record = HeadRecord {
             db: db.clone(),
-            version: HeadVersion(current.version.0 + 1),
+            version: HeadVersion(current.version.0.checked_add(1).ok_or(LogError::Exhausted)?),
             nonce: random_nonce(),
             head: value,
         };
@@ -1006,7 +1071,9 @@ impl Log {
         // K_S is NEVER deleted on the genesis path: a lost or ambiguous CAS
         // records it as an orphan candidate, deleted only after a later
         // winning CAS; an ambiguous CAS (the register may have accepted
-        // `record`) does not fence the segment either.
+        // `record`) does not fence the segment either. Only an `Install`
+        // prepares a segment, so no other transition sweeps anything
+        // (a terminal seal disposes of nothing, API-v1 §4.6).
         let after = law::after_cas(outcome);
         if let Some((segment, _, _)) = &prepared {
             if after.record_orphan {
@@ -1025,17 +1092,19 @@ impl Log {
                 Ok(Some((record, _))) => record,
                 _ => current,
             };
-            return Err(LogError::Moved {
+            return Err(LogError::HeadMoved {
                 current: Box::new(Versioned {
                     value: now.head,
                     version: now.version,
                 }),
             });
         }
+        // 8. After a won CAS over a hot head, its recovered end is recorded and
+        // a writer this process held for it stops.
         let mut old_writer = None;
         if let Some(old) = &hot {
-            if recovered {
-                self.inner.ends.lock().insert(old.id, end);
+            if let Some(r) = &fenced {
+                self.inner.ends.lock().insert(old.id, r.end);
             }
             if let Some(writer) = self.inner.writers.lock().remove(&old.id) {
                 writer.stop.cancel();
@@ -1073,16 +1142,12 @@ impl Log {
         let head = self.head(db).await?.ok_or(LogError::NotFound)?;
         match &head.value {
             Head::Hot { writer, .. } if *writer == self.key() => {
-                self.seal(
-                    db,
-                    head.version,
-                    Next::Hot {
-                        writer: self.key(),
-                        checkpoint,
-                    },
-                )
-                .await
+                self.seal(db, head.version, Next::Hot { checkpoint }).await
             }
+            // TERM-v1: an ended head is never resealed.
+            Head::End { .. } => Err(LogError::Ended {
+                current: Box::new(head.clone()),
+            }),
             _ => Err(LogError::NotWriter),
         }
     }
@@ -1451,7 +1516,7 @@ impl Log {
     async fn prepare(
         &self,
         db: &DbRef,
-        end: Lsn,
+        base: Lsn,
         predecessor: Predecessor,
         masking: Lsn,
     ) -> LogResult<(SegmentRef, Signer, Key32)> {
@@ -1474,7 +1539,7 @@ impl Log {
                 writer: self.key(),
                 writer_node: self.inner.port.node(),
                 segment_key: signer.public_key(),
-                base: Lsn(end.0 + 1),
+                base,
                 predecessor: predecessor.clone(),
                 members: members.clone(),
                 masking_base: masking,

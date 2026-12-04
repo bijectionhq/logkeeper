@@ -1,8 +1,10 @@
-//! A database's head register: the [`Head`] (hot, cold or ended), its
-//! [`HeadVersion`] and [`Versioned`] value, the stored [`HeadRecord`], and the
-//! [`Next`] head a seal installs.
+//! A database's head register: the [`Head`] (hot, cold or ended) and why it
+//! ended ([`EndCause`]), its [`HeadVersion`] and [`Versioned`] value, the
+//! stored [`HeadRecord`], and the [`Next`] head a seal installs, with the
+//! [`Ending`] it may request (API-v1 §2.2, TERM-v1).
 //!
-//! [`Head::check_basis`] answers with a `LogError` and is in `crate::verify`.
+//! [`Head::check_basis`], [`Head::shape`], [`Next::shape`] and
+//! [`Ending::settled_by`] read across the vocabulary and are in `crate::verify`.
 
 use crate::basis::{LossEvidence, RootBasis};
 use crate::checkpoint::Checkpoint;
@@ -13,7 +15,16 @@ use crate::segment::{Digest32, LOG_FORMAT, Lsn, SegmentId};
 use bytes::Bytes;
 
 /// The head record's format tag, its first bytes ([`HeadRecord::bytes`]).
-pub const HEAD_TAG: &[u8] = b"logkeeper/head/v13\0";
+pub const HEAD_TAG: &[u8] = b"logkeeper/head/v14\0";
+
+/// Most bytes a terminal seal's memo may carry ([`Ending::Terminal`]).
+///
+/// The memo is opaque to Logkeeper: stored in the head, never read or
+/// interpreted. Because the head outlives the database's data, a memo may
+/// hold only identifiers, cuts and digests, never names, labels or payloads.
+/// When it is non-empty, its first byte is a memo version owned by the
+/// caller (RTDB), not by Logkeeper.
+pub const MAX_TERMINAL_MEMO: usize = 64;
 
 /// The value of a database's head register (`head/<pool>/<hh>/<db>`).
 #[allow(clippy::large_enum_variant)]
@@ -34,15 +45,34 @@ pub enum Head {
         basis: RootBasis,
         last_masking: Lsn,
     },
-    /// Terminal.
+    /// Ended, for good: every seal of it is refused `Ended` (TERM-v1).
     End {
         end: Lsn,
         root: Option<Bytes>,
         chain: Digest32,
         basis: RootBasis,
-        successor: Option<(PoolId, DbId)>,
-        lost: bool,
+        /// Why it ended. `Lost` iff `basis` is `RootBasis::Lost`.
+        cause: EndCause,
         last_masking: Lsn,
+    },
+}
+
+/// Why a head ended.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum EndCause {
+    /// A pool move: the successor pool adopts `root` at `end`.
+    Moved { to: (PoolId, DbId) },
+    /// A declared loss. `basis` is `RootBasis::Lost`. `successor` names the
+    /// database that continues the history, when there is one.
+    Lost { successor: Option<(PoolId, DbId)> },
+    /// The terminal seal. `last` is the fenced final segment when the head
+    /// was `Hot` (reads walk down from it), `None` when it was `Cold`. `memo`
+    /// is the caller's, at most [`MAX_TERMINAL_MEMO`] bytes, never
+    /// interpreted (see [`MAX_TERMINAL_MEMO`] for what it may hold).
+    Terminal {
+        last: Option<Box<SegmentGenesis>>,
+        memo: Bytes,
     },
 }
 
@@ -127,8 +157,7 @@ impl HeadRecord {
                 root,
                 chain,
                 basis,
-                successor,
-                lost,
+                cause,
                 last_masking,
             } => {
                 out.push(3);
@@ -142,15 +171,37 @@ impl HeadRecord {
                 }
                 out.extend_from_slice(chain);
                 basis.put(&mut out);
-                match successor {
-                    None => out.push(0),
-                    Some((pool, db)) => {
+                match cause {
+                    EndCause::Moved { to: (pool, db) } => {
                         out.push(1);
                         put_str(&mut out, pool.as_str());
                         out.extend_from_slice(&db.0.to_be_bytes());
                     }
+                    EndCause::Lost { successor } => {
+                        out.push(2);
+                        match successor {
+                            None => out.push(0),
+                            Some((pool, db)) => {
+                                out.push(1);
+                                put_str(&mut out, pool.as_str());
+                                out.extend_from_slice(&db.0.to_be_bytes());
+                            }
+                        }
+                    }
+                    EndCause::Terminal { last, memo } => {
+                        out.push(3);
+                        match last {
+                            None => out.push(0),
+                            Some(genesis) => {
+                                out.push(1);
+                                put_bytes(&mut out, &genesis.bytes());
+                            }
+                        }
+                        let len = memo.len().min(MAX_TERMINAL_MEMO);
+                        out.extend_from_slice(&(len as u16).to_be_bytes());
+                        out.extend_from_slice(&memo[..len]);
+                    }
                 }
-                out.push(u8::from(*lost));
                 out.extend_from_slice(&last_masking.0.to_be_bytes());
             }
         }
@@ -185,30 +236,64 @@ impl HeadRecord {
                     last_masking: Lsn(input.u64()?),
                 }
             }
-            3 => Head::End {
-                end: Lsn(input.u64()?),
-                root: match input.u8()? {
+            3 => {
+                let end = Lsn(input.u64()?);
+                let root = match input.u8()? {
                     0 => None,
                     1 => {
                         let len = input.u32()? as usize;
                         Some(Bytes::copy_from_slice(input.take(len)?))
                     }
                     _ => return None,
-                },
-                chain: input.array()?,
-                basis: RootBasis::read(&mut input)?,
-                successor: match input.u8()? {
-                    0 => None,
-                    1 => Some((PoolId::new(input.string()?)?, DbId(input.u128()?))),
+                };
+                let chain = input.array()?;
+                let basis = RootBasis::read(&mut input)?;
+                let cause = match input.u8()? {
+                    1 => EndCause::Moved {
+                        to: (PoolId::new(input.string()?)?, DbId(input.u128()?)),
+                    },
+                    2 => EndCause::Lost {
+                        successor: match input.u8()? {
+                            0 => None,
+                            1 => Some((PoolId::new(input.string()?)?, DbId(input.u128()?))),
+                            _ => return None,
+                        },
+                    },
+                    3 => {
+                        let last = match input.u8()? {
+                            0 => None,
+                            1 => {
+                                let len = input.u32()? as usize;
+                                let genesis = SegmentGenesis::decode(input.take(len)?)?;
+                                // The final segment is this database's and
+                                // starts at or below the end it seals.
+                                if genesis.db != db || genesis.base.0 > end.0.saturating_add(1) {
+                                    return None;
+                                }
+                                Some(Box::new(genesis))
+                            }
+                            _ => return None,
+                        };
+                        let len = usize::from(input.u16()?);
+                        if len > MAX_TERMINAL_MEMO {
+                            return None;
+                        }
+                        EndCause::Terminal {
+                            last,
+                            memo: Bytes::copy_from_slice(input.take(len)?),
+                        }
+                    }
                     _ => return None,
-                },
-                lost: match input.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return None,
-                },
-                last_masking: Lsn(input.u64()?),
-            },
+                };
+                Head::End {
+                    end,
+                    root,
+                    chain,
+                    basis,
+                    cause,
+                    last_masking: Lsn(input.u64()?),
+                }
+            }
             _ => return None,
         };
         input.0.is_empty().then_some(Self {
@@ -228,39 +313,62 @@ pub struct Versioned<T> {
     pub version: HeadVersion,
 }
 
-/// What a seal installs (`IDEAL.md` §0.2, Rulings 3 & 5).
+/// What a seal installs (`IDEAL.md` §0.2, Rulings 3 & 5; API-v1 §3).
+/// `logkeeper_law::transition` decides which `Next` a head admits.
 #[allow(clippy::large_enum_variant)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Next {
-    /// A new segment with `base = E + 1`. `checkpoint` (from `Hot` only,
-    /// Ruling 3) is the handover [`Checkpoint`] verified by `Checkpoint::verify`
-    /// with `checkpoint.db.same_database(db)` and `checkpoint.through <= E`.
-    Hot {
-        writer: KeyDigest,
-        checkpoint: Option<Checkpoint>,
+    /// A new segment, `base = E + 1`, written by the sealer (from `Cold`, a
+    /// wake: `base = through + 1`). `checkpoint` (from `Hot` only, Ruling 3)
+    /// is the handover [`Checkpoint`], verified by `Checkpoint::verify` with
+    /// `checkpoint.db.same_database(db)` and `checkpoint.through <= E`.
+    Hot { checkpoint: Option<Checkpoint> },
+    /// `Hot -> Cold`: `through == E`, `chain` the chain at `E`. The basis
+    /// becomes `RootBasis::Checkpoint(Sealed)` over the fence certificate.
+    Park {
+        root: Bytes,
+        through: Lsn,
+        chain: Digest32,
+        last_masking: Lsn,
     },
-    /// Park (`Hot -> Cold`: `through == E`, `chain == recovered_chain`,
-    /// `leaves` empty; basis becomes `RootBasis::Checkpoint(Sealed)`), or
-    /// cold re-root (`Cold -> Cold`: `leaves` non-empty folded onto previous
-    /// checkpoint; basis becomes `RootBasis::Reroot`).
-    Cold {
+    /// `Cold -> Cold`: folds `leaves` (at least one) onto the cold head's
+    /// checkpoint; the basis becomes `RootBasis::Reroot`.
+    Reroot {
         root: Bytes,
         through: Lsn,
         chain: Digest32,
         leaves: Vec<Digest32>,
         last_masking: Lsn,
     },
-    /// Terminal. For declared loss (`lost: true`), `evidence` must cover a
-    /// lost quorum; if fence reaches a quorum, refused `NotLost`. `durable`
-    /// is the newest [`Checkpoint`] if any; if `None`, the loss resolves to
-    /// the database's prior checkpoint or birth basis (`Empty` or `Fork`,
-    /// Ruling 5) — declared loss is never refused for being unrooted.
-    End {
-        root: Option<Bytes>,
-        successor: Option<(PoolId, DbId)>,
-        lost: bool,
-        evidence: Option<LossEvidence>,
-        durable: Option<Checkpoint>,
+    /// Ends the head for good ([`Ending`]).
+    End(Ending),
+}
+
+/// How a seal ends a head.
+#[allow(clippy::large_enum_variant)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Ending {
+    /// A pool move. From `Hot`, `checkpoint` is required and must be exact at
+    /// `E`; the head's `root` is the bytes its verification fetched. From
+    /// `Cold` it must be `None`, and the cold root and basis carry over.
+    Moved {
+        to: (PoolId, DbId),
+        checkpoint: Option<Checkpoint>,
     },
+    /// A declared loss, only from `Hot` and only when the fence reaches no
+    /// quorum (else `NotLost`). `evidence` must cover a lost quorum of the
+    /// hot segment's members. `durable` is the newest checkpoint, or `None`
+    /// for the database's prior checkpoint or birth basis (Ruling 5): a
+    /// declared loss is never refused for being unrooted.
+    Lost {
+        evidence: LossEvidence,
+        durable: Option<Checkpoint>,
+        successor: Option<(PoolId, DbId)>,
+    },
+    /// TERM-v1: the terminal seal, exactly at `expected_end` (else
+    /// `EndMismatch { actual }`). `memo` is stored and never interpreted;
+    /// see [`MAX_TERMINAL_MEMO`].
+    Terminal { expected_end: Lsn, memo: Bytes },
 }

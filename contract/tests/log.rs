@@ -376,8 +376,9 @@ fn head_records_and_five_root_bases_round_trip() {
                     statement: Bytes::from_static(b"ticket"),
                 },
             },
-            successor: Some((PoolId::new("q").unwrap(), DbId(3))),
-            lost: true,
+            cause: EndCause::Lost {
+                successor: Some((PoolId::new("q").unwrap(), DbId(3))),
+            },
             last_masking: Lsn(5),
         },
     ] {
@@ -390,7 +391,7 @@ fn head_records_and_five_root_bases_round_trip() {
         let encoded = record.bytes();
         assert_eq!(HeadRecord::decode(&encoded), Some(record.clone()));
         // L8: old HEAD_TAG and unknown LOG_FORMAT are refused.
-        let mut old_tag = b"logkeeper/head/v12\0".to_vec();
+        let mut old_tag = b"logkeeper/head/v13\0".to_vec();
         old_tag.extend_from_slice(&encoded[HEAD_TAG.len()..]);
         assert_eq!(HeadRecord::decode(&old_tag), None);
         for bad_fmt in [LOG_FORMAT - 1, LOG_FORMAT + 1] {
@@ -419,4 +420,152 @@ fn a_reader_answers_only_a_committed_unfenced_target() {
         q(false, 5, 6).answerable(Lsn(5)),
         Answer::Serve { cut: Lsn(5) }
     );
+}
+
+/// TERM-v1 (TM1, TM7): an `End` head round-trips under each of its three
+/// causes, a terminal memo of up to `MAX_TERMINAL_MEMO` bytes included; a
+/// longer memo, a final segment of another database or above the end, and
+/// an unknown cause byte do not decode.
+#[test]
+fn head_records_round_trip_every_end_cause() {
+    let g = genesis();
+    let seg = SegmentRef::new(g.clone());
+    let chain = [3; 32];
+    let cert = certificate(seg.id, &[(4, 12, chain), (5, 12, chain)]);
+    let sealed = Checkpoint::sealed(&seg, Lsn(12), chain, NO_ROOT, Lsn(11), cert);
+    let end = |root: Option<Bytes>, cause: EndCause| HeadRecord {
+        db: g.db.clone(),
+        version: HeadVersion(9),
+        nonce: 5,
+        head: Head::End {
+            end: Lsn(12),
+            root,
+            chain,
+            basis: RootBasis::Checkpoint(Box::new(sealed.clone())),
+            cause,
+            last_masking: Lsn(11),
+        },
+    };
+    let memo = Bytes::from(vec![1; MAX_TERMINAL_MEMO]);
+    let records = [
+        end(
+            Some(Bytes::from_static(b"r")),
+            EndCause::Moved {
+                to: (PoolId::new("q").unwrap(), DbId(3)),
+            },
+        ),
+        end(None, EndCause::Lost { successor: None }),
+        end(
+            None,
+            EndCause::Lost {
+                successor: Some((PoolId::new("q").unwrap(), DbId(4))),
+            },
+        ),
+        end(
+            None,
+            EndCause::Terminal {
+                last: Some(Box::new(g.clone())),
+                memo: memo.clone(),
+            },
+        ),
+        end(
+            Some(Bytes::from_static(b"r")),
+            EndCause::Terminal {
+                last: None,
+                memo: Bytes::new(),
+            },
+        ),
+    ];
+    for record in &records {
+        assert_eq!(HeadRecord::decode(&record.bytes()), Some(record.clone()));
+    }
+
+    // A memo one byte over the limit: the u16 length before the memo, then
+    // one more byte before the trailing `last_masking`.
+    let mut long = records[3].bytes();
+    let at = long.len() - 8 - MAX_TERMINAL_MEMO - 2;
+    long[at..at + 2].copy_from_slice(&u16::try_from(MAX_TERMINAL_MEMO + 1).unwrap().to_be_bytes());
+    let tail = long.len() - 8;
+    long.insert(tail, 1);
+    assert_eq!(HeadRecord::decode(&long), None, "a memo over MAX_TERMINAL_MEMO");
+
+    // The final segment must be the record's database's...
+    let mut other = g.clone();
+    other.db.db = DbId(77);
+    assert_eq!(
+        HeadRecord::decode(&end(None, EndCause::Terminal { last: Some(Box::new(other)), memo: Bytes::new() }).bytes()),
+        None,
+        "a final segment of another database"
+    );
+    // ...and start at or below `end + 1`.
+    let mut above = g.clone();
+    above.base = Lsn(14);
+    assert_eq!(
+        HeadRecord::decode(&end(None, EndCause::Terminal { last: Some(Box::new(above)), memo: Bytes::new() }).bytes()),
+        None,
+        "a final segment above the end"
+    );
+    let mut at_end = g.clone();
+    at_end.base = Lsn(13);
+    let record = end(None, EndCause::Terminal { last: Some(Box::new(at_end)), memo: Bytes::new() });
+    assert_eq!(HeadRecord::decode(&record.bytes()), Some(record));
+
+    // Any other cause byte: the cause byte follows the basis, 8 bytes of
+    // `last_masking` and the `Lost` successor flag from the end.
+    let mut unknown = records[1].bytes();
+    let cause_at = unknown.len() - 8 - 1 - 1;
+    assert_eq!(unknown[cause_at], 2);
+    unknown[cause_at] = 4;
+    assert_eq!(HeadRecord::decode(&unknown), None, "an unknown cause byte");
+}
+
+/// TM1: an `End` head's cause is `Lost` iff its basis is `RootBasis::Lost`;
+/// either disagreement is `UnprovenLoss`, decided before any verification.
+#[test]
+fn an_end_cause_disagreeing_with_its_basis_is_refused() {
+    let g = genesis();
+    let seg = SegmentRef::new(g.clone());
+    let chain = [3; 32];
+    let cert = certificate(seg.id, &[(4, 12, chain), (5, 12, chain)]);
+    let sealed = Checkpoint::sealed(&seg, Lsn(12), chain, NO_ROOT, Lsn(11), cert);
+    let roots = MapRoots(std::collections::HashMap::new());
+    let lost_basis = RootBasis::Lost {
+        durable: DurablePoint::Empty,
+        evidence: LossEvidence {
+            keepers: vec![KeeperId(4), KeeperId(5)],
+            statement: Bytes::from_static(b"ticket"),
+        },
+    };
+    let head = |basis: RootBasis, cause: EndCause| Head::End {
+        end: Lsn(12),
+        root: None,
+        chain,
+        basis,
+        cause,
+        last_masking: Lsn(11),
+    };
+    for (basis, cause) in [
+        (
+            RootBasis::Checkpoint(Box::new(sealed.clone())),
+            EndCause::Lost { successor: None },
+        ),
+        (
+            lost_basis.clone(),
+            EndCause::Terminal {
+                last: None,
+                memo: Bytes::new(),
+            },
+        ),
+        (
+            lost_basis,
+            EndCause::Moved {
+                to: (PoolId::new("q").unwrap(), DbId(3)),
+            },
+        ),
+    ] {
+        assert_eq!(
+            head(basis, cause).check_basis(&g.db, ids(), Some(&roots)),
+            Err(LogError::UnprovenLoss)
+        );
+    }
 }

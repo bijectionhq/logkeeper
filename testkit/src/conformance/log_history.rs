@@ -22,12 +22,13 @@
 use std::collections::HashMap;
 
 use logkeeper_contract::{
-    Appended, DbRef, Head, HeadVersion, LogApi, LogError, LogResult, Lsn, Next, Record, SegmentId,
+    Appended, DbRef, EndCause, Ending, Head, HeadVersion, LogApi, LogError, LogResult, Lsn, Next,
+    Record, SegmentId,
     Versioned,
 };
 
 /// The export format's version.
-pub const VERSION: u8 = 14;
+pub const VERSION: u8 = 15;
 
 /// One operation on one database.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -37,7 +38,8 @@ pub enum Op {
     Adopt {
         through: Lsn,
     },
-    /// A seal from `expected`; `kind` is `"hot"`, `"cold"` or `"end"`.
+    /// A seal from `expected`; `kind` is `"hot"`, `"park"`, `"reroot"`,
+    /// `"moved"`, `"lost"` or `"terminal"`.
     Seal {
         expected: HeadVersion,
         kind: String,
@@ -122,7 +124,13 @@ fn check_db(db: &DbRef, calls: &[&Call], violations: &mut Vec<String>) {
     for call in calls {
         if let (Op::Seal { expected, .. }, Outcome::Head(written)) = (&call.op, &call.outcome)
             && let Some(Head::Hot { segment, .. }) = heads.get(expected)
-            && !matches!(written.value, Head::End { lost: true, .. })
+            && !matches!(
+                written.value,
+                Head::End {
+                    cause: EndCause::Lost { .. },
+                    ..
+                }
+            )
         {
             ends.insert(*segment, recorded(&written.value));
         }
@@ -253,8 +261,11 @@ impl Recorder {
     ) -> LogResult<Versioned<Head>> {
         let kind = match &next {
             Next::Hot { .. } => "hot",
-            Next::Cold { .. } => "cold",
-            Next::End { .. } => "end",
+            Next::Park { .. } => "park",
+            Next::Reroot { .. } => "reroot",
+            Next::End(Ending::Moved { .. }) => "moved",
+            Next::End(Ending::Lost { .. }) => "lost",
+            Next::End(Ending::Terminal { .. }) => "terminal",
         }
         .to_owned();
         let invoked = self.tick();
@@ -341,7 +352,7 @@ mod tests {
             .await
             .unwrap();
         let hot = recorder
-            .seal(&log, &db, cold.version, Next::Hot { writer: [1; 32], checkpoint: None })
+            .seal(&log, &db, cold.version, Next::Hot { checkpoint: None })
             .await
             .unwrap();
         let segment = hot.value.segment().map(|s: SegmentRef| s).unwrap();
@@ -357,7 +368,7 @@ mod tests {
             .await
             .unwrap();
         recorder
-            .seal(&log, &db, hot.version, Next::Hot { writer: [1; 32], checkpoint: None })
+            .seal(&log, &db, hot.version, Next::Hot { checkpoint: None })
             .await
             .unwrap();
         let calls = recorder.calls();

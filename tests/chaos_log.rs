@@ -59,8 +59,8 @@ use logkeeper::{
 use logkeeper::{KeeperSet, Log, LogConfig};
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
-    CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint, FetchedRoot, Fresh, Head,
-    HeadRecord, HeadVersion, KeeperId, Key32, KeyDigest, LogError, LossEvidence, Lsn,
+    CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint, EndCause, Ending, FetchedRoot, Fresh,
+    Head, HeadRecord, HeadVersion, KeeperId, Key32, KeyDigest, LogError, LossEvidence, Lsn,
     MAX_WITNESS_STEP, Next, NodeId, PoolId, Predecessor, Record, RootBasis, RootFetch, Scope,
     SegmentId, SegmentKey, SegmentKeyError, SegmentKeys, SegmentRef, chain_base, chain_fold_leaves,
     chain_step, fork_chain, root_digest,
@@ -1042,7 +1042,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 &db,
                 cold.version,
                 Next::Hot {
-                    writer: key_of(1),
                     checkpoint: None,
                 },
             )
@@ -1060,7 +1059,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
             &db,
             cold.version,
             Next::Hot {
-                writer: key_of(1),
                 checkpoint: None,
             },
         )
@@ -1133,16 +1131,14 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
             .seal(
                 &db,
                 head.version,
-                Next::End {
-                    root: None,
-                    successor: None,
-                    lost: true,
-                    evidence: Some(LossEvidence {
+                Next::End(Ending::Lost {
+                    evidence: LossEvidence {
                         keepers: vec![k0, k1],
                         statement: Bytes::from_static(b"never-flushed-empty-birth-loss"),
-                    }),
+                    },
                     durable: None,
-                },
+                    successor: None,
+                }),
             )
             .await
             .unwrap_or_else(|e| {
@@ -1150,7 +1146,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
             });
         match &lost.value {
             Head::End {
-                lost: true,
+                cause: EndCause::Lost { successor: None },
                 basis:
                     RootBasis::Lost {
                         durable: DurablePoint::Empty,
@@ -1322,7 +1318,13 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     Ok(Fresh::Settled(head)) => {
                         counts.fresh_ok += 1;
                         let rec = head.value.recorded();
-                        if !matches!(head.value, Head::End { lost: true, .. }) {
+                        if !matches!(
+                            head.value,
+                            Head::End {
+                                cause: EndCause::Lost { .. },
+                                ..
+                            }
+                        ) {
                             assert!(rec >= acked_before && rec >= fresh_before);
                             prev_fresh_target = prev_fresh_target.max(rec);
                         }
@@ -1412,7 +1414,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             &db,
                             old_ver,
                             Next::Hot {
-                                writer: key_of((n_idx + 1) as u8),
                                 checkpoint: None,
                             },
                         )
@@ -1479,7 +1480,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         &db,
                         head.version,
                         Next::Hot {
-                            writer: key_of((a_idx + 1) as u8),
                             checkpoint: cp_opt.clone(),
                         }
                     ),
@@ -1487,7 +1487,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         &db,
                         head.version,
                         Next::Hot {
-                            writer: key_of((b_idx + 1) as u8),
                             checkpoint: cp_opt,
                         }
                     ),
@@ -1612,11 +1611,10 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     .seal(
                         &db,
                         cur.version,
-                        Next::Cold {
+                        Next::Park {
                             root: park_root.clone(),
                             through: park_end,
                             chain: park_chain,
-                            leaves: Vec::new(),
                             last_masking: park_mask,
                         },
                     )
@@ -1631,7 +1629,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     db: db.clone(),
                     op: Op::Seal {
                         expected: cur.version,
-                        kind: "cold".into(),
+                        kind: "park".into(),
                     },
                     outcome: Outcome::Head(parked.clone()),
                 });
@@ -1688,7 +1686,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         .seal(
                             &db,
                             parked.version,
-                            Next::Cold {
+                            Next::Reroot {
                                 root: rr_root.clone(),
                                 through: rr_through,
                                 chain: rr_chain,
@@ -1704,7 +1702,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         db: db.clone(),
                         op: Op::Seal {
                             expected: parked.version,
-                            kind: "cold".into(),
+                            kind: "reroot".into(),
                         },
                         outcome: Outcome::Head(rerooted.clone()),
                     });
@@ -1746,7 +1744,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         &db,
                         wake_from_ver,
                         Next::Hot {
-                            writer: key_of((new_w + 1) as u8),
                             checkpoint: None,
                         },
                     )
@@ -1788,7 +1785,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             &db,
                             pre_park_ver,
                             Next::Hot {
-                                writer: key_of((pre_park_writer + 1) as u8),
                                 checkpoint: None,
                             },
                         )
@@ -1869,7 +1865,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         &child_db,
                         child_cold.version,
                         Next::Hot {
-                            writer: key_of(2),
                             checkpoint: None,
                         },
                     )
@@ -1894,16 +1889,14 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         .seal(
                             &child_db,
                             child_hot.version,
-                            Next::End {
-                                root: None,
-                                successor: None,
-                                lost: true,
-                                evidence: Some(LossEvidence {
+                            Next::End(Ending::Lost {
+                                evidence: LossEvidence {
                                     keepers: vec![ck0, ck1],
                                     statement: Bytes::from_static(b"fork-birth-loss"),
-                                }),
+                                },
                                 durable: None,
-                            },
+                                successor: None,
+                            }),
                         )
                         .await
                         .unwrap_or_else(|e| {
@@ -1911,7 +1904,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         });
                     match &lost_child.value {
                         Head::End {
-                            lost: true,
+                            cause: EndCause::Lost { successor: None },
                             end,
                             basis:
                                 RootBasis::Lost {
@@ -2153,7 +2146,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             &db,
                             head.version,
                             Next::Hot {
-                                writer: key_of(1),
                                 checkpoint: None,
                             },
                         )
@@ -2172,16 +2164,14 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         .seal(
                             &db,
                             head.version,
-                            Next::End {
-                                root: durable_root,
-                                successor: None,
-                                lost: true,
-                                evidence: Some(LossEvidence {
+                            Next::End(Ending::Lost {
+                                evidence: LossEvidence {
                                     keepers: vec![lost_k1, lost_k2],
                                     statement: Bytes::from_static(b"chaos-2-keeper-loss"),
-                                }),
+                                },
                                 durable: durable_cp,
-                            },
+                                successor: None,
+                            }),
                         )
                         .await
                         .unwrap_or_else(|e| {
@@ -2193,10 +2183,14 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         db: db.clone(),
                         op: Op::Seal {
                             expected: head.version,
-                            kind: "end".into(),
+                            kind: "lost".into(),
                         },
                         outcome: Outcome::Head(lost_head.clone()),
                     });
+                    // The durable checkpoint's verified root bytes are the end's root.
+                    if let Head::End { root, .. } = &lost_head.value {
+                        assert_eq!(root, &durable_root, "seed {seed}: declared loss root");
+                    }
                     counts.declared_losses += 1;
                     declared_loss_durable = Some(durable_through);
                     assert_eq!(
@@ -2205,12 +2199,13 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                 &db,
                                 lost_head.version,
                                 Next::Hot {
-                                    writer: key_of(1),
                                     checkpoint: None,
                                 }
                             )
                             .await,
-                        Err(LogError::Ended)
+                        Err(LogError::Ended {
+                            current: Box::new(lost_head.clone()),
+                        })
                     );
                 }
             }
@@ -2296,7 +2291,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         &db,
                         head.version,
                         Next::Hot {
-                            writer: key_of(3),
                             checkpoint: latest_cp.clone(),
                         },
                     )

@@ -11,7 +11,7 @@ use crate::basis::{DurablePoint, FetchedRoot, RootBasis, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointError, CheckpointEvidence, fork_chain, root_digest};
 use crate::error::{LogError, LogResult};
 use crate::genesis::SegmentRef;
-use crate::head::Head;
+use crate::head::{EndCause, Ending, Head, Next, Versioned};
 use crate::identity::{DbRef, IdentityVerifier, Member};
 use crate::segment::{
     BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, Lsn, QUORUM, SegmentHeader, SegmentId,
@@ -378,7 +378,8 @@ impl RootBasis {
 
 impl Head {
     /// Verifies a `Cold` or `End` head's basis against `db`, `through`/`end`,
-    /// `chain`, `last_masking`, `root`, and `lost`.
+    /// `chain`, `last_masking` and `root`, and that an `End`'s cause is
+    /// `Lost` iff its basis is (`UnprovenLoss` otherwise).
     pub fn check_basis(
         &self,
         db: &DbRef,
@@ -407,11 +408,10 @@ impl Head {
                 root,
                 chain,
                 basis,
-                lost,
+                cause,
                 last_masking,
-                ..
             } => {
-                if *lost != basis.is_lost() {
+                if matches!(cause, EndCause::Lost { .. }) != basis.is_lost() {
                     return Err(LogError::UnprovenLoss);
                 }
                 if matches!(
@@ -434,6 +434,179 @@ impl Head {
                     fetch,
                 )
             }
+        }
+    }
+}
+
+// ---- The law's view (API-v1 §2.2) ------------------------------------------
+
+/// A checkpoint's cut as the law sees it.
+fn cut(cp: &Checkpoint) -> law::Cut {
+    law::Cut {
+        through: cp.through.0,
+        chain: cp.chain,
+    }
+}
+
+impl Head {
+    /// The law's view of this head (`logkeeper_law::transition`).
+    pub fn shape(&self) -> law::HeadShape {
+        match self {
+            Head::Hot { .. } => law::HeadShape::Hot,
+            Head::Cold { through, basis, .. } => law::HeadShape::Cold {
+                through: through.0,
+                checkpointed: matches!(
+                    basis,
+                    RootBasis::Checkpoint(_)
+                        | RootBasis::Reroot { .. }
+                        | RootBasis::Lost {
+                            durable: DurablePoint::Checkpoint(_),
+                            ..
+                        }
+                ),
+            },
+            Head::End { end, cause, .. } => law::HeadShape::End {
+                kind: cause.kind(),
+                end: end.0,
+            },
+        }
+    }
+
+    /// `Some(kind)` for an `End` head.
+    pub fn end_kind(&self) -> Option<law::EndKind> {
+        match self {
+            Head::End { cause, .. } => Some(cause.kind()),
+            _ => None,
+        }
+    }
+}
+
+impl EndCause {
+    /// The law's name for this cause.
+    pub fn kind(&self) -> law::EndKind {
+        match self {
+            EndCause::Moved { .. } => law::EndKind::Moved,
+            EndCause::Lost { .. } => law::EndKind::Lost,
+            EndCause::Terminal { .. } => law::EndKind::Terminal,
+        }
+    }
+}
+
+impl Next {
+    /// The law's view of `next` against `head`:
+    /// - `evidence_covers` is `LossEvidence::covers` over a hot head's
+    ///   members (`false` for any other head);
+    /// - `fold_matches` is `chain_fold_leaves(cold chain, leaves) == chain`
+    ///   (`false` for a non-cold head);
+    /// - the checkpoint cuts are `(cp.through, cp.chain)`.
+    ///
+    /// It verifies nothing: a seal verifies every checkpoint before it calls
+    /// this (API-v1 §4.1 step 4).
+    pub fn shape(&self, head: &Head) -> law::NextShape {
+        match self {
+            Next::Hot { checkpoint } => law::NextShape::Hot {
+                handover: checkpoint.as_ref().map(|cp| cp.through.0),
+            },
+            Next::Park { through, chain, .. } => law::NextShape::Park {
+                cut: law::Cut {
+                    through: through.0,
+                    chain: *chain,
+                },
+            },
+            Next::Reroot {
+                through,
+                chain,
+                leaves,
+                ..
+            } => law::NextShape::Reroot {
+                through: through.0,
+                leaves: u64::try_from(leaves.len()).unwrap_or(u64::MAX),
+                fold_matches: match head {
+                    Head::Cold { chain: cold, .. } => chain_fold_leaves(*cold, leaves) == *chain,
+                    _ => false,
+                },
+            },
+            Next::End(Ending::Moved { checkpoint, .. }) => {
+                law::NextShape::End(law::EndingShape::Moved {
+                    checkpoint: checkpoint.as_ref().map(cut),
+                })
+            }
+            Next::End(Ending::Lost { evidence, .. }) => {
+                law::NextShape::End(law::EndingShape::Lost {
+                    evidence_covers: match head {
+                        Head::Hot { genesis, .. } => evidence.covers(&genesis.members),
+                        _ => false,
+                    },
+                })
+            }
+            Next::End(Ending::Terminal { expected_end, .. }) => {
+                law::NextShape::End(law::EndingShape::Terminal {
+                    expected_end: expected_end.0,
+                })
+            }
+        }
+    }
+}
+
+impl Ending {
+    /// Whether `head` already records this ending: the replay test after a
+    /// seal whose outcome is unknown (API-v1 §5.3).
+    /// - `Terminal`: `End { cause: Terminal { memo }, end }` with
+    ///   `end == expected_end` and the same memo;
+    /// - `Moved`: `End { cause: Moved { to } }` with the same `to`;
+    /// - `Lost`: `End { cause: Lost { successor } }` with the same successor.
+    pub fn settled_by(&self, head: &Head) -> bool {
+        let Head::End { end, cause, .. } = head else {
+            return false;
+        };
+        match (self, cause) {
+            (
+                Ending::Terminal { expected_end, memo },
+                EndCause::Terminal {
+                    memo: recorded, ..
+                },
+            ) => end == expected_end && memo == recorded,
+            (Ending::Moved { to, .. }, EndCause::Moved { to: recorded }) => to == recorded,
+            (
+                Ending::Lost { successor, .. },
+                EndCause::Lost {
+                    successor: recorded,
+                },
+            ) => successor == recorded,
+            _ => false,
+        }
+    }
+}
+
+impl LogError {
+    /// The contract error for a law refusal (API-v1 §2.2):
+    /// - `Ended { .. }` becomes `Ended { current }`;
+    /// - `ChainMismatch` carries `chain`, the chain the seal compared against
+    ///   (the recovered chain at `E` for `Park` and `Moved`, the fold for
+    ///   `Reroot`);
+    /// - positions become `Lsn`;
+    /// - `Unreachable` (the fence reached no quorum) is `Unavailable`;
+    /// - `Inconsistent` becomes `Corrupted`.
+    pub fn from_law(refusal: law::Refusal, current: &Versioned<Head>, chain: Digest32) -> LogError {
+        match refusal {
+            law::Refusal::Ended { .. } => LogError::Ended {
+                current: Box::new(current.clone()),
+            },
+            law::Refusal::InvalidBasis => LogError::InvalidBasis,
+            law::Refusal::TailBeyondRoot { end } => LogError::TailBeyondRoot { end: Lsn(end) },
+            law::Refusal::RootBeyondTail { end } => LogError::RootBeyondTail { end: Lsn(end) },
+            law::Refusal::ChainMismatch => LogError::ChainMismatch { chain },
+            law::Refusal::StaleRoot { through } => LogError::StaleRoot {
+                through: Lsn(through),
+            },
+            law::Refusal::UnprovenLoss => LogError::UnprovenLoss,
+            law::Refusal::NotLost => LogError::NotLost,
+            law::Refusal::EndMismatch { actual } => LogError::EndMismatch {
+                actual: Lsn(actual),
+            },
+            law::Refusal::Unreachable => LogError::Unavailable,
+            law::Refusal::Exhausted => LogError::Exhausted,
+            law::Refusal::Inconsistent => LogError::Corrupted,
         }
     }
 }

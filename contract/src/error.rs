@@ -31,10 +31,14 @@ pub enum LogError {
     NotFound,
     Exists,
     FormatUnsupported,
-    Moved {
+    /// The head is no longer at the expected version (was `Moved`).
+    HeadMoved {
         current: Box<Versioned<Head>>,
     },
-    Ended,
+    /// The head is `End`: every seal of it is refused, a wake included.
+    Ended {
+        current: Box<Versioned<Head>>,
+    },
     TailBeyondRoot {
         end: Lsn,
     },
@@ -73,6 +77,19 @@ pub enum LogError {
     Busy,
     Unavailable,
     Corrupted,
+    /// TERM-v1: the recovered (or parked) end is `actual`, not the
+    /// terminal seal's `expected_end`. The head is unchanged.
+    EndMismatch {
+        actual: Lsn,
+    },
+    /// The position space is exhausted: a new segment's `base` would reach
+    /// `u64::MAX`. The head is unchanged.
+    Exhausted,
+    /// TERM-v1: a terminal seal's memo is `len` bytes, more than
+    /// `MAX_TERMINAL_MEMO`. Refused before any fence; the head is unchanged.
+    MemoTooLarge {
+        len: usize,
+    },
 }
 
 impl fmt::Display for LogError {

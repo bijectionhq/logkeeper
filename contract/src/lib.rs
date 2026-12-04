@@ -69,11 +69,14 @@ pub use basis::{
     DurablePoint, FetchedRoot, ForkBasis, LossEvidence, NoRoots, Predecessor, RootBasis, RootFetch,
 };
 pub use checkpoint::{
-    Checkpoint, CheckpointError, CheckpointEvidence, drop_admitted, fork_chain, root_digest,
+    Checkpoint, CheckpointError, CheckpointEvidence, NO_ROOT, drop_admitted, fork_chain,
+    root_digest,
 };
 pub use error::{LogError, LogResult};
 pub use genesis::{SegmentGenesis, SegmentRef};
-pub use head::{HEAD_TAG, Head, HeadRecord, HeadVersion, Next, Versioned};
+pub use head::{
+    EndCause, Ending, HEAD_TAG, Head, HeadRecord, HeadVersion, MAX_TERMINAL_MEMO, Next, Versioned,
+};
 pub use identity::{
     Caller, CellId, DbId, DbRef, ED25519, IdentityId, IdentitySignature, IdentitySigner,
     IdentityVerifier, KeeperId, KeyDigest, MAX_SCOPE_NAME, Member, NodeId, PoolId, Scope,

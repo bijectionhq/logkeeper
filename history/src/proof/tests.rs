@@ -4,7 +4,7 @@
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    BatchSeal, CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint,
+    BatchSeal, CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint, EndCause,
     FenceCertificate, Head, KeeperId, LOG_FORMAT, LossEvidence, Lsn, Member, NodeId, PoolId,
     Predecessor, Record, RootBasis, SegmentGenesis, SegmentId, SegmentRef, SignKind, Signature,
     SignedFenced, chain_base, chain_fold, chain_fold_leaves, fork_chain, leaf_digest, root_digest,
@@ -412,8 +412,10 @@ fn records_below_a_root_verify_by_the_root_chain() {
         root: Some(Bytes::from_static(b"root")),
         chain: cp.chain,
         basis: RootBasis::Checkpoint(Box::new(cp.clone())),
-        successor: None,
-        lost: false,
+        cause: EndCause::Terminal {
+            last: None,
+            memo: Bytes::new(),
+        },
         last_masking: Lsn(0),
     };
     assert!(
@@ -441,8 +443,10 @@ fn records_below_a_root_verify_by_the_root_chain() {
         root: None,
         chain: s2.chain(5),
         basis: s2.sealed(),
-        successor: None,
-        lost: false,
+        cause: EndCause::Terminal {
+            last: None,
+            memo: Bytes::new(),
+        },
         last_masking: Lsn(0),
     };
     assert_eq!(proof.verify(&db(), &bare, ids()), Err(ProofError::NoAnchor));
@@ -467,8 +471,7 @@ fn a_lost_end_with_a_durable_checkpoint_anchors_proofs_at_its_through() {
         root: Some(Bytes::from_static(b"root@5")),
         chain: cp.chain,
         basis: basis.clone(),
-        successor: None,
-        lost: true,
+        cause: EndCause::Lost { successor: None },
         last_masking: Lsn(2),
     };
     let mut roots = DbRoots::new();
@@ -514,8 +517,7 @@ fn a_lost_end_with_a_durable_checkpoint_anchors_proofs_at_its_through() {
             durable: DurablePoint::Checkpoint(Box::new(forged_cp)),
             evidence: evidence.clone(),
         },
-        successor: None,
-        lost: true,
+        cause: EndCause::Lost { successor: None },
         last_masking: Lsn(2),
     };
     assert_eq!(proof.verify(&db(), &forged, ids()), Err(ProofError::Basis));
@@ -535,8 +537,7 @@ fn a_lost_end_with_a_durable_checkpoint_anchors_proofs_at_its_through() {
             durable: DurablePoint::Checkpoint(Box::new(wrong_kind)),
             evidence,
         },
-        successor: None,
-        lost: true,
+        cause: EndCause::Lost { successor: None },
         last_masking: Lsn(2),
     };
     assert_eq!(
@@ -849,24 +850,27 @@ fn a_root_whose_basis_does_not_hold_anchors_nothing() {
     other.records = vec![rec(b"d"), rec(b"x")];
     let mut orphan = other.proof(4, 4, vec![], Anchor::Root);
     orphan.steps.extend(other.rest(4));
-    let end = |chain, basis, lost| Head::End {
+    let end = |chain, basis, cause| Head::End {
         end: Lsn(5),
         root: Some(Bytes::from_static(b"root")),
         chain,
         basis,
-        successor: None,
-        lost,
+        cause,
         last_masking: Lsn(0),
     };
+    let terminal = || EndCause::Terminal {
+        last: None,
+        memo: Bytes::new(),
+    };
     assert_eq!(
-        orphan.verify(&db(), &end(other.chain(5), s2.sealed(), false), ids()),
+        orphan.verify(&db(), &end(other.chain(5), s2.sealed(), terminal()), ids()),
         Err(ProofError::Basis)
     );
     assert!(
         proof
             .verify_with(
                 &db(),
-                &end(s2.chain(5), s2.sealed(), false),
+                &end(s2.chain(5), s2.sealed(), terminal()),
                 ids(),
                 &roots_s2,
                 Lsn(0)
@@ -882,7 +886,7 @@ fn a_root_whose_basis_does_not_hold_anchors_nothing() {
     };
     assert_eq!(proof.verify(&db(), &stripped, ids()), Err(ProofError::Basis));
     assert_eq!(
-        proof.verify(&db(), &end(s2.chain(5), s2.sealed(), true), ids()),
+        proof.verify(&db(), &end(s2.chain(5), s2.sealed(), EndCause::Lost { successor: None }), ids()),
         Err(ProofError::Basis)
     );
 
@@ -901,8 +905,10 @@ fn a_root_whose_basis_does_not_hold_anchors_nothing() {
         root: Some(Bytes::from_static(b"r")),
         chain: chain_base(s2.id()),
         basis: RootBasis::Checkpoint(Box::new(bad_end_cp)),
-        successor: None,
-        lost: false,
+        cause: EndCause::Terminal {
+            last: None,
+            memo: Bytes::new(),
+        },
         last_masking: Lsn(0),
     };
     let mut early = s1.proof(2, 3, vec![], Anchor::Root);

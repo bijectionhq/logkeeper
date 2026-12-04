@@ -252,10 +252,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         .seal(
             &db,
             cold.version,
-            Next::Hot {
-                writer: writer.key(),
-                checkpoint: None,
-            },
+            Next::Hot { checkpoint: None },
         )
         .await
         .expect("wake");

@@ -16,12 +16,14 @@ use logkeeper_contract::{
 };
 
 use logkeeper_contract::{
-    Appended, BatchSeal, BoxFuture, CellId, Checkpoint, DbRef, Digest32, EMPTY_CHAIN,
-    FenceCertificate, Fresh, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError,
-    LogResult, Lsn, Member, Next, NodeId, NoRoots, Page, PoolId, Predecessor, Query, Record,
+    Appended, BatchSeal, BoxFuture, CellId, Checkpoint, DbRef, Digest32, EMPTY_CHAIN, EndCause,
+    Ending, FenceCertificate, Fresh, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi,
+    LogError, LogResult, Lsn, MAX_TERMINAL_MEMO, Member, NO_ROOT, Next, NodeId, NoRoots, Page, PoolId, Predecessor, Query, Record,
     RootBasis, RootFetch, Scope, SegmentGenesis, SegmentId, SegmentRef, SignedFenced,
     SignedWitness, TimeWitness, Versioned, Witnessed, admit_drop, root_digest,
 };
+
+use logkeeper_law as law;
 
 use crate::{MemorySegmentKeys, TestIdentities, TestIdentity};
 
@@ -369,6 +371,7 @@ impl LogApi for MemoryLog {
         expected: HeadVersion,
         next: Next,
     ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+        // API-v1 §4.1, in `Log::seal`'s order; `law::transition` decides.
         Box::pin(async move {
             self.scoped(db)?;
             let roots = self.roots();
@@ -380,114 +383,119 @@ impl LogApi for MemoryLog {
             let result = {
                 let mut world = self.lock();
                 let (current, version) = world.heads.get(db).cloned().ok_or(LogError::NotFound)?;
+                let observed = Versioned {
+                    value: current.clone(),
+                    version: HeadVersion(version),
+                };
                 if version != expected.0 {
-                    return Err(LogError::Moved {
-                        current: Box::new(Versioned {
-                            value: current,
-                            version: HeadVersion(version),
-                        }),
+                    return Err(LogError::HeadMoved {
+                        current: Box::new(observed),
                     });
                 }
-                let checkpoint = match (&next, &current) {
-                    (
-                        Next::Hot {
-                            checkpoint: Some(cp),
-                            ..
-                        },
-                        Head::Hot { .. },
-                    ) => {
-                        if !cp.db.same_database(db) {
-                            return Err(LogError::InvalidBasis);
-                        }
-                        cp.verify(verifier.as_ref(), roots.as_ref())?;
-                        Some(Box::new(cp.clone()))
+                // The law over the unfenced head, then the inputs.
+                let head_shape = current.shape();
+                let next_shape = next.shape(&current);
+                let fold = match (&current, &next) {
+                    (Head::Cold { chain, .. }, Next::Reroot { leaves, .. }) => {
+                        logkeeper_contract::chain_fold_leaves(*chain, leaves)
                     }
-                    (
-                        Next::Hot {
-                            checkpoint: Some(_),
-                            ..
-                        },
-                        _,
-                    ) => return Err(LogError::InvalidBasis),
+                    _ => EMPTY_CHAIN,
+                };
+                let mut transition = law::transition(head_shape, next_shape, law::Recovered::NotRun)
+                    .map_err(|refusal| LogError::from_law(refusal, &observed, fold))?;
+                if let Next::End(Ending::Terminal { memo, .. }) = &next
+                    && memo.len() > MAX_TERMINAL_MEMO
+                {
+                    return Err(LogError::MemoTooLarge { len: memo.len() });
+                }
+                let given = match &next {
+                    Next::Hot {
+                        checkpoint: Some(cp),
+                    }
+                    | Next::End(Ending::Moved {
+                        checkpoint: Some(cp),
+                        ..
+                    })
+                    | Next::End(Ending::Lost {
+                        durable: Some(cp), ..
+                    }) => Some(cp),
                     _ => None,
                 };
-                // 1. Fence and recover.
-                let (end, masking, recovered, old_seg_cert, previous) = match &current {
-                    Head::End { .. } => return Err(LogError::Ended),
-                    Head::Cold {
-                        through,
-                        last_masking,
-                        root,
+                let mut fetched_root = None;
+                if let Some(cp) = given {
+                    if !cp.db.same_database(db) {
+                        return Err(LogError::InvalidBasis);
+                    }
+                    fetched_root = Some(cp.verify(verifier.as_ref(), roots.as_ref())?.bytes);
+                }
+                if let Head::Cold { .. } = &current {
+                    current.check_basis(db, verifier.as_ref(), Some(roots.as_ref()))?;
+                }
+                // Fence a hot head (the reference world always reaches a
+                // quorum), and the law again over what it recovered.
+                let mut fenced = None;
+                if let law::Transition::Fence = transition {
+                    let Head::Hot { genesis, .. } = &current else {
+                        return Err(LogError::Corrupted);
+                    };
+                    let segment = SegmentRef::new(genesis.clone());
+                    let (end, masking, chain, certificate) = self.fence_locked(&mut world, segment.id)?;
+                    let recovered = law::Recovered::Fenced(law::Cut {
+                        through: end.0,
                         chain,
-                        basis,
-                    } => {
-                        current.check_basis(db, verifier.as_ref(), Some(roots.as_ref()))?;
-                        if matches!(&next, Next::End { lost: true, .. }) {
-                            return Err(LogError::UnprovenLoss);
-                        }
-                        let predecessor = match basis {
-                            RootBasis::Empty => Predecessor::Empty,
-                            RootBasis::Checkpoint(cp) => Predecessor::Checkpoint(cp.clone()),
-                            _ => Predecessor::Root {
-                                digest: root_digest(root),
-                                through: *through,
-                                chain: *chain,
-                                basis: basis.clone(),
-                            },
+                    });
+                    transition = law::transition(head_shape, next_shape, recovered)
+                        .map_err(|refusal| LogError::from_law(refusal, &observed, chain))?;
+                    fenced = Some((segment, end, masking, chain, certificate));
+                }
+                // Carry out the transition.
+                let value = match (transition, next) {
+                    (law::Transition::Install { base }, Next::Hot { checkpoint }) => {
+                        let (masking, previous) = match (&current, &fenced) {
+                            (
+                                Head::Cold {
+                                    through,
+                                    last_masking,
+                                    root,
+                                    chain,
+                                    basis,
+                                },
+                                _,
+                            ) => {
+                                let predecessor = match basis {
+                                    RootBasis::Empty => Predecessor::Empty,
+                                    RootBasis::Checkpoint(cp) => Predecessor::Checkpoint(cp.clone()),
+                                    _ => Predecessor::Root {
+                                        digest: root_digest(root),
+                                        through: *through,
+                                        chain: *chain,
+                                        basis: basis.clone(),
+                                    },
+                                };
+                                (*last_masking, predecessor)
+                            }
+                            (Head::Hot { .. }, Some((segment, end, masking, chain, certificate))) => {
+                                let seal = (*end >= segment.genesis.base).then(|| {
+                                    let signer = &world.segments[&segment.id].signer;
+                                    BatchSeal::sign_batch(signer, segment.id, *end, *chain, *end)
+                                });
+                                (
+                                    *masking,
+                                    Predecessor::Segment {
+                                        id: segment.id,
+                                        base: segment.genesis.base,
+                                        end: *end,
+                                        members: segment.genesis.members.clone(),
+                                        chain: *chain,
+                                        seal,
+                                        fence: certificate.clone(),
+                                        checkpoint: checkpoint.map(Box::new),
+                                    },
+                                )
+                            }
+                            _ => return Err(LogError::Corrupted),
                         };
-                        (*through, *last_masking, *chain, None, predecessor)
-                    }
-                    Head::Hot { genesis, .. } => {
-                        let segment = SegmentRef::new(genesis.clone());
-                        if let Next::End {
-                            lost,
-                            evidence,
-                            durable,
-                            ..
-                        } = &next
-                        {
-                            match (lost, evidence) {
-                                (false, None) => {}
-                                (true, Some(e)) if e.covers(&segment.genesis.members) => {}
-                                _ => return Err(LogError::UnprovenLoss),
-                            }
-                            if durable.is_some() && !lost {
-                                return Err(LogError::InvalidBasis);
-                            }
-                        }
-                        let (end, masking, chain, certificate) =
-                            self.fence_locked(&mut world, segment.id)?;
-                        if checkpoint.as_ref().is_some_and(|c| c.through > end) {
-                            return Err(LogError::InvalidBasis);
-                        }
-                        let seal = (end >= segment.genesis.base).then(|| {
-                            let signer = &world.segments[&segment.id].signer;
-                            BatchSeal::sign_batch(signer, segment.id, end, chain, end)
-                        });
-                        (
-                            end,
-                            masking,
-                            chain,
-                            Some((segment.clone(), certificate.clone())),
-                            Predecessor::Segment {
-                                id: segment.id,
-                                base: segment.genesis.base,
-                                end,
-                                members: segment.genesis.members.clone(),
-                                chain,
-                                seal,
-                                fence: certificate,
-                                checkpoint,
-                            },
-                        )
-                    }
-                };
-                // 2. Prepare.
-                let value = match next {
-                    Next::Hot { writer, .. } => {
-                        if writer != self.key {
-                            return Err(LogError::NotWriter);
-                        }
+                        let writer = self.key;
                         world.nonce += 1;
                         let mut seed = [0; 32];
                         seed[..16].copy_from_slice(&world.nonce.to_be_bytes());
@@ -499,7 +507,7 @@ impl LogApi for MemoryLog {
                             writer,
                             writer_node: self.node,
                             segment_key: signer.public_key(),
-                            base: Lsn(end.0 + 1),
+                            base: Lsn(base),
                             predecessor: previous,
                             members: members(),
                             masking_base: masking,
@@ -525,107 +533,171 @@ impl LogApi for MemoryLog {
                                 dropped: false,
                             },
                         );
-                        Head::Hot {
-                            segment: segment.id,
-                            writer,
-                            genesis: segment.genesis.clone(),
+                        Head::hot(segment.genesis.clone())
+                    }
+                    (
+                        law::Transition::Park { through },
+                        Next::Park {
+                            root,
+                            chain,
+                            last_masking,
+                            ..
+                        },
+                    ) => {
+                        let Some((segment, end, masking, recovered, certificate)) = &fenced else {
+                            return Err(LogError::Corrupted);
+                        };
+                        let through = Lsn(through);
+                        let effective_masking = last_masking.max(*masking).min(through);
+                        Head::Cold {
+                            root: root.clone(),
+                            through,
+                            chain,
+                            basis: RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
+                                segment,
+                                *end,
+                                *recovered,
+                                root_digest(&root),
+                                effective_masking,
+                                certificate.clone(),
+                            ))),
+                            last_masking: effective_masking,
                         }
                     }
-                    Next::Cold {
-                        root,
-                        through,
-                        chain,
-                        leaves,
-                        last_masking,
-                    } => {
-                        let effective_masking = last_masking.max(masking).min(through);
-                        let basis = match &current {
-                            Head::Cold { basis, .. } => {
-                                RootBasis::fold(end, recovered, basis, through, chain, leaves)?
-                            }
-                            _ => {
-                                if through < end {
-                                    return Err(LogError::TailBeyondRoot { end });
-                                }
-                                if through > end {
-                                    return Err(LogError::RootBeyondTail { end });
-                                }
-                                if chain != recovered {
-                                    return Err(LogError::ChainMismatch { chain: recovered });
-                                }
-                                if !leaves.is_empty() {
-                                    return Err(LogError::InvalidBasis);
-                                }
-                                let (seg, cert) = old_seg_cert.expect("Hot head was fenced");
-                                RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
-                                    &seg,
-                                    end,
-                                    chain,
-                                    root_digest(&root),
-                                    effective_masking,
-                                    cert,
-                                )))
-                            }
+                    (
+                        law::Transition::Reroot { .. },
+                        Next::Reroot {
+                            root,
+                            through,
+                            chain,
+                            leaves,
+                            last_masking,
+                        },
+                    ) => {
+                        let Head::Cold {
+                            through: prev_through,
+                            chain: prev_chain,
+                            basis: prev_basis,
+                            last_masking: prev_masking,
+                            ..
+                        } = &current
+                        else {
+                            return Err(LogError::Corrupted);
                         };
+                        let basis = RootBasis::fold(
+                            *prev_through,
+                            *prev_chain,
+                            prev_basis,
+                            through,
+                            chain,
+                            leaves,
+                        )?;
                         Head::Cold {
                             root,
                             through,
                             chain,
                             basis,
-                            last_masking: effective_masking,
+                            last_masking: last_masking.max(*prev_masking).min(through),
                         }
                     }
-                    Next::End {
-                        root: given,
-                        successor,
-                        lost,
-                        evidence,
-                        durable,
-                    } => {
-                        if lost != evidence.is_some() {
-                            return Err(LogError::UnprovenLoss);
-                        }
-                        if durable.is_some() && !lost {
-                            return Err(LogError::InvalidBasis);
-                        }
-                        if lost {
-                            return Err(LogError::NotLost);
-                        }
-                        let root_out = given.or_else(|| match &current {
-                            Head::Cold { root, .. } => Some(root.clone()),
-                            _ => None,
-                        });
-                        let basis = match &current {
-                            Head::Cold { basis, .. } => basis.clone(),
-                            Head::Hot { .. } => {
-                                let (seg, cert) = old_seg_cert.expect("Hot head was fenced");
-                                let digest = root_out.as_deref().map_or([0; 32], root_digest);
-                                RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
-                                    &seg,
-                                    end,
-                                    recovered,
-                                    digest,
+                    (
+                        law::Transition::End {
+                            kind: law::EndKind::Moved,
+                            ..
+                        },
+                        Next::End(Ending::Moved { to, checkpoint }),
+                    ) => match (&current, checkpoint, &fenced) {
+                        (
+                            Head::Cold {
+                                root,
+                                through,
+                                chain,
+                                basis,
+                                last_masking,
+                            },
+                            None,
+                            _,
+                        ) => Head::End {
+                            end: *through,
+                            root: Some(root.clone()),
+                            chain: *chain,
+                            basis: basis.clone(),
+                            cause: EndCause::Moved { to },
+                            last_masking: *last_masking,
+                        },
+                        (Head::Hot { .. }, Some(cp), Some((segment, end, masking, recovered, certificate))) => {
+                            let masking = cp.last_masking.max(*masking).min(*end);
+                            Head::End {
+                                end: *end,
+                                root: fetched_root.take(),
+                                chain: *recovered,
+                                basis: RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
+                                    segment,
+                                    *end,
+                                    *recovered,
+                                    cp.root,
                                     masking,
-                                    cert,
-                                )))
+                                    certificate.clone(),
+                                ))),
+                                cause: EndCause::Moved { to },
+                                last_masking: masking,
                             }
-                            Head::End { .. } => unreachable!(),
-                        };
-                        Head::End {
-                            end,
-                            root: root_out,
-                            chain: recovered,
-                            basis,
-                            successor,
-                            lost: false,
-                            last_masking: masking,
                         }
-                    }
+                        _ => return Err(LogError::Corrupted),
+                    },
+                    (
+                        law::Transition::End {
+                            kind: law::EndKind::Terminal,
+                            ..
+                        },
+                        Next::End(Ending::Terminal { memo, .. }),
+                    ) => match (&current, &fenced) {
+                        (
+                            Head::Cold {
+                                root,
+                                through,
+                                chain,
+                                basis,
+                                last_masking,
+                            },
+                            _,
+                        ) => Head::End {
+                            end: *through,
+                            root: Some(root.clone()),
+                            chain: *chain,
+                            basis: basis.clone(),
+                            cause: EndCause::Terminal { last: None, memo },
+                            last_masking: *last_masking,
+                        },
+                        (Head::Hot { .. }, Some((segment, end, masking, recovered, certificate))) => {
+                            Head::End {
+                                end: *end,
+                                root: None,
+                                chain: *recovered,
+                                basis: RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
+                                    segment,
+                                    *end,
+                                    *recovered,
+                                    NO_ROOT,
+                                    *masking,
+                                    certificate.clone(),
+                                ))),
+                                cause: EndCause::Terminal {
+                                    last: Some(Box::new(segment.genesis.clone())),
+                                    memo,
+                                },
+                                last_masking: *masking,
+                            }
+                        }
+                        _ => return Err(LogError::Corrupted),
+                    },
+                    // The reference world's fence always reaches a quorum, so
+                    // it never declares a loss (`NotLost` above).
+                    _ => return Err(LogError::Corrupted),
                 };
-                // 3. CAS.
-                if let Head::Hot { genesis, .. } = &current {
-                    let segment = SegmentRef::new(genesis.clone());
-                    world.ends.insert(segment.id, end);
+                // CAS.
+                if let Some((segment, end, ..)) = &fenced {
+                    world.ends.insert(segment.id, *end);
                     self.owned
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -943,16 +1015,12 @@ impl LogApi for MemoryLog {
             let head = self.head(db).await?.ok_or(LogError::NotFound)?;
             match &head.value {
                 Head::Hot { writer, .. } if *writer == self.key => {
-                    self.seal(
-                        db,
-                        head.version,
-                        Next::Hot {
-                            writer: self.key,
-                            checkpoint,
-                        },
-                    )
-                    .await
+                    self.seal(db, head.version, Next::Hot { checkpoint }).await
                 }
+                // TERM-v1: an ended head is never resealed.
+                Head::End { .. } => Err(LogError::Ended {
+                    current: Box::new(head.clone()),
+                }),
                 _ => Err(LogError::NotWriter),
             }
         })

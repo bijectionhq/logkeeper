@@ -201,10 +201,7 @@ mod tests {
             .seal(
                 &db,
                 cold.version,
-                Next::Hot {
-                    writer: [1; 32],
-                    checkpoint: None,
-                },
+                Next::Hot { checkpoint: None },
             )
             .await
             .unwrap();
@@ -229,11 +226,10 @@ mod tests {
             .seal(
                 &db,
                 woke.version,
-                Next::Cold {
+                Next::Park {
                     root: Bytes::from_static(b"r@2"),
                     through: Lsn(2),
                     chain: appended.chain,
-                    leaves: Vec::new(),
                     last_masking: Lsn(2),
                 },
             )

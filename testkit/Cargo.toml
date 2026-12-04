@@ -21,6 +21,8 @@ logkeeper = { path = "..", features = ["testing"] }
 logkeeper-contract = { path = "../contract" }
 # The keeper core: `MemoryKeepers` and the fuzz harness run its `Segments`.
 logkeeper-keeper = { path = "../keeper" }
+# The seal table: `MemoryLog::seal` decides through `logkeeper_law::transition`.
+logkeeper-law = { path = "../law" }
 logkeeper-proto = { path = "../proto" }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"], optional = true }

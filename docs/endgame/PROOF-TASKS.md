@@ -84,3 +84,26 @@ mutation-controls: each in area.json's `controls`, `min_verified_functions` one 
     satisfied.
   The diagnostic counts per control are the run's; if a mutation yields two diagnostics in one function, declare
   both, as `writer-key-out-of-scope` does.
+
+## API1-c9-lean-endcold A cold head ends: `Step.endCold`, mapped to `law::transition`
+status: todo
+files: verification/lean/Logkeeper/Ideal/System.lean (Step, Next, NextOk); verification/lean/Logkeeper/Ideal/Term.lean;
+  verification/lean/Logkeeper/Ideal/Invariant.lean; verification/lean/Logkeeper/Ideal/Keys.lean;
+  verification/lean/audit_axioms.py; docs/endgame/TRACE.md (rows S1 ↔ Lean, TM2, TM3); docs/endgame/API-v1.md §3.5
+obligation: Add `Step.endCold` (API-v1 §7 c9, OQ-11): from `head = cold through root`, a seal to `Next.done
+  expectedEnd` with `expectedEnd = through` gives `End{Terminal}` at `through` (root carried over, no fence, no
+  key and no keeper change), and a seal to `Next.moved root` gives `moved` at `through` (the successor's
+  `Step.adopt` follows as for a move from Hot). `expectedEnd ≠ through` is no step (EndMismatch). Then:
+  extend every `Reachable` invariant (`Invariant.lean`, `Keys.lean`) over the new step; keep
+  `done_has_no_successor_step`, `terminal_irrevocable`, `terminal_irrevocable_run`, `terminal_wake_refused`
+  (already in `Term.lean`) true with the new constructor; add `terminal_seal_requires_cold`: entering
+  End{Terminal} from `cold through _` is `endCold` with `expectedEnd = through`, final cut `through`. Reuse the
+  Lean lane's `EndCause`/`EndedBy`/`Steps` in `Term.lean`; do not duplicate them. `audit_axioms.py` must stay
+  clean.
+maps-to: `logkeeper_law::transition` rows (law/src/head.rs): Cold{T} × End(Terminal{T}) × NotRun →
+  Ok(End{Terminal, T}) is `Step.endCold (Next.done T)`; Cold{T} × End(Moved{None}) × NotRun → Ok(End{Moved, T})
+  is `Step.endCold (Next.moved root)`; Cold × End(Terminal{x≠T}) → Err(EndMismatch) and Cold × End(Moved{Some})
+  → Err(InvalidBasis) are no step. The other rows map as API-v1 §3.5's table. TRACE: fill the "S1 ↔ Lean" row's
+  gap ("Cold×End(Moved|Terminal) has no step until c9") with the theorem names, and TM2/TM3's Lean cells.
+mutation-controls: none (Lean). If `run_ideal_controls.py`-style controls exist for `Ideal`, add one that drops
+  `expectedEnd = through` from `endCold` and must break `terminal_seal_requires_cold`.
