@@ -2210,6 +2210,23 @@ impl Log {
         };
         let mut cursor = match head.value {
             Head::Hot { genesis, .. } => genesis,
+            // TERM-v1 (API-v1 §4.4): the fenced final segment ends at `end`,
+            // and its predecessors are walked exactly as from a hot genesis.
+            Head::End {
+                end,
+                cause:
+                    EndCause::Terminal {
+                        last: Some(last), ..
+                    },
+                ..
+            } => {
+                let last = *last;
+                self.inner.ends.lock().insert(last.id(), end);
+                if last.id() == segment.id {
+                    return Ok(Some(end));
+                }
+                last
+            }
             _ => return Ok(None),
         };
         for _ in 0..64 {

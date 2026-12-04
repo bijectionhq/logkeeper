@@ -1387,3 +1387,60 @@ fn proofs_anchor_across_a_database_moved_to_another_pool() {
     };
     assert!(proof.verify_with(&other_db, &adopted, ids(), &roots, Lsn(0)).is_err());
 }
+
+/// TM4 (API-v1 §2.6): a terminal end from Hot anchors proofs at its fenced
+/// final segment (`last`), capped at `end`, and walks down from it exactly
+/// as from a hot genesis. A record above `end` (one a minority accepted) is
+/// refused, and a rootless end of any other cause still anchors nothing.
+#[test]
+fn a_record_of_a_terminal_log_proves_through_its_last_segment() {
+    let (s1, mut s2) = failover();
+    let end = s2.end();
+    let terminal = |last: &Seg| Head::End {
+        end: Lsn(end),
+        root: None,
+        chain: last.chain(end),
+        basis: last.basis_at(end),
+        cause: EndCause::Terminal {
+            last: Some(Box::new(last.genesis.clone())),
+            memo: Bytes::new(),
+        },
+        last_masking: Lsn(0),
+    };
+    let head = terminal(&s2);
+    // A record of the final segment.
+    assert_eq!(
+        s2.proof(4, end, vec![], Anchor::Segment).verify(&db(), &head, ids()),
+        Ok(Verified {
+            position: Lsn(4),
+            segment: s2.id(),
+            anchor: Anchor::Segment,
+        })
+    );
+    // A record of its predecessor, walked down from `last`.
+    let proof = s1.proof(2, 3, vec![s1.genesis.clone()], Anchor::Segment);
+    assert!(proof.verify(&db(), &head, ids()).is_ok());
+    // A minority record above the final cut is never proved.
+    s2.records.push(rec(b"minority"));
+    let above = s2.proof(end + 1, end + 1, vec![], Anchor::Segment);
+    assert_eq!(above.verify(&db(), &terminal(&s2), ids()), Err(ProofError::BeyondEnd));
+    // A rootless end of another cause anchors nothing.
+    let lost = Head::End {
+        end: Lsn(end),
+        root: None,
+        chain: s2.chain(end),
+        basis: RootBasis::Lost {
+            durable: DurablePoint::Empty,
+            evidence: LossEvidence {
+                keepers: vec![KeeperId(1), KeeperId(2)],
+                statement: Bytes::from_static(b"lost"),
+            },
+        },
+        cause: EndCause::Lost { successor: None },
+        last_masking: Lsn(0),
+    };
+    assert_eq!(
+        s2.proof(4, end, vec![], Anchor::Segment).verify(&db(), &lost, ids()),
+        Err(ProofError::NoAnchor)
+    );
+}

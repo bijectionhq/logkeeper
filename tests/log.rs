@@ -16,7 +16,7 @@ use logkeeper_contract::Fresh;
 use logkeeper_contract::{
     Answer, CellId, Checkpoint, DbId, DbRef, DurablePoint, EndCause, Ending, Feed,
     FenceCertificate, FetchedRoot, Head, HeadVersion, KeeperId, LogError, LogResult, LossEvidence,
-    Lsn, Next, NodeId, PoolId,
+    Lsn, NO_ROOT, Next, NodeId, PoolId,
     Predecessor, Record, RootBasis, RootFetch, Scope, SegmentRef, SignedFenced, Versioned,
     fork_chain, root_digest,
 };
@@ -2167,6 +2167,132 @@ async fn a_keeper_restart_lowers_beacon_commit_and_readers_wait() {
         Fresh::Hot { query, .. } => assert_eq!(query.target, Lsn(1)),
         other => panic!("unexpected {other:?}"),
     }
+}
+
+// ---- TERM-v1: reads at the final cut, disposal only on drop (API-v1 §4.4, §4.6) ----
+
+/// TM4: a record that only a minority accepted above the fenced end `E` is
+/// never served after a terminal seal at `E`, from any node; its keeper keeps
+/// the stray bytes until the drop.
+#[tokio::test]
+async fn a_terminal_seal_ignores_a_minority_record_above_the_end() {
+    let world = World::new(Q);
+    let db = world.db(47);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    let m = members(&segment);
+    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    // Position 2 reaches m0 only: no quorum acknowledges it.
+    world.keepers.cut(key(1), m[1], true);
+    world.keepers.cut(key(1), m[2], true);
+    assert!(writer
+        .append(&segment, Lsn(2), vec![rec(b"minority")])
+        .await
+        .is_err());
+    assert_eq!(world.keepers.state(m[0], segment.id).unwrap().accepted, Lsn(2));
+    // The sealer cannot reach m0; m1 and m2 have heard nothing for 2q.
+    world.keepers.cut(key(2), m[0], true);
+    tokio::time::sleep(Q * 2).await;
+    let sealer = world.log(2);
+    let ended = sealer
+        .seal(
+            &db,
+            head.version,
+            Next::End(Ending::Terminal {
+                expected_end: Lsn(1),
+                memo: Bytes::new(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ended.value, Head::End { end: Lsn(1), .. }));
+    world.keepers.cut(key(2), m[0], false);
+    world.keepers.cut(key(1), m[1], false);
+    world.keepers.cut(key(1), m[2], false);
+    for reader in [sealer, world.log(3)] {
+        let page = reader.read(&segment, Lsn(1), 10).await.unwrap();
+        assert_eq!(page.records, vec![(Lsn(1), rec(b"a"))]);
+        assert_eq!((page.committed, page.sealed), (Lsn(1), true));
+        assert_eq!(
+            reader.read(&segment, Lsn(2), 10).await.unwrap().records,
+            Vec::new()
+        );
+        assert_eq!(
+            reader.feed(&db, Lsn(2), 10).await,
+            Ok(Feed::Records {
+                records: Vec::new(),
+                committed: Lsn(1),
+            })
+        );
+    }
+    assert_eq!(world.keepers.state(m[0], segment.id).unwrap().accepted, Lsn(2));
+}
+
+/// TM5 (API-v1 §4.6): a terminal seal disposes of nothing. `K_S` stays live
+/// and every member keeps the bytes; reads work from a fresh node. The
+/// rootless basis checkpoint (`NO_ROOT`) cannot cover the drop; the dropper
+/// flushes a root at `E` and re-wraps the same evidence, and only that drop
+/// deletes `K_S`, after which reads are `Punctured`.
+#[tokio::test]
+async fn a_terminal_log_stays_readable_until_dropped() {
+    let world = World::new(Q);
+    let db = world.db(48);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    let app = writer
+        .append(&segment, Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .await
+        .unwrap();
+    let ended = writer
+        .seal(
+            &db,
+            head.version,
+            Next::End(Ending::Terminal {
+                expected_end: Lsn(2),
+                memo: Bytes::from_static(b"\x01memo"),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(world.segment_keys.has_live(segment.id));
+    for keeper in members(&segment) {
+        assert_eq!(world.keepers.state(keeper, segment.id).unwrap().accepted, Lsn(2));
+    }
+    let reader = world.log(3);
+    assert_eq!(reader.read(&segment, Lsn(1), 10).await.unwrap().records.len(), 2);
+
+    let Head::End {
+        basis: RootBasis::Checkpoint(basis_cp),
+        ..
+    } = &ended.value
+    else {
+        panic!("expected a terminal End over a sealed checkpoint: {ended:?}");
+    };
+    assert_eq!(basis_cp.root, NO_ROOT);
+    assert_eq!(
+        writer.drop_segment(&segment, basis_cp).await,
+        Err(LogError::RootUnavailable)
+    );
+    assert!(world.segment_keys.has_live(segment.id));
+    assert_eq!(reader.read(&segment, Lsn(1), 10).await.unwrap().records.len(), 2);
+
+    let root = Bytes::from_static(b"final@2");
+    let coverage = Checkpoint {
+        root: root_digest(&root),
+        ..(**basis_cp).clone()
+    };
+    world.roots.put(
+        root,
+        db.clone(),
+        Lsn(2),
+        app.chain,
+        RootBasis::Checkpoint(Box::new(coverage.clone())),
+    );
+    writer.drop_segment(&segment, &coverage).await.unwrap();
+    assert!(world.segment_keys.is_deleted(segment.id));
+    assert_eq!(reader.read(&segment, Lsn(1), 10).await, Err(LogError::Punctured));
 }
 
 // ---- IDEAL §0.1 & §0.2 tests: per-segment keys, D_seg, drop checkpoint ----

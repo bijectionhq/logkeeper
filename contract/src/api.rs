@@ -11,7 +11,7 @@ use std::{future::Future, pin::Pin};
 use crate::checkpoint::{Checkpoint, CheckpointEvidence, drop_admitted};
 use crate::error::{LogError, LogResult};
 use crate::genesis::SegmentRef;
-use crate::head::{Head, HeadVersion, Next, Versioned};
+use crate::head::{EndCause, Head, HeadVersion, Next, Versioned};
 use crate::identity::{
     CellId, DbRef, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, Member, Scope,
 };
@@ -442,6 +442,24 @@ pub async fn feed_via<L: LogApi + ?Sized>(
     let head = log.head(db).await?.ok_or(LogError::NotFound)?;
     let mut segment = match head.value {
         Head::Hot { genesis, .. } => SegmentRef::new(genesis),
+        // TERM-v1 (API-v1 §4.4): a terminal end from Hot keeps its fenced
+        // final segment; feeds walk down from it, and `read` caps at `end`.
+        Head::End {
+            end,
+            cause:
+                EndCause::Terminal {
+                    last: Some(last), ..
+                },
+            ..
+        } => {
+            if from > end {
+                return Ok(Feed::Records {
+                    records: Vec::new(),
+                    committed: end,
+                });
+            }
+            SegmentRef::new(*last)
+        }
         Head::Cold { through, .. } | Head::End { end: through, .. } => {
             return Ok(if from <= through {
                 Feed::History { through }

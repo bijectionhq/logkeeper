@@ -1,5 +1,6 @@
 use logkeeper_contract::{
-    Checkpoint, DbRef, Digest32, DurablePoint, FenceCertificate, Head, IdentityVerifier, LogError,
+    Checkpoint, DbRef, Digest32, DurablePoint, EndCause, FenceCertificate, Head, IdentityVerifier,
+    LogError,
     Lsn, Predecessor, RootBasis, RootFetch, SegmentGenesis, SegmentId, SegmentRef,
 };
 
@@ -14,8 +15,22 @@ impl InclusionProof {
         verifier: &dyn IdentityVerifier,
         roots: &dyn RootFetch,
     ) -> Result<(Option<Lsn>, Option<RootAnchor>, usize), ProofError> {
+        // TERM-v1 (API-v1 §2.6): a terminal end from Hot anchors at its fenced
+        // final segment, capped at `end`, exactly as a hot genesis does.
+        let mut terminal_end = None;
         let top = match head {
             Head::Hot { genesis, .. } => genesis,
+            Head::End {
+                end,
+                cause:
+                    EndCause::Terminal {
+                        last: Some(last), ..
+                    },
+                ..
+            } => {
+                terminal_end = Some(*end);
+                &**last
+            }
             Head::Cold {
                 through,
                 chain,
@@ -71,6 +86,8 @@ impl InclusionProof {
             }
         }
         let (current, end) = walk_segments(db, top, &self.walk[..walk_count], verifier)?;
+        // Not walked below a terminal end's final segment: that segment ends at `end`.
+        let end = end.or(terminal_end);
         match self.anchor {
             Anchor::Segment => {
                 if current.id() == segment {

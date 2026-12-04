@@ -63,6 +63,7 @@ pub async fn run<H: LogHarness>(harness: &H) {
     a_move_from_hot_needs_a_checkpoint_at_the_end(harness).await;
     park_with_another_chain_is_a_chain_mismatch(harness).await;
     a_handover_whose_root_does_not_fetch_is_refused_before_fencing(harness).await;
+    reads_and_feeds_answer_at_the_final_cut(harness).await;
 }
 
 fn record(bytes: &'static [u8]) -> Record {
@@ -1988,6 +1989,74 @@ pub async fn a_handover_whose_root_does_not_fetch_is_refused_before_fencing<H: L
             .await
             .map(|a| a.end),
         Ok(Lsn(2))
+    );
+}
+
+/// TM4 (API-v1 §4.4): after a terminal seal from Hot, reads, fresh reads and
+/// feeds keep answering at the final cut `end`, from any node: the feed walks
+/// down from `last`, the fenced final segment, through its predecessors, and
+/// never returns a record above `end`. A terminal end from Cold feeds history.
+pub async fn reads_and_feeds_answer_at_the_final_cut<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(311);
+    let (woke, first, _) = hot_with(&log, &db, vec![record(b"a"), record(b"b")]).await;
+    let resealed = log.reseal(&db, None).await.unwrap();
+    assert_eq!(resealed.version, HeadVersion(woke.version.0 + 1));
+    let last = hot(&resealed);
+    assert_eq!(last.genesis.base, Lsn(3));
+    log.append(&last, Lsn(3), vec![record(b"c")]).await.unwrap();
+    let ended = log.seal(&db, resealed.version, terminal(3, b"")).await.unwrap();
+    let rec = |at: u64, bytes: &'static [u8]| (Lsn(at), record(bytes));
+    for reader in [harness.node(1), harness.node(2)] {
+        assert!(matches!(reader.fresh(&db).await, Ok(Fresh::Settled(head)) if head == ended));
+        assert_eq!(
+            reader.feed(&db, Lsn(1), 16).await,
+            Ok(Feed::Records {
+                records: vec![rec(1, b"a"), rec(2, b"b")],
+                committed: Lsn(2),
+            })
+        );
+        assert_eq!(
+            reader.feed(&db, Lsn(3), 16).await,
+            Ok(Feed::Records {
+                records: vec![rec(3, b"c")],
+                committed: Lsn(3),
+            })
+        );
+        assert_eq!(
+            reader.feed(&db, Lsn(4), 16).await,
+            Ok(Feed::Records {
+                records: Vec::new(),
+                committed: Lsn(3),
+            })
+        );
+        let page = reader.read(&last, Lsn(1), 16).await.unwrap();
+        assert_eq!(page.records, vec![rec(3, b"c")]);
+        assert_eq!((page.committed, page.sealed), (Lsn(3), true));
+        let page = reader.read(&first, Lsn(1), 16).await.unwrap();
+        assert_eq!(page.records, vec![rec(1, b"a"), rec(2, b"b")]);
+        assert_eq!((page.committed, page.sealed), (Lsn(2), true));
+        assert_eq!(reader.predecessor(&last).await, Ok(Some(first.clone())));
+    }
+
+    // From Cold: no final segment, so a feed below the end is history.
+    let cold_db = harness.db(312);
+    let cold = log.create(&cold_db, Bytes::from_static(b"r")).await.unwrap();
+    let ended = log.seal(&cold_db, cold.version, terminal(0, b"")).await.unwrap();
+    assert!(matches!(
+        ended.value,
+        Head::End { cause: EndCause::Terminal { last: None, .. }, .. }
+    ));
+    assert_eq!(
+        log.feed(&cold_db, Lsn(0), 16).await,
+        Ok(Feed::History { through: Lsn(0) })
+    );
+    assert_eq!(
+        log.feed(&cold_db, Lsn(1), 16).await,
+        Ok(Feed::Records {
+            records: Vec::new(),
+            committed: Lsn(0),
+        })
     );
 }
 
