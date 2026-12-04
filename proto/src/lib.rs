@@ -26,7 +26,7 @@ pub mod wire;
 
 pub use hint::{
     BucketMembers, BucketStep, BucketSummary, HINT_HASH_BITS, HintBucket, HintState, KeeperHint,
-    LeafWrite, MAX_BUCKET_MEMBERS, MAX_BUCKET_READS, MEMBERS_OBJECT, bucket_step, hint_bucket_prefix, hint_hash, hint_key,
+    LeafWrite, MAX_BUCKET_MEMBERS, MAX_BUCKET_READS, MEMBERS_OBJECT, bucket_step, hint_bucket_prefix, hint_hash, hint_key, hint_object_key,
     hint_members_key, hint_prefix, hint_zone_prefix, leaf_write,
 };
 pub use segment::{

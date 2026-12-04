@@ -15,7 +15,7 @@ use logkeeper_contract::{CellId, KeeperId, Member, PoolId};
 use logkeeper_contract::{RootFetch, SegmentKeys};
 use parking_lot::Mutex;
 
-use crate::hints::{BucketDepths, HintStore, S3Hints, keeper_set_ranked, node_hints};
+use crate::hints::{BucketDepths, HintStore, MemberLookup, S3Hints, keeper_set_ranked, node_hints};
 use crate::net::TransportPort;
 use crate::register::{RegisterStore, S3Registers};
 use crate::log::{KeeperSet, Log, LogConfig};
@@ -331,12 +331,21 @@ impl NodeConfig {
             .ok_or_else(|| invalid("node config requires segment_keys"))?;
         let segment_keys = keys_cfg.open().await?;
         let registers = Arc::new(S3Registers::from_env(self.bucket()?.to_owned()).await);
-        let discovery = Arc::new(HintDiscovery::new(self.keepers.iter().map(|hint| {
+        let hints: Option<Arc<dyn HintStore>> = if self.keeper_hints {
+            Some(Arc::new(S3Hints::from_env(self.bucket()?.to_owned()).await))
+        } else {
+            None
+        };
+        let mut discovery = HintDiscovery::new(self.keepers.iter().map(|hint| {
             (
                 KeeperId(hint.keeper.as_u128()),
                 hint.address.clone(),
             )
-        })));
+        }));
+        if let Some(hints) = &hints {
+            discovery = discovery.with_lookup(Arc::new(MemberLookup::new(hints.clone(), self.cell.clone())));
+        }
+        let discovery = Arc::new(discovery);
         let transport = connect(identity, discovery.clone());
         let weak_transport = Arc::downgrade(&transport);
         let watcher_id = Arc::clone(&reloading);
@@ -365,15 +374,15 @@ impl NodeConfig {
             roots,
         )
         .map_err(invalid)?;
-        if !self.keeper_hints {
+        let Some(hints) = hints else {
             return Ok((log, None));
-        }
-        let hints = Arc::new(S3Hints::from_env(self.bucket()?.to_owned()).await);
+        };
         let directory = KeeperDirectory {
             cell: self.cell.clone(),
             hints,
             discovery,
             depths: Mutex::default(),
+            zones: Mutex::default(),
         };
         directory.refresh(&log).await?;
         Ok((log, Some(directory)))
@@ -392,12 +401,15 @@ impl NodeConfig {
         if scope.cell != cell || scope.pool != pool {
             return Err(invalid("the certificate names another cell or pool"));
         }
-        let discovery = Arc::new(HintDiscovery::new(self.keepers.iter().map(|hint| {
-            (
-                KeeperId(hint.keeper.as_u128()),
-                hint.address.clone(),
-            )
-        })));
+        let discovery = Arc::new(
+            HintDiscovery::new(self.keepers.iter().map(|hint| {
+                (
+                    KeeperId(hint.keeper.as_u128()),
+                    hint.address.clone(),
+                )
+            }))
+            .with_lookup(Arc::new(MemberLookup::new(hints.clone(), self.cell.clone()))),
+        );
         let log = self.connect_over(identity, registers, segment_keys, discovery.clone(), roots)?;
         Ok((
             log,
@@ -406,29 +418,60 @@ impl NodeConfig {
                 hints,
                 discovery,
                 depths: Mutex::default(),
+                zones: Mutex::default(),
             },
         ))
     }
 }
 
+/// Keeper addresses: the configured ones, those of this node's own leaves
+/// (learned at each refresh), and, for a member of a segment another node
+/// placed, a [`MemberLookup`] of its hint (S6 member lookup: at most
+/// `MEMBER_LOOKUP_READS` GETs per zone once, cached until the hint expires).
 pub struct HintDiscovery {
     addresses: Mutex<HashMap<KeeperId, String>>,
+    lookup: Option<Arc<MemberLookup>>,
 }
 
 impl HintDiscovery {
     pub fn new(seed: impl IntoIterator<Item = (KeeperId, String)>) -> Self {
         Self {
             addresses: Mutex::new(seed.into_iter().collect()),
+            lookup: None,
+        }
+    }
+
+    /// Resolves keepers this discovery does not know through `lookup`.
+    pub fn with_lookup(mut self, lookup: Arc<MemberLookup>) -> Self {
+        self.lookup = Some(lookup);
+        self
+    }
+
+    /// The zones a member lookup searches.
+    pub fn set_zones(&self, zones: Vec<String>) {
+        if let Some(lookup) = &self.lookup {
+            lookup.set_zones(zones);
         }
     }
 }
 
 impl Discovery for HintDiscovery {
     fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<String>> {
-        let address = self.addresses.lock().get(&keeper).cloned().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "no hint names this keeper")
-        });
-        Box::pin(async move { address })
+        let known = self.addresses.lock().get(&keeper).cloned();
+        Box::pin(async move {
+            if let Some(address) = known {
+                return Ok(address);
+            }
+            let not_found = || io::Error::new(io::ErrorKind::NotFound, "no hint names this keeper");
+            let Some(lookup) = &self.lookup else {
+                return Err(not_found());
+            };
+            match lookup.hint(keeper, now_ms()).await {
+                Ok(Some(hint)) => Ok(hint.address),
+                Ok(None) => Err(not_found()),
+                Err(error) => Err(io::Error::other(format!("keeper hint lookup: {error:?}"))),
+            }
+        })
     }
 }
 
@@ -438,6 +481,8 @@ pub struct KeeperDirectory {
     discovery: Arc<HintDiscovery>,
     /// Where each of this node's hash points last found its leaf (S6).
     depths: Mutex<BucketDepths>,
+    /// The zones seen so far: where a member lookup searches.
+    zones: Mutex<Vec<String>>,
 }
 
 impl KeeperDirectory {
@@ -460,6 +505,14 @@ impl KeeperDirectory {
         .await
         .map_err(|error| io::Error::other(format!("keeper hints: {error:?}")))?;
         *self.depths.lock() = depths;
+        {
+            let mut zones: Vec<String> = self.zones.lock().clone();
+            zones.extend(read.iter().map(|ranked| ranked.hint.zone.clone()));
+            zones.sort();
+            zones.dedup();
+            *self.zones.lock() = zones.clone();
+            self.discovery.set_zones(zones);
+        }
         {
             let mut addresses = self.discovery.addresses.lock();
             for ranked in read.iter().filter(|ranked| ranked.hint.live(now)) {

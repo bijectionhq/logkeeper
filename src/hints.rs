@@ -28,12 +28,14 @@
 use std::collections::{BTreeMap, HashMap};
 
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::{Member, NodeId};
+use logkeeper_contract::{KeeperId, Member, NodeId};
+use logkeeper_law as law;
 use parking_lot::Mutex;
 
 use logkeeper_proto::{
     BucketMembers, BucketStep, BucketSummary, HINT_HASH_BITS, HintBucket, KeeperHint, LeafWrite,
-    MAX_BUCKET_READS, bucket_step, hint_hash, hint_key, hint_members_key, hint_prefix, leaf_write,
+    MAX_BUCKET_READS, bucket_step, hint_hash, hint_key, hint_members_key, hint_object_key,
+    hint_prefix, leaf_write,
 };
 
 use crate::log::{Candidate, KeeperSet, rank_score};
@@ -370,6 +372,96 @@ pub async fn node_hints(
     Ok(out)
 }
 
+/// S6 member lookup in one zone: `keeper`'s live hint, found by one GET of
+/// its hint object in its bucket at depth `start` (the steady state), or
+/// else by the walk to `h(keeper)`'s leaf from `start`, whose summary holds
+/// it ([`law::member_lookup`]); and the depth to start from next time. At
+/// most [`law::MEMBER_LOOKUP_READS`] GETs, no listing.
+pub async fn resolve_member(
+    store: &dyn HintStore,
+    cell: &str,
+    zone: &str,
+    keeper: KeeperId,
+    start: u32,
+    now_ms: u64,
+) -> Result<(Option<KeeperHint>, u32), RegisterError> {
+    let hash = hint_hash(keeper);
+    let usable = |hint: &KeeperHint| hint.keeper == keeper && hint.zone == zone && hint.live(now_ms);
+    let direct = store
+        .get(hint_object_key(cell, zone, HintBucket::of(hash, start), keeper))
+        .await?
+        .and_then(|bytes| KeeperHint::decode(&bytes))
+        .filter(|hint| usable(hint));
+    let (depth, walk_on) = law::member_lookup(start, direct.is_some());
+    if !walk_on {
+        return Ok((direct, depth));
+    }
+    let (leaf, members) = walk(store, cell, zone, hash, depth).await?;
+    let found = members.and_then(|members| members.hints.into_iter().find(|hint| usable(hint)));
+    Ok((found, leaf.depth()))
+}
+
+/// S6: finds the address of a segment member this node's own leaves do not
+/// hold (a segment another node placed), for failover reads, fences and
+/// repair: per zone, [`resolve_member`] from the zone's cached depth, the
+/// zone the keeper was last found in first. A found hint is cached until it
+/// expires, so a member costs at most `MEMBER_LOOKUP_READS` GETs per zone
+/// once, one GET in steady state, then none until its hint's TTL.
+pub struct MemberLookup {
+    store: std::sync::Arc<dyn HintStore>,
+    cell: String,
+    zones: Mutex<Vec<String>>,
+    depths: Mutex<HashMap<String, u32>>,
+    found: Mutex<HashMap<KeeperId, KeeperHint>>,
+}
+
+impl MemberLookup {
+    pub fn new(store: std::sync::Arc<dyn HintStore>, cell: impl Into<String>) -> Self {
+        Self {
+            store,
+            cell: cell.into(),
+            zones: Mutex::default(),
+            depths: Mutex::default(),
+            found: Mutex::default(),
+        }
+    }
+
+    /// The cell's zones, where a lookup searches.
+    pub fn set_zones(&self, zones: Vec<String>) {
+        *self.zones.lock() = zones;
+    }
+
+    /// `keeper`'s live hint at `now_ms`, from the cache or the hint store;
+    /// `None` if no zone's trie holds it live.
+    pub async fn hint(
+        &self,
+        keeper: KeeperId,
+        now_ms: u64,
+    ) -> Result<Option<KeeperHint>, RegisterError> {
+        let last_zone = match self.found.lock().get(&keeper) {
+            Some(hint) if hint.live(now_ms) => return Ok(Some(hint.clone())),
+            Some(hint) => Some(hint.zone.clone()),
+            None => None,
+        };
+        let mut zones = self.zones.lock().clone();
+        if let Some(zone) = last_zone {
+            zones.retain(|z| *z != zone);
+            zones.insert(0, zone);
+        }
+        for zone in zones {
+            let start = self.depths.lock().get(&zone).copied().unwrap_or(0);
+            let (hint, depth) =
+                resolve_member(self.store.as_ref(), &self.cell, &zone, keeper, start, now_ms).await?;
+            self.depths.lock().insert(zone, depth);
+            if let Some(hint) = hint {
+                self.found.lock().insert(keeper, hint.clone());
+                return Ok(Some(hint));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// S2: the keepers a node may place new segments on: the eligible hints it
 /// read, with their load, capacity and bucket rank.
 pub fn keeper_set_ranked(hints: &[RankedHint], now_ms: u64) -> KeeperSet {
@@ -572,7 +664,6 @@ mod tests {
     use std::collections::{BTreeSet, HashMap};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use logkeeper_contract::KeeperId;
     use logkeeper_proto::{HintState, MAX_BUCKET_MEMBERS};
 
     use super::*;
@@ -728,6 +819,35 @@ mod tests {
         assert!(!after.is_empty() && after.len() <= MAX_BUCKET_MEMBERS);
         assert!(depths.zone("z0", 1)[0] >= 1);
         assert!(store.reset().0 >= 2, "the root's Split, then the child");
+    }
+
+    /// S6 member lookup: a keeper outside the node's leaves is found in a
+    /// bounded number of GETs, one GET once the zone's depth is cached, and
+    /// none while its hint is live.
+    #[tokio::test]
+    async fn a_member_outside_the_nodes_leaves_is_found_in_bounded_gets() {
+        let store = std::sync::Arc::new(cell(3_000, 3).await);
+        let lookup = MemberLookup::new(store.clone(), "c");
+        lookup.set_zones(vec!["z0".into(), "z1".into(), "z2".into()]);
+        let first = lookup.hint(KeeperId(1_234), 1).await.unwrap().unwrap();
+        assert_eq!(first.address, "h:1234");
+        let cold = store.reset().0;
+        assert!(cold <= 3 * law::MEMBER_LOOKUP_READS as usize, "{cold} GETs");
+        assert_eq!(store.reset().1, 0, "no listing");
+        assert_eq!(lookup.hint(KeeperId(1_234), 1).await.unwrap(), Some(first));
+        assert_eq!(store.reset().0, 0, "cached until the hint's TTL");
+        // Steady state: from the depth of its leaf, where its last renew
+        // wrote its hint object, one GET.
+        store.publish_at("c", &hint(1_234, 3), 0).await.unwrap();
+        let (_, depth) = resolve_member(store.as_ref(), "c", "z1", KeeperId(1_234), 0, 1).await.unwrap();
+        store.reset();
+        let (found, again) = resolve_member(store.as_ref(), "c", "z1", KeeperId(1_234), depth, 1).await.unwrap();
+        assert!(found.is_some());
+        assert_eq!(again, depth);
+        assert_eq!(store.reset().0, 1, "one GET of the hint object");
+        // Past its TTL nothing is found, and the lookup stays bounded.
+        assert_eq!(lookup.hint(KeeperId(1_234), 20_000).await.unwrap(), None);
+        assert!(store.reset().0 <= 3 * law::MEMBER_LOOKUP_READS as usize);
     }
 
     #[test]

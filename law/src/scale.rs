@@ -11,6 +11,7 @@
 //! | S3 witness reuse | [`witness_drift`], [`witness_reuse`] |
 //! | S6 bucket naming and split | [`bucket_prefix`], [`split_side`], [`child_prefix`], [`split_child`], [`leaf_splits`] |
 //! | S6 descent | [`bucket_walk`] |
+//! | S6 member lookup | [`member_lookup`], [`MEMBER_LOOKUP_READS`] |
 //! | S7 draining | [`placeable`], [`draining_refuses`] |
 
 #[cfg(verus_keep_ghost)]
@@ -240,6 +241,29 @@ pub const HINT_HASH_BITS: u32 = 64;
 /// read, then at most `HINT_HASH_BITS` ascents and `HINT_HASH_BITS + 1`
 /// descents.
 pub const MAX_BUCKET_READS: u32 = 2 * HINT_HASH_BITS + 2;
+
+/// S6 member lookup: the most GETs one zone's lookup of a keeper's hint
+/// makes. Its path is the law's: first `keeper`'s hint object in its bucket
+/// at the zone's cached depth ([`bucket_prefix`] of `h(keeper)`), one GET,
+/// the steady state; failing that, the walk to `h(keeper)`'s leaf from that
+/// depth ([`bucket_walk`]), whose summary holds the hint.
+pub const MEMBER_LOOKUP_READS: u32 = 1 + MAX_BUCKET_READS;
+
+/// S6 member lookup: the bucket depth the direct GET of a keeper's hint
+/// object tries, the zone's cached depth (capped at the hash width), and
+/// whether a walk follows: iff the object was not found live there.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.0 == (if cached_depth > 64 { 64 } else { cached_depth }),
+    out.1 == !direct_found,
+))]
+pub fn member_lookup(cached_depth: u32, direct_found: bool) -> (u32, bool) {
+    let depth = if cached_depth > HINT_HASH_BITS {
+        HINT_HASH_BITS
+    } else {
+        cached_depth
+    };
+    (depth, !direct_found)
+}
 
 #[cfg(verus_keep_ghost)]
 verus! {

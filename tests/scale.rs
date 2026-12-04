@@ -67,6 +67,7 @@ fn rec(bytes: &'static [u8]) -> Record {
 
 /// One cell and one node over counting ports.
 struct Cell {
+    memory: MemoryKeepers,
     port: Arc<CountingPort>,
     hints: Arc<CountingHints>,
     registers: Arc<CountingRegisters>,
@@ -89,7 +90,7 @@ impl Cell {
             let hint = KeeperHint::of(
                 member.keeper,
                 member.zone.clone(),
-                "",
+                format!("{:032x}", member.keeper.0),
                 HintState::Active,
                 u64::MAX / 2,
                 1_000,
@@ -131,6 +132,7 @@ impl Cell {
         .unwrap();
         let listed = memory_keys.listed_entries();
         Self {
+            memory,
             port,
             hints,
             registers,
@@ -370,4 +372,138 @@ async fn a_large_cells_node_holds_only_its_buckets() {
     // About five keepers per bucket, three buckets per zone, three zones.
     assert!(keepers.len() < 120, "{} keepers held of 1,000", keepers.len());
     assert!(keepers.len() >= 9);
+}
+
+/// A port that resolves each keeper's address through `discovery` before
+/// calling it, as the TLS transport does: a keeper it cannot locate is
+/// unreachable.
+#[cfg(feature = "stream")]
+struct DiscoveringPort {
+    inner: Arc<dyn logkeeper::KeeperPort>,
+    discovery: Arc<logkeeper::HintDiscovery>,
+}
+
+#[cfg(feature = "stream")]
+impl logkeeper::KeeperPort for DiscoveringPort {
+    fn key(&self) -> logkeeper_contract::KeyDigest {
+        self.inner.key()
+    }
+
+    fn node(&self) -> NodeId {
+        self.inner.node()
+    }
+
+    fn call(
+        &self,
+        keeper: KeeperId,
+        request: logkeeper_proto::SegRequest,
+    ) -> logkeeper_contract::BoxFuture<'_, Result<logkeeper_proto::SegReply, logkeeper::PortError>> {
+        Box::pin(async move {
+            logkeeper_net::Discovery::locate(self.discovery.as_ref(), keeper)
+                .await
+                .map_err(|_| logkeeper::PortError::Unreachable)?;
+            self.inner.call(keeper, request).await
+        })
+    }
+}
+
+/// S6 member lookup (RTDB re-pin): node B never had some member of a
+/// segment node A placed in its own leaves; it still fences and reads the
+/// segment, resolving that member's hint in a bounded number of GETs, then
+/// from its cache. Without the lookup it cannot.
+#[cfg(feature = "stream")]
+#[tokio::test(start_paused = true)]
+async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
+    use logkeeper::{HintDiscovery, MemberLookup};
+
+    let mut a = Cell::new(1_000, 0).await;
+    let read_a = node_hints(a.hints.as_ref(), "cell", NodeId(1), NODE_BUCKETS, &mut BucketDepths::default(), NOW_MS)
+        .await
+        .unwrap();
+    a.log.set_keepers(keeper_set_ranked(&read_a, NOW_MS));
+    let db = db(7);
+    let cold = a.log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let (head, writer) = a
+        .log
+        .seal(&db, cold.version, Next::Hot { checkpoint: None })
+        .await
+        .unwrap()
+        .into_parts();
+    let writer = writer.expect("a hot seal");
+    writer.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
+    let segment = head.value.segment().expect("hot");
+    drop(writer);
+    tokio::time::sleep(Q * 2).await;
+    let members: HashSet<KeeperId> = segment.genesis.members.iter().map(|m| m.keeper).collect();
+
+    // Node B: the first node id whose own leaves miss a member.
+    let (b, read_b) = {
+        let mut found = None;
+        for n in 2..200u128 {
+            let read = node_hints(a.hints.as_ref(), "cell", NodeId(n), NODE_BUCKETS, &mut BucketDepths::default(), NOW_MS)
+                .await
+                .unwrap();
+            let known: HashSet<KeeperId> = read.iter().map(|r| r.hint.keeper).collect();
+            if !members.is_subset(&known) {
+                found = Some((n, read));
+                break;
+            }
+        }
+        found.expect("some node's leaves miss a member")
+    };
+    let zones: Vec<String> = a
+        .memory
+        .members()
+        .into_iter()
+        .map(|m| m.zone)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (memory, hints, registers, keys) =
+        (a.memory.clone(), a.hints.clone(), a.registers.clone(), a.keys.clone());
+    let node_b = |lookup: bool| {
+        let mut discovery = HintDiscovery::new(read_b.iter().map(|r| (r.hint.keeper, r.hint.address.clone())));
+        if lookup {
+            discovery = discovery.with_lookup(Arc::new(MemberLookup::new(hints.clone(), "cell")));
+        }
+        discovery.set_zones(zones.clone());
+        let port = DiscoveringPort {
+            inner: memory.port([2; 32], NodeId(b), cell_id(), pool()),
+            discovery: Arc::new(discovery),
+        };
+        let mut config = LogConfig::new(Q);
+        config.call_timeout = Duration::from_millis(200);
+        config.retries = 1;
+        Log::new(
+            Arc::new(port),
+            registers.clone(),
+            keys.clone(),
+            keeper_set_ranked(&read_b, NOW_MS),
+            cell_id(),
+            pool(),
+            config,
+            memory.identities(),
+            Arc::new(NoRoots),
+        )
+        .unwrap()
+    };
+
+    // Without the lookup, B reaches at most the members it knows.
+    let blind = node_b(false);
+    let known: HashSet<KeeperId> = read_b.iter().map(|r| r.hint.keeper).collect();
+    if members.intersection(&known).count() < 2 {
+        assert!(blind.read(&segment, Lsn(1), 16).await.is_err() || blind.fence(&segment).await.is_err());
+    }
+
+    a.take();
+    let b_log = node_b(true);
+    b_log.read(&segment, Lsn(1), 16).await.expect("B reads A's segment");
+    let lookup_gets = n(&a.take(), "hints.get");
+    let unknown = members.difference(&known).count();
+    assert!(
+        lookup_gets <= unknown * zones.len() * logkeeper_law::MEMBER_LOOKUP_READS as usize,
+        "{lookup_gets} GETs for {unknown} unknown members"
+    );
+    b_log.fence(&segment).await.expect("B fences A's segment");
+    assert_eq!(n(&a.take(), "hints.get"), 0, "cached until the hints' TTL");
 }

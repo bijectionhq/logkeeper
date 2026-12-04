@@ -89,6 +89,7 @@ SCALE-v1 bounds both, and removes the one cell-wide listing in key handling.
 | placement (choose) | 2 × zones scored | constant |
 | hint refresh (per node) | ≤ (NODE_BUCKETS + 2) × zones GETs | constant |
 | drop / orphan GC | that db's K_S prefix + 3 members per segment | that db's size |
+| member address lookup (a member of a segment another node placed) | ≤ depth GETs once per zone (`law::MEMBER_LOOKUP_READS`), one GET at steady state, then cached until the hint's TTL | constant |
 
 `tests/scale.rs` (testkit `MemoryKeepers` with counting ports and counting `HintStore`/`SegmentKeys`) runs the same
 workload on a cell of 10 and of 1,000 keepers (and 10 vs 10,000 databases for the K_S path) and asserts that every row's
@@ -156,6 +157,13 @@ keepers / B, a drained-but-alive keeper can still be chosen, and an empty bucket
 ### RTDB delta
 - Hint paths gain the `b<prefix>` bucket naming; `HINT_BUCKETS` / `NodeConfig.hint_buckets` / `HintConfig.buckets`
   are removed. `KeeperHint` gains `state`; `SegRefusal` gains `Draining`. `HintStore::children` is removed.
+- `LogConfig` now declares `witness_reuse` (default `WITNESS_REUSE`, set by `NodeConfig.witness_reuse_ms`): `LogConfig::new`
+  and the clock read it but the struct lacked it, so the crate did not compile (found by RTDB's re-pin).
+- Member address lookup (found by RTDB's re-pin): a node resolved only the keepers of its own leaves, so it could not
+  reach a member of a segment another node placed (failover reads, fences, repair). `HintDiscovery::with_lookup`
+  (`MemberLookup`, `resolve_member`) now resolves an unknown member by one GET of its hint object at the zone's cached
+  depth, or the walk to `h(keeper)`'s leaf (`law::member_lookup`, at most `law::MEMBER_LOOKUP_READS` GETs per zone),
+  cached until the hint expires. RTDB's workaround (one GET of that keeper's hint per zone) is no longer needed.
 
 ### Proof tasks (Codex)
 - Split preserves membership: every member of a split leaf is in exactly one child.

@@ -293,11 +293,13 @@ pub fn hint_members_key(cell: &str, zone: &str, bucket: HintBucket) -> String {
 /// stays for operators. A keeper whose bucket split writes it in the child
 /// on its next renew, and the parent's copy expires.
 pub fn hint_key(cell: &str, bucket: HintBucket, hint: &KeeperHint) -> String {
-    format!(
-        "{}{:032x}",
-        hint_bucket_prefix(cell, &hint.zone, bucket),
-        hint.keeper.0
-    )
+    hint_object_key(cell, &hint.zone, bucket, hint.keeper)
+}
+
+/// `keeper`'s hint object in `bucket` of `zone`: what a node GETs to find
+/// the address of a segment member its own leaves do not hold.
+pub fn hint_object_key(cell: &str, zone: &str, bucket: HintBucket, keeper: KeeperId) -> String {
+    format!("{}{:032x}", hint_bucket_prefix(cell, zone, bucket), keeper.0)
 }
 
 /// One leaf's members: each with its full hint (and so its load and
