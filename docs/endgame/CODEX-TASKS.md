@@ -157,7 +157,7 @@ done-when:
   Codex task.
 
 ## G6 Split `keeper::Segments`'s `decide` by request
-status: claimed codex-g6
+status: landed 6f8afb9f
 files: `keeper/src/core.rs` (1,341 lines), `keeper/src/lib.rs`
 today: `Segments` (`core.rs:209`, 21 methods, 656 lines in one impl) holds a `decide(caller, now_ms, wall_us, request)`
 that matches the 9 `SegRequest` kinds (Genesis, Append, Beacon, Fence, Repair, Query, Read, Describe, Trim) inline,

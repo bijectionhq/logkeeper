@@ -149,6 +149,7 @@ May need repair (most likely first):
 | G6 read requests | Move query, read and describe decisions and segment accessors | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-keeper`, `logkeeper-server`, `logkeeper-testkit` and `logkeeper` (all features; all targets for check and clippy) |
 | G6 trim, drop and dispatch | Move retention decisions and extract common live request authorization from the dispatcher | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-keeper`, `logkeeper-server`, `logkeeper-testkit` and `logkeeper` (all features; all targets for check and clippy) |
 | G6 witness and accessors | Move witness state accessors and tests, the genesis verifier setter and the live segment count to their respective modules | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-keeper`, `logkeeper-server`, `logkeeper-testkit` and `logkeeper` (all features; all targets for check and clippy) |
+| G6 landed | Record the completed split at `6f8afb9f` | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
 
 ## Codex G8
 
