@@ -29,7 +29,7 @@ code in phase 2; they remain in the git history.
 
 Each law is a pure function that the shipped code decides through: in `law/src/segment.rs`
 for the keeper's step function (`Segments::step`, `keeper/src/core.rs`) and the writer
-(`Log`, `src/stream/log/mod.rs`), in `law/src/acceptance.rs` for `Checkpoint::verify_evidence`,
+(`Log`, `src/log.rs`), in `law/src/acceptance.rs` for `Checkpoint::verify_evidence`,
 `FenceCertificate::admits_for`, `drop_admitted`, `roll_due` and the masking binding
 (`sealed_masking`, `Record::masking_matches_sealed`). Each carries a Verus spec, a law in
 `verification/verus/log_rules/laws.rs`, controls in `area.json` that mutate it and must fail at
@@ -69,7 +69,7 @@ uses `assume`, `admit` or `external_body`.
 | CP-S | A `Sealed` checkpoint (and a predecessor's fence) is admitted only by a quorum certificate whose max accepted `E == through`, with the chain at `E`; a declared loss's certificate admits only the predecessor end, without a quorum | `certificate_admits` (contract) | **Shipped-verified** (Verus) | `sealed-below-e`, `sealed-without-quorum` |
 | Fence | `FenceCertificate::check_for`: a certificate is accepted only if its replies are pairwise-distinct members, each signature verified (an input), each at or above the predecessor end (at it only with the base chain); `E` is the max `accepted` over them (or the predecessor end), every reply at `E` carries the same chain, and it is a quorum iff it has ≥ `QUORUM` replies, which with `MEMBERS = 3`, `QUORUM = 2` is more than half the members | `fence_end`, `is_member`, `seen_before`, `digest_eq` (contract) | **Shipped-verified** (Verus) | `fence-accepts-a-non-member`, `fence-counts-a-member-twice`, `fence-unsigned-reply`, `fence-chains-disagree-at-e`, `fence-quorum-of-one`, `fence-end-not-max`, `digest-eq-prefix`, `member-lookup-any` | `logkeeper_law::acceptance::tests::fence_end_is_the_max_over_distinct_signed_members` (contract), the fence and checkpoint tests | `contract` checkpoint tests ("Sealed checkpoint verifies only when max accepted E == through"), `logkeeper_law::acceptance::tests::a_sealed_certificate_needs_a_quorum_at_its_end` |
 | Drop | `admit_drop` derives `E(S)` as the end a successor's genesis recorded, else a `Sealed` checkpoint of `S`'s own `through`, else the fenced quorum's `target`; `drop_admitted(coverage, E)` iff `coverage.through ≥ E`, so a drop is admitted only with coverage ≥ that `E` (≥ the recorded end whenever one exists) | `drop_end`, `drop_covers` (contract; walking the head chain to find a recorded end is Rust-tested) | **Shipped-verified** (Verus) (derivation, rule), Tested (chain walk) | `drop-uncovered`, `drop-end-ignores-recorded` | conformance `drop_segment_requires_verified_covering_checkpoint` |
-| Roll | `roll_due(age, records, d_seg, max)` iff `age ≥ d_seg` or `records ≥ max` | `roll_due` (contract; `Duration`s compared as whole nanoseconds) | **Shipped-verified** (Verus) | `roll-late` | `segment_keys::tests::roll_due_fires_on_age_or_record_bound` |
+| Roll | `roll_due(age, records, d_seg, max)` iff `age ≥ d_seg` or `records ≥ max` | `roll_due` (contract; `Duration`s compared as whole nanoseconds) | **Shipped-verified** (Verus) | `roll-late` | `keys::tests::roll_due_fires_on_age_or_record_bound` |
 
 - **K3, bytes.** Not verified in Verus. The held records live in `Live` as a
   `VecDeque<Record>` whose payloads are `bytes::Bytes`, coupled with the chain digests, the

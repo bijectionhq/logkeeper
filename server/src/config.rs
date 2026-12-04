@@ -328,7 +328,7 @@ mod serve_tests {
     use super::*;
     use logkeeper_net::{NodeIdentity, Transport, TransportError, connect};
 
-    /// A client's segment calls over a transport: `logkeeper_net::segment::call`,
+    /// A client's segment calls over a transport: `logkeeper_net::call`,
     /// which the client's `TransportPort` wraps. This crate never links the client.
     struct TransportPort(Arc<dyn Transport>);
 

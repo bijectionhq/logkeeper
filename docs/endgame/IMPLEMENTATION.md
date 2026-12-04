@@ -25,36 +25,47 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
 ## 2. Module Map
 
 ### `logkeeper-contract` (`contract/src/`)
-- `segment_keys.rs` — `SegmentKeys` trait, `MemorySegmentKeys`, `Key32` (zeroized),
-  `SegmentKey`, `SegmentKeyError`, `L_KEY` (30 s), `D_SEG` (24 h),
-  `MAX_SEGMENT_RECORDS` (`2^30`), `PAYLOAD_TAG`, `kek_path`, `segment_key_path`,
-  `payload_aad`, `seal_record_payload`, `seal_record_payload_with_nonce`,
-  `open_record_payload`, `ciphertext_leaf`, `sealed_masking`, `roll_due`.
-- `next/log/keys.rs` — closed `SignKind::{Batch, Checkpoint, Fenced, Attestation, Witness}`,
-  `Signer::sign(kind, bytes)`, `signed_bytes`, `verify_signature`.
-- `next/log/identity.rs` — `IdentitySigner::sign(kind, bytes)`,
-  `IdentityVerifier`, `IdentitySignature`, `TestIdentities`.
-- `next/log/mod.rs` — `LOG_FORMAT = 14`, `SegmentHeader`, `SegmentGenesis`,
-  `SegmentRef`, `Checkpoint`, `CheckpointEvidence::{Committed, Sealed}`,
-  `CheckpointError`, `Checkpoint::verify` / `verify_evidence`, `fork_chain`,
-  `DurablePoint`, 5-variant `RootBasis`, `Predecessor`, `Head`, `HeadRecord`,
-  `Next`, `Appended`, `TimeWitness`, `SignedWitness` (`SignKind::Witness`
-  over `cell ‖ keeper ‖ zone ‖ at_us ‖ nonce`), `Witnessed` (+ `check`),
-  `Page`, `Query`, `Answer`, `Fresh`, `Feed`, `LogApi` (incl. `witness`),
-  `drop_admitted`, `check_drop`, `admit_drop`, `feed_via`.
-- `next/log/reference.rs` (now `testkit/src/reference.rs`) — `MemoryLog` & `MemoryLogWorld` (in-memory reference
-  implementation with per-segment keys, `D_seg` / `max_segment_records` rolling,
-  guarded `drop_segment`, and `witness` signed by the three test keepers).
-- `conformance/log.rs` (now `testkit/src/conformance/log.rs`) — `check_log` conformance suite run against both
-  `MemoryLog` and real `Log`.
-- `conformance/log_history.rs` (now `testkit/src/conformance/`) — deterministic history export & linearizability
-  checker (`VERSION = 14`).
+Private modules; the root (`lib.rs`) re-exports the vocabulary, so every item is
+`logkeeper_contract::X`. Each module names only those listed before it (no module cycle).
+- `sign.rs` — closed `SignKind::{Batch, Checkpoint, Fenced, Attestation, Witness}`,
+  `Signer::sign(kind, bytes)`, `signed_bytes`, `verify_signature`, `Signature`.
+- `identity.rs` — `KeyDigest`, `NodeId`, `CellId`, `PoolId` (`KEEPERS`, `CONTROL`),
+  `Scope`, `IdentityId`, `Caller { key, node, scope }`, `KeeperId`, `Member`, `DbId`,
+  `DbRef`; `IdentitySigner::sign(kind, bytes)`, `IdentityVerifier`, `IdentitySignature`,
+  `signed_message`.
+- `codec.rs` (crate-private) — the canonical byte helpers and `Cursor`.
+- `segment.rs` — `Lsn`, `Record` (+ `sealed_masking`), `LOG_FORMAT = 14`, `MEMBERS`,
+  `QUORUM`, `SegmentId`, `SegmentHeader`, the ciphertext chain (`ciphertext_leaf`,
+  `leaf_digest`, `chain_base`, `chain_step`, `chain_fold`, ...), `BatchSeal`,
+  `SignedFenced`, `FenceCertificate`.
+- `checkpoint.rs` — `Checkpoint`, `CheckpointEvidence::{Committed, Sealed}`,
+  `CheckpointError`, `Checkpoint::verify_evidence`, `fork_chain`, `root_digest`,
+  `drop_admitted`.
+- `basis.rs` — `Predecessor`, `DurablePoint`, 5-variant `RootBasis`, `LossEvidence`,
+  `ForkBasis`, `FetchedRoot`, `RootFetch`, `NoRoots`.
+- `genesis.rs` — `SegmentGenesis`, `SegmentRef`.
+- `head.rs` — `Head`, `HeadVersion`, `Versioned`, `HeadRecord` (`HEAD_TAG`), `Next`.
+- `error.rs` — `LogError`, `LogResult`.
+- `verify.rs` — the checks that answer with a `LogError`: `Checkpoint::verify` (and
+  `sealed`, `committed`, `committed_from`), `FenceCertificate::{check, admits}`,
+  `RootBasis::{check, fold}`, `Head::check_basis`.
+- `api.rs` — `LogApi` (incl. `witness`), `BoxFuture`, `Appended`, `TimeWitness`,
+  `SignedWitness` (`SignKind::Witness` over `cell ‖ keeper ‖ zone ‖ at_us ‖ nonce`),
+  `Witnessed` (+ `check`), `Page`, `Query`, `Answer`, `Fresh`, `Feed`, `feed_via`,
+  `check_drop`, `admit_drop`.
+- `keys.rs` — `SegmentKeys` trait, `Key32` (zeroized), `SegmentKey`, `SegmentKeyError`,
+  `L_KEY` (30 s), `D_SEG` (24 h), `MAX_SEGMENT_RECORDS` (`2^30`), `PAYLOAD_TAG`,
+  `kek_path`, `segment_key_path`, `payload_aad`, `seal_record_payload`,
+  `seal_record_payload_with_nonce`, `open_record_payload`, `roll_due`.
+- The reference `MemoryLog` & `MemoryLogWorld`, `MemorySegmentKeys`, `TestIdentities`,
+  and the conformance suite (`conformance::run`) and history checker
+  (`conformance::{Recorder, check}`, `VERSION = 14`) are `logkeeper-testkit`'s.
 
 ### `keyhome` (`keyhome/src/`)
 - `segment.rs` — `SegmentKeys`: cached per-pool KEK (`keys/<domain>/kek/<pool>`),
   create-only per-segment key (`keys/<domain>/seg/<segment>`), AES-256-GCM
   wrapping with `(pool, segment)` AAD, `(pool, segment)`-keyed `L_KEY` lease
-  cache, permanent tombstones on delete, `impl logkeeper_contract::segment_keys::SegmentKeys`.
+  cache, permanent tombstones on delete, `impl logkeeper_contract::SegmentKeys`.
 - `home.rs` — dual-bucket primary/secondary replication with monotone revisions
   and permanent tombstones.
 - `aws_kms.rs`, `files.rs`, `object_store_bucket.rs` — KMS and storage backends.
@@ -65,10 +76,11 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
 - `proof.rs` & `proof/tests.rs` — `InclusionProof` (`PROOF_TAG = v13`),
   checkpoint-anchored verification, fork-only descent (`D_FORK = 8`), minimum-position
   history window checks, and refusal tests.
-- `kernel.rs` — `Caller { key, node, scope }`, `CellId`, `PoolId`, `NodeId`,
-  `KeeperId`, `KeyDigest`, `Scope` (no `Role`: IDEAL L7).
+- The root re-exports the proof API only; the identity types (`Caller`, `KeeperId`, ...)
+  are the contract's (no `Role`: IDEAL L7).
 
 ### `logkeeper` (`src/`)
+Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::KeeperPort`, ...).
 - `net/src/transport.rs` (`logkeeper-net`) and `server/src/config.rs` (`Config::serve`) — mTLS 1.3 (`ALPN = logkeeper/kernel/2`), `NodeIdentity`,
   `ReloadingIdentity` (content-fingerprinted hot reload of `cert`/`key`/`ca` for
   both `TlsAcceptor` and `IdentitySigner`/`IdentityVerifier`), `CaIdentityVerifier`,
@@ -84,9 +96,9 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   nothing more. `CaIdentityVerifier::verify_identity` (fence replies, manifests)
   accepts only a `keepers`-pool leaf naming the keeper; `verify_node`
   (attestations) only a leaf of the database's `{cell, pool}` naming the node.
-- `stream/kwire/` — frame codec (`VERSION = 2`), continuations (`0xff`),
+- `proto/src/kwire/` (`logkeeper-proto`) — frame codec (`VERSION = 2`), continuations (`0xff`),
   segment tags (`0x20`, `0xa0`), refusal of retired rev-3 tags.
-- `stream/log/mod.rs` — `Log` implementing `LogApi`: parallel `K_S` creation in
+- `log.rs` — `Log` implementing `LogApi`: parallel `K_S` creation in
   `prepare`, AES-256-GCM sealing in `append`, `D_seg` + `max_segment_records`
   enforcement, `read` decryption via `SegmentKeys`, `query` & `fresh` (single
   reader rule with exponential backoff on unchanged fenced head), `seal`,
@@ -94,7 +106,7 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   `witness` (one `Witness` round to every keeper in the `KeeperSet` the hints
   fill; keeps verified answers naming the listed keeper and zone; needs
   `QUORUM` distinct zones; no write, no segment).
-- Witness inliers (`contract/src/next/log/mod.rs`, `law/src/acceptance.rs`):
+- Witness inliers (`contract/src/api.rs`, `law/src/acceptance.rs`):
   `Witnessed::inliers` keeps the answers at most `MAX_WITNESS_STEP` above the
   lower median of their times (`logkeeper_law::witness_inliers` over
   `witness_median`, Verus-verified); `Witnessed::of` computes `lo`/`hi` over
@@ -105,21 +117,21 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
 - `proto/src/wire.rs` (`logkeeper-proto`) — canonical `SegRequest`, `SegReply`, `Event` encoding
   (`wire::VERSION = 0xEF`; request `11` = `Witness`, reply `0x88` = `Witnessed`,
   refusal `16` = `Unavailable`).
-- `stream/log/hints.rs` — `HintStore`, `S3Hints` (listing), `keeper_set`; the
+- `hints.rs` — `HintStore`, `S3Hints` (listing), `keeper_set`; the
   `KeeperHint` record (`v5`) is `proto/src/hint.rs`'s, the `Advertiser` `server/src/hints.rs`'s.
-- `stream/log/node.rs` — `NodeConfig`, `KeyHomeConfig` (`keys/<domain>/seg/`),
+- `node.rs` — `NodeConfig`, `KeyHomeConfig` (`keys/<domain>/seg/`),
   `KeeperDirectory`, automatic client identity hot-reload task.
-- `stream/log/register.rs` — S3 conditional-PUT head register store (`If-None-Match`
+- `register.rs` — S3 conditional-PUT head register store (`If-None-Match`
   / `If-Match`) and `MemoryRegisters`.
-- `stream/log/recovery.rs` & `admission.rs` — paced zone-loss reseal scheduler
+- `recovery.rs` & `admission.rs` — paced zone-loss reseal scheduler
   and token-bucket limiter.
-- `stream/log/memory.rs` and `fuzzing.rs` (now `testkit/src/`), `net.rs`, `port.rs` — in-process fault-
+- `net.rs`, `port.rs` (and, in `testkit/src/`, `memory.rs` and `fuzzing.rs`) — in-process fault-
   injecting keepers, `TransportPort`, `KeeperPort`, fuzz harness.
-- `stream/log/tests.rs` (now `tests/log.rs`) & `law_tests.rs` (now `keeper/src/core/law_tests.rs`) — unit, integration, fault-injection,
+- `tests/log.rs` & `law_tests.rs` (now `keeper/src/core/law_tests.rs`) — unit, integration, fault-injection,
   conformance, and randomized keeper-law tests.
 
 ### `logkeeper-keeper` (`keeper/src/`)
-- `core.rs` (`logkeeper_keeper::core`) — ciphertext-only `Segments` state machine (zero keys,
+- `core.rs` (`logkeeper_keeper`) — ciphertext-only `Segments` state machine (zero keys,
   zero key-home access), `BatchSeal` verification (`SignKind::Batch`),
   `SignedFenced` signing (`SignKind::Fenced`), `Checkpoint::verify_evidence` on
   genesis predecessors, and `Witness` (answered before any segment lookup or
@@ -131,9 +143,8 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   incarnation's last signature past `last` refuses `Unavailable` (logged by
   the store). `witness_last` / `with_witness_last` carry `last` across a
   restart; the first signature of an incarnation is bounded below only.
-  `MAX_WITNESS_STEP` is the contract's (`next::log::MAX_WITNESS_STEP`),
-  re-exported at the crate root.
-- `store.rs` (`logkeeper_keeper::store`) — durable WAL (`MAGIC = b"LKSEGW17"`, CRC-32 framed,
+  `MAX_WITNESS_STEP` is the contract's (`logkeeper_contract::MAX_WITNESS_STEP`).
+- `store.rs` (`logkeeper_keeper`) — durable WAL (`MAGIC = b"LKSEGW17"`, CRC-32 framed,
   crash-safe truncation of torn tail frames), and `<dir>/witness`
   (`LKWITN01 ‖ i64 at_us ‖ crc32`, replaced atomically and synced before a
   `Witnessed` reply leaves; damaged refuses to open).

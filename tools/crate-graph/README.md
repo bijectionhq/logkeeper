@@ -52,8 +52,10 @@ intended layering changes.
 `rules/endgame.json` is the target crate graph of `docs/CRATE-GRAPH.md` ("Target (endgame)"): the 10 target
 crates, the 5 waves, the module → crate map and rules R1–R8. A rule is **pending** while a crate it `requires`
 is not a workspace member, or while its `wave` is not marked `"done"`. A pending rule is still measured (the
-scorecard prints the result after "now:") but never gates. Rules with `"enforce": false` (R5b, R8c) are reported
-and never gate.
+scorecard prints the result after "now:") but never gates. Rules with `"enforce": false` (R8c) are reported
+and never gate. R7b may declare `namespaces` (pub modules directly under a crate root that are deliberate, each
+with its reason) and R8c may declare `api` (items nothing in the workspace names that are still API, because
+RTDB names them or by intent, each group with its reason). All 5 waves are done.
 
 A wave agent, before pushing:
 
@@ -99,7 +101,9 @@ fixture is never read as Logkeeper code.
   cycles, the `pub` surface and what of it anything outside the crate names, liveness from bins / tests /
   fuzz harnesses, and rule violations with their sites. See its docstring. Its JSON also lists each module's
   item definitions (`defs`) and, per crate, the items named from outside that the crate root does not export
-  (`named_outside_not_at_root`), which the endgame rules R6 and R7 read.
+  (`named_outside_not_at_root`, and which top-level pub module exports each: `named_outside_in_namespace`)
+  and the pub items nothing outside names (`pub_items_never_named_outside`), which the endgame rules R7 and R8c
+  read.
 - New: `metrics/endgame.py` and `rules/endgame.json`, in place of the study's `endgame_gap.py`: the target
   crate graph as rules that pass, fail or wait (pending) for the crates and waves they need.
 

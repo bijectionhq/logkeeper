@@ -14,7 +14,7 @@ File names in brackets, such as [13], refer to those outputs.
 **Status (2026-12-04):** fixes 1, 3 and 4 of §7 are done, in `f5ad3d8e`, `0ef7d29d` and `d7c84aeb`. §9 records
 the metrics after them. Sections 0–8 describe the tree at `6967d1ff1c5` and are not rewritten. §10 sets the
 endgame: 9 production crates and a dev-only test kit, rules R1–R8 checked by `run.sh --enforce endgame`, and
-the 5 waves that get there.
+the 5 waves that get there. All 5 have landed (§10.6): every rule passes, and §10.9 is RTDB's complete path map.
 
 ---
 
@@ -574,10 +574,10 @@ but it never gates. The IDs are those of `rules/endgame.json`.
 | R2 | **Client and server never link each other.** | `R2a`: the closure of `logkeeper` holds neither keeper nor server. `R2b`: the closures of keeper and server do not hold `logkeeper` | when keeper exists (wave 4) |
 | R3 | **`law` has no dependencies**, internal or external, beyond `core` and `std`; no tokio | `R3`: no normal or build dependency at all; no tokio of any kind; no `async`, `tokio` or `std::{fs,net,io,thread,process}` in its non-test source | when law exists (wave 2) |
 | R4 | **`history`'s closure is exactly {contract, law}** | `R4` | when law exists (wave 2) |
-| R5 | **No production closure contains `testkit`**: it is a dev-dependency everywhere | `R5`: no member depends on it except as a dev-dependency. `R5b` (reported, never gates): the `fixtures-out-of-production` module rule has no violating edge | when testkit exists (wave 1) |
+| R5 | **No production closure contains `testkit`**: it is a dev-dependency everywhere | `R5`: no member depends on it except as a dev-dependency. `R5b` (gates since wave 5; reported only before): the `fixtures-out-of-production` module rule has no violating edge. keyhome's `MemoryKms`, `MemoryKeyBucket`, `FileKms` and `FileKeyBucket` are production code (RTDB's standalone mode), so edges into keyhome are exempt (`except_to`, with its reason) | when testkit exists (wave 1) |
 | R6 | **One owner per concept.** Identity types are defined only in contract, wire types only in proto, certificate types only in net | `R6a`: `Caller`, `Scope`, `KeeperId`, `IdentityId`, `NodeId` and `KeyDigest` are defined in contract and nowhere else, and the module rules `one-keeper-id` and `caller-not-in-history` hold. `R6b`: `SegRequest`, `SegReply`, `SegRefusal`, `SegState` and `Event` likewise in proto. `R6c`: `NodeIdentity`, `Named` and `CallerError` likewise in net | `R6a` now; `R6b` and `R6c` when proto and net exist (wave 3) |
-| R7 | **Narrow surfaces.** Each crate has a deliberate root facade, and no `stream::` or `next::` namespace remains | `R7a`: no library module path holds a `stream` or `next` segment. `R7b`: every `pub` item that something outside its crate names is exported at the crate root | wave 5 |
-| R8 | **Shape.** Depth ≤ 4, zero module cycles, and no `pub` item that nothing outside its crate names | `R8a`: the longest dependency chain between production crates has at most 4 edges (see below). `R8b`: no module cycle over production use edges. `R8c` (a measured count with a target of 0, reported, never gates): `pub` items nothing outside their crate names, over the production crates | `R8a` now; `R8b` and `R8c` at wave 5 |
+| R7 | **Narrow surfaces.** Each crate has a deliberate root facade, and no `stream::` or `next::` namespace remains | `R7a`: no library module path holds a `stream` or `next` segment. `R7b`: every `pub` item that something outside its crate names is exported at the crate root, or by a namespace the rule declares with its reason (`namespaces`: proto's `wire` and `kwire`, the test kit's `conformance` and `fuzzing`) | wave 5 |
+| R8 | **Shape.** Depth ≤ 4, zero module cycles, and no `pub` item that nothing outside its crate names | `R8a`: the longest dependency chain between production crates has at most 4 edges (see below). `R8b`: no module cycle over production use edges. `R8c` (a measured count with a target of 0, reported, never gates): `pub` items nothing outside their crate names, over the production crates, less those the rule declares API with a reason (`api`: named by RTDB, or deliberate) | `R8a` now; `R8b` and `R8c` at wave 5 |
 
 **R8a's limit is the design's own longest chain.** The target diagram's longest chains are
 server → keeper → proto → contract → law and logkeeper → net → proto → contract → law: 4 edges, 5 crates.
@@ -656,6 +656,27 @@ Wave 4 split the keeper and the server out of the client:
   example runs real keepers); the server's serving tests reach it through `logkeeper_net::segment::call`
   directly, not through the client. R1 and R2 count normal and build edges only (§10.4).
 
+Wave 5 narrowed the surfaces; nothing moved between crates:
+
+- The contract's `next::log` (`next/log/mod.rs`, about 3k lines, with `next/mod.rs`, `next/log/{identity,keys}.rs`
+  and `segment_keys.rs`) is twelve private modules under the root, which re-exports the vocabulary:
+  `sign`, `identity`, `codec` (crate-private byte helpers), `segment`, `checkpoint`, `basis`, `genesis`, `head`,
+  `error`, `verify`, `api`, `keys`. Each names only the ones before it (R8b). `LogError` names `Head`, which names
+  nearly every type, so the checks that answer with a `LogError` (`Checkpoint::{sealed, committed,
+  committed_from, verify}`, `FenceCertificate::{check, check_for, admits, admits_for}`, `RootBasis::{check,
+  fold}`, `Head::check_basis`) are `impl` blocks in `verify`. `sealed_masking` and `ciphertext_leaf` moved from the
+  key module to `segment`, beside `Record` and the chain.
+- The client's `stream::log` is the crate root: `src/log.rs` (the `Log`) and its former children are private
+  modules, and `src/lib.rs` is the API. The RTDB shims (`stream::transport`, `stream::kwire`,
+  `stream::log::keeper`, `stream::log::identity`, the client's and the server's hint re-exports) are gone.
+- Every other crate's modules are private, its root the API, except four declared namespaces (R7b):
+  `logkeeper_proto::{wire, kwire}`, two codecs whose functions share names, and
+  `logkeeper_testkit::{conformance, fuzzing}`. No crate re-exports another's items any more (history's contract
+  re-exports, the keeper's `Caller`, the server's `SyncMode`): one owner per concept.
+- `net`'s `Transport` trait left `kwire` for a new private `client` module: `Transport::renew` names the
+  certificate's `NodeIdentity`, which put the frame layer beside the TLS transport (`kwire-not-transport`).
+- keyhome's cycle `home -> keyring -> lineage -> home` went with `RETRIES`, which now lives in `home`.
+
 ### 10.6 Waves
 
 | Wave | Content | Turns on | Status | Commit |
@@ -664,7 +685,7 @@ Wave 4 split the keeper and the server out of the client:
 | 2 | `logkeeper-law`: one copy of the rules; Verus moves to the real crate | R3, R4 | done | `5c028ee5` |
 | 3 | `logkeeper-proto` + `logkeeper-net` | R6b, R6c | done | `17f5c757` |
 | 4 | keeper + server split | R1, R2 | done | `475ea5c1` |
-| 5 | surfaces: `pub(crate)`, facades, drop `stream::` and `next::` | R7, R8b, R8c | todo | |
+| 5 | surfaces: `pub(crate)`, facades, drop `stream::` and `next::` | R7, R8b, R8c | done | `fa3e7915`, `f2ad34dc`, `0b4db883`, `859266e5`, `d993ef68`, `c0dbc8e8`, `8ee42e2d`, `1863d6e8` |
 
 ### 10.7 How a wave gates
 
@@ -679,23 +700,64 @@ Wave 4 split the keeper and the server out of the client:
 
 ### 10.8 Status
 
-Measured with `tools/crate-graph/run.sh --enforce endgame` after wave 4 (exit 0): 10 of 10 target crates
-exist, 10 rules pass (R1, R2a, R2b, R3, R4, R5, R6a, R6b, R6c, R8a), none that gates fails (R5b, report-only,
-fails), 4 are pending (wave 5). 99.9% of the mapped lines (20,563 of 20,575; test modules left out) already
-sit in their target crate; the 12 left are wave 5's re-export shims and the `identity` shim.
+Measured with `tools/crate-graph/run.sh --enforce endgame` after wave 5 at `1863d6e8` (exit 0): 10 of 10 target
+crates exist and all 15 rules pass (R8c is report-only); none is pending. 100% of the mapped lines (20,812 of
+20,812; test modules left out) sit in their target crate. Module cycles (R8b): 2 before wave 5 (keyhome's
+`home -> keyring -> lineage`, and the contract's `next -> next::log -> next::log::identity -> segment_keys`),
+0 after. Unnamed `pub` items (R8c, production crates): 101 before wave 5, 0 after, with 68 more declared API in
+`rules/endgame.json` (below).
 
 | Target crate | Exists | Lines in place | Lines to move in |
 |---|---|---:|---:|
-| `logkeeper-law` | yes | 1,236 | 0 |
-| `logkeeper-contract` | yes | 3,333 | 5 (the `identity` shim) |
-| `logkeeper-proto` | yes | 1,490 | 3 (the `stream::log::keeper` re-export, wave 5) |
-| `logkeeper-net` | yes | 1,334 | 4 (the `stream::kwire` and `stream::transport` re-exports, wave 5) |
-| `keyhome` | yes | 1,886 | 0 |
-| `logkeeper-history` | yes | 903 | 0 |
-| `logkeeper-keeper` | yes | 1,628 | 0 |
-| `logkeeper` | yes | 4,046 | 0 |
-| `logkeeper-server` | yes | 638 (95 of them the `logkeeper` binary) | 0 |
-| `logkeeper-testkit` | yes | 4,069 | 0 |
+| `logkeeper-law` | yes | 1,237 | 0 |
+| `logkeeper-contract` | yes | 3,534 | 0 |
+| `logkeeper-proto` | yes | 1,505 | 0 |
+| `logkeeper-net` | yes | 1,350 | 0 |
+| `keyhome` | yes | 1,896 | 0 |
+| `logkeeper-history` | yes | 894 | 0 |
+| `logkeeper-keeper` | yes | 1,629 | 0 |
+| `logkeeper` | yes | 4,047 | 0 |
+| `logkeeper-server` | yes | 644 (95 of them the `logkeeper` binary) | 0 |
+| `logkeeper-testkit` | yes | 4,076 | 0 |
+
+Code closure after wave 5 (KB, own / closure, [10]): `logkeeper-law` 62 / 62, `logkeeper-contract` 129 / 191,
+`logkeeper-proto` 58 / 249, `logkeeper-net` 66 / 315, `keyhome` 113 / 305, `logkeeper-history` 80 / 271,
+`logkeeper-keeper` 95 / 344, `logkeeper` 160 / 590, `logkeeper-server` 46 / 457. Wave 5 moved no code between
+crates; the contract's own size grew by its new module headers and docs.
+
+**The facades after wave 5** (each crate's public paths; everything else is private or crate-private):
+
+- `logkeeper_law` (52): `admits_append`, `after_cas`, `AfterCas`, `Answer`, `answer`, `Break`, `break_on`, `CasOutcome`, `certificate_admits`, `ClockJump`, `Combined`, `commit_after`, `committed_verdict`, `CommittedVerdict`, `count_at_most`, `digest_eq`, `drop_covers`, `drop_end`, `expires`, `fence_end`, `fence_wait`, `fenced_after`, `FenceEnd`, `genesis_step`, `GenesisStep`, `held_prefix`, `in_scope`, `installs`, `is_member`, `masking_bound`, `masking_of`, `masking_step`, `may_store`, `MemberAnswer`, `needs_reseal`, `orphan_deletable`, `repair_keeps`, `roll_due`, `seal_covers`, `seen_before`, `Summary`, `summary_join`, `summary_of`, `trim_base`, `trim_through`, `TrimOutcome`, `witness_inliers`, `witness_median`, `witness_time`, `WitnessInliers`, `writer_authorized`, `writer_may_append`
+- `logkeeper_contract` (99): `admit_drop`, `Answer`, `Appended`, `BATCH_SEAL_BYTES`, `BatchSeal`, `BoxFuture`, `Caller`, `CellId`, `chain_base`, `chain_fold`, `chain_fold_leaves`, `chain_link`, `chain_step`, `check_drop`, `Checkpoint`, `CheckpointError`, `CheckpointEvidence`, `ciphertext_leaf`, `D_SEG`, `DbId`, `DbRef`, `Digest32`, `drop_admitted`, `DurablePoint`, `ED25519`, `EMPTY_CHAIN`, `Feed`, `feed_via`, `FenceCertificate`, `FetchedRoot`, `fork_chain`, `ForkBasis`, `Fresh`, `Head`, `HEAD_TAG`, `HeadRecord`, `HeadVersion`, `IdentityId`, `IdentitySignature`, `IdentitySigner`, `IdentityVerifier`, `KeeperId`, `kek_path`, `Key32`, `KeyDigest`, `L_KEY`, `leaf_digest`, `LOG_FORMAT`, `LogApi`, `LogError`, `LogResult`, `LossEvidence`, `Lsn`, `MASKING_LEN`, `MAX_APPEND_RECORDS`, `MAX_SCOPE_NAME`, `MAX_SEGMENT_RECORDS`, `MAX_WITNESS_STEP`, `Member`, `MEMBERS`, `Next`, `NodeId`, `NoRoots`, `open_record_payload`, `Page`, `payload_aad`, `PAYLOAD_TAG`, `PoolId`, `Predecessor`, `Query`, `QUORUM`, `Record`, `roll_due`, `root_digest`, `RootBasis`, `RootFetch`, `Scope`, `seal_record_payload`, `seal_record_payload_with_nonce`, `sealed_masking`, `segment_key_path`, `SegmentGenesis`, `SegmentHeader`, `SegmentId`, `SegmentKey`, `SegmentKeyError`, `SegmentKeys`, `SegmentRef`, `Signature`, `signed_bytes`, `signed_message`, `SignedFenced`, `SignedWitness`, `Signer`, `SignKind`, `TimeWitness`, `verify_signature`, `Versioned`, `Witnessed`
+- `logkeeper_proto` (11): `Event`, `hint_key`, `hint_prefix`, `HintState`, `KeeperHint`, `MAX_RECORDS`, `seal_verifies`, `SegRefusal`, `SegReply`, `SegRequest`, `SegState`
+- `logkeeper_proto::wire` (7): `decode_event`, `decode_reply`, `decode_request`, `encode_event`, `encode_reply`, `encode_request`, `VERSION`
+- `logkeeper_proto::kwire` (19): `ALPN`, `assemble`, `Assembly`, `decode_reply`, `decode_request`, `Decoder`, `encode_reply`, `encode_request`, `frame_len`, `MAX_FRAME_BYTES`, `physical_frames`, `PhysicalFrame`, `read_reply_body`, `read_request_body`, `Reassembly`, `Reply`, `reply_body`, `Request`, `request_body`
+- `logkeeper_net` (22): `answer_segment`, `CA_ENV`, `CaIdentityVerifier`, `call`, `caller`, `CallerError`, `connect`, `Discovery`, `DISCOVERY_ENV`, `DnsDiscovery`, `environment_discovery`, `KEEPER_PORT`, `KEEPERS_ENV`, `Named`, `named`, `NodeIdentity`, `ReloadingIdentity`, `SegmentService`, `serve_connection`, `StaticDiscovery`, `Transport`, `TransportError`
+- `keyhome` (34): `AwsKms`, `BootClock`, `Error`, `FileKeyBucket`, `FileKms`, `Key32`, `KeyBucket`, `KeyHome`, `Keyring`, `KEYRING_FORMAT`, `KeyringName`, `Keyrings`, `Kms`, `L_KEY`, `Leaf`, `LeaseClock`, `LineageId`, `LineageSecrets`, `MemoryKeyBucket`, `MemoryKms`, `OBJECT_BITS`, `ObjectStoreBucket`, `open`, `PAGE_BITS`, `PageKey`, `Precondition`, `Result`, `seal`, `secondary_repair_stuck`, `SECONDARY_REPAIR_STUCK_TOTAL`, `SegmentKeys`, `Successor`, `Tag`, `Versioning`
+- `logkeeper_history` (10): `Anchor`, `D_FORK`, `InclusionProof`, `leaf_steps`, `MAX_PROOF_ITEMS`, `PROOF_TAG`, `ProofError`, `record_digest`, `Step`, `Verified`
+- `logkeeper_keeper` (7): `DEFAULT_EXPIRY_MS`, `Segments`, `SegmentStore`, `StoreSettings`, `SyncMode`, `wall_us`, `WallClock`
+- `logkeeper` (27): `Condition`, `ConfiguredKeeper`, `head_key`, `HintDiscovery`, `HintStore`, `keeper_set`, `KeeperDirectory`, `KeeperPort`, `KeeperSet`, `KeyHomeConfig`, `Log`, `LogConfig`, `MemoryHints`, `MemoryRegisters`, `NodeConfig`, `Objects`, `Pacing`, `PortError`, `RegisterError`, `RegisterFaults`, `RegisterStore`, `ResealQueue`, `S3Hints`, `S3Registers`, `sign_seal`, `Tag`, `TransportPort`
+- `logkeeper_server` (2): `Config`, `HintConfig`
+- `logkeeper_testkit` (8): `MemoryKeepers`, `MemoryLog`, `MemoryLogWorld`, `MemoryPort`, `MemorySegmentKeys`, `sealed_fixture`, `TestIdentities`, `TestIdentity`
+- `logkeeper_testkit::conformance` (8): `Call`, `check`, `LogHarness`, `Op`, `Outcome`, `Recorder`, `run`, `VERSION`
+- `logkeeper_testkit::fuzzing` (4): `call`, `mutate`, `run`, `seeds`
+
+**R8c's declared API.** R8c counts the `pub` items that nothing in the workspace names. After wave 5 it is 0, and
+`rules/endgame.json` (`R8c.api`) declares 68 more with a reason per group, of two kinds: items only RTDB names
+(keyhome's keyring, lineage, leaf and counter API; the contract's `check_drop`, `drop_admitted`, `kek_path`,
+`segment_key_path`, `MEMBERS`, `SegmentHeader`, `chain_link`, `ciphertext_leaf`; net's `CaIdentityVerifier`),
+and deliberate API (the contract's formats an independent implementation or verifier needs; the history
+verifier's whole proof API, for auditors; the client's hint-listing seam, object-store backends and feature
+`stream`'s node wiring; net's operator environment, discovery implementations and certificate parsing; proto's
+`PhysicalFrame` and `wire::VERSION`; the server's `HintConfig`). `logkeeper-law`'s root re-exports both of its
+rule modules whole (`pub use segment::*`), and the tool counts no surface for glob re-exports; ten of its items
+(result types such as `FenceEnd` and `AfterCas`, and helpers such as `witness_median`) are named only inside
+the law and by its Verus proofs. They are API by intent: the law publishes every rule it proves.
+
+R7b passes through four declared namespaces (`R7b.namespaces`): `logkeeper_proto::wire` and
+`logkeeper_proto::kwire`, the segment-wire body codec and the keeper-frame codec, whose `encode_request`,
+`decode_reply` and so on share names, and `logkeeper_testkit::conformance` and `logkeeper_testkit::fuzzing`,
+whose names are generic and whose `run`s would clash.
 
 Code closure after wave 1 (source KB through normal dependencies, [10]): `logkeeper` 985 → 700,
 `logkeeper-contract` 281 → 147, `logkeeper-history` 362 → 228, `keyhome` 394 → 260. R5b's 5 edges were
@@ -736,7 +798,7 @@ covers it) and adds `keeper-on-law-contract-proto` and `server-on-keeper-and-net
 as a dev-dependency. In `rules/modules.json`, `keeper-not-codec` now names `logkeeper_keeper::core`. The
 client's root dropped `libc` and `crc32fast` with the store.
 
-The rules part of the scorecard [18]:
+The rules part of the scorecard [18], after wave 5:
 
 ```text
 == RULES (status: pass | fail | pending; 'report' = measured, never gates)
@@ -752,90 +814,134 @@ R4   pass             the verifier's closure is exactly {contract, law}
                      logkeeper-history closure = {logkeeper-contract, logkeeper-law}, want {logkeeper-contract, logkeeper-law}
 R5   pass             testkit is dev-only everywhere
                      dev-dependency of: logkeeper, logkeeper-contract, logkeeper-history, logkeeper-keeper, logkeeper-proto, logkeeper-server
-R5b  fail (report)    no fixture is named by a production module
-                     fixtures-out-of-production: 1 violating edges
+R5b  pass             no fixture is named by a production module
+                     fixtures-out-of-production: 0 violating edges
 R6a  pass             identity types are defined only in the contract
                      6 items, all defined in logkeeper-contract only; one-keeper-id: 0 violating edges; caller-not-in-history: 0 violating edges
 R6b  pass             wire types are defined only in proto
                      5 items, all defined in logkeeper-proto only
 R6c  pass             certificate types are defined only in net
                      3 items, all defined in logkeeper-net only
-R7a  pending          no stream:: or next:: namespace  -- waits for wave 5
-                     now: fail, 19 modules under logkeeper::stream, logkeeper_contract::next
-R7b  pending          each crate's root is its facade  -- waits for wave 5
-                     now: fail, items named outside but not at the root: keyhome 0, logkeeper 17, logkeeper_contract 70, logkeeper_history 0, logkeeper_keeper 0, logkeeper_law 0, logkeeper_net 2, logkeeper_proto 28, logkeeper_server 0, logkeeper_testkit 10
+R7a  pass             no stream:: or next:: namespace
+                     none
+R7b  pass             each crate's root is its facade
+                     items named outside but not at the root: keyhome 0, logkeeper 0, logkeeper_contract 0, logkeeper_history 0, logkeeper_keeper 0, logkeeper_law 0, logkeeper_net 0, logkeeper_proto 0, logkeeper_server 0, logkeeper_testkit 0; through declared namespaces: logkeeper_proto::kwire 18, logkeeper_proto::wire 6, logkeeper_testkit::conformance 8, logkeeper_testkit::fuzzing 2
 R8a  pass             crate depth at most 4, the design's own longest chain
                      depth 4, max 4 over the production crates: logkeeper-server -> logkeeper-net -> logkeeper-proto -> logkeeper-contract -> logkeeper-law
-R8b  pending          zero module cycles  -- waits for wave 5
-                     now: fail, 2 cycles: keyhome::home -> keyhome::keyring -> keyhome::lineage; logkeeper_contract::next -> logkeeper_contract::next::log -> logkeeper_contract::next::log::identity -> logkeeper_contract::segment_keys
-R8c  pending (report) no pub item unnamed outside its crate  -- waits for wave 5
-                     now: fail, 101 unnamed pub items (target 0): keyhome 18, logkeeper 13, logkeeper-contract 19, logkeeper-history 9, logkeeper-keeper 10, logkeeper-law 10, logkeeper-net 14, logkeeper-proto 2, logkeeper-server 6
+R8b  pass             zero module cycles
+                     0 cycles
+R8c  pass (report)    no pub item unnamed outside its crate
+                     0 unnamed pub items (target 0): keyhome 0, logkeeper 0, logkeeper-contract 0, logkeeper-history 0, logkeeper-keeper 0, logkeeper-law 0, logkeeper-net 0, logkeeper-proto 0, logkeeper-server 0; 68 more are declared API (named by RTDB or deliberate, rules/endgame.json)
 ```
 
 ### 10.9 RTDB migration
 
-Old import path → new path, filled in by each wave as it lands. A moved item keeps its old path as a
-re-export until RTDB has moved, and the "Old path removed" column records when it goes.
+RTDB's `origin/main` pins `logkeeper` at `8b0f5fa7`, before wave 1, and migrates once, now that wave 5 has
+landed. This is the final layout: no old path is kept as a re-export. Every path below is from `8b0f5fa7` and
+goes to its final place at `1863d6e8` or later; item names never changed, so every migration is a path swap.
+The tables were generated, not written by hand: the module graph of `8b0f5fa7` (`tools/crate-graph/run.sh -r
+8b0f5fa7`) lists every public item at its defining module, and each is looked up among the final crate roots
+and the four declared namespaces (§10.8).
 
-| Wave | Old import path | New import path | Old path removed |
-|---|---|---|---|
-| 1 | `logkeeper_contract::next::log::{MemoryLog, MemoryLogWorld}` | `logkeeper_testkit::{MemoryLog, MemoryLogWorld}` | wave 1 |
-| 1 | `logkeeper_contract::conformance::{log, log_history}` (feature `conformance`) | `logkeeper_testkit::conformance::{log, log_history}`; JSON export: testkit feature `serde` | wave 1 (feature `conformance` removed) |
-| 1 | `logkeeper_contract::next::log::identity::{TestIdentities, TestIdentity}`, also via `logkeeper::stream::log::identity` | `logkeeper_testkit::{TestIdentities, TestIdentity}` | wave 1 |
-| 1 | `logkeeper_contract::segment_keys::MemorySegmentKeys`, `logkeeper_contract::next::log::MemorySegmentKeys` | `logkeeper_testkit::MemorySegmentKeys` | wave 1 |
-| 1 | `logkeeper::stream::log::memory::{MemoryKeepers, MemoryPort}` | `logkeeper_testkit::{MemoryKeepers, MemoryPort}` | wave 1 |
-| 1 | `logkeeper::stream::log::fuzzing` (feature `fuzzing`) | `logkeeper_testkit::fuzzing` | wave 1 (feature `fuzzing` removed) |
-| 1 | feature `logkeeper/testing` (= `stream` + contract `conformance`) | dev-dependency `logkeeper-testkit` (+ `features = ["serde"]` for the export); enable `logkeeper/stream` explicitly. `testing` now only exposes `Log::admit_successor` | wave 1 |
-| 2 | `logkeeper::stream::log::rules::*` (pub module; nothing outside `logkeeper` named it, RTDB included) | `logkeeper_law::*` (also `logkeeper_law::segment::*`) | wave 2 (no re-export) |
-| 2 | `logkeeper_contract::rules` (private module, never importable) | `logkeeper_law::*` (also `logkeeper_law::acceptance::*`) | wave 2 |
-| 3 | `logkeeper::stream::kwire::Transport` (RTDB `rtdb-logkeeper`) | `logkeeper_net::Transport` | wave 5 (kept: re-export) |
-| 3 | `logkeeper::stream::transport::{NodeIdentity, Discovery, CaIdentityVerifier, connect}` (RTDB `rtdb-logkeeper`) | `logkeeper_net::{NodeIdentity, Discovery, CaIdentityVerifier, connect}` | wave 5 (kept: re-export) |
-| 3 | `logkeeper::stream::log::keeper::{SegRequest, SegReply, SegRefusal, SegState, Event, seal_verifies}` (RTDB `e2e`, `simulation`) | `logkeeper_proto::{SegRequest, SegReply, SegRefusal, SegState, Event, seal_verifies}` | wave 5 (kept: the client's `stream::log::keeper` re-export, wave 4) |
-| 3 | `logkeeper::stream::log::proto::*` | `logkeeper_proto::*` (also `logkeeper_proto::segment::*`) | wave 3 (no re-export) |
-| 3 | `logkeeper::stream::log::wire::*` | `logkeeper_proto::wire::*` | wave 3 (no re-export) |
-| 3 | `logkeeper::stream::kwire::{Request, Reply, ALPN, MAX_FRAME_BYTES}`, `kwire::codec::{encode_request, decode_request, encode_reply, decode_reply}` | `logkeeper_proto::kwire::{..}`, `logkeeper_proto::kwire::codec::{..}` | wave 3 (no re-export) |
-| 3 | `logkeeper::stream::kwire::TransportError`, `kwire::codec::{read_request, write_request, read_reply, write_reply}` | `logkeeper_net::TransportError`, `logkeeper_net::kwire::{read_request, write_request, read_reply, write_reply}` | wave 3 (no re-export) |
-| 3 | `logkeeper::stream::certificate::{CA_ENV, CallerError, Named, NodeIdentity, caller, named}`, and the same names under `stream::transport` | `logkeeper_net::{CA_ENV, CallerError, Named, NodeIdentity, caller, named}` (also `logkeeper_net::certificate::*`) | wave 3 (no re-export, except `NodeIdentity` above) |
-| 3 | `logkeeper::stream::transport::{ReloadingIdentity, DnsDiscovery, StaticDiscovery, environment_discovery, KEEPER_PORT, DISCOVERY_ENV, KEEPERS_ENV}` | `logkeeper_net::{..}` (also `logkeeper_net::transport::*`) | wave 3 (no re-export) |
-| 3 | `logkeeper::stream::transport::answer_segment` (crate-private) | `logkeeper_net::segment::answer_segment`, over `logkeeper_net::SegmentService` | wave 3 |
-| 3 | unchanged: `logkeeper::stream::transport::{Config, HintConfig, SyncMode}`, `logkeeper::stream::log::{net::TransportPort, port::{KeeperPort, PortError}}`; feature `logkeeper/stream` now turns on `logkeeper-net/tls` | | |
-| 4 | `logkeeper::stream::log::store::{SegmentStore, StoreSettings}` (RTDB `simulation`, `tests/cell/durable_keepers.rs`: `SegmentStore::open_with_clock`, `step`) | `logkeeper_keeper::{SegmentStore, StoreSettings}` (also `logkeeper_keeper::store::*`). **Required RTDB change**: `rtdb-simulation` takes `logkeeper-keeper` as a (dev-)dependency at the same revision; the client cannot re-export it (R2) | wave 4 (no re-export) |
-| 4 | `logkeeper::stream::log::keeper::{Segments, DEFAULT_EXPIRY_MS, MAX_WITNESS_STEP, MIN_EXPIRY_QUIETS, predecessor_holds}` | `logkeeper_keeper::{..}` (also `logkeeper_keeper::core::*`) | wave 4 (no re-export; RTDB names none) |
-| 4 | `logkeeper::stream::log::keeper::{Caller, SegRequest, SegReply, SegRefusal, SegState, Event, seal_verifies}` (RTDB `e2e`, `simulation`) | `logkeeper_contract::next::Caller`, `logkeeper_proto::{..}` | wave 5 (kept: `stream::log::keeper` is now a client module re-exporting them) |
-| 4 | `logkeeper::stream::transport::{Config, HintConfig, SyncMode}`, `Config::serve` | `logkeeper_server::{Config, HintConfig, SyncMode}` (also `logkeeper_server::config::*`; `SyncMode` is `logkeeper_keeper::SyncMode`). RTDB names none: its e2e runs keepers in-process through `MemoryKeepers`, not `Config::serve`. A caller that serves real keepers in-process depends on `logkeeper-server` | wave 4 (no re-export: R2) |
-| 4 | `impl logkeeper_net::SegmentService for SegmentStore` | `logkeeper_server::KeeperService(Arc<SegmentStore>)` | wave 4 |
-| 4 | `logkeeper::stream::durability::*` | `logkeeper_keeper::store::durability::*` (`SyncMode` also at `logkeeper_keeper::SyncMode`); feature `logkeeper-keeper/serde` reads it from JSON | wave 4 (no re-export) |
-| 4 | `logkeeper::stream::metrics::*` (crate-private helpers) | `logkeeper_server::metrics` | wave 4 |
-| 4 | `logkeeper::stream::log::hints::{KeeperHint, HintState, hint_key, hint_prefix}` (RTDB `rtdb-logkeeper`) | `logkeeper_proto::hint::{..}` | kept: the client's hint module re-exports the record it lists |
-| 4 | `logkeeper::stream::log::hints::{Advertiser, publish_local}`; `Advertiser::round` over a `HintStore` | `logkeeper_server::hints::{Advertiser, publish_local, S3Hints}`; `round` takes a `&dyn logkeeper_server::hints::HintPublisher` | wave 4 (no re-export) |
-| 4 | binary `logkeeper` of package `logkeeper` (`cargo build --bin logkeeper`, feature `stream` for the `keeper` command) | binary `logkeeper` of package `logkeeper-server` (`cargo build -p logkeeper-server --bin logkeeper`); same CLI, env and image path; `deploy/build-binaries.sh` updated | wave 4 |
-| 4 | unchanged: `logkeeper::stream::transport::{NodeIdentity, Discovery, CaIdentityVerifier, connect}`, `logkeeper::stream::kwire::Transport`, `logkeeper::stream::log::{net::TransportPort, port::{KeeperPort, PortError}, register, hints::keeper_set, admission, recovery}`; feature `logkeeper/testing` | | |
-| 5 | | | |
+**Dependencies.** RTDB names, at the same revision:
 
-Wave 4 keeps re-exports only where RTDB names an old path and the client may re-export it. A grep of RTDB's
-`origin/main` (`rtdb/rust`, 2026-12-04; it still pins `logkeeper` at `8b0f5fa7`, before wave 1) finds the
-client paths above, `stream::log::keeper::{SegRefusal, SegReply, SegRequest, Caller}` (`e2e`, `simulation`) and
-one keeper path, `stream::log::store::{SegmentStore, StoreSettings}` (`simulation`'s `durable_keepers` test,
-which mounts real stores and steps them directly). Nothing in RTDB names `transport::{Config, HintConfig,
-SyncMode}`, `serve`, `durability` or `metrics`: e2e's keepers are `MemoryKeepers` behind `KeeperPort`, so
-e2e's keeper startup needs no server path. The store cannot be re-exported from the client (R2), so
-`simulation` must import it from `logkeeper-keeper`; every other RTDB path keeps working.
+- `logkeeper` (the client; was `signed-logkeeper`): feature `stream` as before; feature `testing` now only
+  exposes `Log::admit_successor` (wave 1).
+- `logkeeper-contract`: drop feature `conformance` (removed at wave 1); keep `serde`.
+- `logkeeper-proto` (new): the segment-wire types (`SegRequest`, `SegReply`, `SegRefusal`, ...), the hint
+  record (`KeeperHint`, `HintState`, `hint_prefix`).
+- `logkeeper-net` (new): `Transport`, `NodeIdentity`, `Discovery`, `CaIdentityVerifier`, `connect`.
+- `logkeeper-keeper` (new, `rtdb-simulation` only, as a dev-dependency): `SegmentStore`, `StoreSettings` for
+  `tests/cell/durable_keepers.rs`. The client cannot re-export it (R2).
+- `logkeeper-testkit` (new, dev-dependency only, R5; `features = ["serde"]` for the history export):
+  `MemoryLog`, `MemoryKeepers`, `MemoryPort`, `MemorySegmentKeys`, `TestIdentities`, the conformance suite.
+- `logkeeper-history`, `keyhome`: unchanged dependencies.
+- The keeper binary is `logkeeper-server`'s (`cargo build -p logkeeper-server --bin logkeeper`, wave 4); its
+  CLI, environment and image path are unchanged.
 
-Wave 1 keeps no re-exports: a production crate cannot re-export `logkeeper-testkit` without depending on it
-(R5), so every wave 1 old path is gone at the wave's commit.
+**Defining paths.** Old module, the items it defined, where they are now:
 
-Wave 3 keeps re-exports only where RTDB names an old path. A grep of RTDB's `origin/main` (`rtdb/rust`,
-2026-12-04; the local checkout is 2,338 commits behind and pins an older API) finds
-`signed_logkeeper::stream::kwire::Transport`, `stream::transport::{Discovery, CaIdentityVerifier, connect,
-NodeIdentity}`, `stream::log::keeper::{SegRefusal, SegReply, SegRequest}` (and `keeper::Caller`), and
-`stream::log::{net::TransportPort, port::PortError, store, register, hints}`; nothing under
-`stream::{certificate, log::proto, log::wire}` or the rest of `kwire`. So `stream::kwire` is now a module
-holding only `pub use logkeeper_net::Transport`, `stream::transport` re-exports those four items, and the
-keeper keeps its `pub use logkeeper_proto::{SegRequest, ..}`. Every other old path is gone at the wave's
-commit. RTDB can move each named path in one step: depend on `logkeeper-net` / `logkeeper-proto` at the same
-revision and swap the import.
+| Old module (8b0f5fa7) | Items | New path |
+|---|---|---|
+| `keyhome` | `L_KEY` | `keyhome::{..}` |
+| `keyhome::metrics` | `SECONDARY_REPAIR_STUCK_TOTAL`, `secondary_repair_stuck` | `keyhome::{..}` |
+| `logkeeper::stream::durability` | `SyncMode` | `logkeeper_keeper::{..}` |
+| `logkeeper::stream::kwire` | `Transport`, `TransportError` | `logkeeper_net::{..}` |
+| `logkeeper::stream::kwire` | `ALPN`, `MAX_FRAME_BYTES`, `Reply`, `Request` | `logkeeper_proto::kwire::{..}` |
+| `logkeeper::stream::kwire::codec` | `decode_reply`, `decode_request`, `encode_reply`, `encode_request` | `logkeeper_proto::kwire::{..}` |
+| `logkeeper::stream::log` | `KeeperSet`, `Log`, `LogConfig`, `sign_seal` | `logkeeper::{..}` |
+| `logkeeper::stream::log::admission` | `Pacing` | `logkeeper::{..}` |
+| `logkeeper::stream::log::fuzzing` | `call`, `mutate`, `run`, `seeds` | `logkeeper_testkit::fuzzing::{..}` |
+| `logkeeper::stream::log::hints` | `HintStore`, `MemoryHints`, `Objects`, `keeper_set` | `logkeeper::{..}` |
+| `logkeeper::stream::log::hints` | `HintState`, `KeeperHint`, `hint_key`, `hint_prefix` | `logkeeper_proto::{..}` |
+| `logkeeper::stream::log::keeper` | `DEFAULT_EXPIRY_MS`, `Segments` | `logkeeper_keeper::{..}` |
+| `logkeeper::stream::log::memory` | `MemoryKeepers`, `MemoryPort` | `logkeeper_testkit::{..}` |
+| `logkeeper::stream::log::net` | `TransportPort` | `logkeeper::{..}` |
+| `logkeeper::stream::log::node` | `ConfiguredKeeper`, `HintDiscovery`, `KeeperDirectory`, `KeyHomeConfig`, `NodeConfig` | `logkeeper::{..}` |
+| `logkeeper::stream::log::port` | `KeeperPort`, `PortError` | `logkeeper::{..}` |
+| `logkeeper::stream::log::proto` | `Event`, `MAX_RECORDS`, `SegRefusal`, `SegReply`, `SegRequest`, `SegState`, `seal_verifies` | `logkeeper_proto::{..}` |
+| `logkeeper::stream::log::recovery` | `ResealQueue` | `logkeeper::{..}` |
+| `logkeeper::stream::log::register` | `Condition`, `MemoryRegisters`, `RegisterError`, `RegisterFaults`, `RegisterStore`, `Tag`, `head_key` | `logkeeper::{..}` |
+| `logkeeper::stream::log::rules` | `AfterCas`, `Answer`, `Break`, `CasOutcome`, `ClockJump`, `Combined`, `GenesisStep`, `MemberAnswer`, `Summary`, `TrimOutcome`, `admits_append`, `after_cas`, `answer`, `break_on`, `commit_after`, `expires`, `fence_wait`, `fenced_after`, `genesis_step`, `held_prefix`, `in_scope`, `installs`, `masking_step`, `may_store`, `needs_reseal`, `orphan_deletable`, `repair_keeps`, `seal_covers`, `summary_join`, `summary_of`, `trim_base`, `trim_through`, `witness_time`, `writer_authorized`, `writer_may_append` | `logkeeper_law::{..}` |
+| `logkeeper::stream::log::store` | `SegmentStore`, `StoreSettings`, `WallClock` | `logkeeper_keeper::{..}` |
+| `logkeeper::stream::log::wire` | `VERSION`, `decode_event`, `decode_reply`, `decode_request`, `encode_event`, `encode_reply`, `encode_request` | `logkeeper_proto::wire::{..}` |
+| `logkeeper::stream::transport` | `CA_ENV`, `CaIdentityVerifier`, `CallerError`, `DISCOVERY_ENV`, `Discovery`, `DnsDiscovery`, `KEEPERS_ENV`, `KEEPER_PORT`, `Named`, `NodeIdentity`, `ReloadingIdentity`, `StaticDiscovery`, `caller`, `connect`, `environment_discovery`, `named` | `logkeeper_net::{..}` |
+| `logkeeper::stream::transport` | `Config`, `HintConfig` | `logkeeper_server::{..}` |
+| `logkeeper_contract` | `BoxFuture`, `Lsn`, `MAX_APPEND_RECORDS` | `logkeeper_contract::{..}` |
+| `logkeeper_contract::conformance::log` | `LogHarness`, `run` | `logkeeper_testkit::conformance::{..}` |
+| `logkeeper_contract::conformance::log_history` | `Call`, `Op`, `Outcome`, `Recorder`, `VERSION`, `check` | `logkeeper_testkit::conformance::{..}` |
+| `logkeeper_contract::next` | `Caller`, `ForkBasis`, `IdentityId`, `KeyDigest`, `MAX_SCOPE_NAME`, `NodeId`, `Record`, `Scope` | `logkeeper_contract::{..}` |
+| `logkeeper_contract::next::log` | `Answer`, `Appended`, `BATCH_SEAL_BYTES`, `BatchSeal`, `Checkpoint`, `CheckpointError`, `CheckpointEvidence`, `DbId`, `DbRef`, `Digest32`, `DurablePoint`, `EMPTY_CHAIN`, `Feed`, `FenceCertificate`, `FetchedRoot`, `Fresh`, `Head`, `HeadRecord`, `HeadVersion`, `KeeperId`, `LOG_FORMAT`, `LogApi`, `LogError`, `LogResult`, `LossEvidence`, `MAX_WITNESS_STEP`, `MEMBERS`, `Member`, `Next`, `NoRoots`, `Page`, `Predecessor`, `QUORUM`, `Query`, `RootBasis`, `RootFetch`, `SegmentGenesis`, `SegmentHeader`, `SegmentId`, `SegmentRef`, `Signature`, `SignedFenced`, `SignedWitness`, `TimeWitness`, `Versioned`, `Witnessed`, `admit_drop`, `chain_base`, `chain_fold`, `chain_fold_leaves`, `chain_link`, `chain_step`, `check_drop`, `drop_admitted`, `feed_via`, `fork_chain`, `leaf_digest`, `root_digest` | `logkeeper_contract::{..}` |
+| `logkeeper_contract::next::log::identity` | `ED25519`, `IdentitySignature`, `IdentitySigner`, `IdentityVerifier`, `signed_message` | `logkeeper_contract::{..}` |
+| `logkeeper_contract::next::log::identity` | `TestIdentities`, `TestIdentity` | `logkeeper_testkit::{..}` |
+| `logkeeper_contract::segment_keys` | `D_SEG`, `Key32`, `L_KEY`, `MASKING_LEN`, `MAX_SEGMENT_RECORDS`, `PAYLOAD_TAG`, `SegmentKey`, `SegmentKeyError`, `SegmentKeys`, `ciphertext_leaf`, `kek_path`, `open_record_payload`, `payload_aad`, `roll_due`, `seal_record_payload`, `seal_record_payload_with_nonce`, `sealed_masking`, `segment_key_path` | `logkeeper_contract::{..}` |
+| `logkeeper_contract::segment_keys` | `MemorySegmentKeys` | `logkeeper_testkit::{..}` |
+| `logkeeper_history::proof` | `Anchor`, `D_FORK`, `InclusionProof`, `MAX_PROOF_ITEMS`, `PROOF_TAG`, `ProofError`, `Step`, `Verified`, `leaf_steps`, `record_digest` | `logkeeper_history::{..}` |
 
-Wave 2 keeps no re-exports either: a grep of RTDB (`rtdb/rust`) finds no use of either rules module, and the
-contract's was private. Inside the workspace the keeper and the writer import the crate as
-`use logkeeper_law as law;` and call `law::installs(..)` and so on; the contract calls
-`logkeeper_law::committed_verdict(..)` and the like.
+**Re-export paths.** `8b0f5fa7` also exposed items through re-exports; each maps like the item it names:
+
+| Old path (8b0f5fa7) | New path |
+|---|---|
+| `logkeeper_contract::X` for an item of `next` or `next::log` (root `pub use next::*`) | `logkeeper_contract::X` (unchanged) |
+| `logkeeper_contract::next::{BoxFuture, Lsn, MAX_APPEND_RECORDS, DbId}`, `next::log::{BoxFuture, CellId, KeyDigest, Lsn, NodeId, PoolId, Record, Scope}` | `logkeeper_contract::{..}` |
+| `logkeeper_contract::next::log::{D_SEG, Key32, L_KEY, ..}` (the `segment_keys` items it re-exported) and `next::log::{IdentitySignature, IdentitySigner, IdentityVerifier, SignKind, Signer, signed_bytes, verify_signature}` | `logkeeper_contract::{..}` |
+| `logkeeper_contract::next::log as contract` (a module alias, then `contract::X`) | `logkeeper_contract as contract`, or `logkeeper_contract::X` |
+| `logkeeper_contract::next::log::identity` (the module) | gone: its items are at `logkeeper_contract::` (`TestIdentities`, `TestIdentity`: `logkeeper_testkit::`) |
+| `logkeeper_history::{KeeperId, SignKind, Signer, verify_signature, KeyDigest, Lsn}`, `logkeeper_history::proof::{FetchedRoot, NoRoots, RootFetch}`, `logkeeper_history::kernel::*` | `logkeeper_contract::{..}` |
+| `signed_logkeeper::stream::log::keeper::Caller` | `logkeeper_contract::Caller` |
+| `signed_logkeeper::stream::log::keeper::{SegRequest, SegReply, SegRefusal, SegState, Event, seal_verifies}` | `logkeeper_proto::{..}` |
+| `signed_logkeeper::stream::log::store::{SegmentStore, StoreSettings}` | `logkeeper_keeper::{..}` |
+| `signed_logkeeper::stream::log::identity::TestIdentities` (and the rest of that shim) | `logkeeper_testkit::TestIdentities`; the contract's identity items at `logkeeper_contract::` |
+| `signed_logkeeper::stream::log::memory::MemoryKeepers` | `logkeeper_testkit::MemoryKeepers` |
+| `signed_logkeeper::stream::log::{Log, KeeperSet, LogConfig}`, `stream::log::{port::{KeeperPort, PortError}, net::TransportPort, register::{Condition, RegisterError, RegisterStore, Tag, MemoryRegisters}, hints::keeper_set}` | `logkeeper::{..}` |
+| `signed_logkeeper::stream::log::hints::{HintState, KeeperHint, hint_key, hint_prefix}` | `logkeeper_proto::{..}` |
+| `signed_logkeeper::stream::{log as lk, transport}` (module aliases) | `logkeeper as lk` for the client's items; `logkeeper_net as transport` |
+| `signed_logkeeper::stream::transport::{NodeIdentity, Discovery, CaIdentityVerifier, connect}` | `logkeeper_net::{..}` |
+| `signed_logkeeper::stream::kwire::Transport` | `logkeeper_net::Transport` |
+| `logkeeper::stream::transport::{Config, HintConfig}` | `logkeeper_server::{Config, HintConfig}`; `SyncMode` is `logkeeper_keeper::SyncMode` |
+| `keyhome::metrics::{SECONDARY_REPAIR_STUCK_TOTAL, secondary_repair_stuck}` | `keyhome::{..}` |
+| every other `keyhome::X` | unchanged |
+
+**No longer public.** Nothing in the workspace or in RTDB names these:
+
+| Old module (8b0f5fa7) | Items no longer public | Why, and what to use |
+|---|---|---|
+| `logkeeper::stream::durability` | `flush`, `sync_data`, `sync_directory`, `sync_file`, `sync_full`, `sync_full_directory` | crate-private in `logkeeper_keeper` (store durability) |
+| `logkeeper::stream::log` | `DEFAULT_SEGMENT_LIFETIME` | crate-private; equals `logkeeper_contract::D_SEG`, the default of `LogConfig` |
+| `logkeeper::stream::log::admission` | `Admission`, `Admitted` | crate-private: `ResealQueue` paces through it, configured by `logkeeper::Pacing` |
+| `logkeeper::stream::log::hints` | `Advertiser` | the keeper binary's (`logkeeper-server`), crate-private: `Config::serve` runs it |
+| `logkeeper::stream::log::keeper` | `MIN_EXPIRY_QUIETS`, `predecessor_holds` | crate-private in `logkeeper_keeper` |
+| `logkeeper::stream::log::store` | `MAGIC`, `WITNESS_MAGIC` | crate-private in `logkeeper_keeper` (WAL formats) |
+| `logkeeper_contract::conformance::log` | `a_declared_loss_needs_evidence`, `a_feed_walks_down_to_the_history`, `a_pool_move_and_fork_use_one_checkpoint`, `a_witness_is_write_free_signed_and_nonce_bound`, `a_writer_checkpoints_a_cut_in_its_sealed_predecessor`, `cold_reroots_move_strictly_forward_and_collapse`, `concurrent_seals_one_wins`, `create_is_create_only`, `drop_segment_requires_verified_covering_checkpoint`, `end_is_terminal`, `fence_is_seen_by_query`, `fresh_genesis_and_reseal_through_the_api`, `handover_checkpoints_verify_before_fencing`, `head_versions_rise_by_one_per_cas`, `masking_survives_parking`, `non_writer_fence_waits_for_silence`, `outsiders_are_refused`, `park_requires_through_equal_end`, `predecessors_are_walkable`, `seal_from_a_stale_version_conflicts`, `wake_append_query_read` | not public: run every scenario with `logkeeper_testkit::conformance::run` |
+| `logkeeper_contract::next::log` | `has_quorum_loss`, `put_db` | crate-private; use `LossEvidence`'s methods |
+
+What RTDB names today (a grep of `rtdb/rust` at `origin/main`, 2026-12-04), as a check of the tables above:
+`logkeeper_contract::next::log::{HeadRecord, Head, D_SEG, DbId, ..}` and `as contract` (`e2e`, `rtdb-logkeeper`),
+`logkeeper_contract::segment_keys::SegmentKey` (`e2e`), `logkeeper_contract::next::Scope` (`e2e`),
+`logkeeper_contract::next::log::identity::TestIdentities` (`rtdb-logkeeper` tests),
+`signed_logkeeper::stream::log::{Log, KeeperSet, LogConfig, port::{KeeperPort, PortError}, net::TransportPort,
+register::{..}, hints::{HintState, KeeperHint, hint_prefix, keeper_set}, keeper::{SegRefusal, SegReply,
+SegRequest, Caller}, memory::MemoryKeepers, identity::TestIdentities, store::{SegmentStore, StoreSettings}}`,
+`signed_logkeeper::stream::transport::{NodeIdentity, Discovery, CaIdentityVerifier, connect}`,
+`signed_logkeeper::stream::kwire::Transport`, `logkeeper_history::KeeperId`, and keyhome's root items and
+`keyhome::metrics::*`. Each is in a table above.

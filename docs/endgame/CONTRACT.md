@@ -4,10 +4,10 @@
 There is no backward compatibility with earlier revisions: all format numbers
 and wire tags are bumped and older encodings are refused.
 
-- **Contract crate:** `logkeeper-contract` (`logkeeper_contract::next::log`, `logkeeper_contract::segment_keys`)
-- **History proofs crate:** `logkeeper-history` (`logkeeper_history::proof`)
+- **Contract crate:** `logkeeper-contract` (every item at the root: `logkeeper_contract::X`)
+- **History proofs crate:** `logkeeper-history` (`logkeeper_history`)
 - **Key home crate:** `keyhome` (`keyhome::SegmentKeys`, lineage keys, keyrings, custody groups)
-- **Implementation:** `logkeeper::stream::log::Log` (reference: `logkeeper_contract::next::log::reference::MemoryLog`)
+- **Implementation:** `logkeeper::Log` (reference: `logkeeper_testkit::MemoryLog`)
 
 ---
 
@@ -142,7 +142,7 @@ Daily epoch keys, `EpochCache`, `DayManifest`, `TrimFloors`, `FloorSeal`,
 `TrimSeal`, `forget_admitted`, `seal_floor`, `oldest_epoch_held`, `retire/`,
 `logkeeper retire`, clock-skew rules, and keeper key-home access are **deleted**.
 
-- **Key home interface (`logkeeper_contract::segment_keys::SegmentKeys`):**
+- **Key home interface (`logkeeper_contract::SegmentKeys`):**
   ```rust
   pub const L_KEY: Duration = Duration::from_secs(30);
 
@@ -367,7 +367,7 @@ pub enum RootBasis {
 
 ---
 
-## 7. History Proofs (`logkeeper_history::proof`)
+## 7. History Proofs (`logkeeper_history`)
 
 - `InclusionProof::verify_with(&db, &head, verifier, roots, min_position)` (`PROOF_TAG = "logkeeper/proof/v13\0"`):
   - Refuses a record whose `masking` is not its sealed bytes' leading byte

@@ -1,8 +1,8 @@
 //! `contract-check`: replays an exported log history and checks it
-//! (`logkeeper_testkit::conformance::log_history::check`).
+//! (`logkeeper_testkit::conformance::check`).
 //!
 //! Input on stdin: a header line `{"version":14}`, then one
-//! `conformance::log_history::Call` per line, as serde JSON. Exits 0 when
+//! `conformance::Call` per line, as serde JSON. Exits 0 when
 //! the history checks, 1 with each violation on stderr otherwise.
 
 use logkeeper_testkit::conformance::{Call, VERSION, check};

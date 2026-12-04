@@ -35,7 +35,9 @@ No wire message carries the caller's identity as proof. The keeper derives
 `Caller` (SPKI key digest, node UUID, cell, pool, role) from the authenticated
 mTLS peer certificate once per connection.
 
-This crate (`logkeeper-proto`) holds the pure encoding: `codec` for one
-message, `frame` for physical frames and reassembly. On the authenticated TLS
-stream use `logkeeper_net::kwire::{write_request, read_request, write_reply,
-read_reply}`.
+This crate (`logkeeper-proto`) holds the pure encoding, all named at
+`logkeeper_proto::kwire`: the codec for one message (`encode_request`,
+`decode_reply`, ...) and the frame layer (`physical_frames`, `Decoder`,
+`assemble`). `logkeeper-net` reads and writes them on the authenticated TLS
+stream (crate-private), behind `logkeeper_net::{Transport, connect,
+serve_connection}`.

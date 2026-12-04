@@ -1,0 +1,36 @@
+# Verification debt
+
+The owner deferred building, testing and proving to one final pass (2026-12-04). Until that pass, a commit
+may land with only the static gates run:
+
+- `python3 verification/verus/run.py --static` (bindings resolve; runs neither Verus nor Lean);
+- `tools/crate-graph/run.sh --enforce endgame` (runs `cargo metadata` only, compiles nothing).
+
+From wave 5's third commit on, the owner's rule is firm: no build at all, not even `cargo check`, until the
+final pass. Each commit's message ends with a `Verify:` trailer naming what the final pass must run for it;
+this table collects them. A row leaves the table only when the final pass has run its checks and they
+passed.
+
+| SHA | Change | Checks run | Checks owed |
+|---|---|---|---|
+| `d7c84aeb` | refactor(stream): node certificate identity below kwire and transport | none recorded in the commit; the full gates of waves 1–4 ran over this code | nothing |
+| `ec241d43` | docs(crate-graph): boundary fixes 1, 3 and 4 done, new metrics | crate-graph docs, rules and tests | nothing |
+| `c8f23f46` | docs(crate-graph): the endgame crate graph as a measured target | crate-graph docs, rules and tests | nothing |
+| `93d82c50` | wave 1: test code into a dev-only `logkeeper-testkit` | the wave's full gate | nothing |
+| `ef926d02` | docs: record wave 1's commit | docs only | nothing |
+| `5c028ee5` | wave 2: the safety rules into `logkeeper-law` | the wave's full gate | nothing |
+| `c8afcf57` | docs: record wave 2's commit | docs only | nothing |
+| `17f5c757` | wave 3: `logkeeper-proto` and `logkeeper-net` | the wave's full gate | nothing |
+| `44fcd5f8` | docs: record wave 3's commit | docs only | nothing |
+| `db2ded0e` | Verus static binding check and a versioned pre-push hook | the wave's full gate | nothing |
+| `475ea5c1` | wave 4: `logkeeper-keeper` and `logkeeper-server` | full gate on the code; reduced gate on the commit | nothing |
+| `503612ef` | docs: record wave 4's commit | docs only | nothing |
+| `fa3e7915` | wave 5: contract `next::log` split into private modules behind a root facade | `cargo check --workspace --all-targets --all-features`; `run.py --static`; `run.sh --enforce endgame` | `cargo test -p logkeeper-contract --all-features`; `cargo test --workspace --all-features`; `cargo doc -p logkeeper-contract --no-deps` (intra-doc links in the new modules) |
+| `f2ad34dc` | wave 5: client `stream::log` flattened into the root; RTDB shims removed | `cargo check --workspace --all-targets --all-features` (the `log-measure` example included); `cargo check -p logkeeper`; `run.py --static`; `run.sh --enforce endgame` | `cargo test -p logkeeper --all-features`; `cargo test --workspace --all-features`; `cargo fuzz build` (`fuzz/` is outside the workspace) |
+| `0b4db883` | wave 5: net facade; `Transport` leaves `kwire` | `run.py --static`; `run.sh --enforce endgame`. Built: no | `cargo check --workspace --all-targets --all-features`; `cargo check -p logkeeper-net --no-default-features`; `cargo test -p logkeeper-net -p logkeeper-server -p logkeeper --all-features` |
+| `859266e5` | wave 5: crate-graph R7b namespaces and R8c declared API | `run.py --static`; `run.sh --enforce endgame` (runs the new code on the real tree). Built: no | `python3 -I tools/crate-graph/tools/test_endgame.py` and the other `tools/crate-graph` tests |
+| `d993ef68` | wave 5: proto facade with `wire` and `kwire` namespaces; hint re-exports removed | `run.py --static`; `run.sh --enforce endgame`. Built: no | `cargo check --workspace --all-targets --all-features`; `cargo test -p logkeeper-proto -p logkeeper-net -p logkeeper-server --all-features`; `cargo fuzz build segment_wire` |
+| `c0dbc8e8` | wave 5: keeper, server, history, law and test kit facades | `run.py --static`; `run.sh --enforce endgame`. Built: no | `cargo check --workspace --all-targets --all-features`; `cargo test --workspace --all-features`; `cargo build --manifest-path contract/replay/Cargo.toml`; `cargo fuzz build`; `python3 verification/verus/run.py` (full Verus: law's modules are private now) |
+| `8ee42e2d` | wave 5: keyhome cycle broken, metrics at the root, R5b exemption | `run.py --static`; `run.sh --enforce endgame`. Built: no | `cargo check --workspace --all-targets --all-features`; `cargo test -p keyhome --all-features` |
+| `1863d6e8` | wave 5: marked done; R7a, R7b, R8b gate; R8c's declared API; last facade trims | `run.py --static`; `run.sh --enforce endgame`. Built: no | `cargo check --workspace --all-targets --all-features` (no new dead-code warnings in `logkeeper` or `logkeeper-contract`); `cargo test -p logkeeper -p logkeeper-contract --all-features`; `python3 -I tools/crate-graph/tools/test_endgame.py` |
+| docs(crate-graph): wave 5's record and RTDB's path map (the commit that adds this file) | `docs/CRATE-GRAPH.md` §10.5–10.9, TRACE, IMPLEMENTATION, CONTRACT, READMEs, verification docs; doc comments in `.rs` files | `run.py --static`; `run.sh --enforce endgame`. Built: no | `cargo check --workspace --all-targets --all-features` (comment-only changes in `.rs` files) |

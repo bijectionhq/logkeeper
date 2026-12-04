@@ -47,7 +47,7 @@ over mutual TLS 1.3 (ALPN `logkeeper/kernel/2`).
 ## Workspace crates
 
 - `logkeeper-contract` ([contract/](contract/README.md)) — the consumer
-  contract (`logkeeper_contract::next::log`): `LogApi`, `Head`, `SegmentGenesis`,
+  contract (`logkeeper_contract`): `LogApi`, `Head`, `SegmentGenesis`,
   `SegmentHeader`, `Checkpoint`, `RootBasis`, `SignKind`, `SegmentKeys`,
   payload sealing/opening, `MemoryLog`, and the conformance suite.
 - `keyhome` ([keyhome/](keyhome/README.md)) — dual-bucket key home for

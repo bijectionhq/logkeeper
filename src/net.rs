@@ -1,5 +1,5 @@
 //! The Log's [`KeeperPort`] over the keeper transport (mTLS, `kwire`): each
-//! [`SegRequest`] goes through `logkeeper_net::segment::call`, which sends it
+//! [`SegRequest`] goes through `logkeeper_net::call`, which sends it
 //! as `Request::Segment` in `wire` bytes. The keeper derives the caller from
 //! the peer certificate.
 //!
@@ -57,7 +57,7 @@ impl KeeperPort for TransportPort {
 #[cfg(all(test, feature = "stream"))]
 mod tests {
     //! The Log over real segment stores (files) and the kwire segment
-    //! bodies, through `logkeeper_net::segment::answer_segment`; only TLS is
+    //! bodies, through `logkeeper_net::answer_segment`; only TLS is
     //! skipped.
 
     use std::collections::HashMap;

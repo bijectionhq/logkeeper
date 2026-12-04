@@ -4,7 +4,7 @@ Consumers can depend on `logkeeper-contract` without pulling in the full
 `logkeeper` runtime or AWS SDKs. It defines the authoritative consumer
 contract specified in [docs/endgame/CONTRACT.md](../docs/endgame/CONTRACT.md).
 
-## Public surface (`logkeeper_contract::next::log`)
+## Public surface (`logkeeper_contract`)
 
 - **Log API:** `LogApi` (`set_root_fetch`, `head`, `create`, `adopt`, `seal`,
   `append`, `query`, `predecessor`, `read`, `fence`, `fresh`, `genesis`,
@@ -17,8 +17,8 @@ contract specified in [docs/endgame/CONTRACT.md](../docs/endgame/CONTRACT.md).
   `Checkpoint::verify(verifier, fetch)`, `Checkpoint::verify_evidence`,
   `DurablePoint::{Empty, Fork, Checkpoint}`,
   `RootBasis::{Empty, Checkpoint, Fork, Reroot, Lost}`, `LossEvidence`,
-  `FetchedRoot`, `RootFetch`, `NoRoots`, `fork_chain`, `has_quorum_loss`.
-- **Per-segment data keys & sealing:** `SegmentKeys`, `MemorySegmentKeys`,
+  `FetchedRoot`, `RootFetch`, `NoRoots`, `fork_chain`.
+- **Per-segment data keys & sealing:** `SegmentKeys`,
   `Key32`, `SegmentKey`, `SegmentKeyError`, `L_KEY` (30 s), `D_SEG` (24 h),
   `MAX_SEGMENT_RECORDS` (`2^30`), `PAYLOAD_TAG`, `kek_path`, `segment_key_path`,
   `payload_aad`, `seal_record_payload`, `seal_record_payload_with_nonce`,
@@ -28,9 +28,14 @@ contract specified in [docs/endgame/CONTRACT.md](../docs/endgame/CONTRACT.md).
   `Signer::sign(kind, bytes)`, `verify_signature`, `IdentitySigner`,
   `IdentityVerifier`, `IdentitySignature`, `BatchSeal`, `SignedFenced`,
   `FenceCertificate`.
-- **Reference implementation & conformance:** `MemoryLog`, `MemoryLogWorld`,
-  `conformance::log::check_log`, and `conformance::log_history`
-  (plus standalone replay checker in [replay/](replay/)).
+- **Reference implementation & conformance** live in the dev-only `logkeeper-testkit`:
+  `MemoryLog`, `MemoryLogWorld`, `MemorySegmentKeys`, `TestIdentities`, and
+  `conformance::{run, Recorder, check}` (plus the standalone replay checker in
+  [replay/](replay/)).
+
+Every item is named at the crate root (`logkeeper_contract::Checkpoint`); the modules
+(`sign`, `identity`, `segment`, `checkpoint`, `basis`, `genesis`, `head`, `error`,
+`verify`, `api`, `keys`) are private.
 
 ## Usage
 
