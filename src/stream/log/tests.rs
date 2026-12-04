@@ -2962,3 +2962,40 @@ async fn trim_does_not_strand_lagging_keeper_on_single_keeper_wal_loss() {
         .expect("tail repair onto lagging keeper must succeed after single-keeper WAL loss");
     assert_eq!(hot(&moved).genesis.base, Lsn(4));
 }
+
+/// Chaos regression (seed 0): reading a dropped segment whose successor was
+/// also dropped (so `recorded_end` cannot walk past the tombstoned successor)
+/// must return `LogError::Punctured`, not `LogError::Fenced`.
+#[tokio::test(start_paused = true)]
+async fn reading_dropped_segment_after_successor_drop_returns_punctured() {
+    let world = World::new(Q);
+    let db = world.db(71);
+    let writer = world.log(1);
+    let reader = world.log(2);
+
+    let h1 = wake(&writer, &db, 1).await;
+    let s1 = hot(&h1);
+    writer.append(&s1, Lsn(1), vec![rec(b"s1")]).await.unwrap();
+
+    let h2 = writer.reseal(&db, None).await.unwrap();
+    let s2 = hot(&h2);
+    let a2 = writer.append(&s2, Lsn(2), vec![rec(b"s2")]).await.unwrap();
+    let root = Bytes::from_static(b"root@2");
+    let cp2 = writer
+        .checkpoint(&s2, Lsn(2), root_digest(&root), Lsn(0))
+        .unwrap();
+    world.roots.put(
+        root,
+        db.clone(),
+        Lsn(2),
+        a2.chain,
+        RootBasis::Checkpoint(Box::new(cp2.clone())),
+    );
+    let _h3 = writer.reseal(&db, Some(cp2.clone())).await.unwrap();
+
+    // Drop both s1 and s2; a fresh reader with no cached `ends` cannot walk
+    // through tombstoned s2 to reach s1, yet `read(&s1, ..)` must report Punctured.
+    writer.drop_segment(&s1, &cp2).await.unwrap();
+    writer.drop_segment(&s2, &cp2).await.unwrap();
+    assert_eq!(reader.read(&s1, Lsn(1), 16).await, Err(LogError::Punctured));
+}

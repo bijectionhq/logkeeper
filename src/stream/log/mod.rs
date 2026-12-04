@@ -1984,7 +1984,17 @@ impl Log {
                 if query.fenced {
                     match self.recorded_end(segment).await? {
                         Some(end) => (end, true),
-                        None => return Err(LogError::Fenced),
+                        None => {
+                            if let Err(SegmentKeyError::Punctured) = self
+                                .inner
+                                .segment_keys
+                                .get(&segment.genesis.db.pool, segment.id)
+                                .await
+                            {
+                                return Err(LogError::Punctured);
+                            }
+                            return Err(LogError::Fenced);
+                        }
                     }
                 } else {
                     (query.commit, false)
