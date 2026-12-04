@@ -1,0 +1,422 @@
+//! The contract's log types against test identities: genesis, checkpoint,
+//! head-record and reader rules. An integration test because the identities
+//! come from the dev-only `logkeeper-testkit`, which depends on this crate.
+
+use bytes::Bytes;
+use logkeeper_contract::next::log::*;
+use logkeeper_testkit::TestIdentities;
+
+
+fn member(keeper: u128, zone: &str) -> Member {
+    Member {
+        keeper: KeeperId(keeper),
+        zone: zone.to_owned(),
+    }
+}
+
+fn ids() -> &'static TestIdentities {
+    static IDS: std::sync::OnceLock<TestIdentities> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        let ids = TestIdentities::new();
+        for k in 1..=6 {
+            ids.issue(KeeperId(k));
+        }
+        ids
+    })
+}
+
+fn certificate(segment: SegmentId, replies: &[(u128, u64, Digest32)]) -> FenceCertificate {
+    FenceCertificate {
+        replies: replies
+            .iter()
+            .map(|&(k, accepted, chain)| {
+                SignedFenced::sign(&ids().issue(KeeperId(k)), segment, Lsn(accepted), chain, 1_000)
+                    .unwrap()
+            })
+            .collect(),
+    }
+}
+
+struct MapRoots(std::collections::HashMap<(DbRef, [u8; 32]), FetchedRoot>);
+
+impl RootFetch for MapRoots {
+    fn fetch_root(&self, db: &DbRef, digest: &[u8; 32]) -> Option<FetchedRoot> {
+        self.0.get(&(db.clone(), *digest)).cloned()
+    }
+}
+
+fn db() -> DbRef {
+    DbRef {
+        cell: CellId::new("c").unwrap(),
+        pool: PoolId::new("p").unwrap(),
+        db: DbId(7),
+    }
+}
+
+fn genesis() -> SegmentGenesis {
+    SegmentGenesis {
+        format: LOG_FORMAT,
+        db: db(),
+        writer: [1; 32],
+        writer_node: NodeId(2),
+        segment_key: [5; 32],
+        base: Lsn(11),
+        predecessor: Predecessor::Segment {
+            id: SegmentId(9),
+            base: Lsn(5),
+            end: Lsn(10),
+            members: vec![member(1, "a"), member(2, "b"), member(3, "c")],
+            chain: [6; 32],
+            seal: Some(BatchSeal {
+                last: Lsn(10),
+                chain: [6; 32],
+                commit: Lsn(9),
+                signature: Signature([7; 64]),
+            }),
+            fence: certificate(SegmentId(9), &[(1, 10, [6; 32]), (2, 9, [8; 32])]),
+            checkpoint: None,
+        },
+        members: vec![member(4, "a"), member(5, "b"), member(6, "c")],
+        masking_base: Lsn(3),
+        nonce: 42,
+    }
+}
+
+#[test]
+fn genesis_round_trips_and_header_id_matches() {
+    let g = genesis();
+    assert!(g.well_formed());
+    assert_eq!(SegmentGenesis::decode(&g.bytes()), Some(g.clone()));
+    assert_eq!(g.id(), g.header().id());
+    let mut other = g.clone();
+    other.nonce = 43;
+    assert_ne!(g.id(), other.id());
+    // L8: unknown/old format numbers are refused by shape checks.
+    for bad_format in [LOG_FORMAT - 1, LOG_FORMAT + 1, 0] {
+        let mut bad = g.clone();
+        bad.format = bad_format;
+        assert!(!bad.header().well_formed(), "header format {bad_format}");
+        assert!(!bad.well_formed(), "genesis format {bad_format}");
+    }
+    assert!(SegmentRef::new(g).consistent());
+}
+
+#[test]
+fn changing_any_genesis_field_changes_the_id() {
+    let g = genesis();
+    let id = g.id();
+    type Change = fn(&mut SegmentGenesis);
+    let changes: [(&str, Change); 13] = [
+        ("format", |g| g.format += 1),
+        ("db.cell", |g| g.db.cell = CellId::new("d").unwrap()),
+        ("db.pool", |g| g.db.pool = PoolId::new("q").unwrap()),
+        ("db.db", |g| g.db.db = DbId(8)),
+        ("writer", |g| g.writer[0] ^= 1),
+        ("writer_node", |g| g.writer_node = NodeId(3)),
+        ("segment_key", |g| g.segment_key[0] ^= 1),
+        ("base", |g| g.base = Lsn(12)),
+        ("predecessor", |g| {
+            if let Predecessor::Segment { end, .. } = &mut g.predecessor {
+                end.0 += 1;
+            }
+        }),
+        ("members", |g| g.members[0].keeper = KeeperId(9)),
+        ("member zone", |g| g.members[0].zone = "z".to_owned()),
+        ("masking_base", |g| g.masking_base = Lsn(4)),
+        ("nonce", |g| g.nonce += 1),
+    ];
+    for (field, change) in changes {
+        let mut other = g.clone();
+        change(&mut other);
+        assert_ne!(other, g, "{field}");
+        assert_ne!(other.id(), id, "{field}");
+    }
+}
+
+#[test]
+fn checkpoint_verify_checks_signature_db_and_fetched_root() {
+    let writer = Signer::from_seed(&[42; 32]);
+    let mut g = genesis();
+    g.segment_key = writer.public_key();
+    let seg = SegmentRef::new(g);
+    let chain = chain_fold_leaves(chain_base(seg.id), &[[1; 32], [2; 32]]);
+    let root_bytes = Bytes::from_static(b"root@12");
+    let root_dig = root_digest(&root_bytes);
+    // Ordinary BatchSeal (`SignKind::Batch`) at `through` is valid Committed evidence.
+    let seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), chain, Lsn(12));
+    let cp = Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), seal);
+
+    let mut roots = MapRoots(Default::default());
+    assert_eq!(cp.verify(ids(), &roots), Err(CheckpointError::RootUnavailable));
+
+    roots.0.insert(
+        (db(), root_dig),
+        FetchedRoot {
+            bytes: root_bytes.clone(),
+            db: db(),
+            through: Lsn(12),
+            chain,
+            basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+        },
+    );
+    assert!(cp.verify(ids(), &roots).is_ok());
+    assert_eq!(check_drop(&seg, Lsn(12), &cp, ids(), &roots), Ok(()));
+    assert_eq!(
+        check_drop(&seg, Lsn(13), &cp, ids(), &roots),
+        Err(LogError::Needed { through: Lsn(13) })
+    );
+    assert_eq!(
+        check_drop(&seg, Lsn(12), &cp, ids(), &NoRoots),
+        Err(LogError::RootUnavailable)
+    );
+    assert_eq!(
+        RootBasis::Checkpoint(Box::new(cp.clone())).check(
+            &db(),
+            Lsn(12),
+            &chain,
+            Lsn(11),
+            Some(&root_bytes),
+            ids(),
+            Some(&NoRoots)
+        ),
+        Err(LogError::RootUnavailable)
+    );
+
+    // A SignKind::Checkpoint signature is refused on Committed BatchSeal evidence.
+    let payload = BatchSeal::payload(seg.id, Lsn(12), &chain, Lsn(12));
+    let wrong_kind_seal = BatchSeal {
+        last: Lsn(12),
+        chain,
+        commit: Lsn(12),
+        signature: Signature(writer.sign(SignKind::Checkpoint, &payload)),
+    };
+    let bad_kind =
+        Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), wrong_kind_seal);
+    assert_eq!(
+        bad_kind.verify(ids(), &roots),
+        Err(CheckpointError::BadSignature)
+    );
+
+    // Wrong db is refused.
+    let mut wrong_db = cp.clone();
+    wrong_db.db.db = DbId(99);
+    assert_eq!(wrong_db.verify(ids(), &roots), Err(CheckpointError::WrongDb));
+
+    // Committed evidence refusals: BelowBase (Malformed), SealMismatch, Uncommitted.
+    let below_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(10), chain, Lsn(10));
+    let below = Checkpoint::committed(&seg, Lsn(10), chain, root_dig, Lsn(10), below_seal);
+    assert_eq!(below.verify_evidence(ids()), Err(CheckpointError::Malformed));
+
+    let wrong_last_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), chain, Lsn(13));
+    let wrong_last =
+        Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), wrong_last_seal);
+    assert_eq!(
+        wrong_last.verify_evidence(ids()),
+        Err(CheckpointError::SealMismatch)
+    );
+
+    let mut wrong_chain = chain;
+    wrong_chain[0] ^= 1;
+    let wrong_chain_seal =
+        BatchSeal::sign_batch(&writer, seg.id, Lsn(12), wrong_chain, Lsn(12));
+    let bad_chain =
+        Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), wrong_chain_seal);
+    assert_eq!(
+        bad_chain.verify_evidence(ids()),
+        Err(CheckpointError::SealMismatch)
+    );
+
+    let uncommitted_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), chain, Lsn(11));
+    let uncommitted =
+        Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), uncommitted_seal);
+    assert_eq!(
+        uncommitted.verify_evidence(ids()),
+        Err(CheckpointError::Uncommitted)
+    );
+
+    // RootMismatch refusals from `Checkpoint::verify`: digest, through, chain, db.
+    let mut bad_root_bytes = MapRoots(Default::default());
+    bad_root_bytes.0.insert(
+        (db(), root_dig),
+        FetchedRoot {
+            bytes: Bytes::from_static(b"wrong-root-bytes"),
+            db: db(),
+            through: Lsn(12),
+            chain,
+            basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+        },
+    );
+    assert_eq!(
+        cp.verify(ids(), &bad_root_bytes),
+        Err(CheckpointError::RootMismatch)
+    );
+
+    let mut bad_root_through = MapRoots(Default::default());
+    bad_root_through.0.insert(
+        (db(), root_dig),
+        FetchedRoot {
+            bytes: root_bytes.clone(),
+            db: db(),
+            through: Lsn(11),
+            chain,
+            basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+        },
+    );
+    assert_eq!(
+        cp.verify(ids(), &bad_root_through),
+        Err(CheckpointError::RootMismatch)
+    );
+
+    let mut bad_root_chain = MapRoots(Default::default());
+    bad_root_chain.0.insert(
+        (db(), root_dig),
+        FetchedRoot {
+            bytes: root_bytes.clone(),
+            db: db(),
+            through: Lsn(12),
+            chain: wrong_chain,
+            basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+        },
+    );
+    assert_eq!(
+        cp.verify(ids(), &bad_root_chain),
+        Err(CheckpointError::RootMismatch)
+    );
+
+    let mut bad_root_db = MapRoots(Default::default());
+    let mut other_db = db();
+    other_db.db = DbId(88);
+    bad_root_db.0.insert(
+        (db(), root_dig),
+        FetchedRoot {
+            bytes: root_bytes.clone(),
+            db: other_db,
+            through: Lsn(12),
+            chain,
+            basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+        },
+    );
+    assert_eq!(
+        cp.verify(ids(), &bad_root_db),
+        Err(CheckpointError::RootMismatch)
+    );
+
+    // Sealed checkpoint verifies only when max accepted E == through exactly.
+    let cert = certificate(seg.id, &[(4, 12, chain), (5, 11, [9; 32])]);
+    let sealed_cp = Checkpoint::sealed(&seg, Lsn(12), chain, root_dig, Lsn(11), cert.clone());
+    assert!(sealed_cp.verify(ids(), &roots).is_ok());
+    assert_eq!(Checkpoint::decode(&sealed_cp.bytes()), Some(sealed_cp));
+    // through < E (11 < 12) is refused.
+    let too_low = Checkpoint::sealed(&seg, Lsn(11), [9; 32], root_dig, Lsn(11), cert.clone());
+    assert_eq!(too_low.verify_evidence(ids()), Err(CheckpointError::BadQuorum));
+    // through > E (13 > 12) is refused.
+    let too_high = Checkpoint::sealed(&seg, Lsn(13), chain, root_dig, Lsn(11), cert);
+    assert_eq!(too_high.verify_evidence(ids()), Err(CheckpointError::BadQuorum));
+}
+
+#[test]
+fn head_records_and_five_root_bases_round_trip() {
+    let writer = Signer::from_seed(&[42; 32]);
+    let mut g = genesis();
+    g.segment_key = writer.public_key();
+    let seg = SegmentRef::new(g.clone());
+    let chain = chain_fold_leaves(chain_base(seg.id), &[[1; 32]]);
+    let cp = Checkpoint::committed(
+        &seg,
+        Lsn(11),
+        chain,
+        root_digest(b"r"),
+        Lsn(5),
+        BatchSeal::sign_batch(&writer, seg.id, Lsn(11), chain, Lsn(11)),
+    );
+    for head in [
+        Head::hot(g.clone()),
+        Head::Cold {
+            root: Bytes::from_static(b"empty"),
+            through: Lsn(0),
+            chain: EMPTY_CHAIN,
+            basis: RootBasis::Empty,
+            last_masking: Lsn(0),
+        },
+        Head::Cold {
+            root: Bytes::from_static(b"r"),
+            through: Lsn(11),
+            chain,
+            basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+            last_masking: Lsn(5),
+        },
+        Head::Cold {
+            root: Bytes::from_static(b"fork"),
+            through: Lsn(7),
+            chain: fork_chain(&cp, Lsn(7)),
+            basis: RootBasis::Fork {
+                parent: Box::new(cp.clone()),
+                cap: Lsn(7),
+            },
+            last_masking: Lsn(5),
+        },
+        Head::Cold {
+            root: Bytes::from_static(b"reroot"),
+            through: Lsn(12),
+            chain: chain_fold_leaves(chain, &[[9; 32]]),
+            basis: RootBasis::Reroot {
+                prev: Box::new(cp.clone()),
+                leaves: vec![[9; 32]],
+            },
+            last_masking: Lsn(12),
+        },
+        Head::End {
+            end: Lsn(11),
+            root: Some(Bytes::from_static(b"r")),
+            chain,
+            basis: RootBasis::Lost {
+                durable: DurablePoint::Checkpoint(Box::new(cp)),
+                evidence: LossEvidence {
+                    keepers: vec![KeeperId(5), KeeperId(6)],
+                    statement: Bytes::from_static(b"ticket"),
+                },
+            },
+            successor: Some((PoolId::new("q").unwrap(), DbId(3))),
+            lost: true,
+            last_masking: Lsn(5),
+        },
+    ] {
+        let record = HeadRecord {
+            db: g.db.clone(),
+            version: HeadVersion(5),
+            nonce: 77,
+            head,
+        };
+        let encoded = record.bytes();
+        assert_eq!(HeadRecord::decode(&encoded), Some(record.clone()));
+        // L8: old HEAD_TAG and unknown LOG_FORMAT are refused.
+        let mut old_tag = b"logkeeper/head/v12\0".to_vec();
+        old_tag.extend_from_slice(&encoded[HEAD_TAG.len()..]);
+        assert_eq!(HeadRecord::decode(&old_tag), None);
+        for bad_fmt in [LOG_FORMAT - 1, LOG_FORMAT + 1] {
+            let mut bad = encoded.clone();
+            bad[HEAD_TAG.len()..HEAD_TAG.len() + 2].copy_from_slice(&bad_fmt.to_be_bytes());
+            assert_eq!(HeadRecord::decode(&bad), None, "head format {bad_fmt}");
+        }
+    }
+}
+
+#[test]
+fn a_reader_answers_only_a_committed_unfenced_target() {
+    let q = |fenced, target, commit| Query {
+        fenced,
+        target: Lsn(target),
+        commit: Lsn(commit),
+        last_masking: Lsn(0),
+    };
+    assert_eq!(q(true, 5, 5).answerable(Lsn(9)), Answer::Reread);
+    assert_eq!(q(false, 5, 4).answerable(Lsn(9)), Answer::Requery);
+    assert_eq!(
+        q(false, 5, 5).answerable(Lsn(4)),
+        Answer::Apply { target: Lsn(5) }
+    );
+    assert_eq!(
+        q(false, 5, 6).answerable(Lsn(5)),
+        Answer::Serve { cut: Lsn(5) }
+    );
+}

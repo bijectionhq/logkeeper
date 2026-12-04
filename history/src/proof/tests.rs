@@ -7,9 +7,9 @@ use logkeeper_contract::next::log::{
     BatchSeal, CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint,
     FenceCertificate, Head, KeeperId, LOG_FORMAT, LossEvidence, Lsn, Member, NodeId, PoolId,
     Predecessor, Record, RootBasis, SegmentGenesis, SegmentId, SegmentRef, SignKind, Signature,
-    SignedFenced, chain_base, chain_fold, chain_fold_leaves, fork_chain, identity::TestIdentities,
-    leaf_digest, root_digest,
+    SignedFenced, chain_base, chain_fold, chain_fold_leaves, fork_chain, leaf_digest, root_digest,
 };
+use logkeeper_testkit::TestIdentities;
 
 use super::*;
 use crate::Signer;

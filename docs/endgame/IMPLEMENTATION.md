@@ -40,12 +40,12 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   over `cell ‖ keeper ‖ zone ‖ at_us ‖ nonce`), `Witnessed` (+ `check`),
   `Page`, `Query`, `Answer`, `Fresh`, `Feed`, `LogApi` (incl. `witness`),
   `drop_admitted`, `check_drop`, `admit_drop`, `feed_via`.
-- `next/log/reference.rs` — `MemoryLog` & `MemoryLogWorld` (in-memory reference
+- `next/log/reference.rs` (now `testkit/src/reference.rs`) — `MemoryLog` & `MemoryLogWorld` (in-memory reference
   implementation with per-segment keys, `D_seg` / `max_segment_records` rolling,
   guarded `drop_segment`, and `witness` signed by the three test keepers).
-- `conformance/log.rs` — `check_log` conformance suite run against both
+- `conformance/log.rs` (now `testkit/src/conformance/log.rs`) — `check_log` conformance suite run against both
   `MemoryLog` and real `Log`.
-- `conformance/log_history.rs` — deterministic history export & linearizability
+- `conformance/log_history.rs` (now `testkit/src/conformance/`) — deterministic history export & linearizability
   checker (`VERSION = 14`).
 
 ### `keyhome` (`keyhome/src/`)
@@ -137,9 +137,9 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   / `If-Match`) and `MemoryRegisters`.
 - `stream/log/recovery.rs` & `admission.rs` — paced zone-loss reseal scheduler
   and token-bucket limiter.
-- `stream/log/memory.rs`, `net.rs`, `port.rs`, `fuzzing.rs` — in-process fault-
+- `stream/log/memory.rs` and `fuzzing.rs` (now `testkit/src/`), `net.rs`, `port.rs` — in-process fault-
   injecting keepers, `TransportPort`, `KeeperPort`, fuzz harness.
-- `stream/log/tests.rs` & `law_tests.rs` — unit, integration, fault-injection,
+- `stream/log/tests.rs` (now `tests/log.rs`) & `law_tests.rs` — unit, integration, fault-injection,
   conformance, and randomized keeper-law tests.
 
 ---

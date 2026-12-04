@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "contract", "history", "keyhome"]
+members = [".", "contract", "history", "keyhome", "testkit"]
 # cargo-fuzz targets: their own workspace, built only by `cargo fuzz`.
 exclude = ["fuzz"]
 
@@ -19,11 +19,10 @@ s3 = ["dep:aws-config", "dep:aws-sdk-s3"]
 # Node segment keys stored in the storage domain's key home (`keyhome`:
 # S3 key buckets + AWS KMS for the cached pool KEK). Keepers never hold keys.
 key-home = ["stream", "dep:keyhome", "dep:object_store", "dep:aws-sdk-kms", "keyhome/aws", "keyhome/object-store", "keyhome/logkeeper"]
-# Kept for consumers that enable it: the conformance suite of the contract.
-testing = ["stream", "logkeeper-contract/conformance"]
-# The keeper request-path fuzz harness (`stream::log::fuzzing`), for the
-# cargo-fuzz target in `fuzz/`. Not part of a normal build.
-fuzzing = []
+# Test hooks into private log internals (`Log::admit_successor`), for this
+# crate's integration tests. Off by default and never enabled by a production
+# dependency: only the dev-only `logkeeper-testkit` turns it on.
+testing = []
 
 [dependencies]
 aws-config = { version = "1", optional = true, features = ["behavior-version-latest"] }
@@ -54,8 +53,8 @@ zeroize = "1"
 libc = "0.2"
 
 [dev-dependencies]
-logkeeper-contract = { path = "contract", features = ["conformance"] }
 logkeeper-history = { path = "history" }
+logkeeper-testkit = { path = "testkit" }
 rcgen = "0.14"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }

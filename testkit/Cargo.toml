@@ -1,0 +1,27 @@
+[package]
+name = "logkeeper-testkit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+license = "MPL-2.0"
+publish = false
+description = "Dev-only Logkeeper test kit: the reference MemoryLog, the log conformance suite and test fixtures"
+
+# Never a normal dependency of a production crate (CRATE-GRAPH rule R5): the
+# workspace crates take it as a `[dev-dependencies]` entry only.
+
+[features]
+serde = ["dep:serde", "logkeeper-contract/serde"]
+
+[dependencies]
+bytes = "1"
+# `testing` exposes the log's test hooks to `logkeeper`'s own integration
+# tests, which reach this crate as a dev-dependency.
+logkeeper = { path = "..", features = ["testing"] }
+logkeeper-contract = { path = "../contract" }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"], optional = true }
+tokio = { version = "1", features = ["rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

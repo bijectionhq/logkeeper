@@ -1,27 +1,26 @@
 //! The log over in-process keepers (`IDEAL.md` §0): the contract conformance
 //! suite, per-segment keys, `D_seg` rolling, one `Checkpoint`, declared loss,
-//! and keeper faults.
+//! and keeper faults. An integration test because the in-process keepers come
+//! from the dev-only `logkeeper-testkit`, which depends on this crate.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use logkeeper_contract::conformance::log::{LogHarness, run};
+use logkeeper::stream::log::port::KeeperPort;
+use logkeeper::stream::log::proto::{Event, SegReply, SegRequest};
+use logkeeper::stream::log::register::{MemoryRegisters, RegisterFaults};
+use logkeeper::stream::log::{Fresh, KeeperSet, Log, LogConfig};
 use logkeeper_contract::next::log::{
     Answer, CellId, Checkpoint, DbId, DbRef, DurablePoint, Feed, FenceCertificate, FetchedRoot,
     Head, HeadVersion, KeeperId, LogError, LogResult, LossEvidence, Lsn, Next, NodeId, PoolId,
     Predecessor, Record, RootBasis, RootFetch, Scope, SegmentRef, SignedFenced, Versioned,
     fork_chain, root_digest,
 };
-use logkeeper_contract::segment_keys::MemorySegmentKeys;
+use logkeeper_testkit::conformance::log::{LogHarness, run};
+use logkeeper_testkit::{MemoryKeepers, MemorySegmentKeys};
 use parking_lot::Mutex;
-
-use super::proto::{Event, SegReply, SegRequest};
-use super::memory::MemoryKeepers;
-use super::port::KeeperPort;
-use super::register::{MemoryRegisters, RegisterFaults};
-use super::{Fresh, KeeperSet, Log, LogConfig};
 
 const Q: Duration = Duration::from_millis(1000);
 
@@ -582,7 +581,7 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     let mut wrong_key = cp.clone();
     wrong_key.evidence = logkeeper_contract::next::log::CheckpointEvidence::Committed {
         genesis: segment.genesis.header(),
-        batch_seal: super::sign_seal(
+        batch_seal: logkeeper::stream::log::sign_seal(
             &logkeeper_contract::next::log::Signer::from_seed(&[9; 32]),
             segment.id,
             r,
@@ -737,7 +736,7 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
 
 #[tokio::test]
 async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
-    use super::register::{Condition, RegisterStore, head_key};
+    use logkeeper::stream::log::register::{Condition, RegisterStore, head_key};
     use logkeeper_contract::next::log::{CheckpointEvidence, HeadRecord, HeadVersion};
     let world = World::new(Q);
     let writer = world.log(1);
@@ -1323,7 +1322,7 @@ async fn a_malicious_repairer_cannot_inject_records() {
     flipped.masking = true;
     assert_eq!(
         attacker.call(m[2], repair(flipped)).await,
-        Ok(SegReply::Refused(super::proto::SegRefusal::Malformed))
+        Ok(SegReply::Refused(logkeeper::stream::log::proto::SegRefusal::Malformed))
     );
     // Flipped consistently (bit and leading byte): the leaf, so the chain,
     // no longer meets the writer's seal.
@@ -1331,10 +1330,10 @@ async fn a_malicious_repairer_cannot_inject_records() {
     bytes[0] = 1;
     let relabelled = Record::sealed(bytes).unwrap();
     assert!(relabelled.masking);
-    for forged in [super::sealed_fixture(false, b"evil"), relabelled] {
+    for forged in [logkeeper_testkit::sealed_fixture(false, b"evil"), relabelled] {
         assert_eq!(
             attacker.call(m[2], repair(forged)).await,
-            Ok(SegReply::Refused(super::proto::SegRefusal::Forged))
+            Ok(SegReply::Refused(logkeeper::stream::log::proto::SegRefusal::Forged))
         );
     }
     assert_eq!(
@@ -1430,20 +1429,20 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     let successor = |end: u64, seal| with_fence(end, seal, certificate.clone());
     // A buggy fencer's E = 1, below the certificate's max 3: refused.
     assert_eq!(
-        sealer.admit(&successor(1, seal_at(1)), &segment).await,
+        sealer.admit_successor(&successor(1, seal_at(1)), &segment).await,
         Err(LogError::InvalidFence)
     );
     // A forged keeper signature, or fewer than a quorum: refused.
     let mut forged = certificate.clone();
     forged.replies[0].signature.signature[0] ^= 1;
     assert_eq!(
-        sealer.admit(&with_fence(3, seal_at(3), forged), &segment).await,
+        sealer.admit_successor(&with_fence(3, seal_at(3), forged), &segment).await,
         Err(LogError::InvalidFence)
     );
     // A reply signed by a key the cell CA never issued for that keeper.
     let mut impostor = certificate.clone();
     impostor.replies[0] = SignedFenced::sign(
-        &crate::stream::log::identity::TestIdentities::untrusted(impostor.replies[0].keeper, 9),
+        &logkeeper_testkit::TestIdentities::untrusted(impostor.replies[0].keeper, 9),
         segment.id,
         Lsn(3),
         seal_at(3).chain,
@@ -1451,13 +1450,13 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     )
     .unwrap();
     assert_eq!(
-        sealer.admit(&with_fence(3, seal_at(3), impostor), &segment).await,
+        sealer.admit_successor(&with_fence(3, seal_at(3), impostor), &segment).await,
         Err(LogError::InvalidFence)
     );
     let mut minority = certificate.clone();
     minority.replies.truncate(1);
     assert_eq!(
-        sealer.admit(&with_fence(3, seal_at(3), minority), &segment).await,
+        sealer.admit_successor(&with_fence(3, seal_at(3), minority), &segment).await,
         Err(LogError::InvalidFence)
     );
     // Keepers that signed `accepted = 1` (they lost the tail): the
@@ -1478,7 +1477,7 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
             .collect(),
     };
     assert_eq!(
-        sealer.admit(&with_fence(1, seal_at(1), lost_tail), &segment).await,
+        sealer.admit_successor(&with_fence(1, seal_at(1), lost_tail), &segment).await,
         Err(LogError::Corrupted)
     );
     // E = 3 bound to the seal at 1: refused.
@@ -1487,12 +1486,12 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
         *seal = Some(seal_at(1));
     }
     assert_eq!(
-        sealer.admit(&unbound, &segment).await,
+        sealer.admit_successor(&unbound, &segment).await,
         Err(LogError::Corrupted)
     );
     // The true end is admitted.
     assert_eq!(
-        sealer.admit(&successor(3, seal_at(3)), &segment).await,
+        sealer.admit_successor(&successor(3, seal_at(3)), &segment).await,
         Ok(())
     );
 }
@@ -1636,7 +1635,7 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
 #[cfg(feature = "stream")]
 #[tokio::test(start_paused = true)]
 async fn an_exported_history_replays_and_checks() {
-    use logkeeper_contract::conformance::log_history::{Call, Recorder, VERSION, check};
+    use logkeeper_testkit::conformance::log_history::{Call, Recorder, VERSION, check};
 
     let world = World::new(Q);
     let db = world.db(44);
@@ -1748,7 +1747,7 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
             }
         )
         .await,
-        Ok(SegReply::Refused(super::proto::SegRefusal::Fenced))
+        Ok(SegReply::Refused(logkeeper::stream::log::proto::SegRefusal::Fenced))
     );
 }
 
@@ -1802,7 +1801,7 @@ async fn a_segment_younger_than_the_expiry_is_kept() {
 /// genesis and a fall-over to its zone's next candidate.
 #[tokio::test]
 async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
-    use super::hints::{HintState, KeeperHint, keeper_set};
+    use logkeeper::stream::log::hints::{HintState, KeeperHint, keeper_set};
     use std::collections::HashSet;
 
     let world = World::new(Q);
@@ -1862,8 +1861,8 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
 /// surviving zones, largest unflushed tail first, through admission.
 #[tokio::test]
 async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
-    use super::admission::Pacing;
-    use super::recovery::ResealQueue;
+    use logkeeper::stream::log::admission::Pacing;
+    use logkeeper::stream::log::recovery::ResealQueue;
     use std::collections::HashSet;
 
     let mut world = World::new(Q);
@@ -1967,7 +1966,7 @@ async fn no_append_before_the_writers_own_cas() {
 /// segment decreases when it is dropped, by `drop_segment` or by expiry.
 #[tokio::test(start_paused = true)]
 async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
-    use super::proto::SegState;
+    use logkeeper::stream::log::proto::SegState;
     let scalars = |s: &SegState| [s.accepted, s.commit, s.last_masking, s.base];
     let no_decrease = |before: &SegState, after: &SegState| {
         assert!(after.fenced);
@@ -2428,7 +2427,7 @@ async fn max_segment_records_counts_unacknowledged_encryptions() {
 /// installed head and outside its chain are deleted only after a later winning CAS.
 #[tokio::test(start_paused = true)]
 async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans() {
-    use super::register::{Condition, RegisterError, RegisterStore, Tag};
+    use logkeeper::stream::log::register::{Condition, RegisterError, RegisterStore, Tag};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct AmbiguousPutRegisters {
@@ -2618,7 +2617,7 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
 #[tokio::test(start_paused = true)]
 async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
     use logkeeper_contract::next::log::{
-        Key32, MemorySegmentKeys, PoolId, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
+        Key32, PoolId, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2925,7 +2924,7 @@ async fn a_witness_refuses_when_no_quorum_survives_the_drop() {
 #[tokio::test(start_paused = true)]
 async fn failed_k_s_create_never_installs_segment_as_head() {
     use logkeeper_contract::next::log::{
-        Key32, MemorySegmentKeys, PoolId, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
+        Key32, PoolId, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
     };
 
     struct FailingCreateKeys(Arc<MemorySegmentKeys>);
@@ -3495,10 +3494,10 @@ impl KeeperPort for ExpiringPort {
         &self,
         keeper: KeeperId,
         request: SegRequest,
-    ) -> logkeeper_contract::BoxFuture<'_, Result<SegReply, super::port::PortError>> {
+    ) -> logkeeper_contract::BoxFuture<'_, Result<SegReply, logkeeper::stream::log::port::PortError>> {
         if matches!(request, SegRequest::Append { .. }) && self.expire.lock().contains(&keeper) {
             return Box::pin(async {
-                Ok(SegReply::Refused(super::proto::SegRefusal::Expired))
+                Ok(SegReply::Refused(logkeeper::stream::log::proto::SegRefusal::Expired))
             });
         }
         self.inner.call(keeper, request)

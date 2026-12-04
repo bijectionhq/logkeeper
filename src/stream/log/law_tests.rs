@@ -142,7 +142,7 @@ fn tamper(g: &mut Gen, record: &Record) -> Record {
             bytes[0] ^= 1;
             record = Record::sealed(bytes).expect("a 0 or 1 leading byte");
         }
-        _ => record = super::sealed_fixture(record.masking, b"forged"),
+        _ => record = logkeeper_testkit::sealed_fixture(record.masking, b"forged"),
     }
     record
 }
@@ -203,7 +203,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
                 let records: Vec<Record> = (0..n)
                     .map(|i| {
                         let body = format!("{seed}/{step}/{i}");
-                        super::sealed_fixture(g.one_in(3), body.as_bytes())
+                        logkeeper_testkit::sealed_fixture(g.one_in(3), body.as_bytes())
                     })
                     .collect();
                 written.records.extend(records.iter().cloned());

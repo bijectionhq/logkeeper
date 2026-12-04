@@ -3,16 +3,14 @@
 //!
 //! The API is [`next::log`]: a database's head register (create, adopt,
 //! seal), its segment (append, query, read, checkpoint, drop), one
-//! [`next::log::Checkpoint`], one [`next::log::SignKind`], and the reference
-//! [`next::log::MemoryLog`].
+//! [`next::log::Checkpoint`] and one [`next::log::SignKind`]. The reference
+//! `MemoryLog`, the conformance suite and the test fixtures live in the
+//! dev-only `logkeeper-testkit` crate.
 //!
 //! [`segment_keys`] is the key-home seam for per-segment data keys (`K_S`),
-//! implemented by `keyhome::SegmentKeys` and [`segment_keys::MemorySegmentKeys`].
+//! implemented by `keyhome::SegmentKeys` and `logkeeper_testkit::MemorySegmentKeys`.
 
 use std::{future::Future, pin::Pin};
-
-#[cfg(feature = "conformance")]
-pub mod conformance;
 
 pub mod next;
 mod rules;
@@ -30,6 +28,3 @@ pub struct Lsn(pub u64);
 pub const MAX_APPEND_RECORDS: usize = 4096;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-#[cfg(test)]
-mod test_support;

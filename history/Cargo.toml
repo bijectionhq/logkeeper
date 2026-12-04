@@ -16,3 +16,6 @@ logkeeper-contract = { path = "../contract" }
 ring = "0.17"
 serde = { version = "1", features = ["derive"], optional = true }
 sha2 = "0.10"
+
+[dev-dependencies]
+logkeeper-testkit = { path = "../testkit" }

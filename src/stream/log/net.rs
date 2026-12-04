@@ -67,8 +67,8 @@ mod tests {
     use logkeeper_contract::next::log::{
         CellId, DbId, DbRef, Head, Lsn, Member, Next, PoolId, Record,
     };
-    use logkeeper_contract::segment_keys::MemorySegmentKeys;
     use logkeeper_contract::next::{Caller, Scope};
+    use logkeeper_testkit::MemorySegmentKeys;
     use parking_lot::Mutex;
 
     use super::*;
@@ -109,8 +109,8 @@ mod tests {
     }
 
     /// The keepers' identities, trusted by the log's verifier.
-    fn identities() -> Arc<crate::stream::log::identity::TestIdentities> {
-        static IDS: std::sync::OnceLock<Arc<crate::stream::log::identity::TestIdentities>> =
+    fn identities() -> Arc<logkeeper_testkit::TestIdentities> {
+        static IDS: std::sync::OnceLock<Arc<logkeeper_testkit::TestIdentities>> =
             std::sync::OnceLock::new();
         Arc::clone(IDS.get_or_init(Default::default))
     }

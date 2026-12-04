@@ -53,13 +53,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper::stream::log::proto::Event;
-use logkeeper::stream::log::memory::MemoryKeepers;
 use logkeeper::stream::log::register::{
     Condition, MemoryRegisters, RegisterError, RegisterStore, Tag,
 };
 use logkeeper::stream::log::{KeeperSet, Log, LogConfig};
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::conformance::log_history::{self, Call, Op, Outcome};
 use logkeeper_contract::next::log::{
     CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint, FetchedRoot, Fresh, Head,
     HeadRecord, HeadVersion, KeeperId, Key32, KeyDigest, LogError, LossEvidence, Lsn,
@@ -67,8 +65,10 @@ use logkeeper_contract::next::log::{
     SegmentId, SegmentKey, SegmentKeyError, SegmentKeys, SegmentRef, chain_base, chain_fold_leaves,
     chain_step, fork_chain, root_digest,
 };
+use logkeeper_testkit::MemoryKeepers;
 #[cfg(not(feature = "key-home"))]
-use logkeeper_contract::next::log::MemorySegmentKeys;
+use logkeeper_testkit::MemorySegmentKeys;
+use logkeeper_testkit::conformance::log_history::{self, Call, Op, Outcome};
 use parking_lot::Mutex;
 
 const Q: Duration = Duration::from_millis(60);

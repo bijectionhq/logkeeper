@@ -4,8 +4,8 @@
 //!
 //! - [`keeper`]: the per-keeper segment state machine (ciphertext only, zero keys).
 //! - [`register`]: the head register on an object store (CAS by conditional put).
-//! - [`port`]: how a [`Log`] reaches a keeper; [`memory`] provides in-process
-//!   keepers with scripted faults.
+//! - [`port`]: how a [`Log`] reaches a keeper; `logkeeper_testkit::MemoryKeepers`
+//!   provides in-process keepers with scripted faults.
 //! - [`Log`]: one node's handle: `head`, `create`, `adopt`, `seal`, `append`,
 //!   `query`, `read`, `fence`, `trim`, `checkpoint`, `drop_segment`,
 //!   `witness` (keeper-signed time, no segment, no write), plus
@@ -16,14 +16,11 @@
 //! only decide how fast things happen.
 
 pub mod admission;
-#[cfg(any(test, feature = "fuzzing"))]
-pub mod fuzzing;
 pub mod hints;
 pub mod identity;
 pub mod keeper;
 #[cfg(test)]
 mod law_tests;
-pub mod memory;
 pub mod net;
 #[cfg(feature = "stream")]
 pub mod node;
@@ -33,19 +30,7 @@ pub mod recovery;
 pub mod register;
 pub mod rules;
 pub mod store;
-#[cfg(test)]
-mod tests;
 pub mod wire;
-
-/// A stand-in sealed record for keeper-level tests: `masking u8 ‖ body`, where
-/// `body` stands for `nonce ‖ ct ‖ tag` (keepers never open it).
-#[cfg(any(test, feature = "fuzzing"))]
-pub(crate) fn sealed_fixture(masking: bool, body: &[u8]) -> Record {
-    let mut bytes = Vec::with_capacity(1 + body.len());
-    bytes.push(u8::from(masking));
-    bytes.extend_from_slice(body);
-    Record::sealed(bytes).expect("a 0 or 1 leading byte")
-}
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1412,6 +1397,20 @@ impl Log {
             .delete(orphan.id)
             .await
             .map_err(segment_key_error)
+    }
+
+    /// [`Self::admit`] alone, for the integration test that hands a new
+    /// writer forged successors (`tests/log.rs`). Only under the
+    /// off-by-default `testing` feature, which `logkeeper-testkit` turns on in
+    /// test builds; no production build has it.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub async fn admit_successor(
+        &self,
+        genesis: &SegmentGenesis,
+        old: &SegmentRef,
+    ) -> LogResult<()> {
+        self.admit(genesis, old).await
     }
 
     async fn admit(&self, genesis: &SegmentGenesis, old: &SegmentRef) -> LogResult<()> {

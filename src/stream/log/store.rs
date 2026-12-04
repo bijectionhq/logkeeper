@@ -397,7 +397,7 @@ mod tests {
             SegReply::Created
         );
         let mut tw = TestWriter::new(1, &g);
-        let req = tw.append(vec![crate::stream::log::sealed_fixture(false, b"ciphertext")], Lsn(0));
+        let req = tw.append(vec![logkeeper_testkit::sealed_fixture(false, b"ciphertext")], Lsn(0));
         assert!(matches!(
             store.step(&caller, req).unwrap(),
             SegReply::Accepted { accepted: Lsn(1), .. }
@@ -437,7 +437,7 @@ mod tests {
         use std::sync::atomic::{AtomicI64, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
-        let ids = Arc::new(logkeeper_contract::next::log::identity::TestIdentities::new());
+        let ids = Arc::new(logkeeper_testkit::TestIdentities::new());
         let cell = CellId::new("c1").unwrap();
         let mut settings = StoreSettings::new(KeeperId(1), "a", 1_000);
         settings.identity = Some(Arc::new(ids.issue(KeeperId(1))));

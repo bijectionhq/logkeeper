@@ -1,8 +1,8 @@
 //! Fuzzing of the keeper's request path: any in-scope caller reaches the
 //! segment wire decoder ([`wire::decode_request`]) and then the keeper's
-//! step function ([`Segments::step`]). Built only for tests and under the
-//! `fuzzing` feature (the cargo-fuzz target in `fuzz/` enables it), so
-//! normal builds do not contain it.
+//! step function ([`Segments::step`]). It lives in the dev-only test kit
+//! (the cargo-fuzz target in `fuzz/` depends on it), so normal builds do not
+//! contain it.
 //!
 //! [`run`] reads its input as a sequence of calls, each
 //! `caller u8 ‖ elapsed ms u8 ‖ length u16 ‖ body`, against a keeper that
@@ -12,14 +12,15 @@
 //! Any panic is a finding. [`seeds`] are encoded valid calls, so a fuzzer
 //! (or [`mutate`]) starts from requests that reach deep paths.
 
+use logkeeper::stream::log::keeper::{Caller, Segments};
+use logkeeper::stream::log::proto::{Event, SegRequest, SegState};
+use logkeeper::stream::log::{sign_seal, wire};
 use logkeeper_contract::next::log::{
     CellId, DbId, DbRef, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Record,
     SegmentGenesis, SegmentId, Signer, chain_base, chain_step,
 };
 
-use super::keeper::{Caller, Segments};
-use super::proto::{SegRequest, SegState};
-use super::wire;
+use crate::sealed_fixture;
 
 const QUIET_MS: u64 = 10;
 const WRITER: u8 = 1;
@@ -81,16 +82,16 @@ fn appends(segment: SegmentId, batches: &[Vec<Record>]) -> Vec<SegRequest> {
                 segment,
                 at,
                 records: records.clone(),
-                seal: super::sign_seal(&signer, segment, last, chain, Lsn(last.0 / 2)),
+                seal: sign_seal(&signer, segment, last, chain, Lsn(last.0 / 2)),
             }
         })
         .collect()
 }
 
 fn history() -> Vec<Vec<Record>> {
-    let r = |b: &'static [u8]| crate::stream::log::sealed_fixture(false, b);
+    let r = |b: &'static [u8]| sealed_fixture(false, b);
     vec![
-        vec![r(b"a"), crate::stream::log::sealed_fixture(true, b"m")],
+        vec![r(b"a"), sealed_fixture(true, b"m")],
         vec![r(b"b")],
         vec![r(b"c"), r(b"d")],
     ]
@@ -98,7 +99,7 @@ fn history() -> Vec<Vec<Record>> {
 
 /// A keeper holding segment 1 (records 1 and 2) and an empty segment 2,
 /// with the events that built it.
-fn keeper() -> (Segments, Vec<super::proto::Event>, [SegmentId; 2]) {
+fn keeper() -> (Segments, Vec<Event>, [SegmentId; 2]) {
     let mut keeper = Segments::new(KeeperId(1), "a", QUIET_MS, 8);
     let (one, two) = (genesis(1), genesis(2));
     let ids = [one.id(), two.id()];
@@ -190,7 +191,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
     let chain = records
         .iter()
         .fold(chain_base(one), |c, r| chain_step(&c, r));
-    let seal = super::sign_seal(&signer(), one, Lsn(records.len() as u64), chain, Lsn(1));
+    let seal = sign_seal(&signer(), one, Lsn(records.len() as u64), chain, Lsn(1));
     requests.extend([
         SegRequest::Beacon { segment: one, seal },
         SegRequest::Fence { segment: one },

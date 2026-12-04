@@ -1683,6 +1683,7 @@ dependencies = [
  "libc",
  "logkeeper-contract",
  "logkeeper-history",
+ "logkeeper-testkit",
  "object_store",
  "parking_lot",
  "prost",
@@ -1706,11 +1707,10 @@ name = "logkeeper-contract"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "parking_lot",
+ "logkeeper-testkit",
  "ring",
  "serde",
  "sha2 0.10.9",
- "tokio",
  "zeroize",
 ]
 
@@ -1720,9 +1720,22 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "logkeeper-contract",
+ "logkeeper-testkit",
  "ring",
  "serde",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "logkeeper-testkit"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "logkeeper",
+ "logkeeper-contract",
+ "parking_lot",
+ "serde",
+ "tokio",
 ]
 
 [[package]]

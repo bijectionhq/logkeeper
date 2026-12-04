@@ -618,13 +618,13 @@ mod tests {
     fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let g = genesis();
         let id = g.id();
-        let rec = crate::stream::log::sealed_fixture(false, b"ciphertext");
+        let rec = logkeeper_testkit::sealed_fixture(false, b"ciphertext");
         let requests = vec![
             SegRequest::Genesis { genesis: g.clone() },
             SegRequest::Append {
                 segment: id,
                 at: Lsn(1),
-                records: vec![rec.clone(), crate::stream::log::sealed_fixture(true, b"m")],
+                records: vec![rec.clone(), logkeeper_testkit::sealed_fixture(true, b"m")],
                 seal: seal(2),
             },
             SegRequest::Beacon {
@@ -762,7 +762,7 @@ mod tests {
             nonce: [9; 32],
         };
         assert_eq!(decode_request(&encode_request(&request)), Some(request));
-        let ids = logkeeper_contract::next::log::identity::TestIdentities::new();
+        let ids = logkeeper_testkit::TestIdentities::new();
         let reply = SegReply::Witnessed(
             SignedWitness::sign(&ids.issue(KeeperId(4)), &CellId::new("c1").unwrap(), "z", -5, &[9; 32])
                 .unwrap(),

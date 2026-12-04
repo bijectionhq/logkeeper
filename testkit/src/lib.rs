@@ -1,0 +1,38 @@
+//! The Logkeeper test kit, a dev-only crate: no production crate depends on it
+//! except as a `[dev-dependencies]` entry (`docs/CRATE-GRAPH.md`, rule R5).
+//!
+//! - [`MemoryLog`]: the reference implementation of the log contract
+//!   (`logkeeper_contract::next::log::LogApi`), one in-memory world.
+//! - [`conformance`]: the suite any `LogApi` implementation runs, and the
+//!   history recorder and checker behind its export.
+//! - [`MemoryKeepers`]: in-process Logkeeper keepers (real `Segments` state
+//!   machines) behind a [`MemoryPort`], with scripted faults.
+//! - [`fuzzing`]: the keeper request-path harness of the cargo-fuzz target.
+//! - Fixtures: [`TestIdentities`] (stand-ins for CA-bound keeper and node
+//!   keys), [`MemorySegmentKeys`] (an in-memory key home) and
+//!   [`sealed_fixture`].
+
+use logkeeper_contract::next::log::Record;
+
+pub mod conformance;
+pub mod fuzzing;
+mod identity;
+mod memory;
+mod reference;
+mod segment_keys;
+#[cfg(test)]
+mod test_support;
+
+pub use identity::{TestIdentities, TestIdentity};
+pub use memory::{MemoryKeepers, MemoryPort};
+pub use reference::{MemoryLog, MemoryLogWorld};
+pub use segment_keys::MemorySegmentKeys;
+
+/// A stand-in sealed record for keeper-level tests: `masking u8 ‖ body`, where
+/// `body` stands for `nonce ‖ ct ‖ tag` (keepers never open it).
+pub fn sealed_fixture(masking: bool, body: &[u8]) -> Record {
+    let mut bytes = Vec::with_capacity(1 + body.len());
+    bytes.push(u8::from(masking));
+    bytes.extend_from_slice(body);
+    Record::sealed(bytes).expect("a 0 or 1 leading byte")
+}

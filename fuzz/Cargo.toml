@@ -17,7 +17,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-logkeeper = { path = "..", features = ["fuzzing"] }
+logkeeper-testkit = { path = "../testkit" }
 
 [[bin]]
 name = "segment_request"

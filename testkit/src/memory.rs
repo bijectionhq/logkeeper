@@ -6,16 +6,16 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use logkeeper::stream::log::keeper::{Caller, DEFAULT_EXPIRY_MS, Segments};
+use logkeeper::stream::log::port::{KeeperPort, PortError};
+use logkeeper::stream::log::proto::{Event, SegReply, SegRequest, SegState};
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::next::log::{
     CellId, DbId, IdentitySigner, KeeperId, KeyDigest, Member, NodeId, PoolId, SegmentId,
-    identity::TestIdentities,
 };
 use parking_lot::Mutex;
 
-use super::keeper::{Caller, Segments};
-use super::proto::{Event, SegReply, SegRequest, SegState};
-use super::port::{KeeperPort, PortError};
+use crate::TestIdentities;
 
 struct Keeper {
     segments: Segments,
@@ -124,7 +124,7 @@ impl MemoryKeepers {
             faults: Mutex::default(),
             started_at: tokio::time::Instant::now(),
             quiet_ms,
-            expiry_ms: super::keeper::DEFAULT_EXPIRY_MS,
+            expiry_ms: DEFAULT_EXPIRY_MS,
             identities,
             cell: None,
         }))

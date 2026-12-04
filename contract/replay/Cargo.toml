@@ -10,6 +10,6 @@ publish = false
 
 [dependencies]
 bytes = "1"
-logkeeper-contract = { path = "..", features = ["conformance", "serde"] }
+logkeeper-testkit = { path = "../../testkit", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }

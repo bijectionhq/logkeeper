@@ -1776,7 +1776,7 @@ mod metrics_tests {
     #[test]
     fn the_exporter_shows_a_last_witness_time_ahead_of_the_clock() {
         let dir = tempfile::tempdir().unwrap();
-        let ids = Arc::new(logkeeper_contract::next::log::identity::TestIdentities::new());
+        let ids = Arc::new(logkeeper_testkit::TestIdentities::new());
         let cell = CellId::new("c1").unwrap();
         let mut settings = StoreSettings::new(KeeperId(1), "a", 1_000);
         settings.identity = Some(Arc::new(ids.issue(KeeperId(1))));

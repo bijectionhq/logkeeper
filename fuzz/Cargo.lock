@@ -329,7 +329,6 @@ name = "logkeeper-contract"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "parking_lot",
  "ring",
  "sha2",
  "zeroize",
@@ -340,7 +339,18 @@ name = "logkeeper-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "logkeeper-testkit",
+]
+
+[[package]]
+name = "logkeeper-testkit"
+version = "0.1.0"
+dependencies = [
+ "bytes",
  "logkeeper",
+ "logkeeper-contract",
+ "parking_lot",
+ "tokio",
 ]
 
 [[package]]

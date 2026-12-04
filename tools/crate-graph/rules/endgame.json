@@ -13,7 +13,7 @@
   {"crate": "logkeeper-testkit", "job": "reference log, in-memory stand-ins, conformance, chaos and fuzz harnesses", "depends_on": ["*"], "dev_only": true}
  ],
  "waves": [
-  {"n": 1, "name": "testkit", "status": "in progress"},
+  {"n": 1, "name": "testkit", "status": "done"},
   {"n": 2, "name": "law (one copy of the rules; Verus moves to the real crate)", "status": "todo"},
   {"n": 3, "name": "proto + net", "status": "todo"},
   {"n": 4, "name": "keeper + server split (turns on R1)", "status": "todo"},
