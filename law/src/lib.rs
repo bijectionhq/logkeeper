@@ -13,15 +13,19 @@
 //! - `acceptance`: the contract's acceptance rules (checkpoint, fence
 //!   certificate, drop, roll, masking binding, witness inliers);
 //! - `head`: the seal table (API-v1 §3): which transition a `seal` carries
-//!   out, [`transition`].
+//!   out, [`transition`];
+//! - `scale`: SCALE-v1's bounded-cost decisions (rendezvous rank, placement
+//!   choice, witness reuse).
 //!
 //! The modules are private and re-exported whole here, so a caller names
 //! `logkeeper_law::installs`: every rule is the crate's API.
 
 mod acceptance;
 mod head;
+mod scale;
 mod segment;
 
 pub use acceptance::*;
 pub use head::*;
+pub use scale::*;
 pub use segment::*;

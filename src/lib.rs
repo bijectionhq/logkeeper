@@ -21,8 +21,9 @@
 //! - how a [`Log`] reaches a keeper ([`KeeperPort`], [`PortError`]), over
 //!   `logkeeper-net` ([`TransportPort`]); `logkeeper_testkit::MemoryKeepers`
 //!   provides in-process keepers with scripted faults;
-//! - keeper hints, the client's side: listing them and choosing members
-//!   ([`HintStore`], [`MemoryHints`], `S3Hints`, [`keeper_set`]);
+//! - keeper hints, the client's side: reading a node's hint buckets and
+//!   choosing members ([`HintStore`], [`MemoryHints`], `S3Hints`,
+//!   [`node_hints`], [`keeper_set`]);
 //! - recovery pacing after a zone loss ([`ResealQueue`], paced by
 //!   [`Pacing`]);
 //! - feature `stream`: a node's wiring from configuration ([`NodeConfig`]).
@@ -45,8 +46,10 @@ mod writer;
 pub use admission::Pacing;
 #[cfg(feature = "s3")]
 pub use hints::S3Hints;
-pub use hints::{HintStore, MemoryHints, Objects, keeper_set};
-pub use log::{KeeperSet, Log, LogConfig};
+pub use hints::{
+    HintStore, MemoryHints, Objects, RankedHint, bucket_rank, keeper_set, node_hints, read_bucket,
+};
+pub use log::{KeeperSet, Log, LogConfig, NODE_BUCKETS};
 pub use writer::sign_seal;
 pub use net::TransportPort;
 #[cfg(feature = "stream")]

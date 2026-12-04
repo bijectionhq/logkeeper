@@ -137,3 +137,21 @@ obligation: No new proof. The design partner accepted (2026-12-04) that a sent b
   there about §5.2 disagreeing no longer applies.
 maps-to: logkeeper_law::append_outcome
 mutation-controls: as in API1-c5-append-outcome
+
+## SCALE-S1-rendezvous-best The rendezvous winner is the greatest untaken score, lowest index first
+status: todo
+files: law/src/scale.rs; verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/SCALE-v1.md S1, S2, S3
+obligation: Add `#[path = "../../../law/src/scale.rs"] mod scale;` to `proof.rs` and `--verify-module scale` to
+  `area.json`. Verify, as shipped, `fn rendezvous_best(scores: &[u64], taken: &[bool]) -> Option<usize>` under
+  `requires taken@.len() == scores@.len()`: no panic, no overflow, and its `ensures` (written in the source):
+  `None` iff every index is taken; `Some(w)` names an untaken index whose score is at least every untaken score,
+  and strictly greater than every untaken score at a lower index (ties go to the lowest index). Then add the
+  law `rendezvous_walk_is_a_ranking`: calling it repeatedly, marking each winner taken, yields distinct indices
+  in non-increasing score order (so the top `k` by `k` passes equals the first `k` of the stable descending
+  sort), which S1's node buckets, S2's two candidates and S3's witness zones and keepers rely on.
+maps-to: logkeeper_law::rendezvous_best; callers `logkeeper::bucket_rank` (src/hints.rs),
+  `KeeperSet::choose` (src/log/mod.rs), `Log::witness` (src/log/clock.rs)
+mutation-controls: rendezvous-ties-to-last: file law/src/scale.rs, find `Some(w) => scores[i] > scores[w],`
+  replace `Some(w) => scores[i] >= scores[w],`, expect `{file: law/src/scale.rs, function: rendezvous_best,
+  category: postcondition not satisfied}`; rendezvous-ignores-taken: find `let free = i >= taken.len() ||
+  !taken[i];` replace `let free = true;`, expect the same diagnostic.

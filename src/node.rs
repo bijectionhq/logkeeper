@@ -15,7 +15,8 @@ use logkeeper_contract::{CellId, KeeperId, Member, PoolId};
 use logkeeper_contract::{RootFetch, SegmentKeys};
 use parking_lot::Mutex;
 
-use crate::hints::{HintStore, S3Hints, keeper_set};
+use crate::hints::{HintStore, S3Hints, keeper_set, node_hints};
+use logkeeper_proto::KeeperHint;
 use crate::net::TransportPort;
 use crate::register::{RegisterStore, S3Registers};
 use crate::log::{KeeperSet, Log, LogConfig};
@@ -174,6 +175,15 @@ pub struct NodeConfig {
     pub keepers: Vec<ConfiguredKeeper>,
     #[serde(default)]
     pub keeper_hints: bool,
+    /// `b`: hint buckets read per zone (default `NODE_BUCKETS` = 3,
+    /// SCALE-v1 S1).
+    #[serde(default)]
+    pub node_buckets: Option<usize>,
+    /// `B`: the cell's hint buckets per zone, a cell constant (default
+    /// `logkeeper_proto::HINT_BUCKETS` = 64); must equal the keepers'
+    /// `hints.buckets`.
+    #[serde(default)]
+    pub hint_buckets: Option<u32>,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
     pub ca: PathBuf,
@@ -208,8 +218,17 @@ impl NodeConfig {
         if let Some(max) = self.max_segment_records {
             config.max_segment_records = max;
         }
+        if let Some(buckets) = self.node_buckets {
+            config.node_buckets = buckets;
+        }
         config.validate().map_err(invalid)?;
         Ok(config)
+    }
+
+    fn hint_buckets(&self) -> u32 {
+        self.hint_buckets
+            .unwrap_or(logkeeper_proto::HINT_BUCKETS)
+            .max(1)
     }
 
     pub fn bucket(&self) -> io::Result<&str> {
@@ -358,6 +377,7 @@ impl NodeConfig {
             cell: self.cell.clone(),
             hints,
             discovery,
+            buckets: self.hint_buckets(),
         };
         directory.refresh(&log).await?;
         Ok((log, Some(directory)))
@@ -389,6 +409,7 @@ impl NodeConfig {
                 cell: self.cell.clone(),
                 hints,
                 discovery,
+                buckets: self.hint_buckets(),
             },
         ))
     }
@@ -419,25 +440,34 @@ pub struct KeeperDirectory {
     cell: String,
     hints: Arc<dyn HintStore>,
     discovery: Arc<HintDiscovery>,
+    /// `B`, the cell's hint buckets per zone.
+    buckets: u32,
 }
 
 impl KeeperDirectory {
+    /// Reads this node's hint buckets (SCALE-v1 S1: at most
+    /// `(node_buckets + 2) × zones` summary GETs and one zone listing),
+    /// learns their live keepers' addresses, and places new segments on
+    /// their eligible keepers. Returns how many are eligible.
     pub async fn refresh(&self, log: &Log) -> io::Result<usize> {
-        let hints = self
-            .hints
-            .list(&self.cell)
-            .await
-            .map_err(|error| io::Error::other(format!("keeper hints: {error:?}")))?;
         let now = now_ms();
+        let read = node_hints(
+            self.hints.as_ref(),
+            &self.cell,
+            log.node(),
+            log.config().node_buckets,
+            self.buckets,
+            now,
+        )
+        .await
+        .map_err(|error| io::Error::other(format!("keeper hints: {error:?}")))?;
         {
             let mut addresses = self.discovery.addresses.lock();
-            for hint in hints.iter().filter(|hint| hint.live(now)) {
-                addresses.insert(
-                    hint.keeper,
-                    hint.address.clone(),
-                );
+            for ranked in read.iter().filter(|ranked| ranked.hint.live(now)) {
+                addresses.insert(ranked.hint.keeper, ranked.hint.address.clone());
             }
         }
+        let hints: Vec<KeeperHint> = read.into_iter().map(|ranked| ranked.hint).collect();
         let eligible = hints.iter().filter(|hint| hint.eligible(now)).count();
         log.set_keepers(keeper_set(&hints, now));
         Ok(eligible)

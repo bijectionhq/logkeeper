@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use logkeeper_contract::{
     CellId, D_SEG, DbRef, HeadRecord, IdentityVerifier, KeeperId, KeyDigest, Lsn,
-    MAX_SEGMENT_RECORDS, Member, PoolId, ReadResult, Refusal, RootFetch, SegmentId,
+    MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, ReadResult, Refusal, RootFetch, SegmentId,
     SegmentKeyError, SegmentKeys, UnknownCause, WriteError,
 };
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
@@ -36,6 +36,9 @@ use crate::writer::WriterCore;
 
 /// Default maximum lifetime of one segment key (`D_seg = 24 h`, `IDEAL.md` §0.1).
 pub(crate) const DEFAULT_SEGMENT_LIFETIME: Duration = D_SEG;
+
+/// `NODE_BUCKETS`: hint buckets a node reads per zone (SCALE-v1 S1).
+pub const NODE_BUCKETS: usize = 3;
 
 /// Timing of one [`Log`]. None of it decides safety.
 #[derive(Clone, Debug)]
@@ -61,6 +64,9 @@ pub struct LogConfig {
     /// rolls onto a fresh segment (default `2^30`, AES-256-GCM random-nonce
     /// safety bound).
     pub max_segment_records: u64,
+    /// `b`: hint buckets this node reads per zone (default [`NODE_BUCKETS`],
+    /// SCALE-v1 S1); a refresh reads at most `b + 2` per zone.
+    pub node_buckets: usize,
 }
 
 impl LogConfig {
@@ -77,6 +83,7 @@ impl LogConfig {
             fresh_deadline: Duration::from_secs(5),
             segment_lifetime: DEFAULT_SEGMENT_LIFETIME,
             max_segment_records: MAX_SEGMENT_RECORDS,
+            node_buckets: NODE_BUCKETS,
         }
     }
 
@@ -91,6 +98,9 @@ impl LogConfig {
         }
         if self.max_segment_records == 0 {
             return Err("max_segment_records must be positive".into());
+        }
+        if self.node_buckets == 0 {
+            return Err("node_buckets must be positive".into());
         }
         if self.beacon_interval * 2 + self.delay_bound > self.quiet {
             return Err(format!(
@@ -290,6 +300,11 @@ impl Log {
 
     pub fn config(&self) -> &LogConfig {
         &self.inner.config
+    }
+
+    /// This node's id: what its hint buckets and witness keepers are ranked by.
+    pub fn node(&self) -> NodeId {
+        self.inner.port.node()
     }
 
     pub fn set_keepers(&self, keepers: KeeperSet) {

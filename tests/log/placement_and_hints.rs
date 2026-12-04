@@ -70,6 +70,79 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
     assert!(picked_dead_first > 0, "the hash did pick a dead keeper first, and fell over");
 }
 
+/// SCALE-v1 S1, the design partner's condition: a stale bucket `_members`
+/// summary still lists withdrawn keepers (stopped, their entries not yet past
+/// TTL). Placement may pick one; its genesis is refused (unreachable), the
+/// keeper is excluded, the next candidate of its zone is chosen, and the
+/// head is installed only on three live members.
+#[tokio::test]
+async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
+    use logkeeper::{HintStore, MemoryHints, keeper_set, node_hints};
+    use logkeeper_proto::{BucketMembers, HintState, KeeperHint, hint_members_key};
+    use std::collections::HashSet;
+
+    let world = World::new(Q);
+    let log = world.log(1);
+    let store = MemoryHints::new();
+    // One bucket per zone, so every keeper of a zone shares one summary.
+    let buckets = 1;
+    for member in world.keepers.members() {
+        let hint = KeeperHint::of(member.keeper, member.zone.clone(), "", HintState::Serving, 2_000, 100);
+        store.publish_in("cell", &hint, buckets, 0).await.unwrap();
+    }
+    // Withdraw one keeper per zone: it stops answering, and its summary
+    // entry stays until its TTL.
+    let mut withdrawn = HashSet::new();
+    let mut seen_zones = HashSet::new();
+    for member in world.keepers.members() {
+        if seen_zones.insert(member.zone.clone()) {
+            world.keepers.stop(member.keeper);
+            withdrawn.insert(member.keeper);
+        }
+    }
+    for zone in &seen_zones {
+        let summary = BucketMembers::decode(
+            &store.get(hint_members_key("cell", zone, 0)).await.unwrap().unwrap(),
+        )
+        .unwrap();
+        assert!(summary.hints.iter().any(|hint| withdrawn.contains(&hint.keeper)), "stale");
+    }
+    let read = node_hints(&store, "cell", log.node(), log.config().node_buckets, buckets, 1_000)
+        .await
+        .unwrap();
+    let hints: Vec<KeeperHint> = read.into_iter().map(|ranked| ranked.hint).collect();
+    assert!(hints.iter().any(|hint| withdrawn.contains(&hint.keeper)));
+    log.set_keepers(keeper_set(&hints, 1_000));
+
+    let mut picked_withdrawn_first = 0;
+    for n in 1..=24 {
+        let db = world.db(n);
+        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let (hot, w) = hot_parts(
+            log.seal(&db, cold.version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap(),
+        );
+        let segment = hot.value.segment().unwrap();
+        let members: HashSet<KeeperId> = segment.genesis.members.iter().map(|m| m.keeper).collect();
+        assert_eq!(members.len(), 3);
+        assert!(members.is_disjoint(&withdrawn), "a withdrawn keeper is never installed");
+        let zones: HashSet<&str> = segment.genesis.members.iter().map(|m| m.zone.as_str()).collect();
+        assert_eq!(zones.len(), 3);
+        for member in &segment.genesis.members {
+            assert!(world.keepers.state(member.keeper, segment.id).is_some(), "a live member holds it");
+        }
+        let first = keeper_set(&hints, 1_000)
+            .choose(segment.genesis.nonce, &HashSet::new())
+            .unwrap();
+        if first.iter().any(|m| withdrawn.contains(&m.keeper)) {
+            picked_withdrawn_first += 1;
+        }
+        w.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
+    }
+    assert!(picked_withdrawn_first > 0, "the stale summary did lead placement to a withdrawn keeper first");
+}
+
 /// SPEC §5.6: after a zone loss every affected writer self-seals onto the
 /// surviving zones, largest unflushed tail first, through admission.
 #[tokio::test]
