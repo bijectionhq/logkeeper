@@ -395,7 +395,7 @@ mutation-controls: link-without-start: file law/src/segment.rs, find `    previo
   seal_holds, category: postcondition not satisfied}`.
 
 ## HEADS-H7-equivocation Two seals of one writer key that disagree about a position are evident from the two seals alone
-status: todo
+status: question
 files: law/src/segment.rs (`SealSpan`, `seals_equivocate`); contract/src/segment.rs (`BatchSeal::equivocates`);
   verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/HEADS-v1.md H7
 obligation: (1) Verify, as shipped, `seals_equivocate`'s `ensures`. (2) Prove `honest_never_equivocates`: model an
@@ -413,6 +413,12 @@ mutation-controls: resign-equivocates: file law/src/segment.rs, find `        !(
   same_chain)\n    } else if b.previous_last == a.last {`, expect `{file: law/src/segment.rs, function:
   seals_equivocate, category: postcondition not satisfied}`; overlap-missed: find `        start < end\n    }`
   replace with `        start + 1 < end\n    }`, expect the same diagnostic.
+question: In a live keeper holding seals for `(0,1]` and `(1,3]`, Beacon can receive a validly signed
+  seal `s` for `(1,2]` with the correct `previous` at 1 but a wrong chain at 2. The held-tip check
+  refuses it (keeper/src/core/append.rs:136–139). With no seal ending at 2, `Live::evidence` returns
+  the seal ending at 1 (keeper/src/core/live.rs:76–82). These two seals link successfully and do
+  not equivocate. Should that branch return the covering seal `(1,3]` as evidence, or return
+  `held: None` unless the supplied pair demonstrates the disagreement?
 
 ## HEADS-lean-batch-payload Model the `SignKind::Batch` payload with `previous_last` and `previous`
 status: todo
