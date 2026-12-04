@@ -23,6 +23,8 @@
 //!   databases.
 //! - (e) Writer seals (HEADS-v1): clients read seals mid-run and after healing,
 //!   and a rogue holder of a writer key sends equivocating seals to keepers.
+//! - (f) Keeper hints (SCALE-v1, v1.1): a second, hint-placed cell with
+//!   keepers joining, withdrawing, draining, crashing and splitting buckets.
 //!
 //! Invariants asserted on every seed:
 //! 1. Durability: no acknowledged append is lost unless a declared loss names it.
@@ -61,15 +63,34 @@
 //!     positions `T` above the trim base, `Writer::committed_seal_holding(T)`,
 //!     `seal_holding(T)` and `seals_after(T - 1, 1)` name the exact acknowledged
 //!     batch holding `T` (`previous_last`, `last`, `previous`, `chain`).
+//! 13. (S-a) Placement under hint churn (SCALE-v1.1 S6, S7): in a second cell
+//!     whose keepers join, withdraw, drain (advertised, or behind a stale
+//!     `Active` summary), crash and restart between placements, with more than
+//!     `MAX_BUCKET_MEMBERS` keepers per zone on one seed in eight so buckets
+//!     split mid-seed, no keeper draining at placement holds the placed segment,
+//!     none the node read `Draining` is chosen, a quorum of members holds it,
+//!     and every member of every placed segment whose hint is live resolves
+//!     through a fresh `MemberLookup` (a node that never sampled its bucket).
+//! 14. (S-b) Per-operation cost (SCALE-v1 S5), counted by testkit `CountingPort`
+//!     and `CountingHints`: a hint refresh only GETs (zero LISTs or writes), at
+//!     most `NODE_BUCKETS × zones × MAX_BUCKET_READS` after churn and exactly
+//!     `NODE_BUCKETS × zones` when repeated, with at most `NODE_BUCKETS ×
+//!     MAX_BUCKET_MEMBERS` hints per zone; placement scores at most `2 × zones`
+//!     candidates; every witness round, in both cells, sends at most
+//!     `2 × (QUORUM + 1)` requests; a member lookup GETs at most
+//!     `MEMBER_LOOKUP_READS` per zone, then nothing until the hint's TTL.
 //!
 //! Each invariant is checked by a named helper whose panic message starts with
 //! the seed and the invariant (`seed N: H-a violation — ...`).
+//!
+//! `LOGKEEPER_CHAOS_SEEDS` (default 64) sets the number of seeds and
+//! `LOGKEEPER_CHAOS_FIRST_SEED` (default 0) the first.
 //!
 //! Run 1,000,000 seeds in release mode with real `keyhome`:
 //!   CARGO_INCREMENTAL=0 LOGKEEPER_CHAOS_SEEDS=1000000 \
 //!     cargo test --release --locked --features key-home --test chaos_log -- --nocapture
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -81,18 +102,24 @@ use logkeeper::{
 };
 use logkeeper::{KeeperSet, Log, LogConfig};
 use logkeeper_contract::BoxFuture;
-use logkeeper::KeeperPort;
+use logkeeper::{
+    BucketDepths, HintStore, KeeperPort, MemberLookup, MemoryHints, RankedHint, keeper_set_ranked,
+    node_hints,
+};
 use logkeeper_contract::{
     BatchSeal, CellId, Checkpoint, CheckpointEvidence, DbId, DbRef, Digest32, DurablePoint,
     EndCause, Ending, FetchedRoot, Fresh, Head, HeadRecord, HeadVersion, KeeperId, Key32,
     KeyDigest, LOG_FORMAT, LossEvidence, Lsn, MAX_WITNESS_STEP, Member, Next, NodeId, PoolId,
-    Predecessor, Record, RootBasis, RootFetch, Scope, ListedSegmentKey, Refusal, Sealed,
+    NoRoots, Predecessor, QUORUM, Record, RootBasis, RootFetch, Scope, ListedSegmentKey, Refusal,
+    Sealed,
     SegmentGenesis, SegmentHeader, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
     SegmentRef, Signature, Signer, Versioned, WriteError, Writer, chain_base, chain_fold,
     chain_fold_leaves, chain_step, fork_chain, root_digest,
 };
-use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
-use logkeeper_testkit::MemoryKeepers;
+use logkeeper_proto::{
+    HintState, KeeperHint, MAX_BUCKET_MEMBERS, MAX_BUCKET_READS, SegRefusal, SegReply, SegRequest,
+};
+use logkeeper_testkit::{CountingHints, CountingPort, MemoryKeepers};
 #[cfg(not(feature = "key-home"))]
 use logkeeper_testkit::MemorySegmentKeys;
 use logkeeper_testkit::conformance::{self, Call, Op, Outcome};
@@ -834,6 +861,11 @@ struct ChaosTotals {
     seals_observed: AtomicU64,
     holding_agreed: AtomicU64,
     equivocations_refused: AtomicU64,
+    scale_refreshes: AtomicU64,
+    scale_placements: AtomicU64,
+    scale_placements_failed: AtomicU64,
+    scale_lookups: AtomicU64,
+    scale_witness_rounds: AtomicU64,
 }
 
 impl ChaosTotals {
@@ -880,6 +912,15 @@ impl ChaosTotals {
             .fetch_add(l.holding_agreed, Ordering::Relaxed);
         self.equivocations_refused
             .fetch_add(l.equivocations_refused, Ordering::Relaxed);
+        self.scale_refreshes
+            .fetch_add(l.scale_refreshes, Ordering::Relaxed);
+        self.scale_placements
+            .fetch_add(l.scale_placements, Ordering::Relaxed);
+        self.scale_placements_failed
+            .fetch_add(l.scale_placements_failed, Ordering::Relaxed);
+        self.scale_lookups.fetch_add(l.scale_lookups, Ordering::Relaxed);
+        self.scale_witness_rounds
+            .fetch_add(l.scale_witness_rounds, Ordering::Relaxed);
     }
 }
 
@@ -914,6 +955,16 @@ struct LocalCounts {
     holding_agreed: u64,
     /// H-b: equivocating seals a keeper refused with evidence.
     equivocations_refused: u64,
+    /// S-b: hint refreshes counted.
+    scale_refreshes: u64,
+    /// S-a: segments placed in the hint-churn cell.
+    scale_placements: u64,
+    /// S-a: placements that failed under churn (not a violation).
+    scale_placements_failed: u64,
+    /// S-a: member lookups from a node that never sampled the member's bucket.
+    scale_lookups: u64,
+    /// S-b: witness rounds whose fan-out was counted.
+    scale_witness_rounds: u64,
 }
 
 /// Checks Invariant 4: a verified `Checkpoint` matches the exact sealed bytes
@@ -1505,6 +1556,495 @@ async fn inject_equivocation(
     }
 }
 
+// ---- SCALE-v1 and v1.1 under hint churn (S-a, S-b) --------------------------
+
+/// S-b: one witness round sent at most `2 × (QUORUM + 1)` requests (S3: one
+/// keeper per sampled zone, a second if the first fails).
+fn check_witness_fanout(seed: u64, asked: usize) {
+    assert!(
+        asked <= 2 * (QUORUM + 1),
+        "seed {seed}: S-b violation — a witness round sent {asked} requests, more than 2 × (QUORUM + 1) = {}",
+        2 * (QUORUM + 1)
+    );
+}
+
+/// S-b: a hint refresh's requests (`CountingHints` kinds). GETs only: no
+/// listing, no write (S8). After churn at most `MAX_BUCKET_READS` per hash
+/// point; repeated with nothing changed (`steady`), exactly one per point.
+fn check_hint_refresh(
+    seed: u64,
+    kinds: &BTreeMap<&'static str, usize>,
+    node_buckets: usize,
+    zones: usize,
+    steady: bool,
+) {
+    assert!(
+        kinds.keys().all(|kind| *kind == "get"),
+        "seed {seed}: S-b violation — a hint refresh did more than GET (a LIST or a write): {kinds:?}"
+    );
+    let gets = kinds.get("get").copied().unwrap_or(0);
+    let points = node_buckets * zones;
+    if steady {
+        assert_eq!(
+            gets, points,
+            "seed {seed}: S-b violation — a steady-state refresh took {gets} GETs, not NODE_BUCKETS × zones = {points}"
+        );
+    } else {
+        assert!(
+            gets >= points && gets <= points * MAX_BUCKET_READS as usize,
+            "seed {seed}: S-b violation — a refresh took {gets} GETs, outside [{points}, {}]",
+            points * MAX_BUCKET_READS as usize
+        );
+    }
+}
+
+/// S-b: what a refresh read is bounded by its leaves (S6): per zone at most
+/// `NODE_BUCKETS × MAX_BUCKET_MEMBERS` hints, each of that zone.
+fn check_refresh_size(seed: u64, read: &[RankedHint], zones: &[String], node_buckets: usize) {
+    for zone in zones {
+        let n = read.iter().filter(|ranked| &ranked.hint.zone == zone).count();
+        assert!(
+            n <= node_buckets * MAX_BUCKET_MEMBERS,
+            "seed {seed}: S-b violation — a refresh read {n} hints of {zone}, more than its {node_buckets} leaves of {MAX_BUCKET_MEMBERS}"
+        );
+    }
+    assert!(
+        read.iter().all(|ranked| zones.contains(&ranked.hint.zone)),
+        "seed {seed}: S-b violation — a refresh read a hint of an unconfigured zone"
+    );
+}
+
+/// S-b: placement scores at most two candidates per zone (S2), and what it
+/// chooses is three members in three zones.
+fn check_placement_cost(seed: u64, set: &KeeperSet, zones: usize, rng: &mut Rng) {
+    for _ in 0..4 {
+        let nonce = (u128::from(rng.next_u64()) << 64) | u128::from(rng.next_u64());
+        let (chosen, scored) = set.choose_scored(nonce, &HashSet::new());
+        assert!(
+            scored <= 2 * zones,
+            "seed {seed}: S-b violation — placement scored {scored} candidates, more than 2 × {zones} zones"
+        );
+        if let Some(members) = chosen {
+            let distinct: HashSet<&str> = members.iter().map(|m| m.zone.as_str()).collect();
+            assert!(
+                members.len() == 3 && distinct.len() == 3,
+                "seed {seed}: S-a violation — placement chose {members:?}, not three members in three zones"
+            );
+        }
+    }
+}
+
+/// S-a (S7): no keeper draining when `segment` was placed holds it (a
+/// draining keeper refuses `Genesis` definitely, creating nothing), none the
+/// placing node read `Draining` is a member (`choose` skips them), and a
+/// quorum of members holds it.
+fn check_placement_avoids_draining(
+    seed: u64,
+    keepers: &MemoryKeepers,
+    segment: &SegmentRef,
+    draining: &BTreeSet<KeeperId>,
+    read: &[RankedHint],
+) {
+    let advertised: HashSet<KeeperId> = read
+        .iter()
+        .filter(|ranked| ranked.hint.state == HintState::Draining)
+        .map(|ranked| ranked.hint.keeper)
+        .collect();
+    let mut holders = 0;
+    for member in &segment.genesis.members {
+        assert!(
+            !advertised.contains(&member.keeper),
+            "seed {seed}: S-a violation — placement chose {:?} for {:?}, whose hint the node read Draining",
+            member.keeper,
+            segment.id
+        );
+        let held = keepers.state(member.keeper, segment.id).is_some();
+        assert!(
+            !(held && draining.contains(&member.keeper)),
+            "seed {seed}: S-a violation — draining keeper {:?} holds the segment {:?} placed while it drained",
+            member.keeper,
+            segment.id
+        );
+        holders += usize::from(held);
+    }
+    assert!(
+        holders >= QUORUM,
+        "seed {seed}: S-a violation — only {holders} members hold the installed segment {:?}",
+        segment.id
+    );
+}
+
+/// The cell name in the scale cell's hint keys.
+const HINT_CELL: &str = "c";
+/// The hints' clock in the scale cell: a live hint expires long after it, a
+/// withdrawn one before it.
+const HINT_NOW: u64 = 2;
+const HINT_LIVE: u64 = u64::MAX / 2;
+const HINT_GONE: u64 = 1;
+
+/// What a keeper of the scale cell last advertised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Advert {
+    Unpublished,
+    Active,
+    Draining,
+    Withdrawn,
+}
+
+/// The scale cell: keepers and their hints, and the churn applied to them.
+struct ScaleCell {
+    keepers: MemoryKeepers,
+    store: Arc<MemoryHints>,
+    zones: Vec<String>,
+    zone_of: HashMap<KeeperId, String>,
+    adverts: BTreeMap<KeeperId, Advert>,
+    /// Keepers draining now (`MemoryKeepers::drain`), advertised or not.
+    draining: BTreeSet<KeeperId>,
+    stopped: BTreeSet<KeeperId>,
+}
+
+impl ScaleCell {
+    /// `keeper` publishes `advert` (a withdrawal is a hint already expired).
+    async fn publish(&mut self, keeper: KeeperId, advert: Advert, rng: &mut Rng) {
+        let (state, expires) = match advert {
+            Advert::Draining => (HintState::Draining, HINT_LIVE),
+            Advert::Withdrawn => (HintState::Active, HINT_GONE),
+            Advert::Active | Advert::Unpublished => (HintState::Active, HINT_LIVE),
+        };
+        let hint = KeeperHint::of(
+            keeper,
+            self.zone_of[&keeper].clone(),
+            format!("{:032x}", keeper.0),
+            state,
+            expires,
+            1_000,
+        )
+        .with_load(rng.next_u64() % 5, 100);
+        self.store
+            .publish_at(HINT_CELL, &hint, HINT_NOW)
+            .await
+            .expect("memory hints publish");
+        self.adverts.insert(keeper, advert);
+    }
+
+    /// Keepers a fresh refresh could place on in `zone`.
+    fn placeable_in(&self, zone: &str) -> usize {
+        self.adverts
+            .iter()
+            .filter(|(keeper, advert)| {
+                **advert == Advert::Active
+                    && self.zone_of[*keeper] == zone
+                    && !self.draining.contains(*keeper)
+                    && !self.stopped.contains(*keeper)
+            })
+            .count()
+    }
+
+    /// Keepers that may leave service now: advertised `Active`, not draining
+    /// or stopped, in a zone that keeps at least two placeable.
+    fn removable(&self) -> Vec<KeeperId> {
+        self.adverts
+            .iter()
+            .filter(|(keeper, advert)| {
+                **advert == Advert::Active
+                    && !self.draining.contains(*keeper)
+                    && !self.stopped.contains(*keeper)
+                    && self.placeable_in(&self.zone_of[*keeper]) > 2
+            })
+            .map(|(keeper, _)| *keeper)
+            .collect()
+    }
+
+    fn pick(candidates: &[KeeperId], rng: &mut Rng) -> Option<KeeperId> {
+        (!candidates.is_empty()).then(|| candidates[rng.below(candidates.len())])
+    }
+
+    /// `n` keepers not advertising join `Active`.
+    async fn join(&mut self, n: usize, rng: &mut Rng) {
+        for _ in 0..n {
+            let absent: Vec<KeeperId> = self
+                .adverts
+                .iter()
+                .filter(|(_, advert)| matches!(advert, Advert::Unpublished | Advert::Withdrawn))
+                .map(|(keeper, _)| *keeper)
+                .collect();
+            let Some(keeper) = Self::pick(&absent, rng) else {
+                return;
+            };
+            self.publish(keeper, Advert::Active, rng).await;
+        }
+    }
+
+    /// One churn event: join, withdraw, drain (advertised two times in three,
+    /// else behind a stale `Active` summary), undrain, crash or restart.
+    async fn churn(&mut self, rng: &mut Rng) {
+        match rng.below(6) {
+            0 | 1 => self.join(1, rng).await,
+            2 => {
+                if let Some(keeper) = Self::pick(&self.removable(), rng) {
+                    self.publish(keeper, Advert::Withdrawn, rng).await;
+                }
+            }
+            3 => {
+                if let Some(keeper) = Self::pick(&self.removable(), rng) {
+                    self.keepers.drain(keeper, true);
+                    self.draining.insert(keeper);
+                    if rng.chance(2, 3) {
+                        self.publish(keeper, Advert::Draining, rng).await;
+                    }
+                }
+            }
+            4 => {
+                let draining: Vec<KeeperId> = self.draining.iter().copied().collect();
+                if let Some(keeper) = Self::pick(&draining, rng) {
+                    self.keepers.drain(keeper, false);
+                    self.draining.remove(&keeper);
+                    if self.adverts[&keeper] != Advert::Withdrawn {
+                        self.publish(keeper, Advert::Active, rng).await;
+                    }
+                }
+            }
+            _ => {
+                let stopped: Vec<KeeperId> = self.stopped.iter().copied().collect();
+                if rng.chance(1, 2)
+                    && let Some(keeper) = Self::pick(&stopped, rng)
+                {
+                    self.keepers.restart(keeper);
+                    // A restart keeps the draining flag only if set again.
+                    if self.draining.contains(&keeper) {
+                        self.keepers.drain(keeper, true);
+                    }
+                    self.stopped.remove(&keeper);
+                } else if let Some(keeper) = Self::pick(&self.removable(), rng) {
+                    self.keepers.stop(keeper);
+                    self.stopped.insert(keeper);
+                }
+            }
+        }
+    }
+}
+
+/// S-a and S-b on a second cell placed from keeper hints. Keepers join,
+/// withdraw, drain, crash and restart between rounds; on one seed in eight
+/// each zone holds more than `MAX_BUCKET_MEMBERS` keepers, so buckets split
+/// mid-seed as they join. Each round: a counted refresh (then a repeated,
+/// steady one), the placement cost, a placement (S-a), a counted witness, and
+/// a fresh `MemberLookup` of every placed segment's members.
+async fn scale_churn(seed: u64, counts: &mut LocalCounts) {
+    let mut rng = Rng::new(seed ^ 0x5343_414c_455f_7631);
+    let splits = seed % 8 == 5;
+    let per_zone: u128 = if splits {
+        66 + rng.below(6) as u128
+    } else {
+        5 + rng.below(6) as u128
+    };
+    let keepers = MemoryKeepers::new(per_zone * 3, 3, Q.as_millis() as u64)
+        .in_cell(cell())
+        .expect("in_cell");
+    let zones: Vec<String> = (0..3).map(|z| format!("z{z}")).collect();
+    let members = keepers.members();
+    let mut cell_state = ScaleCell {
+        keepers: keepers.clone(),
+        store: Arc::new(MemoryHints::new()),
+        zones: zones.clone(),
+        zone_of: members.iter().map(|m| (m.keeper, m.zone.clone())).collect(),
+        adverts: members.iter().map(|m| (m.keeper, Advert::Unpublished)).collect(),
+        draining: BTreeSet::new(),
+        stopped: BTreeSet::new(),
+    };
+    // Most keepers advertise at first; the rest join mid-seed (past 64 per
+    // zone on split seeds).
+    let initial = if splits { 62 } else { per_zone - 1 - rng.below(2) as u128 };
+    for member in &members {
+        let rank_in_zone = (member.keeper.0 - 1) / 3;
+        if rank_in_zone < initial {
+            cell_state.publish(member.keeper, Advert::Active, &mut rng).await;
+        }
+    }
+
+    let port = CountingPort::new(keepers.port(
+        key_of(7),
+        NodeId(1_000 + u128::from(seed % 997)),
+        cell(),
+        pool(),
+    ));
+    let hints = CountingHints::new(cell_state.store.clone());
+    let mut cfg = LogConfig::new(Q);
+    cfg.call_timeout = Duration::from_millis(40);
+    cfg.retries = 2;
+    let node_buckets = cfg.node_buckets;
+    let log = Log::new(
+        port.clone(),
+        Arc::new(MemoryRegisters::new()),
+        Arc::new(logkeeper_testkit::MemorySegmentKeys::new()),
+        KeeperSet::new(Vec::new()),
+        cell(),
+        pool(),
+        cfg,
+        keepers.identities(),
+        Arc::new(NoRoots),
+    )
+    .expect("scale log");
+    let scope = Scope {
+        cell: cell(),
+        pool: pool(),
+    };
+    let mut depths = BucketDepths::default();
+    let mut placed: Vec<SegmentRef> = Vec::new();
+
+    let rounds = 3 + rng.below(3);
+    for round in 0..rounds {
+        if splits {
+            let n = 4 + rng.below(6);
+            cell_state.join(n, &mut rng).await;
+        }
+        for _ in 0..1 + rng.below(3) {
+            cell_state.churn(&mut rng).await;
+        }
+
+        // S-b: the refresh after churn, then the same refresh repeated.
+        hints.counts.take();
+        let read = node_hints(
+            hints.as_ref(),
+            HINT_CELL,
+            &zones,
+            log.node(),
+            node_buckets,
+            &mut depths,
+            HINT_NOW,
+        )
+        .await
+        .expect("memory hints read");
+        check_hint_refresh(seed, &hints.counts.take(), node_buckets, zones.len(), false);
+        check_refresh_size(seed, &read, &zones, node_buckets);
+        let again = node_hints(
+            hints.as_ref(),
+            HINT_CELL,
+            &zones,
+            log.node(),
+            node_buckets,
+            &mut depths,
+            HINT_NOW,
+        )
+        .await
+        .expect("memory hints read");
+        check_hint_refresh(seed, &hints.counts.take(), node_buckets, zones.len(), true);
+        assert_eq!(
+            again, read,
+            "seed {seed}: S-b violation — a repeated refresh with nothing changed read other hints"
+        );
+        counts.scale_refreshes += 2;
+        let set = keeper_set_ranked(&read, HINT_NOW);
+        check_placement_cost(seed, &set, zones.len(), &mut rng);
+        log.set_keepers(set);
+
+        // S-a: place one segment.
+        let db = DbRef {
+            cell: cell(),
+            pool: pool(),
+            db: DbId((2u128 << 100) | (u128::from(seed) << 8) | round as u128),
+        };
+        if let Ok(cold) = log.create(&db, Bytes::from_static(b"scale")).await {
+            let draining_now = cell_state.draining.clone();
+            match log
+                .seal(
+                    &db,
+                    cold.version,
+                    Next::Hot {
+                        checkpoint: None,
+                    },
+                )
+                .await
+            {
+                Ok(sealed) => {
+                    let (head, writer) = sealed.into_parts();
+                    drop(writer);
+                    if let Some(segment) = hot_seg(&head.value) {
+                        check_placement_avoids_draining(
+                            seed,
+                            &cell_state.keepers,
+                            &segment,
+                            &draining_now,
+                            &read,
+                        );
+                        placed.push(segment);
+                        counts.scale_placements += 1;
+                    }
+                }
+                Err(_) => counts.scale_placements_failed += 1,
+            }
+        }
+
+        // S-b: one witness round's fan-out.
+        let asked_before = port.counts.get("witness");
+        let _ = log.witness(&scope, rng.nonce32()).await;
+        check_witness_fanout(seed, port.counts.get("witness") - asked_before);
+        counts.scale_witness_rounds += 1;
+
+        // S-a and S-b: every placed segment's members, from a node that never
+        // sampled their buckets.
+        for segment in &placed {
+            check_member_lookup(seed, &cell_state, segment, counts).await;
+        }
+    }
+}
+
+/// S-a: each member of `segment` whose hint is live resolves through a fresh
+/// `MemberLookup` (no bucket sampled, no address cached) to its own keeper and
+/// zone, then from its cache. S-b: at most `MEMBER_LOOKUP_READS` GETs per
+/// zone each, none from the cache, and nothing but GETs.
+async fn check_member_lookup(seed: u64, cell_state: &ScaleCell, segment: &SegmentRef, counts: &mut LocalCounts) {
+    let hints = CountingHints::new(cell_state.store.clone());
+    let lookup = MemberLookup::new(hints.clone(), HINT_CELL);
+    lookup.set_zones(cell_state.zones.clone());
+    let bound = cell_state.zones.len() * logkeeper_law::MEMBER_LOOKUP_READS as usize;
+    for member in &segment.genesis.members {
+        let before = hints.counts.get("get");
+        let found = lookup
+            .hint(member.keeper, HINT_NOW)
+            .await
+            .expect("memory hints lookup");
+        let gets = hints.counts.get("get") - before;
+        assert!(
+            gets <= bound,
+            "seed {seed}: S-b violation — looking up member {:?} took {gets} GETs, more than MEMBER_LOOKUP_READS × zones = {bound}",
+            member.keeper
+        );
+        counts.scale_lookups += 1;
+        if !matches!(
+            cell_state.adverts.get(&member.keeper),
+            Some(Advert::Active | Advert::Draining)
+        ) {
+            continue;
+        }
+        let hint = found.unwrap_or_else(|| {
+            panic!(
+                "seed {seed}: S-a violation — member {:?} of placed segment {:?} has a live hint, but a node that never sampled its bucket cannot resolve it",
+                member.keeper, segment.id
+            )
+        });
+        assert!(
+            hint.keeper == member.keeper && hint.zone == member.zone,
+            "seed {seed}: S-a violation — member {member:?} resolved to {hint:?}"
+        );
+        let cached_before = hints.counts.get("get");
+        let again = lookup
+            .hint(member.keeper, HINT_NOW)
+            .await
+            .expect("memory hints lookup");
+        assert!(
+            again.is_some() && hints.counts.get("get") == cached_before,
+            "seed {seed}: S-b violation — a resolved member {:?} was looked up again before its TTL",
+            member.keeper
+        );
+    }
+    let kinds = hints.counts.snapshot();
+    assert!(
+        kinds.keys().all(|kind| *kind == "get"),
+        "seed {seed}: S-b violation — a member lookup did more than GET: {kinds:?}"
+    );
+}
+
 /// Runs one deterministic chaos simulation for `seed`.
 fn run_seed(seed: u64) -> LocalCounts {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1535,10 +2075,15 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     cfg.fresh_deadline = Duration::from_millis(200);
     cfg.retries = 2;
 
-    let nodes: Vec<Log> = (1u8..=3)
-        .map(|n| {
+    // S-b: each node's requests are counted by kind (`CountingPort`).
+    let ports: Vec<Arc<CountingPort>> = (1u8..=3)
+        .map(|n| CountingPort::new(keepers.port(key_of(n), NodeId(u128::from(n)), cell(), pool())))
+        .collect();
+    let nodes: Vec<Log> = ports
+        .iter()
+        .map(|port| {
             let log = Log::new(
-                keepers.port(key_of(n), NodeId(u128::from(n)), cell(), pool()),
+                port.clone(),
                 registers.clone(),
                 segment_keys.clone(),
                 KeeperSet::new(keepers.members()),
@@ -2718,7 +3263,10 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 keepers.skew(k, delta_us);
                 let n_idx = rng.below(nodes.len());
                 let nonce = rng.nonce32();
-                if let Ok(witnessed) = nodes[n_idx].witness(&scope, nonce).await {
+                let asked_before = ports[n_idx].counts.get("witness");
+                let witness_res = nodes[n_idx].witness(&scope, nonce).await;
+                check_witness_fanout(seed, ports[n_idx].counts.get("witness") - asked_before);
+                if let Ok(witnessed) = witness_res {
                     counts.witnesses_ok += 1;
                     assert_eq!(
                         witnessed.check(&cell(), &nonce, verifier.as_ref()),
@@ -2856,10 +3404,10 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     // Final witness monotonicity check.
     {
         let nonce = rng.nonce32();
-        let w = nodes[0]
-            .witness(&scope, nonce)
-            .await
-            .unwrap_or_else(|e| panic!("seed {seed}: healed witness failed: {e:?}"));
+        let asked_before = ports[0].counts.get("witness");
+        let w = nodes[0].witness(&scope, nonce).await;
+        check_witness_fanout(seed, ports[0].counts.get("witness") - asked_before);
+        let w = w.unwrap_or_else(|e| panic!("seed {seed}: healed witness failed: {e:?}"));
         assert_eq!(
             w.check(&cell(), &nonce, verifier.as_ref()),
             Ok(w.time.clone())
@@ -3044,6 +3592,9 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         }
     }
 
+    // S-a and S-b: a second cell placed from keeper hints under churn.
+    scale_churn(seed, &mut counts).await;
+
     counts
 }
 
@@ -3084,7 +3635,7 @@ fn seeded_fault_injection_chaos() {
 
     let elapsed = started.elapsed();
     eprintln!(
-        "CHAOS_RESULT seeds={} elapsed={:.2}s ({:.1} seeds/s) appends_ok={} fresh_ok={} seals_ok={} races={} stale_writer={} crashes={} wal_wipes={} partitions={} checkpoints={} drops={} witnesses={} declared_losses={} reg_ambig_ok={} reg_ambig_fail={} reg_5xx={} key_create_faults={} key_del_fail_closed={} kms_outages={} secondary_outages={} parks_wakes={} forks={} reroots={} birth_lost={} seals_observed={} holding_agreed={} equivocations_refused={}",
+        "CHAOS_RESULT seeds={} elapsed={:.2}s ({:.1} seeds/s) appends_ok={} fresh_ok={} seals_ok={} races={} stale_writer={} crashes={} wal_wipes={} partitions={} checkpoints={} drops={} witnesses={} declared_losses={} reg_ambig_ok={} reg_ambig_fail={} reg_5xx={} key_create_faults={} key_del_fail_closed={} kms_outages={} secondary_outages={} parks_wakes={} forks={} reroots={} birth_lost={} seals_observed={} holding_agreed={} equivocations_refused={} scale_refreshes={} scale_placements={} scale_placements_failed={} scale_lookups={} scale_witness_rounds={}",
         totals.seeds.load(Ordering::Relaxed),
         elapsed.as_secs_f64(),
         totals.seeds.load(Ordering::Relaxed) as f64 / elapsed.as_secs_f64().max(1e-6),
@@ -3114,6 +3665,11 @@ fn seeded_fault_injection_chaos() {
         totals.seals_observed.load(Ordering::Relaxed),
         totals.holding_agreed.load(Ordering::Relaxed),
         totals.equivocations_refused.load(Ordering::Relaxed),
+        totals.scale_refreshes.load(Ordering::Relaxed),
+        totals.scale_placements.load(Ordering::Relaxed),
+        totals.scale_placements_failed.load(Ordering::Relaxed),
+        totals.scale_lookups.load(Ordering::Relaxed),
+        totals.scale_witness_rounds.load(Ordering::Relaxed),
     );
 }
 
