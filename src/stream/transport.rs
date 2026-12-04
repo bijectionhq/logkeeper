@@ -1241,7 +1241,7 @@ fn admit(cell: &CellId, caller: &Caller) -> io::Result<()> {
     Ok(())
 }
 
-/// Live segments, for the exporter.
+/// Live segments and the witness clock, for the exporter.
 fn render_metrics(segments: &SegmentStore) -> String {
     let mut out = String::new();
     metrics::gauge(&mut out, "logkeeper_up", "Whether the keeper answers.", 1);
@@ -1250,6 +1250,20 @@ fn render_metrics(segments: &SegmentStore) -> String {
         "logkeeper_segments_live",
         "Live segments this keeper holds.",
         segments.live() as u64,
+    );
+    let ahead_us = segments.witness_ahead_us();
+    metrics::gauge(
+        &mut out,
+        "logkeeper_witness_ahead_seconds",
+        "How far the keeper's last signed witness time is ahead of its wall clock.",
+        u64::try_from(ahead_us / 1_000_000).unwrap_or(0),
+    );
+    metrics::gauge(
+        &mut out,
+        "logkeeper_witness_stuck",
+        "Whether the last signed witness time is more than MAX_WITNESS_STEP (10 min) \
+         ahead of the wall clock.",
+        u64::from(segments.witness_stuck()),
     );
     out
 }
@@ -1962,6 +1976,102 @@ mod identity_tests {
             verifier
                 .verify_server_cert(&leaf, &[], &name, &[], UnixTime::now())
                 .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use logkeeper_contract::next::log::{CellId, KeeperId, PoolId};
+
+    use super::*;
+    use crate::stream::log::keeper::{Caller, SegReply, SegRequest};
+    use crate::stream::log::store::{StoreSettings, WallClock};
+
+    /// A keeper whose persisted last witness time is more than
+    /// `MAX_WITNESS_STEP` ahead of its wall clock (its clock went back an
+    /// hour across a restart) exports how far ahead and that it is stuck;
+    /// once the clock catches up both clear.
+    #[test]
+    fn the_exporter_shows_a_last_witness_time_ahead_of_the_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids = Arc::new(logkeeper_contract::next::log::identity::TestIdentities::new());
+        let cell = CellId::new("c1").unwrap();
+        let mut settings = StoreSettings::new(KeeperId(1), "a", 1_000);
+        settings.identity = Some(Arc::new(ids.issue(KeeperId(1))));
+        settings.cell = Some(cell.clone());
+        let signed = 1_800_000_000_000_000;
+        let wall = Arc::new(AtomicI64::new(signed));
+        let clock: WallClock = {
+            let wall = Arc::clone(&wall);
+            Arc::new(move || wall.load(Ordering::SeqCst))
+        };
+        let caller = Caller {
+            key: [1; 32],
+            cell: cell.clone(),
+            pool: PoolId::new("control").unwrap(),
+        };
+        let witness = |store: &SegmentStore| {
+            let request = SegRequest::Witness {
+                cell: cell.clone(),
+                nonce: [3; 32],
+            };
+            match store.step(&caller, request).unwrap() {
+                SegReply::Witnessed(answer) => answer.at_us,
+                other => panic!("expected a witness, got {other:?}"),
+            }
+        };
+        let line = |text: &str, name: &str| {
+            text.lines()
+                .find(|l| l.starts_with(&format!("{name} ")))
+                .map(str::to_owned)
+        };
+
+        let store = SegmentStore::open_with_clock(dir.path(), settings.clone(), Arc::clone(&clock))
+            .unwrap();
+        assert_eq!(witness(&store), signed);
+        let text = render_metrics(&store);
+        assert_eq!(
+            line(&text, "logkeeper_witness_ahead_seconds").unwrap(),
+            "logkeeper_witness_ahead_seconds 0"
+        );
+        assert_eq!(
+            line(&text, "logkeeper_witness_stuck").unwrap(),
+            "logkeeper_witness_stuck 0"
+        );
+        drop(store);
+
+        // The clock is an hour behind the persisted last signed time.
+        wall.store(signed - 3_600_000_000, Ordering::SeqCst);
+        let store = SegmentStore::open_with_clock(dir.path(), settings.clone(), Arc::clone(&clock))
+            .unwrap();
+        assert!(store.witness_stuck());
+        assert_eq!(store.witness_ahead_us(), 3_600_000_000);
+        let text = render_metrics(&store);
+        assert_eq!(
+            line(&text, "logkeeper_witness_ahead_seconds").unwrap(),
+            "logkeeper_witness_ahead_seconds 3600"
+        );
+        assert_eq!(
+            line(&text, "logkeeper_witness_stuck").unwrap(),
+            "logkeeper_witness_stuck 1"
+        );
+        // It keeps signing that last time.
+        assert_eq!(witness(&store), signed);
+        assert!(store.witness_stuck());
+
+        // Five minutes ahead is within the step: not stuck.
+        wall.store(signed - 300_000_000, Ordering::SeqCst);
+        let text = render_metrics(&store);
+        assert_eq!(
+            line(&text, "logkeeper_witness_ahead_seconds").unwrap(),
+            "logkeeper_witness_ahead_seconds 300"
+        );
+        assert_eq!(
+            line(&text, "logkeeper_witness_stuck").unwrap(),
+            "logkeeper_witness_stuck 0"
         );
     }
 }

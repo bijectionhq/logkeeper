@@ -1,9 +1,9 @@
 # Segment keeper, writer and contract rules (IDEAL §0)
 
 **Shipped-verified.** Verus `0.2026.11.22.1ce6a59` with Z3 `4.16.0`
-verifies 82 functions (the shipped rules and the laws over them), and each
-of the 46 controls below fails at exactly its declared diagnostic in the
-mutated function (81 verified each). Nothing under proof uses `assume`, `admit` or
+verifies 92 functions (the shipped rules and the laws over them), and each
+of the 50 controls below fails at exactly its declared diagnostic in the
+mutated function (91 verified each). Nothing under proof uses `assume`, `admit` or
 `external_body`.
 
 The harness imports two shipped files:
@@ -16,7 +16,9 @@ The harness imports two shipped files:
 - [`contract/src/rules.rs`](../../../contract/src/rules.rs): the contract's
   acceptance rules, through which `Checkpoint::verify_evidence`,
   `FenceCertificate::admits_for`, `drop_admitted`, `roll_due`,
-  `sealed_masking` and `Record::masking_matches_sealed` decide.
+  `sealed_masking`, `Record::masking_matches_sealed` and
+  `Witnessed::inliers` (so `Witnessed::of`, `Witnessed::check` and
+  `Log::witness`) decide.
 
 Their `verus_spec` attributes are compiled only under
 `cfg(verus_keep_ghost)`; normal builds ignore them. Under Verus the rule
@@ -41,6 +43,7 @@ about the decisions, not the cryptography.
 | K6 trim refuses exactly at overflow (`through == u64::MAX`, `TrimOutcome::Overflow`); otherwise it reclaims only positions ≤ the covering checkpoint's `through` (and ≤ `accepted`): the retained base becomes `min(through, accepted) + 1` and never decreases; expiry only of a never-appended segment | `trim_base`, `expires` | `k6_trim_reclaims_only_covered_positions`, `k6_retained_base_never_decreases`, `k6_expiry_needs_an_empty_segment` | `trim-past-through`, `trim-saturates-at-max`, `expire-a-written-segment` |
 | K7 `commit_seen` never decreases within a keeper incarnation | `commit_after` | `k7_commit_seen_is_monotone` | `commit-regresses` |
 | T witness time: a keeper signs `max(now, last)` (≥ its last signed time, so monotone per keeper) and refuses iff `now > last + max_step` (`MAX_WITNESS_STEP` plus the monotonic time since its last signature) | `witness_time` | `t_witness_time_is_monotone_and_refuses_a_jump` | `witness-signs-backwards`, `witness-signs-a-jump` |
+| T witness inliers: a witness keeps the answers at most `max_step` (`MAX_WITNESS_STEP`) above the lower median of their times (the least time at or above which at least `n - n / 2` of them lie) and drops the rest before `lo`/`hi`; no kept answer exceeds `median + max_step`, every dropped one is above the median, and the least time is always kept, so `lo` is unchanged by the drop. A stuck majority is the median and is not dropped | `count_at_most`, `witness_median`, `witness_inliers` (contract; spec `times_at_most`, lemma `lemma_times_at_most_all`) | `t_witness_inliers_bound_hi_and_keep_lo` | `witness-keeps-a-wild-answer`, `witness-drops-the-least`, `witness-bound-ignores-the-median`, `witness-median-is-the-highest` |
 | Q query combination (SPEC §5) | `summary_of`, `summary_join`, `answer` | `q_two`, `q_three` | `query-fenced-needs-all`, `query-commit-uncapped` |
 | W1 no append before the writer's own CAS, nor while broken | `installs`, `writer_may_append` | `w1_no_append_before_own_cas` | `install-before-cas`, `append-while-broken` |
 | W2 self-seal on `Fenced`, `NotFound`, `Expired` | `break_on`, `needs_reseal` | `w2_self_seal_on_fenced_not_found_or_expired` | `not-found-does-not-self-seal`, `broken-without-reseal` |

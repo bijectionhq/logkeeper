@@ -106,12 +106,26 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   incarnation's last signature past `last` refuses `Unavailable` (logged by
   the store). `witness_last` / `with_witness_last` carry `last` across a
   restart; the first signature of an incarnation is bounded below only.
+  `MAX_WITNESS_STEP` is the contract's (`next::log::MAX_WITNESS_STEP`),
+  re-exported here.
+- Witness inliers (`contract/src/next/log/mod.rs`, `contract/src/rules.rs`):
+  `Witnessed::inliers` keeps the answers at most `MAX_WITNESS_STEP` above the
+  lower median of their times (`rules::witness_inliers` over
+  `witness_median`, Verus-verified); `Witnessed::of` computes `lo`/`hi` over
+  them and keeps every answer; `Witnessed::check` and `Log::witness` require
+  the kept answers to span `QUORUM` zones (`Unavailable`).
 - `stream/log/rules.rs` — pure decision functions for keeper laws K1–K7, writer
   rules, query combination, and the witness time (`witness_time`) (K8 deleted).
 - `stream/log/store.rs` — durable WAL (`MAGIC = b"LKSEGW17"`, CRC-32 framed,
   crash-safe truncation of torn tail frames), and `<dir>/witness`
   (`LKWITN01 ‖ i64 at_us ‖ crc32`, replaced atomically and synced before a
   `Witnessed` reply leaves; damaged refuses to open).
+  `SegmentStore::witness_ahead_us` / `witness_stuck`: how far `last` is ahead
+  of the wall clock, and whether by more than `MAX_WITNESS_STEP`; checked at
+  open, after each `Witnessed` reply and at each scrape, with an incident
+  logged when it becomes stuck and when it recovers. The exporter
+  (`stream/transport.rs`, `render_metrics`) adds
+  `logkeeper_witness_ahead_seconds` and `logkeeper_witness_stuck`.
 - `stream/log/wire.rs` — canonical `SegRequest`, `SegReply`, `Event` encoding
   (`wire::VERSION = 0xEF`; request `11` = `Witness`, reply `0x88` = `Witnessed`,
   refusal `16` = `Unavailable`).

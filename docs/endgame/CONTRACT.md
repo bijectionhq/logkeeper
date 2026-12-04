@@ -107,6 +107,21 @@ The five rulings below govern the §0 API across Logkeeper and RTDB:
     back nor push its `hi` out (`rules::witness_time`, Verus-verified).
     A keeper's first signature after a restart is bounded below by `last`
     only, since its downtime is unknown.
+  - **Witness inliers:** so a keeper that signed one far-future time after
+    a restart (and, monotone, keeps signing it) cannot hold `hi` out and
+    refuse every before-`T` claim it answers in forever, a witness drops the
+    answers more than `MAX_WITNESS_STEP` above the lower median of the
+    answers' times before computing `lo` and `hi` (`Witnessed::inliers`,
+    `rules::witness_inliers`, Verus-verified: no kept answer exceeds
+    `median + MAX_WITNESS_STEP`, and the least time is always kept, so `lo`
+    is unchanged). The kept answers must still span `QUORUM` zones, else
+    `Unavailable`. Every signed answer, dropped ones included, stays in
+    `Witnessed::answers`; `Witnessed::check` recomputes the drop. The drop
+    bounds a stuck minority only: a stuck majority is the median. A keeper
+    whose persisted `last` is more than `MAX_WITNESS_STEP` ahead of its own
+    wall clock logs an incident and exports it
+    (`logkeeper_witness_ahead_seconds`, `logkeeper_witness_stuck`; alert
+    `LogkeeperWitnessStuckAhead`).
 
 ---
 
@@ -305,7 +320,7 @@ pub enum RootBasis {
 | `checkpoint(segment, through, root, last_masking)` | writer | Returns `Checkpoint` (`CheckpointEvidence::Committed`) backed by the writer's `SignKind::Batch` `BatchSeal` at committed batch end `through`. |
 | `drop_segment(segment, coverage: &Checkpoint)` | successor writer / parker / drop timer | Verifies `coverage` (`through >= E(S)`), confirms fenced & non-active, deletes `K_S` first (fails closed on delete error), then asks keepers to drop bytes. |
 | `feed(db, from, max)` | in scope | Change feed (`Feed::Records` or `Feed::History { through }`). |
-| `witness(scope, nonce)` | any pool of `scope.cell` | Keeper-witnessed wall time with no write, no database and no segment: one round to every keeper the hints list. Each answer is a `SignedWitness { keeper, zone, at_us, signature }` over `cell ‖ keeper ‖ zone ‖ at_us ‖ nonce` (`SignKind::Witness`), its `at_us` monotone per keeper (a keeper whose clock jumped more than `MAX_WITNESS_STEP` ahead refuses, §2); one that does not verify, or names another keeper or zone than listed, is dropped. Returns `Witnessed { time: TimeWitness { lo = min, hi = max, acks }, answers }` once answers span `QUORUM` distinct zones, else `Unavailable`; `NotInScope` if the keepers refuse the caller's cell. A verifier replays the check with `Witnessed::check(cell, nonce, verifier)`: distinct keepers, every signature for its own `nonce` (a replay under another nonce or cell fails, `Corrupted`), `QUORUM` zones (`Unavailable`), `time` recomputed. |
+| `witness(scope, nonce)` | any pool of `scope.cell` | Keeper-witnessed wall time with no write, no database and no segment: one round to every keeper the hints list. Each answer is a `SignedWitness { keeper, zone, at_us, signature }` over `cell ‖ keeper ‖ zone ‖ at_us ‖ nonce` (`SignKind::Witness`), its `at_us` monotone per keeper (a keeper whose clock jumped more than `MAX_WITNESS_STEP` ahead refuses, §2); one that does not verify, or names another keeper or zone than listed, is dropped. Answers more than `MAX_WITNESS_STEP` above the lower median of the answers' times are dropped (§2, `Witnessed::inliers`). Returns `Witnessed { time: TimeWitness { lo = min, hi = max, acks } over the kept answers, answers (all, dropped ones included) }` once the kept answers span `QUORUM` distinct zones, else `Unavailable`; `NotInScope` if the keepers refuse the caller's cell. A verifier replays the check with `Witnessed::check(cell, nonce, verifier)`: distinct keepers, every signature for its own `nonce` (a replay under another nonce or cell fails, `Corrupted`), the drop recomputed and the kept answers spanning `QUORUM` zones (`Unavailable`), `time` recomputed. |
 
 ---
 

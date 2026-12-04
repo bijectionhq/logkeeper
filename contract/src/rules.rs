@@ -1,9 +1,11 @@
 //! The contract's acceptance rules as pure functions over scalars (`IDEAL.md`
-//! §0, SPEC §1 and §3.2): checkpoint acceptance, the drop rule, the roll rule
-//! and the masking binding. [`crate::next::log::Checkpoint::verify_evidence`],
+//! §0, SPEC §1 and §3.2): checkpoint acceptance, the drop rule, the roll rule,
+//! the masking binding and the witness inliers.
+//! [`crate::next::log::Checkpoint::verify_evidence`],
 //! [`crate::next::log::FenceCertificate::admits_for`],
-//! [`crate::next::log::drop_admitted`], [`crate::segment_keys::roll_due`] and
-//! [`crate::next::Record::masking_matches_sealed`] decide through them, so each
+//! [`crate::next::log::drop_admitted`], [`crate::segment_keys::roll_due`],
+//! [`crate::next::Record::masking_matches_sealed`] and
+//! [`crate::next::log::Witnessed::inliers`] decide through them, so each
 //! law names one function a Verus spec states pre- and postconditions over
 //! (`verification/verus/log_rules`).
 //!
@@ -17,6 +19,7 @@
 //! | Drop | [`drop_covers`] |
 //! | Roll | [`roll_due`] |
 //! | Masking binding | [`masking_of`], [`masking_bound`] |
+//! | T witness inliers | [`witness_median`], [`witness_inliers`] |
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -387,6 +390,184 @@ pub fn masking_bound(masking: bool, lead: Option<u8>) -> bool {
     }
 }
 
+// ---- Witness inliers -------------------------------------------------------
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// How many of `times` are at or below `t`.
+pub open spec fn times_at_most(times: Seq<i64>, t: i64) -> nat
+    decreases times.len(),
+{
+    if times.len() == 0 {
+        0
+    } else {
+        times_at_most(times.drop_last(), t) + if times.last() <= t { 1nat } else { 0nat }
+    }
+}
+
+/// Every one of `times` is at or below a bound at or above all of them.
+pub proof fn lemma_times_at_most_all(times: Seq<i64>, t: i64)
+    requires
+        forall|i: int| 0 <= i < times.len() ==> times[i] <= t,
+    ensures
+        times_at_most(times, t) == times.len(),
+    decreases times.len(),
+{
+    if times.len() > 0 {
+        lemma_times_at_most_all(times.drop_last(), t);
+    }
+}
+
+} // verus!
+
+/// How many of `times` are at or below `t`.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out as int == times_at_most(times@, t),
+))]
+pub fn count_at_most(times: &[i64], t: i64) -> usize {
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= times@.len(),
+            count <= i,
+            count as int == times_at_most(times@.take(i as int), t),
+        decreases times@.len() - i,
+    ))]
+    while i < times.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(times@.take(i as int + 1).drop_last() =~= times@.take(i as int));
+        }
+        if times[i] <= t {
+            count += 1;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(times@.take(times@.len() as int) =~= times@);
+    }
+    count
+}
+
+/// T: the lower median of a witness's answer times, as an index into
+/// `times`: the least of them that at least half of them (`n - n / 2`) are
+/// at or below. `None` iff `times` is empty.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    match out {
+        None => times@.len() == 0,
+        Some(m) => {
+            &&& m < times@.len()
+            &&& times_at_most(times@, times@[m as int]) >= times@.len() - times@.len() / 2
+            &&& forall|k: int| 0 <= k < times@.len()
+                && times_at_most(times@, times@[k]) >= times@.len() - times@.len() / 2
+                ==> times@[m as int] <= times@[k]
+        },
+    }
+))]
+pub fn witness_median(times: &[i64]) -> Option<usize> {
+    let n = times.len();
+    let half = n - n / 2;
+    let mut median: Option<usize> = None;
+    let mut top: usize = 0;
+    let mut j: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            n == times@.len(),
+            half == n - n / 2,
+            j <= n,
+            j > 0 ==> top < j,
+            forall|k: int| 0 <= k < j ==> times@[k] <= times@[top as int],
+            match median {
+                Some(m) => {
+                    &&& m < j
+                    &&& times_at_most(times@, times@[m as int]) >= half
+                    &&& forall|k: int| 0 <= k < j && times_at_most(times@, times@[k]) >= half
+                        ==> times@[m as int] <= times@[k]
+                },
+                None => forall|k: int| 0 <= k < j ==> times_at_most(times@, times@[k]) < half,
+            },
+        decreases n - j,
+    ))]
+    while j < n {
+        if j == 0 || times[j] > times[top] {
+            top = j;
+        }
+        if count_at_most(times, times[j]) >= half {
+            let lower = match median {
+                Some(m) => times[j] < times[m],
+                None => true,
+            };
+            if lower {
+                median = Some(j);
+            }
+        }
+        j += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if n > 0 {
+            lemma_times_at_most_all(times@, times@[top as int]);
+        }
+    }
+    median
+}
+
+/// T: which of a witness's answer times count toward its `lo` and `hi`
+/// ([`witness_inliers`]): the lower median's index and, per answer, whether
+/// it is kept.
+#[derive(Clone)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub struct WitnessInliers {
+    pub median: usize,
+    pub keep: Vec<bool>,
+}
+
+/// T: a witness keeps the answers at most `max_step` above the lower median
+/// of their times ([`witness_median`]) and drops the rest, so a minority of
+/// keepers stuck far in the future cannot push `hi` out. The least time is
+/// at or below the median, so it is always kept and `lo` never moves.
+/// `None` iff `times` is empty.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    match out {
+        None => times@.len() == 0,
+        Some(w) => {
+            &&& w.median < times@.len()
+            &&& times_at_most(times@, times@[w.median as int])
+                >= times@.len() - times@.len() / 2
+            &&& forall|k: int| 0 <= k < times@.len()
+                && times_at_most(times@, times@[k]) >= times@.len() - times@.len() / 2
+                ==> times@[w.median as int] <= times@[k]
+            &&& w.keep@.len() == times@.len()
+            &&& forall|i: int| 0 <= i < times@.len() ==> w.keep@[i]
+                == (times@[i] as int <= times@[w.median as int] as int + max_step as int)
+        },
+    }
+))]
+pub fn witness_inliers(times: &[i64], max_step: i64) -> Option<WitnessInliers> {
+    let median = witness_median(times)?;
+    let bound = times[median] as i128 + max_step as i128;
+    let mut keep: Vec<bool> = Vec::new();
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= times@.len(),
+            median < times@.len(),
+            bound == times@[median as int] as int + max_step as int,
+            keep@.len() == i,
+            forall|k: int| 0 <= k < i ==> keep@[k]
+                == (times@[k] as int <= times@[median as int] as int + max_step as int),
+        decreases times@.len() - i,
+    ))]
+    while i < times.len() {
+        keep.push(times[i] as i128 <= bound);
+        i += 1;
+    }
+    Some(WitnessInliers { median, keep })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,5 +660,46 @@ mod tests {
         assert_eq!(drop_end(Some(3), Some(5), 9), 3);
         assert_eq!(drop_end(None, Some(5), 9), 5);
         assert_eq!(drop_end(None, None, 9), 9);
+    }
+
+    /// T: the median is the lower median (`sorted[(n - 1) / 2]`), an
+    /// answer is kept iff it is at most `max_step` above it, and the least
+    /// time is always kept. Exhaustive over small inputs.
+    #[test]
+    fn witness_inliers_keep_the_median_neighbourhood() {
+        assert_eq!(witness_inliers(&[], 10), None);
+        let values = [-5i64, 0, 3, 20, 100];
+        for n in 1..=5u32 {
+            for code in 0..values.len().pow(n) {
+                let mut c = code;
+                let times: Vec<i64> = (0..n)
+                    .map(|_| {
+                        let v = values[c % values.len()];
+                        c /= values.len();
+                        v
+                    })
+                    .collect();
+                let mut sorted = times.clone();
+                sorted.sort_unstable();
+                for step in [0i64, 10, 1000] {
+                    let w = witness_inliers(&times, step).unwrap();
+                    let median = sorted[(times.len() - 1) / 2];
+                    assert_eq!(times[w.median], median, "{times:?}");
+                    for (t, keep) in times.iter().zip(&w.keep) {
+                        assert_eq!(*keep, *t <= median + step, "{times:?}");
+                    }
+                    let lo = *sorted.first().unwrap();
+                    assert!(times.iter().zip(&w.keep).any(|(t, k)| *k && *t == lo));
+                }
+            }
+        }
+        // One stuck keeper of three is dropped; two of three are the median.
+        let keep = |times: &[i64]| witness_inliers(times, 10).unwrap().keep;
+        assert_eq!(keep(&[0, 1, 1_000]), vec![true, true, false]);
+        assert_eq!(keep(&[0, 1_000, 1_001]), vec![true, true, true]);
+        // Of two answers the lower is the median: a stuck one is dropped.
+        assert_eq!(keep(&[1_000, 0]), vec![false, true]);
+        assert_eq!(keep(&[i64::MAX, i64::MIN]), vec![false, true]);
+        assert_eq!(witness_inliers(&[i64::MAX, i64::MAX], i64::MAX).unwrap().keep, vec![true, true]);
     }
 }

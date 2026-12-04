@@ -73,6 +73,25 @@ tests:
               summary: "Keeper k1 holds 950000 live segments"
               description: "The keeper is near its capacity and will refuse new segments with Full. Add keepers to its zone (keepers_per_zone) or raise timings.capacity."
 
+  - name: LogkeeperWitnessStuckAhead
+    interval: 1m
+    input_series:
+      - series: 'logkeeper_witness_stuck{job="logkeeper", instance="k1"}'
+        values: '1x10'
+      - series: 'logkeeper_witness_stuck{job="logkeeper", instance="k2"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LogkeeperWitnessStuckAhead
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: LogkeeperWitnessStuckAhead
+        exp_alerts:
+          - exp_labels: {severity: warning, job: logkeeper, instance: k1}
+            exp_annotations:
+              summary: "Keeper k1 signs witness times far ahead of its clock"
+              description: "The keeper's last signed witness time is more than 10 minutes ahead of its wall clock (logkeeper_witness_ahead_seconds), so it keeps signing that future time. Witnesses drop its answers while it is a minority of its cell; if keepers in two zones are stuck, before-T witness claims refuse until their clocks catch up. Fix the host clock (NTP). The keeper recovers by itself once its clock passes the stuck time."
+
   - name: LogkeeperCertificates
     interval: 10m
     input_series:

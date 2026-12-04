@@ -2,6 +2,9 @@
 # (`/metrics`, port 9448 in the Terraform module), only:
 #   logkeeper_up             1 while the keeper answers
 #   logkeeper_segments_live  live segments the keeper holds
+#   logkeeper_witness_ahead_seconds  how far its last signed witness time is
+#                            ahead of its wall clock
+#   logkeeper_witness_stuck  1 while that is more than MAX_WITNESS_STEP (10 min)
 # Scrape keepers as job="logkeeper" with a `zone` label (README: Monitor).
 # Certificate expiry comes from a blackbox exporter TCP+TLS probe of each
 # keeper's port 5448, job="logkeeper-tls" (README: Monitor).
@@ -39,6 +42,19 @@ groups:
         annotations:
           summary: "Keeper {{ $labels.instance }} holds {{ $value }} live segments"
           description: "The keeper is near its capacity and will refuse new segments with Full. Add keepers to its zone (keepers_per_zone) or raise timings.capacity."
+
+      - alert: LogkeeperWitnessStuckAhead
+        # The keeper signed a witness time far in the future (its clock was
+        # ahead at a restart) and, monotone, keeps signing it until its clock
+        # catches up. Witnesses drop its answers while it is a minority; a
+        # second stuck keeper in another zone makes the median stuck.
+        expr: logkeeper_witness_stuck{job="logkeeper"} == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Keeper {{ $labels.instance }} signs witness times far ahead of its clock"
+          description: "The keeper's last signed witness time is more than 10 minutes ahead of its wall clock (logkeeper_witness_ahead_seconds), so it keeps signing that future time. Witnesses drop its answers while it is a minority of its cell; if keepers in two zones are stuck, before-T witness claims refuse until their clocks catch up. Fix the host clock (NTP). The keeper recovers by itself once its clock passes the stuck time."
 
   - name: logkeeper-certificates
     rules:

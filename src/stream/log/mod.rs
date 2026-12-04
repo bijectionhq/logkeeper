@@ -2168,8 +2168,10 @@ impl Log {
     /// Keeper-witnessed wall time for `scope.cell`, with no write and no
     /// segment: one round to every keeper the directory lists. An answer
     /// counts only if it verifies for `(scope.cell, nonce)` under the
-    /// keeper's identity and names the keeper and zone listed. Needs answers
-    /// from [`QUORUM`] distinct zones; `lo`/`hi` are their min/max.
+    /// keeper's identity and names the keeper and zone listed. Answers more
+    /// than `MAX_WITNESS_STEP` above their median are dropped
+    /// ([`Witnessed::inliers`]); the rest must span [`QUORUM`] distinct
+    /// zones, and `lo`/`hi` are their min/max.
     pub async fn witness(&self, scope: &Scope, nonce: [u8; 32]) -> LogResult<Witnessed> {
         let members = self.inner.keepers.lock().members.clone();
         let replies = futures::future::join_all(members.iter().map(|member| async move {
@@ -2196,7 +2198,7 @@ impl Log {
                 _ => {}
             }
         }
-        if Witnessed::zones(&answers) >= QUORUM {
+        if Witnessed::zones(&Witnessed::inliers(&answers)) >= QUORUM {
             Ok(Witnessed::of(answers))
         } else if refused {
             Err(LogError::NotInScope)

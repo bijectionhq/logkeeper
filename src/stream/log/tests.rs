@@ -87,6 +87,15 @@ impl World {
         }
     }
 
+    /// `n` keepers over `zones` zones.
+    fn with_keepers(quiet: Duration, n: u128, zones: u128) -> Self {
+        let mut world = Self::new(quiet);
+        world.keepers = MemoryKeepers::new(n, zones, u64::try_from(quiet.as_millis()).unwrap())
+            .in_cell(cell())
+            .unwrap();
+        world
+    }
+
     fn with_expiry(quiet: Duration, expiry: Duration) -> Self {
         let mut world = Self::new(quiet);
         world.keepers = MemoryKeepers::new(6, 3, u64::try_from(quiet.as_millis()).unwrap())
@@ -2662,6 +2671,123 @@ async fn a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothin
     );
     assert_eq!(foreign.witness(&scope, nonce).await, Err(LogError::NotInScope));
     assert_eq!(log.witness(&foreign_scope, nonce).await, Err(LogError::NotInScope));
+}
+
+/// A keeper stuck in the future: after a restart its first witness is
+/// bounded below only, so a clock far ahead signs a far-future time once, and
+/// monotonicity then keeps signing it after the clock is fixed. Restarts it
+/// that way.
+fn stick_in_the_future(world: &World, keeper: u128, ahead_us: i64) {
+    world.keepers.stop(KeeperId(keeper));
+    world.keepers.skew(KeeperId(keeper), ahead_us);
+    world.keepers.restart(KeeperId(keeper));
+}
+
+/// One keeper of three stuck two hours in the future is dropped from the
+/// witness (more than `MAX_WITNESS_STEP` above the median): `hi` stays
+/// honest, `lo` is unchanged, its signed answer is still carried, and the
+/// verifier's check agrees.
+#[tokio::test(start_paused = true)]
+async fn a_witness_drops_one_keeper_stuck_in_the_future() {
+    let world = World::with_keepers(Q, 3, 3);
+    let log = world.log(1);
+    let verifier = world.keepers.identities();
+    let scope = Scope {
+        cell: cell(),
+        pool: pool(),
+    };
+    let nonce = [9; 32];
+    let honest = log.witness(&scope, nonce).await.unwrap();
+    assert_eq!(honest.time.acks.len(), 3);
+
+    let two_hours = 7_200_000_000;
+    stick_in_the_future(&world, 3, two_hours);
+    let _ = log.witness(&scope, nonce).await.unwrap();
+    world.keepers.skew(KeeperId(3), 0);
+    let witnessed = log.witness(&scope, nonce).await.unwrap();
+    let at = |k: u128| {
+        witnessed
+            .answers
+            .iter()
+            .find(|a| a.keeper == KeeperId(k))
+            .map(|a| a.at_us)
+            .unwrap()
+    };
+    // Keeper 3 still signs its far-future last time, and that answer is kept
+    // as evidence, but it does not count.
+    assert!(at(3) >= at(1).max(at(2)) + two_hours - 1_000_000);
+    assert_eq!(witnessed.answers.len(), 3);
+    assert!(witnessed.time.acks.iter().all(|(k, _)| *k != KeeperId(3)));
+    assert_eq!(witnessed.time.hi, at(1).max(at(2)));
+    assert_eq!(
+        witnessed.time.lo,
+        witnessed.answers.iter().map(|a| a.at_us).min().unwrap()
+    );
+    assert!(witnessed.time.hi - witnessed.time.lo < 1_000_000);
+    assert_eq!(
+        witnessed.check(&cell(), &nonce, verifier.as_ref()),
+        Ok(witnessed.time.clone())
+    );
+    // Counting the stuck answer is refused by the check.
+    let mut stretched = witnessed.clone();
+    stretched.time.hi = at(3);
+    assert_eq!(
+        stretched.check(&cell(), &nonce, verifier.as_ref()),
+        Err(LogError::Corrupted)
+    );
+}
+
+/// The drop needs a quorum of zones after it. With one keeper of three
+/// stuck in the future and another down, the lower median of the two
+/// answers is the honest one, the stuck answer is dropped, one zone is left:
+/// refused. With two of three stuck the median itself is stuck, so the drop
+/// bounds nothing: a stuck majority is indistinguishable from an honest one
+/// and only the exporter's `logkeeper_witness_stuck` shows it.
+#[tokio::test(start_paused = true)]
+async fn a_witness_refuses_when_no_quorum_survives_the_drop() {
+    let world = World::with_keepers(Q, 3, 3);
+    let log = world.log(1);
+    let verifier = world.keepers.identities();
+    let scope = Scope {
+        cell: cell(),
+        pool: pool(),
+    };
+    let nonce = [10; 32];
+    let two_hours = 7_200_000_000;
+    let _ = log.witness(&scope, nonce).await.unwrap();
+    stick_in_the_future(&world, 3, two_hours);
+    let _ = log.witness(&scope, nonce).await.unwrap();
+    world.keepers.skew(KeeperId(3), 0);
+
+    world.keepers.stop(KeeperId(2));
+    assert_eq!(
+        log.witness(&scope, nonce).await,
+        Err(LogError::Unavailable)
+    );
+    world.keepers.restart(KeeperId(2));
+    let all = log.witness(&scope, nonce).await.unwrap();
+    let pair: Vec<_> = all
+        .answers
+        .iter()
+        .filter(|a| a.keeper != KeeperId(2))
+        .cloned()
+        .collect();
+    assert_eq!(
+        logkeeper_contract::next::log::Witnessed::of(pair).check(
+            &cell(),
+            &nonce,
+            verifier.as_ref()
+        ),
+        Err(LogError::Unavailable)
+    );
+
+    // Two of three stuck: the median is stuck, nothing is dropped.
+    stick_in_the_future(&world, 2, two_hours);
+    let _ = log.witness(&scope, nonce).await.unwrap();
+    world.keepers.skew(KeeperId(2), 0);
+    let majority = log.witness(&scope, nonce).await.unwrap();
+    assert_eq!(majority.time.acks.len(), 3);
+    assert!(majority.time.hi - majority.time.lo >= two_hours - 1_000_000);
 }
 
 /// IDEAL §0.1: head CAS waits for `K_S` creation — if writing `K_S` to the key

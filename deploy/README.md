@@ -243,6 +243,8 @@ Each keeper serves Prometheus text at `:9448/metrics` (reachable from
 | --- | --- |
 | `logkeeper_up` | 1 while the keeper answers |
 | `logkeeper_segments_live` | Live segments the keeper holds, against `timings.capacity` |
+| `logkeeper_witness_ahead_seconds` | How far the keeper's last signed witness time is ahead of its wall clock |
+| `logkeeper_witness_stuck` | 1 while that is more than `MAX_WITNESS_STEP` (10 min): the keeper keeps signing a future time (alert `LogkeeperWitnessStuckAhead`) |
 
 Scrape them as `job="logkeeper"` with a `zone` label, for example:
 

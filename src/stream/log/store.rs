@@ -12,11 +12,19 @@
 //! ([`WITNESS_MAGIC`] `‖ i64 at_us ‖ u32 crc32(at_us)`, big-endian), replaced
 //! atomically and synced before a `Witnessed` reply leaves, so a restart
 //! never signs an earlier time. A damaged file refuses to open.
+//!
+//! A keeper whose last signed time is more than `MAX_WITNESS_STEP` ahead of
+//! its own wall clock (it signed a far-future time once, and monotonicity
+//! keeps it there) is stuck: it logs an incident when it becomes stuck and
+//! when it recovers, and exports it ([`SegmentStore::witness_ahead_us`],
+//! `logkeeper_witness_ahead_seconds`, `logkeeper_witness_stuck`). Witnesses
+//! drop its answers while it is a minority (`Witnessed::inliers`).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use logkeeper_contract::next::log::{CellId, KeeperId};
@@ -138,6 +146,9 @@ pub struct SegmentStore {
     state: Mutex<State>,
     started_at: Instant,
     clock: WallClock,
+    /// Whether the last signed witness time was last seen more than
+    /// `MAX_WITNESS_STEP` ahead of the wall clock (an incident is open).
+    witness_stuck: AtomicBool,
 }
 
 impl SegmentStore {
@@ -219,12 +230,15 @@ impl SegmentStore {
             durability::sync_file(&file)?;
         }
         file.seek(SeekFrom::End(0))?;
-        Ok(Self {
+        let store = Self {
             dir: dir.to_path_buf(),
             state: Mutex::new(State { segments, file }),
             started_at: Instant::now(),
             clock,
-        })
+            witness_stuck: AtomicBool::new(false),
+        };
+        store.witness_ahead_us();
+        Ok(store)
     }
 
     /// Decides one request, persists its events to `segments.wal` and fsyncs
@@ -239,8 +253,11 @@ impl SegmentStore {
             .segments
             .step_witnessed(caller, now_ms, wall, request);
         match &reply {
-            SegReply::Witnessed(signed) if state.segments.witness_last() != witness_before => {
-                write_witness(&self.dir, signed.at_us)?;
+            SegReply::Witnessed(signed) => {
+                if state.segments.witness_last() != witness_before {
+                    write_witness(&self.dir, signed.at_us)?;
+                }
+                self.note_witness_ahead(signed.at_us, wall);
             }
             SegReply::Refused(SegRefusal::Unavailable) => eprintln!(
                 "logkeeper keeper: refusing to sign a witness: wall clock {wall} µs jumped more \
@@ -268,6 +285,47 @@ impl SegmentStore {
     /// Live segments held.
     pub fn live(&self) -> usize {
         self.state.lock().segments.live()
+    }
+
+    /// How far the last signed witness time is ahead of the wall clock now,
+    /// in µs (0 if it is not ahead or none was signed). Logs an incident when
+    /// it becomes more than `MAX_WITNESS_STEP` ahead, and when it recovers.
+    pub fn witness_ahead_us(&self) -> i64 {
+        let last = self.state.lock().segments.witness_last();
+        match last {
+            Some(last) => self.note_witness_ahead(last, (self.clock)()),
+            None => 0,
+        }
+    }
+
+    /// Whether the last signed witness time was last seen more than
+    /// `MAX_WITNESS_STEP` ahead of the wall clock.
+    pub fn witness_stuck(&self) -> bool {
+        self.witness_stuck.load(Ordering::SeqCst)
+    }
+
+    fn note_witness_ahead(&self, last: i64, wall: i64) -> i64 {
+        let ahead = last.saturating_sub(wall).max(0);
+        let step = i64::try_from(super::keeper::MAX_WITNESS_STEP.as_micros()).unwrap_or(i64::MAX);
+        let stuck = ahead > step;
+        if self.witness_stuck.swap(stuck, Ordering::SeqCst) != stuck {
+            if stuck {
+                eprintln!(
+                    "logkeeper keeper: INCIDENT: the last signed witness time {last} µs is \
+                     {ahead} µs ahead of the wall clock {wall} µs (more than {:?}); this keeper \
+                     signs that time until its clock catches up, and witnesses drop its answers \
+                     while it is a minority. Check the host clock",
+                    super::keeper::MAX_WITNESS_STEP,
+                );
+            } else {
+                eprintln!(
+                    "logkeeper keeper: resolved: the last signed witness time {last} µs is no \
+                     longer more than {:?} ahead of the wall clock {wall} µs",
+                    super::keeper::MAX_WITNESS_STEP,
+                );
+            }
+        }
+        ahead
     }
 }
 

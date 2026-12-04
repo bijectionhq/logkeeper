@@ -5,7 +5,7 @@
 
 use super::contract_rules::{
     certificate_admits, committed_verdict, drop_covers, drop_end, fence_end, masking_bound,
-    masking_of, roll_due, CommittedVerdict,
+    masking_of, roll_due, witness_inliers, CommittedVerdict,
 };
 use super::rules::*;
 use vstd::prelude::*;
@@ -376,6 +376,28 @@ fn t_witness_time_is_monotone_and_refuses_a_jump(last: i64, now: i64, next: i64,
             }
         },
         Err(_) => assert(now as int > last as int + max_step as int),
+    }
+}
+
+/// T: a witness's inliers. No kept answer is more than `max_step` above the
+/// lower median of the answers' times, every dropped one is above the
+/// median, and the least time is always kept: `hi ≤ median + max_step`, and
+/// `lo` is the same with or without the drop.
+fn t_witness_inliers_bound_hi_and_keep_lo(times: &[i64], max_step: i64)
+    requires
+        max_step >= 0,
+{
+    match witness_inliers(times, max_step) {
+        None => assert(times@.len() == 0),
+        Some(w) => {
+            let median = times[w.median];
+            assert(forall|i: int| 0 <= i < times@.len() && w.keep@[i]
+                ==> times@[i] as int <= median as int + max_step as int);
+            assert(forall|i: int| 0 <= i < times@.len() && !w.keep@[i] ==> times@[i] > median);
+            assert(forall|i: int| 0 <= i < times@.len()
+                && (forall|k: int| 0 <= k < times@.len() ==> times@[i] <= times@[k])
+                ==> w.keep@[i]);
+        },
     }
 }
 

@@ -37,7 +37,6 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
 
 use logkeeper_contract::next::log::{
     BatchSeal, CellId, Digest32, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId,
@@ -495,8 +494,9 @@ pub fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn IdentityVerifi
 
 /// How far past its last signed witness time a keeper's wall clock may be
 /// (beyond the monotonic time elapsed since that signature) before it refuses
-/// to sign a witness (`Unavailable`): ten minutes.
-pub const MAX_WITNESS_STEP: Duration = Duration::from_secs(10 * 60);
+/// to sign a witness (`Unavailable`), and how far above the median a witness
+/// answer may be and still count: ten minutes.
+pub use logkeeper_contract::next::log::MAX_WITNESS_STEP;
 
 /// The default keeper expiry: six hours.
 pub const DEFAULT_EXPIRY_MS: u64 = 6 * 60 * 60 * 1000;

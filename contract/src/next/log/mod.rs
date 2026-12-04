@@ -2081,8 +2081,15 @@ impl SignedWitness {
     }
 }
 
+/// How far above the lower median of a witness's answers one may be and
+/// still count toward its `lo`/`hi` ([`Witnessed::inliers`]), and how far a
+/// keeper's wall clock may move past its last signed witness time before it
+/// refuses to sign: ten minutes.
+pub const MAX_WITNESS_STEP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// What [`LogApi::witness`] returns: keeper-witnessed time (`lo = min`,
-/// `hi = max` over the answers) and the signed answers behind it.
+/// `hi = max` over the [`Witnessed::inliers`]) and every signed answer
+/// behind it.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Witnessed {
@@ -2091,11 +2098,36 @@ pub struct Witnessed {
 }
 
 impl Witnessed {
-    /// The time of `answers`.
+    /// The time of `answers`: `lo`/`hi` over their [`Witnessed::inliers`].
+    /// Every answer stays in `answers`, dropped ones included.
     pub fn of(answers: Vec<SignedWitness>) -> Self {
         Self {
-            time: TimeWitness::of(answers.iter().map(|a| (a.keeper, a.at_us)).collect()),
+            time: TimeWitness::of(
+                Self::inliers(&answers)
+                    .iter()
+                    .map(|a| (a.keeper, a.at_us))
+                    .collect(),
+            ),
             answers,
+        }
+    }
+
+    /// The answers that count toward `lo` and `hi`: those at most
+    /// [`MAX_WITNESS_STEP`] above the lower median of their times
+    /// ([`rules::witness_inliers`]). A keeper stuck far in the future (its
+    /// persisted last signed time ahead of every clock) is dropped while it
+    /// is a minority; the least time is always kept, so `lo` never moves.
+    pub fn inliers(answers: &[SignedWitness]) -> Vec<SignedWitness> {
+        let times: Vec<i64> = answers.iter().map(|a| a.at_us).collect();
+        let max_step = i64::try_from(MAX_WITNESS_STEP.as_micros()).unwrap_or(i64::MAX);
+        match rules::witness_inliers(&times, max_step) {
+            Some(inliers) => answers
+                .iter()
+                .zip(inliers.keep)
+                .filter(|(_, keep)| *keep)
+                .map(|(answer, _)| answer.clone())
+                .collect(),
+            None => Vec::new(),
         }
     }
 
@@ -2109,8 +2141,9 @@ impl Witnessed {
     }
 
     /// A verifier's check: every answer is a distinct keeper's verified
-    /// signature for `(cell, nonce)`, the answers span at least [`QUORUM`]
-    /// distinct zones, and `time` is theirs. Returns the time.
+    /// signature for `(cell, nonce)`, the [`Witnessed::inliers`] span at
+    /// least [`QUORUM`] distinct zones, and `time` is theirs. Returns the
+    /// time.
     pub fn check(
         &self,
         cell: &CellId,
@@ -2124,10 +2157,11 @@ impl Witnessed {
         {
             return Err(LogError::Corrupted);
         }
-        if Self::zones(&self.answers) < QUORUM {
+        let inliers = Self::inliers(&self.answers);
+        if Self::zones(&inliers) < QUORUM {
             return Err(LogError::Unavailable);
         }
-        let time = TimeWitness::of(self.answers.iter().map(|a| (a.keeper, a.at_us)).collect());
+        let time = TimeWitness::of(inliers.iter().map(|a| (a.keeper, a.at_us)).collect());
         if time != self.time {
             return Err(LogError::Corrupted);
         }
