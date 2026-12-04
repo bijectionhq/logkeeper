@@ -330,13 +330,15 @@ Every `Cold` or `End` head carries a non-optional `RootBasis`:
 ## 4. Head Register & Lifecycle (`seal`)
 
 One register object per database at `head/<pool>/<hh>/<db>` holds a
-`HeadRecord` (`"logkeeper/head/v13\0"`):
+`HeadRecord` (`"logkeeper/head/v14\0"`):
 
 - `Head::Hot { segment, writer, genesis }`
 - `Head::Cold { root, through, chain, basis, last_masking }`
-- `Head::End { end, root, chain, basis, successor, lost, last_masking }`
+- `Head::End { end, root, chain, basis, cause, last_masking }`, where
+  `cause: EndCause = Moved { to } | Lost { successor } | Terminal { last, memo }`
+  (§9.2)
 
-Transitions:
+Transitions (§9 states the rules; API-v1.md §3 the full table):
 
 - **`create(db, root)`:** Create-only `Head::Cold` at version 1 with
   `through = 0`, `chain = EMPTY_CHAIN`, `basis = RootBasis::Empty`,
@@ -346,23 +348,29 @@ Transitions:
   checking `Head::check_basis` including `Checkpoint::verify`. The basis
   checkpoint must name the same database (`cp.db.same_database(db)`), so a
   pool-move successor adopts the old pool's checkpoint.
-- **`seal(db, expected, next)`:**
-  - `Next::Hot { writer, checkpoint: Option<Checkpoint> }`: fences & recovers
-    the current hot segment (if any), prepares a new segment (fresh `K_S` +
-    fresh `segment_key`), and CAS-installs `Head::Hot`. Only installs the writer
-    locally after its own CAS wins.
-  - `Next::Cold { root, through, chain, leaves, last_masking }`: parks a hot
-    segment (`through == E(S)`, `leaves.is_empty()`, installs
-    `RootBasis::Checkpoint(Sealed)`) or folds a cold re-root (`Cold -> Cold`,
-    `RootBasis::fold`).
-  - `Next::End { root, successor, lost, evidence, durable: Option<Checkpoint> }`:
-    terminal transition. Declared loss (`lost == true`) requires `LossEvidence`
-    covering `> MEMBERS - QUORUM` distinct keepers of the hot segment; `durable`
-    is the newest checkpoint or `None` to fall back to the birth basis (`Empty`
-    or `Fork`).
-- **`reseal(db, checkpoint: Option<Checkpoint>)`:** Writer self-seal onto fresh
-  members and a fresh `K_S` (for `D_seg` / `2^30` rolls or member degradation).
-  Hygiene only — never a second reader rule.
+- **`seal(db, expected, next) -> Sealed`:** `logkeeper_law::transition` decides
+  (§9.1):
+  - `Next::Hot { checkpoint: Option<Checkpoint> }`: fences & recovers the
+    current hot segment (if any), prepares a new segment (fresh `K_S` + fresh
+    `segment_key`) at `base = E + 1` (`Exhausted` at the top of the position
+    space), and CAS-installs `Head::Hot`. Returns `Sealed::Hot { head, writer }`:
+    the sealer's only `Writer` of the new segment, installed after its own CAS
+    wins.
+  - `Next::Park { root, through, chain, last_masking }`: Hot→Cold at exactly
+    `E`, installing `RootBasis::Checkpoint(Sealed)`.
+  - `Next::Reroot { root, through, chain, leaves, last_masking }`: Cold→Cold,
+    `RootBasis::fold` (at least one leaf).
+  - `Next::End(Ending::Moved { to, checkpoint })`: a pool move; from Hot it needs
+    a checkpoint exact at `E`, from Cold none (the cold root carries over).
+  - `Next::End(Ending::Lost { evidence, durable, successor })`: declared loss,
+    only from Hot when the fence reaches no quorum; `LossEvidence` must cover
+    `> MEMBERS - QUORUM` distinct keepers of the hot segment; `durable` is the
+    newest checkpoint or `None` to fall back to the birth basis (`Empty` or
+    `Fork`).
+  - `Next::End(Ending::Terminal { expected_end, memo })`: TERM-v1 (§9.2).
+- **`Writer::reseal(checkpoint: Option<Checkpoint>)`:** Writer self-seal onto
+  fresh members and a fresh `K_S` (for `D_seg` / `2^30` rolls or member
+  degradation), consuming the writer. Hygiene only — never a second reader rule.
 
 ---
 
@@ -446,25 +454,29 @@ disk by content SHA-256 fingerprint (`identity_reload_ms`, default 1000 ms):
 | `SegmentGenesis.format` | `LOG_FORMAT = 14` | `<= 13` |
 | Payload AAD tag | `"logkeeper/payload/v2\0"` (`masking u8 ‖ nonce ‖ ct ‖ tag`) | `v1` (`nonce ‖ ct ‖ tag`) |
 | `SegmentId` hash tag | `"logkeeper/segment/v17\0"` | `<= v16` |
-| `HeadRecord` tag | `"logkeeper/head/v13\0"` | `<= v12` |
+| `HeadRecord` tag | `"logkeeper/head/v14\0"` (TERM-v1: `End.cause`) | `<= v13` |
 | `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `<= v12` |
 | `kwire` frame version | `VERSION = 2` | `!= 2` |
 | Segment wire / WAL version | `wire::VERSION = 0xF1` (exact match) | every other value (`0xF2..=0xFF` were used before) |
 | Keeper WAL magic | `b"LKSEGW15"` | `<= LKSEGW14` |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
-| Conformance history export | `log_history::VERSION = 14` | `<= 13` |
+| Conformance history export | `log_history::VERSION = 16` (next kinds `hot`, `park`, `reroot`, `moved`, `lost`, `terminal`; failures as `WriteError`) | `<= 15` |
 
 **Vocabulary (§0.3 item 3 & §12):** `log`, `writer`, `database id`, `segment`,
 `Publish`, `witness`, and custody-group names replace all banned legacy terms.
 
 ---
 
-## 9. TERM-v1 and API-v1 (planned)
+## 9. TERM-v1 and API-v1 (built, unverified)
 
-> **Status: planned.** The rules below are normative once built. Until then, §4 describes the head and
-> `seal` as built. The exact signatures, the full transition table, the error classification and the commit
-> plan are in [API-v1.md](API-v1.md).
+> **Status: built, unverified** (API-v1 commits c1 to c7, 2026-12-04; nothing was compiled or run:
+> `VERIFY-DEBT.md` lists what the final pass owes, `PROOF-TASKS.md` the proofs). The rules below are
+> normative. The exact signatures, the full transition table, the error classification and the commit plan
+> are in [API-v1.md](API-v1.md). As built, three rules follow the design partner's conditions rather than the
+> first text: an oversized memo is `MemoTooLarge { len }` (TM7); `Unreachable` is definite only when nothing
+> was sent to any member, so a seal whose fence or genesis reached no quorum is `Unknown(Keepers)` (TM2, A3);
+> and a sent append every member refused for a reason other than `Fenced` or `Expired` is `Unknown` (A3).
 
 ### 9.1 One seal table
 
@@ -489,7 +501,8 @@ disk by content SHA-256 fingerprint (`identity_reload_ms`, default 1000 ms):
 - **TM2 (Exact end).** `seal(Next::End(Ending::Terminal { expected_end, memo }))` fences a hot head at a
   quorum and recovers `E`, or reads a cold head's `through`. It installs `End { end, cause: Terminal }` only
   if that end equals `expected_end`. Otherwise it is refused `EndMismatch { actual }` and the head is unchanged.
-  A hot head with no fence quorum is refused `Unreachable`.
+  A hot head with no fence quorum fails `Unknown(Keepers)`: the fence was sent, so the outcome is not
+  definite, though the head is unchanged.
 - **TM3 (Irrevocable).** No transition leaves an `End` head. Every `seal` of an `End` head, a wake included,
   is refused `Ended { current }`, and so is `Writer::reseal`.
 - **TM4 (Final cut).** A terminal end sealed from `Hot` names its fenced final segment (`last`):
@@ -504,8 +517,10 @@ disk by content SHA-256 fingerprint (`identity_reload_ms`, default 1000 ms):
   the database calls when it drops it.
 - **TM6 (Keepers).** Keepers see only the ordinary `Fence` and `Repair`. The wire, `Event` and the WAL are
   unchanged.
-- **TM7 (Memo).** `memo` holds at most 64 bytes (`MAX_TERMINAL_MEMO`, else `TooLarge`). It is stored in the
-  head and never interpreted.
+- **TM7 (Memo).** `memo` holds at most 64 bytes (`MAX_TERMINAL_MEMO`, else `MemoTooLarge { len }`, before any
+  fence). It is stored in the head and never interpreted. It may hold identifiers, cuts and digests only,
+  never names, labels or payloads (the head outlives the data); its first byte, when present, is a memo
+  version owned by the caller.
 
 ### 9.3 Interface primitives (API-v1)
 
@@ -531,5 +546,8 @@ disk by content SHA-256 fingerprint (`identity_reload_ms`, default 1000 ms):
   - `Definite` means nothing the call was asked to change changed: no keeper holds the batch, or the head is
     unchanged and no writer was installed.
   - Every `Definite` refusal has a named test that shows this.
-  - An append is `Definite` only if it sent nothing or every member refused it. An `Unknown` append is
-    resolved by `reseal`: it landed iff the recovered `E >= last`.
+  - An append is `Definite` only if it sent nothing, or every member refused it and some refusal is `Fenced`
+    or `Expired`. A post-send `Fenced` while a member may hold the batch is `Unknown`. An `Unknown` append
+    is resolved by `reseal`: it landed iff the recovered `E >= last`.
+  - `Unreachable` is `Definite` only when nothing was sent to any member; any send, even unacknowledged, is
+    `Unknown`.

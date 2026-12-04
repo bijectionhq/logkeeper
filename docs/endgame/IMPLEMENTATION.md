@@ -9,7 +9,7 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
 
 | Crate / Directory | Package Name | Role |
 | --- | --- | --- |
-| `contract/` | `logkeeper-contract` | Consumer contract (`LogApi`, `Head`, `SegmentGenesis`, `SegmentHeader`, `Checkpoint`, `RootBasis`, `SignKind`, `SegmentKeys`, payload sealing, `MemoryLog`, conformance suite) |
+| `contract/` | `logkeeper-contract` | Consumer contract (role traits `Heads`, `Reads`, `Writer`, `Maintenance`, `Clock`; `Head`, `SegmentGenesis`, `SegmentHeader`, `Checkpoint`, `RootBasis`, `SignKind`, `SegmentKeys`, payload sealing, `MemoryLog`, conformance suite) |
 | `contract/replay/` | `contract-check` | Standalone conformance history export verifier (`log_history::VERSION = 14`) |
 | `keyhome/` | `keyhome` | Dual-bucket key home: per-segment data keys (`SegmentKeys`), pool KEKs, lineage keys, keyrings (`KEYRING_FORMAT = 3`), custody-group keys, GGM page encryption, AWS KMS multi-Region client |
 | `history/` | `logkeeper-history` | `InclusionProof` (`PROOF_TAG = logkeeper/proof/v13\0`, fork-only descent `D_FORK = 8`) and kernel identity types |
@@ -44,22 +44,31 @@ Private modules; the root (`lib.rs`) re-exports the vocabulary, so every item is
 - `basis.rs` — `Predecessor`, `DurablePoint`, 5-variant `RootBasis`, `LossEvidence`,
   `ForkBasis`, `FetchedRoot`, `RootFetch`, `NoRoots`.
 - `genesis.rs` — `SegmentGenesis`, `SegmentRef`.
-- `head.rs` — `Head`, `HeadVersion`, `Versioned`, `HeadRecord` (`HEAD_TAG`), `Next`.
-- `error.rs` — `LogError`, `LogResult`.
-- `verify.rs` — the checks that answer with a `LogError`: `Checkpoint::verify` (and
+- `head.rs` — `Head` (`End { cause: EndCause }`), `EndCause::{Moved, Lost, Terminal}`,
+  `HeadVersion`, `Versioned`, `HeadRecord` (`HEAD_TAG` v14), `Next::{Hot, Park, Reroot, End}`,
+  `Ending::{Moved, Lost, Terminal}`, `MAX_TERMINAL_MEMO`.
+- `error.rs` — `Refusal` (definite), `WriteError::{Definite, Unknown}`, `Unknown`,
+  `UnknownCause`, `ReadResult`, `WriteResult` (API-v1 §5).
+- `verify.rs` — the checks that answer with a `Refusal`: `Checkpoint::verify` (and
   `sealed`, `committed`, `committed_from`), `FenceCertificate::{check, admits}`,
-  `RootBasis::{check, fold}`, `Head::check_basis`.
-- `api.rs` — `LogApi` (incl. `witness`), `BoxFuture`, `Appended`, `TimeWitness`,
+  `RootBasis::{check, fold}`, `Head::check_basis`; the law's view (`Head::shape`,
+  `Next::shape`, `EndCause::kind`), `Ending::settled_by`, `Refusal::from_law`.
+- `api.rs` — `BoxFuture`, `Appended`, `TimeWitness`,
   `SignedWitness` (`SignKind::Witness` over `cell ‖ keeper ‖ zone ‖ at_us ‖ nonce`),
-  `Witnessed` (+ `check`), `Page`, `Query`, `Answer`, `Fresh`, `Feed`, `feed_via`,
-  `check_drop`, `admit_drop`.
+  `Witnessed` (+ `check`), `Page`, `Query`, `Answer`, `Fresh`, `Feed`, `check_drop`.
 - `keys.rs` — `SegmentKeys` trait, `Key32` (zeroized), `SegmentKey`, `SegmentKeyError`,
   `L_KEY` (30 s), `D_SEG` (24 h), `MAX_SEGMENT_RECORDS` (`2^30`), `PAYLOAD_TAG`,
   `kek_path`, `segment_key_path`, `payload_aad`, `seal_record_payload`,
   `seal_record_payload_with_nonce`, `open_record_payload`, `roll_due`.
+- `roles.rs` — the role traits `Heads`, `Reads`, `Writer` (with its `compile_fail`
+  doctest: no `clone`), `Maintenance`, `Clock`; `Sealed`, `ResealFailed`; `feed_via`,
+  `admit_drop` (API-v1 §2.2).
+- `sign.rs`'s `Signer` signs with `ed25519-dalek` (`ZeroizeOnDrop`); `verify_signature`
+  stays on `ring`.
 - The reference `MemoryLog` & `MemoryLogWorld`, `MemorySegmentKeys`, `TestIdentities`,
   and the conformance suite (`conformance::run`) and history checker
-  (`conformance::{Recorder, check}`, `VERSION = 14`) are `logkeeper-testkit`'s.
+  (`conformance::{Recorder, check}`, `VERSION = 16`) are `logkeeper-testkit`'s; `MemoryLog`
+  implements the four log roles and hands out a private `MemoryWriter`.
 
 ### `keyhome` (`keyhome/src/`)
 - `segment.rs` — `SegmentKeys`: cached per-pool KEK (`keys/<domain>/kek/<pool>`),
@@ -98,22 +107,33 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   (attestations) only a leaf of the database's `{cell, pool}` naming the node.
 - `proto/src/kwire/` (`logkeeper-proto`) — frame codec (`VERSION = 2`), continuations (`0xff`),
   segment tags (`0x20`, `0xa0`), refusal of retired rev-3 tags.
-- `log.rs` — `Log` implementing `LogApi`: parallel `K_S` creation in
-  `prepare`, AES-256-GCM sealing in `append`, `D_seg` + `max_segment_records`
-  enforcement, `read` decryption via `SegmentKeys`, `query` & `fresh` (single
-  reader rule with exponential backoff on unchanged fenced head), `seal`,
-  `reseal`, `checkpoint`, `drop_segment` (deletes `K_S` before keeper drop),
+- `log.rs` — `Log` implementing `Heads`, `Reads`, `Maintenance` and `Clock`
+  (`RootFetch` fixed at `Log::new`): `seal` through `logkeeper_law::transition`
+  (API-v1 §4.1; TERM-v1), parallel `K_S` creation in `prepare`, AES-256-GCM
+  sealing in the writer's `append` (outcome by `law::append_outcome`), `D_seg` +
+  `max_segment_records` enforcement, `read` decryption via `SegmentKeys`, `query`
+  & `fresh` (single reader rule with exponential backoff on unchanged fenced
+  head; reads at a terminal end's final cut), `drop_segment` (deletes `K_S` before keeper drop),
   `witness` (one `Witness` round to every keeper in the `KeeperSet` the hints
   fill; keeps verified answers naming the listed keeper and zone; needs
   `QUORUM` distinct zones; no write, no segment).
+- `writer.rs` — the `Writer` capability: `WriterCore` (state, lanes, beacons'
+  target), `Secrets` (signer, `K_S`, own predecessors' signers: taken, and so
+  zeroized, when the handle drops), `WriterHandle` (`Box<dyn Writer>`; not `Clone`),
+  and `WriterHost`, through which the handle reaches the `Log` (no module cycle).
+  `Log`'s `Inner::writers` holds `Weak<WriterCore>` only.
 - Witness inliers (`contract/src/api.rs`, `law/src/acceptance.rs`):
   `Witnessed::inliers` keeps the answers at most `MAX_WITNESS_STEP` above the
   lower median of their times (`logkeeper_law::witness_inliers` over
   `witness_median`, Verus-verified); `Witnessed::of` computes `lo`/`hi` over
   them and keeps every answer; `Witnessed::check` and `Log::witness` require
-  the kept answers to span `QUORUM` zones (`Unavailable`).
+  the kept answers to span `QUORUM` zones (`Unreachable`).
 - `law/src/segment.rs` — pure decision functions for keeper laws K1–K7, writer
-  rules, query combination, and the witness time (`witness_time`) (K8 deleted).
+  rules, query combination, and the witness time (`witness_time`) (K8 deleted); `append_outcome`
+  (API-v1 §5.2).
+- `law/src/head.rs` — the seal table: `transition(head, next, recovered)` over
+  `HeadShape`, `NextShape`, `Recovered`, giving a `Transition` or a `law::Refusal`
+  (API-v1 §3; Verus-shaped, proof owed: `docs/endgame/PROOF-TASKS.md`).
 - `proto/src/wire/encode.rs` and `proto/src/wire/decode.rs` (`logkeeper-proto`) — canonical
   `SegRequest`, `SegReply`, and `Event` codecs
   (`wire::VERSION = 0xEF`; request `11` = `Witness`, reply `0x88` = `Witnessed`,
@@ -209,7 +229,7 @@ the field is kept, since plaintext records share the type):
   seal: `Forged`), so a malicious in-scope repairer cannot move a lagging
   keeper's `last_masking` (K4);
 - readers refuse it on open (`open_record_payload`: `Corrupt`, surfaced as
-  `LogError::Corrupted`);
+  `Refusal::Corrupted`);
 - `InclusionProof::verify_with` refuses it (`ProofError::Masking`);
 - the segment wire, the WAL and proofs carry a record as its sealed bytes
   alone and derive the bit from the leading byte (`Record::sealed`); a

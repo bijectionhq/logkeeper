@@ -1,8 +1,12 @@
 # TERM-v1 and API-v1: implementation specification
 
 Date: 2026-12-04. Tree: `origin/main` at `d993ef68` (crate-graph wave 5: the contract, client, net and
-proto behind root facades). Status: **planned**. Nothing here is built yet; [SPEC.md](SPEC.md) §9 states
-the normative rules and [TRACE.md](TRACE.md) carries the planned rows.
+proto behind root facades). Status: **built, unverified** (c1 `9806eb7c`, c2 `9917aa9c`, c3 `41776a5b`,
+c4 `ae696685`, c5 `e60001eb`, c6 `d130fba6`, c7 `24b3f636`; nothing compiled or run, see `VERIFY-DEBT.md`;
+proofs and c9 are the Codex lane's, `PROOF-TASKS.md`). [SPEC.md](SPEC.md) §9 states the normative rules as
+built, including the design partner's conditions where they differ from this text (`MemoTooLarge { len }`;
+`Unreachable` definite only when nothing was sent, so a no-quorum fence is `Unknown(Keepers)` and a sent
+append refused by every member for another reason is `Unknown`), and [TRACE.md](TRACE.md) carries the rows.
 
 This document covers two features:
 - **TERM-v1**, the terminal seal, as agreed with the design partner;

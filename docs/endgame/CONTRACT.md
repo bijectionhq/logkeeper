@@ -25,7 +25,7 @@ The five rulings below govern the §0 API across Logkeeper and RTDB:
    `min(parent.last_masking, cap)`. Overstating `masking_base` only disables
    caches, so it is always safe.
 3. **`Option<Checkpoint>` directly.** `seal` (`Next::Hot.checkpoint`),
-   `reseal(db, Option<Checkpoint>)`, and segment handover take
+   `Writer::reseal(Option<Checkpoint>)`, and segment handover take
    `Option<Checkpoint>` directly.
 4. **Non-optional five-variant `RootBasis`.** Every root always carries a
    non-optional `RootBasis` whose variants are exactly:
@@ -35,6 +35,22 @@ The five rulings below govern the §0 API across Logkeeper and RTDB:
    never flushed—its birth basis (`DurablePoint::Empty` for a created database,
    or `DurablePoint::Fork { parent, cap }` for a fork child). Declared loss is
    never refused for being unrooted.
+
+TERM-v1 and API-v1 (2026-12-04, [API-v1.md](API-v1.md); built, unverified) add,
+with the design partner's conditions:
+
+- **Terminal seal.** `Ending::Terminal { expected_end, memo }` ends a head for
+  good at exactly `expected_end` (`EndMismatch { actual }` otherwise). The memo
+  is opaque to Logkeeper, at most 64 bytes (`MemoTooLarge { len }`), and holds
+  ids, cuts and digests only, never names, labels or payloads, because the head
+  outlives the data; its first byte is a memo version owned by RTDB.
+- **`Lost.successor`** stays: `Ending::Lost { evidence, durable, successor }`,
+  `EndCause::Lost { successor }`.
+- **Signer.** The writer key signs with `ed25519-dalek` (zeroized on drop);
+  verification stays on `ring`, and signatures are byte-identical.
+- **Outcome.** A post-send `Fenced` while a member may hold the batch is
+  `Unknown`, not `Fenced`: RTDB maps it to its keyed-retry path.
+  `Refusal::Unreachable` is definite only when nothing was sent to any member.
 
 ---
 
@@ -126,7 +142,7 @@ The five rulings below govern the §0 API across Logkeeper and RTDB:
     `rules::witness_inliers`, Verus-verified: no kept answer exceeds
     `median + MAX_WITNESS_STEP`, and the least time is always kept, so `lo`
     is unchanged). The kept answers must still span `QUORUM` zones, else
-    `Unavailable`. Every signed answer, dropped ones included, stays in
+    `Unreachable`. Every signed answer, dropped ones included, stays in
     `Witnessed::answers`; `Witnessed::check` recomputes the drop. The drop
     bounds a stuck minority only: a stuck majority is the median. A keeper
     whose persisted `last` is more than `MAX_WITNESS_STEP` ahead of its own
@@ -165,7 +181,7 @@ Daily epoch keys, `EpochCache`, `DayManifest`, `TrimFloors`, `FloorSeal`,
     `L_key` (30 s) on the monotonic lease clock.
   - Deletion tombstones `keys/<domain>/seg/<segment:032x>` in both key-home
     buckets and evicts local caches; subsequent `get` calls refuse
-    `SegmentKeyError::Punctured` (`LogError::Punctured`) once any cached `K_S`
+    `SegmentKeyError::Punctured` (`Refusal::Punctured`) once any cached `K_S`
     expires after `L_KEY`.
 - **Encryption inside `Log`:**
   - At genesis (`prepare`), `Log` generates `K_S = Key32::random()` and writes
@@ -203,17 +219,17 @@ Daily epoch keys, `EpochCache`, `DayManifest`, `TrimFloors`, `FloorSeal`,
   - The bound counts **encryptions** performed under `K_S`, including retried
     and unacknowledged appends — not just accepted positions.
   - Once `D_seg` elapses OR `max_segment_records` encryptions have occurred
-    under `K_S` (`roll_due`), `needs_reseal(segment)` becomes `true` and
-    `append` refuses `LogError::Expired` (including any batch that would push
+    under `K_S` (`roll_due`), `Writer::needs_reseal()` becomes `true` and
+    `append` refuses `Definite(Expired)` (including any batch that would push
     encryptions under `K_S` past `max_segment_records`). The writer calls
-    `reseal(db, checkpoint)` to roll onto a new segment with a fresh `K_S`.
+    `Writer::reseal(checkpoint)` to roll onto a new segment with a fresh `K_S`.
   - `Expired`: nothing of this batch was appended; retry on a new segment at
     the same position. `append` returns it only when it sent nothing (the
     `roll_due` check, or a writer already marked expired) or when every member
     definitely refused the batch. If any member accepted it, or never answered,
     without a quorum, the outcome is unknown and `append` returns
-    `Unavailable`: the writer reseals, and the recovered `E` tells whether the
-    batch landed.
+    `Unknown(Append)`: the writer reseals, and the recovered `E` tells whether
+    the batch landed (API-v1 §5.2, §5.3).
 - **Guarded drop:**
   - May be invoked by the successor writer, the parker, or the drop timer, each
     holding the covering `Checkpoint`.
@@ -262,7 +278,7 @@ pub enum CheckpointEvidence {
 
 ### Single verification rule: `Checkpoint::verify(verifier, fetch)`
 
-Returns `Result<FetchedRoot, CheckpointError>` (with `impl From<CheckpointError> for LogError`):
+Returns `Result<FetchedRoot, CheckpointError>` (with `impl From<CheckpointError> for Refusal`):
 
 1. Checks `genesis.well_formed()`, `genesis.db == self.db` (`WrongDb`; the
    full `DbRef`, pool included: the evidence is about the segment's own scope), and
@@ -318,29 +334,37 @@ pub enum RootBasis {
 
 ---
 
-## 5. Operations (`trait LogApi`)
+## 5. Operations (role traits, API-v1)
 
-| Call | Who | Contract |
-| --- | --- | --- |
-| `set_root_fetch(roots)` | node | Installs `Arc<dyn RootFetch>` for `Checkpoint::verify` (forks, re-roots, handover checkpoints, durable loss, `drop_segment`). Fail-closed (`RootUnavailable`) when unset. |
-| `head(db)` | in scope | Strongly consistent register GET. Never cached. |
-| `create(db, root)` | in scope | Create-only `Cold { root, through: 0, chain: EMPTY_CHAIN, basis: Empty, last_masking: 0 }` at `HeadVersion(1)`. |
-| `adopt(db, root, through, chain, basis, last_masking, after)` | in scope | Create-only `Cold` at `after + 1` (pool move or fork). Checks `Head::check_basis` including `Checkpoint::verify` via `RootFetch`; the basis checkpoint must name the same database (`cp.db.same_database(db)`: same cell and id, any pool), so a pool move adopts the old pool's checkpoint. |
-| `seal(db, expected, next)` | in scope / writer | `Next::Hot { writer, checkpoint: Option<Checkpoint> }`: fences Hot (if any), creates `K_S` in parallel with keeper genesis, CASes head. `Next::Cold { root, through, chain, leaves, last_masking }`: from Hot builds `RootBasis::Checkpoint(Sealed)`; from Cold builds `RootBasis::Reroot`. `Next::End { root, successor, lost, evidence, durable: Option<Checkpoint> }`: terminal; `lost: true` refuses `NotLost` if a quorum answers, otherwise records `RootBasis::Lost` with `durable` or birth basis (Ruling 5). |
-| `append(segment, at, records)` | installed writer | Seals payloads under `K_S` (random nonce), sends ciphertext to quorum, returns `Appended { end, chain, witnessed }`. Refuses `Expired` after `D_seg`; `Expired` means nothing of this batch was appended (retry on a new segment at the same position), while a minority accept is `Unavailable`. |
-| `query(segment)` | in scope | Queries all 3 members and returns as soon as a quorum answers; if ANY responder in that quorum is fenced (including 1 fenced + 1 unfenced), returns `fenced: true` at once without waiting for the third. |
-| `fresh(db)` | in scope | Single reader rule (§6). |
-| `read(segment, from, max)` | in scope | Reads committed ciphertext from keepers, verifies batch seals, fetches `K_S` (cached `<= L_key`), opens payloads, returns `Page { records, committed, sealed, chain }`. Returns `Trimmed { base }` if `from < base`, or `Punctured` if `K_S` was deleted. |
-| `predecessor(segment)`, `genesis(id, members)` | in scope | Walks older segments. |
-| `fence(segment)` | in scope | Fences a quorum, recovers and re-replicates `E`, returns `FenceCertificate`. |
-| `trim(segment, coverage: &Checkpoint)` | writer | Verifies `coverage` (`coverage.db == *segment.db()`, `Checkpoint::verify`) and reclaims the covered prefix on keepers, advancing their lowest retained position `base` up to `min(coverage.through, accepted) + 1`. A batch-end seal above the newest checkpoint stays readable until a checkpoint covers it: keepers store the writer's seal of every batch end they hold (`read` returns those in range) and drop one only on a trim through it or a drop of the segment, both of which need a covering checkpoint; keeper expiry touches only empty, never-appended segments. Such a stored seal proves the chain at its batch end but carries `commit < last` (it is signed before its batch is acknowledged), so it is not `Committed` checkpoint evidence on its own; capture `committed_seal` at cut time instead. |
-| `reseal(db, checkpoint: Option<Checkpoint>)` | writer | Writer self-seal / `D_seg` / `2^30` roll (Ruling 3). |
-| `needs_reseal(segment)` | writer | True if broken, degraded, `D_seg` elapsed, or `max_segment_records` encryptions reached. |
-| `checkpoint(segment, through, root, last_masking)` | writer | Returns `Checkpoint` for `through`. In `segment` (`through >= base`): `Committed`, the writer's `SignKind::Batch` `BatchSeal` at committed batch end `through` (`NotFound` if not a batch end, `Unavailable` if not committed). In a sealed predecessor `P` of the writer's own chain (`Predecessor::Segment` links, at most 64; `P.base <= through <= E(P)`, else `NotFound`): at `through == E(P)`, `Sealed` with the link's quorum fence certificate; below `E(P)`, `Committed` with `P`'s writer seal (`commit = E(P)`) at a batch end of `P`, only if this process wrote `P` (self-seal / roll), else `Needed { through: E(P) }`. `last_masking` outside `[masking_base, through]` of the named segment is `InvalidBasis`. Verified by the unchanged `Checkpoint::verify` (SPEC §3.3). |
-| `committed_seal(segment, through)` | writer | Returns the `BatchSeal` `checkpoint` would put in `Committed` evidence for batch end `through` of the writer's current `segment`: signed by `segment`'s writer key (`SignKind::Batch`), `last = through`, chain at `through`, `commit >= through`. `NotFound` if not a batch end, `Unavailable` until committed, `NotWriter` otherwise. No keeper call. The caller keeps it with a pending cut; after a roll or failover any writer builds the cut's checkpoint with `Checkpoint::committed_from(P's header, through, seal.chain, root, last_masking, seal)`, which `Checkpoint::verify` accepts unchanged (SPEC §3.3). |
-| `drop_segment(segment, coverage: &Checkpoint)` | successor writer / parker / drop timer | Verifies `coverage` (`through >= E(S)`), confirms fenced & non-active, deletes `K_S` first (fails closed on delete error), then asks keepers to drop bytes. |
-| `feed(db, from, max)` | in scope | Change feed (`Feed::Records` or `Feed::History { through }`). |
-| `witness(scope, nonce)` | any pool of `scope.cell` | Keeper-witnessed wall time with no write, no database and no segment: one round to every keeper the hints list. Each answer is a `SignedWitness { keeper, zone, at_us, signature }` over `cell ‖ keeper ‖ zone ‖ at_us ‖ nonce` (`SignKind::Witness`), its `at_us` monotone per keeper (a keeper whose clock jumped more than `MAX_WITNESS_STEP` ahead refuses, §2); one that does not verify, or names another keeper or zone than listed, is dropped. Answers more than `MAX_WITNESS_STEP` above the lower median of the answers' times are dropped (§2, `Witnessed::inliers`). Returns `Witnessed { time: TimeWitness { lo = min, hi = max, acks } over the kept answers, answers (all, dropped ones included) }` once the kept answers span `QUORUM` distinct zones, else `Unavailable`; `NotInScope` if the keepers refuse the caller's cell. A verifier replays the check with `Witnessed::check(cell, nonce, verifier)`: distinct keepers, every signature for its own `nonce` (a replay under another nonce or cell fails, `Corrupted`), the drop recomputed and the kept answers spanning `QUORUM` zones (`Unavailable`), `time` recomputed. |
+The interface is five object-safe traits (API-v1 §2.2; `logkeeper::Log` and `logkeeper_testkit::MemoryLog`
+implement `Heads`, `Reads`, `Maintenance` and `Clock`; `seal(Next::Hot)` returns their `Writer`). The root
+store (`Arc<dyn RootFetch>`) is a constructor argument (`Log::new(.., roots)`, `NodeConfig::connect(roots)`,
+`MemoryLog::handle(.., roots)`); `NoRoots` fails closed (`RootUnavailable`). Reads return
+`ReadResult<T> = Result<T, Refusal>`; writes return `WriteResult<T> = Result<T, WriteError>`, where
+`WriteError = Definite(Refusal) | Unknown(Unknown { cause: Append | Register | Keepers })`. `Definite` means
+nothing the call was asked to change changed; `Refusal::Unreachable` is definite only when nothing was sent to
+any member. API-v1 §5 classifies every refusal and gives the replay rule after `Unknown`.
+
+| Role | Call | Who | Contract |
+| --- | --- | --- | --- |
+| `Reads` | `head(db)` | in scope | Strongly consistent register GET. Never cached. |
+| `Heads` | `create(db, root)` | in scope | Create-only `Cold { root, through: 0, chain: EMPTY_CHAIN, basis: Empty, last_masking: 0 }` at `HeadVersion(1)`. |
+| `Heads` | `adopt(db, root, through, chain, basis, last_masking, after)` | in scope | Create-only `Cold` at `after + 1` (pool move or fork). Checks `Head::check_basis` including `Checkpoint::verify` via the log's `RootFetch`; the basis checkpoint must name the same database (`cp.db.same_database(db)`: same cell and id, any pool), so a pool move adopts the old pool's checkpoint. |
+| `Heads` | `seal(db, expected, next) -> Sealed` | in scope | `logkeeper_law::transition` decides (API-v1 §3, §4.1); refusals that need no `E` come before any fence. `Next::Hot { checkpoint }`: fences Hot (if any), creates `K_S` in parallel with keeper genesis, CASes the head and returns `Sealed::Hot { head, writer }`, the only `Writer` of the new segment (the writer is always the sealer). `Next::Park` (Hot→Cold at exactly `E`) builds `RootBasis::Checkpoint(Sealed)`; `Next::Reroot` (Cold→Cold, at least one leaf) builds `RootBasis::Reroot`. `Next::End(Ending)`: `Moved { to, checkpoint }` (from Hot with a checkpoint exact at `E`, from Cold with none), `Lost { evidence, durable, successor }` (only from Hot when the fence reaches no quorum, else `NotLost`; `durable` or the birth basis, Ruling 5), `Terminal { expected_end, memo }` (TERM-v1: exact at `E` or the cold `through`, else `EndMismatch { actual }`; memo at most 64 bytes, else `MemoTooLarge { len }`). Every seal of an `End` head is `Ended { current }`. |
+| `Writer` | `append(at, records)` | the writer | Seals payloads under `K_S` (random nonce), sends ciphertext to a quorum, returns `Appended { end, chain, witnessed }`. Definite only if nothing was sent (`Gap`, `TooLarge`, roll due: `Expired`, broken or degraded: `Fenced`/`Expired`/`Unreachable`) or every member refused it (`Fenced`, else `Expired`); otherwise `Unknown(Append)`, a post-send `Fenced` with a member that may hold the batch included: reseal, and the batch landed iff the recovered `E >= last`. |
+| `Writer` | `checkpoint(through, root, last_masking)` | the writer | Returns `Checkpoint` for `through`. In the writer's segment (`through >= base`): `Committed`, the writer's `SignKind::Batch` `BatchSeal` at committed batch end `through` (`NotFound` if not a batch end, `Uncommitted { commit }` if not committed). In a sealed predecessor `P` of the writer's own chain (`Predecessor::Segment` links, at most 64; `P.base <= through <= E(P)`, else `NotFound`): at `through == E(P)`, `Sealed` with the link's quorum fence certificate; below `E(P)`, `Committed` with `P`'s writer seal (`commit = E(P)`) at a batch end of `P`, only if this process wrote `P` (self-seal / roll), else `Needed { through: E(P) }`. `last_masking` outside `[masking_base, through]` of the named segment is `InvalidBasis`. Verified by the unchanged `Checkpoint::verify` (SPEC §3.3). |
+| `Writer` | `committed_seal(through)` | the writer | Returns the `BatchSeal` `checkpoint` would put in `Committed` evidence for batch end `through` of the writer's segment: signed by the segment's writer key (`SignKind::Batch`), `last = through`, chain at `through`, `commit >= through`. `NotFound` if not a batch end, `Uncommitted { commit }` until committed. No keeper call. The caller keeps it with a pending cut; after a roll or failover any writer builds the cut's checkpoint with `Checkpoint::committed_from(P's header, through, seal.chain, root, last_masking, seal)`, which `Checkpoint::verify` accepts unchanged (SPEC §3.3). |
+| `Writer` | `needs_reseal()` | the writer | True if broken, degraded, `D_seg` elapsed, or `max_segment_records` encryptions reached. |
+| `Writer` | `reseal(self, checkpoint: Option<Checkpoint>)` | the writer | Self-seal / `D_seg` / `2^30` roll (Ruling 3), consuming the writer and returning the new one. A failure returns `ResealFailed { error, writer }`, with the old writer only if nothing was fenced yet; an `End` head is `Ended { current }` with no writer. |
+| `Reads` | `query(segment)` | in scope | Queries all 3 members and returns as soon as a quorum answers; if ANY responder in that quorum is fenced (including 1 fenced + 1 unfenced), returns `fenced: true` at once without waiting for the third. |
+| `Reads` | `fresh(db)` | in scope | Single reader rule (§6). An `End` head is `Fresh::Settled` at `end`. |
+| `Reads` | `read(segment, from, max)` | in scope | Reads committed ciphertext from keepers, verifies batch seals, fetches `K_S` (cached `<= L_key`), opens payloads, returns `Page { records, committed, sealed, chain }`; the final segment of a terminal end answers `committed = end`, never above it. Returns `Trimmed { base }` if `from < base`, or `Punctured` if `K_S` was deleted. |
+| `Reads` | `predecessor(segment)`, `genesis(id, members)` | in scope | Walks older segments. |
+| `Reads` | `feed(db, from, max)` | in scope | Change feed (`Feed::Records` or `Feed::History { through }`); a terminal end from Hot walks down from its final segment. |
+| `Maintenance` | `fence(segment)` | in scope | Fences a quorum, recovers and re-replicates `E`, returns `FenceCertificate`; no quorum after sending is `Unknown(Keepers)` (idempotent: retry). |
+| `Maintenance` | `trim(segment, coverage: &Checkpoint)` | the segment's writer node | Verifies `coverage` (`coverage.db == *segment.db()`, `Checkpoint::verify`) and reclaims the covered prefix on keepers, advancing their lowest retained position `base` up to `min(coverage.through, accepted) + 1`. A batch-end seal above the newest checkpoint stays readable until a checkpoint covers it: keepers store the writer's seal of every batch end they hold (`read` returns those in range) and drop one only on a trim through it or a drop of the segment, both of which need a covering checkpoint; keeper expiry touches only empty, never-appended segments. Such a stored seal proves the chain at its batch end but carries `commit < last` (it is signed before its batch is acknowledged), so it is not `Committed` checkpoint evidence on its own; capture `committed_seal` at cut time instead. |
+| `Maintenance` | `drop_segment(segment, coverage: &Checkpoint)` | successor writer / parker / drop timer | Verifies `coverage` (`through >= E(S)`), confirms fenced & non-active, deletes `K_S` first (fails closed on delete error, `Unknown(Keepers)` once sent), then asks keepers to drop bytes. The only disposal: a terminal seal disposes of nothing (TERM-v1); a rootless terminal end's `NO_ROOT` checkpoint is re-wrapped with a root flushed at `E` to cover the drop. |
+| `Clock` | `witness(scope, nonce)` | any pool of `scope.cell` | Keeper-witnessed wall time with no write, no database and no segment: one round to every keeper the hints list. Each answer is a `SignedWitness { keeper, zone, at_us, signature }` over `cell ‖ keeper ‖ zone ‖ at_us ‖ nonce` (`SignKind::Witness`), its `at_us` monotone per keeper (a keeper whose clock jumped more than `MAX_WITNESS_STEP` ahead refuses, §2); one that does not verify, or names another keeper or zone than listed, is dropped. Answers more than `MAX_WITNESS_STEP` above the lower median of the answers' times are dropped (§2, `Witnessed::inliers`). Returns `Witnessed { time: TimeWitness { lo = min, hi = max, acks } over the kept answers, answers (all, dropped ones included) }` once the kept answers span `QUORUM` distinct zones, else `Unreachable`; `NotInScope` if the keepers refuse the caller's cell. A verifier replays the check with `Witnessed::check(cell, nonce, verifier)`: distinct keepers, every signature for its own `nonce` (a replay under another nonce or cell fails, `Corrupted`), the drop recomputed and the kept answers spanning `QUORUM` zones (`Unreachable`), `time` recomputed. |
 
 ---
 
@@ -393,10 +417,10 @@ pub enum RootBasis {
 | `SegmentGenesis.format` | `LOG_FORMAT = 14` | `<= 13` |
 | Sealed record / payload AAD | `masking u8 ‖ nonce ‖ ct ‖ tag`, `"logkeeper/payload/v2\0"` | `nonce ‖ ct ‖ tag`, `v1` |
 | `SegmentId` hash tag | `"logkeeper/segment/v17\0"` | `<= v16` |
-| `HeadRecord` tag | `"logkeeper/head/v13\0"` | `<= v12` |
+| `HeadRecord` tag | `"logkeeper/head/v14\0"` (TERM-v1: `End.cause`) | `<= v13` |
 | `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `<= v12` |
 | Segment wire / WAL version | `wire::VERSION = 0xEF` (exact match; adds the `Unavailable` refusal to `Witness`) | every other value (`0xF0..=0xFF` were used before) |
 | Keeper WAL magic | `b"LKSEGW17"` | `LKSEGW16` and older |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
-| Conformance history export | `log_history::VERSION = 14` | `<= 13` |
+| Conformance history export | `log_history::VERSION = 16` | `<= 15` |
