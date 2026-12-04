@@ -650,7 +650,7 @@ mutation-controls: Admit an expected end different from the recovered cut, or al
 
 ## SPLIT-successors Bounded successor metadata survives the head CAS and replay
 
-status: claimed: codex-logkeeper 2026-12-05T00:44:50+0100
+status: written 6ea373dd8c2b7c6727b0ca730f8d221ab73659dc
 files: contract/src/{head,verify}.rs; src/log/heads/seal.rs; testkit/src/reference/heads.rs
 obligation: A split with an oversized list or filter, repeated identity or parent identity cannot
   fence a segment or change the head. For a settled split, the head codec preserves the ordered
