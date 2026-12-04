@@ -1245,6 +1245,13 @@ mod tests {
         let g1 = genesis(Predecessor::Empty, 1, 1);
         let w = caller(1, "p1");
         let other = caller(2, "p1");
+        // L8: unknown genesis format is refused FormatUnsupported.
+        let mut bad_fmt = g1.clone();
+        bad_fmt.format = LOG_FORMAT + 1;
+        assert_eq!(
+            k1.step(&w, 0, SegRequest::Genesis { genesis: bad_fmt }).0,
+            SegReply::Refused(SegRefusal::FormatUnsupported)
+        );
         assert_eq!(k1.step(&w, 0, SegRequest::Genesis { genesis: g1.clone() }).0, SegReply::Created);
         assert_eq!(k2.step(&w, 0, SegRequest::Genesis { genesis: g1.clone() }).0, SegReply::Created);
 

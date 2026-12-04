@@ -265,4 +265,21 @@ mod tests {
         home.tombstone("never-written").await.unwrap();
         assert!(matches!(home.read("never-written").await, Err(Error::Punctured)));
     }
+
+    #[tokio::test]
+    async fn an_unknown_key_home_envelope_magic_is_refused() {
+        let (primary, secondary) = (Arc::new(MemoryKeyBucket::new("a")), Arc::new(MemoryKeyBucket::new("b")));
+        let home = KeyHome::open("d", primary.clone(), secondary.clone()).await.unwrap();
+        for magic in [b"RKH0", b"RKH2", b"RKX2"] {
+            let mut bad = Vec::with_capacity(HEADER + 4);
+            bad.extend_from_slice(magic);
+            bad.extend_from_slice(&1u64.to_be_bytes());
+            bad.extend_from_slice(b"data");
+            primary.put("keys/d/bad", Bytes::from(bad), None).await.unwrap();
+            assert!(
+                matches!(home.read("bad").await, Err(Error::Corrupt(_))),
+                "magic {magic:?} must be refused"
+            );
+        }
+    }
 }

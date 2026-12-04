@@ -2566,6 +2566,13 @@ mod tests {
         let mut other = g.clone();
         other.nonce = 43;
         assert_ne!(g.id(), other.id());
+        // L8: unknown/old format numbers are refused by shape checks.
+        for bad_format in [LOG_FORMAT - 1, LOG_FORMAT + 1, 0] {
+            let mut bad = g.clone();
+            bad.format = bad_format;
+            assert!(!bad.header().well_formed(), "header format {bad_format}");
+            assert!(!bad.well_formed(), "genesis format {bad_format}");
+        }
         assert!(SegmentRef::new(g).consistent());
     }
 
@@ -2670,6 +2677,105 @@ mod tests {
         wrong_db.db.db = DbId(99);
         assert_eq!(wrong_db.verify(ids(), &roots), Err(CheckpointError::WrongDb));
 
+        // Committed evidence refusals: BelowBase (Malformed), SealMismatch, Uncommitted.
+        let below_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(10), chain, Lsn(10));
+        let below = Checkpoint::committed(&seg, Lsn(10), chain, root_dig, Lsn(10), below_seal);
+        assert_eq!(below.verify_evidence(ids()), Err(CheckpointError::Malformed));
+
+        let wrong_last_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), chain, Lsn(13));
+        let wrong_last =
+            Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), wrong_last_seal);
+        assert_eq!(
+            wrong_last.verify_evidence(ids()),
+            Err(CheckpointError::SealMismatch)
+        );
+
+        let mut wrong_chain = chain;
+        wrong_chain[0] ^= 1;
+        let wrong_chain_seal =
+            BatchSeal::sign_batch(&writer, seg.id, Lsn(12), wrong_chain, Lsn(12));
+        let bad_chain =
+            Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), wrong_chain_seal);
+        assert_eq!(
+            bad_chain.verify_evidence(ids()),
+            Err(CheckpointError::SealMismatch)
+        );
+
+        let uncommitted_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), chain, Lsn(11));
+        let uncommitted =
+            Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), uncommitted_seal);
+        assert_eq!(
+            uncommitted.verify_evidence(ids()),
+            Err(CheckpointError::Uncommitted)
+        );
+
+        // RootMismatch refusals from `Checkpoint::verify`: digest, through, chain, db.
+        let mut bad_root_bytes = MapRoots(Default::default());
+        bad_root_bytes.0.insert(
+            (db(), root_dig),
+            FetchedRoot {
+                bytes: Bytes::from_static(b"wrong-root-bytes"),
+                db: db(),
+                through: Lsn(12),
+                chain,
+                basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+            },
+        );
+        assert_eq!(
+            cp.verify(ids(), &bad_root_bytes),
+            Err(CheckpointError::RootMismatch)
+        );
+
+        let mut bad_root_through = MapRoots(Default::default());
+        bad_root_through.0.insert(
+            (db(), root_dig),
+            FetchedRoot {
+                bytes: root_bytes.clone(),
+                db: db(),
+                through: Lsn(11),
+                chain,
+                basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+            },
+        );
+        assert_eq!(
+            cp.verify(ids(), &bad_root_through),
+            Err(CheckpointError::RootMismatch)
+        );
+
+        let mut bad_root_chain = MapRoots(Default::default());
+        bad_root_chain.0.insert(
+            (db(), root_dig),
+            FetchedRoot {
+                bytes: root_bytes.clone(),
+                db: db(),
+                through: Lsn(12),
+                chain: wrong_chain,
+                basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+            },
+        );
+        assert_eq!(
+            cp.verify(ids(), &bad_root_chain),
+            Err(CheckpointError::RootMismatch)
+        );
+
+        let mut bad_root_db = MapRoots(Default::default());
+        let mut other_db = db();
+        other_db.db = DbId(88);
+        bad_root_db.0.insert(
+            (db(), root_dig),
+            FetchedRoot {
+                bytes: root_bytes.clone(),
+                db: other_db,
+                through: Lsn(12),
+                chain,
+                basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+            },
+        );
+        assert_eq!(
+            cp.verify(ids(), &bad_root_db),
+            Err(CheckpointError::RootMismatch)
+        );
+
         // Sealed checkpoint verifies only when max accepted E == through exactly.
         let cert = certificate(seg.id, &[(4, 12, chain), (5, 11, [9; 32])]);
         let sealed_cp = Checkpoint::sealed(&seg, Lsn(12), chain, root_dig, Lsn(11), cert.clone());
@@ -2756,7 +2862,17 @@ mod tests {
                 nonce: 77,
                 head,
             };
-            assert_eq!(HeadRecord::decode(&record.bytes()), Some(record.clone()));
+            let encoded = record.bytes();
+            assert_eq!(HeadRecord::decode(&encoded), Some(record.clone()));
+            // L8: old HEAD_TAG and unknown LOG_FORMAT are refused.
+            let mut old_tag = b"logkeeper/head/v12\0".to_vec();
+            old_tag.extend_from_slice(&encoded[HEAD_TAG.len()..]);
+            assert_eq!(HeadRecord::decode(&old_tag), None);
+            for bad_fmt in [LOG_FORMAT - 1, LOG_FORMAT + 1] {
+                let mut bad = encoded.clone();
+                bad[HEAD_TAG.len()..HEAD_TAG.len() + 2].copy_from_slice(&bad_fmt.to_be_bytes());
+                assert_eq!(HeadRecord::decode(&bad), None, "head format {bad_fmt}");
+            }
         }
     }
 

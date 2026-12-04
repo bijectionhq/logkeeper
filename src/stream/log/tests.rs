@@ -2647,3 +2647,116 @@ async fn a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothin
     assert_eq!(foreign.witness(&scope, nonce).await, Err(LogError::NotInScope));
     assert_eq!(log.witness(&foreign_scope, nonce).await, Err(LogError::NotInScope));
 }
+
+/// IDEAL §0.1: head CAS waits for `K_S` creation — if writing `K_S` to the key
+/// home fails, no segment becomes head without its key and the unused keeper
+/// genesis is fenced.
+#[tokio::test(start_paused = true)]
+async fn failed_k_s_create_never_installs_segment_as_head() {
+    use logkeeper_contract::next::log::{
+        Key32, MemorySegmentKeys, PoolId, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
+    };
+
+    struct FailingCreateKeys(Arc<MemorySegmentKeys>);
+
+    impl SegmentKeys for FailingCreateKeys {
+        fn create<'a>(
+            &'a self,
+            _pool: &'a PoolId,
+            _segment: SegmentId,
+            _key: &'a Key32,
+        ) -> logkeeper_contract::BoxFuture<'a, Result<(), SegmentKeyError>> {
+            Box::pin(async { Err(SegmentKeyError::Unavailable("key home write failed".into())) })
+        }
+
+        fn get<'a>(
+            &'a self,
+            pool: &'a PoolId,
+            segment: SegmentId,
+        ) -> logkeeper_contract::BoxFuture<'a, Result<SegmentKey, SegmentKeyError>> {
+            self.0.get(pool, segment)
+        }
+
+        fn delete<'a>(
+            &'a self,
+            segment: SegmentId,
+        ) -> logkeeper_contract::BoxFuture<'a, Result<(), SegmentKeyError>> {
+            self.0.delete(segment)
+        }
+    }
+
+    let world = World::new(Q);
+    let keys = Arc::new(FailingCreateKeys(world.segment_keys.clone()));
+    let writer = Log::new(
+        world.keepers.port(key(1), NodeId(1), cell(), pool()),
+        world.registers.clone(),
+        keys,
+        KeeperSet::new(world.keepers.members()),
+        cell(),
+        pool(),
+        world.config.clone(),
+        world.keepers.identities(),
+    )
+    .unwrap();
+    let db = world.db(68);
+    let cold = writer
+        .create(&db, Bytes::from_static(b"empty"))
+        .await
+        .unwrap();
+
+    let err = writer
+        .seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
+        .await
+        .unwrap_err();
+    assert_eq!(err, LogError::Unavailable);
+    // Head register was never advanced to Hot without K_S.
+    let after = writer.head(&db).await.unwrap().unwrap();
+    assert_eq!(after.version, cold.version);
+    assert!(matches!(after.value, Head::Cold { .. }));
+    // Any keeper that took the parallel genesis was fenced by `prepare`.
+    let created = world.keepers.all();
+    assert!(!created.is_empty(), "parallel keeper genesis ran");
+    for (_, _, state) in created {
+        assert!(state.fenced, "unused genesis without K_S must be fenced");
+    }
+}
+
+/// IDEAL §0.3 item 1 / §2.3: a fresh read never trusts a cached `Cold` head;
+/// once another node wakes the database and appends, `fresh` observes the new
+/// `Hot` head and committed position.
+#[tokio::test(start_paused = true)]
+async fn fresh_never_trusts_a_cached_cold_head() {
+    let world = World::new(Q);
+    let db = world.db(69);
+    let writer = world.log(1);
+    let reader = world.log(2);
+
+    let cold = writer
+        .create(&db, Bytes::from_static(b"empty"))
+        .await
+        .unwrap();
+    match reader.fresh(&db).await.unwrap() {
+        Fresh::Settled(head) => assert_eq!(head.version, cold.version),
+        other => panic!("expected Settled(Cold), got {other:?}"),
+    }
+
+    // Another node wakes the database and appends LSN 1.
+    let hot_head = writer
+        .seal(&db, cold.version, Next::Hot { writer: key(1), checkpoint: None })
+        .await
+        .unwrap();
+    let seg = hot(&hot_head);
+    writer.append(&seg, Lsn(1), vec![rec(b"woke")]).await.unwrap();
+
+    // Reader's next fresh read re-reads the head register and sees Hot @ Lsn(1).
+    match reader.fresh(&db).await.unwrap() {
+        Fresh::Hot { head, segment, query } => {
+            assert_eq!(head.version, hot_head.version);
+            assert_eq!(segment, seg);
+            assert!(!query.fenced);
+            assert!(query.committed());
+            assert_eq!(query.target, Lsn(1));
+        }
+        other => panic!("expected Fresh::Hot after wake, got {other:?}"),
+    }
+}
