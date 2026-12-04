@@ -27,86 +27,12 @@ use logkeeper_contract::{
 
 use logkeeper_law as law;
 
-use crate::{MemorySegmentKeys, TestIdentities, TestIdentity};
+use crate::{MemorySegmentKeys, TestIdentities};
 
-struct Segment {
-    genesis: SegmentGenesis,
-    /// The segment writer key: its public half is `genesis.segment_key`.
-    signer: logkeeper_contract::Signer,
-    /// Ciphertext records sealed under `K_S`.
-    records: Vec<Record>,
-    /// The last position of every appended batch.
-    batch_ends: Vec<Lsn>,
-    fenced: bool,
-    /// Lowest retained position (initialized to `genesis.base`; advances on `trim`).
-    base: Lsn,
-    last_heard: Instant,
-    created_at: Instant,
-    /// Total AES-256-GCM record encryptions performed under `K_S`.
-    encryptions: u64,
-    /// Dropped by `drop_segment`: a tombstone (fenced, records gone).
-    dropped: bool,
-}
+mod world;
 
-impl Segment {
-    fn end(&self) -> Lsn {
-        Lsn(self.genesis.base.0 - 1 + self.records.len() as u64)
-    }
-
-    fn chain(&self, id: SegmentId) -> Digest32 {
-        logkeeper_contract::chain_fold(logkeeper_contract::chain_base(id), &self.records)
-    }
-
-    fn chain_at(&self, id: SegmentId, through: Lsn) -> Digest32 {
-        if through < self.genesis.base {
-            return logkeeper_contract::chain_base(id);
-        }
-        let count = (through.0 + 1 - self.genesis.base.0) as usize;
-        logkeeper_contract::chain_fold(logkeeper_contract::chain_base(id), &self.records[..count.min(self.records.len())])
-    }
-
-    fn last_masking(&self, through: Lsn) -> Lsn {
-        self.records
-            .iter()
-            .enumerate()
-            .rev()
-            .map(|(i, r)| (Lsn(self.genesis.base.0 + i as u64), r))
-            .find(|(at, r)| r.masking && *at <= through)
-            .map_or(self.genesis.masking_base, |(at, _)| at)
-    }
-}
-
-/// The shared state behind every handle.
-pub struct MemoryLogWorld {
-    heads: HashMap<DbRef, (Head, u64)>,
-    segments: HashMap<SegmentId, Segment>,
-    ends: HashMap<SegmentId, Lsn>,
-    quiet: Duration,
-    segment_lifetime: Duration,
-    max_segment_records: u64,
-    nonce: u128,
-    identities: Arc<TestIdentities>,
-    signers: HashMap<KeeperId, TestIdentity>,
-    segment_keys: Arc<MemorySegmentKeys>,
-}
-
-impl MemoryLogWorld {
-    pub fn identities(&self) -> Arc<TestIdentities> {
-        self.identities.clone()
-    }
-
-    pub fn segment_keys(&self) -> Arc<MemorySegmentKeys> {
-        self.segment_keys.clone()
-    }
-
-    pub fn set_segment_lifetime(&mut self, lifetime: Duration) {
-        self.segment_lifetime = lifetime;
-    }
-
-    pub fn set_max_segment_records(&mut self, max_records: u64) {
-        self.max_segment_records = max_records;
-    }
-}
+pub use world::MemoryLogWorld;
+use world::Segment;
 
 /// A reference handle: one node key in one scope.
 #[derive(Clone)]

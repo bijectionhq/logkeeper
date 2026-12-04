@@ -1,0 +1,88 @@
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use logkeeper_contract::{DbRef, Digest32, Head, KeeperId, Lsn, Record, SegmentGenesis, SegmentId};
+
+use crate::{MemorySegmentKeys, TestIdentities, TestIdentity};
+
+pub(super) struct Segment {
+    pub(super) genesis: SegmentGenesis,
+    /// The segment writer key: its public half is `genesis.segment_key`.
+    pub(super) signer: logkeeper_contract::Signer,
+    /// Ciphertext records sealed under `K_S`.
+    pub(super) records: Vec<Record>,
+    /// The last position of every appended batch.
+    pub(super) batch_ends: Vec<Lsn>,
+    pub(super) fenced: bool,
+    /// Lowest retained position (initialized to `genesis.base`; advances on `trim`).
+    pub(super) base: Lsn,
+    pub(super) last_heard: Instant,
+    pub(super) created_at: Instant,
+    /// Total AES-256-GCM record encryptions performed under `K_S`.
+    pub(super) encryptions: u64,
+    /// Dropped by `drop_segment`: a tombstone (fenced, records gone).
+    pub(super) dropped: bool,
+}
+
+impl Segment {
+    pub(super) fn end(&self) -> Lsn {
+        Lsn(self.genesis.base.0 - 1 + self.records.len() as u64)
+    }
+
+    pub(super) fn chain(&self, id: SegmentId) -> Digest32 {
+        logkeeper_contract::chain_fold(logkeeper_contract::chain_base(id), &self.records)
+    }
+
+    pub(super) fn chain_at(&self, id: SegmentId, through: Lsn) -> Digest32 {
+        if through < self.genesis.base {
+            return logkeeper_contract::chain_base(id);
+        }
+        let count = (through.0 + 1 - self.genesis.base.0) as usize;
+        logkeeper_contract::chain_fold(logkeeper_contract::chain_base(id), &self.records[..count.min(self.records.len())])
+    }
+
+    pub(super) fn last_masking(&self, through: Lsn) -> Lsn {
+        self.records
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, r)| (Lsn(self.genesis.base.0 + i as u64), r))
+            .find(|(at, r)| r.masking && *at <= through)
+            .map_or(self.genesis.masking_base, |(at, _)| at)
+    }
+}
+
+/// The shared state behind every handle.
+pub struct MemoryLogWorld {
+    pub(super) heads: HashMap<DbRef, (Head, u64)>,
+    pub(super) segments: HashMap<SegmentId, Segment>,
+    pub(super) ends: HashMap<SegmentId, Lsn>,
+    pub(super) quiet: Duration,
+    pub(super) segment_lifetime: Duration,
+    pub(super) max_segment_records: u64,
+    pub(super) nonce: u128,
+    pub(super) identities: Arc<TestIdentities>,
+    pub(super) signers: HashMap<KeeperId, TestIdentity>,
+    pub(super) segment_keys: Arc<MemorySegmentKeys>,
+}
+
+impl MemoryLogWorld {
+    pub fn identities(&self) -> Arc<TestIdentities> {
+        self.identities.clone()
+    }
+
+    pub fn segment_keys(&self) -> Arc<MemorySegmentKeys> {
+        self.segment_keys.clone()
+    }
+
+    pub fn set_segment_lifetime(&mut self, lifetime: Duration) {
+        self.segment_lifetime = lifetime;
+    }
+
+    pub fn set_max_segment_records(&mut self, max_records: u64) {
+        self.max_segment_records = max_records;
+    }
+}
