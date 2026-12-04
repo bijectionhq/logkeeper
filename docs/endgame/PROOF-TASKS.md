@@ -580,7 +580,7 @@ comparison as a negative control.
 
 ## S8-group-commit Group sync covers acknowledgements and read publication
 
-status: todo
+status: blocked
 
 Files: `keeper/src/store/{commit,wal,witness}.rs`, SCALE-v1 "Keeper WAL and group commit".
 
@@ -591,6 +591,12 @@ A failed write or sync publishes none of the batch and stops later decisions. A 
 linearizes at a published prefix and takes no lock used during WAL or witness I/O. Show that
 a witness reply announces only a durably written time or the same already durable time.
 Move read publication before data sync as a negative control.
+
+question: `flush` returns a WAL write or sync error with the queue mutex released. `run` then
+  waits for an in-flight checkpoint before the worker records `queue.failed`. During that
+  interval `decide` can pass `queue.result()` and stage a later mutation, or return an
+  eventless reply for an unrelated slot. Should decisions stop at the queue failure latch,
+  or must source close this interval to satisfy the stated failure boundary?
 
 ## S2-advance-continuity Verified feed evidence links to a database cut
 status: todo
