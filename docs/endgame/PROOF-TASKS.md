@@ -281,7 +281,7 @@ question: Changing `63` to `62` inside `split_side` breaks that function's own c
   postcondition while keeping shifts in range.
 
 ## SCALE-S6-descent A bucket walk terminates within MAX_BUCKET_READS and finds the target's leaf
-status: todo
+status: claimed: codex-logkeeper 2026-12-04T16:14:55+0100
 files: law/src/scale.rs (`bucket_walk`, `BucketSeen`, `BucketWalk`, `MAX_BUCKET_READS`, `member_lookup`,
   `MEMBER_LOOKUP_READS`, spec fn `walk_measure`); proto/src/hint.rs (`bucket_step`); src/hints.rs (`walk`,
   `read_leaf`, `resolve_member`); server/src/hints.rs (`find_leaf`); verification/verus/log_rules/{proof.rs,

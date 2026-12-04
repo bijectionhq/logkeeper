@@ -14,8 +14,52 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 130,
+  "min_verified_functions": 138,
   "controls": {
+    "walk-reascends": {
+      "mutate": [
+        {
+          "file": "law/src/scale.rs",
+          "find": "            if descending || depth == 0 {",
+          "replace": "            if depth == 0 {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/scale.rs",
+          "function": "bucket_walk",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "law/src/scale.rs",
+          "function": "bucket_walk",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 137
+    },
+    "walk-past-width": {
+      "mutate": [
+        {
+          "file": "law/src/scale.rs",
+          "find": "            if depth < HINT_HASH_BITS {",
+          "replace": "            if depth <= HINT_HASH_BITS {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/scale.rs",
+          "function": "bucket_walk",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "law/src/scale.rs",
+          "function": "bucket_walk",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 137
+    },
     "split-wrong-bit": {
       "mutate": [
         {

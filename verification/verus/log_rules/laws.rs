@@ -10,7 +10,11 @@ use super::acceptance::{
 use super::head::{
     transition, EndKind, EndingShape, HeadShape, NextShape, Recovered, Refusal, Transition,
 };
-use super::scale::{drift_bound, prefix_of, rendezvous_best, side_of, split_prefix_bits, witness_reuse};
+use super::scale::{
+    bucket_walk, bucket_walk_action, drift_bound, member_lookup, prefix_of, rendezvous_best,
+    side_of, split_prefix_bits, walk_measure, witness_reuse, BucketSeen, BucketWalk,
+    MAX_BUCKET_READS, MEMBER_LOOKUP_READS,
+};
 use super::segment::*;
 use vstd::prelude::*;
 
@@ -1280,6 +1284,208 @@ proof fn split_partitions(members: Set<u64>, depth: u32, parent: u64)
         assert(members.contains(h) && side_of(h, depth));
         assert(prefix_of(h, depth) == parent);
     };
+}
+
+// ---- SCALE-v1.1 bounded bucket descent ------------------------------------
+
+/// Arbitrary replies, including a split observed while initially ascending
+/// and a missing bucket after going down. Reserve one read for termination.
+fn walk_terminates(start: u32, replies: &[BucketSeen]) -> (reads: u32)
+    requires
+        start <= 64,
+        replies@.len() >= MAX_BUCKET_READS,
+    ensures
+        1 <= reads <= MAX_BUCKET_READS,
+{
+    let mut depth = start;
+    let mut descending = false;
+    let mut reads = 0u32;
+    while reads < MAX_BUCKET_READS
+        invariant
+            depth <= 64,
+            replies@.len() >= MAX_BUCKET_READS,
+            0 <= walk_measure(depth, descending),
+            reads as int + walk_measure(depth, descending) < MAX_BUCKET_READS as int,
+        decreases walk_measure(depth, descending),
+    {
+        let seen = replies[reads as usize];
+        reads += 1;
+        match bucket_walk(depth, descending, seen) {
+            BucketWalk::Read { depth: next, descending: down } => {
+                depth = next;
+                descending = down;
+            },
+            BucketWalk::Found | BucketWalk::Empty => return reads,
+        }
+    }
+    assert(false);
+    reads
+}
+
+/// The direct lookup spends one GET; only a miss starts the bucket walk.
+fn member_lookup_bounded(cached: u32, direct_found: bool, replies: &[BucketSeen]) -> (gets: u32)
+    requires
+        !direct_found ==> replies@.len() >= MAX_BUCKET_READS,
+    ensures
+        1 <= gets <= MEMBER_LOOKUP_READS,
+        direct_found ==> gets == 1,
+{
+    let (depth, follow_walk) = member_lookup(cached, direct_found);
+    if follow_walk {
+        1 + walk_terminates(depth, replies)
+    } else {
+        1
+    }
+}
+
+/// A trie maps (depth, prefix) to its summary kind (true for a split).
+/// Each non-root bucket has a split parent; a published split has both
+/// children. The empty map is a zone before its root is written.
+open spec fn complete_bucket_trie(trie: Map<(u32, u64), bool>) -> bool {
+    forall|bucket: (u32, u64)| #[trigger] trie.dom().contains(bucket) ==> {
+        let (depth, prefix) = bucket;
+        &&& depth <= 64
+        &&& if depth == 0 {
+            prefix == 0
+        } else {
+            let parent = ((depth - 1) as u32, prefix >> 1u64);
+            trie.dom().contains(parent) && trie[parent]
+        }
+        &&& trie[bucket] ==> depth < 64
+            && trie.dom().contains(((depth + 1) as u32, prefix << 1u64))
+            && trie.dom().contains(((depth + 1) as u32, (prefix << 1u64) | 1u64))
+    }
+}
+
+open spec fn target_bucket_seen(trie: Map<(u32, u64), bool>, target: u64, depth: u32) -> BucketSeen {
+    let bucket = (depth, prefix_of(target, depth));
+    if !trie.dom().contains(bucket) {
+        BucketSeen::Missing
+    } else if trie[bucket] {
+        BucketSeen::Split
+    } else {
+        BucketSeen::Leaf
+    }
+}
+
+proof fn target_ancestor_is_split(trie: Map<(u32, u64), bool>, target: u64, depth: u32, ancestor: u32)
+    requires
+        complete_bucket_trie(trie),
+        ancestor < depth <= 64,
+        target_bucket_seen(trie, target, depth) != BucketSeen::Missing,
+    ensures
+        target_bucket_seen(trie, target, ancestor) == BucketSeen::Split,
+    decreases depth - ancestor,
+{
+    let parent_depth = (depth - 1) as u32;
+    let bucket = (depth, prefix_of(target, depth));
+    assert(trie.dom().contains(bucket));
+    split_prefix_bits(target, parent_depth);
+    let parent = (parent_depth, prefix_of(target, parent_depth));
+    assert(parent == (parent_depth, prefix_of(target, depth) >> 1u64));
+    assert(trie.dom().contains(parent) && trie[parent]);
+    assert(target_bucket_seen(trie, target, parent_depth) == BucketSeen::Split);
+    if ancestor < parent_depth {
+        target_ancestor_is_split(trie, target, parent_depth, ancestor);
+    }
+}
+
+enum TrieWalkResult {
+    Found { depth: u32, prefix: u64 },
+    Empty { depth: u32 },
+    Exhausted,
+}
+
+spec fn walk_trie(
+    trie: Map<(u32, u64), bool>,
+    target: u64,
+    depth: u32,
+    descending: bool,
+    budget: nat,
+) -> TrieWalkResult
+    decreases budget,
+{
+    if budget == 0 {
+        TrieWalkResult::Exhausted
+    } else {
+        match bucket_walk_action(depth, descending, target_bucket_seen(trie, target, depth)) {
+            BucketWalk::Found => TrieWalkResult::Found { depth, prefix: prefix_of(target, depth) },
+            BucketWalk::Empty => TrieWalkResult::Empty { depth },
+            BucketWalk::Read { depth: next, descending: down } =>
+                walk_trie(trie, target, next, down, (budget - 1) as nat),
+        }
+    }
+}
+
+proof fn walk_finds_leaf_from(
+    trie: Map<(u32, u64), bool>,
+    target: u64,
+    depth: u32,
+    descending: bool,
+    leaf: u32,
+    budget: nat,
+)
+    requires
+        complete_bucket_trie(trie),
+        depth <= 64 && leaf <= 64,
+        descending ==> depth <= leaf,
+        walk_measure(depth, descending) < budget,
+        target_bucket_seen(trie, target, leaf) == BucketSeen::Leaf,
+    ensures
+        walk_trie(trie, target, depth, descending, budget)
+            == TrieWalkResult::Found { depth: leaf, prefix: prefix_of(target, leaf) },
+    decreases budget,
+{
+    assert(budget > 0);
+    reveal_with_fuel(walk_trie, 2);
+    if depth < leaf {
+        target_ancestor_is_split(trie, target, leaf, depth);
+        let child = (depth + 1) as u32;
+        assert(walk_measure(child, true) < walk_measure(depth, descending));
+        walk_finds_leaf_from(trie, target, child, true, leaf, (budget - 1) as nat);
+    } else if leaf < depth {
+        assert(!descending);
+        if target_bucket_seen(trie, target, depth) != BucketSeen::Missing {
+            target_ancestor_is_split(trie, target, depth, leaf);
+            assert(false);
+        }
+        let parent = (depth - 1) as u32;
+        assert(walk_measure(parent, false) < walk_measure(depth, descending));
+        walk_finds_leaf_from(trie, target, parent, false, leaf, (budget - 1) as nat);
+    }
+}
+
+proof fn walk_finds_leaf(trie: Map<(u32, u64), bool>, target: u64, cached: u32, leaf: u32)
+    requires
+        complete_bucket_trie(trie),
+        cached <= 64 && leaf <= 64,
+        target_bucket_seen(trie, target, leaf) == BucketSeen::Leaf,
+    ensures
+        walk_trie(trie, target, cached, false, MAX_BUCKET_READS as nat)
+            == TrieWalkResult::Found { depth: leaf, prefix: prefix_of(target, leaf) },
+{
+    walk_finds_leaf_from(trie, target, cached, false, leaf, MAX_BUCKET_READS as nat);
+}
+
+proof fn walk_without_root(trie: Map<(u32, u64), bool>, target: u64, depth: u32, budget: nat)
+    requires
+        complete_bucket_trie(trie),
+        depth <= 64,
+        !trie.dom().contains((0u32, 0u64)),
+        walk_measure(depth, false) < budget,
+    ensures
+        walk_trie(trie, target, depth, false, budget) == TrieWalkResult::Empty { depth: 0 },
+    decreases budget,
+{
+    assert(budget > 0 && target_bucket_seen(trie, target, 0) == BucketSeen::Missing);
+    reveal_with_fuel(walk_trie, 2);
+    if depth > 0 {
+        if target_bucket_seen(trie, target, depth) != BucketSeen::Missing {
+            target_ancestor_is_split(trie, target, depth, 0);
+            assert(false);
+        }
+        walk_without_root(trie, target, (depth - 1) as u32, (budget - 1) as nat);
+    }
 }
 
 } // verus!

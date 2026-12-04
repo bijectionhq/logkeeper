@@ -316,6 +316,23 @@ pub open spec fn walk_measure(depth: u32, descending: bool) -> int {
     if descending { 64 - depth as int } else { 65 + depth as int }
 }
 
+/// One lookup in a bucket walk, shared with the proof of the whole path.
+pub open spec fn bucket_walk_action(depth: u32, descending: bool, seen: BucketSeen) -> BucketWalk {
+    match seen {
+        BucketSeen::Leaf => BucketWalk::Found,
+        BucketSeen::Split => if depth < 64 {
+            BucketWalk::Read { depth: (depth + 1) as u32, descending: true }
+        } else {
+            BucketWalk::Empty
+        },
+        BucketSeen::Missing => if descending || depth == 0 {
+            BucketWalk::Empty
+        } else {
+            BucketWalk::Read { depth: (depth - 1) as u32, descending: false }
+        },
+    }
+}
+
 } // verus!
 
 /// S6: the bucket of depth `depth` that `hash` falls in, named by its
@@ -434,19 +451,7 @@ pub enum BucketWalk {
     requires
         depth <= 64,
     ensures
-        match seen {
-            BucketSeen::Leaf => out == BucketWalk::Found,
-            BucketSeen::Split => if depth < 64 {
-                out == BucketWalk::Read { depth: (depth + 1) as u32, descending: true }
-            } else {
-                out == BucketWalk::Empty
-            },
-            BucketSeen::Missing => if descending || depth == 0 {
-                out == BucketWalk::Empty
-            } else {
-                out == BucketWalk::Read { depth: (depth - 1) as u32, descending: false }
-            },
-        },
+        out == bucket_walk_action(depth, descending, seen),
         match out {
             BucketWalk::Read { depth: next, descending: down } => {
                 &&& next <= 64
