@@ -1,0 +1,97 @@
+use logkeeper_contract::{Lsn, Record, SegmentGenesis, SegmentId};
+use logkeeper_proto::{Event, SegRefusal, SegReply, SegState};
+
+use super::{Segments, Slot, live::Live, refused, tombstone};
+
+impl Segments {
+    pub fn state(&self, segment: SegmentId) -> Option<SegState> {
+        match self.slots.get(&segment)? {
+            Slot::Live(live) => Some(live.state()),
+            Slot::Tombstone {
+                accepted,
+                commit,
+                last_masking,
+                ..
+            } => Some(tombstone(*accepted, *commit, *last_masking)),
+        }
+    }
+
+    pub fn list(&self) -> Vec<(SegmentId, SegState)> {
+        self.slots
+            .keys()
+            .filter_map(|id| Some((*id, self.state(*id)?)))
+            .collect()
+    }
+
+    pub fn genesis_of(&self, segment: SegmentId) -> Option<&SegmentGenesis> {
+        match self.slots.get(&segment)? {
+            Slot::Live(live) => Some(&live.genesis),
+            Slot::Tombstone { .. } => None,
+        }
+    }
+
+    pub(super) fn query(live: &Live, writer: bool, scoped: bool) -> (SegReply, Vec<Event>) {
+        if !writer && !scoped {
+            return refused(SegRefusal::NotInScope);
+        }
+        (SegReply::State(live.state()), Vec::new())
+    }
+
+    pub(super) fn read(
+        live: &Live,
+        writer: bool,
+        scoped: bool,
+        from: Lsn,
+        max: u32,
+    ) -> (SegReply, Vec<Event>) {
+        if !writer && !scoped {
+            return refused(SegRefusal::NotInScope);
+        }
+        if from < live.base {
+            return refused(SegRefusal::Trimmed { base: live.base });
+        }
+        let start = from.max(live.base);
+        let mut records: Vec<(Lsn, Record)> = Vec::new();
+        for at in
+            (start.0..=live.accepted.0).take(max.min(logkeeper_proto::MAX_RECORDS) as usize)
+        {
+            if let Some(record) = live.held(Lsn(at)) {
+                records.push((Lsn(at), record.clone()));
+            } else {
+                break;
+            }
+        }
+        let chain = live
+            .chain_at(Lsn(start.0 - 1))
+            .unwrap_or_default();
+        let end = records
+            .last()
+            .map_or(Lsn(live.base.0.saturating_sub(1)), |(at, _)| *at);
+        let seals = if start <= end {
+            live.seals.range(start..=end).map(|(_, s)| *s).collect()
+        } else {
+            Vec::new()
+        };
+        (
+            SegReply::Records {
+                state: live.state(),
+                chain,
+                records,
+                seals,
+            },
+            Vec::new(),
+        )
+    }
+
+    pub(super) fn describe(live: &Live, writer: bool, scoped: bool) -> (SegReply, Vec<Event>) {
+        if !writer && !scoped {
+            return refused(SegRefusal::NotInScope);
+        }
+        (
+            SegReply::Described {
+                genesis: live.genesis.clone(),
+            },
+            Vec::new(),
+        )
+    }
+}
