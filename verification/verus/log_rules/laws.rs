@@ -1669,7 +1669,122 @@ proof fn walk_without_root(trie: Map<(u32, u64), bool>, target: u64, depth: u32,
     }
 }
 
-// ---- HEADS-v1 seal links and batch coverage -------------------------------
+// ---- HEADS-v1 keeper admission and batch coverage -------------------------
+
+fn contiguous_holds_previous(base: u64, accepted: u64, at: u64, len: u64)
+    requires
+        base as int <= accepted as int + 1,
+{
+    match held_prefix(accepted, at, len) {
+        Some(_) if base <= at && 1 <= at => {
+            let holds = previous_held(base, accepted, at, len);
+            assert(at as int <= accepted as int + 1);
+            assert(holds);
+        },
+        Some(_) => {},
+        None => assert(at as int > accepted as int + 1),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum KeeperSealPath {
+    Append,
+    DuplicateAppend,
+    Beacon,
+    Repair,
+}
+
+#[derive(Clone, Copy)]
+struct CheckedSealValues {
+    previous: u64,
+    held_previous: Option<u64>,
+    tip: u64,
+    held_tip: Option<u64>,
+    /// The held same-end seal, if any, compared by `BatchSeal::equivocates`.
+    held_seal_conflicts: Option<bool>,
+}
+
+enum ComparedSealValue {
+    Previous,
+    SameEndSeal,
+    Tip,
+}
+
+open spec fn held_digest_differs(held: Option<u64>, signed: u64) -> bool {
+    (held is Some) && held != Some(signed)
+}
+
+open spec fn compares_same_end_seal(path: KeeperSealPath, values: CheckedSealValues) -> bool {
+    path == KeeperSealPath::Beacon || (path == KeeperSealPath::DuplicateAppend
+        && values.held_previous == Some(values.previous)
+        && values.held_tip == Some(values.tip))
+}
+
+/// Models the comparison branches reached after the caller's validation and
+/// position checks. Repair calls the previous-value gate for each covering
+/// seal, using its local candidate chain for positions past accepted.
+/// The returned state is the keeper's record, seal and commit state as
+/// modeled by `law_tests.rs`. Append and Beacon can update `last_heard`
+/// before these checks. That timer is outside the returned projection.
+fn held_equivocation_refusal<State>(
+    reached_checks: bool,
+    path: KeeperSealPath,
+    values: CheckedSealValues,
+    before: State,
+) -> (out: Option<(ComparedSealValue, State, usize)>)
+    ensures
+        (out is Some) <==> (reached_checks
+            && (held_digest_differs(values.held_previous, values.previous)
+                || (compares_same_end_seal(path, values) && values.held_seal_conflicts == Some(true))
+                || (path == KeeperSealPath::Beacon && held_digest_differs(values.held_tip, values.tip)))),
+        match out {
+            Some((compared, after, events)) => after == before && events == 0 && match compared {
+                ComparedSealValue::Previous => held_digest_differs(values.held_previous, values.previous),
+                ComparedSealValue::SameEndSeal => compares_same_end_seal(path, values)
+                    && values.held_seal_conflicts == Some(true),
+                ComparedSealValue::Tip => path == KeeperSealPath::Beacon
+                    && held_digest_differs(values.held_tip, values.tip),
+            },
+            None => true,
+        },
+{
+    if !reached_checks {
+        return None;
+    }
+    let (held_previous, previous_matches) = match values.held_previous {
+        Some(held) => (true, held == values.previous),
+        None => (false, false),
+    };
+    let previous = previous_admission(held_previous, previous_matches);
+    if let PreviousAdmission::Equivocation = previous {
+        return Some((ComparedSealValue::Previous, before, 0));
+    }
+    let tip_matches = match values.held_tip {
+        Some(held) => held == values.tip,
+        None => false,
+    };
+    let same_end_seal = match path {
+        KeeperSealPath::Beacon => true,
+        KeeperSealPath::DuplicateAppend => match previous {
+            PreviousAdmission::Admit => tip_matches,
+            _ => false,
+        },
+        _ => false,
+    };
+    if same_end_seal {
+        if let Some(true) = values.held_seal_conflicts {
+            return Some((ComparedSealValue::SameEndSeal, before, 0));
+        }
+    }
+    if let KeeperSealPath::Beacon = path {
+        if let Some(held) = values.held_tip {
+            if held != values.tip {
+                return Some((ComparedSealValue::Tip, before, 0));
+            }
+        }
+    }
+    None
+}
 
 open spec fn adjacent_spans(a: SealSpan, b: SealSpan) -> bool {
     a.last == b.previous_last && a.last < b.last

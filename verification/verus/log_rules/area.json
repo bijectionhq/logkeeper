@@ -14,8 +14,47 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 150,
+  "min_verified_functions": 155,
   "controls": {
+    "admit-mismatch": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "    } else if matches {\n        PreviousAdmission::Admit",
+          "replace": "    } else if true {\n        PreviousAdmission::Admit"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "previous_admission",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "law/src/segment.rs",
+          "function": "previous_admission",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 154
+    },
+    "held-past-accepted": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "(at <= accepted || at - accepted == 1)",
+          "replace": "(at <= accepted || at - accepted <= 2)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "previous_held",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 154
+    },
     "draining-not-refused": {
       "mutate": [
         {
