@@ -472,7 +472,7 @@ deferred: The proof brief reserves all prover runs for the end. The binding chec
   count and diagnostics before the TRACE rows can be marked verified.
 
 ## HEADS-H8-reseal-keeps-previous A re-signature of a batch end keeps that end's `previous_last` and `previous`
-status: todo
+status: question
 files: law/src/segment.rs (`ResealAdmission`, `reseal_admission`, `seals_equivocate`); contract/src/segment.rs
   (`BatchSeal::reseals`); keeper/src/core/{append.rs, live.rs} (`Segments::{append, beacon}`,
   `Live::reseal_conflict`); src/writer.rs (`BatchEnd::keeps`, `WriterState::beacon_end`);
@@ -495,3 +495,10 @@ mutation-controls: reseal-drops-previous: file law/src/segment.rs, find `    if 
   `a_reseal_with_another_previous_is_equivocation` fails if `Live::reseal_conflict` is removed from
   `Segments::beacon`, and contract/tests/log.rs `a_reseal_keeps_its_ends_previous` fails if `BatchSeal::reseals`
   ignores `previous`.
+question: Duplicate Append calls `reseal_conflict` only if `previous` is admitted and the end chain
+  already matches (keeper/src/core/append.rs:35–57). An authorized duplicate of a held batch with
+  identical records, the original `previous_last` and `previous`, and a valid signature over a
+  different `chain` takes the fallback `Accepted` path without noting the seal. Beacon checks
+  `reseal_conflict` first (lines 130–139). Should duplicate Append check the held end immediately
+  after signature verification, as Beacon does, or should the obligation describe this path's
+  existing precedence?
