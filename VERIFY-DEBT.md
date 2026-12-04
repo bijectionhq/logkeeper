@@ -62,6 +62,7 @@ passed.
 | G1 serve | Move serving and its connection admission gate | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | Check and clippy for `logkeeper-net` with and without `tls`; test `logkeeper-net`, `logkeeper-server` and `logkeeper` with all features |
 | G1 identity | Consolidate `NodeIdentity` impls and move the reload code | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | Check and clippy for `logkeeper-net` with and without `tls`; test `logkeeper-net`, `logkeeper-server` and `logkeeper` with all features |
 | G1 verify | Move both verifiers and their existing identity tests | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | Check and clippy for `logkeeper-net` with and without `tls`; test `logkeeper-net`, `logkeeper-server` and `logkeeper` with all features |
+| G1 landing | Record `6b0d86a0` as the final transport split commit | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | Nothing (docs only) |
 
 ## Codex G2
 

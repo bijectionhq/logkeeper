@@ -33,7 +33,7 @@ tasks rather than editing old ones.
   message.
 
 ## G1 Split `logkeeper-net`'s transport module
-status: claimed codex-g1
+status: landed 6b0d86a0
 files: `net/src/transport.rs` (1,151 lines), `net/src/certificate.rs`, `net/src/lib.rs`
 today:
 - `NodeIdentity` has methods in 3 blocks across 2 files: `transport.rs:82`, `:133`, `:168` and
