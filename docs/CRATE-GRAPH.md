@@ -1,0 +1,390 @@
+# Logkeeper crate and module graph
+
+Date: 2026-12-04. Tree: `origin/main` at `6967d1ff1c5`.
+Method: the Bijection crate-graph study's method (`crate-graph-study/CRATE-GRAPH-STUDY.md`), installed as
+`tools/crate-graph/` and extended with a module-level graph (`tools/crate-graph/tools/modgraph.py`). The
+workspace manifests come from `cargo metadata --no-deps`. Every internal edge is measured against the source:
+the module graph resolves the paths each module names, at every depth, through re-exports and globs. The dead
+code tools judge modules and items by name. Nothing was compiled. Every claim below comes from the tool
+outputs or from reading the cited source.
+
+Reproduce: `tools/crate-graph/run.sh -r 6967d1ff1c5` writes every output below into `target/crate-graph/`.
+File names in brackets, such as [13], refer to those outputs.
+
+---
+
+## 0. Verdict
+
+**The crate graph is clean. The module graph is not.** With 4 crates and 5 edges, the crate level has no
+defects to find: there are no unused or test-only edges, no cycles, depth is 2, and the 4 layering rules hold.
+The structure lives inside the crates, and there it has five defects:
+
+1. **Identity types live in the history-proof crate.** `logkeeper` depends on `logkeeper-history` for
+   identity types only: `KeeperId` and `kernel::{Caller, IdentityId}`. History's own subject, `proof`, is named
+   by no module in the workspace, only by one test. Both of those types are duplicated:
+   - `logkeeper_history::KeeperId` (`history/src/lib.rs:23`) duplicates
+     `logkeeper_contract::next::log::KeeperId` (`contract/src/next/log/mod.rs:88`). Callers convert between the
+     two at 4 sites.
+   - `kernel::Caller` (`history/src/kernel.rs:14`) duplicates `keeper::Caller`
+     (`src/stream/log/keeper.rs:64`). The transport converts one into the other
+     (`src/stream/transport.rs:1373`).
+2. **The contract crate is a third interface and two-thirds other things.** By bytes:
+   - The interface is about 60% of its 280 KB.
+   - The reference implementation (`MemoryLog`, 40 KB) is not feature-gated, so it compiles into the keeper
+     binary.
+   - Two test fixtures are compiled in as well: `TestIdentities` and `MemorySegmentKeys`.
+   - The conformance suite is 66 KB, behind a feature.
+
+   The interface module `next/log/mod.rs` is 2,995 lines and the workspace's top hub, with 20 production
+   users.
+3. **The keeper state machine is the protocol vocabulary.** `stream::log::keeper` (1,260 lines) is the main
+   hub inside `logkeeper`, with 8 users. Six of the 8 take only the message types (`SegRequest`, `SegReply`,
+   `SegRefusal`, `SegState`, `Event`). That also makes a `keeper` ⇄ `wire` cycle.
+4. **Five module cycles.** They are `kwire` ⇄ `transport`, `keeper` ⇄ `wire`, `kwire::codec` ⇄ `kwire::frame`,
+   `next` ⇄ `segment_keys` in the contract, and `home` → `keyring` → `lineage` → `home` in keyhome. The
+   suspected `net` ⇄ `transport` cycle does not exist: `net` reaches `transport` only through `kwire`.
+5. **Everything is `pub` and namespaced twice.**
+   - 14 of the 16 child modules of `stream::log` are `pub`; the other 2 are tests. Nothing outside the crate
+     names 9 of the 14.
+   - `logkeeper` exposes 139 `pub` items; 18 of them are named outside it.
+   - The library is `pub mod stream;` and nothing else, so every path says `stream::`.
+   - The contract's `next` and its crate root re-export each other.
+
+**None of this needs a new crate except possibly one, and none of it touches the protocol.** The fixes are
+moves and visibility changes (§7). The two with the most effect are moving the identity types into the contract,
+which removes the `logkeeper → logkeeper-history` edge, and taking the reference implementation and test
+fixtures out of the interface crate.
+
+---
+
+## 1. The numbers
+
+### 1.1 Crate graph [01–12]
+
+| Metric | Value |
+|---|---|
+| Workspace packages | 4: `logkeeper` (16,431 LOC), `logkeeper-contract` (8,103), `keyhome` (2,490), `logkeeper-history` (2,302) |
+| Internal normal edges | 5. Two are optional: `logkeeper → keyhome` (feature `key-home`) and `keyhome → logkeeper-contract` (feature `logkeeper`) |
+| ...with zero source references | 0 |
+| ...used only from test code | 0 |
+| ...transitively redundant | 1 (`logkeeper → logkeeper-contract`, which is also reached through `keyhome` and `logkeeper-history`) |
+| Max depth / longest chain | 2: `logkeeper → keyhome → logkeeper-contract` |
+| Dev-dependency cycles | 0 |
+| Layering rules (`rules/crates.json`) | 4 rules, 0 violations. The contract is a leaf; history and keyhome depend on the contract only; nothing below depends on `logkeeper` |
+| Thin edges (≤ 3 refs) | `keyhome → contract` (3: `next`, `segment_keys`); `logkeeper → keyhome` (2 `use` lines in `node.rs`) |
+
+The `whatif.py` simulation, which deletes unused and test-only edges, removes nothing [06]. There is no crate
+hygiene to do.
+
+### 1.2 Module graph [13, 14]
+
+| Metric | Value |
+|---|---|
+| Library modules (file-backed and inline) | 92: 57 production (19,960 lines), 35 test (9,267 lines) |
+| Consumer targets | 8: the `logkeeper` bin, 2 integration tests, 2 examples (`verification/measure`), 2 fuzz bins, `contract/replay` |
+| Module cycles | 5 SCCs that ignore ancestor edges (§2.2); 4 that include them |
+| Largest production modules | `stream::log` 2,740 · `contract::next::log` 2,579 · `conformance::log` 1,698 · `stream::transport` 1,391 · `stream::log::keeper` 1,260 · `contract::next::log::reference` 1,094 · `history::proof` 876 |
+| Widest (fan-out) | `stream::log::node` 17 · `stream::transport` 15 · `stream::log` 11 · `stream::log::net` 8 |
+| Module rules (`rules/modules.json`) | 9 rules, 5 of them violated, 14 edges (§2.5) |
+
+---
+
+## 2. Module graph
+
+### 2.1 Hubs (distinct production users) [13 HUBS]
+
+| Module | Users | Lines | What users take |
+|---|---|---|---|
+| `logkeeper_contract::next::log` | 20 | 2,579 | Types: `BatchSeal`, `Checkpoint`, `DbRef`, `Digest32`, `KeeperId`, `SegmentGenesis`, `Member`, … |
+| `logkeeper_contract` (root) | 19 | 35 | `BoxFuture`, `Lsn`, `MAX_APPEND_RECORDS` |
+| `logkeeper_contract::next` | 18 | 196 | `CellId`, `PoolId`, `NodeId`, `KeyDigest`, `Scope`, `Record` |
+| `keyhome::error` | 13 | 44 | `Error`, `Result`. A normal error hub |
+| `logkeeper_contract::next::log::identity` | 10 | 278 | `IdentitySigner/Verifier/Signature`. `memory` and `reference` also take `TestIdentities` |
+| `keyhome::key` | 9 | 32 | `Key32` |
+| **`logkeeper::stream::log::keeper`** | **8** | **1,260** | `SegRequest`, `SegReply`, `SegRefusal`, `SegState`, `Event`, `Caller`. Only `memory`, `store` and `fuzzing` take `Segments`, the state machine; `transport` takes `DEFAULT_EXPIRY_MS` |
+| `logkeeper_contract::next::log::keys` | 8 | 116 | `Signer`, `SignKind`, `verify_signature` |
+| `logkeeper::stream::log::wire` | 6 | 577 | Codec functions |
+
+The contract hubs are what a contract should look like: types that everything uses. `keeper` is the outlier.
+It is the largest module that many others depend on, and most of them want only its message enum.
+
+### 2.2 Cycles [13 CYCLES]
+
+The list leaves out edges between a module and its own ancestors.
+
+| Cycle | Edges (refs, items, site) | Cut |
+|---|---|---|
+| `stream::kwire` ⇄ `stream::transport` | kwire → transport: 1 ref, `NodeIdentity`, in the default body of `Transport::renew` (`src/stream/kwire/mod.rs:65`). transport → kwire: 5 refs (`ALPN`, `Request`, `Reply`, `Transport`, `TransportError`) | Make `renew` take a type kwire owns, or move it to transport's concrete client |
+| `stream::log::keeper` ⇄ `stream::log::wire` | wire → keeper: 5 (`Event`, `SegRefusal`, `SegReply`, `SegRequest`, `SegState`; `wire.rs:13`). keeper → wire: 1 (`wire::MAX_RECORDS`, `keeper.rs:1054`) | Move the message types and `MAX_RECORDS` into their own module (fix 3) |
+| `kwire::codec` ⇄ `kwire::frame` | codec → frame: 7 (`Decoder`, `Encoder`, `read_reply`, …; `codec.rs:8`). frame → codec: 4 (`*_body` fns; `frame.rs:6`) | Small and private. Merge them, or put the body codecs below the framer |
+| `contract::next` ⇄ `contract::segment_keys` | next → segment_keys: `sealed_masking` (`contract/src/next/mod.rs:173`). segment_keys → next: `PoolId` (`segment_keys.rs:23`) | Move `sealed_masking` beside `Record`. Its only caller is `Record` |
+| `keyhome::home` → `keyring` → `lineage` → `home` | home → keyring: `RETRIES` (`home.rs:134`). keyring → lineage: `LineageId`, `LineageSecrets` (`keyring.rs:17`). lineage → home: `KeyHome` (`lineage.rs:8`) | Move `RETRIES` to a shared constant, or pass it in |
+
+Counting ancestor edges also folds `contract::next::log` and `next::log::identity` into the contract SCC. The
+cause is `identity.rs:19` (`use super::{CellId, KeeperId, …}`) against `next/log/mod.rs:45`
+(`pub use identity::…`). That is the usual parent-facade pattern and not a defect.
+
+**The `net` ⇄ `transport` suspicion is refuted.** `stream::log::net` (61 lines) names `kwire`, `wire`,
+`keeper`, `port`, the contract and history. It never names `transport`. `net` reaches `transport` only through
+the `kwire` → `transport` edge above. `node` names both, which is right: it is the composition point.
+
+**The `log-core-not-transport` rule holds.** No module under `stream::log` other than its adapters (`net`, `node`)
+names `transport` or `kwire`.
+
+### 2.3 Fan-in and fan-out [13 MODULES]
+
+The production modules with the most fan-out are:
+- `stream::log::node`, 17: transport, net, hints, register, the S3 stores, 5 keyhome modules. It is the writer
+  node's assembly point, so this is expected.
+- `stream::transport`, 15: the contract's identity, metrics, kwire and its frame, store, hints, keeper, wire,
+  `history::kernel`.
+- `stream::log`, 11.
+
+`transport` is the one to watch. It holds four things:
+- the TLS server;
+- the TLS client (`connect`);
+- discovery (`StaticDiscovery`, `DnsDiscovery`, `environment_discovery`);
+- the identity implementations (`NodeIdentity`, `ReloadingIdentity`, `CaIdentityVerifier`).
+
+That is 1,391 lines of its own, plus 707 test lines, behind one `#[cfg(feature = "stream")]`.
+
+The verified modules are leaves: `stream::log::rules` (643 lines) and `contract::rules` (572) have fan-out 0, and
+`kwire::layout` has fan-out 0. The Verus proofs include exactly these three files
+(`verification/verus/log_rules/proof.rs`, `verification/verus/stream_frame/proof.rs`) [15]. Keep them leaves.
+
+### 2.4 `pub` surface [13 SURFACE]
+
+"Named outside" counts any module outside the crate: another workspace crate, the bin, `tests/`, the examples,
+`fuzz/` or `contract/replay`.
+
+| Crate | Production modules | `pub`-reachable | …named outside | `pub` items (incl. re-exported) | …named outside | `pub` methods |
+|---|---|---|---|---|---|---|
+| `logkeeper` | 26 | 22 | 8 | 139 | **18** | 152 |
+| `logkeeper-contract` | 11 | 8 | 7 | 132 | 87 | 118 |
+| `logkeeper-history` | 3 | 3 | 3 | 13 | 4 | 4 |
+| `keyhome` | 17 | **2** | 0 | 34 (31 via `pub use`) | 16 | 50 |
+
+- **`keyhome` is the model.** All but 2 modules are private, and the API is a list of `pub use` at the root
+  (`keyhome/src/lib.rs:34-47`).
+- **`logkeeper` is the opposite.** `stream::log` has 14 `pub mod`s (`src/stream/log/mod.rs:18-37`). Nothing
+  outside the crate names 9 of them: `admission`, `hints`, `identity`, `node`, `port`, `recovery`, `rules`,
+  `store`, `wire`. The same is true of `stream::kwire`, `kwire::codec` and `stream::metrics`. The only parts
+  named from outside are:
+  - `stream::transport`, by the bin (`Config`, `serve`), `tests/deploy_config.rs` and the example;
+  - `stream::log` and `register`, by the example and `tests/chaos_log.rs`;
+  - `keeper` and `memory`, by `chaos_log`;
+  - `net` and `durability`, by the example;
+  - `fuzzing`, by `fuzz/`.
+
+  Unnamed `pub` items by module: `rules` 35, `transport` 14, `keeper` 10, `hints` 9, `wire` 8, `durability` 6,
+  `kwire` 6, `node` 5, `store` 5.
+
+  `node` is the writer-side library entry point (`NodeConfig`), so other repositories presumably use it. This
+  repository cannot see them, which is why run 13 treats every `pub` item as API.
+- **`logkeeper-contract`:**
+  - 21 unnamed `pub` items in `conformance::log`;
+  - 9 in `segment_keys`;
+  - 8 in `next::log`.
+- **`logkeeper-history`:** `proof` (9 unnamed items) is named by no workspace crate.
+
+### 2.5 Module rules [13 RULES]
+
+| Rule | Violations |
+|---|---|
+| `fixtures-out-of-production` | 4 sites:<br>• `stream::log::memory` → `TestIdentities` (`src/stream/log/memory.rs:12`)<br>• `next::log::reference` → `TestIdentities`, `TestIdentity` (`reference.rs:18`)<br>• `next::log::reference` → `MemorySegmentKeys` (`reference.rs:13`)<br>• `keyhome::files` → `MemoryKms` (`keyhome/src/files.rs:25`) |
+| `caller-not-in-history` | `transport` → `history::kernel::{Caller, IdentityId}` (`src/stream/transport.rs:39`); `kwire` → `IdentityId` (`src/stream/kwire/mod.rs:12`) |
+| `one-keeper-id` | `node` 7 refs (`src/stream/log/node.rs:259,313,371`), `net` (`net.rs:44`), `kwire` (`kwire/mod.rs:10`), `transport` (`transport.rs:37`) |
+| `kwire-not-transport` | `src/stream/kwire/mod.rs:65` |
+| `keeper-not-codec` | `src/stream/log/keeper.rs:1054` |
+| `production-not-fuzzing`, `contract-not-conformance`, `contract-interface-not-reference`, `log-core-not-transport` | 0. The fuzz harness is the only user of `stream::log::fuzzing` |
+
+---
+
+## 3. Zero-reference and test-only edges
+
+**Crate level: none.** All 5 normal edges are referenced from production code [03, 04].
+
+The two thin edges are real but optional:
+- `logkeeper → keyhome` is 2 `use` lines in `node.rs`, feature `key-home`.
+- `keyhome → contract` is 3 references in `keyhome::segment::logkeeper_keys`, feature `logkeeper`.
+
+**Module level.** No production module edge is test-only by construction. The edges that serve only tests or
+harnesses are the fixture uses in §2.5, `sealed_fixture` (§6.7) and `stream::log::fuzzing`.
+
+---
+
+## 4. God objects [11]
+
+| Type | Inherent methods | Impl lines | Where |
+|---|---|---|---|
+| `logkeeper::Log` | 46 | 2,077 | `src/stream/log/mod.rs:445` (one block), plus `src/stream/log/recovery.rs:93` |
+| `logkeeper::Segments` | 21 | 656 | `src/stream/log/keeper.rs:409` |
+| `logkeeper::MemoryKeepers` | 20 | 219 | `src/stream/log/memory.rs:93` |
+| `keyhome::Keyring` | 14 | 159 | `keyhome/src/keyring.rs:56` |
+| `keyhome::LineageSecrets` | 13 | 125 | `keyhome/src/lineage.rs:35`, plus `custody.rs` |
+| `logkeeper::NodeIdentity` | 12 | 127 | `src/stream/transport.rs:237`, with 3 trait impls |
+| `logkeeper_contract::Checkpoint` | 11 | 238 | `contract/src/next/log/mod.rs:340` |
+
+(`logkeeper::In` is listed with 25 methods but is two types named `In`, in `hints.rs:57` and `wire.rs:107`.)
+
+`Log` is the writer: create, adopt, append, fence, seal, recover, checkpoint and drop all sit in one 2,077-line
+impl inside the 2,740-line `stream/log/mod.rs`. It is the clearest god object. `Segments` (keeper storage) is
+large, but it is one state machine.
+
+The god *modules* are:
+- `stream/log/mod.rs`: `Log`, plus config, keeper-set, `sign_seal` and `sealed_fixture`.
+- `contract/src/next/log/mod.rs`: 2,995 lines, 2,579 of them production. It holds:
+  - 36 `pub` types;
+  - 18 `pub` functions, among them the digest-chain math (`chain_base`/`chain_fold`/`chain_step`/`chain_link`,
+    lines 961–993) and root encoding (`root_digest`, `RootFetch`, lines 1624–1642);
+  - the `LogApi` trait (line 2291);
+  - drop admission (`drop_admitted`, `check_drop`, lines 2491–2498).
+- `stream/transport.rs` (§2.3).
+
+---
+
+## 5. Dead modules and items
+
+**Dead modules: none.**
+- Run [14] uses bin targets as production roots, and every module is reached by the bin, by a test or by a
+  harness.
+- Run [15] (`deadmods.py`, top-level modules) finds no dead module and no orphan file.
+- `keyhome::files` (`FileKeyBucket`, `FileKms`; 258 lines) is test-only: only the `log-measure` example and
+  tests use it.
+
+**What the keeper binary does not reach [14].** These are library-only (writer side) or test support:
+- `stream::log::node` (438 lines), `memory` (364), `net` (61);
+- all of `keyhome` (2,490 lines; reached only through `node`);
+- `conformance::log` (1,698);
+- `stream::log::fuzzing` (263; harness only).
+
+`memory`, the in-memory keepers, is compiled into every build only because it is not gated.
+
+**Dead private items: none [16].** The repository is lint-clean.
+
+**`pub` items nothing in the repository names [17].** They are API at best:
+- `transport::DnsDiscovery` (`src/stream/transport.rs:747`);
+- `transport::environment_discovery` (`:810`);
+- `DISCOVERY_ENV` (`:85`) and `KEEPERS_ENV` (`:87`), which are read only by `environment_discovery`;
+- `logkeeper_contract::next::ForkBasis` (`contract/src/next/mod.rs:114`, with its impl).
+
+**Test-only `pub` items [17].** These are 22 items, among them:
+- `MemoryLog` (`contract/src/next/log/reference.rs:108`);
+- `MemoryHints` (`hints.rs:199`), `MemoryRegisters` (`register.rs:84`) and `StaticDiscovery`
+  (`transport.rs:772`);
+- `check_drop` (`next/log/mod.rs:2498`);
+- `history::InclusionProof` and `record_digest` (`history/src/proof.rs:71,42`). History's proof API has no
+  production user in this repository.
+
+---
+
+## 6. Code closure [10] and the suspicions, checked
+
+### 6.1 Code closure per crate (source KB reachable through normal dependencies)
+
+| Crate | Own | Closure | Notes |
+|---|---|---|---|
+| `logkeeper-contract` | 279 | 279 | Leaf. About 106 KB is conformance and the reference implementation (§6.5) |
+| `logkeeper-history` | 81 | 360 | 4.4× its own size, all of it the contract |
+| `keyhome` | 113 | 393 | Through the optional `logkeeper` feature only |
+| `logkeeper` | 586 | 1,060 | The whole workspace. 81 KB of it is history, reached only for `KeeperId` and two identity types |
+
+### 6.2 `net` ⇄ `transport` cycle: refuted
+
+There is no direct edge either way between `stream::log::net` and `stream::transport`. The real cycle is
+`kwire` ⇄ `transport`, created by a defaulted trait method (`src/stream/kwire/mod.rs:63-71`). `net` reaches
+`transport` only transitively through it (§2.2).
+
+### 6.3 `keeper` as a hub: confirmed
+
+It has 8 production users, the most of any module in `logkeeper`, and is 1,260 lines. Six of the users take only
+message types, and the dependence creates the `keeper` ⇄ `wire` cycle (§2.1, §2.2).
+
+### 6.4 Almost everything under `stream::log` is `pub mod`: confirmed
+
+14 of 16 children are `pub`; the 2 private ones are test modules. Nothing outside the crate names 9 of the 14.
+Of 139 `pub` items, 18 are named outside the crate (§2.4).
+
+### 6.5 `history::kernel` holds the transport's `Caller`: confirmed, and worse
+
+`history/src/kernel.rs` (20 lines) defines `Caller` and `IdentityId` and re-exports four contract types.
+Nothing in `logkeeper-history` uses `kernel`. Its users are `transport` (`src/stream/transport.rs:39`), `kwire`
+(`kwire/mod.rs:12`) and `net`'s tests.
+
+The transport then converts this `Caller` to `keeper::Caller` (`src/stream/transport.rs:1373`), a second type
+with the same role. The same crate also carries a second `KeeperId` (`history/src/lib.rs:23`). Callers convert
+to it in `node.rs:259,313,371` and `net.rs:44`.
+
+### 6.6 The contract mixes interface, reference implementation and conformance: confirmed
+
+By bytes of `contract/src`:
+
+| Part | Size | Files | Gated? |
+|---|---|---|---|
+| Interface | 106 KB + 26 KB + 7 KB + 5 KB + part of 12 KB + part of 16 KB | `next/log/mod.rs`, `rules.rs`, `next/mod.rs`, `keys.rs`, `identity.rs`, `segment_keys.rs` | — |
+| Reference implementation | 40 KB | `next/log/reference.rs` (`MemoryLog`, `MemoryLogWorld`) | No. Re-exported at `next/log/mod.rs:47` |
+| Test fixtures | about 150 lines | `TestIdentities`/`TestIdentity` (`identity.rs:125-275`) | No |
+| Test fixtures | about 80 lines | `MemorySegmentKeys` (`segment_keys.rs:284-360`) | No |
+| Conformance suite | 66 KB | `conformance/log.rs`, `conformance/log_history.rs` | Feature `conformance` |
+
+`logkeeper`'s production module `stream::log::memory` builds on `TestIdentities` (`memory.rs:12`).
+
+### 6.7 `contract/src/next/log/mod.rs` at about 3k lines: confirmed
+
+It is 2,995 lines: 2,579 production and 416 test. It is the workspace's top module hub, with 20 users (§4).
+
+### 6.8 Test fixtures wired into production modules: partly confirmed
+
+- **`sealed_fixture`: confirmed.** It sits in the production module `src/stream/log/mod.rs:41-42`, as
+  `#[cfg(any(test, feature = "fuzzing"))] pub(crate)`. Normal builds exclude it. Its users are `fuzzing.rs:87`
+  and the test modules of `keeper`, `store` and `wire`.
+- **`sign_seal`: refuted as a fixture.** `src/stream/log/mod.rs:205` is production code, called at
+  `mod.rs:1227,1279,1934,2571`. It is a `pub` one-line wrapper over `BatchSeal::sign_batch`, and it is `pub`
+  only for `fuzzing.rs:80,189` and the tests.
+- **The fixture that matters is `TestIdentities`.** It is ungated and `pub`, it lives in the contract's identity
+  module, and production-compiled `memory` and `reference` use it (§2.5).
+
+### 6.9 Leftover namespaces (`stream::`, `next::`): confirmed
+
+- **`stream::`.** `src/lib.rs` is `pub mod stream;` and nothing else. `src/stream/mod.rs` is 11 lines of
+  `mod` declarations. As a result, every path into the crate says `crate::stream::` (57 times) or
+  `logkeeper::stream::` (14).
+- **`next::`.** `contract/src/lib.rs:21` does `pub use next::*`, and `contract/src/next/mod.rs:6` does
+  `pub use crate::{BoxFuture, Lsn, MAX_APPEND_RECORDS}`, so each re-exports the other. Consumers write
+  `logkeeper_contract::next::…` 83 times and root-level names 34 times. `next` is half namespace, half a
+  196-line module of identity and record types.
+- **`stream::log::identity`.** `src/stream/log/identity.rs` is a 5-line `pub use` of the contract's identity
+  module. Only `transport` uses it (`transport.rs:383-586`).
+
+---
+
+## 7. Boundary fixes, ranked
+
+The ranking is by structural effect per unit of work. None of these fixes changes the protocol or the wire
+format.
+
+| # | Fix | Effect |
+|---|---|---|
+| 1 | **One identity vocabulary, in the contract.**<br>• Delete `logkeeper_history::KeeperId` (`history/src/lib.rs:23`) and use the contract's.<br>• Move `kernel::{Caller, IdentityId}` (`history/src/kernel.rs`) next to `KeyDigest`/`Scope` in the contract, or into `transport`.<br>• Merge `keeper::Caller` (`keeper.rs:64`) with it, and delete the conversion at `transport.rs:1373` | • `logkeeper` drops its normal dependency on `logkeeper-history`; it keeps a dev dependency for `record_digest` in `tests.rs:1507`.<br>• History becomes a pure consumer-side library.<br>• 5 conversion sites go (`node.rs:259,313,371`, `net.rs:44`, `transport.rs:1373`).<br>• The `caller-not-in-history` and `one-keeper-id` rules pass |
+| 2 | **Take the reference implementation and the fixtures out of the interface.** Put `next/log/reference.rs` (`MemoryLog`), `TestIdentities` (`identity.rs:125-275`) and `MemorySegmentKeys` (`segment_keys.rs:284-360`) behind one feature such as `reference`, alongside `conformance`, or in a `logkeeper-contract-testkit` crate. Gate `stream::log::memory` the same way | • About 50 KB stops compiling into the keeper.<br>• The contract crate becomes the interface.<br>• `fixtures-out-of-production` passes |
+| 3 | **Give the segment-wire vocabulary its own module.** Move `SegRequest`, `SegReply`, `SegRefusal`, `SegState`, `Event` and `wire::MAX_RECORDS` out of `keeper.rs` into `stream::log::proto` or similar. `keeper`, `wire`, `port`, `net`, `memory` and `store` depend on it | • Breaks `keeper` ⇄ `wire`.<br>• `keeper`'s fan-in drops from 8 to 3 (`memory`, `store` and `fuzzing` need `Segments`).<br>• The 1,260-line state machine is no longer what every adapter imports |
+| 4 | **Break `kwire` ⇄ `transport`.** Remove the defaulted `Transport::renew(NodeIdentity)` (`src/stream/kwire/mod.rs:63-71`) from the kwire trait. Either renewal becomes a method of transport's concrete client, or `renew` takes a kwire-owned type | • `kwire` becomes the layer under `transport`.<br>• `net` stops reaching `transport` transitively |
+| 5 | **Shrink and flatten `logkeeper`'s `pub` surface.**<br>• Make the 9 `stream::log` children nothing outside names `pub(crate)`. Keep `pub` what the bin, tests, examples, fuzz or other repositories use: `keeper` (or `proto`, after fix 3), `memory` (gated), `net`, `node`, `register`, `fuzzing`, `transport`, `durability`.<br>• Re-export the API at the crate root, as `keyhome` does, and drop the `stream::` level | • The 139 `pub` items shrink toward the 18 named outside today, plus the `node` API.<br>• The module tree states the API |
+| 6 | **Split `Log`** (`src/stream/log/mod.rs:445`, 46 methods and 2,077 lines). Make submodules for append and seal, fence and recovery (`recovery.rs` already holds part), checkpoint and drop, and keeper-set config | `stream/log/mod.rs` shrinks from 2,740 lines to a facade |
+| 7 | **Split `contract/src/next/log/mod.rs`** (2,579 production lines). Make `chain` (digest math, lines 961–993), `root` (`root_digest`, `RootFetch`, lines 1624–1642), `api` (`LogApi`, line 2291) and `drop` (admission, lines 2491+). Move `sealed_masking` from `segment_keys` to `Record`'s module | • The top hub becomes several small hubs.<br>• Breaks `next` ⇄ `segment_keys` |
+| 8 | **Remove the leftover namespaces and shims.**<br>• Drop `next` as a path level, or the mutual re-export (`contract/src/lib.rs:21` ↔ `next/mod.rs:6`).<br>• Delete `stream::log::identity` (`identity.rs`) and import the contract's identity in `transport`.<br>• Make `sign_seal` `pub(crate)`, with `fuzzing` re-exporting what it needs | One path per item |
+| 9 | **Split `transport`** (1,391 lines, fan-out 15) into server, client and discovery, and identity. Delete or wire up the 5 unnamed `pub` items: `DnsDiscovery`, `environment_discovery`, `DISCOVERY_ENV`, `KEEPERS_ENV` and `ForkBasis` | Each part has one reason to change |
+| 10 | **Break keyhome's `home` → `keyring` → `lineage` → `home` cycle.** Move `keyring::RETRIES` (used at `home.rs:134`) or `KeyHome`'s use in `lineage.rs:8` | Cycle-free keyhome |
+
+Fixes 1–4 are each a single-commit move. Fix 1 is the only one that changes a `Cargo.toml` edge. Fixes 2 and 5
+change what downstream repositories import, so they need a heads-up to consumers.
+
+---
+
+## 8. Limits
+
+- Everything reasons by name, not type. It can miss a use: a method call through a value names no module. Two
+  types with one name in one crate are merged in [11]; `In` is flagged there.
+- In run 13, "named outside" covers this repository only. Other repositories that link `logkeeper` by path may
+  name more of the `pub` surface.
+- Module line counts are a module's own lines: its file or inline body, minus its inline children.

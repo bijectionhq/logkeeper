@@ -1,0 +1,9 @@
+{
+ "zones": {"libraries": ["logkeeper-contract", "logkeeper-history", "keyhome"]},
+ "boundaries": [
+  {"id": "contract-is-a-leaf", "from": ["logkeeper-contract"], "to": [], "direct_allow": "to"},
+  {"id": "history-on-contract-only", "from": ["logkeeper-history"], "to": ["logkeeper-contract"], "direct_allow": "to"},
+  {"id": "keyhome-on-contract-only", "from": ["keyhome"], "to": ["logkeeper-contract"], "direct_allow": "to"},
+  {"id": "nothing-below-depends-on-logkeeper", "from": ["@libraries"], "to": ["logkeeper"], "graphs": ["declared"]}
+ ]
+}
