@@ -317,7 +317,7 @@ mutation-controls: choose-draining: file law/src/scale.rs, find `    active && !
   !excluded\n}`, expect `{file: law/src/scale.rs, function: placeable, category: postcondition not satisfied}`.
 
 ## SCALE-S7-draining-definite A Draining genesis refusal is definite: the keeper records nothing
-status: todo
+status: question
 files: law/src/scale.rs (`draining_refuses`); keeper/src/core/genesis.rs (`Segments::genesis`);
   keeper/src/core/mod.rs (`Segments::{set_draining, draining}`); src/log/genesis.rs (`Log::prepare`);
   src/log/mod.rs (`refusal_error`); verification/verus/log_rules/{proof.rs, area.json};
@@ -336,6 +336,13 @@ mutation-controls: draining-not-refused: file law/src/scale.rs, find `    draini
   `    false\n}`, expect `{file: law/src/scale.rs, function: draining_refuses, category: postcondition not
   satisfied}`; caller control: keeper/src/core/tests.rs `a_draining_keeper_refuses_new_segments_and_serves_its_own`
   fails if the refusal is removed from `Segments::genesis`.
+question: `Segments::genesis` validates scope, format, shape, predecessor and membership before its
+  drain check (keeper/src/core/genesis.rs:39–72). A live slot that is already fenced returns
+  `Fenced`; only an unfenced live slot returns `Created`. Also, `Log::prepare` excludes a
+  `Draining` respondent without counting it, but `genesis_step` can accept the final round with
+  `K_S` created and two other `Created` replies (src/log/genesis.rs:80–107, law/src/segment.rs:713–729).
+  Should the obligation preserve validation and fence precedence and describe retries only when
+  another round is needed?
 
 ## HEADS-H2-previous-admission A keeper refuses a wrong `previous` definitely only when it holds `at - 1`; a contiguous append always holds it
 status: todo
