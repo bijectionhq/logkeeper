@@ -673,7 +673,7 @@ mutation-controls: Remove the append authority check or let an ended reseal retu
 
 ## SPLIT-anchor The fenced split header anchors its final segment
 
-status: claimed: codex-logkeeper 2026-12-05T00:47:38+0100
+status: written 18640399581abd0d0595ba039a02b771b1b4f7aa
 files: contract/src/{head,roles}.rs; src/log/reads.rs; history/src/proof/anchor.rs
 obligation: A rootless split anchors only at the genesis whose id is bound by the sealed checkpoint.
   Feed and proof walks use valid predecessor links. The final segment's committed cut is capped at
