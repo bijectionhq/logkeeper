@@ -202,7 +202,7 @@ done-when: no test file over ~600 lines; the test name set is identical before a
 `grep -h 'fn ' | sort` of `#[tokio::test]`/`#[test]` functions); gates pass.
 
 ## G9 Split the conformance suite and the reference log
-status: todo
+status: claimed codex-g9
 files: `testkit/src/conformance/log.rs` (2,048 lines), `testkit/src/reference.rs` (1,343 lines; `MemoryLog`, 24
 methods, 1,018 lines)
 target: `conformance/log/` with one private module per contract area (heads, terminal, writer, reads, checkpoint,

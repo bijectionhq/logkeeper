@@ -137,3 +137,9 @@ May need repair (most likely first):
 | Commit | Change | Checks run | Checks owed |
 |---|---|---|---|
 | G8 claim | Claim the client integration test split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
+
+## Codex G9
+
+| Commit | Change | Checks run | Checks owed |
+|---|---|---|---|
+| G9 claim | Claim the conformance and reference log split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
