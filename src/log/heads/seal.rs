@@ -373,7 +373,7 @@ impl Log {
         // 7. CAS from `expected`.
         let record = HeadRecord {
             db: db.clone(),
-            feed_key: current.feed_key,
+            feed_key: current.feed_key.clone(),
             version: HeadVersion(current.version.0.checked_add(1).ok_or(Refusal::Exhausted)?),
             nonce: random_nonce(),
             head: value,
