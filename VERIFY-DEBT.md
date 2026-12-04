@@ -47,6 +47,7 @@ passed.
 | API-v1 c1 (law: the seal table) | `law/src/head.rs`: `transition` and the seal shapes; its unit tests; PROOF-TASKS `API1-c1-transition-total` | `run.py --static`; crate-graph `endgame --enforce`. Built: no | `cargo test -p logkeeper-law`; `cargo clippy -p logkeeper-law --all-targets`; the Verus proof (Codex lane, PROOF-TASKS `API1-c1-transition-total`) |
 | G4 claim (`codex-g4`) | `docs/endgame/CODEX-TASKS.md` claim | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | nothing (docs only) |
 | G4 lineage (`refactor(keyhome): consolidate LineageSecrets methods`) | Move the custody methods into `lineage.rs` | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | `cargo check -p keyhome --all-targets --all-features`; `cargo clippy -p keyhome --all-targets --all-features`; `cargo test -p keyhome --all-features` |
+| G4 format (`refactor(keyhome): isolate the keyring format`) | Move keyring format v3 and its codec behind the existing facade | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | `cargo check -p keyhome --all-targets --all-features`; `cargo clippy -p keyhome --all-targets --all-features`; `cargo test -p keyhome --all-features` |
 
 ## Codex G1
 
