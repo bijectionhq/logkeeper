@@ -139,7 +139,7 @@ maps-to: logkeeper_law::append_outcome
 mutation-controls: as in API1-c5-append-outcome
 
 ## SCALE-S1-rendezvous-best The rendezvous winner is the greatest untaken score, lowest index first
-status: claimed: codex-logkeeper 2026-12-04T15:16:11+0100
+status: written fb2488910f070805dc08aa3d604c73998d4b9213
 files: law/src/scale.rs; verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/SCALE-v1.md S1, S2, S3
 obligation: Add `#[path = "../../../law/src/scale.rs"] mod scale;` to `proof.rs` and `--verify-module scale` to
   `area.json`. Verify, as shipped, `fn rendezvous_best(scores: &[u64], taken: &[bool]) -> Option<usize>` under
