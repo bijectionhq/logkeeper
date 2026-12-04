@@ -1064,7 +1064,9 @@ pub struct HintConfig {
     /// The cell this keeper serves.
     pub cell: String,
     /// The cell's bucket, `s3://<bucket>`.
-    pub bucket: String,
+    pub bucket: Option<String>,
+    /// A loopback keeper may publish to the cell's local register directory.
+    pub directory: Option<PathBuf>,
     /// The `host:port` nodes reach this keeper at.
     pub advertise: String,
     /// How long a hint stays live; it is republished every third of it.
@@ -1148,13 +1150,25 @@ impl Config {
         }
         if let Some(hints) = self.hints.clone() {
             use crate::stream::log::hints::{Advertiser, HintState, S3Hints};
-            let bucket = hints
-                .bucket
-                .strip_prefix("s3://")
-                .filter(|b| !b.is_empty() && !b.contains('/'))
-                .ok_or_else(|| invalid("hints.bucket must be s3://<bucket>"))?
-                .to_owned();
-            let store = S3Hints::from_env(bucket).await;
+            let store = match (&hints.bucket, &hints.directory) {
+                (Some(bucket), None) => {
+                    let bucket = bucket.strip_prefix("s3://")
+                        .filter(|bucket| !bucket.is_empty() && !bucket.contains('/'))
+                        .ok_or_else(|| invalid("hints.bucket must be s3://<bucket>"))?;
+                    Some(S3Hints::from_env(bucket.to_owned()).await)
+                }
+                (None, Some(directory)) => {
+                    let address = listener.local_addr()?;
+                    if !directory.is_absolute() || !address.ip().is_loopback()
+                        || hints.advertise.parse::<SocketAddr>().ok() != Some(address)
+                    {
+                        return Err(invalid("hints.directory requires an absolute path and an exact loopback listener"));
+                    }
+                    None
+                }
+                _ => return Err(invalid("a keeper hint names exactly one bucket or file directory")),
+            };
+            let directory = hints.directory;
             let advertiser = Advertiser {
                 cell: hints.cell,
                 keeper,
@@ -1170,7 +1184,16 @@ impl Config {
                 let period = Duration::from_millis(advertiser.ttl_ms / 3);
                 loop {
                     let now_ms = u64::try_from(crate::stream::log::store::wall_us() / 1000).unwrap_or(0);
-                    let _ = advertiser.round(&store, &segments, now_ms).await;
+                    if let Some(directory) = &directory {
+                        let hint = advertiser.hint(&segments, now_ms);
+                        let directory = directory.clone();
+                        let cell = advertiser.cell.clone();
+                        tokio::task::spawn_blocking(move || {
+                            crate::stream::log::hints::publish_local(&directory, &cell, &hint)
+                        }).await.map_err(io::Error::other)??;
+                    } else if let Some(store) = &store {
+                        let _ = advertiser.round(store, &segments, now_ms).await;
+                    }
                     tokio::select! {
                         () = stop.cancelled() => return Ok::<_, io::Error>(()),
                         () = tokio::time::sleep(period) => {}

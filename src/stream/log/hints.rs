@@ -279,16 +279,41 @@ impl Advertiser {
         store: &SegmentStore,
         now_ms: u64,
     ) -> Result<(), RegisterError> {
-        let hint = KeeperHint::of(
+        hints.publish(&self.cell, &self.hint(store, now_ms)).await
+    }
+
+    pub(crate) fn hint(&self, store: &SegmentStore, now_ms: u64) -> KeeperHint {
+        KeeperHint::of(
             self.keeper,
             self.zone.clone(),
             self.address.clone(),
             self.state,
             now_ms.saturating_add(self.ttl_ms),
             self.capacity.saturating_sub(store.live()) as u64,
-        );
-        hints.publish(&self.cell, &hint).await
+        )
     }
+}
+
+/// Publish a discovery hint in the same file layout the development registers read.
+pub(crate) fn publish_local(root: &std::path::Path, cell: &str, hint: &KeeperHint) -> std::io::Result<()> {
+    use std::{fs, io::{Error, ErrorKind, Write}, path::Path};
+
+    let key = hint_key(cell, hint);
+    if ![cell, hint.zone.as_str()].into_iter().all(|component| {
+        !component.is_empty() && component != "." && component != ".."
+            && component.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    }) {
+        return Err(Error::new(ErrorKind::InvalidInput, "a file hint uses one cell and zone component"));
+    }
+    let destination = root.join(Path::new(&key));
+    fs::create_dir_all(destination.parent().expect("a hint key has a parent"))?;
+    let pending = root.join(format!(".hint-{}", uuid::Uuid::new_v4()));
+    let mut file = fs::File::create_new(&pending)?;
+    let written = file.write_all(&hint.bytes());
+    drop(file);
+    let publication = written.and_then(|()| fs::rename(&pending, destination));
+    if publication.is_err() { let _ = fs::remove_file(pending); }
+    publication
 }
 
 #[cfg(feature = "s3")]
@@ -458,4 +483,17 @@ mod tests {
         assert_eq!(listed[0].expires_at_ms, 11_000);
         assert_eq!(listed[0].free, 100);
     }
+}
+
+#[test]
+fn a_local_keeper_replaces_only_its_exact_hint() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut hint = KeeperHint::of(KeeperId(7), "zone-a", "127.0.0.1:5448", HintState::Serving, 100, 4);
+    publish_local(directory.path(), "cell-a", &hint).unwrap();
+    let path = directory.path().join(hint_key("cell-a", &hint));
+    assert_eq!(KeeperHint::decode(&std::fs::read(&path).unwrap()), Some(hint.clone()));
+    hint.expires_at_ms = 200;
+    publish_local(directory.path(), "cell-a", &hint).unwrap();
+    assert_eq!(KeeperHint::decode(&std::fs::read(path).unwrap()), Some(hint.clone()));
+    assert!(publish_local(directory.path(), "../another", &hint).is_err());
 }
