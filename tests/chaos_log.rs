@@ -53,10 +53,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper_proto::Event;
-use logkeeper::stream::log::register::{
+use logkeeper::{
     Condition, MemoryRegisters, RegisterError, RegisterStore, Tag,
 };
-use logkeeper::stream::log::{KeeperSet, Log, LogConfig};
+use logkeeper::{KeeperSet, Log, LogConfig};
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
     CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint, FetchedRoot, Fresh, Head,

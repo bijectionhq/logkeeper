@@ -14,7 +14,7 @@ use logkeeper_contract::{KeeperId, KeyDigest, NodeId};
 use logkeeper_net::{Transport, TransportError, segment};
 use logkeeper_proto::{SegReply, SegRequest};
 
-use super::port::{KeeperPort, PortError};
+use crate::port::{KeeperPort, PortError};
 
 pub struct TransportPort {
     transport: Arc<dyn Transport>,
@@ -78,8 +78,8 @@ mod tests {
     use super::*;
     use logkeeper_keeper::{SegmentStore, StoreSettings};
 
-    use crate::stream::log::register::MemoryRegisters;
-    use crate::stream::log::{KeeperSet, Log, LogConfig};
+    use crate::register::MemoryRegisters;
+    use crate::log::{KeeperSet, Log, LogConfig};
 
     const QUIET_MS: u64 = 1_000;
 

@@ -14,7 +14,7 @@
 
 use logkeeper_keeper::{Caller, Segments};
 use logkeeper_proto::{Event, SegRequest, SegState};
-use logkeeper::stream::log::sign_seal;
+use logkeeper::sign_seal;
 use logkeeper_proto::wire;
 use logkeeper_contract::{
     CellId, DbId, DbRef, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Record,

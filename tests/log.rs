@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use logkeeper::stream::log::port::KeeperPort;
+use logkeeper::KeeperPort;
 use logkeeper_proto::{Event, SegReply, SegRequest};
-use logkeeper::stream::log::register::{MemoryRegisters, RegisterFaults};
-use logkeeper::stream::log::{Fresh, KeeperSet, Log, LogConfig};
+use logkeeper::{MemoryRegisters, RegisterFaults};
+use logkeeper::{KeeperSet, Log, LogConfig};
+use logkeeper_contract::Fresh;
 use logkeeper_contract::{
     Answer, CellId, Checkpoint, DbId, DbRef, DurablePoint, Feed, FenceCertificate, FetchedRoot,
     Head, HeadVersion, KeeperId, LogError, LogResult, LossEvidence, Lsn, Next, NodeId, PoolId,
@@ -581,7 +582,7 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     let mut wrong_key = cp.clone();
     wrong_key.evidence = logkeeper_contract::CheckpointEvidence::Committed {
         genesis: segment.genesis.header(),
-        batch_seal: logkeeper::stream::log::sign_seal(
+        batch_seal: logkeeper::sign_seal(
             &logkeeper_contract::Signer::from_seed(&[9; 32]),
             segment.id,
             r,
@@ -736,7 +737,7 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
 
 #[tokio::test]
 async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
-    use logkeeper::stream::log::register::{Condition, RegisterStore, head_key};
+    use logkeeper::{Condition, RegisterStore, head_key};
     use logkeeper_contract::{CheckpointEvidence, HeadRecord, HeadVersion};
     let world = World::new(Q);
     let writer = world.log(1);
@@ -1801,7 +1802,8 @@ async fn a_segment_younger_than_the_expiry_is_kept() {
 /// genesis and a fall-over to its zone's next candidate.
 #[tokio::test]
 async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
-    use logkeeper::stream::log::hints::{HintState, KeeperHint, keeper_set};
+    use logkeeper::keeper_set;
+    use logkeeper_proto::hint::{HintState, KeeperHint};
     use std::collections::HashSet;
 
     let world = World::new(Q);
@@ -1861,8 +1863,8 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
 /// surviving zones, largest unflushed tail first, through admission.
 #[tokio::test]
 async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
-    use logkeeper::stream::log::admission::Pacing;
-    use logkeeper::stream::log::recovery::ResealQueue;
+    use logkeeper::Pacing;
+    use logkeeper::ResealQueue;
     use std::collections::HashSet;
 
     let mut world = World::new(Q);
@@ -2427,7 +2429,7 @@ async fn max_segment_records_counts_unacknowledged_encryptions() {
 /// installed head and outside its chain are deleted only after a later winning CAS.
 #[tokio::test(start_paused = true)]
 async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans() {
-    use logkeeper::stream::log::register::{Condition, RegisterError, RegisterStore, Tag};
+    use logkeeper::{Condition, RegisterError, RegisterStore, Tag};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct AmbiguousPutRegisters {
@@ -3494,7 +3496,7 @@ impl KeeperPort for ExpiringPort {
         &self,
         keeper: KeeperId,
         request: SegRequest,
-    ) -> logkeeper_contract::BoxFuture<'_, Result<SegReply, logkeeper::stream::log::port::PortError>> {
+    ) -> logkeeper_contract::BoxFuture<'_, Result<SegReply, logkeeper::PortError>> {
         if matches!(request, SegRequest::Append { .. }) && self.expire.lock().contains(&keeper) {
             return Box::pin(async {
                 Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Expired))

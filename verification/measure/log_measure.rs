@@ -24,9 +24,9 @@ use keyhome::{
     FileKeyBucket, FileKms, KeyHome, MemoryKeyBucket, MemoryKms,
     SegmentKeys as KeyHomeSegmentKeys,
 };
-use logkeeper::stream::log::net::TransportPort;
-use logkeeper::stream::log::register::MemoryRegisters;
-use logkeeper::stream::log::{KeeperSet, Log, LogConfig};
+use logkeeper::TransportPort;
+use logkeeper::MemoryRegisters;
+use logkeeper::{KeeperSet, Log, LogConfig};
 use logkeeper_server::{Config, SyncMode};
 use logkeeper_net::{NodeIdentity, StaticDiscovery, connect};
 use logkeeper_contract::{

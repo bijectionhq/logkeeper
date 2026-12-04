@@ -15,10 +15,10 @@ use logkeeper_contract::{CellId, KeeperId, Member, PoolId};
 use logkeeper_contract::SegmentKeys;
 use parking_lot::Mutex;
 
-use super::hints::{HintStore, S3Hints, keeper_set};
-use super::net::TransportPort;
-use super::register::{RegisterStore, S3Registers};
-use super::{KeeperSet, Log, LogConfig};
+use crate::hints::{HintStore, S3Hints, keeper_set};
+use crate::net::TransportPort;
+use crate::register::{RegisterStore, S3Registers};
+use crate::log::{KeeperSet, Log, LogConfig};
 use logkeeper_net::{Discovery, NodeIdentity, ReloadingIdentity, connect};
 
 /// One keeper a node may place segments on, from its configuration.
@@ -451,7 +451,7 @@ mod tests {
         assert_eq!(node.bucket().unwrap(), "heads");
         let timing = node.log_config().unwrap();
         assert_eq!(timing.beacon_interval, Duration::from_millis(1000) / 3);
-        assert_eq!(timing.segment_lifetime, super::super::DEFAULT_SEGMENT_LIFETIME);
+        assert_eq!(timing.segment_lifetime, crate::log::DEFAULT_SEGMENT_LIFETIME);
         assert_eq!(node.keeper_set().unwrap().choose(1, &Default::default()), None);
         let late = config(&format!(r#"{base},"beacon_interval_ms":600}}"#));
         assert!(late.log_config().is_err(), "2 * 600 + 100 > 1000");

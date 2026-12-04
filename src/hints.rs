@@ -8,8 +8,8 @@
 //! zone, never safety. Keepers still refuse a genesis without three distinct
 //! zones, by their own certificates.
 //!
-//! The record's format is `logkeeper_proto::hint`'s, re-exported here; the
-//! keeper's publishing round is `logkeeper-server`'s.
+//! The record's format is `logkeeper-proto`'s (`KeeperHint`, `HintState`);
+//! the keeper's publishing round is `logkeeper-server`'s.
 
 use std::collections::BTreeMap;
 
@@ -17,10 +17,10 @@ use logkeeper_contract::BoxFuture;
 use logkeeper_contract::Member;
 use parking_lot::Mutex;
 
-pub use logkeeper_proto::hint::{HintState, KeeperHint, hint_key, hint_prefix};
+use logkeeper_proto::hint::{KeeperHint, hint_key, hint_prefix};
 
-use super::KeeperSet;
-use super::register::RegisterError;
+use crate::log::KeeperSet;
+use crate::register::RegisterError;
 
 pub type Objects = Vec<(String, Vec<u8>)>;
 
@@ -119,7 +119,7 @@ mod s3 {
     use logkeeper_contract::BoxFuture;
 
     use super::{HintStore, KeeperHint, Objects, hint_prefix};
-    use crate::stream::log::register::RegisterError;
+    use crate::register::RegisterError;
 
     #[derive(Clone, Debug)]
     pub struct S3Hints {

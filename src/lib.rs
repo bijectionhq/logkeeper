@@ -1,4 +1,6 @@
-//! The logkeeper: database logs over chains of segments (SPEC r4).
+//! The logkeeper client: database logs over chains of segments (SPEC r4,
+//! `IDEAL.md` §0). The contract it implements, `logkeeper_contract::LogApi`,
+//! and its vocabulary are `logkeeper-contract`'s (`docs/endgame/CONTRACT.md`).
 //!
 //! A database's authority is one head register in object storage, written
 //! by compare-and-set. A hot head names a segment with a fixed writer and
@@ -6,6 +8,48 @@
 //! the segment's key, a quorum of two acknowledges them, and a new writer
 //! fences a quorum and recovers the end before it seals the head onto a
 //! successor segment. Cold heads carry an opaque root and hold no keeper
-//! state. See [`stream::log`].
+//! state.
+//!
+//! The modules are private; this root is the API:
+//!
+//! - [`Log`]: one node's handle ([`LogConfig`], [`KeeperSet`], [`sign_seal`]);
+//! - the head register on an object store, CAS by conditional put
+//!   ([`RegisterStore`], [`MemoryRegisters`], `S3Registers`);
+//! - how a [`Log`] reaches a keeper ([`KeeperPort`], [`PortError`]), over
+//!   `logkeeper-net` ([`TransportPort`]); `logkeeper_testkit::MemoryKeepers`
+//!   provides in-process keepers with scripted faults;
+//! - keeper hints, the client's side: listing them and choosing members
+//!   ([`HintStore`], [`MemoryHints`], `S3Hints`, [`keeper_set`]);
+//! - recovery pacing after a zone loss ([`ResealQueue`], [`Admission`],
+//!   [`Pacing`]);
+//! - feature `stream`: a node's wiring from configuration ([`NodeConfig`]).
+//!
+//! The keepers themselves (the segment state machine and its store,
+//! ciphertext only, zero keys) are `logkeeper-keeper`'s; this crate never
+//! links them.
 
-pub mod stream;
+mod admission;
+mod hints;
+mod log;
+mod net;
+#[cfg(feature = "stream")]
+mod node;
+mod port;
+mod recovery;
+mod register;
+
+pub use admission::{Admission, Admitted, Pacing};
+#[cfg(feature = "s3")]
+pub use hints::S3Hints;
+pub use hints::{HintStore, MemoryHints, Objects, keeper_set};
+pub use log::{DEFAULT_SEGMENT_LIFETIME, KeeperSet, Log, LogConfig, sign_seal};
+pub use net::TransportPort;
+#[cfg(feature = "stream")]
+pub use node::{ConfiguredKeeper, HintDiscovery, KeeperDirectory, KeyHomeConfig, NodeConfig};
+pub use port::{KeeperPort, PortError};
+pub use recovery::ResealQueue;
+#[cfg(feature = "s3")]
+pub use register::S3Registers;
+pub use register::{
+    Condition, MemoryRegisters, RegisterError, RegisterFaults, RegisterStore, Tag, head_key,
+};

@@ -2,7 +2,7 @@
 //! `Request::Segment` in [`wire`] bytes and comes back as a [`SegReply`].
 //!
 //! - Client side: [`call`] sends one request over any [`Transport`]. The
-//!   Log's `KeeperPort` adapter (`logkeeper::stream::log::net`) wraps it.
+//!   Log's `KeeperPort` adapter (`logkeeper::net`) wraps it.
 //! - Server side: [`answer_segment`] decodes a body, has a
 //!   [`SegmentService`] decide it, and encodes the reply. The keeper
 //!   implements the service; this crate never links it.

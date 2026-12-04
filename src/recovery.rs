@@ -21,8 +21,8 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use logkeeper_contract::{DbRef, Head, LogError, LogResult, Versioned};
 
-use super::Log;
-use super::admission::{Admission, Pacing};
+use crate::log::Log;
+use crate::admission::{Admission, Pacing};
 
 /// A paced reseal queue.
 #[derive(Clone)]

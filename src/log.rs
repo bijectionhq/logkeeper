@@ -1,37 +1,12 @@
-//! `log` (`IDEAL.md` §0): keepers, per-segment keys, fence, query, the head
-//! register, `seal`, and one `Checkpoint`. The contract types live in
-//! `logkeeper_contract::log`.
-//!
-//! - the keepers themselves (the segment state machine and its store, ciphertext
-//!   only, zero keys) are `logkeeper-keeper`'s; this crate never links them.
-//! - [`register`]: the head register on an object store (CAS by conditional put).
-//! - [`port`]: how a [`Log`] reaches a keeper; `logkeeper_testkit::MemoryKeepers`
-//!   provides in-process keepers with scripted faults.
-//! - [`Log`]: one node's handle: `head`, `create`, `adopt`, `seal`, `append`,
-//!   `query`, `read`, `fence`, `trim`, `checkpoint`, `drop_segment`,
-//!   `witness` (keeper-signed time, no segment, no write), plus
-//!   [`Log::fresh`] (one reader rule, §0.3) and [`Log::reseal`] (writer
-//!   self-seal / `D_seg` roll).
+//! [`Log`]: one node's handle on its databases' logs (`IDEAL.md` §0):
+//! `head`, `create`, `adopt`, `seal`, `append`, `query`, `read`, `fence`,
+//! `trim`, `checkpoint`, `drop_segment`, `witness` (keeper-signed time, no
+//! segment, no write), plus [`Log::fresh`] (one reader rule, §0.3) and
+//! [`Log::reseal`] (writer self-seal / `D_seg` roll); its [`LogConfig`], the
+//! [`KeeperSet`] it chooses members from, and [`sign_seal`].
 //!
 //! **Safety needs no clock.** Silence (`q`), beacons, `D_seg`, and timeouts
 //! only decide how fast things happen.
-
-pub mod admission;
-pub mod hints;
-pub mod identity;
-/// The segment-wire vocabulary at its earlier path, for what RTDB names until
-/// wave 5 (`docs/CRATE-GRAPH.md` §10.9). The state machine is
-/// `logkeeper_keeper::Segments`; the wire is `logkeeper-proto`'s.
-pub mod keeper {
-    pub use logkeeper_contract::Caller;
-    pub use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
-}
-pub mod net;
-#[cfg(feature = "stream")]
-pub mod node;
-pub mod port;
-pub mod recovery;
-pub mod register;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -51,7 +26,7 @@ use logkeeper_contract::{
     TimeWitness, Versioned, Witnessed, admit_drop, chain_base, chain_step, feed_via, fork_chain, open_record_payload,
     roll_due, root_digest, seal_record_payload,
 };
-pub use logkeeper_contract::Fresh;
+use logkeeper_contract::Fresh;
 use logkeeper_law as law;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -60,8 +35,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
-use port::{KeeperPort, PortError};
-use register::{Condition, RegisterError, RegisterStore, head_key};
+use crate::port::{KeeperPort, PortError};
+use crate::register::{self, Condition, RegisterError, RegisterStore, head_key};
 
 /// Most records one repair or read page carries.
 const PAGE: u32 = 1024;
