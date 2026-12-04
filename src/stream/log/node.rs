@@ -19,7 +19,7 @@ use super::hints::{HintStore, S3Hints, keeper_set};
 use super::net::TransportPort;
 use super::register::{RegisterStore, S3Registers};
 use super::{KeeperSet, Log, LogConfig};
-use crate::stream::transport::{Discovery, NodeIdentity, ReloadingIdentity, connect};
+use logkeeper_net::{Discovery, NodeIdentity, ReloadingIdentity, connect};
 
 /// One keeper a node may place segments on, from its configuration.
 #[derive(Clone, Debug, serde::Deserialize)]

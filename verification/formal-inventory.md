@@ -22,7 +22,7 @@ code in phase 2; they remain in the git history.
 
 | Area | Status | Production code |
 | --- | --- | --- |
-| [`stream_frame`](verus/stream_frame/README.md) | Shipped-verified | `src/stream/kwire/layout.rs`: frame fields, length and checksum |
+| [`stream_frame`](verus/stream_frame/README.md) | Shipped-verified | `proto/src/kwire/layout.rs` (`logkeeper-proto`): frame fields, length and checksum |
 | [`log_rules`](verus/log_rules/README.md) | Shipped-verified (92 functions, 50 controls) | `law/src/segment.rs` (the keeper step's and writer's rules, the trim gate, the `K_S` genesis ordering, the witness time) and `law/src/acceptance.rs` (checkpoint, fence certificate, drop, roll, masking binding, witness inliers) |
 
 ## IDEAL §0 segment keeper, writer and contract laws (`log_rules`)

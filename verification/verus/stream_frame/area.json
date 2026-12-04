@@ -13,14 +13,14 @@
     "frame-accepts-any-checksum": {
       "mutate": [
         {
-          "file": "src/stream/kwire/layout.rs",
+          "file": "proto/src/kwire/layout.rs",
           "find": "    committed_crc == computed_crc\n",
           "replace": "    true\n"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/kwire/layout.rs",
+          "file": "proto/src/kwire/layout.rs",
           "function": "checksum_matches",
           "category": "postcondition not satisfied"
         }
@@ -30,14 +30,14 @@
     "frame-accepts-a-short-length": {
       "mutate": [
         {
-          "file": "src/stream/kwire/layout.rs",
+          "file": "proto/src/kwire/layout.rs",
           "find": "    declared as usize == actual\n",
           "replace": "    declared as usize <= actual\n"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/kwire/layout.rs",
+          "file": "proto/src/kwire/layout.rs",
           "function": "length_matches",
           "category": "postcondition not satisfied"
         }

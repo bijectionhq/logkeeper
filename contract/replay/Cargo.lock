@@ -306,6 +306,8 @@ dependencies = [
  "libc",
  "logkeeper-contract",
  "logkeeper-law",
+ "logkeeper-net",
+ "logkeeper-proto",
  "parking_lot",
  "prost",
  "ring",
@@ -333,12 +335,36 @@ name = "logkeeper-law"
 version = "0.1.0"
 
 [[package]]
+name = "logkeeper-net"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "logkeeper-contract",
+ "logkeeper-proto",
+ "parking_lot",
+ "sha2",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "logkeeper-proto"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "logkeeper-contract",
+]
+
+[[package]]
 name = "logkeeper-testkit"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "logkeeper",
  "logkeeper-contract",
+ "logkeeper-proto",
  "parking_lot",
  "serde",
  "tokio",

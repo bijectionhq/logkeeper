@@ -46,6 +46,8 @@ RULES = [
     rule('ns-fail', 'no_module_named', segments=['stream']),
     rule('facade-fail', 'facade'),
     rule('depth-pass', 'max_depth', max=4),
+    rule('depth-prod-pass', 'max_depth', max=2, over='production'),
+    rule('depth-all-fail', 'max_depth', max=2),
     rule('cycles-pass', 'module_cycles', max=0),
     rule('unnamed-report', 'unnamed_pub', max=0, enforce=False),
 ]
@@ -53,7 +55,7 @@ WANT = {'pend-crate': 'pending', 'pend-wave': 'pending', 'excl-fail': 'fail', 'e
         'eq-pass': 'pass', 'eq-fail': 'fail', 'nodeps-pass': 'pass', 'nodeps-fail': 'fail',
         'dev-pass': 'pass', 'dev-fail': 'fail', 'def-pass': 'pass', 'def-fail': 'fail',
         'mod-report': 'fail', 'ns-fail': 'fail', 'facade-fail': 'fail', 'depth-pass': 'pass',
-        'cycles-pass': 'pass', 'unnamed-report': 'fail'}
+        'depth-prod-pass': 'pass', 'depth-all-fail': 'fail', 'cycles-pass': 'pass', 'unnamed-report': 'fail'}
 GATE = sorted(k for k, v in WANT.items() if v == 'fail' and k not in ('mod-report', 'unnamed-report'))
 
 with tempfile.TemporaryDirectory(prefix='endgame-fixture-') as directory:

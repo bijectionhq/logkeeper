@@ -13,8 +13,9 @@
 //! (or [`mutate`]) starts from requests that reach deep paths.
 
 use logkeeper::stream::log::keeper::{Caller, Segments};
-use logkeeper::stream::log::proto::{Event, SegRequest, SegState};
-use logkeeper::stream::log::{sign_seal, wire};
+use logkeeper_proto::{Event, SegRequest, SegState};
+use logkeeper::stream::log::sign_seal;
+use logkeeper_proto::wire;
 use logkeeper_contract::next::log::{
     CellId, DbId, DbRef, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Record,
     SegmentGenesis, SegmentId, Signer, chain_base, chain_step,

@@ -25,11 +25,9 @@ pub mod net;
 #[cfg(feature = "stream")]
 pub mod node;
 pub mod port;
-pub mod proto;
 pub mod recovery;
 pub mod register;
 pub mod store;
-pub mod wire;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -57,7 +55,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
+use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 use port::{KeeperPort, PortError};
 use register::{Condition, RegisterError, RegisterStore, head_key};
 
@@ -2245,7 +2243,7 @@ impl Log {
             .get(&segment.genesis.db.pool, segment.id)
             .await
             .map_err(segment_key_error)?;
-        let page_max = max.min(wire::MAX_RECORDS as usize);
+        let page_max = max.min(logkeeper_proto::MAX_RECORDS as usize);
         let ask = page_max.max(logkeeper_contract::MAX_APPEND_RECORDS);
         let want = (committed.0 - from.0 + 1).min(ask as u64) as u32;
         let mut best: Vec<(Lsn, Record)> = Vec::new();

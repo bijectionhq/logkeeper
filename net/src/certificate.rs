@@ -1,8 +1,8 @@
 //! A node's certificate identity: its chain, private key and trust anchors
 //! ([`NodeIdentity`]), and what a Logkeeper certificate names ([`Named`],
-//! [`Caller`]). The TLS shell (`transport`) builds its client and server
-//! configurations from it, and the keeper wire (`kwire`) renews it; this
-//! module depends on neither.
+//! [`Caller`]). The TLS shell ([`crate::transport`]) builds its client and
+//! server configurations from it, and the keeper wire ([`crate::kwire`])
+//! renews it; this module depends on neither.
 
 use std::{
     fmt, io,
@@ -256,6 +256,12 @@ impl NodeIdentity {
     /// How a keeper sees this node.
     pub fn caller(&self) -> &Caller {
         &self.named.caller
+    }
+
+    /// Whether the certificate is in the reserved `keepers` pool: only such
+    /// an identity serves the keeper wire.
+    pub fn is_keeper(&self) -> bool {
+        self.named.is_keeper()
     }
 
     /// The SubjectPublicKeyInfo key bytes, which history keys must differ from.

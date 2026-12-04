@@ -124,9 +124,9 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   of the wall clock, and whether by more than `MAX_WITNESS_STEP`; checked at
   open, after each `Witnessed` reply and at each scrape, with an incident
   logged when it becomes stuck and when it recovers. The exporter
-  (`stream/transport.rs`, `render_metrics`) adds
+  (`src/stream/transport.rs`, `render_metrics`) adds
   `logkeeper_witness_ahead_seconds` and `logkeeper_witness_stuck`.
-- `stream/log/wire.rs` — canonical `SegRequest`, `SegReply`, `Event` encoding
+- `proto/src/wire.rs` (`logkeeper-proto`) — canonical `SegRequest`, `SegReply`, `Event` encoding
   (`wire::VERSION = 0xEF`; request `11` = `Witness`, reply `0x88` = `Witnessed`,
   refusal `16` = `Unavailable`).
 - `stream/log/hints.rs` — `KeeperHint` (`v5`), `Advertiser`, `S3Hints`,

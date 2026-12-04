@@ -13,7 +13,7 @@ use logkeeper_contract::next::log::{
 };
 
 use super::keeper::{Caller, Segments, TestWriter};
-use super::proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
+use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
 
 struct Gen(u64);
 

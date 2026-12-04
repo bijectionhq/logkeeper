@@ -21,9 +21,9 @@ Each physical frame carries:
 ## Live tags
 
 - `0x20` (`SEGMENT_REQUEST`): length-prefixed canonical `SegRequest` bytes
-  encoded by `stream::log::wire` (`wire::VERSION = 0xEF`).
+  encoded by `logkeeper_proto::wire` (`wire::VERSION = 0xEF`).
 - `0xa0` (`SEGMENT_REPLY`): length-prefixed canonical `SegReply` bytes
-  encoded by `stream::log::wire` (`wire::VERSION = 0xEF`).
+  encoded by `logkeeper_proto::wire` (`wire::VERSION = 0xEF`).
 - `0xff` (`CONTINUATION`): fragments a logical message exceeding one physical
   frame. Each fragment carries `total_len (u64) ‖ offset (u64) ‖ logical_crc32 (u32) ‖ chunk`.
   The receiver verifies bounds, contiguous offsets, common length/CRC, and final
@@ -35,5 +35,7 @@ No wire message carries the caller's identity as proof. The keeper derives
 `Caller` (SPKI key digest, node UUID, cell, pool, role) from the authenticated
 mTLS peer certificate once per connection.
 
-Use `codec::{write_request, read_request, write_reply, read_reply}` on the
-authenticated TLS stream.
+This crate (`logkeeper-proto`) holds the pure encoding: `codec` for one
+message, `frame` for physical frames and reassembly. On the authenticated TLS
+stream use `logkeeper_net::kwire::{write_request, read_request, write_reply,
+read_reply}`.

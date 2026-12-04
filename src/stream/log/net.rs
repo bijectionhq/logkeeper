@@ -1,16 +1,20 @@
-//! The segment wire over the keeper transport (mTLS, `kwire`): a
-//! [`KeeperPort`] that sends each [`SegRequest`] as `Request::Segment` in
-//! `wire` bytes. The keeper derives the caller from the peer certificate.
+//! The Log's [`KeeperPort`] over the keeper transport (mTLS, `kwire`): each
+//! [`SegRequest`] goes through `logkeeper_net::segment::call`, which sends it
+//! as `Request::Segment` in `wire` bytes. The keeper derives the caller from
+//! the peer certificate.
+//!
+//! Only the adapter stays here: it implements the Log's own port and maps
+//! `TransportError` to `PortError`. The wire glue is `logkeeper-net`'s.
 
 use std::sync::Arc;
 
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::next::log::{KeeperId, KeyDigest, NodeId};
 
-use super::proto::{SegReply, SegRequest};
+use logkeeper_net::{Transport, TransportError, segment};
+use logkeeper_proto::{SegReply, SegRequest};
+
 use super::port::{KeeperPort, PortError};
-use super::wire;
-use crate::stream::kwire::{Reply, Request, Transport, TransportError};
 
 pub struct TransportPort {
     transport: Arc<dyn Transport>,
@@ -37,19 +41,15 @@ impl KeeperPort for TransportPort {
         request: SegRequest,
     ) -> BoxFuture<'_, Result<SegReply, PortError>> {
         Box::pin(async move {
-            let body = wire::encode_request(&request).into();
-            let reply = self
-                .transport
-                .call(keeper, Request::Segment { body })
+            segment::call(self.transport.as_ref(), keeper, &request)
                 .await
                 .map_err(|error| match error {
                     TransportError::TimedOut => PortError::TimedOut,
+                    // A reply that does not decode is a `Protocol` error.
                     TransportError::Unreachable | TransportError::Protocol(_) => {
                         PortError::Unreachable
                     }
-                })?;
-            let Reply::Segment { body } = reply;
-            wire::decode_reply(&body).ok_or(PortError::Unreachable)
+                })
         })
     }
 }
@@ -57,7 +57,8 @@ impl KeeperPort for TransportPort {
 #[cfg(all(test, feature = "stream"))]
 mod tests {
     //! The Log over real segment stores (files) and the kwire segment
-    //! bodies, through `transport::answer_segment`; only TLS is skipped.
+    //! bodies, through `logkeeper_net::segment::answer_segment`; only TLS is
+    //! skipped.
 
     use std::collections::HashMap;
     use std::path::Path;
@@ -70,6 +71,9 @@ mod tests {
     use logkeeper_contract::next::{Caller, Scope};
     use logkeeper_testkit::MemorySegmentKeys;
     use parking_lot::Mutex;
+
+    use logkeeper_net::SegmentService;
+    use logkeeper_proto::kwire::{Reply, Request};
 
     use super::*;
     use crate::stream::log::register::MemoryRegisters;
@@ -103,7 +107,8 @@ mod tests {
                     .get(&keeper)
                     .cloned()
                     .ok_or(TransportError::Unreachable)?;
-                crate::stream::transport::answer_segment(Some(store), &self.caller, body).await
+                let store: Arc<dyn SegmentService> = store;
+                segment::answer_segment(Some(store), &self.caller, body).await
             })
         }
     }

@@ -1,13 +1,17 @@
+//! The keeper frame: one logical message in one physical frame, or split
+//! into continuation frames when it is larger than a frame. Every physical
+//! frame is `length u32 ‖ "LKW1" ‖ content ‖ crc32 u32`; a continuation's
+//! content starts with `0xff ‖ total u64 ‖ offset u64 ‖ message crc32 u32`.
+//!
+//! Pure bytes: [`physical_frames`] lays a message out, [`frame_len`] and
+//! [`Decoder::frame`] check one frame read from a socket, and [`assemble`]
+//! reassembles a message. `logkeeper_net::kwire` does the reading and writing.
+
 use std::io;
 
 use bytes::{Buf, Bytes};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::{
-    MAX_FRAME_BYTES, Reply, Request,
-    codec::{read_reply_body, read_request_body, write_reply_body, write_request_body},
-    layout,
-};
+use super::{MAX_FRAME_BYTES, layout};
 
 const MAGIC: [u8; 4] = *b"LKW1";
 const LENGTH_BYTES: usize = 4;
@@ -19,11 +23,11 @@ const FRAGMENT: u8 = 0xff;
 const FRAGMENT_HEADER_BYTES: usize = 1 + 8 + 8 + 4;
 const MAX_FRAGMENT_BYTES: usize = MAX_BODY_BYTES - FRAGMENT_HEADER_BYTES;
 
-pub(super) fn invalid(message: &'static str) -> io::Error {
+pub(crate) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-pub(super) struct Encoder {
+pub(crate) struct Encoder {
     bytes: Vec<u8>,
     limit: usize,
 }
@@ -92,7 +96,9 @@ impl Encoder {
 
 }
 
-pub(super) struct Decoder {
+/// The content of one physical frame, or of one reassembled logical message,
+/// read field by field.
+pub struct Decoder {
     bytes: Bytes,
 }
 
@@ -170,33 +176,6 @@ impl Decoder {
     }
 }
 
-/// Write a complete request, using continuation frames for a large message.
-pub async fn write_request(
-    stream: &mut (impl AsyncWrite + Unpin),
-    request: &Request,
-) -> io::Result<()> {
-    let mut out = Encoder::body();
-    write_request_body(&mut out, request)?;
-    write_message(stream, out.finish_body()).await
-}
-
-/// Read one logical request before allowing the caller to dispatch it.
-pub async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Request> {
-    read_request_body(read_message(stream).await?)
-}
-
-/// Write a complete reply, using continuation frames for a large message.
-pub async fn write_reply(stream: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> io::Result<()> {
-    let mut out = Encoder::body();
-    write_reply_body(&mut out, reply)?;
-    write_message(stream, out.finish_body()).await
-}
-
-/// Read one logical reply, including any continuation frames.
-pub async fn read_reply(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Reply> {
-    read_reply_body(read_message(stream).await?)
-}
-
 fn physical_header(body_len: usize) -> [u8; HEADER_BYTES] {
     let len = (MAGIC.len() + body_len + CHECKSUM_BYTES) as u32;
     let mut header = [0; HEADER_BYTES];
@@ -213,88 +192,140 @@ fn physical_checksum(prefix: &[u8], body: &[u8]) -> [u8; CHECKSUM_BYTES] {
     crc.finalize().to_be_bytes()
 }
 
-/// Write one logical message without changing its canonical body encoding.
-async fn write_message(stream: &mut (impl AsyncWrite + Unpin), body: Bytes) -> io::Result<()> {
+/// One physical frame of a message, as the four byte runs written in order:
+/// the header, a continuation's fragment header (empty for a whole message),
+/// the payload, and the checksum.
+pub struct PhysicalFrame<'a> {
+    header: [u8; HEADER_BYTES],
+    fragment: [u8; FRAGMENT_HEADER_BYTES],
+    fragment_len: usize,
+    payload: &'a [u8],
+    crc: [u8; CHECKSUM_BYTES],
+}
+
+impl<'a> PhysicalFrame<'a> {
+    fn new(prefix: &[u8], payload: &'a [u8]) -> Self {
+        let mut fragment = [0; FRAGMENT_HEADER_BYTES];
+        fragment[..prefix.len()].copy_from_slice(prefix);
+        Self {
+            header: physical_header(prefix.len() + payload.len()),
+            fragment,
+            fragment_len: prefix.len(),
+            payload,
+            crc: physical_checksum(prefix, payload),
+        }
+    }
+
+    /// The frame's bytes, in the order they go on the wire.
+    pub fn parts(&self) -> [&[u8]; 4] {
+        [
+            &self.header,
+            &self.fragment[..self.fragment_len],
+            self.payload,
+            &self.crc,
+        ]
+    }
+}
+
+/// Lay out one logical message without changing its canonical body
+/// encoding: one physical frame when it fits, else continuation frames.
+pub fn physical_frames(body: &[u8]) -> Vec<PhysicalFrame<'_>> {
     if body.len() <= MAX_BODY_BYTES {
-        write_physical_frame(stream, &[], &body).await?;
-    } else {
-        let total = (body.len() as u64).to_be_bytes();
-        let checksum = crc32fast::hash(&body).to_be_bytes();
-        let mut offset = 0usize;
-        for chunk in body.chunks(MAX_FRAGMENT_BYTES) {
+        return vec![PhysicalFrame::new(&[], body)];
+    }
+    let total = (body.len() as u64).to_be_bytes();
+    let checksum = crc32fast::hash(body).to_be_bytes();
+    let mut offset = 0usize;
+    body.chunks(MAX_FRAGMENT_BYTES)
+        .map(|chunk| {
             let mut header = [FRAGMENT; FRAGMENT_HEADER_BYTES];
             header[1..9].copy_from_slice(&total);
             header[9..17].copy_from_slice(&(offset as u64).to_be_bytes());
             header[17..].copy_from_slice(&checksum);
-            write_physical_frame(stream, &header, chunk).await?;
             offset += chunk.len();
-        }
+            PhysicalFrame::new(&header, chunk)
+        })
+        .collect()
+}
+
+/// The whole length of a physical frame whose leading length field is
+/// `len`, the field included; an error for a length no frame may have. The
+/// reader then reads the rest and checks it with [`Decoder::frame`].
+pub fn frame_len(len: u32) -> io::Result<usize> {
+    let len = len as usize;
+    if len <= OVERHEAD - LENGTH_BYTES || len > MAX_FRAME_BYTES - LENGTH_BYTES {
+        return Err(invalid("invalid kwire frame length"));
     }
-    stream.flush().await
+    Ok(len + LENGTH_BYTES)
 }
 
-async fn write_physical_frame(
-    stream: &mut (impl AsyncWrite + Unpin),
-    prefix: &[u8],
-    body: &[u8],
-) -> io::Result<()> {
-    let header = physical_header(prefix.len() + body.len());
-    let crc = physical_checksum(prefix, body);
-    stream.write_all(&header).await?;
-    stream.write_all(prefix).await?;
-    stream.write_all(body).await?;
-    stream.write_all(&crc).await
+/// Where reassembling a logical message stands after a physical frame.
+pub enum Assembly {
+    /// A complete message that passed every integrity check.
+    Message(Decoder),
+    /// More continuation frames are due; give the next to
+    /// [`Reassembly::push`].
+    Partial(Reassembly),
 }
 
-/// Return only after a complete logical message has passed all integrity checks.
-async fn read_message(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Decoder> {
-    let first = read_physical_frame(stream).await?;
+/// A logical message being reassembled from continuation frames.
+pub struct Reassembly {
+    total: usize,
+    checksum: u32,
+    body: Vec<u8>,
+    crc: crc32fast::Hasher,
+}
+
+/// Start a message at its first physical frame. Returns a message only once
+/// it has passed all integrity checks.
+pub fn assemble(first: Decoder) -> io::Result<Assembly> {
     if first.tag()? != FRAGMENT {
-        return Ok(first);
+        return Ok(Assembly::Message(first));
     }
-    let mut fragment = Fragment::decode(first)?;
+    let fragment = Fragment::decode(first)?;
     let total = fragment.total;
-    let checksum = fragment.checksum;
     if total <= MAX_BODY_BYTES || total > isize::MAX as usize {
         return Err(invalid("invalid kwire fragmented message length"));
     }
+    Reassembly {
+        total,
+        checksum: fragment.checksum,
+        body: Vec::new(),
+        crc: crc32fast::Hasher::new(),
+    }
+    .accept(fragment)
+}
 
-    let mut body = Vec::new();
-    let mut crc = crc32fast::Hasher::new();
-    loop {
-        let remaining = total - body.len();
-        if fragment.total != total
-            || fragment.checksum != checksum
-            || fragment.offset != body.len()
+impl Reassembly {
+    /// The next physical frame of the message.
+    pub fn push(self, frame: Decoder) -> io::Result<Assembly> {
+        let fragment = Fragment::decode(frame)?;
+        self.accept(fragment)
+    }
+
+    fn accept(mut self, fragment: Fragment) -> io::Result<Assembly> {
+        let remaining = self.total - self.body.len();
+        if fragment.total != self.total
+            || fragment.checksum != self.checksum
+            || fragment.offset != self.body.len()
             || fragment.payload.len() != remaining.min(MAX_FRAGMENT_BYTES)
         {
             return Err(invalid("invalid kwire fragment sequence"));
         }
-        body.try_reserve(fragment.payload.len())
+        self.body
+            .try_reserve(fragment.payload.len())
             .map_err(io::Error::other)?;
-        crc.update(&fragment.payload);
-        body.extend_from_slice(&fragment.payload);
+        self.crc.update(&fragment.payload);
+        self.body.extend_from_slice(&fragment.payload);
 
-        if body.len() == total {
-            if !layout::checksum_matches(checksum, crc.finalize()) {
+        if self.body.len() == self.total {
+            if !layout::checksum_matches(self.checksum, self.crc.finalize()) {
                 return Err(invalid("kwire fragmented message checksum mismatch"));
             }
-            return Ok(Decoder::body(body.into()));
+            return Ok(Assembly::Message(Decoder::body(self.body.into())));
         }
-        fragment = Fragment::decode(read_physical_frame(stream).await?)?;
+        Ok(Assembly::Partial(self))
     }
-}
-
-async fn read_physical_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Decoder> {
-    let len = stream.read_u32().await? as usize;
-    if len <= OVERHEAD - LENGTH_BYTES || len > MAX_FRAME_BYTES - LENGTH_BYTES {
-        return Err(invalid("invalid kwire frame length"));
-    }
-
-    let mut frame = vec![0; len + LENGTH_BYTES];
-    frame[..LENGTH_BYTES].copy_from_slice(&(len as u32).to_be_bytes());
-    stream.read_exact(&mut frame[LENGTH_BYTES..]).await?;
-    Decoder::frame(frame.into())
 }
 
 struct Fragment {

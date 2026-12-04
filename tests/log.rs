@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper::stream::log::port::KeeperPort;
-use logkeeper::stream::log::proto::{Event, SegReply, SegRequest};
+use logkeeper_proto::{Event, SegReply, SegRequest};
 use logkeeper::stream::log::register::{MemoryRegisters, RegisterFaults};
 use logkeeper::stream::log::{Fresh, KeeperSet, Log, LogConfig};
 use logkeeper_contract::next::log::{
@@ -1322,7 +1322,7 @@ async fn a_malicious_repairer_cannot_inject_records() {
     flipped.masking = true;
     assert_eq!(
         attacker.call(m[2], repair(flipped)).await,
-        Ok(SegReply::Refused(logkeeper::stream::log::proto::SegRefusal::Malformed))
+        Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Malformed))
     );
     // Flipped consistently (bit and leading byte): the leaf, so the chain,
     // no longer meets the writer's seal.
@@ -1333,7 +1333,7 @@ async fn a_malicious_repairer_cannot_inject_records() {
     for forged in [logkeeper_testkit::sealed_fixture(false, b"evil"), relabelled] {
         assert_eq!(
             attacker.call(m[2], repair(forged)).await,
-            Ok(SegReply::Refused(logkeeper::stream::log::proto::SegRefusal::Forged))
+            Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Forged))
         );
     }
     assert_eq!(
@@ -1747,7 +1747,7 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
             }
         )
         .await,
-        Ok(SegReply::Refused(logkeeper::stream::log::proto::SegRefusal::Fenced))
+        Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Fenced))
     );
 }
 
@@ -1966,7 +1966,7 @@ async fn no_append_before_the_writers_own_cas() {
 /// segment decreases when it is dropped, by `drop_segment` or by expiry.
 #[tokio::test(start_paused = true)]
 async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
-    use logkeeper::stream::log::proto::SegState;
+    use logkeeper_proto::SegState;
     let scalars = |s: &SegState| [s.accepted, s.commit, s.last_masking, s.base];
     let no_decrease = |before: &SegState, after: &SegState| {
         assert!(after.fenced);
@@ -3497,7 +3497,7 @@ impl KeeperPort for ExpiringPort {
     ) -> logkeeper_contract::BoxFuture<'_, Result<SegReply, logkeeper::stream::log::port::PortError>> {
         if matches!(request, SegRequest::Append { .. }) && self.expire.lock().contains(&keeper) {
             return Box::pin(async {
-                Ok(SegReply::Refused(logkeeper::stream::log::proto::SegRefusal::Expired))
+                Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Expired))
             });
         }
         self.inner.call(keeper, request)

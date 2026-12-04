@@ -15,7 +15,7 @@
  "waves": [
   {"n": 1, "name": "testkit", "status": "done"},
   {"n": 2, "name": "law (one copy of the rules; Verus moves to the real crate)", "status": "done"},
-  {"n": 3, "name": "proto + net", "status": "todo"},
+  {"n": 3, "name": "proto + net", "status": "done"},
   {"n": 4, "name": "keeper + server split (turns on R1)", "status": "todo"},
   {"n": 5, "name": "surfaces: pub(crate), facades, drop stream:: and next:: (turns on R7 and R8)", "status": "todo"}
  ],
@@ -30,10 +30,10 @@
   {"module": "logkeeper::stream::log::fuzzing", "to": "logkeeper-testkit"},
   {"module": "logkeeper::stream::log::proto", "to": "logkeeper-proto"},
   {"module": "logkeeper::stream::log::wire", "to": "logkeeper-proto"},
-  {"module": "logkeeper::stream::kwire", "to": "logkeeper-proto"},
-  {"module": "logkeeper::stream::transport", "to": "logkeeper-net"},
+  {"module": "logkeeper::stream::kwire", "to": "logkeeper-net", "note": "wave 3 left only a re-export of logkeeper_net::Transport for RTDB; removed at wave 5"},
+  {"module": "logkeeper::stream::transport", "to": "logkeeper-server", "note": "wave 3 moved TLS, certificates, discovery and connections to logkeeper-net; the keeper's Config and serving loop stay for the server split (wave 4)"},
   {"module": "logkeeper::stream::certificate", "to": "logkeeper-net"},
-  {"module": "logkeeper::stream::log::net", "to": "logkeeper-net"},
+  {"module": "logkeeper::stream::log::net", "to": "logkeeper", "note": "TransportPort, the Log's KeeperPort adapter (the port is the client seam); the wire glue moved to logkeeper_net::segment"},
   {"module": "logkeeper::stream::log::keeper", "to": "logkeeper-keeper"},
   {"module": "logkeeper::stream::log::store", "to": "logkeeper-keeper"},
   {"module": "logkeeper::stream::log::recovery", "to": "logkeeper-keeper"},
@@ -85,7 +85,8 @@
    "segments": ["stream", "next"], "wave": 5},
   {"id": "R7b", "name": "each crate's root is its facade", "kind": "facade",
    "why": "every pub item something outside the crate names is exported at the crate root", "wave": 5},
-  {"id": "R8a", "name": "crate depth at most 4", "kind": "max_depth", "max": 4},
+  {"id": "R8a", "name": "crate depth at most 4, the design's own longest chain", "kind": "max_depth", "max": 4, "over": "production",
+   "why": "4 edges is the target diagram's longest chain (server -> keeper -> proto -> contract -> law; logkeeper -> net -> proto -> contract -> law), so any extra layer fails; the dev-only test kit, which depends on everything, is not a layer"},
   {"id": "R8b", "name": "zero module cycles", "kind": "module_cycles", "max": 0, "wave": 5},
   {"id": "R8c", "name": "no pub item unnamed outside its crate", "kind": "unnamed_pub", "max": 0, "wave": 5,
    "enforce": false, "why": "a measured count with a target of 0; reported, never gated"}

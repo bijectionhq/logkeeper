@@ -28,7 +28,8 @@ use logkeeper::stream::durability::SyncMode;
 use logkeeper::stream::log::net::TransportPort;
 use logkeeper::stream::log::register::MemoryRegisters;
 use logkeeper::stream::log::{KeeperSet, Log, LogConfig};
-use logkeeper::stream::transport::{Config, NodeIdentity, StaticDiscovery, connect};
+use logkeeper::stream::transport::Config;
+use logkeeper_net::{NodeIdentity, StaticDiscovery, connect};
 use logkeeper_contract::next::log::{
     CellId, DbId, DbRef, Digest32, FetchedRoot, Head, KeeperId as ContractKeeperId, Lsn, Member,
     Next, PoolId, Record, RootBasis, RootFetch, SegmentRef, root_digest,

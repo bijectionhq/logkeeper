@@ -51,7 +51,7 @@ use logkeeper_law as law;
 pub use logkeeper_contract::next::Caller;
 
 // The segment-wire vocabulary lives in `proto`; these are its earlier paths.
-pub use super::proto::{Event, SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
+pub use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 
 struct Live {
     id: SegmentId,
@@ -852,7 +852,7 @@ impl Segments {
                 let start = from.max(live.base);
                 let mut records: Vec<(Lsn, Record)> = Vec::new();
                 for at in
-                    (start.0..=live.accepted.0).take(max.min(super::proto::MAX_RECORDS) as usize)
+                    (start.0..=live.accepted.0).take(max.min(logkeeper_proto::MAX_RECORDS) as usize)
                 {
                     if let Some(record) = live.held(Lsn(at)) {
                         records.push((Lsn(at), record.clone()));

@@ -1684,13 +1684,14 @@ dependencies = [
  "logkeeper-contract",
  "logkeeper-history",
  "logkeeper-law",
+ "logkeeper-net",
+ "logkeeper-proto",
  "logkeeper-testkit",
  "object_store",
  "parking_lot",
  "prost",
  "rcgen",
  "ring",
- "rustls-webpki 0.103.17",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1699,7 +1700,6 @@ dependencies = [
  "tokio-rustls 0.26.6",
  "tokio-util",
  "uuid",
- "x509-parser",
  "zeroize",
 ]
 
@@ -1733,12 +1733,43 @@ name = "logkeeper-law"
 version = "0.1.0"
 
 [[package]]
+name = "logkeeper-net"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "futures",
+ "logkeeper-contract",
+ "logkeeper-proto",
+ "parking_lot",
+ "rcgen",
+ "rustls-webpki 0.103.17",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-rustls 0.26.6",
+ "uuid",
+ "x509-parser",
+]
+
+[[package]]
+name = "logkeeper-proto"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "logkeeper-contract",
+ "logkeeper-testkit",
+]
+
+[[package]]
 name = "logkeeper-testkit"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "logkeeper",
  "logkeeper-contract",
+ "logkeeper-proto",
  "parking_lot",
  "serde",
  "tokio",

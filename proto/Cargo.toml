@@ -1,0 +1,23 @@
+[package]
+name = "logkeeper-proto"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+license = "MPL-2.0"
+publish = false
+description = "Logkeeper's wire: segment requests, replies and events, their canonical bytes, and the keeper frame"
+
+# Pure encode and decode (CRATE-GRAPH §10): the contract's vocabulary and
+# byte crates only. No tokio, no async and no I/O, so the codecs fuzz on
+# their own. Reading and writing frames on a socket is `logkeeper-net`'s.
+
+[dependencies]
+bytes = "1"
+crc32fast = "1.5"
+logkeeper-contract = { path = "../contract" }
+
+[dev-dependencies]
+logkeeper-testkit = { path = "../testkit" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

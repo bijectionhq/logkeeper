@@ -1,8 +1,9 @@
 //! The segment-wire vocabulary (`IDEAL.md` §0): the requests a writer sends a
 //! keeper, the replies and refusals it gets back, a keeper's view of one
 //! segment, and the durable events a keeper persists. The keeper state machine
-//! ([`super::keeper`]) decides them; the codec ([`super::wire`]) encodes them;
-//! ports and adapters carry them. This module depends on the contract only.
+//! (`logkeeper::stream::log::keeper`) decides them; the codec ([`crate::wire`])
+//! encodes them; ports and adapters carry them. This module depends on the
+//! contract only.
 
 use logkeeper_contract::next::log::{
     BatchSeal, CellId, Digest32, KeeperId, Lsn, Record, SegmentGenesis, SegmentId, SignKind,

@@ -19,6 +19,7 @@ bytes = "1"
 # tests, which reach this crate as a dev-dependency.
 logkeeper = { path = "..", features = ["testing"] }
 logkeeper-contract = { path = "../contract" }
+logkeeper-proto = { path = "../proto" }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"], optional = true }
 tokio = { version = "1", features = ["rt", "time"] }

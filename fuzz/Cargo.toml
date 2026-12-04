@@ -1,7 +1,8 @@
 # cargo-fuzz targets. Not a member of the logkeeper workspace (the root
 # excludes `fuzz`), so normal builds never compile them.
 #
-#   cargo +nightly fuzz run segment_request
+#   cargo +nightly fuzz run segment_request   # decoder, then the keeper's step
+#   cargo +nightly fuzz run segment_wire      # the wire alone (logkeeper-proto)
 #
 # Seed the corpus first with the harness's valid calls:
 #
@@ -16,12 +17,22 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+bytes = "1"
 libfuzzer-sys = "0.4"
+# The wire's own target fuzzes the proto crate directly: no keeper, no I/O.
+logkeeper-proto = { path = "../proto" }
 logkeeper-testkit = { path = "../testkit" }
 
 [[bin]]
 name = "segment_request"
 path = "fuzz_targets/segment_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "segment_wire"
+path = "fuzz_targets/segment_wire.rs"
 test = false
 doc = false
 bench = false

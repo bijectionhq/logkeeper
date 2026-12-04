@@ -1,3 +1,3 @@
 mod laws;
-#[path = "../../../src/stream/kwire/layout.rs"]
+#[path = "../../../proto/src/kwire/layout.rs"]
 mod layout;

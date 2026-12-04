@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use logkeeper::stream::log::keeper::{Caller, DEFAULT_EXPIRY_MS, Segments};
 use logkeeper::stream::log::port::{KeeperPort, PortError};
-use logkeeper::stream::log::proto::{Event, SegReply, SegRequest, SegState};
+use logkeeper_proto::{Event, SegReply, SegRequest, SegState};
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::next::log::{
     CellId, DbId, IdentitySigner, KeeperId, KeyDigest, Member, NodeId, PoolId, SegmentId,

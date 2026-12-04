@@ -25,7 +25,9 @@ included; dev-dependencies are not in a closure):
 - modrules {ids}: these rules of rules/modules.json have no violating edge in the modgraph run;
 - no_module_named {segments}: no library module path holds one of these segments;
 - facade: every pub item something outside its crate names is exported at the crate root;
-- max_depth {max}: the longest dependency chain between members has at most `max` edges;
+- max_depth {max, over?}: the longest dependency chain between members has at most `max` edges; with
+  `over: "production"` only the `production` crates and the edges between them count (a dev-only crate
+  such as the test kit, which depends on everything, is left out);
 - module_cycles {max}: module cycles over all production use edges;
 - unnamed_pub {max}: pub items (re-exports included) nothing outside their crate names, over production crates.
 Any rule may also carry `modrules: [id]`, checked as in `modrules`.
@@ -78,14 +80,17 @@ class World:
                 if t not in seen: seen.add(t); stack.append(t)
         return seen
 
-    def depth(self):
+    def depth(self, nodes=None):
+        """(edges, chain) of the longest normal-dependency chain, over `nodes` (default: every member)."""
+        nodes = set(self.members) if nodes is None else set(nodes) & set(self.members)
         memo = {}
         def d(n, path=()):
-            if n in path: return 0
+            if n in path: return (0, (n,))
             if n not in memo:
-                memo[n] = max((1 + d(t, path + (n,)) for t in self.edges[n]), default=0)
+                memo[n] = max(((1 + e, (n,) + c) for e, c in (d(t, path + (n,)) for t in self.edges[n] if t in nodes)),
+                              default=(0, (n,)))
             return memo[n]
-        return max((d(n) for n in self.members), default=0)
+        return max((d(n) for n in sorted(nodes)), default=(0, ()))
 
     def pkg_of(self, mod_id):
         return self.lib.get(mod_id.split('::')[0])
@@ -171,7 +176,9 @@ def evaluate(r, w):
         ok = not any(per.values())
         ev = 'items named outside but not at the root: ' + ', '.join(f'{c} {n}' for c, n in sorted(per.items()))
     elif k == 'max_depth':
-        d = w.depth(); ok = d <= r['max']; ev = f"depth {d}, max {r['max']}"
+        over = r.get('over')
+        d, chain = w.depth(w.production if over == 'production' else None); ok = d <= r['max']
+        ev = f"depth {d}, max {r['max']}" + (f" over the {over} crates" if over else '') + (': ' + ' -> '.join(chain) if d else '')
     elif k == 'module_cycles':
         cs = w.mg.get('cycles', {}).get('all production use edges', [])
         ok = len(cs) <= r['max']

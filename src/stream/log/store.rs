@@ -32,8 +32,7 @@ use parking_lot::Mutex;
 
 use super::identity::{IdentitySigner, IdentityVerifier};
 use super::keeper::{Caller, Segments};
-use super::proto::{SegRefusal, SegReply, SegRequest};
-use super::wire;
+use logkeeper_proto::{SegRefusal, SegReply, SegRequest, wire};
 use crate::stream::durability;
 
 /// Largest frame body accepted on replay.

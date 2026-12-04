@@ -62,7 +62,7 @@ Each control declares a defect, an ordered list of `mutate` edits, expected
 diagnostics in `expect`, and its own `min_verified_functions`. An edit has
 a repository-relative `file`, a unique `find` string and a `replace` string.
 Each control edits at least one shipped file under `src/`, `history/src/`,
-`contract/src/` or `law/src/`. An expected
+`contract/src/`, `law/src/` or `proto/src/`. An expected
 diagnostic names the repository-relative `file`, the Rust `function` and Verus
 diagnostic `category`, such as `postcondition not satisfied`.
 The runner makes a fresh copy for the baseline and for each control. Success
@@ -80,7 +80,7 @@ python3 verification/link/run.py
 The area READMEs describe the checked production functions and Lean mappings.
 
 Areas: [`stream_frame`](stream_frame/README.md) (the keeper wire's
-frames) and [`log_rules`](log_rules/README.md) (over the `logkeeper-law`
+frames, over the `logkeeper-proto` crate's own source, `proto/src/kwire/`) and [`log_rules`](log_rules/README.md) (over the `logkeeper-law`
 crate's own source, `law/src/`: the IDEAL §0 segment
 keeper and writer laws K1 to K7, Q, W1 and W2, and the contract's
 checkpoint, drop, roll, masking-binding, writer-scope and witness-inlier
