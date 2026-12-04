@@ -317,7 +317,7 @@ mutation-controls: choose-draining: file law/src/scale.rs, find `    active && !
   !excluded\n}`, expect `{file: law/src/scale.rs, function: placeable, category: postcondition not satisfied}`.
 
 ## SCALE-S7-draining-definite A Draining genesis refusal is definite: the keeper records nothing
-status: claimed: codex-logkeeper 2026-12-04T16:22:22+0100
+status: written eace16e806e359e0411b143c6f836c6b2fff65e8
 answer (coordinator, 2026-12-04): yes: preserve the shipped precedence. Scope, format, shape, predecessor and membership validation come first; a live slot that is fenced answers `Fenced`, an unfenced live slot answers `Created` (idempotent retry); `Draining` applies only when no slot exists. On the client, a `Draining` respondent is excluded and not counted; state the retry only when `genesis_step` needs another round, and allow the final round to succeed with K_S plus a quorum of `Created` from other members (the existing rule).
 files: law/src/scale.rs (`draining_refuses`); keeper/src/core/genesis.rs (`Segments::genesis`);
   keeper/src/core/mod.rs (`Segments::{set_draining, draining}`); src/log/genesis.rs (`Log::prepare`);
