@@ -627,7 +627,7 @@ mutation-controls: Ignore the floor, advance to the high-water mark after a full
 
 
 ## S2-feed-key-birth Birth keys survive every seal and are bound by writer signatures
-status: claimed: codex-logkeeper 2026-12-05T00:41:43+0100
+status: written 4668b8c6999703ae780761acfcb77c8e661c42e6
 files: contract/src/{feed_key,genesis,head,segment}.rs; src/log/{heads,heads/seal,genesis}.rs
 obligation: From a successful birth, every successful CAS of that head preserves its feed key,
   including parking, waking, fencing and rolling. Each installed segment copies this key.
