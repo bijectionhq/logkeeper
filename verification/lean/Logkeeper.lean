@@ -6,4 +6,5 @@ import Logkeeper.Keeper.Checkpoint
 import Logkeeper.Keeper.Retention
 import Logkeeper.Split
 import Logkeeper.Split.Metadata
+import Logkeeper.Split.Source
 import Logkeeper.Streams.Ideal
