@@ -46,8 +46,8 @@ use logkeeper_contract::{
 
 use logkeeper_law as law;
 
-/// Who is calling, from the authenticated peer: its key, its node and the
-/// `{cell, pool}` its certificate names. The transport derives it.
+// Who is calling, from the authenticated peer: its key, its node and the
+// `{cell, pool}` its certificate names. The transport derives it.
 pub(crate) use logkeeper_contract::Caller;
 
 use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
@@ -292,10 +292,10 @@ pub(crate) fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn Identit
     }
 }
 
-/// How far past its last signed witness time a keeper's wall clock may be
-/// (beyond the monotonic time elapsed since that signature) before it refuses
-/// to sign a witness (`Unavailable`), and how far above the median a witness
-/// answer may be and still count: ten minutes.
+// How far past its last signed witness time a keeper's wall clock may be
+// (beyond the monotonic time elapsed since that signature) before it refuses
+// to sign a witness (`Unavailable`), and how far above the median a witness
+// answer may be and still count: ten minutes.
 pub(crate) use logkeeper_contract::MAX_WITNESS_STEP;
 
 /// The default keeper expiry: six hours.

@@ -22,7 +22,7 @@ use logkeeper_contract::{
 };
 use sha2::{Digest as _, Sha256};
 
-use logkeeper_contract::verify_signature;
+use logkeeper_contract::{NoRoots, RootFetch, verify_signature};
 
 /// The tag of [`InclusionProof::bytes`] (bumped when the record's masking
 /// bit moved into its sealed bytes: the bit is no longer encoded apart).
@@ -34,8 +34,6 @@ pub const MAX_PROOF_ITEMS: usize = 1 << 20;
 /// Most fork boundaries a proof may descend (`D_fork`).
 pub const D_FORK: usize = 8;
 
-/// Re-exported from `logkeeper-contract`.
-use logkeeper_contract::{NoRoots, RootFetch};
 
 /// A record's leaf digest: plain `SHA-256` over the sealed record bytes
 /// `masking u8 ‖ nonce ‖ ct ‖ tag` (`ciphertext_leaf(&record.bytes)`).
