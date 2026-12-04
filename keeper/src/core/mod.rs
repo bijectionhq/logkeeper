@@ -41,6 +41,7 @@ mod fence;
 mod genesis;
 mod live;
 mod read;
+mod trim;
 mod witness;
 
 use std::collections::{HashMap, VecDeque};
@@ -155,7 +156,9 @@ pub const DEFAULT_EXPIRY_MS: u64 = 6 * 60 * 60 * 1000;
 /// The least expiry allowed, in multiples of `q`: expiry must be >> `q`.
 pub(crate) const MIN_EXPIRY_QUIETS: u64 = 60;
 
-fn refused(refusal: SegRefusal) -> (SegReply, Vec<Event>) {
+type Decision = (SegReply, Vec<Event>);
+
+fn refused(refusal: SegRefusal) -> Decision {
     (SegReply::Refused(refusal), Vec::new())
 }
 
@@ -231,54 +234,6 @@ impl Segments {
         self
     }
 
-    pub fn with_expiry(mut self, expiry_ms: u64) -> Result<Self, String> {
-        if expiry_ms < self.quiet_ms.saturating_mul(MIN_EXPIRY_QUIETS) || expiry_ms == 0 {
-            return Err(format!(
-                "segment expiry {expiry_ms} ms must be at least {MIN_EXPIRY_QUIETS} × q ({} ms)",
-                self.quiet_ms
-            ));
-        }
-        self.expiry_ms = expiry_ms;
-        Ok(self)
-    }
-
-    pub fn expire(&mut self, now_ms: u64) -> Vec<Event> {
-        let mut events = Vec::new();
-        while let Some((created, id)) = self.young.front().copied() {
-            if now_ms.saturating_sub(created) < self.expiry_ms {
-                break;
-            }
-            self.young.pop_front();
-            if let Some(Slot::Live(live)) = self.slots.get(&id)
-                && law::expires(
-                    now_ms,
-                    created,
-                    self.expiry_ms,
-                    live.created == created,
-                    live.accepted.0,
-                    live.genesis.predecessor_end().0,
-                )
-            {
-                let accepted = live.accepted;
-                let chain = live
-                    .chain_at(accepted)
-                    .expect("chain at accepted is held");
-                let (commit, last_masking) = (live.commit, live.last_masking);
-                self.slots.insert(
-                    id,
-                    Slot::Tombstone {
-                        accepted,
-                        chain,
-                        commit,
-                        last_masking,
-                    },
-                );
-                events.push(Event::Dropped { segment: id });
-            }
-        }
-        events
-    }
-
     pub fn keeper(&self) -> KeeperId {
         self.keeper
     }
@@ -328,7 +283,7 @@ impl Segments {
         now_ms: u64,
         wall_us: i64,
         request: SegRequest,
-    ) -> (SegReply, Vec<Event>) {
+    ) -> Decision {
         match request {
             SegRequest::Genesis { genesis } => return self.genesis(caller, now_ms, genesis),
             SegRequest::Witness { cell, nonce } => {
@@ -339,41 +294,12 @@ impl Segments {
         let Some(id) = request.segment() else {
             return refused(SegRefusal::Malformed);
         };
-        let live = match self.slots.get_mut(&id) {
-            None => return refused(SegRefusal::NotFound),
-            Some(Slot::Tombstone {
-                accepted,
-                chain,
-                commit,
-                last_masking,
-            }) => {
-                let chain = *chain;
-                let state = tombstone(*accepted, *commit, *last_masking);
-                return match request {
-                    SegRequest::Fence { .. } => (
-                        Self::fenced(self.identity.as_deref(), id, state, chain, wall_us),
-                        Vec::new(),
-                    ),
-                    SegRequest::Query { .. } | SegRequest::Drop { .. } => {
-                        (SegReply::Fenced(state), Vec::new())
-                    }
-                    SegRequest::Append { .. } | SegRequest::Beacon { .. } => {
-                        refused(SegRefusal::Expired)
-                    }
-                    _ => refused(SegRefusal::Fenced),
-                };
-            }
-            Some(Slot::Live(live)) => live,
+        let (live, writer, scoped) = match Self::live_request(
+            &mut self.slots, self.identity.as_deref(), caller, id, &request, wall_us,
+        ) {
+            Ok(live) => live,
+            Err(decision) => return decision,
         };
-        let scoped = in_scope(caller, &live.genesis);
-        // The writer key authorizes only under a certificate of the
-        // segment's own cell and pool (IDEAL L7): a reissued or foreign
-        // certificate carrying the same key is not the writer.
-        let key = caller.key == live.genesis.writer;
-        let writer = law::writer_authorized(key, scoped);
-        if key && !writer {
-            return refused(SegRefusal::NotInScope);
-        }
         match request {
             SegRequest::Genesis { .. } | SegRequest::Witness { .. } => {
                 unreachable!("handled in decide")
@@ -391,53 +317,56 @@ impl Segments {
             SegRequest::Query { .. } => Self::query(live, writer, scoped),
             SegRequest::Read { from, max, .. } => Self::read(live, writer, scoped, from, max),
             SegRequest::Describe { .. } => Self::describe(live, writer, scoped),
-            SegRequest::Trim { through, .. } => {
-                if !writer {
-                    return refused(SegRefusal::NotWriter);
-                }
-                let new_base = match law::trim_base(live.base.0, live.accepted.0, through.0) {
-                    law::TrimOutcome::Advance(to) => to,
-                    law::TrimOutcome::Unchanged => {
-                        return (SegReply::State(live.state()), Vec::new());
-                    }
-                    law::TrimOutcome::Overflow => {
-                        return refused(SegRefusal::Malformed);
-                    }
-                };
-                let covered = Lsn(new_base - 1);
-                live.trim(covered);
-                (
-                    SegReply::State(live.state()),
-                    vec![Event::Trimmed {
-                        segment: id,
-                        through: covered,
-                    }],
-                )
-            }
-            SegRequest::Drop { .. } => {
-                if !writer && !scoped {
-                    return refused(SegRefusal::NotInScope);
-                }
-                if !live.fenced {
-                    return refused(SegRefusal::NotFenced);
-                }
-                let state = live.state();
-                let chain = live.chain_at(state.accepted).expect("chain held");
-                self.slots.insert(
-                    id,
-                    Slot::Tombstone {
-                        accepted: state.accepted,
-                        chain,
-                        commit: state.commit,
-                        last_masking: state.last_masking,
-                    },
-                );
-                (
-                    SegReply::Fenced(state),
-                    vec![Event::Dropped { segment: id }],
-                )
-            }
+            SegRequest::Trim { through, .. } => Self::trim(live, writer, through),
+            SegRequest::Drop { .. } => self.drop_segment(id, writer, scoped),
         }
+    }
+
+    // Resolve missing and tombstoned slots before checking live-segment authority.
+    fn live_request<'a>(
+        slots: &'a mut HashMap<SegmentId, Slot>,
+        identity: Option<&dyn IdentitySigner>,
+        caller: &Caller,
+        id: SegmentId,
+        request: &SegRequest,
+        wall_us: i64,
+    ) -> Result<(&'a mut Live, bool, bool), Decision> {
+        let live = match slots.get_mut(&id) {
+            None => return Err(refused(SegRefusal::NotFound)),
+            Some(Slot::Tombstone {
+                accepted,
+                chain,
+                commit,
+                last_masking,
+            }) => {
+                let chain = *chain;
+                let state = tombstone(*accepted, *commit, *last_masking);
+                return Err(match request {
+                    SegRequest::Fence { .. } => (
+                        Self::fenced(identity, id, state, chain, wall_us),
+                        Vec::new(),
+                    ),
+                    SegRequest::Query { .. } | SegRequest::Drop { .. } => {
+                        (SegReply::Fenced(state), Vec::new())
+                    }
+                    SegRequest::Append { .. } | SegRequest::Beacon { .. } => {
+                        refused(SegRefusal::Expired)
+                    }
+                    _ => refused(SegRefusal::Fenced),
+                });
+            }
+            Some(Slot::Live(live)) => live,
+        };
+        let scoped = in_scope(caller, &live.genesis);
+        // The writer key authorizes only under a certificate of the
+        // segment's own cell and pool (IDEAL L7): a reissued or foreign
+        // certificate carrying the same key is not the writer.
+        let key = caller.key == live.genesis.writer;
+        let writer = law::writer_authorized(key, scoped);
+        if key && !writer {
+            return Err(refused(SegRefusal::NotInScope));
+        }
+        Ok((live, writer, scoped))
     }
 }
 
