@@ -47,6 +47,12 @@ passed.
 | API-v1 c1 (law: the seal table) | `law/src/head.rs`: `transition` and the seal shapes; its unit tests; PROOF-TASKS `API1-c1-transition-total` | `run.py --static`; crate-graph `endgame --enforce`. Built: no | `cargo test -p logkeeper-law`; `cargo clippy -p logkeeper-law --all-targets`; the Verus proof (Codex lane, PROOF-TASKS `API1-c1-transition-total`) |
 | G4 claim (`codex-g4`) | `docs/endgame/CODEX-TASKS.md` claim | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | nothing (docs only) |
 
+## Codex G1
+
+| Commit | Change | Checks run | Checks owed |
+|---|---|---|---|
+| G1 claim | Claim the `logkeeper-net` transport split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | Nothing (docs only) |
+
 ## Codex G2
 
 | Commit | Change | Checks run | Checks owed |
