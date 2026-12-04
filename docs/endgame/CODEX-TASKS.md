@@ -253,7 +253,7 @@ done-when: plan.py produces a plan for Logkeeper since 8b0f5fa7 and for RTDB sin
 (or an explicit "unparsed" section listing them); its tests pass with `python3 -I -m unittest`; gates pass.
 
 ## G12 Fuzz targets for the new wire and seal formats
-status: todo
+status: claimed codex-g12
 files: `fuzz/fuzz_targets/` (new targets), `fuzz/Cargo.toml`, `proto/src/{hint.rs,wire/*}`, `contract/src/segment.rs`
 today: SCALE-v1.1 and HEADS-v1 added new encodings with no fuzz coverage: `KeeperHint` v6 (state trailer),
 `BucketSummary::{Leaf, Split}`, the 152-byte `BatchSeal` (`last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ sig`),
