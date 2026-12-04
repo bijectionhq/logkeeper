@@ -2,6 +2,8 @@
 //! Logkeeper (`IDEAL.md` §0). Contract: `logkeeper_contract::next::log`
 //! (`docs/endgame/CONTRACT.md`).
 
+#[cfg(feature = "stream")]
+pub mod certificate;
 pub mod durability;
 pub mod kwire;
 pub mod log;

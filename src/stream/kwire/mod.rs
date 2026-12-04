@@ -60,7 +60,7 @@ pub trait Transport: Send + Sync {
     /// Calls in flight drain on their connections; new connections use the
     /// new chain. Transports without a certificate refuse it.
     #[cfg(feature = "stream")]
-    fn renew(&self, identity: crate::stream::transport::NodeIdentity) -> std::io::Result<()> {
+    fn renew(&self, identity: crate::stream::certificate::NodeIdentity) -> std::io::Result<()> {
         let _ = identity;
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
