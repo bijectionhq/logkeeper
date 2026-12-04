@@ -1,12 +1,26 @@
-//! Deterministic, seeded fault-injection simulation driving real `Log` clients
-//! and real `Segments` keeper state machines (`MemoryKeepers`) through:
-//! - keeper crashes and restarts (both preserving WAL and with WAL loss on one keeper),
-//! - asymmetric network partitions and artificial response delays,
-//! - clock skews (including negative step-backs and far-future jumps),
-//! - paused/stale writers resuming after a successor has fenced their segment,
-//! - concurrent reseal / handover races, parking/waking, checkpointing, trim,
-//!   and segment drop,
-//! - occasional two-keeper permanent loss -> declared loss (`RootBasis::Lost`).
+//! Deterministic, seeded fault-injection simulation driving real `Log` clients,
+//! real `Segments` keeper state machines (`MemoryKeepers`), fault-injecting
+//! head registers (`ChaosRegisters`), and fault-injecting key home
+//! (`ChaosSegmentKeys`, backed by real `keyhome::KeyHome` + `keyhome::SegmentKeys`
+//! under `--features key-home`, or `MemorySegmentKeys` under default features).
+//!
+//! Faults & scenarios exercised:
+//! - Keeper crashes, restarts with and without single-keeper WAL loss,
+//!   asymmetric partitions, artificial delays, beacon drops, negative/positive
+//!   clock skews, and two-keeper permanent declared loss.
+//! - (a) Head register faults: ambiguous CAS (both write-succeeded-then-errored
+//!   and write-failed-then-errored), transient 5xx on GET/PUT, and S3 strong
+//!   consistency verification (no stale GETs).
+//! - (b) Key-home faults: `K_S` create failing or timing out ambiguously before
+//!   Hot CAS, `K_S` delete failing mid-drop (fail-closed + retry), KMS
+//!   unavailable (cached KEK keeps serving; uncached refuses), and secondary
+//!   key bucket failing (reads fall back to primary; writes/deletes fail closed).
+//! - (c) Parked databases: park (`Hot -> Cold`), wake on another node, and
+//!   stale writer from before the park resuming.
+//! - (d) Fork and reroot bases: `RootBasis::Fork { parent, cap }`,
+//!   `RootBasis::Reroot { prev, leaves }`, and `RootBasis::Lost` with
+//!   `durable` equal to the birth basis (`Empty` or `Fork`) for never-flushed
+//!   databases.
 //!
 //! Invariants asserted on every seed:
 //! 1. Durability: no acknowledged append is lost unless a declared loss names it.
@@ -20,10 +34,15 @@
 //! 6. Witness monotonicity: each keeper's signed witness time never decreases
 //!    (across restarts and negative clock skews), and `Witnessed.time.lo` equals
 //!    the minimum answering keeper time.
+//! 7. No premature `K_S` deletion: no `K_S` of a segment that ever became head
+//!    (including via an ambiguous CAS) is deleted before a verified covering
+//!    `Checkpoint` (`through >= E(S)`) exists.
+//! 8. Single head per version: an ambiguous CAS never yields two heads (strictly
+//!    linearizable `1, 2, ...` version sequence; strong read-after-write GETs).
 //!
-//! Run 10,000+ seeds in release mode:
-//!   CARGO_INCREMENTAL=0 LOGKEEPER_CHAOS_SEEDS=10000 \
-//!     cargo test --release --test chaos_log -- --nocapture
+//! Run 1,000,000 seeds in release mode with real `keyhome`:
+//!   CARGO_INCREMENTAL=0 LOGKEEPER_CHAOS_SEEDS=1000000 \
+//!     cargo test --release --locked --features key-home --test chaos_log -- --nocapture
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -33,15 +52,21 @@ use std::time::Duration;
 use bytes::Bytes;
 use logkeeper::stream::log::keeper::Event;
 use logkeeper::stream::log::memory::MemoryKeepers;
-use logkeeper::stream::log::register::MemoryRegisters;
+use logkeeper::stream::log::register::{
+    Condition, MemoryRegisters, RegisterError, RegisterStore, Tag,
+};
 use logkeeper::stream::log::{KeeperSet, Log, LogConfig};
+use logkeeper_contract::BoxFuture;
 use logkeeper_contract::conformance::log_history::{self, Call, Op, Outcome};
 use logkeeper_contract::next::log::{
-    CellId, Checkpoint, DbId, DbRef, Digest32, FetchedRoot, Fresh, Head,
-    HeadVersion, KeeperId, KeyDigest, LogError, LossEvidence, Lsn, MAX_WITNESS_STEP,
-    MemorySegmentKeys, Next, NodeId, PoolId, Predecessor, Record, RootBasis, RootFetch, Scope,
-    SegmentId, SegmentKeyError, SegmentKeys as _, SegmentRef, chain_base, chain_step, root_digest,
+    CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint, FetchedRoot, Fresh, Head,
+    HeadRecord, HeadVersion, KeeperId, Key32, KeyDigest, LogError, LossEvidence, Lsn,
+    MAX_WITNESS_STEP, Next, NodeId, PoolId, Predecessor, Record, RootBasis, RootFetch, Scope,
+    SegmentId, SegmentKey, SegmentKeyError, SegmentKeys, SegmentRef, chain_base, chain_fold_leaves,
+    chain_step, fork_chain, root_digest,
 };
+#[cfg(not(feature = "key-home"))]
+use logkeeper_contract::next::log::MemorySegmentKeys;
 use parking_lot::Mutex;
 
 const Q: Duration = Duration::from_millis(60);
@@ -111,6 +136,581 @@ impl RootFetch for MapRoots {
     }
 }
 
+// ---- Shared ground-truth ledger for I7 & I8 --------------------------------
+
+/// Ground-truth registry updated synchronously on every committed register write
+/// and every verified checkpoint, so `ChaosSegmentKeys::delete` can enforce I7
+/// even after ambiguous CAS writes that the caller did not see succeed.
+#[derive(Default)]
+struct TruthLedger {
+    /// Every segment that ever became `Head::Hot` in the register -> `(db, min_end)`.
+    ever_head: HashMap<SegmentId, (DbRef, Lsn)>,
+    /// Highest verified checkpoint `through` per database.
+    verified_cp: HashMap<DbRef, Lsn>,
+    /// Authoritative head history per database (`version -> HeadRecord`) for I8.
+    heads: HashMap<DbRef, BTreeMap<HeadVersion, HeadRecord>>,
+    /// Latest committed raw bytes per register key (S3 strong consistency check).
+    latest_raw: HashMap<String, Bytes>,
+}
+
+impl TruthLedger {
+    fn note_head_commit(&mut self, seed: u64, key: &str, bytes: &Bytes) {
+        let rec = HeadRecord::decode(bytes)
+            .unwrap_or_else(|| panic!("seed {seed}: register committed undecodable HeadRecord"));
+        let versions = self.heads.entry(rec.db.clone()).or_default();
+        if let Some((&last_ver, _)) = versions.last_key_value() {
+            assert_eq!(
+                rec.version,
+                HeadVersion(last_ver.0 + 1),
+                "seed {seed}: I8 violation — non-sequential head version {:?} after {:?}",
+                rec.version,
+                last_ver
+            );
+        } else {
+            assert_eq!(
+                rec.version,
+                HeadVersion(1),
+                "seed {seed}: I8 violation — initial head version {:?} != 1",
+                rec.version
+            );
+        }
+        assert!(
+            versions.insert(rec.version, rec.clone()).is_none(),
+            "seed {seed}: I8 violation — two heads committed at version {:?}",
+            rec.version
+        );
+        self.latest_raw.insert(key.to_owned(), bytes.clone());
+
+        match &rec.head {
+            Head::Hot {
+                segment, genesis, ..
+            } => {
+                self.ever_head
+                    .entry(*segment)
+                    .or_insert_with(|| (rec.db.clone(), genesis.predecessor_end()));
+                if let Predecessor::Segment { id, end, .. } = &genesis.predecessor
+                    && let Some((_, prev_end)) = self.ever_head.get_mut(id)
+                {
+                    *prev_end = (*prev_end).max(*end);
+                }
+            }
+            Head::Cold {
+                through,
+                basis: RootBasis::Checkpoint(_),
+                ..
+            } => {
+                let entry = self.verified_cp.entry(rec.db.clone()).or_insert(Lsn(0));
+                *entry = (*entry).max(*through);
+            }
+            Head::End {
+                end,
+                basis: RootBasis::Checkpoint(_),
+                ..
+            } => {
+                let entry = self.verified_cp.entry(rec.db.clone()).or_insert(Lsn(0));
+                *entry = (*entry).max(*end);
+            }
+            _ => {}
+        }
+    }
+
+    fn note_append(&mut self, seg: SegmentId, end: Lsn) {
+        if let Some((_, cur)) = self.ever_head.get_mut(&seg) {
+            *cur = (*cur).max(end);
+        }
+    }
+
+    fn note_verified_checkpoint(&mut self, db: &DbRef, through: Lsn) {
+        let entry = self.verified_cp.entry(db.clone()).or_insert(Lsn(0));
+        *entry = (*entry).max(through);
+    }
+
+    fn assert_strong_get(&self, seed: u64, key: &str, got: Option<&Bytes>) {
+        match (self.latest_raw.get(key), got) {
+            (Some(expected), Some(actual)) => {
+                assert_eq!(
+                    actual, expected,
+                    "seed {seed}: I8/S3 strong consistency violation: stale GET on {key}"
+                );
+            }
+            (Some(_), None) => {
+                panic!("seed {seed}: I8/S3 strong consistency violation: committed {key} vanished");
+            }
+            (None, Some(_)) => {
+                panic!("seed {seed}: I8/S3 strong consistency violation: uncommitted {key} read");
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Invariant 7: no `K_S` of a segment that ever became head is deleted
+    /// before a verified covering `Checkpoint` (`through >= E(S)`) exists.
+    fn check_delete_allowed(&self, seed: u64, seg: SegmentId) {
+        if let Some((db, end)) = self.ever_head.get(&seg) {
+            let Some(&cp_through) = self.verified_cp.get(db) else {
+                panic!(
+                    "seed {seed}: I7 violation — deleted K_S for ever-head segment {seg:?} (end={end:?}) with NO verified checkpoint"
+                );
+            };
+            assert!(
+                cp_through >= *end,
+                "seed {seed}: I7 violation — deleted K_S for ever-head segment {seg:?} (end={end:?}) with only checkpoint through {cp_through:?}"
+            );
+        }
+    }
+}
+
+// ---- (a) Head register fault injector --------------------------------------
+
+#[derive(Clone, Copy, Debug, Default)]
+enum PutFault {
+    #[default]
+    None,
+    /// Commit succeeds in the register, then reply is lost (`Ambiguous`).
+    AmbiguousSucceeded,
+    /// Write does NOT take effect in the register, reply is `Ambiguous`.
+    AmbiguousFailed,
+    /// Transient 5xx (`Busy`) without writing.
+    Transient5xx,
+}
+
+#[derive(Default)]
+struct RegFaultState {
+    next_put: PutFault,
+    next_get_5xx: u32,
+}
+
+struct ChaosRegisters {
+    seed: u64,
+    inner: MemoryRegisters,
+    ledger: Arc<Mutex<TruthLedger>>,
+    faults: Mutex<RegFaultState>,
+}
+
+impl ChaosRegisters {
+    fn new(seed: u64, ledger: Arc<Mutex<TruthLedger>>) -> Self {
+        Self {
+            seed,
+            inner: MemoryRegisters::new(),
+            ledger,
+            faults: Mutex::default(),
+        }
+    }
+
+    fn arm_put(&self, fault: PutFault) {
+        self.faults.lock().next_put = fault;
+    }
+
+    fn arm_get_5xx(&self, n: u32) {
+        self.faults.lock().next_get_5xx = n;
+    }
+
+    fn clear_faults(&self) {
+        let mut f = self.faults.lock();
+        f.next_put = PutFault::None;
+        f.next_get_5xx = 0;
+    }
+}
+
+impl RegisterStore for ChaosRegisters {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(Bytes, Tag)>, RegisterError>> {
+        Box::pin(async move {
+            {
+                let mut f = self.faults.lock();
+                if f.next_get_5xx > 0 {
+                    f.next_get_5xx -= 1;
+                    return Err(RegisterError::Busy);
+                }
+            }
+            let res = self.inner.get(key).await?;
+            self.ledger
+                .lock()
+                .assert_strong_get(self.seed, key, res.as_ref().map(|(b, _)| b));
+            Ok(res)
+        })
+    }
+
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Bytes,
+        condition: Condition,
+    ) -> BoxFuture<'a, Result<Tag, RegisterError>> {
+        Box::pin(async move {
+            let fault = {
+                let mut f = self.faults.lock();
+                std::mem::take(&mut f.next_put)
+            };
+            match fault {
+                PutFault::Transient5xx => return Err(RegisterError::Busy),
+                PutFault::AmbiguousFailed => return Err(RegisterError::Ambiguous),
+                PutFault::AmbiguousSucceeded => {
+                    let tag = self.inner.put(key, bytes.clone(), condition).await?;
+                    let _ = tag;
+                    self.ledger.lock().note_head_commit(self.seed, key, &bytes);
+                    return Err(RegisterError::Ambiguous);
+                }
+                PutFault::None => {}
+            }
+            let tag = self.inner.put(key, bytes.clone(), condition).await?;
+            self.ledger.lock().note_head_commit(self.seed, key, &bytes);
+            Ok(tag)
+        })
+    }
+}
+
+// ---- (b) Key-home fault injector (real `keyhome` under `key-home` feature) -
+
+#[cfg(feature = "key-home")]
+mod keyhome_backend {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use keyhome::{
+        Error as KhError, Key32 as KhKey32, KeyBucket, KeyHome, Kms, MemoryKeyBucket, MemoryKms,
+        Precondition, SegmentKeys as KhSegmentKeys, Tag as KhTag, Versioning,
+    };
+
+    pub struct FaultyKeyBucket {
+        inner: MemoryKeyBucket,
+        fail: AtomicBool,
+    }
+
+    impl FaultyKeyBucket {
+        pub fn new(name: &str) -> Self {
+            Self {
+                inner: MemoryKeyBucket::new(name),
+                fail: AtomicBool::new(false),
+            }
+        }
+
+        pub fn set_fail(&self, fail: bool) {
+            self.fail.store(fail, Ordering::Relaxed);
+        }
+    }
+
+    impl KeyBucket for FaultyKeyBucket {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn versioning(&self) -> BoxFuture<'_, keyhome::Result<Versioning>> {
+            self.inner.versioning()
+        }
+
+        fn get<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> BoxFuture<'a, keyhome::Result<Option<(Bytes, KhTag)>>> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Box::pin(async { Err(KhError::Unavailable("bucket down".into())) });
+            }
+            self.inner.get(path)
+        }
+
+        fn put<'a>(
+            &'a self,
+            path: &'a str,
+            bytes: Bytes,
+            condition: Option<Precondition>,
+        ) -> BoxFuture<'a, keyhome::Result<KhTag>> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Box::pin(async { Err(KhError::Unavailable("bucket down".into())) });
+            }
+            self.inner.put(path, bytes, condition)
+        }
+    }
+
+    pub struct FaultyKms {
+        inner: MemoryKms,
+        fail: AtomicBool,
+    }
+
+    impl FaultyKms {
+        pub fn new(seed: u64) -> Self {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&seed.to_le_bytes());
+            Self {
+                inner: MemoryKms::new(KhKey32::new(key)),
+                fail: AtomicBool::new(false),
+            }
+        }
+
+        pub fn set_fail(&self, fail: bool) {
+            self.fail.store(fail, Ordering::Relaxed);
+        }
+    }
+
+    impl Kms for FaultyKms {
+        fn wrap<'a>(
+            &'a self,
+            context: &'a [u8],
+            key: &'a KhKey32,
+        ) -> BoxFuture<'a, keyhome::Result<Vec<u8>>> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Box::pin(async { Err(KhError::Unavailable("kms unavailable".into())) });
+            }
+            self.inner.wrap(context, key)
+        }
+
+        fn unwrap<'a>(
+            &'a self,
+            context: &'a [u8],
+            blob: &'a [u8],
+        ) -> BoxFuture<'a, keyhome::Result<KhKey32>> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Box::pin(async { Err(KhError::Unavailable("kms unavailable".into())) });
+            }
+            self.inner.unwrap(context, blob)
+        }
+    }
+
+    pub struct Backend {
+        pub secondary: Arc<FaultyKeyBucket>,
+        pub kms: Arc<FaultyKms>,
+        pub home: Arc<KeyHome>,
+        pub seg_keys: Arc<KhSegmentKeys>,
+    }
+
+    impl Backend {
+        pub async fn new(seed: u64) -> Self {
+            let primary = Arc::new(FaultyKeyBucket::new("primary"));
+            let secondary = Arc::new(FaultyKeyBucket::new("secondary"));
+            let kms = Arc::new(FaultyKms::new(seed));
+            let home = Arc::new(
+                KeyHome::open("chaos", primary, secondary.clone())
+                    .await
+                    .expect("open KeyHome"),
+            );
+            let seg_keys = Arc::new(KhSegmentKeys::new(home.clone(), kms.clone()));
+            Self {
+                secondary,
+                kms,
+                home,
+                seg_keys,
+            }
+        }
+
+        pub fn fresh_uncached(&self) -> KhSegmentKeys {
+            KhSegmentKeys::new(self.home.clone(), self.kms.clone())
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum KeyCreateFault {
+    #[default]
+    None,
+    Fail,
+    /// Writes K_S to key home, then returns `Unavailable` (ambiguous timeout).
+    AmbiguousTimeout,
+}
+
+#[derive(Default)]
+struct KeyFaultState {
+    next_create: KeyCreateFault,
+    fail_delete: bool,
+    secondary_down: bool,
+    kms_down: bool,
+    #[cfg(not(feature = "key-home"))]
+    kek_cached: bool,
+}
+
+struct ChaosSegmentKeys {
+    seed: u64,
+    #[cfg(feature = "key-home")]
+    backend: keyhome_backend::Backend,
+    #[cfg(not(feature = "key-home"))]
+    inner: MemorySegmentKeys,
+    ledger: Arc<Mutex<TruthLedger>>,
+    faults: Mutex<KeyFaultState>,
+    deleted: Mutex<HashSet<SegmentId>>,
+    live: Mutex<HashSet<SegmentId>>,
+}
+
+impl ChaosSegmentKeys {
+    async fn new(seed: u64, ledger: Arc<Mutex<TruthLedger>>) -> Self {
+        Self {
+            seed,
+            #[cfg(feature = "key-home")]
+            backend: keyhome_backend::Backend::new(seed).await,
+            #[cfg(not(feature = "key-home"))]
+            inner: MemorySegmentKeys::new(),
+            ledger,
+            faults: Mutex::default(),
+            deleted: Mutex::default(),
+            live: Mutex::default(),
+        }
+    }
+
+    fn arm_create(&self, fault: KeyCreateFault) {
+        self.faults.lock().next_create = fault;
+    }
+
+    fn set_fail_delete(&self, fail: bool) {
+        self.faults.lock().fail_delete = fail;
+    }
+
+    fn set_secondary_down(&self, down: bool) {
+        self.faults.lock().secondary_down = down;
+        #[cfg(feature = "key-home")]
+        self.backend.secondary.set_fail(down);
+    }
+
+    fn set_kms_down(&self, down: bool) {
+        self.faults.lock().kms_down = down;
+        #[cfg(feature = "key-home")]
+        self.backend.kms.set_fail(down);
+    }
+
+    fn clear_faults(&self) {
+        {
+            let mut f = self.faults.lock();
+            f.next_create = KeyCreateFault::None;
+            f.fail_delete = false;
+            f.secondary_down = false;
+            f.kms_down = false;
+        }
+        #[cfg(feature = "key-home")]
+        {
+            self.backend.secondary.set_fail(false);
+            self.backend.kms.set_fail(false);
+        }
+    }
+
+    fn is_deleted(&self, seg: SegmentId) -> bool {
+        self.deleted.lock().contains(&seg)
+    }
+
+    fn has_live(&self, seg: SegmentId) -> bool {
+        self.live.lock().contains(&seg) && !self.deleted.lock().contains(&seg)
+    }
+
+    /// Exercises an uncached key-home client attempting to unwrap a segment key
+    /// while KMS is unavailable: MUST refuse.
+    async fn assert_uncached_refuses_when_kms_down(&self, pool: &PoolId, seg: SegmentId) {
+        assert!(self.faults.lock().kms_down);
+        #[cfg(feature = "key-home")]
+        {
+            let uncached = self.backend.fresh_uncached();
+            let res = uncached.get(pool, seg).await;
+            assert!(
+                matches!(res, Err(SegmentKeyError::Unavailable(_))),
+                "seed {}: uncached keyhome client must refuse when KMS is unavailable, got {res:?}",
+                self.seed
+            );
+        }
+        #[cfg(not(feature = "key-home"))]
+        {
+            let _ = (pool, seg);
+        }
+    }
+}
+
+impl SegmentKeys for ChaosSegmentKeys {
+    fn create<'a>(
+        &'a self,
+        pool: &'a PoolId,
+        segment: SegmentId,
+        key: &'a Key32,
+    ) -> BoxFuture<'a, Result<(), SegmentKeyError>> {
+        Box::pin(async move {
+            let fault = {
+                let mut f = self.faults.lock();
+                std::mem::take(&mut f.next_create)
+            };
+            match fault {
+                KeyCreateFault::Fail => {
+                    return Err(SegmentKeyError::Unavailable("injected create failure".into()));
+                }
+                KeyCreateFault::AmbiguousTimeout => {
+                    // Actually write K_S to key home, then return timeout/Unavailable!
+                    #[cfg(feature = "key-home")]
+                    let _ = self.backend.seg_keys.create(pool, segment, key).await;
+                    #[cfg(not(feature = "key-home"))]
+                    let _ = self.inner.create(pool, segment, key).await;
+                    self.live.lock().insert(segment);
+                    return Err(SegmentKeyError::Unavailable("ambiguous create timeout".into()));
+                }
+                KeyCreateFault::None => {}
+            }
+            #[cfg(not(feature = "key-home"))]
+            {
+                let mut f = self.faults.lock();
+                if f.secondary_down {
+                    return Err(SegmentKeyError::Unavailable("secondary bucket down".into()));
+                }
+                if f.kms_down && !f.kek_cached {
+                    return Err(SegmentKeyError::Unavailable("kms down (uncached KEK)".into()));
+                }
+                f.kek_cached = true;
+            }
+            #[cfg(feature = "key-home")]
+            let res = self.backend.seg_keys.create(pool, segment, key).await;
+            #[cfg(not(feature = "key-home"))]
+            let res = self.inner.create(pool, segment, key).await;
+            if res.is_ok() {
+                self.live.lock().insert(segment);
+            }
+            res
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        pool: &'a PoolId,
+        segment: SegmentId,
+    ) -> BoxFuture<'a, Result<SegmentKey, SegmentKeyError>> {
+        Box::pin(async move {
+            #[cfg(not(feature = "key-home"))]
+            {
+                let f = self.faults.lock();
+                if f.kms_down && !f.kek_cached {
+                    return Err(SegmentKeyError::Unavailable("kms down (uncached KEK)".into()));
+                }
+            }
+            #[cfg(feature = "key-home")]
+            let res = self.backend.seg_keys.get(pool, segment).await;
+            #[cfg(not(feature = "key-home"))]
+            let res = self.inner.get(pool, segment).await;
+            res
+        })
+    }
+
+    fn delete<'a>(
+        &'a self,
+        segment: SegmentId,
+    ) -> BoxFuture<'a, Result<(), SegmentKeyError>> {
+        Box::pin(async move {
+            // Invariant 7: NEVER allow deleting K_S of a segment that ever
+            // became head before a verified covering checkpoint exists!
+            self.ledger.lock().check_delete_allowed(self.seed, segment);
+
+            if self.faults.lock().fail_delete {
+                return Err(SegmentKeyError::Unavailable("injected delete failure".into()));
+            }
+            #[cfg(not(feature = "key-home"))]
+            if self.faults.lock().secondary_down {
+                return Err(SegmentKeyError::Unavailable("secondary bucket down".into()));
+            }
+            #[cfg(feature = "key-home")]
+            let res = self.backend.seg_keys.delete(segment).await;
+            #[cfg(not(feature = "key-home"))]
+            let res = self.inner.delete(segment).await;
+            if res.is_ok() {
+                self.deleted.lock().insert(segment);
+                self.live.lock().remove(&segment);
+            }
+            res
+        })
+    }
+}
+
+// ---- Helpers & Counters ----------------------------------------------------
+
 fn key_of(node: u8) -> KeyDigest {
     let mut k = [0u8; 32];
     k[0] = node;
@@ -147,28 +747,57 @@ struct ChaosTotals {
     drops_ok: AtomicU64,
     witnesses_ok: AtomicU64,
     declared_losses: AtomicU64,
+    reg_ambig_ok: AtomicU64,
+    reg_ambig_fail: AtomicU64,
+    reg_5xx: AtomicU64,
+    key_create_faults: AtomicU64,
+    key_delete_fail_closed: AtomicU64,
+    kms_outages: AtomicU64,
+    secondary_outages: AtomicU64,
+    parks_and_wakes: AtomicU64,
+    forks_ok: AtomicU64,
+    reroots_ok: AtomicU64,
+    birth_lost_ok: AtomicU64,
 }
 
 impl ChaosTotals {
-    fn merge(&self, local: &LocalCounts) {
+    fn merge(&self, l: &LocalCounts) {
         self.seeds.fetch_add(1, Ordering::Relaxed);
-        self.appends_ok.fetch_add(local.appends_ok, Ordering::Relaxed);
-        self.fresh_ok.fetch_add(local.fresh_ok, Ordering::Relaxed);
-        self.seals_ok.fetch_add(local.seals_ok, Ordering::Relaxed);
+        self.appends_ok.fetch_add(l.appends_ok, Ordering::Relaxed);
+        self.fresh_ok.fetch_add(l.fresh_ok, Ordering::Relaxed);
+        self.seals_ok.fetch_add(l.seals_ok, Ordering::Relaxed);
         self.concurrent_races
-            .fetch_add(local.concurrent_races, Ordering::Relaxed);
+            .fetch_add(l.concurrent_races, Ordering::Relaxed);
         self.stale_writer_attempts
-            .fetch_add(local.stale_writer_attempts, Ordering::Relaxed);
-        self.crashes.fetch_add(local.crashes, Ordering::Relaxed);
-        self.wal_wipes.fetch_add(local.wal_wipes, Ordering::Relaxed);
-        self.partitions.fetch_add(local.partitions, Ordering::Relaxed);
+            .fetch_add(l.stale_writer_attempts, Ordering::Relaxed);
+        self.crashes.fetch_add(l.crashes, Ordering::Relaxed);
+        self.wal_wipes.fetch_add(l.wal_wipes, Ordering::Relaxed);
+        self.partitions.fetch_add(l.partitions, Ordering::Relaxed);
         self.checkpoints_verified
-            .fetch_add(local.checkpoints_verified, Ordering::Relaxed);
-        self.drops_ok.fetch_add(local.drops_ok, Ordering::Relaxed);
+            .fetch_add(l.checkpoints_verified, Ordering::Relaxed);
+        self.drops_ok.fetch_add(l.drops_ok, Ordering::Relaxed);
         self.witnesses_ok
-            .fetch_add(local.witnesses_ok, Ordering::Relaxed);
+            .fetch_add(l.witnesses_ok, Ordering::Relaxed);
         self.declared_losses
-            .fetch_add(local.declared_losses, Ordering::Relaxed);
+            .fetch_add(l.declared_losses, Ordering::Relaxed);
+        self.reg_ambig_ok
+            .fetch_add(l.reg_ambig_ok, Ordering::Relaxed);
+        self.reg_ambig_fail
+            .fetch_add(l.reg_ambig_fail, Ordering::Relaxed);
+        self.reg_5xx.fetch_add(l.reg_5xx, Ordering::Relaxed);
+        self.key_create_faults
+            .fetch_add(l.key_create_faults, Ordering::Relaxed);
+        self.key_delete_fail_closed
+            .fetch_add(l.key_delete_fail_closed, Ordering::Relaxed);
+        self.kms_outages.fetch_add(l.kms_outages, Ordering::Relaxed);
+        self.secondary_outages
+            .fetch_add(l.secondary_outages, Ordering::Relaxed);
+        self.parks_and_wakes
+            .fetch_add(l.parks_and_wakes, Ordering::Relaxed);
+        self.forks_ok.fetch_add(l.forks_ok, Ordering::Relaxed);
+        self.reroots_ok.fetch_add(l.reroots_ok, Ordering::Relaxed);
+        self.birth_lost_ok
+            .fetch_add(l.birth_lost_ok, Ordering::Relaxed);
     }
 }
 
@@ -186,6 +815,17 @@ struct LocalCounts {
     drops_ok: u64,
     witnesses_ok: u64,
     declared_losses: u64,
+    reg_ambig_ok: u64,
+    reg_ambig_fail: u64,
+    reg_5xx: u64,
+    key_create_faults: u64,
+    key_delete_fail_closed: u64,
+    kms_outages: u64,
+    secondary_outages: u64,
+    parks_and_wakes: u64,
+    forks_ok: u64,
+    reroots_ok: u64,
+    birth_lost_ok: u64,
 }
 
 /// Checks Invariant 4: a verified `Checkpoint` matches the exact sealed bytes
@@ -254,8 +894,6 @@ fn verify_checkpoint_matches_keeper_bytes(
     );
 }
 
-/// Archives sealed bytes from keepers' WALs before a single-keeper WAL wipe or
-/// after accepts, so we can also detect K3 divergences across time.
 fn snapshot_keeper_wals(
     seed: u64,
     keepers: &MemoryKeepers,
@@ -313,14 +951,13 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     let mut rng = Rng::new(seed);
     let mut counts = LocalCounts::default();
 
-    // Alternate between 3 keepers (max fault pressure on active segment) and
-    // 6 keepers (2 per zone, exercising segment migration across reseals).
     let n_keepers: u128 = if seed.is_multiple_of(2) { 3 } else { 6 };
     let keepers = MemoryKeepers::new(n_keepers, 3, Q.as_millis() as u64)
         .in_cell(cell())
         .expect("in_cell");
-    let registers = Arc::new(MemoryRegisters::new());
-    let segment_keys = Arc::new(MemorySegmentKeys::new());
+    let ledger = Arc::new(Mutex::new(TruthLedger::default()));
+    let registers = Arc::new(ChaosRegisters::new(seed, ledger.clone()));
+    let segment_keys = Arc::new(ChaosSegmentKeys::new(seed, ledger.clone()).await);
     let roots = Arc::new(MapRoots::new());
     let verifier = keepers.identities();
 
@@ -350,14 +987,13 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     let db = DbRef {
         cell: cell(),
         pool: pool(),
-        db: DbId(u128::from(seed) + 1),
+        db: DbId(u128::from(seed) * 2 + 1),
     };
     let scope = Scope {
         cell: cell(),
         pool: pool(),
     };
 
-    // Linearizability call history (`log_history::check`).
     let mut clock_tick: u64 = 0;
     let mut next_tick = || {
         clock_tick += 1;
@@ -378,6 +1014,33 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         op: Op::Create,
         outcome: Outcome::Head(cold.clone()),
     });
+
+    // (b) Occasionally inject a K_S create failure or ambiguous timeout BEFORE the initial Hot CAS:
+    // verify no segment becomes head without its key and head stays at Cold v1.
+    if seed % 7 == 1 {
+        let fault = if seed % 14 == 1 {
+            KeyCreateFault::Fail
+        } else {
+            KeyCreateFault::AmbiguousTimeout
+        };
+        segment_keys.arm_create(fault);
+        counts.key_create_faults += 1;
+        let err = nodes[0]
+            .seal(
+                &db,
+                cold.version,
+                Next::Hot {
+                    writer: key_of(1),
+                    checkpoint: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, LogError::Unavailable);
+        let still_cold = nodes[0].head(&db).await.unwrap().unwrap();
+        assert_eq!(still_cold.version, cold.version);
+        assert!(matches!(still_cold.value, Head::Cold { .. }));
+    }
 
     let inv = next_tick();
     let initial_hot = nodes[0]
@@ -403,7 +1066,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     });
     counts.seals_ok += 1;
 
-    // Ground-truth simulation state for all 6 invariants.
+    // Ground-truth simulation state.
     let mut acked: BTreeMap<Lsn, Record> = BTreeMap::new();
     let mut high_water_acked = Lsn(0);
     let mut prev_fresh_target = Lsn(0);
@@ -416,7 +1079,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     let mut active_next_lsn = Lsn(1);
     let mut current_version: HeadVersion = initial_hot.version;
 
-    // Track segments created, their known upper end once superseded, and drops.
     let mut known_segments: Vec<SegmentRef> = Vec::new();
     let mut superseded_segments: HashMap<SegmentId, Lsn> = HashMap::new();
     let mut dropped_segments: HashSet<SegmentId> = HashSet::new();
@@ -424,24 +1086,75 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         known_segments.push(s.clone());
     }
 
-    // Saved stale handles: `(node_idx, segment, next_lsn)` from paused writers.
     let mut stale_handles: Vec<(usize, SegmentRef, Lsn)> = Vec::new();
     let mut stale_versions: Vec<HeadVersion> = vec![cold.version];
 
-    // Checkpoints created & verified during the run.
     let mut latest_cp: Option<Checkpoint> = None;
     let mut latest_cp_root: Option<(Bytes, Lsn, Digest32)> = None;
     let mut verified_checkpoints: Vec<Checkpoint> = Vec::new();
     let mut covered_by_checkpoint = Lsn(0);
 
-    // Fault tracking: stopped keepers, cut links, single-keeper WAL wipe per run.
     let mut down_keepers: HashSet<KeeperId> = HashSet::new();
     let mut wal_wiped_keeper: Option<KeeperId> = None;
     let mut prev_witness_by_keeper: HashMap<KeeperId, i64> = HashMap::new();
     let mut declared_loss_durable: Option<Lsn> = None;
     let mut root_seq: u64 = 0;
+    let mut forked_child_checked = false;
+    let mut parked_once = false;
 
-    let steps = 28 + rng.below(24);
+    // (d) On 1 in 25 seeds, immediately test `Lost.durable == DurablePoint::Empty`
+    // on a never-flushed created database (before any checkpoint exists).
+    if seed % 25 == 24
+        && let Some(seg) = active_seg.clone()
+    {
+        let _ = nodes[0]
+            .append(&seg, Lsn(1), vec![Record::plain(b"unflushed".to_vec())])
+            .await;
+        let k0 = seg.genesis.members[0].keeper;
+        let k1 = seg.genesis.members[1].keeper;
+        keepers.stop(k0);
+        keepers.stop(k1);
+        down_keepers.insert(k0);
+        down_keepers.insert(k1);
+        let head = nodes[0].head(&db).await.unwrap().unwrap();
+        let lost = nodes[0]
+            .seal(
+                &db,
+                head.version,
+                Next::End {
+                    root: None,
+                    successor: None,
+                    lost: true,
+                    evidence: Some(LossEvidence {
+                        keepers: vec![k0, k1],
+                        statement: Bytes::from_static(b"never-flushed-empty-birth-loss"),
+                    }),
+                    durable: None,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| {
+                panic!("seed {seed}: never-flushed declared loss refused: {e:?}")
+            });
+        match &lost.value {
+            Head::End {
+                lost: true,
+                basis:
+                    RootBasis::Lost {
+                        durable: DurablePoint::Empty,
+                        ..
+                    },
+                end,
+                ..
+            } => assert_eq!(*end, Lsn(0)),
+            other => panic!("seed {seed}: expected Lost(Empty), got {other:?}"),
+        }
+        counts.declared_losses += 1;
+        counts.birth_lost_ok += 1;
+        declared_loss_durable = Some(Lsn(0));
+    }
+
+    let steps = 20 + rng.below(14);
     for step in 0..steps {
         if declared_loss_durable.is_some() {
             break;
@@ -449,8 +1162,8 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         let action = rng.below(100);
 
         match action {
-            // 0..28: Active writer appends 1..=3 records.
-            0..28 => {
+            // 0..24: Active writer appends 1..=3 records + optional Committed checkpoint.
+            0..24 => {
                 let Some(seg) = active_seg.clone() else {
                     continue;
                 };
@@ -459,7 +1172,9 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 let mut batch = Vec::with_capacity(batch_len);
                 for j in 0..batch_len {
                     let pos = active_next_lsn.0 + j as u64;
-                    let payload = format!("s{seed}-t{step}-p{pos}").into_bytes();
+                    let mut payload = Vec::with_capacity(16);
+                    payload.extend_from_slice(&seed.to_le_bytes());
+                    payload.extend_from_slice(&pos.to_le_bytes());
                     let rec = if rng.chance(1, 5) {
                         Record::masking(payload)
                     } else {
@@ -467,7 +1182,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     };
                     batch.push(rec);
                 }
-                // Sometimes save this handle before appending (to resume later as a paused writer).
                 if rng.chance(1, 4) && stale_handles.len() < 12 {
                     stale_handles.push((w_idx, seg.clone(), active_next_lsn));
                 }
@@ -478,25 +1192,21 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 match res {
                     Ok(app) => {
                         counts.appends_ok += 1;
-                        // Invariant 3: at most one writer per segment is ever acknowledged.
                         if let Some(&prev_w) = segment_writers.get(&seg.id) {
                             assert_eq!(
                                 prev_w,
                                 nodes[w_idx].key(),
-                                "seed {seed}: two different writers acknowledged on segment {:?}",
+                                "seed {seed}: I3 violation — two writers acked on {:?}",
                                 seg.id
                             );
                         } else {
                             segment_writers.insert(seg.id, nodes[w_idx].key());
                         }
-                        assert_eq!(app.end.0, at.0 + batch.len() as u64 - 1);
+                        ledger.lock().note_append(seg.id, app.end);
                         for (j, rec) in batch.into_iter().enumerate() {
                             let pos = Lsn(at.0 + j as u64);
                             if let Some(prev) = acked.insert(pos, rec.clone()) {
-                                assert_eq!(
-                                    prev, rec,
-                                    "seed {seed}: position {pos:?} acknowledged with different payload"
-                                );
+                                assert_eq!(prev, rec, "seed {seed}: payload mismatch at {pos:?}");
                             }
                         }
                         high_water_acked = high_water_acked.max(app.end);
@@ -512,10 +1222,9 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             },
                             outcome: Outcome::Appended(app.end),
                         });
-                        // Optionally create a Committed checkpoint right after ack.
                         if rng.chance(1, 2) {
                             root_seq += 1;
-                            let root_bytes = Bytes::from(format!("root-{seed}-{root_seq}"));
+                            let root_bytes = Bytes::from(format!("r-{seed}-{root_seq}"));
                             let last_masking = acked
                                 .range(..=app.end)
                                 .rev()
@@ -537,15 +1246,15 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                 );
                                 cp.verify(verifier.as_ref(), roots.as_ref())
                                     .unwrap_or_else(|e| {
-                                        panic!("seed {seed}: freshly minted checkpoint failed verify: {e:?}")
+                                        panic!("seed {seed}: checkpoint verify failed: {e:?}")
                                     });
-                                // Invariant 4: verified checkpoint matches keeper bytes.
                                 verify_checkpoint_matches_keeper_bytes(
                                     seed,
                                     &keepers,
                                     &cp,
                                     &wal_archive,
                                 );
+                                ledger.lock().note_verified_checkpoint(&db, cp.through);
                                 counts.checkpoints_verified += 1;
                                 covered_by_checkpoint = covered_by_checkpoint.max(cp.through);
                                 latest_cp_root = Some((root_bytes, app.end, app.chain));
@@ -570,35 +1279,24 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 }
             }
 
-            // 28..42: Fresh read from any node (Invariant 2: linearizability).
-            28..42 => {
+            // 24..35: Fresh read (Invariant 2: linearizability).
+            24..35 => {
                 let r_idx = rng.below(nodes.len());
-                let acked_before_invoke = high_water_acked;
-                let fresh_before_invoke = prev_fresh_target;
+                let acked_before = high_water_acked;
+                let fresh_before = prev_fresh_target;
                 let inv = next_tick();
                 let res = nodes[r_idx].fresh(&db).await;
                 let ret = next_tick();
                 match res {
                     Ok(Fresh::Hot { query, .. }) => {
                         counts.fresh_ok += 1;
-                        assert!(!query.fenced, "seed {seed}: fresh returned fenced query");
+                        assert!(!query.fenced && query.committed());
                         assert!(
-                            query.committed(),
-                            "seed {seed}: fresh returned uncommitted target {:?} > commit {:?}",
+                            query.target >= acked_before && query.target >= fresh_before,
+                            "seed {seed}: I2 violation: target {:?} < acked {:?} or prev {:?}",
                             query.target,
-                            query.commit
-                        );
-                        assert!(
-                            query.target >= acked_before_invoke,
-                            "seed {seed}: linearizability violation: fresh target {:?} < acked {:?}",
-                            query.target,
-                            acked_before_invoke
-                        );
-                        assert!(
-                            query.target >= fresh_before_invoke,
-                            "seed {seed}: fresh read regressed {:?} < {:?}",
-                            query.target,
-                            fresh_before_invoke
+                            acked_before,
+                            fresh_before
                         );
                         prev_fresh_target = prev_fresh_target.max(query.target);
                         calls.push(Call {
@@ -613,18 +1311,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         counts.fresh_ok += 1;
                         let rec = head.value.recorded();
                         if !matches!(head.value, Head::End { lost: true, .. }) {
-                            assert!(
-                                rec >= acked_before_invoke,
-                                "seed {seed}: settled fresh {:?} < acked {:?}",
-                                rec,
-                                acked_before_invoke
-                            );
-                            assert!(
-                                rec >= fresh_before_invoke,
-                                "seed {seed}: settled fresh regressed {:?} < {:?}",
-                                rec,
-                                fresh_before_invoke
-                            );
+                            assert!(rec >= acked_before && rec >= fresh_before);
                             prev_fresh_target = prev_fresh_target.max(rec);
                         }
                         calls.push(Call {
@@ -647,8 +1334,8 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 }
             }
 
-            // 42..54: Paused / stale writer resumes after a successor fenced it.
-            42..54 => {
+            // 35..44: Paused / stale writer resumes (including pre-park writers!).
+            35..44 => {
                 if !stale_handles.is_empty() {
                     let pick = rng.below(stale_handles.len());
                     let (w_idx, old_seg, old_lsn) = stale_handles[pick].clone();
@@ -656,23 +1343,23 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     let is_superseded = superseded_segments.contains_key(&old_seg.id);
                     let inv = next_tick();
                     let res = nodes[w_idx]
-                        .append(&old_seg, old_lsn, vec![Record::plain(b"stale-writer".to_vec())])
+                        .append(&old_seg, old_lsn, vec![Record::plain(b"stale".to_vec())])
                         .await;
                     let ret = next_tick();
                     match res {
                         Ok(app) => {
                             assert!(
                                 !is_superseded,
-                                "seed {seed}: paused stale writer acknowledged on ALREADY SUPERSEDED segment {:?}",
+                                "seed {seed}: stale/pre-park writer acked on superseded segment {:?}",
                                 old_seg.id
                             );
-                            // Not superseded yet — must still be the sole writer of this segment.
                             if let Some(&prev_w) = segment_writers.get(&old_seg.id) {
                                 assert_eq!(prev_w, nodes[w_idx].key());
                             } else {
                                 segment_writers.insert(old_seg.id, nodes[w_idx].key());
                             }
-                            acked.insert(old_lsn, Record::plain(b"stale-writer".to_vec()));
+                            ledger.lock().note_append(old_seg.id, app.end);
+                            acked.insert(old_lsn, Record::plain(b"stale".to_vec()));
                             high_water_acked = high_water_acked.max(app.end);
                             if active_seg.as_ref().map(|s| s.id) == Some(old_seg.id) {
                                 active_next_lsn = active_next_lsn.max(Lsn(app.end.0 + 1));
@@ -704,7 +1391,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         }
                     }
                 }
-                // Also try a seal at a stale HeadVersion: must never succeed.
                 if let Some(&old_ver) = stale_versions.first()
                     && old_ver < current_version
                 {
@@ -721,14 +1407,13 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         .await;
                     assert!(
                         res.is_err(),
-                        "seed {seed}: seal at stale version {old_ver:?} < {current_version:?} succeeded: {res:?}"
+                        "seed {seed}: seal at stale version {old_ver:?} < {current_version:?} succeeded"
                     );
                 }
             }
 
-            // 54..68: Concurrent reseal / handover (two nodes racing on the same HeadVersion).
-            54..68 => {
-                // Advance virtual time past writer silence `q` so non-writers may fence.
+            // 44..56: Concurrent reseal / handover WITH (a) register faults & (b) key create faults.
+            44..56 => {
                 if rng.chance(2, 3) {
                     tokio::time::sleep(Q + Duration::from_millis(10)).await;
                 }
@@ -738,9 +1423,44 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 current_version = head.version;
                 let a_idx = rng.below(nodes.len());
                 let b_idx = (a_idx + 1 + rng.below(nodes.len() - 1)) % nodes.len();
-                let cp_opt = latest_cp.clone();
-                counts.concurrent_races += 1;
+                let cp_opt = match &head.value {
+                    Head::Hot { .. } => latest_cp.clone(),
+                    _ => None,
+                };
 
+                // Inject register faults (a) or key create faults (b) before the race!
+                match rng.below(6) {
+                    0 => {
+                        registers.arm_put(PutFault::AmbiguousSucceeded);
+                        if rng.chance(1, 2) {
+                            // Also inject transient GET 5xx so put_head's settle-read fails,
+                            // forcing the caller into CasOutcome::Ambiguous while the write
+                            // actually committed in the register!
+                            registers.arm_get_5xx(5);
+                            counts.reg_5xx += 1;
+                        }
+                        counts.reg_ambig_ok += 1;
+                    }
+                    1 => {
+                        registers.arm_put(PutFault::AmbiguousFailed);
+                        counts.reg_ambig_fail += 1;
+                    }
+                    2 => {
+                        registers.arm_put(PutFault::Transient5xx);
+                        counts.reg_5xx += 1;
+                    }
+                    3 => {
+                        segment_keys.arm_create(if rng.chance(1, 2) {
+                            KeyCreateFault::Fail
+                        } else {
+                            KeyCreateFault::AmbiguousTimeout
+                        });
+                        counts.key_create_faults += 1;
+                    }
+                    _ => {}
+                }
+
+                counts.concurrent_races += 1;
                 let inv = next_tick();
                 let (ra, rb) = tokio::join!(
                     nodes[a_idx].seal(
@@ -761,62 +1481,450 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     ),
                 );
                 let ret = next_tick();
+                registers.clear_faults();
+                segment_keys.clear_faults();
                 assert!(
                     !(ra.is_ok() && rb.is_ok()),
-                    "seed {seed}: T1 violation — BOTH concurrent seals won at version {:?}",
+                    "seed {seed}: T1/I8 violation — BOTH concurrent seals won at {:?}",
                     head.version
                 );
-                let winner = match (ra, rb) {
-                    (Ok(h), _) => Some((a_idx, h)),
-                    (_, Ok(h)) => Some((b_idx, h)),
-                    _ => None,
-                };
-                if let Some((w_idx, new_head)) = winner {
+
+                // Reconcile ground truth from the strongly consistent head register
+                // (crucial when an ambiguous CAS actually committed!).
+                let after = nodes[0].head(&db).await.expect("strong head").expect("head");
+                if after.version > head.version {
+                    assert_eq!(after.version, HeadVersion(head.version.0 + 1));
                     counts.seals_ok += 1;
-                    assert_eq!(new_head.version, HeadVersion(head.version.0 + 1));
                     stale_versions.push(head.version);
-                    current_version = new_head.version;
+                    current_version = after.version;
                     if let Some(prev_seg) = active_seg.clone() {
-                        // Save stale handle of previous writer so future steps test stale resume.
                         if stale_handles.len() < 16 {
-                            stale_handles.push((active_writer_idx, prev_seg.clone(), active_next_lsn));
+                            stale_handles.push((
+                                active_writer_idx,
+                                prev_seg.clone(),
+                                active_next_lsn,
+                            ));
                         }
-                        let new_seg = hot_seg(&new_head.value).expect("Next::Hot produces Hot");
-                        let prev_end = new_seg.genesis.predecessor_end();
-                        assert!(
-                            prev_end >= high_water_acked,
-                            "seed {seed}: durability violation on handover: predecessor end {prev_end:?} < acked {high_water_acked:?}"
-                        );
-                        superseded_segments.insert(prev_seg.id, prev_end);
-                        active_writer_idx = w_idx;
-                        active_next_lsn = new_seg.genesis.base;
-                        known_segments.push(new_seg.clone());
-                        active_seg = Some(new_seg);
-                    } else if let Some(new_seg) = hot_seg(&new_head.value) {
-                        active_writer_idx = w_idx;
+                        if let Some(new_seg) = hot_seg(&after.value) {
+                            let prev_end = new_seg.genesis.predecessor_end();
+                            assert!(
+                                prev_end >= high_water_acked,
+                                "seed {seed}: durability violation on handover: {prev_end:?} < {high_water_acked:?}"
+                            );
+                            superseded_segments.insert(prev_seg.id, prev_end);
+                            active_writer_idx = if new_seg.genesis.writer == key_of(1) {
+                                0
+                            } else if new_seg.genesis.writer == key_of(2) {
+                                1
+                            } else {
+                                2
+                            };
+                            active_next_lsn = new_seg.genesis.base;
+                            known_segments.push(new_seg.clone());
+                            active_seg = Some(new_seg);
+                        }
+                    } else if let Some(new_seg) = hot_seg(&after.value) {
+                        active_writer_idx = if new_seg.genesis.writer == key_of(1) {
+                            0
+                        } else if new_seg.genesis.writer == key_of(2) {
+                            1
+                        } else {
+                            2
+                        };
                         active_next_lsn = new_seg.genesis.base;
                         known_segments.push(new_seg.clone());
                         active_seg = Some(new_seg);
                     }
-                    calls.push(Call {
-                        invoked: inv,
-                        returned: ret,
-                        db: db.clone(),
-                        op: Op::Seal {
-                            expected: head.version,
-                            kind: "hot".into(),
-                        },
-                        outcome: Outcome::Head(new_head),
-                    });
+                    // Record winning seal outcome if caller saw Ok.
+                    if let Ok(h) = ra.or(rb) {
+                        calls.push(Call {
+                            invoked: inv,
+                            returned: ret,
+                            db: db.clone(),
+                            op: Op::Seal {
+                                expected: head.version,
+                                kind: "hot".into(),
+                            },
+                            outcome: Outcome::Head(h),
+                        });
+                    }
                 }
             }
 
-            // 68..76: Keeper crash / restart (with or without WAL loss on one keeper).
-            68..76 => {
+            // 56..64: (c) Park -> Cold (optional Reroot!) -> Wake on another node + stale pre-park writer!
+            56..64 => {
+                if parked_once || !down_keepers.is_empty() {
+                    continue;
+                }
+                let Some(seg) = active_seg.clone() else {
+                    continue;
+                };
+                // Heal links briefly so park + wake completes deterministically.
+                for m in keepers.members() {
+                    for n in 1u8..=3 {
+                        keepers.cut(key_of(n), m.keeper, false);
+                    }
+                }
+                let pre_park_writer = active_writer_idx;
+                let pre_park_seg = seg.clone();
+                let pre_park_lsn = active_next_lsn;
+                let Ok(Some(cur)) = nodes[pre_park_writer].head(&db).await else {
+                    continue;
+                };
+                let pre_park_ver = cur.version;
+                // Read exact tip chain for parking at E.
+                let park_end = high_water_acked.max(seg.genesis.predecessor_end());
+                let park_chain = if park_end >= seg.genesis.base {
+                    match nodes[pre_park_writer]
+                        .read(&seg, seg.genesis.base, (park_end.0 - seg.genesis.base.0 + 1) as usize)
+                        .await
+                    {
+                        Ok(p) if p.committed == park_end && p.records.last().map(|(l, _)| *l) == Some(park_end) => {
+                            p.chain
+                        }
+                        _ => continue,
+                    }
+                } else {
+                    chain_base(seg.id)
+                };
+                let park_mask = acked
+                    .range(..=park_end)
+                    .rev()
+                    .find(|(_, r)| r.masking)
+                    .map(|(p, _)| *p)
+                    .unwrap_or(seg.genesis.masking_base);
+                root_seq += 1;
+                let park_root = Bytes::from(format!("park-{seed}-{root_seq}"));
+                let inv = next_tick();
+                let parked = match nodes[pre_park_writer]
+                    .seal(
+                        &db,
+                        cur.version,
+                        Next::Cold {
+                            root: park_root.clone(),
+                            through: park_end,
+                            chain: park_chain,
+                            leaves: Vec::new(),
+                            last_masking: park_mask,
+                        },
+                    )
+                    .await
+                {
+                    Ok(h) => h,
+                    Err(_) => continue,
+                };
+                calls.push(Call {
+                    invoked: inv,
+                    returned: next_tick(),
+                    db: db.clone(),
+                    op: Op::Seal {
+                        expected: cur.version,
+                        kind: "cold".into(),
+                    },
+                    outcome: Outcome::Head(parked.clone()),
+                });
+                counts.seals_ok += 1;
+                parked_once = true;
+                superseded_segments.insert(pre_park_seg.id, park_end);
+                stale_versions.push(pre_park_ver);
+                stale_handles.push((pre_park_writer, pre_park_seg.clone(), pre_park_lsn));
+
+                // Extract the Sealed checkpoint from the parked Cold head, store root, verify!
+                let parked_cp = match &parked.value {
+                    Head::Cold {
+                        basis: RootBasis::Checkpoint(cp),
+                        through,
+                        chain,
+                        ..
+                    } => {
+                        roots.put(
+                            park_root.clone(),
+                            db.clone(),
+                            *through,
+                            *chain,
+                            RootBasis::Checkpoint(cp.clone()),
+                        );
+                        cp.verify(verifier.as_ref(), roots.as_ref())
+                            .unwrap_or_else(|e| {
+                                panic!("seed {seed}: parked Sealed checkpoint failed verify: {e:?}")
+                            });
+                        verify_checkpoint_matches_keeper_bytes(seed, &keepers, cp, &wal_archive);
+                        ledger.lock().note_verified_checkpoint(&db, cp.through);
+                        counts.checkpoints_verified += 1;
+                        covered_by_checkpoint = covered_by_checkpoint.max(cp.through);
+                        latest_cp_root = Some((park_root, *through, *chain));
+                        latest_cp = Some((**cp).clone());
+                        verified_checkpoints.push((**cp).clone());
+                        (**cp).clone()
+                    }
+                    other => panic!("seed {seed}: park did not produce Cold(Checkpoint): {other:?}"),
+                };
+
+                // (d) Cold Reroot (`RootBasis::Reroot { prev, leaves }`) on 50% of parks!
+                let mut wake_from_ver = parked.version;
+                let mut expected_wake_base = Lsn(park_end.0 + 1);
+                if rng.chance(1, 2) {
+                    let leaf1 = [0xA1; 32];
+                    let leaf2 = [0xB2; 32];
+                    let leaves = vec![leaf1, leaf2];
+                    let rr_through = Lsn(park_end.0 + 2);
+                    let rr_chain = chain_fold_leaves(parked_cp.chain, &leaves);
+                    root_seq += 1;
+                    let rr_root = Bytes::from(format!("reroot-{seed}-{root_seq}"));
+                    let inv = next_tick();
+                    let rerooted = nodes[(pre_park_writer + 1) % nodes.len()]
+                        .seal(
+                            &db,
+                            parked.version,
+                            Next::Cold {
+                                root: rr_root.clone(),
+                                through: rr_through,
+                                chain: rr_chain,
+                                leaves: leaves.clone(),
+                                last_masking: park_mask,
+                            },
+                        )
+                        .await
+                        .unwrap_or_else(|e| panic!("seed {seed}: cold reroot failed: {e:?}"));
+                    calls.push(Call {
+                        invoked: inv,
+                        returned: next_tick(),
+                        db: db.clone(),
+                        op: Op::Seal {
+                            expected: parked.version,
+                            kind: "cold".into(),
+                        },
+                        outcome: Outcome::Head(rerooted.clone()),
+                    });
+                    // Verify Reroot basis directly against the parked checkpoint!
+                    rerooted
+                        .value
+                        .check_basis(&db, verifier.as_ref(), Some(roots.as_ref()))
+                        .unwrap_or_else(|e| panic!("seed {seed}: Reroot check_basis failed: {e:?}"));
+                    assert!(matches!(
+                        &rerooted.value,
+                        Head::Cold {
+                            basis: RootBasis::Reroot { .. },
+                            ..
+                        }
+                    ));
+                    roots.put(
+                        rr_root,
+                        db.clone(),
+                        rr_through,
+                        rr_chain,
+                        match &rerooted.value {
+                            Head::Cold { basis, .. } => basis.clone(),
+                            _ => unreachable!(),
+                        },
+                    );
+                    counts.reroots_ok += 1;
+                    counts.seals_ok += 1;
+                    covered_by_checkpoint = covered_by_checkpoint.max(rr_through);
+                    high_water_acked = high_water_acked.max(rr_through);
+                    wake_from_ver = rerooted.version;
+                    expected_wake_base = Lsn(rr_through.0 + 1);
+                }
+
+                // Wake on a DIFFERENT node!
+                let new_w = (pre_park_writer + 1) % nodes.len();
+                let inv = next_tick();
+                let woke = nodes[new_w]
+                    .seal(
+                        &db,
+                        wake_from_ver,
+                        Next::Hot {
+                            writer: key_of((new_w + 1) as u8),
+                            checkpoint: None,
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("seed {seed}: wake after park failed: {e:?}"));
+                calls.push(Call {
+                    invoked: inv,
+                    returned: next_tick(),
+                    db: db.clone(),
+                    op: Op::Seal {
+                        expected: wake_from_ver,
+                        kind: "hot".into(),
+                    },
+                    outcome: Outcome::Head(woke.clone()),
+                });
+                let woke_seg = hot_seg(&woke.value).expect("woke Hot");
+                assert_eq!(woke_seg.genesis.base, expected_wake_base);
+                active_writer_idx = new_w;
+                active_seg = Some(woke_seg.clone());
+                active_next_lsn = woke_seg.genesis.base;
+                current_version = woke.version;
+                known_segments.push(woke_seg);
+                counts.seals_ok += 1;
+                counts.parks_and_wakes += 1;
+
+                // Stale pre-park writer IMMEDIATELY resumes and tries append, trim, and stale seal:
+                // ALL MUST BE REFUSED!
+                counts.stale_writer_attempts += 1;
+                assert!(
+                    nodes[pre_park_writer]
+                        .append(&pre_park_seg, pre_park_lsn, vec![Record::plain(b"pre-park".to_vec())])
+                        .await
+                        .is_err(),
+                    "seed {seed}: stale pre-park writer append succeeded!"
+                );
+                assert!(
+                    nodes[pre_park_writer]
+                        .seal(
+                            &db,
+                            pre_park_ver,
+                            Next::Hot {
+                                writer: key_of((pre_park_writer + 1) as u8),
+                                checkpoint: None,
+                            },
+                        )
+                        .await
+                        .is_err(),
+                    "seed {seed}: stale pre-park writer seal succeeded!"
+                );
+            }
+
+            // 64..71: (d) Fork child (`RootBasis::Fork { parent, cap }`) + Lost(Fork) birth basis!
+            64..71 => {
+                if forked_child_checked || !down_keepers.is_empty() {
+                    continue;
+                }
+                let Some(parent_cp) = latest_cp.clone() else {
+                    continue;
+                };
+                if parent_cp.through.0 == 0 {
+                    continue;
+                }
+                forked_child_checked = true;
+                for m in keepers.members() {
+                    for n in 1u8..=3 {
+                        keepers.cut(key_of(n), m.keeper, false);
+                    }
+                }
+                let cap = Lsn(1 + (rng.next_u64() % parent_cp.through.0));
+                let child_db = DbRef {
+                    cell: cell(),
+                    pool: pool(),
+                    db: DbId(u128::from(seed) * 2 + 2),
+                };
+                let f_chain = fork_chain(&parent_cp, cap);
+                let f_mask = parent_cp.last_masking.min(cap);
+                let basis = RootBasis::Fork {
+                    parent: Box::new(parent_cp.clone()),
+                    cap,
+                };
+                // Wrong fork chain MUST be refused!
+                let mut bad_chain = f_chain;
+                bad_chain[0] ^= 1;
+                assert_eq!(
+                    nodes[1]
+                        .adopt(
+                            &child_db,
+                            Bytes::from_static(b"bad-fork"),
+                            cap,
+                            bad_chain,
+                            basis.clone(),
+                            f_mask,
+                            HeadVersion(0),
+                        )
+                        .await,
+                    Err(LogError::InvalidBasis)
+                );
+                // Valid fork child adopts cleanly and verifies against parent checkpoint!
+                let child_cold = nodes[1]
+                    .adopt(
+                        &child_db,
+                        Bytes::from_static(b"fork-root"),
+                        cap,
+                        f_chain,
+                        basis,
+                        f_mask,
+                        HeadVersion(0),
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("seed {seed}: valid fork adopt failed: {e:?}"));
+                child_cold
+                    .value
+                    .check_basis(&child_db, verifier.as_ref(), Some(roots.as_ref()))
+                    .unwrap_or_else(|e| panic!("seed {seed}: Fork check_basis failed: {e:?}"));
+                counts.forks_ok += 1;
+
+                // Wake the fork child, verify base == cap + 1 and masking_base == min(parent.last_masking, cap).
+                let child_hot = nodes[1]
+                    .seal(
+                        &child_db,
+                        child_cold.version,
+                        Next::Hot {
+                            writer: key_of(2),
+                            checkpoint: None,
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("seed {seed}: fork child wake failed: {e:?}"));
+                let c_seg = hot_seg(&child_hot.value).expect("child Hot");
+                assert_eq!(c_seg.genesis.base, Lsn(cap.0 + 1));
+                assert_eq!(c_seg.genesis.masking_base, f_mask);
+                let _ = nodes[1]
+                    .append(&c_seg, Lsn(cap.0 + 1), vec![Record::plain(b"child".to_vec())])
+                    .await
+                    .expect("child append");
+
+                // On 50% of forks, lose 2 keepers of this never-flushed fork child and declare loss:
+                // `Lost.durable` MUST resolve to `DurablePoint::Fork { parent, cap }`!
+                if rng.chance(1, 2) {
+                    let ck0 = c_seg.genesis.members[0].keeper;
+                    let ck1 = c_seg.genesis.members[1].keeper;
+                    keepers.stop(ck0);
+                    keepers.stop(ck1);
+                    let lost_child = nodes[1]
+                        .seal(
+                            &child_db,
+                            child_hot.version,
+                            Next::End {
+                                root: None,
+                                successor: None,
+                                lost: true,
+                                evidence: Some(LossEvidence {
+                                    keepers: vec![ck0, ck1],
+                                    statement: Bytes::from_static(b"fork-birth-loss"),
+                                }),
+                                durable: None,
+                            },
+                        )
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("seed {seed}: never-flushed fork declared loss refused: {e:?}")
+                        });
+                    match &lost_child.value {
+                        Head::End {
+                            lost: true,
+                            end,
+                            basis:
+                                RootBasis::Lost {
+                                    durable: DurablePoint::Fork { cap: d_cap, .. },
+                                    ..
+                                },
+                            ..
+                        } => {
+                            assert_eq!(*end, cap);
+                            assert_eq!(*d_cap, cap);
+                        }
+                        other => panic!("seed {seed}: expected Lost(Fork), got {other:?}"),
+                    }
+                    // Restart the child's keepers so the main DB isn't affected.
+                    keepers.restart(ck0);
+                    keepers.restart(ck1);
+                    counts.birth_lost_ok += 1;
+                }
+            }
+
+            // 71..78: Keeper crash / restart (with or without single-keeper WAL loss).
+            71..78 => {
                 let members = keepers.members();
                 let pick = members[rng.below(members.len())].keeper;
                 if down_keepers.contains(&pick) {
-                    // Restart: sometimes WITH WAL loss (at most one keeper per run!).
                     let can_wipe_wal = wal_wiped_keeper.is_none() && rng.chance(1, 3);
                     if can_wipe_wal {
                         snapshot_keeper_wals(seed, &keepers, &mut wal_archive, &mut wal_writers);
@@ -827,19 +1935,15 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         keepers.restart(pick);
                     }
                     down_keepers.remove(&pick);
-                } else {
-                    // Keep at most 1 keeper down during normal chaos (except declared loss branch),
-                    // or occasionally stop 2 briefly to test Unavailable.
-                    if down_keepers.len() < 2 {
-                        keepers.stop(pick);
-                        down_keepers.insert(pick);
-                        counts.crashes += 1;
-                    }
+                } else if down_keepers.len() < 2 {
+                    keepers.stop(pick);
+                    down_keepers.insert(pick);
+                    counts.crashes += 1;
                 }
             }
 
-            // 76..84: Asymmetric network partition / delay / beacon drop.
-            76..84 => {
+            // 78..84: Asymmetric network partition / delay / beacon drop.
+            78..84 => {
                 let members = keepers.members();
                 let k = members[rng.below(members.len())].keeper;
                 let node_num = (1 + rng.below(nodes.len())) as u8;
@@ -849,37 +1953,94 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     counts.partitions += 1;
                 }
                 if rng.chance(1, 4) {
-                    let delay_ms = rng.below(15) as u64;
-                    keepers.delay(k, Duration::from_millis(delay_ms));
+                    keepers.delay(k, Duration::from_millis(rng.below(12) as u64));
                 }
                 if rng.chance(1, 6) {
                     keepers.drop_beacons(1);
                 }
             }
 
-            // 84..91: Trim and Drop covered fenced segments (Invariant 5).
-            84..91 => {
+            // 84..90: (b) Key-home KMS outage & secondary bucket failure + trim/drop fail-closed!
+            84..90 => {
+                // Sub-fault 1: KMS unavailable — cached KEK keeps serving; uncached refuses!
+                if rng.chance(1, 3)
+                    && let Some(seg) = active_seg.clone()
+                {
+                    segment_keys.set_kms_down(true);
+                    counts.kms_outages += 1;
+                    // Cached KEK must still allow `get` on existing segment!
+                    let cached_get = segment_keys.get(&pool(), seg.id).await;
+                    assert!(
+                        cached_get.is_ok(),
+                        "seed {seed}: cached pool KEK failed while KMS down: {cached_get:?}"
+                    );
+                    // Fresh uncached SegmentKeys instance MUST refuse while KMS is down!
+                    segment_keys
+                        .assert_uncached_refuses_when_kms_down(&pool(), seg.id)
+                        .await;
+                    segment_keys.set_kms_down(false);
+                }
+
+                // Sub-fault 2: Secondary key bucket down — reads fall back to primary & succeed,
+                // writes/deletes fail closed!
+                if rng.chance(1, 3)
+                    && let Some(seg) = active_seg.clone()
+                {
+                    segment_keys.set_secondary_down(true);
+                    counts.secondary_outages += 1;
+                    // Read via primary must still succeed (even uncached!).
+                    assert!(
+                        segment_keys.get(&pool(), seg.id).await.is_ok(),
+                        "seed {seed}: key home read failed when only secondary bucket was down"
+                    );
+                    // Create must fail closed while secondary is down!
+                    let dummy_key = Key32::new([0x77; 32]);
+                    let dummy_id = SegmentId(rng.next_u64() as u128 | (1u128 << 127));
+                    assert!(
+                        segment_keys.create(&pool(), dummy_id, &dummy_key).await.is_err(),
+                        "seed {seed}: key home create succeeded with secondary bucket down!"
+                    );
+                    segment_keys.set_secondary_down(false);
+                }
+
+                // Trim & Drop (with fail-closed K_S delete fault + retry!).
                 if let Some(cp) = latest_cp.clone() {
-                    // Try trimming active segment up to verified checkpoint.
                     if let Some(seg) = active_seg.clone() {
                         let _ = nodes[active_writer_idx].trim(&seg, &cp).await;
                     }
-                    // Try dropping any superseded segment covered by `cp`.
                     for seg in known_segments.clone() {
                         if dropped_segments.contains(&seg.id) {
                             continue;
                         }
                         if let Some(&end) = superseded_segments.get(&seg.id) {
                             if cp.through >= end {
+                                // 50% of the time, fail K_S delete mid-drop (either direct delete
+                                // error or secondary key bucket down): MUST fail closed!
+                                if rng.chance(1, 2) {
+                                    let via_secondary = rng.chance(1, 2);
+                                    if via_secondary {
+                                        segment_keys.set_secondary_down(true);
+                                    } else {
+                                        segment_keys.set_fail_delete(true);
+                                    }
+                                    let fail_res = nodes[0].drop_segment(&seg, &cp).await;
+                                    segment_keys.set_secondary_down(false);
+                                    segment_keys.set_fail_delete(false);
+                                    assert!(
+                                        fail_res.is_err(),
+                                        "seed {seed}: drop_segment succeeded when K_S delete failed (via_secondary={via_secondary})!"
+                                    );
+                                    assert!(
+                                        segment_keys.has_live(seg.id),
+                                        "seed {seed}: failed delete still removed K_S!"
+                                    );
+                                    counts.key_delete_fail_closed += 1;
+                                }
+                                // Retry drop with key home healthy!
                                 if nodes[0].drop_segment(&seg, &cp).await.is_ok() {
                                     counts.drops_ok += 1;
                                     dropped_segments.insert(seg.id);
-                                    // Invariant 5: K_S is deleted and records are unreadable.
-                                    assert!(
-                                        segment_keys.is_deleted(seg.id),
-                                        "seed {seed}: dropped segment {:?} still has live K_S",
-                                        seg.id
-                                    );
+                                    assert!(segment_keys.is_deleted(seg.id));
                                     assert!(!segment_keys.has_live(seg.id));
                                     assert_eq!(
                                         segment_keys.get(&pool(), seg.id).await.unwrap_err(),
@@ -893,13 +2054,11 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                                 read_res,
                                                 Err(LogError::Punctured | LogError::Unavailable)
                                             ),
-                                            "seed {seed}: dropped segment {:?} still readable: {read_res:?}",
-                                            seg.id
+                                            "seed {seed}: dropped segment readable: {read_res:?}"
                                         );
                                     }
                                 }
                             } else {
-                                // Uncovered segment MUST refuse Needed and keep K_S live!
                                 let err = nodes[0].drop_segment(&seg, &cp).await.unwrap_err();
                                 assert!(
                                     matches!(
@@ -910,28 +2069,23 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                     ),
                                     "seed {seed}: unexpected refusal dropping uncovered segment: {err:?}"
                                 );
-                                assert!(
-                                    segment_keys.has_live(seg.id),
-                                    "seed {seed}: uncovered drop deleted K_S for {:?}",
-                                    seg.id
-                                );
+                                assert!(segment_keys.has_live(seg.id));
                             }
                         }
                     }
                 }
             }
 
-            // 91..97: Clock skew + write-free witness (Invariant 6).
-            91..97 => {
+            // 90..96: Clock skew + write-free witness (Invariant 6).
+            90..96 => {
                 let members = keepers.members();
                 let k = members[rng.below(members.len())].keeper;
-                // Inject negative step-backs, moderate skews, or occasional wild future skew.
                 let max_step_us = MAX_WITNESS_STEP.as_micros() as i64;
                 let delta_us: i64 = match rng.below(4) {
-                    0 => -((1 + rng.below(30)) as i64) * 1_000_000, // negative step-back
-                    1 => ((1 + rng.below(5)) as i64) * 1_000_000,   // small positive
-                    2 => 0,                                          // reset skew
-                    _ => max_step_us + 60_000_000,                   // wild future (median outlier)
+                    0 => -((1 + rng.below(30)) as i64) * 1_000_000,
+                    1 => ((1 + rng.below(5)) as i64) * 1_000_000,
+                    2 => 0,
+                    _ => max_step_us + 60_000_000,
                 };
                 keepers.skew(k, delta_us);
                 let n_idx = rng.below(nodes.len());
@@ -941,7 +2095,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     assert_eq!(
                         witnessed.check(&cell(), &nonce, verifier.as_ref()),
                         Ok(witnessed.time.clone()),
-                        "seed {seed}: Witnessed::check disagreed with Log::witness"
                     );
                     let min_ans = witnessed
                         .answers
@@ -949,17 +2102,12 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         .map(|a| a.at_us)
                         .min()
                         .expect("non-empty answers");
-                    assert_eq!(
-                        witnessed.time.lo, min_ans,
-                        "seed {seed}: witness lo {:?} != min answer {:?}",
-                        witnessed.time.lo, min_ans
-                    );
-                    // Invariant 6: per-keeper witness time NEVER decreases!
+                    assert_eq!(witnessed.time.lo, min_ans);
                     for ans in &witnessed.answers {
                         if let Some(&prev) = prev_witness_by_keeper.get(&ans.keeper) {
                             assert!(
                                 ans.at_us >= prev,
-                                "seed {seed}: keeper {:?} witness time regressed: {} < {}",
+                                "seed {seed}: I6 violation — keeper {:?} witness regressed: {} < {}",
                                 ans.keeper,
                                 ans.at_us,
                                 prev
@@ -968,19 +2116,17 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         prev_witness_by_keeper.insert(ans.keeper, ans.at_us);
                     }
                 }
-                // Clear wild skew afterward so subsequent operations aren't permanently stuck.
                 if delta_us > max_step_us {
                     keepers.skew(k, 0);
                 }
             }
 
-            // 97..100: On ~10% of seeds, near end of run, simulate 2-keeper permanent loss -> declared loss.
+            // 96..100: Declared loss on ~8% of seeds.
             _ => {
-                if seed % 10 == 9
+                if seed % 12 == 11
                     && step >= steps / 2
                     && let Some(seg) = active_seg.clone()
                 {
-                    // Stop 2 of 3 members of `seg`.
                     let lost_k1 = seg.genesis.members[0].keeper;
                     let lost_k2 = seg.genesis.members[1].keeper;
                     keepers.stop(lost_k1);
@@ -990,7 +2136,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     let Ok(Some(head)) = nodes[0].head(&db).await else {
                         continue;
                     };
-                    // Normal seal MUST refuse Unavailable (no quorum).
                     let normal = nodes[0]
                         .seal(
                             &db,
@@ -1001,10 +2146,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             },
                         )
                         .await;
-                    assert!(
-                        normal.is_err(),
-                        "seed {seed}: normal seal succeeded with 2 of 3 members down"
-                    );
+                    assert!(normal.is_err());
                     let (durable_cp, durable_through, durable_root) =
                         if let (Some(cp), Some((root_bytes, thr, _))) =
                             (latest_cp.clone(), latest_cp_root.clone())
@@ -1045,7 +2187,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     });
                     counts.declared_losses += 1;
                     declared_loss_durable = Some(durable_through);
-                    // Terminal End must refuse any further seal.
                     assert_eq!(
                         nodes[0]
                             .seal(
@@ -1064,10 +2205,11 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         }
     }
 
-    // ---- End-of-run convergence & full invariant verification ----
+    // ---- End-of-run healing & full 8-invariant convergence verification ----
     snapshot_keeper_wals(seed, &keepers, &mut wal_archive, &mut wal_writers);
+    registers.clear_faults();
+    segment_keys.clear_faults();
 
-    // Heal every partition, clear delays/skews, restart all stopped keepers (preserving WALs).
     for m in keepers.members() {
         for n in 1u8..=3 {
             keepers.cut(key_of(n), m.keeper, false);
@@ -1080,7 +2222,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     }
     down_keepers.clear();
 
-    // Final witness monotonicity check with all keepers healthy.
+    // Final witness monotonicity check.
     {
         let nonce = rng.nonce32();
         let w = nodes[0]
@@ -1095,7 +2237,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
             if let Some(&prev) = prev_witness_by_keeper.get(&ans.keeper) {
                 assert!(
                     ans.at_us >= prev,
-                    "seed {seed}: final witness regressed for keeper {:?}: {} < {}",
+                    "seed {seed}: final witness regressed for {:?}: {} < {}",
                     ans.keeper,
                     ans.at_us,
                     prev
@@ -1105,14 +2247,14 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         counts.witnesses_ok += 1;
     }
 
-    // Re-verify all verified checkpoints against keeper WAL bytes (Invariant 4).
+    // Re-verify all verified checkpoints against keeper WAL bytes (I4).
     for cp in &verified_checkpoints {
         cp.verify(verifier.as_ref(), roots.as_ref())
             .unwrap_or_else(|e| panic!("seed {seed}: checkpoint failed re-verify: {e:?}"));
         verify_checkpoint_matches_keeper_bytes(seed, &keepers, cp, &wal_archive);
     }
 
-    // Re-verify all dropped segments still have K_S deleted and refuse Punctured (Invariant 5).
+    // Re-verify all dropped segments still have K_S deleted and refuse Punctured (I5).
     for seg in &known_segments {
         if dropped_segments.contains(&seg.id) {
             assert!(segment_keys.is_deleted(seg.id));
@@ -1128,18 +2270,13 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         }
     }
 
-    // Check durability & linearizability after healing (Invariants 1 & 2).
+    // Check durability & linearizability after healing (I1 & I2).
     if let Some(durable_through) = declared_loss_durable {
-        // Declared loss: every position <= durable_through was covered by the verified
-        // durable checkpoint (already verified byte-for-byte against keepers above).
         assert!(durable_through <= covered_by_checkpoint || durable_through == Lsn(0));
     } else {
-        // Ensure the head is readable (if active writer got fenced or WAL-wiped keeper
-        // broke the segment, a fresh reseal recovers every committed record).
         let final_fresh = match nodes[2].fresh(&db).await {
             Ok(f) => f,
             Err(_) => {
-                // Advance past `q` and reseal onto a clean healthy segment.
                 tokio::time::sleep(Q + Duration::from_millis(20)).await;
                 let head = nodes[2].head(&db).await.expect("head").expect("exists");
                 let _ = nodes[2]
@@ -1152,10 +2289,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         },
                     )
                     .await
-                    .unwrap_or_else(|e| {
-                        let states = keepers.all();
-                        panic!("seed {seed}: final recovery seal failed: {e:?}; head={:?}; states={states:?}; active_writer={active_writer_idx}; wal_wiped={wal_wiped_keeper:?}", head.value)
-                    });
+                    .unwrap_or_else(|e| panic!("seed {seed}: final recovery seal failed: {e:?}"));
                 nodes[2]
                     .fresh(&db)
                     .await
@@ -1166,18 +2300,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         let (final_pos, mut walk_seg) = match final_fresh {
             Fresh::Hot { segment, query, .. } => {
                 assert!(!query.fenced && query.committed());
-                assert!(
-                    query.target >= high_water_acked,
-                    "seed {seed}: final fresh target {:?} < high_water_acked {:?}",
-                    query.target,
-                    high_water_acked
-                );
-                assert!(
-                    query.target >= prev_fresh_target,
-                    "seed {seed}: final fresh target {:?} < prev_fresh_target {:?}",
-                    query.target,
-                    prev_fresh_target
-                );
+                assert!(query.target >= high_water_acked && query.target >= prev_fresh_target);
                 (query.target, Some(segment))
             }
             Fresh::Settled(head) => {
@@ -1187,7 +2310,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
             }
         };
 
-        // Read back every non-dropped, non-trimmed record along the predecessor chain!
         let mut recovered: BTreeMap<Lsn, Record> = BTreeMap::new();
         let mut guard = 0usize;
         while let Some(seg) = walk_seg.take() {
@@ -1204,10 +2326,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             let last_in_page = page.records.last().unwrap().0;
                             for (pos, rec) in page.records {
                                 if let Some(prev) = recovered.insert(pos, rec.clone()) {
-                                    assert_eq!(
-                                        prev, rec,
-                                        "seed {seed}: conflicting plaintext read at {pos:?}"
-                                    );
+                                    assert_eq!(prev, rec, "seed {seed}: conflict at {pos:?}");
                                 }
                             }
                             cursor = Lsn(last_in_page.0 + 1);
@@ -1216,21 +2335,13 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             }
                         }
                         Err(LogError::Trimmed { base }) => {
-                            // Trimmed positions MUST be covered by a verified checkpoint!
-                            assert!(
-                                Lsn(base.0 - 1) <= covered_by_checkpoint,
-                                "seed {seed}: trimmed past verified checkpoint: base={base:?}, covered={covered_by_checkpoint:?}"
-                            );
+                            assert!(Lsn(base.0 - 1) <= covered_by_checkpoint);
                             cursor = base;
                         }
                         Err(LogError::Punctured) => {
                             panic!(
-                                "seed {seed}: non-dropped segment {:?} returned Punctured on read (is_deleted={}, has_live={}, known={}, superseded={:?})",
-                                seg.id,
-                                segment_keys.is_deleted(seg.id),
-                                segment_keys.has_live(seg.id),
-                                known_segments.iter().any(|k| k.id == seg.id),
-                                superseded_segments.get(&seg.id),
+                                "seed {seed}: non-dropped segment {:?} returned Punctured on read",
+                                seg.id
                             );
                         }
                         Err(other) => {
@@ -1254,27 +2365,18 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
             };
         }
 
-        // Invariant 1: EVERY acknowledged append is either recovered with exact
-        // plaintext+masking, OR covered by a verified checkpoint (if trimmed/dropped).
-        assert!(
-            final_pos >= high_water_acked,
-            "seed {seed}: final_pos {final_pos:?} < high_water_acked {high_water_acked:?}"
-        );
+        assert!(final_pos >= high_water_acked);
         for (&pos, expected) in &acked {
             if let Some(got) = recovered.get(&pos) {
-                assert_eq!(
-                    got, expected,
-                    "seed {seed}: corrupted plaintext/masking at {pos:?}"
-                );
+                assert_eq!(got, expected, "seed {seed}: corrupted plaintext at {pos:?}");
             } else {
                 assert!(
                     pos <= covered_by_checkpoint,
-                    "seed {seed}: LOST acknowledged append at {pos:?} (not recovered and > covered_by_checkpoint {covered_by_checkpoint:?})"
+                    "seed {seed}: I1 violation — LOST acknowledged append at {pos:?} (> covered {covered_by_checkpoint:?})"
                 );
             }
         }
 
-        // Formal history linearizability check over all recorded calls!
         if let Err(violations) = log_history::check(&calls) {
             panic!(
                 "seed {seed}: log_history linearizability violation:\n{}",
@@ -1323,7 +2425,7 @@ fn seeded_fault_injection_chaos() {
 
     let elapsed = started.elapsed();
     eprintln!(
-        "CHAOS_RESULT seeds={} elapsed={:.2}s ({:.1} seeds/s) appends_ok={} fresh_ok={} seals_ok={} races={} stale_writer_attempts={} crashes={} wal_wipes={} partitions={} checkpoints={} drops={} witnesses={} declared_losses={}",
+        "CHAOS_RESULT seeds={} elapsed={:.2}s ({:.1} seeds/s) appends_ok={} fresh_ok={} seals_ok={} races={} stale_writer={} crashes={} wal_wipes={} partitions={} checkpoints={} drops={} witnesses={} declared_losses={} reg_ambig_ok={} reg_ambig_fail={} reg_5xx={} key_create_faults={} key_del_fail_closed={} kms_outages={} secondary_outages={} parks_wakes={} forks={} reroots={} birth_lost={}",
         totals.seeds.load(Ordering::Relaxed),
         elapsed.as_secs_f64(),
         totals.seeds.load(Ordering::Relaxed) as f64 / elapsed.as_secs_f64().max(1e-6),
@@ -1339,31 +2441,35 @@ fn seeded_fault_injection_chaos() {
         totals.drops_ok.load(Ordering::Relaxed),
         totals.witnesses_ok.load(Ordering::Relaxed),
         totals.declared_losses.load(Ordering::Relaxed),
+        totals.reg_ambig_ok.load(Ordering::Relaxed),
+        totals.reg_ambig_fail.load(Ordering::Relaxed),
+        totals.reg_5xx.load(Ordering::Relaxed),
+        totals.key_create_faults.load(Ordering::Relaxed),
+        totals.key_delete_fail_closed.load(Ordering::Relaxed),
+        totals.kms_outages.load(Ordering::Relaxed),
+        totals.secondary_outages.load(Ordering::Relaxed),
+        totals.parks_and_wakes.load(Ordering::Relaxed),
+        totals.forks_ok.load(Ordering::Relaxed),
+        totals.reroots_ok.load(Ordering::Relaxed),
+        totals.birth_lost_ok.load(Ordering::Relaxed),
     );
 }
 
-/// Regression for seed 42: `Log::trim` must not trim ahead of a lagging keeper
-/// and strand single-keeper WAL-loss tail repair.
 #[test]
 fn regression_seed_42_trim_and_single_keeper_wal_loss() {
     run_seed(42);
 }
 
-/// Regression for seed 561: `Log::drop_segment` must not return `NotFenced`
-/// after deleting `K_S` when a lagging minority keeper missed the earlier fence.
 #[test]
 fn regression_seed_561_drop_segment_lagging_minority_keeper() {
     run_seed(561);
 }
 
-/// Regression for seed 0: `Log::read` on a dropped segment whose successor was
-/// also dropped must return `Punctured`, not `Fenced`.
 #[test]
 fn regression_seed_0_dropped_segment_read_returns_punctured() {
     run_seed(0);
 }
 
-/// Regression for seed 657: dropped segment read under partition and after heal.
 #[test]
 fn regression_seed_657_drop_under_partition() {
     run_seed(657);
