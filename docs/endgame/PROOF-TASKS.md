@@ -530,7 +530,7 @@ mutation-controls: equivocation-unknown-as-definite: file law/src/segment.rs, fi
 
 ## HEADS-recovery-bound Recovery stops at the held seal
 
-status: claimed: codex-logkeeper 2026-12-04T18:23:35+0100
+status: written 077272367dac70b70d9106ae6a49b9d328f69456
 
 Verify `logkeeper_law::recovery_bound` in `law/src/segment.rs` as shipped. It returns `Some(held.last)` exactly
 when `held.previous_last` equals the verified tip, `held.last` strictly advances it, and `held.previous`
