@@ -191,7 +191,7 @@ R8b).
 done-when: no file under `src/log/` over ~450 lines; `Log` keeps its public surface byte-identical; gates pass.
 
 ## G8 Split the client integration tests by topic
-status: todo
+status: claimed codex-g8
 files: `tests/log.rs` (4,585 lines)
 target: `tests/log/main.rs` with shared fixtures in `tests/log/support.rs` and one module per topic (e.g.
 `genesis`, `seal_and_terminal`, `append_and_outcome`, `reads_and_feeds`, `fence_and_recovery`, `checkpoint`,

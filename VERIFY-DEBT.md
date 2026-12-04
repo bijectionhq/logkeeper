@@ -131,3 +131,9 @@ May need repair (most likely first):
 | G6 claim | Claim the `Segments::decide` split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
 | G6 core module | Move the keeper core to `core/mod.rs` and separate its existing tests and law fixtures | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-keeper`, `logkeeper-server`, `logkeeper-testkit` and `logkeeper` (all features; all targets for check and clippy) |
 | G6 live state and replay | Move `Live` and WAL event application | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-keeper`, `logkeeper-server`, `logkeeper-testkit` and `logkeeper` (all features; all targets for check and clippy) |
+
+## Codex G8
+
+| Commit | Change | Checks run | Checks owed |
+|---|---|---|---|
+| G8 claim | Claim the client integration test split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
