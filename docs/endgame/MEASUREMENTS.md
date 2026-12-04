@@ -53,28 +53,46 @@ Isolates keeper mTLS + WAL `F_FULLFSYNC` + crypto cost from local disk `KeyHome`
 ## Fault-Injection Chaos Campaign (`tests/chaos_log.rs`)
 
 **Date:** 2026-12-04  
-**Command:** `CARGO_INCREMENTAL=0 LOGKEEPER_CHAOS_SEEDS=15000 cargo test --release --locked --test chaos_log -- --nocapture`  
+**Command:** `CARGO_INCREMENTAL=0 LOGKEEPER_CHAOS_SEEDS=1000000 cargo test --release --locked --features key-home --test chaos_log -- --nocapture`  
 **Machine:** Apple M6 (12 cores, 24 GiB RAM), macOS `Darwin 27.0.0` (arm64), `rustc 1.99.0` (`--release`)
 
-Drives real `Log` clients against real `Segments` keeper state machines (`MemoryKeepers`, alternating 3-keeper and 6-keeper 3-zone clusters) through crashes, restarts with and without single-keeper WAL loss, asymmetric partitions, delays, negative/positive clock skews, paused/stale writers resuming after successor fencing, concurrent reseal/handover races, checkpointing, trim, drop, write-free witness queries, and two-keeper permanent declared loss.
+Drives real `Log` clients against real `Segments` keeper state machines (`MemoryKeepers`, alternating 3-keeper and 6-keeper 3-zone clusters), a fault-injecting head register (`ChaosRegisters`), and the real `keyhome::KeyHome` + `keyhome::SegmentKeys` over dual fault-injecting buckets and KMS through:
+- keeper crashes, restarts with and without single-keeper WAL loss, asymmetric partitions, delays, negative/positive clock skews, paused/stale writers resuming after successor fencing, concurrent reseal/handover races, checkpoints, trim, drop, write-free `witness`, and two-keeper permanent declared loss;
+- **(a) head register faults:** ambiguous CAS (both write-succeeded-then-errored and write-failed-then-errored), transient 5xx on GET/PUT, and S3 strong read-after-write consistency verification;
+- **(b) key-home faults:** `K_S` create failures and ambiguous create timeouts before Hot CAS, `K_S` delete failures mid-drop (direct and via secondary key-bucket failure: fail-closed + retry), KMS unavailable (cached pool KEK keeps serving; fresh uncached client refuses), and secondary key-bucket outages (reads fall back to primary; writes/deletes fail closed);
+- **(c) parked databases:** park (`Hot -> Cold`), wake on another node, and stale pre-park writer resume;
+- **(d) fork & reroot bases:** `RootBasis::Fork { parent, cap }`, `RootBasis::Reroot { prev, leaves }`, and `RootBasis::Lost` with `durable` equal to the birth basis (`Empty` or `Fork`) for never-flushed databases.
 
-| Metric | Count (seeds `0..15000`) |
+Checks all 8 invariants on every seed: (I1) durability unless declared loss, (I2) linearizable fresh reads (`log_history::check` + direct), (I3) single writer per segment, (I4) verified `Checkpoint` byte fidelity against keeper ciphertext WALs, (I5) dropped `K_S` deletion + `Punctured` reads, (I6) per-keeper witness monotonicity, (I7) no `K_S` of any ever-head segment deleted before a covering verified `Checkpoint` exists, (I8) single head per version / no ambiguous-CAS split.
+
+| Metric | Count (seeds `0..1,000,000`) |
 | --- | ---: |
-| Seeds verified (0 violations) | 15,000 (16.53 s, 907.2 seeds/s) |
-| Acknowledged appends verified durable | 109,911 |
-| Linearizable fresh reads (`log_history::check` + direct) | 56,190 |
-| Winning seals / handovers | 49,949 |
-| Concurrent seal / handover races | 81,515 |
-| Stale / paused writer resume attempts | 57,129 |
-| Keeper crashes & WAL-preserving restarts | 29,823 |
-| Single-keeper WAL wipes (`restart_without_wal`) | 3,109 |
-| Asymmetric link partitions injected | 23,734 |
-| Verified `Checkpoint`s checked against keeper ciphertext WALs | 55,012 |
-| Dropped segments (`K_S` deleted + `Punctured` read verified) | 18,743 |
-| Write-free `witness` rounds (per-keeper monotonicity verified) | 42,988 |
-| Two-keeper declared losses (`RootBasis::Lost`) | 664 |
+| Seeds verified (0 violations) | 1,000,000 (716.31 s, 1,396.0 seeds/s) |
+| Acknowledged appends verified durable | 4,342,632 |
+| Linearizable fresh reads (`log_history::check` + direct) | 2,042,645 |
+| Winning seals / handovers | 3,279,881 |
+| Concurrent seal / handover races | 3,025,126 |
+| Stale / paused / pre-park writer resume attempts | 2,192,548 |
+| Keeper crashes & WAL-preserving restarts | 1,337,415 |
+| Single-keeper WAL wipes (`restart_without_wal`) | 90,971 |
+| Asymmetric link partitions injected | 755,602 |
+| Verified `Checkpoint`s checked against keeper ciphertext WALs | 2,653,890 |
+| Dropped segments (`K_S` deleted + `Punctured` read verified) | 716,015 |
+| Write-free `witness` rounds (per-keeper monotonicity verified) | 2,318,247 |
+| Two-keeper declared losses (`RootBasis::Lost`) | 73,782 |
+| Head register ambiguous CAS (write succeeded, reply lost) | 504,822 |
+| Head register ambiguous CAS (write failed, reply lost) | 504,315 |
+| Head register transient 5xx faults (GET / PUT) | 755,644 |
+| `K_S` create failures & ambiguous create timeouts | 646,785 |
+| Mid-drop `K_S` delete fail-closed + retry checks | 392,158 |
+| KMS unavailable outages (cached KEK served; uncached refused) | 503,225 |
+| Secondary key-bucket outages (primary read OK; write/drop refused) | 503,702 |
+| Park → wake-on-other-node + stale pre-park writer sequences | 483,867 |
+| Fork children (`RootBasis::Fork { parent, cap }`) verified | 321,944 |
+| Cold reroots (`RootBasis::Reroot { prev, leaves }`) verified | 241,489 |
+| Never-flushed birth-basis losses (`Empty` & `Fork`) verified | 200,802 |
 
-### Violations found and fixed during the campaign
+### Violations found and fixed during the initial 15,000-seed campaign (0 further violations in 1,000,000 seeds)
 
 1. **Seed 42 (`85bf1e57`):** `Log::trim` trimmed ahead of a lagging or offline keeper, allowing the two ahead keepers to reclaim `(m, through]` while the third keeper was at `accepted = m`; a subsequent single-keeper WAL loss left the lagging keeper unrepairable (`Trimmed`). Fixed by bounding `Log::trim` to `min(coverage.through, min_accepted)` across all three members.
 2. **Seed 0 (`a6a8e989`):** `Log::read` on a dropped segment whose successor was also dropped returned `Err(LogError::Fenced)` when `recorded_end` could not walk past the tombstoned successor. Fixed to check `segment_keys.get` for `SegmentKeyError::Punctured` before returning `LogError::Fenced`.
