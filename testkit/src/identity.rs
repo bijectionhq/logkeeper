@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Mutex;
 
-use logkeeper_contract::next::log::identity::{
+use logkeeper_contract::{
     ED25519, IdentitySignature, IdentitySigner, IdentityVerifier,
 };
-use logkeeper_contract::next::log::{CellId, KeeperId, PoolId, SignKind, Signer, verify_signature};
+use logkeeper_contract::{CellId, KeeperId, PoolId, SignKind, Signer, verify_signature};
 
 const TEST_CERT: &[u8] = b"logkeeper/test-identity/v1\0";
 

@@ -3,7 +3,7 @@
 //! come from the dev-only `logkeeper-testkit`, which depends on this crate.
 
 use bytes::Bytes;
-use logkeeper_contract::next::log::*;
+use logkeeper_contract::*;
 use logkeeper_testkit::TestIdentities;
 
 

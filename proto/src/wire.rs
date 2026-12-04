@@ -5,7 +5,7 @@
 //! produces and refuses every older format version.
 
 use bytes::Bytes;
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     BATCH_SEAL_BYTES, BatchSeal, CellId, IdentitySignature, KeeperId, Lsn, Record,
     SegmentGenesis, SegmentId, SignedFenced, SignedWitness,
 };
@@ -574,7 +574,7 @@ pub fn decode_event(bytes: &[u8]) -> Option<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logkeeper_contract::next::log::{
+    use logkeeper_contract::{
         CellId, DbId, DbRef, FenceCertificate, KeeperId, LOG_FORMAT, Member, NodeId, PoolId,
         Predecessor, Signature,
     };

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use logkeeper_contract::next::log::{DbRef, Head, LogError, LogResult, Versioned};
+use logkeeper_contract::{DbRef, Head, LogError, LogResult, Versioned};
 
 use super::Log;
 use super::admission::{Admission, Pacing};
@@ -111,7 +111,7 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logkeeper_contract::next::log::{CellId, DbId, PoolId};
+    use logkeeper_contract::{CellId, DbId, PoolId};
     use parking_lot::Mutex;
     use std::sync::Arc;
     use tokio::time::Instant;

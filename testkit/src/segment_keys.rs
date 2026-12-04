@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::next::PoolId;
-use logkeeper_contract::next::log::SegmentId;
-use logkeeper_contract::segment_keys::{
+use logkeeper_contract::PoolId;
+use logkeeper_contract::SegmentId;
+use logkeeper_contract::{
     Key32, L_KEY, SegmentKey, SegmentKeyError, SegmentKeys,
 };
 use parking_lot::Mutex;

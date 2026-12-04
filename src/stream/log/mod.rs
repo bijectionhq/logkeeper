@@ -1,6 +1,6 @@
 //! `log` (`IDEAL.md` §0): keepers, per-segment keys, fence, query, the head
 //! register, `seal`, and one `Checkpoint`. The contract types live in
-//! `logkeeper_contract::next::log`.
+//! `logkeeper_contract::log`.
 //!
 //! - the keepers themselves (the segment state machine and its store, ciphertext
 //!   only, zero keys) are `logkeeper-keeper`'s; this crate never links them.
@@ -23,7 +23,7 @@ pub mod identity;
 /// wave 5 (`docs/CRATE-GRAPH.md` §10.9). The state machine is
 /// `logkeeper_keeper::Segments`; the wire is `logkeeper-proto`'s.
 pub mod keeper {
-    pub use logkeeper_contract::next::Caller;
+    pub use logkeeper_contract::Caller;
     pub use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 }
 pub mod net;
@@ -42,7 +42,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     Appended, BatchSeal, CellId, Checkpoint, D_SEG, DbRef, Digest32, DurablePoint, EMPTY_CHAIN,
     Feed, FenceCertificate, Head, HeadRecord, HeadVersion, IdentityVerifier, KeeperId, Key32,
     KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn, MAX_SEGMENT_RECORDS, Member, Next,
@@ -51,7 +51,7 @@ use logkeeper_contract::next::log::{
     TimeWitness, Versioned, Witnessed, admit_drop, chain_base, chain_step, feed_via, fork_chain, open_record_payload,
     roll_due, root_digest, seal_record_payload,
 };
-pub use logkeeper_contract::next::log::Fresh;
+pub use logkeeper_contract::Fresh;
 use logkeeper_law as law;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};

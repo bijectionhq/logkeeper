@@ -38,7 +38,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     BatchSeal, CellId, Digest32, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId,
     LOG_FORMAT, Lsn, Predecessor, Record, SegmentGenesis, SegmentId, SignKind,
     SignedFenced, SignedWitness, chain_base, chain_step,
@@ -48,7 +48,7 @@ use logkeeper_law as law;
 
 /// Who is calling, from the authenticated peer: its key, its node and the
 /// `{cell, pool}` its certificate names. The transport derives it.
-pub use logkeeper_contract::next::Caller;
+pub use logkeeper_contract::Caller;
 
 use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 
@@ -296,7 +296,7 @@ pub fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn IdentityVerifi
 /// (beyond the monotonic time elapsed since that signature) before it refuses
 /// to sign a witness (`Unavailable`), and how far above the median a witness
 /// answer may be and still count: ten minutes.
-pub use logkeeper_contract::next::log::MAX_WITNESS_STEP;
+pub use logkeeper_contract::MAX_WITNESS_STEP;
 
 /// The default keeper expiry: six hours.
 pub const DEFAULT_EXPIRY_MS: u64 = 6 * 60 * 60 * 1000;
@@ -988,7 +988,7 @@ impl Segments {
 /// A test writer: a segment key and the chain it signs.
 #[cfg(test)]
 pub(crate) struct TestWriter {
-    signer: logkeeper_contract::next::log::Signer,
+    signer: logkeeper_contract::Signer,
     segment: SegmentId,
     chain: Digest32,
     last: Lsn,
@@ -998,13 +998,13 @@ pub(crate) struct TestWriter {
 #[allow(dead_code)]
 impl TestWriter {
     pub(crate) fn key(seed: u8) -> [u8; 32] {
-        logkeeper_contract::next::log::Signer::from_seed(&[seed; 32]).public_key()
+        logkeeper_contract::Signer::from_seed(&[seed; 32]).public_key()
     }
 
     pub(crate) fn new(seed: u8, genesis: &SegmentGenesis) -> Self {
         let segment = genesis.id();
         Self {
-            signer: logkeeper_contract::next::log::Signer::from_seed(&[seed; 32]),
+            signer: logkeeper_contract::Signer::from_seed(&[seed; 32]),
             segment,
             chain: chain_base(segment),
             last: genesis.predecessor_end(),
@@ -1016,7 +1016,7 @@ impl TestWriter {
     }
 
     pub(crate) fn wrong_kind_seal(&self, last: Lsn, chain: Digest32) -> BatchSeal {
-        use logkeeper_contract::next::log::{SignKind, Signature};
+        use logkeeper_contract::{SignKind, Signature};
         let payload = BatchSeal::payload(self.segment, last, &chain, last);
         BatchSeal {
             last,
@@ -1061,10 +1061,10 @@ mod law_tests;
 
 #[cfg(test)]
 mod tests {
-    use logkeeper_contract::next::log::{
+    use logkeeper_contract::{
         Checkpoint, DbId, DbRef, FenceCertificate, Member, NodeId, SegmentRef, root_digest,
     };
-    use logkeeper_contract::next::{PoolId, Scope};
+    use logkeeper_contract::{PoolId, Scope};
     use logkeeper_testkit::TestIdentities;
 
     use super::*;

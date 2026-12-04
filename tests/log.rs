@@ -12,7 +12,7 @@ use logkeeper::stream::log::port::KeeperPort;
 use logkeeper_proto::{Event, SegReply, SegRequest};
 use logkeeper::stream::log::register::{MemoryRegisters, RegisterFaults};
 use logkeeper::stream::log::{Fresh, KeeperSet, Log, LogConfig};
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     Answer, CellId, Checkpoint, DbId, DbRef, DurablePoint, Feed, FenceCertificate, FetchedRoot,
     Head, HeadVersion, KeeperId, LogError, LogResult, LossEvidence, Lsn, Next, NodeId, PoolId,
     Predecessor, Record, RootBasis, RootFetch, Scope, SegmentRef, SignedFenced, Versioned,
@@ -152,7 +152,7 @@ impl LogHarness for World {
     fn key(&self, n: u8) -> [u8; 32] {
         key(n)
     }
-    fn verifier(&self) -> Arc<dyn logkeeper_contract::next::log::IdentityVerifier> {
+    fn verifier(&self) -> Arc<dyn logkeeper_contract::IdentityVerifier> {
         self.keepers.identities()
     }
 }
@@ -579,10 +579,10 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     let mut bad_chain = cp.clone();
     bad_chain.chain = [7; 32];
     let mut wrong_key = cp.clone();
-    wrong_key.evidence = logkeeper_contract::next::log::CheckpointEvidence::Committed {
+    wrong_key.evidence = logkeeper_contract::CheckpointEvidence::Committed {
         genesis: segment.genesis.header(),
         batch_seal: logkeeper::stream::log::sign_seal(
-            &logkeeper_contract::next::log::Signer::from_seed(&[9; 32]),
+            &logkeeper_contract::Signer::from_seed(&[9; 32]),
             segment.id,
             r,
             chain,
@@ -737,7 +737,7 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
 #[tokio::test]
 async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
     use logkeeper::stream::log::register::{Condition, RegisterStore, head_key};
-    use logkeeper_contract::next::log::{CheckpointEvidence, HeadRecord, HeadVersion};
+    use logkeeper_contract::{CheckpointEvidence, HeadRecord, HeadVersion};
     let world = World::new(Q);
     let writer = world.log(1);
     let plant = |db: &DbRef, head: Head| {
@@ -1409,7 +1409,7 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     };
     let seal_at = |p: u64| *seals.iter().find(|s| s.last == Lsn(p)).unwrap();
     let with_fence = |end: u64,
-                      seal: logkeeper_contract::next::log::BatchSeal,
+                      seal: logkeeper_contract::BatchSeal,
                       fence: FenceCertificate| {
         let mut genesis = hot(&head).genesis;
         genesis.base = Lsn(end + 1);
@@ -1502,7 +1502,7 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
 fn the_chain_leaf_is_the_history_record_digest() {
     for record in [rec(b"x"), Record::masking(Bytes::from_static(b"x"))] {
         assert_eq!(
-            logkeeper_contract::next::log::leaf_digest(&record),
+            logkeeper_contract::leaf_digest(&record),
             logkeeper_history::record_digest(&record)
         );
     }
@@ -1816,7 +1816,7 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
         keeper,
         zone: zone.to_owned(),
         address: String::new(),
-        formats: vec![logkeeper_contract::next::log::LOG_FORMAT],
+        formats: vec![logkeeper_contract::LOG_FORMAT],
         state: HintState::Serving,
         expires_at_ms: 2_000,
         free: 100,
@@ -2616,7 +2616,7 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
 /// `drop_segment` once the key home recovers succeeds.
 #[tokio::test(start_paused = true)]
 async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
-    use logkeeper_contract::next::log::{
+    use logkeeper_contract::{
         Key32, PoolId, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2737,7 +2737,7 @@ async fn a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothin
         skewed.time.hi,
         skewed.answers.iter().map(|a| a.at_us).max().unwrap()
     );
-    let signed = |w: &logkeeper_contract::next::log::Witnessed, k: u128| {
+    let signed = |w: &logkeeper_contract::Witnessed, k: u128| {
         w.answers.iter().find(|a| a.keeper == KeeperId(k)).map(|a| a.at_us)
     };
 
@@ -2901,7 +2901,7 @@ async fn a_witness_refuses_when_no_quorum_survives_the_drop() {
         .cloned()
         .collect();
     assert_eq!(
-        logkeeper_contract::next::log::Witnessed::of(pair).check(
+        logkeeper_contract::Witnessed::of(pair).check(
             &cell(),
             &nonce,
             verifier.as_ref()
@@ -2923,7 +2923,7 @@ async fn a_witness_refuses_when_no_quorum_survives_the_drop() {
 /// genesis is fenced.
 #[tokio::test(start_paused = true)]
 async fn failed_k_s_create_never_installs_segment_as_head() {
-    use logkeeper_contract::next::log::{
+    use logkeeper_contract::{
         Key32, PoolId, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
     };
 
@@ -3190,7 +3190,7 @@ fn put_root(world: &World, cp: &Checkpoint, bytes: &'static [u8]) {
 /// lets `drop_segment(S1)` delete `K_S`.
 #[tokio::test(start_paused = true)]
 async fn checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor() {
-    use logkeeper_contract::next::log::CheckpointEvidence;
+    use logkeeper_contract::CheckpointEvidence;
     let world = World::new(Q);
     let db = world.db(81);
     let writer = world.log(1);
@@ -3233,7 +3233,7 @@ async fn checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor() {
 /// the committed head is refused.
 #[tokio::test(start_paused = true)]
 async fn checkpoint_covers_a_batch_end_below_the_end_of_a_self_sealed_predecessor() {
-    use logkeeper_contract::next::log::CheckpointEvidence;
+    use logkeeper_contract::CheckpointEvidence;
     let world = World::new(Q);
     let db = world.db(82);
     let writer = world.log(1);
@@ -3482,7 +3482,7 @@ struct ExpiringPort {
 }
 
 impl KeeperPort for ExpiringPort {
-    fn key(&self) -> logkeeper_contract::next::log::KeyDigest {
+    fn key(&self) -> logkeeper_contract::KeyDigest {
         self.inner.key()
     }
 
@@ -3638,7 +3638,7 @@ async fn a_minority_accept_among_expiries_is_unavailable() {
 /// dropping the installed K_S erases its records even while orphans live.
 #[tokio::test(start_paused = true)]
 async fn a_genesis_retry_leaves_an_orphan_k_s_that_decrypts_nothing() {
-    use logkeeper_contract::segment_keys::{open_record_payload, seal_record_payload};
+    use logkeeper_contract::{open_record_payload, seal_record_payload};
 
     let world = World::new(Q);
     for m in world.keepers.members().iter().filter(|m| m.keeper.0 > 3) {

@@ -10,7 +10,7 @@ description = "The key home: the one place key material exists"
 [features]
 object-store = ["dep:object_store"]
 aws = ["dep:aws-sdk-kms"]
-# Implements `logkeeper_contract::segment_keys::SegmentKeys` for `keyhome::SegmentKeys`.
+# Implements `logkeeper_contract::SegmentKeys` for `keyhome::SegmentKeys`.
 logkeeper = ["dep:logkeeper-contract"]
 
 [dependencies]

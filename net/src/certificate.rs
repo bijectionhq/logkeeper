@@ -10,8 +10,8 @@ use std::{
     sync::Arc,
 };
 
-use logkeeper_contract::next::log::KeeperId;
-use logkeeper_contract::next::{Caller, CellId, KeyDigest, NodeId, PoolId, Scope};
+use logkeeper_contract::KeeperId;
+use logkeeper_contract::{Caller, CellId, KeyDigest, NodeId, PoolId, Scope};
 use sha2::{Digest as _, Sha256};
 use tokio_rustls::rustls::{
     RootCertStore,

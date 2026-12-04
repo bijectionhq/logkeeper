@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::next::log::DbRef;
+use logkeeper_contract::DbRef;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
@@ -271,7 +271,7 @@ mod s3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logkeeper_contract::next::log::{CellId, DbId, PoolId};
+    use logkeeper_contract::{CellId, DbId, PoolId};
 
     #[test]
     fn head_keys_shard_under_the_pool() {

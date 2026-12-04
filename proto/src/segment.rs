@@ -5,7 +5,7 @@
 //! encodes them; ports and adapters carry them. This module depends on the
 //! contract only.
 
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     BatchSeal, CellId, Digest32, KeeperId, Lsn, Record, SegmentGenesis, SegmentId, SignKind,
     SignedFenced, SignedWitness, verify_signature,
 };
@@ -177,7 +177,7 @@ pub enum SegRefusal {
     Trimmed { base: Lsn },
     Forged,
     Expired,
-    /// The keeper's clock jumped more than [`MAX_WITNESS_STEP`](logkeeper_contract::next::log::MAX_WITNESS_STEP) past its last
+    /// The keeper's clock jumped more than [`MAX_WITNESS_STEP`](logkeeper_contract::MAX_WITNESS_STEP) past its last
     /// signed witness time: it signs no witness.
     Unavailable,
 }

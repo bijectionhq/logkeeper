@@ -9,7 +9,7 @@
 use std::io;
 
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::next::log::KeeperId;
+use logkeeper_contract::KeeperId;
 use logkeeper_keeper::SegmentStore;
 pub use logkeeper_proto::hint::{HintState, KeeperHint, hint_key};
 

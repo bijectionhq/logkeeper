@@ -29,10 +29,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use logkeeper_contract::next::log::{CellId, KeeperId};
+use logkeeper_contract::{CellId, KeeperId};
 use parking_lot::Mutex;
 
-use logkeeper_contract::next::log::identity::{IdentitySigner, IdentityVerifier};
+use logkeeper_contract::{IdentitySigner, IdentityVerifier};
 use crate::core::{Caller, Segments};
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, wire};
 
@@ -342,7 +342,7 @@ fn corrupt(detail: &str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use logkeeper_contract::next::log::{
+    use logkeeper_contract::{
         CellId, DbId, DbRef, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor,
         SegmentGenesis,
     };
@@ -384,8 +384,8 @@ mod tests {
         let g = genesis();
         let caller = Caller {
             key: [1; 32],
-            node: logkeeper_contract::next::NodeId(1),
-            scope: logkeeper_contract::next::Scope {
+            node: logkeeper_contract::NodeId(1),
+            scope: logkeeper_contract::Scope {
                 cell: CellId::new("c1").unwrap(),
                 pool: PoolId::new("p1").unwrap(),
             },
@@ -449,8 +449,8 @@ mod tests {
         };
         let caller = Caller {
             key: [1; 32],
-            node: logkeeper_contract::next::NodeId(1),
-            scope: logkeeper_contract::next::Scope {
+            node: logkeeper_contract::NodeId(1),
+            scope: logkeeper_contract::Scope {
                 cell: cell.clone(),
                 pool: PoolId::new("control").unwrap(),
             },

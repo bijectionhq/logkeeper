@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::next::log::{KeeperId, KeyDigest, NodeId};
+use logkeeper_contract::{KeeperId, KeyDigest, NodeId};
 
 use logkeeper_net::{Transport, TransportError, segment};
 use logkeeper_proto::{SegReply, SegRequest};
@@ -65,10 +65,10 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use logkeeper_contract::next::log::{
+    use logkeeper_contract::{
         CellId, DbId, DbRef, Head, Lsn, Member, Next, PoolId, Record,
     };
-    use logkeeper_contract::next::{Caller, Scope};
+    use logkeeper_contract::{Caller, Scope};
     use logkeeper_testkit::MemorySegmentKeys;
     use parking_lot::Mutex;
 
@@ -99,10 +99,10 @@ mod tests {
     }
 
     impl Transport for Loopback {
-        fn identity_id(&self) -> logkeeper_contract::next::IdentityId {
+        fn identity_id(&self) -> logkeeper_contract::IdentityId {
             self.caller.key
         }
-        fn node_id(&self) -> logkeeper_contract::next::NodeId {
+        fn node_id(&self) -> logkeeper_contract::NodeId {
             self.caller.node
         }
         fn call(
@@ -163,7 +163,7 @@ mod tests {
         let pool = PoolId::new("pool").unwrap();
         let caller = Caller {
             key: [1; 32],
-            node: logkeeper_contract::next::NodeId(1),
+            node: logkeeper_contract::NodeId(1),
             scope: Scope {
                 cell: cell.clone(),
                 pool: pool.clone(),

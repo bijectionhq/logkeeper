@@ -10,7 +10,7 @@
 pub mod kernel;
 pub mod proof;
 
-pub use logkeeper_contract::next::log::{SignKind, Signer, verify_signature};
+pub use logkeeper_contract::{SignKind, Signer, verify_signature};
 pub use logkeeper_contract::{KeyDigest, Lsn};
 
 pub use proof::{
@@ -19,4 +19,4 @@ pub use proof::{
 };
 
 /// A keeper's identity: the contract's. A wiped keeper always takes a new one.
-pub use logkeeper_contract::next::log::KeeperId;
+pub use logkeeper_contract::KeeperId;

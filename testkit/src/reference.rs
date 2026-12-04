@@ -10,12 +10,12 @@ use std::{
 
 use bytes::Bytes;
 
-use logkeeper_contract::segment_keys::{
+use logkeeper_contract::{
     D_SEG, Key32, MAX_SEGMENT_RECORDS, SegmentKeyError, SegmentKeys, open_record_payload,
     roll_due, seal_record_payload,
 };
 
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     Appended, BatchSeal, BoxFuture, CellId, Checkpoint, DbRef, Digest32, EMPTY_CHAIN,
     FenceCertificate, Fresh, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi, LogError,
     LogResult, Lsn, Member, Next, NodeId, NoRoots, Page, PoolId, Predecessor, Query, Record,
@@ -28,7 +28,7 @@ use crate::{MemorySegmentKeys, TestIdentities, TestIdentity};
 struct Segment {
     genesis: SegmentGenesis,
     /// The segment writer key: its public half is `genesis.segment_key`.
-    signer: logkeeper_contract::next::log::Signer,
+    signer: logkeeper_contract::Signer,
     /// Ciphertext records sealed under `K_S`.
     records: Vec<Record>,
     /// The last position of every appended batch.
@@ -50,15 +50,15 @@ impl Segment {
     }
 
     fn chain(&self, id: SegmentId) -> Digest32 {
-        logkeeper_contract::next::log::chain_fold(logkeeper_contract::next::log::chain_base(id), &self.records)
+        logkeeper_contract::chain_fold(logkeeper_contract::chain_base(id), &self.records)
     }
 
     fn chain_at(&self, id: SegmentId, through: Lsn) -> Digest32 {
         if through < self.genesis.base {
-            return logkeeper_contract::next::log::chain_base(id);
+            return logkeeper_contract::chain_base(id);
         }
         let count = (through.0 + 1 - self.genesis.base.0) as usize;
-        logkeeper_contract::next::log::chain_fold(logkeeper_contract::next::log::chain_base(id), &self.records[..count.min(self.records.len())])
+        logkeeper_contract::chain_fold(logkeeper_contract::chain_base(id), &self.records[..count.min(self.records.len())])
     }
 
     fn last_masking(&self, through: Lsn) -> Lsn {
@@ -276,7 +276,7 @@ impl MemoryLog {
                 .genesis
                 .members
                 .iter()
-                .take(logkeeper_contract::next::log::QUORUM)
+                .take(logkeeper_contract::QUORUM)
                 .map(|m| {
                     let signer = signers.get(&m.keeper).ok_or(LogError::Unavailable)?;
                     SignedFenced::sign(signer, id, end, chain, now_ms())
@@ -492,7 +492,7 @@ impl LogApi for MemoryLog {
                         let mut seed = [0; 32];
                         seed[..16].copy_from_slice(&world.nonce.to_be_bytes());
                         seed[16..].copy_from_slice(&writer[..16]);
-                        let signer = logkeeper_contract::next::log::Signer::from_seed(&seed);
+                        let signer = logkeeper_contract::Signer::from_seed(&seed);
                         let genesis = SegmentGenesis {
                             format: LOG_FORMAT,
                             db: db.clone(),

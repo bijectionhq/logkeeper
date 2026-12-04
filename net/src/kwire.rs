@@ -8,8 +8,8 @@
 use std::io;
 
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::next::log::KeeperId;
-use logkeeper_contract::next::{IdentityId, NodeId};
+use logkeeper_contract::KeeperId;
+use logkeeper_contract::{IdentityId, NodeId};
 use logkeeper_proto::kwire::{
     Reply, Request,
     codec::{read_reply_body, read_request_body, reply_body, request_body},

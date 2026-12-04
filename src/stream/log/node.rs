@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::next::log::{CellId, KeeperId, Member, PoolId};
-use logkeeper_contract::segment_keys::SegmentKeys;
+use logkeeper_contract::{CellId, KeeperId, Member, PoolId};
+use logkeeper_contract::SegmentKeys;
 use parking_lot::Mutex;
 
 use super::hints::{HintStore, S3Hints, keeper_set};

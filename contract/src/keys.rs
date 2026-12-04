@@ -14,12 +14,11 @@ use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
 };
-use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
-use crate::BoxFuture;
-use crate::next::PoolId;
-use crate::next::log::{Digest32, Lsn, SegmentId};
+use crate::api::BoxFuture;
+use crate::identity::PoolId;
+use crate::segment::{Lsn, SegmentId, sealed_masking};
 
 /// How long a reader may cache a segment key before re-reading the key home.
 pub const L_KEY: Duration = Duration::from_secs(30);
@@ -55,22 +54,8 @@ pub fn roll_due(age: Duration, records: u64, d_seg: Duration, max_records: u64) 
     logkeeper_law::roll_due(age.as_nanos(), records, d_seg.as_nanos(), max_records)
 }
 
-/// Plain SHA-256 over the sealed record bytes (`masking u8 || nonce || ct ||
-/// tag`), used as the chain leaf digest (`IDEAL.md` §0.1). The leading masking
-/// byte makes the leaf, and so every seal, checkpoint and inclusion proof,
-/// bind the record's masking bit without `K_S`.
-pub fn ciphertext_leaf(sealed: &[u8]) -> Digest32 {
-    Sha256::digest(sealed).into()
-}
-
 /// Length of the sealed record's leading masking byte.
 pub const MASKING_LEN: usize = 1;
-
-/// The masking bit a sealed record carries in its leading byte (`0` or `1`),
-/// or `None` if the record is empty or its leading byte is neither.
-pub fn sealed_masking(sealed: &[u8]) -> Option<bool> {
-    logkeeper_law::masking_of(sealed.first().copied())
-}
 
 /// 32 bytes of key material, zeroed when dropped.
 #[derive(Clone, PartialEq, Eq)]
@@ -275,6 +260,8 @@ pub fn open_record_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::segment::ciphertext_leaf;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn record_payload_seals_with_random_nonce_and_binds_segment_position_and_masking() {
@@ -310,7 +297,12 @@ mod tests {
 
     #[test]
     fn roll_due_fires_on_age_or_record_bound() {
-        assert!(!roll_due(Duration::from_secs(10), 0, D_SEG, MAX_SEGMENT_RECORDS));
+        assert!(!roll_due(
+            Duration::from_secs(10),
+            0,
+            D_SEG,
+            MAX_SEGMENT_RECORDS
+        ));
         assert!(roll_due(D_SEG, 0, D_SEG, MAX_SEGMENT_RECORDS));
         assert!(!roll_due(
             Duration::from_secs(1),

@@ -11,8 +11,8 @@ use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use logkeeper_contract::next::Caller;
-use logkeeper_contract::next::log::KeeperId;
+use logkeeper_contract::Caller;
+use logkeeper_contract::KeeperId;
 use logkeeper_proto::kwire::{Reply, Request};
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, wire};
 

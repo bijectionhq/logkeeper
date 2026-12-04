@@ -16,7 +16,7 @@ use logkeeper_keeper::{Caller, Segments};
 use logkeeper_proto::{Event, SegRequest, SegState};
 use logkeeper::stream::log::sign_seal;
 use logkeeper_proto::wire;
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     CellId, DbId, DbRef, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Record,
     SegmentGenesis, SegmentId, Signer, chain_base, chain_step,
 };
@@ -29,8 +29,8 @@ const WRITER: u8 = 1;
 fn caller(key: u8) -> Caller {
     Caller {
         key: [key; 32],
-        node: logkeeper_contract::next::NodeId(1),
-        scope: logkeeper_contract::next::Scope {
+        node: logkeeper_contract::NodeId(1),
+        scope: logkeeper_contract::Scope {
             cell: CellId::new("c").expect("a cell name"),
             // Callers 0x80 and up are out of scope.
             pool: PoolId::new(if key < 0x80 { "p" } else { "q" }).expect("a pool name"),

@@ -5,9 +5,11 @@
 //! Two keys exist:
 //! - the segment writer key ([`Signer`], Ed25519), for [`SignKind::Batch`] and
 //!   [`SignKind::Checkpoint`];
-//! - the node/keeper CA identity key ([`super::identity::IdentitySigner`]),
+//! - the node/keeper CA identity key ([`crate::IdentitySigner`]),
 //!   for [`SignKind::Fenced`], [`SignKind::Attestation`] and
 //!   [`SignKind::Witness`].
+
+use std::fmt;
 
 use ring::{
     rand::SystemRandom,
@@ -109,6 +111,38 @@ impl Signer {
 impl std::fmt::Debug for Signer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Signer").field(&self.public_key()).finish()
+    }
+}
+
+/// An Ed25519 signature.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Signature(pub [u8; 64]);
+
+impl fmt::Debug for Signature {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Signature(")?;
+        for byte in &self.0[..8] {
+            write!(formatter, "{byte:02x}")?;
+        }
+        write!(formatter, "..)")
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Signature {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Signature {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes: Vec<u8> = serde::Deserialize::deserialize(deserializer)?;
+        let array: [u8; 64] = bytes
+            .try_into()
+            .map_err(|_| serde::de::Error::custom("a signature is 64 bytes"))?;
+        Ok(Self(array))
     }
 }
 

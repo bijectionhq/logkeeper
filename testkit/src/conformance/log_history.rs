@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     Appended, DbRef, Head, HeadVersion, LogApi, LogError, LogResult, Lsn, Next, Record, SegmentId,
     Versioned,
 };
@@ -271,7 +271,7 @@ impl Recorder {
     pub async fn append(
         &self,
         log: &dyn LogApi,
-        segment: &logkeeper_contract::next::log::SegmentRef,
+        segment: &logkeeper_contract::SegmentRef,
         at: Lsn,
         records: Vec<Record>,
     ) -> LogResult<Appended> {
@@ -310,7 +310,7 @@ impl Recorder {
 mod tests {
     use super::*;
     use crate::MemoryLog;
-    use logkeeper_contract::next::log::{CellId, DbId, PoolId, SegmentRef};
+    use logkeeper_contract::{CellId, DbId, PoolId, SegmentRef};
 
     fn db() -> DbRef {
         DbRef {
@@ -330,7 +330,7 @@ mod tests {
         let log = MemoryLog::handle(
             &world,
             [1; 32],
-            logkeeper_contract::next::NodeId(1),
+            logkeeper_contract::NodeId(1),
             CellId::new("c").unwrap(),
             PoolId::new("p").unwrap(),
         );

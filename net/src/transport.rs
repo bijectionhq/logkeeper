@@ -27,12 +27,12 @@ use std::{collections::HashMap, io, path::PathBuf, sync::Arc, time::Duration};
 
 use futures::{StreamExt, stream::FuturesOrdered};
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::next::log::KeeperId;
-use logkeeper_contract::next::log::SignKind;
-use logkeeper_contract::next::log::identity::{
+use logkeeper_contract::KeeperId;
+use logkeeper_contract::SignKind;
+use logkeeper_contract::{
     IdentitySignature, IdentitySigner, IdentityVerifier, signed_message,
 };
-use logkeeper_contract::next::{Caller, CellId, IdentityId, NodeId, Scope};
+use logkeeper_contract::{Caller, CellId, IdentityId, NodeId, Scope};
 use logkeeper_proto::kwire::{ALPN, Reply, Request};
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest as _, Sha256};
@@ -54,7 +54,7 @@ use tokio_rustls::{
     },
 };
 #[cfg(test)]
-use {logkeeper_contract::next::PoolId, tokio_rustls::rustls::pki_types::PrivateKeyDer};
+use {logkeeper_contract::PoolId, tokio_rustls::rustls::pki_types::PrivateKeyDer};
 
 use crate::certificate::{Named, NodeIdentity, caller, display_error, invalid, named, parse_node};
 use crate::kwire::{Transport, TransportError, read_reply, read_request, write_reply, write_request};
@@ -130,8 +130,8 @@ impl NodeIdentity {
 }
 
 impl IdentitySigner for NodeIdentity {
-    fn keeper(&self) -> logkeeper_contract::next::log::KeeperId {
-        logkeeper_contract::next::log::KeeperId(self.named.node.0)
+    fn keeper(&self) -> logkeeper_contract::KeeperId {
+        logkeeper_contract::KeeperId(self.named.node.0)
     }
 
     /// Signs `kind.context() ‖ bytes` with the certificate's private key, under
@@ -285,8 +285,8 @@ impl ReloadingIdentity {
 }
 
 impl IdentitySigner for ReloadingIdentity {
-    fn keeper(&self) -> logkeeper_contract::next::log::KeeperId {
-        logkeeper_contract::next::log::KeeperId(self.expected_node.0)
+    fn keeper(&self) -> logkeeper_contract::KeeperId {
+        logkeeper_contract::KeeperId(self.expected_node.0)
     }
 
     fn sign(
@@ -301,7 +301,7 @@ impl IdentitySigner for ReloadingIdentity {
 impl IdentityVerifier for ReloadingIdentity {
     fn verify_identity(
         &self,
-        keeper: logkeeper_contract::next::log::KeeperId,
+        keeper: logkeeper_contract::KeeperId,
         at_ms: u64,
         kind: SignKind,
         bytes: &[u8],
@@ -316,9 +316,9 @@ impl IdentityVerifier for ReloadingIdentity {
 
     fn verify_node(
         &self,
-        node: logkeeper_contract::next::log::KeeperId,
-        cell: &logkeeper_contract::next::log::CellId,
-        pool: &logkeeper_contract::next::log::PoolId,
+        node: logkeeper_contract::KeeperId,
+        cell: &logkeeper_contract::CellId,
+        pool: &logkeeper_contract::PoolId,
         at_ms: u64,
         kind: SignKind,
         bytes: &[u8],
@@ -391,7 +391,7 @@ impl CaIdentityVerifier {
 impl IdentityVerifier for CaIdentityVerifier {
     fn verify_identity(
         &self,
-        keeper: logkeeper_contract::next::log::KeeperId,
+        keeper: logkeeper_contract::KeeperId,
         at_ms: u64,
         kind: SignKind,
         bytes: &[u8],
@@ -403,9 +403,9 @@ impl IdentityVerifier for CaIdentityVerifier {
 
     fn verify_node(
         &self,
-        node: logkeeper_contract::next::log::KeeperId,
-        cell: &logkeeper_contract::next::log::CellId,
-        pool: &logkeeper_contract::next::log::PoolId,
+        node: logkeeper_contract::KeeperId,
+        cell: &logkeeper_contract::CellId,
+        pool: &logkeeper_contract::PoolId,
         at_ms: u64,
         kind: SignKind,
         bytes: &[u8],
@@ -912,8 +912,8 @@ mod identity_tests {
         let (issuer, roots) = ca();
         let one = keeper(&issuer, &roots, 1, PoolId::KEEPERS);
         let verifier = one.identity_verifier();
-        let k1 = logkeeper_contract::next::log::KeeperId(1);
-        let k2 = logkeeper_contract::next::log::KeeperId(2);
+        let k1 = logkeeper_contract::KeeperId(1);
+        let k2 = logkeeper_contract::KeeperId(2);
         assert_eq!(IdentitySigner::keeper(&one), k1);
         let signature = one.sign(SignKind::Fenced, b"m").unwrap();
         let now = now_ms();
@@ -937,7 +937,7 @@ mod identity_tests {
 
     #[test]
     fn a_fence_certificate_survives_the_keepers_certificate_renewal() {
-        use logkeeper_contract::next::log::{
+        use logkeeper_contract::{
             CellId, DbId, DbRef, FenceCertificate, KeeperId, LOG_FORMAT, Lsn, Member, NodeId,
             PoolId, Predecessor, SegmentGenesis, SegmentRef, SignedFenced, chain_base,
         };
@@ -1051,7 +1051,7 @@ mod identity_tests {
 
         let reloading =
             ReloadingIdentity::load(cert_path.clone(), key_path.clone(), ca_path.clone()).unwrap();
-        let k1 = logkeeper_contract::next::log::KeeperId(1);
+        let k1 = logkeeper_contract::KeeperId(1);
         let sig1 = reloading.sign(SignKind::Fenced, b"before").unwrap();
         assert!(reloading.verify_identity(k1, now_ms(), SignKind::Fenced, b"before", &sig1));
         assert!(!reloading.reload().unwrap());
@@ -1116,7 +1116,7 @@ mod identity_tests {
             PoolId::new("q").unwrap(),
         );
         let keepers = PoolId::new(PoolId::KEEPERS).unwrap();
-        let node = logkeeper_contract::next::log::KeeperId(5);
+        let node = logkeeper_contract::KeeperId(5);
         let now = now_ms();
         let attest = |identity: &NodeIdentity| identity.sign(SignKind::Attestation, b"a").unwrap();
         let in_p = attest(&keeper(&issuer, &roots, 5, "p"));

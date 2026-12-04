@@ -15,7 +15,7 @@
 //!   checkpoint with `position <= cap`, descending only across fork boundaries
 //!   up to [`D_FORK`] = 8.
 
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     BATCH_SEAL_BYTES, BatchSeal, Checkpoint, DbRef, Digest32, DurablePoint, FenceCertificate, Head,
     IdentityVerifier, LogError, Lsn, Predecessor, Record, RootBasis, SegmentGenesis, SegmentId,
     SegmentRef, SignKind, chain_base, leaf_digest,
@@ -35,7 +35,7 @@ pub const MAX_PROOF_ITEMS: usize = 1 << 20;
 pub const D_FORK: usize = 8;
 
 /// Re-exported from `logkeeper-contract`.
-pub use logkeeper_contract::next::log::{FetchedRoot, NoRoots, RootFetch};
+pub use logkeeper_contract::{FetchedRoot, NoRoots, RootFetch};
 
 /// A record's leaf digest: plain `SHA-256` over the sealed record bytes
 /// `masking u8 ‖ nonce ‖ ct ‖ tag` (`ciphertext_leaf(&record.bytes)`).

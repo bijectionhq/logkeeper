@@ -1,4 +1,4 @@
-//! Conformance for the log contract (`logkeeper_contract::next::log`, `IDEAL.md` §0).
+//! Conformance for the log contract (`logkeeper_contract::log`, `IDEAL.md` §0).
 //!
 //! Every check runs against a [`LogHarness`]: a source of handles that act
 //! as distinct node keys of one `{cell, pool}`, plus one handle outside it.
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     BatchSeal, Checkpoint, CheckpointEvidence, DbRef, Digest32, EMPTY_CHAIN, Feed, FetchedRoot,
     Fresh, Head, HeadVersion, LogApi, LogError, LogResult, LossEvidence, Lsn, Next, Predecessor,
     QUORUM, Record, RootBasis, RootFetch, Scope, SegmentRef, SignKind, Signature, Signer,
@@ -27,7 +27,7 @@ pub trait LogHarness {
     fn db(&self, n: u128) -> DbRef;
     fn quiet(&self) -> Duration;
     fn key(&self, n: u8) -> [u8; 32];
-    fn verifier(&self) -> Arc<dyn logkeeper_contract::next::log::IdentityVerifier>;
+    fn verifier(&self) -> Arc<dyn logkeeper_contract::IdentityVerifier>;
 }
 
 /// Runs every check.
@@ -760,7 +760,7 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
         .await
         .unwrap();
     assert_eq!(app.end, Lsn(3));
-    assert!(app.witnessed.acks.len() >= logkeeper_contract::next::log::QUORUM);
+    assert!(app.witnessed.acks.len() >= logkeeper_contract::QUORUM);
     assert!(app.witnessed.lo <= app.witnessed.hi);
 
     // Flush checkpoint at 3 (Committed) and fork from it before parking.
@@ -1404,7 +1404,7 @@ pub async fn drop_segment_requires_verified_covering_checkpoint<H: LogHarness>(h
 /// both verify, and the one through `E(S1)` drops S1. A position that is not
 /// a batch end, or below the chain, is `NotFound`.
 pub async fn a_writer_checkpoints_a_cut_in_its_sealed_predecessor<H: LogHarness>(harness: &H) {
-    use logkeeper_contract::next::log::CheckpointEvidence;
+    use logkeeper_contract::CheckpointEvidence;
     let log = harness.node(1);
     let roots = Roots::default();
     log.set_root_fetch(Arc::new(roots.clone()));
@@ -1428,7 +1428,7 @@ pub async fn a_writer_checkpoints_a_cut_in_its_sealed_predecessor<H: LogHarness>
         .await
         .unwrap();
     let s2 = hot(&log.reseal(&db, None).await.unwrap());
-    let put = |cp: &logkeeper_contract::next::log::Checkpoint, bytes: &'static [u8], chain| {
+    let put = |cp: &logkeeper_contract::Checkpoint, bytes: &'static [u8], chain| {
         roots.put(FetchedRoot {
             bytes: Bytes::from_static(bytes),
             db: db.clone(),
@@ -1476,7 +1476,7 @@ pub async fn a_writer_checkpoints_a_cut_in_its_sealed_predecessor<H: LogHarness>
     assert_eq!(log.committed_seal(&s3, Lsn(3)), Err(LogError::NotFound));
     let seal = log.committed_seal(&s3, Lsn(4)).unwrap();
     assert_eq!((seal.last, seal.chain), (Lsn(4), cut3.chain));
-    let built = logkeeper_contract::next::log::Checkpoint::committed_from(
+    let built = logkeeper_contract::Checkpoint::committed_from(
         s3.genesis.header(),
         Lsn(4),
         seal.chain,
@@ -1611,7 +1611,7 @@ pub async fn a_witness_is_write_free_signed_and_nonce_bound<H: LogHarness>(harne
     assert_eq!(log.head(&db).await, Ok(None));
 
     // A replay under another nonce, or for another cell, does not verify.
-    let other = logkeeper_contract::next::CellId::new("another-cell").unwrap();
+    let other = logkeeper_contract::CellId::new("another-cell").unwrap();
     assert!(witnessed.answers.iter().all(|a| {
         a.verifies(&scope.cell, &nonce, verifier.as_ref())
             && !a.verifies(&scope.cell, &[0xa5; 32], verifier.as_ref())
@@ -1697,9 +1697,9 @@ async fn futures_join<A: std::future::Future, B: std::future::Future>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logkeeper_contract::next::log::DbId;
+    use logkeeper_contract::DbId;
     use crate::MemoryLog;
-    use logkeeper_contract::next::{CellId, NodeId, PoolId};
+    use logkeeper_contract::{CellId, NodeId, PoolId};
 
     struct Reference {
         world: Arc<Mutex<crate::MemoryLogWorld>>,
@@ -1738,7 +1738,7 @@ mod tests {
         fn key(&self, n: u8) -> [u8; 32] {
             [n; 32]
         }
-        fn verifier(&self) -> Arc<dyn logkeeper_contract::next::log::IdentityVerifier> {
+        fn verifier(&self) -> Arc<dyn logkeeper_contract::IdentityVerifier> {
             self.world.lock().unwrap().identities()
         }
     }

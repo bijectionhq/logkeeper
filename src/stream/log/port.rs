@@ -3,7 +3,7 @@
 //! by the keeper from the authenticated peer; no request carries it.
 
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::next::log::{KeeperId, KeyDigest, NodeId};
+use logkeeper_contract::{KeeperId, KeyDigest, NodeId};
 
 use logkeeper_proto::{SegReply, SegRequest};
 

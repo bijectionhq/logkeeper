@@ -1,29 +1,94 @@
 //! The log contract: the whole interface a consumer of Logkeeper sees
-//! (`docs/endgame/CONTRACT.md`, IDEAL §0).
+//! (`IDEAL.md` §0, `docs/endgame/CONTRACT.md`). Everything is named at the
+//! crate root: `logkeeper_contract::Checkpoint`, `logkeeper_contract::LogApi`.
 //!
-//! The API is [`next::log`]: a database's head register (create, adopt,
-//! seal), its segment (append, query, read, checkpoint, drop), one
-//! [`next::log::Checkpoint`] and one [`next::log::SignKind`]. The reference
-//! `MemoryLog`, the conformance suite and the test fixtures live in the
-//! dev-only `logkeeper-testkit` crate.
+//! A database is a log: a chain of segments. Each segment has one writer key,
+//! one per-segment data key `K_S` in the key home (`keys/<domain>/seg/<segment>`),
+//! and three fixed members, one per zone. One register per database,
+//! `head/<pool>/<hh>/<db>`, decides who writes; its compare-and-set inside
+//! [`LogApi::seal`] is the only authority act, and no clock takes part in it.
 //!
-//! [`segment_keys`] is the key-home seam for per-segment data keys (`K_S`),
-//! implemented by `keyhome::SegmentKeys` and `logkeeper_testkit::MemorySegmentKeys`.
+//! - [`LogApi::append`]: seals record payloads under `K_S` (random nonce) and
+//!   appends ciphertext in one keeper round trip. Returns [`Appended`] with the
+//!   ciphertext chain digest at `end`.
+//! - [`LogApi::query`]: one fresh-read keeper round trip. One reader rule: a
+//!   fresh read answers only from a response, received after it was invoked,
+//!   from a quorum that is all unfenced and shows `commit >= target`
+//!   ([`Query::answerable`]).
+//! - [`LogApi::fence`]: stop appends at a quorum and recover the end `E`,
+//!   re-replicated to a quorum. A minority refuses.
+//! - [`LogApi::seal`]: fence and recover, prepare `next`, CAS the head.
+//! - [`Checkpoint`]: the single proof that history of `db` up to `through`
+//!   (with `chain`, `last_masking`) is durable in `root`, verified by one check
+//!   [`Checkpoint::verify`].
+//! - [`LogApi::drop_segment`]: requires a verified [`Checkpoint`] covering
+//!   `through >= E(S)` on a fenced segment, deletes `K_S`, then asks keepers
+//!   to drop their bytes.
+//!
+//! The modules are private; the root re-exports the API. Each module names
+//! only the modules listed before it, so the module graph has no cycle
+//! (`docs/CRATE-GRAPH.md` R8b):
+//!
+//! - `sign`: one signing operation over a closed [`SignKind`];
+//! - `identity`: nodes, keepers, cells, pools, scopes, the [`Caller`], a
+//!   database's address, and CA-bound identity signing;
+//! - `segment`: positions, records, the segment header, the ciphertext chain,
+//!   batch seals and fence replies;
+//! - `checkpoint`: the [`Checkpoint`] and its evidence;
+//! - `basis`: what a segment or a cold head starts from;
+//! - `genesis`: a segment's signed genesis and [`SegmentRef`];
+//! - `head`: the head register's value and record;
+//! - `error`: [`LogError`];
+//! - `verify`: the checks that answer with a [`LogError`];
+//! - `api`: [`LogApi`], its answers, time witnesses and the drop gate;
+//! - `keys`: per-segment data keys (`K_S`): the sealed record format, key-home
+//!   paths and the [`SegmentKeys`] seam, implemented by `keyhome::SegmentKeys`
+//!   and `logkeeper_testkit::MemorySegmentKeys`.
+//!
+//! The reference `MemoryLog`, the conformance suite and the test fixtures
+//! live in the dev-only `logkeeper-testkit` crate.
 
-use std::{future::Future, pin::Pin};
+mod api;
+mod basis;
+mod checkpoint;
+mod codec;
+mod error;
+mod genesis;
+mod head;
+mod identity;
+mod keys;
+mod segment;
+mod sign;
+mod verify;
 
-pub mod next;
-pub mod segment_keys;
-
-pub use next::*;
-
-/// A record's virtual position. The first record of a log is at 1; an
-/// empty log's head is 0. Positions run on across segments.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Lsn(pub u64);
-
-/// Most records in one `append`.
-pub const MAX_APPEND_RECORDS: usize = 4096;
-
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub use api::{
+    Answer, Appended, BoxFuture, Feed, Fresh, LogApi, MAX_WITNESS_STEP, Page, Query, SignedWitness,
+    TimeWitness, Witnessed, admit_drop, check_drop, feed_via,
+};
+pub use basis::{
+    DurablePoint, FetchedRoot, ForkBasis, LossEvidence, NoRoots, Predecessor, RootBasis, RootFetch,
+    has_quorum_loss,
+};
+pub use checkpoint::{
+    Checkpoint, CheckpointError, CheckpointEvidence, drop_admitted, fork_chain, root_digest,
+};
+pub use error::{LogError, LogResult};
+pub use genesis::{SegmentGenesis, SegmentRef};
+pub use head::{HEAD_TAG, Head, HeadRecord, HeadVersion, Next, Versioned};
+pub use identity::{
+    Caller, CellId, DbId, DbRef, ED25519, IdentityId, IdentitySignature, IdentitySigner,
+    IdentityVerifier, KeeperId, KeyDigest, MAX_SCOPE_NAME, Member, NodeId, PoolId, Scope,
+    signed_message,
+};
+pub use keys::{
+    D_SEG, Key32, L_KEY, MASKING_LEN, MAX_SEGMENT_RECORDS, PAYLOAD_TAG, SegmentKey,
+    SegmentKeyError, SegmentKeys, kek_path, open_record_payload, payload_aad, roll_due,
+    seal_record_payload, seal_record_payload_with_nonce, segment_key_path,
+};
+pub use segment::{
+    BATCH_SEAL_BYTES, BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, LOG_FORMAT, Lsn,
+    MAX_APPEND_RECORDS, MEMBERS, QUORUM, Record, SegmentHeader, SegmentId, SignedFenced,
+    chain_base, chain_fold, chain_fold_leaves, chain_link, chain_step, ciphertext_leaf,
+    leaf_digest, sealed_masking,
+};
+pub use sign::{SignKind, Signature, Signer, signed_bytes, verify_signature};

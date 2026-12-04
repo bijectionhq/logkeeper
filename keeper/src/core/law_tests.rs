@@ -7,7 +7,7 @@
 //! every step the keeper's state is checked against a model of what it
 //! may hold, and the persisted events replay to the same state.
 
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     BatchSeal, CellId, Checkpoint, DbId, DbRef, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId,
     Predecessor, Record, SegmentGenesis, SegmentRef, Signer, chain_base, root_digest,
 };
@@ -41,8 +41,8 @@ const EXPIRY: u64 = QUIET * 60;
 fn caller(key: u8) -> Caller {
     Caller {
         key: [key; 32],
-        node: logkeeper_contract::next::NodeId(1),
-        scope: logkeeper_contract::next::Scope {
+        node: logkeeper_contract::NodeId(1),
+        scope: logkeeper_contract::Scope {
             cell: CellId::new("c").unwrap(),
             pool: PoolId::new("p").unwrap(),
         },

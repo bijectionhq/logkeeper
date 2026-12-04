@@ -58,7 +58,7 @@ use logkeeper::stream::log::register::{
 };
 use logkeeper::stream::log::{KeeperSet, Log, LogConfig};
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint, FetchedRoot, Fresh, Head,
     HeadRecord, HeadVersion, KeeperId, Key32, KeyDigest, LogError, LossEvidence, Lsn,
     MAX_WITNESS_STEP, Next, NodeId, PoolId, Predecessor, Record, RootBasis, RootFetch, Scope,

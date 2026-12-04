@@ -29,7 +29,7 @@ use logkeeper::stream::log::register::MemoryRegisters;
 use logkeeper::stream::log::{KeeperSet, Log, LogConfig};
 use logkeeper_server::{Config, SyncMode};
 use logkeeper_net::{NodeIdentity, StaticDiscovery, connect};
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     CellId, DbId, DbRef, Digest32, FetchedRoot, Head, KeeperId as ContractKeeperId, Lsn, Member,
     Next, PoolId, Record, RootBasis, RootFetch, SegmentRef, root_digest,
 };
@@ -339,7 +339,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         for _ in 0..iters {
             let s = Instant::now();
             let fresh = reader.fresh(&db).await.expect("fresh");
-            assert!(matches!(fresh, logkeeper_contract::next::log::Fresh::Hot { .. }));
+            assert!(matches!(fresh, logkeeper_contract::Fresh::Hot { .. }));
             samples.push(s.elapsed());
         }
         print_row("fresh read (head GET + 1 quorum Query RTT)", &summarize(&samples, t0.elapsed()));

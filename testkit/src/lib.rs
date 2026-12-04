@@ -2,7 +2,7 @@
 //! except as a `[dev-dependencies]` entry (`docs/CRATE-GRAPH.md`, rule R5).
 //!
 //! - [`MemoryLog`]: the reference implementation of the log contract
-//!   (`logkeeper_contract::next::log::LogApi`), one in-memory world.
+//!   (`logkeeper_contract::LogApi`), one in-memory world.
 //! - [`conformance`]: the suite any `LogApi` implementation runs, and the
 //!   history recorder and checker behind its export.
 //! - [`MemoryKeepers`]: in-process Logkeeper keepers (real `Segments` state
@@ -12,7 +12,7 @@
 //!   keys), [`MemorySegmentKeys`] (an in-memory key home) and
 //!   [`sealed_fixture`].
 
-use logkeeper_contract::next::log::Record;
+use logkeeper_contract::Record;
 
 pub mod conformance;
 pub mod fuzzing;

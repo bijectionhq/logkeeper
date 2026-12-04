@@ -10,7 +10,7 @@ use logkeeper_keeper::{Caller, DEFAULT_EXPIRY_MS, Segments};
 use logkeeper::stream::log::port::{KeeperPort, PortError};
 use logkeeper_proto::{Event, SegReply, SegRequest, SegState};
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     CellId, DbId, IdentitySigner, KeeperId, KeyDigest, Member, NodeId, PoolId, SegmentId,
 };
 use parking_lot::Mutex;
@@ -172,7 +172,7 @@ impl MemoryKeepers {
             caller: Caller {
                 key,
                 node,
-                scope: logkeeper_contract::next::Scope { cell, pool },
+                scope: logkeeper_contract::Scope { cell, pool },
             },
         })
     }

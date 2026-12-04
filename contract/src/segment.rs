@@ -1,0 +1,481 @@
+//! A segment and what it records: positions ([`Lsn`]), records, the
+//! [`SegmentHeader`] a writer's genesis signs, the ciphertext chain
+//! ([`leaf_digest`], [`chain_step`] and the folds), the writer's
+//! [`BatchSeal`], and the keepers' signed fence replies
+//! ([`SignedFenced`], [`FenceCertificate`]).
+//!
+//! The checks a fence certificate passes against a segment are in
+//! `crate::verify`: they answer with a `LogError`, which sits above every
+//! type it names.
+
+use crate::codec::{Cursor, put_db, put_members};
+use crate::identity::{
+    DbRef, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, KeyDigest, Member, NodeId,
+};
+use crate::sign::{SignKind, Signature, Signer, verify_signature};
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use std::fmt;
+
+/// A record's virtual position. The first record of a log is at 1; an
+/// empty log's head is 0. Positions run on across segments.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Lsn(pub u64);
+
+/// Most records in one `append`.
+pub const MAX_APPEND_RECORDS: usize = 4096;
+
+/// One record of an append. `masking` is one opaque bit the writer sets on
+/// records that change answers at older cuts; Logkeeper never learns what it
+/// means and reports the highest masking position in `Head` and `Query`.
+///
+/// A record as callers append and read it holds plaintext `bytes`. A record on
+/// the log (at keepers, in a page's chain, in an inclusion proof) holds the
+/// sealed bytes `masking u8 ‖ nonce ‖ ct ‖ tag`: the bit leads the sealed bytes,
+/// so the plain leaf digest `SHA-256(sealed)` binds it, and it is in the AEAD
+/// AAD as well. There `masking` must equal `bytes[0]` ([`Record::sealed`],
+/// [`Record::masking_matches_sealed`]); keepers, readers and proof verifiers
+/// refuse any sealed record where it does not.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Record {
+    pub bytes: Bytes,
+    pub masking: bool,
+}
+
+impl Record {
+    /// A record without the masking bit.
+    pub fn plain(bytes: impl Into<Bytes>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            masking: false,
+        }
+    }
+
+    /// A record with the masking bit.
+    pub fn masking(bytes: impl Into<Bytes>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            masking: true,
+        }
+    }
+
+    /// A sealed record (`masking u8 ‖ nonce ‖ ct ‖ tag`) with its masking
+    /// bit derived from the leading byte, or `None` if that byte is not `0`
+    /// or `1` (or the bytes are empty).
+    pub fn sealed(bytes: impl Into<Bytes>) -> Option<Self> {
+        let bytes = bytes.into();
+        let masking = sealed_masking(&bytes)?;
+        Some(Self { bytes, masking })
+    }
+
+    /// Whether this sealed record's `masking` equals its leading byte: the
+    /// single source of the bit on the log, which the leaf digest binds.
+    pub fn masking_matches_sealed(&self) -> bool {
+        logkeeper_law::masking_bound(self.masking, self.bytes.first().copied())
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
+impl AsRef<[u8]> for Record {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// The format of segment geneses and head values this build writes and
+/// reads (L8). A keeper or node refuses any format it does not know.
+pub const LOG_FORMAT: u16 = 14;
+
+/// A segment's member count: one keeper per zone.
+pub const MEMBERS: usize = 3;
+
+/// A quorum of a segment: any two of its three members.
+pub const QUORUM: usize = 2;
+
+/// A segment's id: first 16 bytes of `SHA-256("logkeeper/segment/v17\0" ‖
+/// canonical header)`. Commits to every field of the genesis including the
+/// predecessor digest.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SegmentId(pub u128);
+
+impl fmt::Display for SegmentId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{:032x}", self.0)
+    }
+}
+
+/// A SHA-256 digest.
+pub type Digest32 = [u8; 32];
+
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v17\0";
+
+const CHAIN_TAG: &[u8] = b"logkeeper/chain/v1\0";
+
+/// Fixed-size commitment to a segment's genesis: every field of
+/// [`SegmentGenesis`] with `predecessor` summarized as its SHA-256
+/// `predecessor_digest`. Carried inside [`CheckpointEvidence`] so checkpoints
+/// stay O(1) size across unlimited parks, wakes and daily `D_seg` rolls, while
+/// cryptographically binding `id`, `db`, `segment_key`, `base`, `members`,
+/// `masking_base` and `predecessor_digest`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SegmentHeader {
+    pub format: u16,
+    pub db: DbRef,
+    pub writer: KeyDigest,
+    pub writer_node: NodeId,
+    pub segment_key: [u8; 32],
+    pub base: Lsn,
+    /// `SHA-256` of the canonical [`Predecessor`] bytes.
+    pub predecessor_digest: Digest32,
+    pub members: Vec<Member>,
+    pub masking_base: Lsn,
+    pub nonce: u128,
+}
+
+impl SegmentHeader {
+    pub fn put(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.format.to_be_bytes());
+        put_db(out, &self.db);
+        out.extend_from_slice(&self.writer);
+        out.extend_from_slice(&self.writer_node.0.to_be_bytes());
+        out.extend_from_slice(&self.segment_key);
+        out.extend_from_slice(&self.base.0.to_be_bytes());
+        out.extend_from_slice(&self.predecessor_digest);
+        put_members(out, &self.members);
+        out.extend_from_slice(&self.masking_base.0.to_be_bytes());
+        out.extend_from_slice(&self.nonce.to_be_bytes());
+    }
+
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        self.put(&mut out);
+        out
+    }
+
+    pub(crate) fn read(input: &mut Cursor<'_>) -> Option<Self> {
+        Some(Self {
+            format: input.u16()?,
+            db: input.db()?,
+            writer: input.array()?,
+            writer_node: NodeId(input.u128()?),
+            segment_key: input.array()?,
+            base: Lsn(input.u64()?),
+            predecessor_digest: input.array()?,
+            members: input.members()?,
+            masking_base: Lsn(input.u64()?),
+            nonce: input.u128()?,
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut input = Cursor(bytes);
+        let header = Self::read(&mut input)?;
+        input.0.is_empty().then_some(header)
+    }
+
+    /// First 16 bytes of `SHA-256("logkeeper/segment/v17\0" ‖ canonical header)`.
+    pub fn id(&self) -> SegmentId {
+        let mut hasher = Sha256::new();
+        hasher.update(SEGMENT_TAG);
+        hasher.update(self.bytes());
+        let digest = hasher.finalize();
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        SegmentId(u128::from_be_bytes(id))
+    }
+
+    /// Shape check: known format, `1 <= base < u64::MAX`, three distinct
+    /// keepers in three distinct non-empty zones, `masking_base < base`.
+    pub fn well_formed(&self) -> bool {
+        let zones_distinct = self.members.len() == MEMBERS
+            && self
+                .members
+                .iter()
+                .all(|m| !m.zone.is_empty() && m.zone.len() <= 255)
+            && (0..MEMBERS).all(|i| {
+                (i + 1..MEMBERS).all(|j| {
+                    self.members[i].zone != self.members[j].zone
+                        && self.members[i].keeper != self.members[j].keeper
+                })
+            });
+        self.format == LOG_FORMAT
+            && self.base.0 >= 1
+            && self.base.0 < u64::MAX
+            && zones_distinct
+            && self.masking_base.0 < self.base.0
+    }
+
+    /// Highest position a fence can find on an empty segment (`base - 1`).
+    pub fn predecessor_end(&self) -> Lsn {
+        Lsn(self.base.0 - 1)
+    }
+
+    pub fn is_member(&self, keeper: KeeperId) -> bool {
+        self.members.iter().any(|m| m.keeper == keeper)
+    }
+}
+
+/// A record's leaf digest: plain `SHA-256` over the sealed record bytes
+/// `masking u8 ‖ nonce ‖ ct ‖ tag` (`ciphertext_leaf(&record.bytes)`,
+/// `IDEAL.md` §0.1). It binds `record.masking` only through `bytes[0]`: check
+/// [`Record::masking_matches_sealed`] wherever the bit is trusted.
+pub fn leaf_digest(record: &Record) -> Digest32 {
+    ciphertext_leaf(&record.bytes)
+}
+
+/// A segment's chain digest at `base - 1`: `SHA-256("logkeeper/chain/v1\0" ‖
+/// segment id)`.
+pub fn chain_base(segment: SegmentId) -> Digest32 {
+    let mut hasher = Sha256::new();
+    hasher.update(CHAIN_TAG);
+    hasher.update(segment.0.to_be_bytes());
+    hasher.finalize().into()
+}
+
+/// The chain digest of the empty history (`Head::Cold.chain` after `create`,
+/// `through = 0`).
+pub const EMPTY_CHAIN: Digest32 = [0; 32];
+
+/// The chain digest after `records`, laid in order after `start`.
+pub fn chain_fold<'a>(start: Digest32, records: impl IntoIterator<Item = &'a Record>) -> Digest32 {
+    records
+        .into_iter()
+        .fold(start, |chain, record| chain_step(&chain, record))
+}
+
+/// The chain digest at `p` from `p - 1` and the record at `p`:
+/// `SHA-256(chain(p - 1) ‖ leaf_digest(record))`.
+pub fn chain_step(previous: &Digest32, record: &Record) -> Digest32 {
+    chain_link(previous, &leaf_digest(record))
+}
+
+/// The chain digest after `leaves`, laid in order after `start`.
+pub fn chain_fold_leaves(start: Digest32, leaves: &[Digest32]) -> Digest32 {
+    leaves
+        .iter()
+        .fold(start, |chain, leaf| chain_link(&chain, leaf))
+}
+
+/// `SHA-256(previous ‖ leaf)`.
+pub fn chain_link(previous: &Digest32, leaf: &Digest32) -> Digest32 {
+    let mut hasher = Sha256::new();
+    hasher.update(previous);
+    hasher.update(leaf);
+    hasher.finalize().into()
+}
+
+/// The segment writer's Ed25519 signature over `(segment, last, chain, commit)`.
+/// Signed with [`SignKind::Batch`] for append/beacon batches, and with
+/// [`SignKind::Checkpoint`] for [`CheckpointEvidence::Committed`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BatchSeal {
+    pub last: Lsn,
+    pub chain: Digest32,
+    pub commit: Lsn,
+    pub signature: Signature,
+}
+
+/// Size of a [`BatchSeal`]'s canonical bytes.
+pub const BATCH_SEAL_BYTES: usize = 8 + 32 + 8 + 64;
+
+impl BatchSeal {
+    /// Canonical payload bytes (without the [`SignKind`] prefix):
+    /// `segment u128 ‖ last u64 ‖ chain 32 ‖ commit u64`.
+    pub fn payload(segment: SegmentId, last: Lsn, chain: &Digest32, commit: Lsn) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + 8 + 32 + 8);
+        out.extend_from_slice(&segment.0.to_be_bytes());
+        out.extend_from_slice(&last.0.to_be_bytes());
+        out.extend_from_slice(chain);
+        out.extend_from_slice(&commit.0.to_be_bytes());
+        out
+    }
+
+    /// Signs a batch, beacon, or committed-checkpoint seal with [`SignKind::Batch`].
+    pub fn sign_batch(
+        signer: &Signer,
+        segment: SegmentId,
+        last: Lsn,
+        chain: Digest32,
+        commit: Lsn,
+    ) -> Self {
+        let payload = Self::payload(segment, last, &chain, commit);
+        Self {
+            last,
+            chain,
+            commit,
+            signature: Signature(signer.sign(SignKind::Batch, &payload)),
+        }
+    }
+
+    /// Whether this seal verifies under `genesis.segment_key` for `genesis.id()`
+    /// with [`SignKind::Batch`].
+    pub fn verifies_batch(&self, genesis: &SegmentHeader) -> bool {
+        let payload = Self::payload(genesis.id(), self.last, &self.chain, self.commit);
+        verify_signature(
+            &genesis.segment_key,
+            SignKind::Batch,
+            &payload,
+            &self.signature.0,
+        )
+    }
+
+    pub fn put(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.last.0.to_be_bytes());
+        out.extend_from_slice(&self.chain);
+        out.extend_from_slice(&self.commit.0.to_be_bytes());
+        out.extend_from_slice(&self.signature.0);
+    }
+
+    pub(crate) fn read(input: &mut Cursor<'_>) -> Option<Self> {
+        Some(Self {
+            last: Lsn(input.u64()?),
+            chain: input.array()?,
+            commit: Lsn(input.u64()?),
+            signature: Signature(input.array()?),
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut input = Cursor(bytes);
+        let seal = Self::read(&mut input)?;
+        input.0.is_empty().then_some(seal)
+    }
+}
+
+/// One keeper's signed fence reply under its CA-bound identity (`SignKind::Fenced`).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SignedFenced {
+    pub keeper: KeeperId,
+    pub accepted: Lsn,
+    pub chain: Digest32,
+    pub at_ms: u64,
+    pub signature: IdentitySignature,
+}
+
+impl SignedFenced {
+    /// `segment u128 ‖ keeper u128 ‖ accepted u64 ‖ chain 32 ‖ at_ms u64`.
+    pub fn message(
+        segment: SegmentId,
+        keeper: KeeperId,
+        accepted: Lsn,
+        chain: &Digest32,
+        at_ms: u64,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + 16 + 8 + 32 + 8);
+        out.extend_from_slice(&segment.0.to_be_bytes());
+        out.extend_from_slice(&keeper.0.to_be_bytes());
+        out.extend_from_slice(&accepted.0.to_be_bytes());
+        out.extend_from_slice(chain);
+        out.extend_from_slice(&at_ms.to_be_bytes());
+        out
+    }
+
+    pub fn sign(
+        signer: &dyn IdentitySigner,
+        segment: SegmentId,
+        accepted: Lsn,
+        chain: Digest32,
+        at_ms: u64,
+    ) -> std::io::Result<Self> {
+        let keeper = signer.keeper();
+        let message = Self::message(segment, keeper, accepted, &chain, at_ms);
+        Ok(Self {
+            keeper,
+            accepted,
+            chain,
+            at_ms,
+            signature: signer.sign(SignKind::Fenced, &message)?,
+        })
+    }
+
+    pub fn verifies(&self, segment: SegmentId, verifier: &dyn IdentityVerifier) -> bool {
+        let message = Self::message(segment, self.keeper, self.accepted, &self.chain, self.at_ms);
+        verifier.verify_identity(
+            self.keeper,
+            self.at_ms,
+            SignKind::Fenced,
+            &message,
+            &self.signature,
+        )
+    }
+}
+
+/// A quorum's signed fence replies: `E` is their max `accepted`, with its chain.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FenceCertificate {
+    pub replies: Vec<SignedFenced>,
+}
+
+impl FenceCertificate {
+    pub fn put(&self, out: &mut Vec<u8>) {
+        out.push(u8::try_from(self.replies.len()).unwrap_or(u8::MAX));
+        for reply in self.replies.iter().take(usize::from(u8::MAX)) {
+            out.extend_from_slice(&reply.keeper.0.to_be_bytes());
+            out.extend_from_slice(&reply.accepted.0.to_be_bytes());
+            out.extend_from_slice(&reply.chain);
+            out.extend_from_slice(&reply.at_ms.to_be_bytes());
+            reply.signature.put(out);
+        }
+    }
+
+    pub fn decode_prefix(bytes: &[u8]) -> Option<(Self, &[u8])> {
+        let mut input = Cursor(bytes);
+        let certificate = Self::read(&mut input)?;
+        Some((certificate, input.0))
+    }
+
+    pub(crate) fn read(input: &mut Cursor<'_>) -> Option<Self> {
+        let count = usize::from(input.u8()?);
+        let replies = (0..count)
+            .map(|_| {
+                Some(SignedFenced {
+                    keeper: KeeperId(input.u128()?),
+                    accepted: Lsn(input.u64()?),
+                    chain: input.array()?,
+                    at_ms: input.u64()?,
+                    signature: {
+                        let (signature, rest) = IdentitySignature::take(input.0)?;
+                        input.0 = rest;
+                        signature
+                    },
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { replies })
+    }
+
+    pub fn end(&self) -> Option<(Lsn, Digest32)> {
+        self.replies
+            .iter()
+            .max_by_key(|r| r.accepted)
+            .map(|r| (r.accepted, r.chain))
+    }
+}
+
+/// The masking bit a sealed record carries in its leading byte (`0` or `1`),
+/// or `None` if the record is empty or its leading byte is neither.
+pub fn sealed_masking(sealed: &[u8]) -> Option<bool> {
+    logkeeper_law::masking_of(sealed.first().copied())
+}
+
+/// Plain SHA-256 over the sealed record bytes (`masking u8 || nonce || ct ||
+/// tag`), used as the chain leaf digest (`IDEAL.md` §0.1). The leading masking
+/// byte makes the leaf, and so every seal, checkpoint and inclusion proof,
+/// bind the record's masking bit without `K_S`.
+pub fn ciphertext_leaf(sealed: &[u8]) -> Digest32 {
+    Sha256::digest(sealed).into()
+}

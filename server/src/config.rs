@@ -15,9 +15,9 @@ use std::{
     time::Duration,
 };
 
-use logkeeper_contract::next::Caller;
-use logkeeper_contract::next::log::KeeperId;
-use logkeeper_contract::next::log::identity::{IdentitySigner, IdentityVerifier};
+use logkeeper_contract::Caller;
+use logkeeper_contract::KeeperId;
+use logkeeper_contract::{IdentitySigner, IdentityVerifier};
 use logkeeper_keeper::{SegmentStore, StoreSettings};
 use logkeeper_net::{ReloadingIdentity, SegmentService, serve_connection};
 use logkeeper_proto::{SegReply, SegRequest};
@@ -152,7 +152,7 @@ impl Config {
             return Err(invalid("a keeper zone is 1 to 255 bytes"));
         }
         let _ = reloading.acceptor()?;
-        let keeper = logkeeper_contract::next::log::KeeperId(id.0);
+        let keeper = logkeeper_contract::KeeperId(id.0);
         let segments = Arc::new(SegmentStore::open(
             &self.data.join("segments"),
             StoreSettings {
@@ -314,7 +314,7 @@ mod serve_tests {
     //! The keeper's serving loop end to end: TLS, the connection gate and
     //! the segment store, through `logkeeper_net`'s client.
 
-    use logkeeper_contract::next::log::{CellId, PoolId};
+    use logkeeper_contract::{CellId, PoolId};
     use logkeeper_net::StaticDiscovery;
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -338,7 +338,7 @@ mod serve_tests {
 
         async fn call(
             &self,
-            keeper: logkeeper_contract::next::log::KeeperId,
+            keeper: logkeeper_contract::KeeperId,
             request: SegRequest,
         ) -> Result<SegReply, TransportError> {
             segment::call(self.0.as_ref(), keeper, &request).await
@@ -421,7 +421,7 @@ mod serve_tests {
 
     #[tokio::test]
     async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
-        use logkeeper_contract::next::log::{
+        use logkeeper_contract::{
             DbId, DbRef, KeeperId as ContractKeeperId, LOG_FORMAT, Lsn, Member, NodeId,
             Predecessor, SegmentGenesis,
         };
@@ -571,7 +571,7 @@ mod serve_tests {
     #[tokio::test]
     async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
         use logkeeper_proto::SegRefusal;
-        use logkeeper_contract::next::log::{
+        use logkeeper_contract::{
             DbId, DbRef, KeeperId as ContractKeeperId, LOG_FORMAT, Lsn, Member, NodeId,
             Predecessor, SegmentGenesis,
         };
@@ -738,7 +738,7 @@ mod serve_tests {
 mod metrics_tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use logkeeper_contract::next::log::{CellId, KeeperId, PoolId};
+    use logkeeper_contract::{CellId, KeeperId, PoolId};
 
     use super::*;
     use logkeeper_keeper::WallClock;
@@ -763,8 +763,8 @@ mod metrics_tests {
         };
         let caller = Caller {
             key: [1; 32],
-            node: logkeeper_contract::next::NodeId(1),
-            scope: logkeeper_contract::next::Scope {
+            node: logkeeper_contract::NodeId(1),
+            scope: logkeeper_contract::Scope {
                 cell: cell.clone(),
                 pool: PoolId::new("control").unwrap(),
             },

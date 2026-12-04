@@ -7,7 +7,7 @@
 //! to place new segments (`logkeeper`'s hint store and `keeper_set`). This
 //! module is the format both share: pure bytes, no I/O.
 
-use logkeeper_contract::next::log::{KeeperId, LOG_FORMAT};
+use logkeeper_contract::{KeeperId, LOG_FORMAT};
 use sha2::{Digest, Sha256};
 
 /// Whether a keeper takes new segments.

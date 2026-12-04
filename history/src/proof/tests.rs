@@ -3,7 +3,7 @@
 //! as `Log::seal` and the writer lay them out.
 
 use bytes::Bytes;
-use logkeeper_contract::next::log::{
+use logkeeper_contract::{
     BatchSeal, CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint,
     FenceCertificate, Head, KeeperId, LOG_FORMAT, LossEvidence, Lsn, Member, NodeId, PoolId,
     Predecessor, Record, RootBasis, SegmentGenesis, SegmentId, SegmentRef, SignKind, Signature,
@@ -502,7 +502,7 @@ fn a_lost_end_with_a_durable_checkpoint_anchors_proofs_at_its_through() {
 
     // A forged durable checkpoint (signed by another key) is refused.
     let mut forged_cp = cp.clone();
-    forged_cp.evidence = logkeeper_contract::next::log::CheckpointEvidence::Committed {
+    forged_cp.evidence = logkeeper_contract::CheckpointEvidence::Committed {
         genesis: s2.genesis.header(),
         batch_seal: s2.seal_with(&Signer::from_seed(&[99; 32]), 5),
     };
@@ -523,7 +523,7 @@ fn a_lost_end_with_a_durable_checkpoint_anchors_proofs_at_its_through() {
     // A SignKind::Checkpoint signature is refused on Committed BatchSeal evidence
     // (must be signed under SignKind::Batch).
     let mut wrong_kind = cp.clone();
-    wrong_kind.evidence = logkeeper_contract::next::log::CheckpointEvidence::Committed {
+    wrong_kind.evidence = logkeeper_contract::CheckpointEvidence::Committed {
         genesis: s2.genesis.header(),
         batch_seal: s2.checkpoint_seal(&s2.signer, 5),
     };
@@ -618,7 +618,7 @@ fn a_record_past_the_recorded_end_is_refused() {
 
 #[test]
 fn a_tampered_record_or_flipped_masking_bit_is_refused() {
-    use logkeeper_contract::next::log::{Key32, open_record_payload, seal_record_payload};
+    use logkeeper_contract::{Key32, open_record_payload, seal_record_payload};
 
     let (s1, s2) = failover();
     let head = Head::hot(s2.genesis.clone());

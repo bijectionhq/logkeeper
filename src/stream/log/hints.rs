@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::next::log::Member;
+use logkeeper_contract::Member;
 use parking_lot::Mutex;
 
 pub use logkeeper_proto::hint::{HintState, KeeperHint, hint_key, hint_prefix};
