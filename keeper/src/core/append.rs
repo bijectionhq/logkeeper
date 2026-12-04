@@ -33,31 +33,30 @@ impl Segments {
             Err(refusal) => return refused(refusal),
         };
         if skip == records.len() {
-            // A duplicate: noted only when its `previous` is checked here
-            // (HEADS-v1 H2); below the trim base it is not, and not refused.
-            if live.verifies(&seal) {
-                // HEADS-v1 H1, as Beacon: a re-signature keeps the held end's
-                // `previous_last`, `previous` and `chain`
-                // (`law::reseal_admission`), checked first so that no other
-                // path accepts an equivocating seal at a held end.
-                if let Some(held) = live.reseal_conflict(&seal) {
-                    return refused(SegRefusal::Equivocated { held: Some(held) });
-                }
-                match live.admit_previous(&seal, &[]) {
-                    law::PreviousAdmission::Equivocation => return refused(live.evidence(&seal)),
-                    law::PreviousAdmission::Admit if live.chain_at(seal.last) == Some(seal.chain) => {
-                        live.note(&seal);
-                    }
-                    _ => {}
-                }
-            }
-            return (
+            let accepted = (
                 SegReply::Accepted {
                     accepted: live.accepted,
                     witnessed_us: wall_us,
                 },
                 Vec::new(),
             );
+            if !live.verifies(&seal) {
+                return accepted;
+            }
+            // HEADS-v1 H1: as in Beacon, check the held end before the
+            // records-match fallback can acknowledge a duplicate.
+            if let Some(held) = live.reseal_conflict(&seal) {
+                return refused(SegRefusal::Equivocated { held: Some(held) });
+            }
+            // HEADS-v1 H2: note a duplicate only if both chains match.
+            match live.admit_previous(&seal, &[]) {
+                law::PreviousAdmission::Equivocation => return refused(live.evidence(&seal)),
+                law::PreviousAdmission::Admit if live.chain_at(seal.last) == Some(seal.chain) => {
+                    live.note(&seal);
+                }
+                _ => {}
+            }
+            return accepted;
         }
         let new: Vec<Record> = records.into_iter().skip(skip).collect();
         let chains = live.chains_after(&new);

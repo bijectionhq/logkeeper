@@ -497,7 +497,7 @@ fn a_reseal_with_another_previous_is_equivocation() {
 /// Append of a held batch, with the original `previous_last` and `previous`
 /// but a valid signature over another `chain`, is refused with the held
 /// seal as evidence before any other check, as Beacon; nothing is noted.
-/// An honest duplicate is still `Accepted`.
+/// An honest duplicate is still `Accepted` and can advance the commit.
 #[test]
 fn a_duplicate_append_with_another_chain_is_equivocation() {
     let mut k1 = Segments::new(KeeperId(1), "a", 1_000, 16);
@@ -520,7 +520,7 @@ fn a_duplicate_append_with_another_chain_is_equivocation() {
         seal,
     };
     assert!(matches!(
-        k1.step(&w, 10, append(1, vec![ct1.clone()], a)).0,
+        k1.step(&w, 10, append(1, vec![ct1], a)).0,
         SegReply::Accepted { accepted: Lsn(1), .. }
     ));
     assert!(matches!(
@@ -528,9 +528,11 @@ fn a_duplicate_append_with_another_chain_is_equivocation() {
         SegReply::Accepted { accepted: Lsn(2), .. }
     ));
 
-    // B@2 re-signed over another chain, `previous_last` and `previous` kept,
-    // with a higher commit that would be noted were it accepted.
-    let other_chain = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, [7; 32], Lsn(2));
+    let mut wrong_chain = b.chain;
+    wrong_chain[0] ^= 1;
+    let other_chain = BatchSeal::sign_batch(
+        &signer, id, b.last, b.previous_last, b.previous, wrong_chain, Lsn(2),
+    );
     assert!(!other_chain.reseals(&b) && other_chain.equivocates(&b));
     let before = k1.state(id).unwrap();
     let (reply, events) = k1.step(&w, 30, append(2, vec![ct2.clone()], other_chain));
@@ -538,9 +540,12 @@ fn a_duplicate_append_with_another_chain_is_equivocation() {
     assert!(events.is_empty(), "a definite refusal stores nothing");
     assert_eq!(k1.state(id).unwrap(), before, "a definite refusal changes nothing");
 
-    // An honest duplicate of B@2 is still accepted.
+    let honest = BatchSeal::sign_batch(&signer, id, b.last, b.previous_last, b.previous, b.chain, Lsn(2));
     assert!(matches!(
-        k1.step(&w, 40, append(2, vec![ct2], b)).0,
+        k1.step(&w, 40, append(2, vec![ct2], honest)).0,
         SegReply::Accepted { accepted: Lsn(2), .. }
     ));
+    let after = k1.state(id).unwrap();
+    assert_eq!(after.commit, Lsn(2));
+    assert_eq!(after.signed, Some(honest));
 }
