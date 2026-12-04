@@ -1,0 +1,307 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+
+use logkeeper_contract::{
+    BatchSeal, CheckpointEvidence, DbRef, FetchedRoot, Fresh, Heads, HeadVersion, Lsn, Maintenance,
+    Next, Predecessor, Reads, Refusal, RootBasis, Signer, SignKind, WriteError, root_digest,
+    verify_signature,
+};
+
+use super::support::{LogHarness, Roots, hot, hot_seal, kept, record, resealed};
+
+pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(150);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let (head, head_w) = hot_seal(&log, &db, cold.version).await;
+    let segment = hot(&head);
+    head_w
+        .append(Lsn(1), vec![record(b"a")])
+        .await
+        .unwrap();
+    let certificate = log.fence(&segment).await.unwrap();
+    assert_eq!(
+        certificate
+            .check(&segment, &*harness.verifier())
+            .map(|(end, _, quorum)| (end, quorum)),
+        Ok((Lsn(1), true))
+    );
+    let query = harness.node(2).query(&segment).await.unwrap();
+    assert!(query.fenced);
+    assert!(!query.committed());
+    assert!(matches!(
+        head_w.append(Lsn(2), vec![record(b"b")]).await,
+        Err(WriteError::Definite(Refusal::Fenced)) | Err(WriteError::Unknown(_))
+    ));
+}
+
+pub async fn non_writer_fence_waits_for_silence<H: LogHarness>(harness: &H) {
+    let (writer, other) = (harness.node(1), harness.node(2));
+    let db = harness.db(170);
+    let cold = writer.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let (head, head_w) = hot_seal(&writer, &db, cold.version).await;
+    assert_eq!(head_w.segment(), &hot(&head));
+    head_w
+        .append(Lsn(1), vec![record(b"a")])
+        .await
+        .unwrap();
+    if harness.quiet() > Duration::from_millis(200) {
+        let refused = other
+            .seal(
+                &db,
+                head.version,
+                Next::Hot {
+                    checkpoint: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            refused,
+            Err(WriteError::Definite(Refusal::NotSilent { .. })) | Err(WriteError::Unknown(_))
+        ));
+        // Class D (API-v1 §5.1): the head did not move.
+        assert_eq!(log_version(&writer, &db).await, head.version);
+        // A definite `NotSilent` fenced nothing: the writer appends on.
+        if matches!(refused, Err(WriteError::Definite(Refusal::NotSilent { .. }))) {
+            assert_eq!(
+                head_w
+                    .append(Lsn(2), vec![record(b"b")])
+                    .await
+                    .map(|a| a.end),
+                Ok(Lsn(2))
+            );
+        }
+    }
+}
+
+pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: &H) {
+    let roots = Roots::default();
+    let log = harness.node_with(1, Arc::new(roots.clone()));
+    let db = harness.db(290);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let (head, head_w) = hot_seal(&log, &db, cold.version).await;
+    let seg = hot(&head);
+    let app = head_w
+        .append(Lsn(1), vec![record(b"a"), record(b"b")])
+        .await
+        .unwrap();
+    let root_bytes = Bytes::from_static(b"flush-0");
+    let cp = head_w
+        .checkpoint(Lsn(2), root_digest(&root_bytes), Lsn(0))
+        .unwrap();
+    // Only a batch end can be checkpointed.
+    assert_eq!(
+        head_w.checkpoint(Lsn(1), root_digest(&root_bytes), Lsn(0)),
+        Err(Refusal::NotFound)
+    );
+    // Committed BatchSeal verifies under SignKind::Batch, never SignKind::Checkpoint.
+    if let CheckpointEvidence::Committed {
+        ref genesis,
+        ref batch_seal,
+    } = cp.evidence
+    {
+        let payload = BatchSeal::payload(seg.id, Lsn(2), &app.chain, batch_seal.commit);
+        assert!(verify_signature(
+            &genesis.segment_key,
+            SignKind::Batch,
+            &payload,
+            &batch_seal.signature.0
+        ));
+        assert!(!verify_signature(
+            &genesis.segment_key,
+            SignKind::Checkpoint,
+            &payload,
+            &batch_seal.signature.0
+        ));
+    }
+    // Before root is fetchable, handover checkpoint refuses RootUnavailable,
+    // before any fence: the writer comes back.
+    let (error, head_w) = kept(head_w.reseal(Some(cp.clone())).await);
+    assert_eq!(error, WriteError::Definite(Refusal::RootUnavailable));
+    roots.put(FetchedRoot {
+        bytes: root_bytes,
+        db: db.clone(),
+        through: Lsn(2),
+        chain: app.chain,
+        basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+    });
+    // Forged checkpoint (stranger key) refused before fencing.
+    let mut forged = cp.clone();
+    let stranger = Signer::from_seed(&[0x5a; 32]);
+    if let CheckpointEvidence::Committed {
+        ref mut batch_seal, ..
+    } = forged.evidence
+    {
+        *batch_seal = BatchSeal::sign_batch(&stranger, seg.id, Lsn(2), app.chain, Lsn(2));
+    }
+    let (error, head_w) = kept(head_w.reseal(Some(forged)).await);
+    assert_eq!(error, WriteError::Definite(Refusal::InvalidBasis));
+    assert_eq!(log.head(&db).await.unwrap(), Some(head.clone()));
+    // Valid handover checkpoint lands on the successor's Predecessor::Segment.
+    let next_w = resealed(head_w.reseal(Some(cp.clone())).await);
+    let next = log.head(&db).await.unwrap().unwrap();
+    assert_eq!(next_w.segment(), &hot(&next));
+    assert!(matches!(
+        &hot(&next).genesis.predecessor,
+        Predecessor::Segment { checkpoint: Some(c), .. } if **c == cp
+    ));
+}
+
+pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H) {
+    let roots = Roots::default();
+    let log = harness.node_with(1, Arc::new(roots.clone()));
+    let db = harness.db(240);
+    assert_eq!(log.fresh(&db).await, Err(Refusal::NotFound));
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    assert!(matches!(log.fresh(&db).await, Ok(Fresh::Settled(head)) if head == cold));
+    let (woke, woke_w) = hot_seal(&log, &db, cold.version).await;
+    let s1 = hot(&woke);
+    assert_eq!(log.genesis(s1.id, &s1.genesis.members).await, Ok(s1.clone()));
+    woke_w
+        .append(Lsn(1), vec![record(b"a"), record(b"b")])
+        .await
+        .unwrap();
+    match log.fresh(&db).await.unwrap() {
+        Fresh::Hot {
+            head,
+            segment,
+            query,
+        } => {
+            assert_eq!(head, woke);
+            assert_eq!(segment, s1);
+            assert_eq!(query.target, Lsn(2));
+            assert!(query.committed());
+        }
+        other => panic!("expected hot fresh read, got {other:?}"),
+    }
+    assert!(!woke_w.needs_reseal());
+    // Another node gets a writer only by sealing, and not from a stale version.
+    assert!(matches!(
+        harness
+            .node(2)
+            .seal(&db, cold.version, Next::Hot { checkpoint: None })
+            .await,
+        Err(WriteError::Definite(Refusal::HeadMoved { .. }))
+    ));
+    assert_eq!(
+        log.fence(&s1).await.map(|c| c.end().map(|(end, _)| end)),
+        Ok(Some(Lsn(2)))
+    );
+    assert_eq!(
+        woke_w.append(Lsn(3), vec![record(b"c")]).await,
+        Err(WriteError::Definite(Refusal::Fenced))
+    );
+    assert!(woke_w.needs_reseal());
+    let next_w = resealed(woke_w.reseal(None).await);
+    let resealed = log.head(&db).await.unwrap().unwrap();
+    let s2 = hot(&resealed);
+    assert_eq!(next_w.segment(), &s2);
+    assert_eq!(s2.genesis.base, Lsn(3));
+    let app = next_w.append(Lsn(3), vec![record(b"c")]).await.unwrap();
+    assert_eq!(app.end, Lsn(3));
+    let parked = log
+        .seal(
+            &db,
+            resealed.version,
+            Next::Park {
+                root: Bytes::from_static(b"r3"),
+                through: Lsn(3),
+                chain: app.chain,
+                last_masking: Lsn(0),
+            },
+        )
+        .await
+        .unwrap()
+        .into_head();
+    assert!(matches!(log.fresh(&db).await, Ok(Fresh::Settled(head)) if head == parked));
+}
+
+/// `checkpoint` over a sealed predecessor of the writer's own chain: a cut
+/// at `E(S1)` is `Sealed` (the link's quorum fence certificate), a batch end
+/// below `E(S1)` is `Committed` (S1's writer seal, this handle wrote S1);
+/// both verify, and the one through `E(S1)` drops S1. A position that is not
+/// a batch end, or below the chain, is `NotFound`.
+pub async fn a_writer_checkpoints_a_cut_in_its_sealed_predecessor<H: LogHarness>(harness: &H) {
+    use logkeeper_contract::CheckpointEvidence;
+    let roots = Roots::default();
+    let log = harness.node_with(1, Arc::new(roots.clone()));
+    let db = harness.db(252);
+    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let (first, first_w) = hot_seal(&log, &db, cold.version).await;
+    let s1 = hot(&first);
+    let cut = first_w.append(Lsn(1), vec![record(b"a")]).await.unwrap();
+    let end = first_w
+        .append(Lsn(2), vec![record(b"b"), record(b"c")])
+        .await
+        .unwrap();
+    // The self-seal consumes S1's writer; S2's writer remembers S1.
+    let second_w = resealed(first_w.reseal(None).await);
+    let s2 = second_w.segment().clone();
+    assert_eq!(log.head(&db).await.unwrap().map(|h| hot(&h)), Some(s2.clone()));
+    let put = |cp: &logkeeper_contract::Checkpoint, bytes: &'static [u8], chain| {
+        roots.put(FetchedRoot {
+            bytes: Bytes::from_static(bytes),
+            db: db.clone(),
+            through: cp.through,
+            chain,
+            basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+        });
+    };
+    let below = second_w
+        .checkpoint(Lsn(1), root_digest(b"p@1"), Lsn(0))
+        .unwrap();
+    assert!(matches!(
+        below.evidence,
+        CheckpointEvidence::Committed { .. }
+    ));
+    assert_eq!(below.genesis().id(), s1.id);
+    put(&below, b"p@1", cut.chain);
+    let at_end = second_w
+        .checkpoint(Lsn(3), root_digest(b"p@3"), Lsn(0))
+        .unwrap();
+    assert!(matches!(at_end.evidence, CheckpointEvidence::Sealed { .. }));
+    assert_eq!(at_end.genesis().id(), s1.id);
+    put(&at_end, b"p@3", end.chain);
+    assert_eq!(
+        second_w.checkpoint(Lsn(2), [0; 32], Lsn(0)),
+        Err(Refusal::NotFound)
+    );
+    assert_eq!(
+        second_w.checkpoint(Lsn(0), [0; 32], Lsn(0)),
+        Err(Refusal::NotFound)
+    );
+    assert_eq!(
+        log.drop_segment(&s1, &below).await,
+        Err(WriteError::Definite(Refusal::Needed { through: Lsn(3) }))
+    );
+    // A seal captured at cut time builds the same verifying checkpoint
+    // without the writer (`committed_from` over S1's header).
+    // (S1 has no writer any more: its seal can only have been captured.)
+    let third_w = resealed(second_w.reseal(None).await);
+    let s3 = third_w.segment().clone();
+    let cut3 = third_w
+        .append(Lsn(4), vec![record(b"d")])
+        .await
+        .unwrap();
+    third_w.append(Lsn(5), vec![record(b"e")]).await.unwrap();
+    assert_eq!(third_w.committed_seal(Lsn(3)), Err(Refusal::NotFound));
+    let seal = third_w.committed_seal(Lsn(4)).unwrap();
+    assert_eq!((seal.last, seal.chain), (Lsn(4), cut3.chain));
+    let built = logkeeper_contract::Checkpoint::committed_from(
+        s3.genesis.header(),
+        Lsn(4),
+        seal.chain,
+        root_digest(b"p@4"),
+        Lsn(0),
+        seal,
+    );
+    put(&built, b"p@4", cut3.chain);
+    assert!(built.verify_evidence(harness.verifier().as_ref()).is_ok());
+    assert_eq!(log.drop_segment(&s1, &at_end).await, Ok(()));
+}
+
+async fn log_version<L: Reads + ?Sized>(log: &L, db: &DbRef) -> HeadVersion {
+    log.head(db).await.unwrap().unwrap().version
+}
