@@ -46,6 +46,12 @@ passed.
 | `883f14e5` | lean: `Logkeeper.Ideal.Term`, TERM-v1; `Next.done expectedEnd` | none. Built: no | the Lean final pass below |
 | API-v1 c1 (law: the seal table) | `law/src/head.rs`: `transition` and the seal shapes; its unit tests; PROOF-TASKS `API1-c1-transition-total` | `run.py --static`; crate-graph `endgame --enforce`. Built: no | `cargo test -p logkeeper-law`; `cargo clippy -p logkeeper-law --all-targets`; the Verus proof (Codex lane, PROOF-TASKS `API1-c1-transition-total`) |
 
+## Codex G2
+
+| Commit | Change | Checks run | Checks owed |
+|---|---|---|---|
+| G2 claim | claim the server config split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (documentation only) |
+
 ## Lean final pass: `K_S` lifecycle and TERM-v1
 
 Written without running Lean (owner directive). From `verification/lean`, run:
