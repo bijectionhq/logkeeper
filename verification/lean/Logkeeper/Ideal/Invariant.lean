@@ -863,9 +863,13 @@ theorem Inv.verified_history {H : D → R → D} {d0 : D} {s : Sys K W R X} (h :
     (c.through ≤ s.frontier ∨ ∃ S, s.head = .hot S ∧ Committed s S c.through) := by
   obtain ⟨_, hev⟩ := hv
   cases he : c.evidence with
-  | committed S =>
+  | committed S seal =>
     rw [he] at hev
-    obtain ⟨⟨f, hf, hseg, _, hle⟩, hch, hlost⟩ := hev
+    obtain ⟨hlast, hcommit, hseal, ⟨_, hbatch, f, hf, hseg, _, hfcommit⟩, hlost⟩ := hev
+    have hle : c.through ≤ f.pos := Nat.le_trans hcommit hfcommit
+    have hch : chainTo H d0 (s.log S) c.through = c.chain := by
+      rw [← hlast, ← hbatch]
+      exact hseal
     obtain ⟨g, t, hg, ht, _, _, hq, hpos, _⟩ := h.facts_ok f hf
     rw [hseg] at hg ht hpos
     rcases h.current_or_sealed ht with hh | ⟨sr, hsr⟩ | ⟨L, hL⟩

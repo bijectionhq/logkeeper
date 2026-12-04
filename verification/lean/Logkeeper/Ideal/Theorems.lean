@@ -156,6 +156,43 @@ theorem drop_requires_cover {s s' : Sys K W R X} (hstep : Step H d0 s s') {S : N
     · simp [upd_apply, e, hbefore] at hafter
   | _ => simp_all
 
+/-- A verified committed checkpoint is bound to the exact seal end, the writer's
+attested commit and the end digest of the signed batch. -/
+theorem checkpoint_committed_fields {s : Sys K W R X} {c : Checkpoint D R}
+    {S : Nat} {seal : BatchSeal D} (he : c.evidence = .committed S seal)
+    (hv : c.Verified H d0 s) :
+    seal.last = c.through ∧ c.through ≤ seal.commit ∧ seal.chain = c.chain ∧
+      seal.chain = chainTo H d0 (s.log S) c.through := by
+  have h := hv.2
+  rw [he] at h
+  obtain ⟨hlast, hcommit, hchain, ⟨_, hbatch, _⟩, _⟩ := h
+  refine ⟨hlast, hcommit, hchain, ?_⟩
+  rw [← hlast]
+  exact hbatch
+
+/-- Equal end digests bind the earlier digest at the same batch boundary. If the two
+signatures name different boundaries for that end, the seals equivocate by H7. -/
+theorem seal_chain_injective (hinj : ChainInjective H) {a b : BatchSeal D}
+    {base : Nat} {f g : Nat → R} (ha : a.Accepted H d0 base f) (hb : b.Accepted H d0 base g)
+    (hlast : a.last = b.last) (hchain : a.chain = b.chain) :
+    a.previous = b.previous ∨ a.Equivocates b := by
+  by_cases hboundary : a.previousLast = b.previousLast
+  · apply Or.inl
+    have hbchain := hb.2.2
+    rw [← hlast] at hbchain
+    have hprefix : chainTo H d0 f a.last = chainTo H d0 g a.last :=
+      ha.2.2.symm.trans (hchain.trans hbchain)
+    have hle : a.previousLast ≤ a.last := by
+      rcases ha.1.2 with hlt | ⟨he, _⟩
+      · exact Nat.le_of_lt hlt
+      · exact Nat.le_of_eq he
+    have hag := (agree_of_chainTo hinj d0 hprefix).mono hle
+    calc
+      a.previous = chainTo H d0 f a.previousLast := ha.2.1
+      _ = chainTo H d0 g a.previousLast := chainTo_congr H d0 hag
+      _ = b.previous := by rw [hboundary]; exact hb.2.1.symm
+  · exact Or.inr (by simp [BatchSeal.Equivocates, hlast, hboundary])
+
 /-- **P1, proof-walk soundness.** A record `r` at position `p`, verified by extending the chain
 from `H prev r` at `p` with records `ext (p + 1) .. ext through` to a verified checkpoint's
 `chain`, is the history's record at `p`; and `p` is sealed history or committed on the

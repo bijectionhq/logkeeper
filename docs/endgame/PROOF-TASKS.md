@@ -422,7 +422,7 @@ question: In a live keeper holding seals for `(0,1]` and `(1,3]`, Beacon can rec
   `held: None` unless the supplied pair demonstrates the disagreement?
 
 ## HEADS-lean-batch-payload Model the `SignKind::Batch` payload with `previous_last` and `previous`
-status: todo
+status: claimed: codex-logkeeper 2026-12-04T16:28:44+0100
 files: verification/lean/Logkeeper/Ideal/System.lean (`Evidence.committed`, the batch seal); contract/src/segment.rs
   (`BatchSeal::payload`, `BATCH_SEAL_BYTES`); contract/src/sign.rs (`SignKind::Batch` context
   `logkeeper/batch/v2\0`); docs/endgame/HEADS-v1.md H1, H7
@@ -437,6 +437,12 @@ obligation: The Lean model has no byte-level seal yet: `Evidence.committed S` st
 maps-to: Lean `Logkeeper.Ideal.System.Evidence`, `Checkpoint`; Rust `BatchSeal::payload`, `Checkpoint::verify_evidence`
 mutation-controls: none (Lean); payload-order control: changing the field order in `BatchSeal::payload` must break
   contract/tests/log.rs `seal_chain_links_and_a_forged_chain_equivocates` (signature verification).
+
+question: The named Rust regression signs and verifies with the same `BatchSeal::payload` function
+  (contract/src/segment.rs:338–357, contract/tests/log.rs:591–608). It checks that changing fields
+  invalidates a signature, but a permutation of the payload field order changes sign and verify
+  together. An independently encoded reference payload or fixed signature is needed for the
+  payload-order negative control.
 
 ## HEADS-reverify-seal-areas Re-run the Verus areas and TRACE rows that bind seal checks
 status: todo

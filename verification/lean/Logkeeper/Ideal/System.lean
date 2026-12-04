@@ -310,10 +310,63 @@ def ListedWalk.Deletable {s : Sys K W R X} {wonAt : Nat} (walk : ListedWalk s wo
 def Sys.discardOrphan (s : Sys K W R X) (T : Nat) : Sys K W R X :=
   { s with keys := upd s.keys T .deleted, orphan := upd s.orphan T none, now := s.now + 1 }
 
+/-- The writer's five signed fields. The segment belongs to the message, rather than to
+the 152-byte seal stored in a checkpoint or predecessor. -/
+structure BatchSeal (D : Type) where
+  last : Nat
+  previousLast : Nat
+  previous : D
+  chain : D
+  commit : Nat
+
+def BatchSeal.context : String := "logkeeper/batch/v2".push (Char.ofNat 0)
+
+/-- The abstract signature token records the signing key and the ordered, domain-separated
+payload. Records and signatures are symbolic in this model. -/
+def BatchSeal.signedPayload (seal : BatchSeal D) (key : W) (segment : Nat) :
+    W × (String × (Nat × BatchSeal D)) :=
+  (key, BatchSeal.context, segment, seal)
+
+/-- A Batch token under the same key binds the segment and every field of the seal. -/
+theorem batch_signature_binds_fields {key : W} {S T : Nat} {a b : BatchSeal D}
+    (h : a.signedPayload key S = b.signedPayload key T) : S = T ∧ a = b := by
+  have hp : (S, a) = (T, b) :=
+    congrArg (fun token : W × (String × (Nat × BatchSeal D)) => token.2.2) h
+  exact ⟨congrArg Prod.fst hp, congrArg Prod.snd hp⟩
+
+def BatchSeal.SpanValid (seal : BatchSeal D) (base : Nat) : Prop :=
+  base ≤ seal.previousLast + 1 ∧ (seal.previousLast < seal.last ∨
+    (seal.previousLast = seal.last ∧ seal.last + 1 = base))
+
+def BatchSeal.Accepted (seal : BatchSeal D) (H : D → R → D) (d0 : D)
+    (base : Nat) (log : Nat → R) : Prop :=
+  seal.SpanValid base ∧ seal.previous = chainTo H d0 log seal.previousLast ∧
+    seal.chain = chainTo H d0 log seal.last
+
+/-- HEADS-v1 H7, on two verified seals of one segment. Commit can vary when a seal is re-signed. -/
+def BatchSeal.Equivocates (a b : BatchSeal D) : Prop :=
+  if a.last = b.last then
+    a.previousLast ≠ b.previousLast ∨ a.previous ≠ b.previous ∨ a.chain ≠ b.chain
+  else if b.previousLast = a.last then
+    b.previous ≠ a.chain
+  else if a.previousLast = b.last then
+    a.previous ≠ b.chain
+  else
+    max a.previousLast b.previousLast < min a.last b.last
+
+/-- Writer facts attest the commit carried by a checkpoint's batch seal. Checkpoint verification
+binds its end digest to the segment log and authenticates the signed payload. Checking the prior
+digest against a keeper's records is a separate admission step. -/
+def BatchSeal.WriterAttested (seal : BatchSeal D) (H : D → R → D) (d0 : D)
+    (s : Sys K W R X) (S : Nat) : Prop :=
+  (∃ g, s.gen S = some g ∧ g.base ≤ seal.last) ∧
+  seal.chain = chainTo H d0 (s.log S) seal.last ∧
+  ∃ f ∈ s.facts, f.seg = S ∧ f.src = .writer ∧ seal.commit ≤ f.pos
+
 /-- Checkpoint evidence (IDEAL §0.2). -/
-inductive Evidence where
+inductive Evidence (D : Type) where
   /-- The writer's batch seal at exactly `through`, with `commit ≥ through`. -/
-  | committed (S : Nat)
+  | committed (S : Nat) (seal : BatchSeal D)
   /-- The quorum certificate whose `E = through`, as recorded by the head chain. -/
   | sealed (S : Nat)
 
@@ -322,7 +375,7 @@ structure Checkpoint (D R : Type) where
   through : Nat
   chain : D
   root : Nat → R
-  evidence : Evidence
+  evidence : Evidence D
 
 /-- `Checkpoint::verify`: the root's digest matches `chain` at `through`, and the evidence
 binds `chain` at `through`. A signature is a fact its signer created: the writer signs its own
@@ -330,8 +383,8 @@ chain at a position it has committed; a certificate is the one the winning CAS r
 def Checkpoint.Verified (H : D → R → D) (d0 : D) (s : Sys K W R X) (c : Checkpoint D R) : Prop :=
   chainTo H d0 c.root c.through = c.chain ∧
   match c.evidence with
-  | .committed S => (∃ f ∈ s.facts, f.seg = S ∧ f.src = .writer ∧ c.through ≤ f.pos) ∧
-      chainTo H d0 (s.log S) c.through = c.chain ∧
+  | .committed S seal => seal.last = c.through ∧ c.through ≤ seal.commit ∧ seal.chain = c.chain ∧
+      seal.WriterAttested H d0 s S ∧
       -- Reachable from the head: past a declared loss, only up to its durable point.
       (∀ L, s.lost S = some L → c.through ≤ L.through)
   | .sealed S => ∃ sr, s.sealed S = some sr ∧ sr.E = c.through ∧
