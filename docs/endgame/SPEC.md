@@ -233,7 +233,12 @@ anything beyond the writer and in-scope requests below.
   evidence; nothing stored);
   one that does not hold it never refuses definitely (an Append is `Gap`, a
   Beacon is noted, a Repair seal does not cover). A contiguous append always
-  holds `at - 1` (`law::previous_held`). See [HEADS-v1](HEADS-v1.md).
+  holds `at - 1` (`law::previous_held`). A re-signature of a batch end (a
+  beacon, a re-signed `committed_seal`) keeps that end's `previous_last` and
+  `previous`: a Beacon or duplicate Append seal at the `last` of a held seal
+  with another `previous_last`, `previous` or `chain` is refused
+  `Equivocated { held }` with the original seal (`law::reseal_admission`).
+  See [HEADS-v1](HEADS-v1.md).
 - **K6 (Trim & empty expiry):** `Trim` reclaims a prefix covered by a verified
   `Checkpoint` (`coverage.db == *segment.db()`, `Checkpoint::verify`), advancing
   the keeper's lowest retained position `base` (initialized to `genesis.base`)

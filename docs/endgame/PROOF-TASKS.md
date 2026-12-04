@@ -408,6 +408,11 @@ obligation: (1) Verify, as shipped, `seals_equivocate`'s `ensures`. (2) Prove `h
   other's `chain`, then `seals_equivocate(..) == true`, so no honest writer signed both. (4) Over the keeper
   model, a keeper's `Equivocated { held: Some(h) }` reply with the requester's seal `s` gives `h.equivocates(s)`
   or `s.links_onto`-failure evidence (`h` ends at `s.previous_last` with `h.chain != s.previous`).
+note (2026-12-04, RTDB P29): the same-end, different-`previous` case is equivocation evidence. A writer that
+  signs base -> A@1 and A -> B@2 and then re-signs B@2 with `previous = base` (span `(0, 2]`, or `(1, 2]` with
+  another `previous`) signs two seals at `last = 2` that differ in `previous_last` or `previous`: case (1) of
+  `seals_equivocate`, so the original B@2 alone, held by the keeper, is the `Equivocated { held }` evidence.
+  `law::reseal_admission` is that case as the keeper's admission rule (HEADS-H8-reseal-keeps-previous).
 maps-to: logkeeper_law::seals_equivocate; caller `BatchSeal::equivocates` (contract/src/segment.rs)
 mutation-controls: resign-equivocates: file law/src/segment.rs, find `        !(a.previous_last == b.previous_last &&
   same_previous && same_chain)\n    } else if b.previous_last == a.last {` replace with `        !(same_previous &&
@@ -465,3 +470,28 @@ mutation-controls: the area's existing controls, unchanged; plus those of HEADS-
 deferred: The proof brief reserves all prover runs for the end. The binding check resolves all six HEADS
   functions and controls, and the configured floor includes their additions. The final run must confirm the
   count and diagnostics before the TRACE rows can be marked verified.
+
+## HEADS-H8-reseal-keeps-previous A re-signature of a batch end keeps that end's `previous_last` and `previous`
+status: todo
+files: law/src/segment.rs (`ResealAdmission`, `reseal_admission`, `seals_equivocate`); contract/src/segment.rs
+  (`BatchSeal::reseals`); keeper/src/core/{append.rs, live.rs} (`Segments::{append, beacon}`,
+  `Live::reseal_conflict`); src/writer.rs (`BatchEnd::keeps`, `WriterState::beacon_end`);
+  verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/HEADS-v1.md H1, H2
+obligation: (1) Verify, as shipped, `reseal_admission`'s `ensures` (`Admit` iff `sent_previous_last ==
+  held_previous_last && same_previous && same_chain`, `Equivocation` iff any differs). (2) Prove
+  `reseal_refusal_is_evidence`: for spans `held` and `sent` with `held.last == sent.last`,
+  `reseal_admission(held.previous_last, sent.previous_last, p, c) == Equivocation` iff
+  `seals_equivocate(held, sent, p, c, _, _)`, so a keeper's `Equivocated { held: Some(h) }` for a seal at a held
+  end has `h.equivocates(s)`. (3) Over the keeper step model, a Beacon or duplicate Append whose seal ends at a
+  held seal's `last` with another `previous_last`, `previous` or `chain` is refused `Equivocated { held:
+  Some(original) }`, returns no event and leaves the state unchanged; one that keeps all three (any `commit`) is
+  admitted. RTDB P29's case: base -> A@1, A -> B@2, B@2 re-signed with `previous = base` is refused.
+maps-to: logkeeper_law::reseal_admission; callers `BatchSeal::reseals` (contract/src/segment.rs),
+  `Live::reseal_conflict` (keeper/src/core/live.rs), `BatchEnd::keeps` (src/writer.rs)
+mutation-controls: reseal-drops-previous: file law/src/segment.rs, find `    if held_previous_last ==
+  sent_previous_last && same_previous && same_chain {` replace with `    if held_previous_last ==
+  sent_previous_last && same_chain {`, expect `{file: law/src/segment.rs, function: reseal_admission, category:
+  postcondition not satisfied}` twice (both `ensures` clauses); caller controls: keeper/src/core/tests.rs
+  `a_reseal_with_another_previous_is_equivocation` fails if `Live::reseal_conflict` is removed from
+  `Segments::beacon`, and contract/tests/log.rs `a_reseal_keeps_its_ends_previous` fails if `BatchSeal::reseals`
+  ignores `previous`.

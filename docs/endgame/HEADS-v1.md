@@ -31,7 +31,12 @@ are evidence of equivocation that anyone can check without the records.
   (`law::seal_span_valid`).
 - Re-signing a batch end (a beacon, `Writer::committed_seal`, `Writer::committed_seal_holding`,
   `Writer::checkpoint`, a predecessor's committed seal) keeps that batch's `previous_last` and `previous`: the
-  writer's batch ends record `(last, previous_last, previous, chain)`.
+  writer's batch ends record `(last, previous_last, previous, chain)`, and a beacon re-signs the stored end.
+  **A keeper enforces it (RTDB P29):** a seal sent at the `last` of a seal the keeper holds is admitted only if it
+  keeps the held seal's `previous_last`, `previous` and `chain` (`law::reseal_admission`, `BatchSeal::reseals`);
+  otherwise it is refused with the definite `SegRefusal::Equivocated { held }`, `held` the original seal at that
+  end, which equivocates with it (H7, same `last`). Example: base -> A@1, A -> B@2, then B@2 re-signed with
+  `previous = base` (span `(0, 2]`, or `(1, 2]` with another `previous`) is refused with the original B@2.
 - Hard cutover, nothing deployed: the `SignKind::Batch` context becomes `logkeeper/batch/v2\0`, the segment wire
   and WAL byte `VERSION` becomes `0xEE`, `LOG_FORMAT` becomes 15 and `HEAD_TAG` `logkeeper/head/v15\0` (head
   values and geneses carry seals inside predecessor links and checkpoints). Every older value is refused.
@@ -57,9 +62,10 @@ A keeper holds its chain at the positions `[base - 1, accepted]`.
   chain there. A duplicate batch it already holds in full is answered `Accepted` and its seal is not noted. A
   batch with new records that starts below `base` cannot occur, because trim stops at a batch end at or below
   `accepted`. If one does occur, the keeper answers `Gap { accepted }`, which is retryable and never definite.
-- **Beacon:** checked against the chain at `previous_last` when held. If the keeper also holds `last`, the
-  beacon's `chain` must equal its chain there. If it holds a seal ending at `last`, the two must not equivocate
-  (`law::seals_equivocate`). A beacon whose `previous_last` lies above `accepted` (a lagging keeper) cannot be
+- **Beacon:** if the keeper holds a seal ending at `last`, the beacon must re-sign it (same `previous_last`,
+  `previous` and `chain`, `law::reseal_admission`; H1), else `Equivocated { held }` with that seal. It is then
+  checked against the chain at `previous_last` when held. If the keeper also holds `last`, the beacon's `chain`
+  must equal its chain there. A duplicate Append's seal is checked against a held seal at its `last` likewise. A beacon whose `previous_last` lies above `accepted` (a lagging keeper) cannot be
   checked: the keeper notes the commit index as before and answers its `State`, the not-yet answer, never a
   refusal.
 - **Repair:** each seal that covers the new records (chain matches, `law::seal_covers`) is checked against the
@@ -210,10 +216,11 @@ What the code keeps, checked against it:
 | H2 contiguity | `previous_held(base, accepted, at, len)`: `held_prefix(accepted, at, len) is Some && base <= at ==> previous_held` |
 | H4 link | `seal_link(prev_last, last, previous_last, linked)` |
 | H7 equivocation | `seals_equivocate(a, b, same_previous, same_chain, b_follows_a, a_follows_b)` over `SealSpan` |
+| H1 reseal | `reseal_admission(held_previous_last, sent_previous_last, same_previous, same_chain) -> ResealAdmission { Admit, Equivocation }`: `seals_equivocate`'s same-end case |
 | H8, H9 holding | `seal_holds(previous_last, last, at)` |
 
 Proof tasks: `HEADS-H2-previous-admission`, `HEADS-H4-seal-link`, `HEADS-H7-equivocation`, `HEADS-lean-batch-payload`,
-and `HEADS-reverify-seal-areas` (`docs/endgame/PROOF-TASKS.md`).
+`HEADS-reverify-seal-areas` and `HEADS-H8-reseal-keeps-previous` (`docs/endgame/PROOF-TASKS.md`).
 
 ## RTDB delta
 

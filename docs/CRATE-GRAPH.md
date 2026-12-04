@@ -1053,7 +1053,8 @@ builds or decodes, any `Reads` or `Writer` it implements, and any exhaustive mat
 | `Writer` | `committed_seal(through)` exact batch end only | adds **required** `committed_seal_holding(at: Lsn) -> ReadResult<BatchSeal>`: the batch holding `at`, current segment or self-sealed predecessor |
 | `latest_seal` answers | | `None` when empty or nothing is committed; `Unreachable` (retry) when the quorum carries no verifying seal at or below its commit |
 | `SegRefusal` | 17 codes | adds `Equivocated { held: Option<BatchSeal> }` (wire code 18): definite, nothing stored; `held` itself equivocates with the sent seal. The client maps it to `Refusal::Corrupted` (no new `Refusal` variant) |
-| `logkeeper_law` | | adds `PreviousAdmission`, `previous_admission`, `previous_held`, `SealSpan`, `seal_span_valid`, `seal_holds`, `seal_link`, `seals_equivocate` |
+| `logkeeper_law` | | adds `PreviousAdmission`, `previous_admission`, `previous_held`, `SealSpan`, `seal_span_valid`, `seal_holds`, `seal_link`, `seals_equivocate`; and (RTDB P29) `ResealAdmission { Admit, Equivocation }`, `reseal_admission(held_previous_last, sent_previous_last, same_previous, same_chain)` |
+| `BatchSeal::reseals` (RTDB P29) | | adds `reseals(&held) -> bool`: same `last` and the same `previous_last`, `previous`, `chain`. A keeper refuses a Beacon or duplicate Append seal at a held seal's `last` that does not re-sign it, `Equivocated { held: Some(original) }` |
 | `logkeeper_testkit` | | `MemoryLog` implements the new reads and `committed_seal_holding`; `FaultLog` faults `latest_seal` as `LogCall::Query`, `seals_after` and `seal_holding` as `LogCall::Read`, `committed_seal_holding` as `LogCall::CommittedSeal` (no new `LogCall` variant) |
 
 Anchoring (SEALREC-v1, normative). After a drop, an auditor can anchor only at `E(S)`, through the fence
