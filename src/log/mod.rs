@@ -22,7 +22,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use logkeeper_contract::{
-    CellId, D_SEG, DbRef, HeadRecord, IdentityVerifier, KeeperId, KeyDigest, Lsn,
+    BatchSeal, CellId, D_SEG, DbRef, HeadRecord, IdentityVerifier, KeeperId, KeyDigest, Lsn,
     MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, WITNESS_REUSE, ReadResult, Refusal, RootFetch, SegmentId,
     SegmentKeyError, SegmentKeys, UnknownCause, WriteError,
 };
@@ -301,7 +301,14 @@ pub struct Log {
     inner: Arc<Inner>,
 }
 
-fn refusal_error(refusal: SegRefusal) -> Refusal {
+/// The caller's refusal for a keeper's `refusal`. `sent` is the seal the
+/// refused request carried (Append, Beacon, Repair), if any: an
+/// `Equivocated` refusal reaches the caller with the keeper's evidence and
+/// that seal (HEADS-v1, "Equivocation reaches the writer"). A request that
+/// carried no seal cannot be refused `Equivocated`; if a keeper does, the
+/// answer is `Corrupted`. The caller filters `held` first (it must verify
+/// under the segment key and equivocate with `sent`).
+fn refusal_error(refusal: SegRefusal, sent: Option<&BatchSeal>) -> Refusal {
     match refusal {
         SegRefusal::Fenced => Refusal::Fenced,
         SegRefusal::NotWriter => Refusal::NotWriter,
@@ -314,8 +321,15 @@ fn refusal_error(refusal: SegRefusal) -> Refusal {
         SegRefusal::NotFound => Refusal::NotFound,
         SegRefusal::FormatUnsupported => Refusal::FormatUnsupported,
         SegRefusal::Trimmed { base } => Refusal::Trimmed { base },
+        SegRefusal::Forged => Refusal::Corrupted,
         // HEADS-v1 H2: a definite refusal; two holders of the writer key.
-        SegRefusal::Forged | SegRefusal::Equivocated { .. } => Refusal::Corrupted,
+        SegRefusal::Equivocated { held } => match sent {
+            Some(sent) => Refusal::Equivocated {
+                held: held.map(Box::new),
+                sent: Box::new(*sent),
+            },
+            None => Refusal::Corrupted,
+        },
         SegRefusal::Expired => Refusal::Expired,
         SegRefusal::NotMember
         | SegRefusal::Malformed

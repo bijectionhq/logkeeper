@@ -88,7 +88,7 @@ impl Log {
                         return Err(Refusal::NotInScope);
                     }
                     Ok(SegReply::Refused(refusal)) => {
-                        last_error = refusal_error(refusal);
+                        last_error = refusal_error(refusal, None);
                         exclude.insert(member.keeper);
                     }
                     _ => {
@@ -417,6 +417,11 @@ async fn beacons(writer: Arc<WriterCore>, config: LogConfig) {
                     Ok(Ok(SegReply::Refused(SegRefusal::Expired | SegRefusal::NotFound))) => {
                         Refusal::Expired
                     }
+                    // HEADS-v1, "Equivocation reaches the writer": another
+                    // holder of the writer key signed a disagreeing seal.
+                    // The capability is compromised: its next append
+                    // refuses `Fenced` before sending, and it reseals.
+                    Ok(Ok(SegReply::Refused(SegRefusal::Equivocated { .. }))) => Refusal::Fenced,
                     _ => return,
                 };
                 if let Some(writer) = watch.upgrade() {

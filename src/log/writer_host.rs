@@ -9,14 +9,14 @@ use logkeeper_contract::{
     WriteResult, Writer, chain_step, roll_due, seal_record_payload,
 };
 use logkeeper_law as law;
-use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
+use logkeeper_proto::{SegRefusal, SegReply, SegRequest, seal_verifies};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::port::PortError;
 use crate::writer::{BatchEnd, MAX_BATCH_ENDS, WriterCore, WriterHandle, WriterHost};
 
-use super::{Log, after_send};
+use super::{Log, after_send, refusal_error};
 
 impl Log {
     /// Seals every record payload under `K_S` (random nonce, AES-256-GCM) and
@@ -32,6 +32,18 @@ impl Log {
     /// that may hold the batch included: reseal, and the recovered end `E`
     /// tells whether the batch landed. Either way the writer is marked for
     /// reseal. `Writer::append` of the handle over `writer`.
+    ///
+    /// HEADS-v1, "Equivocation reaches the writer": a member that answers
+    /// `Equivocated` stored nothing of this request. Without a quorum, if no
+    /// member can hold the batch the failure is the definite
+    /// `Refusal::Equivocated { held, sent }`, else
+    /// `Unknown(UnknownCause::Equivocated { held, sent })`
+    /// (`law::append_equivocation`): `sent` is this batch's seal, `held` a
+    /// member's evidence that verifies under the segment key and equivocates
+    /// with it. Any `Equivocated` answer, even after a quorum acknowledged
+    /// the batch, marks the writer `Fenced`: its capability is compromised,
+    /// so every later append refuses `Fenced` before sending, as a withdrawn
+    /// handle's would.
     async fn writer_append(
         &self,
         writer: &Arc<WriterCore>,
@@ -54,7 +66,7 @@ impl Log {
         }
         // When the batch leaves: its acks' keeper times were read after it.
         let sent_at = Instant::now();
-        let (last, batch_chain, receivers) = {
+        let (last, batch_chain, sent, receivers) = {
             let mut state = writer.state.lock();
             if roll_due(
                 writer.created_at.elapsed(),
@@ -137,7 +149,7 @@ impl Log {
                 records: sealed_records,
                 seal,
             };
-            (last, batch_chain, writer.send(&request))
+            (last, batch_chain, seal, writer.send(&request))
         };
         let mut pending: FuturesUnordered<_> = receivers
             .into_iter()
@@ -152,9 +164,18 @@ impl Log {
         // batch unseen. Only when every member definitely refused is
         // `Expired` a promise that nothing of the batch was appended.
         let mut maybe_held = false;
+        // Some member answered `Equivocated` (it stored nothing): `Some`,
+        // with the first evidence that verifies and equivocates, if any.
+        let mut equivocation: Option<Option<BatchSeal>> = None;
         while let Some((keeper, reply)) = pending.next().await {
             if !matches!(reply, Ok(Ok(SegReply::Refused(_)))) {
                 maybe_held = true;
+            }
+            if let Ok(Ok(SegReply::Refused(SegRefusal::Equivocated { held }))) = &reply {
+                let evidence = held.filter(|held| {
+                    seal_verifies(&segment.genesis, segment.id, held) && held.equivocates(&sent)
+                });
+                equivocation = Some(equivocation.flatten().or(evidence));
             }
             match law::break_on(member_answer(&reply, last)) {
                 None => {
@@ -207,6 +228,25 @@ impl Log {
             })
         } else {
             // The batch was sent and no quorum acknowledged it (API-v1 §5.2).
+            // An `Equivocated` member is reported first: the writer is
+            // compromised (marked `Fenced` above), whatever else answered.
+            match law::append_equivocation(true, maybe_held, equivocation.is_some()) {
+                law::EquivocationReport::Definite => {
+                    writer.mark(Refusal::Fenced);
+                    let held = equivocation.flatten();
+                    return Err(
+                        refusal_error(SegRefusal::Equivocated { held }, Some(&sent)).into(),
+                    );
+                }
+                law::EquivocationReport::Unknown => {
+                    writer.mark(Refusal::Fenced);
+                    return Err(WriteError::unknown(UnknownCause::Equivocated {
+                        held: equivocation.flatten().map(Box::new),
+                        sent: Box::new(sent),
+                    }));
+                }
+                law::EquivocationReport::NotSeen => {}
+            }
             match law::append_outcome(true, maybe_held, fenced, expired) {
                 law::AppendOutcome::Definite(law::Break::Fenced) => {
                     writer.mark(Refusal::Fenced);
@@ -231,6 +271,19 @@ impl Log {
                 }
             }
         }
+    }
+
+    /// The writer key of `segment`'s writer in this process, while its handle
+    /// lives: a stolen key, for the integration tests that forge a second
+    /// holder's seals (HEADS-v1, "Equivocation reaches the writer"). Only
+    /// under the off-by-default `testing` feature, which
+    /// `logkeeper-testkit` turns on in test builds; no production build has
+    /// it.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn writer_signer(&self, segment: SegmentId) -> Option<Arc<logkeeper_contract::Signer>> {
+        let core = self.inner.writers.lock().get(&segment)?.upgrade()?;
+        core.signer()
     }
 
     /// Whether the writer should self-seal its segment: a member fenced it,
@@ -318,8 +371,11 @@ fn member_answer(
         Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => law::MemberAnswer::Fenced,
         Ok(Ok(SegReply::Refused(SegRefusal::NotFound))) => law::MemberAnswer::NotFound,
         Ok(Ok(SegReply::Refused(SegRefusal::Expired))) => law::MemberAnswer::Expired,
-        // HEADS-v1: `Equivocated` (another holder of the writer key) is
-        // `Other`: the writer is broken and the append's outcome unknown.
+        // HEADS-v1, "Equivocation reaches the writer": another holder of the
+        // writer key signed a disagreeing seal. The writer breaks as if
+        // fenced (its capability is compromised: later appends refuse
+        // `Fenced`); `Log::writer_append` reports the equivocation itself.
+        Ok(Ok(SegReply::Refused(SegRefusal::Equivocated { .. }))) => law::MemberAnswer::Fenced,
         _ => law::MemberAnswer::Other,
     }
 }
