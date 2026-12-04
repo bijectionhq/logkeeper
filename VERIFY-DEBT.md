@@ -4,7 +4,8 @@ The owner deferred building, testing and proving to one final pass (2026-12-04).
 may land with only the static gates run:
 
 - `python3 verification/verus/run.py --static` (bindings resolve; runs neither Verus nor Lean);
-- `tools/crate-graph/run.sh --enforce endgame` (runs `cargo metadata` only, compiles nothing).
+- `python3 -I tools/crate-graph/crate-graph endgame --enforce` (runs `cargo metadata` only, compiles nothing;
+  before the switch to the vendored tool, `tools/crate-graph/run.sh --enforce endgame`).
 
 From wave 5's third commit on, the owner's rule is firm: no build at all, not even `cargo check`, until the
 final pass. Each commit's message ends with a `Verify:` trailer naming what the final pass must run for it;
@@ -39,3 +40,4 @@ passed.
 | crate-graph: remove Logkeeper's own copy of the tool (the commit after the policy commit) | `tools/crate-graph/` deleted, to be replaced by the vendored `bijectionhq/crate-graph` | none (an intermediate commit: no tool at `tools/crate-graph` until the next one). Built: no | at the final pass, `python3 -I tools/crate-graph/crate-graph check` on the tip |
 | crate-graph: vendor `bijectionhq/crate-graph` v0.2.0 (the subtree's squash and merge commits, after the removal) | `tools/crate-graph/` is the upstream tool at v0.2.0, unchanged | the vendored tests (`python3 -I -m unittest discover -s tools/crate-graph/tests -t tools/crate-graph`, 30 tests). Built: no | nothing beyond the final pass's `python3 -I tools/crate-graph/crate-graph check` |
 | crate-graph: `tools/crate-graph/VENDORED.md` (the commit after the vendoring merge) | the source, tag and commit, and how to re-vendor | `crate-graph endgame --enforce` (15 of 15 pass, 10 of 10 crates, 100%) and `crate-graph check` (0 enforced violations). Built: no | nothing beyond the final pass's `python3 -I tools/crate-graph/crate-graph check` |
+| crate-graph: every caller runs the vendored tool (the commit after `VENDORED.md`) | `.githooks/pre-push`, `docs/CRATE-GRAPH.md` (the tool note, §10 and §10.7 "How a wave gates", §10.8), `verification/verus/README.md`, `docs/endgame/API-v1.md`'s `Verify:` lines, this file's header | `sh .githooks/pre-push` (bindings and `crate-graph endgame --enforce`, exit 0). Built: no | nothing beyond the final pass's `python3 -I tools/crate-graph/crate-graph check` |

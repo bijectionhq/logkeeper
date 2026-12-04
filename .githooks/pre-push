@@ -15,7 +15,7 @@ python3 -I verification/verus/check_bindings.py
 
 echo "pre-push: crate-graph enforce endgame" >&2
 log=$(mktemp "${TMPDIR:-/tmp}/logkeeper-crate-graph.XXXXXX")
-if ! tools/crate-graph/run.sh --enforce endgame >"$log" 2>&1; then
+if ! python3 -I tools/crate-graph/crate-graph endgame --enforce >"$log" 2>&1; then
   tail -n 40 "$log" >&2
   echo "pre-push: crate-graph enforce failed; full output in $log" >&2
   exit 1

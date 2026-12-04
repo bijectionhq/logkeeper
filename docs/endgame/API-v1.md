@@ -984,7 +984,7 @@ This specification commit itself runs nothing.
   - `position_space_exhaustion_is_refused_not_overflowed`;
   - `a_fence_result_for_a_cold_head_is_inconsistent`.
 - Verus: the laws and controls of §6 for `transition`.
-- `Verify: cargo test -p logkeeper-law; python3 verification/verus/run.py log_rules (with controls); python3 verification/verus/check_bindings.py; tools/crate-graph/run.sh --enforce endgame`
+- `Verify: cargo test -p logkeeper-law; python3 verification/verus/run.py log_rules (with controls); python3 verification/verus/check_bindings.py; python3 -I tools/crate-graph/crate-graph endgame --enforce`
 
 **c2. `contract+client+testkit: TERM-v1 head shape; seal through law::transition`**
 - `contract`: `EndCause`, `Ending`, `Next::{Park, Reroot, End(Ending)}`, `Next::Hot { checkpoint }`,
@@ -1058,7 +1058,7 @@ This specification commit itself runs nothing.
     `a_reseal_of_a_terminal_head_is_ended_and_returns_no_writer`;
   - the contract's `compile_fail` doctest (§2.2);
   - conformance: `fresh_genesis_and_reseal_through_the_api`, rewritten over `Writer::reseal`.
-- `Verify: cargo check --workspace --all-targets --all-features; cargo test --workspace --all-features; cargo test --doc -p logkeeper-contract; tools/crate-graph/run.sh --enforce endgame`
+- `Verify: cargo check --workspace --all-targets --all-features; cargo test --workspace --all-features; cargo test --doc -p logkeeper-contract; python3 -I tools/crate-graph/crate-graph endgame --enforce`
 
 **c8. `docs: TERM-v1 and API-v1 are built`**
 - Updates CONTRACT.md §1, §5 and §8; SPEC.md §4, §8 and §9 (planned → current); and IMPLEMENTATION.md.

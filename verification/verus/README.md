@@ -38,7 +38,7 @@ python3 -I verification/verus/test_check_bindings.py  # its self-tests
 
 `run.py` runs it before any Verus case. The versioned pre-push hook
 `.githooks/pre-push` runs it with its self-tests and
-`tools/crate-graph/run.sh --enforce endgame` (about 10 seconds in all).
+`python3 -I tools/crate-graph/crate-graph endgame --enforce` (about 10 seconds in all).
 Enable the hook once per clone:
 
 ```sh

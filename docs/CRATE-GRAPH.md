@@ -8,12 +8,21 @@ the module graph resolves the paths each module names, at every depth, through r
 code tools judge modules and items by name. Nothing was compiled. Every claim below comes from the tool
 outputs or from reading the cited source.
 
-Reproduce: `tools/crate-graph/run.sh -r 6967d1ff1c5` writes every output below into `target/crate-graph/`.
+Reproduce: `tools/crate-graph/run.sh -r 6967d1ff1c5` wrote every output below into `target/crate-graph/`.
 File names in brackets, such as [13], refer to those outputs.
+
+**Tool (2026-12-04, after wave 5):** Logkeeper's own copy of the tool, `run.sh` and its scripts, is replaced
+by the canonical one, `bijectionhq/crate-graph` v0.2.0, vendored at `tools/crate-graph/` (a squashed
+subtree; see its `VENDORED.md`). Logkeeper's policy is `crate-graph.json` at the root, which reads the
+boundary policy, the module rules and the endgame from `crate-graph/rules/{crates,modules,endgame}.json` of
+the analysed revision. The commands are `python3 -I tools/crate-graph/crate-graph run` (every analysis, into
+`target/crate-graph/<sha12>/`), `check` (exit 1 on any enforced violation) and `endgame --enforce` (the
+gate). The sections below keep the old `run.sh` commands and output numbers where they record a past
+measurement; the new tool names its outputs by analysis (`modgraph-api.txt`, `endgame.txt`, ...).
 
 **Status (2026-12-04):** fixes 1, 3 and 4 of §7 are done, in `f5ad3d8e`, `0ef7d29d` and `d7c84aeb`. §9 records
 the metrics after them. Sections 0–8 describe the tree at `6967d1ff1c5` and are not rewritten. §10 sets the
-endgame: 9 production crates and a dev-only test kit, rules R1–R8 checked by `run.sh --enforce endgame`, and
+endgame: 9 production crates and a dev-only test kit, rules R1–R8 checked by `crate-graph endgame --enforce`, and
 the 5 waves that get there. All 5 have landed (§10.6): every rule passes, and §10.9 is RTDB's complete path map.
 
 ---
@@ -75,7 +84,7 @@ fixtures out of the interface crate.
 | ...transitively redundant | 1 (`logkeeper → logkeeper-contract`, which is also reached through `keyhome` and `logkeeper-history`) |
 | Max depth / longest chain | 2: `logkeeper → keyhome → logkeeper-contract` |
 | Dev-dependency cycles | 0 |
-| Layering rules (`rules/crates.json`) | 4 rules, 0 violations. The contract is a leaf; history and keyhome depend on the contract only; nothing below depends on `logkeeper` |
+| Layering rules (`crate-graph/rules/crates.json`) | 4 rules, 0 violations. The contract is a leaf; history and keyhome depend on the contract only; nothing below depends on `logkeeper` |
 | Thin edges (≤ 3 refs) | `keyhome → contract` (3: `next`, `segment_keys`); `logkeeper → keyhome` (2 `use` lines in `node.rs`) |
 
 The `whatif.py` simulation, which deletes unused and test-only edges, removes nothing [06]. There is no crate
@@ -90,7 +99,7 @@ hygiene to do.
 | Module cycles | 5 SCCs that ignore ancestor edges (§2.2); 4 that include them |
 | Largest production modules | `stream::log` 2,740 · `contract::next::log` 2,579 · `conformance::log` 1,698 · `stream::transport` 1,391 · `stream::log::keeper` 1,260 · `contract::next::log::reference` 1,094 · `history::proof` 876 |
 | Widest (fan-out) | `stream::log::node` 17 · `stream::transport` 15 · `stream::log` 11 · `stream::log::net` 8 |
-| Module rules (`rules/modules.json`) | 9 rules, 5 of them violated, 14 edges (§2.5) |
+| Module rules (`crate-graph/rules/modules.json`) | 9 rules, 5 of them violated, 14 edges (§2.5) |
 
 ---
 
@@ -428,9 +437,10 @@ public path: every moved item is re-exported where it was.
 
 ## 10. Target (endgame)
 
-This is where the crate graph is going, written as a measured target. `tools/crate-graph/rules/endgame.json`
-holds the target crates, the waves, the module → crate map and the rules below. `metrics/endgame.py` scores
-them, and `run.sh` prints the scorecard at the end of every run ([18]). See §10.7 for how a wave gates on it.
+This is where the crate graph is going, written as a measured target. `crate-graph/rules/endgame.json`
+holds the target crates, the waves, the module → crate map and the rules below. The vendored tool scores
+them (`python3 -I tools/crate-graph/crate-graph endgame`, or `endgame.txt` of a full `run`). See §10.7 for
+how a wave gates on it.
 
 ### 10.1 Principle
 
@@ -566,7 +576,7 @@ flowchart TB
 A closure follows normal and build dependencies between workspace members, optional ones included. Each
 rule ends **pass**, **fail** or **pending**, with its evidence. A rule is pending while a crate it needs is
 not a workspace member, or while the wave that turns it on is not done. A pending rule is still measured,
-but it never gates. The IDs are those of `rules/endgame.json`.
+but it never gates. The IDs are those of `crate-graph/rules/endgame.json`.
 
 | # | Rule | Checked as | Turns on |
 |---|---|---|---|
@@ -582,7 +592,7 @@ but it never gates. The IDs are those of `rules/endgame.json`.
 **R8a's limit is the design's own longest chain.** The target diagram's longest chains are
 server → keeper → proto → contract → law and logkeeper → net → proto → contract → law: 4 edges, 5 crates.
 R8a's limit is exactly that, 4, so any layer the design does not have fails it. It counts normal and build
-edges between the `production` crates of `rules/endgame.json` only (`"over": "production"`): the dev-only
+edges between the `production` crates of `crate-graph/rules/endgame.json` only (`"over": "production"`): the dev-only
 test kit depends on every crate, so counting it would add one edge to every chain without adding a layer (in
 the diagram its edges are dotted). Before wave 3 R8a counted every member, test kit included, and measured
 testkit → logkeeper → keyhome → contract → law; after wave 3 the production chain is
@@ -602,14 +612,14 @@ logkeeper → net → proto → contract → law, and the scorecard prints it.
 | `src/main.rs`, `src/stream/metrics`, `src/stream/transport`'s serving loop, `tests/deploy_config.rs` | `logkeeper-server` (`deploy/` itself stays at the root) |
 | `src/stream/log/hints`'s record format | `logkeeper-proto` (`hint`) |
 
-`rules/endgame.json` holds this map as module paths (`map`, longest prefix wins) and items (`items`). A
+`crate-graph/rules/endgame.json` holds this map as module paths (`map`, longest prefix wins) and items (`items`). A
 module no entry names stays in its own crate when that crate is a target crate: `keyhome`, `history`, and in
 `logkeeper` the `port` client seam. One entry is not in the list above: `src/stream/log/identity.rs`, a 5-line
 shim of the contract's identity, maps to the contract, which means: delete it. The scorecard lists every
 production module with its lines, where it is and where it goes; progress is the share of those lines already
 in their target crate.
 
-Wave 3 split three modules at the seams the map could not see, and `rules/endgame.json` maps what is left:
+Wave 3 split three modules at the seams the map could not see, and `crate-graph/rules/endgame.json` maps what is left:
 
 - `src/stream/transport.rs` kept the keeper's `Config` and serving loop (`Config::serve`: segment store,
   identity reload task, hints, metrics, accept loop) and `render_metrics`. They need the keeper's
@@ -690,22 +700,26 @@ Wave 5 narrowed the surfaces; nothing moved between crates:
 ### 10.7 How a wave gates
 
 1. Land the wave's crates and moves. A new crate turns on the rules that require it.
-2. Set the wave's `status` to `"done"` in `tools/crate-graph/rules/endgame.json`. That turns on the rules
+2. Set the wave's `status` to `"done"` in `crate-graph/rules/endgame.json`. That turns on the rules
    gated on the wave.
-3. Run `tools/crate-graph/run.sh --enforce endgame`. It exits 1 when an enforced rule that is not pending
-   fails, and names the rules on its last line. Push only on exit 0.
-   `run.sh --enforce endgame --wave <n>` scores as if waves 1..n were done, which shows what is left before
-   marking a wave done.
+3. Commit, then run `python3 -I tools/crate-graph/crate-graph endgame --enforce`. It reads the committed
+   `HEAD` (uncommitted changes are never measured) and exits 1 when an enforced rule that is not pending
+   fails, and names the rules on its last line. Push only on exit 0 (the pre-push hook runs it).
+   `crate-graph endgame --enforce --wave <n>` scores as if waves 1..n were done, which shows what is left
+   before marking a wave done. `crate-graph check` also gates the boundary policy and the module rules.
 4. Fill in the wave's row in §10.6, the RTDB rows in §10.9, and the scorecard in §10.8.
 
 ### 10.8 Status
 
 Measured with `tools/crate-graph/run.sh --enforce endgame` after wave 5 at `1863d6e8` (exit 0): 10 of 10 target
-crates exist and all 15 rules pass (R8c is report-only); none is pending. 100% of the mapped lines (20,812 of
+crates exist and all 15 rules pass (R8c is report-only); none is pending. The vendored tool
+(`crate-graph endgame --enforce`, v0.2.0) gives the same scorecard on the commit that switched to it; its
+newer module graph sees the contract's integration tests name `check_drop` and `HEAD_TAG`, so R8c counts 66
+declared API items there instead of 68. 100% of the mapped lines (20,812 of
 20,812; test modules left out) sit in their target crate. Module cycles (R8b): 2 before wave 5 (keyhome's
 `home -> keyring -> lineage`, and the contract's `next -> next::log -> next::log::identity -> segment_keys`),
 0 after. Unnamed `pub` items (R8c, production crates): 101 before wave 5, 0 after, with 68 more declared API in
-`rules/endgame.json` (below).
+`crate-graph/rules/endgame.json` (below).
 
 | Target crate | Exists | Lines in place | Lines to move in |
 |---|---|---:|---:|
@@ -743,7 +757,7 @@ crates; the contract's own size grew by its new module headers and docs.
 - `logkeeper_testkit::fuzzing` (4): `call`, `mutate`, `run`, `seeds`
 
 **R8c's declared API.** R8c counts the `pub` items that nothing in the workspace names. After wave 5 it is 0, and
-`rules/endgame.json` (`R8c.api`) declares 68 more with a reason per group, of two kinds: items only RTDB names
+`crate-graph/rules/endgame.json` (`R8c.api`) declares 68 more with a reason per group, of two kinds: items only RTDB names
 (keyhome's keyring, lineage, leaf and counter API; the contract's `check_drop`, `drop_admitted`, `kek_path`,
 `segment_key_path`, `MEMBERS`, `SegmentHeader`, `chain_link`, `ciphertext_leaf`; net's `CaIdentityVerifier`),
 and deliberate API (the contract's formats an independent implementation or verifier needs; the history
@@ -773,14 +787,14 @@ keyhome::lineage`). The module rules `production-not-fuzzing` and `contract-not-
 `logkeeper::stream::log::fuzzing` and `logkeeper_contract::conformance`, which wave 1 removed, so they were
 vacuous; they are deleted, because R5 is strictly stronger: a production module cannot name
 `logkeeper_testkit::{fuzzing, conformance}` without a normal dependency on the test kit, which R5 refuses.
-`rules/crates.json` now has `law-is-a-leaf` and `contract-on-law-only` in place of `contract-is-a-leaf`.
+`crate-graph/rules/crates.json` now has `law-is-a-leaf` and `contract-on-law-only` in place of `contract-is-a-leaf`.
 
 After wave 3 (KB, own + closure): `logkeeper-proto` 51 / 235, `logkeeper-net` 65 / 301, `logkeeper` 302 / 717
 (its own code drops from 403 KB; its closure gains proto and net). `cargo tree -e normal`: proto's closure is
 `logkeeper-contract`, `logkeeper-law` and byte crates (`bytes`, `crc32fast`, `ring`, `sha2`, `zeroize`), no
 tokio; net's holds no `logkeeper`. R8a now counts production crates only (§10.4) and names the chain it
-measures. `rules/crates.json` adds `proto-on-contract-only` and `net-on-proto-and-contract`, and lists both
-as libraries, so `nothing-below-depends-on-logkeeper` covers them. In `rules/modules.json`,
+measures. `crate-graph/rules/crates.json` adds `proto-on-contract-only` and `net-on-proto-and-contract`, and lists both
+as libraries, so `nothing-below-depends-on-logkeeper` covers them. In `crate-graph/rules/modules.json`,
 `log-core-not-transport` also forbids `logkeeper_net` and `logkeeper_proto::kwire` from the Log core,
 `kwire-not-transport` now holds the frame layers (`logkeeper_proto::kwire`, `logkeeper_net::kwire`) under
 `logkeeper_net::{transport, certificate}`, and `keeper-not-codec` names `logkeeper_proto::wire`. The module
@@ -793,9 +807,9 @@ closure is `logkeeper-contract`, `logkeeper-law`, `logkeeper-proto`, `parking_lo
 the contract's byte crates, no tokio; the server's adds net, tokio, rustls and the AWS S3 SDK (hint
 publishing); neither holds `keyhome` or `logkeeper`. R8a's longest production chain is now
 logkeeper-server -> logkeeper-net -> logkeeper-proto -> logkeeper-contract -> logkeeper-law (4 edges, the
-design's own). `rules/crates.json` lists the keeper as a library (so `nothing-below-depends-on-logkeeper`
+design's own). `crate-graph/rules/crates.json` lists the keeper as a library (so `nothing-below-depends-on-logkeeper`
 covers it) and adds `keeper-on-law-contract-proto` and `server-on-keeper-and-net`, each allowing the test kit
-as a dev-dependency. In `rules/modules.json`, `keeper-not-codec` now names `logkeeper_keeper::core`. The
+as a dev-dependency. In `crate-graph/rules/modules.json`, `keeper-not-codec` now names `logkeeper_keeper::core`. The
 client's root dropped `libc` and `crc32fast` with the store.
 
 The rules part of the scorecard [18], after wave 5:
