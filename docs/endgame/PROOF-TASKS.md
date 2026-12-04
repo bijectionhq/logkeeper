@@ -505,7 +505,7 @@ question: Duplicate Append calls `reseal_conflict` only if `previous` is admitte
   existing precedence?
 
 ## HEADS-equivocation-reaches-writer An append reports equivocation, and definitely only when no member can hold the batch
-status: claimed: codex-logkeeper 2026-12-04T17:35:37+0100
+status: written c0b5839ee53a53ea279c5707bd7a8ad1f5c82a74
 files: law/src/segment.rs (`EquivocationReport`, `append_equivocation`, its `ensures`; `append_outcome` unchanged);
   verification/verus/log_rules/{laws.rs, area.json}; src/log/writer_host.rs (`Log::writer_append`);
   docs/endgame/HEADS-v1.md "Equivocation reaches the writer", API-v1.md §5.2
