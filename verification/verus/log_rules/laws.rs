@@ -4,8 +4,8 @@
 //! and `contract/src/rules.rs`.
 
 use super::contract_rules::{
-    certificate_admits, committed_verdict, drop_covers, masking_bound, masking_of, roll_due,
-    CommittedVerdict,
+    certificate_admits, committed_verdict, drop_covers, drop_end, fence_end, masking_bound,
+    masking_of, roll_due, CommittedVerdict,
 };
 use super::rules::*;
 use vstd::prelude::*;
@@ -205,6 +205,31 @@ fn k6_trim_reclaims_only_covered_positions(base: u64, accepted: u64, through: u6
     }
 }
 
+/// K6(a), end to end: a trim the writer sends under a covering checkpoint
+/// of another database, or an unverified one, reaches no keeper; one it
+/// sends reclaims only positions at or below the checkpoint's `through`.
+fn k6_trim_is_gated_on_a_covering_checkpoint(
+    db_matches: bool,
+    verified: bool,
+    coverage_through: u64,
+    base: u64,
+    accepted: u64,
+) {
+    match trim_through(db_matches, verified, coverage_through) {
+        Some(through) => {
+            assert(db_matches && verified);
+            assert(through < u64::MAX);
+            match trim_base(base, accepted, through) {
+                TrimOutcome::Advance(to) => assert(to - 1 <= coverage_through),
+                TrimOutcome::Unchanged => {},
+                // A gated trim never reaches the overflow refusal.
+                TrimOutcome::Overflow => assert(false),
+            }
+        },
+        None => assert(!db_matches || !verified || coverage_through == u64::MAX),
+    }
+}
+
 /// K6(a): the retained base never decreases, over any sequence of trims.
 fn k6_retained_base_never_decreases(base: u64, accepted: u64, first: u64, second: u64) {
     let once = match trim_base(base, accepted, first) {
@@ -296,6 +321,45 @@ fn w2_self_seal_on_fenced_not_found_or_expired(answer: MemberAnswer, degraded: b
     assert(!may);
 }
 
+// ---- W3: the segment key at genesis -------------------------------------
+
+/// W3: a segment reaches the head CAS only from a `Ready` genesis, and a
+/// `Ready` genesis had its `K_S` created: `K_S` exists before the CAS.
+fn w3_key_created_before_cas(
+    key_created: bool,
+    created: usize,
+    members: usize,
+    last_attempt: bool,
+    quorum: usize,
+) {
+    let step = genesis_step(key_created, created, members, last_attempt, quorum);
+    let ready = match step {
+        GenesisStep::Ready => true,
+        _ => false,
+    };
+    assert(ready ==> key_created);
+    assert(!key_created ==> !ready);
+}
+
+/// W3: after a lost or ambiguous CAS the prepared `K_S` is kept (recorded
+/// as an orphan) and nothing is deleted; an ambiguous CAS does not fence.
+/// Orphaned keys are deleted only after a won CAS, and never one in the
+/// installed segment's head chain or above its base.
+fn w3_key_never_deleted_after_a_failed_or_ambiguous_cas(
+    outcome: CasOutcome,
+    in_head_chain: bool,
+    orphan_base: u64,
+    installed_base: u64,
+) {
+    let after = after_cas(outcome);
+    assert(outcome != CasOutcome::Won ==> after.record_orphan && !after.delete_orphans
+        && !after.install);
+    assert(outcome == CasOutcome::Ambiguous ==> !after.fence_unused);
+    assert(after.delete_orphans ==> outcome == CasOutcome::Won);
+    let deletable = orphan_deletable(in_head_chain, orphan_base, installed_base);
+    assert(deletable ==> !in_head_chain && orphan_base <= installed_base);
+}
+
 // ---- Checkpoint acceptance -----------------------------------------------
 
 /// Checkpoint (`Committed`, SPEC §3.2): accepted only with a verified batch
@@ -335,6 +399,44 @@ fn checkpoint_sealed_needs_a_quorum_at_e(
     assert(!quorum ==> !admitted);
 }
 
+/// Fence certificate (SPEC §3.2, `check_for`): a well-formed certificate's
+/// replies are pairwise-distinct members, signed, at or above the
+/// predecessor end; `E` is the max `accepted` among them, every reply at
+/// `E` carries the same chain, and with three members and a quorum of two
+/// a quorum is more than half of the members.
+fn fence_certificate_quorum_and_end(
+    members: &[u128],
+    keepers: &[u128],
+    accepted: &[u64],
+    chains: &[[u8; 32]],
+    verified: &[bool],
+    predecessor_end: u64,
+    base_chain: &[u8; 32],
+)
+    requires
+        members@.len() == 3,
+        accepted@.len() == keepers@.len(),
+        chains@.len() == keepers@.len(),
+        verified@.len() == keepers@.len(),
+{
+    match fence_end(members, keepers, accepted, chains, verified, predecessor_end, base_chain, 2) {
+        Some(f) => {
+            assert(f.quorum ==> 2 * keepers@.len() > members@.len());
+            assert(forall|i: int, j: int| 0 <= i < j < keepers@.len() ==> keepers@[i] != keepers@[j]);
+            assert(forall|i: int| 0 <= i < keepers@.len() ==> #[trigger] accepted@[i] <= f.end);
+            assert(forall|i: int| 0 <= i < keepers@.len() ==> #[trigger] verified@[i]);
+            match f.at {
+                Some(k) => assert(accepted@[k as int] == f.end),
+                None => assert(f.end == predecessor_end),
+            }
+            assert(forall|i: int, j: int| 0 <= i < keepers@.len() && 0 <= j < keepers@.len()
+                && accepted@[i] == f.end && accepted@[j] == f.end
+                ==> #[trigger] chains@[i]@ == #[trigger] chains@[j]@);
+        },
+        None => {},
+    }
+}
+
 // ---- Drop ----------------------------------------------------------------
 
 /// Drop (SPEC §1): `drop_admitted(coverage, end)` iff
@@ -342,6 +444,29 @@ fn checkpoint_sealed_needs_a_quorum_at_e(
 fn drop_admitted_iff_covered(through: u64, end: u64) {
     let admitted = drop_covers(through, end);
     assert(admitted <==> through >= end);
+}
+
+/// Drop (SPEC §1, `admit_drop`): the end a drop must cover is the
+/// recorded end if a successor recorded one, else a `Sealed` checkpoint's
+/// own `through`, else the queried target; a drop is admitted only with
+/// coverage at or above that end, and so above the recorded end whenever
+/// there is one.
+fn drop_admitted_only_with_coverage_of_e(
+    through: u64,
+    recorded_end: Option<u64>,
+    sealed_through: Option<u64>,
+    queried_target: u64,
+) {
+    let e = drop_end(recorded_end, sealed_through, queried_target);
+    let admitted = drop_covers(through, e);
+    assert(admitted ==> through >= e);
+    match recorded_end {
+        Some(r) => assert(admitted ==> through >= r),
+        None => match sealed_through {
+            Some(t) => assert(admitted ==> through >= t),
+            None => assert(admitted ==> through >= queried_target),
+        },
+    }
 }
 
 // ---- Roll ----------------------------------------------------------------

@@ -10,7 +10,7 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 55,
+  "min_verified_functions": 78,
   "controls": {
     "append-after-fence": {
       "mutate": [
@@ -27,7 +27,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "writer-key-out-of-scope": {
       "mutate": [
@@ -49,7 +49,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "reserved-pool-in-scope": {
       "mutate": [
@@ -66,7 +66,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "store-lands-on-a-held-position": {
       "mutate": [
@@ -83,7 +83,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "fence-unset": {
       "mutate": [
@@ -105,7 +105,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "outsider-fences-without-waiting": {
       "mutate": [
@@ -122,7 +122,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "masking-lowered": {
       "mutate": [
@@ -139,7 +139,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "masking-bit-unbound": {
       "mutate": [
@@ -156,7 +156,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "masking-from-any-byte": {
       "mutate": [
@@ -173,7 +173,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "repair-unfenced": {
       "mutate": [
@@ -190,7 +190,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "cover-without-a-seal": {
       "mutate": [
@@ -207,7 +207,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "trim-past-through": {
       "mutate": [
@@ -224,7 +224,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "expire-a-written-segment": {
       "mutate": [
@@ -246,7 +246,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "commit-regresses": {
       "mutate": [
@@ -263,7 +263,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "query-fenced-needs-all": {
       "mutate": [
@@ -280,7 +280,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "query-commit-uncapped": {
       "mutate": [
@@ -302,7 +302,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "install-before-cas": {
       "mutate": [
@@ -324,7 +324,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "append-while-broken": {
       "mutate": [
@@ -341,7 +341,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "not-found-does-not-self-seal": {
       "mutate": [
@@ -368,7 +368,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "broken-without-reseal": {
       "mutate": [
@@ -385,7 +385,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "committed-seal-elsewhere": {
       "mutate": [
@@ -412,7 +412,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "committed-uncommitted": {
       "mutate": [
@@ -434,7 +434,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "sealed-below-e": {
       "mutate": [
@@ -456,7 +456,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "sealed-without-quorum": {
       "mutate": [
@@ -478,7 +478,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "drop-uncovered": {
       "mutate": [
@@ -495,7 +495,7 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
     },
     "roll-late": {
       "mutate": [
@@ -512,7 +512,279 @@
           "category": "postcondition not satisfied"
         }
       ],
-      "min_verified_functions": 54
+      "min_verified_functions": 77
+    },
+    "fence-accepts-a-non-member": {
+      "mutate": [
+        {
+          "file": "contract/src/rules.rs",
+          "find": "        if !is_member(members, keepers[i])\n            || seen_before(keepers, i)",
+          "replace": "        if seen_before(keepers, i)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/rules.rs",
+          "function": "fence_end",
+          "category": "invariant not satisfied at end of loop body"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "fence-counts-a-member-twice": {
+      "mutate": [
+        {
+          "file": "contract/src/rules.rs",
+          "find": "            || seen_before(keepers, i)\n",
+          "replace": ""
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/rules.rs",
+          "function": "fence_end",
+          "category": "invariant not satisfied at end of loop body"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "fence-unsigned-reply": {
+      "mutate": [
+        {
+          "file": "contract/src/rules.rs",
+          "find": "            || !verified[i]\n",
+          "replace": ""
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/rules.rs",
+          "function": "fence_end",
+          "category": "invariant not satisfied at end of loop body"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "fence-chains-disagree-at-e": {
+      "mutate": [
+        {
+          "file": "contract/src/rules.rs",
+          "find": "        if accepted[i] == end && !digest_eq(&chains[i], end_chain) {",
+          "replace": "        if accepted[i] == end && false {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/rules.rs",
+          "function": "fence_end",
+          "category": "invariant not satisfied at end of loop body"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "fence-quorum-of-one": {
+      "mutate": [
+        {
+          "file": "contract/src/rules.rs",
+          "find": "        quorum: n >= quorum,",
+          "replace": "        quorum: n >= quorum || n > 0,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/rules.rs",
+          "function": "fence_end",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "fence-end-not-max": {
+      "mutate": [
+        {
+          "file": "contract/src/rules.rs",
+          "find": "        if accepted[i] > end {",
+          "replace": "        if accepted[i] > end && at.is_none() {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/rules.rs",
+          "function": "fence_end",
+          "category": "invariant not satisfied at end of loop body"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "digest-eq-prefix": {
+      "mutate": [
+        {
+          "file": "contract/src/rules.rs",
+          "find": "    while i < 32 {",
+          "replace": "    while i < 31 {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/rules.rs",
+          "function": "digest_eq",
+          "category": "assertion failed"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "member-lookup-any": {
+      "mutate": [
+        {
+          "file": "contract/src/rules.rs",
+          "find": "        if members[i] == keeper {",
+          "replace": "        if members[i] == keeper || i == 0 {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/rules.rs",
+          "function": "is_member",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "trim-ungated": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    if db_matches && verified {",
+          "replace": "    if db_matches {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "trim_through",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "trim-past-coverage": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "        Some(coverage_through)\n",
+          "replace": "        Some(coverage_through | 1)\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "trim_through",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "drop-end-ignores-recorded": {
+      "mutate": [
+        {
+          "file": "contract/src/rules.rs",
+          "find": "-> u64 {\n    match recorded_end {\n        Some(e) => e,",
+          "replace": "-> u64 {\n    match recorded_end {\n        Some(_) => queried_target,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "contract/src/rules.rs",
+          "function": "drop_end",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "genesis-ready-without-key": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "        if key_created {",
+          "replace": "        if key_created || created > 0 {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "genesis_step",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "ambiguous-cas-deletes-orphans": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "            fence_unused: false,\n            delete_orphans: false,\n        },\n    }\n}",
+          "replace": "            fence_unused: false,\n            delete_orphans: true,\n        },\n    }\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "after_cas",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "lost-cas-forgets-the-key": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "            record_orphan: true,\n            fence_unused: true,",
+          "replace": "            record_orphan: false,\n            fence_unused: true,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "after_cas",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "ambiguous-cas-fences": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "            record_orphan: true,\n            fence_unused: false,",
+          "replace": "            record_orphan: true,\n            fence_unused: true,"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "after_cas",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 77
+    },
+    "orphan-in-head-chain-deleted": {
+      "mutate": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "find": "    !in_head_chain && orphan_base <= installed_base\n}",
+          "replace": "    orphan_base <= installed_base\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "src/stream/log/rules.rs",
+          "function": "orphan_deletable",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 77
     }
   }
 }

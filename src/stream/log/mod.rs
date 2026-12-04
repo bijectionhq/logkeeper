@@ -1008,26 +1008,29 @@ impl Log {
             nonce: random_nonce(),
             head: value,
         };
-        let won = match self.put_head(&record, Condition::Matches(tag)).await {
-            Ok(won) => won,
-            Err(error) => {
-                // Ambiguous CAS: the register may have accepted `record`, so
-                // NEVER delete K_S or fence `segment` here; only record as an
-                // orphan candidate to be verified after a later winning CAS.
-                if let Some((segment, _, _)) = &prepared {
-                    self.record_orphan(db, segment.id, segment.genesis.base);
-                }
-                return Err(error);
-            }
+        let (outcome, cas_error) = match self.put_head(&record, Condition::Matches(tag)).await {
+            Ok(true) => (rules::CasOutcome::Won, None),
+            Ok(false) => (rules::CasOutcome::Lost, None),
+            Err(error) => (rules::CasOutcome::Ambiguous, Some(error)),
         };
-        if !won {
-            if let Some((segment, _, _)) = &prepared {
-                // Failed CAS: K_S is NEVER deleted on the genesis path; fence
-                // unused keepers only and defer orphan K_S cleanup to a later
-                // winning CAS.
+        // K_S is NEVER deleted on the genesis path: a lost or ambiguous CAS
+        // records it as an orphan candidate, deleted only after a later
+        // winning CAS; an ambiguous CAS (the register may have accepted
+        // `record`) does not fence the segment either.
+        let after = rules::after_cas(outcome);
+        if let Some((segment, _, _)) = &prepared {
+            if after.record_orphan {
                 self.record_orphan(db, segment.id, segment.genesis.base);
+            }
+            if after.fence_unused {
                 self.fence_unused(segment).await;
             }
+        }
+        if let Some(error) = cas_error {
+            return Err(error);
+        }
+        let won = after.install;
+        if !won {
             let now = match self.read_head(db).await {
                 Ok(Some((record, _))) => record,
                 _ => current,
@@ -1054,7 +1057,9 @@ impl Log {
             self.install(segment, signer, data_key);
             // Winning CAS for `installed`: safe to delete orphaned K_S of `db`
             // strictly below (or competing at) `installed` and outside its chain.
-            self.drop_orphans(db, &installed).await;
+            if after.delete_orphans {
+                self.drop_orphans(db, &installed).await;
+            }
         }
         Ok(Versioned {
             value: record.head,
@@ -1192,13 +1197,14 @@ impl Log {
         }
         let mut remaining = Vec::new();
         for (orphan_id, orphan_base) in candidates {
-            if chain_ids.contains(&orphan_id) {
-                // This segment actually became part of the head chain (e.g.
-                // after an earlier ambiguous CAS): NEVER delete its K_S!
-                continue;
-            }
-            if orphan_base > installed.genesis.base {
-                remaining.push((orphan_id, orphan_base));
+            let in_chain = chain_ids.contains(&orphan_id);
+            if !rules::orphan_deletable(in_chain, orphan_base.0, installed.genesis.base.0) {
+                // In the head chain (e.g. after an earlier ambiguous CAS):
+                // NEVER delete its K_S, nor keep it as a candidate. Above the
+                // installed base: keep it for a later install.
+                if !in_chain {
+                    remaining.push((orphan_id, orphan_base));
+                }
                 continue;
             }
             if self.inner.segment_keys.delete(orphan_id).await.is_err() {
@@ -1378,15 +1384,22 @@ impl Log {
                     }
                 }
             }
-            if created == members.len() || (attempt + 1 == GENESIS_ATTEMPTS && created >= QUORUM) {
-                let seg_ref = SegmentRef::new(genesis);
-                match key_res {
-                    Ok(()) => return Ok((seg_ref, signer, data_key)),
-                    Err(err) => {
-                        self.fence_unused(&seg_ref).await;
-                        return Err(segment_key_error(err));
-                    }
+            match rules::genesis_step(
+                key_res.is_ok(),
+                created,
+                members.len(),
+                attempt + 1 == GENESIS_ATTEMPTS,
+                QUORUM,
+            ) {
+                rules::GenesisStep::Ready => {
+                    return Ok((SegmentRef::new(genesis), signer, data_key));
                 }
+                rules::GenesisStep::KeyFailed => {
+                    let seg_ref = SegmentRef::new(genesis);
+                    self.fence_unused(&seg_ref).await;
+                    return Err(key_res.err().map_or(LogError::Unavailable, segment_key_error));
+                }
+                rules::GenesisStep::Retry => {}
             }
             if key_res.is_ok() {
                 self.record_orphan(db, seg_id, genesis.base);
@@ -2081,12 +2094,18 @@ impl Log {
         if segment.genesis.writer != self.key() {
             return Err(LogError::NotWriter);
         }
-        if coverage.db != *segment.db() || coverage.through.0.checked_add(1).is_none() {
+        let db_matches = coverage.db == *segment.db();
+        // A checkpoint through `u64::MAX` names no trimmable prefix (K6):
+        // refused before it is verified.
+        let verified = db_matches && coverage.through.0 < u64::MAX && {
+            let roots = self.roots();
+            coverage.verify(self.verifier(), roots.as_ref())?;
+            true
+        };
+        let Some(through) = rules::trim_through(db_matches, verified, coverage.through.0) else {
             return Err(LogError::InvalidBasis);
-        }
-        let roots = self.roots();
-        coverage.verify(self.verifier(), roots.as_ref())?;
-        let through = coverage.through;
+        };
+        let through = Lsn(through);
         let replies = futures::future::join_all(segment.genesis.members.iter().map(|m| {
             self.call(
                 m.keeper,

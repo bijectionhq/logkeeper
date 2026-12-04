@@ -1,9 +1,9 @@
 # Segment keeper, writer and contract rules (IDEAL §0)
 
 **Shipped-verified.** Verus `0.2026.11.22.1ce6a59` with Z3 `4.16.0`
-verifies 55 functions (the shipped rules and the laws over them), and each
-of the 26 controls below fails at exactly its declared postcondition
-(54 verified each). Nothing under proof uses `assume`, `admit` or
+verifies 78 functions (the shipped rules and the laws over them), and each
+of the 42 controls below fails at exactly its declared diagnostic in the
+mutated function (77 verified each). Nothing under proof uses `assume`, `admit` or
 `external_body`.
 
 The harness imports two shipped files:
@@ -46,6 +46,10 @@ about the decisions, not the cryptography.
 | Checkpoint `Committed`: `seal.last == through`, `seal.chain == chain`, `commit ≥ through` (and `through ≥ base`, seal verifies) | `committed_verdict` (contract) | `checkpoint_committed_needs_a_matching_committed_seal` | `committed-seal-elsewhere`, `committed-uncommitted` |
 | Checkpoint `Sealed`: a quorum certificate whose max accepted `E == through` | `certificate_admits` (contract) | `checkpoint_sealed_needs_a_quorum_at_e` | `sealed-below-e`, `sealed-without-quorum` |
 | Drop: `drop_admitted(coverage, end)` iff `coverage.through ≥ end` | `drop_covers` (contract) | `drop_admitted_iff_covered` | `drop-uncovered` |
+| K6 trim gate: `Log::trim` sends the covering checkpoint's own `through`, only if it is of the segment's db and verified | `trim_through` | `k6_trim_is_gated_on_a_covering_checkpoint` | `trim-ungated`, `trim-past-coverage` |
+| Fence certificate (`check_for`): distinct signed member replies, `E` = max `accepted`, all chains at `E` agree, quorum ≥ `QUORUM` (> half of 3 members) | `fence_end`, `is_member`, `seen_before`, `digest_eq` (contract) | `fence_certificate_quorum_and_end` | `fence-accepts-a-non-member`, `fence-counts-a-member-twice`, `fence-unsigned-reply`, `fence-chains-disagree-at-e`, `fence-quorum-of-one`, `fence-end-not-max`, `digest-eq-prefix`, `member-lookup-any` |
+| Drop `E(S)` (`admit_drop`): recorded end, else a `Sealed` checkpoint's `through`, else the queried target; admitted only with coverage ≥ it | `drop_end`, `drop_covers` (contract) | `drop_admitted_only_with_coverage_of_e` | `drop-end-ignores-recorded` |
+| W3 `K_S` genesis ordering: `Ready` needs `K_S` created; a lost or ambiguous CAS keeps `K_S` as an orphan (never deleted), an ambiguous one does not fence; orphans are deleted only after a won CAS, outside the head chain, at or below its base | `genesis_step`, `after_cas`, `orphan_deletable` | `w3_key_created_before_cas`, `w3_key_never_deleted_after_a_failed_or_ambiguous_cas` | `genesis-ready-without-key`, `ambiguous-cas-deletes-orphans`, `lost-cas-forgets-the-key`, `ambiguous-cas-fences`, `orphan-in-head-chain-deleted` |
 | Roll: `roll_due(age, records, d_seg, max)` iff `age ≥ d_seg` or `records ≥ max` | `roll_due` (contract; `Duration`s as whole nanoseconds) | `roll_due_iff_a_bound_is_reached` | `roll-late` |
 
 What Verus does not see, and Rust tests cover instead:
@@ -61,22 +65,28 @@ What Verus does not see, and Rust tests cover instead:
 - **K6, tombstones.** `Slot::Tombstone` is only ever replaced by another
   tombstone, and `Created` replays with `or_insert`; checked by
   `law_tests` and the keeper tests, not stated in Verus.
-- **K6, the checkpoint gate.** `Log::trim` sends the keepers a `through`
-  only after `coverage.db == *segment.db()` and `Checkpoint::verify`, and
-  sends `coverage.through`; Verus proves the keeper's rule over that
-  `through`, the gate itself is Rust- and conformance-tested.
+- **K6, `Checkpoint::verify`.** The gate's decision is verified
+  (`trim_through`); the verification itself (signatures, root fetch)
+  reaches it as a boolean.
 - **The callers.** The laws are over the rule functions; that
-  `Segments::step`, `Log`, `Checkpoint::verify_evidence`,
-  `FenceCertificate::check_for` (the per-reply checks that compute
-  `quorum` and `E`), `admit_drop` (which finds `E(S)`) and the writer's
-  roll checks call them at the right moments with the right inputs is
-  checked by the Rust and conformance tests.
+  `Segments::step`, `Log` (append, seal, trim, the CAS), the contract's
+  `Checkpoint::verify_evidence`, `FenceCertificate::check_for` and
+  `admit_drop` (whose head-chain walk finds a recorded end) call them
+  with the right inputs is checked by the Rust and conformance tests.
+- **K3, bytes.** Held records are a `VecDeque<Record>` of `bytes::Bytes`
+  inside `Live`, mutated together with chain digests, seals and the
+  retained base; Verus has no specification of `Bytes` or `Record`
+  equality, and a `Seq` model would not be linked to that code.
 - **Cryptography.** Batch-seal and fence-reply signatures, chain digests
   and the AES-GCM payload seal are inputs (booleans), not proved.
 
 Every control mutates one shipped rule; its expected Verus failure is the
 mutated function's postcondition (Verus reports one diagnostic per failed
-`ensures` clause, so some controls expect two or three).
+`ensures` clause, so some controls expect two or three); in the looping
+`fence_end` and `digest_eq` it is the loop invariant or assertion that
+carries the postcondition. `proof.rs` enables `proc_macro_hygiene` so the
+loop invariants can be written as `verus_spec` attributes on the shipped
+`while` loops.
 
 ```sh
 VERUS_Z3_PATH=/path/to/z3 python3 verification/verus/run.py --verus /path/to/verus log_rules

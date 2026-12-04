@@ -17,10 +17,11 @@
 //! | K3 write-once | [`held_prefix`] (new records start at `accepted + 1`) |
 //! | K4 masking | [`masking_step`] |
 //! | K5 repair | [`seal_covers`], [`repair_keeps`] |
-//! | K6 trim, expiry | [`trim_base`], [`expires`] |
+//! | K6 trim, expiry | [`trim_through`], [`trim_base`], [`expires`] |
 //! | K7 commit | [`commit_after`] |
 //! | Q query | [`summary_of`], [`summary_join`], [`answer`] |
 //! | W writer | [`installs`], [`writer_may_append`], [`break_on`], [`needs_reseal`] |
+//! | W3 `K_S` at genesis | [`genesis_step`], [`after_cas`], [`orphan_deletable`] |
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -250,6 +251,26 @@ pub fn trim_base(base: u64, accepted: u64, through: u64) -> TrimOutcome {
     }
 }
 
+/// K6(a), the writer's gate (`Log::trim`): the `through` a writer sends
+/// keepers to trim is the covering checkpoint's own `through`, and only
+/// once that checkpoint is of the segment's database (`db_matches`) and
+/// verified (`Checkpoint::verify`), and never through `u64::MAX`, which
+/// the keeper's [`trim_base`] would refuse as an overflow.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    match out {
+        Some(through) => db_matches && verified && through == coverage_through
+            && through < u64::MAX,
+        None => !(db_matches && verified) || coverage_through == u64::MAX,
+    }
+))]
+pub fn trim_through(db_matches: bool, verified: bool, coverage_through: u64) -> Option<u64> {
+    if db_matches && verified && coverage_through < u64::MAX {
+        Some(coverage_through)
+    } else {
+        None
+    }
+}
+
 /// K6(b): keeper expiry drops a segment only if it is still the one created
 /// then, has never been appended to (`accepted` is still `predecessor_end`,
 /// and `accepted` never decreases), and is at least `expiry_ms` old.
@@ -473,6 +494,119 @@ pub fn break_on(answer: MemberAnswer) -> Option<Break> {
 ))]
 pub fn needs_reseal(broken: bool, degraded: bool) -> bool {
     broken || degraded
+}
+
+// ---- W3: the segment key at genesis ----------------------------------------
+
+/// What one genesis attempt decided (SPEC §1, Genesis).
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum GenesisStep {
+    /// Enough keepers created the segment and `K_S` is in the key home: the
+    /// segment may be named in the head CAS.
+    Ready,
+    /// Enough keepers created it but `K_S` was not created: fence it, fail.
+    KeyFailed,
+    /// Too few keepers: try other members.
+    Retry,
+}
+
+/// W3: a genesis attempt is `Ready` (and only then may its segment reach the
+/// head CAS) iff enough keepers created it (all members, or a quorum on
+/// the last attempt) and `K_S` was created: `K_S` exists before the CAS.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    ({
+        let enough = created == members || (last_attempt && created >= quorum);
+        &&& (out == GenesisStep::Ready) == (enough && key_created)
+        &&& (out == GenesisStep::KeyFailed) == (enough && !key_created)
+        &&& (out == GenesisStep::Retry) == !enough
+    }),
+))]
+pub fn genesis_step(
+    key_created: bool,
+    created: usize,
+    members: usize,
+    last_attempt: bool,
+    quorum: usize,
+) -> GenesisStep {
+    if created == members || (last_attempt && created >= quorum) {
+        if key_created {
+            GenesisStep::Ready
+        } else {
+            GenesisStep::KeyFailed
+        }
+    } else {
+        GenesisStep::Retry
+    }
+}
+
+/// How the head CAS naming a new segment ended.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum CasOutcome {
+    Won,
+    Lost,
+    /// The register call failed: the CAS may or may not have landed.
+    Ambiguous,
+}
+
+/// What the writer does with the prepared segment and its `K_S` after the
+/// head CAS.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub struct AfterCas {
+    /// Install the segment (and write to it).
+    pub install: bool,
+    /// Keep its `K_S` as an orphan candidate for a later winning CAS.
+    pub record_orphan: bool,
+    /// Fence its keepers (only when the CAS certainly lost).
+    pub fence_unused: bool,
+    /// Delete orphaned keys of earlier attempts (only after a win).
+    pub delete_orphans: bool,
+}
+
+/// W3: after a won CAS the segment is installed and orphaned keys of
+/// earlier attempts may be deleted; after a lost or ambiguous CAS its
+/// `K_S` is kept (recorded as an orphan), never deleted, and only a
+/// certainly-lost CAS fences its keepers.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.install == (outcome == CasOutcome::Won),
+    out.delete_orphans == (outcome == CasOutcome::Won),
+    out.record_orphan == (outcome != CasOutcome::Won),
+    out.fence_unused == (outcome == CasOutcome::Lost),
+))]
+pub fn after_cas(outcome: CasOutcome) -> AfterCas {
+    match outcome {
+        CasOutcome::Won => AfterCas {
+            install: true,
+            record_orphan: false,
+            fence_unused: false,
+            delete_orphans: true,
+        },
+        CasOutcome::Lost => AfterCas {
+            install: false,
+            record_orphan: true,
+            fence_unused: true,
+            delete_orphans: false,
+        },
+        CasOutcome::Ambiguous => AfterCas {
+            install: false,
+            record_orphan: true,
+            fence_unused: false,
+            delete_orphans: false,
+        },
+    }
+}
+
+/// W3: after a winning CAS installed a segment at `installed_base`, an
+/// orphaned `K_S` may be deleted only if its segment is not in the
+/// installed segment's head chain and its base is at or below
+/// `installed_base`.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (!in_head_chain && orphan_base <= installed_base),
+))]
+pub fn orphan_deletable(in_head_chain: bool, orphan_base: u64, installed_base: u64) -> bool {
+    !in_head_chain && orphan_base <= installed_base
 }
 
 #[cfg(test)]
@@ -745,5 +879,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w3_segment_key_exists_before_the_cas_and_survives_a_failed_one() {
+        assert_eq!(genesis_step(true, 3, 3, false, 2), GenesisStep::Ready);
+        assert_eq!(genesis_step(false, 3, 3, false, 2), GenesisStep::KeyFailed);
+        assert_eq!(genesis_step(true, 2, 3, false, 2), GenesisStep::Retry);
+        assert_eq!(genesis_step(true, 2, 3, true, 2), GenesisStep::Ready);
+        assert_eq!(genesis_step(true, 1, 3, true, 2), GenesisStep::Retry);
+        let won = after_cas(CasOutcome::Won);
+        assert!(won.install && won.delete_orphans && !won.record_orphan && !won.fence_unused);
+        let lost = after_cas(CasOutcome::Lost);
+        assert!(!lost.install && !lost.delete_orphans && lost.record_orphan && lost.fence_unused);
+        let ambiguous = after_cas(CasOutcome::Ambiguous);
+        assert!(!ambiguous.install && !ambiguous.delete_orphans);
+        assert!(ambiguous.record_orphan && !ambiguous.fence_unused);
+        assert!(orphan_deletable(false, 3, 3) && !orphan_deletable(true, 3, 3));
+        assert!(!orphan_deletable(false, 4, 3));
+    }
+
+    #[test]
+    fn the_trim_target_is_a_verified_covering_checkpoints_through() {
+        assert_eq!(trim_through(true, true, 7), Some(7));
+        assert_eq!(trim_through(false, true, 7), None);
+        assert_eq!(trim_through(true, false, 7), None);
+        assert_eq!(trim_through(true, true, u64::MAX), None);
     }
 }

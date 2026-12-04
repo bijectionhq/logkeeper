@@ -1154,29 +1154,24 @@ impl FenceCertificate {
         verifier: &dyn IdentityVerifier,
     ) -> LogResult<(Lsn, Digest32, bool)> {
         let base_chain = chain_base(id);
-        let mut seen = std::collections::BTreeSet::new();
-        let mut end = (predecessor_end, base_chain);
-        for reply in &self.replies {
-            if !members.iter().any(|m| m.keeper == reply.keeper)
-                || !seen.insert(reply.keeper)
-                || reply.accepted < predecessor_end
-                || (reply.accepted == predecessor_end && reply.chain != base_chain)
-                || !reply.verifies(id, verifier)
-            {
-                return Err(LogError::InvalidFence);
-            }
-            if reply.accepted > end.0 {
-                end = (reply.accepted, reply.chain);
-            }
-        }
-        if self
-            .replies
-            .iter()
-            .any(|r| r.accepted == end.0 && r.chain != end.1)
-        {
-            return Err(LogError::InvalidFence);
-        }
-        Ok((end.0, end.1, seen.len() >= QUORUM))
+        let members: Vec<u128> = members.iter().map(|m| m.keeper.0).collect();
+        let keepers: Vec<u128> = self.replies.iter().map(|r| r.keeper.0).collect();
+        let accepted: Vec<u64> = self.replies.iter().map(|r| r.accepted.0).collect();
+        let chains: Vec<Digest32> = self.replies.iter().map(|r| r.chain).collect();
+        let verified: Vec<bool> = self.replies.iter().map(|r| r.verifies(id, verifier)).collect();
+        let end = rules::fence_end(
+            &members,
+            &keepers,
+            &accepted,
+            &chains,
+            &verified,
+            predecessor_end.0,
+            &base_chain,
+            QUORUM,
+        )
+        .ok_or(LogError::InvalidFence)?;
+        let chain = end.at.map_or(base_chain, |k| self.replies[k].chain);
+        Ok((Lsn(end.end), chain, end.quorum))
     }
 
     pub fn admits(
@@ -2467,16 +2462,16 @@ pub async fn admit_drop<L: LogApi + ?Sized>(
     if !query.fenced {
         return Err(LogError::NotFenced);
     }
-    let end = if let Some(e) = recorded_end {
-        e
-    } else if matches!(
+    let sealed_through = matches!(
         &coverage.evidence,
         CheckpointEvidence::Sealed { genesis, .. } if genesis.id() == segment.id
-    ) {
-        coverage.through
-    } else {
-        query.target
-    };
+    )
+    .then_some(coverage.through.0);
+    let end = Lsn(rules::drop_end(
+        recorded_end.map(|e: Lsn| e.0),
+        sealed_through,
+        query.target.0,
+    ));
     if !drop_admitted(coverage, end) {
         return Err(LogError::Needed { through: end });
     }

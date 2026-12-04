@@ -54,3 +54,8 @@ abstract and is not generated from these Rust functions
 | `verification/verus/log_rules/laws.rs` | `checkpoint_sealed_needs_a_quorum_at_e` | — | Local |
 | `verification/verus/log_rules/laws.rs` | `drop_admitted_iff_covered` | — | Local |
 | `verification/verus/log_rules/laws.rs` | `roll_due_iff_a_bound_is_reached` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `k6_trim_is_gated_on_a_covering_checkpoint` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `fence_certificate_quorum_and_end` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `drop_admitted_only_with_coverage_of_e` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `w3_key_created_before_cas` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `w3_key_never_deleted_after_a_failed_or_ambiguous_cas` | — | Local |
