@@ -110,7 +110,7 @@ impl MemoryLog {
             }
             let segment_keys = self.lock().segment_keys.clone();
             let seg_key = segment_keys
-                .get(&segment.genesis.db.pool, segment.id)
+                .get(segment.db(), segment.id)
                 .await
                 .map_err(|e| match e {
                     SegmentKeyError::Punctured => Refusal::Punctured,

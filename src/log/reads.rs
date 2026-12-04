@@ -228,7 +228,7 @@ impl Log {
                             if let Err(SegmentKeyError::Punctured) = self
                                 .inner
                                 .segment_keys
-                                .get(&segment.genesis.db.pool, segment.id)
+                                .get(segment.db(), segment.id)
                                 .await
                             {
                                 return Err(Refusal::Punctured);
@@ -254,7 +254,7 @@ impl Log {
         let seg_key = self
             .inner
             .segment_keys
-            .get(&segment.genesis.db.pool, segment.id)
+            .get(segment.db(), segment.id)
             .await
             .map_err(segment_key_error)?;
         let page_max = max.min(logkeeper_proto::MAX_RECORDS as usize);

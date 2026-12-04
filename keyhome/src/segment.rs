@@ -1,16 +1,21 @@
 //! Per-segment data keys (`IDEAL.md` §0.1), stored create-only at
-//! `keys/<domain>/seg/<segment>` wrapped under the pool's key-encryption key
-//! (`keys/<domain>/kek/<pool>`).
+//! `keys/<domain>/db/<db>/seg/<segment>` (SCALE-v1 S4) wrapped under the pool's
+//! key-encryption key (`keys/<domain>/kek/<pool>`).
 //!
 //! - The pool's KEK is created create-only via KMS and cached per node so
 //!   creating or reading a segment key makes **zero KMS calls per segment**.
-//! - Each segment key `K_S` is written create-only under `seg/<segment:032x>`,
-//!   sealed under the pool KEK with AES-256-GCM and AAD binding `(pool, segment)`.
+//! - Each segment key `K_S` is written create-only under
+//!   `db/<db:032x>/seg/<segment:032x>`, sealed under the pool KEK with
+//!   AES-256-GCM. Its envelope records `expected`, the head version the
+//!   creating genesis attempt's CAS expects (KS-ORPHAN-v1), and the AAD binds
+//!   `(pool, db, segment, expected)`.
 //! - Readers fetch `K_S` and cache it for at most [`L_KEY`] on the monotonic
 //!   lease clock.
-//! - Deleting `K_S` evicts the local cache slot and tombstones
-//!   `seg/<segment:032x>` in both buckets, so subsequent reads refuse
-//!   [`Error::Punctured`] once any live lease lapses (at most [`L_KEY`]).
+//! - Deleting `K_S` evicts the local cache slot and tombstones its object in
+//!   both buckets, so subsequent reads refuse [`Error::Punctured`] once any live
+//!   lease lapses (at most [`L_KEY`]).
+//! - [`SegmentKeys::list_segment_keys`] lists one database's prefix only, so
+//!   orphan collection costs what that database holds, never the cell.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -19,14 +24,21 @@ use crate::{BootClock, Error, Key32, KeyHome, Kms, L_KEY, LeaseClock, Result, cl
 type KekSlot = Arc<tokio::sync::Mutex<Option<Key32>>>;
 type SegSlot = Arc<tokio::sync::Mutex<Option<Leased<Key32>>>>;
 
+/// The leading byte of a segment-key payload that records its `expected` head version.
+const SEG_PAYLOAD_V2: u8 = 2;
+/// AES-256-GCM over a 32-byte key: nonce, key and tag.
+const SEALED_KEY_LEN: usize = 12 + 32 + 16;
+/// A v2 payload: its version byte, `expected` (big-endian), and the sealed key.
+const SEG_PAYLOAD_V2_LEN: usize = 1 + 8 + SEALED_KEY_LEN;
+
 pub struct SegmentKeys {
     home: Arc<KeyHome>,
     kms: Arc<dyn Kms>,
     clock: Arc<dyn LeaseClock>,
     /// Cached pool KEKs, one per pool: zero KMS calls per segment.
     keks: parking_lot::Mutex<HashMap<String, KekSlot>>,
-    /// Leased per-segment data keys, keyed by `(pool, segment)`, cached for at most `L_KEY`.
-    slots: parking_lot::Mutex<HashMap<(String, u128), SegSlot>>,
+    /// Leased per-segment data keys, keyed by `(pool, db, segment)`, cached for at most `L_KEY`.
+    slots: parking_lot::Mutex<HashMap<(String, u128, u128), SegSlot>>,
 }
 
 fn check_segment_name(name: &str, what: &str) -> Result<()> {
@@ -54,17 +66,51 @@ fn kek_context(path: &str) -> Vec<u8> {
     [&b"logkeeper/keyhome/pool-kek/v1/"[..], path.as_bytes()].concat()
 }
 
-fn seg_path(segment: u128) -> String {
-    format!("seg/{segment:032x}")
+/// The home-relative prefix of every data key of `db`: `db/<db>/seg/`.
+fn seg_prefix(db: u128) -> String {
+    format!("db/{db:032x}/seg/")
 }
 
-fn seg_aad(pool: &str, segment: u128) -> Vec<u8> {
+/// The home-relative path of `segment`'s data key in `db`: `db/<db>/seg/<segment>`.
+fn seg_path(db: u128, segment: u128) -> String {
+    format!("{}{segment:032x}", seg_prefix(db))
+}
+
+/// The AAD of a payload without a recorded `expected` (written before the field existed).
+fn seg_aad_v1(pool: &str, segment: u128) -> Vec<u8> {
     let mut out = Vec::with_capacity(24 + 2 + pool.len() + 16);
     out.extend_from_slice(b"logkeeper/keyhome/seg/v1\0");
     out.extend_from_slice(&u16::try_from(pool.len()).unwrap_or(u16::MAX).to_be_bytes());
     out.extend_from_slice(pool.as_bytes());
     out.extend_from_slice(&segment.to_be_bytes());
     out
+}
+
+/// The AAD of a v2 payload: it binds the pool, the database, the segment and `expected`.
+fn seg_aad_v2(pool: &str, db: u128, segment: u128, expected: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + 2 + pool.len() + 16 + 16 + 8);
+    out.extend_from_slice(b"logkeeper/keyhome/seg/v2\0");
+    out.extend_from_slice(&u16::try_from(pool.len()).unwrap_or(u16::MAX).to_be_bytes());
+    out.extend_from_slice(pool.as_bytes());
+    out.extend_from_slice(&db.to_be_bytes());
+    out.extend_from_slice(&segment.to_be_bytes());
+    out.extend_from_slice(&expected.to_be_bytes());
+    out
+}
+
+/// Opens a stored segment-key payload: the key, and the `expected` head version it records (`None` for a payload
+/// written before the field existed, which binds only `(pool, segment)`).
+fn open_payload(kek: &Key32, pool: &str, db: u128, segment: u128, payload: &[u8]) -> Result<(Key32, Option<u64>)> {
+    let (bytes, expected) = if payload.len() == SEG_PAYLOAD_V2_LEN && payload[0] == SEG_PAYLOAD_V2 {
+        let expected = u64::from_be_bytes(payload[1..9].try_into().expect("eight bytes"));
+        (crate::open(kek, &seg_aad_v2(pool, db, segment, expected), &payload[9..])?, Some(expected))
+    } else {
+        (crate::open(kek, &seg_aad_v1(pool, segment), payload)?, None)
+    };
+    let array: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| Error::Corrupt("a segment key is 32 bytes".into()))?;
+    Ok((Key32::new(array), expected))
 }
 
 impl SegmentKeys {
@@ -86,11 +132,11 @@ impl SegmentKeys {
         Arc::clone(self.keks.lock().entry(pool.to_owned()).or_default())
     }
 
-    fn seg_slot(&self, pool: &str, segment: u128) -> SegSlot {
+    fn seg_slot(&self, pool: &str, db: u128, segment: u128) -> SegSlot {
         Arc::clone(
             self.slots
                 .lock()
-                .entry((pool.to_owned(), segment))
+                .entry((pool.to_owned(), db, segment))
                 .or_default(),
         )
     }
@@ -129,16 +175,29 @@ impl SegmentKeys {
         Ok(kek)
     }
 
-    /// Writes `key` create-only at `keys/<domain>/seg/<segment>`, wrapped under
-    /// the cached pool KEK. Refuses [`Error::Conflict`] if already created or
-    /// [`Error::Punctured`] if already deleted.
-    pub async fn create_segment_key(&self, pool: &str, segment: u128, key: &Key32) -> Result<()> {
+    /// Writes `key` create-only at `keys/<domain>/db/<db>/seg/<segment>`,
+    /// wrapped under the cached KEK of `pool`, recording `expected`: the head
+    /// version the creating genesis attempt's CAS expects (KS-ORPHAN-v1).
+    /// Refuses [`Error::Conflict`] if already created or [`Error::Punctured`]
+    /// if already deleted.
+    pub async fn create_segment_key(
+        &self,
+        pool: &str,
+        db: u128,
+        segment: u128,
+        expected: u64,
+        key: &Key32,
+    ) -> Result<()> {
         let kek = self.pool_kek(pool).await?;
-        let aad = seg_aad(pool, segment);
-        let wrapped = crate::seal(&kek, &aad, key.as_bytes())?;
+        let aad = seg_aad_v2(pool, db, segment, expected);
+        let sealed = crate::seal(&kek, &aad, key.as_bytes())?;
+        let mut payload = Vec::with_capacity(SEG_PAYLOAD_V2_LEN);
+        payload.push(SEG_PAYLOAD_V2);
+        payload.extend_from_slice(&expected.to_be_bytes());
+        payload.extend_from_slice(&sealed);
         let started = self.clock.now();
-        self.home.write(&seg_path(segment), None, &wrapped).await?;
-        let slot = self.seg_slot(pool, segment);
+        self.home.write(&seg_path(db, segment), None, &payload).await?;
+        let slot = self.seg_slot(pool, db, segment);
         let mut held = slot.lock().await;
         *held = Some(Leased {
             value: key.clone(),
@@ -147,15 +206,20 @@ impl SegmentKeys {
         Ok(())
     }
 
-    /// Reads `K_S` for `segment` in `pool`, cached for at most [`L_KEY`].
-    pub async fn segment_key(&self, pool: &str, segment: u128) -> Result<Key32> {
-        Ok(self.leased_segment_key(pool, segment).await?.0)
+    /// Reads `K_S` for `segment` of `db` in `pool`, cached for at most [`L_KEY`].
+    pub async fn segment_key(&self, pool: &str, db: u128, segment: u128) -> Result<Key32> {
+        Ok(self.leased_segment_key(pool, db, segment).await?.0)
     }
 
     /// [`Self::segment_key`] with the time left on its lease (at most [`L_KEY`]).
-    pub async fn leased_segment_key(&self, pool: &str, segment: u128) -> Result<(Key32, Duration)> {
+    pub async fn leased_segment_key(
+        &self,
+        pool: &str,
+        db: u128,
+        segment: u128,
+    ) -> Result<(Key32, Duration)> {
         check_segment_name(pool, "pool")?;
-        let slot = self.seg_slot(pool, segment);
+        let slot = self.seg_slot(pool, db, segment);
         let mut held = slot.lock().await;
         if let Some(leased) = held.as_ref() {
             let now = self.clock.now();
@@ -164,16 +228,12 @@ impl SegmentKeys {
             }
         }
         let started = self.clock.now();
-        let path = seg_path(segment);
+        let path = seg_path(db, segment);
         let Some(stored) = self.home.read(&path).await? else {
             return Err(Error::Invalid(format!("segment key {path} does not exist")));
         };
         let kek = self.pool_kek(pool).await?;
-        let bytes = crate::open(&kek, &seg_aad(pool, segment), &stored.payload)?;
-        let array: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| Error::Corrupt("a segment key is 32 bytes".into()))?;
-        let key = Key32::new(array);
+        let (key, _) = open_payload(&kek, pool, db, segment, &stored.payload)?;
         let until = started + L_KEY;
         *held = Some(Leased {
             value: key.clone(),
@@ -182,14 +242,14 @@ impl SegmentKeys {
         Ok((key, until.saturating_sub(self.clock.now())))
     }
 
-    /// Overwrites `keys/<domain>/seg/<segment>` with a tombstone in both buckets
-    /// and evicts any local cached lease. Idempotent.
-    pub async fn delete_segment_key(&self, segment: u128) -> Result<()> {
+    /// Overwrites `keys/<domain>/db/<db>/seg/<segment>` with a tombstone in
+    /// both buckets and evicts any local cached lease. Idempotent.
+    pub async fn delete_segment_key(&self, db: u128, segment: u128) -> Result<()> {
         let matching: Vec<SegSlot> = {
             let mut slots = self.slots.lock();
-            let keys: Vec<(String, u128)> = slots
+            let keys: Vec<(String, u128, u128)> = slots
                 .keys()
-                .filter(|(_, s)| *s == segment)
+                .filter(|(_, d, s)| *d == db && *s == segment)
                 .cloned()
                 .collect();
             keys.into_iter().filter_map(|k| slots.remove(&k)).collect()
@@ -197,18 +257,46 @@ impl SegmentKeys {
         for slot in matching {
             *slot.lock().await = None;
         }
-        self.home.tombstone(&seg_path(segment)).await?;
+        self.home.tombstone(&seg_path(db, segment)).await?;
         Ok(())
+    }
+
+    /// The live data keys of `db` in `pool` with the `expected` head version
+    /// each records (`None` where its envelope records none), found by
+    /// listing `keys/<domain>/db/<db>/seg/` only. Tombstoned keys are left
+    /// out; each listed key is authenticated under the cached pool KEK, so a
+    /// recorded `expected` is the one its creator bound.
+    pub async fn list_segment_keys(&self, pool: &str, db: u128) -> Result<Vec<(u128, Option<u64>)>> {
+        check_segment_name(pool, "pool")?;
+        let prefix = seg_prefix(db);
+        let mut out = Vec::new();
+        for relative in self.home.list(&prefix).await? {
+            let Some(name) = relative.strip_prefix(&prefix) else { continue };
+            // Only `<segment:032x>` objects are segment keys.
+            if name.len() != 32 || !name.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+                continue;
+            }
+            let Ok(segment) = u128::from_str_radix(name, 16) else { continue };
+            let stored = match self.home.read(&relative).await {
+                Ok(Some(stored)) => stored,
+                // Deleted (tombstoned) or gone since the listing: not live.
+                Ok(None) | Err(Error::Punctured) => continue,
+                Err(error) => return Err(error),
+            };
+            let kek = self.pool_kek(pool).await?;
+            let (_, expected) = open_payload(&kek, pool, db, segment, &stored.payload)?;
+            out.push((segment, expected));
+        }
+        Ok(out)
     }
 }
 
 #[cfg(feature = "logkeeper")]
 mod logkeeper_keys {
     use futures::future::BoxFuture;
-    use logkeeper_contract::PoolId;
-    use logkeeper_contract::SegmentId;
     use logkeeper_contract::{
-        Key32 as ContractKey32, SegmentKey, SegmentKeyError, SegmentKeys as ContractSegmentKeys,
+        DbRef, HeadVersion, Key32 as ContractKey32, ListedSegmentKey, SegmentId, SegmentKey,
+        SegmentKeyError, SegmentKeys as ContractSegmentKeys,
     };
 
     use super::SegmentKeys;
@@ -237,13 +325,14 @@ mod logkeeper_keys {
     impl ContractSegmentKeys for SegmentKeys {
         fn create<'a>(
             &'a self,
-            pool: &'a PoolId,
+            db: &'a DbRef,
             segment: SegmentId,
+            expected: HeadVersion,
             key: &'a ContractKey32,
         ) -> BoxFuture<'a, Result<(), SegmentKeyError>> {
             Box::pin(async move {
                 let k = Key32::new(*key.as_bytes());
-                self.create_segment_key(pool.as_str(), segment.0, &k)
+                self.create_segment_key(db.pool.as_str(), db.db.0, segment.0, expected.0, &k)
                     .await
                     .map_err(map_error)
             })
@@ -251,12 +340,12 @@ mod logkeeper_keys {
 
         fn get<'a>(
             &'a self,
-            pool: &'a PoolId,
+            db: &'a DbRef,
             segment: SegmentId,
         ) -> BoxFuture<'a, Result<SegmentKey, SegmentKeyError>> {
             Box::pin(async move {
                 let (key, valid_for) = self
-                    .leased_segment_key(pool.as_str(), segment.0)
+                    .leased_segment_key(db.pool.as_str(), db.db.0, segment.0)
                     .await
                     .map_err(map_error)?;
                 Ok(SegmentKey {
@@ -266,8 +355,35 @@ mod logkeeper_keys {
             })
         }
 
-        fn delete<'a>(&'a self, segment: SegmentId) -> BoxFuture<'a, Result<(), SegmentKeyError>> {
-            Box::pin(async move { self.delete_segment_key(segment.0).await.map_err(map_error) })
+        fn delete<'a>(
+            &'a self,
+            db: &'a DbRef,
+            segment: SegmentId,
+        ) -> BoxFuture<'a, Result<(), SegmentKeyError>> {
+            Box::pin(async move {
+                self.delete_segment_key(db.db.0, segment.0)
+                    .await
+                    .map_err(map_error)
+            })
+        }
+
+        fn list<'a>(
+            &'a self,
+            db: &'a DbRef,
+        ) -> BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>> {
+            Box::pin(async move {
+                let listed = self
+                    .list_segment_keys(db.pool.as_str(), db.db.0)
+                    .await
+                    .map_err(map_error)?;
+                Ok(listed
+                    .into_iter()
+                    .map(|(segment, expected)| ListedSegmentKey {
+                        segment: SegmentId(segment),
+                        expected: expected.map(HeadVersion),
+                    })
+                    .collect())
+            })
         }
     }
 }
@@ -330,7 +446,7 @@ mod tests {
         let mut keys = Vec::new();
         for seg in 1u128..=10 {
             let k = Key32::random().unwrap();
-            writer.create_segment_key("p1", seg, &k).await.unwrap();
+            writer.create_segment_key("p1", 7, seg, 3, &k).await.unwrap();
             keys.push((seg, k));
         }
         assert_eq!(kms.wraps.load(Ordering::SeqCst), 1, "one wrap for the pool KEK");
@@ -338,17 +454,17 @@ mod tests {
         // Create-only: re-creating an existing segment refuses Conflict.
         assert_eq!(
             writer
-                .create_segment_key("p1", 1, &Key32::random().unwrap())
+                .create_segment_key("p1", 7, 1, 3, &Key32::random().unwrap())
                 .await,
             Err(Error::Conflict)
         );
-        // Check exact path format keys/<domain>/seg/<segment>.
-        assert!(a.paths().contains(&format!("keys/dom/seg/{:032x}", 1u128)));
-        assert!(b.paths().contains(&format!("keys/dom/seg/{:032x}", 1u128)));
+        // Check exact path format keys/<domain>/db/<db>/seg/<segment>.
+        assert!(a.paths().contains(&format!("keys/dom/db/{:032x}/seg/{:032x}", 7u128, 1u128)));
+        assert!(b.paths().contains(&format!("keys/dom/db/{:032x}/seg/{:032x}", 7u128, 1u128)));
 
         // Reader reads all 10 segments: only ONE KMS unwrap for the pool KEK!
         for (seg, expected) in &keys {
-            assert_eq!(reader.segment_key("p1", *seg).await.unwrap(), *expected);
+            assert_eq!(reader.segment_key("p1", 7, *seg).await.unwrap(), *expected);
         }
         assert_eq!(
             kms.unwraps.load(Ordering::SeqCst),
@@ -357,29 +473,53 @@ mod tests {
         );
 
         // Delete segment 1: writer sees Punctured immediately; reader sees it once L_KEY lapses.
-        writer.delete_segment_key(1).await.unwrap();
-        writer.delete_segment_key(1).await.unwrap();
-        assert_eq!(writer.segment_key("p1", 1).await, Err(Error::Punctured));
+        writer.delete_segment_key(7, 1).await.unwrap();
+        writer.delete_segment_key(7, 1).await.unwrap();
+        assert_eq!(writer.segment_key("p1", 7, 1).await, Err(Error::Punctured));
         assert_eq!(
             writer
-                .create_segment_key("p1", 1, &Key32::random().unwrap())
+                .create_segment_key("p1", 7, 1, 3, &Key32::random().unwrap())
                 .await,
             Err(Error::Punctured),
             "a deleted segment key is never re-created"
         );
         *clock.0.lock() = L_KEY - Duration::from_nanos(1);
-        let (served, rem) = reader.leased_segment_key("p1", 1).await.unwrap();
+        let (served, rem) = reader.leased_segment_key("p1", 7, 1).await.unwrap();
         assert_eq!(served, keys[0].1);
         assert_eq!(rem, Duration::from_nanos(1));
         *clock.0.lock() = L_KEY;
         assert_eq!(
-            reader.segment_key("p1", 1).await,
+            reader.segment_key("p1", 7, 1).await,
             Err(Error::Punctured),
             "after L_KEY, deleted segment key refuses Punctured everywhere"
         );
         // Other segments remain readable.
-        assert_eq!(reader.segment_key("p1", 2).await.unwrap(), keys[1].1);
+        assert_eq!(reader.segment_key("p1", 7, 2).await.unwrap(), keys[1].1);
         // Wrong pool cannot unwrap another pool's segment key.
-        assert!(reader.segment_key("p2", 2).await.is_err());
+        assert!(reader.segment_key("p2", 7, 2).await.is_err());
+        // Another database's path holds nothing of db 7.
+        assert!(reader.segment_key("p1", 8, 2).await.is_err());
+    }
+
+    /// SCALE-v1 S4: listing one database reads only its prefix, leaves out
+    /// tombstoned keys, and reports the `expected` each key's envelope records.
+    #[tokio::test]
+    async fn listing_reads_one_database_prefix_and_reports_expected_versions() {
+        let (a, b) = (
+            Arc::new(MemoryKeyBucket::new("a")),
+            Arc::new(MemoryKeyBucket::new("b")),
+        );
+        let home = Arc::new(KeyHome::open("dom", a.clone(), b.clone()).await.unwrap());
+        let keys = SegmentKeys::new(Arc::clone(&home), Arc::new(MemoryKms::new(Key32::new([4; 32]))));
+        keys.create_segment_key("p1", 7, 1, 10, &Key32::random().unwrap()).await.unwrap();
+        keys.create_segment_key("p1", 7, 2, 11, &Key32::random().unwrap()).await.unwrap();
+        keys.create_segment_key("p1", 7, 3, 12, &Key32::random().unwrap()).await.unwrap();
+        keys.create_segment_key("p1", 8, 4, 99, &Key32::random().unwrap()).await.unwrap();
+        keys.delete_segment_key(7, 2).await.unwrap();
+        let mut listed = keys.list_segment_keys("p1", 7).await.unwrap();
+        listed.sort();
+        assert_eq!(listed, vec![(1, Some(10)), (3, Some(12))]);
+        assert_eq!(keys.list_segment_keys("p1", 8).await.unwrap(), vec![(4, Some(99))]);
+        assert_eq!(keys.list_segment_keys("p1", 9).await.unwrap(), Vec::new());
     }
 }

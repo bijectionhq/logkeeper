@@ -62,7 +62,8 @@ use logkeeper_contract::{
     CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint, EndCause, Ending, FetchedRoot, Fresh,
     Head, HeadRecord, HeadVersion, KeeperId, Key32, KeyDigest, LossEvidence, Lsn,
     MAX_WITNESS_STEP, Next, NodeId, PoolId, Predecessor, Record, RootBasis, RootFetch, Scope,
-    Refusal, Sealed, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys, SegmentRef, Versioned,
+    ListedSegmentKey, Refusal, Sealed, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
+    SegmentRef, Versioned,
     WriteError, Writer, chain_base, chain_fold_leaves,
     chain_step, fork_chain, root_digest,
 };
@@ -425,6 +426,13 @@ mod keyhome_backend {
             }
             self.inner.put(path, bytes, condition)
         }
+
+        fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, keyhome::Result<Vec<String>>> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Box::pin(async { Err(KhError::Unavailable("bucket down".into())) });
+            }
+            self.inner.list(prefix)
+        }
     }
 
     pub struct FaultyKms {
@@ -596,12 +604,12 @@ impl ChaosSegmentKeys {
 
     /// Exercises an uncached key-home client attempting to unwrap a segment key
     /// while KMS is unavailable: MUST refuse.
-    async fn assert_uncached_refuses_when_kms_down(&self, pool: &PoolId, seg: SegmentId) {
+    async fn assert_uncached_refuses_when_kms_down(&self, db: &DbRef, seg: SegmentId) {
         assert!(self.faults.lock().kms_down);
         #[cfg(feature = "key-home")]
         {
             let uncached = self.backend.fresh_uncached();
-            let res = uncached.get(pool, seg).await;
+            let res = uncached.get(db, seg).await;
             assert!(
                 matches!(res, Err(SegmentKeyError::Unavailable(_))),
                 "seed {}: uncached keyhome client must refuse when KMS is unavailable, got {res:?}",
@@ -610,7 +618,7 @@ impl ChaosSegmentKeys {
         }
         #[cfg(not(feature = "key-home"))]
         {
-            let _ = (pool, seg);
+            let _ = (db, seg);
         }
     }
 }
@@ -618,8 +626,9 @@ impl ChaosSegmentKeys {
 impl SegmentKeys for ChaosSegmentKeys {
     fn create<'a>(
         &'a self,
-        pool: &'a PoolId,
+        db: &'a DbRef,
         segment: SegmentId,
+        expected: HeadVersion,
         key: &'a Key32,
     ) -> BoxFuture<'a, Result<(), SegmentKeyError>> {
         Box::pin(async move {
@@ -642,9 +651,9 @@ impl SegmentKeys for ChaosSegmentKeys {
                 KeyCreateFault::AmbiguousTimeout => {
                     // Actually write K_S to key home, then report a timeout through SegmentKeyError::Unavailable.
                     #[cfg(feature = "key-home")]
-                    let _ = self.backend.seg_keys.create(pool, segment, key).await;
+                    let _ = self.backend.seg_keys.create(db, segment, expected, key).await;
                     #[cfg(not(feature = "key-home"))]
-                    let _ = self.inner.create(pool, segment, key).await;
+                    let _ = self.inner.create(db, segment, expected, key).await;
                     self.live.lock().insert(segment);
                     return Err(SegmentKeyError::Unavailable("ambiguous create timeout".into()));
                 }
@@ -662,9 +671,9 @@ impl SegmentKeys for ChaosSegmentKeys {
                 f.kek_cached = true;
             }
             #[cfg(feature = "key-home")]
-            let res = self.backend.seg_keys.create(pool, segment, key).await;
+            let res = self.backend.seg_keys.create(db, segment, expected, key).await;
             #[cfg(not(feature = "key-home"))]
-            let res = self.inner.create(pool, segment, key).await;
+            let res = self.inner.create(db, segment, expected, key).await;
             if res.is_ok() {
                 self.live.lock().insert(segment);
             }
@@ -674,7 +683,7 @@ impl SegmentKeys for ChaosSegmentKeys {
 
     fn get<'a>(
         &'a self,
-        pool: &'a PoolId,
+        db: &'a DbRef,
         segment: SegmentId,
     ) -> BoxFuture<'a, Result<SegmentKey, SegmentKeyError>> {
         Box::pin(async move {
@@ -686,15 +695,16 @@ impl SegmentKeys for ChaosSegmentKeys {
                 }
             }
             #[cfg(feature = "key-home")]
-            let res = self.backend.seg_keys.get(pool, segment).await;
+            let res = self.backend.seg_keys.get(db, segment).await;
             #[cfg(not(feature = "key-home"))]
-            let res = self.inner.get(pool, segment).await;
+            let res = self.inner.get(db, segment).await;
             res
         })
     }
 
     fn delete<'a>(
         &'a self,
+        db: &'a DbRef,
         segment: SegmentId,
     ) -> BoxFuture<'a, Result<(), SegmentKeyError>> {
         Box::pin(async move {
@@ -710,13 +720,28 @@ impl SegmentKeys for ChaosSegmentKeys {
                 return Err(SegmentKeyError::Unavailable("secondary bucket down".into()));
             }
             #[cfg(feature = "key-home")]
-            let res = self.backend.seg_keys.delete(segment).await;
+            let res = self.backend.seg_keys.delete(db, segment).await;
             #[cfg(not(feature = "key-home"))]
-            let res = self.inner.delete(segment).await;
+            let res = self.inner.delete(db, segment).await;
             if res.is_ok() {
                 self.deleted.lock().insert(segment);
                 self.live.lock().remove(&segment);
             }
+            res
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        db: &'a DbRef,
+    ) -> BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>> {
+        // A listing reads the primary (the secondary while it is down), so
+        // the injected secondary outage fails no listing.
+        Box::pin(async move {
+            #[cfg(feature = "key-home")]
+            let res = self.backend.seg_keys.list(db).await;
+            #[cfg(not(feature = "key-home"))]
+            let res = self.inner.list(db).await;
             res
         })
     }
@@ -2011,14 +2036,14 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     segment_keys.set_kms_down(true);
                     counts.kms_outages += 1;
                     // Cached KEK must still allow `get` on existing segment!
-                    let cached_get = segment_keys.get(&pool(), seg.id).await;
+                    let cached_get = segment_keys.get(seg.db(), seg.id).await;
                     assert!(
                         cached_get.is_ok(),
                         "seed {seed}: cached pool KEK failed while KMS down: {cached_get:?}"
                     );
                     // Fresh uncached SegmentKeys instance MUST refuse while KMS is down!
                     segment_keys
-                        .assert_uncached_refuses_when_kms_down(&pool(), seg.id)
+                        .assert_uncached_refuses_when_kms_down(seg.db(), seg.id)
                         .await;
                     segment_keys.set_kms_down(false);
                 }
@@ -2032,14 +2057,14 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     counts.secondary_outages += 1;
                     // Read via primary must still succeed (even uncached!).
                     assert!(
-                        segment_keys.get(&pool(), seg.id).await.is_ok(),
+                        segment_keys.get(seg.db(), seg.id).await.is_ok(),
                         "seed {seed}: key home read failed when only secondary bucket was down"
                     );
                     // Create must fail closed while secondary is down!
                     let dummy_key = Key32::random().unwrap();
                     let dummy_id = SegmentId(rng.next_u64() as u128 | (1u128 << 127));
                     assert!(
-                        segment_keys.create(&pool(), dummy_id, &dummy_key).await.is_err(),
+                        segment_keys.create(seg.db(), dummy_id, HeadVersion(0), &dummy_key).await.is_err(),
                         "seed {seed}: key home create succeeded with secondary bucket down!"
                     );
                     segment_keys.set_secondary_down(false);
@@ -2085,7 +2110,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                     assert!(segment_keys.is_deleted(seg.id));
                                     assert!(!segment_keys.has_live(seg.id));
                                     assert_eq!(
-                                        segment_keys.get(&pool(), seg.id).await.unwrap_err(),
+                                        segment_keys.get(seg.db(), seg.id).await.unwrap_err(),
                                         SegmentKeyError::Punctured
                                     );
                                     if end >= seg.genesis.base {

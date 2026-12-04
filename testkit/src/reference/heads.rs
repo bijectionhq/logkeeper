@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use logkeeper_contract::{
     BatchSeal, BoxFuture, Checkpoint, DbRef, Digest32, EMPTY_CHAIN, EndCause, Ending, Head, HeadVersion,
-    Heads, Key32, LOG_FORMAT, Lsn, MAX_TERMINAL_MEMO, NO_ROOT, Next, PoolId, Predecessor, Refusal,
+    Heads, Key32, LOG_FORMAT, Lsn, MAX_TERMINAL_MEMO, NO_ROOT, Next, Predecessor, Refusal,
     RootBasis, Sealed, SegmentGenesis, SegmentId, SegmentKeys, SegmentRef, UnknownCause, Versioned,
     WriteError, WriteResult, root_digest,
 };
@@ -70,7 +70,7 @@ impl MemoryLog {
                 let w = self.lock();
                 (w.segment_keys.clone(), w.identities.clone())
             };
-            let mut created_key: Option<(PoolId, SegmentId, Key32)> = None;
+            let mut created_key: Option<(SegmentId, Key32)> = None;
             let result: WriteResult<Versioned<Head>> = {
                 let mut world = self.lock();
                 let (current, version) = world.heads.get(db).cloned().ok_or(Refusal::NotFound)?;
@@ -215,7 +215,7 @@ impl MemoryLog {
                         };
                         let segment = SegmentRef::new(genesis.clone());
                         let data_key = Key32::random().map_err(|_| Refusal::Unreachable)?;
-                        created_key = Some((db.pool.clone(), segment.id, data_key));
+                        created_key = Some((segment.id, data_key));
                         let now = Instant::now();
                         let base = genesis.base;
                         world.segments.insert(
@@ -441,11 +441,13 @@ impl MemoryLog {
                 })
             };
             let head = result?;
-            if let Some((pool, seg_id, key)) = created_key {
+            if let Some((seg_id, key)) = created_key {
                 // The reference world installed the head already: a failed
-                // key create leaves the outcome unknown.
+                // key create leaves the outcome unknown. The key records the
+                // version its CAS expected (KS-ORPHAN-v1).
+                let expected = HeadVersion(head.version.0 - 1);
                 segment_keys
-                    .create(&pool, seg_id, &key)
+                    .create(db, seg_id, expected, &key)
                     .await
                     .map_err(|_| WriteError::unknown(UnknownCause::Keepers))?;
             }

@@ -3,7 +3,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
 use logkeeper_contract::{
-    DbRef, KeeperId, Key32, LOG_FORMAT, Lsn, Predecessor, QUORUM, ReadResult, Refusal,
+    DbRef, HeadVersion, KeeperId, Key32, LOG_FORMAT, Lsn, Predecessor, QUORUM, ReadResult, Refusal,
     SegmentGenesis, SegmentRef, Signer, chain_base,
 };
 use logkeeper_law as law;
@@ -27,10 +27,14 @@ const GENESIS_ATTEMPTS: usize = 4;
 impl Log {
     /// Generates a fresh segment writer key and data key `K_S`, and writes
     /// `K_S` create-only to the key home **in parallel** with keeper genesis
-    /// (`IDEAL.md` §0.1).
+    /// (`IDEAL.md` §0.1), at `keys/<domain>/db/<db>/seg/<segment>` (SCALE-v1
+    /// S4). The key records `expected`, the head version the seal's CAS
+    /// expects (KS-ORPHAN-v1), so a later collector can decide it after a
+    /// crash from the key home alone.
     pub(super) async fn prepare(
         &self,
         db: &DbRef,
+        expected: HeadVersion,
         base: Lsn,
         predecessor: Predecessor,
         masking: Lsn,
@@ -63,7 +67,7 @@ impl Log {
                 nonce,
             };
             let seg_id = genesis.id();
-            let key_fut = self.inner.segment_keys.create(&db.pool, seg_id, &data_key);
+            let key_fut = self.inner.segment_keys.create(db, seg_id, expected, &data_key);
             let keepers_fut = futures::future::join_all(members.iter().map(|m| {
                 self.call(
                     m.keeper,

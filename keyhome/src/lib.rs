@@ -8,7 +8,7 @@
 //!   successors that replace erased pages, and the punctures that make an erased page's key underivable.
 //! - Custody group keys, stored under their fork family's lineage and sealed under its lineage key; revocation
 //!   tombstones a group's key.
-//! - [`SegmentKeys`]: per-segment log data keys at `keys/<domain>/seg/<segment>`, wrapped under a cached pool KEK
+//! - [`SegmentKeys`]: per-segment log data keys at `keys/<domain>/db/<db>/seg/<segment>`, wrapped under a cached pool KEK
 //!   (`keys/<domain>/kek/<pool>`).
 //! - [`FileKeyBucket`] and [`FileKms`]: a key home on the local filesystem, for standalone and development use only.
 //!   [`MemoryKeyBucket`] and [`MemoryKms`] are the in-process ones. All four are production code (RTDB's standalone

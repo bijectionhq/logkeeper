@@ -132,7 +132,7 @@ impl Log {
         // (idempotent: a `K_S` tombstone is permanent; retry).
         self.inner
             .segment_keys
-            .delete(segment.id)
+            .delete(segment.db(), segment.id)
             .await
             .map_err(|e| after_send(segment_key_error(e), UnknownCause::Keepers))?;
         // Hygiene: ask keepers to drop ciphertext bytes. `admit_drop` already
@@ -224,7 +224,7 @@ impl Log {
                 }
                 continue;
             }
-            if self.inner.segment_keys.delete(orphan_id).await.is_err() {
+            if self.inner.segment_keys.delete(db, orphan_id).await.is_err() {
                 remaining.push((orphan_id, orphan_base));
             }
         }
@@ -282,7 +282,7 @@ impl Log {
         // (idempotent: retry).
         self.inner
             .segment_keys
-            .delete(orphan.id)
+            .delete(db, orphan.id)
             .await
             .map_err(|e| after_send(segment_key_error(e), UnknownCause::Keepers))
     }

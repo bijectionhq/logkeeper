@@ -4,7 +4,7 @@
 //! `logkeeper_contract::Heads`.
 //!
 //! A database is a log: a chain of segments. Each segment has one writer key,
-//! one per-segment data key `K_S` in the key home (`keys/<domain>/seg/<segment>`),
+//! one per-segment data key `K_S` in the key home (`keys/<domain>/db/<db>/seg/<segment>`),
 //! and three fixed members, one per zone. One register per database,
 //! `head/<pool>/<hh>/<db>`, decides who writes; its compare-and-set inside
 //! [`Heads::seal`] is the only authority act, and no clock takes part in it.
@@ -94,9 +94,10 @@ pub use identity::{
     signed_message,
 };
 pub use keys::{
-    D_SEG, Key32, L_KEY, MASKING_LEN, MAX_SEGMENT_RECORDS, PAYLOAD_TAG, SegmentKey,
-    SegmentKeyError, SegmentKeys, kek_path, open_record_payload, payload_aad, roll_due,
-    seal_record_payload, seal_record_payload_with_nonce, segment_key_path,
+    D_SEG, Key32, L_KEY, ListedSegmentKey, MASKING_LEN, MAX_SEGMENT_RECORDS, PAYLOAD_TAG,
+    SegmentKey, SegmentKeyError, SegmentKeys, kek_path, open_record_payload, payload_aad,
+    roll_due, seal_record_payload, seal_record_payload_with_nonce, segment_key_path,
+    segment_key_prefix,
 };
 pub use segment::{
     BATCH_SEAL_BYTES, BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, LOG_FORMAT, Lsn,

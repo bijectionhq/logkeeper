@@ -41,6 +41,12 @@ pub trait KeyBucket: Send + Sync {
     fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move { Err(Error::Unsupported(format!("{} deletes no key object, not {path}", self.name()))) })
     }
+
+    /// The paths of the objects under `prefix` (a path ending in `/`), in any order. It reads that prefix only, never
+    /// the rest of the bucket: a per-database listing costs what that database holds (SCALE-v1 S4).
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move { Err(Error::Unsupported(format!("{} lists no key objects, not {prefix}", self.name()))) })
+    }
 }
 
 /// An in-memory bucket, for tests and single-process tools.
@@ -95,5 +101,14 @@ impl KeyBucket for MemoryKeyBucket {
     fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<()>> {
         self.state.lock().0.remove(path);
         Box::pin(async { Ok(()) })
+    }
+
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        // A range over the ordered map: only the prefix's own entries are visited.
+        let found = self.state.lock().0.range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .take_while(|(path, _)| path.starts_with(prefix))
+            .map(|(path, _)| path.clone())
+            .collect();
+        Box::pin(async move { Ok(found) })
     }
 }

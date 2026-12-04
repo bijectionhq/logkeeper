@@ -163,6 +163,18 @@ impl KeyHome {
         Err(Error::Busy(format!("the secondary key-home bucket kept changing under {path}")))
     }
 
+    /// The paths, relative to the home and under `relative_prefix`, of the objects the primary holds there (the
+    /// secondary while the primary is unreachable), tombstones included. Lists that prefix only.
+    pub(crate) async fn list(&self, relative_prefix: &str) -> Result<Vec<String>> {
+        let prefix = self.path(relative_prefix);
+        let paths = match self.primary.list(&prefix).await {
+            Ok(paths) => paths,
+            Err(Error::Unavailable(_)) => self.secondary.list(&prefix).await?,
+            Err(error) => return Err(error),
+        };
+        Ok(paths.into_iter().filter_map(|path| path.strip_prefix(&self.prefix).map(str::to_owned)).collect())
+    }
+
     /// Destroys `relative` in both buckets by a plain delete, primary first; a missing object is destroyed already.
     /// Unlike a tombstone it leaves nothing that keeps the name from being created again, so its caller guards that.
     pub(crate) async fn delete(&self, relative: &str) -> Result<()> {

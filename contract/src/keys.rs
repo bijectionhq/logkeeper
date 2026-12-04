@@ -1,6 +1,7 @@
 //! Per-segment data keys (`IDEAL.md` §0.1): at genesis the sealer generates a
 //! fresh data key `K_S`, writes it create-only to the key home at
-//! `keys/<domain>/seg/<segment>` wrapped under the pool's cached KEK, and seals
+//! `keys/<domain>/db/<db>/seg/<segment>` (SCALE-v1 S4) wrapped under the pool's
+//! cached KEK, recording the head version its CAS expects, and seals
 //! every record payload under `K_S` with a random nonce before `append`.
 //! Keepers store ciphertext only and need no keys. Readers (`read`, `feed`,
 //! recovery) fetch `K_S` from the key home and cache it for at most `L_key`.
@@ -17,7 +18,8 @@ use ring::{
 use zeroize::Zeroize;
 
 use crate::api::BoxFuture;
-use crate::identity::PoolId;
+use crate::head::HeadVersion;
+use crate::identity::{DbRef, PoolId};
 use crate::segment::{Lsn, SegmentId, sealed_masking};
 
 /// How long a reader may cache a segment key before re-reading the key home.
@@ -40,10 +42,19 @@ pub fn kek_path(domain: &str, pool: &PoolId) -> String {
     format!("keys/{domain}/kek/{}", pool.as_str())
 }
 
-/// Key-home object path of `segment`'s data key:
-/// `keys/<domain>/seg/<segment>` (32 lowercase hex digits).
-pub fn segment_key_path(domain: &str, segment: SegmentId) -> String {
-    format!("keys/{domain}/seg/{segment}")
+/// Key-home prefix of every data key of `db` (SCALE-v1 S4):
+/// `keys/<domain>/db/<db>/seg/` (`<db>` is 32 lowercase hex digits). Orphan
+/// collection and drop list this prefix only, so their cost grows with that
+/// database's segments and never with the cell.
+pub fn segment_key_prefix(domain: &str, db: &DbRef) -> String {
+    format!("keys/{domain}/db/{:032x}/seg/", db.db.0)
+}
+
+/// Key-home object path of `segment`'s data key in `db`:
+/// `keys/<domain>/db/<db>/seg/<segment>` (each 32 lowercase hex digits).
+/// The path names the database, not the pool: a pool move keeps it.
+pub fn segment_key_path(domain: &str, db: &DbRef, segment: SegmentId) -> String {
+    format!("{}{segment}", segment_key_prefix(domain, db))
 }
 
 /// Whether a segment open for `age` with `records` sealed under `K_S` must
@@ -134,31 +145,63 @@ impl fmt::Display for SegmentKeyError {
 
 impl std::error::Error for SegmentKeyError {}
 
-/// The key home's per-segment data keys (`keys/<domain>/seg/<segment>`).
-/// Implemented by `keyhome::SegmentKeys` (with the `logkeeper` feature) and by
+/// One live data key of a database, as [`SegmentKeys::list`] reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListedSegmentKey {
+    pub segment: SegmentId,
+    /// The head version the creating genesis attempt's CAS expected
+    /// (KS-ORPHAN-v1), recorded in the key's envelope at `create`. `None`
+    /// for a key whose envelope records none (written before the field
+    /// existed): undecidable, so orphan collection keeps it.
+    pub expected: Option<HeadVersion>,
+}
+
+/// The key home's per-segment data keys
+/// (`keys/<domain>/db/<db>/seg/<segment>`). Implemented by
+/// `keyhome::SegmentKeys` (with the `logkeeper` feature) and by
 /// `logkeeper_testkit::MemorySegmentKeys` for tests.
+///
+/// Every method names the database (`DbRef`): the key path is per database
+/// (SCALE-v1 S4), and the pool whose key-encryption key wraps `K_S` is
+/// `db.pool`.
 pub trait SegmentKeys: Send + Sync {
-    /// Writes `key` create-only for `segment` in `pool`, wrapped under the
-    /// pool's cached key-encryption key. Refuses [`SegmentKeyError::Conflict`]
-    /// if a key already exists, or [`SegmentKeyError::Punctured`] if deleted.
+    /// Writes `key` create-only for `segment` of `db`, wrapped under the
+    /// cached key-encryption key of `db.pool`, recording `expected`: the head
+    /// version the genesis attempt's CAS expects (KS-ORPHAN-v1). Refuses
+    /// [`SegmentKeyError::Conflict`] if a key already exists, or
+    /// [`SegmentKeyError::Punctured`] if deleted.
     fn create<'a>(
         &'a self,
-        pool: &'a PoolId,
+        db: &'a DbRef,
         segment: SegmentId,
+        expected: HeadVersion,
         key: &'a Key32,
     ) -> BoxFuture<'a, Result<(), SegmentKeyError>>;
 
-    /// Reads `K_S` for `segment` in `pool`, cached for at most `L_key`.
+    /// Reads `K_S` for `segment` of `db`, cached for at most `L_key`.
     /// Refuses [`SegmentKeyError::Punctured`] once deleted.
     fn get<'a>(
         &'a self,
-        pool: &'a PoolId,
+        db: &'a DbRef,
         segment: SegmentId,
     ) -> BoxFuture<'a, Result<SegmentKey, SegmentKeyError>>;
 
-    /// Deletes `K_S` for `segment` (idempotent; subsequent reads refuse
-    /// [`SegmentKeyError::Punctured`]).
-    fn delete<'a>(&'a self, segment: SegmentId) -> BoxFuture<'a, Result<(), SegmentKeyError>>;
+    /// Deletes `K_S` for `segment` of `db` (idempotent; subsequent reads
+    /// refuse [`SegmentKeyError::Punctured`]).
+    fn delete<'a>(
+        &'a self,
+        db: &'a DbRef,
+        segment: SegmentId,
+    ) -> BoxFuture<'a, Result<(), SegmentKeyError>>;
+
+    /// The live (not deleted) data keys of `db`, found by listing
+    /// `keys/<domain>/db/<db>/seg/` only: never another database's prefix.
+    /// A listing alone never licenses a delete (KS-ORPHAN-v1): the caller
+    /// decides each key from the head chain and its `expected`.
+    fn list<'a>(
+        &'a self,
+        db: &'a DbRef,
+    ) -> BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>>;
 }
 
 /// The AAD binding a sealed record payload to its segment, position, and masking bit.
@@ -322,9 +365,18 @@ mod tests {
     fn key_paths_follow_ideal_layout() {
         let pool = PoolId::new("pool-a").unwrap();
         assert_eq!(kek_path("prod", &pool), "keys/prod/kek/pool-a");
+        let db = DbRef {
+            cell: crate::identity::CellId::new("cell-a").unwrap(),
+            pool,
+            db: crate::identity::DbId(0x7),
+        };
         assert_eq!(
-            segment_key_path("prod", SegmentId(0x2a)),
-            "keys/prod/seg/0000000000000000000000000000002a"
+            segment_key_prefix("prod", &db),
+            "keys/prod/db/00000000000000000000000000000007/seg/"
+        );
+        assert_eq!(
+            segment_key_path("prod", &db, SegmentId(0x2a)),
+            "keys/prod/db/00000000000000000000000000000007/seg/0000000000000000000000000000002a"
         );
     }
 }

@@ -357,7 +357,8 @@ async fn the_root_fetch_is_fixed_at_construction() {
 #[tokio::test(start_paused = true)]
 async fn failed_k_s_create_never_installs_segment_as_head() {
     use logkeeper_contract::{
-        Key32, PoolId, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
+        DbRef, HeadVersion, Key32, ListedSegmentKey, SegmentId, SegmentKey, SegmentKeyError,
+        SegmentKeys,
     };
 
     struct FailingCreateKeys(Arc<MemorySegmentKeys>);
@@ -365,8 +366,9 @@ async fn failed_k_s_create_never_installs_segment_as_head() {
     impl SegmentKeys for FailingCreateKeys {
         fn create<'a>(
             &'a self,
-            _pool: &'a PoolId,
+            _db: &'a DbRef,
             _segment: SegmentId,
+            _expected: HeadVersion,
             _key: &'a Key32,
         ) -> logkeeper_contract::BoxFuture<'a, Result<(), SegmentKeyError>> {
             Box::pin(async { Err(SegmentKeyError::Unavailable("key home write failed".into())) })
@@ -374,17 +376,25 @@ async fn failed_k_s_create_never_installs_segment_as_head() {
 
         fn get<'a>(
             &'a self,
-            pool: &'a PoolId,
+            db: &'a DbRef,
             segment: SegmentId,
         ) -> logkeeper_contract::BoxFuture<'a, Result<SegmentKey, SegmentKeyError>> {
-            self.0.get(pool, segment)
+            self.0.get(db, segment)
         }
 
         fn delete<'a>(
             &'a self,
+            db: &'a DbRef,
             segment: SegmentId,
         ) -> logkeeper_contract::BoxFuture<'a, Result<(), SegmentKeyError>> {
-            self.0.delete(segment)
+            self.0.delete(db, segment)
+        }
+
+        fn list<'a>(
+            &'a self,
+            db: &'a DbRef,
+        ) -> logkeeper_contract::BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>> {
+            self.0.list(db)
         }
     }
 

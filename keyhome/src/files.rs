@@ -146,6 +146,36 @@ impl KeyBucket for FileKeyBucket {
         });
         Box::pin(async move { deleted })
     }
+
+    /// The objects directly under `prefix`'s directory (the per-database segment-key prefix has no deeper level).
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        let listed = (|| {
+            let trimmed = prefix.trim_end_matches('/');
+            let inside = !trimmed.is_empty() && Path::new(trimmed).components().all(|component| match component {
+                Component::Normal(name) => !name.to_string_lossy().ends_with(LEAF_SUFFIX),
+                _ => false,
+            });
+            if !inside {
+                return Err(Error::Invalid(format!("key prefix {prefix:?}")));
+            }
+            let entries = match std::fs::read_dir(self.root.join(trimmed)) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) => return Err(io_error("listing key objects", error)),
+            };
+            let mut found = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|error| io_error("listing key objects", error))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // Staged temporaries start with `.`; directories carry no suffix.
+                if let Some(object) = name.strip_suffix(LEAF_SUFFIX).filter(|object| !object.starts_with('.')) {
+                    found.push(format!("{trimmed}/{object}"));
+                }
+            }
+            Ok(found)
+        })();
+        Box::pin(async move { listed })
+    }
 }
 
 /// Passive: a KMS whose one key is a local file. Development only; see the module documentation.

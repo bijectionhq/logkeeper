@@ -343,7 +343,8 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
 #[tokio::test(start_paused = true)]
 async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
     use logkeeper_contract::{
-        Key32, PoolId, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
+        DbRef, HeadVersion, Key32, ListedSegmentKey, SegmentId, SegmentKey, SegmentKeyError,
+        SegmentKeys,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -355,23 +356,25 @@ async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
     impl SegmentKeys for FailingDeleteKeys {
         fn create<'a>(
             &'a self,
-            pool: &'a PoolId,
+            db: &'a DbRef,
             segment: SegmentId,
+            expected: HeadVersion,
             key: &'a Key32,
         ) -> logkeeper_contract::BoxFuture<'a, Result<(), SegmentKeyError>> {
-            self.inner.create(pool, segment, key)
+            self.inner.create(db, segment, expected, key)
         }
 
         fn get<'a>(
             &'a self,
-            pool: &'a PoolId,
+            db: &'a DbRef,
             segment: SegmentId,
         ) -> logkeeper_contract::BoxFuture<'a, Result<SegmentKey, SegmentKeyError>> {
-            self.inner.get(pool, segment)
+            self.inner.get(db, segment)
         }
 
         fn delete<'a>(
             &'a self,
+            db: &'a DbRef,
             segment: SegmentId,
         ) -> logkeeper_contract::BoxFuture<'a, Result<(), SegmentKeyError>> {
             if self.fail_delete.load(Ordering::Relaxed) {
@@ -379,7 +382,14 @@ async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
                     Err(SegmentKeyError::Unavailable("key home unreachable".into()))
                 });
             }
-            self.inner.delete(segment)
+            self.inner.delete(db, segment)
+        }
+
+        fn list<'a>(
+            &'a self,
+            db: &'a DbRef,
+        ) -> logkeeper_contract::BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>> {
+            self.inner.list(db)
         }
     }
 

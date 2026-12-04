@@ -159,7 +159,7 @@ impl Log {
                 };
                 *sent = true;
                 let (segment, signer, data_key) =
-                    self.prepare(db, Lsn(base), predecessor, masking).await?;
+                    self.prepare(db, current.version, Lsn(base), predecessor, masking).await?;
                 if let Some(old) = &hot
                     && let Err(error) = self.admit(&segment.genesis, old).await
                 {

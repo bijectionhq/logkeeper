@@ -73,7 +73,7 @@ impl MemoryLog {
             admit_drop(self, segment, coverage, verifier.as_ref(), roots.as_ref()).await?;
             // Delete K_S first, then drop keeper bytes (IDEAL §0.1).
             segment_keys
-                .delete(segment.id)
+                .delete(segment.db(), segment.id)
                 .await
                 .map_err(|_| WriteError::unknown(UnknownCause::Keepers))?;
             if let Some(state) = self.lock().segments.get_mut(&segment.id) {

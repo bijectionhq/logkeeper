@@ -65,4 +65,14 @@ impl KeyBucket for ObjectStoreBucket {
             }
         })
     }
+
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            use futures::TryStreamExt as _;
+            // `object_store` lists by whole path segments: `a/b` lists `a/b/...` and never `a/bc`.
+            let under = Path::from(prefix.trim_end_matches('/'));
+            let metas: Vec<object_store::ObjectMeta> = self.client.list(Some(&under)).try_collect().await.map_err(unavailable)?;
+            Ok(metas.into_iter().map(|meta| meta.location.to_string()).collect())
+        })
+    }
 }
