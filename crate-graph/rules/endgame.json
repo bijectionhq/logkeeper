@@ -1,5 +1,5 @@
 {
- "about": "The crate-graph endgame (docs/CRATE-GRAPH.md, 'Target (endgame)'). Read by metrics/endgame.py. A rule is pending while a crate in its `requires` is not a workspace member, or while its `wave` is not marked done below. A wave agent marks its wave done in the commit that lands it.",
+ "about": "The crate-graph endgame (docs/CRATE-GRAPH.md, 'Target (endgame)'). crate-graph.json names this file as its endgame; the vendored tool (tools/crate-graph, crate_graph/endgame.py) reads it from the analysed revision. A rule is pending while a crate in its `requires` is not a workspace member, or while its `wave` is not marked done below. A wave agent marks its wave done in the commit that lands it.",
  "targets": [
   {"crate": "logkeeper-law", "job": "pure safety rules", "depends_on": []},
   {"crate": "logkeeper-contract", "job": "vocabulary: head, segment, checkpoint, basis, sign, identity, keys, api, error", "depends_on": ["logkeeper-law"]},
@@ -50,6 +50,7 @@
   {"item": "MemoryKeepers", "to": "logkeeper-testkit"}
  ],
  "production": ["logkeeper-law", "logkeeper-contract", "logkeeper-proto", "logkeeper-net", "keyhome", "logkeeper-history", "logkeeper-keeper", "logkeeper", "logkeeper-server"],
+ "modgraph_run": "api",
  "rules": [
   {"id": "R1", "name": "keepers hold no keys", "kind": "closure_excludes",
    "from": ["logkeeper-keeper", "logkeeper-server"], "exclude": ["keyhome", "logkeeper"],

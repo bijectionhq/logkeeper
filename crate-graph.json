@@ -1,0 +1,22 @@
+{
+ "format": 1,
+ "name": "logkeeper",
+ "about": "Logkeeper's crate-graph policy, read by the vendored tool at tools/crate-graph (bijectionhq/crate-graph; see its README and VENDORED.md). The boundary policy, the module rules and the endgame are tracked files under crate-graph/rules/, read from the analysed revision (`tree:`), so a revision is checked against its own policy. Every member is an API root in the `api` run (the crates are libraries other repositories link, such as RTDB); the `bins` run shows what the keeper binary needs. Gate: python3 -I tools/crate-graph/crate-graph endgame --enforce.",
+ "workspace": {
+  "ignore_dirs": ["tools/crate-graph"],
+  "proof_dirs": ["verification/verus"]
+ },
+ "boundaries": [
+  {"name": "crates", "policy": "tree:crate-graph/rules/crates.json"}
+ ],
+ "god_objects": {"top": 30},
+ "liveness": {
+  "runs": [
+   {"name": "api", "api_roots": "members"},
+   {"name": "bins", "api_roots": []}
+  ],
+  "top": 20,
+  "module_rules": "tree:crate-graph/rules/modules.json"
+ },
+ "endgame": "tree:crate-graph/rules/endgame.json"
+}

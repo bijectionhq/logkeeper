@@ -6,7 +6,7 @@
 #   -C <repo>   the git checkout to read (default: the checkout holding this script)
 #   -r <rev>    the revision to analyse (default: HEAD); its tree is exported with `git archive`, so the
 #               working tree's uncommitted changes are never measured
-#   --enforce endgame   exit 1 when an enforced endgame rule that is not pending fails (rules/endgame.json)
+#   --enforce endgame   exit 1 when an enforced endgame rule that is not pending fails (crate-graph/rules/endgame.json)
 #   --wave <n>  score the endgame as if waves 1..n were done (to try a wave before marking it done)
 #   <out-dir>   where outputs go (default: <repo>/target/crate-graph)
 #
@@ -69,12 +69,12 @@ step 08-longest-chain.txt  $PY "$TOOLS/metrics/longest_chain.py" metadata.json -
 step 09-graph-metrics.json $PY "$TOOLS/metrics/graph_metrics.py" --repo "$REPO" "$SHA"
 step 10-code-closure.json  $PY "$TOOLS/metrics/code_closure.py" --repo "$REPO" "$SHA"
 step 11-god-objects.txt    $PY "$TOOLS/metrics/god_objects.py" --repo "$REPO" --top 30 "$SHA"
-step 12-boundaries.txt     $PY "$TOOLS/metrics/boundaries_check.py" metadata.json "$TOOLS/rules/crates.json"
+step 12-boundaries.txt     $PY "$TOOLS/metrics/boundaries_check.py" metadata.json "$REPO/crate-graph/rules/crates.json"
 # Module level: where the structure of a 4-crate workspace lives.
 # 13: every member's pub surface is an API root (the crates are libraries other repos link);
 # 14: only bin targets are production roots, so it shows what the keeper binary needs.
 step 13-modgraph.txt       $PY "$TOOLS/tools/modgraph.py" metadata.json $SCOPE $API_ROOTS --top 20 \
-                               --rules "$TOOLS/rules/modules.json" --json 13-modgraph.json
+                               --rules "$REPO/crate-graph/rules/modules.json" --json 13-modgraph.json
 step 14-modgraph-bins.txt  $PY "$TOOLS/tools/modgraph.py" metadata.json $SCOPE --json 14-modgraph-bins.json
 step 15-deadmods.txt       $PY "$TOOLS/tools/deadmods.py" metadata.json $SCOPE --json 15-deadmods.json
 # 16: dead private items (every pub item counts as API); 17: items no bin, test or harness reaches.
@@ -82,11 +82,11 @@ step 16-deaditems-api.txt  $PY "$TOOLS/tools/deaditems.py" metadata.json $SCOPE 
 step 17-deaditems-bins.txt $PY "$TOOLS/tools/deaditems.py" metadata.json $SCOPE --json 17-deaditems-bins.json
 echo "$SHA" > "$OUT/REVISION"
 echo "outputs for $SHA in $OUT"
-# The endgame scorecard: rules, target crates, waves and the module -> crate map of rules/endgame.json.
+# The endgame scorecard: rules, target crates, waves and the module -> crate map of crate-graph/rules/endgame.json.
 # Without --enforce it never fails the run; with it, the run's status is the gate's.
 echo "== 18-endgame.txt"
 GATE=0
-$PY "$TOOLS/metrics/endgame.py" metadata.json 13-modgraph.json "$TOOLS/rules/endgame.json" $WAVE $ENFORCE \
+$PY "$TOOLS/metrics/endgame.py" metadata.json 13-modgraph.json "$REPO/crate-graph/rules/endgame.json" $WAVE $ENFORCE \
     --json 18-endgame.json > 18-endgame.txt || GATE=$?
 cat 18-endgame.txt
 exit $GATE
