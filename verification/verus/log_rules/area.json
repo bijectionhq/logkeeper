@@ -14,7 +14,7 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 160,
+  "min_verified_functions": 161,
   "controls": {
     "resign-equivocates": {
       "mutate": [
@@ -71,6 +71,28 @@
         }
       ],
       "min_verified_functions": 154
+    },
+    "reseal-drops-previous": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "    if held_previous_last == sent_previous_last && same_previous && same_chain {",
+          "replace": "    if held_previous_last == sent_previous_last && same_chain {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "reseal_admission",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "law/src/segment.rs",
+          "function": "reseal_admission",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 160
     },
     "held-past-accepted": {
       "mutate": [

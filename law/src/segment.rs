@@ -347,6 +347,44 @@ pub fn seals_equivocate(
     }
 }
 
+/// HEADS-v1 H1, H7: what a keeper does with a seal sent at the `last` of a
+/// seal it already holds (a beacon, or a re-signed `committed_seal`).
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum ResealAdmission {
+    /// A re-signature of the held seal: same `previous_last`, `previous` and
+    /// `chain` (only `commit` may differ).
+    Admit,
+    /// Another `previous_last`, `previous` or `chain` at the same end: a
+    /// definite refusal (`SegRefusal::Equivocated { held }`, `held` the held
+    /// seal, which equivocates with it by `seals_equivocate`'s same-end case).
+    Equivocation,
+}
+
+/// HEADS-v1 H1: a re-signature of a batch end keeps that end's
+/// `previous_last`, `previous` and `chain`. `held_previous_last` and
+/// `sent_previous_last` are the two seals' `previous_last` at one `last`;
+/// `same_previous` and `same_chain` whether their `previous` and `chain`
+/// are equal. Exactly `seals_equivocate`'s same-end case, negated.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (out == ResealAdmission::Admit)
+        == (sent_previous_last == held_previous_last && same_previous && same_chain),
+    (out == ResealAdmission::Equivocation)
+        == (sent_previous_last != held_previous_last || !same_previous || !same_chain),
+))]
+pub fn reseal_admission(
+    held_previous_last: u64,
+    sent_previous_last: u64,
+    same_previous: bool,
+    same_chain: bool,
+) -> ResealAdmission {
+    if held_previous_last == sent_previous_last && same_previous && same_chain {
+        ResealAdmission::Admit
+    } else {
+        ResealAdmission::Equivocation
+    }
+}
+
 // ---- K6: trim and expiry -------------------------------------------------
 
 /// Outcome of K6(a) [`trim_base`]: checked arithmetic, no saturation at `u64::MAX`.
@@ -1269,5 +1307,38 @@ mod tests {
         assert!(seals_equivocate(span(2, 5), span(3, 9), false, false, false, false));
         assert!(seals_equivocate(span(2, 9), span(4, 6), false, false, false, false));
         assert!(!seals_equivocate(span(2, 5), span(6, 9), false, false, false, false));
+    }
+
+    #[test]
+    fn heads_reseal_keeps_previous() {
+        // RTDB P29: base -> A@1, A -> B@2, then B@2 re-signed with
+        // `previous = base`: another `previous_last` (0 for 1), or the same
+        // `previous_last` with another `previous`, is equivocation.
+        assert_eq!(reseal_admission(1, 1, true, true), ResealAdmission::Admit);
+        assert_eq!(reseal_admission(1, 0, true, true), ResealAdmission::Equivocation);
+        assert_eq!(reseal_admission(1, 1, false, true), ResealAdmission::Equivocation);
+        assert_eq!(reseal_admission(1, 1, true, false), ResealAdmission::Equivocation);
+        // It is `seals_equivocate`'s same-end case: a refused reseal and the
+        // held seal are evidence by themselves.
+        let span = |previous_last, last| SealSpan { previous_last, last };
+        for held in 0..4u64 {
+            for sent in 0..4u64 {
+                for same_previous in [false, true] {
+                    for same_chain in [false, true] {
+                        let refused = reseal_admission(held, sent, same_previous, same_chain)
+                            == ResealAdmission::Equivocation;
+                        let equivocate = seals_equivocate(
+                            span(held, 4),
+                            span(sent, 4),
+                            same_previous,
+                            same_chain,
+                            false,
+                            false,
+                        );
+                        assert_eq!(refused, equivocate, "{held} {sent} {same_previous} {same_chain}");
+                    }
+                }
+            }
+        }
     }
 }
