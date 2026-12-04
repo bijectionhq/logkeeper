@@ -9,10 +9,11 @@ listed in [`../formal-inventory.md`](../formal-inventory.md#lean-abstract-0-mode
 | --- | --- |
 | `Logkeeper.Ideal.Quorum` | Quorums over any member list (`n < 2·|Q|`), quorum intersection |
 | `Logkeeper.Ideal.Chain` | The hash chain, the premise `ChainInjective` (H-inj), agreement and extension lemmas |
-| `Logkeeper.Ideal.System` | The state (with the `K_S` key home over an abstract data-key type), the steps (genesis, write, accept, beacon, commit, fence, repair, restart, empty restart, seal, wake, adopt, declared loss, drop, fresh-read steps; `createKey`, `casFail`, `dropOrphan`, `dropKey`), checkpoints and `Checkpoint.Verified` |
+| `Logkeeper.Ideal.System` | The state (with the `K_S` key home over an abstract data-key type), the steps (genesis, write, accept, beacon, commit, fence, repair, restart, empty restart, seal (the terminal seal `Next.done expectedEnd` included), wake, adopt, declared loss, drop, fresh-read steps; `createKey`, `casFail`, `dropOrphan`, `dropKey`), checkpoints and `Checkpoint.Verified` |
 | `Logkeeper.Ideal.Invariant` | The inductive invariant and its preservation by every step |
 | `Logkeeper.Ideal.Theorems` | T1(a), T1(b), T1(c), T2(i), T2(iii), drop safety, P1, repair, declared loss and its RPO, empty restarts |
 | `Logkeeper.Ideal.Keys` | The `K_S` lifecycle (IDEAL §0.1): its invariant `KInv`; `K_S` created before the head CAS, never deleted by a lost or ambiguous CAS, pairwise distinct data keys, orphan keys decrypt nothing, Drop erases |
+| `Logkeeper.Ideal.Term` | TERM-v1: `EndCause` (`Moved`, `Lost`, `Terminal`); a terminal seal needs a quorum fence and `expected_end = E`; `End` is absorbing (wake refused); reads at the final cut stay available until Drop |
 | `Logkeeper.Ideal.Roots` | Root bases (`Empty`, `Checkpoint`, `Fork`, `Reroot`, `Lost`): fork, re-root (cold restore) and adopt continuity |
 | `Logkeeper.Ideal.Example` | A concrete reachable run (non-vacuity witness) |
 

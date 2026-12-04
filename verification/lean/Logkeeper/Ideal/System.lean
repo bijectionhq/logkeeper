@@ -119,6 +119,8 @@ inductive KeyState (X : Type) where
 inductive Head (R : Type) where
   | hot (S : Nat)
   | cold (through : Nat) (root : Nat → R)
+  /-- `End` of cause `Terminal` (a terminal seal, TERM-v1) or `Lost` (a declared loss): see
+  `EndedBy`. -/
   | done
   /-- `End{end, successor: {pool, root}}` of a pool move, sealing `S` at `E`. -/
   | moved (S E : Nat) (root : Nat → R)
@@ -127,13 +129,14 @@ inductive Head (R : Type) where
 inductive Next (R : Type) where
   | hot (S' : Nat)
   | cold (root : Nat → R)
-  | done
+  /-- `Ending::Terminal { expected_end }` (TERM-v1): the terminal seal. -/
+  | done (expectedEnd : Nat)
   | moved (root : Nat → R)
 
 def Next.toHead {R : Type} (S E : Nat) : Next R → Head R
   | .hot S' => .hot S'
   | .cold root => .cold E root
-  | .done => .done
+  | .done _ => .done
   | .moved root => .moved S E root
 
 structure Sys (K W R X : Type) where
@@ -216,7 +219,8 @@ def NextOk (H : D → R → D) (d0 : D) (s : Sys K W R X) (S E : Nat) : Next R �
   | .hot S' => ∃ g', s.gen S' = some g' ∧ g'.base = E + 1 ∧ s.installed S' = none ∧
       chainTo H d0 (s.log S') E = chainTo H d0 (s.log S) E
   | .cold root => chainTo H d0 root E = chainTo H d0 (s.log S) E
-  | .done => True
+  -- TERM-v1: refused `EndMismatch` unless the recovered end is the caller's `expected_end`.
+  | .done expectedEnd => expectedEnd = E
   -- The S3 CAS cannot check the successor root; the adopter does (`Step.adopt`).
   | .moved _ => True
 

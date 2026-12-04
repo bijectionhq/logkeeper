@@ -146,7 +146,7 @@ theorem kinv_step {s s' : Sys K W R X} (h : KInv s) (hstep : Step H d0 s s') : K
         · rw [upd_of_ne _ _ e] at hT
           exact Or.inl hT
       | cold root => exact Or.inl hT
-      | done => exact Or.inl hT
+      | done _ => exact Or.inl hT
       | moved root => exact Or.inl hT
   | wake S' th root g' hh hg hb hi hc hkey =>
     refine h.install ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_

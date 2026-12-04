@@ -6,3 +6,4 @@ import Logkeeper.Ideal.Theorems
 import Logkeeper.Ideal.Example
 import Logkeeper.Ideal.Roots
 import Logkeeper.Ideal.Keys
+import Logkeeper.Ideal.Term

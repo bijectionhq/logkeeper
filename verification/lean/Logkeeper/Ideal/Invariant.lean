@@ -419,7 +419,7 @@ theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
       fun T L hL => (hnolost T L hL).elim, h.lost_unique⟩
     unfold HeadOk
     exact ⟨rfl, hag', f_all_sealed⟩
-  | done =>
+  | done _ =>
     have hold : ∀ T t, s.installed T = some t → s.installed T = some t := fun _ _ x => x
     simp only [Next.install, Next.toHead]
     refine ⟨h.inst_gen, fun T t hT => Nat.lt_succ_of_lt (h.inst_time T t hT), h.inst_inj,
