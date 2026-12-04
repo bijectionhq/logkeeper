@@ -1,0 +1,881 @@
+{
+ "format": 1,
+ "name": "logkeeper",
+ "about": "Example: Logkeeper's policy as of 2026-12-04 (after its wave 5), with the boundary policy, module rules and endgame inlined. In Logkeeper they are tracked files read from the analysed revision (`tree:crate-graph/rules/*.json`). Every member is an API root in the `api` run (the crates are libraries other repositories link); the `bins` run shows what the keeper binary needs.",
+ "workspace": {
+  "ignore_dirs": [
+   "tools/crate-graph"
+  ],
+  "proof_dirs": [
+   "verification/verus"
+  ]
+ },
+ "boundaries": [
+  {
+   "name": "crates",
+   "policy": {
+    "format": 1,
+    "zones": {
+     "libraries": [
+      "logkeeper-law",
+      "logkeeper-contract",
+      "logkeeper-proto",
+      "logkeeper-net",
+      "logkeeper-history",
+      "keyhome",
+      "logkeeper-keeper"
+     ],
+     "client": [
+      "logkeeper"
+     ],
+     "binaries": [
+      "logkeeper-server"
+     ],
+     "test-support": [
+      "logkeeper-testkit"
+     ]
+    },
+    "boundaries": [
+     {
+      "id": "law-is-a-leaf",
+      "from": [
+       "logkeeper-law"
+      ],
+      "to": [],
+      "direct_allow": "to",
+      "context": "product",
+      "graphs": [
+       "declared"
+      ]
+     },
+     {
+      "id": "contract-on-law-only",
+      "from": [
+       "logkeeper-contract"
+      ],
+      "to": [
+       "logkeeper-law"
+      ],
+      "direct_allow": "to",
+      "dev_allow": [
+       "logkeeper-testkit"
+      ],
+      "context": "product",
+      "graphs": [
+       "declared"
+      ]
+     },
+     {
+      "id": "history-on-contract-only",
+      "from": [
+       "logkeeper-history"
+      ],
+      "to": [
+       "logkeeper-contract"
+      ],
+      "direct_allow": "to",
+      "dev_allow": [
+       "logkeeper-testkit"
+      ],
+      "context": "product",
+      "graphs": [
+       "declared"
+      ]
+     },
+     {
+      "id": "proto-on-contract-only",
+      "from": [
+       "logkeeper-proto"
+      ],
+      "to": [
+       "logkeeper-contract"
+      ],
+      "direct_allow": "to",
+      "dev_allow": [
+       "logkeeper-testkit"
+      ],
+      "context": "product",
+      "graphs": [
+       "declared"
+      ]
+     },
+     {
+      "id": "net-on-proto-and-contract",
+      "from": [
+       "logkeeper-net"
+      ],
+      "to": [
+       "logkeeper-proto",
+       "logkeeper-contract"
+      ],
+      "direct_allow": "to",
+      "context": "product",
+      "graphs": [
+       "declared"
+      ]
+     },
+     {
+      "id": "keeper-on-law-contract-proto",
+      "from": [
+       "logkeeper-keeper"
+      ],
+      "to": [
+       "logkeeper-law",
+       "logkeeper-contract",
+       "logkeeper-proto"
+      ],
+      "direct_allow": "to",
+      "dev_allow": [
+       "logkeeper-testkit"
+      ],
+      "context": "product",
+      "graphs": [
+       "declared"
+      ]
+     },
+     {
+      "id": "server-on-keeper-and-net",
+      "from": [
+       "logkeeper-server"
+      ],
+      "to": [
+       "logkeeper-keeper",
+       "logkeeper-net",
+       "logkeeper-proto",
+       "logkeeper-contract"
+      ],
+      "direct_allow": "to",
+      "dev_allow": [
+       "logkeeper-testkit"
+      ],
+      "context": "product",
+      "graphs": [
+       "declared"
+      ]
+     },
+     {
+      "id": "keyhome-on-contract-only",
+      "from": [
+       "keyhome"
+      ],
+      "to": [
+       "logkeeper-contract"
+      ],
+      "direct_allow": "to",
+      "context": "product",
+      "graphs": [
+       "declared"
+      ]
+     },
+     {
+      "id": "nothing-below-depends-on-logkeeper",
+      "from": [
+       "@libraries"
+      ],
+      "to": [
+       "logkeeper"
+      ],
+      "context": "product",
+      "graphs": [
+       "declared"
+      ]
+     }
+    ]
+   }
+  }
+ ],
+ "god_objects": {
+  "top": 30
+ },
+ "liveness": {
+  "runs": [
+   {
+    "name": "api",
+    "api_roots": "members"
+   },
+   {
+    "name": "bins",
+    "api_roots": []
+   }
+  ],
+  "top": 20,
+  "module_rules": [
+   {
+    "id": "fixtures-out-of-production",
+    "why": "test identities, in-memory stand-ins and stand-in records belong to test support, not to modules a production build compiles",
+    "from": [
+     "*"
+    ],
+    "except_from": [
+     "logkeeper_testkit"
+    ],
+    "to": [
+     "*"
+    ],
+    "except_to": [
+     "keyhome"
+    ],
+    "items": [
+     "TestIdentities",
+     "TestIdentity",
+     "sealed_fixture",
+     "MemorySegmentKeys",
+     "MemoryKeepers",
+     "MemoryLog",
+     "MemoryLogWorld",
+     "MemoryKeyBucket",
+     "MemoryKms"
+    ],
+    "exempt": "keyhome's MemoryKms, MemoryKeyBucket, FileKms and FileKeyBucket are production code, not fixtures: RTDB's standalone mode runs a key home on them (keyhome/src/lib.rs). Edges into keyhome are exempt; the names stay listed so a fixture of that name anywhere else is still caught",
+    "ignore_reexports": true
+   },
+   {
+    "id": "log-core-not-transport",
+    "why": "the log protocol runs over a port; only the client's adapters (net, node) may know the wire and TLS shells",
+    "from": [
+     "logkeeper"
+    ],
+    "except_from": [
+     "logkeeper::net",
+     "logkeeper::node"
+    ],
+    "to": [
+     "logkeeper_net",
+     "logkeeper_proto::kwire"
+    ]
+   },
+   {
+    "id": "kwire-not-transport",
+    "why": "the frame layer sits under the TLS transport, not beside it",
+    "from": [
+     "logkeeper_net::kwire",
+     "logkeeper_proto::kwire"
+    ],
+    "to": [
+     "logkeeper_net::transport",
+     "logkeeper_net::certificate"
+    ]
+   },
+   {
+    "id": "keeper-not-codec",
+    "why": "the keeper state machine should not depend on the segment-wire codec",
+    "from": [
+     "logkeeper_keeper::core"
+    ],
+    "to": [
+     "logkeeper_proto::wire"
+    ]
+   },
+   {
+    "id": "caller-not-in-history",
+    "why": "the mTLS caller is a transport concept; the history-proof crate should not own it, nor carry it for others",
+    "from": [
+     "*"
+    ],
+    "except_from": [
+     "logkeeper_history"
+    ],
+    "to": [
+     "logkeeper_history"
+    ],
+    "items": [
+     "Caller",
+     "Scope",
+     "CellId",
+     "PoolId",
+     "NodeId",
+     "IdentityId",
+     "KeyDigest"
+    ]
+   },
+   {
+    "id": "one-keeper-id",
+    "why": "KeeperId is the contract's; logkeeper_history re-exports none of the contract (wave 5), so nothing names it there",
+    "from": [
+     "logkeeper"
+    ],
+    "to": [
+     "logkeeper_history$"
+    ],
+    "items": [
+     "KeeperId"
+    ]
+   }
+  ]
+ },
+ "endgame": {
+  "about": "The crate-graph endgame (docs/CRATE-GRAPH.md, 'Target (endgame)'). crate-graph.json names this file as its endgame; the vendored tool (tools/crate-graph, crate_graph/endgame.py) reads it from the analysed revision. A rule is pending while a crate in its `requires` is not a workspace member, or while its `wave` is not marked done below. A wave agent marks its wave done in the commit that lands it.",
+  "targets": [
+   {
+    "crate": "logkeeper-law",
+    "job": "pure safety rules",
+    "depends_on": []
+   },
+   {
+    "crate": "logkeeper-contract",
+    "job": "vocabulary: head, segment, checkpoint, basis, sign, identity, keys, api, error",
+    "depends_on": [
+     "logkeeper-law"
+    ]
+   },
+   {
+    "crate": "logkeeper-proto",
+    "job": "wire: segment requests and replies, kwire frame and codec, versioning",
+    "depends_on": [
+     "logkeeper-contract"
+    ]
+   },
+   {
+    "crate": "logkeeper-net",
+    "job": "TLS, certificate, connections, Transport trait",
+    "depends_on": [
+     "logkeeper-proto"
+    ]
+   },
+   {
+    "crate": "keyhome",
+    "job": "K_S, pool KEK, lineage, custody, KMS and bucket adapters",
+    "depends_on": [
+     "logkeeper-contract"
+    ]
+   },
+   {
+    "crate": "logkeeper-history",
+    "job": "offline verifier of history, feed and checkpoint proofs",
+    "depends_on": [
+     "logkeeper-contract",
+     "logkeeper-law"
+    ]
+   },
+   {
+    "crate": "logkeeper-keeper",
+    "job": "server core: segments, store and WAL, durability, witness signing",
+    "depends_on": [
+     "logkeeper-law",
+     "logkeeper-contract",
+     "logkeeper-proto"
+    ]
+   },
+   {
+    "crate": "logkeeper",
+    "job": "client: Log, head register, hints and placement",
+    "depends_on": [
+     "logkeeper-law",
+     "logkeeper-contract",
+     "logkeeper-proto",
+     "logkeeper-net"
+    ]
+   },
+   {
+    "crate": "logkeeper-server",
+    "job": "binary: config, env, metrics, wiring",
+    "depends_on": [
+     "logkeeper-keeper",
+     "logkeeper-net"
+    ]
+   },
+   {
+    "crate": "logkeeper-testkit",
+    "job": "reference log, in-memory stand-ins, conformance, chaos and fuzz harnesses",
+    "depends_on": [
+     "*"
+    ],
+    "dev_only": true
+   }
+  ],
+  "waves": [
+   {
+    "n": 1,
+    "name": "testkit",
+    "status": "done"
+   },
+   {
+    "n": 2,
+    "name": "law (one copy of the rules; Verus moves to the real crate)",
+    "status": "done"
+   },
+   {
+    "n": 3,
+    "name": "proto + net",
+    "status": "done"
+   },
+   {
+    "n": 4,
+    "name": "keeper + server split (turns on R1)",
+    "status": "done"
+   },
+   {
+    "n": 5,
+    "name": "surfaces: pub(crate), facades, drop stream:: and next:: (turns on R7 and R8)",
+    "status": "done"
+   }
+  ],
+  "map": [
+   {
+    "module": "logkeeper_contract::rules",
+    "to": "logkeeper-law"
+   },
+   {
+    "module": "logkeeper::stream::log::rules",
+    "to": "logkeeper-law"
+   },
+   {
+    "module": "logkeeper_contract::next",
+    "to": "logkeeper-contract",
+    "note": "split into head, segment, checkpoint, basis, sign, identity, keys, api"
+   },
+   {
+    "module": "logkeeper_contract::next::log::reference",
+    "to": "logkeeper-testkit"
+   },
+   {
+    "module": "logkeeper_contract::conformance",
+    "to": "logkeeper-testkit"
+   },
+   {
+    "module": "logkeeper_contract::test_support",
+    "to": "logkeeper-testkit"
+   },
+   {
+    "module": "logkeeper::stream::log::memory",
+    "to": "logkeeper-testkit"
+   },
+   {
+    "module": "logkeeper::stream::log::fuzzing",
+    "to": "logkeeper-testkit"
+   },
+   {
+    "module": "logkeeper::stream::log::proto",
+    "to": "logkeeper-proto"
+   },
+   {
+    "module": "logkeeper::stream::log::wire",
+    "to": "logkeeper-proto"
+   },
+   {
+    "module": "logkeeper::stream::kwire",
+    "to": "logkeeper-net",
+    "note": "wave 3 left only a re-export of logkeeper_net::Transport for RTDB; removed at wave 5 (the client has no stream namespace)"
+   },
+   {
+    "module": "logkeeper::stream::transport",
+    "to": "logkeeper-net",
+    "note": "wave 3 moved TLS, certificates, discovery and connections to logkeeper-net; wave 4 moved the keeper's Config and serving loop to logkeeper-server (logkeeper_server::config). The re-export of four logkeeper_net items kept for RTDB was removed at wave 5"
+   },
+   {
+    "module": "logkeeper::stream::certificate",
+    "to": "logkeeper-net"
+   },
+   {
+    "module": "logkeeper::stream::log::net",
+    "to": "logkeeper",
+    "note": "TransportPort, the Log's KeeperPort adapter (the port is the client seam); the wire glue moved to logkeeper_net::segment"
+   },
+   {
+    "module": "logkeeper::stream::log::keeper",
+    "to": "logkeeper-proto",
+    "note": "wave 4 moved the state machine to logkeeper_keeper::core; the re-export of the proto wire types and the contract's Caller kept for RTDB was removed at wave 5"
+   },
+   {
+    "module": "logkeeper::stream::log::store",
+    "to": "logkeeper-keeper"
+   },
+   {
+    "module": "logkeeper::stream::log::recovery",
+    "to": "logkeeper",
+    "note": "the paced reseal queue drives the client's Log::reseal after a zone loss: a client concern, and moving it would make the keeper link the client (R2)"
+   },
+   {
+    "module": "logkeeper::stream::log::admission",
+    "to": "logkeeper",
+    "note": "admission paces the client's shared resources (key-home fetches, the reseal storm); its one user is recovery"
+   },
+   {
+    "module": "logkeeper::stream::durability",
+    "to": "logkeeper-keeper"
+   },
+   {
+    "module": "logkeeper::stream::log::identity",
+    "to": "logkeeper-contract",
+    "note": "a 5-line shim of the contract's identity; deleted at wave 5"
+   },
+   {
+    "module": "logkeeper::stream::metrics",
+    "to": "logkeeper-server"
+   },
+   {
+    "bin": "logkeeper-server:logkeeper",
+    "to": "logkeeper-server",
+    "note": "server/src/main.rs (wave 4; was logkeeper:logkeeper, src/main.rs); the binary keeps its name, and deploy/ stays at the root, where external Terraform sources it"
+   }
+  ],
+  "items": [
+   {
+    "item": "MemorySegmentKeys",
+    "to": "logkeeper-testkit"
+   },
+   {
+    "item": "TestIdentities",
+    "to": "logkeeper-testkit"
+   },
+   {
+    "item": "MemoryLog",
+    "to": "logkeeper-testkit"
+   },
+   {
+    "item": "MemoryKeepers",
+    "to": "logkeeper-testkit"
+   }
+  ],
+  "production": [
+   "logkeeper-law",
+   "logkeeper-contract",
+   "logkeeper-proto",
+   "logkeeper-net",
+   "keyhome",
+   "logkeeper-history",
+   "logkeeper-keeper",
+   "logkeeper",
+   "logkeeper-server"
+  ],
+  "modgraph_run": "api",
+  "rules": [
+   {
+    "id": "R1",
+    "name": "keepers hold no keys",
+    "kind": "closure_excludes",
+    "from": [
+     "logkeeper-keeper",
+     "logkeeper-server"
+    ],
+    "exclude": [
+     "keyhome",
+     "logkeeper"
+    ],
+    "requires": [
+     "logkeeper-keeper",
+     "logkeeper-server"
+    ]
+   },
+   {
+    "id": "R2a",
+    "name": "the client never links the keeper",
+    "kind": "closure_excludes",
+    "from": [
+     "logkeeper"
+    ],
+    "exclude": [
+     "logkeeper-keeper",
+     "logkeeper-server"
+    ],
+    "requires": [
+     "logkeeper-keeper"
+    ]
+   },
+   {
+    "id": "R2b",
+    "name": "keeper and server never link the client",
+    "kind": "closure_excludes",
+    "from": [
+     "logkeeper-keeper",
+     "logkeeper-server"
+    ],
+    "exclude": [
+     "logkeeper"
+    ],
+    "requires": [
+     "logkeeper-keeper"
+    ]
+   },
+   {
+    "id": "R3",
+    "name": "law has no dependencies, no async, no I/O",
+    "kind": "no_deps",
+    "crate": "logkeeper-law",
+    "forbid_any_kind": [
+     "tokio"
+    ],
+    "source_forbid": [
+     "\\basync\\b",
+     "\\bstd::(fs|net|io|thread|process)\\b",
+     "\\btokio\\b"
+    ],
+    "requires": [
+     "logkeeper-law"
+    ]
+   },
+   {
+    "id": "R4",
+    "name": "the verifier's closure is exactly {contract, law}",
+    "kind": "closure_equals",
+    "crate": "logkeeper-history",
+    "equals": [
+     "logkeeper-contract",
+     "logkeeper-law"
+    ],
+    "requires": [
+     "logkeeper-law"
+    ]
+   },
+   {
+    "id": "R5",
+    "name": "testkit is dev-only everywhere",
+    "kind": "dev_only",
+    "crate": "logkeeper-testkit",
+    "requires": [
+     "logkeeper-testkit"
+    ]
+   },
+   {
+    "id": "R5b",
+    "name": "no fixture is named by a production module",
+    "kind": "modrules",
+    "ids": [
+     "fixtures-out-of-production"
+    ],
+    "requires": [
+     "logkeeper-testkit"
+    ],
+    "why": "gated since wave 5: keyhome's MemoryKms, MemoryKeyBucket, FileKms and FileKeyBucket are production code (RTDB's standalone mode), exempt in the module rule by except_to keyhome"
+   },
+   {
+    "id": "R6a",
+    "name": "identity types are defined only in the contract",
+    "kind": "defined_only_in",
+    "owner": "logkeeper-contract",
+    "items": [
+     "Caller",
+     "Scope",
+     "KeeperId",
+     "IdentityId",
+     "NodeId",
+     "KeyDigest"
+    ],
+    "modrules": [
+     "one-keeper-id",
+     "caller-not-in-history"
+    ]
+   },
+   {
+    "id": "R6b",
+    "name": "wire types are defined only in proto",
+    "kind": "defined_only_in",
+    "owner": "logkeeper-proto",
+    "items": [
+     "SegRequest",
+     "SegReply",
+     "SegRefusal",
+     "SegState",
+     "Event"
+    ],
+    "requires": [
+     "logkeeper-proto"
+    ]
+   },
+   {
+    "id": "R6c",
+    "name": "certificate types are defined only in net",
+    "kind": "defined_only_in",
+    "owner": "logkeeper-net",
+    "items": [
+     "NodeIdentity",
+     "Named",
+     "CallerError"
+    ],
+    "requires": [
+     "logkeeper-net"
+    ]
+   },
+   {
+    "id": "R7a",
+    "name": "no stream:: or next:: namespace",
+    "kind": "no_module_named",
+    "segments": [
+     "stream",
+     "next"
+    ],
+    "wave": 5
+   },
+   {
+    "id": "R7b",
+    "name": "each crate's root is its facade",
+    "kind": "facade",
+    "why": "every pub item something outside the crate names is exported at the crate root, or by a namespace declared here",
+    "namespaces": {
+     "logkeeper_proto": {
+      "logkeeper_proto::wire": "the segment wire's body codec (encode_request, decode_reply, ..., and the WAL's event bytes); its function names are the frame codec's too",
+      "logkeeper_proto::kwire": "the keeper frame: envelope, codec and frame layer; its codec's function names are the body codec's too"
+     },
+     "logkeeper_testkit": {
+      "logkeeper_testkit::conformance": "the log contract's conformance suite and history checker (run, check, Call, VERSION): generic names, read as conformance::run",
+      "logkeeper_testkit::fuzzing": "the cargo-fuzz harness (run, seeds, call, mutate); its run would clash with conformance::run"
+     }
+    },
+    "wave": 5
+   },
+   {
+    "id": "R8a",
+    "name": "crate depth at most 4, the design's own longest chain",
+    "kind": "max_depth",
+    "max": 4,
+    "over": "production",
+    "why": "4 edges is the target diagram's longest chain (server -> keeper -> proto -> contract -> law; logkeeper -> net -> proto -> contract -> law), so any extra layer fails; the dev-only test kit, which depends on everything, is not a layer"
+   },
+   {
+    "id": "R8b",
+    "name": "zero module cycles",
+    "kind": "module_cycles",
+    "max": 0,
+    "wave": 5
+   },
+   {
+    "id": "R8c",
+    "name": "no pub item unnamed outside its crate",
+    "kind": "unnamed_pub",
+    "max": 0,
+    "wave": 5,
+    "enforce": false,
+    "why": "a measured count with a target of 0; reported, never gated. Items that only RTDB names, or that are deliberate API, are declared below with their reason (docs/CRATE-GRAPH.md 10.8). Glob re-exports (logkeeper-law's root re-exports both rule modules whole) add no counted surface",
+    "api": {
+     "keyhome": [
+      {
+       "items": [
+        "L_KEY",
+        "Leaf",
+        "PAGE_BITS",
+        "Keyring",
+        "KeyringName",
+        "Keyrings",
+        "Successor",
+        "LineageId",
+        "LineageSecrets",
+        "BootClock",
+        "LeaseClock",
+        "SECONDARY_REPAIR_STUCK_TOTAL",
+        "secondary_repair_stuck"
+       ],
+       "why": "named by RTDB (origin/main, 2026-12-04): its storage engine keys pages through keyrings and lineages, and registers the counter"
+      },
+      {
+       "items": [
+        "OBJECT_BITS",
+        "KEYRING_FORMAT",
+        "PageKey",
+        "open",
+        "seal"
+       ],
+       "why": "deliberate: the keyring leaf layout and format beside PAGE_BITS and Leaf, and the page key's seal and open a storage engine uses with them"
+      }
+     ],
+     "logkeeper-contract": [
+      {
+       "items": [
+        "check_drop",
+        "drop_admitted",
+        "kek_path",
+        "segment_key_path",
+        "MEMBERS",
+        "SegmentHeader",
+        "chain_link",
+        "ciphertext_leaf"
+       ],
+       "why": "named by RTDB (its log module re-exports them)"
+      },
+      {
+       "items": [
+        "ForkBasis",
+        "HEAD_TAG",
+        "MAX_SCOPE_NAME",
+        "MASKING_LEN",
+        "PAYLOAD_TAG",
+        "payload_aad",
+        "seal_record_payload_with_nonce",
+        "sealed_masking",
+        "signed_bytes"
+       ],
+       "why": "deliberate: the vocabulary's formats (sealed record, payload AAD, signed bytes, head tag, name bound) that an independent implementation or verifier of the contract needs; ForkBasis is what RTDB carries in its fork root"
+      }
+     ],
+     "logkeeper-history": [
+      {
+       "items": [
+        "Anchor",
+        "D_FORK",
+        "InclusionProof",
+        "MAX_PROOF_ITEMS",
+        "PROOF_TAG",
+        "ProofError",
+        "Step",
+        "Verified",
+        "leaf_steps"
+       ],
+       "why": "deliberate: the offline verifier's API for auditors; inside the workspace only tests name record_digest"
+      }
+     ],
+     "logkeeper": [
+      {
+       "items": [
+        "HintStore",
+        "MemoryHints",
+        "Objects",
+        "S3Hints",
+        "S3Registers"
+       ],
+       "why": "deliberate: the hint-listing seam and the object-store backends a host wires a Log to (RTDB brings its own register store)"
+      },
+      {
+       "items": [
+        "NodeConfig",
+        "KeyHomeConfig",
+        "ConfiguredKeeper",
+        "HintDiscovery",
+        "KeeperDirectory"
+       ],
+       "why": "deliberate: feature stream's node wiring from configuration, for a host that does not build its Log by hand"
+      }
+     ],
+     "logkeeper-net": [
+      {
+       "items": [
+        "CaIdentityVerifier"
+       ],
+       "why": "named by RTDB"
+      },
+      {
+       "items": [
+        "CA_ENV",
+        "DISCOVERY_ENV",
+        "KEEPERS_ENV",
+        "KEEPER_PORT",
+        "DnsDiscovery",
+        "environment_discovery",
+        "CallerError",
+        "Named",
+        "caller",
+        "named"
+       ],
+       "why": "deliberate: the environment and port operators set, the discovery implementations, and what a certificate names (for any server that derives a Caller)"
+      }
+     ],
+     "logkeeper-proto": [
+      {
+       "items": [
+        "PhysicalFrame",
+        "VERSION"
+       ],
+       "why": "deliberate: the type physical_frames returns, and the segment wire's version byte"
+      }
+     ],
+     "logkeeper-server": [
+      {
+       "items": [
+        "HintConfig"
+       ],
+       "why": "deliberate: the type of Config's hints field, read from the keeper's JSON"
+      }
+     ]
+    }
+   }
+  ]
+ }
+}
