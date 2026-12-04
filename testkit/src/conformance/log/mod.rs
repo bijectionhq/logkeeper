@@ -1,4 +1,4 @@
-//! Conformance for the log contract (`logkeeper_contract::log`, `IDEAL.md` §0).
+//! Conformance for the log contract (`logkeeper_contract`, `IDEAL.md` §0).
 //!
 //! Every check runs against a [`LogHarness`]: a source of handles that act
 //! as distinct node keys of one `{cell, pool}`, plus one handle outside it.

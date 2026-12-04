@@ -92,8 +92,7 @@ impl ResealQueue {
 
 impl Log {
     /// The self-seal of every database in `dbs` whose head this node writes
-    /// (a zone loss), largest `unflushed` first, paced by `queue` (SPEC r4
-    /// §5.6). Each seals `Next::Hot` from the head's current version and
+    /// (a zone loss), largest `unflushed` first, paced by `queue` (`docs/endgame/IMPLEMENTATION.md`, client recovery). Each seals `Next::Hot` from the head's current version and
     /// returns the new segment's only writer; a writer the caller still holds
     /// for the old segment is fenced by it. An ended head is `Ended`, a head
     /// this node does not write is `NotWriter`.

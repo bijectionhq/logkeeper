@@ -95,8 +95,8 @@ Checks all 8 invariants on every seed: (I1) durability unless declared loss, (I2
 ### Violations found and fixed during the initial 15,000-seed campaign (0 further violations in 1,000,000 seeds)
 
 1. **Seed 42 (`85bf1e57`):** `Log::trim` trimmed ahead of a lagging or offline keeper, allowing the two ahead keepers to reclaim `(m, through]` while the third keeper was at `accepted = m`; a subsequent single-keeper WAL loss left the lagging keeper unrepairable (`Trimmed`). Fixed by bounding `Log::trim` to `min(coverage.through, min_accepted)` across all three members.
-2. **Seed 0 (`a6a8e989`):** `Log::read` on a dropped segment whose successor was also dropped returned `Err(LogError::Fenced)` when `recorded_end` could not walk past the tombstoned successor. Fixed to check `segment_keys.get` for `SegmentKeyError::Punctured` before returning `LogError::Fenced`.
-3. **Seed 561 (`b4164b5f`):** `Log::drop_segment` returned `Err(LogError::NotFenced)` **after** permanently deleting `K_S` when a lagging minority keeper had missed the earlier quorum fence while offline. Fixed to treat lagging-keeper `NotFenced` on `Drop` as hygiene (fencing + dropping that minority keeper and returning `Ok(())` once `admit_drop` and `K_S` deletion succeeded), and hardened `Log::drop_orphans` to fail closed on incomplete predecessor walks.
+2. **Seed 0 (`a6a8e989`):** `Log::read` on a dropped segment whose successor was also dropped reported a fenced segment when `recorded_end` could not walk past the tombstoned successor. Fixed to check `segment_keys.get` for `SegmentKeyError::Punctured` before returning a fence refusal.
+3. **Seed 561 (`b4164b5f`):** `Log::drop_segment` reported an unfenced segment **after** permanently deleting `K_S` when a lagging minority keeper had missed the earlier quorum fence while offline. Fixed to treat lagging-keeper `NotFenced` on `Drop` as hygiene (fencing + dropping that minority keeper and returning `Ok(())` once `admit_drop` and `K_S` deletion succeeded), and hardened `Log::drop_orphans` to fail closed on incomplete predecessor walks.
 
 ---
 

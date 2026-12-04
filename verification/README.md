@@ -1,7 +1,7 @@
 # Logkeeper verification
 
-Logkeeper is specified by IDEAL §0 and
-[`docs/endgame/SPEC-r4-authority.md`](../docs/endgame/SPEC-r4-authority.md) (revision 4), with
+The current design is in
+[`docs/endgame/SPEC.md`](../docs/endgame/SPEC.md), with
 [`docs/endgame/CONTRACT.md`](../docs/endgame/CONTRACT.md) and
 [`docs/endgame/IMPLEMENTATION.md`](../docs/endgame/IMPLEMENTATION.md).
 [`target-journal.md`](target-journal.md) and [`writer-driven-endgame.md`](writer-driven-endgame.md)
@@ -14,8 +14,8 @@ Run every check from the repository root. CI runs them in the `proofs` job of
 
 | Check | Command |
 | --- | --- |
-| Wire tables against the kernel wire (`src/stream/kwire`) | `python3 verification/check_journal_wire.py` |
-| Verus production proofs | `python3 verification/verus/run.py --verus $VERUS stream_frame` (`log_rules` is unverified: [`formal-inventory.md`](formal-inventory.md)) |
+| Frame, segment-wire and WAL codecs | Rust tests cited in [TRACE.md](../docs/endgame/TRACE.md) |
+| Verus production proofs | `python3 verification/verus/run.py --verus $VERUS stream_frame` and `python3 verification/verus/run.py --verus $VERUS log_rules` (coverage in the [formal inventory](formal-inventory.md)) |
 | Verus to Lean correspondence | `python3 verification/link/run.py` |
 | Lean §0 model and theorems | `(cd verification/lean && lake build)` |
 | Lean axiom and import audit | `python3 verification/lean/audit_axioms.py` and `--selftest` |
@@ -39,14 +39,5 @@ they remain in the git history before the commit that deleted them.
 - [`lean`](lean/README.md): the Lean package, the abstract IDEAL §0 model and its theorems.
 - [`contract`](contract/README.md): where contract history replay lives now.
 - [`link`](link/README.md): mechanical Verus to Lean correspondence.
-- [`simulation`](simulation/README.md): the seeded simulation and its controls.
-- [`measure`](measure/RESULTS.md): benchmark harness and results.
-
-## Known gap
-
-`verification/simulation/controls.py` is not in CI: 9 of its 43 controls name mutation sites
-that the writer-driven keeper and writer no longer contain, and the runner stops at the first.
-Each needs a new site and a rerun of its named test.
-`verification/verus/stream_keeper/runtime-controls.py` has the same problem: its
-`single-survivor` and `sync-activates-learner` controls, and others, mutate or test the deleted
-sweep and `Replace` paths, so it is not in CI either.
+- [`simulation`](simulation/README.md): randomized keeper tests, seeded chaos and fault injection.
+- [Measurements](../docs/endgame/MEASUREMENTS.md): current harness and recorded campaign results.

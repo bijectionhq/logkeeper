@@ -9,13 +9,14 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
 
 | Crate / Directory | Package Name | Role |
 | --- | --- | --- |
-| `contract/` | `logkeeper-contract` | Consumer contract (role traits `Heads`, `Reads`, `Writer`, `Maintenance`, `Clock`; `Head`, `SegmentGenesis`, `SegmentHeader`, `Checkpoint`, `RootBasis`, `SignKind`, `SegmentKeys`, payload sealing, `MemoryLog`, conformance suite) |
-| `contract/replay/` | `contract-check` | Standalone conformance history export verifier (`log_history::VERSION = 14`) |
+| `contract/` | `logkeeper-contract` | Consumer contract (role traits `Heads`, `Reads`, `Writer`, `Maintenance`, `Clock`; `Head`, `SegmentGenesis`, `SegmentHeader`, `Checkpoint`, `RootBasis`, `SignKind`, `SegmentKeys`, payload sealing) |
+| `contract/replay/` | `contract-check` | Standalone conformance history export verifier (`conformance::VERSION = 16`) |
 | `keyhome/` | `keyhome` | Dual-bucket key home: per-segment data keys (`SegmentKeys`), pool KEKs, lineage keys, keyrings (`KEYRING_FORMAT = 3`), custody-group keys, GGM page encryption, AWS KMS multi-Region client |
-| `history/` | `logkeeper-history` | `InclusionProof` (`PROOF_TAG = logkeeper/proof/v13\0`, fork-only descent `D_FORK = 8`) and kernel identity types |
+| `history/` | `logkeeper-history` | `InclusionProof` (`PROOF_TAG = logkeeper/proof/v13\0`, fork-only descent `D_FORK = 8`) |
 | `.` (root) | `logkeeper` | The client: production `Log`, S3 head registers, keeper-hint listing and placement, recovery pacing, `TransportPort` (never links the keeper or the server) |
 | `keeper/` | `logkeeper-keeper` | The keeper core: ciphertext-only `Segments` state machine (`core`), its WAL `SegmentStore` and `SyncMode` (`store`) |
 | `server/` | `logkeeper-server` | The `logkeeper keeper` binary: `Config`, `Config::serve`, hint publishing, Prometheus exporter |
+| `testkit/` | `logkeeper-testkit` | Dev-only reference log, in-memory keepers, conformance, history checks and fault injection |
 | `fuzz/` | `logkeeper-fuzz` | `cargo-fuzz` harness for `SegRequest` / `keeper` (excluded from workspace) |
 | `deploy/` | — | Keeper multi-arch container image, Terraform `logkeeper-cluster` module, Prometheus alerts, Grafana dashboard, config rendering tests |
 | `verification/` | — | Formal verification models (Lean §0 theorems, Verus, TLA+) |
@@ -107,7 +108,7 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   (attestations) only a leaf of the database's `{cell, pool}` naming the node.
 - `proto/src/kwire/` (`logkeeper-proto`) — frame codec (`VERSION = 2`), continuations (`0xff`),
   segment tags (`0x20`, `0xa0`), refusal of retired rev-3 tags.
-- `log.rs` — `Log` implementing `Heads`, `Reads`, `Maintenance` and `Clock`
+- `src/log/` — `Log` implementing `Heads`, `Reads`, `Maintenance` and `Clock`
   (`RootFetch` fixed at `Log::new`): `seal` through `logkeeper_law::transition`
   (API-v1 §4.1; TERM-v1), parallel `K_S` creation in `prepare`, AES-256-GCM
   sealing in the writer's `append` (outcome by `law::append_outcome`), `D_seg` +
@@ -127,7 +128,9 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   lower median of their times (`logkeeper_law::witness_inliers` over
   `witness_median`, Verus-verified); `Witnessed::of` computes `lo`/`hi` over
   them and keeps every answer; `Witnessed::check` and `Log::witness` require
-  the kept answers to span `QUORUM` zones (`Unreachable`).
+  the inliers to span `QUORUM` zones. `Log::witness` returns
+  `Refusal::NotInScope` if a keeper refused the scope and no inlier quorum
+  remains, or `Refusal::Unreachable` for other failures to reach quorum.
 - `law/src/segment.rs` — pure decision functions for keeper laws K1–K7, writer
   rules, query combination, and the witness time (`witness_time`) (K8 deleted); `append_outcome`
   (API-v1 §5.2).
