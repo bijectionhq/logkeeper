@@ -228,10 +228,9 @@ async fn run_suite(label: &str, file_keyhome: bool) {
             PoolId::new("p").unwrap(),
             LogConfig::new(Duration::from_millis(1_000)),
             verifier,
+            roots,
         )
-        .expect("log");
-        log.set_root_fetch(roots);
-        log
+        .expect("log")
     };
 
     let registers = Arc::new(MemoryRegisters::new());

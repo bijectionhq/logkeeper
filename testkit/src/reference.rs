@@ -18,7 +18,7 @@ use logkeeper_contract::{
 use logkeeper_contract::{
     Appended, BatchSeal, BoxFuture, CellId, Checkpoint, DbRef, Digest32, EMPTY_CHAIN, EndCause,
     Ending, FenceCertificate, Fresh, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi,
-    LogError, LogResult, Lsn, MAX_TERMINAL_MEMO, Member, NO_ROOT, Next, NodeId, NoRoots, Page, PoolId, Predecessor, Query, Record,
+    LogError, LogResult, Lsn, MAX_TERMINAL_MEMO, Member, NO_ROOT, Next, NodeId, Page, PoolId, Predecessor, Query, Record,
     RootBasis, RootFetch, Scope, SegmentGenesis, SegmentId, SegmentRef, SignedFenced,
     SignedWitness, TimeWitness, Versioned, Witnessed, admit_drop, root_digest,
 };
@@ -117,7 +117,8 @@ pub struct MemoryLog {
     owned: Arc<Mutex<HashSet<SegmentId>>>,
     /// Every segment this handle installed as writer (kept after it is sealed).
     authored: Arc<Mutex<HashSet<SegmentId>>>,
-    roots: Arc<Mutex<Option<Arc<dyn RootFetch>>>>,
+    /// Fixed at construction (`NoRoots` fails closed).
+    roots: Arc<dyn RootFetch>,
 }
 
 impl MemoryLog {
@@ -147,6 +148,7 @@ impl MemoryLog {
         node: NodeId,
         cell: CellId,
         pool: PoolId,
+        roots: Arc<dyn RootFetch>,
     ) -> Self {
         Self {
             world: world.clone(),
@@ -156,7 +158,7 @@ impl MemoryLog {
             pool,
             owned: Arc::default(),
             authored: Arc::default(),
-            roots: Arc::default(),
+            roots,
         }
     }
 
@@ -244,11 +246,7 @@ impl MemoryLog {
     }
 
     fn roots(&self) -> Arc<dyn RootFetch> {
-        self.roots
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .unwrap_or_else(|| Arc::new(NoRoots))
+        self.roots.clone()
     }
 
     fn fence_locked(
@@ -308,10 +306,6 @@ fn now_ms() -> u64 {
 }
 
 impl LogApi for MemoryLog {
-    fn set_root_fetch(&self, roots: Arc<dyn RootFetch>) {
-        *self.roots.lock().unwrap_or_else(|p| p.into_inner()) = Some(roots);
-    }
-
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>> {
         Box::pin(async move {
             self.scoped(db)?;

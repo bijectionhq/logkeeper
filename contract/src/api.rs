@@ -280,10 +280,9 @@ pub enum Fresh {
 }
 
 /// The log interface (`Log` in Logkeeper, `MemoryLog` as the reference).
+/// The [`RootFetch`] that [`Checkpoint::verify`] uses is fixed when an
+/// implementation is constructed (API-v1 condition 4).
 pub trait LogApi: Send + Sync {
-    /// Sets the [`RootFetch`] hook used by [`Checkpoint::verify`].
-    fn set_root_fetch(&self, roots: std::sync::Arc<dyn RootFetch>);
-
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>>;
 
     fn create<'a>(

@@ -989,9 +989,9 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 pool(),
                 cfg.clone(),
                 verifier.clone(),
+                roots.clone(),
             )
             .expect("log");
-            log.set_root_fetch(roots.clone());
             log
         })
         .collect();

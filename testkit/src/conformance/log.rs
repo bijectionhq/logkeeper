@@ -13,7 +13,7 @@ use bytes::Bytes;
 use logkeeper_contract::{
     BatchSeal, Checkpoint, CheckpointEvidence, DbId, DbRef, Digest32, EMPTY_CHAIN, EndCause,
     Ending, Feed, FetchedRoot, Fresh, Head, HeadVersion, LogApi, LogError, LogResult, LossEvidence,
-    Lsn, MAX_TERMINAL_MEMO, NO_ROOT, Next, Predecessor,
+    Lsn, MAX_TERMINAL_MEMO, NO_ROOT, Next, NoRoots, Predecessor,
     QUORUM, Record, RootBasis, RootFetch, Scope, SegmentRef, SignKind, Signature, Signer,
     Versioned, Witnessed, chain_base, chain_fold_leaves, fork_chain, leaf_digest, root_digest,
     verify_signature,
@@ -23,7 +23,13 @@ use logkeeper_contract::{
 pub trait LogHarness {
     type Log: LogApi + 'static;
 
-    fn node(&self, n: u8) -> Self::Log;
+    /// Node `n`'s handle, with no root store (`NoRoots`: every root fetch
+    /// fails closed).
+    fn node(&self, n: u8) -> Self::Log {
+        self.node_with(n, Arc::new(NoRoots))
+    }
+    /// Node `n`'s handle over `roots`, fixed for the handle's life.
+    fn node_with(&self, n: u8, roots: Arc<dyn RootFetch>) -> Self::Log;
     fn outsider(&self) -> Self::Log;
     fn db(&self, n: u128) -> DbRef;
     fn quiet(&self) -> Duration;
@@ -316,9 +322,8 @@ pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
 }
 
 pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
     let roots = Roots::default();
-    log.set_root_fetch(Arc::new(roots.clone()));
+    let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(140);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let head = log
@@ -540,9 +545,8 @@ pub async fn outsiders_are_refused<H: LogHarness>(harness: &H) {
 }
 
 pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
     let roots = Roots::default();
-    log.set_root_fetch(Arc::new(roots.clone()));
+    let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(190);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let head = log
@@ -612,9 +616,8 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
 }
 
 pub async fn cold_reroots_move_strictly_forward_and_collapse<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
     let roots = Roots::default();
-    log.set_root_fetch(Arc::new(roots.clone()));
+    let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(200);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let woke = log
@@ -731,9 +734,8 @@ pub async fn cold_reroots_move_strictly_forward_and_collapse<H: LogHarness>(harn
 }
 
 pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
     let roots = Roots::default();
-    log.set_root_fetch(Arc::new(roots.clone()));
+    let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(210);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let woke = log
@@ -954,9 +956,8 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
 }
 
 pub async fn head_versions_rise_by_one_per_cas<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
     let roots = Roots::default();
-    log.set_root_fetch(Arc::new(roots.clone()));
+    let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(270);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     assert_eq!(cold.version, HeadVersion(1));
@@ -1116,9 +1117,8 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
 }
 
 pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
     let roots = Roots::default();
-    log.set_root_fetch(Arc::new(roots.clone()));
+    let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(290);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let head = log
@@ -1199,9 +1199,8 @@ pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: 
 }
 
 pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
     let roots = Roots::default();
-    log.set_root_fetch(Arc::new(roots.clone()));
+    let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(240);
     assert_eq!(log.fresh(&db).await, Err(LogError::NotFound));
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
@@ -1272,9 +1271,8 @@ pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H
 /// `drop_segment` requires a verified Checkpoint with `through >= E(S)` on a
 /// fenced segment, deletes `K_S`, then asks keepers to drop bytes (`IDEAL.md` §0.1).
 pub async fn drop_segment_requires_verified_covering_checkpoint<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
     let roots = Roots::default();
-    log.set_root_fetch(Arc::new(roots.clone()));
+    let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(250);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let first = log
@@ -1384,9 +1382,8 @@ pub async fn drop_segment_requires_verified_covering_checkpoint<H: LogHarness>(h
 /// a batch end, or below the chain, is `NotFound`.
 pub async fn a_writer_checkpoints_a_cut_in_its_sealed_predecessor<H: LogHarness>(harness: &H) {
     use logkeeper_contract::CheckpointEvidence;
-    let log = harness.node(1);
     let roots = Roots::default();
-    log.set_root_fetch(Arc::new(roots.clone()));
+    let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(252);
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let first = log
@@ -1468,7 +1465,8 @@ pub async fn a_writer_checkpoints_a_cut_in_its_sealed_predecessor<H: LogHarness>
 }
 
 pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
+    let roots = Arc::new(Roots::default());
+    let log = harness.node_with(1, roots.clone());
     let reader = harness.node(2);
     let db = harness.db(260);
     assert_eq!(reader.feed(&db, Lsn(1), 16).await, Err(LogError::NotFound));
@@ -1499,8 +1497,6 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
     let cp2 = log
         .checkpoint(&s1, Lsn(2), root_digest(&root2), Lsn(0))
         .unwrap();
-    let roots = Arc::new(Roots::default());
-    log.set_root_fetch(roots.clone());
     // Refused before root is fetchable (checkpoint-gated trim).
     assert_eq!(log.trim(&s1, &cp2).await, Err(LogError::RootUnavailable));
     roots.put(FetchedRoot {
@@ -1720,9 +1716,8 @@ pub async fn a_terminal_seal_from_hot_records_the_final_cut<H: LogHarness>(harne
 /// TM2: from Cold, the terminal seal is exact on `through`; the cold root,
 /// chain, basis and masking carry over, and `last` is `None`.
 pub async fn a_terminal_seal_from_cold_records_the_parked_cut<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
     let roots = Roots::default();
-    log.set_root_fetch(Arc::new(roots.clone()));
+    let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(301);
     let (woke, _, app) = hot_with(&log, &db, vec![record(b"a")]).await;
     let parked = log
@@ -1896,9 +1891,8 @@ pub async fn a_terminal_memo_over_the_limit_is_too_large<H: LogHarness>(harness:
 /// one it is refused `InvalidBasis` before any fence (the writer keeps
 /// appending); one below `E` is `TailBeyondRoot { end: E }`, head unchanged.
 pub async fn a_move_from_hot_needs_a_checkpoint_at_the_end<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
     let roots = Roots::default();
-    log.set_root_fetch(Arc::new(roots.clone()));
+    let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(307);
     let (woke, segment, app) = hot_with(&log, &db, vec![record(b"a")]).await;
     let to = (db.pool.clone(), DbId(308));
@@ -1970,8 +1964,7 @@ pub async fn park_with_another_chain_is_a_chain_mismatch<H: LogHarness>(harness:
 /// fetch is refused before any fence: the head is unchanged, the segment is
 /// not fenced and the writer keeps appending.
 pub async fn a_handover_whose_root_does_not_fetch_is_refused_before_fencing<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
-    log.set_root_fetch(Arc::new(Roots::default()));
+    let log = harness.node_with(1, Arc::new(Roots::default()));
     let db = harness.db(310);
     let (woke, segment, _) = hot_with(&log, &db, vec![record(b"a")]).await;
     let cp = log
@@ -2104,13 +2097,14 @@ mod tests {
 
     impl LogHarness for Reference {
         type Log = MemoryLog;
-        fn node(&self, n: u8) -> MemoryLog {
+        fn node_with(&self, n: u8, roots: Arc<dyn RootFetch>) -> MemoryLog {
             MemoryLog::handle(
                 &self.world,
                 self.key(n),
                 NodeId(u128::from(n)),
                 CellId::new("cell").unwrap(),
                 PoolId::new("pool").unwrap(),
+                roots,
             )
         }
         fn outsider(&self) -> MemoryLog {
@@ -2120,6 +2114,7 @@ mod tests {
                 NodeId(99),
                 CellId::new("cell").unwrap(),
                 PoolId::new("elsewhere").unwrap(),
+                Arc::new(NoRoots),
             )
         }
         fn db(&self, n: u128) -> DbRef {

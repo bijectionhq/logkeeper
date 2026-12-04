@@ -181,6 +181,7 @@ mod tests {
             pool,
             config,
             identities(),
+            Arc::new(logkeeper_contract::NoRoots),
         )
         .unwrap()
     }

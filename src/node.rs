@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{CellId, KeeperId, Member, PoolId};
-use logkeeper_contract::SegmentKeys;
+use logkeeper_contract::{RootFetch, SegmentKeys};
 use parking_lot::Mutex;
 
 use crate::hints::{HintStore, S3Hints, keeper_set};
@@ -241,13 +241,14 @@ impl NodeConfig {
         ))
     }
 
-    /// The node's log over mTLS, with heads in `registers` and per-segment
-    /// keys in `segment_keys`.
+    /// The node's log over mTLS, with heads in `registers`, per-segment
+    /// keys in `segment_keys` and root objects fetched through `roots`.
     pub fn connect_with(
         &self,
         identity: NodeIdentity,
         registers: Arc<dyn RegisterStore>,
         segment_keys: Arc<dyn SegmentKeys>,
+        roots: Arc<dyn RootFetch>,
     ) -> io::Result<Log> {
         let (cell, pool) = self.scope()?;
         let scope = &identity.caller().scope;
@@ -260,7 +261,7 @@ impl NodeConfig {
                 hint.address.clone(),
             )
         }));
-        self.connect_over(identity, registers, segment_keys, Arc::new(discovery))
+        self.connect_over(identity, registers, segment_keys, Arc::new(discovery), roots)
     }
 
     fn connect_over(
@@ -269,6 +270,7 @@ impl NodeConfig {
         registers: Arc<dyn RegisterStore>,
         segment_keys: Arc<dyn SegmentKeys>,
         discovery: Arc<dyn Discovery>,
+        roots: Arc<dyn RootFetch>,
     ) -> io::Result<Log> {
         let (cell, pool) = self.scope()?;
         let config = self.log_config()?;
@@ -283,6 +285,7 @@ impl NodeConfig {
             pool,
             config,
             verifier,
+            roots,
         )
         .map_err(invalid)
     }
@@ -290,7 +293,12 @@ impl NodeConfig {
     /// The node's log over mTLS, with heads in S3, per-segment keys from
     /// the configured `segment_keys` key home, and automatic identity hot
     /// reload when the certificate/key/CA files change on disk (§0.3 item 2).
-    pub async fn connect(&self) -> io::Result<(Log, Option<KeeperDirectory>)> {
+    /// `roots` fetches root objects for `Checkpoint::verify`, fixed for the
+    /// log's life (API-v1 condition 4).
+    pub async fn connect(
+        &self,
+        roots: Arc<dyn RootFetch>,
+    ) -> io::Result<(Log, Option<KeeperDirectory>)> {
         let reloading = Arc::new(ReloadingIdentity::load(
             self.certificate.clone(),
             self.private_key.clone(),
@@ -339,6 +347,7 @@ impl NodeConfig {
             pool,
             config,
             reloading,
+            roots,
         )
         .map_err(invalid)?;
         if !self.keeper_hints {
@@ -360,6 +369,7 @@ impl NodeConfig {
         registers: Arc<dyn RegisterStore>,
         segment_keys: Arc<dyn SegmentKeys>,
         hints: Arc<dyn HintStore>,
+        roots: Arc<dyn RootFetch>,
     ) -> io::Result<(Log, KeeperDirectory)> {
         let (cell, pool) = self.scope()?;
         let scope = &identity.caller().scope;
@@ -372,7 +382,7 @@ impl NodeConfig {
                 hint.address.clone(),
             )
         })));
-        let log = self.connect_over(identity, registers, segment_keys, discovery.clone())?;
+        let log = self.connect_over(identity, registers, segment_keys, discovery.clone(), roots)?;
         Ok((
             log,
             KeeperDirectory {

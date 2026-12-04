@@ -21,7 +21,7 @@ use logkeeper_contract::{
     Appended, BatchSeal, CellId, Checkpoint, D_SEG, DbRef, Digest32, DurablePoint, EMPTY_CHAIN,
     EndCause, Ending, Feed, FenceCertificate, Head, HeadRecord, HeadVersion, IdentityVerifier,
     KeeperId, Key32, KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn, MAX_SEGMENT_RECORDS,
-    MAX_TERMINAL_MEMO, Member, NO_ROOT, Next, NoRoots, Page, PoolId, Predecessor, QUORUM, Query, Record, RootBasis, RootFetch, Scope,
+    MAX_TERMINAL_MEMO, Member, NO_ROOT, Next, Page, PoolId, Predecessor, QUORUM, Query, Record, RootBasis, RootFetch, Scope,
     SegmentGenesis, SegmentId, SegmentKeyError, SegmentKeys, SegmentRef, SignedWitness, Signer,
     TimeWitness, Versioned, Witnessed, admit_drop, chain_base, chain_fold_leaves, chain_step, feed_via, fork_chain, open_record_payload,
     roll_due, root_digest, seal_record_payload,
@@ -297,7 +297,9 @@ struct Inner {
     /// only after a subsequent winning CAS (`SPEC-REVIEW-1` item 7).
     orphans: Mutex<HashMap<DbRef, Vec<(SegmentId, Lsn)>>>,
     verifier: Arc<dyn IdentityVerifier>,
-    roots: Mutex<Option<Arc<dyn RootFetch>>>,
+    /// Fetches immutable root objects by `(db, digest)` for
+    /// [`Checkpoint::verify`]; fixed at construction (`NoRoots` fails closed).
+    roots: Arc<dyn RootFetch>,
 }
 
 impl Drop for Inner {
@@ -407,7 +409,9 @@ fn member_answer(
 
 impl Log {
     /// A handle for the node behind `port`, in `{cell, pool}`, sealing and
-    /// opening per-segment payloads via `segment_keys`.
+    /// opening per-segment payloads via `segment_keys`, and fetching root
+    /// objects for [`Checkpoint::verify`] through `roots` (`NoRoots` fails
+    /// closed: every verification that needs a root is `RootUnavailable`).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         port: Arc<dyn KeeperPort>,
@@ -418,6 +422,7 @@ impl Log {
         pool: PoolId,
         config: LogConfig,
         verifier: Arc<dyn IdentityVerifier>,
+        roots: Arc<dyn RootFetch>,
     ) -> Result<Self, String> {
         config.validate()?;
         Ok(Self {
@@ -433,7 +438,7 @@ impl Log {
                 ends: Mutex::default(),
                 orphans: Mutex::default(),
                 verifier,
-                roots: Mutex::default(),
+                roots,
             }),
         })
     }
@@ -446,18 +451,8 @@ impl Log {
         &self.inner.segment_keys
     }
 
-    /// Sets the hook that fetches immutable root objects by `(db, digest)` for
-    /// [`Checkpoint::verify`].
-    pub fn set_root_fetch(&self, roots: Arc<dyn RootFetch>) {
-        *self.inner.roots.lock() = Some(roots);
-    }
-
     fn roots(&self) -> Arc<dyn RootFetch> {
-        self.inner
-            .roots
-            .lock()
-            .clone()
-            .unwrap_or_else(|| Arc::new(NoRoots))
+        self.inner.roots.clone()
     }
 
     pub fn key(&self) -> KeyDigest {
@@ -2659,10 +2654,6 @@ async fn beacons(writer: Arc<Writer>, config: LogConfig) {
 }
 
 impl LogApi for Log {
-    fn set_root_fetch(&self, roots: Arc<dyn RootFetch>) {
-        Log::set_root_fetch(self, roots);
-    }
-
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>> {
         Box::pin(Log::head(self, db))
     }

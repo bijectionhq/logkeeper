@@ -16,7 +16,7 @@ use logkeeper_contract::Fresh;
 use logkeeper_contract::{
     Answer, CellId, Checkpoint, DbId, DbRef, DurablePoint, EndCause, Ending, Feed,
     FenceCertificate, FetchedRoot, Head, HeadVersion, KeeperId, LogError, LogResult, LossEvidence,
-    Lsn, NO_ROOT, Next, NodeId, PoolId,
+    Lsn, NO_ROOT, Next, NoRoots, NodeId, PoolId,
     Predecessor, Record, RootBasis, RootFetch, Scope, SegmentRef, SignedFenced, Versioned,
     fork_chain, root_digest,
 };
@@ -107,8 +107,9 @@ impl World {
         world
     }
 
-    fn log_in(&self, n: u8, pool: PoolId) -> Log {
-        let log = Log::new(
+    /// Node `n`'s log in `pool`, over `roots` (fixed for its life).
+    fn log_with(&self, n: u8, pool: PoolId, roots: Arc<dyn RootFetch>) -> Log {
+        Log::new(
             self.keepers
                 .port(key(n), NodeId(u128::from(n)), cell(), pool.clone()),
             self.registers.clone(),
@@ -118,10 +119,13 @@ impl World {
             pool,
             self.config.clone(),
             self.keepers.identities(),
+            roots,
         )
-        .unwrap();
-        log.set_root_fetch(self.roots.clone());
-        log
+        .unwrap()
+    }
+
+    fn log_in(&self, n: u8, pool: PoolId) -> Log {
+        self.log_with(n, pool, self.roots.clone())
     }
 
     fn log(&self, n: u8) -> Log {
@@ -139,8 +143,8 @@ impl World {
 
 impl LogHarness for World {
     type Log = Log;
-    fn node(&self, n: u8) -> Log {
-        self.log(n)
+    fn node_with(&self, n: u8, roots: Arc<dyn RootFetch>) -> Log {
+        self.log_with(n, pool(), roots)
     }
     fn outsider(&self) -> Log {
         self.log_in(0xee, PoolId::new("elsewhere").unwrap())
@@ -2169,6 +2173,69 @@ async fn a_keeper_restart_lowers_beacon_commit_and_readers_wait() {
     }
 }
 
+// ---- API-v1 condition 4: the root store is a constructor argument ----
+
+/// API-v1 condition 4 (`set_root_fetch` is gone): the root store is fixed
+/// when a log is built. A handle built over `NoRoots` fails closed on every
+/// verification that needs a root and writes nothing; one built over the
+/// store verifies the same fork.
+#[tokio::test]
+async fn the_root_fetch_is_fixed_at_construction() {
+    let world = World::new(Q);
+    let writer = world.log(1);
+    let db = world.db(49);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    let app = writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let root = Bytes::from_static(b"r@1");
+    let cp = writer
+        .checkpoint(&segment, Lsn(1), root_digest(&root), Lsn(0))
+        .unwrap();
+    world.roots.put(
+        root,
+        db.clone(),
+        Lsn(1),
+        app.chain,
+        RootBasis::Checkpoint(Box::new(cp.clone())),
+    );
+    let child = world.db(149);
+    let fork = || RootBasis::Fork {
+        parent: Box::new(cp.clone()),
+        cap: Lsn(1),
+    };
+    let rootless = world.log_with(2, pool(), Arc::new(NoRoots));
+    assert_eq!(
+        rootless
+            .adopt(
+                &child,
+                Bytes::from_static(b"fork"),
+                Lsn(1),
+                fork_chain(&cp, Lsn(1)),
+                fork(),
+                Lsn(0),
+                HeadVersion(0),
+            )
+            .await,
+        Err(LogError::RootUnavailable)
+    );
+    assert_eq!(rootless.head(&child).await.unwrap(), None);
+    let rooted = world.log_with(3, pool(), world.roots.clone());
+    let adopted = rooted
+        .adopt(
+            &child,
+            Bytes::from_static(b"fork"),
+            Lsn(1),
+            fork_chain(&cp, Lsn(1)),
+            fork(),
+            Lsn(0),
+            HeadVersion(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(adopted.version, HeadVersion(1));
+    assert_eq!(rootless.head(&child).await.unwrap(), Some(adopted));
+}
+
 // ---- TERM-v1: reads at the final cut, disposal only on drop (API-v1 §4.4, §4.6) ----
 
 /// TM4: a record that only a minority accepted above the fenced end `E` is
@@ -2661,9 +2728,9 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
             pool(),
             world.config.clone(),
             world.keepers.identities(),
+            world.roots.clone(),
         )
         .unwrap();
-        log.set_root_fetch(world.roots.clone());
         log
     };
 
@@ -2844,9 +2911,9 @@ async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
         pool(),
         world.config.clone(),
         world.keepers.identities(),
+        world.roots.clone(),
     )
     .unwrap();
-    writer.set_root_fetch(world.roots.clone());
 
     let db = world.db(67);
     let head = wake(&writer, &db, 1).await;
@@ -2960,6 +3027,7 @@ async fn a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothin
         pool(),
         world.config.clone(),
         world.keepers.identities(),
+        Arc::new(NoRoots),
     )
     .unwrap();
     let foreign_scope = Scope {
@@ -3139,6 +3207,7 @@ async fn failed_k_s_create_never_installs_segment_as_head() {
         pool(),
         world.config.clone(),
         world.keepers.identities(),
+        Arc::new(NoRoots),
     )
     .unwrap();
     let db = world.db(68);
@@ -3692,9 +3761,9 @@ impl World {
             pool(),
             self.config.clone(),
             self.keepers.identities(),
+            self.roots.clone(),
         )
         .unwrap();
-        log.set_root_fetch(self.roots.clone());
         (log, port)
     }
 }

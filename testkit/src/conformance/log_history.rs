@@ -344,6 +344,7 @@ mod tests {
             logkeeper_contract::NodeId(1),
             CellId::new("c").unwrap(),
             PoolId::new("p").unwrap(),
+            std::sync::Arc::new(logkeeper_contract::NoRoots),
         );
         let recorder = Recorder::new();
         let db = db();
