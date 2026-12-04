@@ -11,8 +11,8 @@ use super::head::{
     transition, EndKind, EndingShape, HeadShape, NextShape, Recovered, Refusal, Transition,
 };
 use super::scale::{
-    bucket_walk, bucket_walk_action, drift_bound, member_lookup, prefix_of, rendezvous_best,
-    side_of, split_prefix_bits, walk_measure, witness_reuse, BucketSeen, BucketWalk,
+    bucket_walk, bucket_walk_action, draining_refuses, drift_bound, member_lookup, prefix_of,
+    rendezvous_best, side_of, split_prefix_bits, walk_measure, witness_reuse, BucketSeen, BucketWalk,
     MAX_BUCKET_READS, MEMBER_LOOKUP_READS,
 };
 use super::segment::*;
@@ -939,6 +939,113 @@ proof fn choose_active(
             assert(lowest_eligible_bucket(zones[zone as int], index));
         };
     }
+}
+
+// ---- SCALE-v1.1 draining genesis ------------------------------------------
+
+#[derive(Clone, Copy)]
+enum GenesisSlot {
+    Absent,
+    UnfencedLive,
+    FencedOrTombstoned,
+}
+
+enum ModeledGenesisReply {
+    ValidationRefusal,
+    Fenced,
+    Draining,
+    Full,
+    Created,
+}
+
+struct ModeledGenesisStep {
+    reply: ModeledGenesisReply,
+    slot: GenesisSlot,
+    created_event: bool,
+}
+
+/// Scope, format, shape, predecessor and membership validation are modeled
+/// by `valid`. Only the successful new genesis replays a Created event.
+/// The returned slot is the one subsequent read, fence and append look up
+/// until another operation changes it.
+fn draining_definite(
+    valid: bool,
+    slot: GenesisSlot,
+    draining: bool,
+    has_capacity: bool,
+) -> (out: ModeledGenesisStep)
+    ensures
+        !valid ==> out.reply == ModeledGenesisReply::ValidationRefusal,
+        valid && slot == GenesisSlot::FencedOrTombstoned
+            ==> out.reply == ModeledGenesisReply::Fenced,
+        valid && slot == GenesisSlot::UnfencedLive
+            ==> out.reply == ModeledGenesisReply::Created && !out.created_event,
+        (out.reply == ModeledGenesisReply::Draining)
+            <==> (valid && slot == GenesisSlot::Absent && draining),
+        !out.created_event ==> out.slot == slot,
+        out.created_event <==> (valid && slot == GenesisSlot::Absent && !draining && has_capacity),
+        out.created_event ==> out.reply == ModeledGenesisReply::Created
+            && out.slot == GenesisSlot::UnfencedLive,
+{
+    let reply = if !valid {
+        ModeledGenesisReply::ValidationRefusal
+    } else {
+        match slot {
+            GenesisSlot::UnfencedLive => ModeledGenesisReply::Created,
+            GenesisSlot::FencedOrTombstoned => ModeledGenesisReply::Fenced,
+            GenesisSlot::Absent => {
+                if draining_refuses(draining, false) {
+                    ModeledGenesisReply::Draining
+                } else if !has_capacity {
+                    ModeledGenesisReply::Full
+                } else {
+                    return ModeledGenesisStep {
+                        reply: ModeledGenesisReply::Created,
+                        slot: GenesisSlot::UnfencedLive,
+                        created_event: true,
+                    };
+                }
+            },
+        }
+    };
+    ModeledGenesisStep { reply, slot, created_event: false }
+}
+
+enum ModeledGenesisRefusal {
+    Full,
+    Other,
+}
+
+/// `prepare` folds each response into the round. The other members' votes
+/// are supplied as a count. Only the Draining branch's refusal mapping is
+/// in scope here. A final round can still finish using the other votes.
+fn draining_reply_is_not_a_created_vote(
+    reply: ModeledGenesisReply,
+    other_created: usize,
+    members: usize,
+    key_created: bool,
+    last_attempt: bool,
+    quorum: usize,
+) -> (out: (usize, bool, Option<ModeledGenesisRefusal>, GenesisStep))
+    requires
+        other_created < members,
+    ensures
+        reply == ModeledGenesisReply::Draining ==> {
+            &&& out.0 == other_created
+            &&& out.1
+            &&& out.2 == Some(ModeledGenesisRefusal::Full)
+            &&& (out.3 == GenesisStep::Retry) == (!last_attempt || other_created < quorum)
+            &&& (out.3 == GenesisStep::Ready)
+                == (last_attempt && other_created >= quorum && key_created)
+        },
+{
+    let (created, excluded, refusal) = match reply {
+        ModeledGenesisReply::Created => (other_created + 1, false, None),
+        ModeledGenesisReply::Draining => (other_created, true, Some(ModeledGenesisRefusal::Full)),
+        _ => (other_created, true, Some(ModeledGenesisRefusal::Other)),
+    };
+    let next = genesis_step(key_created, created, members, last_attempt, quorum);
+    (created, excluded, refusal, next)
 }
 
 // ---- SCALE-v1 witness reuse ------------------------------------------------

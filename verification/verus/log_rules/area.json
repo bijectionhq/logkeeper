@@ -14,8 +14,25 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 147,
+  "min_verified_functions": 150,
   "controls": {
+    "draining-not-refused": {
+      "mutate": [
+        {
+          "file": "law/src/scale.rs",
+          "find": "    draining && !already_live\n}",
+          "replace": "    false\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/scale.rs",
+          "function": "draining_refuses",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 149
+    },
     "link-without-start": {
       "mutate": [
         {
