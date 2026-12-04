@@ -324,6 +324,19 @@ fn w2_self_seal_on_fenced_not_found_or_expired(answer: MemberAnswer, degraded: b
     assert(!may);
 }
 
+/// A definite append outcome rules out any member holding a sent batch.
+/// A definite unreachable outcome also means the batch was never sent.
+fn append_outcome_definite_only_if_nothing_held(
+    sent: bool,
+    any_held: bool,
+    any_fenced: bool,
+    any_expired: bool,
+) {
+    let outcome = append_outcome(sent, any_held, any_fenced, any_expired);
+    assert(outcome != AppendOutcome::Unknown ==> !sent || !any_held);
+    assert(outcome == AppendOutcome::DefiniteUnreachable ==> !sent);
+}
+
 // ---- W3: the segment key at genesis -------------------------------------
 
 /// W3: a segment reaches the head CAS only from a `Ready` genesis, and a

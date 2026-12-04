@@ -12,8 +12,25 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 102,
+  "min_verified_functions": 104,
   "controls": {
+    "append-unknown-as-definite": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "    } else if any_held {\n        AppendOutcome::Unknown\n    } else if any_fenced {",
+          "replace": "    } else if any_fenced {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "append_outcome",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 103
+    },
     "terminal-wakes": {
       "mutate": [
         {
