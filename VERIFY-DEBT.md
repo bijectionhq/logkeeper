@@ -62,6 +62,7 @@ passed.
 |---|---|---|---|
 | G2 claim | claim the server config split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (documentation only) |
 | G2 service | move `KeeperService` and its trait impl | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-server` (all targets and features) |
+| G2 metrics | move the metrics startup, renderer and its existing test into `metrics` | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-server` (all targets and features) |
 
 ## Codex G5
 

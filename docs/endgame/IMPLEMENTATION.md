@@ -152,16 +152,17 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   of the wall clock, and whether by more than `MAX_WITNESS_STEP`; checked at
   open, after each `Witnessed` reply and at each scrape, with an incident
   logged when it becomes stuck and when it recovers. The exporter
-  (`server/src/config.rs`, `render_metrics`) adds
+  (`server/src/metrics.rs`, `render_metrics`) adds
   `logkeeper_witness_ahead_seconds` and `logkeeper_witness_stuck`.
 - `store/durability.rs` — `SyncMode` (`full`; `fsync` only in unit-test builds) and the file and directory syncs.
 
 ### `logkeeper-server` (`server/src/`)
 - `main.rs` (binary `logkeeper`) — CLI entry point: `logkeeper keeper --config FILE` (only subcommand;
   `logkeeper retire` deleted).
-- `config.rs` — `Config`, `HintConfig`, `Config::serve` (store, identity reload, hint and metrics tasks, accept loop over `logkeeper_net::serve_connection`), `KeeperService` (the store as `logkeeper_net::SegmentService`), `render_metrics`.
+- `config.rs` — `Config`, `HintConfig`, `Config::serve` (store, identity reload, hint and metrics tasks, accept loop over `logkeeper_net::serve_connection`).
+- `service.rs` — `KeeperService` (the store as `logkeeper_net::SegmentService`).
 - `hints.rs` — `Advertiser`, `S3Hints` (publishing), `publish_local`.
-- `metrics.rs` — the `/metrics` HTTP exporter.
+- `metrics.rs` — the `/metrics` HTTP exporter and `render_metrics`.
 
 ---
 
