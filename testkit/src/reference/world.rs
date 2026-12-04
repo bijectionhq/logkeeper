@@ -6,7 +6,7 @@ use std::{
 
 use logkeeper_contract::{DbRef, Digest32, Head, KeeperId, Lsn, Record, SegmentGenesis, SegmentId};
 
-use super::faults::Hooks;
+use super::fault_state::Hooks;
 use crate::{MemorySegmentKeys, TestIdentities, TestIdentity};
 
 pub(super) struct Segment {

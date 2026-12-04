@@ -16,6 +16,7 @@ use logkeeper_contract::{
 use crate::{MemorySegmentKeys, TestIdentities};
 
 mod clock;
+mod fault_state;
 mod faults;
 mod heads;
 mod hooks;
