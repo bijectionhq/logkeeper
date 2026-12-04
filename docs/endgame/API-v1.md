@@ -854,23 +854,23 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `Fenced` → `Fenced` | `Writer::append`: the writer is already broken by a fence, or every member definitely refused and some refusal is `Fenced` | D | *`tests/log.rs::a_fenced_writer_refuses_definitely_before_sending`* (c5): no keeper's `accepted` moves | — |
 | | `Writer::append`: a member answered `Fenced` while another may hold the batch | **U** (was `Fenced`) | *`tests/log.rs::a_fenced_reply_with_a_minority_accept_is_unknown`* (c5) | Resolve by `reseal`: the batch landed iff the recovered `E >= last`. Re-append at `E + 1` only if `E < at` (§5.3) |
 | | `Reads::read` (fenced, no recorded end) | R | — | — |
-| `NotWriter` → `NotWriter` | `Maintenance::trim` (not this node's segment); a keeper's append refusal (internal: degrades) | C | `testkit/src/conformance/log.rs::outsiders_are_refused` | — |
+| `NotWriter` → `NotWriter` | `Maintenance::trim` (not this node's segment); a keeper's append refusal (internal: degrades) | C | `testkit/src/conformance/log/heads.rs::outsiders_are_refused` | — |
 | `NotSilent{remaining_ms}` → same | `Heads::seal` (fence before quiet `q`); `Maintenance::fence` | D | `testkit/src/conformance/log.rs::non_writer_fence_waits_for_silence` (c5 extends it: head version unchanged) | — |
-| `NotInScope` → same | every call (`scoped`, before any I/O); a keeper's genesis refusal in `seal` (before the CAS); `Clock::witness` | C | `testkit/src/conformance/log.rs::outsiders_are_refused`; `tests/log.rs::a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothing` | — |
+| `NotInScope` → same | every call (`scoped`, before any I/O); a keeper's genesis refusal in `seal` (before the CAS); `Clock::witness` | C | `testkit/src/conformance/log/heads.rs::outsiders_are_refused`; `tests/log.rs::a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothing` | — |
 | `Gap{accepted}` → same | `Writer::append` (`at != next`, before sending) | C | *`tests/log.rs::append_out_of_turn_is_a_gap_and_sends_nothing`* (c5) | — |
 | `Full` → same | `Heads::seal` (every genesis candidate refused `Full`; the CAS is never attempted) | D | *`tests/log.rs::genesis_refused_full_leaves_the_head_unchanged`* (c5) | — |
-| `NotFound` → same | `Heads::seal` and `Writer::reseal` (no head) | D | *`testkit/src/conformance/log.rs::seal_of_an_absent_head_writes_nothing`* (c5) | — |
+| `NotFound` → same | `Heads::seal` and `Writer::reseal` (no head) | D | *`testkit/src/conformance/log/heads.rs::seal_of_an_absent_head_writes_nothing`* (c5) | — |
 | | `Writer::checkpoint`, `Writer::committed_seal` (not a batch end, outside the chain) | C | `tests/log.rs::checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor` | — |
 | | `Reads::{head→None, fresh, query, genesis, feed}`, key home `NotFound` on read | R | — | — |
-| `Exists` → same | `Heads::create`, `Heads::adopt` (create-only put lost) | D | `testkit/src/conformance/log.rs::create_is_create_only` | — |
+| `Exists` → same | `Heads::create`, `Heads::adopt` (create-only put lost) | D | `testkit/src/conformance/log/heads.rs::create_is_create_only` | — |
 | `FormatUnsupported` → same | `Heads::seal`, `Writer::reseal` (head decode, before any fence); genesis refusal | D | *`tests/log.rs::a_head_of_another_format_is_refused_before_any_fence`* (c2) | — |
 | | `Reads::head` | R | `contract/tests/log.rs::head_records_and_five_root_bases_round_trip` | — |
-| `Moved{current}` → `HeadMoved{current}` | `Heads::seal` (version check, or CAS lost); `Writer::reseal` | D | `testkit/src/conformance/log.rs::seal_from_a_stale_version_conflicts`; `tests/log.rs::t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty` | — |
-| `Ended` → `Ended{current}` | `Heads::seal`, `Writer::reseal` (head is `End`) | D | `testkit/src/conformance/log.rs::end_is_terminal`; *`…::a_wake_of_a_terminal_head_is_refused_ended`* (c2) | — |
+| `Moved{current}` → `HeadMoved{current}` | `Heads::seal` (version check, or CAS lost); `Writer::reseal` | D | `testkit/src/conformance/log/heads.rs::seal_from_a_stale_version_conflicts`; `tests/log.rs::t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty` | — |
+| `Ended` → `Ended{current}` | `Heads::seal`, `Writer::reseal` (head is `End`) | D | `testkit/src/conformance/log/terminal.rs::end_is_terminal`; *`…::a_wake_of_a_terminal_head_is_refused_ended`* (c2) | — |
 | `TailBeyondRoot{end}` → same | `Heads::seal` (`Park` or `Moved` below `E`) | D | `tests/log.rs::park_refuses_a_root_below_the_adopted_tail` | — |
 | `RootBeyondTail{end}` → same | `Heads::seal` (`Park` or `Moved` above `E`) | D | `testkit/src/conformance/log.rs::park_requires_through_equal_end` | — |
-| `UnprovenLoss` → same | `Heads::seal` (`Lost` without covering evidence, or from a non-Hot head); `Heads::adopt` (`check_basis`) | C | `testkit/src/conformance/log.rs::a_declared_loss_needs_evidence` | — |
-| `NotLost` → same | `Heads::seal` (`Lost`, and the fence reached a quorum) | D | `testkit/src/conformance/log.rs::a_declared_loss_needs_evidence` (c2 extends it: head version unchanged) | — |
+| `UnprovenLoss` → same | `Heads::seal` (`Lost` without covering evidence, or from a non-Hot head); `Heads::adopt` (`check_basis`) | C | `testkit/src/conformance/log/heads.rs::a_declared_loss_needs_evidence` | — |
+| `NotLost` → same | `Heads::seal` (`Lost`, and the fence reached a quorum) | D | `testkit/src/conformance/log/heads.rs::a_declared_loss_needs_evidence` (c2 extends it: head version unchanged) | — |
 | `StaleRoot{through}` → same | `Heads::seal` (`Reroot`) | D | `testkit/src/conformance/log.rs::cold_reroots_move_strictly_forward_and_collapse` | — |
 | `ChainMismatch{chain}` → same | `Heads::seal` (`Park`, `Moved` or `Reroot`) | D | *`testkit/src/conformance/log.rs::park_with_another_chain_is_a_chain_mismatch`* (c2) | — |
 | `InvalidFence` → same | `Heads::{seal, adopt}`, `Maintenance::{trim, drop_segment}` (a checkpoint's `BadQuorum`) | C | `contract/tests/log.rs::checkpoint_verify_checks_signature_db_and_fetched_root`; `testkit/src/conformance/log.rs::handover_checkpoints_verify_before_fencing` | — |
@@ -895,7 +895,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | | `Reads::*`, `Clock::witness` → `Unreachable` | R | `tests/log.rs::a_witness_refuses_when_no_quorum_survives_the_drop` | — |
 | `Corrupted` → same | `Heads::seal` (a fence answer inconsistent; `admit`: a successor below a signed commit) | D | `tests/log.rs::a_successor_below_a_signed_commit_is_refused_by_the_new_writer` | — |
 | | `Reads::{head, read}`, `Clock::witness` (a forged answer, a key home corrupt) | R | `tests/log.rs::a_malicious_repairer_cannot_inject_records` | — |
-| *(new)* `EndMismatch{actual}` | `Heads::seal` (`Terminal`) | D | *`testkit/src/conformance/log.rs::a_terminal_seal_with_another_end_is_refused_end_mismatch`* (c2) | — |
+| *(new)* `EndMismatch{actual}` | `Heads::seal` (`Terminal`) | D | *`testkit/src/conformance/log/terminal.rs::a_terminal_seal_with_another_end_is_refused_end_mismatch`* (c2) | — |
 | *(new)* `Exhausted` | `Heads::seal` (`Install` at `u64::MAX`) | D | *`law/src/head.rs::tests::position_space_exhaustion_is_refused_not_overflowed`* (c1) | — |
 
 Every **D** row has a named test. No variant is Definite without one: `Unreachable` and `Uncommitted` come from

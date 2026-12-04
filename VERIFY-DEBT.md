@@ -144,3 +144,4 @@ May need repair (most likely first):
 | Commit | Change | Checks run | Checks owed |
 |---|---|---|---|
 | G9 claim | Claim the conformance and reference log split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
+| G9 conformance heads, terminal and witness | Move the shared harness and cases for head transitions, terminal seals and clock witnesses into private modules | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-testkit` and `logkeeper` (all features; all targets for check and clippy) |
