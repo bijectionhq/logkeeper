@@ -157,6 +157,7 @@ mutation-controls: rendezvous-ties-to-last: file law/src/scale.rs, find `Some(w)
   !taken[i];` replace `let free = true;`, expect the same diagnostic.
 question: Both mutations can invalidate the winner of the scanned prefix before the loop exits. The controls
   expect a loop invariant diagnostic at that point. Confirm its wording in the final Verus pass.
+answer: (c7, 2026-12-04) No action now: a note for the final Verus pass, which confirms the loop-invariant diagnostic's wording.
 
 ## SCALE-S2-prefer-second Power of two choices compares load ratios without overflow
 status: written ee2ddf190b06b7a62e305ca798d6eaa8a9b77907
@@ -246,13 +247,6 @@ maps-to: logkeeper_law::{witness_inliers, rendezvous_best}; `Log::witness` (src/
 mutation-controls: inliers-trust-one: file src/log/clock.rs (mapping check, not Verus): find `if
   Witnessed::zones(&Witnessed::inliers(&answers)) >= QUORUM {` replace `>= QUORUM` with `>= 1`; the test
   `a_witness_refuses_when_no_quorum_survives_the_drop` (tests/log/witness.rs) must fail.
-question: SCALE-v1 §S3 and this obligation require `Unreachable` whenever fewer than `QUORUM` distinct
-  inlier zones remain. `Log::witness` records a keeper's `NotInScope` reply (src/log/clock.rs:89) and
-  returns `NotInScope` on a short quorum when any keeper refused (src/log/clock.rs:106–115). For
-  example, all sampled keepers can refuse a foreign cell, leaving zero inliers. The existing
-  foreign-cell regression expects `NotInScope` (tests/log/witness.rs:131–134). Should the contract
-  preserve this refusal precedence or should the caller and regression change to `Unreachable`?
-
 ## SCALE-S6-split-membership Splitting a leaf puts every member in exactly one child, the one its hash descends to
 status: written 8b01dff15377b8609b2aa27ff33878114e7fc426
 files: law/src/scale.rs (`bucket_prefix`, `split_side`, `child_prefix`, `split_child`, `leaf_splits`, spec fns
@@ -279,6 +273,7 @@ question: Changing `63` to `62` inside `split_side` breaks that function's own c
   at depth 63. `split_child` verifies against the callee's postcondition. The control instead selects
   the adjacent bit at the `split_child` call site (wrapping only at depth 63), to target the requested
   postcondition while keeping shifts in range.
+answer: (c7, 2026-12-04) Accepted: the control flips the adjacent bit at the `split_child` call site, keeping `split_side`'s contract and shifts in range.
 
 ## SCALE-S6-descent A bucket walk terminates within MAX_BUCKET_READS and finds the target's leaf
 status: written b5a3f9977e616479a8ed475a8aa74ca8edb37296
@@ -344,6 +339,7 @@ question: `Segments::genesis` validates scope, format, shape, predecessor and me
   `K_S` created and two other `Created` replies (src/log/genesis.rs:80–107, law/src/segment.rs:713–729).
   Should the obligation preserve validation and fence precedence and describe retries only when
   another round is needed?
+answer: (c7, 2026-12-04) Keep the existing precedence: validation, then fence, then drain. "Draining is definite" holds for a request that passed validation and is not fenced. Describe the retry only when another round is needed. No code change.
 
 ## HEADS-H2-previous-admission A keeper refuses a wrong `previous` definitely only when it holds `at - 1`; a contiguous append always holds it
 status: written 34780587cf7334f1e977c46333ee5e09d1b483b2
@@ -373,6 +369,7 @@ question: Does the held-and-different antecedent apply specifically to refusals 
   equivocation against a held seal ending there. A Beacon can agree at `previous_last` and still
   have a different signed `chain` at the same end. The keeper caller changes are also pending
   after the contract-and-law commit `fc8c8db8`, so the precise refusal branches are not yet on main.
+answer: (c7, 2026-12-04) Yes: the held-and-different antecedent covers the `previous` check. Beacon's same-end, different-`chain` comparison is a separate equivocation branch, also definite. State both branches once the keeper commits land.
 
 ## HEADS-H4-seal-link Seals that link pairwise form one hash chain under the writer key
 status: written be600c2178a249fb4549ba4f045b06d03cbb14e4
@@ -425,10 +422,12 @@ question: In a live keeper holding seals for `(0,1]` and `(1,3]`, Beacon can rec
   the seal ending at 1 (keeper/src/core/live.rs:76–82). These two seals link successfully and do
   not equivocate. Should that branch return the covering seal `(1,3]` as evidence, or return
   `held: None` unless the supplied pair demonstrates the disagreement?
+answer: (c7, 2026-12-04) FIX: return `held: None` unless the supplied pair demonstrates the disagreement from the two seals alone. The covering (1,3] seal does not show chain@2, so it is not evidence. The keeper still refuses `s` from its records (the held-tip check); it only cannot attach equivocation proof. Never return a pair that links cleanly.
 
 question: The overlap control uses `start < end && end - start > 1` to miss exactly one-position
   overlaps. The proposed `start + 1` also overflows at `u64::MAX` for inputs allowed by the law's
   contract, adding a separate diagnostic.
+answer: (c7, 2026-12-04) Accepted: the `end - start > 1` form.
 
 ## HEADS-lean-batch-payload Model the `SignKind::Batch` payload with `previous_last` and `previous`
 status: written 1393d792378b6e4c4229ee57c33deef9ef9a9896
@@ -452,6 +451,7 @@ question: The named Rust regression signs and verifies with the same `BatchSeal:
   invalidates a signature, but a permutation of the payload field order changes sign and verify
   together. An independently encoded reference payload or fixed signature is needed for the
   payload-order negative control.
+answer: (c7, 2026-12-04) FIX: add an independent known-answer vector: a fixed key and fields, with the expected payload bytes and signature as literals, encoded by hand in the test, not via `BatchSeal::payload`. A field-order permutation then breaks it: that is the negative control.
 
 ## HEADS-reverify-seal-areas Re-run the Verus areas and TRACE rows that bind seal checks
 status: deferred until final verification
@@ -503,6 +503,7 @@ question: Duplicate Append calls `reseal_conflict` only if `previous` is admitte
   `reseal_conflict` first (lines 130–139). Should duplicate Append check the held end immediately
   after signature verification, as Beacon does, or should the obligation describe this path's
   existing precedence?
+answer: (c7, 2026-12-04) FIX: duplicate Append checks the held seal at the end immediately after signature verification, as Beacon does, BEFORE the records-match fallback. An authorized duplicate whose signed `chain` differs is equivocation (`Equivocated{held}`), never `Accepted`.
 
 ## HEADS-equivocation-reaches-writer An append reports equivocation, and definitely only when no member can hold the batch
 status: written c0b5839ee53a53ea279c5707bd7a8ad1f5c82a74
