@@ -251,3 +251,15 @@ RTDB `VERIFY-DEBT.md` and Bijection's, read-only, via `git show origin/main:VERI
 /Users/sachaichbiah/code/rtdb and /Users/sachaichbiah/code/bijection).
 done-when: plan.py produces a plan for Logkeeper since 8b0f5fa7 and for RTDB since 155dd9f37d with no unparsed rows
 (or an explicit "unparsed" section listing them); its tests pass with `python3 -I -m unittest`; gates pass.
+
+## G12 Fuzz targets for the new wire and seal formats
+status: todo
+files: `fuzz/fuzz_targets/` (new targets), `fuzz/Cargo.toml`, `proto/src/{hint.rs,wire/*}`, `contract/src/segment.rs`
+today: SCALE-v1.1 and HEADS-v1 added new encodings with no fuzz coverage: `KeeperHint` v6 (state trailer),
+`BucketSummary::{Leaf, Split}`, the 152-byte `BatchSeal` (`last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ sig`),
+`SegRefusal::{Draining (17), Equivocated{held} (18)}`, wire VERSION 0xEE.
+target: one fuzz target per new decoder (`hint_v6`, `bucket_summary`, `batch_seal`, `seg_refusal`), each: decode
+arbitrary bytes without panic; if it decodes, re-encode and decode again to the same value (round trip); for
+`batch_seal`, also check `span_valid`/`holds`/`links_onto`/`equivocates` never panic on decoded inputs. Add seed
+corpora built from the encoders. Register them in `fuzz/Cargo.toml`. Do NOT run cargo fuzz (no builds).
+done-when: four targets with seeds; gates pass.
