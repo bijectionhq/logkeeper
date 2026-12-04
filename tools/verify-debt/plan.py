@@ -12,7 +12,7 @@ import sys
 # Python's isolated mode leaves the script directory off the import path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from commands import PHASES, REQUIRED_ARG, Command, normalize
+from commands import PHASES, REQUIRED_ARG, Command, normalize, note_kind
 from sources import (
     FORMATS, LEDGER, SHA, Commit, Row, commits, detect_format, git, ledger_attributions,
     read_ledger, revision,
@@ -107,6 +107,7 @@ def make_plan(repo: Path, since: str, head: str, layout: str | None) -> dict:
     steps = {}
     unparsed = []
     no_check_owed = []
+    notes = []
 
     def add(source_id: str, source: Source, cwd: str = "."):
         commands, left = normalize(source.text, cwd, layout)
@@ -115,14 +116,20 @@ def make_plan(repo: Path, since: str, head: str, layout: str | None) -> dict:
             no_check_owed.append(source_id)
             return
         if left:
-            reason = "additional text needs review" if commands else "no recognized command"
-            unparsed.append({"source": source_id, "reason": reason, "text": left})
+            kind = note_kind(source.text, left, layout, source.section, bool(commands))
+            if kind:
+                notes.append({"source": source_id, "kind": kind, "text": left})
+            else:
+                reason = "additional text needs review" if commands else "no recognized command"
+                unparsed.append({"source": source_id, "reason": reason, "text": left})
         for command in commands:
             if layout == "rtdb" and command.argv[0] == "cargo" and command.cwd == ".":
                 command = replace(command, cwd="rust")
             if layout == "logkeeper" and command.argv[0] == "cargo" and command.cwd == ".":
                 if "logkeeper-fuzz" in command.argv:
                     command = replace(command, cwd="fuzz")
+            if layout == "logkeeper" and command.argv[0] == "crate-graph":
+                command = replace(command, argv=("python3", "-I", "tools/crate-graph/crate-graph", *command.argv[1:]))
             # Repeated e2e scenarios retain the largest number of owed runs.
             key = replace(command, repeat=1)
             step = steps.setdefault(key, Step(command))
@@ -162,7 +169,7 @@ def make_plan(repo: Path, since: str, head: str, layout: str | None) -> dict:
     return {
         "repo": str(repo), "format": layout, "since": since, "head": head,
         "commits_scanned": len(history), "groups": groups, "sources": sources, "unparsed": unparsed,
-        "no_check_owed": no_check_owed,
+        "no_check_owed": no_check_owed, "notes": notes,
     }
 
 
@@ -213,7 +220,12 @@ def markdown(plan: dict) -> str:
             source_names = ", ".join(inline(source_name(source_id)) for source_id in step["sources"])
             lines.append(f"{step['number']}. {value} ({source_names})")
         lines.append("")
-    lines += ["## No check owed", ""]
+    lines += ["## Check notes and prerequisites", ""]
+    for note in plan["notes"]:
+        lines.append(f"- {inline(source_name(note['source']))} ({note['kind']}) {inline(note['text'])}")
+    if not plan["notes"]:
+        lines.append("None.")
+    lines += ["", "## No check owed", ""]
     for source_id in plan["no_check_owed"]:
         lines.append(f"- {inline(source_name(source_id))} {inline(plan['sources'][source_id]['text'])}")
     if not plan["no_check_owed"]:
@@ -265,6 +277,8 @@ def shell(plan: dict) -> str:
     lines = ["#!/bin/sh", "set -eu", f"repo={shlex.quote(plan['repo'])}", SHELL_RUNNER]
     if plan["unparsed"]:
         lines.append(f"# Review the {len(plan['unparsed'])} unparsed entries in the Markdown or JSON plan.")
+    if plan.get("notes"):
+        lines.append("# Consult the plan for prerequisites and expected outcomes before running these steps.")
     for group in plan["groups"]:
         for step in group["steps"]:
             args = shlex.join([f"{step['number']:03}", step["cwd"], str(step["repeat"])])

@@ -1,6 +1,6 @@
 import unittest
 
-from commands import normalize
+from commands import normalize, note_kind
 from sources import read_ledger
 from test_sources import fixture
 
@@ -181,3 +181,36 @@ class CommandTests(unittest.TestCase):
                                 layout="bijection")
         self.assertEqual(steps[0].argv[-2:], ("verification/gate/evidence_fresh.py", "--stale-only"))
         self.assertIn("Re-pin", rest)
+
+    def test_bijection_cargo_scope_in_trailers(self):
+        for wording in (
+            "cargo check -p bijection-store -p store_lowering --all-targets --all-features; "
+            "cargo clippy and cargo test for the same packages",
+            "cargo check --all-targets --all-features, cargo clippy --all-targets and "
+            "cargo test for -p bijection-store -p store_lowering",
+        ):
+            steps, rest = normalize(wording, layout="bijection")
+            self.assertEqual(rest, "")
+            self.assertEqual([step.argv[1] for step in steps], ["check", "clippy", "test"])
+            self.assertTrue(all(step.argv[-4:] == ("-p", "bijection-store", "-p", "store_lowering") for step in steps))
+
+    def test_terraform_tail_scopes_format_validate_and_tests_to_the_module(self):
+        steps, rest = normalize(
+            "terraform fmt -check and terraform validate in aws/terraform/rtdb-cluster; tftest; built: no",
+            layout="rtdb",
+        )
+        self.assertEqual(rest, "")
+        self.assertEqual([step.argv for step in steps], [
+            ("terraform", "-chdir=aws/terraform/rtdb-cluster", "fmt", "-check"),
+            ("terraform", "-chdir=aws/terraform/rtdb-cluster", "validate"),
+            ("terraform", "-chdir=aws/terraform/rtdb-cluster", "test"),
+        ])
+
+    def test_notes_preserve_constraints_and_unhandled_argv(self):
+        wording = "Bisect: 7b43db44ab does not compile on its own; a final-pass bisect skips it."
+        steps, rest = normalize(wording, layout="rtdb")
+        self.assertFalse(steps)
+        self.assertEqual(note_kind(wording, rest, "rtdb", "Standing items", False), "Bisection constraint")
+        wording = "P24; `cargo test -p logkeeper | tee test.log`"
+        self.assertIsNone(note_kind(wording, wording, "rtdb", "Per commit", True))
+        self.assertFalse(normalize("re-pin gate digests (lean System, PortBridge, Trace)", layout="bijection")[0])

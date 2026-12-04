@@ -71,15 +71,18 @@ BARE_END = re.compile(r"\s*&&\s*|;|[()]|,(?=\s|$)|\.(?=\s|$)|\s+and\s+(?=(?:carg
 INLINE = re.compile(r"`([^`]+)`")
 OPS = re.compile(r"\b(check|clippy|test)\b", re.IGNORECASE)
 NO_DEBT = re.compile(
-    r"(?:none|nothing(?: else)? to (?:build|compile|run)|(?:docs|documentation)(?: and (?:the )?"
+    r"(?:none|nothing(?: else)?(?: to (?:build|compile|run))?|(?:docs|documentation)(?: and (?:the )?"
     r"(?:spec|concepts table|proof task))? only|numbering only|no (?:rust )?packages(?: to check, clippy or test)?|"
     r"no (?:rust changed|code|source changes?)|no cargo check or test filters apply to this inventory-only edit|"
-    r"(?:cargo check/test filters|check, clippy(?: and|,) test): (?:none|no packages))"
+    r"no rust changed; no `?cargo`? check, clippy or test needed|nothing beyond the G4 code rows above|"
+    r"(?:cargo check(?:/| and )test filters|check, clippy(?: and|,) test): (?:none|no packages)|"
+    r"(?:text(?: and comments)?|PROOF-TASKS\.md(?: and VERIFY-DEBT\.md)?) only)"
     r"(?:\s*\([^()]*(?:\([^()]*\)[^()]*)*\))?[.!]?", re.IGNORECASE,
 )
 STATUS = re.compile(
     r"\s*\(?(?:built:\s*no|not built|not compiled|nothing (?:was compiled|to compile|to run)|"
-    r"docs only|documentation only|no Rust packages (?:to check, clippy or test)?|vocabulary lint only)\)?\b[.)]?",
+    r"docs only|documentation only|no Rust packages (?:to check, clippy or test)?|no proof run|"
+    r"not run|nothing (?:else )?to build(?: or run)?|nothing to compile|vocabulary lint only)\)?\b[.)]?",
     re.IGNORECASE,
 )
 
@@ -171,8 +174,9 @@ def command(text: str, cwd: str) -> Command | None:
                 return None
         argv = ("python3", *args)
     elif executable in {"sh", "bash"}:
-        if not args or not safe_directory(args[0]) or not (
-            args[0].endswith(".sh") or args[0] == ".githooks/pre-push"
+        script = args[1] if args[:1] == ["-n"] and len(args) > 1 else args[0] if args else ""
+        if not safe_directory(script) or not (
+            script.endswith(".sh") or script in {".githooks/pre-push", "./gradlew"}
         ):
             return None
     elif executable.startswith("dev/") and executable.endswith(".sh") and safe_directory(executable):
@@ -190,11 +194,21 @@ def command(text: str, cwd: str) -> Command | None:
         if not args or args[0].startswith("-"):
             return None
     elif executable == "terraform":
-        directory = args[0].removeprefix("-chdir=") if args and args[0].startswith("-chdir=") else "."
-        operation = args[1:2] if directory != "." else args[:1]
-        if not safe_directory(directory) or operation not in (["fmt"], ["validate"]):
+        scoped = bool(args and args[0].startswith("-chdir="))
+        directory = args[0].removeprefix("-chdir=") if scoped else "."
+        operation = args[1:2] if scoped else args[:1]
+        if not safe_directory(directory) or operation not in (["fmt"], ["validate"], ["test"]):
             return None
-    elif executable not in {"lean", "verus", "crate-graph"}:
+    elif executable == "verus":
+        if not args or not any(arg.endswith(".rs") or arg.startswith("--") for arg in args):
+            return None
+    elif executable == "lean":
+        if not any(arg.endswith(".lean") or arg.startswith("--") for arg in args):
+            return None
+    elif executable == "crate-graph":
+        if not args or args[0] not in {"run", "check", "endgame", "diff"} or any(arg.endswith(":") for arg in args):
+            return None
+    else:
         return None
     return Command(tuple(argv), cwd, tuple(env))
 
@@ -314,7 +328,7 @@ WITH_FILTERS = re.compile(
     rf"`(cargo test [^`]+)`\s+(?:filtered to|with) ({FILTER_LIST})(?:\s+separately)?"
 )
 WITH_TARGETS = re.compile(
-    r"`(cargo test [^`]+?)( --(?:lib|test [\w-]+))`(?: with)?"
+    r"`(cargo test [^`]+?)( --(?:lib|test [\w-]+(?: [\w:]+)*))`(?: with)?"
     r"((?:(?:,\s*(?:and\s+)?|\s+(?:and\s+)?)`--test [\w-]+(?: [\w:]+)?`)+)"
     r"(?: separately)?"
 )
@@ -354,13 +368,14 @@ def expand_rtdb(text: str) -> str:
     text = PACKAGE_FLAGS.sub(lambda m: "; ".join([
         m[0][:m.start(2) - m.start()], *(f"`{m[1]} {flags}`" for flags in INLINE.findall(m[2])),
     ]), text)
+    text = re.sub(r"`(cargo test [^`]+)`", lambda m: separate_test_filters(m[1], m[0]), text)
     return WITH_FEATURES.sub(lambda m: f"`{m[1]}`; `{m[1]} {m[2]}`", text)
 
 
-def test_filters(invocation: str, filters: list[str], *, keep_original: bool) -> str:
-    """Use the preceding Cargo scope, replacing its filter for each named case."""
+def test_scope(invocation: str) -> tuple[list[str], list[str], list[str]]:
     args = shlex.split(invocation)
     base = args[:2]
+    filters = []
     harness = []
     iterator = iter(args[2:])
     for arg in iterator:
@@ -371,9 +386,24 @@ def test_filters(invocation: str, filters: list[str], *, keep_original: bool) ->
             base.append(arg)
             if ALIASES.get(arg, arg) in VALUES:
                 base.append(next(iterator, ""))
+        else:
+            filters.append(arg)
+    return base, filters, harness
+
+
+def test_filters(invocation: str, filters: list[str], *, keep_original: bool) -> str:
+    """Use the preceding Cargo scope, replacing its filter for each named case."""
+    base, _, harness = test_scope(invocation)
     variants = [f"`{invocation}`"] if keep_original else []
     variants.extend(f"`{shlex.join([*base, name, *harness])}`" for name in filters)
     return "; ".join(variants)
+
+
+def separate_test_filters(invocation: str, original: str) -> str:
+    if not command(invocation, "."):
+        return original
+    _, filters, _ = test_scope(invocation)
+    return test_filters(invocation, filters, keep_original=False) if len(filters) > 1 else original
 
 
 def package_list(text: str, cwd: str) -> tuple[list[Command], str]:
@@ -424,11 +454,38 @@ RTDB_SCENARIOS = {
     "run the scenarios": "",
 }
 RTDB_NATIVE_FILTERS = re.compile(rf"the node native ({FILTER_LIST}) filters")
+RTDB_TERRAFORM = re.compile(
+    r"terraform fmt -check and terraform validate in (aws/terraform/[\w-]+)(; tftest)?"
+)
+RTDB_DEFERRED_CARGO = re.compile(
+    r"cargo check \(((?:rtdb-[\w-]+, )*rtdb-[\w-]+) (--[\w-]+)\), "
+    r"cargo test \((rtdb-[\w-]+) ([\w:]+); (rtdb-[\w-]+) scenarios ([\w:]+) and ([\w:]+)\)"
+)
+BIJECTION_CARGO_GROUP = re.compile(
+    r"(cargo check[^,;]*), (cargo clippy[^,;]*?) and (cargo test) for((?: -p [\w-]+)+)"
+)
+BIJECTION_SAME_PACKAGES = re.compile(
+    r"(cargo check)((?: -p [\w-]+)+)([^;]*); cargo clippy and cargo test for the same packages"
+)
 
 
 def expand_ledger(text: str, layout: str) -> str:
     """Expand repo-specific references only when the ledger gives their scope."""
     if layout == "logkeeper":
+        if "Final pass:" in text and "ran on this commit" in text:
+            text = "Final pass:" + text.split("Final pass:", 1)[1]
+        text = text.replace("cargo build --manifest-path verification/measure (log-measure example)",
+                            "`cargo build -p logkeeper --features key-home --example log-measure`")
+        text = text.replace("the other tools/crate-graph tests", "the other `tools/crate-graph` tests")
+        text = re.sub(r"Verus proof tasks? (SCALE-S[1-8]-[\w-]+)(?: and SCALE-S[1-8]-[\w-]+)?",
+                      r"Verus \1", text)
+        text = text.replace("test logkeeper-law and logkeeper (--all-features, tests/log orphan_gc and drop_and_keys, "
+                            "tests/chaos_log.rs with and without key-home)",
+                            "test logkeeper-law and logkeeper (--all-features); "
+                            "`cargo test -p logkeeper --all-features --test log orphan_gc`; "
+                            "`cargo test -p logkeeper --all-features --test log drop_and_keys`; "
+                            "`cargo test -p logkeeper --features stream --test chaos_log`; "
+                            "`cargo test -p logkeeper --features key-home --test chaos_log`")
         text = text.replace("Lean `Step.endCold`", "`cd verification/lean && lake build Logkeeper.Ideal.Term`")
         text = text.replace("the reference conformance run (`the_reference_log_conforms`) and `logkeeper`'s tests over `MemoryLog`",
                             "`cargo test -p logkeeper-testkit --all-features the_reference_log_conforms`; "
@@ -450,25 +507,49 @@ def expand_ledger(text: str, layout: str) -> str:
             r"(?:, `SCALE-S[1-8]-[\w-]+`)*",
             "`python3 verification/verus/run.py log_rules` ", text,
         )
-        text = text.replace("and the other `tools/crate-graph` tests",
-                            "; `python3 -I -m unittest discover -s tools/crate-graph/tests -t tools/crate-graph`")
+        text = re.sub(r"(?:and )?the other `tools/crate-graph` tests",
+                      "; `python3 -I -m unittest discover -s tools/crate-graph/tests -t tools/crate-graph`", text)
         text = re.sub(r"fuzz seeds build \(`fuzz/`\)", "`cargo fuzz build`", text)
         text = re.sub(
             r"(`cargo test -p logkeeper --test scale`) \(gating; with `--features stream` for the member-lookup test\)",
             r"\1; `cargo test -p logkeeper --features stream --test scale`", text,
         )
+        text = re.sub(r"(?<![\w/])run\.py --static\b", "python3 verification/verus/run.py --static", text)
+        text = text.replace("lake build; audit_axioms.py; --selftest",
+                            "`cd verification/lean && lake build && python3 audit_axioms.py && python3 audit_axioms.py --selftest`")
+        text = text.replace("cargo test -p logkeeper --test scale (gating, also with --features stream)",
+                            "`cargo test -p logkeeper --test scale`; `cargo test -p logkeeper --features stream --test scale` (gating)")
     if layout == "bijection":
+        text = re.sub(r"cargo check/clippy ([^;]+)", r"cargo check \1; cargo clippy \1", text)
+        text = BIJECTION_CARGO_GROUP.sub(lambda m: "; ".join(f"`{m[i]}{m[4]}`" for i in (1, 2, 3)), text)
+        text = BIJECTION_SAME_PACKAGES.sub(
+            lambda m: f"`{m[1]}{m[2]}{m[3]}`; `cargo clippy{m[2]}`; `cargo test{m[2]}`", text,
+        )
+        text = re.sub(r"verification/verus/\s+check_bindings\.py", "verification/verus/check_bindings.py", text)
         for script, path in BIJECTION_SCRIPTS.items():
-            text = re.sub(rf"`{re.escape(script)}( --[\w-]+)?`", lambda m: f"`python3 {path}{m[1] or ''}`", text)
+            text = re.sub(rf"(?<![\w/])(`?){re.escape(script)}( --[\w-]+)?\1(?=\W|$)",
+                          lambda m: f"`python3 {path}{m[2] or ''}`", text)
         text = re.sub(r"stack build/cargo policy tests \(([^)]+)\)", r"\1", text)
-        text = text.replace("`verification/verus/check_bindings.py`", "`python3 verification/verus/check_bindings.py`")
+        text = re.sub(r"(^|;\s*)`?verification/verus/check_bindings\.py`?", r"\1`python3 verification/verus/check_bindings.py`", text)
+        text = text.replace("gate symbols w4", "`python3 verification/gate/symbols.py w4`")
+        text = text.replace("rtdb example store_bench", "`cargo check -p rtdb --example store_bench`")
     if layout == "rtdb":
+        text = RTDB_TERRAFORM.sub(lambda m: "; ".join([
+            f"`terraform -chdir={m[1]} fmt -check`", f"`terraform -chdir={m[1]} validate`",
+            *([f"`terraform -chdir={m[1]} test`"] if m[2] else []),
+        ]), text)
+        text = RTDB_DEFERRED_CARGO.sub(lambda m: "; ".join([
+            f"`cargo check --locked {' '.join('-p ' + package for package in m[1].split(', '))} {m[2]}`",
+            f"`cargo test --locked -p {m[3]} --lib {m[4]}`",
+            *(f"`cargo test --locked -p {m[5]} --test scenarios {name}`" for name in (m[6], m[7])),
+        ]), text)
         text = PROOF_LOOP.sub(lambda m: "; ".join(
             f'{m[3]}verification/lean/{proof}.py --lean "${{LEAN_BIN:?}}" --output "${{PROOF_OUTPUT:?}}/{proof}"'
             for proof in m[2].split()
         ), text)
-        text = re.sub(r"\b(?:full `verification/run.py` sweep|`verification/run.py`'s rust-system-time-replay case)",
-                      lambda m: "`python3 verification/run.py" + (" --native-replay`" if "replay case" in m[0] else "`"), text)
+        text = text.replace("the full `verification/run.py` sweep", "`python3 verification/run.py`")
+        text = re.sub(r"(?:`verification/run\.py`'s rust-system-time-replay case|verification/run\.py rust-system-time-replay)",
+                      "`python3 verification/run.py --native-replay`", text)
         text = text.replace("the change-feed and view-cache shell gates",
                             "`python3 verification/rtdb/shell_gate.py change-feed view-cache`")
         text = RTDB_NATIVE_FILTERS.sub(lambda m: "; ".join(
@@ -479,12 +560,31 @@ def expand_ledger(text: str, layout: str) -> str:
             count = r"(?= ×\d+)" if wording != "the erasure scenario with its fork child" else ""
             text = re.sub(re.escape(wording) + count, f"`cargo test --locked -p rtdb-e2e --test scenarios{suffix}`", text)
         text = re.sub(r"the e2e scenario filters (?=`cargo test)", "", text)
+        text = text.replace("the `config` integration test in each provider crate", "; ".join(
+            f"`cargo test --locked -p rtdb-{provider} --test config`" for provider in ("s3", "gcs", "azure")
+        ))
+        text = text.replace("check flight-sql's `dst.rs` and adapter tests", (
+            "`cargo check --locked -p rtdb-flight-sql --features dst --tests`; "
+            "`cargo test --locked -p rtdb-flight-sql --features dst adapter`"
+        ))
+        text = text.replace("the node suites `native`, `series`, `search`, `ordered` and `session` and the pgwire `protocol` suite",
+                            "; ".join(f"`cargo test --locked -p rtdb-node --features testing --test {target}`"
+                                      for target in ("native", "series", "search", "ordered", "session")) +
+                            "; `cargo test --locked -p rtdb-pgwire --test protocol`")
+        text = re.sub(
+            rf"`(cargo test [^`]+)` \(({FILTER_LIST})\)",
+            lambda m: test_filters(m[1], INLINE.findall(m[2]), keep_original=True), text,
+        )
+        text = re.sub(r"(cargo test --locked -p rtdb-e2e --test scenarios) \((roll(?:, [\w-]+)+)\)",
+                      lambda m: test_filters(m[1], m[2].split(", "), keep_original=False), text)
+        text = re.sub(r"\b(cargo check --locked -p rtdb-storage --features remote --tests) and dependents",
+                      r"`\1`; and dependents", text)
         text = re.sub(
             r"`(cargo check .+?)` \((rtdb-[\w-]+) with `(--features [\w,-]+)`\)",
             lambda m: f"`{m[1]} {m[3].replace('--features ', f'--features {m[2]}/')}`", text,
         )
         text = re.sub(
-            rf"`(cargo check (?:--locked )?)(-p [^`]+)`, the same for ({FILTER_LIST}) with `(--features [^`]+)`",
+            r"`(cargo check (?:--locked )?)(-p [^`]+)`, the same for ((?:`rtdb-[\w-]+`(?:, | and )?)+) with `(--features [^`]+)`",
             lambda m: (f"`{m[1]}{m[2]}`; `{m[1]}"
                        f"{' '.join('-p ' + name for name in INLINE.findall(m[3]))}"
                        f"{' --tests' if '--tests' in m[2] else ''} {m[4]}`"), text,
@@ -502,7 +602,7 @@ def expand_ledger(text: str, layout: str) -> str:
 
 def normalize(text: str, cwd: str = ".", layout: str = "") -> tuple[list[Command], str]:
     """Return executable steps plus unresolved prose for review."""
-    if re.match(r"^`[^`]+` ran on the change\b|^ran `[^`]+`.*nothing else to run", text, re.IGNORECASE):
+    if re.match(r"^`[^`]+` ran on the change\b|^crate-graph [^;]+ ran:|^ran `[^`]+`.*nothing else to run", text, re.IGNORECASE):
         return [], ""
     if layout == "logkeeper" and text.strip() == "the Lean final pass below":
         return list(LEAN_PASS), ""
@@ -536,9 +636,101 @@ def normalize(text: str, cwd: str = ".", layout: str = "") -> tuple[list[Command
         )
     else:
         remaining = STATUS.sub("", status_text)
-        if NO_DEBT.fullmatch(remaining.strip(" \t;,.")):
+        if NO_DEBT.fullmatch(remaining.strip(" \t;,.")) or NO_DEBT.fullmatch(status_text.strip()):
             remaining = ""
     remaining = re.sub(r"\s+", " ", remaining).strip(" \t:;,.()")
-    if commands and re.fullmatch(r"(?:[\s,;.:()]+|\b(?:and|then|run|check|deferred)\b)*", remaining, re.IGNORECASE):
-        remaining = ""
+    if commands:
+        remaining = re.sub(r"^(?:[\s,;.:()]+|\b(?:and|then|run|check|deferred)\b)*", "", remaining, flags=re.IGNORECASE)
     return commands, remaining
+
+
+CONTEXT = {
+    "logkeeper": (
+        r"intra-doc links in the new modules|`fuzz/` is outside the workspace|full Verus:|no new dead-code warnings|"
+        r"comment-only changes|nothing (?:\(no Rust change\)|beyond the final pass)|at the final pass|in the final pass",
+        r"(?:Codex lane, )?PROOF-TASKS|or whatever the `log_measure\.rs` example is named|"
+        r"or the first build|the `compile_fail` doctest|it must also build `Logkeeper\.Streams\.Ideal`|"
+        r"no `sorry`, `admit` or `axiom`|prints the NX1 rejection|the cross-database control still fails",
+        r"new (?:S[67] specs|`listed_orphan_deletable` spec)|gating\b|none; the proof tasks owe|"
+        r"the conformance run over `Log`|with control `reseal-drops-previous`|beacons run under debug assertions",
+        r"kwire's dead-code allowance|fuzz/ is outside the workspace|(?:Intermediate commit: .*?)?Final pass\b|"
+        r"sh --enforce endgame \(15 of 15 pass|15 of 15 pass|bindings and .*exit 0|"
+        r"the seven tests above|verification/measure/log_measure\.rs|ran: ok|or let the first build|"
+        r"for listed_orphan_deletable",
+    ),
+    "bijection": (
+        r"rulings CM-|on the commit: the endgame policy|caller of `replay_copy`|hosting\.md, crate-graph-fixes evidence|"
+        r"new evidence page|Cargo\.lock edited by hand|target: 0 build findings",
+        r"`the_census_measures_key_classes`|`a_census_is_a_storage_baseline`",
+        r"none for code|No Rust changed|endgame base zone|build 2 unchanged|none; \(implementation-only policy\)",
+    ),
+    "rtdb": (
+        r"P\d+\b|(?:Flight|Managed workload|Scoped hold|Transaction writer|Timed Store|Feed change|Ranked IVF|"
+        r"Retained Store) .*?(?:through serving|capability|binding|refusal|reopen|delivery|polling|through `StoreSurface`)",
+        r"(?:The placed node[’']s|The direct Flight integration case).*currently ignored|new: `\w+`|"
+        r"FORMAT \d+\b|the decode refusal\b|the decode-refusal test\b|decode refusal of format|negative control$|"
+        r"-?\s*(?:refactor|tidy)\([^)]*\)|the refusal test\b|the conformance log-processor simulation",
+        r"(?:`?Cargo\.lock`?|the Cargo\.lock entry) (?:was )?(?:edited|written) by hand|manifests and lock|"
+        r"the workspace lockfile and proof paths were updated|(?:cargo check/test filters: none|docs and harness only)|"
+        r"compiles only once the Logkeeper pin|bisect skips it with the pin|`rtdb_cell::testing` still imports|"
+        r"`rtdb-replication` still names|cell, edge, multi and e2e .*do not compile|expect `node/tests/native\.rs",
+        r"no longer ignored|for the renamed tests|the db token-authority tests|the `decide::tests` and the lifecycle gate tests|"
+        r"`the_unit_envelope_format` moved|the key, explicit-cursor and predicate replay tests among them|"
+        r"the `compile_fail`|the search-run cases among them included|the e2e (?:compaction|erasure) scenarios|"
+        r"the_root_encoding_keeps_the_field_order, fork_child, restore, group_counts",
+        r"the Java-date filters supersede|Logkeeper 0fa632e2 has every hook|covered by the above|"
+        r"Rust (?:filters|checks and tests deferred) in VERIFY-DEBT\.md|Cargo commands are in VERIFY-DEBT\.md|"
+        r"passed; Rust|judged on `no longer holds`|the MEMBER_TTL bound|compiled once, its final services fix never ran|"
+        r"with a PostgreSQL 17 server|`verification/run\.py` was not run|Run the once P24 lands",
+        r"the phase reset needed no code change|the eight `rtdb\.store/|the transport tests now build|"
+        r"the new test counts its incident|the lineage case assumes|nothing reads it until|the counter is process-wide|"
+        r"(?:this is )?behaviour-preserving|every `ObjectStore` now implements|no production `Versioned` caller|"
+        r"register revisions are publications|the `Unsealed` and `KeyringRetired` incidents|"
+        r"pg-source and kafka-connect still build|the classic replication-driven connect_source test|"
+        r"(?:the §7 )?what-if of `tools/crate-graph/modgraph\.py`|the `PREDICATE_SPENT` fail-closed test|"
+        r"the raw-key decode refusal|the `decide::tests`|the decode expects D′'s root cut",
+        r"at the final SHA pair|passes\b|see P7 in `PROOF-TASKS\.md`|the Verus side is PROOF-TASKS P16|"
+        r"proofs: P\d+|Six Verus areas deregistered|the seal-evidence rules pass|"
+        r"Flight custody occurrence confirmation through `Custody`|checked only|for the changed destroy path|"
+        r"for the new `ApplicationPlacement::segment`|the revocation tests|no-build order|"
+        r"(?:test filters|cargo checks and targeted wake, reseal and handoff tests) in VERIFY-DEBT\.md|"
+        r"(?:bisect skip|bisect skips)\b|needs the Logkeeper pin with|nothing built|"
+        r"`docs\(ordered-index\): specify Arrow IPC on every store` updates the spec",
+        r"All 80 tests were ported|Park and wake are covered by|the fixture \(`tests/support/placed\.rs`\)|"
+        r"fragments relies on the resource factory|`LogCell::compact_all` is exercised|"
+        r"the multi-node routing|a code read shows no local-apply path|`verification/run\.py` was\b|"
+        r"`latest_erase_through` stays deleted|`a_fresh_snapshot_after_a_stream_reinsert_of_an_erased_id_reads_it_as_present` assumes|"
+        r"the what-if of `tools/crate-graph/modgraph\.py`|for any test that still `put`s a sealed family|"
+        r"`bind_source` and `unbind_source` are defined ahead of service|the race test `two_issuers_racing_on_one_leaf|"
+        r"badab51ca1 deleted the impl|the decode refusal over the bumped floor",
+    ),
+}
+
+
+def note_kind(text: str, remaining: str, layout: str, section: str, has_commands: bool) -> str | None:
+    """Classify annotations separately from commands and unresolved wording."""
+    if any(PREFIX.match(span) or re.match(r"(?:--test|--features|-p)\s", span) for span in INLINE.findall(remaining)):
+        return None
+    if layout == "logkeeper" and section.startswith("Lean final pass:") and not has_commands:
+        if re.match(r"^`(?:Logkeeper\.Ideal\.Example\.run|kinv_step|inv_keys|terminal_seal_requires)`", text):
+            return "Lean repair notes"
+    if layout == "logkeeper" and remaining == "owner directive: no builds":
+        return "Historical verification constraint"
+    if layout == "bijection" and re.match(
+        r"(?:Visibility|Paths|Callers|Tests|K1's core|Orphan rule|RTDB's reply admissions|Store dropped|Proof text|Doc links)\b", text,
+    ):
+        return "Compile and source review notes"
+    if layout == "rtdb":
+        if re.match(r"Bisect:|[0-9a-f]{10} does not compile on its own", remaining) and "bisect" in remaining.lower():
+            return "Bisection constraint"
+        if re.match(r"Clippy `-D warnings` fails|[lm]\) (?:SESSION-CLAIM-NARROW|ORDERED-INC)|"
+                    r"Disposal pacing and the node clock: checked|Bijection-side changes since|Resolved (?:by deletion|\()|"
+                    r"Held (?:row admission|access path) correspondence and mutation controls: historical", remaining):
+            return "Historical result or limitation"
+        if re.match(r"(?:flight-sql|node) suites on placed Multi", remaining) and re.search(r"ignored until|#\[ignore\]", remaining):
+            return "Ignored tests and prerequisites"
+        if re.fullmatch(r"see VERIFY-DEBT sources-\d+|none; PROOF-TASKS text only", remaining):
+            return "Ledger and proof references"
+    if has_commands and any(re.match(pattern, remaining, re.IGNORECASE) for pattern in CONTEXT.get(layout, ())):
+        return "Check context"
+    return None

@@ -11,6 +11,8 @@ SHA = re.compile(r"[0-9a-f]{7,64}")
 CODE = re.compile(r"`([^`]+)`")
 TABLE_TOKEN = re.compile(r"`[^`]*`|\\\||\|")
 LIST = re.compile(r"^\s*(?:- |\d+\. )(.*)$")
+VERIFY = re.compile(r"^Verify:[ \t]*(.*)$", re.IGNORECASE)
+TRAILER_KEY = re.compile(r"^[A-Z][\w-]*:")
 
 
 @dataclass(frozen=True)
@@ -52,13 +54,35 @@ def revision(repo: Path, rev: str) -> str:
 def commits(repo: Path, since: str, head: str) -> list[Commit]:
     fields = git(
         repo, "log", "--no-notes", "--topo-order", "--reverse", "-z",
-        "--format=%H%x00%P%x00%s%x00%(trailers:key=Verify,valueonly,unfold,separator=%x1f)",
+        "--format=%H%x00%P%x00%s%x00%b",
         f"{since}..{head}", "--",
     ).split("\0")
     return [
-        Commit(sha, tuple(parents.split()), subject, tuple(trailers.split("\x1f")) if trailers else ())
-        for sha, parents, subject, trailers in zip(fields[0::4], fields[1::4], fields[2::4], fields[3::4])
+        Commit(sha, tuple(parents.split()), subject, verify_blocks(body))
+        for sha, parents, subject, body in zip(fields[0::4], fields[1::4], fields[2::4], fields[3::4])
     ]
+
+
+def verify_blocks(body: str) -> tuple[str, ...]:
+    """Read Verify paragraphs even when a later paragraph has Git's trailers."""
+    values = []
+    current = None
+    fenced = False
+    for line in body.splitlines():
+        if line.startswith(("```", "~~~")):
+            fenced = not fenced
+        match = VERIFY.fullmatch(line) if not fenced else None
+        if match or not line.strip() or TRAILER_KEY.match(line) or fenced:
+            if current is not None:
+                values.append(" ".join(current).strip())
+            current = None
+        if match:
+            current = [match[1].strip()]
+        elif current is not None:
+            current.append(line.strip())
+    if current is not None:
+        values.append(" ".join(current).strip())
+    return tuple(values)
 
 
 def ledger_attributions(repo: Path, since: str, head: str) -> dict[int, str]:

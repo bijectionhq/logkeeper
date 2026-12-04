@@ -2,7 +2,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from sources import commits, detect_format, git, ledger_attributions, read_ledger, revision
+from sources import commits, detect_format, git, ledger_attributions, read_ledger, revision, verify_blocks
 
 FIXTURES = Path(__file__).with_name("fixtures")
 
@@ -74,3 +74,13 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual((commit.sha, commit.parents, commit.subject), (head, (base,), "Update"))
             self.assertEqual(commit.trailers, ("first", "second continued"))
             self.assertEqual(ledger_attributions(repo, base, head), {2: head})
+
+    def test_reads_verify_paragraphs_before_a_coauthor_trailer(self):
+        body = (
+            "```\nVerify: example only\n```\n\n"
+            "Verify: terraform fmt -check and terraform validate in aws/terraform/rtdb-cluster;\n"
+            "tftest; built: no\n\nCo-Authored-By: Codex\n"
+        )
+        self.assertEqual(verify_blocks(body), (
+            "terraform fmt -check and terraform validate in aws/terraform/rtdb-cluster; tftest; built: no",
+        ))
