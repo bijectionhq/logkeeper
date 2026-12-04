@@ -64,6 +64,12 @@ passed.
 | G2 service | move `KeeperService` and its trait impl | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-server` (all targets and features) |
 | G2 metrics | move the metrics startup, renderer and its existing test into `metrics` | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-server` (all targets and features) |
 
+## Codex G3
+
+| Commit | Change | Checks run | Checks owed |
+|---|---|---|---|
+| G3 claim | Claim the proto wire split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
+
 ## Codex G5
 
 | Commit | Change | Checks run | Checks owed |
