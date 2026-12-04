@@ -1067,8 +1067,8 @@ pub struct HintConfig {
     pub bucket: Option<String>,
     /// A loopback keeper may publish to the cell's local register directory.
     pub directory: Option<PathBuf>,
-    /// The `host:port` nodes reach this keeper at.
-    pub advertise: String,
+    /// The hosted `host:port`. A file hint uses the actual loopback listener.
+    pub advertise: Option<String>,
     /// How long a hint stays live; it is republished every third of it.
     #[serde(default = "default_hint_ttl_secs")]
     pub ttl_secs: u64,
@@ -1150,30 +1150,28 @@ impl Config {
         }
         if let Some(hints) = self.hints.clone() {
             use crate::stream::log::hints::{Advertiser, HintState, S3Hints};
-            let store = match (&hints.bucket, &hints.directory) {
-                (Some(bucket), None) => {
+            let (store, address) = match (&hints.bucket, &hints.directory, hints.advertise) {
+                (Some(bucket), None, Some(address)) => {
                     let bucket = bucket.strip_prefix("s3://")
                         .filter(|bucket| !bucket.is_empty() && !bucket.contains('/'))
                         .ok_or_else(|| invalid("hints.bucket must be s3://<bucket>"))?;
-                    Some(S3Hints::from_env(bucket.to_owned()).await)
+                    (Some(S3Hints::from_env(bucket.to_owned()).await), address)
                 }
-                (None, Some(directory)) => {
+                (None, Some(directory), None) => {
                     let address = listener.local_addr()?;
-                    if !directory.is_absolute() || !address.ip().is_loopback()
-                        || hints.advertise.parse::<SocketAddr>().ok() != Some(address)
-                    {
-                        return Err(invalid("hints.directory requires an absolute path and an exact loopback listener"));
+                    if !directory.is_absolute() || !address.ip().is_loopback() {
+                        return Err(invalid("hints.directory requires an absolute path and a loopback listener"));
                     }
-                    None
+                    (None, address.to_string())
                 }
-                _ => return Err(invalid("a keeper hint names exactly one bucket or file directory")),
+                _ => return Err(invalid("a keeper hint requires either a bucket and advertise address or a file directory")),
             };
             let directory = hints.directory;
             let advertiser = Advertiser {
                 cell: hints.cell,
                 keeper,
                 zone: self.zone.clone(),
-                address: hints.advertise,
+                address,
                 state: HintState::Serving,
                 ttl_ms: hints.ttl_secs.max(3).saturating_mul(1000),
                 capacity: self.capacity,

@@ -5,7 +5,7 @@ use tokio::net::TcpListener;
 #[cfg(feature = "stream")]
 use tokio_util::sync::CancellationToken;
 
-const USAGE: &str = "Usage: logkeeper keeper --config FILE";
+const USAGE: &str = "Usage: logkeeper keeper --config FILE [--parent-stdin]";
 const BUILD_REVISION: Option<&str> = option_env!("LOGKEEPER_BUILD_REVISION");
 
 fn build_revision() -> Result<&'static str, &'static str> {
@@ -51,15 +51,21 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
     }
     #[cfg(feature = "stream")]
     if args.first().is_some_and(|arg| arg == "keeper") {
-        let (Some(flag), Some(file), None) = (args.get(1), args.get(2), args.get(3)) else {
-            return Err(USAGE.into());
+        let (file, parent_stdin) = match args {
+            [_, flag, file] if flag == "--config" => (file, false),
+            [_, flag, file, parent] if flag == "--config" && parent == "--parent-stdin" => (file, true),
+            _ => return Err(USAGE.into()),
         };
-        if flag != "--config" {
-            return Err(USAGE.into());
-        }
         let config = logkeeper::stream::transport::Config::read(std::path::Path::new(file))?;
         let listener = TcpListener::bind(config.listen).await?;
         let cancellation = CancellationToken::new();
+        if parent_stdin {
+            let parent = cancellation.clone();
+            std::thread::Builder::new().name("keeper-parent-stdin".into()).spawn(move || {
+                let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                parent.cancel();
+            })?;
+        }
         let serving = config.serve(listener, cancellation.clone());
         tokio::pin!(serving);
         tokio::select! {

@@ -19,7 +19,7 @@ fn the_deployed_keeper_config_parses() {
     assert_eq!(hints.cell, "cell-a");
     assert_eq!(hints.bucket.as_deref(), Some("s3://cell-a-reg-111122223333-eu-west-1"));
     assert!(hints.directory.is_none());
-    assert_eq!(hints.advertise, "10.0.1.17:5448");
+    assert_eq!(hints.advertise.as_deref(), Some("10.0.1.17:5448"));
     assert!(
         config.segment_expiry_secs * 1000 >= 60 * config.quiet_ms,
         "segment expiry is at least 60 × q"
