@@ -132,6 +132,7 @@ May need repair (most likely first):
 | G7 reads and clock | Move the log into a module directory and extract reads, feeds, and clock witnesses | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
 | G7 heads | Move create, adopt and seal into the heads module and keep the seal steps together | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
 | G7 genesis | Move successor preparation, admission and installation with writer tasks | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
+| G7 maintenance | Move fencing, repair, trim, segment drop and orphan bookkeeping | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
 
 ## Codex G6
 
