@@ -36,14 +36,16 @@ impl Segments {
             // A duplicate: noted only when its `previous` is checked here
             // (HEADS-v1 H2); below the trim base it is not, and not refused.
             if live.verifies(&seal) {
+                // HEADS-v1 H1, as Beacon: a re-signature keeps the held end's
+                // `previous_last`, `previous` and `chain`
+                // (`law::reseal_admission`), checked first so that no other
+                // path accepts an equivocating seal at a held end.
+                if let Some(held) = live.reseal_conflict(&seal) {
+                    return refused(SegRefusal::Equivocated { held: Some(held) });
+                }
                 match live.admit_previous(&seal, &[]) {
                     law::PreviousAdmission::Equivocation => return refused(live.evidence(&seal)),
                     law::PreviousAdmission::Admit if live.chain_at(seal.last) == Some(seal.chain) => {
-                        // HEADS-v1 H1: a re-signature keeps the held end's
-                        // `previous_last` and `previous` (`law::reseal_admission`).
-                        if let Some(held) = live.reseal_conflict(&seal) {
-                            return refused(SegRefusal::Equivocated { held: Some(held) });
-                        }
                         live.note(&seal);
                     }
                     _ => {}

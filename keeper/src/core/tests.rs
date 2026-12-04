@@ -492,3 +492,55 @@ fn a_reseal_with_another_previous_is_equivocation() {
         SegReply::Accepted { accepted: Lsn(2), .. }
     ));
 }
+
+/// HEADS-v1 H1 (PROOF-TASKS `HEADS-H8-reseal-keeps-previous`): a duplicate
+/// Append of a held batch, with the original `previous_last` and `previous`
+/// but a valid signature over another `chain`, is refused with the held
+/// seal as evidence before any other check, as Beacon; nothing is noted.
+/// An honest duplicate is still `Accepted`.
+#[test]
+fn a_duplicate_append_with_another_chain_is_equivocation() {
+    let mut k1 = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let w = caller(1, "p1");
+    let g = genesis(Predecessor::Empty, 1, 1);
+    let id = g.id();
+    assert_eq!(k1.step(&w, 0, SegRequest::Genesis { genesis: g.clone() }).0, SegReply::Created);
+    let signer = logkeeper_contract::Signer::from_seed(&[1; 32]);
+    let ct1 = logkeeper_testkit::sealed_fixture(false, b"ct1");
+    let ct2 = logkeeper_testkit::sealed_fixture(false, b"ct2");
+    let base = chain_base(id);
+    let c1 = chain_step(&base, &ct1);
+    let c2 = chain_step(&c1, &ct2);
+    let a = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), base, c1, Lsn(0));
+    let b = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, Lsn(1));
+    let append = |at: u64, records: Vec<Record>, seal: BatchSeal| SegRequest::Append {
+        segment: id,
+        at: Lsn(at),
+        records,
+        seal,
+    };
+    assert!(matches!(
+        k1.step(&w, 10, append(1, vec![ct1.clone()], a)).0,
+        SegReply::Accepted { accepted: Lsn(1), .. }
+    ));
+    assert!(matches!(
+        k1.step(&w, 20, append(2, vec![ct2.clone()], b)).0,
+        SegReply::Accepted { accepted: Lsn(2), .. }
+    ));
+
+    // B@2 re-signed over another chain, `previous_last` and `previous` kept,
+    // with a higher commit that would be noted were it accepted.
+    let other_chain = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, [7; 32], Lsn(2));
+    assert!(!other_chain.reseals(&b) && other_chain.equivocates(&b));
+    let before = k1.state(id).unwrap();
+    let (reply, events) = k1.step(&w, 30, append(2, vec![ct2.clone()], other_chain));
+    assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: Some(b) }));
+    assert!(events.is_empty(), "a definite refusal stores nothing");
+    assert_eq!(k1.state(id).unwrap(), before, "a definite refusal changes nothing");
+
+    // An honest duplicate of B@2 is still accepted.
+    assert!(matches!(
+        k1.step(&w, 40, append(2, vec![ct2], b)).0,
+        SegReply::Accepted { accepted: Lsn(2), .. }
+    ));
+}
