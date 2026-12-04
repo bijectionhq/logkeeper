@@ -184,7 +184,8 @@ impl Config {
             });
         }
         if let Some(hints) = self.hints.clone() {
-            use hints::{Advertiser, HintState, S3Hints};
+            use hints::{Advertiser, S3Hints};
+            use logkeeper_proto::HintState;
             let (store, address) = match (&hints.bucket, &hints.directory, hints.advertise) {
                 (Some(bucket), None, Some(address)) => {
                     let bucket = bucket.strip_prefix("s3://")

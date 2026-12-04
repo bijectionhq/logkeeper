@@ -11,9 +11,8 @@
 use std::io;
 
 use logkeeper_proto::kwire::{
-    Reply, Request,
-    codec::{read_reply_body, read_request_body, reply_body, request_body},
-    frame::{Assembly, Decoder, assemble, frame_len, physical_frames},
+    Assembly, Decoder, Reply, Request, assemble, frame_len, physical_frames, read_reply_body,
+    read_request_body, reply_body, request_body,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -74,7 +73,7 @@ async fn read_physical_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Resul
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use logkeeper_proto::kwire::codec::encode_request;
+    use logkeeper_proto::kwire::encode_request;
     use logkeeper_proto::kwire::MAX_FRAME_BYTES;
 
     use super::*;

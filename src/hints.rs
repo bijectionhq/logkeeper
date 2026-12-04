@@ -17,7 +17,7 @@ use logkeeper_contract::BoxFuture;
 use logkeeper_contract::Member;
 use parking_lot::Mutex;
 
-use logkeeper_proto::hint::{KeeperHint, hint_key, hint_prefix};
+use logkeeper_proto::{KeeperHint, hint_key, hint_prefix};
 
 use crate::log::KeeperSet;
 use crate::register::RegisterError;

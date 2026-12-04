@@ -3,7 +3,7 @@
 //! bucket or, for a loopback keeper, in the cell's local register directory.
 //! A hint is liveness only.
 //!
-//! The record's format is `logkeeper_proto::hint`'s; listing hints and
+//! The record's format is `logkeeper-proto`'s (`KeeperHint`); listing hints and
 //! placing segments from them is the client's (`logkeeper`'s hint store).
 
 use std::io;
@@ -11,7 +11,7 @@ use std::io;
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::KeeperId;
 use logkeeper_keeper::SegmentStore;
-pub use logkeeper_proto::hint::{HintState, KeeperHint, hint_key};
+use logkeeper_proto::{HintState, KeeperHint, hint_key};
 
 /// Where a keeper publishes its hint.
 pub trait HintPublisher: Send + Sync {
@@ -118,7 +118,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use logkeeper_keeper::StoreSettings;
-    use logkeeper_proto::hint::hint_prefix;
+    use logkeeper_proto::hint_prefix;
     use parking_lot::Mutex;
 
     use super::*;

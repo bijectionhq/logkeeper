@@ -1803,7 +1803,7 @@ async fn a_segment_younger_than_the_expiry_is_kept() {
 #[tokio::test]
 async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
     use logkeeper::keeper_set;
-    use logkeeper_proto::hint::{HintState, KeeperHint};
+    use logkeeper_proto::{HintState, KeeperHint};
     use std::collections::HashSet;
 
     let world = World::new(Q);

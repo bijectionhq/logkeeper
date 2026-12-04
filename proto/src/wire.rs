@@ -10,8 +10,7 @@ use logkeeper_contract::{
     SegmentGenesis, SegmentId, SignedFenced, SignedWitness,
 };
 
-pub use crate::segment::MAX_RECORDS;
-use crate::segment::{Event, SegRefusal, SegReply, SegRequest, SegState};
+use crate::segment::{MAX_RECORDS, Event, SegRefusal, SegReply, SegRequest, SegState};
 
 /// The first byte of every segment wire body and WAL event. Matched exactly:
 /// every other value is refused. Versions `0xF2..=0xFF` were used in turn up

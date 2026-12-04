@@ -86,7 +86,7 @@ fn encoder_rejects_an_oversized_frame_before_copying_the_payload() {
 }
 
 /// A message larger than a frame is laid out as continuation frames and
-/// reassembled, without I/O; `logkeeper_net::kwire` runs the same over a
+/// reassembled, without I/O; `logkeeper-net`'s frame I/O runs the same over a
 /// socket.
 #[test]
 fn a_large_message_splits_into_frames_and_reassembles() {

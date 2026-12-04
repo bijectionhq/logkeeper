@@ -5,7 +5,7 @@
 //!
 //! Pure bytes: [`physical_frames`] lays a message out, [`frame_len`] and
 //! [`Decoder::frame`] check one frame read from a socket, and [`assemble`]
-//! reassembles a message. `logkeeper_net::kwire` does the reading and writing.
+//! reassembles a message. `logkeeper-net` does the reading and writing.
 
 use std::io;
 
