@@ -1,4 +1,5 @@
 import Logkeeper.Ideal
+import Logkeeper.Feed.Continuity
 import Logkeeper.Keeper.Checkpoint
 import Logkeeper.Keeper.Retention
 import Logkeeper.Streams.Ideal
