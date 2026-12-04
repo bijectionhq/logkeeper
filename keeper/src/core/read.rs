@@ -11,7 +11,10 @@ impl Segments {
 
     /// The published state is immutable to queries while a batch is syncing.
     pub(crate) fn read_durable(&self, caller: &Caller, request: SegRequest) -> SegReply {
-        let id = request.segment().expect("a read names a segment");
+        if let SegRequest::Advances { scope, intervals, limit } = &request {
+            return self.read_advances(caller, scope, intervals, *limit);
+        }
+        let id = request.segment().expect("a segment read names a segment");
         let live = match self.slots.get(&id) {
             None => return SegReply::Refused(SegRefusal::NotFound),
             Some(Slot::Tombstone { accepted, commit, last_masking, .. }) => {
@@ -58,7 +61,7 @@ impl Segments {
 
     pub fn genesis_of(&self, segment: SegmentId) -> Option<&SegmentGenesis> {
         match self.slots.get(&segment)? {
-            Slot::Live(live) => Some(&live.genesis),
+            Slot::Live(live) => Some(live.genesis.as_ref()),
             Slot::Tombstone { .. } => None,
         }
     }
@@ -122,7 +125,7 @@ impl Segments {
         }
         (
             SegReply::Described {
-                genesis: live.genesis.clone(),
+                genesis: live.genesis.as_ref().clone(),
             },
             Vec::new(),
         )

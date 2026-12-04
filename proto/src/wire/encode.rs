@@ -1,4 +1,6 @@
-use logkeeper_contract::{BatchSeal, Lsn, Record, SegmentId};
+use std::collections::HashSet;
+
+use logkeeper_contract::{AdvanceCursor, Advances, BatchSeal, FeedKeyRange, Lsn, Record, Scope, SegmentId};
 
 use super::VERSION;
 use crate::segment::{Event, SegRefusal, SegReply, SegRequest, SegState};
@@ -41,6 +43,41 @@ impl WireWriter {
     }
     fn u128(&mut self, v: u128) {
         self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn scope(&mut self, scope: &Scope) {
+        self.blob(scope.cell.as_str().as_bytes());
+        self.blob(scope.pool.as_str().as_bytes());
+    }
+    fn range(&mut self, range: &FeedKeyRange) {
+        self.blob(range.start.as_bytes());
+        self.u8(u8::from(range.end.is_some()));
+        if let Some(end) = &range.end {
+            self.blob(end.as_bytes());
+        }
+    }
+    fn cursor(&mut self, cursor: &AdvanceCursor) {
+        self.u128(cursor.incarnation);
+        self.u64(cursor.keeper_seq);
+        self.scope(&cursor.scope);
+        self.range(&cursor.range);
+    }
+    fn advances(&mut self, reply: &Advances) {
+        self.u32(u32::try_from(reply.pages.len()).expect("interval count"));
+        let mut segments = HashSet::new();
+        for page in &reply.pages {
+            self.cursor(&page.next);
+            self.u32(u32::try_from(page.entries.len()).expect("advance count"));
+            for entry in &page.entries {
+                self.u64(entry.keeper_seq);
+                self.segment(entry.segment);
+                self.seal(&entry.seal);
+                if segments.insert(entry.segment) {
+                    self.blob(&entry.genesis.bytes());
+                }
+                self.blob(&[]); // Reserved entry extension.
+            }
+            self.blob(&[]); // Reserved page extension.
+        }
     }
     fn lsn(&mut self, v: Lsn) {
         self.u64(v.0);
@@ -148,6 +185,20 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.blob(cell.as_str().as_bytes());
             out.0.extend_from_slice(nonce);
         }
+        SegRequest::Advances { scope, intervals, limit } => {
+            out.u8(12);
+            out.scope(scope);
+            out.u32(*limit);
+            out.u32(u32::try_from(intervals.len()).expect("interval count"));
+            for interval in intervals {
+                out.range(&interval.range);
+                out.u8(u8::from(interval.cursor.is_some()));
+                if let Some(cursor) = &interval.cursor {
+                    out.cursor(cursor);
+                }
+            }
+            out.blob(&[]); // Reserved request extension.
+        }
     }
     out.0
 }
@@ -186,6 +237,12 @@ fn encode_refusal(out: &mut WireWriter, refusal: SegRefusal) {
         SegRefusal::Equivocated { held } => {
             out.u8(18);
             out.option_seal(&held);
+        }
+        SegRefusal::CursorExpired { interval, floor, incarnation } => {
+            out.u8(19);
+            out.u32(interval);
+            out.u64(floor);
+            out.u128(incarnation);
         }
     }
 }
@@ -241,6 +298,10 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
             out.u64(witness.at_us as u64);
             witness.signature.put(&mut out.0);
         }
+        SegReply::Advances(page) => {
+            out.u8(0x89);
+            out.advances(page);
+        }
     }
     out.0
 }
@@ -278,6 +339,11 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
         Event::Dropped { segment } => {
             out.u8(5);
             out.segment(*segment);
+        }
+        Event::SealNoted { segment, seal } => {
+            out.u8(6);
+            out.segment(*segment);
+            out.seal(seal);
         }
     }
     out.0

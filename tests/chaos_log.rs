@@ -1396,6 +1396,7 @@ async fn inject_equivocation(
     let signer = Signer::from_seed(&rng.nonce32());
     let genesis = SegmentGenesis {
         format: LOG_FORMAT,
+        feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
             cell: cell(),
             pool: pool(),

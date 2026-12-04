@@ -8,7 +8,7 @@ use logkeeper_contract::{Caller, SegmentId};
 use logkeeper_proto::{SegReply, SegRequest};
 use parking_lot::{Condvar, Mutex, RwLock};
 
-use crate::core::Segments;
+use crate::core::{AdvanceFeed, Segments};
 
 use super::change::Change;
 use super::checkpoint::Checkpoint;
@@ -90,9 +90,12 @@ impl Committer {
     ) -> io::Result<Self> {
         #[cfg(not(test))]
         let () = before_sync;
+        let mut decided = initial.clone();
+        // Only the published state needs a materialized feed.
+        decided.advances = AdvanceFeed::memory();
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
-                decided: initial.clone(),
+                decided,
                 pending: Vec::new(),
                 pending_ids: HashMap::new(),
                 latest: 0,
@@ -138,7 +141,8 @@ impl Committer {
             }
         } else {
             for event in events {
-                queue.push(Change::Segment(event), now_ms);
+                let change = Change::from_event(event, &queue.decided);
+                queue.push(change, now_ms);
             }
         }
         if let Some(ticket) = queue.pending_ids.get(&id).copied() {
@@ -258,7 +262,7 @@ fn flush(shared: &Shared, wal: &mut Wal, changes: Vec<(Change, u64)>, ticket: u6
         if let Change::Forget { id, issued_ms } = &change {
             forgotten.push((*id, *issued_ms));
         }
-        change.apply(&mut shared.published.write(), now_ms);
+        change.apply(&mut shared.published.write(), now_ms, true);
     }
     let mut queue = shared.queue.lock();
     // Only advance admission's floor after the retirement is durable. While
@@ -283,7 +287,8 @@ fn start_checkpoint(shared: &Shared, wal: &mut Wal) -> io::Result<JoinHandle<io:
         let slot = shared.published.read().slot(id).cloned();
         (id, slot)
     }).collect();
-    let image = Checkpoint { cut, floor, slots };
+    let advances = shared.published.read().advances.snapshot();
+    let image = Checkpoint { cut, floor, slots, advances };
     let dir = wal.dir.clone();
     let previous = wal.checkpointed;
     thread::Builder::new().name("keeper-checkpoint".into()).spawn(move || {

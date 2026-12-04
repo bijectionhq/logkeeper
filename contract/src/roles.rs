@@ -14,14 +14,16 @@ use std::fmt;
 use bytes::Bytes;
 use logkeeper_law as law;
 
+use crate::advances::{AdvanceInterval, Advances};
 use crate::api::{Appended, BoxFuture, Feed, Fresh, Page, Query, RecoveryBound, Witnessed};
 use crate::basis::{Predecessor, RootBasis, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointEvidence, drop_admitted};
 use crate::error::{ReadResult, Refusal, WriteError, WriteResult};
+use crate::feed_key::FeedKey;
 use crate::genesis::SegmentRef;
 use crate::head::{EndCause, Head, HeadVersion, Next, Versioned};
-use crate::identity::{DbRef, IdentityVerifier, Member, Scope};
-use crate::segment::{BatchSeal, Digest32, FenceCertificate, Lsn, Record, SegmentId};
+use crate::identity::{KeeperId, DbRef, IdentityVerifier, Member, Scope};
+use crate::segment::{BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, Lsn, Record, SegmentId};
 
 // ---- What a seal installed --------------------------------------------------
 
@@ -145,6 +147,46 @@ pub trait Heads: Send + Sync {
         expected: HeadVersion,
         next: Next,
     ) -> BoxFuture<'a, WriteResult<Sealed>>;
+}
+
+/// Birth operations for a caller-owned feed key. Later seals copy the key
+/// from the persisted head, across rolls, parking and waking.
+pub trait KeyedHeads: Send + Sync {
+    fn create_with_feed_key<'a>(
+        &'a self,
+        db: &'a DbRef,
+        feed_key: FeedKey,
+        root: Bytes,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+        self.adopt_with_feed_key(db, feed_key, root, Lsn(0), EMPTY_CHAIN, RootBasis::Empty, Lsn(0), HeadVersion(0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_with_feed_key<'a>(
+        &'a self,
+        db: &'a DbRef,
+        feed_key: FeedKey,
+        root: Bytes,
+        through: Lsn,
+        chain: Digest32,
+        basis: RootBasis,
+        last_masking: Lsn,
+        after: HeadVersion,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
+}
+
+/// The pool change feed, read from one authenticated keeper at a time.
+pub trait PoolFeed: Send + Sync {
+    /// Read entries strictly after `cursor` (or from sequence zero for `None`).
+    /// The limit is capped at `MAX_ADVANCES`; zero probes without consuming.
+    /// A retired cursor requires per-database fallback before resuming.
+    fn advances<'a>(
+        &'a self,
+        keeper: KeeperId,
+        scope: &'a Scope,
+        intervals: &'a [AdvanceInterval],
+        limit: usize,
+    ) -> BoxFuture<'a, ReadResult<Advances>>;
 }
 
 /// Everything that reads the register or the keepers. Nothing here writes.

@@ -190,6 +190,7 @@ impl MemoryLog {
                 let last = state.end();
                 state.batch_ends.extend([at, last]);
                 state.last_heard = Instant::now();
+                let first = state.seal_at(segment.id, at, commit);
                 let held = state.seal_at(segment.id, last, commit);
                 let sent = BatchSeal::sign_batch(
                     &state.signer,
@@ -200,6 +201,7 @@ impl MemoryLog {
                     state.chain(segment.id),
                     commit,
                 );
+                world.record_advances(segment, &[first, held]);
                 world.hooks.forged.remove(&segment.id);
                 world.hooks.compromised.insert(segment.id);
                 return Err(Refusal::Equivocated {
@@ -213,6 +215,8 @@ impl MemoryLog {
             let chain = state.chain(segment.id);
             state.batch_ends.push(end);
             state.last_heard = Instant::now();
+            let seal = state.seal_at(segment.id, end, end);
+            world.record_advances(segment, &[seal]);
             world.hooks.appended(segment.id, &self.key);
             Ok(Appended {
                 end,

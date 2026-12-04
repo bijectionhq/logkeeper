@@ -42,7 +42,7 @@ impl MemoryLog {
     /// surfaces at the first append as `Definite(Expired)`.
     pub fn writer_of(&self, db: &DbRef) -> ReadResult<Box<dyn Writer>> {
         self.scoped(db)?;
-        let (head, version) = self.lock().heads.get(db).cloned().ok_or(Refusal::NotFound)?;
+        let (head, version, _) = self.lock().heads.get(db).cloned().ok_or(Refusal::NotFound)?;
         match &head {
             Head::End { .. } => Err(Refusal::Ended {
                 current: Box::new(Versioned {

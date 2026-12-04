@@ -6,7 +6,7 @@
 //! contract only.
 
 use logkeeper_contract::{
-    BatchSeal, CellId, Digest32, KeeperId, Lsn, Record, SegmentGenesis, SegmentId, SignKind,
+    AdvanceInterval, Advances, BatchSeal, CellId, Digest32, KeeperId, Lsn, Record, Scope, SegmentGenesis, SegmentId, SignKind,
     SignedFenced, SignedWitness, verify_signature,
 };
 
@@ -82,14 +82,19 @@ pub enum SegRequest {
         cell: CellId,
         nonce: [u8; 32],
     },
+    Advances {
+        scope: Scope,
+        intervals: Vec<AdvanceInterval>,
+        limit: u32,
+    },
 }
 
 impl SegRequest {
     /// The segment a request names (its genesis's id for `Genesis`); `None`
-    /// for `Witness`, which names none.
+    /// for `Witness` and `Advances`, which name none.
     pub fn segment(&self) -> Option<SegmentId> {
         Some(match self {
-            SegRequest::Witness { .. } => return None,
+            SegRequest::Witness { .. } | SegRequest::Advances { .. } => return None,
             SegRequest::Genesis { genesis } => genesis.id(),
             SegRequest::Append { segment, .. }
             | SegRequest::Beacon { segment, .. }
@@ -157,6 +162,7 @@ pub enum SegReply {
     /// This keeper's signed clock reading (`SignKind::Witness`).
     Witnessed(SignedWitness),
     Refused(SegRefusal),
+    Advances(Advances),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +197,7 @@ pub enum SegRefusal {
     /// one ending at `previous_last` (`None` once trimmed); the requester
     /// holds the seal it sent.
     Equivocated { held: Option<BatchSeal> },
+    CursorExpired { interval: u32, floor: u64, incarnation: u128 },
 }
 
 /// A durable change. The shell persists it before replying.
@@ -218,5 +225,10 @@ pub enum Event {
     },
     Dropped {
         segment: SegmentId,
+    },
+    /// A valid Beacon or duplicate Append raised the commit watermark.
+    SealNoted {
+        segment: SegmentId,
+        seal: BatchSeal,
     },
 }

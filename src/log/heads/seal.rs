@@ -159,7 +159,7 @@ impl Log {
                 };
                 *sent = true;
                 let (segment, signer, data_key) =
-                    self.prepare(db, current.version, Lsn(base), predecessor, masking).await?;
+                    self.prepare(db, &current.feed_key, current.version, Lsn(base), predecessor, masking).await?;
                 if let Some(old) = &hot
                     && let Err(error) = self.admit(&segment.genesis, old).await
                 {
@@ -364,6 +364,7 @@ impl Log {
         // 7. CAS from `expected`.
         let record = HeadRecord {
             db: db.clone(),
+            feed_key: current.feed_key,
             version: HeadVersion(current.version.0.checked_add(1).ok_or(Refusal::Exhausted)?),
             nonce: random_nonce(),
             head: value,

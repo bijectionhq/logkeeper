@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use logkeeper_contract::{Lsn, Record, chain_base};
 use logkeeper_proto::Event;
@@ -7,6 +8,13 @@ use super::{Segments, Slot, live::Live};
 
 impl Segments {
     pub fn replay(&mut self, event: Event, now_ms: u64) {
+        if let Some((segment, genesis, seal)) = self.event_advance(&event) {
+            self.advances.record(segment, genesis, seal);
+        }
+        self.replay_slot(event, now_ms);
+    }
+
+    pub(crate) fn replay_slot(&mut self, event: Event, now_ms: u64) {
         match event {
             Event::Created { genesis } => {
                 let id = genesis.id();
@@ -17,7 +25,7 @@ impl Segments {
                 let masking = genesis.masking_base;
                 self.restore_slot(id, Slot::Live(Box::new(Live {
                     id,
-                    genesis,
+                    genesis: Arc::new(genesis),
                     records: VecDeque::new(),
                     chains: VecDeque::new(),
                     base_chain: chain_base(id),
@@ -48,6 +56,9 @@ impl Segments {
                     live.last_heard = now_ms;
                 }
                 self.untrack_populated(segment);
+            }
+            Event::SealNoted { segment, seal } => {
+                self.restore_note(segment, &seal);
             }
             Event::Fenced { segment } => {
                 if let Some(Slot::Live(live)) = self.slots.get_mut(&segment) {

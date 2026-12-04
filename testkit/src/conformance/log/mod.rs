@@ -7,6 +7,7 @@
 //! `Heads`, `Reads`, `Maintenance` and `Clock`; every append goes through
 //! the `Writer` a `Next::Hot` seal returned (API-v1 §2.2).
 
+mod advances;
 mod checkpoint;
 mod drop;
 mod heads;
@@ -17,6 +18,7 @@ mod terminal;
 mod witness;
 mod writer;
 
+pub use advances::run_advances;
 pub use support::LogHarness;
 
 /// Runs every check.
@@ -69,7 +71,7 @@ mod tests {
 
     use logkeeper_contract::{CellId, DbId, DbRef, NoRoots, NodeId, PoolId, RootFetch};
 
-    use super::{LogHarness, run};
+    use super::{LogHarness, run, run_advances};
     use crate::MemoryLog;
 
     struct Reference {
@@ -117,6 +119,17 @@ mod tests {
         fn forge_resign(&self, _log: &MemoryLog, segment: &logkeeper_contract::SegmentRef) {
             self.world.lock().unwrap().forge_resign(segment.id);
         }
+    }
+
+    #[test]
+    fn the_reference_pool_feed_conforms() {
+        let world = MemoryLog::world(Duration::from_secs(60));
+        let reference = Reference { world: Arc::clone(&world) };
+        crate::test_support::block_on(run_advances(
+            &reference,
+            |keeper, limit| world.lock().unwrap().set_advance_retention(keeper, limit),
+            |keeper| world.lock().unwrap().restart_advance_feed(keeper),
+        ));
     }
 
     #[test]

@@ -1,10 +1,11 @@
 //! A segment's [`SegmentGenesis`] (its header and predecessor, signed by
 //! the writer) and the [`SegmentRef`] the log API passes around.
 
+use crate::feed_key::FeedKey;
 use crate::basis::Predecessor;
 use crate::codec::{Cursor, put_db, put_members};
 use crate::identity::{DbRef, KeeperId, KeyDigest, Member, NodeId};
-use crate::segment::{Lsn, MEMBERS, SegmentHeader, SegmentId};
+use crate::segment::{LOG_FORMAT, Lsn, MEMBERS, SegmentHeader, SegmentId};
 
 /// A segment's genesis. Created at the members before any head names the
 /// segment; keepers check scope, shape, and predecessor evidence.
@@ -14,6 +15,7 @@ pub struct SegmentGenesis {
     pub format: u16,
     /// The database; its cell and pool are the segment's scope.
     pub db: DbRef,
+    pub feed_key: FeedKey,
     /// The only key whose `append` keepers admit.
     pub writer: KeyDigest,
     /// The writer's node, a redirect hint that decides nothing.
@@ -40,6 +42,7 @@ impl SegmentGenesis {
         SegmentHeader {
             format: self.format,
             db: self.db.clone(),
+            feed_key: self.feed_key.clone(),
             writer: self.writer,
             writer_node: self.writer_node,
             segment_key: self.segment_key,
@@ -55,6 +58,7 @@ impl SegmentGenesis {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(&self.format.to_be_bytes());
         put_db(&mut out, &self.db);
+        self.feed_key.put(&mut out);
         out.extend_from_slice(&self.writer);
         out.extend_from_slice(&self.writer_node.0.to_be_bytes());
         out.extend_from_slice(&self.segment_key);
@@ -73,9 +77,14 @@ impl SegmentGenesis {
     }
 
     pub(crate) fn read(input: &mut Cursor<'_>) -> Option<Self> {
+        let format = input.u16()?;
+        if format != LOG_FORMAT {
+            return None;
+        }
         Some(Self {
-            format: input.u16()?,
+            format,
             db: input.db()?,
+            feed_key: FeedKey::read(input)?,
             writer: input.array()?,
             writer_node: NodeId(input.u128()?),
             segment_key: input.array()?,

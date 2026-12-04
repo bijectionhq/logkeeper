@@ -8,5 +8,5 @@
 mod log;
 mod log_history;
 
-pub use log::{LogHarness, run};
+pub use log::{LogHarness, run, run_advances};
 pub use log_history::{Call, Op, Outcome, Recorder, VERSION, check};

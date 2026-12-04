@@ -6,6 +6,7 @@
 //! [`Head::check_basis`], [`Head::shape`], [`Next::shape`] and
 //! [`Ending::settled_by`] read across the vocabulary and are in `crate::verify`.
 
+use crate::feed_key::FeedKey;
 use crate::basis::{LossEvidence, RootBasis};
 use crate::checkpoint::Checkpoint;
 use crate::codec::{Cursor, put_bytes, put_db, put_str};
@@ -15,7 +16,7 @@ use crate::segment::{Digest32, LOG_FORMAT, Lsn, SegmentId};
 use bytes::Bytes;
 
 /// The head record's format tag, its first bytes ([`HeadRecord::bytes`]).
-pub const HEAD_TAG: &[u8] = b"logkeeper/head/v15\0";
+pub const HEAD_TAG: &[u8] = b"logkeeper/head/v16\0";
 
 /// Most bytes a terminal seal's memo may carry ([`Ending::Terminal`]).
 ///
@@ -118,6 +119,7 @@ pub struct HeadVersion(pub u64);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HeadRecord {
     pub db: DbRef,
+    pub feed_key: FeedKey,
     pub version: HeadVersion,
     pub nonce: u128,
     pub head: Head,
@@ -128,6 +130,7 @@ impl HeadRecord {
         let mut out = HEAD_TAG.to_vec();
         out.extend_from_slice(&LOG_FORMAT.to_be_bytes());
         put_db(&mut out, &self.db);
+        self.feed_key.put(&mut out);
         out.extend_from_slice(&self.version.0.to_be_bytes());
         out.extend_from_slice(&self.nonce.to_be_bytes());
         match &self.head {
@@ -214,6 +217,7 @@ impl HeadRecord {
             return None;
         }
         let db = input.db()?;
+        let feed_key = FeedKey::read(&mut input)?;
         let version = HeadVersion(input.u64()?);
         let nonce = input.u128()?;
         let head = match input.u8()? {
@@ -221,7 +225,7 @@ impl HeadRecord {
                 let len = input.u32()? as usize;
                 let genesis = SegmentGenesis::decode(input.take(len)?)?;
                 let writer: KeyDigest = input.array()?;
-                if writer != genesis.writer {
+                if writer != genesis.writer || db != genesis.db || feed_key != genesis.feed_key {
                     return None;
                 }
                 Head::hot(genesis)
@@ -267,7 +271,8 @@ impl HeadRecord {
                                 let genesis = SegmentGenesis::decode(input.take(len)?)?;
                                 // The final segment is this database's and
                                 // starts at or below the end it seals.
-                                if genesis.db != db || genesis.base.0 > end.0.saturating_add(1) {
+                                if genesis.db != db || feed_key != genesis.feed_key
+                                    || genesis.base.0 > end.0.saturating_add(1) {
                                     return None;
                                 }
                                 Some(Box::new(genesis))
@@ -298,6 +303,7 @@ impl HeadRecord {
         };
         input.0.is_empty().then_some(Self {
             db,
+            feed_key,
             version,
             nonce,
             head,

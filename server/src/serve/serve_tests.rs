@@ -163,6 +163,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
 
     let make_genesis = |nonce: u128| SegmentGenesis {
         format: LOG_FORMAT,
+        feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
             cell: CellId::new("c").unwrap(),
             pool: PoolId::new("p").unwrap(),
@@ -307,6 +308,7 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
     };
     let genesis = |writer: &NodeIdentity, pool: &str, nonce: u128| SegmentGenesis {
         format: LOG_FORMAT,
+        feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
             cell: CellId::new("c").unwrap(),
             pool: PoolId::new(pool).unwrap(),

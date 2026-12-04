@@ -8,6 +8,7 @@
 //! `crate::verify`: they answer with a `Refusal`, which sits above every
 //! type it names.
 
+use crate::feed_key::FeedKey;
 use crate::codec::{Cursor, put_db, put_members};
 use crate::identity::{
     DbRef, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, KeyDigest, Member, NodeId,
@@ -94,7 +95,7 @@ impl AsRef<[u8]> for Record {
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper or node refuses any format it does not know.
 /// HEADS-v1: 15 (seals carry `previous_last` and `previous`).
-pub const LOG_FORMAT: u16 = 15;
+pub const LOG_FORMAT: u16 = 16;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -102,7 +103,7 @@ pub const MEMBERS: usize = 3;
 /// A quorum of a segment: any two of its three members.
 pub const QUORUM: usize = 2;
 
-/// A segment's id: first 16 bytes of `SHA-256("logkeeper/segment/v17\0" ‖
+/// A segment's id: first 16 bytes of `SHA-256("logkeeper/segment/v18\0" ‖
 /// canonical header)`. Commits to every field of the genesis including the
 /// predecessor digest.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -118,7 +119,7 @@ impl fmt::Display for SegmentId {
 /// A SHA-256 digest.
 pub type Digest32 = [u8; 32];
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v17\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v18\0";
 
 const CHAIN_TAG: &[u8] = b"logkeeper/chain/v1\0";
 
@@ -133,6 +134,7 @@ const CHAIN_TAG: &[u8] = b"logkeeper/chain/v1\0";
 pub struct SegmentHeader {
     pub format: u16,
     pub db: DbRef,
+    pub feed_key: FeedKey,
     pub writer: KeyDigest,
     pub writer_node: NodeId,
     pub segment_key: [u8; 32],
@@ -148,6 +150,7 @@ impl SegmentHeader {
     pub fn put(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.format.to_be_bytes());
         put_db(out, &self.db);
+        self.feed_key.put(out);
         out.extend_from_slice(&self.writer);
         out.extend_from_slice(&self.writer_node.0.to_be_bytes());
         out.extend_from_slice(&self.segment_key);
@@ -165,9 +168,14 @@ impl SegmentHeader {
     }
 
     pub(crate) fn read(input: &mut Cursor<'_>) -> Option<Self> {
+        let format = input.u16()?;
+        if format != LOG_FORMAT {
+            return None;
+        }
         Some(Self {
-            format: input.u16()?,
+            format,
             db: input.db()?,
+            feed_key: FeedKey::read(input)?,
             writer: input.array()?,
             writer_node: NodeId(input.u128()?),
             segment_key: input.array()?,
@@ -185,7 +193,7 @@ impl SegmentHeader {
         input.0.is_empty().then_some(header)
     }
 
-    /// First 16 bytes of `SHA-256("logkeeper/segment/v17\0" ‖ canonical header)`.
+    /// First 16 bytes of `SHA-256("logkeeper/segment/v18\0" ‖ canonical header)`.
     pub fn id(&self) -> SegmentId {
         let mut hasher = Sha256::new();
         hasher.update(SEGMENT_TAG);

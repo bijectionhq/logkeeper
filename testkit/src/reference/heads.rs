@@ -3,8 +3,8 @@ use std::time::Instant;
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    BatchSeal, BoxFuture, Checkpoint, DbRef, Digest32, EMPTY_CHAIN, EndCause, Ending, Head, HeadVersion,
-    Heads, Key32, LOG_FORMAT, Lsn, MAX_TERMINAL_MEMO, NO_ROOT, Next, Predecessor, Refusal,
+    BatchSeal, BoxFuture, Checkpoint, DbRef, Digest32, EMPTY_CHAIN, EndCause, Ending, FeedKey, Head, HeadVersion,
+    Heads, Key32, KeyedHeads, LOG_FORMAT, Lsn, MAX_TERMINAL_MEMO, NO_ROOT, Next, Predecessor, Refusal,
     RootBasis, Sealed, SegmentGenesis, SegmentId, SegmentKeys, SegmentRef, UnknownCause, Versioned,
     WriteError, WriteResult, root_digest,
 };
@@ -31,6 +31,22 @@ impl MemoryLog {
         last_masking: Lsn,
         after: HeadVersion,
     ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+        self.adopt_with_feed_key(db, FeedKey::for_database(db.db), root, through, chain, basis, last_masking, after)
+    }
+}
+
+impl KeyedHeads for MemoryLog {
+    fn adopt_with_feed_key<'a>(
+        &'a self,
+        db: &'a DbRef,
+        feed_key: FeedKey,
+        root: Bytes,
+        through: Lsn,
+        chain: Digest32,
+        basis: RootBasis,
+        last_masking: Lsn,
+        after: HeadVersion,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
         Box::pin(async move {
             self.scoped(db)?;
             let version = after.0.checked_add(1).ok_or(Refusal::Corrupted)?;
@@ -48,7 +64,7 @@ impl MemoryLog {
             if world.heads.contains_key(db) {
                 return Err(Refusal::Exists.into());
             }
-            world.heads.insert(db.clone(), (value.clone(), version));
+            world.heads.insert(db.clone(), (value.clone(), version, feed_key));
             Ok(Versioned {
                 value,
                 version: HeadVersion(version),
@@ -56,6 +72,9 @@ impl MemoryLog {
         })
     }
 
+}
+
+impl MemoryLog {
     pub(super) fn seal<'a>(
         &'a self,
         db: &'a DbRef,
@@ -73,7 +92,7 @@ impl MemoryLog {
             let mut created_key: Option<(SegmentId, Key32)> = None;
             let result: WriteResult<Versioned<Head>> = {
                 let mut world = self.lock();
-                let (current, version) = world.heads.get(db).cloned().ok_or(Refusal::NotFound)?;
+                let (current, version, feed_key) = world.heads.get(db).cloned().ok_or(Refusal::NotFound)?;
                 let observed = Versioned {
                     value: current.clone(),
                     version: HeadVersion(version),
@@ -214,6 +233,7 @@ impl MemoryLog {
                         let genesis = SegmentGenesis {
                             format: LOG_FORMAT,
                             db: db.clone(),
+                            feed_key: feed_key.clone(),
                             writer,
                             writer_node: self.node,
                             segment_key: signer.public_key(),
@@ -444,7 +464,7 @@ impl MemoryLog {
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(segment.id);
                 }
-                world.heads.insert(db.clone(), (value.clone(), version + 1));
+                world.heads.insert(db.clone(), (value.clone(), version + 1, feed_key));
                 Ok(Versioned {
                     value,
                     version: HeadVersion(version + 1),

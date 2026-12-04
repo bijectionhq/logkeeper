@@ -33,7 +33,7 @@ impl Segments {
             Err(refusal) => return refused(refusal),
         };
         if skip == records.len() {
-            let accepted = (
+            let mut accepted = (
                 SegReply::Accepted {
                     accepted: live.accepted,
                     witnessed_us: wall_us,
@@ -54,7 +54,7 @@ impl Segments {
                     return refused(live.evidence(&seal, seal.previous_last, seal.previous));
                 }
                 law::PreviousAdmission::Admit if live.chain_at(seal.last) == Some(seal.chain) => {
-                    live.note(&seal);
+                    accepted.1 = note_commit(live, seal);
                 }
                 _ => {}
             }
@@ -143,7 +143,16 @@ impl Segments {
         {
             return refused(live.evidence(&seal, seal.last, seal.chain));
         }
-        live.note(&seal);
-        (SegReply::State(live.state()), Vec::new())
+        let events = note_commit(live, seal);
+        (SegReply::State(live.state()), events)
+    }
+}
+
+
+fn note_commit(live: &mut Live, seal: BatchSeal) -> Vec<Event> {
+    if live.note(&seal) {
+        vec![Event::SealNoted { segment: live.id, seal }]
+    } else {
+        Vec::new()
     }
 }

@@ -12,7 +12,7 @@ use super::checkpoint::{Checkpoint, SlotCuts};
 use super::durability;
 use super::format::{Frame, corrupt, frame, open_append, publish, read_frame};
 
-const WAL_MAGIC: &[u8; 8] = b"LKSEGW20";
+const WAL_MAGIC: &[u8; 8] = b"LKSEGW21";
 const HEADER_BYTES: u64 = 17;
 
 pub(super) fn header(generation: u64) -> [u8; HEADER_BYTES as usize] {
@@ -165,15 +165,8 @@ fn replay(
                 let change = Change::decode(&body).ok_or_else(|| corrupt("invalid WAL event"))?;
                 let id = change.id();
                 dirty.insert(id);
-                // The global floor still advances when this removal has
-                // already been reflected in a newer per-slot checkpoint.
-                if slot_cuts.get(&id).is_some_and(|cut| generation <= *cut) {
-                    if let Change::Forget { issued_ms, .. } = change {
-                        segments.restore_genesis_floor(issued_ms);
-                    }
-                } else {
-                    change.apply(segments, 0);
-                }
+                let apply_slot = slot_cuts.get(&id).is_none_or(|cut| generation > *cut);
+                change.apply(segments, 0, apply_slot);
             }
         }
     }

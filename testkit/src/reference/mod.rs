@@ -13,8 +13,11 @@ use logkeeper_contract::{
     Member, NodeId, PoolId, ReadResult, Refusal, RootFetch, SegmentId, SegmentRef, SignedFenced,
 };
 
+use logkeeper_keeper::AdvanceFeed;
+
 use crate::{MemorySegmentKeys, TestIdentities};
 
+mod advances;
 mod clock;
 mod fault_state;
 mod faults;
@@ -50,6 +53,9 @@ impl MemoryLog {
             .map(|m| (m.keeper, identities.issue(m.keeper)))
             .collect();
         Arc::new(Mutex::new(MemoryLogWorld {
+            advances: members().into_iter()
+                .map(|member| (member.keeper, AdvanceFeed::memory()))
+                .collect(),
             heads: HashMap::new(),
             segments: HashMap::new(),
             ends: HashMap::new(),

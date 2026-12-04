@@ -2,17 +2,18 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
-use logkeeper_contract::{Lsn, SegmentId, chain_step};
+use logkeeper_contract::{Lsn, SealAdvance, SegmentId, chain_step};
 use logkeeper_proto::{SegReply, wire};
 
 use crate::core::{Live, Segments, Slot};
 
-use super::durability;
+use super::{advance_checkpoint, durability};
 use super::format::{Frame, corrupt, frame, publish, read_frame, required_frame};
 
-const CUT_MAGIC: &[u8; 8] = b"LKCUT001";
-const SLOT_MAGIC: &[u8; 8] = b"LKSLOT01";
+const CUT_MAGIC: &[u8; 8] = b"LKCUT002";
+const SLOT_MAGIC: &[u8; 8] = b"LKSLOT02";
 const PAGE_BYTES: usize = 1 << 20;
 
 pub(super) type SlotCuts = HashMap<SegmentId, u64>;
@@ -21,11 +22,12 @@ pub(super) struct Checkpoint {
     pub cut: u64,
     pub floor: u64,
     pub slots: Vec<(SegmentId, Option<Slot>)>,
+    pub advances: (u64, Vec<SealAdvance>),
 }
 
 impl Checkpoint {
     pub(super) fn load(dir: &Path, segments: &mut Segments) -> io::Result<(u64, SlotCuts)> {
-        let (cut, floor) = read_cut(dir)?;
+        let (cut, floor) = read_cut(dir, segments)?;
         segments.restore_genesis_floor(floor);
         let mut cuts = HashMap::new();
         for entry in fs::read_dir(dir.join("slots"))? {
@@ -67,7 +69,8 @@ impl Checkpoint {
             body.extend_from_slice(&self.floor.to_be_bytes());
             file.write_all(CUT_MAGIC)?;
             file.write_all(&[wire::VERSION])?;
-            frame(file, &body)
+            frame(file, &body)?;
+            advance_checkpoint::write(file, self.advances.0, &self.advances.1)
         })?;
         for (id, slot) in self.slots {
             if slot.is_none() {
@@ -82,7 +85,7 @@ fn slot_name(id: SegmentId) -> String {
     format!("{:032x}.snap", id.0)
 }
 
-fn read_cut(dir: &Path) -> io::Result<(u64, u64)> {
+fn read_cut(dir: &Path, segments: &mut Segments) -> io::Result<(u64, u64)> {
     let mut file = match File::open(dir.join("checkpoint")) {
         Ok(file) => BufReader::new(file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
@@ -91,6 +94,7 @@ fn read_cut(dir: &Path) -> io::Result<(u64, u64)> {
     read_magic(&mut file, CUT_MAGIC, "unsupported checkpoint format")?;
     let body = required_frame(&mut file)?;
     let fields: [u8; 16] = body.try_into().map_err(|_| corrupt("invalid checkpoint cut"))?;
+    advance_checkpoint::read(&mut file, &mut segments.advances)?;
     require_eof(&mut file)?;
     Ok((word(&fields[..8]), word(&fields[8..])))
 }
@@ -219,7 +223,7 @@ fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::
     }
     Ok(Slot::Live(Box::new(Live {
         id,
-        genesis,
+        genesis: Arc::new(genesis),
         records,
         chains,
         base_chain,

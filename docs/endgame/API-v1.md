@@ -402,9 +402,9 @@ pub async fn admit_drop<L: Reads + ?Sized>(log: &L, segment: &SegmentRef, covera
 
 `feed_via` gains the terminal case (§4.4).
 
-#### `roles`, continued: the five role traits
+#### `roles`, continued: the role traits
 
-All five traits are object-safe. RTDB holds `Arc<dyn …>` logs (§9, OQ-6).
+The role traits are object-safe. RTDB holds `Arc<dyn …>` logs (§9, OQ-6).
 
 ```rust
 /// Authority acts on the head register. Each is a write.
@@ -432,6 +432,12 @@ pub trait Reads: Send + Sync {
     fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>> {
         Box::pin(feed_via(self, db, from, max))
     }
+}
+
+/// Pool-scoped seal advances from one keeper.
+pub trait PoolFeed: Send + Sync {
+    fn advances<'a>(&'a self, keeper: KeeperId, scope: &'a Scope, intervals: &'a [AdvanceInterval],
+                    limit: usize) -> BoxFuture<'a, ReadResult<Advances>>;
 }
 
 /// The capability to write one segment, returned only by `Heads::seal(Next::Hot)`
@@ -473,11 +479,18 @@ The role traits group the methods by operation:
 | Method | Role |
 | --- | --- |
 | `head`, `fresh`, `query`, `read`, `predecessor`, `genesis`, `feed` | `Reads` |
+| `advances(keeper, scope, intervals, limit)` | `PoolFeed`. Returns verified seal evidence and one exclusive cursor per interval, or `CursorExpired { interval, floor, incarnation }`. See [SCALE-v1](SCALE-v1.md#pool-change-feed-keeper-side). |
 | `recovery_bound(segment, held)` | `Reads` (EQUIV-RECOVER). Returns the inclusive cut through the quorum-verified held seal. Invalid or conflicting chains refuse `Corrupted`. See [HEADS-v1](HEADS-v1.md#recovery-bound-after-equivocation). |
 | `create`, `adopt`, `seal` | `Heads` |
+| `create_with_feed_key`, `adopt_with_feed_key` | `KeyedHeads`. Persist a caller-supplied `FeedKey` at birth. All Hot transitions take the same key from the head record. |
 | `append`, `checkpoint`, `committed_seal`, `needs_reseal`, `reseal` | `Writer` (the segment argument is gone) |
 | `fence`, `trim`, `drop_segment` | `Maintenance` |
 | `witness` | `Clock` |
+
+Feed-key genesis is a hard cutover to `LOG_FORMAT = 16`. `SegmentGenesis`,
+`SegmentHeader` and `HeadRecord` encode the key immediately after the database reference as a u8
+length followed by the bytes. Old formats are refused. Segment IDs use `logkeeper/segment/v18\0`,
+head records use `logkeeper/head/v16\0`, and inclusion proofs use `logkeeper/proof/v15\0`.
 
 `Box<dyn Writer>` cannot be cloned, because `dyn Writer` does not implement `Clone`. A `compile_fail` doctest
 on `Writer` pins this:
@@ -893,6 +906,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | | `Writer::checkpoint` (a failover predecessor below `E`) | C | `tests/log/checkpoint.rs::after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end` | — |
 | `Expired` → same | `Writer::append` (roll due before sending, or every member definitely refused with an expiry among them) | D | `tests/log/append_and_outcome.rs::a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch`; `tests/log/append_and_outcome.rs::every_member_expiring_is_expired` | — |
 | `TooLarge{max}` → same | `Writer::append` (more than `MAX_APPEND_RECORDS`, before sending) | C | *`tests/log/append_and_outcome.rs::an_oversized_batch_is_too_large_and_sends_nothing`* (c5) | — |
+| `CursorExpired { interval, floor, incarnation }` | `PoolFeed::advances` | R | `conformance::run_advances` | Reconcile the interval from per-database cuts and resume at the returned floor. |
 | `Punctured` → same | `Reads::read` (`Reads::feed` turns it into `History`) | R | `tests/log/drop_and_keys.rs::reading_dropped_segment_after_successor_drop_returns_punctured` | — |
 | `Busy` → same | `Heads::*` (register put `409`/`429`/`503`: "nothing happened", `register.rs`; key-home `Busy` at genesis, before the CAS) | D | `tests/log/register.rs::register_throttling_is_busy_and_ambiguity_is_settled` | — |
 | | `Reads::head` | R | — | — |

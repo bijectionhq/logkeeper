@@ -69,6 +69,7 @@ impl Seg {
         let signer = Signer::from_seed(&[writer; 32]);
         let genesis = SegmentGenesis {
             format: LOG_FORMAT,
+            feed_key: logkeeper_contract::FeedKey::default(),
             db: db(),
             writer: [writer; 32],
             writer_node: NodeId(u128::from(writer)),

@@ -3,6 +3,7 @@
 //! and keeper faults. An integration test because the in-process keepers come
 //! from the dev-only `logkeeper-testkit`, which depends on this crate.
 
+mod advances;
 mod append_and_outcome;
 mod checkpoint;
 mod declared_loss;

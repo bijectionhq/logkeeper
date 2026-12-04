@@ -1,40 +1,72 @@
-use logkeeper_contract::{BatchSeal, SegmentId};
+use std::sync::Arc;
+
+use logkeeper_contract::{BatchSeal, SegmentGenesis, SegmentId};
 use logkeeper_proto::{Event, wire};
 
-use crate::core::Segments;
+use crate::core::{Segments, advance_seal};
 
 #[derive(Debug)]
 pub(super) enum Change {
     Segment(Event),
+    /// An advancing event and its genesis, committed in the same WAL frame.
+    /// The event carries the signed seal, even if its slot image is newer
+    /// than the manifest or now holds only a tombstone.
+    Advance { event: Event, genesis: Arc<SegmentGenesis> },
     Note { id: SegmentId, seal: BatchSeal },
     Forget { id: SegmentId, issued_ms: u64 },
 }
 
 impl Change {
+    pub(super) fn from_event(event: Event, segments: &Segments) -> Self {
+        match segments.event_advance(&event) {
+            Some((_, genesis, _)) => Self::Advance { event, genesis },
+            None => Self::Segment(event),
+        }
+    }
+
     pub(super) fn id(&self) -> SegmentId {
         match self {
-            Self::Segment(Event::Created { genesis }) => genesis.id(),
-            Self::Segment(
+            Self::Segment(event) | Self::Advance { event, .. } => match event {
+                Event::Created { genesis } => genesis.id(),
                 Event::Accepted { segment, .. }
                 | Event::Fenced { segment }
                 | Event::Trimmed { segment, .. }
-                | Event::Dropped { segment },
-            ) => *segment,
+                | Event::Dropped { segment }
+                | Event::SealNoted { segment, .. } => *segment,
+            },
             Self::Note { id, .. } | Self::Forget { id, .. } => *id,
         }
     }
 
-    pub(super) fn apply(self, segments: &mut Segments, now_ms: u64) {
+    pub(super) fn apply(self, segments: &mut Segments, now_ms: u64, apply_slot: bool) {
         match self {
-            Self::Segment(event) => segments.replay(event, now_ms),
-            Self::Note { id, seal } => segments.restore_note(id, &seal),
-            Self::Forget { id, issued_ms } => segments.forget(id, issued_ms),
+            Self::Advance { event, genesis } => {
+                let (segment, seal) = advance_seal(&event).expect("advance event payload");
+                segments.advances.record(segment, genesis, seal);
+                if apply_slot {
+                    segments.replay_slot(event, now_ms);
+                }
+            }
+            Self::Segment(event) if apply_slot => segments.replay_slot(event, now_ms),
+            Self::Note { id, seal } if apply_slot => segments.restore_note(id, &seal),
+            Self::Forget { id, issued_ms } if apply_slot => segments.forget(id, issued_ms),
+            // The global floor outlives slot images already reflecting the removal.
+            Self::Forget { issued_ms, .. } => segments.restore_genesis_floor(issued_ms),
+            _ => {}
         }
     }
 
     pub(super) fn encode(&self) -> Vec<u8> {
         match self {
             Self::Segment(event) => wire::encode_event(event),
+            Self::Advance { event, genesis } => {
+                let event = wire::encode_event(event);
+                let mut bytes = vec![3];
+                bytes.extend_from_slice(&u32::try_from(event.len()).expect("event length").to_be_bytes());
+                bytes.extend_from_slice(&event);
+                bytes.extend_from_slice(&genesis.bytes());
+                bytes
+            }
             Self::Note { id, seal } => {
                 let mut bytes = vec![1];
                 bytes.extend_from_slice(&id.0.to_be_bytes());
@@ -62,7 +94,18 @@ impl Change {
                     Some(Self::Forget { id, issued_ms: u64::from_be_bytes(rest.try_into().ok()?) })
                 }
             }
-            _ => wire::decode_event(bytes).map(Self::Segment),
+            3 => {
+                let (len, rest) = body.split_at_checked(4)?;
+                let (event, genesis) = rest.split_at_checked(u32::from_be_bytes(len.try_into().ok()?) as usize)?;
+                let event = wire::decode_event(event)?;
+                let (segment, _) = advance_seal(&event)?;
+                let genesis = SegmentGenesis::decode(genesis)?;
+                (genesis.id() == segment && genesis.well_formed())
+                    .then(|| Self::Advance { event, genesis: Arc::new(genesis) })
+            }
+            _ => wire::decode_event(bytes)
+                .filter(|event| !matches!(event, Event::SealNoted { .. }))
+                .map(Self::Segment),
         }
     }
 }

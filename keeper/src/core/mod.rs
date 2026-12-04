@@ -35,6 +35,7 @@
 //!   time refuses ([`SegRefusal::Unavailable`]). The shell persists the last signed time
 //!   ([`Segments::witness_last`]) before replying, and restores it on restart.
 
+mod advances;
 mod append;
 mod apply;
 mod retention;
@@ -61,6 +62,8 @@ pub(crate) use logkeeper_contract::Caller;
 
 use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
 
+pub(crate) use advances::{ADVANCE_RETENTION, advance_seal};
+pub use advances::AdvanceFeed;
 pub(crate) use live::Live;
 
 #[derive(Clone)]
@@ -101,6 +104,7 @@ pub struct Segments {
     witness_last: Option<i64>,
     /// The monotonic `now_ms` of the last witness signed by this incarnation.
     witness_at_ms: Option<u64>,
+    pub(crate) advances: AdvanceFeed,
 }
 
 /// Whether a genesis's predecessor evidence holds (verified by keepers at
@@ -216,12 +220,23 @@ impl Segments {
             verifier: None,
             witness_last: None,
             witness_at_ms: None,
+            advances: AdvanceFeed::memory(),
         }
     }
 
     pub fn with_identity(mut self, identity: Arc<dyn IdentitySigner>) -> Self {
         self.identity = Some(identity);
         self
+    }
+
+    pub(crate) fn with_advance_feed(mut self, advances: AdvanceFeed) -> Self {
+        self.advances = advances;
+        self
+    }
+
+    /// Set the count of advances retained, up to the keeper limit.
+    pub fn set_advance_retention(&mut self, limit: usize) {
+        self.advances.set_retention(limit);
     }
 
     pub fn keeper(&self) -> KeeperId {
@@ -258,14 +273,19 @@ impl Segments {
         wall_us: i64,
         request: SegRequest,
     ) -> (SegReply, Vec<Event>) {
-        if let SegRequest::Witness { cell, nonce } = &request {
+        if matches!(request, SegRequest::Witness { .. } | SegRequest::Advances { .. }) {
             // Touches no segment state: not even expiry runs.
-            return (self.witness(caller, cell, nonce, now_ms, wall_us), Vec::new());
+            return self.decide(caller, now_ms, wall_us, request);
         }
         let expired = self.expire(now_ms);
         let (reply, mut events) = self.decide(caller, now_ms, wall_us, request);
         if !expired.is_empty() {
             events.splice(0..0, expired);
+        }
+        for event in &events {
+            if let Some((segment, genesis, seal)) = self.event_advance(event) {
+                self.advances.record(segment, genesis, seal);
+            }
         }
         (reply, events)
     }
@@ -282,6 +302,9 @@ impl Segments {
             SegRequest::Witness { cell, nonce } => {
                 return (self.witness(caller, &cell, &nonce, now_ms, wall_us), Vec::new());
             }
+            SegRequest::Advances { scope, intervals, limit } => {
+                return (self.read_advances(caller, &scope, &intervals, limit), Vec::new());
+            }
             _ => {}
         }
         let Some(id) = request.segment() else {
@@ -294,7 +317,7 @@ impl Segments {
             Err(decision) => return decision,
         };
         let decision = match request {
-            SegRequest::Genesis { .. } | SegRequest::Witness { .. } => {
+            SegRequest::Genesis { .. } | SegRequest::Witness { .. } | SegRequest::Advances { .. } => {
                 unreachable!("handled in decide")
             }
             SegRequest::Append {

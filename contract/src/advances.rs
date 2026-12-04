@@ -1,0 +1,107 @@
+//! Cursor and evidence for a keeper's pool change feed.
+
+use std::sync::Arc;
+
+use crate::feed_key::FeedKey;
+use crate::genesis::SegmentGenesis;
+use crate::identity::{DbRef, KeeperId, Scope};
+use crate::segment::{BatchSeal, SegmentId, chain_base};
+
+/// A lexicographic `[start, end)` interval. `None` is an unbounded end.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FeedKeyRange {
+    pub start: FeedKey,
+    pub end: Option<FeedKey>,
+}
+
+impl FeedKeyRange {
+    pub fn valid(&self) -> bool {
+        self.end.as_ref().is_none_or(|end| self.start < *end)
+    }
+
+    pub fn contains(&self, key: &FeedKey) -> bool {
+        *key >= self.start && self.end.as_ref().is_none_or(|end| key < end)
+    }
+
+    /// Whether a cursor for `self` also covers `child`.
+    pub fn covers(&self, child: &Self) -> bool {
+        child.start >= self.start && self.end.as_ref().is_none_or(|end| {
+            child.end.as_ref().is_some_and(|child_end| child_end <= end)
+        })
+    }
+}
+
+/// The greatest keeper sequence already consumed in an interval.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AdvanceCursor {
+    pub incarnation: u128,
+    pub keeper_seq: u64,
+    pub scope: Scope,
+    pub range: FeedKeyRange,
+}
+
+/// One interval and the last position consumed in it, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvanceInterval {
+    pub range: FeedKeyRange,
+    pub cursor: Option<AdvanceCursor>,
+}
+
+/// Maximum entries per interval, and maximum intervals per request.
+pub const MAX_ADVANCES: u32 = 128;
+pub const MAX_ADVANCE_INTERVALS: u32 = 16;
+
+/// A single keeper's observation of a held batch or an advancing commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealAdvance {
+    pub keeper_seq: u64,
+    pub segment: SegmentId,
+    pub db: DbRef,
+    pub feed_key: FeedKey,
+    pub seal: BatchSeal,
+    /// Included even at the first occurrence of this segment on a resumed page.
+    /// Entries share it in memory and on the wire.
+    pub genesis: Arc<SegmentGenesis>,
+}
+
+impl SealAdvance {
+    /// Check the segment id, signer, scope and span. Establishing authority for
+    /// the database and checking continuity against a stored cut are caller duties.
+    pub fn verifies(&self, keeper: KeeperId, scope: &Scope) -> bool {
+        self.db == self.genesis.db
+            && self.feed_key == self.genesis.feed_key
+            && self.db.cell == scope.cell
+            && self.db.pool == scope.pool
+            && !scope.pool.is_reserved()
+            && self.genesis.is_member(keeper)
+            && self.genesis.well_formed()
+            && self.genesis.id() == self.segment
+            && self.seal.span_valid(self.genesis.base)
+            && (self.seal.previous_last != self.genesis.predecessor_end()
+                || self.seal.previous == chain_base(self.segment))
+            && self.seal.verifies_batch(&self.genesis.header())
+    }
+
+    /// Check an already verified seal against an already verified cursor seal
+    /// in this segment. A commit-only advance can re-sign the same batch.
+    pub fn links_onto(&self, before: &Self) -> bool {
+        self.segment == before.segment
+            && self.db == before.db
+            && (self.seal.links_onto(&before.seal)
+                || (self.seal.reseals(&before.seal) && self.seal.commit > before.seal.commit))
+    }
+}
+
+/// A page of verified evidence and the exclusive cursor for the next page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvancePage {
+    pub entries: Vec<SealAdvance>,
+    pub next: AdvanceCursor,
+}
+
+
+/// One page per requested interval, in request order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Advances {
+    pub pages: Vec<AdvancePage>,
+}

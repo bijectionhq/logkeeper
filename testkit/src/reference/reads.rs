@@ -12,7 +12,7 @@ impl MemoryLog {
     pub(super) fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>> {
         Box::pin(async move {
             self.scoped(db)?;
-            Ok(self.lock().heads.get(db).map(|(value, version)| Versioned {
+            Ok(self.lock().heads.get(db).map(|(value, version, _)| Versioned {
                 value: value.clone(),
                 version: HeadVersion(*version),
             }))

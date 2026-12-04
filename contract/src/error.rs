@@ -82,6 +82,13 @@ pub enum Refusal {
     TooLarge {
         max: usize,
     },
+    /// The keeper cannot resume this pool feed cursor. Backfill per database
+    /// before using the returned incarnation and exclusive retained floor.
+    CursorExpired {
+        interval: u32,
+        floor: u64,
+        incarnation: u128,
+    },
     /// The segment's data key `K_S` was deleted from the key home.
     Punctured,
     Busy,

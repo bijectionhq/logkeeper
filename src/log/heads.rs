@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    BoxFuture, DbRef, Digest32, DurablePoint, EMPTY_CHAIN, Head, HeadRecord, HeadVersion, Heads,
+    BoxFuture, DbRef, Digest32, DurablePoint, EMPTY_CHAIN, FeedKey, Head, HeadRecord, HeadVersion, Heads, KeyedHeads,
     Lsn, Next, Predecessor, ReadResult, Refusal, RootBasis, Sealed, SegmentRef, UnknownCause,
     Versioned, WriteError, WriteResult, fork_chain,
 };
@@ -76,9 +76,25 @@ impl Log {
         last_masking: Lsn,
         after: HeadVersion,
     ) -> WriteResult<Versioned<Head>> {
+        self.adopt_with_feed_key(db, FeedKey::for_database(db.db), root, through, chain, basis, last_masking, after).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn adopt_keyed(
+        &self,
+        db: &DbRef,
+        feed_key: FeedKey,
+        root: Bytes,
+        through: Lsn,
+        chain: Digest32,
+        basis: RootBasis,
+        last_masking: Lsn,
+        after: HeadVersion,
+    ) -> WriteResult<Versioned<Head>> {
         self.scoped(db)?;
         let record = HeadRecord {
             db: db.clone(),
+            feed_key,
             version: HeadVersion(after.0.checked_add(1).ok_or(Refusal::Corrupted)?),
             nonce: random_nonce(),
             head: Head::Cold {
@@ -261,5 +277,22 @@ impl Heads for Log {
         next: Next,
     ) -> BoxFuture<'a, WriteResult<Sealed>> {
         Box::pin(Log::seal(self, db, expected, next))
+    }
+}
+
+
+impl KeyedHeads for Log {
+    fn adopt_with_feed_key<'a>(
+        &'a self,
+        db: &'a DbRef,
+        feed_key: FeedKey,
+        root: Bytes,
+        through: Lsn,
+        chain: Digest32,
+        basis: RootBasis,
+        last_masking: Lsn,
+        after: HeadVersion,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+        Box::pin(self.adopt_keyed(db, feed_key, root, through, chain, basis, last_masking, after))
     }
 }

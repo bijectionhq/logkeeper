@@ -192,7 +192,7 @@ impl MemoryKeepers {
     }
 
     /// Restarts a stopped keeper from its persisted events and last signed
-    /// witness time: volatile state (commit indexes, silence) starts afresh.
+    /// witness time: the feed gets a new incarnation and silence starts afresh.
     pub fn restart(&self, keeper: KeeperId) {
         self.0.faults.lock().down.remove(&keeper);
         let now = self.now_ms();
@@ -223,6 +223,13 @@ impl MemoryKeepers {
                 .segments(keeper)
                 .expect("checked by with_expiry")
                 .with_witness_last(k.segments.witness_last());
+        }
+    }
+
+    /// Test retention without generating the default window of entries.
+    pub fn set_advance_retention(&self, keeper: KeeperId, limit: usize) {
+        if let Some(cell) = self.0.keepers.get(&keeper) {
+            cell.lock().segments.set_advance_retention(limit);
         }
     }
 

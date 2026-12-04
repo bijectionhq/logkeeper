@@ -46,6 +46,7 @@ fn root_at(through: u64, masking_base: u64) -> Predecessor {
     let prev_signer = Signer::from_seed(&[7; 32]);
     let prev_genesis = SegmentGenesis {
         format: LOG_FORMAT,
+        feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
             cell: CellId::new("c").unwrap(),
             pool: PoolId::new("p").unwrap(),
@@ -93,6 +94,7 @@ fn root_at(through: u64, masking_base: u64) -> Predecessor {
 pub(super) fn genesis(base: u64, masking_base: u64, nonce: u128) -> SegmentGenesis {
     SegmentGenesis {
         format: LOG_FORMAT,
+        feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
             cell: CellId::new("c").unwrap(),
             pool: PoolId::new("p").unwrap(),

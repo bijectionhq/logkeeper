@@ -115,6 +115,7 @@ fn caller(key: u8, pool: &str) -> Caller {
 fn genesis(predecessor: Predecessor, base: u64, writer_seed: u8) -> SegmentGenesis {
     SegmentGenesis {
         format: LOG_FORMAT,
+        feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
             cell: CellId::new("c1").unwrap(),
             pool: PoolId::new("p1").unwrap(),

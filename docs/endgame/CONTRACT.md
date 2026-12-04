@@ -82,13 +82,13 @@ with the design partner's conditions:
 - **Segment** has a fixed writer key digest (`writer`), a fresh Ed25519
   `segment_key`, a fresh 256-bit data key `K_S` stored in the key home, and
   `MEMBERS = 3` keepers across three distinct zones (`QUORUM = 2`).
-  - `SegmentGenesis` carries `format = LOG_FORMAT (14)`, `db`, `writer`,
+  - `SegmentGenesis` carries `format = LOG_FORMAT (16)`, `db`, `feed_key`, `writer`,
     `writer_node`, `segment_key`, `base` (`E + 1`), `predecessor`, `members`,
     `masking_base`, and `nonce`.
   - `SegmentHeader` is the fixed-size commitment to every field of
     `SegmentGenesis`, replacing `predecessor` with `predecessor_digest = SHA-256(predecessor.bytes())`.
   - `SegmentGenesis::id() == SegmentHeader::id()`: first 16 bytes of
-    `SHA-256("logkeeper/segment/v17\0" ‖ SegmentHeader::bytes())`.
+    `SHA-256("logkeeper/segment/v18\0" ‖ SegmentHeader::bytes())`.
   - `Predecessor` is one of:
     - `Empty`: first segment woken from `Cold { basis: Empty }`.
     - `Checkpoint(Box<Checkpoint>)`: woken from `Cold { basis: Checkpoint(cp) }`.
@@ -425,14 +425,14 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 
 | Artifact | New Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 15` (HEADS-v1: seals in links and checkpoints carry `previous_last`, `previous`) | `<= 14` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 16` (feed-key genesis) | `<= 15` |
 | `BatchSeal` | `last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ signature`, `BATCH_SEAL_BYTES = 152`, signed under `"logkeeper/batch/v2\0"` (HEADS-v1) | 112-byte seals, `batch/v1` |
 | Sealed record / payload AAD | `masking u8 ‖ nonce ‖ ct ‖ tag`, `"logkeeper/payload/v2\0"` | `nonce ‖ ct ‖ tag`, `v1` |
-| `SegmentId` hash tag | `"logkeeper/segment/v17\0"` | `<= v16` |
-| `HeadRecord` tag | `"logkeeper/head/v15\0"` (HEADS-v1 seals; v14 added TERM-v1 `End.cause`) | `<= v14` |
-| `InclusionProof` tag | `"logkeeper/proof/v14\0"` (HEADS-v1 seal) | `<= v13` |
-| Segment wire / WAL version | `wire::VERSION = 0xEE` (exact match; HEADS-v1 152-byte seals and `SegRefusal::Equivocated`) | every other value (`0xEF..=0xFF` were used before) |
-| Keeper WAL magic | `b"LKSEGW18"` | `LKSEGW17` and older |
+| `SegmentId` hash tag | `"logkeeper/segment/v18\0"` | `<= v17` |
+| `HeadRecord` tag | `"logkeeper/head/v16\0"` (feed-key head) | `<= v15` |
+| `InclusionProof` tag | `"logkeeper/proof/v15\0"` (feed-key segment header) | `<= v14` |
+| Segment wire / WAL version | `wire::VERSION = 0xED` (exact match) | every other value (`0xEE..=0xFF` were used before) |
+| Keeper WAL and checkpoints | `LKSEGW21`, `LKCUT002`, `LKSLOT02` | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
 | Conformance history export | `log_history::VERSION = 16` | `<= 15` |

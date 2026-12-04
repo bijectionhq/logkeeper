@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use logkeeper_contract::{BatchSeal, Digest32, Lsn, Record, SegmentGenesis, SegmentId, chain_step};
 use logkeeper_law as law;
@@ -7,7 +8,7 @@ use logkeeper_proto::{SegRefusal, SegState, seal_verifies};
 #[derive(Clone)]
 pub(crate) struct Live {
     pub(crate) id: SegmentId,
-    pub(crate) genesis: SegmentGenesis,
+    pub(crate) genesis: Arc<SegmentGenesis>,
     /// Ciphertext records `[base, accepted]`.
     pub(crate) records: VecDeque<Record>,
     /// The chain digest at each held position, beside `records`.
@@ -100,11 +101,13 @@ impl Live {
         held
     }
 
-    pub(super) fn note(&mut self, seal: &BatchSeal) {
+    pub(super) fn note(&mut self, seal: &BatchSeal) -> bool {
+        let before = self.commit;
         if seal.commit > self.commit || self.signed.is_none() {
             self.commit = Lsn(law::commit_after(self.commit.0, seal.commit.0));
             self.signed = Some(*seal);
         }
+        self.commit > before
     }
 
     pub(super) fn chains_after(&self, records: &[Record]) -> Vec<Digest32> {

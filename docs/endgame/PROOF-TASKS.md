@@ -591,3 +591,42 @@ A failed write or sync publishes none of the batch and stops later decisions. A 
 linearizes at a published prefix and takes no lock used during WAL or witness I/O. Show that
 a witness reply announces only a durably written time or the same already durable time.
 Move read publication before data sync as a negative control.
+
+## S2-advance-continuity Verified feed evidence links to a database cut
+status: todo
+files: contract/src/advances.rs; src/log/advances.rs; keeper/src/core/advances.rs; docs/endgame/HEADS-v1.md
+obligation: Every entry returned by `PoolFeed::advances` is bound to the requested scope and feed-key interval and its
+  genesis-derived segment id and verifies under that genesis's segment key. For entries verified for
+  the same segment, `links_onto` implies either that the supplied predecessor position and digest
+  equal the cursor's end and digest, or that the two seals bind an identical span and end and the
+  second commit is strictly greater. Transport order and a valid signature cannot replace the
+  database's continuity or authority check.
+maps-to: `SealAdvance::{verifies, links_onto}`, `Log::advances`
+mutation-controls: Drop the genesis-id or signature check, or compare the previous position without the
+  previous digest. Each mutation must break its corresponding statement.
+
+## S2-advance-retirement No silent keeper feed gap
+status: todo
+files: keeper/src/core/advances.rs; keeper/src/store/{advance_checkpoint,checkpoint,change,commit,wal}.rs; docs/endgame/SCALE-v1.md
+obligation: Each published live Append that advances the held end, or admitted seal note that raises
+  commit, contributes exactly one sequence entry. The ordered retention index is the suffix above
+  the floor. A successful read contains the first requested scope entries after its input cursor,
+  up to the limit. Its next cursor cannot move past an omitted entry of that scope. A foreign
+  incarnation or out-of-range sequence returns `CursorExpired`. A contained child range can inherit its parent cursor. Checkpoint publication and WAL
+  replay, including when a per-slot image is ahead of the global cut, preserve the bounded stream
+  and floor. A fresh store incarnation retires every cursor from the previous one.
+maps-to: `Segments::event_advance`, `AdvanceFeed::{record, evict, page}`, `Checkpoint::{save, load}`, WAL replay
+mutation-controls: Ignore the floor, advance to the high-water mark after a full nonempty page, or
+  skip feed replay along with a covered slot event. Each mutation must break the no-gap statement.
+
+
+## S2-feed-key-birth Birth keys survive every seal and are bound by writer signatures
+status: todo
+files: contract/src/{feed_key,genesis,head,segment}.rs; src/log/{heads,heads/seal,genesis}.rs
+obligation: From a successful birth, every successful CAS of that head preserves its feed key,
+  including parking, waking, fencing and rolling. Each installed segment copies this key.
+  The segment id commits to the key, so a valid batch seal cannot validate under a header
+  with a different feed key, under the segment hash and signature assumptions.
+maps-to: `Log::adopt_keyed`, `Log::seal_steps`, `Log::prepare`, `SegmentHeader::{put, id}`
+mutation-controls: Remove the feed key from the canonical segment header or rederive the key from
+  database id while waking. The binding or preservation obligation must fail, respectively.

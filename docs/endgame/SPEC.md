@@ -140,11 +140,12 @@ segment compare the full `DbRef`. Its guarantees:
 ### 2.1 Segment Genesis & Fixed-Size `SegmentHeader`
 
 Each segment is named by `SegmentId` = first 16 bytes of
-`SHA-256("logkeeper/segment/v17\0" ‖ header.bytes())`, where `SegmentHeader`
+`SHA-256("logkeeper/segment/v18\0" ‖ header.bytes())`, where `SegmentHeader`
 carries:
 
-- `format: u16` (`LOG_FORMAT = 15`; older formats are refused)
+- `format: u16` (`LOG_FORMAT = 16`; older formats are refused)
 - `db: DbRef` (`cell`, `pool`, `db`)
+- `feed_key: FeedKey`, the immutable birth key bound to the segment id
 - `writer: KeyDigest` (writer mTLS SPKI SHA-256)
 - `writer_node: NodeId`
 - `segment_key: [u8; 32]` (fresh per-segment Ed25519 public key)
@@ -378,7 +379,7 @@ Every `Cold` or `End` head carries a non-optional `RootBasis`:
 ## 4. Head Register & Lifecycle (`seal`)
 
 One register object per database at `head/<pool>/<hh>/<db>` holds a
-`HeadRecord` (`"logkeeper/head/v15\0"`):
+`HeadRecord` (`"logkeeper/head/v16\0"`):
 
 - `Head::Hot { segment, writer, genesis }`
 - `Head::Cold { root, through, chain, basis, last_masking }`
@@ -448,7 +449,7 @@ backing off exponentially on unchanged fenced heads up to `fresh_deadline`.
 
 ## 6. History Proofs (`logkeeper-history`)
 
-`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v14\0"`):
+`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v15\0"`):
 - **Masking:** `proof.record.masking` must equal the sealed record's byte 0
   (`ProofError::Masking`); the leaf then binds it.
 - **Anchor:** `Anchor::Segment` (walk from `Head::Hot` to the record's segment)
@@ -495,19 +496,27 @@ disk by content SHA-256 fingerprint (`identity_reload_ms`, default 1000 ms):
 
 ---
 
+### Keeper change feed
+
+The keeper source preserves the IDEAL scale rule (L9). It records a bounded seal advance for the
+affected database of an Append or advancing Beacon, and seeks only the requested pool and feed-key
+intervals. A watcher checks the returned evidence against its database cut. A retired cursor
+forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#pool-change-feed-keeper-side).
+
 ## 8. Format Versions (Hard Cutover) & Vocabulary
 
 | Artifact | Current Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 15` | `<= 14` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 16` | `<= 15` |
 | `BatchSeal` | 152 bytes, `last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ signature` (HEADS-v1) | 112-byte seals |
 | Payload AAD tag | `"logkeeper/payload/v2\0"` (`masking u8 ‖ nonce ‖ ct ‖ tag`) | `v1` (`nonce ‖ ct ‖ tag`) |
-| `SegmentId` hash tag | `"logkeeper/segment/v17\0"` | `<= v16` |
-| `HeadRecord` tag | `"logkeeper/head/v15\0"` (HEADS-v1 seals) | `<= v14` |
-| `InclusionProof` tag | `"logkeeper/proof/v14\0"` (HEADS-v1 seal) | `<= v13` |
+| `SegmentId` hash tag | `"logkeeper/segment/v18\0"` | `<= v17` |
+| `HeadRecord` tag | `"logkeeper/head/v16\0"` | `<= v15` |
+| `InclusionProof` tag | `"logkeeper/proof/v15\0"` | `<= v14` |
 | `kwire` frame version | `VERSION = 2` | `!= 2` |
-| Segment wire / WAL version | `logkeeper_proto::wire::VERSION = 0xEE` (exact match) | every other value |
-| Keeper WAL magic | `b"LKSEGW18"` | `LKSEGW17` and older |
+| Segment wire / WAL version | `logkeeper_proto::wire::VERSION = 0xED` (exact match) | every other value |
+| Keeper WAL magic | `LKSEGW21` | Legacy file and older generations |
+| Keeper manifest and slot images | `LKCUT002`, `LKSLOT02` | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
 | Conformance history export | `logkeeper_testkit::conformance::VERSION = 16` (next kinds `hot`, `park`, `reroot`, `moved`, `lost`, `terminal`; failures as `WriteError`) | `<= 15` |

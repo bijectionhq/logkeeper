@@ -42,6 +42,7 @@ fn caller(key: u8) -> Caller {
 fn genesis(nonce: u128) -> SegmentGenesis {
     SegmentGenesis {
         format: LOG_FORMAT,
+        feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
             cell: CellId::new("c").expect("a cell name"),
             pool: PoolId::new("p").expect("a pool name"),

@@ -5,8 +5,10 @@ use std::{
 };
 
 use logkeeper_contract::{
-    BatchSeal, DbRef, Digest32, Head, KeeperId, Lsn, Record, SegmentGenesis, SegmentId,
+    BatchSeal, DbRef, Digest32, FeedKey, Head, KeeperId, Lsn, Record, SegmentGenesis, SegmentId,
 };
+
+use logkeeper_keeper::AdvanceFeed;
 
 use super::fault_state::Hooks;
 use crate::{MemorySegmentKeys, TestIdentities, TestIdentity};
@@ -96,7 +98,8 @@ impl Segment {
 
 /// The shared state behind every handle.
 pub struct MemoryLogWorld {
-    pub(super) heads: HashMap<DbRef, (Head, u64)>,
+    pub(super) advances: HashMap<KeeperId, AdvanceFeed>,
+    pub(super) heads: HashMap<DbRef, (Head, u64, FeedKey)>,
     pub(super) segments: HashMap<SegmentId, Segment>,
     pub(super) ends: HashMap<SegmentId, Lsn>,
     pub(super) quiet: Duration,

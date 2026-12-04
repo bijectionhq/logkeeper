@@ -9,6 +9,7 @@
 //! **Safety needs no clock.** Silence (`q`), beacons, `D_seg`, and timeouts
 //! only decide how fast things happen.
 
+mod advances;
 mod checkpoint;
 mod clock;
 mod genesis;
@@ -332,6 +333,7 @@ fn refusal_error(refusal: SegRefusal, sent: Option<&BatchSeal>) -> Refusal {
             None => Refusal::Corrupted,
         },
         SegRefusal::Expired => Refusal::Expired,
+        SegRefusal::CursorExpired { interval, floor, incarnation } => Refusal::CursorExpired { interval, floor, incarnation },
         SegRefusal::NotMember
         | SegRefusal::Malformed
         | SegRefusal::Conflict { .. }

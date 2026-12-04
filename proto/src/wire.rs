@@ -23,4 +23,5 @@ mod tests;
 /// (a keeper clock that jumped past its last witness); `0xEE` (HEADS-v1)
 /// carries the 152-byte seal (`previous_last`, `previous`) and adds
 /// [`SegRefusal::Equivocated`](crate::SegRefusal::Equivocated).
-pub const VERSION: u8 = 0xEE;
+/// `0xED` adds pool advances, cursor retirement and the durable seal note.
+pub const VERSION: u8 = 0xED;

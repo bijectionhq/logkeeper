@@ -1,6 +1,10 @@
+use std::{collections::{HashMap, hash_map::Entry}, sync::Arc};
+
 use bytes::Bytes;
 use logkeeper_contract::{
-    BATCH_SEAL_BYTES, BatchSeal, CellId, IdentitySignature, KeeperId, Lsn, Record,
+    AdvanceCursor, AdvanceInterval, AdvancePage, Advances, BATCH_SEAL_BYTES, BatchSeal, CellId,
+    FeedKey, FeedKeyRange, IdentitySignature, KeeperId, Lsn, MAX_ADVANCE_INTERVALS, MAX_ADVANCES, MAX_FEED_KEY_BYTES,
+    PoolId, Record, Scope, SealAdvance,
     SegmentGenesis, SegmentId, SignedFenced, SignedWitness,
 };
 
@@ -62,6 +66,69 @@ impl<'a> WireReader<'a> {
     }
     fn u128(&mut self) -> Option<u128> {
         Some(u128::from_be_bytes(self.take(16)?.try_into().ok()?))
+    }
+    fn scope(&mut self) -> Option<Scope> {
+        Some(Scope { cell: CellId::new(self.text()?)?, pool: PoolId::new(self.text()?)? })
+    }
+    fn feed_key(&mut self) -> Option<FeedKey> {
+        let len = self.u32()? as usize;
+        if len > MAX_FEED_KEY_BYTES {
+            return None;
+        }
+        FeedKey::new(Bytes::copy_from_slice(self.take(len)?))
+    }
+    fn range(&mut self) -> Option<FeedKeyRange> {
+        Some(FeedKeyRange {
+            start: self.feed_key()?,
+            end: if self.flag()? { Some(self.feed_key()?) } else { None },
+        })
+    }
+    fn cursor(&mut self) -> Option<AdvanceCursor> {
+        Some(AdvanceCursor {
+            incarnation: self.u128()?,
+            keeper_seq: self.u64()?,
+            scope: self.scope()?,
+            range: self.range()?,
+        })
+    }
+    fn extension(&mut self) -> Option<()> {
+        // Reserved in v1. A future version can interpret this length-delimited field.
+        (self.u32()? == 0).then_some(())
+    }
+    fn advances(&mut self) -> Option<Advances> {
+        let count = self.u32()?;
+        if count > MAX_ADVANCE_INTERVALS {
+            return None;
+        }
+        let mut segments = HashMap::<SegmentId, Arc<SegmentGenesis>>::new();
+        let pages = (0..count).map(|_| self.advance_page(&mut segments)).collect::<Option<_>>()?;
+        Some(Advances { pages })
+    }
+    fn advance_page(
+        &mut self,
+        segments: &mut HashMap<SegmentId, Arc<SegmentGenesis>>,
+    ) -> Option<AdvancePage> {
+        let next = self.cursor()?;
+        let count = self.u32()?;
+        if count > MAX_ADVANCES {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let keeper_seq = self.u64()?;
+            let segment = self.segment()?;
+            let seal = self.seal()?;
+            let genesis = match segments.entry(segment) {
+                Entry::Occupied(entry) => Arc::clone(entry.get()),
+                Entry::Vacant(entry) => Arc::clone(entry.insert(Arc::new(self.genesis()?))),
+            };
+            self.extension()?;
+            entries.push(SealAdvance {
+                keeper_seq, segment, db: genesis.db.clone(), feed_key: genesis.feed_key.clone(), seal, genesis,
+            });
+        }
+        self.extension()?;
+        Some(AdvancePage { entries, next })
     }
     fn lsn(&mut self) -> Option<Lsn> {
         Some(Lsn(self.u64()?))
@@ -174,6 +241,21 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
             cell: CellId::new(input.text()?)?,
             nonce: input.digest()?,
         },
+        12 => {
+            let scope = input.scope()?;
+            let limit = input.u32()?;
+            let count = input.u32()?;
+            if count > MAX_ADVANCE_INTERVALS {
+                return None;
+            }
+            let intervals = (0..count).map(|_| {
+                let range = input.range()?;
+                let cursor = if input.flag()? { Some(input.cursor()?) } else { None };
+                Some(AdvanceInterval { range, cursor })
+            }).collect::<Option<_>>()?;
+            input.extension()?;
+            SegRequest::Advances { scope, intervals, limit }
+        }
         _ => return None,
     };
     input.done(request)
@@ -206,6 +288,11 @@ fn decode_refusal(input: &mut WireReader<'_>) -> Option<SegRefusal> {
         17 => SegRefusal::Draining,
         18 => SegRefusal::Equivocated {
             held: input.option_seal()?,
+        },
+        19 => SegRefusal::CursorExpired {
+            interval: input.u32()?,
+            floor: input.u64()?,
+            incarnation: input.u128()?,
         },
         _ => return None,
     })
@@ -252,6 +339,7 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
             at_us: input.u64()? as i64,
             signature: input.signature()?,
         }),
+        0x89 => SegReply::Advances(input.advances()?),
         _ => return None,
     };
     input.done(reply)
@@ -279,6 +367,10 @@ pub fn decode_event(bytes: &[u8]) -> Option<Event> {
         },
         5 => Event::Dropped {
             segment: input.segment()?,
+        },
+        6 => Event::SealNoted {
+            segment: input.segment()?,
+            seal: input.seal()?,
         },
         _ => return None,
     };

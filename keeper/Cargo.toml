@@ -19,6 +19,7 @@ serde = ["dep:serde"]
 
 [dependencies]
 crc32fast = "1.5"
+getrandom = "0.4"
 logkeeper-contract = { path = "../contract" }
 logkeeper-law = { path = "../law" }
 logkeeper-proto = { path = "../proto" }

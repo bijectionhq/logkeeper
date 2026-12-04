@@ -58,11 +58,13 @@
 //! The reference `MemoryLog`, the conformance suite and the test fixtures
 //! live in the dev-only `logkeeper-testkit` crate.
 
+mod advances;
 mod api;
 mod basis;
 mod checkpoint;
 mod codec;
 mod error;
+mod feed_key;
 mod genesis;
 mod head;
 mod identity;
@@ -72,6 +74,10 @@ mod segment;
 mod sign;
 mod verify;
 
+pub use advances::{
+    AdvanceCursor, AdvanceInterval, AdvancePage, Advances, FeedKeyRange, MAX_ADVANCE_INTERVALS,
+    MAX_ADVANCES, SealAdvance,
+};
 pub use api::{
     Answer, Appended, BoxFuture, Feed, Fresh, MAX_WITNESS_STEP, Page, Query, RecoveryBound, SignedWitness,
     TimeWitness, WITNESS_DRIFT_PPM, WITNESS_REUSE, Witnessed, check_drop,
@@ -84,6 +90,7 @@ pub use checkpoint::{
     root_digest,
 };
 pub use error::{ReadResult, Refusal, Unknown, UnknownCause, WriteError, WriteResult};
+pub use feed_key::{FeedKey, MAX_FEED_KEY_BYTES};
 pub use genesis::{SegmentGenesis, SegmentRef};
 pub use head::{
     EndCause, Ending, HEAD_TAG, Head, HeadRecord, HeadVersion, MAX_TERMINAL_MEMO, Next, Versioned,
@@ -106,7 +113,7 @@ pub use segment::{
     leaf_digest, sealed_masking,
 };
 pub use roles::{
-    Clock, HEADS_CONCURRENCY, Heads, Maintenance, Reads, ResealFailed, Sealed, Writer, admit_drop,
+    Clock, HEADS_CONCURRENCY, Heads, KeyedHeads, Maintenance, PoolFeed, Reads, ResealFailed, Sealed, Writer, admit_drop,
     feed_via, join_bounded,
 };
 pub use sign::{SignKind, Signature, Signer, signed_bytes, verify_signature};

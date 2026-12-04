@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use logkeeper_contract::{
-    CellId, D_SEG, DbId, DbRef, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Scope,
+    AdvanceCursor, AdvanceInterval, AdvancePage, CellId, D_SEG, FeedKey, DbId, DbRef, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Scope,
     SegmentGenesis,
 };
 
@@ -20,6 +20,7 @@ const WAIT: Duration = Duration::from_secs(8);
 fn genesis() -> SegmentGenesis {
     SegmentGenesis {
         format: LOG_FORMAT,
+        feed_key: FeedKey::new(bytes::Bytes::from_static(b"key")).unwrap(),
         db: DbRef {
             cell: CellId::new("c1").unwrap(),
             pool: PoolId::new("p1").unwrap(),
@@ -73,6 +74,21 @@ fn query(store: &SegmentStore, genesis: &SegmentGenesis) -> SegReply {
 
 fn records(store: &SegmentStore, genesis: &SegmentGenesis, from: u64) -> SegReply {
     step(store, SegRequest::Read { segment: genesis.id(), from: Lsn(from), max: 10 })
+}
+
+fn advance_request(cursor: Option<AdvanceCursor>) -> SegRequest {
+    SegRequest::Advances {
+        scope: caller().scope,
+        intervals: vec![AdvanceInterval { range: Default::default(), cursor }],
+        limit: 32,
+    }
+}
+
+fn advances(store: &SegmentStore, cursor: Option<AdvanceCursor>) -> AdvancePage {
+    match step(store, advance_request(cursor)) {
+        SegReply::Advances(mut result) => result.pages.remove(0),
+        reply => panic!("expected an advance page, got {reply:?}"),
+    }
 }
 
 fn wait_until(mut condition: impl FnMut() -> bool) {
@@ -137,6 +153,20 @@ fn wal_round_trips_and_refuses_old_magic() {
         let old_dir = tempfile::tempdir().unwrap();
         std::fs::write(old_dir.path().join(name), magic).unwrap();
         let err = SegmentStore::open(old_dir.path(), settings()).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("unsupported"));
+    }
+}
+
+#[test]
+fn old_segmented_wal_and_checkpoint_versions_are_refused() {
+    for (name, old) in [
+        (wal_name(1), [b"LKSEGW20".as_slice(), &[0xEE], &1u64.to_be_bytes()].concat()),
+        ("checkpoint".into(), [b"LKCUT001".as_slice(), &[0xEE]].concat()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(name), old).unwrap();
+        let err = SegmentStore::open(dir.path(), settings()).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("unsupported"));
     }
@@ -213,18 +243,27 @@ fn restores_trimmed_snapshot_and_tail_after_a_torn_write() {
     };
     step(&store, append(&mut writer, b"trimmed"));
     step(&store, writer.trim());
-    step(&store, append(&mut writer, b"checkpointed"));
+    let append2 = append(&mut writer, b"checkpointed");
+    step(&store, append2.clone());
+    step(&store, append2);
     step(&store, writer.beacon(Lsn(2)));
+    step(&store, writer.beacon(Lsn(2)));
+    let before = advances(&store, None);
+    assert_eq!(before.entries.len(), 3);
+    assert!(before.entries[2].links_onto(&before.entries[1]));
+    assert_eq!(before.entries[2].seal.commit, Lsn(2));
     let checkpointed = records(&store, &g, 2);
     drop(store);
 
     let mut segments = Segments::new(KeeperId(1), "a", 1_000, 16);
     let mut wal = Wal::open(dir.path(), &mut segments).unwrap();
     wal.rotate().unwrap();
+    segments.set_advance_retention(2);
     let image = Checkpoint {
         cut: 1,
         floor: segments.genesis_floor(),
         slots: vec![(g.id(), segments.slot(g.id()).cloned())],
+        advances: segments.advances.snapshot(),
     };
     image.save(dir.path()).unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
@@ -233,6 +272,15 @@ fn restores_trimmed_snapshot_and_tail_after_a_torn_write() {
 
     let store = open(dir.path());
     assert_eq!(records(&store, &g, 2), checkpointed);
+    let SegReply::Refused(SegRefusal::CursorExpired { interval: 0, floor, incarnation }) =
+        step(&store, advance_request(Some(before.next.clone())))
+    else {
+        panic!("old incarnation must expire");
+    };
+    assert_eq!(floor, 1);
+    assert_ne!(incarnation, before.next.incarnation);
+    let cursor = AdvanceCursor { incarnation, keeper_seq: floor, ..before.next };
+    assert_eq!(advances(&store, Some(cursor.clone())).entries, before.entries[1..]);
     step(&store, append(&mut writer, b"tail"));
     let expected = records(&store, &g, 2);
     drop(store);
@@ -243,6 +291,14 @@ fn restores_trimmed_snapshot_and_tail_after_a_torn_write() {
         .write_all(&[0, 0, 0, 16, 0, 0, 0, 0, 99]).unwrap();
     let store = open(dir.path());
     assert_eq!(records(&store, &g, 2), expected);
+    let SegReply::Refused(SegRefusal::CursorExpired { incarnation, .. }) =
+        step(&store, advance_request(Some(cursor.clone())))
+    else {
+        panic!("old incarnation must expire after tail replay");
+    };
+    let recovered = advances(&store, Some(AdvanceCursor { incarnation, ..cursor }));
+    assert_eq!(recovered.entries.len(), 3);
+    assert_eq!(recovered.entries[2].seal.last, Lsn(3));
     assert_eq!(tail.metadata().unwrap().len(), before);
 }
 
@@ -267,6 +323,7 @@ fn partial_checkpoint_publication_skips_each_covered_slot_only() {
     step(&store, SegRequest::Drop { segment: g.id() });
     let dropped = query(&store, &g);
     let untouched = records(&store, &other, 1);
+    let evidence = advances(&store, None);
     drop(store);
 
     let mut slots = Segments::new(KeeperId(1), "a", 1_000, 16);
@@ -276,6 +333,7 @@ fn partial_checkpoint_publication_skips_each_covered_slot_only() {
         cut: 1,
         floor: 0,
         slots: vec![(g.id(), slots.slot(g.id()).cloned())],
+        advances: slots.advances.snapshot(),
     }.save(dir.path()).unwrap();
     // Model power loss after installing this slot image and before the
     // checkpoint cut and other slot image were published.
@@ -284,6 +342,7 @@ fn partial_checkpoint_publication_skips_each_covered_slot_only() {
     let store = open(dir.path());
     assert_eq!(query(&store, &g), dropped);
     assert_eq!(records(&store, &other, 1), untouched);
+    assert_eq!(advances(&store, None).entries, evidence.entries);
     assert!(dir.path().join(wal_name(1)).exists());
 }
 
@@ -316,7 +375,7 @@ fn expired_tombstones_cannot_be_recreated_even_after_clock_rollback() {
     let mut wal = Wal::open(dir.path(), &mut slots).unwrap();
     assert!(slots.slot(g.id()).is_none());
     wal.rotate().unwrap();
-    Checkpoint { cut: 1, floor: slots.genesis_floor(), slots: vec![(g.id(), None)] }
+    Checkpoint { cut: 1, floor: slots.genesis_floor(), slots: vec![(g.id(), None)], advances: slots.advances.snapshot() }
         .save(dir.path()).unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
     drop(wal);
@@ -374,6 +433,7 @@ fn a_group_is_ordered_and_reads_during_fsync_see_only_synced_records() {
     wait_until(|| store.commit.pending() == 2);
     assert!(first.try_recv().is_err());
     assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty()));
+    assert!(advances(&store, None).entries.is_empty());
 
     release.send(()).unwrap();
     started.recv_timeout(WAIT).unwrap();
@@ -381,6 +441,7 @@ fn a_group_is_ordered_and_reads_during_fsync_see_only_synced_records() {
     assert!(second.try_recv().is_err());
     assert!(third.try_recv().is_err());
     assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.len() == 1));
+    assert_eq!(advances(&store, None).entries.len(), 1);
 
     release.send(()).unwrap();
     assert!(matches!(second.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(2), .. }));
@@ -420,4 +481,5 @@ fn failed_sync_never_publishes_or_acknowledges_the_batch() {
     assert!(store.step(&caller(), request.clone()).is_err());
     assert!(store.step(&caller(), request).is_err());
     assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty()));
+    assert!(advances(&store, None).entries.is_empty());
 }

@@ -2,6 +2,7 @@
 //! Queries read only the published, durable state. The independent witness file
 //! carries the last signed time across a restart.
 
+mod advance_checkpoint;
 mod change;
 mod checkpoint;
 mod commit;
@@ -21,7 +22,7 @@ use logkeeper_contract::{Caller, CellId, IdentitySigner, IdentityVerifier, Keepe
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
 use parking_lot::Mutex;
 
-use crate::core::Segments;
+use crate::core::{AdvanceFeed, Segments};
 
 use self::commit::{Committer, SyncHook, elapsed_ms};
 use self::wal::Wal;
@@ -125,6 +126,7 @@ impl SegmentStore {
             settings.quiet_ms,
             settings.capacity,
         )
+        .with_advance_feed(AdvanceFeed::fresh()?)
         .with_expiry(settings.expiry_ms)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         if let Some(identity) = settings.identity {
@@ -160,7 +162,8 @@ impl SegmentStore {
     pub fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
         match request {
             SegRequest::Witness { .. } => self.witness(caller, request),
-            SegRequest::Query { .. } | SegRequest::Read { .. } | SegRequest::Describe { .. } => {
+            SegRequest::Query { .. } | SegRequest::Read { .. } | SegRequest::Describe { .. }
+            | SegRequest::Advances { .. } => {
                 Ok(self.commit.read(caller, request))
             }
             _ => self.commit.decide(caller, request),

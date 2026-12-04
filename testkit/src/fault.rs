@@ -45,8 +45,8 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 
 use logkeeper_contract::{
-    Appended, BatchSeal, BoxFuture, Checkpoint, Clock, DbRef, Digest32, FenceCertificate, Fresh,
-    Head, HeadVersion, Heads, Lsn, Maintenance, Member, Next, Page, Query, ReadResult, Reads,
+    AdvanceInterval, Advances, Appended, BatchSeal, BoxFuture, Checkpoint, Clock, DbRef, Digest32, FeedKey, FenceCertificate, Fresh,
+    Head, HeadVersion, Heads, KeeperId, KeyedHeads, Lsn, Maintenance, Member, Next, Page, PoolFeed, Query, ReadResult, Reads,
     Record, RecoveryBound, Refusal, ResealFailed, RootBasis, Scope, Sealed, SegmentId, SegmentRef, UnknownCause,
     Versioned, Witnessed, WriteError, WriteResult, Writer,
 };
@@ -86,6 +86,8 @@ pub enum LogCall {
     Witness,
     /// [`Writer::reseal`] of a wrapped writer.
     Reseal,
+    /// [`PoolFeed::advances`].
+    Advances,
 }
 
 /// The queued faults, shared by a [`FaultLog`] and every writer it wraps.
@@ -329,6 +331,61 @@ impl<L: Reads> Reads for FaultLog<L> {
     }
 }
 
+impl<L: KeyedHeads> KeyedHeads for FaultLog<L> {
+    fn create_with_feed_key<'a>(
+        &'a self,
+        db: &'a DbRef,
+        feed_key: FeedKey,
+        root: Bytes,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+        let fault = self.faults.take(LogCall::Create);
+        Box::pin(async move {
+            if let Some(error) = fault {
+                return Err(error);
+            }
+            self.inner.create_with_feed_key(db, feed_key, root).await
+        })
+    }
+
+    fn adopt_with_feed_key<'a>(
+        &'a self,
+        db: &'a DbRef,
+        feed_key: FeedKey,
+        root: Bytes,
+        through: Lsn,
+        chain: Digest32,
+        basis: RootBasis,
+        last_masking: Lsn,
+        after: HeadVersion,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+        let fault = self.faults.take(LogCall::Adopt);
+        Box::pin(async move {
+            if let Some(error) = fault {
+                return Err(error);
+            }
+            self.inner.adopt_with_feed_key(db, feed_key, root, through, chain, basis, last_masking, after).await
+        })
+    }
+}
+
+impl<L: PoolFeed> PoolFeed for FaultLog<L> {
+    fn advances<'a>(
+        &'a self,
+        keeper: KeeperId,
+        scope: &'a Scope,
+        intervals: &'a [AdvanceInterval],
+        limit: usize,
+    ) -> BoxFuture<'a, ReadResult<Advances>> {
+        let fault = self.faults.take_refusal(LogCall::Advances);
+        Box::pin(async move {
+            if let Some(refusal) = fault {
+                return Err(refusal);
+            }
+            self.inner.advances(keeper, scope, intervals, limit).await
+        })
+    }
+}
+
 impl<L: Maintenance> Maintenance for FaultLog<L> {
     fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, WriteResult<FenceCertificate>> {
         let fault = self.faults.take(LogCall::Fence);
@@ -552,6 +609,22 @@ mod tests {
             assert_eq!(log.head(&db).await, Ok(None));
             assert_eq!(log.pending(LogCall::Create), 0);
             assert!(log.create(&db, Bytes::from_static(b"r")).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn pool_feed_faults_are_consumed_once() {
+        use logkeeper_contract::{AdvanceInterval, FeedKeyRange, KeeperId, PoolFeed};
+
+        block_on(async {
+            let log = log();
+            let db = db();
+            let scope = Scope { cell: db.cell, pool: db.pool };
+            let request = [AdvanceInterval { range: FeedKeyRange::default(), cursor: None }];
+            let retired = Refusal::CursorExpired { interval: 0, floor: 12, incarnation: 3 };
+            log.inject(LogCall::Advances, retired.clone().into());
+            assert_eq!(log.advances(KeeperId(1), &scope, &request, 1).await, Err(retired));
+            assert!(log.advances(KeeperId(1), &scope, &request, 1).await.unwrap().pages[0].entries.is_empty());
         });
     }
 

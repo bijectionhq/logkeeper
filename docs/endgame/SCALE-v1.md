@@ -200,3 +200,62 @@ The keeper charges its capacity using an incremental live-slot count. Empty-slot
 retirement use deadline-ordered indexes on a keeper timer. An idle database with a settled checkpoint
 has no recurring slot I/O or replay work during another database's operations. Head resolution on a
 missing slot reads only that database's chain. See [HEADS-v1](HEADS-v1.md#keeper-tombstone-retirement).
+
+## Pool change feed (keeper side)
+
+This is the Logkeeper half of audit-2 finding 2 (C11, RTDB `pool_watch`) and the keeper source for
+the round-2 C2 feed. RTDB supplies the ordered, splitting head-feed shards, lifecycle entries,
+coalescing, commitment, timestamps, completeness horizons and v8 interval-grant authorization.
+Logkeeper supplies verified seal evidence from individual keepers through the authenticated pool scope.
+
+### Feed keys and filtering
+
+A database's immutable `FeedKey` is a lexicographic byte string of up to 64 bytes.
+`KeyedHeads::{create_with_feed_key, adopt_with_feed_key}` write it at birth. A fork supplies its own
+key. An RTDB pool move carries the database's original key into the destination adoption. The
+database-id placement used by `Heads::{create, adopt}` assigns the big-endian database id. The
+persisted `HeadRecord` carries the key through every transition, including cold heads. Every new
+`SegmentGenesis` copies it. The segment header and id bind it, and every batch seal signs that id.
+
+`PoolFeed::advances(keeper, &scope, intervals, limit)` accepts one to 16 `AdvanceInterval` values
+and returns one `AdvancePage` per interval in request order. Each interval is lexicographic
+`[start, end)` with `None` as an unbounded end. The scope and ordered key index let the keeper seek
+only into those intervals. Each retained key has its own sequence index, so the seek skips entries at
+or below its cursor. Each page contains up to 128 entries. No path lists databases, reads heads or
+ciphertext, accesses the key home or writes on a feed poll.
+
+### Retention and resumption
+
+An Append that adds held records, or a valid Beacon or duplicate Append that raises the keeper's
+commit watermark, contributes one original writer-signed `BatchSeal`. Idle beacons and unchanged
+retries contribute zero. Each append to the keeper's index can evict one oldest entry. The 4,096-entry
+window is keeper-wide. Idle databases have no feed timers or scan work. Repair and head transitions
+contribute no seal advance. The segmented WAL envelopes carry feed evidence alongside the segment
+change, and the checkpoint retains the bounded feed and its floor at the global manifest cut. WAL
+replay applies feed evidence even when a later per-segment snapshot covers its segment mutation.
+
+Each interval's cursor describes the greatest sequence consumed there and binds its scope and
+range. `None` starts at zero in the current incarnation. A child interval may resume from a
+containing parent's cursor. The page returns the last sequence it supplied, or the keeper's
+high-water mark if the page is empty and the limit is positive. A zero limit checks cursors without
+consuming anything. Sequence numbers are local to one keeper. They do not determine the sequence
+of any RTDB head-feed shard.
+
+`CursorExpired { interval, floor, incarnation }` is a definite refusal for the first invalid interval
+cursor, including an incarnation mismatch or a sequence outside the inclusive interval from the
+last discarded sequence to the high-water mark. A store open creates a fresh incarnation. Bootstrap
+after expiry by using the per-database cuts with `Reads::seals_after` and the archive, and using the
+returned floor in the new cursor. Reconcile again if that cursor expires during catch-up. Persist each
+cursor after processing its entries. A keeper-wide floor can conservatively expire an interval whose
+own entries are still retained.
+
+Every returned entry carries its genesis. The wire encodes the full genesis at the first occurrence of
+each segment in each reply, including resumed replies. Request, page and entry envelopes have reserved
+length-delimited extension fields. The client checks interval membership, exact scope, genesis-derived
+segment id, keeper membership, seal span and signature before returning the reply. A watcher checks the
+authorized head or its saved database cut before using this evidence. Within one segment,
+`SealAdvance::links_onto` checks the previous position and digest, or a re-signature at the same end
+with a higher commit. Dedupe evidence across keeper streams and reconcile missing links, segment
+transitions or conflicting seals against the database's authoritative history. A lagging keeper can
+report an advancing commit before it holds the corresponding batch. Existing HEADS-v1 quorum rules
+establish commitment.

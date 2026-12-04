@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
 use logkeeper_contract::{
-    BatchSeal, CellId, DbId, DbRef, FenceCertificate, IdentitySignature, KeeperId, LOG_FORMAT,
-    Lsn, Member, NodeId, PoolId, Predecessor, Record, SegmentGenesis, Signature, SignedFenced,
+    AdvanceCursor, AdvanceInterval, AdvancePage, Advances, FeedKeyRange, BatchSeal, CellId, DbId, DbRef, FenceCertificate, IdentitySignature, KeeperId, LOG_FORMAT,
+    Lsn, Member, NodeId, PoolId, Predecessor, Record, Scope, SealAdvance, SegmentGenesis, Signature, SignedFenced,
     SignedWitness,
 };
 
@@ -13,6 +15,7 @@ use crate::segment::{Event, SegRefusal, SegReply, SegRequest, SegState};
 fn genesis() -> SegmentGenesis {
     SegmentGenesis {
         format: LOG_FORMAT,
+        feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
             cell: CellId::new("c1").unwrap(),
             pool: PoolId::new("p1").unwrap(),
@@ -52,7 +55,15 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
     let g = genesis();
     let id = g.id();
     let rec = logkeeper_testkit::sealed_fixture(false, b"ciphertext");
+    let scope = Scope { cell: g.db.cell.clone(), pool: g.db.pool.clone() };
+    let range = FeedKeyRange::default();
+    let cursor = AdvanceCursor { incarnation: 7, keeper_seq: 2, scope: scope.clone(), range: range.clone() };
     let requests = vec![
+        SegRequest::Advances {
+            scope,
+            intervals: vec![AdvanceInterval { range, cursor: Some(cursor.clone()) }],
+            limit: 1,
+        },
         SegRequest::Genesis { genesis: g.clone() },
         SegRequest::Append {
             segment: id,
@@ -88,7 +99,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_request(&req);
         assert_eq!(bytes[0], VERSION);
         assert_eq!(decode_request(&bytes), Some(req));
-        for older in [0xFE, 0xFF] {
+        for older in [0xEE, 0xFE, 0xFF] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_request(&old), None, "old {older:#x} version refused");
@@ -128,7 +139,20 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
             },
         }),
     };
+    let genesis = Arc::new(g.clone());
     let replies = vec![
+        SegReply::Advances(Advances { pages: vec![AdvancePage {
+            entries: (1..=2).map(|keeper_seq| SealAdvance {
+                keeper_seq,
+                segment: id,
+                db: g.db.clone(),
+                feed_key: g.feed_key.clone(),
+                seal: seal(keeper_seq),
+                genesis: Arc::clone(&genesis),
+            }).collect(),
+            next: cursor,
+        }] }),
+        SegReply::Refused(SegRefusal::CursorExpired { interval: 0, floor: 2, incarnation: 7 }),
         SegReply::Created,
         SegReply::Accepted {
             accepted: Lsn(2),
@@ -159,7 +183,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_reply(&rep);
         assert_eq!(decode_reply(&bytes), Some(rep));
         // The version before HEADS-v1 (0xEF, 112-byte seals) and older are refused.
-        for older in [0xFE, 0xEF] {
+        for older in [0xEE, 0xEF, 0xFE] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_reply(&old), None);
@@ -167,6 +191,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
     }
 
     let events = vec![
+        Event::SealNoted { segment: id, seal: seal(2) },
         Event::Created { genesis: g },
         Event::Accepted {
             segment: id,
@@ -186,7 +211,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_event(&ev);
         assert_eq!(decode_event(&bytes), Some(ev));
         let mut old = bytes.clone();
-        old[0] = 0xFE;
+        old[0] = 0xEE;
         assert_eq!(decode_event(&old), None);
     }
 

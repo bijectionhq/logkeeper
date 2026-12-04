@@ -3,7 +3,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
 use logkeeper_contract::{
-    DbRef, HeadVersion, KeeperId, Key32, LOG_FORMAT, Lsn, Predecessor, QUORUM, ReadResult, Refusal,
+    DbRef, FeedKey, HeadVersion, KeeperId, Key32, LOG_FORMAT, Lsn, Predecessor, QUORUM, ReadResult, Refusal,
     SegmentGenesis, SegmentRef, Signer, chain_base,
 };
 use logkeeper_law as law;
@@ -34,6 +34,7 @@ impl Log {
     pub(super) async fn prepare(
         &self,
         db: &DbRef,
+        feed_key: &FeedKey,
         expected: HeadVersion,
         base: Lsn,
         predecessor: Predecessor,
@@ -62,6 +63,7 @@ impl Log {
             let genesis = SegmentGenesis {
                 format: LOG_FORMAT,
                 db: db.clone(),
+                feed_key: feed_key.clone(),
                 writer: self.key(),
                 writer_node: self.inner.port.node(),
                 segment_key: signer.public_key(),

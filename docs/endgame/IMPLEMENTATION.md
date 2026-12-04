@@ -12,7 +12,7 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
 | `contract/` | `logkeeper-contract` | Consumer contract (role traits `Heads`, `Reads`, `Writer`, `Maintenance`, `Clock`; `Head`, `SegmentGenesis`, `SegmentHeader`, `Checkpoint`, `RootBasis`, `SignKind`, `SegmentKeys`, payload sealing) |
 | `contract/replay/` | `contract-check` | Standalone conformance history export verifier (`conformance::VERSION = 16`) |
 | `keyhome/` | `keyhome` | Dual-bucket key home: per-segment data keys (`SegmentKeys`), pool KEKs, lineage keys, keyrings (`KEYRING_FORMAT = 3`), custody-group keys, GGM page encryption, AWS KMS multi-Region client |
-| `history/` | `logkeeper-history` | `InclusionProof` (`PROOF_TAG = logkeeper/proof/v14\0`, fork-only descent `D_FORK = 8`) |
+| `history/` | `logkeeper-history` | `InclusionProof` (`PROOF_TAG = logkeeper/proof/v15\0`, fork-only descent `D_FORK = 8`) |
 | `.` (root) | `logkeeper` | The client: production `Log`, S3 head registers, keeper-hint listing and placement, recovery pacing, `TransportPort` (never links the keeper or the server) |
 | `keeper/` | `logkeeper-keeper` | The keeper core: ciphertext-only `Segments` state machine (`core`), its WAL `SegmentStore` and `SyncMode` (`store`) |
 | `server/` | `logkeeper-server` | The `logkeeper keeper` binary: `Config`, `Config::serve`, hint publishing, Prometheus exporter |
@@ -35,7 +35,7 @@ Private modules; the root (`lib.rs`) re-exports the vocabulary, so every item is
   `DbRef`; `IdentitySigner::sign(kind, bytes)`, `IdentityVerifier`, `IdentitySignature`,
   `signed_message`.
 - `codec.rs` (crate-private) — the canonical byte helpers and `Cursor`.
-- `segment.rs` — `Lsn`, `Record` (+ `sealed_masking`), `LOG_FORMAT = 15`, `MEMBERS`,
+- `segment.rs` — `Lsn`, `Record` (+ `sealed_masking`), `LOG_FORMAT = 16`, `MEMBERS`,
   `QUORUM`, `SegmentId`, `SegmentHeader`, the ciphertext chain (`ciphertext_leaf`,
   `leaf_digest`, `chain_base`, `chain_step`, `chain_fold`, ...), `BatchSeal`,
   `SignedFenced`, `FenceCertificate`.
@@ -141,8 +141,9 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   (API-v1 §3; Verus-shaped, proof owed: `docs/endgame/PROOF-TASKS.md`).
 - `proto/src/wire/encode.rs` and `proto/src/wire/decode.rs` (`logkeeper-proto`) — canonical
   `SegRequest`, `SegReply`, and `Event` codecs
-  (`wire::VERSION = 0xEE`; request `11` = `Witness`, reply `0x88` = `Witnessed`,
-  refusal `16` = `SegRefusal::Unavailable`, refusal `18` = `SegRefusal::Equivocated`).
+  (`wire::VERSION = 0xED`; request `11` = `Witness`, reply `0x88` = `Witnessed`,
+  refusal `16` = `SegRefusal::Unavailable`, refusal `18` = `SegRefusal::Equivocated`.
+  Pool advances use request `12`, reply `0x89` and refusal `19` for `CursorExpired`).
 - `hints.rs` — `HintStore`, `S3Hints` (listing), `keeper_set`; the
   `KeeperHint` record (`v5`) is `proto/src/hint.rs`'s, the `Advertiser` `server/src/hints.rs`'s.
 - `node.rs` — `NodeConfig`, `KeyHomeConfig` (`keys/<domain>/seg/`),
@@ -170,8 +171,8 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   the store). `witness_last` / `with_witness_last` carry `last` across a
   restart; the first signature of an incarnation is bounded below only.
   `MAX_WITNESS_STEP` is the contract's (`logkeeper_contract::MAX_WITNESS_STEP`).
-- `store/{wal,checkpoint,commit}.rs` — `LKSEGW20` generation files, `LKCUT001`
-  checkpoint cuts and `LKSLOT01` slot images. Formats also bind the segment
+- `store/{wal,checkpoint,commit}.rs` — `LKSEGW21` generation files, `LKCUT002`
+  checkpoint cuts and `LKSLOT02` slot images. Formats also bind the segment
   wire version. Group commit syncs the WAL before publishing the durable read
   view and acknowledging writes. Startup replays only the uncovered generation
   tail. See [SCALE-v1](SCALE-v1.md#keeper-wal-and-group-commit-audit-2-s8).
@@ -245,10 +246,10 @@ the field is kept, since plaintext records share the type):
 
 | Artifact | Current | Was |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 15` (HEADS-v1 seals) | 14 (112-byte seals); 13 (masking bit outside the sealed bytes) |
+| `SegmentGenesis.format` | `LOG_FORMAT = 16` (feed-key genesis) | 15 (no feed key); 14 (112-byte seals); 13 (masking bit outside the sealed bytes) |
 | `BatchSeal` | 152 bytes, signed under `"logkeeper/batch/v2\0"` (HEADS-v1 `previous_last`, `previous`) | 112 bytes, `batch/v1` |
 | Payload AAD tag | `"logkeeper/payload/v2\0"` | `v1` (`nonce ‖ ct ‖ tag`) |
-| Segment wire / WAL event version | `wire::VERSION = 0xEE` (exact match; HEADS-v1 seals, `SegRefusal::Equivocated`) | `0xEF` (112-byte seals); `0xF0` (no `SegRefusal::Unavailable`); `0xF1` (no `Witness`); `0xFF` (masking u8 before each record); `0xF2..=0xFE` earlier |
-| Keeper WAL magic | `LKSEGW18` | `LKSEGW17` and older |
+| Segment wire / WAL event version | `wire::VERSION = 0xED` (exact match; pool advances) | `0xEE` (no pool advances); `0xEF` (112-byte seals); `0xF0` (no `SegRefusal::Unavailable`); `0xF1` (no `Witness`); `0xFF` (masking u8 before each record); `0xF2..=0xFE` earlier |
+| Keeper WAL and checkpoints | `LKSEGW21`, `LKCUT002`, `LKSLOT02` | Every earlier tag |
 | Keeper witness file | `LKWITN01` (new) | none |
-| `InclusionProof` tag | `"logkeeper/proof/v14\0"` | `v13` (112-byte seal); `v12` (masking u8 apart from the record) |
+| `InclusionProof` tag | `"logkeeper/proof/v15\0"` | `v14` (no feed key); `v13` (112-byte seal); `v12` (masking u8 apart from the record) |

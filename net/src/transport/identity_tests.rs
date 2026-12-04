@@ -106,6 +106,7 @@ fn a_fence_certificate_survives_the_keepers_certificate_renewal() {
     let verifier = one.identity_verifier();
     let segment = SegmentRef::new(SegmentGenesis {
         format: LOG_FORMAT,
+        feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
             cell: CellId::new("c").unwrap(),
             pool: PoolId::new("p").unwrap(),

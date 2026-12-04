@@ -39,7 +39,8 @@ are evidence of equivocation that anyone can check without the records.
   `previous = base` (span `(0, 2]`, or `(1, 2]` with another `previous`) is refused with the original B@2.
 - Hard cutover, nothing deployed: the `SignKind::Batch` context becomes `logkeeper/batch/v2\0`, the segment wire
   and WAL byte `VERSION` becomes `0xEE`, `LOG_FORMAT` becomes 15 and `HEAD_TAG` `logkeeper/head/v15\0` (head
-  values and geneses carry seals inside predecessor links and checkpoints). Every older value is refused.
+  values and geneses carry seals inside predecessor links and checkpoints). This records the HEADS-v1
+  cutover. The [keeper feed](SCALE-v1.md#pool-change-feed-keeper-side) versions these formats again.
 
 ## H2. Keeper admission of `previous` (normative)
 
@@ -350,6 +351,17 @@ An invalid signature or span, or a quorum whose chains conflict with the held se
 A quorum that has trimmed the genesis prefix gives `Trimmed { base }`. A dropped segment gives `Punctured`.
 The pure law can extend a verified checkpoint tip. The `Reads` method uses the segment's genesis as its anchor
 and requires the prefix from there.
+
+## Keeper pool change feed
+
+`PoolFeed::advances` supplies original writer seals for held batches and commit advances. Each page supplies
+the genesis needed to check the segment key and the signed span. A feed cursor measures delivery from
+one keeper; a per-database seal cursor measures history. Within a segment, the consumer checks
+`previous_last` and `previous` against its saved batch end, or checks an exact re-signature with a higher
+commit. Across segments it checks the authorized successor and its predecessor evidence. A valid
+signature alone can accompany an out-of-order commit observation on a lagging keeper. Missing links and
+retired cursors require the H4 read or archive evidence. The feed never changes the quorum rules for a
+committed cut. See [SCALE-v1](SCALE-v1.md#pool-change-feed-keeper-side).
 
 ## H10. Equivocation of `previous_last`
 

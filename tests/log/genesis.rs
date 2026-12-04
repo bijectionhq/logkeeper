@@ -21,6 +21,10 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
     let plant = |db: &DbRef, head: Head| {
         let record = HeadRecord {
             db: db.clone(),
+            feed_key: head.segment().map_or_else(
+                || logkeeper_contract::FeedKey::for_database(db.db),
+                |segment| segment.genesis.feed_key,
+            ),
             version: HeadVersion(1),
             nonce: 7,
             head,

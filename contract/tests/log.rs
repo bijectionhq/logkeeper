@@ -56,6 +56,7 @@ fn db() -> DbRef {
 fn genesis() -> SegmentGenesis {
     SegmentGenesis {
         format: LOG_FORMAT,
+        feed_key: logkeeper_contract::FeedKey::default(),
         db: db(),
         writer: [1; 32],
         writer_node: NodeId(2),
@@ -99,6 +100,8 @@ fn genesis_round_trips_and_header_id_matches() {
         bad.format = bad_format;
         assert!(!bad.header().well_formed(), "header format {bad_format}");
         assert!(!bad.well_formed(), "genesis format {bad_format}");
+        assert_eq!(SegmentGenesis::decode(&bad.bytes()), None);
+        assert_eq!(SegmentHeader::decode(&bad.header().bytes()), None);
     }
     assert!(SegmentRef::new(g).consistent());
 }
@@ -108,7 +111,8 @@ fn changing_any_genesis_field_changes_the_id() {
     let g = genesis();
     let id = g.id();
     type Change = fn(&mut SegmentGenesis);
-    let changes: [(&str, Change); 13] = [
+    let changes: [(&str, Change); 14] = [
+        ("feed key", |g| g.feed_key = logkeeper_contract::FeedKey::new(Bytes::from_static(b"other")).unwrap()),
         ("format", |g| g.format += 1),
         ("db.cell", |g| g.db.cell = CellId::new("d").unwrap()),
         ("db.pool", |g| g.db.pool = PoolId::new("q").unwrap()),
@@ -133,6 +137,21 @@ fn changing_any_genesis_field_changes_the_id() {
         assert_ne!(other, g, "{field}");
         assert_ne!(other.id(), id, "{field}");
     }
+}
+
+#[test]
+fn a_batch_signature_binds_the_genesis_feed_key() {
+    let signer = Signer::from_seed(&[7; 32]);
+    let mut genesis = genesis();
+    genesis.segment_key = signer.public_key();
+    let segment = genesis.id();
+    let seal = BatchSeal::sign_batch(
+        &signer, segment, genesis.base, genesis.predecessor_end(), chain_base(segment), [1; 32],
+        genesis.predecessor_end(),
+    );
+    assert!(seal.verifies_batch(&genesis.header()));
+    genesis.feed_key = FeedKey::new(Bytes::from_static(b"another key")).unwrap();
+    assert!(!seal.verifies_batch(&genesis.header()));
 }
 
 #[test]
@@ -388,6 +407,7 @@ fn head_records_and_five_root_bases_round_trip() {
     ] {
         let record = HeadRecord {
             db: g.db.clone(),
+            feed_key: g.feed_key.clone(),
             version: HeadVersion(5),
             nonce: 77,
             head,
@@ -395,7 +415,7 @@ fn head_records_and_five_root_bases_round_trip() {
         let encoded = record.bytes();
         assert_eq!(HeadRecord::decode(&encoded), Some(record.clone()));
         // L8: old HEAD_TAG and unknown LOG_FORMAT are refused.
-        let mut old_tag = b"logkeeper/head/v14\0".to_vec();
+        let mut old_tag = b"logkeeper/head/v15\0".to_vec();
         old_tag.extend_from_slice(&encoded[HEAD_TAG.len()..]);
         assert_eq!(HeadRecord::decode(&old_tag), None);
         for bad_fmt in [LOG_FORMAT - 1, LOG_FORMAT + 1] {
@@ -439,6 +459,7 @@ fn head_records_round_trip_every_end_cause() {
     let sealed = Checkpoint::sealed(&seg, Lsn(12), chain, NO_ROOT, Lsn(11), cert);
     let end = |root: Option<Bytes>, cause: EndCause| HeadRecord {
         db: g.db.clone(),
+        feed_key: g.feed_key.clone(),
         version: HeadVersion(9),
         nonce: 5,
         head: Head::End {
