@@ -386,23 +386,22 @@ fn a_keeper_refuses_a_wrong_previous_definitely() {
     assert_eq!(state.tip, Some(seal2));
 }
 
-/// HEADS-v1 H2, H7 (the proof lane's case): a keeper holding `(0, 1]` and
-/// `(1, 3]` refuses a beacon seal of `(1, 2]` with the right `previous` but
-/// another chain at 2, and its evidence is the covering `(1, 3]`, which
-/// equivocates with it, never `(0, 1]`, which it links onto.
+/// HEADS-v1 H2, H7: a keeper can refuse a beacon from its records even
+/// when no held seal signs the chain at the disputed position.
 #[test]
-fn equivocation_evidence_is_a_held_seal_that_equivocates() {
+fn beacon_refuses_a_wrong_chain_inside_a_held_batch_without_evidence() {
     let mut k1 = Segments::new(KeeperId(1), "a", 1_000, 16);
     let w = caller(1, "p1");
     let g = genesis(Predecessor::Empty, 1, 1);
     let id = g.id();
-    assert_eq!(k1.step(&w, 0, SegRequest::Genesis { genesis: g.clone() }).0, SegReply::Created);
+    assert_eq!(k1.step(&w, 0, SegRequest::Genesis { genesis: g }).0, SegReply::Created);
     let signer = logkeeper_contract::Signer::from_seed(&[1; 32]);
     let ct1 = logkeeper_testkit::sealed_fixture(false, b"ct1");
     let ct2 = logkeeper_testkit::sealed_fixture(false, b"ct2");
     let ct3 = logkeeper_testkit::sealed_fixture(false, b"ct3");
     let c1 = chain_step(&chain_base(id), &ct1);
-    let c3 = chain_step(&chain_step(&c1, &ct2), &ct3);
+    let c2 = chain_step(&c1, &ct2);
+    let c3 = chain_step(&c2, &ct3);
     let seal1 = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), chain_base(id), c1, Lsn(0));
     let seal3 = BatchSeal::sign_batch(&signer, id, Lsn(3), Lsn(1), c1, c3, Lsn(1));
     let first = SegRequest::Append { segment: id, at: Lsn(1), records: vec![ct1], seal: seal1 };
@@ -410,12 +409,16 @@ fn equivocation_evidence_is_a_held_seal_that_equivocates() {
     assert!(matches!(k1.step(&w, 10, first).0, SegReply::Accepted { accepted: Lsn(1), .. }));
     assert!(matches!(k1.step(&w, 20, second).0, SegReply::Accepted { accepted: Lsn(3), .. }));
     // `(1, 2]`: the right `previous` at 1, another chain at 2.
-    let s = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, [7; 32], Lsn(1));
+    let mut wrong_chain = c2;
+    wrong_chain[0] ^= 1;
+    let s = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, wrong_chain, Lsn(2));
     assert!(s.links_onto(&seal1) && !seal1.equivocates(&s));
+    assert!(seal3.equivocates(&s), "the spans overlap");
+    let before = k1.state(id).unwrap();
     let (reply, events) = k1.step(&w, 30, SegRequest::Beacon { segment: id, seal: s });
-    assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: Some(seal3) }));
+    assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: None }));
     assert!(events.is_empty());
-    assert!(seal3.equivocates(&s), "the evidence alone proves equivocation");
+    assert_eq!(k1.state(id).unwrap(), before);
 }
 
 /// HEADS-v1 H1 (RTDB P29): base -> A@1, A -> B@2, then B@2 re-signed with

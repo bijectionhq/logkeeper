@@ -50,7 +50,9 @@ impl Segments {
             }
             // HEADS-v1 H2: note a duplicate only if both chains match.
             match live.admit_previous(&seal, &[]) {
-                law::PreviousAdmission::Equivocation => return refused(live.evidence(&seal)),
+                law::PreviousAdmission::Equivocation => {
+                    return refused(live.evidence(&seal, seal.previous_last, seal.previous));
+                }
                 law::PreviousAdmission::Admit if live.chain_at(seal.last) == Some(seal.chain) => {
                     live.note(&seal);
                 }
@@ -79,7 +81,9 @@ impl Segments {
         // answered the retryable `Gap`, never a definite refusal.
         match live.admit_previous(&seal, &chains) {
             law::PreviousAdmission::Admit => {}
-            law::PreviousAdmission::Equivocation => return refused(live.evidence(&seal)),
+            law::PreviousAdmission::Equivocation => {
+                return refused(live.evidence(&seal, seal.previous_last, seal.previous));
+            }
             law::PreviousAdmission::NotYet => {
                 return refused(SegRefusal::Gap {
                     accepted: live.accepted,
@@ -132,12 +136,12 @@ impl Segments {
             return refused(SegRefusal::Equivocated { held: Some(held) });
         }
         if let law::PreviousAdmission::Equivocation = live.admit_previous(&seal, &[]) {
-            return refused(live.evidence(&seal));
+            return refused(live.evidence(&seal, seal.previous_last, seal.previous));
         }
         if seal.last <= live.accepted
             && live.chain_at(seal.last).is_some_and(|chain| chain != seal.chain)
         {
-            return refused(live.evidence(&seal));
+            return refused(live.evidence(&seal, seal.last, seal.chain));
         }
         live.note(&seal);
         (SegReply::State(live.state()), Vec::new())

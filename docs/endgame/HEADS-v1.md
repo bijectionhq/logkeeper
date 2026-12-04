@@ -72,17 +72,14 @@ A keeper holds its chain at the positions `[base - 1, accepted]`.
   chain at its `previous_last`, from the keeper's own chain or from the chain the repair's records reach. A
   covering seal whose `previous_last` is not held is not covering (not definite).
 
-`SegRefusal::Equivocated { held: Option<BatchSeal> }` (wire code 18, followed by an optional seal) is the evidence
-the keeper has. `held` is a writer seal the keeper holds that **itself equivocates** with the supplied seal
-(`BatchSeal::equivocates`, H7), so that the two seals alone are evidence. The keeper picks the one ending at the same
-`last`, else the held batch that covers `last` (it overlaps), else the one ending at `previous_last` (its `chain` is
-what `previous` should have been), else any held seal that equivocates. `held` is `None` only if no held seal
-equivocates with it, for example once the one that would has been trimmed. Example (the proof lane's, fixed in
-`3577a772`): a keeper holds `(0, 1]` and `(1, 3]` and is sent `(1, 2]` with the right `previous` but another chain
-at 2. The evidence is `(1, 3]`, never `(0, 1]`, which links with the supplied seal. The requester holds the other
-signed payload, the seal it sent. The client hands both to the writer's caller ("Equivocation reaches the
-writer", below). A writer that receives it is broken: equivocation means two holders of the writer key, and the
-segment must be resealed.
+`SegRefusal::Equivocated { held: Option<BatchSeal> }` (wire code 18, followed by an optional seal) carries a held
+writer seal when the pair demonstrates the disagreement (`BatchSeal::equivocates`, H7). A failed reseal check
+provides the original seal at `last`. For a refusal based on the keeper's records, a held seal must sign a
+different digest at the disputed position through its `previous` or `chain` field. A keeper holding `(0, 1]`
+and `(1, 3]` that receives `(1, 2]` with the right `previous` but another chain at 2 still refuses it with
+`held: None`. Position 2 lies inside the second held batch, whose seal signs digests at 1 and 3. The requester
+holds the seal it sent, and the client hands the available evidence to the writer's caller ("Equivocation reaches
+the writer", below). A writer that receives the refusal must reseal the segment.
 
 ## H3. `Reads::latest_seal`
 

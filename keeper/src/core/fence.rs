@@ -93,7 +93,9 @@ impl Segments {
         for seal in covered {
             match live.admit_previous(&seal, &chains) {
                 law::PreviousAdmission::Admit => admitted.push(seal),
-                law::PreviousAdmission::Equivocation => return refused(live.evidence(&seal)),
+                law::PreviousAdmission::Equivocation => {
+                    return refused(live.evidence(&seal, seal.previous_last, seal.previous));
+                }
                 law::PreviousAdmission::NotYet => {}
             }
         }
