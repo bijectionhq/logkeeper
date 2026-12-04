@@ -17,6 +17,7 @@ use crate::{MemorySegmentKeys, TestIdentities};
 
 mod clock;
 mod heads;
+mod hooks;
 mod maintenance;
 mod reads;
 mod world;
