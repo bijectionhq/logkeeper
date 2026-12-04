@@ -60,9 +60,10 @@ use logkeeper::{KeeperSet, Log, LogConfig};
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
     CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint, EndCause, Ending, FetchedRoot, Fresh,
-    Head, HeadRecord, HeadVersion, KeeperId, Key32, KeyDigest, LogError, LossEvidence, Lsn,
+    Head, HeadRecord, HeadVersion, KeeperId, Key32, KeyDigest, LossEvidence, Lsn,
     MAX_WITNESS_STEP, Next, NodeId, PoolId, Predecessor, Record, RootBasis, RootFetch, Scope,
-    SegmentId, SegmentKey, SegmentKeyError, SegmentKeys, SegmentRef, chain_base, chain_fold_leaves,
+    Refusal, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys, SegmentRef, WriteError,
+    chain_base, chain_fold_leaves,
     chain_step, fork_chain, root_digest,
 };
 use logkeeper_testkit::MemoryKeepers;
@@ -1047,7 +1048,9 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
             )
             .await
             .unwrap_err();
-        assert_eq!(err, LogError::Unavailable);
+        // Genesis was sent before the key create failed: the outcome is
+        // unknown (Unreachable is definite only when nothing was sent).
+        assert!(matches!(err, WriteError::Unknown(_)), "{err:?}");
         let still_cold = nodes[0].head(&db).await.unwrap().unwrap();
         assert_eq!(still_cold.version, cold.version);
         assert!(matches!(still_cold.value, Head::Cold { .. }));
@@ -1342,7 +1345,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             returned: ret,
                             db: db.clone(),
                             op: Op::Fresh,
-                            outcome: Outcome::Failed(err),
+                            outcome: Outcome::Failed(err.into()),
                         });
                     }
                 }
@@ -1838,7 +1841,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             HeadVersion(0),
                         )
                         .await,
-                    Err(LogError::InvalidBasis)
+                    Err(WriteError::Definite(Refusal::InvalidBasis))
                 );
                 // Valid fork child adopts cleanly and verifies against parent checkpoint!
                 let child_cold = nodes[1]
@@ -2057,7 +2060,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                         assert!(
                                             matches!(
                                                 read_res,
-                                                Err(LogError::Punctured | LogError::Unavailable)
+                                                Err(Refusal::Punctured | Refusal::Unreachable)
                                             ),
                                             "seed {seed}: dropped segment readable: {read_res:?}"
                                         );
@@ -2068,9 +2071,11 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                 assert!(
                                     matches!(
                                         err,
-                                        LogError::Needed { .. }
-                                            | LogError::Unavailable
-                                            | LogError::NotFound
+                                        WriteError::Definite(
+                                            Refusal::Needed { .. }
+                                                | Refusal::Unreachable
+                                                | Refusal::NotFound
+                                        ) | WriteError::Unknown(_)
                                     ),
                                     "seed {seed}: unexpected refusal dropping uncovered segment: {err:?}"
                                 );
@@ -2203,9 +2208,9 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                 }
                             )
                             .await,
-                        Err(LogError::Ended {
+                        Err(WriteError::Definite(Refusal::Ended {
                             current: Box::new(lost_head.clone()),
-                        })
+                        }))
                     );
                 }
             }
@@ -2271,7 +2276,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
             {
                 assert_eq!(
                     nodes[2].read(seg, seg.genesis.base, 16).await,
-                    Err(LogError::Punctured)
+                    Err(Refusal::Punctured)
                 );
             }
         }
@@ -2340,11 +2345,11 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                 break;
                             }
                         }
-                        Err(LogError::Trimmed { base }) => {
+                        Err(Refusal::Trimmed { base }) => {
                             assert!(Lsn(base.0 - 1) <= covered_by_checkpoint);
                             cursor = base;
                         }
-                        Err(LogError::Punctured) => {
+                        Err(Refusal::Punctured) => {
                             panic!(
                                 "seed {seed}: non-dropped segment {:?} returned Punctured on read",
                                 seg.id

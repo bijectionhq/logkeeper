@@ -20,7 +20,8 @@ use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
     Appended, BatchSeal, CellId, Checkpoint, D_SEG, DbRef, Digest32, DurablePoint, EMPTY_CHAIN,
     EndCause, Ending, Feed, FenceCertificate, Head, HeadRecord, HeadVersion, IdentityVerifier,
-    KeeperId, Key32, KeyDigest, LOG_FORMAT, LogApi, LogError, LogResult, Lsn, MAX_SEGMENT_RECORDS,
+    KeeperId, Key32, KeyDigest, LOG_FORMAT, LogApi, Lsn, MAX_SEGMENT_RECORDS, ReadResult, Refusal,
+    UnknownCause, WriteError, WriteResult,
     MAX_TERMINAL_MEMO, Member, NO_ROOT, Next, Page, PoolId, Predecessor, QUORUM, Query, Record, RootBasis, RootFetch, Scope,
     SegmentGenesis, SegmentId, SegmentKeyError, SegmentKeys, SegmentRef, SignedWitness, Signer,
     TimeWitness, Versioned, Witnessed, admit_drop, chain_base, chain_fold_leaves, chain_step, feed_via, fork_chain, open_record_payload,
@@ -62,7 +63,7 @@ pub struct LogConfig {
     pub call_timeout: Duration,
     /// Retries of one call on a lane before the member counts as lost.
     pub retries: u32,
-    /// How long [`Log::fresh`] keeps trying before `Unavailable`.
+    /// How long [`Log::fresh`] keeps trying before `Unreachable`.
     pub fresh_deadline: Duration,
     /// `D_seg`: maximum lifetime of a segment before the writer rolls onto a
     /// fresh segment and fresh key `K_S` (default 24 h, `IDEAL.md` §0.1).
@@ -209,7 +210,7 @@ struct WriterState {
     /// Ciphertext chain digest at `next - 1`.
     chain: Digest32,
     commit: Lsn,
-    broken: Option<LogError>,
+    broken: Option<Refusal>,
     beaconed: Lsn,
     last_activity: Instant,
     /// `(last, chain)` of every untrimmed batch this writer sealed, oldest first.
@@ -262,9 +263,9 @@ struct Writer {
 }
 
 impl Writer {
-    fn mark(&self, error: LogError) {
+    fn mark(&self, error: Refusal) {
         let mut state = self.state.lock();
-        if state.broken.is_none() || error == LogError::Fenced {
+        if state.broken.is_none() || error == Refusal::Fenced {
             state.broken = Some(error);
         }
     }
@@ -317,45 +318,55 @@ pub struct Log {
     inner: Arc<Inner>,
 }
 
-fn refusal_error(refusal: SegRefusal) -> LogError {
+fn refusal_error(refusal: SegRefusal) -> Refusal {
     match refusal {
-        SegRefusal::Fenced => LogError::Fenced,
-        SegRefusal::NotWriter => LogError::NotWriter,
-        SegRefusal::NotSilent { remaining_ms } => LogError::NotSilent { remaining_ms },
-        SegRefusal::NotInScope => LogError::NotInScope,
-        SegRefusal::Gap { accepted } => LogError::Gap { accepted },
-        SegRefusal::Full => LogError::Full,
-        SegRefusal::NotFound => LogError::NotFound,
-        SegRefusal::FormatUnsupported => LogError::FormatUnsupported,
-        SegRefusal::Trimmed { base } => LogError::Trimmed { base },
-        SegRefusal::Forged => LogError::Corrupted,
-        SegRefusal::Expired => LogError::Expired,
+        SegRefusal::Fenced => Refusal::Fenced,
+        SegRefusal::NotWriter => Refusal::NotWriter,
+        SegRefusal::NotSilent { remaining_ms } => Refusal::NotSilent { remaining_ms },
+        SegRefusal::NotInScope => Refusal::NotInScope,
+        SegRefusal::Gap { accepted } => Refusal::Gap { accepted },
+        SegRefusal::Full => Refusal::Full,
+        SegRefusal::NotFound => Refusal::NotFound,
+        SegRefusal::FormatUnsupported => Refusal::FormatUnsupported,
+        SegRefusal::Trimmed { base } => Refusal::Trimmed { base },
+        SegRefusal::Forged => Refusal::Corrupted,
+        SegRefusal::Expired => Refusal::Expired,
         SegRefusal::NotMember
         | SegRefusal::Malformed
         | SegRefusal::Conflict { .. }
         | SegRefusal::NotFenced
-        | SegRefusal::Unavailable => LogError::Unavailable,
+        | SegRefusal::Unavailable => Refusal::Unreachable,
     }
 }
 
-fn register_error(error: RegisterError) -> LogError {
+fn register_error(error: RegisterError) -> Refusal {
     match error {
-        RegisterError::Busy => LogError::Busy,
+        RegisterError::Busy => Refusal::Busy,
         RegisterError::Lost | RegisterError::Ambiguous | RegisterError::Failed(_) => {
-            LogError::Unavailable
+            Refusal::Unreachable
         }
     }
 }
 
-fn segment_key_error(error: SegmentKeyError) -> LogError {
+fn segment_key_error(error: SegmentKeyError) -> Refusal {
     match error {
-        SegmentKeyError::Punctured => LogError::Punctured,
-        SegmentKeyError::NotFound => LogError::NotFound,
-        SegmentKeyError::Busy(_) => LogError::Busy,
-        SegmentKeyError::Corrupt(_) => LogError::Corrupted,
+        SegmentKeyError::Punctured => Refusal::Punctured,
+        SegmentKeyError::NotFound => Refusal::NotFound,
+        SegmentKeyError::Busy(_) => Refusal::Busy,
+        SegmentKeyError::Corrupt(_) => Refusal::Corrupted,
         SegmentKeyError::Conflict
         | SegmentKeyError::Unavailable(_)
-        | SegmentKeyError::Invalid(_) => LogError::Unavailable,
+        | SegmentKeyError::Invalid(_) => Refusal::Unreachable,
+    }
+}
+
+/// A write's failure once a request may have left this process: an
+/// `Unreachable` is no longer definite (`Refusal::Unreachable` is definite
+/// only when nothing was sent), so it becomes `Unknown(cause)`.
+fn after_send(error: impl Into<WriteError>, cause: UnknownCause) -> WriteError {
+    match error.into() {
+        WriteError::Definite(Refusal::Unreachable) => WriteError::unknown(cause),
+        other => other,
     }
 }
 
@@ -467,11 +478,11 @@ impl Log {
         *self.inner.keepers.lock() = keepers;
     }
 
-    fn scoped(&self, db: &DbRef) -> LogResult<()> {
+    fn scoped(&self, db: &DbRef) -> ReadResult<()> {
         if db.cell == self.inner.cell && db.pool == self.inner.pool {
             Ok(())
         } else {
-            Err(LogError::NotInScope)
+            Err(Refusal::NotInScope)
         }
     }
 
@@ -489,7 +500,7 @@ impl Log {
 
     // ---- the head register ------------------------------------------
 
-    async fn read_head(&self, db: &DbRef) -> LogResult<Option<(HeadRecord, register::Tag)>> {
+    async fn read_head(&self, db: &DbRef) -> ReadResult<Option<(HeadRecord, register::Tag)>> {
         let key = head_key(db);
         let Some((bytes, tag)) = self
             .inner
@@ -500,15 +511,15 @@ impl Log {
         else {
             return Ok(None);
         };
-        let record = HeadRecord::decode(&bytes).ok_or(LogError::FormatUnsupported)?;
+        let record = HeadRecord::decode(&bytes).ok_or(Refusal::FormatUnsupported)?;
         if &record.db != db {
-            return Err(LogError::Corrupted);
+            return Err(Refusal::Corrupted);
         }
         Ok(Some((record, tag)))
     }
 
     /// The head, by a strongly consistent read. Never caches.
-    pub async fn head(&self, db: &DbRef) -> LogResult<Option<Versioned<Head>>> {
+    pub async fn head(&self, db: &DbRef) -> ReadResult<Option<Versioned<Head>>> {
         self.scoped(db)?;
         Ok(self.read_head(db).await?.map(|(record, _)| Versioned {
             value: record.head,
@@ -516,7 +527,10 @@ impl Log {
         }))
     }
 
-    async fn put_head(&self, record: &HeadRecord, condition: Condition) -> LogResult<bool> {
+    /// Puts `record` under `condition`: `Ok(true)` if it landed, `Ok(false)`
+    /// if another write won. A throttled or failed put is definite; an
+    /// ambiguous one the nonce re-read cannot settle is `Unknown(Register)`.
+    async fn put_head(&self, record: &HeadRecord, condition: Condition) -> WriteResult<bool> {
         let key = head_key(&record.db);
         match self
             .inner
@@ -535,22 +549,21 @@ impl Log {
                             } else if current.version >= record.version {
                                 Ok(false)
                             } else {
-                                Err(LogError::Unavailable)
+                                Err(WriteError::unknown(UnknownCause::Register))
                             };
                         }
-                        Ok(None) => return Err(LogError::Unavailable),
-                        Err(LogError::Busy) => tokio::time::sleep(Duration::from_millis(20)).await,
-                        Err(error) => return Err(error),
+                        Err(Refusal::Busy) => tokio::time::sleep(Duration::from_millis(20)).await,
+                        Ok(None) | Err(_) => return Err(WriteError::unknown(UnknownCause::Register)),
                     }
                 }
-                Err(LogError::Unavailable)
+                Err(WriteError::unknown(UnknownCause::Register))
             }
-            Err(error) => Err(register_error(error)),
+            Err(error) => Err(register_error(error).into()),
         }
     }
 
     /// Creates `head = Cold{root, through: 0, basis: Empty}` create-only.
-    pub async fn create(&self, db: &DbRef, root: Bytes) -> LogResult<Versioned<Head>> {
+    pub async fn create(&self, db: &DbRef, root: Bytes) -> WriteResult<Versioned<Head>> {
         self.adopt(
             db,
             root,
@@ -575,11 +588,11 @@ impl Log {
         basis: RootBasis,
         last_masking: Lsn,
         after: HeadVersion,
-    ) -> LogResult<Versioned<Head>> {
+    ) -> WriteResult<Versioned<Head>> {
         self.scoped(db)?;
         let record = HeadRecord {
             db: db.clone(),
-            version: HeadVersion(after.0.checked_add(1).ok_or(LogError::Corrupted)?),
+            version: HeadVersion(after.0.checked_add(1).ok_or(Refusal::Corrupted)?),
             nonce: random_nonce(),
             head: Head::Cold {
                 root,
@@ -599,13 +612,13 @@ impl Log {
                 version: record.version,
             })
         } else {
-            Err(LogError::Exists)
+            Err(Refusal::Exists.into())
         }
     }
 
     /// Walks predecessors of a lost segment to determine its birth basis
     /// (`Empty` or `Fork`, Ruling 5) when no flush checkpoint was supplied.
-    async fn birth_durable_point(&self, segment: &SegmentRef) -> LogResult<(DurablePoint, Lsn, Digest32, Lsn)> {
+    async fn birth_durable_point(&self, segment: &SegmentRef) -> ReadResult<(DurablePoint, Lsn, Digest32, Lsn)> {
         let mut cursor = segment.genesis.clone();
         for _ in 0..64 {
             match &cursor.predecessor {
@@ -711,21 +724,41 @@ impl Log {
         db: &DbRef,
         expected: HeadVersion,
         next: Next,
-    ) -> LogResult<Versioned<Head>> {
+    ) -> WriteResult<Versioned<Head>> {
+        // Once a fence or genesis request left this process, an
+        // `Unreachable` is no longer definite (API-v1 §5.1, the design
+        // partner's condition on `Unreachable`).
+        let mut sent = false;
+        let result = self.seal_steps(db, expected, next, &mut sent).await;
+        if sent {
+            result.map_err(|error| after_send(error, UnknownCause::Keepers))
+        } else {
+            result
+        }
+    }
+
+    /// [`Self::seal`]'s steps; sets `sent` before the first keeper request.
+    async fn seal_steps(
+        &self,
+        db: &DbRef,
+        expected: HeadVersion,
+        next: Next,
+        sent: &mut bool,
+    ) -> WriteResult<Versioned<Head>> {
         // 1. Scope.
         self.scoped(db)?;
         let roots = self.roots();
         // 2. Read the head, strongly consistent.
-        let (current, tag) = self.read_head(db).await?.ok_or(LogError::NotFound)?;
+        let (current, tag) = self.read_head(db).await?.ok_or(Refusal::NotFound)?;
         let observed = Versioned {
             value: current.head.clone(),
             version: current.version,
         };
         // 3. Version.
         if current.version != expected {
-            return Err(LogError::HeadMoved {
+            return Err(Refusal::HeadMoved {
                 current: Box::new(observed),
-            });
+            }.into());
         }
         // 4. The law over the unfenced head: an `End` head, and every refusal
         // that needs no `E`, before anything else.
@@ -736,12 +769,12 @@ impl Log {
             _ => EMPTY_CHAIN,
         };
         let mut transition = law::transition(head_shape, next_shape, law::Recovered::NotRun)
-            .map_err(|refusal| LogError::from_law(refusal, &observed, fold))?;
+            .map_err(|refusal| Refusal::from_law(refusal, &observed, fold))?;
         // The inputs, before any fence.
         if let Next::End(Ending::Terminal { memo, .. }) = &next
             && memo.len() > MAX_TERMINAL_MEMO
         {
-            return Err(LogError::MemoTooLarge { len: memo.len() });
+            return Err(Refusal::MemoTooLarge { len: memo.len() }.into());
         }
         let given = match &next {
             Next::Hot {
@@ -761,7 +794,7 @@ impl Log {
         let mut fetched_root = None;
         if let Some(cp) = given {
             if !cp.db.same_database(db) {
-                return Err(LogError::InvalidBasis);
+                return Err(Refusal::InvalidBasis.into());
             }
             fetched_root = Some(cp.verify(self.verifier(), roots.as_ref())?.bytes);
         }
@@ -776,17 +809,18 @@ impl Log {
         let mut fenced = None;
         if let law::Transition::Fence = transition {
             let Head::Hot { genesis, .. } = &current.head else {
-                return Err(LogError::Corrupted);
+                return Err(Refusal::Corrupted.into());
             };
             let segment = SegmentRef::new(genesis.clone());
             if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
-                writer.mark(LogError::Fenced);
+                writer.mark(Refusal::Fenced);
             }
+            *sent = true;
             let recovered = match self.fence_recover(&segment).await {
                 Ok(recovered) => Some(recovered),
                 // No quorum answered the fence.
-                Err(LogError::Unavailable) => None,
-                Err(error) => return Err(error),
+                Err(Refusal::Unreachable) => None,
+                Err(error) => return Err(error.into()),
             };
             let (shape, compared) = match &recovered {
                 Some(r) => (
@@ -799,7 +833,7 @@ impl Log {
                 None => (law::Recovered::NoQuorum, EMPTY_CHAIN),
             };
             transition = law::transition(head_shape, next_shape, shape)
-                .map_err(|refusal| LogError::from_law(refusal, &observed, compared))?;
+                .map_err(|refusal| Refusal::from_law(refusal, &observed, compared))?;
             hot = Some(segment);
             fenced = recovered;
         }
@@ -846,8 +880,9 @@ impl Log {
                             checkpoint: checkpoint.map(Box::new),
                         },
                     ),
-                    _ => return Err(LogError::Corrupted),
+                    _ => return Err(Refusal::Corrupted.into()),
                 };
+                *sent = true;
                 let (segment, signer, data_key) =
                     self.prepare(db, Lsn(base), predecessor, masking).await?;
                 if let Some(old) = &hot
@@ -855,7 +890,7 @@ impl Log {
                 {
                     self.record_orphan(db, segment.id, segment.genesis.base);
                     self.fence_unused(&segment).await;
-                    return Err(error);
+                    return Err(error.into());
                 }
                 prepared = Some((segment.clone(), signer, data_key));
                 Head::hot(segment.genesis.clone())
@@ -870,7 +905,7 @@ impl Log {
                 },
             ) => {
                 let (Some(segment), Some(r)) = (&hot, &fenced) else {
-                    return Err(LogError::Corrupted);
+                    return Err(Refusal::Corrupted.into());
                 };
                 let through = Lsn(through);
                 let final_masking = last_masking.max(r.masking).min(through);
@@ -908,7 +943,7 @@ impl Log {
                     ..
                 } = &current.head
                 else {
-                    return Err(LogError::Corrupted);
+                    return Err(Refusal::Corrupted.into());
                 };
                 let basis =
                     RootBasis::fold(*prev_through, *prev_chain, prev_basis, through, chain, leaves)?;
@@ -946,7 +981,7 @@ impl Log {
                 },
                 (Head::Hot { .. }, Some(cp)) => {
                     let (Some(segment), Some(r)) = (&hot, &fenced) else {
-                        return Err(LogError::Corrupted);
+                        return Err(Refusal::Corrupted.into());
                     };
                     let masking = cp.last_masking.max(r.masking).min(r.end);
                     Head::End {
@@ -965,7 +1000,7 @@ impl Log {
                         last_masking: masking,
                     }
                 }
-                _ => return Err(LogError::Corrupted),
+                _ => return Err(Refusal::Corrupted.into()),
             },
             (
                 law::Transition::End {
@@ -993,7 +1028,7 @@ impl Log {
                 // walk down from `last`, the fenced final segment.
                 Head::Hot { .. } => {
                     let (Some(segment), Some(r)) = (&hot, &fenced) else {
-                        return Err(LogError::Corrupted);
+                        return Err(Refusal::Corrupted.into());
                     };
                     Head::End {
                         end: r.end,
@@ -1014,7 +1049,7 @@ impl Log {
                         last_masking: r.masking,
                     }
                 }
-                Head::End { .. } => return Err(LogError::Corrupted),
+                Head::End { .. } => return Err(Refusal::Corrupted.into()),
             },
             (
                 law::Transition::DeclareLoss,
@@ -1027,7 +1062,7 @@ impl Log {
                 // Declared loss (Ruling 5): no fence quorum; the durable point
                 // is `durable`, else the birth basis.
                 let Some(segment) = &hot else {
-                    return Err(LogError::Corrupted);
+                    return Err(Refusal::Corrupted.into());
                 };
                 let (point, end, chain, masking) = match durable {
                     Some(cp) => {
@@ -1048,13 +1083,13 @@ impl Log {
                     last_masking: masking,
                 }
             }
-            _ => return Err(LogError::Corrupted),
+            _ => return Err(Refusal::Corrupted.into()),
         };
 
         // 7. CAS from `expected`.
         let record = HeadRecord {
             db: db.clone(),
-            version: HeadVersion(current.version.0.checked_add(1).ok_or(LogError::Exhausted)?),
+            version: HeadVersion(current.version.0.checked_add(1).ok_or(Refusal::Exhausted)?),
             nonce: random_nonce(),
             head: value,
         };
@@ -1087,12 +1122,12 @@ impl Log {
                 Ok(Some((record, _))) => record,
                 _ => current,
             };
-            return Err(LogError::HeadMoved {
+            return Err(Refusal::HeadMoved {
                 current: Box::new(Versioned {
                     value: now.head,
                     version: now.version,
                 }),
-            });
+            }.into());
         }
         // 8. After a won CAS over a hot head, its recovered end is recorded and
         // a writer this process held for it stops.
@@ -1133,17 +1168,17 @@ impl Log {
         &self,
         db: &DbRef,
         checkpoint: Option<Checkpoint>,
-    ) -> LogResult<Versioned<Head>> {
-        let head = self.head(db).await?.ok_or(LogError::NotFound)?;
+    ) -> WriteResult<Versioned<Head>> {
+        let head = self.head(db).await?.ok_or(Refusal::NotFound)?;
         match &head.value {
             Head::Hot { writer, .. } if *writer == self.key() => {
                 self.seal(db, head.version, Next::Hot { checkpoint }).await
             }
             // TERM-v1: an ended head is never resealed.
-            Head::End { .. } => Err(LogError::Ended {
+            Head::End { .. } => Err(Refusal::Ended {
                 current: Box::new(head.clone()),
-            }),
-            _ => Err(LogError::NotWriter),
+            }.into()),
+            _ => Err(Refusal::NotWriter.into()),
         }
     }
 
@@ -1171,7 +1206,7 @@ impl Log {
     /// of the writer of `segment` (this process's installed segment):
     ///
     /// - `through >= segment.base`: `through` must be a batch end of `segment`
-    ///   (`NotFound` otherwise) with `commit >= through` (`Unavailable`
+    ///   (`NotFound` otherwise) with `commit >= through` (`Uncommitted`
     ///   otherwise); `CheckpointEvidence::Committed` with a fresh writer seal
     ///   (`SignKind::Batch`, `commit` = the writer's commit).
     /// - `through < segment.base`: `through` must lie in `[base, E]` of a
@@ -1196,19 +1231,19 @@ impl Log {
         through: Lsn,
         root: Digest32,
         last_masking: Lsn,
-    ) -> LogResult<Checkpoint> {
+    ) -> ReadResult<Checkpoint> {
         let writer = self
             .inner
             .writers
             .lock()
             .get(&segment.id)
             .cloned()
-            .ok_or(LogError::NotWriter)?;
+            .ok_or(Refusal::NotWriter)?;
         if through < writer.segment.genesis.base {
             return self.checkpoint_predecessor(&writer, through, root, last_masking);
         }
         if last_masking < segment.genesis.masking_base || last_masking > through {
-            return Err(LogError::InvalidBasis);
+            return Err(Refusal::InvalidBasis);
         }
         let seal = Self::own_committed_seal(&writer, through)?;
         Ok(Checkpoint::committed(
@@ -1223,29 +1258,31 @@ impl Log {
 
     /// The writer's committed seal for its own batch end `through`
     /// ([`LogApi::committed_seal`]): `NotWriter` unless this process writes
-    /// `segment`, `NotFound` off a batch end of `segment`, `Unavailable`
+    /// `segment`, `NotFound` off a batch end of `segment`, `Uncommitted`
     /// until `through` is committed.
-    pub fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<BatchSeal> {
+    pub fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> ReadResult<BatchSeal> {
         let writer = self
             .inner
             .writers
             .lock()
             .get(&segment.id)
             .cloned()
-            .ok_or(LogError::NotWriter)?;
+            .ok_or(Refusal::NotWriter)?;
         Self::own_committed_seal(&writer, through)
     }
 
-    fn own_committed_seal(writer: &Writer, through: Lsn) -> LogResult<BatchSeal> {
+    fn own_committed_seal(writer: &Writer, through: Lsn) -> ReadResult<BatchSeal> {
         let state = writer.state.lock();
         let (last, chain) = state
             .ends
             .iter()
             .find(|(last, _)| *last == through)
             .copied()
-            .ok_or(LogError::NotFound)?;
+            .ok_or(Refusal::NotFound)?;
         if state.commit < last {
-            return Err(LogError::Unavailable);
+            return Err(Refusal::Uncommitted {
+                commit: state.commit,
+            });
         }
         Ok(sign_seal(
             &writer.signer,
@@ -1263,14 +1300,14 @@ impl Log {
         through: Lsn,
         root: Digest32,
         last_masking: Lsn,
-    ) -> LogResult<Checkpoint> {
+    ) -> ReadResult<Checkpoint> {
         let pred = writer
             .predecessors
             .iter()
             .find(|p| p.segment.genesis.base <= through && through <= p.end)
-            .ok_or(LogError::NotFound)?;
+            .ok_or(Refusal::NotFound)?;
         if last_masking < pred.segment.genesis.masking_base || last_masking > through {
-            return Err(LogError::InvalidBasis);
+            return Err(Refusal::InvalidBasis);
         }
         let checkpoint = if through == pred.end {
             Checkpoint::sealed(
@@ -1283,16 +1320,16 @@ impl Log {
             )
         } else {
             let Some((signer, ends)) = &pred.own else {
-                return Err(LogError::Needed { through: pred.end });
+                return Err(Refusal::Needed { through: pred.end });
             };
             let Some((last, chain)) = ends.iter().find(|(last, _)| *last == through).copied()
             else {
                 // A batch end evicted from the bounded list is unknown, not absent.
                 return Err(
                     if ends.front().is_some_and(|(oldest, _)| *oldest > through) {
-                        LogError::Needed { through: pred.end }
+                        Refusal::Needed { through: pred.end }
                     } else {
-                        LogError::NotFound
+                        Refusal::NotFound
                     },
                 );
             };
@@ -1304,7 +1341,7 @@ impl Log {
         };
         checkpoint
             .verify_evidence(self.verifier())
-            .map_err(|_| LogError::Needed { through: pred.end })?;
+            .map_err(|_| Refusal::Needed { through: pred.end })?;
         Ok(checkpoint)
     }
 
@@ -1393,47 +1430,49 @@ impl Log {
     /// installed segment `n`: verifies `orphan` is strictly not in the current
     /// head chain and `orphan.genesis.base <= current.genesis.base`, then
     /// deletes `K_S` (failing closed on key-home error).
-    pub async fn drop_orphan_key(&self, orphan: &SegmentRef) -> LogResult<()> {
+    pub async fn drop_orphan_key(&self, orphan: &SegmentRef) -> WriteResult<()> {
         let db = orphan.db();
         self.scoped(db)?;
-        let head = self.head(db).await?.ok_or(LogError::NotFound)?;
+        let head = self.head(db).await?.ok_or(Refusal::NotFound)?;
         let Head::Hot { genesis, .. } = head.value else {
-            return Err(LogError::Needed {
+            return Err(Refusal::Needed {
                 through: orphan.genesis.predecessor_end(),
-            });
+            }.into());
         };
         let current = SegmentRef::new(genesis);
         if orphan.genesis.base > current.genesis.base {
-            return Err(LogError::Needed {
+            return Err(Refusal::Needed {
                 through: orphan.genesis.predecessor_end(),
-            });
+            }.into());
         }
         let mut cursor = current;
         loop {
             if cursor.id == orphan.id {
-                return Err(LogError::Needed {
+                return Err(Refusal::Needed {
                     through: orphan.genesis.predecessor_end(),
-                });
+                }.into());
             }
             match &cursor.genesis.predecessor {
                 Predecessor::Segment { id, .. } if *id == orphan.id => {
-                    return Err(LogError::Needed {
+                    return Err(Refusal::Needed {
                         through: orphan.genesis.predecessor_end(),
-                    });
+                    }.into());
                 }
                 Predecessor::Segment { .. } => match self.predecessor(&cursor).await {
                     Ok(Some(older)) => cursor = older,
-                    Ok(None) | Err(LogError::NotFound) => break,
-                    Err(e) => return Err(e),
+                    Ok(None) | Err(Refusal::NotFound) => break,
+                    Err(e) => return Err(e.into()),
                 },
                 _ => break,
             }
         }
+        // The delete was sent: an unreachable key home is an unknown outcome
+        // (idempotent: retry).
         self.inner
             .segment_keys
             .delete(orphan.id)
             .await
-            .map_err(segment_key_error)
+            .map_err(|e| after_send(segment_key_error(e), UnknownCause::Keepers))
     }
 
     /// [`Self::admit`] alone, for the integration test that hands a new
@@ -1446,11 +1485,11 @@ impl Log {
         &self,
         genesis: &SegmentGenesis,
         old: &SegmentRef,
-    ) -> LogResult<()> {
+    ) -> ReadResult<()> {
         self.admit(genesis, old).await
     }
 
-    async fn admit(&self, genesis: &SegmentGenesis, old: &SegmentRef) -> LogResult<()> {
+    async fn admit(&self, genesis: &SegmentGenesis, old: &SegmentRef) -> ReadResult<()> {
         let Predecessor::Segment {
             id,
             end,
@@ -1463,7 +1502,7 @@ impl Log {
             return Ok(());
         };
         if *id != old.id {
-            return Err(LogError::Corrupted);
+            return Err(Refusal::Corrupted);
         }
         fence.admits(old, *end, chain, false, self.verifier())?;
         let bound = match seal {
@@ -1475,7 +1514,7 @@ impl Log {
             }
         };
         if !bound {
-            return Err(LogError::Corrupted);
+            return Err(Refusal::Corrupted);
         }
         let replies = futures::future::join_all(
             old.genesis
@@ -1497,10 +1536,10 @@ impl Log {
             }
         }
         if answered < QUORUM {
-            return Err(LogError::Unavailable);
+            return Err(Refusal::Unreachable);
         }
         if signed > *end {
-            return Err(LogError::Corrupted);
+            return Err(Refusal::Corrupted);
         }
         Ok(())
     }
@@ -1514,9 +1553,11 @@ impl Log {
         base: Lsn,
         predecessor: Predecessor,
         masking: Lsn,
-    ) -> LogResult<(SegmentRef, Signer, Key32)> {
+    ) -> ReadResult<(SegmentRef, Signer, Key32)> {
+        // Every refusal here is definite in itself; `seal` turns an
+        // `Unreachable` after a genesis request into `Unknown`.
         let mut exclude = HashSet::new();
-        let mut last_error = LogError::Unavailable;
+        let mut last_error = Refusal::Unreachable;
         let nonce = random_nonce();
         for attempt in 0..GENESIS_ATTEMPTS {
             // A fresh writer key and data key per attempt: an attempt that
@@ -1524,7 +1565,7 @@ impl Log {
             // never sealed anything (one data key per K_S, one K_S per data
             // key), so dropping the installed segment's K_S erases it.
             let (signer, _) = Signer::generate();
-            let data_key = Key32::random().map_err(|_| LogError::Unavailable)?;
+            let data_key = Key32::random().map_err(|_| Refusal::Unreachable)?;
             let Some(members) = self.inner.keepers.lock().choose(nonce, &exclude) else {
                 return Err(last_error);
             };
@@ -1559,7 +1600,7 @@ impl Log {
                         if key_res.is_ok() {
                             self.record_orphan(db, seg_id, genesis.base);
                         }
-                        return Err(LogError::NotInScope);
+                        return Err(Refusal::NotInScope);
                     }
                     Ok(SegReply::Refused(refusal)) => {
                         last_error = refusal_error(refusal);
@@ -1583,7 +1624,7 @@ impl Log {
                 law::GenesisStep::KeyFailed => {
                     let seg_ref = SegmentRef::new(genesis);
                     self.fence_unused(&seg_ref).await;
-                    return Err(key_res.err().map_or(LogError::Unavailable, segment_key_error));
+                    return Err(key_res.err().map_or(Refusal::Unreachable, segment_key_error));
                 }
                 law::GenesisStep::Retry => {}
             }
@@ -1703,7 +1744,7 @@ impl Log {
 
     // ---- fence --------------------------------------------------------
 
-    async fn fence_recover(&self, segment: &SegmentRef) -> LogResult<Recovered> {
+    async fn fence_recover(&self, segment: &SegmentRef) -> ReadResult<Recovered> {
         let members = &segment.genesis.members;
         let replies = futures::future::join_all(members.iter().map(|m| {
             self.call(
@@ -1730,14 +1771,16 @@ impl Log {
             }
         }
         if fenced.len() < QUORUM {
+            // `Unreachable` here means no quorum fenced: `seal` reads it as
+            // `Recovered::NoQuorum`, `fence` as an unknown outcome.
             return Err(if reached < QUORUM {
-                LogError::Unavailable
+                Refusal::Unreachable
             } else if out_of_scope >= QUORUM {
-                LogError::NotInScope
+                Refusal::NotInScope
             } else if let Some(remaining_ms) = silent {
-                LogError::NotSilent { remaining_ms }
+                Refusal::NotSilent { remaining_ms }
             } else {
-                LogError::Unavailable
+                Refusal::Unreachable
             });
         }
         let end = fenced
@@ -1765,7 +1808,7 @@ impl Log {
                 {
                     (seal.chain, Some(seal))
                 }
-                _ => return Err(LogError::Corrupted),
+                _ => return Err(Refusal::Corrupted),
             }
         };
         let certificate = FenceCertificate {
@@ -1807,7 +1850,7 @@ impl Log {
             holding += 1;
         }
         if holding < QUORUM {
-            return Err(LogError::Unavailable);
+            return Err(Refusal::Unreachable);
         }
         Ok(Recovered {
             end,
@@ -1878,12 +1921,18 @@ impl Log {
         true
     }
 
-    pub async fn fence(&self, segment: &SegmentRef) -> LogResult<FenceCertificate> {
+    /// Fences `segment` at a quorum and recovers its end. Idempotent: an
+    /// outcome that reached no quorum after the fence was sent is
+    /// `Unknown(Keepers)`; retry.
+    pub async fn fence(&self, segment: &SegmentRef) -> WriteResult<FenceCertificate> {
         self.scoped(segment.db())?;
         if let Some(writer) = self.inner.writers.lock().get(&segment.id) {
-            writer.mark(LogError::Fenced);
+            writer.mark(Refusal::Fenced);
         }
-        Ok(self.fence_recover(segment).await?.certificate)
+        self.fence_recover(segment)
+            .await
+            .map(|recovered| recovered.certificate)
+            .map_err(|e| after_send(e, UnknownCause::Keepers))
     }
 
     // ---- append -------------------------------------------------------
@@ -1893,29 +1942,32 @@ impl Log {
     /// `D_seg` (`segment_lifetime`) has elapsed or the batch would pass
     /// `max_segment_records`.
     ///
-    /// `Expired`: nothing of this batch was appended; retry on a new segment
-    /// at the same position. It is returned only before anything is sent, or
-    /// when every member definitely refused the batch. If any member accepted
-    /// it (or did not answer) without a quorum, the outcome is unknown and the
-    /// error is `Unavailable`: reseal, and the recovered end `E` tells whether
+    /// API-v1 §5.2: the failure is `Definite` only if nothing was sent
+    /// (`Gap`, `TooLarge`, a roll due, the writer already broken or degraded,
+    /// payload sealing failed), or every member refused the batch and some
+    /// answered `Fenced` (else `Expired`): then no keeper holds it. Every
+    /// other failure is `Unknown(Append)`, a post-send `Fenced` with a member
+    /// that may hold the batch included: reseal, and the recovered end `E`
+    /// tells whether
     /// the batch landed. Either way the writer is marked for reseal.
     pub async fn append(
         &self,
         segment: &SegmentRef,
         at: Lsn,
         records: Vec<Record>,
-    ) -> LogResult<Appended> {
+    ) -> WriteResult<Appended> {
         let writer = self
             .inner
             .writers
             .lock()
             .get(&segment.id)
             .cloned()
-            .ok_or(LogError::NotWriter)?;
+            .ok_or(Refusal::NotWriter)?;
         if records.len() > logkeeper_contract::MAX_APPEND_RECORDS {
-            return Err(LogError::TooLarge {
+            return Err(Refusal::TooLarge {
                 max: logkeeper_contract::MAX_APPEND_RECORDS,
-            });
+            }
+            .into());
         }
         let (last, batch_chain, receivers) = {
             let mut state = writer.state.lock();
@@ -1927,17 +1979,19 @@ impl Log {
             ) || state.encryptions.saturating_add(records.len() as u64)
                 > self.inner.config.max_segment_records
             {
-                state.broken = Some(LogError::Expired);
-                return Err(LogError::Expired);
+                state.broken = Some(Refusal::Expired);
+                return Err(Refusal::Expired.into());
             }
+            // Nothing is sent below: each refusal here is definite.
             let degraded = writer.degraded.load(Ordering::Relaxed);
             if !law::writer_may_append(true, state.broken.is_some(), degraded) {
-                return Err(state.broken.clone().unwrap_or(LogError::Unavailable));
+                return Err(state.broken.clone().unwrap_or(Refusal::Unreachable).into());
             }
             if at != state.next {
-                return Err(LogError::Gap {
+                return Err(Refusal::Gap {
                     accepted: Lsn(state.next.0 - 1),
-                });
+                }
+                .into());
             }
             if records.is_empty() {
                 return Ok(Appended {
@@ -1959,7 +2013,7 @@ impl Log {
                     record.masking,
                     &record.bytes,
                 )
-                .map_err(|_| LogError::Unavailable)?;
+                .map_err(|_| Refusal::Unreachable)?;
                 sealed_records.push(Record {
                     bytes: ct.into(),
                     masking: record.masking,
@@ -2024,8 +2078,8 @@ impl Log {
                     let Some(writer) = rest.upgrade() else { return };
                     match law::break_on(member_answer(&reply, Lsn(0))) {
                         None => {}
-                        Some(law::Break::Fenced) => writer.mark(LogError::Fenced),
-                        Some(law::Break::Expired) => writer.mark(LogError::Expired),
+                        Some(law::Break::Fenced) => writer.mark(Refusal::Fenced),
+                        Some(law::Break::Expired) => writer.mark(Refusal::Expired),
                         Some(law::Break::Degraded) => {
                             writer.degraded.store(true, Ordering::Relaxed)
                         }
@@ -2034,9 +2088,9 @@ impl Log {
             });
         }
         if fenced {
-            writer.mark(LogError::Fenced);
+            writer.mark(Refusal::Fenced);
         } else if expired {
-            writer.mark(LogError::Expired);
+            writer.mark(Refusal::Expired);
         }
         if acks.len() >= QUORUM {
             let witnessed = TimeWitness::of(acks);
@@ -2051,15 +2105,30 @@ impl Log {
                 witnessed,
             })
         } else {
-            let error = if fenced {
-                LogError::Fenced
-            } else if expired && !maybe_held {
-                LogError::Expired
-            } else {
-                LogError::Unavailable
-            };
-            writer.mark(error.clone());
-            Err(error)
+            // The batch was sent and no quorum acknowledged it (API-v1 §5.2).
+            match law::append_outcome(true, maybe_held, fenced, expired) {
+                law::AppendOutcome::Definite(law::Break::Fenced) => {
+                    writer.mark(Refusal::Fenced);
+                    Err(Refusal::Fenced.into())
+                }
+                law::AppendOutcome::Definite(law::Break::Expired) => {
+                    writer.mark(Refusal::Expired);
+                    Err(Refusal::Expired.into())
+                }
+                // A member may hold the batch (or every member refused it for
+                // another reason): unknown. The writer is broken either way,
+                // so its next append refuses before sending.
+                _ => {
+                    writer.mark(if fenced {
+                        Refusal::Fenced
+                    } else if expired {
+                        Refusal::Expired
+                    } else {
+                        Refusal::Unreachable
+                    });
+                    Err(WriteError::unknown(UnknownCause::Append))
+                }
+            }
         }
     }
 
@@ -2069,7 +2138,7 @@ impl Log {
     /// asks all three members and returns as soon as a quorum answers; if ANY
     /// responder in that quorum is fenced, the result is `fenced: true` at once
     /// without waiting for the third member.
-    pub async fn query(&self, segment: &SegmentRef) -> LogResult<Query> {
+    pub async fn query(&self, segment: &SegmentRef) -> ReadResult<Query> {
         self.scoped(segment.db())?;
         let mut pending: FuturesUnordered<_> = segment
             .genesis
@@ -2098,11 +2167,11 @@ impl Log {
             }
         }
         Err(if out_of_scope >= QUORUM {
-            LogError::NotInScope
+            Refusal::NotInScope
         } else if not_found >= QUORUM {
-            LogError::NotFound
+            Refusal::NotFound
         } else {
-            LogError::Unavailable
+            Refusal::Unreachable
         })
     }
 
@@ -2110,12 +2179,12 @@ impl Log {
     /// a cached `Cold`), query its segment, re-read on `fenced`, re-query
     /// until one post-invocation response from an all-unfenced quorum shows
     /// `commit >= target`.
-    pub async fn fresh(&self, db: &DbRef) -> LogResult<Fresh> {
+    pub async fn fresh(&self, db: &DbRef) -> ReadResult<Fresh> {
         let deadline = Instant::now() + self.inner.config.fresh_deadline;
         let mut pause = Duration::from_millis(1);
         let mut last_head_version = None;
         loop {
-            let head = self.head(db).await?.ok_or(LogError::NotFound)?;
+            let head = self.head(db).await?.ok_or(Refusal::NotFound)?;
             let same_head = last_head_version == Some(head.version);
             last_head_version = Some(head.version);
             let segment = match &head.value {
@@ -2124,7 +2193,7 @@ impl Log {
             };
             if same_head {
                 if Instant::now() >= deadline {
-                    return Err(LogError::Unavailable);
+                    return Err(Refusal::Unreachable);
                 }
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(
@@ -2144,12 +2213,12 @@ impl Log {
                             query,
                         });
                     }
-                    Ok(_) | Err(LogError::Unavailable) => {}
-                    Err(LogError::NotFound) => break,
+                    Ok(_) | Err(Refusal::Unreachable) => {}
+                    Err(Refusal::NotFound) => break,
                     Err(error) => return Err(error),
                 }
                 if Instant::now() >= deadline {
-                    return Err(LogError::Unavailable);
+                    return Err(Refusal::Unreachable);
                 }
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(
@@ -2160,12 +2229,12 @@ impl Log {
                 );
             }
             if Instant::now() >= deadline {
-                return Err(LogError::Unavailable);
+                return Err(Refusal::Unreachable);
             }
         }
     }
 
-    pub async fn genesis(&self, segment: SegmentId, members: &[Member]) -> LogResult<SegmentRef> {
+    pub async fn genesis(&self, segment: SegmentId, members: &[Member]) -> ReadResult<SegmentRef> {
         let replies = futures::future::join_all(
             members
                 .iter()
@@ -2180,10 +2249,10 @@ impl Log {
                 }
                 _ => None,
             })
-            .ok_or(LogError::NotFound)
+            .ok_or(Refusal::NotFound)
     }
 
-    pub async fn predecessor(&self, segment: &SegmentRef) -> LogResult<Option<SegmentRef>> {
+    pub async fn predecessor(&self, segment: &SegmentRef) -> ReadResult<Option<SegmentRef>> {
         self.scoped(segment.db())?;
         match &segment.genesis.predecessor {
             Predecessor::Segment {
@@ -2196,7 +2265,7 @@ impl Log {
         }
     }
 
-    async fn recorded_end(&self, segment: &SegmentRef) -> LogResult<Option<Lsn>> {
+    async fn recorded_end(&self, segment: &SegmentRef) -> ReadResult<Option<Lsn>> {
         if let Some(end) = self.inner.ends.lock().get(&segment.id) {
             return Ok(Some(*end));
         }
@@ -2257,7 +2326,7 @@ impl Log {
     /// Reads committed ciphertext records from keepers, verifies writer batch
     /// seals, fetches `K_S` from the key home (cached <= `L_key`), opens
     /// payloads, and returns plaintext records plus the ciphertext chain digest.
-    pub async fn read(&self, segment: &SegmentRef, from: Lsn, max: usize) -> LogResult<Page> {
+    pub async fn read(&self, segment: &SegmentRef, from: Lsn, max: usize) -> ReadResult<Page> {
         self.scoped(segment.db())?;
         let (committed, sealed) = match self.recorded_end(segment).await? {
             Some(end) => (end, true),
@@ -2273,9 +2342,9 @@ impl Log {
                                 .get(&segment.genesis.db.pool, segment.id)
                                 .await
                             {
-                                return Err(LogError::Punctured);
+                                return Err(Refusal::Punctured);
                             }
-                            return Err(LogError::Fenced);
+                            return Err(Refusal::Fenced);
                         }
                     }
                 } else {
@@ -2343,8 +2412,8 @@ impl Log {
         }
         if best.is_empty() {
             return Err(match trimmed {
-                Some(base) => LogError::Trimmed { base },
-                None => LogError::Unavailable,
+                Some(base) => Refusal::Trimmed { base },
+                None => Refusal::Unreachable,
             });
         }
         let mut end_chain = best_base_chain;
@@ -2358,7 +2427,7 @@ impl Log {
                 ct_record.masking,
                 &ct_record.bytes,
             )
-            .map_err(|_| LogError::Corrupted)?;
+            .map_err(|_| Refusal::Corrupted)?;
             opened.push((
                 pos,
                 Record {
@@ -2375,17 +2444,19 @@ impl Log {
         })
     }
 
-    pub async fn feed(&self, db: &DbRef, from: Lsn, max: usize) -> LogResult<Feed> {
+    pub async fn feed(&self, db: &DbRef, from: Lsn, max: usize) -> ReadResult<Feed> {
         feed_via(self, db, from, max).await
     }
 
     /// Writer only: reclaims a prefix of `segment` covered by a verified
     /// [`Checkpoint`], advancing the keepers' lowest retained position `base`
     /// up to `min(coverage.through, accepted) + 1`.
-    pub async fn trim(&self, segment: &SegmentRef, coverage: &Checkpoint) -> LogResult<()> {
+    /// Trims a covered prefix of `segment` (K6). Idempotent: a trim sent and
+    /// acknowledged by no member is `Unknown(Keepers)`; retry.
+    pub async fn trim(&self, segment: &SegmentRef, coverage: &Checkpoint) -> WriteResult<()> {
         self.scoped(segment.db())?;
         if segment.genesis.writer != self.key() {
-            return Err(LogError::NotWriter);
+            return Err(Refusal::NotWriter.into());
         }
         let db_matches = coverage.db == *segment.db();
         // A checkpoint through `u64::MAX` names no trimmable prefix (K6):
@@ -2396,7 +2467,7 @@ impl Log {
             true
         };
         let Some(through) = law::trim_through(db_matches, verified, coverage.through.0) else {
-            return Err(LogError::InvalidBasis);
+            return Err(Refusal::InvalidBasis.into());
         };
         let through = Lsn(through);
         // Never trim a keeper past what every member of the segment has
@@ -2420,7 +2491,8 @@ impl Log {
                 }
             }
             if answered.len() < QUORUM {
-                return Err(LogError::Unavailable);
+                // Only queries were sent: nothing was trimmed.
+                return Err(Refusal::Unreachable.into());
             }
             if answered.len() < segment.genesis.members.len() {
                 // One member is unreachable: defer trim rather than reclaiming
@@ -2460,7 +2532,7 @@ impl Log {
             }
             Ok(())
         } else {
-            Err(LogError::Unavailable)
+            Err(WriteError::unknown(UnknownCause::Keepers))
         }
     }
 
@@ -2471,16 +2543,18 @@ impl Log {
         &self,
         segment: &SegmentRef,
         coverage: &Checkpoint,
-    ) -> LogResult<()> {
+    ) -> WriteResult<()> {
         self.scoped(segment.db())?;
         let roots = self.roots();
         admit_drop(self, segment, coverage, self.verifier(), roots.as_ref()).await?;
-        // Cryptographic erasure first: delete K_S in the key home.
+        // Cryptographic erasure first: delete K_S in the key home. Once the
+        // delete is sent, an unreachable key home is an unknown outcome
+        // (idempotent: a `K_S` tombstone is permanent; retry).
         self.inner
             .segment_keys
             .delete(segment.id)
             .await
-            .map_err(segment_key_error)?;
+            .map_err(|e| after_send(segment_key_error(e), UnknownCause::Keepers))?;
         // Hygiene: ask keepers to drop ciphertext bytes. `admit_drop` already
         // proved a quorum is fenced and `K_S` is now permanently deleted, so a
         // lagging minority keeper that missed the earlier fence gets fenced and
@@ -2525,7 +2599,7 @@ impl Log {
     /// than `MAX_WITNESS_STEP` above their median are dropped
     /// ([`Witnessed::inliers`]); the rest must span [`QUORUM`] distinct
     /// zones, and `lo`/`hi` are their min/max.
-    pub async fn witness(&self, scope: &Scope, nonce: [u8; 32]) -> LogResult<Witnessed> {
+    pub async fn witness(&self, scope: &Scope, nonce: [u8; 32]) -> ReadResult<Witnessed> {
         let members = self.inner.keepers.lock().members.clone();
         let replies = futures::future::join_all(members.iter().map(|member| async move {
             let request = SegRequest::Witness {
@@ -2554,9 +2628,9 @@ impl Log {
         if Witnessed::zones(&Witnessed::inliers(&answers)) >= QUORUM {
             Ok(Witnessed::of(answers))
         } else if refused {
-            Err(LogError::NotInScope)
+            Err(Refusal::NotInScope)
         } else {
-            Err(LogError::Unavailable)
+            Err(Refusal::Unreachable)
         }
     }
 }
@@ -2611,7 +2685,7 @@ async fn beacons(writer: Arc<Writer>, config: LogConfig) {
             let mut state = strong.state.lock();
             let now = Instant::now();
             if strong.created_at.elapsed() >= config.segment_lifetime {
-                state.broken = Some(LogError::Expired);
+                state.broken = Some(Refusal::Expired);
                 return;
             }
             let due = state.commit > state.beaconed
@@ -2639,9 +2713,9 @@ async fn beacons(writer: Arc<Writer>, config: LogConfig) {
             let watch = Arc::downgrade(strong);
             tokio::spawn(async move {
                 let error = match receiver.await {
-                    Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => LogError::Fenced,
+                    Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => Refusal::Fenced,
                     Ok(Ok(SegReply::Refused(SegRefusal::Expired | SegRefusal::NotFound))) => {
-                        LogError::Expired
+                        Refusal::Expired
                     }
                     _ => return,
                 };
@@ -2654,7 +2728,7 @@ async fn beacons(writer: Arc<Writer>, config: LogConfig) {
 }
 
 impl LogApi for Log {
-    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>> {
+    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>> {
         Box::pin(Log::head(self, db))
     }
 
@@ -2662,7 +2736,7 @@ impl LogApi for Log {
         &'a self,
         db: &'a DbRef,
         root: Bytes,
-    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
         Box::pin(Log::create(self, db, root))
     }
 
@@ -2675,7 +2749,7 @@ impl LogApi for Log {
         basis: RootBasis,
         last_masking: Lsn,
         after: HeadVersion,
-    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
         Box::pin(Log::adopt(
             self,
             db,
@@ -2693,7 +2767,7 @@ impl LogApi for Log {
         db: &'a DbRef,
         expected: HeadVersion,
         next: Next,
-    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
         Box::pin(Log::seal(self, db, expected, next))
     }
 
@@ -2702,18 +2776,18 @@ impl LogApi for Log {
         segment: &'a SegmentRef,
         at: Lsn,
         records: Vec<Record>,
-    ) -> BoxFuture<'a, LogResult<Appended>> {
+    ) -> BoxFuture<'a, WriteResult<Appended>> {
         Box::pin(Log::append(self, segment, at, records))
     }
 
-    fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<Query>> {
+    fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>> {
         Box::pin(Log::query(self, segment))
     }
 
     fn predecessor<'a>(
         &'a self,
         segment: &'a SegmentRef,
-    ) -> BoxFuture<'a, LogResult<Option<SegmentRef>>> {
+    ) -> BoxFuture<'a, ReadResult<Option<SegmentRef>>> {
         Box::pin(Log::predecessor(self, segment))
     }
 
@@ -2722,11 +2796,11 @@ impl LogApi for Log {
         segment: &'a SegmentRef,
         from: Lsn,
         max: usize,
-    ) -> BoxFuture<'a, LogResult<Page>> {
+    ) -> BoxFuture<'a, ReadResult<Page>> {
         Box::pin(Log::read(self, segment, from, max))
     }
 
-    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<FenceCertificate>> {
+    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, WriteResult<FenceCertificate>> {
         Box::pin(Log::fence(self, segment))
     }
 
@@ -2734,11 +2808,11 @@ impl LogApi for Log {
         &'a self,
         segment: &'a SegmentRef,
         coverage: &'a Checkpoint,
-    ) -> BoxFuture<'a, LogResult<()>> {
+    ) -> BoxFuture<'a, WriteResult<()>> {
         Box::pin(Log::trim(self, segment, coverage))
     }
 
-    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Fresh>> {
+    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Fresh>> {
         Box::pin(Log::fresh(self, db))
     }
 
@@ -2746,7 +2820,7 @@ impl LogApi for Log {
         &'a self,
         segment: SegmentId,
         members: &'a [Member],
-    ) -> BoxFuture<'a, LogResult<SegmentRef>> {
+    ) -> BoxFuture<'a, ReadResult<SegmentRef>> {
         Box::pin(Log::genesis(self, segment, members))
     }
 
@@ -2754,7 +2828,7 @@ impl LogApi for Log {
         &'a self,
         db: &'a DbRef,
         checkpoint: Option<Checkpoint>,
-    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
         Box::pin(Log::reseal(self, db, checkpoint))
     }
 
@@ -2768,11 +2842,11 @@ impl LogApi for Log {
         through: Lsn,
         root: Digest32,
         last_masking: Lsn,
-    ) -> LogResult<Checkpoint> {
+    ) -> ReadResult<Checkpoint> {
         Log::checkpoint(self, segment, through, root, last_masking)
     }
 
-    fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<BatchSeal> {
+    fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> ReadResult<BatchSeal> {
         Log::committed_seal(self, segment, through)
     }
 
@@ -2780,7 +2854,7 @@ impl LogApi for Log {
         &'a self,
         segment: &'a SegmentRef,
         coverage: &'a Checkpoint,
-    ) -> BoxFuture<'a, LogResult<()>> {
+    ) -> BoxFuture<'a, WriteResult<()>> {
         Box::pin(Log::drop_segment(self, segment, coverage))
     }
 
@@ -2788,7 +2862,7 @@ impl LogApi for Log {
         &'a self,
         scope: &'a Scope,
         nonce: [u8; 32],
-    ) -> BoxFuture<'a, LogResult<Witnessed>> {
+    ) -> BoxFuture<'a, ReadResult<Witnessed>> {
         Box::pin(Log::witness(self, scope, nonce))
     }
 }

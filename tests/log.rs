@@ -10,12 +10,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use logkeeper::KeeperPort;
 use logkeeper_proto::{Event, SegReply, SegRequest};
-use logkeeper::{MemoryRegisters, RegisterFaults};
+use logkeeper::{MemoryRegisters, RegisterFaults, RegisterStore};
 use logkeeper::{KeeperSet, Log, LogConfig};
 use logkeeper_contract::Fresh;
 use logkeeper_contract::{
     Answer, CellId, Checkpoint, DbId, DbRef, DurablePoint, EndCause, Ending, Feed,
-    FenceCertificate, FetchedRoot, Head, HeadVersion, KeeperId, LogError, LogResult, LossEvidence,
+    FenceCertificate, FetchedRoot, Head, HeadVersion, KeeperId, LossEvidence, ReadResult, Refusal,
+    Unknown, UnknownCause, WriteError,
     Lsn, NO_ROOT, Next, NoRoots, NodeId, PoolId,
     Predecessor, Record, RootBasis, RootFetch, Scope, SegmentRef, SignedFenced, Versioned,
     fork_chain, root_digest,
@@ -292,7 +293,7 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
     for other in [&other_db, &other_cell] {
         assert_eq!(
             adopted.check_basis(other, &*verifier, Some(world.roots.as_ref())),
-            Err(LogError::InvalidBasis)
+            Err(Refusal::InvalidBasis)
         );
     }
     assert_eq!(
@@ -306,7 +307,7 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
             ended.version
         )
         .await,
-        Err(LogError::InvalidBasis)
+        Err(WriteError::Definite(Refusal::InvalidBasis))
     );
 
     // The same database in the new pool is accepted.
@@ -362,8 +363,8 @@ async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
             b.seal(&db, cold.version, Next::Hot { checkpoint: None }),
         );
         let (winner, loser, winner_log, loser_log) = match (ra, rb) {
-            (Ok(head), Err(LogError::HeadMoved { .. })) => (head, 2u8, a, b),
-            (Err(LogError::HeadMoved { .. }), Ok(head)) => (head, 1u8, b, a),
+            (Ok(head), Err(WriteError::Definite(Refusal::HeadMoved { .. }))) => (head, 2u8, a, b),
+            (Err(WriteError::Definite(Refusal::HeadMoved { .. })), Ok(head)) => (head, 1u8, b, a),
             other => panic!("round {round}: exactly one seal must win: {other:?}"),
         };
         let segment = hot(&winner);
@@ -393,7 +394,7 @@ async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
         }
         assert_eq!(
             loser_log.append(&segment, Lsn(1), vec![rec(b"x")]).await,
-            Err(LogError::NotWriter)
+            Err(WriteError::Definite(Refusal::NotWriter))
         );
         assert_eq!(
             winner_log
@@ -424,14 +425,14 @@ async fn a_fence_on_a_surviving_minority_refuses() {
     world.keepers.stop(m[2]);
     tokio::time::sleep(Q * 2).await;
     let other = world.log(2);
-    assert_eq!(other.fence(&segment).await, Err(LogError::Unavailable));
+    assert_eq!(other.fence(&segment).await, Err(WriteError::Unknown(Unknown { cause: UnknownCause::Keepers })));
     assert_eq!(
         other
             .seal(&db, head.version, Next::Hot { checkpoint: None })
             .await,
-        Err(LogError::Unavailable)
+        Err(WriteError::Unknown(Unknown { cause: UnknownCause::Keepers }))
     );
-    assert_eq!(writer.fence(&segment).await, Err(LogError::Unavailable));
+    assert_eq!(writer.fence(&segment).await, Err(WriteError::Unknown(Unknown { cause: UnknownCause::Keepers })));
     let still = writer.head(&db).await.unwrap().unwrap();
     assert_eq!(still, head, "the head must not move");
     assert_eq!(
@@ -485,7 +486,7 @@ async fn losing_two_keepers_is_a_declared_loss() {
                 })
             )
             .await,
-        Err(LogError::Unavailable),
+        Err(WriteError::Unknown(Unknown { cause: UnknownCause::Keepers })),
         "without the declaration a minority fence refuses"
     );
     let lost = |evidence| {
@@ -503,7 +504,7 @@ async fn losing_two_keepers_is_a_declared_loss() {
     for evidence in [named(&m[..1]), named(&[m[0], m[0]])] {
         assert_eq!(
             writer.seal(&db, head.version, lost(evidence)).await,
-            Err(LogError::UnprovenLoss),
+            Err(WriteError::Definite(Refusal::UnprovenLoss)),
             "a declared loss needs evidence naming two members"
         );
     }
@@ -586,7 +587,7 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     );
     assert_eq!(
         writer.checkpoint(&segment, Lsn(1), root_digest(&root), Lsn(0)),
-        Err(LogError::NotFound),
+        Err(Refusal::NotFound),
         "1 is no batch end"
     );
     // Acknowledged above the root, then two keepers are lost.
@@ -631,7 +632,7 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
             writer
                 .seal(&db, head.version, declare(Some(entry)))
                 .await,
-            Err(LogError::InvalidBasis)
+            Err(WriteError::Definite(Refusal::InvalidBasis))
         );
     }
     // (A caller-given root beside `durable`, and a durable checkpoint without
@@ -783,7 +784,7 @@ async fn a_head_of_another_format_is_refused_before_any_fence() {
         other
             .seal(&db, head.version, Next::Hot { checkpoint: None })
             .await,
-        Err(LogError::FormatUnsupported)
+        Err(WriteError::Definite(Refusal::FormatUnsupported))
     );
     for keeper in members(&segment) {
         assert!(
@@ -884,7 +885,7 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
                 Next::Hot { checkpoint: None }
             )
             .await,
-        Err(LogError::InvalidBasis)
+        Err(WriteError::Definite(Refusal::InvalidBasis))
     );
     let target1 = world.db(42);
     plant(&target1, cold(minority_cp(&target1))).await;
@@ -897,7 +898,7 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
                 Next::Hot { checkpoint: None }
             )
             .await,
-        Err(LogError::InvalidFence)
+        Err(WriteError::Definite(Refusal::InvalidFence))
     );
 
     let end = |basis, cause| Head::End {
@@ -914,13 +915,13 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
     };
     assert_eq!(
         end(minority_cp(&db), terminal()).check_basis(&db, &*world.keepers.identities(), None),
-        Err(LogError::InvalidFence)
+        Err(Refusal::InvalidFence)
     );
     // A `Lost` cause over a basis that is not `Lost`.
     assert_eq!(
         end(basis.clone(), EndCause::Lost { successor: None })
             .check_basis(&db, &*world.keepers.identities(), None),
-        Err(LogError::UnprovenLoss)
+        Err(Refusal::UnprovenLoss)
     );
     assert_eq!(
         end(basis, terminal()).check_basis(&db, &*world.keepers.identities(), None),
@@ -949,7 +950,7 @@ async fn t2_a_reader_never_answers_an_uncommitted_target() {
         writer
             .append(&segment, Lsn(2), vec![rec(b"only-one")])
             .await,
-        Err(LogError::Unavailable)
+        Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append }))
     );
     assert_eq!(
         world.keepers.state(m[0], segment.id).unwrap().accepted,
@@ -969,7 +970,7 @@ async fn t2_a_reader_never_answers_an_uncommitted_target() {
         }
     }
     match reader.fresh(&db).await {
-        Err(LogError::Unavailable) => {}
+        Err(Refusal::Unreachable) => {}
         Ok(Fresh::Hot { query, .. }) => {
             assert!(
                 query.target <= Lsn(1),
@@ -1022,7 +1023,7 @@ async fn t2_a_read_after_an_ack_sees_it() {
     let segment = hot(&head);
     writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
     let reader = world.log(2);
-    let target = |fresh: LogResult<Fresh>| match fresh {
+    let target = |fresh: ReadResult<Fresh>| match fresh {
         Ok(Fresh::Hot { query, .. }) => query.target,
         other => panic!("expected a hot read, got {other:?}"),
     };
@@ -1125,7 +1126,7 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
     assert!(writer.needs_reseal(segment.id));
     assert_eq!(
         writer.append(&segment, Lsn(3), vec![rec(b"c")]).await,
-        Err(LogError::Fenced)
+        Err(WriteError::Definite(Refusal::Fenced))
     );
     // Self-seal: fence as writer, recover, new members, CAS.
     let resealed = writer.reseal(&db, None).await.unwrap();
@@ -1168,7 +1169,7 @@ async fn park_refuses_a_root_below_the_adopted_tail() {
         writer
             .append(&segment, Lsn(2), vec![rec(b"timed-out")])
             .await,
-        Err(LogError::Unavailable)
+        Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append }))
     );
     world.keepers.restart(m[1]);
     world.keepers.restart(m[2]);
@@ -1181,7 +1182,7 @@ async fn park_refuses_a_root_below_the_adopted_tail() {
     };
     assert_eq!(
         writer.seal(&db, head.version, park(1)).await,
-        Err(LogError::TailBeyondRoot { end: Lsn(2) })
+        Err(WriteError::Definite(Refusal::TailBeyondRoot { end: Lsn(2) }))
     );
     let parked = writer.seal(&db, head.version, park(2)).await.unwrap();
     assert!(matches!(
@@ -1214,7 +1215,7 @@ async fn one_dropped_beacon_does_not_let_a_fence_in() {
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(25)).await;
         match other.fence(&segment).await {
-            Err(LogError::NotSilent { .. }) => {}
+            Err(WriteError::Definite(Refusal::NotSilent { .. })) => {}
             other => panic!("a live writer looked silent: {other:?}"),
         }
     }
@@ -1251,7 +1252,7 @@ async fn register_throttling_is_busy_and_ambiguity_is_settled() {
             })
         )
         .await,
-        Err(LogError::Busy)
+        Err(WriteError::Definite(Refusal::Busy))
     );
     world.registers.fault(RegisterFaults {
         busy: 0,
@@ -1488,14 +1489,14 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     // A buggy fencer's E = 1, below the certificate's max 3: refused.
     assert_eq!(
         sealer.admit_successor(&successor(1, seal_at(1)), &segment).await,
-        Err(LogError::InvalidFence)
+        Err(Refusal::InvalidFence)
     );
     // A forged keeper signature, or fewer than a quorum: refused.
     let mut forged = certificate.clone();
     forged.replies[0].signature.signature[0] ^= 1;
     assert_eq!(
         sealer.admit_successor(&with_fence(3, seal_at(3), forged), &segment).await,
-        Err(LogError::InvalidFence)
+        Err(Refusal::InvalidFence)
     );
     // A reply signed by a key the cell CA never issued for that keeper.
     let mut impostor = certificate.clone();
@@ -1509,13 +1510,13 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     .unwrap();
     assert_eq!(
         sealer.admit_successor(&with_fence(3, seal_at(3), impostor), &segment).await,
-        Err(LogError::InvalidFence)
+        Err(Refusal::InvalidFence)
     );
     let mut minority = certificate.clone();
     minority.replies.truncate(1);
     assert_eq!(
         sealer.admit_successor(&with_fence(3, seal_at(3), minority), &segment).await,
-        Err(LogError::InvalidFence)
+        Err(Refusal::InvalidFence)
     );
     // Keepers that signed `accepted = 1` (they lost the tail): the
     // certificate admits E = 1, but the old writer signed commit 3.
@@ -1536,7 +1537,7 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     };
     assert_eq!(
         sealer.admit_successor(&with_fence(1, seal_at(1), lost_tail), &segment).await,
-        Err(LogError::Corrupted)
+        Err(Refusal::Corrupted)
     );
     // E = 3 bound to the seal at 1: refused.
     let mut unbound = successor(3, seal_at(3));
@@ -1545,7 +1546,7 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     }
     assert_eq!(
         sealer.admit_successor(&unbound, &segment).await,
-        Err(LogError::Corrupted)
+        Err(Refusal::Corrupted)
     );
     // The true end is admitted.
     assert_eq!(
@@ -1659,7 +1660,7 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
     writer.trim(&s1, &cp2).await.unwrap();
     assert_eq!(
         reader.read(&s1, Lsn(2), 16).await,
-        Err(LogError::Trimmed { base: Lsn(3) })
+        Err(Refusal::Trimmed { base: Lsn(3) })
     );
     assert_eq!(
         reader.feed(&db, Lsn(1), 16).await.unwrap(),
@@ -1779,7 +1780,7 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
     }
     assert_eq!(
         writer.append(&segment, Lsn(1), vec![rec(b"a")]).await,
-        Err(LogError::Expired)
+        Err(WriteError::Definite(Refusal::Expired))
     );
     assert!(writer.needs_reseal(segment.id));
     let moved = writer.reseal(&db, None).await.unwrap();
@@ -1995,7 +1996,7 @@ async fn no_append_before_the_writers_own_cas() {
         loser
             .seal(&db, cold.version, Next::Hot { checkpoint: None })
             .await,
-        Err(LogError::HeadMoved { .. })
+        Err(WriteError::Definite(Refusal::HeadMoved { .. }))
     ));
     let segment = hot(&won);
     assert_eq!(
@@ -2003,7 +2004,7 @@ async fn no_append_before_the_writers_own_cas() {
             .append(&segment, Lsn(1), vec![rec(b"x")])
             .await
             .map(|a| a.end),
-        Err(LogError::NotWriter)
+        Err(WriteError::Definite(Refusal::NotWriter))
     );
     for keeper in members(&segment) {
         let state = world.keepers.state(keeper, segment.id).unwrap();
@@ -2163,7 +2164,7 @@ async fn a_keeper_restart_lowers_beacon_commit_and_readers_wait() {
     // its deadline and answers nothing.
     let query = reader.query(&segment).await.unwrap();
     assert!(!query.fenced && query.commit < query.target, "{query:?}");
-    assert_eq!(reader.fresh(&db).await.map(|_| ()), Err(LogError::Unavailable));
+    assert_eq!(reader.fresh(&db).await.map(|_| ()), Err(Refusal::Unreachable));
 
     // Once m0 is back, a quorum confirms position 1 again.
     world.keepers.restart(m[0]);
@@ -2216,7 +2217,7 @@ async fn the_root_fetch_is_fixed_at_construction() {
                 HeadVersion(0),
             )
             .await,
-        Err(LogError::RootUnavailable)
+        Err(WriteError::Definite(Refusal::RootUnavailable))
     );
     assert_eq!(rootless.head(&child).await.unwrap(), None);
     let rooted = world.log_with(3, pool(), world.roots.clone());
@@ -2340,7 +2341,7 @@ async fn a_terminal_log_stays_readable_until_dropped() {
     assert_eq!(basis_cp.root, NO_ROOT);
     assert_eq!(
         writer.drop_segment(&segment, basis_cp).await,
-        Err(LogError::RootUnavailable)
+        Err(WriteError::Definite(Refusal::RootUnavailable))
     );
     assert!(world.segment_keys.has_live(segment.id));
     assert_eq!(reader.read(&segment, Lsn(1), 10).await.unwrap().records.len(), 2);
@@ -2359,7 +2360,7 @@ async fn a_terminal_log_stays_readable_until_dropped() {
     );
     writer.drop_segment(&segment, &coverage).await.unwrap();
     assert!(world.segment_keys.is_deleted(segment.id));
-    assert_eq!(reader.read(&segment, Lsn(1), 10).await, Err(LogError::Punctured));
+    assert_eq!(reader.read(&segment, Lsn(1), 10).await, Err(Refusal::Punctured));
 }
 
 // ---- IDEAL §0.1 & §0.2 tests: per-segment keys, D_seg, drop checkpoint ----
@@ -2437,7 +2438,7 @@ async fn writer_rolls_segment_and_key_every_d_seg() {
     assert!(writer.needs_reseal(s1.id));
     assert_eq!(
         writer.append(&s1, Lsn(2), vec![rec(b"too-late")]).await,
-        Err(LogError::Expired)
+        Err(WriteError::Definite(Refusal::Expired))
     );
 
     let rolled = writer.reseal(&db, None).await.unwrap();
@@ -2492,7 +2493,7 @@ async fn drop_requires_covering_checkpoint_and_deletes_segment_key() {
     // Active unfenced head segment cannot be dropped, even with cp2.
     assert!(matches!(
         writer.drop_segment(&s1, &cp2).await,
-        Err(LogError::Needed { .. })
+        Err(WriteError::Definite(Refusal::Needed { .. }))
     ));
 
     // Roll onto s2 so s1 is fenced with E(s1) = 2.
@@ -2501,21 +2502,21 @@ async fn drop_requires_covering_checkpoint_and_deletes_segment_key() {
     // Checkpoint with through < E(s1) refuses Needed and keeps K_S alive.
     assert!(matches!(
         writer.drop_segment(&s1, &cp1).await,
-        Err(LogError::Needed { .. })
+        Err(WriteError::Definite(Refusal::Needed { .. }))
     ));
     // Forged checkpoint (tampered chain) refuses InvalidBasis and keeps K_S alive.
     let mut forged = cp2.clone();
     forged.chain[0] ^= 1;
     assert_eq!(
         writer.drop_segment(&s1, &forged).await,
-        Err(LogError::InvalidBasis)
+        Err(WriteError::Definite(Refusal::InvalidBasis))
     );
     // Wrong db refuses InvalidBasis.
     let mut wrong_db = cp2.clone();
     wrong_db.db = world.db(999);
     assert_eq!(
         writer.drop_segment(&s1, &wrong_db).await,
-        Err(LogError::InvalidBasis)
+        Err(WriteError::Definite(Refusal::InvalidBasis))
     );
     // Still readable because K_S was untouched by refused drops.
     let reader = world.log(2);
@@ -2530,7 +2531,7 @@ async fn drop_requires_covering_checkpoint_and_deletes_segment_key() {
     // Restart the offline keeper that still holds stray ciphertext bytes.
     world.keepers.restart(m[2]);
     // Reading s1 refuses Punctured because K_S is gone, even with stray bytes on m[2]!
-    assert_eq!(reader.read(&s1, Lsn(1), 10).await, Err(LogError::Punctured));
+    assert_eq!(reader.read(&s1, Lsn(1), 10).await, Err(Refusal::Punctured));
 }
 
 /// §0.3 item 1 (single reader rule): if ANY responder in the answering quorum
@@ -2571,7 +2572,7 @@ async fn single_reader_rule_one_fenced_plus_one_unfenced_is_fenced_at_once() {
     );
     assert_eq!(q.answerable(Lsn(1)), Answer::Reread);
     // `fresh` refuses to answer while head is still s1.
-    assert_eq!(reader.fresh(&db).await, Err(LogError::Unavailable));
+    assert_eq!(reader.fresh(&db).await, Err(Refusal::Unreachable));
 
     // Once the writer self-seals onto s2, fresh reads answer immediately from s2.
     world.keepers.delay(m[2], Duration::ZERO);
@@ -2610,7 +2611,7 @@ async fn writer_rolls_segment_and_key_at_max_segment_records() {
         writer
             .append(&s1, Lsn(3), vec![rec(b"r3"), rec(b"r4")])
             .await,
-        Err(LogError::Expired)
+        Err(WriteError::Definite(Refusal::Expired))
     );
     assert!(writer.needs_reseal(s1.id));
 
@@ -2626,7 +2627,7 @@ async fn writer_rolls_segment_and_key_at_max_segment_records() {
     assert!(writer.needs_reseal(s2.id));
     assert_eq!(
         writer.append(&s2, Lsn(6), vec![rec(b"r6")]).await,
-        Err(LogError::Expired)
+        Err(WriteError::Definite(Refusal::Expired))
     );
     let page = writer.read(&s2, Lsn(3), 10).await.unwrap();
     assert_eq!(page.records.len(), 3);
@@ -2655,7 +2656,7 @@ async fn max_segment_records_counts_unacknowledged_encryptions() {
         writer
             .append(&s1, Lsn(1), vec![rec(b"u1"), rec(b"u2")])
             .await,
-        Err(LogError::Unavailable)
+        Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append }))
     );
     // Zero positions were committed, yet 2 encryptions occurred under K_S -> must roll!
     assert!(writer.needs_reseal(s1.id));
@@ -2663,7 +2664,7 @@ async fn max_segment_records_counts_unacknowledged_encryptions() {
     world.keepers.restart(m[2]);
     assert_eq!(
         writer.append(&s1, Lsn(1), vec![rec(b"u3")]).await,
-        Err(LogError::Expired)
+        Err(WriteError::Definite(Refusal::Expired))
     );
 }
 
@@ -2740,7 +2741,7 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
     let cold = w1.create(&db, Bytes::from_static(b"empty")).await.unwrap();
 
     // 1. Ambiguous CAS that ACTUALLY succeeded in the register: seal returns
-    //    Unavailable, but K_S MUST stay live and the installed segment MUST NOT be fenced!
+    //    Unknown(Register), but K_S MUST stay live and the installed segment MUST NOT be fenced!
     regs.fail_after_write.store(true, Ordering::Relaxed);
     assert_eq!(
         w1.seal(
@@ -2751,7 +2752,7 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
             }
         )
         .await,
-        Err(LogError::Unavailable)
+        Err(WriteError::Unknown(Unknown { cause: UnknownCause::Register }))
     );
     regs.fail_after_write.store(false, Ordering::Relaxed);
     let installed = w1.head(&db).await.unwrap().unwrap();
@@ -2808,8 +2809,8 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
         ),
     );
     let (loser_log, winner_log, winner_head) = match (r1, r2) {
-        (Ok(h), Err(LogError::HeadMoved { .. })) => (w2, w1, h),
-        (Err(LogError::HeadMoved { .. }), Ok(h)) => (w1, w2, h),
+        (Ok(h), Err(WriteError::Definite(Refusal::HeadMoved { .. }))) => (w2, w1, h),
+        (Err(WriteError::Definite(Refusal::HeadMoved { .. })), Ok(h)) => (w1, w2, h),
         other => panic!("expected one win and one Moved, got {other:?}"),
     };
     let s_won = hot(&winner_head);
@@ -2932,8 +2933,9 @@ async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
     );
     let _rolled = writer.reseal(&db, Some(cp.clone())).await.unwrap();
 
-    // Delete fails -> drop_segment fails closed (`Unavailable`) and keepers keep bytes.
-    assert_eq!(writer.drop_segment(&s1, &cp).await, Err(LogError::Unavailable));
+    // Delete fails -> drop_segment fails closed (`Unknown(Keepers)`: the delete was
+    // sent; retry) and keepers keep bytes.
+    assert_eq!(writer.drop_segment(&s1, &cp).await, Err(WriteError::Unknown(Unknown { cause: UnknownCause::Keepers })));
     assert!(world.segment_keys.has_live(s1.id));
     assert_eq!(writer.read(&s1, Lsn(1), 10).await.unwrap().records.len(), 1);
 
@@ -2941,7 +2943,7 @@ async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
     keys.fail_delete.store(false, Ordering::Relaxed);
     writer.drop_segment(&s1, &cp).await.unwrap();
     assert!(world.segment_keys.is_deleted(s1.id));
-    assert_eq!(writer.read(&s1, Lsn(1), 10).await, Err(LogError::Punctured));
+    assert_eq!(writer.read(&s1, Lsn(1), 10).await, Err(Refusal::Punctured));
 }
 
 /// `witness`: keeper-signed time with no database, no segment and no
@@ -2966,7 +2968,7 @@ async fn a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothin
     );
     assert_eq!(
         witnessed.check(&cell(), &[8; 32], verifier.as_ref()),
-        Err(LogError::Corrupted)
+        Err(Refusal::Corrupted)
     );
 
     // `lo`/`hi` are the min/max of the keepers' own clocks.
@@ -3009,7 +3011,7 @@ async fn a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothin
     world.keepers.stop(KeeperId(5));
     assert_eq!(
         log.witness(&scope, nonce).await,
-        Err(LogError::Unavailable)
+        Err(Refusal::Unreachable)
     );
     for k in [1, 2, 4, 5] {
         world.keepers.restart(KeeperId(k));
@@ -3036,10 +3038,10 @@ async fn a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothin
     };
     assert_eq!(
         foreign.witness(&foreign_scope, nonce).await,
-        Err(LogError::NotInScope)
+        Err(Refusal::NotInScope)
     );
-    assert_eq!(foreign.witness(&scope, nonce).await, Err(LogError::NotInScope));
-    assert_eq!(log.witness(&foreign_scope, nonce).await, Err(LogError::NotInScope));
+    assert_eq!(foreign.witness(&scope, nonce).await, Err(Refusal::NotInScope));
+    assert_eq!(log.witness(&foreign_scope, nonce).await, Err(Refusal::NotInScope));
 }
 
 /// A keeper stuck in the future: after a restart its first witness is
@@ -3102,7 +3104,7 @@ async fn a_witness_drops_one_keeper_stuck_in_the_future() {
     stretched.time.hi = at(3);
     assert_eq!(
         stretched.check(&cell(), &nonce, verifier.as_ref()),
-        Err(LogError::Corrupted)
+        Err(Refusal::Corrupted)
     );
 }
 
@@ -3131,7 +3133,7 @@ async fn a_witness_refuses_when_no_quorum_survives_the_drop() {
     world.keepers.stop(KeeperId(2));
     assert_eq!(
         log.witness(&scope, nonce).await,
-        Err(LogError::Unavailable)
+        Err(Refusal::Unreachable)
     );
     world.keepers.restart(KeeperId(2));
     let all = log.witness(&scope, nonce).await.unwrap();
@@ -3147,7 +3149,7 @@ async fn a_witness_refuses_when_no_quorum_survives_the_drop() {
             &nonce,
             verifier.as_ref()
         ),
-        Err(LogError::Unavailable)
+        Err(Refusal::Unreachable)
     );
 
     // Two of three stuck: the median is stuck, nothing is dropped.
@@ -3220,7 +3222,7 @@ async fn failed_k_s_create_never_installs_segment_as_head() {
         .seal(&db, cold.version, Next::Hot { checkpoint: None })
         .await
         .unwrap_err();
-    assert_eq!(err, LogError::Unavailable);
+    assert_eq!(err, WriteError::Unknown(Unknown { cause: UnknownCause::Keepers }));
     // Head register was never advanced to Hot without K_S.
     let after = writer.head(&db).await.unwrap().unwrap();
     assert_eq!(after.version, cold.version);
@@ -3334,7 +3336,7 @@ async fn trim_does_not_strand_lagging_keeper_on_single_keeper_wal_loss() {
 
 /// Chaos regression (seed 0): reading a dropped segment whose successor was
 /// also dropped (so `recorded_end` cannot walk past the tombstoned successor)
-/// must return `LogError::Punctured`, not `LogError::Fenced`.
+/// must return `Refusal::Punctured`, not `Refusal::Fenced`.
 #[tokio::test(start_paused = true)]
 async fn reading_dropped_segment_after_successor_drop_returns_punctured() {
     let world = World::new(Q);
@@ -3366,7 +3368,7 @@ async fn reading_dropped_segment_after_successor_drop_returns_punctured() {
     // through tombstoned s2 to reach s1, yet `read(&s1, ..)` must report Punctured.
     writer.drop_segment(&s1, &cp2).await.unwrap();
     writer.drop_segment(&s2, &cp2).await.unwrap();
-    assert_eq!(reader.read(&s1, Lsn(1), 16).await, Err(LogError::Punctured));
+    assert_eq!(reader.read(&s1, Lsn(1), 16).await, Err(Refusal::Punctured));
 }
 
 /// Chaos regression (seed 561): when a minority keeper missed the quorum fence
@@ -3411,7 +3413,7 @@ async fn drop_segment_succeeds_and_fences_lagging_minority_keeper() {
     writer.drop_segment(&s1, &cp1).await.unwrap();
     assert!(world.segment_keys.is_deleted(s1.id));
     assert!(world.keepers.state(lagging, s1.id).unwrap().fenced);
-    assert_eq!(reader.read(&s1, Lsn(1), 16).await, Err(LogError::Punctured));
+    assert_eq!(reader.read(&s1, Lsn(1), 16).await, Err(Refusal::Punctured));
 }
 
 /// Registers a root for `cp` so `Checkpoint::verify` can fetch it.
@@ -3447,7 +3449,7 @@ async fn checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor() {
     // S2's own path still refuses positions it does not hold.
     assert_eq!(
         writer.checkpoint(&s2, Lsn(4), [0; 32], Lsn(0)),
-        Err(LogError::NotFound)
+        Err(Refusal::NotFound)
     );
     let root = Bytes::from_static(b"root@3");
     let cp = writer
@@ -3464,7 +3466,7 @@ async fn checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor() {
     writer.drop_segment(&s1, &cp).await.unwrap();
     assert_eq!(
         world.log(2).read(&s1, Lsn(1), 10).await,
-        Err(LogError::Punctured)
+        Err(Refusal::Punctured)
     );
 }
 
@@ -3506,32 +3508,32 @@ async fn checkpoint_covers_a_batch_end_below_the_end_of_a_self_sealed_predecesso
     // It covers S1 only through 2 < E(S1) = 4.
     assert_eq!(
         writer.drop_segment(&s1, &cp).await,
-        Err(LogError::Needed { through: Lsn(4) })
+        Err(WriteError::Definite(Refusal::Needed { through: Lsn(4) }))
     );
     // Not a batch end of S1.
     assert_eq!(
         writer.checkpoint(&s2, Lsn(3), [0; 32], Lsn(0)),
-        Err(LogError::NotFound)
+        Err(Refusal::NotFound)
     );
     // Outside the chain (below S1's base).
     assert_eq!(
         writer.checkpoint(&s2, Lsn(0), [0; 32], Lsn(0)),
-        Err(LogError::NotFound)
+        Err(Refusal::NotFound)
     );
     // Past the committed head.
     assert_eq!(
         writer.checkpoint(&s2, Lsn(9), [0; 32], Lsn(0)),
-        Err(LogError::NotFound)
+        Err(Refusal::NotFound)
     );
     // `last_masking` outside `[masking_base, through]`.
     assert_eq!(
         writer.checkpoint(&s2, Lsn(2), [0; 32], Lsn(3)),
-        Err(LogError::InvalidBasis)
+        Err(Refusal::InvalidBasis)
     );
     // Only the current writer of S2 may checkpoint through it.
     assert_eq!(
         world.log(2).checkpoint(&s2, Lsn(2), [0; 32], Lsn(0)),
-        Err(LogError::NotWriter)
+        Err(Refusal::NotWriter)
     );
 }
 
@@ -3575,10 +3577,10 @@ async fn after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end() {
     }
     // At cut time (cut at 1, below the eventual E = 2) the caller captures
     // the writer's committed seal with its pending cut.
-    assert_eq!(writer.committed_seal(&s1, Lsn(3)), Err(LogError::NotFound));
+    assert_eq!(writer.committed_seal(&s1, Lsn(3)), Err(Refusal::NotFound));
     assert_eq!(
         world.log(3).committed_seal(&s1, Lsn(1)),
-        Err(LogError::NotWriter)
+        Err(Refusal::NotWriter)
     );
     let captured = writer.committed_seal(&s1, Lsn(1)).unwrap();
     assert_eq!(captured.last, Lsn(1));
@@ -3601,7 +3603,7 @@ async fn after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end() {
     assert_eq!(end, Lsn(2));
     assert_eq!(
         other.checkpoint(&s2, Lsn(1), [0; 32], Lsn(0)),
-        Err(LogError::Needed { through: end })
+        Err(Refusal::Needed { through: end })
     );
     // The successor builds the cut's checkpoint itself from the captured
     // seal and S1's header (from the predecessor walk).
@@ -3622,7 +3624,7 @@ async fn after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end() {
     // It covers S1 only through 1 < E(S1) = 2.
     assert_eq!(
         other.drop_segment(&s1, &below).await,
-        Err(LogError::Needed { through: end })
+        Err(WriteError::Definite(Refusal::Needed { through: end })))
     );
     // A seal for another position does not verify as this cut's evidence.
     let mut forged = below.clone();
@@ -3711,14 +3713,38 @@ async fn a_trim_below_a_pending_cut_keeps_its_seal_readable() {
     put_root(&world, &cp2, b"root@2");
     cp2.verify(world.keepers.identities().as_ref(), world.roots.as_ref())
         .unwrap();
+    // A batch end of S2 that no quorum acknowledged is not committed yet:
+    // `Uncommitted { commit }` (was `Unavailable`), with S2's commit at its
+    // predecessor's end 3.
+    let m = members(&s2);
+    world.keepers.stop(m[1]);
+    world.keepers.stop(m[2]);
+    assert_eq!(
+        writer.append(&s2, Lsn(4), vec![rec(b"d")]).await,
+        Err(WriteError::Unknown(Unknown {
+            cause: UnknownCause::Append
+        }))
+    );
+    assert_eq!(
+        writer.committed_seal(&s2, Lsn(4)),
+        Err(Refusal::Uncommitted { commit: Lsn(3) })
+    );
+    assert_eq!(
+        writer.checkpoint(&s2, Lsn(4), root_digest(b"root@4"), Lsn(0)),
+        Err(Refusal::Uncommitted { commit: Lsn(3) })
+    );
 }
 
 /// A port that answers `Append` to the keepers in `expire` with
-/// `Refused(Expired)` without delivering it: those keepers never hold the
-/// batch. Everything else goes through.
+/// `Refused(Expired)`, and to the keepers in `fence` with `Refused(Fenced)`,
+/// without delivering it: those keepers never hold the batch. With `full`
+/// set, it answers every `Genesis` with `Refused(Full)` without delivering
+/// it. Everything else goes through.
 struct ExpiringPort {
     inner: Arc<dyn KeeperPort>,
     expire: Mutex<std::collections::HashSet<KeeperId>>,
+    fence: Mutex<std::collections::HashSet<KeeperId>>,
+    full: std::sync::atomic::AtomicBool,
 }
 
 impl KeeperPort for ExpiringPort {
@@ -3740,6 +3766,16 @@ impl KeeperPort for ExpiringPort {
                 Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Expired))
             });
         }
+        if matches!(request, SegRequest::Append { .. }) && self.fence.lock().contains(&keeper) {
+            return Box::pin(async {
+                Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Fenced))
+            });
+        }
+        if matches!(request, SegRequest::Genesis { .. })
+            && self.full.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Box::pin(async { Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Full)) });
+        }
         self.inner.call(keeper, request)
     }
 }
@@ -3751,6 +3787,8 @@ impl World {
                 .keepers
                 .port(key(n), NodeId(u128::from(n)), cell(), pool()),
             expire: Mutex::new(Default::default()),
+            fence: Mutex::new(Default::default()),
+            full: std::sync::atomic::AtomicBool::new(false),
         });
         let log = Log::new(
             port.clone(),
@@ -3782,7 +3820,7 @@ async fn a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch() {
         writer
             .append(&s1, Lsn(2), vec![rec(b"b"), rec(b"c")])
             .await,
-        Err(LogError::Expired)
+        Err(WriteError::Definite(Refusal::Expired))
     );
     for keeper in members(&s1) {
         assert_eq!(world.keepers.state(keeper, s1.id).unwrap().accepted, Lsn(1));
@@ -3811,7 +3849,7 @@ async fn every_member_expiring_is_expired() {
     port.expire.lock().extend(members(&s1));
     assert_eq!(
         writer.append(&s1, Lsn(2), vec![rec(b"b")]).await,
-        Err(LogError::Expired)
+        Err(WriteError::Definite(Refusal::Expired))
     );
     for keeper in members(&s1) {
         assert_eq!(world.keepers.state(keeper, s1.id).unwrap().accepted, Lsn(1));
@@ -3830,10 +3868,10 @@ async fn every_member_expiring_is_expired() {
 }
 
 /// One member accepts and the others refuse `Expired`: the batch may still
-/// land through a later fence, so `append` is `Unavailable`, not `Expired`.
-/// After the reseal, the recovered end says whether it landed.
+/// land through a later fence, so `append` is `Unknown(Append)`, not
+/// `Expired`. After the reseal, the recovered end says whether it landed.
 #[tokio::test(start_paused = true)]
-async fn a_minority_accept_among_expiries_is_unavailable() {
+async fn a_minority_accept_among_expiries_is_unknown() {
     let world = World::new(Q);
     let db = world.db(82);
     let (writer, port) = world.expiring_log(1);
@@ -3843,7 +3881,7 @@ async fn a_minority_accept_among_expiries_is_unavailable() {
     port.expire.lock().extend([m[1], m[2]]);
     assert_eq!(
         writer.append(&s1, Lsn(2), vec![rec(b"b")]).await,
-        Err(LogError::Unavailable)
+        Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append }))
     );
     assert_eq!(world.keepers.state(m[0], s1.id).unwrap().accepted, Lsn(2));
     assert!(writer.needs_reseal(s1.id));
@@ -3857,7 +3895,7 @@ async fn a_minority_accept_among_expiries_is_unavailable() {
         assert_eq!(held, vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")]);
         assert_eq!(
             writer.append(&s2, Lsn(2), vec![rec(b"b")]).await,
-            Err(LogError::Gap { accepted: Lsn(2) })
+            Err(WriteError::Definite(Refusal::Gap { accepted: Lsn(2) }))
         );
     } else {
         assert_eq!(held, vec![Bytes::from_static(b"a")]);
@@ -3919,4 +3957,323 @@ async fn a_genesis_retry_leaves_an_orphan_k_s_that_decrypts_nothing() {
             );
         }
     }
+}
+
+// ---- API-v1 §5.1: every Definite refusal changes nothing (c5) ----
+
+/// A register store over `inner` with switchable faults: `fail_get` fails
+/// every read (`RegisterError::Failed`); `ambiguous_put` answers every put
+/// `Ambiguous` without writing it, and from then on fails every read, so
+/// the nonce re-read cannot settle it.
+struct FaultyRegisters {
+    inner: Arc<MemoryRegisters>,
+    fail_get: std::sync::atomic::AtomicBool,
+    ambiguous_put: std::sync::atomic::AtomicBool,
+    put_tried: std::sync::atomic::AtomicBool,
+}
+
+impl FaultyRegisters {
+    fn over(inner: Arc<MemoryRegisters>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fail_get: Default::default(),
+            ambiguous_put: Default::default(),
+            put_tried: Default::default(),
+        })
+    }
+}
+
+impl logkeeper::RegisterStore for FaultyRegisters {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> logkeeper_contract::BoxFuture<
+        'a,
+        Result<Option<(Bytes, logkeeper::Tag)>, logkeeper::RegisterError>,
+    > {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.fail_get.load(Relaxed)
+            || (self.ambiguous_put.load(Relaxed) && self.put_tried.load(Relaxed))
+        {
+            return Box::pin(async { Err(logkeeper::RegisterError::Failed("unreachable".into())) });
+        }
+        self.inner.get(key)
+    }
+
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Bytes,
+        condition: logkeeper::Condition,
+    ) -> logkeeper_contract::BoxFuture<'a, Result<logkeeper::Tag, logkeeper::RegisterError>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.ambiguous_put.load(Relaxed) {
+            self.put_tried.store(true, Relaxed);
+            return Box::pin(async { Err(logkeeper::RegisterError::Ambiguous) });
+        }
+        self.inner.put(key, bytes, condition)
+    }
+}
+
+impl World {
+    /// Node `n`'s log with its heads in `registers`.
+    fn log_over(&self, n: u8, registers: Arc<dyn logkeeper::RegisterStore>) -> Log {
+        Log::new(
+            self.keepers
+                .port(key(n), NodeId(u128::from(n)), cell(), pool()),
+            registers,
+            self.segment_keys.clone(),
+            KeeperSet::new(self.keepers.members()),
+            cell(),
+            pool(),
+            self.config.clone(),
+            self.keepers.identities(),
+            self.roots.clone(),
+        )
+        .unwrap()
+    }
+
+    /// Asserts that no member of `segment` accepted a position above `end`:
+    /// nothing a refused append carried reached any keeper.
+    fn assert_none_above(&self, segment: &SegmentRef, end: Lsn) {
+        for keeper in members(segment) {
+            let accepted = self.keepers.state(keeper, segment.id).unwrap().accepted;
+            assert!(accepted <= end, "{keeper:?} accepted {accepted:?} > {end:?}");
+        }
+    }
+}
+
+/// `Fenced`, class D: once the writer's own segment is fenced, its next
+/// append refuses `Definite(Fenced)` before sending: no keeper's `accepted`
+/// moves.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_writer_refuses_definitely_before_sending() {
+    let world = World::new(Q);
+    let db = world.db(90);
+    let writer = world.log(1);
+    let segment = hot(&wake(&writer, &db, 1).await);
+    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    writer.fence(&segment).await.unwrap();
+    assert_eq!(
+        writer.append(&segment, Lsn(2), vec![rec(b"b")]).await,
+        Err(WriteError::Definite(Refusal::Fenced))
+    );
+    world.assert_none_above(&segment, Lsn(1));
+}
+
+/// OQ-7, a BEHAVIOUR CHANGE: a member answers `Fenced` while another accepted
+/// the batch without a quorum. That batch may still land through the
+/// fencer's repair, so the append is `Unknown(Append)`, not `Fenced`. The
+/// reseal's recovered end decides (§5.3): the batch landed iff `E >= last`.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_reply_with_a_minority_accept_is_unknown() {
+    let world = World::new(Q);
+    let db = world.db(91);
+    let (writer, port) = world.expiring_log(1);
+    let s1 = hot(&wake(&writer, &db, 1).await);
+    writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let m = members(&s1);
+    port.fence.lock().insert(m[1]);
+    port.expire.lock().insert(m[2]);
+    assert_eq!(
+        writer.append(&s1, Lsn(2), vec![rec(b"b")]).await,
+        Err(WriteError::Unknown(Unknown {
+            cause: UnknownCause::Append
+        }))
+    );
+    assert_eq!(world.keepers.state(m[0], s1.id).unwrap().accepted, Lsn(2));
+    assert!(writer.needs_reseal(s1.id));
+    port.fence.lock().clear();
+    port.expire.lock().clear();
+    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
+    let end = s2.genesis.predecessor_end();
+    let landed = end >= Lsn(2);
+    assert!(landed || end == Lsn(1), "{end:?}");
+    let held = writer.read(&s1, Lsn(1), 10).await.unwrap().records.len();
+    assert_eq!(held, if landed { 2 } else { 1 });
+}
+
+/// `Gap`, class C: an append out of turn refuses before sending; no
+/// keeper's `accepted` moves, and the writer keeps appending in turn.
+#[tokio::test(start_paused = true)]
+async fn append_out_of_turn_is_a_gap_and_sends_nothing() {
+    let world = World::new(Q);
+    let db = world.db(92);
+    let writer = world.log(1);
+    let segment = hot(&wake(&writer, &db, 1).await);
+    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    for at in [Lsn(1), Lsn(3), Lsn(9)] {
+        assert_eq!(
+            writer.append(&segment, at, vec![rec(b"x")]).await,
+            Err(WriteError::Definite(Refusal::Gap { accepted: Lsn(1) }))
+        );
+    }
+    world.assert_none_above(&segment, Lsn(1));
+    assert!(!writer.needs_reseal(segment.id));
+    assert_eq!(
+        writer
+            .append(&segment, Lsn(2), vec![rec(b"b")])
+            .await
+            .map(|a| a.end),
+        Ok(Lsn(2))
+    );
+}
+
+/// `Full`, class D: every genesis candidate refuses `Full`, so the CAS is
+/// never attempted: the head is unchanged and no keeper holds a segment.
+/// (Stand-in: `MemoryKeepers` keepers have no capacity knob, so the port
+/// answers each `Genesis` with the keeper's own `Refused(Full)`.)
+#[tokio::test(start_paused = true)]
+async fn genesis_refused_full_leaves_the_head_unchanged() {
+    let world = World::new(Q);
+    let db = world.db(93);
+    let (writer, port) = world.expiring_log(1);
+    let cold = writer.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    port.full.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        writer
+            .seal(&db, cold.version, Next::Hot { checkpoint: None })
+            .await,
+        Err(WriteError::Definite(Refusal::Full))
+    );
+    assert_eq!(writer.head(&db).await.unwrap(), Some(cold));
+    assert!(world.keepers.all().is_empty(), "no keeper holds a segment");
+}
+
+/// `TooLarge`, class C: a batch over `MAX_APPEND_RECORDS` refuses before
+/// sending; no keeper's `accepted` moves.
+#[tokio::test(start_paused = true)]
+async fn an_oversized_batch_is_too_large_and_sends_nothing() {
+    let world = World::new(Q);
+    let db = world.db(94);
+    let writer = world.log(1);
+    let segment = hot(&wake(&writer, &db, 1).await);
+    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let max = logkeeper_contract::MAX_APPEND_RECORDS;
+    assert_eq!(
+        writer
+            .append(&segment, Lsn(2), vec![rec(b"x"); max + 1])
+            .await,
+        Err(WriteError::Definite(Refusal::TooLarge { max }))
+    );
+    world.assert_none_above(&segment, Lsn(1));
+    assert!(!writer.needs_reseal(segment.id));
+}
+
+/// `Unreachable`, class D, the append half: a writer broken by an earlier
+/// unknown append refuses its next append `Definite(Unreachable)` before
+/// sending anything, even once every member is back: no `accepted` moves.
+#[tokio::test(start_paused = true)]
+async fn a_degraded_writer_refuses_definitely_before_sending() {
+    let world = World::new(Q);
+    let db = world.db(95);
+    let writer = world.log(1);
+    let segment = hot(&wake(&writer, &db, 1).await);
+    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let m = members(&segment);
+    world.keepers.stop(m[1]);
+    world.keepers.stop(m[2]);
+    assert_eq!(
+        writer.append(&segment, Lsn(2), vec![rec(b"b")]).await,
+        Err(WriteError::Unknown(Unknown {
+            cause: UnknownCause::Append
+        }))
+    );
+    world.keepers.restart(m[1]);
+    world.keepers.restart(m[2]);
+    assert!(writer.needs_reseal(segment.id));
+    assert_eq!(
+        writer.append(&segment, Lsn(3), vec![rec(b"c")]).await,
+        Err(WriteError::Definite(Refusal::Unreachable))
+    );
+    world.assert_none_above(&segment, Lsn(2));
+}
+
+/// The design partner's condition 5 on the seal path: the fence was sent
+/// and reached no quorum, so the seal is `Unknown(Keepers)`, not a definite
+/// `Unreachable`; the head is unchanged (the spec's
+/// `..._is_unreachable_and_writes_nothing`, renamed).
+#[tokio::test(start_paused = true)]
+async fn a_seal_whose_fence_reaches_no_quorum_is_unknown_and_writes_nothing() {
+    let world = World::new(Q);
+    let db = world.db(96);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let m = members(&segment);
+    world.keepers.stop(m[1]);
+    world.keepers.stop(m[2]);
+    tokio::time::sleep(Q * 2).await;
+    let sealer = world.log(2);
+    assert_eq!(
+        sealer
+            .seal(&db, head.version, Next::Hot { checkpoint: None })
+            .await,
+        Err(WriteError::Unknown(Unknown {
+            cause: UnknownCause::Keepers
+        }))
+    );
+    assert_eq!(sealer.head(&db).await.unwrap(), Some(head));
+}
+
+/// `Unreachable`, class D, the seal half: the register cannot be read, so the
+/// seal refuses `Definite(Unreachable)` before sending anything to any
+/// member: no keeper of the hot segment is fenced and the head is unchanged.
+#[tokio::test(start_paused = true)]
+async fn a_seal_whose_register_is_unreachable_sends_nothing() {
+    let world = World::new(Q);
+    let db = world.db(97);
+    let writer = world.log(1);
+    let head = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    writer.append(&segment, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    tokio::time::sleep(Q * 2).await;
+    let registers = FaultyRegisters::over(world.registers.clone());
+    registers
+        .fail_get
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let sealer = world.log_over(2, registers);
+    assert_eq!(
+        sealer
+            .seal(&db, head.version, Next::Hot { checkpoint: None })
+            .await,
+        Err(WriteError::Definite(Refusal::Unreachable))
+    );
+    for keeper in members(&segment) {
+        assert!(!world.keepers.state(keeper, segment.id).unwrap().fenced);
+    }
+    assert_eq!(writer.head(&db).await.unwrap(), Some(head));
+}
+
+/// API-v1 §5.3: a head CAS answered `Ambiguous` that the nonce re-read
+/// cannot settle is `Unknown(Register)`. Reading the head afterwards
+/// decides: still at `expected`, so nothing landed and the same seal is
+/// safe to retry (the CAS admits one winner).
+#[tokio::test(start_paused = true)]
+async fn an_ambiguous_cas_that_never_settles_is_unknown() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let world = World::new(Q);
+    let db = world.db(98);
+    let registers = FaultyRegisters::over(world.registers.clone());
+    let writer = world.log_over(1, registers.clone());
+    let cold = writer.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    registers.ambiguous_put.store(true, Relaxed);
+    assert_eq!(
+        writer
+            .seal(&db, cold.version, Next::Hot { checkpoint: None })
+            .await,
+        Err(WriteError::Unknown(Unknown {
+            cause: UnknownCause::Register
+        }))
+    );
+    registers.ambiguous_put.store(false, Relaxed);
+    registers.put_tried.store(false, Relaxed);
+    let now = world.log(2).head(&db).await.unwrap().unwrap();
+    assert_eq!(now, cold, "the ambiguous put never landed");
+    let woke = writer
+        .seal(&db, now.version, Next::Hot { checkpoint: None })
+        .await
+        .unwrap();
+    assert_eq!(woke.version, HeadVersion(cold.version.0 + 1));
 }

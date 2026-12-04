@@ -18,9 +18,10 @@ use logkeeper_contract::{
 use logkeeper_contract::{
     Appended, BatchSeal, BoxFuture, CellId, Checkpoint, DbRef, Digest32, EMPTY_CHAIN, EndCause,
     Ending, FenceCertificate, Fresh, Head, HeadVersion, KeeperId, KeyDigest, LOG_FORMAT, LogApi,
-    LogError, LogResult, Lsn, MAX_TERMINAL_MEMO, Member, NO_ROOT, Next, NodeId, Page, PoolId, Predecessor, Query, Record,
-    RootBasis, RootFetch, Scope, SegmentGenesis, SegmentId, SegmentRef, SignedFenced,
-    SignedWitness, TimeWitness, Versioned, Witnessed, admit_drop, root_digest,
+    Lsn, MAX_TERMINAL_MEMO, Member, NO_ROOT, Next, NodeId, Page, PoolId, Predecessor, Query,
+    ReadResult, Record, Refusal, RootBasis, RootFetch, Scope, SegmentGenesis, SegmentId,
+    SegmentRef, SignedFenced, SignedWitness, TimeWitness, UnknownCause, Versioned, Witnessed,
+    WriteError, WriteResult, admit_drop, root_digest,
 };
 
 use logkeeper_law as law;
@@ -173,7 +174,7 @@ impl MemoryLog {
         through: Lsn,
         root: Digest32,
         last_masking: Lsn,
-    ) -> LogResult<Checkpoint> {
+    ) -> ReadResult<Checkpoint> {
         let mut cursor = segment.genesis.clone();
         for _ in 0..64 {
             let Predecessor::Segment {
@@ -191,7 +192,7 @@ impl MemoryLog {
             };
             if pred.genesis.base <= through && through <= *end {
                 if last_masking < pred.genesis.masking_base || last_masking > through {
-                    return Err(LogError::InvalidBasis);
+                    return Err(Refusal::InvalidBasis);
                 }
                 let pred_ref = SegmentRef::new(pred.genesis.clone());
                 if through == *end {
@@ -210,10 +211,10 @@ impl MemoryLog {
                     .unwrap_or_else(|p| p.into_inner())
                     .contains(id);
                 if !authored {
-                    return Err(LogError::Needed { through: *end });
+                    return Err(Refusal::Needed { through: *end });
                 }
                 if !pred.batch_ends.contains(&through) {
-                    return Err(LogError::NotFound);
+                    return Err(Refusal::NotFound);
                 }
                 let at = pred.chain_at(*id, through);
                 let seal = BatchSeal::sign_batch(&pred.signer, *id, through, at, *end);
@@ -228,14 +229,14 @@ impl MemoryLog {
             }
             cursor = pred.genesis.clone();
         }
-        Err(LogError::NotFound)
+        Err(Refusal::NotFound)
     }
 
-    fn scoped(&self, db: &DbRef) -> LogResult<()> {
+    fn scoped(&self, db: &DbRef) -> ReadResult<()> {
         if db.cell == self.cell && db.pool == self.pool {
             Ok(())
         } else {
-            Err(LogError::NotInScope)
+            Err(Refusal::NotInScope)
         }
     }
 
@@ -253,15 +254,15 @@ impl MemoryLog {
         &self,
         world: &mut MemoryLogWorld,
         id: SegmentId,
-    ) -> LogResult<(Lsn, Lsn, Digest32, FenceCertificate)> {
+    ) -> ReadResult<(Lsn, Lsn, Digest32, FenceCertificate)> {
         let quiet = world.quiet;
         let signers = &world.signers;
-        let segment = world.segments.get_mut(&id).ok_or(LogError::NotFound)?;
+        let segment = world.segments.get_mut(&id).ok_or(Refusal::NotFound)?;
         if segment.genesis.writer != self.key && !segment.fenced {
             let silent = segment.last_heard.elapsed();
             if silent < quiet {
                 let remaining = quiet - silent;
-                return Err(LogError::NotSilent {
+                return Err(Refusal::NotSilent {
                     remaining_ms: u64::try_from(remaining.as_millis())
                         .unwrap_or(u64::MAX)
                         .max(1),
@@ -278,11 +279,11 @@ impl MemoryLog {
                 .iter()
                 .take(logkeeper_contract::QUORUM)
                 .map(|m| {
-                    let signer = signers.get(&m.keeper).ok_or(LogError::Unavailable)?;
+                    let signer = signers.get(&m.keeper).ok_or(Refusal::Unreachable)?;
                     SignedFenced::sign(signer, id, end, chain, now_ms())
-                        .map_err(|_| LogError::Unavailable)
+                        .map_err(|_| Refusal::Unreachable)
                 })
-                .collect::<LogResult<_>>()?,
+                .collect::<ReadResult<_>>()?,
         };
         Ok((end, segment.last_masking(end), chain, certificate))
     }
@@ -306,7 +307,7 @@ fn now_ms() -> u64 {
 }
 
 impl LogApi for MemoryLog {
-    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>> {
+    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>> {
         Box::pin(async move {
             self.scoped(db)?;
             Ok(self.lock().heads.get(db).map(|(value, version)| Versioned {
@@ -320,7 +321,7 @@ impl LogApi for MemoryLog {
         &'a self,
         db: &'a DbRef,
         root: Bytes,
-    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
         self.adopt(db, root, Lsn(0), EMPTY_CHAIN, RootBasis::Empty, Lsn(0), HeadVersion(0))
     }
 
@@ -333,10 +334,10 @@ impl LogApi for MemoryLog {
         basis: RootBasis,
         last_masking: Lsn,
         after: HeadVersion,
-    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
         Box::pin(async move {
             self.scoped(db)?;
-            let version = after.0.checked_add(1).ok_or(LogError::Corrupted)?;
+            let version = after.0.checked_add(1).ok_or(Refusal::Corrupted)?;
             let value = Head::Cold {
                 root,
                 through,
@@ -349,7 +350,7 @@ impl LogApi for MemoryLog {
             value.check_basis(db, verifier.as_ref(), Some(roots.as_ref()))?;
             let mut world = self.lock();
             if world.heads.contains_key(db) {
-                return Err(LogError::Exists);
+                return Err(Refusal::Exists.into());
             }
             world.heads.insert(db.clone(), (value.clone(), version));
             Ok(Versioned {
@@ -364,7 +365,7 @@ impl LogApi for MemoryLog {
         db: &'a DbRef,
         expected: HeadVersion,
         next: Next,
-    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
         // API-v1 §4.1, in `Log::seal`'s order; `law::transition` decides.
         Box::pin(async move {
             self.scoped(db)?;
@@ -376,15 +377,15 @@ impl LogApi for MemoryLog {
             let mut created_key: Option<(PoolId, SegmentId, Key32)> = None;
             let result = {
                 let mut world = self.lock();
-                let (current, version) = world.heads.get(db).cloned().ok_or(LogError::NotFound)?;
+                let (current, version) = world.heads.get(db).cloned().ok_or(Refusal::NotFound)?;
                 let observed = Versioned {
                     value: current.clone(),
                     version: HeadVersion(version),
                 };
                 if version != expected.0 {
-                    return Err(LogError::HeadMoved {
+                    return Err(Refusal::HeadMoved {
                         current: Box::new(observed),
-                    });
+                    }.into());
                 }
                 // The law over the unfenced head, then the inputs.
                 let head_shape = current.shape();
@@ -396,11 +397,11 @@ impl LogApi for MemoryLog {
                     _ => EMPTY_CHAIN,
                 };
                 let mut transition = law::transition(head_shape, next_shape, law::Recovered::NotRun)
-                    .map_err(|refusal| LogError::from_law(refusal, &observed, fold))?;
+                    .map_err(|refusal| Refusal::from_law(refusal, &observed, fold))?;
                 if let Next::End(Ending::Terminal { memo, .. }) = &next
                     && memo.len() > MAX_TERMINAL_MEMO
                 {
-                    return Err(LogError::MemoTooLarge { len: memo.len() });
+                    return Err(Refusal::MemoTooLarge { len: memo.len() }.into());
                 }
                 let given = match &next {
                     Next::Hot {
@@ -418,7 +419,7 @@ impl LogApi for MemoryLog {
                 let mut fetched_root = None;
                 if let Some(cp) = given {
                     if !cp.db.same_database(db) {
-                        return Err(LogError::InvalidBasis);
+                        return Err(Refusal::InvalidBasis.into());
                     }
                     fetched_root = Some(cp.verify(verifier.as_ref(), roots.as_ref())?.bytes);
                 }
@@ -430,7 +431,7 @@ impl LogApi for MemoryLog {
                 let mut fenced = None;
                 if let law::Transition::Fence = transition {
                     let Head::Hot { genesis, .. } = &current else {
-                        return Err(LogError::Corrupted);
+                        return Err(Refusal::Corrupted.into());
                     };
                     let segment = SegmentRef::new(genesis.clone());
                     let (end, masking, chain, certificate) = self.fence_locked(&mut world, segment.id)?;
@@ -439,7 +440,7 @@ impl LogApi for MemoryLog {
                         chain,
                     });
                     transition = law::transition(head_shape, next_shape, recovered)
-                        .map_err(|refusal| LogError::from_law(refusal, &observed, chain))?;
+                        .map_err(|refusal| Refusal::from_law(refusal, &observed, chain))?;
                     fenced = Some((segment, end, masking, chain, certificate));
                 }
                 // Carry out the transition.
@@ -487,7 +488,7 @@ impl LogApi for MemoryLog {
                                     },
                                 )
                             }
-                            _ => return Err(LogError::Corrupted),
+                            _ => return Err(Refusal::Corrupted.into()),
                         };
                         let writer = self.key;
                         world.nonce += 1;
@@ -508,7 +509,7 @@ impl LogApi for MemoryLog {
                             nonce: world.nonce,
                         };
                         let segment = SegmentRef::new(genesis.clone());
-                        let data_key = Key32::random().map_err(|_| LogError::Unavailable)?;
+                        let data_key = Key32::random().map_err(|_| Refusal::Unreachable)?;
                         created_key = Some((db.pool.clone(), segment.id, data_key));
                         let now = Instant::now();
                         let base = genesis.base;
@@ -539,7 +540,7 @@ impl LogApi for MemoryLog {
                         },
                     ) => {
                         let Some((segment, end, masking, recovered, certificate)) = &fenced else {
-                            return Err(LogError::Corrupted);
+                            return Err(Refusal::Corrupted.into());
                         };
                         let through = Lsn(through);
                         let effective_masking = last_masking.max(*masking).min(through);
@@ -576,7 +577,7 @@ impl LogApi for MemoryLog {
                             ..
                         } = &current
                         else {
-                            return Err(LogError::Corrupted);
+                            return Err(Refusal::Corrupted.into());
                         };
                         let basis = RootBasis::fold(
                             *prev_through,
@@ -637,7 +638,7 @@ impl LogApi for MemoryLog {
                                 last_masking: masking,
                             }
                         }
-                        _ => return Err(LogError::Corrupted),
+                        _ => return Err(Refusal::Corrupted.into()),
                     },
                     (
                         law::Transition::End {
@@ -683,11 +684,11 @@ impl LogApi for MemoryLog {
                                 last_masking: *masking,
                             }
                         }
-                        _ => return Err(LogError::Corrupted),
+                        _ => return Err(Refusal::Corrupted.into()),
                     },
                     // The reference world's fence always reaches a quorum, so
                     // it never declares a loss (`NotLost` above).
-                    _ => return Err(LogError::Corrupted),
+                    _ => return Err(Refusal::Corrupted.into()),
                 };
                 // CAS.
                 if let Some((segment, end, ..)) = &fenced {
@@ -715,10 +716,12 @@ impl LogApi for MemoryLog {
                 })
             };
             if let Some((pool, seg_id, key)) = created_key {
+                // The reference world installed the head already: a failed
+                // key create leaves the outcome unknown.
                 segment_keys
                     .create(&pool, seg_id, &key)
                     .await
-                    .map_err(|_| LogError::Unavailable)?;
+                    .map_err(|_| WriteError::unknown(UnknownCause::Keepers))?;
             }
             result
         })
@@ -729,7 +732,7 @@ impl LogApi for MemoryLog {
         segment: &'a SegmentRef,
         at: Lsn,
         records: Vec<Record>,
-    ) -> BoxFuture<'a, LogResult<Appended>> {
+    ) -> BoxFuture<'a, WriteResult<Appended>> {
         Box::pin(async move {
             if segment.genesis.writer != self.key
                 || !self
@@ -738,15 +741,15 @@ impl LogApi for MemoryLog {
                     .unwrap_or_else(|p| p.into_inner())
                     .contains(&segment.id)
             {
-                return Err(LogError::NotWriter);
+                return Err(Refusal::NotWriter.into());
             }
             let segment_keys = self.lock().segment_keys.clone();
             let seg_key = segment_keys
                 .get(&segment.genesis.db.pool, segment.id)
                 .await
                 .map_err(|e| match e {
-                    SegmentKeyError::Punctured => LogError::Punctured,
-                    _ => LogError::Unavailable,
+                    SegmentKeyError::Punctured => Refusal::Punctured,
+                    _ => Refusal::Unreachable,
                 })?;
             let mut world = self.lock();
             let lifetime = world.segment_lifetime;
@@ -754,7 +757,7 @@ impl LogApi for MemoryLog {
             let state = world
                 .segments
                 .get_mut(&segment.id)
-                .ok_or(LogError::NotFound)?;
+                .ok_or(Refusal::NotFound)?;
             if state.dropped
                 || roll_due(
                     state.created_at.elapsed(),
@@ -764,16 +767,16 @@ impl LogApi for MemoryLog {
                 )
                 || state.encryptions.saturating_add(records.len() as u64) > max_records
             {
-                return Err(LogError::Expired);
+                return Err(Refusal::Expired.into());
             }
             if state.fenced {
-                return Err(LogError::Fenced);
+                return Err(Refusal::Fenced.into());
             }
             let next = Lsn(state.end().0 + 1);
             if at != next {
-                return Err(LogError::Gap {
+                return Err(Refusal::Gap {
                     accepted: state.end(),
-                });
+                }.into());
             }
             if records.is_empty() {
                 return Ok(Appended {
@@ -793,7 +796,7 @@ impl LogApi for MemoryLog {
                     record.masking,
                     &record.bytes,
                 )
-                .map_err(|_| LogError::Unavailable)?;
+                .map_err(|_| Refusal::Unreachable)?;
                 sealed.push(Record {
                     bytes: Bytes::from(ct),
                     masking: record.masking,
@@ -815,11 +818,11 @@ impl LogApi for MemoryLog {
         })
     }
 
-    fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<Query>> {
+    fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>> {
         Box::pin(async move {
             self.scoped(segment.db())?;
             let world = self.lock();
-            let state = world.segments.get(&segment.id).ok_or(LogError::NotFound)?;
+            let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
             let end = state.end();
             Ok(Query {
                 fenced: state.fenced,
@@ -833,14 +836,14 @@ impl LogApi for MemoryLog {
     fn predecessor<'a>(
         &'a self,
         segment: &'a SegmentRef,
-    ) -> BoxFuture<'a, LogResult<Option<SegmentRef>>> {
+    ) -> BoxFuture<'a, ReadResult<Option<SegmentRef>>> {
         Box::pin(async move {
             self.scoped(segment.db())?;
             let Predecessor::Segment { id, .. } = &segment.genesis.predecessor else {
                 return Ok(None);
             };
             let world = self.lock();
-            let state = world.segments.get(id).ok_or(LogError::NotFound)?;
+            let state = world.segments.get(id).ok_or(Refusal::NotFound)?;
             Ok(Some(SegmentRef::new(state.genesis.clone())))
         })
     }
@@ -850,7 +853,7 @@ impl LogApi for MemoryLog {
         segment: &'a SegmentRef,
         from: Lsn,
         max: usize,
-    ) -> BoxFuture<'a, LogResult<Page>> {
+    ) -> BoxFuture<'a, ReadResult<Page>> {
         Box::pin(async move {
             self.scoped(segment.db())?;
             let segment_keys = self.lock().segment_keys.clone();
@@ -860,11 +863,11 @@ impl LogApi for MemoryLog {
                     .segments
                     .get(&segment.id)
                     .filter(|state| !state.dropped)
-                    .ok_or(LogError::NotFound)?;
+                    .ok_or(Refusal::NotFound)?;
                 let recorded = world.ends.get(&segment.id).copied();
                 let committed = recorded.unwrap_or_else(|| state.end());
                 if from < state.base {
-                    return Err(LogError::Trimmed { base: state.base });
+                    return Err(Refusal::Trimmed { base: state.base });
                 }
                 let base = state.genesis.base.0;
                 let start = from.0.max(base);
@@ -890,9 +893,9 @@ impl LogApi for MemoryLog {
                 .get(&segment.genesis.db.pool, segment.id)
                 .await
                 .map_err(|e| match e {
-                    SegmentKeyError::Punctured => LogError::Punctured,
-                    SegmentKeyError::NotFound => LogError::NotFound,
-                    _ => LogError::Unavailable,
+                    SegmentKeyError::Punctured => Refusal::Punctured,
+                    SegmentKeyError::NotFound => Refusal::NotFound,
+                    _ => Refusal::Unreachable,
                 })?;
             let mut records = Vec::with_capacity(raw_records.len());
             for (pos, rec) in raw_records {
@@ -903,7 +906,7 @@ impl LogApi for MemoryLog {
                     rec.masking,
                     &rec.bytes,
                 )
-                .map_err(|_| LogError::Corrupted)?;
+                .map_err(|_| Refusal::Corrupted)?;
                 records.push((
                     pos,
                     Record {
@@ -921,7 +924,7 @@ impl LogApi for MemoryLog {
         })
     }
 
-    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<FenceCertificate>> {
+    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, WriteResult<FenceCertificate>> {
         Box::pin(async move {
             self.scoped(segment.db())?;
             let mut world = self.lock();
@@ -933,14 +936,14 @@ impl LogApi for MemoryLog {
         &'a self,
         segment: &'a SegmentRef,
         coverage: &'a Checkpoint,
-    ) -> BoxFuture<'a, LogResult<()>> {
+    ) -> BoxFuture<'a, WriteResult<()>> {
         Box::pin(async move {
             self.scoped(segment.db())?;
             if segment.genesis.writer != self.key {
-                return Err(LogError::NotWriter);
+                return Err(Refusal::NotWriter.into());
             }
             if coverage.db != *segment.db() || coverage.through.0.checked_add(1).is_none() {
-                return Err(LogError::InvalidBasis);
+                return Err(Refusal::InvalidBasis.into());
             }
             let verifier = self.lock().identities.clone();
             let roots = self.roots();
@@ -949,22 +952,22 @@ impl LogApi for MemoryLog {
             let state = world
                 .segments
                 .get_mut(&segment.id)
-                .ok_or(LogError::NotFound)?;
+                .ok_or(Refusal::NotFound)?;
             let new_base = coverage
                 .through
                 .min(state.end())
                 .0
                 .checked_add(1)
-                .ok_or(LogError::InvalidBasis)?;
+                .ok_or(Refusal::InvalidBasis)?;
             state.base = state.base.max(Lsn(new_base));
             Ok(())
         })
     }
 
-    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Fresh>> {
+    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Fresh>> {
         Box::pin(async move {
             loop {
-                let head = self.head(db).await?.ok_or(LogError::NotFound)?;
+                let head = self.head(db).await?.ok_or(Refusal::NotFound)?;
                 let Some(segment) = head.value.segment() else {
                     return Ok(Fresh::Settled(head));
                 };
@@ -977,7 +980,7 @@ impl LogApi for MemoryLog {
                     });
                 }
                 if self.head(db).await?.map(|h| h.version) == Some(head.version) {
-                    return Err(LogError::Unavailable);
+                    return Err(Refusal::Unreachable);
                 }
             }
         })
@@ -987,14 +990,14 @@ impl LogApi for MemoryLog {
         &'a self,
         segment: SegmentId,
         _members: &'a [Member],
-    ) -> BoxFuture<'a, LogResult<SegmentRef>> {
+    ) -> BoxFuture<'a, ReadResult<SegmentRef>> {
         Box::pin(async move {
             let world = self.lock();
             let state = world
                 .segments
                 .get(&segment)
                 .filter(|state| !state.dropped)
-                .ok_or(LogError::NotFound)?;
+                .ok_or(Refusal::NotFound)?;
             self.scoped(&state.genesis.db)?;
             Ok(SegmentRef::new(state.genesis.clone()))
         })
@@ -1004,23 +1007,23 @@ impl LogApi for MemoryLog {
         &'a self,
         db: &'a DbRef,
         checkpoint: Option<Checkpoint>,
-    ) -> BoxFuture<'a, LogResult<Versioned<Head>>> {
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
         Box::pin(async move {
-            let head = self.head(db).await?.ok_or(LogError::NotFound)?;
+            let head = self.head(db).await?.ok_or(Refusal::NotFound)?;
             match &head.value {
                 Head::Hot { writer, .. } if *writer == self.key => {
                     self.seal(db, head.version, Next::Hot { checkpoint }).await
                 }
                 // TERM-v1: an ended head is never resealed.
-                Head::End { .. } => Err(LogError::Ended {
+                Head::End { .. } => Err(Refusal::Ended {
                     current: Box::new(head.clone()),
-                }),
-                _ => Err(LogError::NotWriter),
+                }.into()),
+                _ => Err(Refusal::NotWriter.into()),
             }
         })
     }
 
-    fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<BatchSeal> {
+    fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> ReadResult<BatchSeal> {
         if segment.genesis.writer != self.key
             || !self
                 .owned
@@ -1028,12 +1031,12 @@ impl LogApi for MemoryLog {
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(&segment.id)
         {
-            return Err(LogError::NotWriter);
+            return Err(Refusal::NotWriter);
         }
         let world = self.lock();
-        let state = world.segments.get(&segment.id).ok_or(LogError::NotFound)?;
+        let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
         if through < state.genesis.base || !state.batch_ends.contains(&through) {
-            return Err(LogError::NotFound);
+            return Err(Refusal::NotFound);
         }
         let chain = state.chain_at(segment.id, through);
         Ok(BatchSeal::sign_batch(
@@ -1051,7 +1054,7 @@ impl LogApi for MemoryLog {
         through: Lsn,
         root: Digest32,
         last_masking: Lsn,
-    ) -> LogResult<Checkpoint> {
+    ) -> ReadResult<Checkpoint> {
         if segment.genesis.writer != self.key
             || !self
                 .owned
@@ -1059,18 +1062,18 @@ impl LogApi for MemoryLog {
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(&segment.id)
         {
-            return Err(LogError::NotWriter);
+            return Err(Refusal::NotWriter);
         }
         let world = self.lock();
-        let state = world.segments.get(&segment.id).ok_or(LogError::NotFound)?;
+        let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
         if through < state.genesis.base {
             return self.checkpoint_predecessor(&world, segment, through, root, last_masking);
         }
         if !state.batch_ends.contains(&through) {
-            return Err(LogError::NotFound);
+            return Err(Refusal::NotFound);
         }
         if last_masking < state.genesis.masking_base || last_masking > through {
-            return Err(LogError::InvalidBasis);
+            return Err(Refusal::InvalidBasis);
         }
         let chain = state.chain_at(segment.id, through);
         let commit = state.end();
@@ -1109,7 +1112,7 @@ impl LogApi for MemoryLog {
         &'a self,
         segment: &'a SegmentRef,
         coverage: &'a Checkpoint,
-    ) -> BoxFuture<'a, LogResult<()>> {
+    ) -> BoxFuture<'a, WriteResult<()>> {
         Box::pin(async move {
             self.scoped(segment.db())?;
             let (verifier, segment_keys) = {
@@ -1122,7 +1125,7 @@ impl LogApi for MemoryLog {
             segment_keys
                 .delete(segment.id)
                 .await
-                .map_err(|_| LogError::Unavailable)?;
+                .map_err(|_| WriteError::unknown(UnknownCause::Keepers))?;
             if let Some(state) = self.lock().segments.get_mut(&segment.id) {
                 state.dropped = true;
             }
@@ -1134,10 +1137,10 @@ impl LogApi for MemoryLog {
         &'a self,
         scope: &'a Scope,
         nonce: [u8; 32],
-    ) -> BoxFuture<'a, LogResult<Witnessed>> {
+    ) -> BoxFuture<'a, ReadResult<Witnessed>> {
         Box::pin(async move {
             if scope.cell != self.cell {
-                return Err(LogError::NotInScope);
+                return Err(Refusal::NotInScope);
             }
             let world = self.lock();
             let now = std::time::SystemTime::now()
@@ -1146,11 +1149,11 @@ impl LogApi for MemoryLog {
             let answers = members()
                 .iter()
                 .map(|m| {
-                    let signer = world.signers.get(&m.keeper).ok_or(LogError::Unavailable)?;
+                    let signer = world.signers.get(&m.keeper).ok_or(Refusal::Unreachable)?;
                     SignedWitness::sign(signer, &scope.cell, &m.zone, now, &nonce)
-                        .map_err(|_| LogError::Unavailable)
+                        .map_err(|_| Refusal::Unreachable)
                 })
-                .collect::<LogResult<Vec<_>>>()?;
+                .collect::<ReadResult<Vec<_>>>()?;
             Ok(Witnessed::of(answers))
         })
     }

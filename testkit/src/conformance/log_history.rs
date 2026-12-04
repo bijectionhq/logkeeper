@@ -22,13 +22,13 @@
 use std::collections::HashMap;
 
 use logkeeper_contract::{
-    Appended, DbRef, EndCause, Ending, Head, HeadVersion, LogApi, LogError, LogResult, Lsn, Next,
-    Record, SegmentId,
+    Appended, DbRef, EndCause, Ending, Head, HeadVersion, LogApi, Lsn, Next, ReadResult,
+    Record, SegmentId, WriteError, WriteResult,
     Versioned,
 };
 
 /// The export format's version.
-pub const VERSION: u8 = 15;
+pub const VERSION: u8 = 16;
 
 /// One operation on one database.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -64,8 +64,8 @@ pub enum Outcome {
     Appended(Lsn),
     /// A fresh read answered at this cut.
     Cut(Lsn),
-    /// A refusal or an unknown outcome.
-    Failed(LogError),
+    /// A refusal or an unknown outcome (a read's refusal is `Definite`).
+    Failed(WriteError),
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -233,7 +233,7 @@ impl Recorder {
             .clone()
     }
 
-    fn head(result: &LogResult<Versioned<Head>>) -> Outcome {
+    fn head(result: &WriteResult<Versioned<Head>>) -> Outcome {
         match result {
             Ok(head) => Outcome::Head(head.clone()),
             Err(error) => Outcome::Failed(error.clone()),
@@ -245,7 +245,7 @@ impl Recorder {
         log: &dyn LogApi,
         db: &DbRef,
         root: bytes::Bytes,
-    ) -> LogResult<Versioned<Head>> {
+    ) -> WriteResult<Versioned<Head>> {
         let invoked = self.tick();
         let result = log.create(db, root).await;
         self.record(invoked, db, Op::Create, Self::head(&result));
@@ -258,7 +258,7 @@ impl Recorder {
         db: &DbRef,
         expected: HeadVersion,
         next: Next,
-    ) -> LogResult<Versioned<Head>> {
+    ) -> WriteResult<Versioned<Head>> {
         let kind = match &next {
             Next::Hot { .. } => "hot",
             Next::Park { .. } => "park",
@@ -285,7 +285,7 @@ impl Recorder {
         segment: &logkeeper_contract::SegmentRef,
         at: Lsn,
         records: Vec<Record>,
-    ) -> LogResult<Appended> {
+    ) -> WriteResult<Appended> {
         let op = Op::Append {
             segment: segment.id,
             at,
@@ -302,15 +302,15 @@ impl Recorder {
     }
 
     /// Records a fresh read: `read` returns the cut it answered at.
-    pub async fn fresh<F>(&self, db: &DbRef, read: F) -> LogResult<Lsn>
+    pub async fn fresh<F>(&self, db: &DbRef, read: F) -> ReadResult<Lsn>
     where
-        F: std::future::Future<Output = LogResult<Lsn>>,
+        F: std::future::Future<Output = ReadResult<Lsn>>,
     {
         let invoked = self.tick();
         let result = read.await;
         let outcome = match &result {
             Ok(cut) => Outcome::Cut(*cut),
-            Err(error) => Outcome::Failed(error.clone()),
+            Err(error) => Outcome::Failed(error.clone().into()),
         };
         self.record(invoked, db, Op::Fresh, outcome);
         result

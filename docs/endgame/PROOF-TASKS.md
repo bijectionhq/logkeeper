@@ -107,3 +107,23 @@ maps-to: `logkeeper_law::transition` rows (law/src/head.rs): Cold{T} × End(Term
   gap ("Cold×End(Moved|Terminal) has no step until c9") with the theorem names, and TM2/TM3's Lean cells.
 mutation-controls: none (Lean). If `run_ideal_controls.py`-style controls exist for `Ideal`, add one that drops
   `expectedEnd = through` from `endCold` and must break `terminal_seal_requires_cold`.
+
+## API1-c5-append-outcome An append is definite only if nothing was sent or nothing can be held
+status: todo
+files: law/src/segment.rs (`AppendOutcome`, `append_outcome`, its `ensures`); verification/verus/log_rules/{laws.rs,
+  area.json}; docs/endgame/API-v1.md §5.2, §6
+obligation: Verify, as shipped, `pub fn append_outcome(sent: bool, any_held: bool, any_fenced: bool, any_expired:
+  bool) -> AppendOutcome` (module `segment`, already in the harness) and its `ensures`: `!sent ==>
+  DefiniteUnreachable`; `sent && any_held ==> Unknown`; `sent && !any_held && any_fenced ==> Definite(Fenced)`;
+  `sent && !any_held && !any_fenced && any_expired ==> Definite(Expired)`; `sent && !any_held && !any_fenced &&
+  !any_expired ==> Unknown`. NOTE the last clause differs from API-v1 §5.2's text (which says
+  `DefiniteUnreachable` there): the design partner's condition 5 makes `Unreachable` definite only when nothing
+  was sent, so a sent batch every member refused for another reason is `Unknown`. Then add the law (API-v1 §6
+  name) `append_outcome_definite_only_if_nothing_held(sent, any_held, any_fenced, any_expired)`: for every
+  input, `append_outcome(..)` is not `Unknown` implies `!sent || !any_held`, and is `DefiniteUnreachable`
+  implies `!sent`. Raise `min_verified_functions` by 2 (the function and the law), counted on the run.
+maps-to: logkeeper_law::append_outcome (law/src/segment.rs); its caller `logkeeper::Log::append` (src/log.rs)
+mutation-controls: append-unknown-as-definite: file law/src/segment.rs, find `    } else if any_held {\n
+  AppendOutcome::Unknown\n    } else if any_fenced {` replace `    } else if any_fenced {` (ignores `any_held`),
+  expect `{file: law/src/segment.rs, function: append_outcome, category: postcondition not satisfied}`;
+  min_verified_functions one below the new floor.

@@ -163,11 +163,11 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
     assert_eq!(check_drop(&seg, Lsn(12), &cp, ids(), &roots), Ok(()));
     assert_eq!(
         check_drop(&seg, Lsn(13), &cp, ids(), &roots),
-        Err(LogError::Needed { through: Lsn(13) })
+        Err(Refusal::Needed { through: Lsn(13) })
     );
     assert_eq!(
         check_drop(&seg, Lsn(12), &cp, ids(), &NoRoots),
-        Err(LogError::RootUnavailable)
+        Err(Refusal::RootUnavailable)
     );
     assert_eq!(
         RootBasis::Checkpoint(Box::new(cp.clone())).check(
@@ -179,7 +179,7 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
             ids(),
             Some(&NoRoots)
         ),
-        Err(LogError::RootUnavailable)
+        Err(Refusal::RootUnavailable)
     );
 
     // A SignKind::Checkpoint signature is refused on Committed BatchSeal evidence.
@@ -565,7 +565,7 @@ fn an_end_cause_disagreeing_with_its_basis_is_refused() {
     ] {
         assert_eq!(
             head(basis, cause).check_basis(&g.db, ids(), Some(&roots)),
-            Err(LogError::UnprovenLoss)
+            Err(Refusal::UnprovenLoss)
         );
     }
 }

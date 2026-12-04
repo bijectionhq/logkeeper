@@ -4,7 +4,7 @@
 //! fork's [`ForkBasis`], and how a reader fetches a root ([`RootFetch`]).
 //!
 //! The basis checks ([`RootBasis::check`], [`RootBasis::fold`]) answer with a
-//! `LogError` and are in `crate::verify`.
+//! `Refusal` and are in `crate::verify`.
 
 use crate::checkpoint::Checkpoint;
 use crate::codec::{Cursor, put_bytes, put_members};

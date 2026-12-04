@@ -1,6 +1,6 @@
 use logkeeper_contract::{
     Checkpoint, DbRef, Digest32, DurablePoint, EndCause, FenceCertificate, Head, IdentityVerifier,
-    LogError,
+    Refusal,
     Lsn, Predecessor, RootBasis, RootFetch, SegmentGenesis, SegmentId, SegmentRef,
 };
 
@@ -180,11 +180,11 @@ pub(super) struct RootAnchor {
     basis: RootBasis,
 }
 
-pub(super) fn map_checkpoint_err(err: impl Into<LogError>, fork: bool) -> ProofError {
+pub(super) fn map_checkpoint_err(err: impl Into<Refusal>, fork: bool) -> ProofError {
     match err.into() {
-        LogError::RootUnavailable => ProofError::RootUnavailable,
-        LogError::InvalidFence => ProofError::Fence,
-        LogError::ForkParent => ProofError::ForkParent,
+        Refusal::RootUnavailable => ProofError::RootUnavailable,
+        Refusal::InvalidFence => ProofError::Fence,
+        Refusal::ForkParent => ProofError::ForkParent,
         _ if fork => ProofError::ForkParent,
         _ => ProofError::Basis,
     }

@@ -1,23 +1,32 @@
-//! [`LogError`], the one error of the log API, and [`LogResult`].
+//! The outcome of a log call at the type level (API-v1 §2.2, §5):
+//! - [`Refusal`]: a definite refusal; the call changed nothing it was asked
+//!   to change. Reads return [`ReadResult`].
+//! - [`WriteError`]: a write's failure, [`WriteError::Definite`] (a
+//!   [`Refusal`]) or [`WriteError::Unknown`] (it may have taken effect).
+//!   Writes return [`WriteResult`].
 
 use crate::checkpoint::CheckpointError;
 use crate::head::{Head, Versioned};
 use crate::segment::{Digest32, Lsn};
 use std::fmt;
 
-impl From<CheckpointError> for LogError {
+impl From<CheckpointError> for Refusal {
     fn from(error: CheckpointError) -> Self {
         match error {
-            CheckpointError::RootUnavailable => LogError::RootUnavailable,
-            CheckpointError::BadQuorum => LogError::InvalidFence,
-            _ => LogError::InvalidBasis,
+            CheckpointError::RootUnavailable => Refusal::RootUnavailable,
+            CheckpointError::BadQuorum => Refusal::InvalidFence,
+            _ => Refusal::InvalidBasis,
         }
     }
 }
 
+/// A definite refusal: the call changed nothing it was asked to change
+/// (API-v1 §5.1 names the "nothing happened" test of each). A seal that
+/// fenced and then refused is still definite: the head is unchanged, and the
+/// fence is a liveness side effect after which the segment's writer reseals.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum LogError {
+pub enum Refusal {
     Fenced,
     NotWriter,
     NotSilent {
@@ -67,7 +76,8 @@ pub enum LogError {
     },
     /// From `append`: nothing of this batch was appended; retry on a new
     /// segment at the same position. An append whose outcome is unknown
-    /// (some member accepted without a quorum) is `Unavailable` instead.
+    /// (some member accepted or never answered without a quorum) is
+    /// `WriteError::Unknown` instead.
     Expired,
     TooLarge {
         max: usize,
@@ -75,7 +85,6 @@ pub enum LogError {
     /// The segment's data key `K_S` was deleted from the key home.
     Punctured,
     Busy,
-    Unavailable,
     Corrupted,
     /// TERM-v1: the recovered (or parked) end is `actual`, not the
     /// terminal seal's `expected_end`. The head is unchanged.
@@ -90,17 +99,104 @@ pub enum LogError {
     MemoTooLarge {
         len: usize,
     },
+    /// No quorum, register or key home answered, and **nothing was sent to
+    /// any member**: a write is definite only when no request that could
+    /// change state left this process. Any send, even an unacknowledged
+    /// one, is `WriteError::Unknown` instead. The definite half of the old
+    /// `Unavailable`. A read answers it whenever it cannot reach a quorum.
+    Unreachable,
+    /// `checkpoint` / `committed_seal`: `through` is not committed yet
+    /// (`commit` is the writer's commit). Was `Unavailable` there.
+    Uncommitted {
+        commit: Lsn,
+    },
 }
 
-impl fmt::Display for LogError {
+/// A write's failure: definite, or unknown.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum WriteError {
+    /// Nothing the call was asked to do took effect (API-v1 §5.1 names the
+    /// test for each refusal).
+    Definite(Refusal),
+    /// The call may or may not have taken effect. API-v1 §5.3 gives the
+    /// replay rule: an append resolves by `reseal` (the batch `[at, last]`
+    /// landed iff the recovered `E >= last`); a seal, create or adopt by
+    /// re-reading the head (`Ending::settled_by` for an ending).
+    Unknown(Unknown),
+}
+
+/// Diagnostics only: the outcome is unknown whatever the cause.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Unknown {
+    pub cause: UnknownCause,
+}
+
+/// Why a write's outcome is unknown.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnknownCause {
+    /// An append was sent, no quorum acknowledged it, and a member may hold it.
+    Append,
+    /// The register put timed out or failed ambiguously, and re-reading did
+    /// not settle it.
+    Register,
+    /// A keeper act (fence, genesis, trim, keeper drop) was sent and reached
+    /// no quorum.
+    Keepers,
+}
+
+impl WriteError {
+    /// An unknown outcome of `cause`.
+    pub fn unknown(cause: UnknownCause) -> Self {
+        WriteError::Unknown(Unknown { cause })
+    }
+
+    /// The refusal, when the failure is definite.
+    pub fn definite(&self) -> Option<&Refusal> {
+        match self {
+            WriteError::Definite(refusal) => Some(refusal),
+            WriteError::Unknown(_) => None,
+        }
+    }
+}
+
+impl From<Refusal> for WriteError {
+    fn from(refusal: Refusal) -> Self {
+        WriteError::Definite(refusal)
+    }
+}
+
+impl From<CheckpointError> for WriteError {
+    fn from(error: CheckpointError) -> Self {
+        WriteError::Definite(error.into())
+    }
+}
+
+impl fmt::Display for Refusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LogError::NotLost => formatter.write_str("not-lost: quorum reachable"),
+            Refusal::NotLost => formatter.write_str("not-lost: quorum reachable"),
             other => fmt::Debug::fmt(other, formatter),
         }
     }
 }
 
-impl std::error::Error for LogError {}
+impl std::error::Error for Refusal {}
 
-pub type LogResult<T> = std::result::Result<T, LogError>;
+impl fmt::Display for WriteError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WriteError::Definite(refusal) => fmt::Display::fmt(refusal, formatter),
+            WriteError::Unknown(unknown) => write!(formatter, "outcome unknown ({:?})", unknown.cause),
+        }
+    }
+}
+
+impl std::error::Error for WriteError {}
+
+/// A read's result: a definite refusal is its only failure.
+pub type ReadResult<T> = std::result::Result<T, Refusal>;
+/// A write's result: definite or unknown.
+pub type WriteResult<T> = std::result::Result<T, WriteError>;

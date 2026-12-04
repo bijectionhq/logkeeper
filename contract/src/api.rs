@@ -9,7 +9,7 @@ use logkeeper_law as law;
 use std::{future::Future, pin::Pin};
 
 use crate::checkpoint::{Checkpoint, CheckpointEvidence, drop_admitted};
-use crate::error::{LogError, LogResult};
+use crate::error::{ReadResult, Refusal, WriteResult};
 use crate::genesis::SegmentRef;
 use crate::head::{EndCause, Head, HeadVersion, Next, Versioned};
 use crate::identity::{
@@ -233,7 +233,7 @@ impl Witnessed {
         cell: &CellId,
         nonce: &[u8; 32],
         verifier: &dyn IdentityVerifier,
-    ) -> LogResult<TimeWitness> {
+    ) -> ReadResult<TimeWitness> {
         let keepers: std::collections::HashSet<KeeperId> =
             self.answers.iter().map(|a| a.keeper).collect();
         if keepers.len() != self.answers.len()
@@ -242,15 +242,15 @@ impl Witnessed {
                 .iter()
                 .all(|a| a.verifies(cell, nonce, verifier))
         {
-            return Err(LogError::Corrupted);
+            return Err(Refusal::Corrupted);
         }
         let inliers = Self::inliers(&self.answers);
         if Self::zones(&inliers) < QUORUM {
-            return Err(LogError::Unavailable);
+            return Err(Refusal::Unreachable);
         }
         let time = TimeWitness::of(inliers.iter().map(|a| (a.keeper, a.at_us)).collect());
         if time != self.time {
-            return Err(LogError::Corrupted);
+            return Err(Refusal::Corrupted);
         }
         Ok(time)
     }
@@ -283,13 +283,13 @@ pub enum Fresh {
 /// The [`RootFetch`] that [`Checkpoint::verify`] uses is fixed when an
 /// implementation is constructed (API-v1 condition 4).
 pub trait LogApi: Send + Sync {
-    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Option<Versioned<Head>>>>;
+    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>>;
 
     fn create<'a>(
         &'a self,
         db: &'a DbRef,
         root: Bytes,
-    ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
 
     #[allow(clippy::too_many_arguments)]
     fn adopt<'a>(
@@ -301,37 +301,37 @@ pub trait LogApi: Send + Sync {
         basis: RootBasis,
         last_masking: Lsn,
         after: HeadVersion,
-    ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
 
     fn seal<'a>(
         &'a self,
         db: &'a DbRef,
         expected: HeadVersion,
         next: Next,
-    ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
 
     fn append<'a>(
         &'a self,
         segment: &'a SegmentRef,
         at: Lsn,
         records: Vec<Record>,
-    ) -> BoxFuture<'a, LogResult<Appended>>;
+    ) -> BoxFuture<'a, WriteResult<Appended>>;
 
-    fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<Query>>;
+    fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>>;
 
     fn predecessor<'a>(
         &'a self,
         segment: &'a SegmentRef,
-    ) -> BoxFuture<'a, LogResult<Option<SegmentRef>>>;
+    ) -> BoxFuture<'a, ReadResult<Option<SegmentRef>>>;
 
     fn read<'a>(
         &'a self,
         segment: &'a SegmentRef,
         from: Lsn,
         max: usize,
-    ) -> BoxFuture<'a, LogResult<Page>>;
+    ) -> BoxFuture<'a, ReadResult<Page>>;
 
-    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, LogResult<FenceCertificate>>;
+    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, WriteResult<FenceCertificate>>;
 
     /// Reclaims a prefix of `segment` covered by a verified [`Checkpoint`]
     /// (`coverage.db == *segment.db()`, `Checkpoint::verify`), advancing the
@@ -340,15 +340,15 @@ pub trait LogApi: Send + Sync {
         &'a self,
         segment: &'a SegmentRef,
         coverage: &'a Checkpoint,
-    ) -> BoxFuture<'a, LogResult<()>>;
+    ) -> BoxFuture<'a, WriteResult<()>>;
 
-    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, LogResult<Fresh>>;
+    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Fresh>>;
 
     fn genesis<'a>(
         &'a self,
         segment: SegmentId,
         members: &'a [Member],
-    ) -> BoxFuture<'a, LogResult<SegmentRef>>;
+    ) -> BoxFuture<'a, ReadResult<SegmentRef>>;
 
     /// Writer self-seal onto a fresh segment, optionally carrying a handover
     /// [`Checkpoint`] (Ruling 3).
@@ -356,7 +356,7 @@ pub trait LogApi: Send + Sync {
         &'a self,
         db: &'a DbRef,
         checkpoint: Option<Checkpoint>,
-    ) -> BoxFuture<'a, LogResult<Versioned<Head>>>;
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
 
     /// True when the writer must self-seal: a member fenced, expired, or
     /// degraded, or the segment reached `D_seg` (`segment_lifetime`).
@@ -378,18 +378,18 @@ pub trait LogApi: Send + Sync {
         through: Lsn,
         root: Digest32,
         last_masking: Lsn,
-    ) -> LogResult<Checkpoint>;
+    ) -> ReadResult<Checkpoint>;
 
     /// Writer only: the seal `checkpoint` would put in `Committed` evidence
     /// for the batch end `through` of `segment` (this writer's current
     /// segment): signed by `segment`'s writer key (`SignKind::Batch`),
     /// `last = through`, the chain at `through`, `commit >= through`.
     /// `NotFound` if `through` is not a batch end of `segment`,
-    /// `Unavailable` until it is committed, `NotWriter` if this is not
+    /// `Uncommitted { commit }` until it is committed, `NotWriter` if this is not
     /// `segment`'s writer. A caller keeps it with a pending cut, so that any
     /// later writer can build the checkpoint with
     /// [`Checkpoint::committed_from`] even after this writer is gone.
-    fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> LogResult<BatchSeal>;
+    fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> ReadResult<BatchSeal>;
 
     /// Deletes `K_S` from the key home, then asks keepers to drop `segment`'s
     /// bytes. Refuses unless `segment` is fenced, not needed by the head, and
@@ -399,21 +399,21 @@ pub trait LogApi: Send + Sync {
         &'a self,
         segment: &'a SegmentRef,
         coverage: &'a Checkpoint,
-    ) -> BoxFuture<'a, LogResult<()>>;
+    ) -> BoxFuture<'a, WriteResult<()>>;
 
     /// Keeper-witnessed wall time for `scope.cell`, with no write and no
     /// segment: one round to the cell's keepers, each answering its clock
     /// signed over `(cell, keeper, zone, at_us, nonce)` (`SignKind::Witness`).
     /// Needs verified answers from [`QUORUM`] distinct zones, else
-    /// `Unavailable`; a scope of another cell than the caller's is
+    /// `Unreachable`; a scope of another cell than the caller's is
     /// `NotInScope`. Any pool of the cell may ask (`control` included).
     fn witness<'a>(
         &'a self,
         scope: &'a Scope,
         nonce: [u8; 32],
-    ) -> BoxFuture<'a, LogResult<Witnessed>>;
+    ) -> BoxFuture<'a, ReadResult<Witnessed>>;
 
-    fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, LogResult<Feed>> {
+    fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>> {
         Box::pin(feed_via(self, db, from, max))
     }
 }
@@ -437,8 +437,8 @@ pub async fn feed_via<L: LogApi + ?Sized>(
     db: &DbRef,
     from: Lsn,
     max: usize,
-) -> LogResult<Feed> {
-    let head = log.head(db).await?.ok_or(LogError::NotFound)?;
+) -> ReadResult<Feed> {
+    let head = log.head(db).await?.ok_or(Refusal::NotFound)?;
     let mut segment = match head.value {
         Head::Hot { genesis, .. } => SegmentRef::new(genesis),
         // TERM-v1 (API-v1 §4.4): a terminal end from Hot keeps its fenced
@@ -485,10 +485,10 @@ pub async fn feed_via<L: LogApi + ?Sized>(
             records: page.records,
             committed: page.committed,
         }),
-        Err(LogError::Trimmed { base }) => Ok(Feed::History {
+        Err(Refusal::Trimmed { base }) => Ok(Feed::History {
             through: Lsn(base.0.saturating_sub(1)),
         }),
-        Err(LogError::Punctured) => Ok(Feed::History {
+        Err(Refusal::Punctured) => Ok(Feed::History {
             through: segment.genesis.predecessor_end(),
         }),
         Err(error) => Err(error),
@@ -497,19 +497,19 @@ pub async fn feed_via<L: LogApi + ?Sized>(
 
 /// Whole drop check before deleting `K_S`: `coverage` is of `segment.db()`,
 /// [`drop_admitted`], and [`Checkpoint::verify`] succeeds. Returns
-/// `Err(LogError::Needed { through: end })` when `coverage.through < end`.
+/// `Err(Refusal::Needed { through: end })` when `coverage.through < end`.
 pub fn check_drop(
     segment: &SegmentRef,
     end: Lsn,
     coverage: &Checkpoint,
     verifier: &dyn IdentityVerifier,
     fetch: &dyn RootFetch,
-) -> LogResult<()> {
+) -> ReadResult<()> {
     if coverage.db != *segment.db() {
-        return Err(LogError::InvalidBasis);
+        return Err(Refusal::InvalidBasis);
     }
     if !drop_admitted(coverage, end) {
-        return Err(LogError::Needed { through: end });
+        return Err(Refusal::Needed { through: end });
     }
     coverage
         .verify(verifier, fetch)
@@ -526,19 +526,19 @@ pub async fn admit_drop<L: LogApi + ?Sized>(
     coverage: &Checkpoint,
     verifier: &dyn IdentityVerifier,
     fetch: &dyn RootFetch,
-) -> LogResult<()> {
+) -> ReadResult<()> {
     let db = segment.db();
     if coverage.db != *db {
-        return Err(LogError::InvalidBasis);
+        return Err(Refusal::InvalidBasis);
     }
     coverage.verify(verifier, fetch)?;
-    let head = log.head(db).await?.ok_or(LogError::NotFound)?;
+    let head = log.head(db).await?.ok_or(Refusal::NotFound)?;
     let mut recorded_end = None;
     if let Head::Hot { genesis, .. } = &head.value {
         let mut current = SegmentRef::new(genesis.clone());
         loop {
             if current.id == segment.id {
-                return Err(LogError::Needed {
+                return Err(Refusal::Needed {
                     through: coverage.through,
                 });
             }
@@ -552,7 +552,7 @@ pub async fn admit_drop<L: LogApi + ?Sized>(
                 }
                 Predecessor::Segment { .. } => match log.predecessor(&current).await {
                     Ok(Some(older)) => current = older,
-                    Ok(None) | Err(LogError::NotFound) => break,
+                    Ok(None) | Err(Refusal::NotFound) => break,
                     Err(e) => return Err(e),
                 },
             }
@@ -560,7 +560,7 @@ pub async fn admit_drop<L: LogApi + ?Sized>(
     }
     let query = log.query(segment).await?;
     if !query.fenced {
-        return Err(LogError::NotFenced);
+        return Err(Refusal::NotFenced);
     }
     let sealed_through = matches!(
         &coverage.evidence,
@@ -573,7 +573,7 @@ pub async fn admit_drop<L: LogApi + ?Sized>(
         query.target.0,
     ));
     if !drop_admitted(coverage, end) {
-        return Err(LogError::Needed { through: end });
+        return Err(Refusal::Needed { through: end });
     }
     Ok(())
 }

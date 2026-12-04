@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use logkeeper_contract::{DbRef, Head, LogError, LogResult, Versioned};
+use logkeeper_contract::{DbRef, Head, Refusal, Versioned, WriteError, WriteResult};
 
 use crate::log::Log;
 use crate::admission::{Admission, Pacing};
@@ -48,10 +48,10 @@ impl ResealQueue {
         dbs: Vec<DbRef>,
         weight: impl Fn(&DbRef) -> u64,
         reseal: F,
-    ) -> Vec<(DbRef, LogResult<T>)>
+    ) -> Vec<(DbRef, WriteResult<T>)>
     where
         F: Fn(DbRef) -> Fut,
-        Fut: Future<Output = LogResult<T>>,
+        Fut: Future<Output = WriteResult<T>>,
     {
         let mut queue: BinaryHeap<(u64, Reverse<usize>)> = dbs
             .iter()
@@ -66,7 +66,7 @@ impl ResealQueue {
                 Some((entry, result)) = running.next(), if !running.is_empty() => {
                     let (_, Reverse(i)): (u64, Reverse<usize>) = entry;
                     match result {
-                        Err(LogError::Busy) => queue.push(entry),
+                        Err(WriteError::Definite(Refusal::Busy)) => queue.push(entry),
                         result => done.push((dbs[i].clone(), result)),
                     }
                 }
@@ -76,7 +76,7 @@ impl ResealQueue {
                     let retry = self.retry;
                     running.push(async move {
                         let result = call.await;
-                        if matches!(result, Err(LogError::Busy)) {
+                        if matches!(result, Err(WriteError::Definite(Refusal::Busy))) {
                             tokio::time::sleep(retry).await;
                         }
                         drop(admitted);
@@ -98,7 +98,7 @@ impl Log {
         queue: &ResealQueue,
         dbs: Vec<DbRef>,
         unflushed: impl Fn(&DbRef) -> u64,
-    ) -> Vec<(DbRef, LogResult<Versioned<Head>>)> {
+    ) -> Vec<(DbRef, WriteResult<Versioned<Head>>)> {
         queue
             .run(dbs, unflushed, |db| {
                 let log = self.clone();
@@ -143,7 +143,7 @@ mod tests {
                         let mut left = busy.lock();
                         if d.db.0 == 5 && *left > 0 {
                             *left -= 1;
-                            return Err(LogError::Busy);
+                            return Err(WriteError::Definite(Refusal::Busy));
                         }
                         Ok(d.db.0)
                     }
@@ -156,9 +156,11 @@ mod tests {
         assert_eq!(done.len(), 5);
         assert!(done.iter().all(|(d, r)| r == &Ok(d.db.0)), "Busy never fails");
         let other = queue
-            .run(vec![db(9)], |_| 0, |_| async { Err::<(), _>(LogError::Unavailable) })
+            .run(vec![db(9)], |_| 0, |_| async {
+                Err::<(), _>(WriteError::Definite(Refusal::Unreachable))
+            })
             .await;
-        assert_eq!(other, vec![(db(9), Err(LogError::Unavailable))]);
+        assert_eq!(other, vec![(db(9), Err(WriteError::Definite(Refusal::Unreachable)))]);
     }
 
     #[tokio::test(start_paused = true)]

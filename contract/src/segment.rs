@@ -5,7 +5,7 @@
 //! ([`SignedFenced`], [`FenceCertificate`]).
 //!
 //! The checks a fence certificate passes against a segment are in
-//! `crate::verify`: they answer with a `LogError`, which sits above every
+//! `crate::verify`: they answer with a `Refusal`, which sits above every
 //! type it names.
 
 use crate::codec::{Cursor, put_db, put_members};

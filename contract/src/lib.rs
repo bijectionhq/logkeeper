@@ -38,8 +38,8 @@
 //! - `basis`: what a segment or a cold head starts from;
 //! - `genesis`: a segment's signed genesis and [`SegmentRef`];
 //! - `head`: the head register's value and record;
-//! - `error`: [`LogError`];
-//! - `verify`: the checks that answer with a [`LogError`];
+//! - `error`: [`Refusal`], [`WriteError`] and the read and write results;
+//! - `verify`: the checks that answer with a [`Refusal`];
 //! - `api`: [`LogApi`], its answers, time witnesses and the drop gate;
 //! - `keys`: per-segment data keys (`K_S`): the sealed record format, key-home
 //!   paths and the [`SegmentKeys`] seam, implemented by `keyhome::SegmentKeys`
@@ -72,7 +72,7 @@ pub use checkpoint::{
     Checkpoint, CheckpointError, CheckpointEvidence, NO_ROOT, drop_admitted, fork_chain,
     root_digest,
 };
-pub use error::{LogError, LogResult};
+pub use error::{ReadResult, Refusal, Unknown, UnknownCause, WriteError, WriteResult};
 pub use genesis::{SegmentGenesis, SegmentRef};
 pub use head::{
     EndCause, Ending, HEAD_TAG, Head, HeadRecord, HeadVersion, MAX_TERMINAL_MEMO, Next, Versioned,

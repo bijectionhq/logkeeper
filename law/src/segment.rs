@@ -22,6 +22,7 @@
 //! | K7 commit | [`commit_after`] |
 //! | Q query | [`summary_of`], [`summary_join`], [`answer`] |
 //! | W writer | [`installs`], [`writer_may_append`], [`break_on`], [`needs_reseal`] |
+//! | W append outcome | [`append_outcome`] |
 //! | W3 `K_S` at genesis | [`genesis_step`], [`after_cas`], [`orphan_deletable`] |
 //! | T witness time | [`witness_time`] |
 
@@ -487,6 +488,50 @@ pub fn break_on(answer: MemberAnswer) -> Option<Break> {
         MemberAnswer::Fenced => Some(Break::Fenced),
         MemberAnswer::NotFound | MemberAnswer::Expired => Some(Break::Expired),
         MemberAnswer::Other => Some(Break::Degraded),
+    }
+}
+
+/// What a failed append tells its caller (API-v1 §5.2, with the design
+/// partner's condition: `Unreachable` is definite only when nothing was sent).
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum AppendOutcome {
+    /// Every member refused the sent batch, so none holds it: `Fenced` if
+    /// any answered `Fenced`, else `Expired`.
+    Definite(Break),
+    /// Nothing was sent: the caller substitutes its own pre-send refusal
+    /// (`Gap`, `TooLarge`, a roll due, a broken or degraded writer,
+    /// `Unreachable`).
+    DefiniteUnreachable,
+    /// The batch was sent and may be held: it landed iff a reseal recovers
+    /// `E >= last`.
+    Unknown,
+}
+
+/// W: the outcome of an append that no quorum acknowledged. `sent`: a
+/// request went to the members. `any_held`: some member accepted (even
+/// short) or never answered. `any_fenced` / `any_expired`: the refusals seen.
+/// Definite only if nothing was sent, or if no member can hold the batch and
+/// some member answered `Fenced` (else `Expired`); every other sent batch is
+/// unknown.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    !sent ==> out == AppendOutcome::DefiniteUnreachable,
+    sent && any_held ==> out == AppendOutcome::Unknown,
+    sent && !any_held && any_fenced ==> out == AppendOutcome::Definite(Break::Fenced),
+    sent && !any_held && !any_fenced && any_expired ==> out == AppendOutcome::Definite(Break::Expired),
+    sent && !any_held && !any_fenced && !any_expired ==> out == AppendOutcome::Unknown,
+))]
+pub fn append_outcome(sent: bool, any_held: bool, any_fenced: bool, any_expired: bool) -> AppendOutcome {
+    if !sent {
+        AppendOutcome::DefiniteUnreachable
+    } else if any_held {
+        AppendOutcome::Unknown
+    } else if any_fenced {
+        AppendOutcome::Definite(Break::Fenced)
+    } else if any_expired {
+        AppendOutcome::Definite(Break::Expired)
+    } else {
+        AppendOutcome::Unknown
     }
 }
 
@@ -957,5 +1002,32 @@ mod tests {
         assert_eq!(trim_through(false, true, 7), None);
         assert_eq!(trim_through(true, false, 7), None);
         assert_eq!(trim_through(true, true, u64::MAX), None);
+    }
+
+    #[test]
+    fn append_outcome_is_definite_only_if_nothing_is_held() {
+        for any_held in [false, true] {
+            for any_fenced in [false, true] {
+                for any_expired in [false, true] {
+                    // Nothing sent: definite, whatever else is claimed.
+                    assert_eq!(
+                        append_outcome(false, any_held, any_fenced, any_expired),
+                        AppendOutcome::DefiniteUnreachable
+                    );
+                    let out = append_outcome(true, any_held, any_fenced, any_expired);
+                    if any_held {
+                        assert_eq!(out, AppendOutcome::Unknown);
+                    }
+                    if out != AppendOutcome::Unknown {
+                        assert!(!any_held, "definite while a member may hold the batch");
+                    }
+                }
+            }
+        }
+        assert_eq!(append_outcome(true, false, true, true), AppendOutcome::Definite(Break::Fenced));
+        assert_eq!(append_outcome(true, false, false, true), AppendOutcome::Definite(Break::Expired));
+        // A sent batch every member refused for another reason is still
+        // unknown: `Unreachable` is definite only when nothing was sent.
+        assert_eq!(append_outcome(true, false, false, false), AppendOutcome::Unknown);
     }
 }

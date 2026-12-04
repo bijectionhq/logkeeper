@@ -1,15 +1,15 @@
 //! The acceptance checks that read across the vocabulary and answer with a
-//! [`LogError`]: a checkpoint built from a segment and verified against its
+//! [`Refusal`]: a checkpoint built from a segment and verified against its
 //! fetched root, a fence certificate's admission, a basis's check and fold,
 //! and a head's basis check.
 //!
-//! `LogError` names `Head`, which names every type below it, so these checks
+//! `Refusal` names `Head`, which names every type below it, so these checks
 //! sit above all of them: each is an `impl` of the type it checks, kept here
 //! so the module graph has no cycle (CRATE-GRAPH R8b).
 
 use crate::basis::{DurablePoint, FetchedRoot, RootBasis, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointError, CheckpointEvidence, fork_chain, root_digest};
-use crate::error::{LogError, LogResult};
+use crate::error::{ReadResult, Refusal};
 use crate::genesis::SegmentRef;
 use crate::head::{EndCause, Ending, Head, Next, Versioned};
 use crate::identity::{DbRef, IdentityVerifier, Member};
@@ -24,13 +24,13 @@ fn check_checkpoint(
     verifier: &dyn IdentityVerifier,
     fetch: Option<&dyn RootFetch>,
     fork_error: bool,
-) -> LogResult<()> {
+) -> ReadResult<()> {
     let result = match fetch {
         Some(fetch) => cp.verify(verifier, fetch).map(|_| ()),
         None => cp.verify_evidence(verifier),
     };
     result.map_err(|e| match (fork_error, e) {
-        (true, CheckpointError::RootMismatch) => LogError::ForkParent,
+        (true, CheckpointError::RootMismatch) => Refusal::ForkParent,
         (_, e) => e.into(),
     })
 }
@@ -141,7 +141,7 @@ impl FenceCertificate {
         &self,
         segment: &SegmentRef,
         verifier: &dyn IdentityVerifier,
-    ) -> LogResult<(Lsn, Digest32, bool)> {
+    ) -> ReadResult<(Lsn, Digest32, bool)> {
         self.check_for(
             segment.id,
             segment.genesis.predecessor_end(),
@@ -156,7 +156,7 @@ impl FenceCertificate {
         predecessor_end: Lsn,
         members: &[Member],
         verifier: &dyn IdentityVerifier,
-    ) -> LogResult<(Lsn, Digest32, bool)> {
+    ) -> ReadResult<(Lsn, Digest32, bool)> {
         let base_chain = chain_base(id);
         let members: Vec<u128> = members.iter().map(|m| m.keeper.0).collect();
         let keepers: Vec<u128> = self.replies.iter().map(|r| r.keeper.0).collect();
@@ -177,7 +177,7 @@ impl FenceCertificate {
             &base_chain,
             QUORUM,
         )
-        .ok_or(LogError::InvalidFence)?;
+        .ok_or(Refusal::InvalidFence)?;
         let chain = end.at.map_or(base_chain, |k| self.replies[k].chain);
         Ok((Lsn(end.end), chain, end.quorum))
     }
@@ -189,7 +189,7 @@ impl FenceCertificate {
         chain: &Digest32,
         lost: bool,
         verifier: &dyn IdentityVerifier,
-    ) -> LogResult<()> {
+    ) -> ReadResult<()> {
         self.admits_for(
             segment.id,
             segment.genesis.predecessor_end(),
@@ -211,7 +211,7 @@ impl FenceCertificate {
         chain: &Digest32,
         lost: bool,
         verifier: &dyn IdentityVerifier,
-    ) -> LogResult<()> {
+    ) -> ReadResult<()> {
         let (max, at, quorum) = self.check_for(id, predecessor_end, members, verifier)?;
         let ok = law::certificate_admits(
             lost,
@@ -225,7 +225,7 @@ impl FenceCertificate {
         if ok {
             Ok(())
         } else {
-            Err(LogError::InvalidFence)
+            Err(Refusal::InvalidFence)
         }
     }
 }
@@ -245,13 +245,13 @@ impl RootBasis {
         root: Option<&[u8]>,
         verifier: &dyn IdentityVerifier,
         fetch: Option<&dyn RootFetch>,
-    ) -> LogResult<()> {
+    ) -> ReadResult<()> {
         match self {
             RootBasis::Empty => {
                 if through.0 == 0 && *chain == EMPTY_CHAIN && last_masking.0 == 0 {
                     Ok(())
                 } else {
-                    Err(LogError::InvalidBasis)
+                    Err(Refusal::InvalidBasis)
                 }
             }
             RootBasis::Checkpoint(cp) => {
@@ -261,7 +261,7 @@ impl RootBasis {
                     || cp.last_masking != last_masking
                     || root.is_some_and(|r| !cp.names(r))
                 {
-                    return Err(LogError::InvalidBasis);
+                    return Err(Refusal::InvalidBasis);
                 }
                 if root.is_some() {
                     check_checkpoint(cp, verifier, fetch, false)
@@ -275,13 +275,13 @@ impl RootBasis {
                     || *chain != fork_chain(parent, *cap)
                     || last_masking != parent.last_masking.min(*cap)
                 {
-                    return Err(LogError::InvalidBasis);
+                    return Err(Refusal::InvalidBasis);
                 }
                 check_checkpoint(parent, verifier, fetch, true)
             }
             RootBasis::Reroot { prev, leaves } => {
                 if !prev.db.same_database(db) || leaves.is_empty() {
-                    return Err(LogError::InvalidBasis);
+                    return Err(Refusal::InvalidBasis);
                 }
                 let folded = u64::try_from(leaves.len()).ok();
                 if folded.and_then(|n| prev.through.0.checked_add(n)) != Some(through.0)
@@ -289,20 +289,20 @@ impl RootBasis {
                     || last_masking < prev.last_masking
                     || last_masking > through
                 {
-                    return Err(LogError::InvalidBasis);
+                    return Err(Refusal::InvalidBasis);
                 }
                 check_checkpoint(prev, verifier, fetch, false)
             }
             RootBasis::Lost { durable, evidence } => {
                 if !evidence.has_quorum_loss() {
-                    return Err(LogError::UnprovenLoss);
+                    return Err(Refusal::UnprovenLoss);
                 }
                 match durable {
                     DurablePoint::Empty => {
                         if through.0 == 0 && *chain == EMPTY_CHAIN && last_masking.0 == 0 {
                             Ok(())
                         } else {
-                            Err(LogError::InvalidBasis)
+                            Err(Refusal::InvalidBasis)
                         }
                     }
                     DurablePoint::Fork { parent, cap } => {
@@ -311,7 +311,7 @@ impl RootBasis {
                             || *chain != fork_chain(parent, *cap)
                             || last_masking != parent.last_masking.min(*cap)
                         {
-                            return Err(LogError::InvalidBasis);
+                            return Err(Refusal::InvalidBasis);
                         }
                         check_checkpoint(parent, verifier, fetch, true)
                     }
@@ -322,7 +322,7 @@ impl RootBasis {
                             || cp.last_masking != last_masking
                             || root.is_some_and(|r| !cp.names(r))
                         {
-                            return Err(LogError::InvalidBasis);
+                            return Err(Refusal::InvalidBasis);
                         }
                         check_checkpoint(cp, verifier, fetch, false)
                     }
@@ -341,18 +341,18 @@ impl RootBasis {
         through: Lsn,
         chain: Digest32,
         leaves: Vec<Digest32>,
-    ) -> LogResult<Self> {
+    ) -> ReadResult<Self> {
         if through <= prev_through {
-            return Err(LogError::StaleRoot {
+            return Err(Refusal::StaleRoot {
                 through: prev_through,
             });
         }
         if u64::try_from(leaves.len()).ok() != Some(through.0 - prev_through.0) {
-            return Err(LogError::InvalidBasis);
+            return Err(Refusal::InvalidBasis);
         }
         let folded = chain_fold_leaves(prev_chain, &leaves);
         if folded != chain {
-            return Err(LogError::ChainMismatch { chain: folded });
+            return Err(Refusal::ChainMismatch { chain: folded });
         }
         let (prev, mut all_leaves) = match prev_basis {
             RootBasis::Checkpoint(cp) => (cp.clone(), Vec::new()),
@@ -365,7 +365,7 @@ impl RootBasis {
                 ..
             } => (cp.clone(), Vec::new()),
             RootBasis::Empty | RootBasis::Fork { .. } | RootBasis::Lost { .. } => {
-                return Err(LogError::InvalidBasis);
+                return Err(Refusal::InvalidBasis);
             }
         };
         all_leaves.extend(leaves);
@@ -385,7 +385,7 @@ impl Head {
         db: &DbRef,
         verifier: &dyn IdentityVerifier,
         fetch: Option<&dyn RootFetch>,
-    ) -> LogResult<()> {
+    ) -> ReadResult<()> {
         match self {
             Head::Hot { .. } => Ok(()),
             Head::Cold {
@@ -412,7 +412,7 @@ impl Head {
                 last_masking,
             } => {
                 if matches!(cause, EndCause::Lost { .. }) != basis.is_lost() {
-                    return Err(LogError::UnprovenLoss);
+                    return Err(Refusal::UnprovenLoss);
                 }
                 if matches!(
                     basis,
@@ -422,7 +422,7 @@ impl Head {
                     }
                 ) && root.is_none()
                 {
-                    return Err(LogError::InvalidBasis);
+                    return Err(Refusal::InvalidBasis);
                 }
                 basis.check(
                     db,
@@ -578,35 +578,37 @@ impl Ending {
     }
 }
 
-impl LogError {
-    /// The contract error for a law refusal (API-v1 §2.2):
+impl Refusal {
+    /// The contract refusal for a law refusal (API-v1 §2.2):
     /// - `Ended { .. }` becomes `Ended { current }`;
     /// - `ChainMismatch` carries `chain`, the chain the seal compared against
     ///   (the recovered chain at `E` for `Park` and `Moved`, the fold for
     ///   `Reroot`);
     /// - positions become `Lsn`;
-    /// - `Unreachable` (the fence reached no quorum) is `Unavailable`;
+    /// - `Unreachable` (the fence reached no quorum) stays `Unreachable`; a
+    ///   seal that sent the fence reports it as `WriteError::Unknown` instead
+    ///   (nothing is definite once a request left this process);
     /// - `Inconsistent` becomes `Corrupted`.
-    pub fn from_law(refusal: law::Refusal, current: &Versioned<Head>, chain: Digest32) -> LogError {
+    pub fn from_law(refusal: law::Refusal, current: &Versioned<Head>, chain: Digest32) -> Refusal {
         match refusal {
-            law::Refusal::Ended { .. } => LogError::Ended {
+            law::Refusal::Ended { .. } => Refusal::Ended {
                 current: Box::new(current.clone()),
             },
-            law::Refusal::InvalidBasis => LogError::InvalidBasis,
-            law::Refusal::TailBeyondRoot { end } => LogError::TailBeyondRoot { end: Lsn(end) },
-            law::Refusal::RootBeyondTail { end } => LogError::RootBeyondTail { end: Lsn(end) },
-            law::Refusal::ChainMismatch => LogError::ChainMismatch { chain },
-            law::Refusal::StaleRoot { through } => LogError::StaleRoot {
+            law::Refusal::InvalidBasis => Refusal::InvalidBasis,
+            law::Refusal::TailBeyondRoot { end } => Refusal::TailBeyondRoot { end: Lsn(end) },
+            law::Refusal::RootBeyondTail { end } => Refusal::RootBeyondTail { end: Lsn(end) },
+            law::Refusal::ChainMismatch => Refusal::ChainMismatch { chain },
+            law::Refusal::StaleRoot { through } => Refusal::StaleRoot {
                 through: Lsn(through),
             },
-            law::Refusal::UnprovenLoss => LogError::UnprovenLoss,
-            law::Refusal::NotLost => LogError::NotLost,
-            law::Refusal::EndMismatch { actual } => LogError::EndMismatch {
+            law::Refusal::UnprovenLoss => Refusal::UnprovenLoss,
+            law::Refusal::NotLost => Refusal::NotLost,
+            law::Refusal::EndMismatch { actual } => Refusal::EndMismatch {
                 actual: Lsn(actual),
             },
-            law::Refusal::Unreachable => LogError::Unavailable,
-            law::Refusal::Exhausted => LogError::Exhausted,
-            law::Refusal::Inconsistent => LogError::Corrupted,
+            law::Refusal::Unreachable => Refusal::Unreachable,
+            law::Refusal::Exhausted => Refusal::Exhausted,
+            law::Refusal::Inconsistent => Refusal::Corrupted,
         }
     }
 }
