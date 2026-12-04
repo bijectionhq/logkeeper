@@ -2999,3 +2999,48 @@ async fn reading_dropped_segment_after_successor_drop_returns_punctured() {
     writer.drop_segment(&s2, &cp2).await.unwrap();
     assert_eq!(reader.read(&s1, Lsn(1), 16).await, Err(LogError::Punctured));
 }
+
+/// Chaos regression (seed 561): when a minority keeper missed the quorum fence
+/// while offline and returns unfenced before `drop_segment`, `drop_segment`
+/// must not return `NotFenced` after deleting `K_S`; instead it treats keeper
+/// byte drop as hygiene, fences and drops the lagging minority keeper, and
+/// returns `Ok(())`.
+#[tokio::test(start_paused = true)]
+async fn drop_segment_succeeds_and_fences_lagging_minority_keeper() {
+    let world = World::new(Q);
+    let db = world.db(72);
+    let writer = world.log(1);
+    let reader = world.log(2);
+
+    let h1 = wake(&writer, &db, 1).await;
+    let s1 = hot(&h1);
+    let a1 = writer.append(&s1, Lsn(1), vec![rec(b"s1")]).await.unwrap();
+    let root = Bytes::from_static(b"root@1");
+    let cp1 = writer
+        .checkpoint(&s1, Lsn(1), root_digest(&root), Lsn(0))
+        .unwrap();
+    world.roots.put(
+        root,
+        db.clone(),
+        Lsn(1),
+        a1.chain,
+        RootBasis::Checkpoint(Box::new(cp1.clone())),
+    );
+
+    // Take one keeper offline while resealing s1 -> s2 so that keeper never
+    // saw the fence on s1.
+    let lagging = s1.genesis.members[0].keeper;
+    world.keepers.stop(lagging);
+    let _h2 = writer.reseal(&db, Some(cp1.clone())).await.unwrap();
+
+    // Lagging keeper returns (still `fenced == false` for s1!).
+    world.keepers.restart(lagging);
+    assert!(!world.keepers.state(lagging, s1.id).unwrap().fenced);
+
+    // Drop s1: admit_drop sees quorum fenced, K_S is deleted, lagging keeper
+    // is fenced & dropped as hygiene, and `drop_segment` returns Ok(()).
+    writer.drop_segment(&s1, &cp1).await.unwrap();
+    assert!(world.segment_keys.is_deleted(s1.id));
+    assert!(world.keepers.state(lagging, s1.id).unwrap().fenced);
+    assert_eq!(reader.read(&s1, Lsn(1), 16).await, Err(LogError::Punctured));
+}

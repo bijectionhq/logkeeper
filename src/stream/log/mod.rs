@@ -1189,16 +1189,28 @@ impl Log {
         let mut chain_ids = HashSet::new();
         chain_ids.insert(installed.id);
         let mut cursor = installed.clone();
-        while let Predecessor::Segment { id, .. } = &cursor.genesis.predecessor {
+        // If the predecessor walk cannot reach the origin (e.g. an intermediate
+        // segment is temporarily unreachable or already dropped), fail closed
+        // for any candidate below `walked_floor`: it might lie in the unwalked
+        // tail of the head chain after an earlier ambiguous CAS.
+        let mut walked_floor: Option<Lsn> = None;
+        while let Predecessor::Segment { id, base, .. } = &cursor.genesis.predecessor {
             chain_ids.insert(*id);
             match self.predecessor(&cursor).await {
                 Ok(Some(older)) => cursor = older,
-                _ => break,
+                _ => {
+                    walked_floor = Some(*base);
+                    break;
+                }
             }
         }
         let mut remaining = Vec::new();
         for (orphan_id, orphan_base) in candidates {
             let in_chain = chain_ids.contains(&orphan_id);
+            if !in_chain && walked_floor.is_some_and(|floor| orphan_base < floor) {
+                remaining.push((orphan_id, orphan_base));
+                continue;
+            }
             if !rules::orphan_deletable(in_chain, orphan_base.0, installed.genesis.base.0) {
                 // In the head chain (e.g. after an earlier ambiguous CAS):
                 // NEVER delete its K_S, nor keep it as a candidate. Above the
@@ -2198,7 +2210,11 @@ impl Log {
             .delete(segment.id)
             .await
             .map_err(segment_key_error)?;
-        // Hygiene: ask keepers to drop ciphertext bytes.
+        // Hygiene: ask keepers to drop ciphertext bytes. `admit_drop` already
+        // proved a quorum is fenced and `K_S` is now permanently deleted, so a
+        // lagging minority keeper that missed the earlier fence gets fenced and
+        // dropped as best-effort hygiene — never return `NotFenced` after `K_S`
+        // is already gone (`IDEAL.md` §0.1).
         let replies = futures::future::join_all(segment.genesis.members.iter().map(|m| {
             self.call(
                 m.keeper,
@@ -2208,9 +2224,24 @@ impl Log {
             )
         }))
         .await;
-        for reply in replies {
+        for (member, reply) in segment.genesis.members.iter().zip(replies) {
             if let Ok(SegReply::Refused(SegRefusal::NotFenced)) = reply {
-                return Err(LogError::NotFenced);
+                let _ = self
+                    .call(
+                        member.keeper,
+                        SegRequest::Fence {
+                            segment: segment.id,
+                        },
+                    )
+                    .await;
+                let _ = self
+                    .call(
+                        member.keeper,
+                        SegRequest::Drop {
+                            segment: segment.id,
+                        },
+                    )
+                    .await;
             }
         }
         Ok(())
