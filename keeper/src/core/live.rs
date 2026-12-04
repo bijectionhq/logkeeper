@@ -71,13 +71,28 @@ impl Live {
         law::previous_admission(held.is_some(), held == Some(seal.previous))
     }
 
-    /// HEADS-v1 H2: the `Equivocated` refusal of `seal`, with this keeper's
-    /// own seal at the same `last`, else the one ending at `previous_last`.
+    /// HEADS-v1 H2, H7: the `Equivocated` refusal of `seal`, with a held
+    /// seal that equivocates with it (`BatchSeal::equivocates`, so the two
+    /// seals alone are evidence): the one ending at `last`, else the one
+    /// covering `last` (a held batch spanning it, which overlaps), else the
+    /// one ending at `previous_last`, else any; `None` only if no held seal
+    /// equivocates with it (e.g. the one that would was trimmed).
     pub(super) fn evidence(&self, seal: &BatchSeal) -> SegRefusal {
-        let held = self
+        use std::ops::Bound::{Excluded, Unbounded};
+        let equivocates = |held: &&BatchSeal| held.equivocates(seal);
+        let at_last = self.seals.get(&seal.last).filter(equivocates);
+        let covering = self
             .seals
-            .get(&seal.last)
-            .or_else(|| self.seals.get(&seal.previous_last))
+            .range((Excluded(seal.last), Unbounded))
+            .next()
+            .map(|(_, held)| held)
+            .filter(|held| held.previous_last < seal.last)
+            .filter(equivocates);
+        let at_previous = self.seals.get(&seal.previous_last).filter(equivocates);
+        let held = at_last
+            .or(covering)
+            .or(at_previous)
+            .or_else(|| self.seals.values().find(|held| held.equivocates(seal)))
             .copied();
         SegRefusal::Equivocated { held }
     }
