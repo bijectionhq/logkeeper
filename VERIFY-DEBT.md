@@ -70,6 +70,7 @@ passed.
 | Commit | Change | Checks run | Checks owed |
 |---|---|---|---|
 | G3 claim | Claim the proto wire split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
+| G3 cursor names | Rename the private hint and wire cursors | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-proto` with all targets and features |
 
 ## Codex G5
 

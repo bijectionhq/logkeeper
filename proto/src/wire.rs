@@ -24,15 +24,15 @@ pub const VERSION: u8 = 0xEF;
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
 
-struct Out(Vec<u8>);
+struct WireWriter(Vec<u8>);
 
-impl Default for Out {
+impl Default for WireWriter {
     fn default() -> Self {
         Self(vec![VERSION])
     }
 }
 
-impl Out {
+impl WireWriter {
     fn seal(&mut self, seal: &BatchSeal) {
         seal.put(&mut self.0);
     }
@@ -101,9 +101,9 @@ impl Out {
     }
 }
 
-struct In<'a>(&'a [u8]);
+struct WireReader<'a>(&'a [u8]);
 
-impl<'a> In<'a> {
+impl<'a> WireReader<'a> {
     fn open(bytes: &'a [u8]) -> Option<Self> {
         match bytes.split_first()? {
             (&VERSION, rest) => Some(Self(rest)),
@@ -219,7 +219,7 @@ impl<'a> In<'a> {
 }
 
 pub fn encode_request(request: &SegRequest) -> Vec<u8> {
-    let mut out = Out::default();
+    let mut out = WireWriter::default();
     match request {
         SegRequest::Genesis { genesis } => {
             out.u8(1);
@@ -291,7 +291,7 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
 }
 
 pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
-    let mut input = In::open(bytes)?;
+    let mut input = WireReader::open(bytes)?;
     let request = match input.u8()? {
         1 => SegRequest::Genesis {
             genesis: input.genesis()?,
@@ -342,7 +342,7 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
     input.done(request)
 }
 
-fn encode_refusal(out: &mut Out, refusal: SegRefusal) {
+fn encode_refusal(out: &mut WireWriter, refusal: SegRefusal) {
     match refusal {
         SegRefusal::Fenced => out.u8(1),
         SegRefusal::NotWriter => out.u8(2),
@@ -375,7 +375,7 @@ fn encode_refusal(out: &mut Out, refusal: SegRefusal) {
     }
 }
 
-fn decode_refusal(input: &mut In<'_>) -> Option<SegRefusal> {
+fn decode_refusal(input: &mut WireReader<'_>) -> Option<SegRefusal> {
     Some(match input.u8()? {
         1 => SegRefusal::Fenced,
         2 => SegRefusal::NotWriter,
@@ -404,7 +404,7 @@ fn decode_refusal(input: &mut In<'_>) -> Option<SegRefusal> {
 }
 
 pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
-    let mut out = Out::default();
+    let mut out = WireWriter::default();
     match reply {
         SegReply::Created => out.u8(0x81),
         SegReply::Accepted {
@@ -459,7 +459,7 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
 }
 
 pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
-    let mut input = In::open(bytes)?;
+    let mut input = WireReader::open(bytes)?;
     let reply = match input.u8()? {
         0x81 => SegReply::Created,
         0x82 => SegReply::Accepted {
@@ -505,7 +505,7 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
 }
 
 pub fn encode_event(event: &Event) -> Vec<u8> {
-    let mut out = Out::default();
+    let mut out = WireWriter::default();
     match event {
         Event::Created { genesis } => {
             out.u8(1);
@@ -543,7 +543,7 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
 }
 
 pub fn decode_event(bytes: &[u8]) -> Option<Event> {
-    let mut input = In::open(bytes)?;
+    let mut input = WireReader::open(bytes)?;
     let event = match input.u8()? {
         1 => Event::Created {
             genesis: input.genesis()?,

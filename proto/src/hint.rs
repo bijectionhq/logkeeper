@@ -45,9 +45,9 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&s.as_bytes()[..s.len().min(usize::from(u16::MAX))]);
 }
 
-struct In<'a>(&'a [u8]);
+struct HintReader<'a>(&'a [u8]);
 
-impl<'a> In<'a> {
+impl<'a> HintReader<'a> {
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let (head, rest) = self.0.split_at_checked(n)?;
         self.0 = rest;
@@ -109,7 +109,7 @@ impl KeeperHint {
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut input = In(bytes.strip_prefix(TAG)?);
+        let mut input = HintReader(bytes.strip_prefix(TAG)?);
         let keeper = KeeperId(input.u128()?);
         let zone = input.str()?;
         let address = input.str()?;
