@@ -153,3 +153,19 @@ done-when:
   API-v1 c7, which rewrites the call sites.
 - **`logkeeper::Log`:** being reshaped by API-v1 itself (role traits and the Writer capability). Not a
   Codex task.
+
+## G6 Split `keeper::Segments`'s `decide` by request
+status: todo
+files: `keeper/src/core.rs` (1,341 lines), `keeper/src/lib.rs`
+today: `Segments` (`core.rs:209`, 21 methods, 656 lines in one impl) holds a `decide(caller, now_ms, wall_us, request)`
+that matches the 9 `SegRequest` kinds (Genesis, Append, Beacon, Fence, Repair, Query, Read, Describe, Trim) inline,
+plus `Live` (`core.rs:55`) and the WAL event application. TERM-v1 c2 has landed and API-v1 changes no keeper code
+(keepers see only Fence/Repair), so this is now free.
+target: `keeper::core` becomes a private module tree: `core/mod.rs` keeps `Segments`, its state and a thin `decide`
+that dispatches; one private module per request family (`genesis`, `append` (+beacon), `fence` (+repair),
+`read` (query/read/describe), `trim`), each an `impl Segments` block with the handler moved verbatim; `live.rs` for
+`Live`; `apply.rs` for WAL event application. `decide` stays pure (no I/O, no clock beyond its arguments). The keeper
+crate's root facade is unchanged.
+caution: `keeper-not-codec` crate-graph rule applies to `logkeeper_keeper::core`; `law_tests` and keeper unit tests
+live beside it — keep their `use super::` paths resolving. Verus/link bindings: run `run.py --static`.
+done-when: `decide` under ~60 lines; no core file over ~350 lines; gates pass.
