@@ -2,7 +2,9 @@
 
 Status: requested by RTDB's storage session (RTDB `90013ed2c6`, `71d54bd520` already code against it) for
 Bijection's rollback-trust feature; approved by the design partner 2026-12-04 with the binding conditions in H2, H6 and
-H7, and RTDB's three later asks (H1 `previous_last`, H8, H9). Built (unverified): written and landed, nothing compiled, run or proved until the final pass
+H7, and RTDB's three later asks (H1 `previous_last`, H8, H9). **Built (unverified)**: spec `a264baff`, `f1e094c0`;
+contract and law `fc8c8db8`; keeper `809fbad6`; client `3b13ca98`; testkit and conformance `2fc2ec3f`; evidence fix
+`3577a772`. Nothing is compiled, run or proved until the final pass
 (`VERIFY-DEBT.md` § HEADS-v1; `docs/endgame/TRACE.md` § HEADS-v1).
 
 ## Goal
@@ -65,9 +67,14 @@ A keeper holds its chain at the positions `[base - 1, accepted]`.
   covering seal whose `previous_last` is not held is not covering (not definite).
 
 `SegRefusal::Equivocated { held: Option<BatchSeal> }` (wire code 18, followed by an optional seal) is the evidence
-the keeper has. `held` is its own writer seal at the same `last` if it holds one, else the seal of the batch ending
-at `previous_last` (its `chain` is what `previous` should have been), else `None` (that seal was trimmed). The
-requester holds the other signed payload, the seal it sent. The client maps `Equivocated` to `Refusal::Corrupted`
+the keeper has. `held` is a writer seal the keeper holds that **itself equivocates** with the supplied seal
+(`BatchSeal::equivocates`, H7), so that the two seals alone are evidence. The keeper picks the one ending at the same
+`last`, else the held batch that covers `last` (it overlaps), else the one ending at `previous_last` (its `chain` is
+what `previous` should have been), else any held seal that equivocates. `held` is `None` only if no held seal
+equivocates with it, for example once the one that would has been trimmed. Example (the proof lane's, fixed in
+`3577a772`): a keeper holds `(0, 1]` and `(1, 3]` and is sent `(1, 2]` with the right `previous` but another chain
+at 2. The evidence is `(1, 3]`, never `(0, 1]`, which links with the supplied seal. The requester holds the other
+signed payload, the seal it sent. The client maps `Equivocated` to `Refusal::Corrupted`
 (definite). A writer that receives it is broken: equivocation means two holders of the writer key, and the segment
 must be resealed.
 
@@ -77,9 +84,10 @@ must be resealed.
 segment's members, the same quorum rule as `query`. The answer is the verified writer seal (`genesis.segment_key`,
 `SignKind::Batch`) with the highest `last` at or below the quorum's committed position (`Query::commit`, capped at
 `target`), taken from the responders' `SegState::{tip, signed}`. When the quorum is all unfenced and `commit >=
-target`, that is the seal at `target`. `None` when no responder holds a record (an empty segment). If records are
-held but no responder carries a verifying seal at or below the committed position, the answer is `Corrupted`. It
-never fences, never seals, and writes nothing. Refusals are `query`'s (`NotInScope`, `NotFound`, `Unreachable`).
+target`, that is the seal at `target`. `None` when no responder holds a record (an empty segment) or nothing is committed yet. If the quorum carries no
+verifying seal at or below its committed position (its states name only later batches), the answer is
+`Unreachable`, which is retryable. It never fences, never seals, and writes nothing. Refusals are `query`'s
+(`NotInScope`, `NotFound`, `Unreachable`).
 
 ## H4. `Reads::seals_after`
 

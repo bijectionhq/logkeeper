@@ -359,12 +359,17 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 | `Writer` | `append(at, records)` | the writer | Seals payloads under `K_S` (random nonce), sends ciphertext to a quorum, returns `Appended { end, chain, witnessed }`. Definite only if nothing was sent (`Gap`, `TooLarge`, roll due: `Expired`, broken or degraded: `Fenced`/`Expired`/`Unreachable`) or every member refused it (`Fenced`, else `Expired`); otherwise `Unknown(Append)`, a post-send `Fenced` with a member that may hold the batch included: reseal, and the batch landed iff the recovered `E >= last`. |
 | `Writer` | `checkpoint(through, root, last_masking)` | the writer | Returns `Checkpoint` for `through`. In the writer's segment (`through >= base`): `Committed`, the writer's `SignKind::Batch` `BatchSeal` at committed batch end `through` (`NotFound` if not a batch end, `Uncommitted { commit }` if not committed). In a sealed predecessor `P` of the writer's own chain (`Predecessor::Segment` links, at most 64; `P.base <= through <= E(P)`, else `NotFound`): at `through == E(P)`, `Sealed` with the link's quorum fence certificate; below `E(P)`, `Committed` with `P`'s writer seal (`commit = E(P)`) at a batch end of `P`, only if this process wrote `P` (self-seal / roll), else `Needed { through: E(P) }`. `last_masking` outside `[masking_base, through]` of the named segment is `InvalidBasis`. Verified by the unchanged `Checkpoint::verify` (SPEC §3.3). |
 | `Writer` | `committed_seal(through)` | the writer | Returns the `BatchSeal` `checkpoint` would put in `Committed` evidence for batch end `through` of the writer's segment: signed by the segment's writer key (`SignKind::Batch`), `last = through`, chain at `through`, `commit >= through`. `NotFound` if not a batch end, `Uncommitted { commit }` until committed. No keeper call. The caller keeps it with a pending cut; after a roll or failover any writer builds the cut's checkpoint with `Checkpoint::committed_from(P's header, through, seal.chain, root, last_masking, seal)`, which `Checkpoint::verify` accepts unchanged (SPEC §3.3). |
+| `Writer` | `committed_seal_holding(at)` | the writer | HEADS-v1 H8: a fresh writer seal of the batch holding `at` (`previous_last < at <= last`), in the writer's segment (`commit` = the writer's; `Uncommitted { commit }` below `last`) or in a self-sealed predecessor (`commit = E(P)`); `Needed { through: E(P) }` in a predecessor this process did not write; `NotFound` otherwise. No keeper call. |
 | `Writer` | `needs_reseal()` | the writer | True if broken, degraded, `D_seg` elapsed, or `max_segment_records` encryptions reached. |
 | `Writer` | `reseal(self, checkpoint: Option<Checkpoint>)` | the writer | Self-seal / `D_seg` / `2^30` roll (Ruling 3), consuming the writer and returning the new one. A failure returns `ResealFailed { error, writer }`, with the old writer only if nothing was fenced yet; an `End` head is `Ended { current }` with no writer. |
 | `Reads` | `query(segment)` | in scope | Queries all 3 members and returns as soon as a quorum answers; if ANY responder in that quorum is fenced (including 1 fenced + 1 unfenced), returns `fenced: true` at once without waiting for the third. |
 | `Reads` | `fresh(db)` | in scope | Single reader rule (§6). An `End` head is `Fresh::Settled` at `end`. |
 | `Reads` | `read(segment, from, max)` | in scope | Reads committed ciphertext from keepers, verifies batch seals, fetches `K_S` (cached `<= L_key`), opens payloads, returns `Page { records, committed, sealed, chain }`; the final segment of a terminal end answers `committed = end`, never above it. Returns `Trimmed { base }` if `from < base`, or `Punctured` if `K_S` was deleted. |
 | `Reads` | `predecessor(segment)`, `genesis(id, members)` | in scope | Walks older segments. |
+| `Reads` | `latest_seal(segment)` | in scope | HEADS-v1 H3: one query round; the verified writer seal with the highest `last` at or below the quorum's committed position (`Query::commit`), from the responders' tip and signed seals; `None` for an empty segment; `Unreachable` if the quorum carries no verifying seal there yet. Never fences or seals. |
+| `Reads` | `seals_after(segment, after, max)` | in scope | HEADS-v1 H4: the seals of batches ending in `(after, committed]`, ascending, at most `max`, from one keeper read; each verified, its chain checked against the records, consecutive seals linked (`previous_last`, `previous`), else `Corrupted`; `Trimmed { base }` below a keeper's base; `Punctured` once dropped. |
+| `Reads` | `seal_holding(segment, at)` | in scope | HEADS-v1 H9: the writer's stored seal of the batch holding `at` (`<= committed`), checked as `seals_after`'s; `Trimmed { base }`, `Punctured` once dropped, `NotFound` outside `[base, committed]`. Its `commit` field may be below `last`. |
+| `Reads` | `heads(dbs)` | in scope | HEADS-v1 H5: default method, `head` of each database, at most `HEADS_CONCURRENCY` (32) at once, answers in input order. |
 | `Reads` | `feed(db, from, max)` | in scope | Change feed (`Feed::Records` or `Feed::History { through }`); a terminal end from Hot walks down from its final segment. |
 | `Maintenance` | `fence(segment)` | in scope | Fences a quorum, recovers and re-replicates `E`, returns `FenceCertificate`; no quorum after sending is `Unknown(Keepers)` (idempotent: retry). |
 | `Maintenance` | `trim(segment, coverage: &Checkpoint)` | the segment's writer node | Verifies `coverage` (`coverage.db == *segment.db()`, `Checkpoint::verify`) and reclaims the covered prefix on keepers, advancing their lowest retained position `base` up to `min(coverage.through, accepted) + 1`. A batch-end seal above the newest checkpoint stays readable until a checkpoint covers it: keepers store the writer's seal of every batch end they hold (`read` returns those in range) and drop one only on a trim through it or a drop of the segment, both of which need a covering checkpoint; keeper expiry touches only empty, never-appended segments. Such a stored seal proves the chain at its batch end but carries `commit < last` (it is signed before its batch is acknowledged), so it is not `Committed` checkpoint evidence on its own; capture `committed_seal` at cut time instead. |
@@ -381,7 +386,8 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
    register GET). Writer self-seal is hygiene only, never a second reader rule.
 2. **One signing operation:** `sign(kind: SignKind, bytes)` with closed
    `SignKind`:
-   - `SignKind::Batch` → `"logkeeper/batch/v1\0"` (segment writer key)
+   - `SignKind::Batch` → `"logkeeper/batch/v2\0"` (segment writer key; `v2` since HEADS-v1: the payload is
+     `segment ‖ last ‖ previous_last ‖ previous ‖ chain ‖ commit`)
    - `SignKind::Checkpoint` → `"logkeeper/checkpoint/v1\0"` (segment writer key)
    - `SignKind::Fenced` → `"logkeeper/fenced/v1\0"` (keeper CA identity key)
    - `SignKind::Attestation` → `"logkeeper/attestation/v1\0"` (node CA identity key)
@@ -419,13 +425,14 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 
 | Artifact | New Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 14` | `<= 13` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 15` (HEADS-v1: seals in links and checkpoints carry `previous_last`, `previous`) | `<= 14` |
+| `BatchSeal` | `last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ signature`, `BATCH_SEAL_BYTES = 152`, signed under `"logkeeper/batch/v2\0"` (HEADS-v1) | 112-byte seals, `batch/v1` |
 | Sealed record / payload AAD | `masking u8 ‖ nonce ‖ ct ‖ tag`, `"logkeeper/payload/v2\0"` | `nonce ‖ ct ‖ tag`, `v1` |
 | `SegmentId` hash tag | `"logkeeper/segment/v17\0"` | `<= v16` |
-| `HeadRecord` tag | `"logkeeper/head/v14\0"` (TERM-v1: `End.cause`) | `<= v13` |
-| `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `<= v12` |
-| Segment wire / WAL version | `wire::VERSION = 0xEF` (exact match; adds `SegRefusal::Unavailable` for `Witness`) | every other value (`0xF0..=0xFF` were used before) |
-| Keeper WAL magic | `b"LKSEGW17"` | `LKSEGW16` and older |
+| `HeadRecord` tag | `"logkeeper/head/v15\0"` (HEADS-v1 seals; v14 added TERM-v1 `End.cause`) | `<= v14` |
+| `InclusionProof` tag | `"logkeeper/proof/v14\0"` (HEADS-v1 seal) | `<= v13` |
+| Segment wire / WAL version | `wire::VERSION = 0xEE` (exact match; HEADS-v1 152-byte seals and `SegRefusal::Equivocated`) | every other value (`0xEF..=0xFF` were used before) |
+| Keeper WAL magic | `b"LKSEGW18"` | `LKSEGW17` and older |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
 | Conformance history export | `log_history::VERSION = 16` | `<= 15` |

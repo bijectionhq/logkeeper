@@ -142,7 +142,7 @@ Each segment is named by `SegmentId` = first 16 bytes of
 `SHA-256("logkeeper/segment/v17\0" ‖ header.bytes())`, where `SegmentHeader`
 carries:
 
-- `format: u16` (`LOG_FORMAT = 14`; older formats are refused)
+- `format: u16` (`LOG_FORMAT = 15`; older formats are refused)
 - `db: DbRef` (`cell`, `pool`, `db`)
 - `writer: KeyDigest` (writer mTLS SPKI SHA-256)
 - `writer_node: NodeId`
@@ -223,6 +223,17 @@ anything beyond the writer and in-scope requests below.
   flip it at a lagging keeper.
 - **K5 (Repair):** Only fenced segments accept `Repair`, and only with a valid
   writer `BatchSeal` chain extending `accepted`.
+- **K8 (Seal hash chain, HEADS-v1):** every `BatchSeal` names its batch
+  `(previous_last, last]` and the chain digest `previous` at `previous_last`
+  (`base - 1` and `chain_base(segment)` for a segment's first batch). An
+  Append's seal must have `previous_last + 1 == at` (`Malformed`). On Append,
+  Beacon and Repair, a keeper holding its chain at `previous_last` refuses a
+  different `previous` with the definite `SegRefusal::Equivocated { held }`
+  (`held`, a held seal that itself equivocates with the supplied one, is the
+  evidence; nothing stored);
+  one that does not hold it never refuses definitely (an Append is `Gap`, a
+  Beacon is noted, a Repair seal does not cover). A contiguous append always
+  holds `at - 1` (`law::previous_held`). See [HEADS-v1](HEADS-v1.md).
 - **K6 (Trim & empty expiry):** `Trim` reclaims a prefix covered by a verified
   `Checkpoint` (`coverage.db == *segment.db()`, `Checkpoint::verify`), advancing
   the keeper's lowest retained position `base` (initialized to `genesis.base`)
@@ -358,7 +369,7 @@ Every `Cold` or `End` head carries a non-optional `RootBasis`:
 ## 4. Head Register & Lifecycle (`seal`)
 
 One register object per database at `head/<pool>/<hh>/<db>` holds a
-`HeadRecord` (`"logkeeper/head/v14\0"`):
+`HeadRecord` (`"logkeeper/head/v15\0"`):
 
 - `Head::Hot { segment, writer, genesis }`
 - `Head::Cold { root, through, chain, basis, last_masking }`
@@ -428,7 +439,7 @@ backing off exponentially on unchanged fenced heads up to `fresh_deadline`.
 
 ## 6. History Proofs (`logkeeper-history`)
 
-`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v13\0"`):
+`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v14\0"`):
 - **Masking:** `proof.record.masking` must equal the sealed record's byte 0
   (`ProofError::Masking`); the leaf then binds it.
 - **Anchor:** `Anchor::Segment` (walk from `Head::Hot` to the record's segment)
@@ -453,7 +464,7 @@ Every signature passes through `sign(kind: SignKind, bytes: &[u8])`, signing
 
 | `SignKind` | Context string | Key | Purpose |
 | --- | --- | --- | --- |
-| `Batch` | `"logkeeper/batch/v1\0"` | Segment writer key (Ed25519) | Append, beacon, and `CheckpointEvidence::Committed` `BatchSeal`s |
+| `Batch` | `"logkeeper/batch/v2\0"` | Segment writer key (Ed25519) | Append, beacon, and `CheckpointEvidence::Committed` `BatchSeal`s over `segment ‖ last ‖ previous_last ‖ previous ‖ chain ‖ commit` (HEADS-v1) |
 | `Checkpoint` | `"logkeeper/checkpoint/v1\0"` | Segment writer key (Ed25519) | Reserved domain-separated context (never accepted on `BatchSeal`) |
 | `Fenced` | `"logkeeper/fenced/v1\0"` | Keeper CA identity key | `SignedFenced` quorum fence replies |
 | `Attestation` | `"logkeeper/attestation/v1\0"` | Node CA identity key | Node attestations |
@@ -479,14 +490,15 @@ disk by content SHA-256 fingerprint (`identity_reload_ms`, default 1000 ms):
 
 | Artifact | Current Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 14` | `<= 13` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 15` | `<= 14` |
+| `BatchSeal` | 152 bytes, `last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ signature` (HEADS-v1) | 112-byte seals |
 | Payload AAD tag | `"logkeeper/payload/v2\0"` (`masking u8 ‖ nonce ‖ ct ‖ tag`) | `v1` (`nonce ‖ ct ‖ tag`) |
 | `SegmentId` hash tag | `"logkeeper/segment/v17\0"` | `<= v16` |
-| `HeadRecord` tag | `"logkeeper/head/v14\0"` (TERM-v1: `End.cause`) | `<= v13` |
-| `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `<= v12` |
+| `HeadRecord` tag | `"logkeeper/head/v15\0"` (HEADS-v1 seals) | `<= v14` |
+| `InclusionProof` tag | `"logkeeper/proof/v14\0"` (HEADS-v1 seal) | `<= v13` |
 | `kwire` frame version | `VERSION = 2` | `!= 2` |
-| Segment wire / WAL version | `logkeeper_proto::wire::VERSION = 0xEF` (exact match) | every other value |
-| Keeper WAL magic | `b"LKSEGW17"` | `LKSEGW16` and older |
+| Segment wire / WAL version | `logkeeper_proto::wire::VERSION = 0xEE` (exact match) | every other value |
+| Keeper WAL magic | `b"LKSEGW18"` | `LKSEGW17` and older |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
 | Conformance history export | `logkeeper_testkit::conformance::VERSION = 16` (next kinds `hot`, `park`, `reroot`, `moved`, `lost`, `terminal`; failures as `WriteError`) | `<= 15` |
@@ -555,14 +567,16 @@ disk by content SHA-256 fingerprint (`identity_reload_ms`, default 1000 ms):
 - **A1 (Writer capability).** Only `seal(Next::Hot)` and `Writer::reseal` produce a writer. The writer is a
   `Box<dyn Writer>`:
   - it is neither `Clone` nor `Copy`;
-  - its methods are `append`, `checkpoint`, `committed_seal`, `needs_reseal` and `reseal(self)`, and `reseal`
+  - its methods are `append`, `checkpoint`, `committed_seal`, `committed_seal_holding` (HEADS-v1),
+    `needs_reseal` and `reseal(self)`, and `reseal`
     consumes it;
   - dropping it zeroizes its signer and `K_S` and stops its beacons;
   - once the segment is known fenced, `append` refuses a definite `Fenced` without sending anything;
   - holding it never implies liveness.
 - **A2 (Roles).** The log interface is five object-safe traits:
   - `Heads` (`create`, `adopt`, `seal`);
-  - `Reads` (`head`, `fresh`, `query`, `read`, `predecessor`, `genesis`, `feed`);
+  - `Reads` (`head`, `fresh`, `query`, `read`, `predecessor`, `genesis`, `feed`, and HEADS-v1's
+    `latest_seal`, `seals_after`, `seal_holding` and the default `heads`);
   - `Writer`;
   - `Maintenance` (`fence`, `trim`, `drop_segment`);
   - `Clock` (`witness`).
@@ -579,3 +593,22 @@ disk by content SHA-256 fingerprint (`identity_reload_ms`, default 1000 ms):
     is resolved by `reseal`: it landed iff the recovered `E >= last`.
   - `Unreachable` is `Definite` only when nothing was sent to any member; any send, even unacknowledged, is
     `Unknown`.
+
+## 10. HEADS-v1 (built, unverified)
+
+[HEADS-v1](HEADS-v1.md) makes a segment's writer seals a hash chain, so that equivocation is evident from two seals:
+
+- **H1.** A seal is `last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ signature` (152 bytes), signed under
+  `logkeeper/batch/v2`. A re-signature keeps `previous_last` and `previous`.
+- **H2.** Keeper admission of `previous`: K8 in §2.2.
+- **H3 to H5, H8, H9.** Seal reads:
+  - `Reads::latest_seal`: one query round;
+  - `Reads::seals_after`: one keeper read, verified and linked;
+  - `Reads::seal_holding`: the stored seal of the batch holding a position;
+  - `Writer::committed_seal_holding`: a fresh seal of the batch holding a position;
+  - `Reads::heads`: a default method, at most 32 at once, answers in input order.
+- **H6.** Custody consequences carry the exact batch's seal.
+- **H7.** `law::seals_equivocate` decides equivocation from two seals.
+- **SEALREC-v1.** After a drop, an auditor can anchor only at `E(S)`, through the fence certificate, and at a
+  `Committed` checkpoint's `through`, through the writer seal. It can never anchor at an arbitrary cut, so
+  receipts carry the exact seal, captured before the reply.

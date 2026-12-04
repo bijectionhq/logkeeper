@@ -1036,6 +1036,33 @@ RTDB: one `KeeperDirectory` per cell, shared by its pool logs. Build one `HintDi
 the directory with `KeeperDirectory::new` over the same discovery, and call `refresh(&log)` for each log on its
 timer. RTDB's one-log-per-pool discovery is no longer needed.
 
+#### HEADS-v1 delta (2026-12-04)
+
+Writer-signed heads where equivocation is evident ([HEADS-v1](endgame/HEADS-v1.md); `fc8c8db8`, `809fbad6`,
+`3b13ca98`, `2fc2ec3f`, `3577a772`, built, unverified). This is a hard cutover with nothing deployed. Any `BatchSeal` RTDB
+builds or decodes, any `Reads` or `Writer` it implements, and any exhaustive match on `SegRefusal` change:
+
+| Item | Before | Now |
+|---|---|---|
+| `BatchSeal` | `{ last, chain, commit, signature }`, 112 bytes | `{ last, previous_last, previous, chain, commit, signature }`; **`BATCH_SEAL_BYTES = 152`**; encoding `last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ signature` |
+| Seal payload (`SignKind::Batch`) | `segment ‖ last ‖ chain ‖ commit`, context `logkeeper/batch/v1` | `segment u128 ‖ last u64 ‖ previous_last u64 ‖ previous 32 ‖ chain 32 ‖ commit u64`, context `logkeeper/batch/v2` |
+| `BatchSeal::sign_batch` / `logkeeper::sign_seal` | `(signer, segment, last, chain, commit)` | `(signer, segment, last, previous_last, previous, chain, commit)` |
+| `BatchSeal::payload` | `(segment, last, &chain, commit)` | `(segment, last, previous_last, &previous, &chain, commit)`; adds `payload_of(segment)`, `span_valid(base)`, `holds(at)`, `links_onto(&before)`, `equivocates(&other)` |
+| Format tags | `LOG_FORMAT` 14, `HEAD_TAG` v14, `PROOF_TAG` v13, wire `0xEF`, WAL `LKSEGW17` | `LOG_FORMAT` 15, `HEAD_TAG` v15, `PROOF_TAG` v14, wire `0xEE`, WAL `LKSEGW18` |
+| `Reads` | `head`, `fresh`, `query`, `read`, `predecessor`, `genesis`, `feed` | adds **required** `latest_seal(&SegmentRef) -> ReadResult<Option<BatchSeal>>`, `seals_after(&SegmentRef, after: Lsn, max: usize) -> ReadResult<Vec<BatchSeal>>`, `seal_holding(&SegmentRef, at: Lsn) -> ReadResult<BatchSeal>`, and the default `heads(&[DbRef]) -> Vec<ReadResult<Option<Versioned<Head>>>>` (`HEADS_CONCURRENCY` 32, input order; `join_bounded` exported). A wrapper RTDB implements must forward the three |
+| `Writer` | `committed_seal(through)` exact batch end only | adds **required** `committed_seal_holding(at: Lsn) -> ReadResult<BatchSeal>`: the batch holding `at`, current segment or self-sealed predecessor |
+| `latest_seal` answers | | `None` when empty or nothing is committed; `Unreachable` (retry) when the quorum carries no verifying seal at or below its commit |
+| `SegRefusal` | 17 codes | adds `Equivocated { held: Option<BatchSeal> }` (wire code 18): definite, nothing stored; `held` itself equivocates with the sent seal. The client maps it to `Refusal::Corrupted` (no new `Refusal` variant) |
+| `logkeeper_law` | | adds `PreviousAdmission`, `previous_admission`, `previous_held`, `SealSpan`, `seal_span_valid`, `seal_holds`, `seal_link`, `seals_equivocate` |
+| `logkeeper_testkit` | | `MemoryLog` implements the new reads and `committed_seal_holding`; `FaultLog` faults `latest_seal` as `LogCall::Query`, `seals_after` and `seal_holding` as `LogCall::Read`, `committed_seal_holding` as `LogCall::CommittedSeal` (no new `LogCall` variant) |
+
+Anchoring (SEALREC-v1, normative). After a drop, an auditor can anchor only at `E(S)`, through the fence
+certificate, and at a `Committed` checkpoint's `through`, through the writer seal. RTDB's custody receipts carry the
+genesis and the exact seal (`committed_seal`, `committed_seal_holding`, `seals_after`, `seal_holding`), captured
+before the reply. The code keeps a little more than the ruling relies on. A successor link's
+`Predecessor::Segment.seal` is the writer's seal at `E`, but its `commit` is usually below `E`, and it lives only as
+long as the successor genesis is reachable. It is never a custody anchor (HEADS-v1 "Anchoring after a drop").
+
 #### Historical RTDB import snapshot
 
 What RTDB named before migration (a grep of `rtdb/rust` at `origin/main`, 2026-12-04):
