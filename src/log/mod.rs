@@ -314,7 +314,8 @@ fn refusal_error(refusal: SegRefusal) -> Refusal {
         SegRefusal::NotFound => Refusal::NotFound,
         SegRefusal::FormatUnsupported => Refusal::FormatUnsupported,
         SegRefusal::Trimmed { base } => Refusal::Trimmed { base },
-        SegRefusal::Forged => Refusal::Corrupted,
+        // HEADS-v1 H2: a definite refusal; two holders of the writer key.
+        SegRefusal::Forged | SegRefusal::Equivocated { .. } => Refusal::Corrupted,
         SegRefusal::Expired => Refusal::Expired,
         SegRefusal::NotMember
         | SegRefusal::Malformed

@@ -107,7 +107,7 @@ impl Log {
             if let Some(writer) = self.inner.writers.lock().get(&segment.id).and_then(Weak::upgrade) {
                 let mut state = writer.state.lock();
                 let ends = Arc::make_mut(&mut state.ends);
-                while ends.get(1).is_some_and(|(last, _)| *last <= through) {
+                while ends.get(1).is_some_and(|end| end.last <= through) {
                     ends.pop_front();
                 }
             }

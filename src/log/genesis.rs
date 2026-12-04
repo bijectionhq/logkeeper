@@ -157,6 +157,8 @@ impl Log {
             state: Mutex::new(WriterState {
                 next: segment.genesis.base,
                 chain: chain_base(segment.id),
+                previous_last: pred_end,
+                previous: chain_base(segment.id),
                 commit: pred_end,
                 broken: None,
                 beaconed: pred_end,
@@ -401,10 +403,14 @@ async fn beacons(writer: Arc<WriterCore>, config: LogConfig) {
             state.last_activity = now;
             SegRequest::Beacon {
                 segment: strong.segment.id,
+                // HEADS-v1 H1: the last batch re-signed, its span and
+                // `previous` kept (the empty beacon before any batch).
                 seal: sign_seal(
                     &signer,
                     strong.segment.id,
                     Lsn(state.next.0 - 1),
+                    state.previous_last,
+                    state.previous,
                     state.chain,
                     state.commit,
                 ),

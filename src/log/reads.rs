@@ -28,6 +28,11 @@ impl Log {
     /// responder in that quorum is fenced, the result is `fenced: true` at once
     /// without waiting for the third member.
     pub async fn query(&self, segment: &SegmentRef) -> ReadResult<Query> {
+        self.query_states(segment).await.map(|(query, _)| query)
+    }
+
+    /// One query round: the combined answer and the quorum's states.
+    async fn query_states(&self, segment: &SegmentRef) -> ReadResult<(Query, Vec<SegState>)> {
         self.scoped(segment.db())?;
         let mut pending: FuturesUnordered<_> = segment
             .genesis
@@ -52,7 +57,7 @@ impl Log {
                 _ => {}
             }
             if states.len() >= QUORUM {
-                return Ok(combine(&states));
+                return Ok((combine(&states), states));
             }
         }
         Err(if out_of_scope >= QUORUM {
@@ -336,6 +341,216 @@ impl Log {
     pub async fn feed(&self, db: &DbRef, from: Lsn, max: usize) -> ReadResult<Feed> {
         feed_via(self, db, from, max).await
     }
+
+    /// HEADS-v1 H3: one query round; the verified writer seal with the
+    /// highest `last` at or below the quorum's committed position, from the
+    /// responders' tip and signed seals. `None` for an empty segment (or
+    /// nothing committed yet); `Unreachable` when the quorum carries no
+    /// verifying seal at or below its committed position (retry). Never
+    /// fences or seals.
+    pub async fn latest_seal(&self, segment: &SegmentRef) -> ReadResult<Option<BatchSeal>> {
+        let (query, states) = self.query_states(segment).await?;
+        let empty = segment.genesis.predecessor_end();
+        if query.commit <= empty || states.iter().all(|s| s.accepted <= empty) {
+            return Ok(None);
+        }
+        states
+            .iter()
+            .flat_map(|state| [state.tip, state.signed])
+            .flatten()
+            .filter(|seal| {
+                seal.last > empty
+                    && seal.last <= query.commit
+                    && seal.span_valid(segment.genesis.base)
+                    && seal_verifies(&segment.genesis, segment.id, seal)
+            })
+            .max_by_key(|seal| (seal.last, seal.commit))
+            .map(Some)
+            .ok_or(Refusal::Unreachable)
+    }
+
+    /// HEADS-v1 H4: the seals of batches ending in `(after, committed]`,
+    /// ascending, at most `max`, from one keeper `Read` (the next member
+    /// only if one fails): each verified, its chain checked against the
+    /// records read, consecutive seals linked (`Corrupted` otherwise).
+    pub async fn seals_after(
+        &self,
+        segment: &SegmentRef,
+        after: Lsn,
+        max: usize,
+    ) -> ReadResult<Vec<BatchSeal>> {
+        self.scoped(segment.db())?;
+        let committed = self.committed_bound(segment).await?;
+        let from = Lsn(after.0.saturating_add(1)).max(segment.genesis.base);
+        if max == 0 || from > committed {
+            return Ok(Vec::new());
+        }
+        let want = (committed.0 - from.0 + 1).min(u64::from(logkeeper_proto::MAX_RECORDS)) as u32;
+        let mut failure = Refusal::Unreachable;
+        for member in &segment.genesis.members {
+            match self
+                .call(
+                    member.keeper,
+                    SegRequest::Read {
+                        segment: segment.id,
+                        from,
+                        max: want,
+                    },
+                )
+                .await
+            {
+                Ok(SegReply::Records {
+                    chain,
+                    records,
+                    seals,
+                    ..
+                }) if records.first().map(|(at, _)| *at) == Some(from) => {
+                    let records: Vec<(Lsn, Record)> = records
+                        .into_iter()
+                        .take_while(|(at, _)| *at <= committed)
+                        .collect();
+                    match checked_seals(segment, chain, &records, seals, max) {
+                        Ok(seals) => return Ok(seals),
+                        Err(error) => failure = error,
+                    }
+                }
+                Ok(SegReply::Refused(SegRefusal::Trimmed { base })) => {
+                    failure = Refusal::Trimmed { base };
+                }
+                _ => {}
+            }
+        }
+        Err(failure)
+    }
+
+    /// HEADS-v1 H9: the writer's seal of the batch holding `at`, read from
+    /// the keepers, of a live or fenced segment not yet dropped.
+    pub async fn seal_holding(&self, segment: &SegmentRef, at: Lsn) -> ReadResult<BatchSeal> {
+        self.scoped(segment.db())?;
+        if at < segment.genesis.base {
+            return Err(Refusal::NotFound);
+        }
+        let committed = self.committed_bound(segment).await?;
+        if at > committed {
+            return Err(Refusal::NotFound);
+        }
+        // A batch holds at most `MAX_APPEND_RECORDS`: its seal ends within.
+        let want = (committed.0 - at.0 + 1).min(logkeeper_contract::MAX_APPEND_RECORDS as u64) as u32;
+        let mut failure = Refusal::Unreachable;
+        let mut dropped = 0;
+        for member in &segment.genesis.members {
+            match self
+                .call(
+                    member.keeper,
+                    SegRequest::Read {
+                        segment: segment.id,
+                        from: at,
+                        max: want,
+                    },
+                )
+                .await
+            {
+                Ok(SegReply::Records {
+                    chain,
+                    records,
+                    seals,
+                    ..
+                }) if records.first().map(|(p, _)| *p) == Some(at) => {
+                    let records: Vec<(Lsn, Record)> = records
+                        .into_iter()
+                        .take_while(|(p, _)| *p <= committed)
+                        .collect();
+                    match checked_seals(segment, chain, &records, seals, 1) {
+                        Ok(seals) => match seals.first() {
+                            Some(seal) if seal.holds(at) => return Ok(*seal),
+                            Some(_) => failure = Refusal::Corrupted,
+                            None => {}
+                        },
+                        Err(error) => failure = error,
+                    }
+                }
+                Ok(SegReply::Refused(SegRefusal::Trimmed { base })) => {
+                    failure = Refusal::Trimmed { base };
+                }
+                // A tombstone answers a read `Fenced`: the segment was dropped.
+                Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::Expired)) => dropped += 1,
+                _ => {}
+            }
+        }
+        if dropped >= QUORUM {
+            return Err(Refusal::Punctured);
+        }
+        Err(failure)
+    }
+
+    /// The highest committed position of `segment` for HEADS-v1 seal reads:
+    /// its recorded end once sealed, else the quorum's `commit` (at most
+    /// the end any fence recovers, so committed for a fenced segment too).
+    async fn committed_bound(&self, segment: &SegmentRef) -> ReadResult<Lsn> {
+        if let Some(end) = self.recorded_end(segment).await? {
+            return Ok(end);
+        }
+        Ok(self.query(segment).await?.commit)
+    }
+}
+
+/// HEADS-v1 H4: the seals among `seals` ending within `records` (laid
+/// after `chain`), ascending, at most `max`. Each must verify, meet the
+/// chain the records reach at its `last`, carry `previous` = that chain at
+/// its `previous_last` when it lies in the page, and link onto the seal
+/// before it; else `Corrupted` (equivocation evidence when both verify).
+fn checked_seals(
+    segment: &SegmentRef,
+    chain: Digest32,
+    records: &[(Lsn, Record)],
+    seals: Vec<BatchSeal>,
+    max: usize,
+) -> ReadResult<Vec<BatchSeal>> {
+    let (Some(first), Some(end)) = (
+        records.first().map(|(at, _)| *at),
+        records.last().map(|(at, _)| *at),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let mut chains = Vec::with_capacity(records.len());
+    let mut current = chain;
+    for (_, record) in records {
+        current = chain_step(&current, record);
+        chains.push(current);
+    }
+    let chain_at = |p: Lsn| -> Option<Digest32> {
+        if p.0.checked_add(1) == Some(first.0) {
+            Some(chain)
+        } else if p >= first && p <= end {
+            chains.get((p.0 - first.0) as usize).copied()
+        } else {
+            None
+        }
+    };
+    let mut seals: Vec<BatchSeal> = seals
+        .into_iter()
+        .filter(|seal| seal.last >= first && seal.last <= end)
+        .collect();
+    seals.sort_by_key(|seal| seal.last);
+    let mut out: Vec<BatchSeal> = Vec::new();
+    for seal in seals {
+        if out.len() >= max {
+            break;
+        }
+        if out.last().is_some_and(|before| before.last == seal.last && *before == seal) {
+            continue;
+        }
+        let sound = chain_at(seal.last) == Some(seal.chain)
+            && seal.span_valid(segment.genesis.base)
+            && seal_verifies(&segment.genesis, segment.id, &seal)
+            && chain_at(seal.previous_last).is_none_or(|previous| previous == seal.previous)
+            && out.last().is_none_or(|before| seal.links_onto(before));
+        if !sound {
+            return Err(Refusal::Corrupted);
+        }
+        out.push(seal);
+    }
+    Ok(out)
 }
 
 fn combine(states: &[SegState]) -> Query {
@@ -431,5 +646,22 @@ impl Reads for Log {
         members: &'a [Member],
     ) -> BoxFuture<'a, ReadResult<SegmentRef>> {
         Box::pin(Log::genesis(self, segment, members))
+    }
+
+    fn latest_seal<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<BatchSeal>>> {
+        Box::pin(Log::latest_seal(self, segment))
+    }
+
+    fn seals_after<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        after: Lsn,
+        max: usize,
+    ) -> BoxFuture<'a, ReadResult<Vec<BatchSeal>>> {
+        Box::pin(Log::seals_after(self, segment, after, max))
+    }
+
+    fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>> {
+        Box::pin(Log::seal_holding(self, segment, at))
     }
 }

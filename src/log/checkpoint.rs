@@ -1,6 +1,6 @@
 use logkeeper_contract::{BatchSeal, Checkpoint, Digest32, Lsn, ReadResult, Refusal};
 
-use crate::writer::{WriterCore, sign_seal};
+use crate::writer::WriterCore;
 
 use super::Log;
 
@@ -56,24 +56,64 @@ impl Log {
     pub(super) fn own_committed_seal(writer: &WriterCore, through: Lsn) -> ReadResult<BatchSeal> {
         let signer = writer.signer().ok_or(Refusal::NotWriter)?;
         let state = writer.state.lock();
-        let (last, chain) = state
+        let end = state
             .ends
             .iter()
-            .find(|(last, _)| *last == through)
+            .find(|end| end.last == through)
             .copied()
             .ok_or(Refusal::NotFound)?;
-        if state.commit < last {
+        if state.commit < end.last {
             return Err(Refusal::Uncommitted {
                 commit: state.commit,
             });
         }
-        Ok(sign_seal(
-            &signer,
-            writer.segment.id,
-            last,
-            chain,
-            state.commit,
-        ))
+        // HEADS-v1 H1: the re-signature keeps the batch's span and `previous`.
+        Ok(end.seal(&signer, writer.segment.id, state.commit))
+    }
+
+    /// `Writer::committed_seal_holding` (HEADS-v1 H8): the seal of the batch
+    /// holding `at`, in this writer's segment (`commit` = the writer's) or
+    /// in a sealed predecessor it wrote (`commit = E(P)`).
+    pub(super) fn own_committed_seal_holding(writer: &WriterCore, at: Lsn) -> ReadResult<BatchSeal> {
+        if at >= writer.segment.genesis.base {
+            let signer = writer.signer().ok_or(Refusal::NotWriter)?;
+            let state = writer.state.lock();
+            let end = state
+                .ends
+                .iter()
+                .find(|end| end.holds(at))
+                .copied()
+                .ok_or(Refusal::NotFound)?;
+            if state.commit < end.last {
+                return Err(Refusal::Uncommitted {
+                    commit: state.commit,
+                });
+            }
+            return Ok(end.seal(&signer, writer.segment.id, state.commit));
+        }
+        let pred = writer
+            .secrets
+            .lock()
+            .as_ref()
+            .ok_or(Refusal::NotWriter)?
+            .predecessors
+            .iter()
+            .find(|p| p.segment.genesis.base <= at && at <= p.end)
+            .cloned()
+            .ok_or(Refusal::NotFound)?;
+        let Some((signer, ends)) = &pred.own else {
+            return Err(Refusal::Needed { through: pred.end });
+        };
+        let end = ends
+            .iter()
+            .find(|end| end.holds(at))
+            .copied()
+            .ok_or(Refusal::NotFound)?;
+        // Past `E(P)` nothing of the batch is in the history.
+        if end.last > pred.end {
+            return Err(Refusal::NotFound);
+        }
+        Ok(end.seal(signer, pred.segment.id, pred.end))
     }
 
     /// `Writer::checkpoint` for a `through` in a sealed predecessor.
@@ -110,11 +150,10 @@ impl Log {
             let Some((signer, ends)) = &pred.own else {
                 return Err(Refusal::Needed { through: pred.end });
             };
-            let Some((last, chain)) = ends.iter().find(|(last, _)| *last == through).copied()
-            else {
+            let Some(end) = ends.iter().find(|end| end.last == through).copied() else {
                 // A batch end evicted from the bounded list is unknown, not absent.
                 return Err(
-                    if ends.front().is_some_and(|(oldest, _)| *oldest > through) {
+                    if ends.front().is_some_and(|oldest| oldest.last > through) {
                         Refusal::Needed { through: pred.end }
                     } else {
                         Refusal::NotFound
@@ -124,8 +163,8 @@ impl Log {
             // Everything through `E(P)` is decided by the quorum fence, so
             // `commit = E(P)` (never above it: `admit` refuses a seal whose
             // commit exceeds the recorded end).
-            let seal = sign_seal(signer, pred.segment.id, last, chain, pred.end);
-            Checkpoint::committed(&pred.segment, through, chain, root, last_masking, seal)
+            let seal = end.seal(signer, pred.segment.id, pred.end);
+            Checkpoint::committed(&pred.segment, through, end.chain, root, last_masking, seal)
         };
         checkpoint
             .verify_evidence(self.verifier())

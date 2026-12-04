@@ -168,6 +168,8 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
             &logkeeper_contract::Signer::from_seed(&[9; 32]),
             segment.id,
             r,
+            segment.genesis.predecessor_end(),
+            logkeeper_contract::chain_base(segment.id),
             chain,
             r,
         ),

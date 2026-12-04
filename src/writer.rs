@@ -30,26 +30,35 @@ use crate::port::PortError;
 /// One request on a member's lane and where its reply goes.
 pub(crate) type Job = (SegRequest, oneshot::Sender<Result<SegReply, PortError>>);
 
-/// Signs one batch seal (`SignKind::Batch`) with a segment writer key.
+/// Signs one batch seal (`SignKind::Batch`) with a segment writer key:
+/// the batch `(previous_last, last]`, the chain digest `previous` at
+/// `previous_last` and `chain` at `last` (HEADS-v1 H1).
 pub fn sign_seal(
     signer: &Signer,
     segment: SegmentId,
     last: Lsn,
+    previous_last: Lsn,
+    previous: Digest32,
     chain: Digest32,
     commit: Lsn,
 ) -> BatchSeal {
-    BatchSeal::sign_batch(signer, segment, last, chain, commit)
+    BatchSeal::sign_batch(signer, segment, last, previous_last, previous, chain, commit)
 }
 
 pub(crate) struct WriterState {
     pub(crate) next: Lsn,
     /// Ciphertext chain digest at `next - 1`.
     pub(crate) chain: Digest32,
+    /// HEADS-v1: the last batch's `previous_last` and `previous` (for a
+    /// segment with no batch yet, `base - 1` and `chain_base`), which a
+    /// beacon at `next - 1` re-signs.
+    pub(crate) previous_last: Lsn,
+    pub(crate) previous: Digest32,
     pub(crate) commit: Lsn,
     pub(crate) broken: Option<Refusal>,
     pub(crate) beaconed: Lsn,
     pub(crate) last_activity: Instant,
-    /// `(last, chain)` of every untrimmed batch this writer sealed, oldest first.
+    /// Every untrimmed batch this writer sealed, oldest first.
     pub(crate) ends: Arc<BatchEnds>,
     /// Total AES-256-GCM record encryptions performed under this segment's `K_S`,
     /// including unacknowledged or failed appends (`IDEAL.md` §0.1, `2^30` bound).
@@ -58,8 +67,30 @@ pub(crate) struct WriterState {
 
 pub(crate) const MAX_BATCH_ENDS: usize = 1 << 16;
 
-/// `(last, chain)` of a writer's untrimmed batch ends, oldest first.
-pub(crate) type BatchEnds = VecDeque<(Lsn, Digest32)>;
+/// One batch a writer sealed: its span `(previous_last, last]` and the
+/// chain digests at both ends. Re-signing it keeps all four (HEADS-v1 H1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BatchEnd {
+    pub(crate) last: Lsn,
+    pub(crate) previous_last: Lsn,
+    pub(crate) previous: Digest32,
+    pub(crate) chain: Digest32,
+}
+
+impl BatchEnd {
+    /// Its seal under `signer` for `segment` with `commit`.
+    pub(crate) fn seal(&self, signer: &Signer, segment: SegmentId, commit: Lsn) -> BatchSeal {
+        sign_seal(signer, segment, self.last, self.previous_last, self.previous, self.chain, commit)
+    }
+
+    /// Whether its batch holds `at`.
+    pub(crate) fn holds(&self, at: Lsn) -> bool {
+        logkeeper_law::seal_holds(self.previous_last.0, self.last.0, at.0)
+    }
+}
+
+/// A writer's untrimmed batch ends, oldest first.
+pub(crate) type BatchEnds = VecDeque<BatchEnd>;
 
 /// Most sealed predecessors a writer remembers for `Writer::checkpoint` (the
 /// predecessor walk limit, as in `recorded_end`).
@@ -150,6 +181,7 @@ pub(crate) trait WriterHost: Send + Sync {
     ) -> BoxFuture<'a, WriteResult<Appended>>;
     fn checkpoint(&self, core: &WriterCore, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint>;
     fn committed_seal(&self, core: &WriterCore, through: Lsn) -> ReadResult<BatchSeal>;
+    fn committed_seal_holding(&self, core: &WriterCore, at: Lsn) -> ReadResult<BatchSeal>;
     fn needs_reseal(&self, core: &WriterCore) -> bool;
     /// Self-seals `handle`'s segment, consuming it.
     fn reseal(
@@ -184,6 +216,10 @@ impl Writer for WriterHandle {
 
     fn committed_seal(&self, through: Lsn) -> ReadResult<BatchSeal> {
         self.host.committed_seal(&self.core, through)
+    }
+
+    fn committed_seal_holding(&self, at: Lsn) -> ReadResult<BatchSeal> {
+        self.host.committed_seal_holding(&self.core, at)
     }
 
     fn needs_reseal(&self) -> bool {

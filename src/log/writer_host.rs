@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::port::PortError;
-use crate::writer::{MAX_BATCH_ENDS, WriterCore, WriterHandle, WriterHost, sign_seal};
+use crate::writer::{BatchEnd, MAX_BATCH_ENDS, WriterCore, WriterHandle, WriterHost};
 
 use super::{Log, after_send};
 
@@ -105,18 +105,32 @@ impl Log {
                 });
             }
             let last = Lsn(at.0 + sealed_records.len() as u64 - 1);
+            // HEADS-v1 H1: this batch is `(at - 1, last]`, and `previous` the
+            // chain at `at - 1` (`chain_base` for the first batch).
+            let end = BatchEnd {
+                last,
+                previous_last: Lsn(at.0 - 1),
+                previous: state.chain,
+                chain: state.chain,
+            };
             state.chain = sealed_records
                 .iter()
                 .fold(state.chain, |chain, record| chain_step(&chain, record));
             let batch_chain = state.chain;
+            let end = BatchEnd {
+                chain: batch_chain,
+                ..end
+            };
             state.next = Lsn(last.0 + 1);
+            state.previous_last = end.previous_last;
+            state.previous = end.previous;
             state.last_activity = Instant::now();
-            let seal = sign_seal(&signer, segment.id, last, batch_chain, state.commit);
+            let seal = end.seal(&signer, segment.id, state.commit);
             let ends = Arc::make_mut(&mut state.ends);
             if ends.len() == MAX_BATCH_ENDS {
                 ends.pop_front();
             }
-            ends.push_back((last, batch_chain));
+            ends.push_back(end);
             let request = SegRequest::Append {
                 segment: segment.id,
                 at,
@@ -304,6 +318,8 @@ fn member_answer(
         Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => law::MemberAnswer::Fenced,
         Ok(Ok(SegReply::Refused(SegRefusal::NotFound))) => law::MemberAnswer::NotFound,
         Ok(Ok(SegReply::Refused(SegRefusal::Expired))) => law::MemberAnswer::Expired,
+        // HEADS-v1: `Equivocated` (another holder of the writer key) is
+        // `Other`: the writer is broken and the append's outcome unknown.
         _ => law::MemberAnswer::Other,
     }
 }
@@ -325,6 +341,10 @@ impl WriterHost for Log {
 
     fn committed_seal(&self, core: &WriterCore, through: Lsn) -> ReadResult<BatchSeal> {
         Self::own_committed_seal(core, through)
+    }
+
+    fn committed_seal_holding(&self, core: &WriterCore, at: Lsn) -> ReadResult<BatchSeal> {
+        Self::own_committed_seal_holding(core, at)
     }
 
     fn needs_reseal(&self, core: &WriterCore) -> bool {
