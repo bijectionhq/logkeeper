@@ -15,16 +15,14 @@ use std::{
     time::Duration,
 };
 
-use logkeeper_contract::Caller;
 use logkeeper_contract::KeeperId;
 use logkeeper_contract::{IdentitySigner, IdentityVerifier};
 use logkeeper_keeper::{SegmentStore, StoreSettings};
 use logkeeper_net::{ReloadingIdentity, SegmentService, serve_connection};
-use logkeeper_proto::{SegReply, SegRequest};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::{hints, metrics};
+use crate::{hints, metrics, service::KeeperService};
 
 use logkeeper_keeper::SyncMode;
 
@@ -41,17 +39,6 @@ fn display_error(error: impl std::fmt::Display) -> io::Error {
 
 fn default_identity_reload_ms() -> u64 {
     1000
-}
-
-/// A keeper's store as the connection's [`SegmentService`]: it decides each
-/// segment-wire request with the store, which persists it before the reply.
-#[derive(Clone)]
-pub(crate) struct KeeperService(pub(crate) Arc<SegmentStore>);
-
-impl SegmentService for KeeperService {
-    fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
-        self.0.step(caller, request)
-    }
 }
 
 /// A keeper process's configuration (SPEC r4 §2): the keeper serves the
@@ -327,6 +314,7 @@ mod serve_tests {
 
     use super::*;
     use logkeeper_net::{NodeIdentity, Transport, TransportError, connect};
+    use logkeeper_proto::{SegReply, SegRequest};
 
     /// A client's segment calls over a transport: `logkeeper_net::call`,
     /// which the client's `TransportPort` wraps. This crate never links the client.
@@ -739,10 +727,11 @@ mod serve_tests {
 mod metrics_tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use logkeeper_contract::{CellId, KeeperId, PoolId};
+    use logkeeper_contract::{Caller, CellId, KeeperId, PoolId};
 
     use super::*;
     use logkeeper_keeper::WallClock;
+    use logkeeper_proto::{SegReply, SegRequest};
 
     /// A keeper whose persisted last witness time is more than
     /// `MAX_WITNESS_STEP` ahead of its wall clock (its clock went back an

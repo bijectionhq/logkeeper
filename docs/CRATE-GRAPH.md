@@ -644,7 +644,7 @@ Wave 4 split the keeper and the server out of the client:
   the same CLI (`keeper --config FILE [--parent-stdin]`, `--build-revision`, `--verify-image-revision`) and
   environment. Its library holds `config` (`Config`, `HintConfig`, `Config::serve`, `render_metrics`, all from
   `src/stream/transport.rs`), `metrics` and `hints` (the publishing side, below). `net`'s `SegmentService` is
-  implemented on `config::KeeperService(Arc<SegmentStore>)`: both the trait and the store are foreign to the
+  implemented on `service::KeeperService(Arc<SegmentStore>)`: both the trait and the store are foreign to the
   server, so a newtype carries the impl, and the keeper does not link net. `tests/deploy_config.rs` moved with
   it. `deploy/` stays at the root: external Terraform sources `//deploy/terraform/logkeeper-cluster` by path.
   `deploy/build-binaries.sh` now builds `-p logkeeper-server --bin logkeeper`; the image, its path

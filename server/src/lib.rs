@@ -18,5 +18,6 @@
 mod config;
 mod hints;
 mod metrics;
+mod service;
 
 pub use config::{Config, HintConfig};
