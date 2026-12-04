@@ -124,6 +124,12 @@ May need repair (most likely first):
 - `inv_keys` and the new `inv_step` arms (`Invariant.lean`): `grind` over the larger `Sys`;
 - `terminal_seal_requires` (`Term.lean`): the `change ... at hd` reductions of `Next.toHead`.
 
+## Codex G7
+
+| Commit | Change | Checks run | Checks owed |
+|---|---|---|---|
+| G7 claim | Claim the `Log` role split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
+
 ## Codex G6
 
 | Commit | Change | Checks run | Checks owed |
