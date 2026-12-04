@@ -23,6 +23,11 @@
 //!   `Definite` fault, as a real reseal refused before any fence request was
 //!   sent does, and drops it for an `Unknown` one, as a real reseal whose
 //!   fence may have been sent does.
+//! - An injected `Append` fault that reports equivocation
+//!   (`Definite(Refusal::Equivocated { .. })` or
+//!   `Unknown(UnknownCause::Equivocated { .. })`) compromises that wrapped
+//!   writer, as a real one: its later appends are `Definite(Fenced)` without
+//!   reaching the inner log, and its `needs_reseal()` is true.
 //! - `Maintenance::trim`, `Writer::segment` and `Writer::needs_reseal` have
 //!   no [`LogCall`] and always reach the inner log. `Reads::feed` keeps the
 //!   trait default ([`logkeeper_contract::feed_via`] over this decorator), so
@@ -30,7 +35,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use bytes::Bytes;
@@ -39,8 +47,8 @@ use parking_lot::Mutex;
 use logkeeper_contract::{
     Appended, BatchSeal, BoxFuture, Checkpoint, Clock, DbRef, Digest32, FenceCertificate, Fresh,
     Head, HeadVersion, Heads, Lsn, Maintenance, Member, Next, Page, Query, ReadResult, Reads,
-    Record, Refusal, ResealFailed, RootBasis, Scope, Sealed, SegmentId, SegmentRef, Versioned,
-    Witnessed, WriteError, WriteResult, Writer,
+    Record, Refusal, ResealFailed, RootBasis, Scope, Sealed, SegmentId, SegmentRef, UnknownCause,
+    Versioned, Witnessed, WriteError, WriteResult, Writer,
 };
 
 /// One kind of log call a [`FaultLog`] can fail.
@@ -364,12 +372,31 @@ impl<L: Clock> Clock for FaultLog<L> {
 struct FaultWriter {
     inner: Box<dyn Writer>,
     faults: Arc<Faults>,
+    /// An injected `Append` fault reported equivocation: the capability is
+    /// compromised, every later append is `Definite(Fenced)`.
+    compromised: AtomicBool,
 }
 
 impl FaultWriter {
     fn wrap(inner: Box<dyn Writer>, faults: Arc<Faults>) -> Box<dyn Writer> {
-        Box::new(FaultWriter { inner, faults })
+        Box::new(FaultWriter {
+            inner,
+            faults,
+            compromised: AtomicBool::new(false),
+        })
     }
+}
+
+/// Whether `error` reports equivocation (HEADS-v1, "Equivocation reaches
+/// the writer"), definite or not.
+fn equivocation(error: &WriteError) -> bool {
+    matches!(
+        error,
+        WriteError::Definite(Refusal::Equivocated { .. })
+            | WriteError::Unknown(logkeeper_contract::Unknown {
+                cause: UnknownCause::Equivocated { .. },
+            })
+    )
 }
 
 impl Writer for FaultWriter {
@@ -378,9 +405,17 @@ impl Writer for FaultWriter {
     }
 
     fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>> {
+        // A compromised writer refuses before anything is sent, and takes
+        // no fault (nothing reaches the log).
+        if self.compromised.load(Ordering::Relaxed) {
+            return Box::pin(async { Err::<Appended, WriteError>(Refusal::Fenced.into()) });
+        }
         let fault = self.faults.take(LogCall::Append);
         Box::pin(async move {
             if let Some(error) = fault {
+                if equivocation(&error) {
+                    self.compromised.store(true, Ordering::Relaxed);
+                }
                 return Err(error);
             }
             self.inner.append(at, records).await
@@ -410,21 +445,35 @@ impl Writer for FaultWriter {
     }
 
     fn needs_reseal(&self) -> bool {
-        self.inner.needs_reseal()
+        self.compromised.load(Ordering::Relaxed) || self.inner.needs_reseal()
     }
 
     fn reseal(
         self: Box<Self>,
         checkpoint: Option<Checkpoint>,
     ) -> BoxFuture<'static, Result<Box<dyn Writer>, ResealFailed>> {
-        let FaultWriter { inner, faults } = *self;
+        let FaultWriter {
+            inner,
+            faults,
+            compromised,
+        } = *self;
+        // A writer handed back is the same capability: still compromised if
+        // it was. A resealed one writes a new segment under a new key.
+        let compromised = compromised.into_inner();
+        let back = move |inner: Box<dyn Writer>, faults: Arc<Faults>| -> Box<dyn Writer> {
+            Box::new(FaultWriter {
+                inner,
+                faults,
+                compromised: AtomicBool::new(compromised),
+            })
+        };
         let fault = faults.take(LogCall::Reseal);
         Box::pin(async move {
             if let Some(error) = fault {
                 // Handed back only when the refusal is definite: a real reseal
                 // whose fence may have been sent keeps no writer.
                 let writer = match &error {
-                    WriteError::Definite(_) => Some(FaultWriter::wrap(inner, faults)),
+                    WriteError::Definite(_) => Some(back(inner, faults)),
                     WriteError::Unknown(_) => None,
                 };
                 return Err(ResealFailed { error, writer });
@@ -433,7 +482,7 @@ impl Writer for FaultWriter {
                 Ok(writer) => Ok(FaultWriter::wrap(writer, faults)),
                 Err(ResealFailed { error, writer }) => Err(ResealFailed {
                     error,
-                    writer: writer.map(|writer| FaultWriter::wrap(writer, faults)),
+                    writer: writer.map(|writer| back(writer, faults)),
                 }),
             }
         })
@@ -568,6 +617,71 @@ mod tests {
             assert_eq!(
                 writer.checkpoint(Lsn(1), [0; 32], Lsn(0)).err(),
                 Some(Refusal::NotFound)
+            );
+        });
+    }
+
+    /// HEADS-v1, "Equivocation reaches the writer": an injected append
+    /// fault that reports equivocation compromises the writer, definite or
+    /// unknown: later appends are `Definite(Fenced)` before reaching the
+    /// inner log, and the writer needs a reseal.
+    #[test]
+    fn an_equivocation_fault_compromises_the_writer() {
+        block_on(async {
+            let log = log();
+            let db = db();
+            let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+            let (_, writer) = log
+                .seal(&db, cold.version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap()
+                .into_parts();
+            let writer = writer.unwrap();
+            let appended = writer.append(Lsn(1), vec![Record::plain(&b"a"[..])]).await.unwrap();
+            let sent = writer.committed_seal(appended.end).unwrap();
+            let equivocated = WriteError::unknown(UnknownCause::Equivocated {
+                held: None,
+                sent: Box::new(sent),
+            });
+            log.inject(LogCall::Append, equivocated.clone());
+            assert!(!writer.needs_reseal());
+            assert_eq!(
+                writer.append(Lsn(2), vec![Record::plain(&b"b"[..])]).await.err(),
+                Some(equivocated)
+            );
+            assert!(writer.needs_reseal());
+            // Compromised: refused before sending, no fault taken, nothing
+            // appended.
+            log.inject(LogCall::Append, WriteError::unknown(UnknownCause::Append));
+            assert_eq!(
+                writer.append(Lsn(2), vec![Record::plain(&b"b"[..])]).await.err(),
+                Some(Refusal::Fenced.into())
+            );
+            assert_eq!(log.pending(LogCall::Append), 1);
+            assert_eq!(log.query(writer.segment()).await.unwrap().target, Lsn(1));
+
+            // The definite shape compromises a writer too.
+            let other = DbRef { db: DbId(2), ..db.clone() };
+            let cold = log.create(&other, Bytes::from_static(b"r")).await.unwrap();
+            let (_, writer) = log
+                .seal(&other, cold.version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap()
+                .into_parts();
+            let writer = writer.unwrap();
+            let definite: WriteError = Refusal::Equivocated {
+                held: None,
+                sent: Box::new(sent),
+            }
+            .into();
+            log.inject(LogCall::Append, definite.clone());
+            assert_eq!(
+                writer.append(Lsn(1), vec![Record::plain(&b"a"[..])]).await.err(),
+                Some(definite)
+            );
+            assert_eq!(
+                writer.append(Lsn(1), vec![Record::plain(&b"a"[..])]).await.err(),
+                Some(Refusal::Fenced.into())
             );
         });
     }

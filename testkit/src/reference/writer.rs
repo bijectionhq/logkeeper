@@ -99,6 +99,11 @@ impl MemoryLog {
             {
                 return Err(Refusal::Fenced.into());
             }
+            // A writer that saw `Equivocated` (`forge_resign`) is
+            // compromised: `Fenced` before sending, as a withdrawn handle.
+            if segment.genesis.writer == self.key && self.lock().hooks.compromised(segment.id) {
+                return Err(Refusal::Fenced.into());
+            }
             if segment.genesis.writer != self.key
                 || !self
                     .owned
@@ -123,6 +128,7 @@ impl MemoryLog {
             // quorum acknowledges (`lose_quorum`, `limit_appends`).
             let age = world.hooks.age(segment.id);
             let unacknowledged = world.hooks.append_fault(segment.id, &self.key);
+            let forged = world.hooks.forged.contains(&segment.id);
             let acks = [KeeperId(1), KeeperId(2)].map(|keeper| (keeper, world.hooks.keeper_micros(keeper)));
             let state = world
                 .segments
@@ -174,6 +180,33 @@ impl MemoryLog {
                     bytes: Bytes::from(ct),
                     masking: record.masking,
                 });
+            }
+            if forged && sealed.len() >= 2 {
+                // `forge_resign`: the members hold these records under the
+                // impostor's split seals and refuse the writer's seal.
+                let commit = state.end();
+                let previous = state.chain(segment.id);
+                state.records.extend(sealed);
+                let last = state.end();
+                state.batch_ends.extend([at, last]);
+                state.last_heard = Instant::now();
+                let held = state.seal_at(segment.id, last, commit);
+                let sent = BatchSeal::sign_batch(
+                    &state.signer,
+                    segment.id,
+                    last,
+                    Lsn(at.0 - 1),
+                    previous,
+                    state.chain(segment.id),
+                    commit,
+                );
+                world.hooks.forged.remove(&segment.id);
+                world.hooks.compromised.insert(segment.id);
+                return Err(Refusal::Equivocated {
+                    held: Some(Box::new(held)),
+                    sent: Box::new(sent),
+                }
+                .into());
             }
             state.records.extend(sealed);
             let end = state.end();
@@ -304,6 +337,7 @@ impl MemoryLog {
                     state.fenced
                         || state.dropped
                         || world.hooks.degraded(segment)
+                        || world.hooks.compromised(segment)
                         || roll_due(
                             world
                                 .hooks

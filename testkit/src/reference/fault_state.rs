@@ -33,6 +33,12 @@ pub(super) struct Hooks {
     pub(super) degraded: HashSet<SegmentId>,
     /// `expire`: segments a keeper expired before any append.
     pub(super) expired: HashSet<SegmentId>,
+    /// `forge_resign`: segments whose next append of two or more records
+    /// finds the members holding an impostor's seals.
+    pub(super) forged: HashSet<SegmentId>,
+    /// Segments whose writer saw `Equivocated`: compromised, every later
+    /// append is `Definite(Fenced)`.
+    pub(super) compromised: HashSet<SegmentId>,
 }
 
 fn system_micros() -> i64 {
@@ -102,6 +108,11 @@ impl Hooks {
     /// Whether `segment` was expired by `expire`.
     pub(super) fn expired(&self, segment: SegmentId) -> bool {
         self.expired.contains(&segment)
+    }
+
+    /// Whether `segment`'s writer saw `Equivocated` (`forge_resign`).
+    pub(super) fn compromised(&self, segment: SegmentId) -> bool {
+        self.compromised.contains(&segment)
     }
 
     /// Whether `segment` lost a member (`lose_member`).

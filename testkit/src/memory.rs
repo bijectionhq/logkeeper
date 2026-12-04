@@ -12,7 +12,8 @@ use logkeeper::{KeeperPort, PortError};
 use logkeeper_proto::{Event, SegReply, SegRequest, SegState};
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
-    CellId, DbId, IdentitySigner, KeeperId, KeyDigest, Member, NodeId, PoolId, SegmentId,
+    BatchSeal, CellId, DbId, IdentitySigner, KeeperId, KeyDigest, Lsn, Member, NodeId, PoolId,
+    SegmentId, Signer, chain_step,
 };
 use parking_lot::Mutex;
 
@@ -33,6 +34,9 @@ struct Faults {
     skew: HashMap<KeeperId, i64>,
     /// Per-keeper artificial response delay.
     delay: HashMap<KeeperId, std::time::Duration>,
+    /// `forge_appends`: a second holder of the segment writer key, armed
+    /// once per member.
+    forge: HashMap<(SegmentId, KeeperId), Arc<Signer>>,
 }
 
 /// The simulated wall clock at the epoch, µs since the Unix epoch.
@@ -256,6 +260,23 @@ impl MemoryKeepers {
         self.0.faults.lock().skew.insert(keeper, us);
     }
 
+    /// HEADS-v1, "Equivocation reaches the writer": a second holder of
+    /// `segment`'s writer key (`signer`, e.g. `Log::writer_signer` under the
+    /// `testing` feature) forges seals on each of `keepers`. The next Append
+    /// of at least two records that reaches such a keeper is preceded there,
+    /// once, by the same records under the impostor's seals, split after the
+    /// first record: `(at - 1, at]` and `(at, last]`. The keeper then holds
+    /// the batch's records with a seal at `last` whose `previous_last` is
+    /// `at`, so it refuses the writer's own seal (`previous_last = at - 1`)
+    /// `Equivocated { held: Some(impostor's seal at last) }` and stores
+    /// nothing of that request. A one-record Append leaves the hook armed.
+    pub fn forge_appends(&self, segment: SegmentId, signer: Arc<Signer>, keepers: &[KeeperId]) {
+        let mut faults = self.0.faults.lock();
+        for keeper in keepers {
+            faults.forge.insert((segment, *keeper), signer.clone());
+        }
+    }
+
     /// Drops the next `n` beacons on every link.
     pub fn drop_beacons(&self, n: u32) {
         self.0.faults.lock().drop_beacons = n;
@@ -320,10 +341,63 @@ impl MemoryKeepers {
         let wall = WALL_BASE_US
             + i64::try_from(self.0.started_at.elapsed().as_micros()).unwrap_or(i64::MAX / 2)
             + skew;
+        let forger = match &request {
+            SegRequest::Append { segment, records, .. } if records.len() >= 2 => {
+                self.0.faults.lock().forge.remove(&(*segment, keeper))
+            }
+            _ => None,
+        };
+        if let Some(signer) = forger {
+            for forged in forged_split(&signer, &request) {
+                let (_, events) = k.segments.step_witnessed(caller, now, wall, forged);
+                k.wal.extend(events);
+            }
+        }
         let (reply, events) = k.segments.step_witnessed(caller, now, wall, request);
         k.wal.extend(events);
         Ok(reply)
     }
+}
+
+/// `forge_appends`: `request`'s records under a second key holder's seals,
+/// as two Appends split after the first record. Each seal keeps the honest
+/// seal's `commit`; the second ends at its `last` and `chain` but starts at
+/// `at`, so it equivocates with the honest seal at that end.
+fn forged_split(signer: &Signer, request: &SegRequest) -> Vec<SegRequest> {
+    let SegRequest::Append {
+        segment,
+        at,
+        records,
+        seal,
+    } = request
+    else {
+        return Vec::new();
+    };
+    let first = chain_step(&seal.previous, &records[0]);
+    let head = BatchSeal::sign_batch(
+        signer,
+        *segment,
+        *at,
+        Lsn(at.0 - 1),
+        seal.previous,
+        first,
+        seal.commit,
+    );
+    let tail = BatchSeal::sign_batch(signer, *segment, seal.last, *at, first, seal.chain, seal.commit);
+    vec![
+        SegRequest::Append {
+            segment: *segment,
+            at: *at,
+            records: records[..1].to_vec(),
+            seal: head,
+        },
+        SegRequest::Append {
+            segment: *segment,
+            at: Lsn(at.0 + 1),
+            records: records[1..].to_vec(),
+            seal: tail,
+        },
+    ]
 }
 
 fn zone_of(members: &[Member], keeper: KeeperId) -> String {

@@ -110,6 +110,24 @@ impl MemoryLogWorld {
         self.hooks.degraded.insert(segment);
     }
 
+    /// HEADS-v1, "Equivocation reaches the writer": a second holder of
+    /// `segment`'s writer key got there first. The writer's next append of
+    /// at least two records finds every member already holding the same
+    /// records under the impostor's seals, split after the first record
+    /// (`(at - 1, at]` and `(at, last]`), and is refused
+    /// `Definite(Equivocated { held: Some(_), sent })`: `held` the
+    /// impostor's seal at `last`, `sent` the writer's own seal of
+    /// `(at - 1, last]`, and `held.equivocates(&sent)`. Nothing of that call
+    /// is stored, but the impostor's records stay held (a reseal recovers
+    /// `E >= last`, as the real keepers do). The writer is compromised: every
+    /// later append is `Definite(Fenced)` and `needs_reseal()` is true. A
+    /// one-record append leaves the hook armed. Simplification: every
+    /// member, never a minority (the `Unknown(Equivocated)` case is the real
+    /// log's, `MemoryKeepers::forge_appends`).
+    pub fn forge_resign(&mut self, segment: SegmentId) {
+        self.hooks.forged.insert(segment);
+    }
+
     /// A keeper expires `segment`, to which nothing was appended: it becomes
     /// a tombstone `{ fenced, accepted: base − 1 }`. The writer's next append
     /// is `Definite(Expired)` (and so is every later one) and its
