@@ -5,7 +5,8 @@ use logkeeper_contract::{
 };
 use sha2::{Digest as _, Sha256};
 
-use super::{InclusionProof, ProofError, Step, Verified, descend_forks, fenced, map_checkpoint_err};
+use super::anchor::{descend_forks, fenced, map_checkpoint_err};
+use super::{InclusionProof, ProofError, Step, Verified};
 
 impl InclusionProof {
     /// Checks the proof against `head` with `NoRoots` and minimum position `0`.
