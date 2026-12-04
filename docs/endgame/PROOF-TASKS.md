@@ -395,7 +395,7 @@ mutation-controls: link-without-start: file law/src/segment.rs, find `    previo
   seal_holds, category: postcondition not satisfied}`.
 
 ## HEADS-H7-equivocation Two seals of one writer key that disagree about a position are evident from the two seals alone
-status: claimed: codex-logkeeper 2026-12-04T16:31:00+0100
+status: written 051295969f3932f7a8377432fa52ef2b5c489b4d
 answer (coordinator, 2026-12-04): evidence must demonstrate the disagreement by itself. Return the held seal whose span overlaps the supplied one, here the covering `(1,3]`: by the shipped `seals_equivocate`, `(1,2]` vs `(1,3]` overlap (start 1 < end 2) and so equivocate, which is correct, since an honest writer's batches partition the segment. Fix `Live::evidence` (keeper/src/core/live.rs) to pick, among held seals, one with `seals_equivocate(supplied, held) == true` (prefer the one ending at `last`, else the covering one, else the one linking at `previous_last`), and return `held: None` only if no held seal equivocates with the supplied one. Prove the obligation with that rule: every `Equivocated` refusal's evidence pair satisfies `seals_equivocate`. A source lane implements the `Live::evidence` fix.
 files: law/src/segment.rs (`SealSpan`, `seals_equivocate`); contract/src/segment.rs (`BatchSeal::equivocates`);
   verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/HEADS-v1.md H7
