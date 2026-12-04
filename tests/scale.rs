@@ -698,3 +698,73 @@ async fn a_split_seen_mid_refresh_is_followed() {
         NODE_BUCKETS * zones.len()
     );
 }
+
+/// RTDB's shape: one `KeeperDirectory` per cell, built with its public
+/// constructor over the caller's own `HintStore` and a `HintDiscovery` with
+/// no seed, shared by two pool logs. Each refresh places that log's new
+/// segments on eligible keepers and teaches the shared discovery their
+/// addresses (`HintDiscovery::learn`), so both logs reach the members they
+/// placed through `Discovery::locate` alone.
+#[cfg(feature = "stream")]
+#[tokio::test(start_paused = true)]
+async fn a_directory_built_with_its_constructor_refreshes_and_places() {
+    use logkeeper::{HintDiscovery, KeeperDirectory, MemberLookup};
+
+    let a = Cell::new(1_000, 0).await;
+    let zones = a.zones();
+    let hints: Arc<dyn HintStore> = a.hints.clone();
+    let lookup = MemberLookup::new(hints.clone(), "cell");
+    lookup.set_zones(zones.clone());
+    let discovery = Arc::new(HintDiscovery::new(Vec::new()).with_lookup(Arc::new(lookup)));
+    let directory = KeeperDirectory::new(hints, "cell", zones.clone(), discovery.clone());
+    assert!(Arc::ptr_eq(directory.discovery(), &discovery));
+
+    let pool_log = |node: u128, pool: PoolId| {
+        let port = DiscoveringPort {
+            inner: a.memory.port([2; 32], NodeId(node), cell_id(), pool.clone()),
+            discovery: discovery.clone(),
+        };
+        let mut config = LogConfig::new(Q);
+        config.call_timeout = Duration::from_millis(200);
+        config.retries = 1;
+        Log::new(
+            Arc::new(port),
+            a.registers.clone(),
+            a.keys.clone(),
+            KeeperSet::new(Vec::new()),
+            cell_id(),
+            pool,
+            config,
+            a.memory.identities(),
+            Arc::new(NoRoots),
+        )
+        .unwrap()
+    };
+    let pools = [pool(), PoolId::new("pool2").unwrap()];
+    for (i, pool) in pools.into_iter().enumerate() {
+        let n = u128::try_from(i).unwrap();
+        let log = pool_log(11 + n, pool.clone());
+        let eligible = directory.refresh(&log).await.expect("the directory refreshes");
+        assert!(eligible >= QUORUM, "log {i}: {eligible} eligible keepers");
+
+        let db = DbRef {
+            cell: cell_id(),
+            pool,
+            db: DbId(100 + n),
+        };
+        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let (head, writer) = log
+            .seal(&db, cold.version, Next::Hot { checkpoint: None })
+            .await
+            .expect("placed on the refreshed keepers")
+            .into_parts();
+        let writer = writer.expect("a hot seal");
+        writer.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
+        let segment = head.value.segment().expect("hot");
+        for member in &segment.genesis.members {
+            logkeeper_net::Discovery::locate(discovery.as_ref(), member.keeper)
+                .await
+                .expect("a placed member resolves through the learned addresses");
+        }
+    }
+}

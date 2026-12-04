@@ -660,4 +660,37 @@ mod tests {
         flat.key_prefix = "keys/dom/seg/".into();
         assert!(flat.regions().is_err());
     }
+
+    /// `HintDiscovery::learn`: an address learned from a hint resolves
+    /// through `Discovery::locate` while the hint is live, wins over the
+    /// seed's, keeps the later-expiring hint, and stops resolving once its
+    /// hint has expired.
+    #[tokio::test]
+    async fn learned_addresses_resolve_through_locate() {
+        use logkeeper_proto::HintState;
+
+        let hint = |keeper: u128, address: &str, expires_at_ms: u64| {
+            KeeperHint::of(KeeperId(keeper), "a", address, HintState::Active, expires_at_ms, 10)
+        };
+        let far = u64::MAX / 2;
+        let discovery = HintDiscovery::new([(KeeperId(1), "seed:1".to_owned())]);
+        assert_eq!(discovery.locate(KeeperId(1)).await.unwrap(), "seed:1");
+        let unknown = discovery.locate(KeeperId(2)).await.unwrap_err();
+        assert_eq!(unknown.kind(), io::ErrorKind::NotFound);
+
+        discovery.learn([hint(1, "learned:1", far), hint(2, "learned:2", far)]);
+        assert_eq!(discovery.locate(KeeperId(1)).await.unwrap(), "learned:1");
+        assert_eq!(discovery.locate(KeeperId(2)).await.unwrap(), "learned:2");
+
+        // An older hint (expiring earlier) does not replace a newer one.
+        discovery.learn([hint(2, "old:2", far - 1)]);
+        assert_eq!(discovery.locate(KeeperId(2)).await.unwrap(), "learned:2");
+
+        // An expired hint resolves nothing: keeper 3 is unknown, keeper 1
+        // falls back to its seed.
+        let fresh = HintDiscovery::new([(KeeperId(1), "seed:1".to_owned())]);
+        fresh.learn([hint(1, "gone:1", 1), hint(3, "gone:3", 1)]);
+        assert_eq!(fresh.locate(KeeperId(1)).await.unwrap(), "seed:1");
+        assert_eq!(fresh.locate(KeeperId(3)).await.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
 }
