@@ -675,7 +675,8 @@ mod tests {
             assert_eq!(log.pending(LogCall::Append), 1);
             assert_eq!(log.query(writer.segment()).await.unwrap().target, Lsn(1));
 
-            // The definite shape compromises a writer too.
+            // The definite check owns a separate fault queue.
+            let log = self::log();
             let other = DbRef { db: DbId(2), ..db.clone() };
             let cold = log.create(&other, Bytes::from_static(b"r")).await.unwrap();
             let (_, writer) = log
