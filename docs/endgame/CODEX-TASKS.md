@@ -265,7 +265,7 @@ corpora built from the encoders. Register them in `fuzz/Cargo.toml`. Do NOT run 
 done-when: four targets with seeds; gates pass.
 
 ## G13 Make the final-pass planner parse every ledger entry
-status: todo
+status: claimed codex-g13
 files: `tools/verify-debt/` (`plan.py`, `sources.py`, `commands.py`, their tests and fixtures)
 today: `plan.py` leaves entries unparsed: 56 for Logkeeper (`--since 8b0f5fa7`) and 347 for RTDB
 (`--repo /Users/sachaichbiah/code/rtdb --head origin/main --since 155dd9f37d --format rtdb`). Each unparsed entry is

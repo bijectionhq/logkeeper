@@ -247,3 +247,8 @@ May need repair (most likely first):
 | Commit | Change | Checks run | Checks owed |
 |---|---|---|---|
 | G12 claim | Claim the wire and seal fuzz targets | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
+## Codex G13
+
+| Commit | Change | Checks run | Checks owed |
+|---|---|---|---|
+| G13 claim | Claim the final-pass planner coverage task | Verus static bindings, crate-graph endgame, pre-push. Built: no | none (documentation only) |
