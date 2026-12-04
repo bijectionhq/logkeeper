@@ -80,9 +80,9 @@ what `previous` should have been), else any held seal that equivocates. `held` i
 equivocates with it, for example once the one that would has been trimmed. Example (the proof lane's, fixed in
 `3577a772`): a keeper holds `(0, 1]` and `(1, 3]` and is sent `(1, 2]` with the right `previous` but another chain
 at 2. The evidence is `(1, 3]`, never `(0, 1]`, which links with the supplied seal. The requester holds the other
-signed payload, the seal it sent. The client maps `Equivocated` to `Refusal::Corrupted`
-(definite). A writer that receives it is broken: equivocation means two holders of the writer key, and the segment
-must be resealed.
+signed payload, the seal it sent. The client hands both to the writer's caller ("Equivocation reaches the
+writer", below). A writer that receives it is broken: equivocation means two holders of the writer key, and the
+segment must be resealed.
 
 ## H3. `Reads::latest_seal`
 
@@ -203,6 +203,58 @@ What the code keeps, checked against it:
   keeper holds the records that would prove it. Only a receipt that captured the seal holding `c` before the drop
   proves which batch held `c`.
 
+## Equivocation reaches the writer
+
+A keeper's `Equivocated { held }` is evidence that another holder of the segment writer key signed a seal that
+disagrees with the writer's. The writer's caller (RTDB) receives that evidence and raises a key-compromise
+incident. Nothing folds it into `Corrupted`.
+
+- **Contract.** `Refusal::Equivocated { held: Option<Box<BatchSeal>>, sent: Box<BatchSeal> }` and
+  `UnknownCause::Equivocated { held: Option<Box<BatchSeal>>, sent: Box<BatchSeal> }`. `sent` is the seal the
+  writer sent. `held` is a member's evidence. The client keeps `held` only if it verifies under
+  `genesis.segment_key` and `held.equivocates(&sent)` (H7), so a `Some(held)` is evidence on its own. It is
+  `None` when no member gave such a seal (for example, the seal that would have been evidence was trimmed). The
+  seals are boxed so that `Refusal` and `WriteError` stay small. `Unknown` and `UnknownCause` are therefore
+  `Clone` and no longer `Copy`.
+- **Mapping.** `refusal_error(refusal, sent)` (`src/log/mod.rs`) maps `SegRefusal::Equivocated { held }` to
+  `Refusal::Equivocated { held, sent }` whenever the refused request carried a seal (Append, Beacon, Repair). A
+  request without a seal (Genesis) cannot be refused `Equivocated`. If a keeper refuses one anyway, the client
+  answers `Corrupted`. Reads never receive `Equivocated`. A seal read whose seals fail to link is `Corrupted`
+  (H4), and the two seals are the evidence.
+- **Append outcome.** A member that answers `Equivocated` stored nothing of the request, so it is not a member
+  that may hold the batch. The rule is `law::append_equivocation(sent, any_held, any_equivocated)`, a companion
+  of `law::append_outcome` that leaves `append_outcome` unchanged. It applies when no quorum acknowledged the
+  batch:
+  - no member may hold the batch (it was sent, and none accepted or went unanswered): the result is the
+    definite `Refusal::Equivocated { held, sent }`. Every member refused, so no member stored anything of this
+    call;
+  - some other member accepted or never answered: the outcome cannot be definite. The result is
+    `Unknown(Unknown { cause: UnknownCause::Equivocated { held, sent } })`. The caller still learns of the
+    equivocation and can page, and nothing claims that the batch was not appended. `reseal` settles whether it
+    landed, as for `UnknownCause::Append` (API-v1 §5.3).
+
+  Equivocation is reported before `Fenced` and `Expired`. If a quorum acknowledged the batch, the append
+  succeeded and returns `Ok`. The equivocating answer still compromises the writer, as below.
+- **The writer's capability is compromised.** An `Equivocated` answer marks the writer `Fenced`. This holds for
+  an append (before or after a quorum, `member_answer` maps it to `law::MemberAnswer::Fenced`) and for a beacon.
+  Every later append on that writer then refuses the definite `Fenced` before anything is sent, as a withdrawn
+  handle's would, and `needs_reseal()` is true. The caller reseals (fencing the segment and recovering `E`) or
+  abandons the segment. A reseal installs a new segment under a new writer key, and the incident concerns the
+  old key.
+- **Positions may be occupied.** A definite `Equivocated` means only that this call stored nothing. Positions
+  `(sent.previous_last, sent.last]` may already hold the other key holder's records, which `held` signs. A
+  duplicate Append is refused this way precisely because the members already hold its records under another
+  seal. `reseal`'s recovered `E` shows what the segment holds.
+- **Test shapes.** `MemoryKeepers::forge_appends(segment, signer, keepers)` arms a second holder of the key (the
+  integration tests take the key through `Log::writer_signer`, which exists only under the `testing` feature).
+  It makes the chosen keepers hold the next batch's records under split seals, so those keepers refuse the
+  writer's own seal. The reference `MemoryLogWorld::forge_resign(segment)` gives the definite case. In
+  `FaultLog`, an injected `Append` fault that reports equivocation compromises the wrapped writer in the same
+  way. The conformance check `a_forged_resign_is_a_definite_equivocation` runs over both logs, through the new
+  required `LogHarness::forge_resign`.
+
+Proof task: `HEADS-equivocation-reaches-writer` (`docs/endgame/PROOF-TASKS.md`).
+
 ## H10. Equivocation of `previous_last`
 
 `previous_last` is signed, so two seals at one `last` with different `previous_last` equivocate (H7).
@@ -218,6 +270,7 @@ What the code keeps, checked against it:
 | H7 equivocation | `seals_equivocate(a, b, same_previous, same_chain, b_follows_a, a_follows_b)` over `SealSpan` |
 | H1 reseal | `reseal_admission(held_previous_last, sent_previous_last, same_previous, same_chain) -> ResealAdmission { Admit, Equivocation }`: `seals_equivocate`'s same-end case |
 | H8, H9 holding | `seal_holds(previous_last, last, at)` |
+| Equivocation reaches the writer | `append_equivocation(sent, any_held, any_equivocated) -> EquivocationReport { NotSeen, Definite, Unknown }` |
 
 Proof tasks: `HEADS-H2-previous-admission`, `HEADS-H4-seal-link`, `HEADS-H7-equivocation`, `HEADS-lean-batch-payload`,
 `HEADS-reverify-seal-areas` and `HEADS-H8-reseal-keeps-previous` (`docs/endgame/PROOF-TASKS.md`).

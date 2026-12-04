@@ -1052,10 +1052,24 @@ builds or decodes, any `Reads` or `Writer` it implements, and any exhaustive mat
 | `Reads` | `head`, `fresh`, `query`, `read`, `predecessor`, `genesis`, `feed` | adds **required** `latest_seal(&SegmentRef) -> ReadResult<Option<BatchSeal>>`, `seals_after(&SegmentRef, after: Lsn, max: usize) -> ReadResult<Vec<BatchSeal>>`, `seal_holding(&SegmentRef, at: Lsn) -> ReadResult<BatchSeal>`, and the default `heads(&[DbRef]) -> Vec<ReadResult<Option<Versioned<Head>>>>` (`HEADS_CONCURRENCY` 32, input order; `join_bounded` exported). A wrapper RTDB implements must forward the three |
 | `Writer` | `committed_seal(through)` exact batch end only | adds **required** `committed_seal_holding(at: Lsn) -> ReadResult<BatchSeal>`: the batch holding `at`, current segment or self-sealed predecessor |
 | `latest_seal` answers | | `None` when empty or nothing is committed; `Unreachable` (retry) when the quorum carries no verifying seal at or below its commit |
-| `SegRefusal` | 17 codes | adds `Equivocated { held: Option<BatchSeal> }` (wire code 18): definite, nothing stored; `held` itself equivocates with the sent seal. The client maps it to `Refusal::Corrupted` (no new `Refusal` variant) |
+| `SegRefusal` | 17 codes | adds `Equivocated { held: Option<BatchSeal> }` (wire code 18): definite, nothing stored; `held` itself equivocates with the sent seal. The client mapped it to `Refusal::Corrupted`; it now maps it to `Refusal::Equivocated` (below) |
 | `logkeeper_law` | | adds `PreviousAdmission`, `previous_admission`, `previous_held`, `SealSpan`, `seal_span_valid`, `seal_holds`, `seal_link`, `seals_equivocate`; and (RTDB P29) `ResealAdmission { Admit, Equivocation }`, `reseal_admission(held_previous_last, sent_previous_last, same_previous, same_chain)` |
 | `BatchSeal::reseals` (RTDB P29) | | adds `reseals(&held) -> bool`: same `last` and the same `previous_last`, `previous`, `chain`. A keeper refuses a Beacon or duplicate Append seal at a held seal's `last` that does not re-sign it, `Equivocated { held: Some(original) }` |
 | `logkeeper_testkit` | | `MemoryLog` implements the new reads and `committed_seal_holding`; `FaultLog` faults `latest_seal` as `LogCall::Query`, `seals_after` and `seal_holding` as `LogCall::Read`, `committed_seal_holding` as `LogCall::CommittedSeal` (no new `LogCall` variant) |
+
+Equivocation reaches the writer (HEADS-v1 "Equivocation reaches the writer"; unbuilt, unverified). A keeper's
+`Equivocated` is no longer folded into `Corrupted`: it reaches the writer's caller with its evidence. **RTDB's
+exhaustive matches on `Refusal` and on `UnknownCause` must add the new variants**:
+
+| Item | Before | Now |
+|---|---|---|
+| `Refusal` | `SegRefusal::Equivocated` → `Corrupted` | adds **`Equivocated { held: Option<Box<BatchSeal>>, sent: Box<BatchSeal> }`**: definite from `Writer::append` when every member refused and some refused `Equivocated` (nothing of the call stored); `held` verifies under the segment key and `held.equivocates(&sent)` |
+| `UnknownCause` | `Append`, `Register`, `Keepers` | adds **`Equivocated { held: Option<Box<BatchSeal>>, sent: Box<BatchSeal> }`**: no quorum, some member refused `Equivocated` and another may hold the batch; resolve as `Append` (reseal, `E >= last`) after paging |
+| `Unknown`, `UnknownCause` derives | `Clone, Copy, ..` | `Clone, ..` (no `Copy`: they carry boxed seals) |
+| A writer that saw `Equivocated` | broken, the append `Unknown(Append)` | compromised: marked `Fenced`, every later append `Definite(Fenced)` before sending, `needs_reseal()` true (also after a quorum `Ok`, and on a beacon) |
+| `logkeeper_law` | | adds `EquivocationReport { NotSeen, Definite, Unknown }`, `append_equivocation(sent, any_held, any_equivocated)` (`append_outcome` unchanged) |
+| `logkeeper_testkit` | | adds `MemoryKeepers::forge_appends(segment, signer, keepers)`, `MemoryLogWorld::forge_resign(segment)`, and the **required** `LogHarness::forge_resign(&self, log: &Self::Log, segment: &SegmentRef)`; `FaultLog`: an injected `Append` fault reporting equivocation compromises the wrapped writer |
+| `logkeeper` (`testing` feature only) | | `Log::writer_signer(segment) -> Option<Arc<Signer>>`, for tests that forge a second key holder |
 
 Anchoring (SEALREC-v1, normative). After a drop, an auditor can anchor only at `E(S)`, through the fence
 certificate, and at a `Committed` checkpoint's `through`, through the writer seal. RTDB's custody receipts carry the

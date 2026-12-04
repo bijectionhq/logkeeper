@@ -902,6 +902,8 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | *(new)* `EndMismatch{actual}` | `Heads::seal` (`Terminal`) | D | *`testkit/src/conformance/log/terminal.rs::a_terminal_seal_with_another_end_is_refused_end_mismatch`* (c2) | — |
 | *(new)* `MemoTooLarge { len }` | `Heads::seal` (memo over `MAX_TERMINAL_MEMO`, before fencing) | D | `testkit/src/conformance/log/terminal.rs::a_terminal_memo_over_the_limit_is_too_large` | — |
 | *(new)* `Exhausted` | `Heads::seal` (`Install` at `u64::MAX`) | D | *`law/src/head.rs::tests::position_space_exhaustion_is_refused_not_overflowed`* (c1) | — |
+| *(new, HEADS-v1)* `Equivocated { held, sent }` | `Writer::append`: no quorum acknowledged, every member refused the sent batch, and some refused `Equivocated` (`law::append_equivocation` is `Definite`). Later appends on that writer refuse `Fenced` | D | Every member refused, so no member stored anything of this call: *`testkit/src/conformance/log/writer.rs::a_forged_resign_is_a_definite_equivocation`* (each member refuses, `held.equivocates(&sent)`, then `Fenced`); *`tests/log/append_and_outcome.rs::every_member_equivocating_is_definite_and_later_appends_refuse`* (no member's WAL gains an event from the call). The positions may hold the other key holder's records (HEADS-v1, "Equivocation reaches the writer") | — |
+| *(new, HEADS-v1)* `Unknown(Equivocated { held, sent })` | `Writer::append`: no quorum acknowledged, some member refused `Equivocated`, and another accepted or never answered | **U** | None, because the outcome is unknown: the member that accepted may hold the batch. *`tests/log/append_and_outcome.rs::one_member_equivocating_and_one_accepting_is_unknown_equivocated`* asserts that the accepting member holds it | Raise the key-compromise incident from `held`/`sent`, then resolve as `Unknown(Append)`: `reseal`, and the batch landed iff the recovered `E >= last` (§5.3). The old writer only refuses `Fenced` from then on |
 
 The named tests record the basis for each definite refusal. The outcome of a sent
 fence or genesis without quorum is unknown even when the head is unchanged.
@@ -915,6 +917,10 @@ fence or genesis without quorum is unknown even when the head is unchanged.
   outcome is `Fenced` if any member answered `Fenced`, else `Expired` if any answered `NotFound` or `Expired`.
   A sent batch that every member refused for any other reason is `Unknown` (conservative; design partner,
   2026-12-04). `Unreachable` is definite only when nothing was sent.
+
+Before either case, an `Equivocated` answer is reported: `Definite(Equivocated { held, sent })` if no member
+can hold the batch, else `Unknown(Equivocated { held, sent })`. An `Equivocated` member stored nothing, so it is
+not one that may hold the batch (`law::append_equivocation`, HEADS-v1 "Equivocation reaches the writer").
 
 In every other failure it is `Unknown(Append)`. The decision is the existing `maybe_held` flag, moved into the
 writer laws (`law/src/segment.rs`, beside `break_on`) and Verus-verified in c5:
