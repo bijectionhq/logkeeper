@@ -3,8 +3,10 @@
 #
 #   cargo +nightly fuzz run segment_request   # decoder, then the keeper's step (logkeeper-keeper, via the test kit)
 #   cargo +nightly fuzz run segment_wire      # the wire alone (logkeeper-proto)
+#   cargo +nightly fuzz run hint_v6
+#   cargo +nightly fuzz run bucket_summary
 #
-# Seed the corpus first with the harness's valid calls:
+# Populate the seed corpora first:
 #
 #   cargo run --manifest-path fuzz/Cargo.toml --bin seed-corpus
 [package]
@@ -19,6 +21,7 @@ cargo-fuzz = true
 [dependencies]
 bytes = "1"
 libfuzzer-sys = "0.4"
+logkeeper-contract = { path = "../contract" }
 # The wire's own target fuzzes the proto crate directly: no keeper, no I/O.
 logkeeper-proto = { path = "../proto" }
 logkeeper-testkit = { path = "../testkit" }
@@ -33,6 +36,20 @@ bench = false
 [[bin]]
 name = "segment_wire"
 path = "fuzz_targets/segment_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hint_v6"
+path = "fuzz_targets/hint_v6.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bucket_summary"
+path = "fuzz_targets/bucket_summary.rs"
 test = false
 doc = false
 bench = false

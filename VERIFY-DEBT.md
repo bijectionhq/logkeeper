@@ -252,3 +252,4 @@ May need repair (most likely first):
 | Commit | Change | Checks run | Checks owed |
 |---|---|---|---|
 | G13 claim | Claim the final-pass planner coverage task | Verus static bindings, crate-graph endgame, pre-push. Built: no | none (documentation only) |
+| G12 hint codecs | `hint_v6` and `bucket_summary` round trips, encoder-built corpus generator for both targets, and refreshed fuzz workspace lock | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`; locked fuzz `cargo metadata`; `rustfmt --check` on the changed Rust files. Built: no | `cargo check --manifest-path fuzz/Cargo.toml --all-targets`; `cargo clippy --manifest-path fuzz/Cargo.toml --all-targets`; `cargo test -p logkeeper-proto hint`; `cargo run --manifest-path fuzz/Cargo.toml --bin seed-corpus`; `cargo +nightly fuzz run hint_v6 -- -runs=1000`; `cargo +nightly fuzz run bucket_summary -- -runs=1000` |
