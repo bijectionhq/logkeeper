@@ -1,0 +1,191 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use logkeeper::{KeeperSet, Log, LogConfig};
+use logkeeper_contract::{
+    CellId, DbId, DbRef, FetchedRoot, Head, KeeperId, Lsn, Next, NodeId, PoolId, Record,
+    RootBasis, RootFetch, Sealed, SegmentRef, Versioned, Writer, root_digest,
+};
+use logkeeper_testkit::conformance::LogHarness;
+use logkeeper_testkit::{MemoryKeepers, MemorySegmentKeys};
+use parking_lot::Mutex;
+
+pub(super) const Q: Duration = Duration::from_millis(1000);
+
+#[derive(Default)]
+pub(super) struct TestRoots(Mutex<HashMap<(DbRef, [u8; 32]), FetchedRoot>>);
+
+impl TestRoots {
+    pub(super) fn put(&self, bytes: Bytes, db: DbRef, through: Lsn, chain: [u8; 32], basis: RootBasis) {
+        self.0.lock().insert(
+            (db.clone(), root_digest(&bytes)),
+            FetchedRoot {
+                bytes,
+                db,
+                through,
+                chain,
+                basis,
+            },
+        );
+    }
+}
+
+impl RootFetch for TestRoots {
+    fn fetch_root(&self, parent: &DbRef, digest: &[u8; 32]) -> Option<FetchedRoot> {
+        self.0.lock().get(&(parent.clone(), *digest)).cloned()
+    }
+}
+
+pub(super) struct World {
+    pub(super) keepers: MemoryKeepers,
+    pub(super) registers: Arc<MemoryRegisters>,
+    pub(super) segment_keys: Arc<MemorySegmentKeys>,
+    pub(super) roots: Arc<TestRoots>,
+    pub(super) config: LogConfig,
+}
+
+pub(super) fn cell() -> CellId {
+    CellId::new("cell").unwrap()
+}
+
+pub(super) fn pool() -> PoolId {
+    PoolId::new("pool").unwrap()
+}
+
+pub(super) fn key(n: u8) -> [u8; 32] {
+    [n; 32]
+}
+
+impl World {
+    pub(super) fn new(quiet: Duration) -> Self {
+        let keepers = MemoryKeepers::new(6, 3, u64::try_from(quiet.as_millis()).unwrap())
+            .in_cell(cell())
+            .unwrap();
+        let mut config = LogConfig::new(quiet);
+        config.call_timeout = Duration::from_millis(200);
+        config.retries = 1;
+        config.fresh_deadline = Duration::from_secs(3);
+        Self {
+            keepers,
+            registers: Arc::new(MemoryRegisters::new()),
+            segment_keys: Arc::new(MemorySegmentKeys::new()),
+            roots: Arc::new(TestRoots::default()),
+            config,
+        }
+    }
+
+    /// `n` keepers over `zones` zones.
+    pub(super) fn with_keepers(quiet: Duration, n: u128, zones: u128) -> Self {
+        let mut world = Self::new(quiet);
+        world.keepers = MemoryKeepers::new(n, zones, u64::try_from(quiet.as_millis()).unwrap())
+            .in_cell(cell())
+            .unwrap();
+        world
+    }
+
+    pub(super) fn with_expiry(quiet: Duration, expiry: Duration) -> Self {
+        let mut world = Self::new(quiet);
+        world.keepers = MemoryKeepers::new(6, 3, u64::try_from(quiet.as_millis()).unwrap())
+            .with_expiry(u64::try_from(expiry.as_millis()).unwrap())
+            .unwrap()
+            .in_cell(cell())
+            .unwrap();
+        world
+    }
+
+    /// Node `n`'s log in `pool`, over `roots` (fixed for its life).
+    pub(super) fn log_with(&self, n: u8, pool: PoolId, roots: Arc<dyn RootFetch>) -> Log {
+        Log::new(
+            self.keepers
+                .port(key(n), NodeId(u128::from(n)), cell(), pool.clone()),
+            self.registers.clone(),
+            self.segment_keys.clone(),
+            KeeperSet::new(self.keepers.members()),
+            cell(),
+            pool,
+            self.config.clone(),
+            self.keepers.identities(),
+            roots,
+        )
+        .unwrap()
+    }
+
+    pub(super) fn log_in(&self, n: u8, pool: PoolId) -> Log {
+        self.log_with(n, pool, self.roots.clone())
+    }
+
+    pub(super) fn log(&self, n: u8) -> Log {
+        self.log_in(n, pool())
+    }
+
+    pub(super) fn db(&self, n: u128) -> DbRef {
+        DbRef {
+            cell: cell(),
+            pool: pool(),
+            db: DbId(n),
+        }
+    }
+}
+
+impl LogHarness for World {
+    type Log = Log;
+    fn node_with(&self, n: u8, roots: Arc<dyn RootFetch>) -> Log {
+        self.log_with(n, pool(), roots)
+    }
+    fn outsider(&self) -> Log {
+        self.log_in(0xee, PoolId::new("elsewhere").unwrap())
+    }
+    fn db(&self, n: u128) -> DbRef {
+        World::db(self, n)
+    }
+    fn quiet(&self) -> Duration {
+        Q
+    }
+    fn key(&self, n: u8) -> [u8; 32] {
+        key(n)
+    }
+    fn verifier(&self) -> Arc<dyn logkeeper_contract::IdentityVerifier> {
+        self.keepers.identities()
+    }
+}
+
+pub(super) fn rec(bytes: &'static [u8]) -> Record {
+    Record::plain(Bytes::from_static(bytes))
+}
+
+pub(super) fn hot(head: &Versioned<Head>) -> SegmentRef {
+    match &head.value {
+        Head::Hot { genesis, .. } => SegmentRef::new(genesis.clone()),
+        other => panic!("expected hot, got {other:?}"),
+    }
+}
+
+/// The head and the only writer a `seal(Next::Hot)` installed.
+pub(super) fn hot_parts(sealed: Sealed) -> (Versioned<Head>, Box<dyn Writer>) {
+    match sealed.into_parts() {
+        (head, Some(writer)) => (head, writer),
+        (head, None) => panic!("expected a hot seal, got {head:?}"),
+    }
+}
+
+/// Creates `db` and wakes it on `log`: the hot head and its only writer.
+/// Keep the writer bound for as long as the segment must beacon.
+pub(super) async fn wake(log: &Log, db: &DbRef, _n: u8) -> (Versioned<Head>, Box<dyn Writer>) {
+    let cold = log.create(db, Bytes::from_static(b"root")).await.unwrap();
+    hot_parts(
+        log.seal(db, cold.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
+    )
+}
+
+/// The head a seal installed, its writer (if any) dropped.
+pub(super) fn sealed_head(result: logkeeper_contract::WriteResult<Sealed>) -> Versioned<Head> {
+    result.unwrap().into_head()
+}
+
+pub(super) fn members(segment: &SegmentRef) -> Vec<KeeperId> {
+    segment.genesis.members.iter().map(|m| m.keeper).collect()
+}
