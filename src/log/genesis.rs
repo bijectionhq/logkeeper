@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::port::{KeeperPort, PortError};
 use crate::writer::{
     Job, MAX_PREDECESSORS, SealedPredecessor, Secrets, WriterCore, WriterHandle,
-    WriterState, sign_seal,
+    WriterState,
 };
 
 use super::{Log, LogConfig, random_nonce, refusal_error, segment_key_error};
@@ -403,17 +403,10 @@ async fn beacons(writer: Arc<WriterCore>, config: LogConfig) {
             state.last_activity = now;
             SegRequest::Beacon {
                 segment: strong.segment.id,
-                // HEADS-v1 H1: the last batch re-signed, its span and
-                // `previous` kept (the empty beacon before any batch).
-                seal: sign_seal(
-                    &signer,
-                    strong.segment.id,
-                    Lsn(state.next.0 - 1),
-                    state.previous_last,
-                    state.previous,
-                    state.chain,
-                    state.commit,
-                ),
+                // HEADS-v1 H1: the last batch end re-signed from `ends`, its
+                // span and `previous` kept (the empty beacon before any
+                // batch): a keeper refuses any other `previous` at that end.
+                seal: state.beacon_end().seal(&signer, strong.segment.id, state.commit),
             }
         };
         for receiver in strong.send(&request) {

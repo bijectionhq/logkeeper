@@ -87,6 +87,46 @@ impl BatchEnd {
     pub(crate) fn holds(&self, at: Lsn) -> bool {
         logkeeper_law::seal_holds(self.previous_last.0, self.last.0, at.0)
     }
+
+    /// HEADS-v1 H1: whether a seal of `other` re-signs this end: same
+    /// `last`, and `previous_last`, `previous` and `chain` kept
+    /// (`logkeeper_law::reseal_admission`). A keeper holding one refuses the
+    /// other `Equivocated` otherwise.
+    pub(crate) fn keeps(&self, other: &BatchEnd) -> bool {
+        self.last == other.last
+            && matches!(
+                logkeeper_law::reseal_admission(
+                    self.previous_last.0,
+                    other.previous_last.0,
+                    self.previous == other.previous,
+                    self.chain == other.chain,
+                ),
+                logkeeper_law::ResealAdmission::Admit
+            )
+    }
+}
+
+impl WriterState {
+    /// HEADS-v1 H1: the batch end a beacon re-signs at `next - 1`: the last
+    /// of `ends` when it ends there, so the re-signature reuses its stored
+    /// `previous_last` and `previous`, else (no batch yet) the empty beacon's
+    /// `(base - 1, base - 1]` over `chain_base`. `previous_last` and
+    /// `previous` mirror the last end; asserted.
+    pub(crate) fn beacon_end(&self) -> BatchEnd {
+        let tip = BatchEnd {
+            last: Lsn(self.next.0 - 1),
+            previous_last: self.previous_last,
+            previous: self.previous,
+            chain: self.chain,
+        };
+        match self.ends.back() {
+            Some(end) if end.last == tip.last => {
+                debug_assert!(end.keeps(&tip), "a beacon re-signs the last batch end as stored");
+                *end
+            }
+            _ => tip,
+        }
+    }
 }
 
 /// A writer's untrimmed batch ends, oldest first.
