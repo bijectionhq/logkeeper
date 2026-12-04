@@ -665,9 +665,10 @@ The Lean head model (`verification/lean/Logkeeper/Ideal/System.lean`, `Step`) ha
 | `Hot` × `End(Lost)` × `NoQuorum` → `DeclareLoss` | `Step.declareLoss` |
 | `Cold` × `Hot` × `NotRun` → `Install` (wake) | `Step.wake` |
 | `Cold` × `Reroot` → `Reroot` | no `Step`. `Roots.lean`: `reroot_extends`, `reroot_extends_history` |
-| `Cold` × `End(Moved \| Terminal)` → `End` | **no `Step` (gap)**: planned `Step.endCold` (commit 9) |
+| `Cold` × `End(Moved{None})` → `End{Moved}` | `Step.endCold` with `Next.moved` carrying the parked root. The successor uses `Step.adopt`. |
+| `Cold` × `End(Terminal{expected_end: T})` → `End{Terminal}` at `T = through` | `Step.endCold` with `Next.done T` and the parked root (`terminal_seal_requires_cold`) |
 | every `Err(_)` | no `Step`: the state is unchanged |
-| `End` × anything → `Ended` | `done` has no outgoing `Step`; `moved` has only the successor's `adopt` |
+| `End` × anything → `Ended` | `done` has no successor head step. `moved` permits only the successor's `adopt` as a head step. |
 
 ---
 

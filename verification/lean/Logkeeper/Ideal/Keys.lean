@@ -148,6 +148,9 @@ theorem kinv_step {s s' : Sys K W R X} (h : KInv s) (hstep : Step H d0 s s') : K
       | cold root => exact Or.inl hT
       | done _ => exact Or.inl hT
       | moved root => exact Or.inl hT
+  | endCold _ _ _ _ _ =>
+    exact h.install rfl rfl rfl rfl rfl (fun _ sr hsr => ⟨sr, hsr⟩) rfl
+      (fun _ _ hT => Or.inl hT)
   | wake S' th root g' hh hg hb hi hc hkey =>
     refine h.install ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
     any_goals rfl

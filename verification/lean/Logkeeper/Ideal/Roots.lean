@@ -92,12 +92,12 @@ theorem reroot_extends_history (hinj : ChainInjective H) {s : Sys K W R X}
 `Cold{E, root}` with version `+1`; the history is unchanged and the adopted root is the history
 up to `E`. -/
 theorem adopt_continuity (hinj : ChainInjective H) {s : Sys K W R X} (hs : Reachable H d0 s)
-    {S E : Nat} {root : Nat → R} (hh : s.head = .moved S E root)
-    (hc : chainTo H d0 root E = chainTo H d0 (s.log S) E) :
+    {last : Option Nat} {E : Nat} {root : Nat → R} (hh : s.head = .moved last E root)
+    (hc : AdoptOk H d0 s last E root) :
     Step H d0 s { s with head := .cold E root, ver := s.ver + 1, now := s.now + 1 } ∧
     history { s with head := .cold E root, ver := s.ver + 1, now := s.now + 1 } = history s ∧
     Agree root (history s) E ∧ E = s.frontier := by
-  have hstep := Step.adopt (H := H) (d0 := d0) s S E root hh hc
+  have hstep := Step.adopt (H := H) (d0 := d0) s last E root hh hc
   have h' := reachable_inv hinj (hs.step hstep)
   have h9 := h'.head_ok
   unfold HeadOk at h9

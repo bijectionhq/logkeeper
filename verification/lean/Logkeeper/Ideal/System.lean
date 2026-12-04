@@ -31,11 +31,13 @@ the same fence certificate check, the same reader rule.
   ghosts: the data key and time each `K_S` was created with (`kmade`, never reset) and whether
   Drop deleted it (`erased`).
 * Ghost state: install and seal times, the recorded `E` and fence certificate `F` of each
-  sealed segment, the sealed history `hist` up to `frontier`, the quorum facts (`facts`:
+  sealed segment, the request and carried root of a cold terminal seal (`coldTerminal`),
+  the sealed history `hist` up to `frontier`, the quorum facts (`facts`:
   writer acknowledgements and reader confirmations) and a global step clock `now`.
 
 **Modelled steps.** Genesis, write, accept, beacon, commit, fence, repair, seal (to `Hot`,
-`Cold`, `End` or a pool move), wake, adopt, declared loss, drop, keeper restart (durable) and
+`Cold`, `End` or a pool move), a terminal seal or move from `Cold`,
+wake, adopt, declared loss, drop, keeper restart (durable) and
 empty restart, and the fresh-read steps. For `K_S` (`Log::prepare`, `Log::seal`,
 `Log::drop_orphans`, `Log::drop_segment`): `createKey` (a genesis attempt's create-only
 `K_S`, in any order with the keepers' `genesis`; the head CAS of `wake` or a seal to `Hot`
@@ -122,8 +124,9 @@ inductive Head (R : Type) where
   /-- `End` of cause `Terminal` (a terminal seal, TERM-v1) or `Lost` (a declared loss): see
   `EndedBy`. -/
   | done
-  /-- `End{end, successor: {pool, root}}` of a pool move, sealing `S` at `E`. -/
-  | moved (S E : Nat) (root : Nat → R)
+  /-- `End{end, successor: {pool, root}}` of a pool move. A hot move records the
+  fenced segment. A cold move carries the parked root. -/
+  | moved (last : Option Nat) (E : Nat) (root : Nat → R)
 
 /-- The value a seal installs. -/
 inductive Next (R : Type) where
@@ -133,11 +136,11 @@ inductive Next (R : Type) where
   | done (expectedEnd : Nat)
   | moved (root : Nat → R)
 
-def Next.toHead {R : Type} (S E : Nat) : Next R → Head R
+def Next.toHead {R : Type} (last : Option Nat) (E : Nat) : Next R → Head R
   | .hot S' => .hot S'
   | .cold root => .cold E root
   | .done _ => .done
-  | .moved root => .moved S E root
+  | .moved root => .moved last E root
 
 structure Sys (K W R X : Type) where
   gen : Nat → Option (Genesis K W)
@@ -154,6 +157,7 @@ structure Sys (K W R X : Type) where
   installed : Nat → Option Nat
   sealed : Nat → Option (SealRec K)
   lost : Nat → Option (LostRec K R)
+  coldTerminal : Option (Nat × (Nat → R))
   hist : Nat → R
   frontier : Nat
   facts : List (Fact K)
@@ -186,6 +190,7 @@ def Sys.init (root : Nat → R) (log0 : Nat → Nat → R) : Sys K W R X where
   installed := fun _ => none
   sealed := fun _ => none
   lost := fun _ => none
+  coldTerminal := none
   hist := root
   frontier := 0
   facts := []
@@ -223,6 +228,31 @@ def NextOk (H : D → R → D) (d0 : D) (s : Sys K W R X) (S E : Nat) : Next R �
   | .done expectedEnd => expectedEnd = E
   -- The S3 CAS cannot check the successor root; the adopter does (`Step.adopt`).
   | .moved _ => True
+
+/-- A cold terminal seal uses the parked cut. A cold move carries the parked root. -/
+def EndColdOk (through : Nat) (root : Nat → R) : Next R → Prop
+  | .done expectedEnd => expectedEnd = through
+  | .moved nextRoot => nextRoot = root
+  | _ => False
+
+/-- The cold ending's CAS. Keep the requested end in the terminal record so
+the proof relates the cut to the actual request. -/
+def Sys.endCold (s : Sys K W R X) (through : Nat) (root : Nat → R) (nx : Next R) :
+    Sys K W R X :=
+  { s with
+    head := nx.toHead none through, ver := s.ver + 1,
+    coldTerminal := (match nx with
+      | .done expectedEnd => some (expectedEnd, root)
+      | _ => none),
+    frontier := through, now := s.now + 1 }
+
+/-- A hot move needs the fence chain at adoption. A cold move already carries
+the verified parked root. -/
+def AdoptOk (H : D → R → D) (d0 : D) (s : Sys K W R X) (last : Option Nat)
+    (E : Nat) (root : Nat → R) : Prop :=
+  match last with
+  | some S => chainTo H d0 root E = chainTo H d0 (s.log S) E
+  | none => True
 
 /-- The head CAS installs a segment only once its `K_S` is live (`Log::prepare` returns `Ready`
 only after the create-only `K_S` write succeeded). -/
@@ -350,10 +380,14 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R X → Sys K W R X → Pr
         ∀ k ∈ g.members, A k = true → s.gone k S = false ∧ E ≤ s.acc k S)
       (hnext : NextOk H d0 s S E nx) (hkey : KeyReady s nx) :
       Step H d0 s { s with
-        head := nx.toHead S E, ver := s.ver + 1,
+        head := nx.toHead (some S) E, ver := s.ver + 1,
         sealed := upd s.sealed S (some ⟨E, F, s.now⟩),
         installed := nx.install s.now s.installed,
         hist := s.log S, frontier := E, now := s.now + 1 }
+  /-- End a parked head at its existing cut without a keeper or key step. -/
+  | endCold (s : Sys K W R X) (through : Nat) (root : Nat → R) (nx : Next R)
+      (hh : s.head = .cold through root) (hnext : EndColdOk through root nx) :
+      Step H d0 s (s.endCold through root nx)
   /-- Wake: `Cold{R}` → `Hot{S'}` with `base = R.through + 1` and the root's chain (S3, S5),
   once `S'`'s `K_S` is live. -/
   | wake (s : Sys K W R X) (S' th : Nat) (root : Nat → R) (g' : Genesis K W)
@@ -365,11 +399,10 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R X → Sys K W R X → Pr
         head := .hot S', ver := s.ver + 1,
         installed := upd s.installed S' (some s.now), now := s.now + 1 }
   /-- Adopt a pool move: `End{successor: root}` becomes `Cold{root}` in the successor pool,
-  with version `+1`. The adopter checks that the root's basis is the certificate's `(S, E)`:
-  its chain at `E` is the certificate's chain (`Adopt.tla`). -/
-  | adopt (s : Sys K W R X) (S E : Nat) (root : Nat → R)
-      (hh : s.head = .moved S E root)
-      (hc : chainTo H d0 root E = chainTo H d0 (s.log S) E) :
+  with version `+1`. From Hot, the adopter checks the root chain against the fence
+  certificate at `E`. From Cold, the carried root already covers `E`. -/
+  | adopt (s : Sys K W R X) (last : Option Nat) (E : Nat) (root : Nat → R)
+      (hh : s.head = .moved last E root) (hc : AdoptOk H d0 s last E root) :
       Step H d0 s { s with head := .cold E root, ver := s.ver + 1, now := s.now + 1 }
   /-- **Declared loss** (`End{lost}`, SPEC r4 §3.3, operator only), the one CAS without a fence
   quorum. `LossEvidence`: every member is gone for good (an empty restart, never undone) or

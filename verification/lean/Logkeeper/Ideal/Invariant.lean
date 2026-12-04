@@ -21,7 +21,10 @@ def HeadOk (s : Sys K W R X) : Prop :=
   | .cold th root => th = s.frontier ∧ Agree root s.hist th ∧
       ∀ S t, s.installed S = some t → ∃ sr, s.sealed S = some sr
   | .done => ∀ S t, s.installed S = some t → (∃ sr, s.sealed S = some sr) ∨ ∃ L, s.lost S = some L
-  | .moved S E _ => E = s.frontier ∧ (∃ sr, s.sealed S = some sr ∧ sr.E = E) ∧
+  | .moved last E root => E = s.frontier ∧
+      (match last with
+      | some S => ∃ sr, s.sealed S = some sr ∧ sr.E = E
+      | none => Agree root s.hist E) ∧
       ∀ T t, s.installed T = some t → ∃ sr, s.sealed T = some sr
 
 structure Inv (s : Sys K W R X) : Prop where
@@ -241,7 +244,7 @@ theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
       (S : Nat) (F : K → Bool) (E : Nat) (nx : Next R)
       (hh : s.head = .hot S) (hcert : Cert s S F E) (hnext : NextOk H d0 s S E nx) :
     Inv { s with
-        head := nx.toHead S E, ver := s.ver + 1,
+        head := nx.toHead (some S) E, ver := s.ver + 1,
         sealed := upd s.sealed S (some ⟨E, F, s.now⟩),
         installed := nx.install s.now s.installed,
         hist := s.log S, frontier := E, now := s.now + 1 } := by
@@ -437,6 +440,52 @@ theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
       fun T L hL => (hnolost T L hL).elim, h.lost_unique⟩
     unfold HeadOk
     exact ⟨rfl, ⟨⟨E, F, s.now⟩, by simp, rfl⟩, f_all_sealed⟩
+
+theorem inv_endCold {s : Sys K W R X} (h : Inv s) (through : Nat) (root : Nat → R)
+    (nx : Next R) (hh : s.head = .cold through root) (hnext : EndColdOk through root nx) :
+    Inv (s.endCold through root nx) := by
+  have hCold := h.head_ok
+  unfold HeadOk at hCold
+  rw [hh] at hCold
+  obtain ⟨hthrough, hag, hall⟩ := hCold
+  subst through
+  have hHead : HeadOk (s.endCold s.frontier root nx) := by
+    cases nx with
+    | hot _ => exact False.elim hnext
+    | cold _ => exact False.elim hnext
+    | done _ =>
+      simp only [HeadOk, Sys.endCold, Next.toHead]
+      exact fun T t ht => Or.inl (hall T t ht)
+    | moved nextRoot =>
+      have hroot : nextRoot = root := hnext
+      subst nextRoot
+      simp only [HeadOk, Sys.endCold, Next.toHead]
+      exact ⟨rfl, hag, hall⟩
+  refine ⟨h.inst_gen, ?_, h.inst_inj, ?_, h.acc_bounds, h.cert, h.sealed_shape,
+    h.order, hHead, ?_, ?_, h.cseen_le, h.wcommit_src, ?_, h.resp_ok, ?_, h.wlen_base,
+    h.gone_gen, ?_, h.lost_unique⟩
+  · intro S t ht
+    exact Nat.lt_succ_of_lt (h.inst_time S t ht)
+  · intro S sr hsr
+    obtain ⟨t, ht, hseal, htime⟩ := h.sealed_inst S sr hsr
+    exact ⟨t, ht, hseal, Nat.lt_succ_of_lt htime⟩
+  · rcases h.frontier_src with hzero | ⟨S, sr, hsr, hE, htime⟩ | hdone
+    · exact Or.inl hzero
+    · exact Or.inr (Or.inl ⟨S, sr, hsr, hE, Nat.lt_succ_of_lt htime⟩)
+    · rw [hh] at hdone
+      cases hdone
+  · intro f hf
+    obtain ⟨g, t, hg, ht, hinst, htime, hq, hacc, hbase⟩ := h.facts_ok f hf
+    exact ⟨g, t, hg, ht, hinst, Nat.lt_succ_of_lt htime, hq, hacc, hbase⟩
+  · intro r t0 hr
+    exact Nat.lt_succ_of_lt (h.inv_time r t0 hr)
+  · intro r x t1 ha
+    obtain ⟨t0, hinv, hafter, htime, hfacts, hseals, hsource⟩ := h.ans_ok r x t1 ha
+    exact ⟨t0, hinv, hafter, Nat.lt_succ_of_lt htime, hfacts, hseals, hsource⟩
+  · intro S L hL
+    have hdone := (h.lost_ok S L hL).1
+    rw [hh] at hdone
+    cases hdone
 
 theorem inv_wake {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R X} (h : Inv s)
       (S' th : Nat) (root : Nat → R) (g' : Genesis K W)
@@ -837,22 +886,28 @@ theorem Inv.verified_history {H : D → R → D} {d0 : D} {s : Sys K W R X} (h :
     rw [chainTo_congr H d0 (hag.mono (Nat.le_of_eq hE.symm))]; exact hch
 
 theorem inv_adopt {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R X}
-    (h : Inv s) (S E : Nat) (root : Nat → R) (hh : s.head = .moved S E root)
-    (hc : chainTo H d0 root E = chainTo H d0 (s.log S) E) :
+    (h : Inv s) (last : Option Nat) (E : Nat) (root : Nat → R)
+    (hh : s.head = .moved last E root) (hc : AdoptOk H d0 s last E root) :
     Inv { s with head := .cold E root, ver := s.ver + 1, now := s.now + 1 } := by
   have h9 := h.head_ok
   unfold HeadOk at h9; rw [hh] at h9
-  obtain ⟨hE, ⟨sr, hsr, hsrE⟩, hall⟩ := h9
-  obtain ⟨t, ht, _⟩ := h.sealed_inst S sr hsr
-  obtain ⟨g, hg⟩ := h.inst_gen S t ht
-  obtain ⟨_, _, _, hag⟩ := h.sealed_shape S sr g hsr hg
-  rw [hsrE] at hag
-  have hroot : Agree root s.hist E := (agree_of_chainTo hinj d0 hc).trans hag
+  obtain ⟨hE, hsource, hall⟩ := h9
+  have hroot : Agree root s.hist E := by
+    cases last with
+    | none => exact hsource
+    | some S =>
+      obtain ⟨sr, hsr, hsrE⟩ := hsource
+      obtain ⟨t, ht, _⟩ := h.sealed_inst S sr hsr
+      obtain ⟨g, hg⟩ := h.inst_gen S t ht
+      obtain ⟨_, _, _, hag⟩ := h.sealed_shape S sr g hsr hg
+      rw [hsrE] at hag
+      have hchain : chainTo H d0 root E = chainTo H d0 (s.log S) E := hc
+      exact (agree_of_chainTo hinj d0 hchain).trans hag
   have hnolost : ∀ T L, s.lost T = some L → False := by
     intro T L hL; have := (h.lost_ok T L hL).1; rw [hh] at this; cases this
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, _, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?hd, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  case hd => unfold HeadOk; exact ⟨hE, hE ▸ hroot, hall⟩
+  case hd => unfold HeadOk; exact ⟨hE, hroot, hall⟩
   all_goals first | assumption | grind
 
 theorem inv_declareLoss {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R X}
@@ -941,7 +996,8 @@ theorem inv_step {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s s' : 
   | restart k S c hc => exact inv_restart h k S c hc
   | wipe k S g hg => exact inv_wipe h k S g hg
   | sealTo S F E nx hh hcert _ hnext _ => exact inv_seal hinj h S F E nx hh hcert hnext
-  | adopt S E root hh hc => exact inv_adopt hinj h S E root hh hc
+  | endCold through root nx hh hnext => exact inv_endCold h through root nx hh hnext
+  | adopt last E root hh hc => exact inv_adopt hinj h last E root hh hc
   | declareLoss S g c hh hg hev _ hv hcov => exact inv_declareLoss hinj h S g c hh hg hev hv hcov
   | wake S' th root g' hh hg hb hi hc _ => exact inv_wake hinj h S' th root g' hh hg hb hi hc
   | drop S c sr _ _ _ _ => exact inv_drop h S

@@ -86,7 +86,7 @@ mutation-controls: each in area.json's `controls`, `min_verified_functions` one 
   both, as `writer-key-out-of-scope` does.
 
 ## API1-c9-lean-endcold A cold head ends: `Step.endCold`, mapped to `law::transition`
-status: todo
+status: claimed: codex-logkeeper 2026-12-04T13:23:41+0100
 files: verification/lean/Logkeeper/Ideal/System.lean (Step, Next, NextOk); verification/lean/Logkeeper/Ideal/Term.lean;
   verification/lean/Logkeeper/Ideal/Invariant.lean; verification/lean/Logkeeper/Ideal/Keys.lean;
   verification/lean/audit_axioms.py; docs/endgame/TRACE.md (rows S1 ↔ Lean, TM2, TM3); docs/endgame/API-v1.md §3.5
