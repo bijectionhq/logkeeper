@@ -57,7 +57,8 @@ use tokio_rustls::{
 use {logkeeper_contract::PoolId, tokio_rustls::rustls::pki_types::PrivateKeyDer};
 
 use crate::certificate::{Named, NodeIdentity, caller, display_error, invalid, named, parse_node};
-use crate::kwire::{Transport, TransportError, read_reply, read_request, write_reply, write_request};
+use crate::client::{Transport, TransportError};
+use crate::kwire::{read_reply, read_request, write_reply, write_request};
 use crate::segment::{SegmentService, answer_segment};
 
 /// The port every keeper serves the kernel wire on.

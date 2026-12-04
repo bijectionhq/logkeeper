@@ -1,27 +1,33 @@
 //! Logkeeper's transport (CRATE-GRAPH §10): the keeper wire on sockets,
-//! certificate identity, mutual TLS and connections.
+//! certificate identity, mutual TLS and connections. The modules are
+//! private; this root is the API.
 //!
-//! - [`kwire`]: the [`Transport`] trait and reading and writing whole
-//!   `logkeeper_proto::kwire` messages on a stream;
-//! - [`segment`]: the segment wire over a [`Transport`] ([`segment::call`]),
-//!   and the keeper's side of it behind the [`SegmentService`] hook;
-//! - feature `tls`: [`certificate`] (a node's [`NodeIdentity`], what a
-//!   certificate names) and [`transport`] (TLS client and server
-//!   configuration, identity signing, discovery, the client [`connect`] and
-//!   the keeper's [`serve_connection`]).
+//! - [`Transport`]: the client side of the keeper wire, and how a call fails
+//!   ([`TransportError`]);
+//! - the segment wire over a [`Transport`] ([`call`]), and the keeper's side
+//!   of it ([`answer_segment`]) behind the [`SegmentService`] hook;
+//! - feature `tls`: a node's certificate identity ([`NodeIdentity`], what a
+//!   certificate names: [`Named`], [`caller`], [`named`]), TLS client and
+//!   server configuration, identity signing ([`ReloadingIdentity`],
+//!   [`CaIdentityVerifier`]), keeper discovery ([`Discovery`]), the client
+//!   [`connect`] and the keeper's [`serve_connection`].
 //!
-//! It depends on `logkeeper-proto` and the contract, never on the client
-//! (`logkeeper`) or the keeper.
+//! Reading and writing whole `logkeeper_proto` frames on a stream is
+//! crate-private. It depends on `logkeeper-proto` and the contract, never on
+//! the client (`logkeeper`) or the keeper.
 
 #[cfg(feature = "tls")]
-pub mod certificate;
-pub mod kwire;
-pub mod segment;
+mod certificate;
+mod client;
+// Frame I/O; its one user is the TLS transport.
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+mod kwire;
+mod segment;
 #[cfg(feature = "tls")]
-pub mod transport;
+mod transport;
 
-pub use kwire::{Transport, TransportError};
-pub use segment::SegmentService;
+pub use client::{Transport, TransportError};
+pub use segment::{SegmentService, answer_segment, call};
 
 #[cfg(feature = "tls")]
 pub use certificate::{CA_ENV, CallerError, Named, NodeIdentity, caller, named};

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{KeeperId, KeyDigest, NodeId};
 
-use logkeeper_net::{Transport, TransportError, segment};
+use logkeeper_net::{Transport, TransportError};
 use logkeeper_proto::{SegReply, SegRequest};
 
 use crate::port::{KeeperPort, PortError};
@@ -41,7 +41,7 @@ impl KeeperPort for TransportPort {
         request: SegRequest,
     ) -> BoxFuture<'_, Result<SegReply, PortError>> {
         Box::pin(async move {
-            segment::call(self.transport.as_ref(), keeper, &request)
+            logkeeper_net::call(self.transport.as_ref(), keeper, &request)
                 .await
                 .map_err(|error| match error {
                     TransportError::TimedOut => PortError::TimedOut,
@@ -119,7 +119,7 @@ mod tests {
                     .cloned()
                     .ok_or(TransportError::Unreachable)?;
                 let store: Arc<dyn SegmentService> = Arc::new(Served(store));
-                segment::answer_segment(Some(store), &self.caller, body).await
+                logkeeper_net::answer_segment(Some(store), &self.caller, body).await
             })
         }
     }

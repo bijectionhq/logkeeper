@@ -2,7 +2,7 @@
 //! `Request::Segment` in [`wire`] bytes and comes back as a [`SegReply`].
 //!
 //! - Client side: [`call`] sends one request over any [`Transport`]. The
-//!   Log's `KeeperPort` adapter (`logkeeper::net`) wraps it.
+//!   Log's `KeeperPort` adapter (`logkeeper::TransportPort`) wraps it.
 //! - Server side: [`answer_segment`] decodes a body, has a
 //!   [`SegmentService`] decide it, and encodes the reply. The keeper
 //!   implements the service; this crate never links it.
@@ -16,7 +16,7 @@ use logkeeper_contract::KeeperId;
 use logkeeper_proto::kwire::{Reply, Request};
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, wire};
 
-use crate::kwire::{Transport, TransportError};
+use crate::client::{Transport, TransportError};
 
 /// Send one segment-wire request to `keeper` and decode its answer. A reply
 /// that does not decode is `TransportError::Protocol`.

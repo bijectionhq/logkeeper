@@ -1,5 +1,8 @@
-//! The keeper wire on a socket: [`Transport`], the client side of it, and
-//! reading and writing whole messages as `logkeeper_proto::kwire` frames.
+//! The keeper wire on a socket: reading and writing whole messages as
+//! `logkeeper_proto::kwire` frames. The client side of the wire, the
+//! [`crate::Transport`] trait, is `client`'s: it names the certificate type,
+//! and the frame layer sits under the TLS transport (module rule
+//! `kwire-not-transport`).
 //!
 //! A message is returned only after every frame of it has passed the
 //! length, magic and checksum checks; a large one goes out as continuation
@@ -7,9 +10,6 @@
 
 use std::io;
 
-use logkeeper_contract::BoxFuture;
-use logkeeper_contract::KeeperId;
-use logkeeper_contract::{IdentityId, NodeId};
 use logkeeper_proto::kwire::{
     Reply, Request,
     codec::{read_reply_body, read_request_body, reply_body, request_body},
@@ -17,46 +17,8 @@ use logkeeper_proto::kwire::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// A failed delivery may have taken effect.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TransportError {
-    Unreachable,
-    TimedOut,
-    Protocol(String),
-}
-
-/// The client side of the keeper wire. Calls run on mTLS sessions opened
-/// with the node's certificate; the keeper derives the caller from them.
-pub trait Transport: Send + Sync {
-    /// This node's key digest.
-    fn identity_id(&self) -> IdentityId;
-
-    /// The node UUID this node's certificate names.
-    fn node_id(&self) -> NodeId;
-
-    /// SPEC P6: swap this node's certificate chain for a renewed one over
-    /// the same key. `identity` must name the same caller (key digest,
-    /// node, cell, pool), so `identity_id` and `node_id` never change.
-    /// Calls in flight drain on their connections; new connections use the
-    /// new chain. Transports without a certificate refuse it.
-    #[cfg(feature = "tls")]
-    fn renew(&self, identity: crate::certificate::NodeIdentity) -> io::Result<()> {
-        let _ = identity;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "this transport has no renewable certificate",
-        ))
-    }
-
-    fn call(
-        &self,
-        keeper: KeeperId,
-        request: Request,
-    ) -> BoxFuture<'_, Result<Reply, TransportError>>;
-}
-
 /// Write a complete request, using continuation frames for a large message.
-pub async fn write_request(
+pub(crate) async fn write_request(
     stream: &mut (impl AsyncWrite + Unpin),
     request: &Request,
 ) -> io::Result<()> {
@@ -64,17 +26,17 @@ pub async fn write_request(
 }
 
 /// Read one logical request before allowing the caller to dispatch it.
-pub async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Request> {
+pub(crate) async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Request> {
     read_request_body(read_message(stream).await?)
 }
 
 /// Write a complete reply, using continuation frames for a large message.
-pub async fn write_reply(stream: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> io::Result<()> {
+pub(crate) async fn write_reply(stream: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> io::Result<()> {
     write_message(stream, &reply_body(reply)?).await
 }
 
 /// Read one logical reply, including any continuation frames.
-pub async fn read_reply(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Reply> {
+pub(crate) async fn read_reply(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Reply> {
     read_reply_body(read_message(stream).await?)
 }
 

@@ -325,7 +325,7 @@ mod serve_tests {
     use tokio_rustls::rustls::pki_types::{PrivateKeyDer, ServerName};
 
     use super::*;
-    use logkeeper_net::{NodeIdentity, Transport, TransportError, connect, segment};
+    use logkeeper_net::{NodeIdentity, Transport, TransportError, connect};
 
     /// A client's segment calls over a transport: `logkeeper_net::segment::call`,
     /// which the client's `TransportPort` wraps. This crate never links the client.
@@ -341,7 +341,7 @@ mod serve_tests {
             keeper: logkeeper_contract::KeeperId,
             request: SegRequest,
         ) -> Result<SegReply, TransportError> {
-            segment::call(self.0.as_ref(), keeper, &request).await
+            logkeeper_net::call(self.0.as_ref(), keeper, &request).await
         }
     }
 
