@@ -1021,6 +1021,21 @@ change:
 | `logkeeper_law` | | adds `bucket_prefix`, `split_side`, `child_prefix`, `split_child`, `leaf_splits`, `bucket_walk`, `BucketSeen`, `BucketWalk`, `HINT_HASH_BITS`, `MAX_BUCKET_READS`, `member_lookup`, `MEMBER_LOOKUP_READS`, `placeable`, `draining_refuses` |
 | `logkeeper_testkit` | `CountingHints` counts `get_prefix`, `children` | counts `get`, `put`, `publish`; adds `MemoryKeepers::drain` |
 
+#### SCALE-v1.1 discovery delta (2026-12-04)
+
+Keeper discovery RTDB can share instead of keeping its own (`5a8916f2`, `e783de3a`, built: no). Additive: no
+signature changed.
+
+| Item | Before | Now |
+|---|---|---|
+| `logkeeper::HintDiscovery` | addresses only from the seed at `new`; a refresh wrote its leaves' addresses into a private map with no expiry | adds `learn(&self, hints: impl IntoIterator<Item = KeeperHint>)`: each address kept until its hint expires (the later expiry wins); `locate` tries a live learned address, then the seed, then the member lookup |
+| `logkeeper::KeeperDirectory` | built only by `NodeConfig::connect` and `connect_with_hints`; bucket depths for one node | adds `new(hints: Arc<dyn HintStore>, cell: impl Into<String>, zones: Vec<String>, discovery: Arc<HintDiscovery>)` and `discovery(&self) -> &Arc<HintDiscovery>`; `refresh` feeds `HintDiscovery::learn` and keeps depths per `NodeId` |
+
+RTDB: one `KeeperDirectory` per cell, shared by its pool logs. Build one `HintDiscovery` (seed, `with_lookup` over a
+`MemberLookup` on the same `HintStore` and cell, `set_zones`), connect every pool log's transport over it, build
+the directory with `KeeperDirectory::new` over the same discovery, and call `refresh(&log)` for each log on its
+timer. RTDB's one-log-per-pool discovery is no longer needed.
+
 #### Historical RTDB import snapshot
 
 What RTDB named before migration (a grep of `rtdb/rust` at `origin/main`, 2026-12-04):
