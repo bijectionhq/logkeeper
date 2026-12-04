@@ -44,6 +44,7 @@ passed.
 | `aad7cf78` | lean: the `K_S` lifecycle in `Sys` and `Step` (key type `X`, `createKey`, `casFail`, `dropOrphan`, `dropKey`; `wake`, seal to `Hot` and `drop` gain key premises) | none. Built: no | the Lean final pass below |
 | `3496242b` | lean: `Logkeeper.Ideal.Keys`, the `K_S` theorems; TRACE §0.1 names them | none. Built: no | the Lean final pass below |
 | `883f14e5` | lean: `Logkeeper.Ideal.Term`, TERM-v1; `Next.done expectedEnd` | none. Built: no | the Lean final pass below |
+| API-v1 c1 (law: the seal table) | `law/src/head.rs`: `transition` and the seal shapes; its unit tests; PROOF-TASKS `API1-c1-transition-total` | `run.py --static`; crate-graph `endgame --enforce`. Built: no | `cargo test -p logkeeper-law`; `cargo clippy -p logkeeper-law --all-targets`; the Verus proof (Codex lane, PROOF-TASKS `API1-c1-transition-total`) |
 
 ## Lean final pass: `K_S` lifecycle and TERM-v1
 

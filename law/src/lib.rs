@@ -11,13 +11,17 @@
 //! - `segment`: the keeper's step and the writer (K1 to K7, Q, W1 to W3,
 //!   witness time);
 //! - `acceptance`: the contract's acceptance rules (checkpoint, fence
-//!   certificate, drop, roll, masking binding, witness inliers).
+//!   certificate, drop, roll, masking binding, witness inliers);
+//! - `head`: the seal table (API-v1 §3): which transition a `seal` carries
+//!   out, [`transition`].
 //!
-//! Both modules are private and re-exported whole here, so a caller names
+//! The modules are private and re-exported whole here, so a caller names
 //! `logkeeper_law::installs`: every rule is the crate's API.
 
 mod acceptance;
+mod head;
 mod segment;
 
 pub use acceptance::*;
+pub use head::*;
 pub use segment::*;
