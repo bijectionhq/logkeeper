@@ -31,7 +31,7 @@ pub struct ConfiguredKeeper {
 }
 
 /// The storage domain's key home (`keyhome`) for per-segment keys at
-/// `keys/<domain>/seg/<segment>` wrapped under a cached pool KEK at
+/// `keys/<domain>/db/<db>/seg/<segment>` (SCALE-v1 S4) wrapped under a cached pool KEK at
 /// `keys/<domain>/kek/<pool>`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,7 +39,8 @@ pub struct KeyHomeConfig {
     pub key_home_domain: String,
     pub primary_bucket_name: String,
     pub secondary_bucket_name: String,
-    /// Must be `keys/<key_home_domain>/seg/`: checked at startup so a
+    /// Must be `keys/<key_home_domain>/db/` (per-database `K_S`, SCALE-v1
+    /// S4): checked at startup so a
     /// mismatched domain is refused.
     pub key_prefix: String,
     pub kms_key_arn: String,
@@ -75,9 +76,9 @@ impl KeyHomeConfig {
         if !one_segment {
             return Err(invalid("segment_keys.key_home_domain must be one path segment"));
         }
-        if self.key_prefix != format!("keys/{domain}/seg/") {
+        if self.key_prefix != format!("keys/{domain}/db/") {
             return Err(invalid(format!(
-                "segment_keys.key_prefix {:?} is not keys/{domain}/seg/",
+                "segment_keys.key_prefix {:?} is not keys/{domain}/db/",
                 self.key_prefix
             )));
         }
@@ -167,7 +168,7 @@ pub struct NodeConfig {
     /// (default `2^30`).
     #[serde(default)]
     pub max_segment_records: Option<u64>,
-    /// Production per-segment key home (`keys/<domain>/seg/<segment>`).
+    /// Production per-segment key home (`keys/<domain>/db/<db>/seg/<segment>`).
     #[serde(default)]
     pub segment_keys: Option<KeyHomeConfig>,
     #[serde(default)]
@@ -510,7 +511,7 @@ mod tests {
             key_home_domain: "dom".into(),
             primary_bucket_name: "b1".into(),
             secondary_bucket_name: "b2".into(),
-            key_prefix: "keys/dom/seg/".into(),
+            key_prefix: "keys/dom/db/".into(),
             kms_key_arn: "arn:aws:kms:eu-west-1:111122223333:key/mrk-1".into(),
             kms_replica_arn: "arn:aws:kms:eu-central-1:111122223333:key/mrk-1".into(),
         };
@@ -518,5 +519,9 @@ mod tests {
         let mut bad_prefix = kh.clone();
         bad_prefix.key_prefix = "keys/dom/logkeeper/".into();
         assert!(bad_prefix.regions().is_err());
+        // The pre-S4 flat layout is refused too.
+        let mut flat = kh.clone();
+        flat.key_prefix = "keys/dom/seg/".into();
+        assert!(flat.regions().is_err());
     }
 }

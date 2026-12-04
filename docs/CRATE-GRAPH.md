@@ -971,8 +971,8 @@ Per-database key paths and orphan collection ([SCALE-v1](endgame/SCALE-v1.md) S4
 | `keyhome::KeyBucket` | `name`, `versioning`, `get`, `put`, `delete` | adds `list(prefix)`, default `Unsupported`: a custom bucket must implement it, or orphan collection deletes nothing |
 | `logkeeper_testkit::MemorySegmentKeys` | keyed by segment | keyed by `(db, segment)`; adds `plant`, `lists`, `listed_entries`, `deletes`, `entries_of` |
 
-`logkeeper::KeyHomeConfig.key_prefix` is still checked against `keys/<domain>/seg/` (`src/node.rs`, owned by the
-S1–S3 lane at the time); it is a startup check only and names no key path.
+`logkeeper::KeyHomeConfig.key_prefix` must now be `keys/<domain>/db/` (was `keys/<domain>/seg/`; a startup check
+only, naming no key path): RTDB's node configuration changes its `segment_keys.key_prefix` accordingly.
 
 #### Historical RTDB import snapshot
 
