@@ -88,3 +88,30 @@ class CommandTests(unittest.TestCase):
         steps, rest = normalize("`cargo test -p logkeeper | tee test.log`")
         self.assertEqual(steps, [])
         self.assertIn("tee", rest)
+
+    def test_explicit_commands_from_deferred_proofs_and_dependency_pins(self):
+        cases = {
+            'python3 verification/rtdb/shell_gate.py --logkeeper-root "${LOGKEEPER_SOURCE:?}" seat-roll': (
+                "python3", "verification/rtdb/shell_gate.py", "--logkeeper-root", "${LOGKEEPER_SOURCE:?}", "seat-roll",
+            ),
+            "/Users/sachaichbiah/.elan/bin/lake build": ("lake", "build"),
+            "`cargo metadata --locked --format-version 1 >/dev/null`": (
+                "cargo", "metadata", "--locked", "--format-version", "1",
+            ),
+            "`cargo tree --locked -p rtdb-logkeeper -i logkeeper-contract`": (
+                "cargo", "tree", "--locked", "--invert", "logkeeper-contract", "-p", "rtdb-logkeeper",
+            ),
+            "`terraform -chdir=aws/terraform/rtdb-cluster validate`": (
+                "terraform", "-chdir=aws/terraform/rtdb-cluster", "validate",
+            ),
+        }
+        for wording, argv in cases.items():
+            with self.subTest(wording=wording):
+                steps, rest = normalize(wording)
+                self.assertEqual(rest, "")
+                self.assertEqual([step.argv for step in steps], [argv])
+        steps, rest = normalize(
+            "VERUS_Z3_PATH=/Users/sachaichbiah/.local/verus/z3 python3 verification/verus/run.py log_rules"
+        )
+        self.assertEqual(rest, "")
+        self.assertEqual(steps[0].env, ("VERUS_Z3_PATH=/Users/sachaichbiah/.local/verus/z3",))

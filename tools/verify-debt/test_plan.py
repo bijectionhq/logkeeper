@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 
-from plan import make_plan, shell, window
+from plan import make_plan, quote_command, shell, window
 from sources import Commit, git, revision
 
 
@@ -21,7 +21,8 @@ class PlanTests(unittest.TestCase):
             ledger = repo / "VERIFY-DEBT.md"
             ledger.write_text(
                 "| SHA | Change | Checks run | Checks owed |\n|---|---|---|---|\n"
-                "| Old debt | Earlier work | `cargo check` | Try the old scenario manually |\n",
+                "| Old debt | Earlier work | `cargo check` | Try the old scenario manually |\n"
+                "| Documentation | Usage notes | Built: no | none (documentation only) |\n",
                 encoding="utf-8",
             )
             git(repo, "add", ledger.name)
@@ -50,8 +51,9 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(first_group["range"], {"base": since, "tip": head, "commits": [first, head]})
             step, = first_group["steps"]
             self.assertEqual(len(step["sources"]), 3)
-            self.assertEqual(report["sources"]["ledger:4"]["attribution"], "ledger reference")
-            self.assertEqual({note["source"] for note in report["unparsed"]}, {"ledger:3", "ledger:4"})
+            self.assertEqual(report["sources"]["ledger:5"]["attribution"], "ledger reference")
+            self.assertEqual({note["source"] for note in report["unparsed"]}, {"ledger:3", "ledger:5"})
+            self.assertEqual(report["no_check_owed"], ["ledger:4"])
             md = (output / "verify-plan.md").read_text()
             self.assertIn("Unparsed entries", md)
             self.assertIn("manual evidence review", md)
@@ -59,6 +61,12 @@ class PlanTests(unittest.TestCase):
             self.assertNotIn("before-range", md)
             self.assertTrue((output / "verify-plan.sh").stat().st_mode & 0o100)
             self.assertEqual(make_plan(repo, head, head, None)["commits_scanned"], 0)
+            rtdb = make_plan(repo, since, head, "rtdb")
+            self.assertTrue(all(step["cwd"] == "rust" for group in rtdb["groups"] for step in group["steps"]))
+
+    def test_shell_quotes_required_variables_and_keeps_other_dollars_literal(self):
+        command = quote_command({"env": (), "argv": ["printf", "%s", "${PROOF_OUTPUT:?}/fold", "$(ignored)"]})
+        self.assertEqual(command, "printf %s \"${PROOF_OUTPUT:?}/fold\" '$(ignored)'")
 
     def test_window_contains_both_sides_of_a_merge(self):
         history = {

@@ -26,7 +26,7 @@ class Command:
             operation = argv[1]
             if operation in {"check", "clippy"}:
                 return operation
-            if operation in {"metadata", "deny"}:
+            if operation in {"metadata", "deny", "tree"}:
                 return "lint and gates"
             if operation == "fuzz" or operation == "test" and re.search(r"chaos|\bfuzz", joined):
                 return "chaos and fuzz"
@@ -54,14 +54,16 @@ SWITCHES = set("""
 """.split())
 VALUES = set("""
     --package --exclude --features --test --example --bin --bench --manifest-path --target --profile
-    --jobs --target-dir
+    --jobs --target-dir --format-version --invert --depth --precise
 """.split())
-ALIASES = {"-F": "--features", "-j": "--jobs", "-p": "--package"}
+ALIASES = {"-F": "--features", "-j": "--jobs", "-p": "--package", "-i": "--invert"}
 WORD = re.compile(r"[\w./:@+,=%-]+", re.ASCII)
+REQUIRED_ARG = re.compile(r"\$\{(LOGKEEPER_SOURCE|LEAN_BIN|PROOF_OUTPUT):\?\}(/[\w-]+)?")
+ENV_NAME = r"(?:RUST_MIN_STACK|RUST_BACKTRACE|RUST_LOG|BIJECTION_LOCAL_EXECUTION|VERUS_Z3_PATH|PYTHONDONTWRITEBYTECODE)"
 PACKAGE = re.compile(r"\b(?:logkeeper(?:-[\w-]+)?|rtdb-[\w-]+|keyhome)\b", re.ASCII)
-CARGO = r"cargo\s+(?:check|clippy|test|build|doc|fuzz|metadata|deny)\b"
-RUNNER = r"(?:python3?(?=\s)|sh(?=\s)|bash(?=\s)|lake(?=\s)|lean(?=\s)|tlc(?=\s)|java(?=\s)|verus(?=\s)|just(?=\s)|crate-graph(?=\s)|dev/[\w./-]+\.sh)"
-PREFIX = re.compile(rf"(?<![\w./-])(?:(?:RUST_MIN_STACK|RUST_BACKTRACE|RUST_LOG|BIJECTION_LOCAL_EXECUTION)=[^\s]+\s+)*(?:{CARGO}|{RUNNER}|cd\s+)")
+CARGO = r"cargo\s+(?:check|clippy|test|build|doc|fuzz|metadata|deny|tree|update)\b"
+RUNNER = r"(?:python3?(?=\s)|sh(?=\s)|bash(?=\s)|(?:/[\w./-]+/\.elan/bin/)?lake(?=\s)|lean(?=\s)|tlc(?=\s)|java(?=\s)|verus(?=\s)|just(?=\s)|crate-graph(?=\s)|terraform(?=\s)|dev/[\w./-]+\.sh)"
+PREFIX = re.compile(rf"(?<![\w./-])(?:{ENV_NAME}=[^\s]+\s+)*(?:{CARGO}|{RUNNER}|cd\s+)")
 # Bare commands end at prose punctuation. Quoted code still goes through shlex and validation.
 BARE_END = re.compile(r"\s*&&\s*|;|[()]|,(?=\s|$)|\.(?=\s|$)|\s+and\s+(?=(?:cargo|python3|lake)\s)")
 INLINE = re.compile(r"`([^`]+)`")
@@ -110,7 +112,7 @@ def cargo(argv: list[str]) -> tuple[str, ...] | None:
             filters.append(token)
         else:
             return None
-    if verb not in {"check", "clippy", "build", "doc", "metadata", "test"}:
+    if verb not in {"check", "clippy", "build", "doc", "metadata", "test", "tree", "update"}:
         return None
     result = ["cargo", verb, *sorted(switches)]
     for key, values in sorted(options.items()):
@@ -127,18 +129,21 @@ def safe_directory(value: str) -> bool:
 
 
 def command(text: str, cwd: str) -> Command | None:
+    # Sending metadata output to /dev/null has no bearing on the check.
+    text = re.sub(r"\s*>\s*/dev/null$", "", text) if text.startswith("cargo metadata ") else text
     try:
         argv = shlex.split(text)
     except ValueError:
         return None
-    if not argv or not all(WORD.fullmatch(arg) for arg in argv):
+    if not argv or not all(WORD.fullmatch(arg) or REQUIRED_ARG.fullmatch(arg) for arg in argv):
         return None
     env = []
-    while argv and re.fullmatch(r"(?:RUST_MIN_STACK|RUST_BACKTRACE|RUST_LOG|BIJECTION_LOCAL_EXECUTION)=.+", argv[0]):
+    while argv and re.fullmatch(rf"{ENV_NAME}=.+", argv[0]):
         env.append(argv.pop(0))
     if not argv:
         return None
-    executable = argv[0]
+    executable = re.sub(r"^/[\w./-]+/\.elan/bin/lake$", "lake", argv[0])
+    argv[0] = executable
     args = argv[1:]
     if executable == "cargo":
         normalized = cargo(argv)
@@ -162,8 +167,8 @@ def command(text: str, cwd: str) -> Command | None:
             args[0].endswith(".sh") or args[0] == ".githooks/pre-push"
         ):
             return None
-    elif executable == "dev/lint-vocabulary.sh":
-        return Command(("sh", executable), cwd, tuple(env)) if not args else None
+    elif executable.startswith("dev/") and executable.endswith(".sh") and safe_directory(executable):
+        argv = ("sh", executable, *args)
     elif executable == "java":
         if "tlc2.TLC" not in args or "-config" not in args:
             return None
@@ -176,13 +181,18 @@ def command(text: str, cwd: str) -> Command | None:
     elif executable == "just":
         if not args or args[0].startswith("-"):
             return None
+    elif executable == "terraform":
+        directory = args[0].removeprefix("-chdir=") if args and args[0].startswith("-chdir=") else "."
+        operation = args[1:2] if directory != "." else args[:1]
+        if not safe_directory(directory) or operation not in (["fmt"], ["validate"]):
+            return None
     elif executable not in {"lean", "verus", "crate-graph"}:
         return None
     return Command(tuple(argv), cwd, tuple(env))
 
 
 def code_command(text: str, cwd: str) -> Command | None:
-    if re.fullmatch(r"(?:verification|tools|dev)/[\w./-]+\.py\s+--[^\s]+(?:\s+[^\s]+)*", text):
+    if re.match(r"(?:verification|tools|dev)/[\w./-]+\.py(?:\s|$)", text):
         text = f"python3 {text}"
     return command(text, cwd)
 
@@ -335,11 +345,9 @@ def package_list(text: str, cwd: str) -> tuple[list[Command], str]:
 
 def normalize(text: str, cwd: str = ".") -> tuple[list[Command], str]:
     """Return executable steps plus unresolved prose for review."""
-    if re.match(r"^`[^`]+` ran on the change\b", text):
+    if re.match(r"^`[^`]+` ran on the change\b|^ran `[^`]+`.*nothing else to run", text, re.IGNORECASE):
         return [], ""
     status_text = re.sub(r"(?:;\s*)?\bbuilt:\s*no\s*$", "", text, flags=re.IGNORECASE)
-    if NO_DEBT.match(status_text) and not re.search(r"`(?:cargo\s+\w+|(?:python3|just|sh|lake)\s+)", status_text):
-        return [], ""
     if re.search(r"\bcargo (?:check|clippy|test)\s+-", status_text):
         commands, remaining = package_list(status_text, cwd)
         if commands:
@@ -370,6 +378,8 @@ def normalize(text: str, cwd: str = ".") -> tuple[list[Command], str]:
         )
     else:
         remaining = STATUS.sub("", status_text)
+        if NO_DEBT.match(remaining) and not PREFIX.search(remaining):
+            remaining = ""
     remaining = re.sub(r"\s+", " ", remaining).strip(" \t:;,.()")
     if commands and remaining in {"and", "then", "then run"}:
         remaining = ""

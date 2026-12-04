@@ -102,7 +102,7 @@ def read_ledger(ledger: str, layout: str) -> list[Row]:
         label = section
         refs = references
         if layout == "rtdb":
-            first = re.match(r"^`([^`]+)`", value)
+            first = re.match(r"^`(.+?)`(?=\s+\([^\n]*?\):|:)", value)
             if first and (SHA.fullmatch(first[1]) or ": " in first[1]):
                 label = first[1]
                 refs = (label,)

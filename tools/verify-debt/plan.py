@@ -12,7 +12,7 @@ import sys
 # Python's isolated mode leaves the script directory off the import path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from commands import PHASES, Command, normalize
+from commands import PHASES, REQUIRED_ARG, Command, normalize
 from sources import (
     FORMATS, LEDGER, SHA, Commit, Row, commits, detect_format, git, ledger_attributions,
     read_ledger, revision,
@@ -106,16 +106,20 @@ def make_plan(repo: Path, since: str, head: str, layout: str | None) -> dict:
     sources = {}
     steps = {}
     unparsed = []
+    no_check_owed = []
 
     def add(source_id: str, source: Source, cwd: str = "."):
         commands, left = normalize(source.text, cwd)
-        if not commands and not left:
-            return
         sources[source_id] = asdict(source)
+        if not commands and not left:
+            no_check_owed.append(source_id)
+            return
         if left:
             reason = "additional text needs review" if commands else "no recognized command"
             unparsed.append({"source": source_id, "reason": reason, "text": left})
         for command in commands:
+            if layout == "rtdb" and command.argv[0] == "cargo" and command.cwd == ".":
+                command = replace(command, cwd="rust")
             # Repeated e2e scenarios retain the largest number of owed runs.
             key = replace(command, repeat=1)
             step = steps.setdefault(key, Step(command))
@@ -155,6 +159,7 @@ def make_plan(repo: Path, since: str, head: str, layout: str | None) -> dict:
     return {
         "repo": str(repo), "format": layout, "since": since, "head": head,
         "commits_scanned": len(history), "groups": groups, "sources": sources, "unparsed": unparsed,
+        "no_check_owed": no_check_owed,
     }
 
 
@@ -164,7 +169,11 @@ def inline(value: str) -> str:
 
 
 def quote_command(step: dict) -> str:
-    return shlex.join([*(["env", *step["env"]] if step["env"] else []), *step["argv"]])
+    def quote(arg: str) -> str:
+        return f'"{arg}"' if REQUIRED_ARG.fullmatch(arg) else shlex.quote(arg)
+
+    args = [*(["env", *step["env"]] if step["env"] else []), *step["argv"]]
+    return " ".join(map(quote, args))
 
 
 def markdown(plan: dict) -> str:
@@ -201,7 +210,12 @@ def markdown(plan: dict) -> str:
             source_names = ", ".join(inline(source_name(source_id)) for source_id in step["sources"])
             lines.append(f"{step['number']}. {value} ({source_names})")
         lines.append("")
-    lines += ["## Unparsed entries", ""]
+    lines += ["## No check owed", ""]
+    for source_id in plan["no_check_owed"]:
+        lines.append(f"- {inline(source_name(source_id))} {inline(plan['sources'][source_id]['text'])}")
+    if not plan["no_check_owed"]:
+        lines.append("None.")
+    lines += ["", "## Unparsed entries", ""]
     for note in plan["unparsed"]:
         location = inline(source_name(note["source"]))
         label = plan["sources"][note["source"]]["label"]
