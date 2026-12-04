@@ -229,7 +229,7 @@ mutation-controls: reuse-shift-not-widen: file law/src/scale.rs, find `let new_l
   satisfied}`.
 
 ## SCALE-S3-witness-sampling Sampling QUORUM + 1 zones keeps the witness success rule and the median-inlier bound
-status: todo
+status: question
 files: law/src/acceptance.rs (`witness_median`, `witness_inliers`); law/src/scale.rs (`rendezvous_best`);
   src/log/clock.rs (`witness_picks`, `Log::witness`); docs/endgame/SCALE-v1.md S3
 obligation: State over a model of `witness_picks` and `Log::witness`: the picked zones are `min(QUORUM + 1,
@@ -245,3 +245,9 @@ maps-to: logkeeper_law::{witness_inliers, rendezvous_best}; `Log::witness` (src/
 mutation-controls: inliers-trust-one: file src/log/clock.rs (mapping check, not Verus): find `if
   Witnessed::zones(&Witnessed::inliers(&answers)) >= QUORUM {` replace `>= QUORUM` with `>= 1`; the test
   `a_witness_refuses_when_no_quorum_survives_the_drop` (tests/log/witness.rs) must fail.
+question: SCALE-v1 §S3 and this obligation require `Unreachable` whenever fewer than `QUORUM` distinct
+  inlier zones remain. `Log::witness` records a keeper's `NotInScope` reply (src/log/clock.rs:89) and
+  returns `NotInScope` on a short quorum when any keeper refused (src/log/clock.rs:106–115). For
+  example, all sampled keepers can refuse a foreign cell, leaving zero inliers. The existing
+  foreign-cell regression expects `NotInScope` (tests/log/witness.rs:131–134). Should the contract
+  preserve this refusal precedence or should the caller and regression change to `Unreachable`?
