@@ -1562,4 +1562,164 @@ proof fn walk_without_root(trie: Map<(u32, u64), bool>, target: u64, depth: u32,
     }
 }
 
+// ---- HEADS-v1 seal links and batch coverage -------------------------------
+
+open spec fn adjacent_spans(a: SealSpan, b: SealSpan) -> bool {
+    a.last == b.previous_last && a.last < b.last
+}
+
+open spec fn span_holds(span: SealSpan, position: u64) -> bool {
+    span.previous_last < position <= span.last
+}
+
+fn seal_rules_match_spans(a: SealSpan, b: SealSpan, position: u64, linked: bool) {
+    let b_links = seal_link(a.last, b.last, b.previous_last, linked);
+    let held = seal_holds(b.previous_last, b.last, position);
+    assert(b_links == (adjacent_spans(a, b) && linked));
+    assert(held == span_holds(b, position));
+}
+
+open spec fn spans_link_in_order(spans: Seq<SealSpan>) -> bool {
+    forall|i: int| 1 <= i < spans.len() ==> #[trigger] adjacent_spans(spans[i - 1], spans[i])
+}
+
+proof fn linked_spans_are_ordered(spans: Seq<SealSpan>, first: int, last: int)
+    requires
+        spans_link_in_order(spans),
+        0 <= first < last < spans.len(),
+    ensures
+        spans[first].last <= spans[last].previous_last,
+        spans[first].last < spans[last].last,
+    decreases last - first,
+{
+    assert(adjacent_spans(spans[last - 1], spans[last]));
+    if first < last - 1 {
+        linked_spans_are_ordered(spans, first, last - 1);
+    }
+}
+
+proof fn linked_spans_cover_position(spans: Seq<SealSpan>, position: u64, end: int)
+    requires
+        spans_link_in_order(spans),
+        0 <= end < spans.len(),
+        spans[0].previous_last < position <= spans[end].last,
+    ensures
+        exists|i: int| 0 <= i <= end && #[trigger] span_holds(spans[i], position),
+    decreases end,
+{
+    if position > spans[end].previous_last {
+        assert(span_holds(spans[end], position));
+    } else {
+        assert(end > 0);
+        assert(adjacent_spans(spans[end - 1], spans[end]));
+        linked_spans_cover_position(spans, position, end - 1);
+    }
+}
+
+/// Consecutive links order the batch ends and give exactly one covering
+/// batch for each position between the first start and the last end.
+proof fn chain_of_links(spans: Seq<SealSpan>, position: u64)
+    requires
+        spans.len() > 0,
+        spans_link_in_order(spans),
+    ensures
+        forall|i: int, j: int| 0 <= i < j < spans.len()
+            ==> (#[trigger] spans[i]).last <= (#[trigger] spans[j]).previous_last
+                && spans[i].last < spans[j].last,
+        spans[0].previous_last < position <= spans[spans.len() - 1].last
+            ==> exists|i: int| 0 <= i < spans.len() && #[trigger] span_holds(spans[i], position),
+        forall|i: int, j: int| 0 <= i < spans.len() && 0 <= j < spans.len()
+            && #[trigger] span_holds(spans[i], position) && #[trigger] span_holds(spans[j], position)
+            ==> i == j,
+{
+    assert forall|i: int, j: int| 0 <= i < j < spans.len()
+        implies (#[trigger] spans[i]).last <= (#[trigger] spans[j]).previous_last
+            && spans[i].last < spans[j].last by {
+        linked_spans_are_ordered(spans, i, j);
+    };
+    if spans[0].previous_last < position <= spans[spans.len() - 1].last {
+        linked_spans_cover_position(spans, position, spans.len() - 1);
+    }
+    assert forall|i: int, j: int| 0 <= i < spans.len() && 0 <= j < spans.len()
+        && #[trigger] span_holds(spans[i], position) && #[trigger] span_holds(spans[j], position)
+        implies i == j by {
+        if i < j {
+            linked_spans_are_ordered(spans, i, j);
+        } else if j < i {
+            linked_spans_are_ordered(spans, j, i);
+        }
+    };
+}
+
+open spec fn record_chain<D, R>(
+    step: spec_fn(D, R) -> D,
+    states: Seq<D>,
+    records: Seq<R>,
+    end: int,
+) -> bool {
+    &&& 0 <= end < states.len()
+    &&& end <= records.len()
+    &&& forall|i: int| 0 <= i < end ==> (#[trigger] states[i + 1]) == step(states[i], records[i])
+}
+
+open spec fn record_hash_collision_at<D, R>(
+    step: spec_fn(D, R) -> D,
+    left: Seq<D>,
+    left_records: Seq<R>,
+    right: Seq<D>,
+    right_records: Seq<R>,
+    i: int,
+) -> bool {
+    left[i] != right[i] && step(left[i], left_records[i]) == step(right[i], right_records[i])
+}
+
+/// A batch links its previous digest to its end by folding the same record
+/// hash as each other batch. Index both candidate folds by segment position;
+/// the signed ends can occur at different batch boundaries in the two folds.
+/// Equal final digests bind every earlier digest, or there is a record hash
+/// collision with two different preceding digests.
+proof fn earlier_chains_agree_or_collide<D, R>(
+    step: spec_fn(D, R) -> D,
+    left: Seq<D>,
+    left_records: Seq<R>,
+    right: Seq<D>,
+    right_records: Seq<R>,
+    end: int,
+)
+    requires
+        record_chain(step, left, left_records, end),
+        record_chain(step, right, right_records, end),
+        left[end] == right[end],
+    ensures
+        (forall|i: int| 0 <= i <= end ==> #[trigger] left[i] == #[trigger] right[i])
+            || exists|i: int| 0 <= i < end
+                && #[trigger] record_hash_collision_at(step, left, left_records, right, right_records, i),
+    decreases end,
+{
+    if end > 0 {
+        let previous = end - 1;
+        if left[previous] == right[previous] {
+            earlier_chains_agree_or_collide(step, left, left_records, right, right_records, previous);
+            if exists|i: int| 0 <= i < previous
+                && #[trigger] record_hash_collision_at(step, left, left_records, right, right_records, i) {
+                let i = choose|i: int| 0 <= i < previous
+                    && record_hash_collision_at(step, left, left_records, right, right_records, i);
+                assert(0 <= i < end);
+            } else {
+                assert forall|i: int| 0 <= i <= end implies #[trigger] left[i] == #[trigger] right[i] by {
+                    if i < end {
+                        assert(i <= previous);
+                    }
+                };
+            }
+        } else {
+            let a = step(left[previous], left_records[previous]);
+            let b = step(right[previous], right_records[previous]);
+            assert(left[previous + 1] == left[end] && right[previous + 1] == right[end]);
+            assert(a == left[end] && b == right[end]);
+            assert(record_hash_collision_at(step, left, left_records, right, right_records, previous));
+        }
+    }
+}
+
 } // verus!

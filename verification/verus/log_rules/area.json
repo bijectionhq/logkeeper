@@ -14,8 +14,42 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 140,
+  "min_verified_functions": 147,
   "controls": {
+    "link-without-start": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "    previous_last == prev_last && prev_last < last && linked\n}",
+          "replace": "    prev_last < last && linked\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "seal_link",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 146
+    },
+    "holds-inclusive-start": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "    previous_last < at && at <= last\n}",
+          "replace": "    previous_last <= at && at <= last\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "seal_holds",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 146
+    },
     "choose-draining": {
       "mutate": [
         {
