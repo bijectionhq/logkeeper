@@ -6,9 +6,11 @@
 //!
 //! - the segment-wire vocabulary: [`SegRequest`], [`SegReply`],
 //!   [`SegRefusal`], [`SegState`], [`Event`], [`seal_verifies`];
-//! - the keeper hint record keepers publish and clients list: [`KeeperHint`],
-//!   [`HintState`], the per-bucket summary [`BucketMembers`], and their keys
-//!   ([`hint_key`], [`hint_members_key`], [`hint_bucket`], [`HINT_BUCKETS`]);
+//! - the keeper hint record keepers publish and clients read: [`KeeperHint`],
+//!   [`HintState`], the per-bucket summary [`BucketSummary`] over the
+//!   extendible-hash bucket trie ([`HintBucket`], [`bucket_step`],
+//!   [`leaf_write`], [`MAX_BUCKET_MEMBERS`]), and their keys ([`hint_key`],
+//!   [`hint_members_key`]);
 //! - [`wire`]: the segment wire's canonical bytes, also the keeper WAL's
 //!   event bytes;
 //! - [`kwire`]: the keeper frame that carries one segment-wire body, its
@@ -23,9 +25,9 @@ mod segment;
 pub mod wire;
 
 pub use hint::{
-    BucketMembers, HINT_BUCKETS, HintState, KeeperHint, MEMBERS_OBJECT, hint_bucket,
-    hint_bucket_prefix, hint_key, hint_key_in, hint_members_key, hint_members_key_of, hint_prefix,
-    hint_zone_prefix,
+    BucketMembers, BucketStep, BucketSummary, HINT_HASH_BITS, HintBucket, HintState, KeeperHint,
+    LeafWrite, MAX_BUCKET_MEMBERS, MAX_BUCKET_READS, MEMBERS_OBJECT, bucket_step, hint_bucket_prefix, hint_hash, hint_key,
+    hint_members_key, hint_prefix, hint_zone_prefix, leaf_write,
 };
 pub use segment::{
     Event, MAX_RECORDS, SegRefusal, SegReply, SegRequest, SegState, seal_verifies,

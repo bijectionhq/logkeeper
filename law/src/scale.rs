@@ -1,4 +1,4 @@
-//! SCALE-v1's rules (`docs/endgame/SCALE-v1.md`): the decisions that keep
+//! SCALE-v1's and v1.1's rules (`docs/endgame/SCALE-v1.md`): the decisions that keep
 //! every operation's cost constant in the size of the cell, as pure
 //! functions over scalars. The hashes they rank by (SHA-256 of a node, zone,
 //! bucket, nonce or keeper) reach them as the `u64` scores the caller
@@ -9,6 +9,9 @@
 //! | S1/S2/S3 rendezvous rank | [`rendezvous_best`] |
 //! | S2 power of two choices | [`prefer_second`] |
 //! | S3 witness reuse | [`witness_drift`], [`witness_reuse`] |
+//! | S6 bucket naming and split | [`bucket_prefix`], [`split_side`], [`child_prefix`], [`split_child`], [`leaf_splits`] |
+//! | S6 descent | [`bucket_walk`] |
+//! | S7 draining | [`placeable`], [`draining_refuses`] |
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -227,6 +230,214 @@ pub fn witness_reuse(
     })
 }
 
+// ---- S6: extendible-hash hint buckets ------------------------------------
+
+/// S6: the width of the hint hash `h(keeper)` (and of a node's target
+/// `h(node, zone, i)`) in bits: no bucket is deeper.
+pub const HINT_HASH_BITS: u32 = 64;
+
+/// S6: the most bucket reads one walk makes ([`bucket_walk`]): the first
+/// read, then at most `HINT_HASH_BITS` ascents and `HINT_HASH_BITS + 1`
+/// descents.
+pub const MAX_BUCKET_READS: u32 = 2 * HINT_HASH_BITS + 2;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// The top `depth` bits of `hash` (0 at the root).
+pub open spec fn prefix_of(hash: u64, depth: u32) -> u64 {
+    if depth == 0 { 0 } else { hash >> ((64 - depth) as u64) }
+}
+
+/// The bit of `hash` just below a depth-`depth` prefix.
+pub open spec fn side_of(hash: u64, depth: u32) -> bool {
+    (hash >> ((63 - depth) as u64)) & 1 == 1
+}
+
+/// What a walk has left: ascending, a step down in depth, then the
+/// descent; descending, the depth still to go.
+pub open spec fn walk_measure(depth: u32, descending: bool) -> int {
+    if descending { 64 - depth as int } else { 65 + depth as int }
+}
+
+} // verus!
+
+/// S6: the bucket of depth `depth` that `hash` falls in, named by its
+/// prefix: the top `depth` bits of `hash` (0 at the root, depth 0). A
+/// bucket's name is `b` and these bits, most significant first.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        depth <= 64,
+    ensures
+        out == prefix_of(hash, depth),
+))]
+pub fn bucket_prefix(hash: u64, depth: u32) -> u64 {
+    if depth == 0 {
+        0
+    } else {
+        hash >> ((64 - depth) as u64)
+    }
+}
+
+/// S6: the child a member with hint hash `hash` goes to when its
+/// depth-`depth` bucket splits: its bit just below the prefix (`true`:
+/// child `b<p>1`, `false`: child `b<p>0`).
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        depth < 64,
+    ensures
+        out == side_of(hash, depth),
+))]
+pub fn split_side(hash: u64, depth: u32) -> bool {
+    (hash >> ((63 - depth) as u64)) & 1 == 1
+}
+
+/// S6: the prefix of the bucket `prefix`'s child on `side`: `prefix`
+/// followed by one bit.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        prefix < 0x8000_0000_0000_0000u64,
+    ensures
+        out == ((prefix << 1u64) | (if side { 1u64 } else { 0u64 })),
+))]
+pub fn child_prefix(prefix: u64, side: bool) -> u64 {
+    (prefix << 1u64) | (if side { 1u64 } else { 0u64 })
+}
+
+/// S6, split preserves membership: the child of `hash`'s depth-`depth`
+/// bucket that a split sends it to ([`split_side`], [`child_prefix`]) is
+/// `hash`'s own bucket at depth `depth + 1`. So every member of a split
+/// leaf lands in exactly one child, the one a reader descending along the
+/// member's hash reads.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        depth < 64,
+    ensures
+        out == prefix_of(hash, (depth + 1) as u32),
+        out >> 1u64 == prefix_of(hash, depth),
+))]
+pub fn split_child(hash: u64, depth: u32) -> u64 {
+    child_prefix(bucket_prefix(hash, depth), split_side(hash, depth))
+}
+
+/// S6: whether a keeper about to write a leaf of `members` hints at depth
+/// `depth` splits it instead: more than `max` (`MAX_BUCKET_MEMBERS`, 64)
+/// and still room below. A full-depth leaf is written as it is.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (members > max && depth < 64),
+))]
+pub fn leaf_splits(members: u64, max: u64, depth: u32) -> bool {
+    members > max && depth < HINT_HASH_BITS
+}
+
+/// S6: what one bucket read of a walk found.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum BucketSeen {
+    /// A `Leaf{members}` summary.
+    Leaf,
+    /// A `Split{depth}` summary naming the depth read.
+    Split,
+    /// No summary, or one that does not decode or names another depth.
+    Missing,
+}
+
+/// S6: a walk's next step.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum BucketWalk {
+    /// The bucket read is the target's leaf.
+    Found,
+    /// Read the target's bucket at `depth` next.
+    Read { depth: u32, descending: bool },
+    /// No leaf this round: the zone has no root, the trie is at full depth,
+    /// or a split's child is not readable yet. Read as empty.
+    Empty,
+}
+
+/// S6: one step of the walk to a target's leaf. A walk starts at a cached
+/// depth (the root at first), ascending. `Leaf`: found. `Split`: descend
+/// along the target's next bit (from then on the walk only descends).
+/// `Missing` while ascending: ascend one level (a deeper cached depth
+/// belongs to another part of the trie, or a split is not visible yet);
+/// at the root, or while descending (a split's child is written before
+/// the split, so it is only missing in a race), the walk ends empty.
+/// Each step lowers [`walk_measure`], so a walk ends within
+/// [`MAX_BUCKET_READS`] reads.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        depth <= 64,
+    ensures
+        match seen {
+            BucketSeen::Leaf => out == BucketWalk::Found,
+            BucketSeen::Split => if depth < 64 {
+                out == BucketWalk::Read { depth: (depth + 1) as u32, descending: true }
+            } else {
+                out == BucketWalk::Empty
+            },
+            BucketSeen::Missing => if descending || depth == 0 {
+                out == BucketWalk::Empty
+            } else {
+                out == BucketWalk::Read { depth: (depth - 1) as u32, descending: false }
+            },
+        },
+        match out {
+            BucketWalk::Read { depth: next, descending: down } => {
+                &&& next <= 64
+                &&& 0 <= walk_measure(next, down) < walk_measure(depth, descending)
+            },
+            _ => true,
+        },
+))]
+pub fn bucket_walk(depth: u32, descending: bool, seen: BucketSeen) -> BucketWalk {
+    match seen {
+        BucketSeen::Leaf => BucketWalk::Found,
+        BucketSeen::Split => {
+            if depth < HINT_HASH_BITS {
+                BucketWalk::Read {
+                    depth: depth + 1,
+                    descending: true,
+                }
+            } else {
+                BucketWalk::Empty
+            }
+        }
+        BucketSeen::Missing => {
+            if descending || depth == 0 {
+                BucketWalk::Empty
+            } else {
+                BucketWalk::Read {
+                    depth: depth - 1,
+                    descending: false,
+                }
+            }
+        }
+    }
+}
+
+// ---- S7: draining keepers ------------------------------------------------
+
+/// S7: whether placement may choose a candidate: its hint says `Active`
+/// (not `Draining`) and the genesis round has not excluded it.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (active && !excluded),
+    !active ==> !out,
+))]
+pub fn placeable(active: bool, excluded: bool) -> bool {
+    active && !excluded
+}
+
+/// S7: whether a keeper refuses a genesis as `Draining`: it is draining and
+/// does not already hold the segment live (a retried genesis of a segment
+/// it created before draining still answers `Created`). The refusal is
+/// definite: the keeper records nothing.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (draining && !already_live),
+))]
+pub fn draining_refuses(draining: bool, already_live: bool) -> bool {
+    draining && !already_live
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +533,63 @@ mod tests {
             }
             previous = Some(w);
         }
+    }
+    /// S6: a bucket is its hash's top bits; a split sends every hash to the
+    /// child its next bit names, which is its bucket one level down.
+    #[test]
+    fn split_preserves_membership_and_names_the_next_level() {
+        let hashes = [0u64, 1, 0x8000_0000_0000_0000, u64::MAX, 0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
+        for &hash in &hashes {
+            assert_eq!(bucket_prefix(hash, 0), 0);
+            assert_eq!(bucket_prefix(hash, 64), hash);
+            for depth in 0..64u32 {
+                let child = split_child(hash, depth);
+                assert_eq!(child, bucket_prefix(hash, depth + 1));
+                assert_eq!(child >> 1, bucket_prefix(hash, depth));
+                assert_eq!(child & 1 == 1, split_side(hash, depth));
+            }
+        }
+        assert!(leaf_splits(65, 64, 0));
+        assert!(!leaf_splits(64, 64, 0));
+        assert!(!leaf_splits(65, 64, 64));
+    }
+
+    /// S6: the walk ends within `MAX_BUCKET_READS` reads from any cached
+    /// depth, whatever each read finds.
+    #[test]
+    fn a_bucket_walk_terminates_and_finds_the_leaf() {
+        assert_eq!(bucket_walk(3, false, BucketSeen::Leaf), BucketWalk::Found);
+        assert_eq!(bucket_walk(3, false, BucketSeen::Split), BucketWalk::Read { depth: 4, descending: true });
+        assert_eq!(bucket_walk(3, false, BucketSeen::Missing), BucketWalk::Read { depth: 2, descending: false });
+        assert_eq!(bucket_walk(3, true, BucketSeen::Missing), BucketWalk::Empty);
+        assert_eq!(bucket_walk(0, false, BucketSeen::Missing), BucketWalk::Empty);
+        assert_eq!(bucket_walk(64, true, BucketSeen::Split), BucketWalk::Empty);
+        // Adversarial: missing while ascending, split once turned, forever.
+        for start in [0u32, 1, 10, 64] {
+            let (mut depth, mut descending, mut reads) = (start, false, 1u32);
+            loop {
+                let seen = if descending { BucketSeen::Split } else { BucketSeen::Missing };
+                let seen = if !descending && depth == start / 2 { BucketSeen::Split } else { seen };
+                match bucket_walk(depth, descending, seen) {
+                    BucketWalk::Read { depth: d, descending: down } => {
+                        depth = d;
+                        descending = down;
+                        reads += 1;
+                    }
+                    _ => break,
+                }
+            }
+            assert!(reads <= MAX_BUCKET_READS, "{start}: {reads}");
+        }
+    }
+
+    #[test]
+    fn a_draining_keeper_is_not_placeable_and_refuses_new_segments() {
+        assert!(placeable(true, false));
+        assert!(!placeable(false, false));
+        assert!(!placeable(true, true));
+        assert!(draining_refuses(true, false));
+        assert!(!draining_refuses(true, true));
+        assert!(!draining_refuses(false, false));
     }
 }

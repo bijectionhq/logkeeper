@@ -46,8 +46,9 @@ pub struct Config {
     /// to a tombstone. Hours; at least 60 × `q`.
     #[serde(default = "default_expiry_secs")]
     pub segment_expiry_secs: u64,
-    /// Advertise this keeper under `hint/<cell>/<zone>/<bucket>/` (liveness
-    /// hints only, SCALE-v1 S1).
+    /// Advertise this keeper in its leaf `hint/<cell>/<zone>/b<p>/` of its
+    /// zone's bucket trie (liveness hints only, SCALE-v1 S1, v1.1 S6). The
+    /// trie splits itself; there is no bucket count to configure.
     #[serde(default)]
     pub hints: Option<HintConfig>,
     /// How often to check `certificate`, `private_key`, and `ca` for hot reload
@@ -71,15 +72,6 @@ pub struct HintConfig {
     /// How long a hint stays live; it is republished every third of it.
     #[serde(default = "default_hint_ttl_secs")]
     pub ttl_secs: u64,
-    /// `B`, the cell's hint buckets per zone: a cell constant fixed at cell
-    /// creation (default `logkeeper_proto::HINT_BUCKETS`). Every keeper and
-    /// node of the cell must use the same value.
-    #[serde(default = "default_hint_buckets")]
-    pub buckets: u32,
-}
-
-fn default_hint_buckets() -> u32 {
-    logkeeper_proto::HINT_BUCKETS
 }
 
 fn default_hint_ttl_secs() -> u64 {
