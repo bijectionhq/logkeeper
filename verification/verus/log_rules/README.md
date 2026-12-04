@@ -6,19 +6,24 @@ of the 50 controls below fails at exactly its declared diagnostic in the
 mutated function (91 verified each). Nothing under proof uses `assume`, `admit` or
 `external_body`.
 
-The harness imports two shipped files:
+The harness imports the two source files of the shipped `logkeeper-law`
+crate (`law/`, no dependencies), as they ship, not a copy:
 
-- [`src/stream/log/rules.rs`](../../../src/stream/log/rules.rs): pure
+- [`law/src/segment.rs`](../../../law/src/segment.rs): pure
   functions over scalars through which the keeper's step function
   (`src/stream/log/keeper.rs`, `Segments::step`) and the writer
   (`src/stream/log/mod.rs`, `Log::append`, `Log::seal`, `Log::query`)
   decide;
-- [`contract/src/rules.rs`](../../../contract/src/rules.rs): the contract's
+- [`law/src/acceptance.rs`](../../../law/src/acceptance.rs): the contract's
   acceptance rules, through which `Checkpoint::verify_evidence`,
   `FenceCertificate::admits_for`, `drop_admitted`, `roll_due`,
   `sealed_masking`, `Record::masking_matches_sealed` and
   `Witnessed::inliers` (so `Witnessed::of`, `Witnessed::check` and
   `Log::witness`) decide.
+
+The crate root `law/src/lib.rs` only declares the two modules and
+re-exports them; the keeper, the writer and `logkeeper-contract` call the
+rules as `logkeeper_law::*`.
 
 Their `verus_spec` attributes are compiled only under
 `cfg(verus_keep_ghost)`; normal builds ignore them. Under Verus the rule

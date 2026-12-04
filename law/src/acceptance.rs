@@ -1,12 +1,10 @@
 //! The contract's acceptance rules as pure functions over scalars (`IDEAL.md`
 //! §0, SPEC §1 and §3.2): checkpoint acceptance, the drop rule, the roll rule,
-//! the masking binding and the witness inliers.
-//! [`crate::next::log::Checkpoint::verify_evidence`],
-//! [`crate::next::log::FenceCertificate::admits_for`],
-//! [`crate::next::log::drop_admitted`], [`crate::segment_keys::roll_due`],
-//! [`crate::next::Record::masking_matches_sealed`] and
-//! [`crate::next::log::Witnessed::inliers`] decide through them, so each
-//! law names one function a Verus spec states pre- and postconditions over
+//! the masking binding and the witness inliers. In `logkeeper-contract`,
+//! `Checkpoint::verify_evidence`, `FenceCertificate::admits_for`,
+//! `drop_admitted`, `segment_keys::roll_due`, `Record::masking_matches_sealed`
+//! and `Witnessed::inliers` decide through them, so each law names one
+//! function a Verus spec states pre- and postconditions over
 //! (`verification/verus/log_rules`).
 //!
 //! What these functions cannot see (signatures, chain digests, record bytes)

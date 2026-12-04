@@ -12,6 +12,7 @@ serde = ["dep:serde", "bytes/serde"]
 
 [dependencies]
 bytes = "1"
+logkeeper-law = { path = "../law" }
 ring = "0.17"
 sha2 = "0.10"
 zeroize = "1"

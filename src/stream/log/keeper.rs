@@ -30,7 +30,7 @@
 //!   `SignKind::Witness`); any other caller, or a keeper that knows no cell
 //!   or has no identity, refuses (`NotInScope`, `NotFound`). The signed time
 //!   is monotone per keeper: `max(wall clock, last signed)`
-//!   ([`rules::witness_time`]); a wall clock more than [`MAX_WITNESS_STEP`]
+//!   ([`law::witness_time`]); a wall clock more than [`MAX_WITNESS_STEP`]
 //!   (plus the monotonic time since the last signature) past the last signed
 //!   time refuses (`Unavailable`). The shell persists the last signed time
 //!   ([`Segments::witness_last`]) before replying, and restores it on restart.
@@ -44,7 +44,7 @@ use logkeeper_contract::next::log::{
     SignedFenced, SignedWitness, chain_base, chain_step,
 };
 
-use super::rules;
+use logkeeper_law as law;
 
 /// Who is calling, from the authenticated peer: its key, its node and the
 /// `{cell, pool}` its certificate names. The transport derives it.
@@ -106,7 +106,7 @@ impl Live {
 
     fn note(&mut self, seal: &BatchSeal) {
         if seal.commit > self.commit || self.signed.is_none() {
-            self.commit = Lsn(rules::commit_after(self.commit.0, seal.commit.0));
+            self.commit = Lsn(law::commit_after(self.commit.0, seal.commit.0));
             self.signed = Some(*seal);
         }
     }
@@ -125,8 +125,8 @@ impl Live {
     }
 
     fn trim(&mut self, through: Lsn) {
-        let rules::TrimOutcome::Advance(new_base) =
-            rules::trim_base(self.base.0, self.accepted.0, through.0)
+        let law::TrimOutcome::Advance(new_base) =
+            law::trim_base(self.base.0, self.accepted.0, through.0)
         else {
             return;
         };
@@ -148,7 +148,7 @@ impl Live {
     }
 
     fn extension(&self, at: Lsn, records: &[Record]) -> Result<usize, SegRefusal> {
-        let Some(held) = rules::held_prefix(self.accepted.0, at.0, records.len() as u64) else {
+        let Some(held) = law::held_prefix(self.accepted.0, at.0, records.len() as u64) else {
             return Err(SegRefusal::Gap {
                 accepted: self.accepted,
             });
@@ -176,7 +176,7 @@ impl Live {
     fn extend(&mut self, records: Vec<Record>, seals: &[BatchSeal]) {
         let chains = self.chains_after(&records);
         for (record, chain) in records.into_iter().zip(chains) {
-            self.last_masking = Lsn(rules::masking_step(
+            self.last_masking = Lsn(law::masking_step(
                 self.last_masking.0,
                 self.accepted.0,
                 record.masking,
@@ -322,7 +322,7 @@ fn tombstone(accepted: Lsn, commit: Lsn, last_masking: Lsn) -> SegState {
 /// writer: same cell and same pool (IDEAL L7). A reserved pool (`keepers`,
 /// `control`) names no database, so no segment is in its scope.
 fn in_scope(caller: &Caller, genesis: &SegmentGenesis) -> bool {
-    rules::in_scope(
+    law::in_scope(
         caller.scope.cell == genesis.db.cell,
         caller.scope.pool == genesis.db.pool,
         genesis.db.pool.is_reserved(),
@@ -379,7 +379,7 @@ impl Segments {
 
     /// `Witness`: no segment state, no event. Refuses a caller or a named
     /// cell other than this keeper's own. Signs `max(wall_us, last)`
-    /// ([`rules::witness_time`]); refuses `Unavailable` if `wall_us` is more
+    /// ([`law::witness_time`]); refuses `Unavailable` if `wall_us` is more
     /// than [`MAX_WITNESS_STEP`] plus the monotonic time since the last
     /// signature past `last`. The first signature of an incarnation is
     /// bounded below by `last` only (its downtime is unknown).
@@ -411,9 +411,9 @@ impl Segments {
                     }
                     None => i64::MAX,
                 };
-                match rules::witness_time(last, wall_us, max_step) {
+                match law::witness_time(last, wall_us, max_step) {
                     Ok(at_us) => at_us,
-                    Err(rules::ClockJump) => return SegReply::Refused(SegRefusal::Unavailable),
+                    Err(law::ClockJump) => return SegReply::Refused(SegRefusal::Unavailable),
                 }
             }
         };
@@ -460,7 +460,7 @@ impl Segments {
             }
             self.young.pop_front();
             if let Some(Slot::Live(live)) = self.slots.get(&id)
-                && rules::expires(
+                && law::expires(
                     now_ms,
                     created,
                     self.expiry_ms,
@@ -685,7 +685,7 @@ impl Segments {
         // segment's own cell and pool (IDEAL L7): a reissued or foreign
         // certificate carrying the same key is not the writer.
         let key = caller.key == live.genesis.writer;
-        let writer = rules::writer_authorized(key, scoped);
+        let writer = law::writer_authorized(key, scoped);
         if key && !writer {
             return refused(SegRefusal::NotInScope);
         }
@@ -699,7 +699,7 @@ impl Segments {
                 if !writer {
                     return refused(SegRefusal::NotWriter);
                 }
-                if !rules::may_store(false, live.fenced) {
+                if !law::may_store(false, live.fenced) {
                     return refused(SegRefusal::Fenced);
                 }
                 live.last_heard = now_ms;
@@ -727,7 +727,7 @@ impl Segments {
                 let from = Lsn(at.0 + skip as u64);
                 let chain_extends = chains.last() == Some(&seal.chain);
                 let seal_valid = chain_extends && live.verifies(&seal);
-                if !rules::admits_append(
+                if !law::admits_append(
                     writer,
                     live.fenced,
                     live.accepted.0,
@@ -771,12 +771,12 @@ impl Segments {
                     return refused(SegRefusal::NotInScope);
                 }
                 let silent = now_ms.saturating_sub(live.last_heard);
-                let wait = rules::fence_wait(writer, live.fenced, silent, self.quiet_ms);
+                let wait = law::fence_wait(writer, live.fenced, silent, self.quiet_ms);
                 if wait > 0 {
                     return refused(SegRefusal::NotSilent { remaining_ms: wait });
                 }
                 let was = live.fenced;
-                live.fenced = rules::fenced_after(was, true);
+                live.fenced = law::fenced_after(was, true);
                 let events = if was {
                     Vec::new()
                 } else {
@@ -795,7 +795,7 @@ impl Segments {
                 if !writer && !scoped {
                     return refused(SegRefusal::NotInScope);
                 }
-                if !rules::may_store(true, live.fenced) {
+                if !law::may_store(true, live.fenced) {
                     return refused(SegRefusal::NotFenced);
                 }
                 let skip = match live.extension(at, &records) {
@@ -815,11 +815,11 @@ impl Segments {
                         let chain_matches = seal.last >= from
                             && chains.get((seal.last.0 - from.0) as usize) == Some(&seal.chain);
                         let seal_valid = chain_matches && live.verifies(seal);
-                        rules::seal_covers(from.0, len, seal.last.0, chain_matches, seal_valid)
+                        law::seal_covers(from.0, len, seal.last.0, chain_matches, seal_valid)
                     })
                     .collect();
                 let top = covered.iter().map(|seal| seal.last.0).max();
-                let Some(kept) = rules::repair_keeps(live.fenced, live.accepted.0, from.0, len, top)
+                let Some(kept) = law::repair_keeps(live.fenced, live.accepted.0, from.0, len, top)
                 else {
                     return refused(SegRefusal::Forged);
                 };
@@ -896,12 +896,12 @@ impl Segments {
                 if !writer {
                     return refused(SegRefusal::NotWriter);
                 }
-                let new_base = match rules::trim_base(live.base.0, live.accepted.0, through.0) {
-                    rules::TrimOutcome::Advance(to) => to,
-                    rules::TrimOutcome::Unchanged => {
+                let new_base = match law::trim_base(live.base.0, live.accepted.0, through.0) {
+                    law::TrimOutcome::Advance(to) => to,
+                    law::TrimOutcome::Unchanged => {
                         return (SegReply::State(live.state()), Vec::new());
                     }
-                    rules::TrimOutcome::Overflow => {
+                    law::TrimOutcome::Overflow => {
                         return refused(SegRefusal::Malformed);
                     }
                 };

@@ -1,9 +1,10 @@
 //! The keeper's and the writer's rules as pure functions over scalars
-//! (`IDEAL.md` §0, SPEC §2.2, §5). [`super::keeper`] and [`super::Log`]
+//! (`IDEAL.md` §0, SPEC §2.2, §5). The keeper's step
+//! (`logkeeper::stream::log::keeper`) and the writer (`logkeeper::stream::log::Log`)
 //! decide through them, so each law names one function a Verus spec states
 //! pre- and postconditions over (`verification/verus/log_rules`). The
 //! contract's rules (checkpoint acceptance, drop, roll, masking binding)
-//! are the same kind of functions in `contract/src/rules.rs`.
+//! are the same kind of functions in [`crate::acceptance`].
 //!
 //! Positions are the `u64` inside `Lsn`. What these functions cannot see
 //! (record bytes, chain digests, Ed25519 seals) reaches them as the boolean

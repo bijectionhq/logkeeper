@@ -1,0 +1,15 @@
+[package]
+name = "logkeeper-law"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+license = "MPL-2.0"
+publish = false
+description = "Logkeeper's pure safety rules: the one copy that Verus proves as shipped"
+
+# No dependencies of any kind (CRATE-GRAPH rule R3): no workspace crate, no
+# external crate, no async and no I/O. Rules take plain integers, booleans and
+# the small types this crate defines.
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

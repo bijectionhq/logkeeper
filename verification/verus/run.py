@@ -16,7 +16,7 @@ import tempfile
 
 AREAS = Path(__file__).resolve().parent
 ROOT = AREAS.parents[1]
-SHIPPED_SOURCES = ("src/", "history/src/", "contract/src/")
+SHIPPED_SOURCES = ("src/", "history/src/", "contract/src/", "law/src/")
 PATH_ATTRIBUTE = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
 FUNCTION = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?"

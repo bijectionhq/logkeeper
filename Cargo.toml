@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "contract", "history", "keyhome", "testkit"]
+members = [".", "contract", "history", "keyhome", "law", "testkit"]
 # cargo-fuzz targets: their own workspace, built only by `cargo fuzz`.
 exclude = ["fuzz"]
 
@@ -29,6 +29,7 @@ aws-config = { version = "1", optional = true, features = ["behavior-version-lat
 aws-sdk-kms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "rustls"], optional = true }
 aws-sdk-s3 = { version = "1", optional = true }
 logkeeper-contract = { path = "contract" }
+logkeeper-law = { path = "law" }
 keyhome = { path = "keyhome", optional = true }
 object_store = { version = "0.13.2", default-features = false, features = ["aws"], optional = true }
 bytes = "1"

@@ -1,0 +1,22 @@
+//! Logkeeper's pure safety rules (`IDEAL.md` §0, SPEC §1 to §5), the one
+//! copy the keeper, the writer and the contract decide through, and the
+//! one copy Verus proves (`verification/verus/log_rules` includes these
+//! source files as they ship).
+//!
+//! Every rule is a function over scalars: positions are the `u64` inside
+//! `Lsn`, and what a rule cannot see (record bytes, chain digests,
+//! signatures) reaches it as the boolean or byte the caller computed. The
+//! crate has no dependencies, no async and no I/O (CRATE-GRAPH rule R3).
+//!
+//! - [`segment`]: the keeper's step and the writer (K1 to K7, Q, W1 to W3,
+//!   witness time);
+//! - [`acceptance`]: the contract's acceptance rules (checkpoint, fence
+//!   certificate, drop, roll, masking binding, witness inliers).
+//!
+//! Both are re-exported here, so a caller names `logkeeper_law::installs`.
+
+pub mod acceptance;
+pub mod segment;
+
+pub use acceptance::*;
+pub use segment::*;

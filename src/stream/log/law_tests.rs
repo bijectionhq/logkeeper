@@ -1,4 +1,4 @@
-//! The keeper laws K2 to K7 (`rules.rs`, `verification/formal-inventory.md`)
+//! The keeper laws K2 to K7 (`law/src/segment.rs`, `verification/formal-inventory.md`)
 //! checked over random runs of the shipped step function: a writer that
 //! appends (some batches never reach this keeper), retries with other bytes
 //! or masking bits, beacons and trims; outsiders that append, fence,

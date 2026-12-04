@@ -101,20 +101,20 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   expiry, no event; `SignedWitness` under the keeper identity, only to a
   caller of the keeper's own cell, set by `with_cell` /
   `StoreSettings::cell`, else `NotInScope`). The signed `at_us` is monotone
-  per keeper: `max(wall, last)` through `rules::witness_time`; a wall clock
+  per keeper: `max(wall, last)` through `logkeeper_law::witness_time`; a wall clock
   more than `MAX_WITNESS_STEP` (10 min) plus the monotonic time since the
   incarnation's last signature past `last` refuses `Unavailable` (logged by
   the store). `witness_last` / `with_witness_last` carry `last` across a
   restart; the first signature of an incarnation is bounded below only.
   `MAX_WITNESS_STEP` is the contract's (`next::log::MAX_WITNESS_STEP`),
   re-exported here.
-- Witness inliers (`contract/src/next/log/mod.rs`, `contract/src/rules.rs`):
+- Witness inliers (`contract/src/next/log/mod.rs`, `law/src/acceptance.rs`):
   `Witnessed::inliers` keeps the answers at most `MAX_WITNESS_STEP` above the
-  lower median of their times (`rules::witness_inliers` over
+  lower median of their times (`logkeeper_law::witness_inliers` over
   `witness_median`, Verus-verified); `Witnessed::of` computes `lo`/`hi` over
   them and keeps every answer; `Witnessed::check` and `Log::witness` require
   the kept answers to span `QUORUM` zones (`Unavailable`).
-- `stream/log/rules.rs` — pure decision functions for keeper laws K1–K7, writer
+- `law/src/segment.rs` — pure decision functions for keeper laws K1–K7, writer
   rules, query combination, and the witness time (`witness_time`) (K8 deleted).
 - `stream/log/store.rs` — durable WAL (`MAGIC = b"LKSEGW17"`, CRC-32 framed,
   crash-safe truncation of torn tail frames), and `<dir>/witness`

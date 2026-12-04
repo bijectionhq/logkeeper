@@ -28,7 +28,6 @@ pub mod port;
 pub mod proto;
 pub mod recovery;
 pub mod register;
-pub mod rules;
 pub mod store;
 pub mod wire;
 
@@ -51,6 +50,7 @@ use logkeeper_contract::next::log::{
     roll_due, root_digest, seal_record_payload,
 };
 pub use logkeeper_contract::next::log::Fresh;
+use logkeeper_law as law;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -385,7 +385,7 @@ fn random_nonce() -> u128 {
 }
 
 fn combine(states: &[SegState]) -> Query {
-    let answer = |s: &SegState| rules::Answer {
+    let answer = |s: &SegState| law::Answer {
         fenced: s.fenced,
         accepted: s.accepted.0,
         commit_seen: s.commit.0,
@@ -401,10 +401,10 @@ fn combine(states: &[SegState]) -> Query {
     };
     let summary = rest
         .iter()
-        .fold(rules::summary_of(answer(first)), |summary, s| {
-            rules::summary_join(summary, answer(s))
+        .fold(law::summary_of(answer(first)), |summary, s| {
+            law::summary_join(summary, answer(s))
         });
-    let combined = rules::answer(summary);
+    let combined = law::answer(summary);
     Query {
         fenced: combined.fenced,
         target: Lsn(combined.target),
@@ -416,15 +416,15 @@ fn combine(states: &[SegState]) -> Query {
 fn member_answer(
     reply: &Result<Result<SegReply, PortError>, oneshot::error::RecvError>,
     last: Lsn,
-) -> rules::MemberAnswer {
+) -> law::MemberAnswer {
     match reply {
         Ok(Ok(SegReply::Accepted { accepted, .. })) if *accepted >= last => {
-            rules::MemberAnswer::Accepted
+            law::MemberAnswer::Accepted
         }
-        Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => rules::MemberAnswer::Fenced,
-        Ok(Ok(SegReply::Refused(SegRefusal::NotFound))) => rules::MemberAnswer::NotFound,
-        Ok(Ok(SegReply::Refused(SegRefusal::Expired))) => rules::MemberAnswer::Expired,
-        _ => rules::MemberAnswer::Other,
+        Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => law::MemberAnswer::Fenced,
+        Ok(Ok(SegReply::Refused(SegRefusal::NotFound))) => law::MemberAnswer::NotFound,
+        Ok(Ok(SegReply::Refused(SegRefusal::Expired))) => law::MemberAnswer::Expired,
+        _ => law::MemberAnswer::Other,
     }
 }
 
@@ -1022,15 +1022,15 @@ impl Log {
             head: value,
         };
         let (outcome, cas_error) = match self.put_head(&record, Condition::Matches(tag)).await {
-            Ok(true) => (rules::CasOutcome::Won, None),
-            Ok(false) => (rules::CasOutcome::Lost, None),
-            Err(error) => (rules::CasOutcome::Ambiguous, Some(error)),
+            Ok(true) => (law::CasOutcome::Won, None),
+            Ok(false) => (law::CasOutcome::Lost, None),
+            Err(error) => (law::CasOutcome::Ambiguous, Some(error)),
         };
         // K_S is NEVER deleted on the genesis path: a lost or ambiguous CAS
         // records it as an orphan candidate, deleted only after a later
         // winning CAS; an ambiguous CAS (the register may have accepted
         // `record`) does not fence the segment either.
-        let after = rules::after_cas(outcome);
+        let after = law::after_cas(outcome);
         if let Some((segment, _, _)) = &prepared {
             if after.record_orphan {
                 self.record_orphan(db, segment.id, segment.genesis.base);
@@ -1066,7 +1066,7 @@ impl Log {
             }
         }
         if let Some((segment, signer, data_key)) = prepared
-            && rules::installs(true, won)
+            && law::installs(true, won)
         {
             let installed = segment.clone();
             let predecessors = self
@@ -1123,7 +1123,7 @@ impl Log {
                 self.inner.config.max_segment_records,
             );
             expired
-                || rules::needs_reseal(
+                || law::needs_reseal(
                     state.broken.is_some(),
                     w.degraded.load(Ordering::Relaxed),
                 )
@@ -1329,7 +1329,7 @@ impl Log {
                 remaining.push((orphan_id, orphan_base));
                 continue;
             }
-            if !rules::orphan_deletable(in_chain, orphan_base.0, installed.genesis.base.0) {
+            if !law::orphan_deletable(in_chain, orphan_base.0, installed.genesis.base.0) {
                 // In the head chain (e.g. after an earlier ambiguous CAS):
                 // NEVER delete its K_S, nor keep it as a candidate. Above the
                 // installed base: keep it for a later install.
@@ -1533,22 +1533,22 @@ impl Log {
                     }
                 }
             }
-            match rules::genesis_step(
+            match law::genesis_step(
                 key_res.is_ok(),
                 created,
                 members.len(),
                 attempt + 1 == GENESIS_ATTEMPTS,
                 QUORUM,
             ) {
-                rules::GenesisStep::Ready => {
+                law::GenesisStep::Ready => {
                     return Ok((SegmentRef::new(genesis), signer, data_key));
                 }
-                rules::GenesisStep::KeyFailed => {
+                law::GenesisStep::KeyFailed => {
                     let seg_ref = SegmentRef::new(genesis);
                     self.fence_unused(&seg_ref).await;
                     return Err(key_res.err().map_or(LogError::Unavailable, segment_key_error));
                 }
-                rules::GenesisStep::Retry => {}
+                law::GenesisStep::Retry => {}
             }
             if key_res.is_ok() {
                 self.record_orphan(db, seg_id, genesis.base);
@@ -1894,7 +1894,7 @@ impl Log {
                 return Err(LogError::Expired);
             }
             let degraded = writer.degraded.load(Ordering::Relaxed);
-            if !rules::writer_may_append(true, state.broken.is_some(), degraded) {
+            if !law::writer_may_append(true, state.broken.is_some(), degraded) {
                 return Err(state.broken.clone().unwrap_or(LogError::Unavailable));
             }
             if at != state.next {
@@ -1966,15 +1966,15 @@ impl Log {
             if !matches!(reply, Ok(Ok(SegReply::Refused(_)))) {
                 maybe_held = true;
             }
-            match rules::break_on(member_answer(&reply, last)) {
+            match law::break_on(member_answer(&reply, last)) {
                 None => {
                     if let Ok(Ok(SegReply::Accepted { witnessed_us, .. })) = reply {
                         acks.push((keeper, witnessed_us));
                     }
                 }
-                Some(rules::Break::Fenced) => fenced = true,
-                Some(rules::Break::Expired) => expired = true,
-                Some(rules::Break::Degraded) => writer.degraded.store(true, Ordering::Relaxed),
+                Some(law::Break::Fenced) => fenced = true,
+                Some(law::Break::Expired) => expired = true,
+                Some(law::Break::Degraded) => writer.degraded.store(true, Ordering::Relaxed),
             }
             if acks.len() >= QUORUM {
                 break;
@@ -1985,11 +1985,11 @@ impl Log {
             tokio::spawn(async move {
                 while let Some((_, reply)) = pending.next().await {
                     let Some(writer) = rest.upgrade() else { return };
-                    match rules::break_on(member_answer(&reply, Lsn(0))) {
+                    match law::break_on(member_answer(&reply, Lsn(0))) {
                         None => {}
-                        Some(rules::Break::Fenced) => writer.mark(LogError::Fenced),
-                        Some(rules::Break::Expired) => writer.mark(LogError::Expired),
-                        Some(rules::Break::Degraded) => {
+                        Some(law::Break::Fenced) => writer.mark(LogError::Fenced),
+                        Some(law::Break::Expired) => writer.mark(LogError::Expired),
+                        Some(law::Break::Degraded) => {
                             writer.degraded.store(true, Ordering::Relaxed)
                         }
                     }
@@ -2341,7 +2341,7 @@ impl Log {
             coverage.verify(self.verifier(), roots.as_ref())?;
             true
         };
-        let Some(through) = rules::trim_through(db_matches, verified, coverage.through.0) else {
+        let Some(through) = law::trim_through(db_matches, verified, coverage.through.0) else {
             return Err(LogError::InvalidBasis);
         };
         let through = Lsn(through);

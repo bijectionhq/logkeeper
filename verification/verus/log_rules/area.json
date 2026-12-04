@@ -1,12 +1,12 @@
 {
-  "summary": "Verify the IDEAL §0 keeper laws K1 to K7, the query combination Q and the writer laws W1, W2 over src/stream/log/rules.rs, and the contract's checkpoint acceptance, drop, roll and masking-binding rules and the witness inliers over contract/src/rules.rs.",
+  "summary": "Verify the IDEAL §0 keeper laws K1 to K7, the query combination Q and the writer laws W1, W2 over law/src/segment.rs, and the contract's checkpoint acceptance, drop, roll and masking-binding rules and the witness inliers over law/src/acceptance.rs (the logkeeper-law crate's own source files).",
   "flags": [
     "--crate-type=lib",
     "--no-external-by-default",
     "--verify-module",
-    "rules",
+    "segment",
     "--verify-module",
-    "contract_rules",
+    "acceptance",
     "--verify-module",
     "laws"
   ],
@@ -15,14 +15,14 @@
     "append-after-fence": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    writer && !fenced && accepted < u64::MAX",
           "replace": "    writer && accepted < u64::MAX"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "admits_append",
           "category": "postcondition not satisfied"
         }
@@ -32,19 +32,19 @@
     "writer-key-out-of-scope": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    key_matches && scoped\n}",
           "replace": "    key_matches\n}"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "writer_authorized",
           "category": "postcondition not satisfied"
         },
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "writer_authorized",
           "category": "postcondition not satisfied"
         }
@@ -54,14 +54,14 @@
     "reserved-pool-in-scope": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    same_cell && same_pool && !reserved\n}",
           "replace": "    same_cell && same_pool\n}"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "in_scope",
           "category": "postcondition not satisfied"
         }
@@ -71,14 +71,14 @@
     "store-lands-on-a-held-position": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "        Some(below + 1)\n",
           "replace": "        Some(below)\n"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "held_prefix",
           "category": "postcondition not satisfied"
         }
@@ -88,19 +88,19 @@
     "fence-unset": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    fenced || fence\n",
           "replace": "    fence\n"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "fenced_after",
           "category": "postcondition not satisfied"
         },
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "fenced_after",
           "category": "postcondition not satisfied"
         }
@@ -110,14 +110,14 @@
     "outsider-fences-without-waiting": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    if writer || fenced || silent_ms >= quiet_ms {",
           "replace": "    if writer || fenced || silent_ms > 0 {"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "fence_wait",
           "category": "postcondition not satisfied"
         }
@@ -127,14 +127,14 @@
     "masking-lowered": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    if masking { accepted + 1 } else { last }",
           "replace": "    if masking { accepted } else { last }"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "masking_step",
           "category": "postcondition not satisfied"
         }
@@ -144,14 +144,14 @@
     "masking-bit-unbound": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "        Some(bit) => bit == masking,",
           "replace": "        Some(_) => true,"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "masking_bound",
           "category": "postcondition not satisfied"
         }
@@ -161,14 +161,14 @@
     "masking-from-any-byte": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "        Some(1) => Some(true),",
           "replace": "        Some(_) => Some(true),"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "masking_of",
           "category": "postcondition not satisfied"
         }
@@ -178,14 +178,14 @@
     "repair-unfenced": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    if !fenced || accepted == u64::MAX",
           "replace": "    if accepted == u64::MAX"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "repair_keeps",
           "category": "postcondition not satisfied"
         }
@@ -195,14 +195,14 @@
     "cover-without-a-seal": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    from <= last && last - from < len && chain_matches && seal_valid\n}",
           "replace": "    from <= last && last - from < len && chain_matches\n}"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "seal_covers",
           "category": "postcondition not satisfied"
         }
@@ -212,14 +212,14 @@
     "trim-past-through": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    let covered = if through < accepted {",
           "replace": "    let covered = if through > accepted {"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "trim_base",
           "category": "postcondition not satisfied"
         }
@@ -229,19 +229,19 @@
     "expire-a-written-segment": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    same_creation\n        && accepted == predecessor_end\n        && now_ms >= created_ms",
           "replace": "    same_creation\n        && now_ms >= created_ms"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "expires",
           "category": "postcondition not satisfied"
         },
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "expires",
           "category": "postcondition not satisfied"
         }
@@ -251,14 +251,14 @@
     "commit-regresses": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    if offered > seen { offered } else { seen }",
           "replace": "    offered"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "commit_after",
           "category": "postcondition not satisfied"
         }
@@ -268,14 +268,14 @@
     "query-fenced-needs-all": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "        fenced: s.fenced || a.fenced,",
           "replace": "        fenced: s.fenced && a.fenced,"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "summary_join",
           "category": "postcondition not satisfied"
         }
@@ -285,19 +285,19 @@
     "query-commit-uncapped": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "        commit: if commit < s.target { commit } else { s.target },",
           "replace": "        commit,"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "answer",
           "category": "postcondition not satisfied"
         },
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "answer",
           "category": "postcondition not satisfied"
         }
@@ -307,19 +307,19 @@
     "install-before-cas": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    prepared && cas_won\n}",
           "replace": "    prepared\n}"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "installs",
           "category": "postcondition not satisfied"
         },
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "installs",
           "category": "postcondition not satisfied"
         }
@@ -329,14 +329,14 @@
     "append-while-broken": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    installed && !broken && !degraded\n}",
           "replace": "    installed && !degraded\n}"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "writer_may_append",
           "category": "postcondition not satisfied"
         }
@@ -346,24 +346,24 @@
     "not-found-does-not-self-seal": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "        MemberAnswer::Accepted => None,",
           "replace": "        MemberAnswer::Accepted | MemberAnswer::NotFound => None,"
         },
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "        MemberAnswer::NotFound | MemberAnswer::Expired => Some(Break::Expired),",
           "replace": "        MemberAnswer::Expired => Some(Break::Expired),"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "break_on",
           "category": "postcondition not satisfied"
         },
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "break_on",
           "category": "postcondition not satisfied"
         }
@@ -373,14 +373,14 @@
     "broken-without-reseal": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    broken || degraded\n}",
           "replace": "    degraded\n}"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "needs_reseal",
           "category": "postcondition not satisfied"
         }
@@ -390,24 +390,24 @@
     "committed-seal-elsewhere": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "    } else if seal_last != through || !chain_matches {",
           "replace": "    } else if !chain_matches {"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "committed_verdict",
           "category": "postcondition not satisfied"
         },
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "committed_verdict",
           "category": "postcondition not satisfied"
         },
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "committed_verdict",
           "category": "postcondition not satisfied"
         }
@@ -417,19 +417,19 @@
     "committed-uncommitted": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "    } else if seal_commit < through {",
           "replace": "    } else if seal_commit < base {"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "committed_verdict",
           "category": "postcondition not satisfied"
         },
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "committed_verdict",
           "category": "postcondition not satisfied"
         }
@@ -439,19 +439,19 @@
     "sealed-below-e": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "        quorum && end == max && chain_matches\n    }\n}",
           "replace": "        quorum && end <= max && chain_matches\n    }\n}"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "certificate_admits",
           "category": "postcondition not satisfied"
         },
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "certificate_admits",
           "category": "postcondition not satisfied"
         }
@@ -461,19 +461,19 @@
     "sealed-without-quorum": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "        quorum && end == max && chain_matches\n    }\n}",
           "replace": "        end == max && chain_matches\n    }\n}"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "certificate_admits",
           "category": "postcondition not satisfied"
         },
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "certificate_admits",
           "category": "postcondition not satisfied"
         }
@@ -483,14 +483,14 @@
     "drop-uncovered": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "    through >= end\n}",
           "replace": "    through >= end / 2\n}"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "drop_covers",
           "category": "postcondition not satisfied"
         }
@@ -500,14 +500,14 @@
     "roll-late": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "    age_ns >= d_seg_ns || records >= max_records\n}",
           "replace": "    age_ns >= d_seg_ns || records > max_records\n}"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "roll_due",
           "category": "postcondition not satisfied"
         }
@@ -517,14 +517,14 @@
     "fence-accepts-a-non-member": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "        if !is_member(members, keepers[i])\n            || seen_before(keepers, i)",
           "replace": "        if seen_before(keepers, i)"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "fence_end",
           "category": "invariant not satisfied at end of loop body"
         }
@@ -534,14 +534,14 @@
     "fence-counts-a-member-twice": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "            || seen_before(keepers, i)\n",
           "replace": ""
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "fence_end",
           "category": "invariant not satisfied at end of loop body"
         }
@@ -551,14 +551,14 @@
     "fence-unsigned-reply": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "            || !verified[i]\n",
           "replace": ""
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "fence_end",
           "category": "invariant not satisfied at end of loop body"
         }
@@ -568,14 +568,14 @@
     "fence-chains-disagree-at-e": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "        if accepted[i] == end && !digest_eq(&chains[i], end_chain) {",
           "replace": "        if accepted[i] == end && false {"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "fence_end",
           "category": "invariant not satisfied at end of loop body"
         }
@@ -585,14 +585,14 @@
     "fence-quorum-of-one": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "        quorum: n >= quorum,",
           "replace": "        quorum: n >= quorum || n > 0,"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "fence_end",
           "category": "postcondition not satisfied"
         }
@@ -602,14 +602,14 @@
     "fence-end-not-max": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "        if accepted[i] > end {",
           "replace": "        if accepted[i] > end && at.is_none() {"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "fence_end",
           "category": "invariant not satisfied at end of loop body"
         }
@@ -619,14 +619,14 @@
     "digest-eq-prefix": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "    while i < 32 {",
           "replace": "    while i < 31 {"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "digest_eq",
           "category": "assertion failed"
         }
@@ -636,14 +636,14 @@
     "member-lookup-any": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "        if members[i] == keeper {",
           "replace": "        if members[i] == keeper || i == 0 {"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "is_member",
           "category": "postcondition not satisfied"
         }
@@ -653,14 +653,14 @@
     "trim-ungated": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    if db_matches && verified && coverage_through < u64::MAX {",
           "replace": "    if db_matches && coverage_through < u64::MAX {"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "trim_through",
           "category": "postcondition not satisfied"
         }
@@ -670,14 +670,14 @@
     "trim-past-coverage": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "        Some(coverage_through)\n",
           "replace": "        Some(coverage_through | 1)\n"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "trim_through",
           "category": "postcondition not satisfied"
         }
@@ -687,14 +687,14 @@
     "drop-end-ignores-recorded": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "-> u64 {\n    match recorded_end {\n        Some(e) => e,",
           "replace": "-> u64 {\n    match recorded_end {\n        Some(_) => queried_target,"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "drop_end",
           "category": "postcondition not satisfied"
         }
@@ -704,14 +704,14 @@
     "genesis-ready-without-key": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "        if key_created {",
           "replace": "        if key_created || created > 0 {"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "genesis_step",
           "category": "postcondition not satisfied"
         }
@@ -721,14 +721,14 @@
     "ambiguous-cas-deletes-orphans": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "            fence_unused: false,\n            delete_orphans: false,\n        },\n    }\n}",
           "replace": "            fence_unused: false,\n            delete_orphans: true,\n        },\n    }\n}"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "after_cas",
           "category": "postcondition not satisfied"
         }
@@ -738,14 +738,14 @@
     "lost-cas-forgets-the-key": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "            record_orphan: true,\n            fence_unused: true,",
           "replace": "            record_orphan: false,\n            fence_unused: true,"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "after_cas",
           "category": "postcondition not satisfied"
         }
@@ -755,14 +755,14 @@
     "ambiguous-cas-fences": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "            record_orphan: true,\n            fence_unused: false,",
           "replace": "            record_orphan: true,\n            fence_unused: true,"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "after_cas",
           "category": "postcondition not satisfied"
         }
@@ -772,14 +772,14 @@
     "orphan-in-head-chain-deleted": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    !in_head_chain && orphan_base <= installed_base\n}",
           "replace": "    orphan_base <= installed_base\n}"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "orphan_deletable",
           "category": "postcondition not satisfied"
         }
@@ -789,14 +789,14 @@
     "trim-saturates-at-max": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    if through == u64::MAX || covered == u64::MAX {",
           "replace": "    if covered == u64::MAX {"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "trim_base",
           "category": "postcondition not satisfied"
         }
@@ -806,14 +806,14 @@
     "trim-gate-passes-max": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    if db_matches && verified && coverage_through < u64::MAX {",
           "replace": "    if db_matches && verified {"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "trim_through",
           "category": "postcondition not satisfied"
         }
@@ -823,14 +823,14 @@
     "witness-signs-backwards": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    } else if now < last {\n        Ok(last)\n    } else {\n        Ok(now)\n    }",
           "replace": "    } else {\n        Ok(now)\n    }"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "witness_time",
           "category": "postcondition not satisfied"
         }
@@ -840,14 +840,14 @@
     "witness-signs-a-jump": {
       "mutate": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "find": "    if now as i128 > last as i128 + max_step as i128 {",
           "replace": "    if false {"
         }
       ],
       "expect": [
         {
-          "file": "src/stream/log/rules.rs",
+          "file": "law/src/segment.rs",
           "function": "witness_time",
           "category": "postcondition not satisfied"
         }
@@ -857,14 +857,14 @@
     "witness-keeps-a-wild-answer": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "        keep.push(times[i] as i128 <= bound);",
           "replace": "        keep.push(true);"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "witness_inliers",
           "category": "invariant not satisfied at end of loop body"
         }
@@ -874,14 +874,14 @@
     "witness-drops-the-least": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "        keep.push(times[i] as i128 <= bound);",
           "replace": "        keep.push(times[i] as i128 <= bound && times[i] as i128 >= bound - max_step as i128);"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "witness_inliers",
           "category": "invariant not satisfied at end of loop body"
         }
@@ -891,14 +891,14 @@
     "witness-bound-ignores-the-median": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "    let bound = times[median] as i128 + max_step as i128;",
           "replace": "    let bound = times[0] as i128 + max_step as i128;"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "witness_inliers",
           "category": "invariant not satisfied before loop"
         }
@@ -908,14 +908,14 @@
     "witness-median-is-the-highest": {
       "mutate": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "find": "                Some(m) => times[j] < times[m],",
           "replace": "                Some(m) => times[j] > times[m],"
         }
       ],
       "expect": [
         {
-          "file": "contract/src/rules.rs",
+          "file": "law/src/acceptance.rs",
           "function": "witness_median",
           "category": "invariant not satisfied at end of loop body"
         }

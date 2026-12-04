@@ -305,6 +305,7 @@ dependencies = [
  "futures",
  "libc",
  "logkeeper-contract",
+ "logkeeper-law",
  "parking_lot",
  "prost",
  "ring",
@@ -320,11 +321,16 @@ name = "logkeeper-contract"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "logkeeper-law",
  "ring",
  "serde",
  "sha2",
  "zeroize",
 ]
+
+[[package]]
+name = "logkeeper-law"
+version = "0.1.0"
 
 [[package]]
 name = "logkeeper-testkit"

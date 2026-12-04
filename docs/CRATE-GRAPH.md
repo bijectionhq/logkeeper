@@ -604,7 +604,7 @@ in their target crate.
 | Wave | Content | Turns on | Status | Commit |
 |---|---|---|---|---|
 | 1 | `logkeeper-testkit` | R5, R5b | done | `93d82c50` |
-| 2 | `logkeeper-law`: one copy of the rules; Verus moves to the real crate | R3, R4 | todo | |
+| 2 | `logkeeper-law`: one copy of the rules; Verus moves to the real crate | R3, R4 | done | |
 | 3 | `logkeeper-proto` + `logkeeper-net` | R6b, R6c | todo | |
 | 4 | keeper + server split | R1, R2 | todo | |
 | 5 | surfaces: `pub(crate)`, facades, drop `stream::` and `next::` | R7, R8b, R8c | todo | |
@@ -622,14 +622,14 @@ in their target crate.
 
 ### 10.8 Status
 
-Measured with `tools/crate-graph/run.sh --enforce endgame` after wave 1 (exit 0): 5 of 10 target crates exist,
-3 rules pass (R5, R6a, R8a), none that gates fails (R5b, report-only, fails), 11 are pending. 70.2% of the
-mapped lines (14,161 of 20,179; test modules left out) already sit in their target crate.
+Measured with `tools/crate-graph/run.sh --enforce endgame` after wave 2 (exit 0): 6 of 10 target crates exist,
+5 rules pass (R3, R4, R5, R6a, R8a), none that gates fails (R5b, report-only, fails), 9 are pending. 76.2% of the
+mapped lines (15,396 of 20,199; test modules left out) already sit in their target crate.
 
 | Target crate | Exists | Lines in place | Lines to move in |
 |---|---|---:|---:|
-| `logkeeper-law` | no | 0 | 1,215 |
-| `logkeeper-contract` | yes | 3,334 | 5 (the `identity` shim) |
+| `logkeeper-law` | yes | 1,236 | 0 |
+| `logkeeper-contract` | yes | 3,333 | 5 (the `identity` shim) |
 | `logkeeper-proto` | no | 0 | 1,290 |
 | `logkeeper-net` | no | 0 | 1,474 |
 | `keyhome` | yes | 1,886 | 0 |
@@ -640,9 +640,20 @@ mapped lines (14,161 of 20,179; test modules left out) already sit in their targ
 | `logkeeper-testkit` | yes | 4,068 | 0 |
 
 Code closure after wave 1 (source KB through normal dependencies, [10]): `logkeeper` 985 → 700,
-`logkeeper-contract` 281 → 147, `logkeeper-history` 362 → 228, `keyhome` 394 → 260. R5b's 5 edges are
+`logkeeper-contract` 281 → 147, `logkeeper-history` 362 → 228, `keyhome` 394 → 260. R5b's 5 edges were
 keyhome's `MemoryKms` (outside wave 1) and 4 uses inside `logkeeper-testkit` itself, which the
-`fixtures-out-of-production` rule does not yet exempt.
+`fixtures-out-of-production` rule did not yet exempt.
+
+After wave 2 (KB, own + closure): `logkeeper-law` 62 / 62, `logkeeper-contract` 121 / 183,
+`logkeeper-history` 80 / 264, `keyhome` 113 / 297, `logkeeper` 403 / 701. The contract's closure grows by the
+keeper's and writer's rules (`law/src/segment.rs`, which the contract does not call), because law is one
+crate: that is the price of one copy, and it reaches only pure code. `fixtures-out-of-production` now exempts
+`logkeeper_testkit`, so R5b's one remaining edge is keyhome's `MemoryKms` (`keyhome::files ->
+keyhome::lineage`). The module rules `production-not-fuzzing` and `contract-not-conformance` named
+`logkeeper::stream::log::fuzzing` and `logkeeper_contract::conformance`, which wave 1 removed, so they were
+vacuous; they are deleted, because R5 is strictly stronger: a production module cannot name
+`logkeeper_testkit::{fuzzing, conformance}` without a normal dependency on the test kit, which R5 refuses.
+`rules/crates.json` now has `law-is-a-leaf` and `contract-on-law-only` in place of `contract-is-a-leaf`.
 
 The rules part of the scorecard [18]:
 
@@ -651,17 +662,17 @@ The rules part of the scorecard [18]:
 R1   pending          keepers hold no keys  -- waits for logkeeper-keeper, logkeeper-server
                      now: pass, no crate of logkeeper-keeper, logkeeper-server yet
 R2a  pending          the client never links the keeper  -- waits for logkeeper-keeper
-                     now: pass, closures: logkeeper = {keyhome, logkeeper-contract}
+                     now: pass, closures: logkeeper = {keyhome, logkeeper-contract, logkeeper-law}
 R2b  pending          keeper and server never link the client  -- waits for logkeeper-keeper
                      now: pass, no crate of logkeeper-keeper, logkeeper-server yet
-R3   pending          law has no dependencies, no async, no I/O  -- waits for logkeeper-law
-                     now: fail, logkeeper-law is not a member
-R4   pending          the verifier's closure is exactly {contract, law}  -- waits for logkeeper-law
-                     now: fail, logkeeper-history closure = {logkeeper-contract}, want {logkeeper-contract, logkeeper-law}
+R3   pass             law has no dependencies, no async, no I/O
+                     dependencies: none; forbidden: none; source hits: 0
+R4   pass             the verifier's closure is exactly {contract, law}
+                     logkeeper-history closure = {logkeeper-contract, logkeeper-law}, want {logkeeper-contract, logkeeper-law}
 R5   pass             testkit is dev-only everywhere
                      dev-dependency of: logkeeper, logkeeper-contract, logkeeper-history
 R5b  fail (report)    no fixture is named by a production module
-                     fixtures-out-of-production: 5 violating edges
+                     fixtures-out-of-production: 1 violating edges
 R6a  pass             identity types are defined only in the contract
                      6 items, all defined in logkeeper-contract only; one-keeper-id: 0 violating edges; caller-not-in-history: 0 violating edges
 R6b  pending          wire types are defined only in proto  -- waits for logkeeper-proto
@@ -669,15 +680,15 @@ R6b  pending          wire types are defined only in proto  -- waits for logkeep
 R6c  pending          certificate types are defined only in net  -- waits for logkeeper-net
                      now: fail, defined outside logkeeper-net: NodeIdentity in logkeeper::stream::certificate, Named in logkeeper::stream::certificate, CallerError in logkeeper::stream::certificate; not defined in logkeeper-net: NodeIdentity, Named, CallerError
 R7a  pending          no stream:: or next:: namespace  -- waits for wave 5
-                     now: fail, 29 modules under logkeeper::stream, logkeeper_contract::next
+                     now: fail, 28 modules under logkeeper::stream, logkeeper_contract::next
 R7b  pending          each crate's root is its facade  -- waits for wave 5
-                     now: fail, items named outside but not at the root: keyhome 0, logkeeper 37, logkeeper_contract 70, logkeeper_history 0, logkeeper_testkit 10
+                     now: fail, items named outside but not at the root: keyhome 0, logkeeper 37, logkeeper_contract 70, logkeeper_history 0, logkeeper_law 0, logkeeper_testkit 10
 R8a  pass             crate depth at most 4
-                     depth 3, max 4
+                     depth 4, max 4
 R8b  pending          zero module cycles  -- waits for wave 5
                      now: fail, 3 cycles: keyhome::home -> keyhome::keyring -> keyhome::lineage; logkeeper_contract::next -> logkeeper_contract::next::log -> logkeeper_contract::next::log::identity -> logkeeper_contract::segment_keys; logkeeper::stream::kwire::codec -> logkeeper::stream::kwire::frame
 R8c  pending (report) no pub item unnamed outside its crate  -- waits for wave 5
-                     now: fail, 141 unnamed pub items (target 0): keyhome 18, logkeeper 95, logkeeper-contract 19, logkeeper-history 9
+                     now: fail, 116 unnamed pub items (target 0): keyhome 18, logkeeper 60, logkeeper-contract 19, logkeeper-history 9, logkeeper-law 10
 ```
 
 ### 10.9 RTDB migration
@@ -694,10 +705,16 @@ re-export until RTDB has moved, and the "Old path removed" column records when i
 | 1 | `logkeeper::stream::log::memory::{MemoryKeepers, MemoryPort}` | `logkeeper_testkit::{MemoryKeepers, MemoryPort}` | wave 1 |
 | 1 | `logkeeper::stream::log::fuzzing` (feature `fuzzing`) | `logkeeper_testkit::fuzzing` | wave 1 (feature `fuzzing` removed) |
 | 1 | feature `logkeeper/testing` (= `stream` + contract `conformance`) | dev-dependency `logkeeper-testkit` (+ `features = ["serde"]` for the export); enable `logkeeper/stream` explicitly. `testing` now only exposes `Log::admit_successor` | wave 1 |
-| 2 | | | |
+| 2 | `logkeeper::stream::log::rules::*` (pub module; nothing outside `logkeeper` named it, RTDB included) | `logkeeper_law::*` (also `logkeeper_law::segment::*`) | wave 2 (no re-export) |
+| 2 | `logkeeper_contract::rules` (private module, never importable) | `logkeeper_law::*` (also `logkeeper_law::acceptance::*`) | wave 2 |
 | 3 | | | |
 | 4 | | | |
 | 5 | | | |
 
 Wave 1 keeps no re-exports: a production crate cannot re-export `logkeeper-testkit` without depending on it
 (R5), so every wave 1 old path is gone at the wave's commit.
+
+Wave 2 keeps no re-exports either: a grep of RTDB (`rtdb/rust`) finds no use of either rules module, and the
+contract's was private. Inside the workspace the keeper and the writer import the crate as
+`use logkeeper_law as law;` and call `law::installs(..)` and so on; the contract calls
+`logkeeper_law::committed_verdict(..)` and the like.

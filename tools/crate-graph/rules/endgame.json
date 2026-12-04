@@ -14,7 +14,7 @@
  ],
  "waves": [
   {"n": 1, "name": "testkit", "status": "done"},
-  {"n": 2, "name": "law (one copy of the rules; Verus moves to the real crate)", "status": "todo"},
+  {"n": 2, "name": "law (one copy of the rules; Verus moves to the real crate)", "status": "done"},
   {"n": 3, "name": "proto + net", "status": "todo"},
   {"n": 4, "name": "keeper + server split (turns on R1)", "status": "todo"},
   {"n": 5, "name": "surfaces: pub(crate), facades, drop stream:: and next:: (turns on R7 and R8)", "status": "todo"}

@@ -1,13 +1,13 @@
 //! The IDEAL §0 keeper and writer laws (K1 to K7, Q, W1, W2) and the
 //! contract's acceptance rules (checkpoint, drop, roll, masking binding,
-//! writer scope) over the shipped pure rules of `src/stream/log/rules.rs`
-//! and `contract/src/rules.rs`.
+//! writer scope) over the shipped pure rules of the `logkeeper-law` crate,
+//! `law/src/segment.rs` and `law/src/acceptance.rs`.
 
-use super::contract_rules::{
+use super::acceptance::{
     certificate_admits, committed_verdict, drop_covers, drop_end, fence_end, masking_bound,
     masking_of, roll_due, witness_inliers, CommittedVerdict,
 };
-use super::rules::*;
+use super::segment::*;
 use vstd::prelude::*;
 
 verus! {

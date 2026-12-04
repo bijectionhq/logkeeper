@@ -28,7 +28,7 @@ use std::fmt;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
-use crate::rules::{self, CommittedVerdict};
+use logkeeper_law::{self as law, CommittedVerdict};
 
 pub use crate::segment_keys::{
     D_SEG, Key32, L_KEY, MAX_SEGMENT_RECORDS, PAYLOAD_TAG, SegmentKey,
@@ -524,7 +524,7 @@ impl Checkpoint {
             } => {
                 let seal_valid =
                     self.through >= genesis.base && batch_seal.verifies_batch(genesis);
-                match rules::committed_verdict(
+                match law::committed_verdict(
                     self.through.0,
                     genesis.base.0,
                     seal_valid,
@@ -1200,7 +1200,7 @@ impl FenceCertificate {
         let accepted: Vec<u64> = self.replies.iter().map(|r| r.accepted.0).collect();
         let chains: Vec<Digest32> = self.replies.iter().map(|r| r.chain).collect();
         let verified: Vec<bool> = self.replies.iter().map(|r| r.verifies(id, verifier)).collect();
-        let end = rules::fence_end(
+        let end = law::fence_end(
             &members,
             &keepers,
             &accepted,
@@ -1246,7 +1246,7 @@ impl FenceCertificate {
         verifier: &dyn IdentityVerifier,
     ) -> LogResult<()> {
         let (max, at, quorum) = self.check_for(id, predecessor_end, members, verifier)?;
-        let ok = rules::certificate_admits(
+        let ok = law::certificate_admits(
             lost,
             quorum,
             end.0,
@@ -2155,13 +2155,13 @@ impl Witnessed {
 
     /// The answers that count toward `lo` and `hi`: those at most
     /// [`MAX_WITNESS_STEP`] above the lower median of their times
-    /// ([`rules::witness_inliers`]). A keeper stuck far in the future (its
+    /// ([`law::witness_inliers`]). A keeper stuck far in the future (its
     /// persisted last signed time ahead of every clock) is dropped while it
     /// is a minority; the least time is always kept, so `lo` never moves.
     pub fn inliers(answers: &[SignedWitness]) -> Vec<SignedWitness> {
         let times: Vec<i64> = answers.iter().map(|a| a.at_us).collect();
         let max_step = i64::try_from(MAX_WITNESS_STEP.as_micros()).unwrap_or(i64::MAX);
-        match rules::witness_inliers(&times, max_step) {
+        match law::witness_inliers(&times, max_step) {
             Some(inliers) => answers
                 .iter()
                 .zip(inliers.keep)
@@ -2488,7 +2488,7 @@ pub async fn feed_via<L: LogApi + ?Sized>(
 /// Pure drop rule (`IDEAL.md` §0.1): segment `S`, ended at `end` (`E(S)`),
 /// may be dropped only with a checkpoint whose `through >= end`.
 pub fn drop_admitted(coverage: &Checkpoint, end: Lsn) -> bool {
-    rules::drop_covers(coverage.through.0, end.0)
+    law::drop_covers(coverage.through.0, end.0)
 }
 
 /// Whole drop check before deleting `K_S`: `coverage` is of `segment.db()`,
@@ -2563,7 +2563,7 @@ pub async fn admit_drop<L: LogApi + ?Sized>(
         CheckpointEvidence::Sealed { genesis, .. } if genesis.id() == segment.id
     )
     .then_some(coverage.through.0);
-    let end = Lsn(rules::drop_end(
+    let end = Lsn(law::drop_end(
         recorded_end.map(|e: Lsn| e.0),
         sealed_through,
         query.target.0,
