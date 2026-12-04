@@ -17,7 +17,7 @@
   {"n": 2, "name": "law (one copy of the rules; Verus moves to the real crate)", "status": "done"},
   {"n": 3, "name": "proto + net", "status": "done"},
   {"n": 4, "name": "keeper + server split (turns on R1)", "status": "done"},
-  {"n": 5, "name": "surfaces: pub(crate), facades, drop stream:: and next:: (turns on R7 and R8)", "status": "todo"}
+  {"n": 5, "name": "surfaces: pub(crate), facades, drop stream:: and next:: (turns on R7 and R8)", "status": "done"}
  ],
  "map": [
   {"module": "logkeeper_contract::rules", "to": "logkeeper-law"},
@@ -30,16 +30,16 @@
   {"module": "logkeeper::stream::log::fuzzing", "to": "logkeeper-testkit"},
   {"module": "logkeeper::stream::log::proto", "to": "logkeeper-proto"},
   {"module": "logkeeper::stream::log::wire", "to": "logkeeper-proto"},
-  {"module": "logkeeper::stream::kwire", "to": "logkeeper-net", "note": "wave 3 left only a re-export of logkeeper_net::Transport for RTDB; removed at wave 5"},
-  {"module": "logkeeper::stream::transport", "to": "logkeeper-net", "note": "wave 3 moved TLS, certificates, discovery and connections to logkeeper-net; wave 4 moved the keeper's Config and serving loop to logkeeper-server (logkeeper_server::config). What is left is a re-export of four logkeeper_net items for RTDB; removed at wave 5"},
+  {"module": "logkeeper::stream::kwire", "to": "logkeeper-net", "note": "wave 3 left only a re-export of logkeeper_net::Transport for RTDB; removed at wave 5 (the client has no stream namespace)"},
+  {"module": "logkeeper::stream::transport", "to": "logkeeper-net", "note": "wave 3 moved TLS, certificates, discovery and connections to logkeeper-net; wave 4 moved the keeper's Config and serving loop to logkeeper-server (logkeeper_server::config). The re-export of four logkeeper_net items kept for RTDB was removed at wave 5"},
   {"module": "logkeeper::stream::certificate", "to": "logkeeper-net"},
   {"module": "logkeeper::stream::log::net", "to": "logkeeper", "note": "TransportPort, the Log's KeeperPort adapter (the port is the client seam); the wire glue moved to logkeeper_net::segment"},
-  {"module": "logkeeper::stream::log::keeper", "to": "logkeeper-proto", "note": "wave 4 moved the state machine to logkeeper_keeper::core; what is left is a re-export of the proto wire types and the contract's Caller for RTDB; removed at wave 5"},
+  {"module": "logkeeper::stream::log::keeper", "to": "logkeeper-proto", "note": "wave 4 moved the state machine to logkeeper_keeper::core; the re-export of the proto wire types and the contract's Caller kept for RTDB was removed at wave 5"},
   {"module": "logkeeper::stream::log::store", "to": "logkeeper-keeper"},
   {"module": "logkeeper::stream::log::recovery", "to": "logkeeper", "note": "the paced reseal queue drives the client's Log::reseal after a zone loss: a client concern, and moving it would make the keeper link the client (R2)"},
   {"module": "logkeeper::stream::log::admission", "to": "logkeeper", "note": "admission paces the client's shared resources (key-home fetches, the reseal storm); its one user is recovery"},
   {"module": "logkeeper::stream::durability", "to": "logkeeper-keeper"},
-  {"module": "logkeeper::stream::log::identity", "to": "logkeeper-contract", "note": "a 5-line shim of the contract's identity; delete"},
+  {"module": "logkeeper::stream::log::identity", "to": "logkeeper-contract", "note": "a 5-line shim of the contract's identity; deleted at wave 5"},
   {"module": "logkeeper::stream::metrics", "to": "logkeeper-server"},
   {"bin": "logkeeper-server:logkeeper", "to": "logkeeper-server", "note": "server/src/main.rs (wave 4; was logkeeper:logkeeper, src/main.rs); the binary keeps its name, and deploy/ stays at the root, where external Terraform sources it"}
  ],
@@ -84,11 +84,46 @@
   {"id": "R7a", "name": "no stream:: or next:: namespace", "kind": "no_module_named",
    "segments": ["stream", "next"], "wave": 5},
   {"id": "R7b", "name": "each crate's root is its facade", "kind": "facade",
-   "why": "every pub item something outside the crate names is exported at the crate root", "wave": 5},
+   "why": "every pub item something outside the crate names is exported at the crate root, or by a namespace declared here",
+   "namespaces": {
+    "logkeeper_proto": {
+     "logkeeper_proto::wire": "the segment wire's body codec (encode_request, decode_reply, ..., and the WAL's event bytes); its function names are the frame codec's too",
+     "logkeeper_proto::kwire": "the keeper frame: envelope, codec and frame layer; its codec's function names are the body codec's too"},
+    "logkeeper_testkit": {
+     "logkeeper_testkit::conformance": "the log contract's conformance suite and history checker (run, check, Call, VERSION): generic names, read as conformance::run",
+     "logkeeper_testkit::fuzzing": "the cargo-fuzz harness (run, seeds, call, mutate); its run would clash with conformance::run"}},
+   "wave": 5},
   {"id": "R8a", "name": "crate depth at most 4, the design's own longest chain", "kind": "max_depth", "max": 4, "over": "production",
    "why": "4 edges is the target diagram's longest chain (server -> keeper -> proto -> contract -> law; logkeeper -> net -> proto -> contract -> law), so any extra layer fails; the dev-only test kit, which depends on everything, is not a layer"},
   {"id": "R8b", "name": "zero module cycles", "kind": "module_cycles", "max": 0, "wave": 5},
   {"id": "R8c", "name": "no pub item unnamed outside its crate", "kind": "unnamed_pub", "max": 0, "wave": 5,
-   "enforce": false, "why": "a measured count with a target of 0; reported, never gated"}
+   "enforce": false, "why": "a measured count with a target of 0; reported, never gated. Items that only RTDB names, or that are deliberate API, are declared below with their reason (docs/CRATE-GRAPH.md 10.8). Glob re-exports (logkeeper-law's root re-exports both rule modules whole) add no counted surface",
+   "api": {
+    "keyhome": [
+     {"items": ["L_KEY", "Leaf", "PAGE_BITS", "Keyring", "KeyringName", "Keyrings", "Successor", "LineageId", "LineageSecrets", "BootClock", "LeaseClock", "SECONDARY_REPAIR_STUCK_TOTAL", "secondary_repair_stuck"],
+      "why": "named by RTDB (origin/main, 2026-12-04): its storage engine keys pages through keyrings and lineages, and registers the counter"},
+     {"items": ["OBJECT_BITS", "KEYRING_FORMAT", "PageKey", "open", "seal"],
+      "why": "deliberate: the keyring leaf layout and format beside PAGE_BITS and Leaf, and the page key's seal and open a storage engine uses with them"}],
+    "logkeeper-contract": [
+     {"items": ["check_drop", "drop_admitted", "kek_path", "segment_key_path", "MEMBERS", "SegmentHeader", "chain_link", "ciphertext_leaf"],
+      "why": "named by RTDB (its log module re-exports them)"},
+     {"items": ["ForkBasis", "HEAD_TAG", "MAX_SCOPE_NAME", "MASKING_LEN", "PAYLOAD_TAG", "payload_aad", "seal_record_payload_with_nonce", "sealed_masking", "signed_bytes"],
+      "why": "deliberate: the vocabulary's formats (sealed record, payload AAD, signed bytes, head tag, name bound) that an independent implementation or verifier of the contract needs; ForkBasis is what RTDB carries in its fork root"}],
+    "logkeeper-history": [
+     {"items": ["Anchor", "D_FORK", "InclusionProof", "MAX_PROOF_ITEMS", "PROOF_TAG", "ProofError", "Step", "Verified", "leaf_steps"],
+      "why": "deliberate: the offline verifier's API for auditors; inside the workspace only tests name record_digest"}],
+    "logkeeper": [
+     {"items": ["HintStore", "MemoryHints", "Objects", "S3Hints", "S3Registers"],
+      "why": "deliberate: the hint-listing seam and the object-store backends a host wires a Log to (RTDB brings its own register store)"},
+     {"items": ["NodeConfig", "KeyHomeConfig", "ConfiguredKeeper", "HintDiscovery", "KeeperDirectory"],
+      "why": "deliberate: feature stream's node wiring from configuration, for a host that does not build its Log by hand"}],
+    "logkeeper-net": [
+     {"items": ["CaIdentityVerifier"], "why": "named by RTDB"},
+     {"items": ["CA_ENV", "DISCOVERY_ENV", "KEEPERS_ENV", "KEEPER_PORT", "DnsDiscovery", "environment_discovery", "CallerError", "Named", "caller", "named"],
+      "why": "deliberate: the environment and port operators set, the discovery implementations, and what a certificate names (for any server that derives a Caller)"}],
+    "logkeeper-proto": [
+     {"items": ["PhysicalFrame", "VERSION"], "why": "deliberate: the type physical_frames returns, and the segment wire's version byte"}],
+    "logkeeper-server": [
+     {"items": ["HintConfig"], "why": "deliberate: the type of Config's hints field, read from the keeper's JSON"}]}}
  ]
 }

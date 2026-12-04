@@ -58,12 +58,12 @@ struct Inner {
 
 /// A rate and concurrency limiter. Cheap to clone; clones share limits.
 #[derive(Clone)]
-pub struct Admission {
+pub(crate) struct Admission {
     inner: Arc<Inner>,
 }
 
 /// Holds one in-flight slot until dropped.
-pub struct Admitted {
+pub(crate) struct Admitted {
     _slot: OwnedSemaphorePermit,
 }
 
@@ -88,10 +88,6 @@ impl Admission {
                 pacing,
             }),
         }
-    }
-
-    pub fn pacing(&self) -> Pacing {
-        self.inner.pacing
     }
 
     /// Waits for a token and a slot.

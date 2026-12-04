@@ -248,7 +248,7 @@ pub enum RootBasis {
 
 /// Whether `evidence` names more than `MEMBERS − QUORUM` distinct keepers,
 /// so no quorum can still answer.
-pub fn has_quorum_loss(evidence: &LossEvidence) -> bool {
+pub(crate) fn has_quorum_loss(evidence: &LossEvidence) -> bool {
     evidence.has_quorum_loss()
 }
 

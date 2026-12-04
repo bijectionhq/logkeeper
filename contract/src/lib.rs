@@ -67,7 +67,6 @@ pub use api::{
 };
 pub use basis::{
     DurablePoint, FetchedRoot, ForkBasis, LossEvidence, NoRoots, Predecessor, RootBasis, RootFetch,
-    has_quorum_loss,
 };
 pub use checkpoint::{
     Checkpoint, CheckpointError, CheckpointEvidence, drop_admitted, fork_chain, root_digest,

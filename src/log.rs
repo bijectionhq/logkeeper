@@ -45,7 +45,7 @@ const PAGE: u32 = 1024;
 const GENESIS_ATTEMPTS: usize = 4;
 
 /// Default maximum lifetime of one segment key (`D_seg = 24 h`, `IDEAL.md` §0.1).
-pub const DEFAULT_SEGMENT_LIFETIME: Duration = D_SEG;
+pub(crate) const DEFAULT_SEGMENT_LIFETIME: Duration = D_SEG;
 
 /// Timing of one [`Log`]. None of it decides safety.
 #[derive(Clone, Debug)]

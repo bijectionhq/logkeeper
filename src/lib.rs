@@ -20,7 +20,7 @@
 //!   provides in-process keepers with scripted faults;
 //! - keeper hints, the client's side: listing them and choosing members
 //!   ([`HintStore`], [`MemoryHints`], `S3Hints`, [`keeper_set`]);
-//! - recovery pacing after a zone loss ([`ResealQueue`], [`Admission`],
+//! - recovery pacing after a zone loss ([`ResealQueue`], paced by
 //!   [`Pacing`]);
 //! - feature `stream`: a node's wiring from configuration ([`NodeConfig`]).
 //!
@@ -38,11 +38,11 @@ mod port;
 mod recovery;
 mod register;
 
-pub use admission::{Admission, Admitted, Pacing};
+pub use admission::Pacing;
 #[cfg(feature = "s3")]
 pub use hints::S3Hints;
 pub use hints::{HintStore, MemoryHints, Objects, keeper_set};
-pub use log::{DEFAULT_SEGMENT_LIFETIME, KeeperSet, Log, LogConfig, sign_seal};
+pub use log::{KeeperSet, Log, LogConfig, sign_seal};
 pub use net::TransportPort;
 #[cfg(feature = "stream")]
 pub use node::{ConfiguredKeeper, HintDiscovery, KeeperDirectory, KeyHomeConfig, NodeConfig};
