@@ -472,7 +472,7 @@ deferred: The proof brief reserves all prover runs for the end. The binding chec
   count and diagnostics before the TRACE rows can be marked verified.
 
 ## HEADS-H8-reseal-keeps-previous A re-signature of a batch end keeps that end's `previous_last` and `previous`
-status: claimed: codex-logkeeper 2026-12-04T17:04:20+0100
+status: written 2cccaa4da3ec07f96693c463e9206ef19ec23087
 answer (coordinator, 2026-12-04): duplicate Append must check the held end immediately after signature verification, exactly as Beacon does: a validly signed duplicate whose seal differs from the held seal at that end in `previous_last`, `previous` OR `chain` is refused `Equivocated{held: original}` and its seal is not noted. A source fix is landing (keeper/src/core/append.rs); prove the obligation with that precedence.
 files: law/src/segment.rs (`ResealAdmission`, `reseal_admission`, `seals_equivocate`); contract/src/segment.rs
   (`BatchSeal::reseals`); keeper/src/core/{append.rs, live.rs} (`Segments::{append, beacon}`,
