@@ -182,3 +182,9 @@ May need repair (most likely first):
 | tk-hooks fault models | `logkeeper-testkit` `reference/faults.rs`: `MemoryLogWorld::{lose_quorum, accept_on_minority, short_fence, silence, set_time, skew, limit_appends, lose_member, expire}` (RTDB test hooks, items 2–9) wired into the reference seal, fence, append, query, witness and `needs_reseal`; declared loss in the reference seal; unrun tests | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-testkit` (all features; all targets for check and clippy); the reference conformance run (`the_reference_log_conforms`) and `logkeeper`'s tests over `MemoryLog` |
 | tk-hooks fault state module | Break the `reference::faults` ↔ `reference::world` module cycle (R8b) that `edbab385` introduced: the fault models' state moves to `reference/fault_state.rs` | `run.py --static`; crate-graph `endgame --enforce` (R8b passes again); `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-testkit` (all features; all targets for check and clippy) |
 | tk-hooks fence and expiry docs | Document and test three reference semantics RTDB relies on: the writer re-fences its own segment, is admitted at once, and opens a writer on an expired segment whose first append is `Expired` | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | test `logkeeper-testkit` (all features) |
+
+## Codex G10
+
+| Commit | Change | Checks run | Checks owed |
+|---|---|---|---|
+| G10 claim | Claim the stale-reference sweep | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
