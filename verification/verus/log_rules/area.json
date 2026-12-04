@@ -14,8 +14,42 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 155,
+  "min_verified_functions": 160,
   "controls": {
+    "resign-equivocates": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "    if a.last == b.last {\n        !(a.previous_last == b.previous_last && same_previous && same_chain)\n    } else if b.previous_last == a.last {",
+          "replace": "    if a.last == b.last {\n        !(same_previous && same_chain)\n    } else if b.previous_last == a.last {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "seals_equivocate",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 159
+    },
+    "overlap-missed": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "        start < end\n    }",
+          "replace": "        start < end && end - start > 1\n    }"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "seals_equivocate",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 159
+    },
     "admit-mismatch": {
       "mutate": [
         {

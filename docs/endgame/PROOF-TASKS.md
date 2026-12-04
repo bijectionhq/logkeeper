@@ -395,7 +395,7 @@ mutation-controls: link-without-start: file law/src/segment.rs, find `    previo
   seal_holds, category: postcondition not satisfied}`.
 
 ## HEADS-H7-equivocation Two seals of one writer key that disagree about a position are evident from the two seals alone
-status: todo
+status: claimed: codex-logkeeper 2026-12-04T16:31:00+0100
 answer (coordinator, 2026-12-04): evidence must demonstrate the disagreement by itself. Return the held seal whose span overlaps the supplied one, here the covering `(1,3]`: by the shipped `seals_equivocate`, `(1,2]` vs `(1,3]` overlap (start 1 < end 2) and so equivocate, which is correct, since an honest writer's batches partition the segment. Fix `Live::evidence` (keeper/src/core/live.rs) to pick, among held seals, one with `seals_equivocate(supplied, held) == true` (prefer the one ending at `last`, else the covering one, else the one linking at `previous_last`), and return `held: None` only if no held seal equivocates with the supplied one. Prove the obligation with that rule: every `Equivocated` refusal's evidence pair satisfies `seals_equivocate`. A source lane implements the `Live::evidence` fix.
 files: law/src/segment.rs (`SealSpan`, `seals_equivocate`); contract/src/segment.rs (`BatchSeal::equivocates`);
   verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/HEADS-v1.md H7
@@ -420,6 +420,10 @@ question: In a live keeper holding seals for `(0,1]` and `(1,3]`, Beacon can rec
   the seal ending at 1 (keeper/src/core/live.rs:76–82). These two seals link successfully and do
   not equivocate. Should that branch return the covering seal `(1,3]` as evidence, or return
   `held: None` unless the supplied pair demonstrates the disagreement?
+
+question: The overlap control uses `start < end && end - start > 1` to miss exactly one-position
+  overlaps. The proposed `start + 1` also overflows at `u64::MAX` for inputs allowed by the law's
+  contract, adding a separate diagnostic.
 
 ## HEADS-lean-batch-payload Model the `SignKind::Batch` payload with `previous_last` and `previous`
 status: written 1393d792378b6e4c4229ee57c33deef9ef9a9896

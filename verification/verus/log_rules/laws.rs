@@ -1944,4 +1944,169 @@ proof fn earlier_chains_agree_or_collide<D, R>(
     }
 }
 
+// ---- HEADS-v1 two-seal equivocation ---------------------------------------
+
+#[derive(Clone, Copy)]
+struct ModeledSeal {
+    span: SealSpan,
+    previous: u64,
+    chain: u64,
+    commit: u64,
+}
+
+open spec fn seals_conflict(a: ModeledSeal, b: ModeledSeal) -> bool {
+    if a.span.last == b.span.last {
+        a.span.previous_last != b.span.previous_last || a.previous != b.previous || a.chain != b.chain
+    } else if b.span.previous_last == a.span.last {
+        b.previous != a.chain
+    } else if a.span.previous_last == b.span.last {
+        a.previous != b.chain
+    } else {
+        (if a.span.previous_last > b.span.previous_last { a.span.previous_last } else { b.span.previous_last })
+            < (if a.span.last < b.span.last { a.span.last } else { b.span.last })
+    }
+}
+
+/// Digest equality stands for the equality of the corresponding signed
+/// digests. Both seals are from one segment and have verified under its key.
+fn modeled_seals_equivocate(a: ModeledSeal, b: ModeledSeal) -> (conflict: bool)
+    ensures conflict == seals_conflict(a, b),
+{
+    seals_equivocate(
+        a.span, b.span, a.previous == b.previous, a.chain == b.chain,
+        b.previous == a.chain, a.previous == b.chain,
+    )
+}
+
+open spec fn seal_is_from_batch(
+    seal: ModeledSeal,
+    spans: Seq<SealSpan>,
+    digests: spec_fn(u64) -> u64,
+    i: int,
+) -> bool {
+    &&& 0 <= i < spans.len()
+    &&& seal.span == spans[i]
+    &&& seal.previous == digests(seal.span.previous_last)
+    &&& seal.chain == digests(seal.span.last)
+}
+
+/// The spans partition the segment apart from an optional initial empty
+/// beacon. All seals of that partition use the same digest at each position.
+/// A re-signature can change commit without changing any input to H7.
+fn honest_never_equivocates(
+    a: ModeledSeal,
+    b: ModeledSeal,
+    base: u64,
+    end: u64,
+    Ghost(spans): Ghost<Seq<SealSpan>>,
+    Ghost(digests): Ghost<spec_fn(u64) -> u64>,
+    Ghost(i): Ghost<int>,
+    Ghost(j): Ghost<int>,
+) -> (conflict: bool)
+    requires
+        1 <= base,
+        spans.len() > 0,
+        spans[0].previous_last as int == base as int - 1,
+        spans[0].previous_last <= spans[0].last,
+        spans[spans.len() - 1].last == end,
+        spans_link_in_order(spans),
+        seal_is_from_batch(a, spans, digests, i),
+        seal_is_from_batch(b, spans, digests, j),
+    ensures
+        !conflict,
+{
+    let conflict = modeled_seals_equivocate(a, b);
+    proof {
+        if i > 0 {
+            assert(adjacent_spans(spans[i - 1], spans[i]));
+        }
+        if j > 0 {
+            assert(adjacent_spans(spans[j - 1], spans[j]));
+        }
+        assert(a.span.previous_last <= a.span.last && b.span.previous_last <= b.span.last);
+        if i < j {
+            linked_spans_are_ordered(spans, i, j);
+            assert(a.span.last <= b.span.previous_last && a.span.last < b.span.last);
+            assert(b.span.previous_last == a.span.last ==> b.previous == a.chain);
+        } else if j < i {
+            linked_spans_are_ordered(spans, j, i);
+            assert(b.span.last <= a.span.previous_last && b.span.last < a.span.last);
+            assert(a.span.previous_last == b.span.last ==> a.previous == b.chain);
+        } else {
+            assert(a.span == b.span && a.previous == b.previous && a.chain == b.chain);
+        }
+    }
+    conflict
+}
+
+open spec fn proper_seal_span(seal: ModeledSeal) -> bool {
+    seal.span.previous_last <= seal.span.last
+        && (seal.span.previous_last == seal.span.last ==> seal.previous == seal.chain)
+}
+
+open spec fn seal_disagreement(a: ModeledSeal, b: ModeledSeal) -> bool {
+    ||| (a.span.last == b.span.last
+        && (a.span.previous_last != b.span.previous_last || a.previous != b.previous || a.chain != b.chain))
+    ||| (b.span.previous_last == a.span.last && b.previous != a.chain)
+    ||| (a.span.previous_last == b.span.last && a.previous != b.chain)
+    ||| (a.span != b.span && a.span.previous_last < b.span.last && b.span.previous_last < a.span.last
+        && a.span.previous_last < a.span.last && b.span.previous_last < b.span.last)
+}
+
+fn disagreement_is_evident(a: ModeledSeal, b: ModeledSeal) -> (conflict: bool)
+    requires
+        proper_seal_span(a),
+        proper_seal_span(b),
+    ensures
+        seal_disagreement(a, b) ==> conflict,
+{
+    modeled_seals_equivocate(a, b)
+}
+
+/// Model `Live::evidence`. The caller supplies the indices it found at the
+/// requested end, covering the requested end, and at its previous end,
+/// in that order. Every candidate, including the fallback scan, goes
+/// through the same conflict check before a seal is returned.
+fn held_equivocation_evidence(
+    supplied: ModeledSeal,
+    held: &[ModeledSeal],
+    preferred: &[usize],
+) -> (out: Option<usize>)
+    requires
+        preferred@.len() <= 3,
+        forall|i: int| 0 <= i < preferred@.len() ==> (#[trigger] preferred@[i]) < held@.len(),
+    ensures
+        match out {
+            Some(i) => i < held@.len() && seals_conflict(held@[i as int], supplied),
+            None => forall|i: int| 0 <= i < held@.len() ==> !seals_conflict(#[trigger] held@[i], supplied),
+        },
+{
+    let mut i = 0usize;
+    while i < preferred.len()
+        invariant
+            i <= preferred@.len(),
+            forall|j: int| 0 <= j < preferred@.len() ==> (#[trigger] preferred@[j]) < held@.len(),
+        decreases preferred@.len() - i,
+    {
+        let candidate = preferred[i];
+        if modeled_seals_equivocate(held[candidate], supplied) {
+            return Some(candidate);
+        }
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < held.len()
+        invariant
+            j <= held@.len(),
+            forall|i: int| 0 <= i < j ==> !seals_conflict(#[trigger] held@[i], supplied),
+        decreases held@.len() - j,
+    {
+        if modeled_seals_equivocate(held[j], supplied) {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
 } // verus!
