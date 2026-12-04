@@ -663,7 +663,7 @@ Wave 4 split the keeper and the server out of the client:
 | 1 | `logkeeper-testkit` | R5, R5b | done | `93d82c50` |
 | 2 | `logkeeper-law`: one copy of the rules; Verus moves to the real crate | R3, R4 | done | `5c028ee5` |
 | 3 | `logkeeper-proto` + `logkeeper-net` | R6b, R6c | done | `17f5c757` |
-| 4 | keeper + server split | R1, R2 | done | |
+| 4 | keeper + server split | R1, R2 | done | `475ea5c1` |
 | 5 | surfaces: `pub(crate)`, facades, drop `stream::` and `next::` | R7, R8b, R8c | todo | |
 
 ### 10.7 How a wave gates
