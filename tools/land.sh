@@ -6,8 +6,8 @@
 # e.g. Logkeeper: sh .../tools/land.sh sh .githooks/pre-push
 #      RTDB:      sh .../tools/land.sh dev/lint-vocabulary.sh
 #
-# Loop: fetch; rebase onto origin/main; append-only ledgers (VERIFY-DEBT.md, PROOF-TASKS.md, CODEX-TASKS.md) are
-# merged by keeping both sides automatically; refuse conflict markers; run the gate; push. A push rejected because
+# Loop: fetch; rebase onto origin/main; the append-only VERIFY-DEBT.md is merged by keeping both sides automatically
+# (PROOF-TASKS.md and CODEX-TASKS.md are edited in place, e.g. status lines, so their conflicts stop for a human); refuse conflict markers; run the gate; push. A push rejected because
 # main moved is normal: it loops and tries again. It never force-pushes and never skips the gate.
 #
 # Exit 0: landed. Exit 2: a real code conflict needs you; resolve the listed files, `git add` them,
@@ -15,7 +15,7 @@
 set -u
 gate="$*"
 [ -n "$gate" ] || { echo "land.sh: give the gate command" >&2; exit 64; }
-ledger() { case "$1" in VERIFY-DEBT.md|*/VERIFY-DEBT.md|PROOF-TASKS.md|*/PROOF-TASKS.md|*/CODEX-TASKS.md) return 0;; esac; return 1; }
+ledger() { case "$1" in VERIFY-DEBT.md|*/VERIFY-DEBT.md) return 0;; esac; return 1; }
 
 union_resolve() {
   # Resolve every conflicted append-only ledger by keeping both sides; report anything else.

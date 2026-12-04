@@ -26,7 +26,8 @@ tasks rather than editing old ones.
 - **How to land (MANDATORY; never stop because a push was rejected):** after each commit run
   `sh /Users/sachaichbiah/code/logkeeper/tools/land.sh sh .githooks/pre-push` (RTDB lanes:
   `sh /Users/sachaichbiah/code/logkeeper/tools/land.sh dev/lint-vocabulary.sh`). It fetches, rebases, merges the
-  append-only ledgers (VERIFY-DEBT.md, PROOF-TASKS.md, CODEX-TASKS.md) automatically by keeping both sides, refuses
+  append-only VERIFY-DEBT.md automatically by keeping both sides (a conflict in PROOF-TASKS.md or CODEX-TASKS.md, whose
+  status lines are edited in place, stops with exit 2 for you to resolve by hand), refuses
   conflict markers, runs the gate, pushes, and retries until it lands. Exit 0 = landed. Exit 2 = a real code conflict:
   resolve those files (keep others' newer code, re-apply your change), `git add`, `git rebase --continue`, run it
   again. Exit 3 = gate failed: fix, commit, run again. A non-fast-forward rejection is never a reason to stop.
