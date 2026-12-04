@@ -1,0 +1,206 @@
+use bytes::Bytes;
+use logkeeper_contract::{
+    BatchSeal, CellId, DbId, DbRef, FenceCertificate, IdentitySignature, KeeperId, LOG_FORMAT,
+    Lsn, Member, NodeId, PoolId, Predecessor, Record, SegmentGenesis, Signature, SignedFenced,
+    SignedWitness,
+};
+
+use super::{
+    VERSION, decode_event, decode_reply, decode_request, encode_event, encode_reply, encode_request,
+};
+use crate::segment::{Event, SegRefusal, SegReply, SegRequest, SegState};
+
+fn genesis() -> SegmentGenesis {
+    SegmentGenesis {
+        format: LOG_FORMAT,
+        db: DbRef {
+            cell: CellId::new("c1").unwrap(),
+            pool: PoolId::new("p1").unwrap(),
+            db: DbId(9),
+        },
+        writer: [1; 32],
+        writer_node: NodeId(2),
+        segment_key: [3; 32],
+        base: Lsn(1),
+        predecessor: Predecessor::Empty,
+        members: ["a", "b", "c"]
+            .into_iter()
+            .zip(1u128..)
+            .map(|(z, k)| Member {
+                keeper: KeeperId(k),
+                zone: z.to_owned(),
+            })
+            .collect(),
+        masking_base: Lsn(0),
+        nonce: 42,
+    }
+}
+
+fn seal(last: u64) -> BatchSeal {
+    BatchSeal {
+        last: Lsn(last),
+        chain: [last as u8; 32],
+        commit: Lsn(last),
+        signature: Signature([0xAB; 64]),
+    }
+}
+
+#[test]
+fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
+    let g = genesis();
+    let id = g.id();
+    let rec = logkeeper_testkit::sealed_fixture(false, b"ciphertext");
+    let requests = vec![
+        SegRequest::Genesis { genesis: g.clone() },
+        SegRequest::Append {
+            segment: id,
+            at: Lsn(1),
+            records: vec![rec.clone(), logkeeper_testkit::sealed_fixture(true, b"m")],
+            seal: seal(2),
+        },
+        SegRequest::Beacon {
+            segment: id,
+            seal: seal(2),
+        },
+        SegRequest::Fence { segment: id },
+        SegRequest::Repair {
+            segment: id,
+            at: Lsn(1),
+            records: vec![rec.clone()],
+            seals: vec![seal(1)],
+        },
+        SegRequest::Query { segment: id },
+        SegRequest::Read {
+            segment: id,
+            from: Lsn(1),
+            max: 64,
+        },
+        SegRequest::Describe { segment: id },
+        SegRequest::Trim {
+            segment: id,
+            through: Lsn(2),
+        },
+        SegRequest::Drop { segment: id },
+    ];
+    for req in requests {
+        let bytes = encode_request(&req);
+        assert_eq!(bytes[0], VERSION);
+        assert_eq!(decode_request(&bytes), Some(req));
+        for older in [0xFE, 0xFF] {
+            let mut old = bytes.clone();
+            old[0] = older;
+            assert_eq!(decode_request(&old), None, "old {older:#x} version refused");
+        }
+        assert_eq!(decode_request(&bytes[..bytes.len() - 1]), None);
+    }
+    // A record is its sealed bytes alone: the masking bit is the leading
+    // byte, and a byte other than 0 or 1 does not decode.
+    let bad = SegRequest::Repair {
+        segment: id,
+        at: Lsn(1),
+        records: vec![Record {
+            bytes: Bytes::from_static(b"\x02x"),
+            masking: false,
+        }],
+        seals: vec![seal(1)],
+    };
+    assert_eq!(decode_request(&encode_request(&bad)), None);
+
+    let state = SegState {
+        fenced: true,
+        accepted: Lsn(2),
+        commit: Lsn(2),
+        last_masking: Lsn(2),
+        base: Lsn(1),
+        tip: Some(seal(2)),
+        signed: Some(seal(2)),
+        fence: Some(SignedFenced {
+            keeper: KeeperId(1),
+            accepted: Lsn(2),
+            chain: [5; 32],
+            at_ms: 1234,
+            signature: IdentitySignature {
+                chain: vec![vec![1, 2, 3]],
+                scheme: 0x0807,
+                signature: vec![4, 5, 6],
+            },
+        }),
+    };
+    let replies = vec![
+        SegReply::Created,
+        SegReply::Accepted {
+            accepted: Lsn(2),
+            witnessed_us: 99,
+        },
+        SegReply::Fenced(state.clone()),
+        SegReply::State(state.clone()),
+        SegReply::Records {
+            state,
+            chain: [7; 32],
+            records: vec![(Lsn(1), rec.clone())],
+            seals: vec![seal(1)],
+        },
+        SegReply::Described { genesis: g.clone() },
+        SegReply::Refused(SegRefusal::Fenced),
+        SegReply::Refused(SegRefusal::NotSilent { remaining_ms: 500 }),
+        SegReply::Refused(SegRefusal::Gap { accepted: Lsn(1) }),
+        SegReply::Refused(SegRefusal::Conflict { at: Lsn(1) }),
+        SegReply::Refused(SegRefusal::Trimmed { base: Lsn(2) }),
+        SegReply::Refused(SegRefusal::Forged),
+        SegReply::Refused(SegRefusal::Expired),
+        SegReply::Refused(SegRefusal::Unavailable),
+    ];
+    for rep in replies {
+        let bytes = encode_reply(&rep);
+        assert_eq!(decode_reply(&bytes), Some(rep));
+        let mut old = bytes.clone();
+        old[0] = 0xFE;
+        assert_eq!(decode_reply(&old), None);
+    }
+
+    let events = vec![
+        Event::Created { genesis: g },
+        Event::Accepted {
+            segment: id,
+            at: Lsn(1),
+            records: vec![rec],
+            seals: vec![seal(1)],
+            witnessed_us: 42,
+        },
+        Event::Fenced { segment: id },
+        Event::Trimmed {
+            segment: id,
+            through: Lsn(1),
+        },
+        Event::Dropped { segment: id },
+    ];
+    for ev in events {
+        let bytes = encode_event(&ev);
+        assert_eq!(decode_event(&bytes), Some(ev));
+        let mut old = bytes.clone();
+        old[0] = 0xFE;
+        assert_eq!(decode_event(&old), None);
+    }
+
+    // FenceCertificate smoke check for import usage
+    let _ = FenceCertificate { replies: vec![] };
+}
+
+#[test]
+fn witness_requests_and_replies_round_trip() {
+    let request = SegRequest::Witness {
+        cell: CellId::new("c1").unwrap(),
+        nonce: [9; 32],
+    };
+    assert_eq!(decode_request(&encode_request(&request)), Some(request));
+    let ids = logkeeper_testkit::TestIdentities::new();
+    let reply = SegReply::Witnessed(
+        SignedWitness::sign(&ids.issue(KeeperId(4)), &CellId::new("c1").unwrap(), "z", -5, &[9; 32])
+            .unwrap(),
+    );
+    let bytes = encode_reply(&reply);
+    assert_eq!(decode_reply(&bytes), Some(reply));
+    let mut old = bytes.clone();
+    old[0] = 0xF0;
+    assert_eq!(decode_reply(&old), None);
+}

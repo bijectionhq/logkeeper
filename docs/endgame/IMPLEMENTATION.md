@@ -114,7 +114,8 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   the kept answers to span `QUORUM` zones (`Unavailable`).
 - `law/src/segment.rs` — pure decision functions for keeper laws K1–K7, writer
   rules, query combination, and the witness time (`witness_time`) (K8 deleted).
-- `proto/src/wire/encode.rs` (`logkeeper-proto`) — canonical `SegRequest`, `SegReply`, `Event` encoding
+- `proto/src/wire/encode.rs` and `proto/src/wire/decode.rs` (`logkeeper-proto`) — canonical
+  `SegRequest`, `SegReply`, and `Event` codecs
   (`wire::VERSION = 0xEF`; request `11` = `Witness`, reply `0x88` = `Witnessed`,
   refusal `16` = `Unavailable`).
 - `hints.rs` — `HintStore`, `S3Hints` (listing), `keeper_set`; the
