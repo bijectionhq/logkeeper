@@ -4,7 +4,7 @@ The Terraform module `terraform/logkeeper-cluster` deploys one cell's keepers
 in the caller's VPC: one Auto Scaling group per availability zone over at
 least three zones, keepers on EC2 NVMe instance store, each with its own
 CA-issued TLS identity. There is no roster, reconciler, or archive:
-each keeper advertises itself under `keeper/<cell>/` in the cell's registers
+each keeper advertises itself under `hint/<cell>/` in the cell's registers
 bucket, and a node picks a new segment's members from those hints, the first
 keeper of each of three zones by rendezvous hash. A stale hint costs a failed
 genesis and a retry, never safety. Keepers store ciphertext only and hold no
@@ -22,7 +22,7 @@ plan` or `apply`, the owner decides:
 1. **Account and region**: the AWS account and region of the cell, and the
    ECR repository (`image_repository_name`) keepers pull from.
 2. **Cell and domain names**: `cell` (it becomes the keepers'
-   `urn:logkeeper:cell:<cell>` and the `keeper/<cell>/` prefix and must equal
+   `urn:logkeeper:cell:<cell>` and the `hint/<cell>/` prefix and must equal
    RTDB's `multi.cell`), the module `name`, and the storage domain the cell
    belongs to.
 3. **Which module owns the registers bucket**: RTDB's rtdb-cluster module
@@ -138,7 +138,7 @@ What the module creates:
 | File | Resources |
 | --- | --- |
 | `main.tf` | Keeper security group, the image parameter, the launch template (user data: `keeper.sh`, `pki.sh`, `logkeeper.service`, the CA and `deployment.json`), one Auto Scaling group per zone |
-| `identity.tf` | Keeper role and instance profile: certificate issuance from the cell CA, image pull, SSM sessions, its own instance tags, and `keeper/<cell>/*` in the registers bucket |
+| `identity.tf` | Keeper role and instance profile: certificate issuance from the cell CA, image pull, SSM sessions, its own instance tags, and `hint/<cell>/*` in the registers bucket |
 | `registers.tf` | With `create_registers`: the registers bucket (SSE-S3, owner-enforced, no public access) and its policy: TLS only, and no `PutObject` under `head/`, `name/`, `route/`, `due/`, `named/` or `retry/` without `If-None-Match` or `If-Match` |
 | `roles.tf` | With `create_registers`: one node role per pool and the control role, with RTDB's register grants |
 | `outputs.tf` | Keeper role, security group, groups, image parameter, registers bucket and prefix, roles, timings, CA |
@@ -147,7 +147,7 @@ What the module creates:
 
 | Prefix | Keeper | Node of `<pool>` | Control |
 | --- | --- | --- | --- |
-| `keeper/<cell>/` | list, get, put, delete | list, get | |
+| `hint/<cell>/` | list, get, put, delete | list, get | |
 | `head/<pool>/` | | get every pool's; create, swap its own | |
 | `name/<pool>/` | | get, create, swap its own | |
 | `member/<pool>/` | | get, create, swap, delete its own | |

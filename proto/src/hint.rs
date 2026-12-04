@@ -1,9 +1,16 @@
-//! Keeper hints (SPEC r4 §2): the record each keeper publishes about itself
-//! at `keeper/<cell>/<zone>/<ring>/<keeper>`, and the keys it is published
-//! under. Nothing else lists keepers: there is no central roster.
+//! Keeper hints (SPEC r4 §2, SCALE-v1 S1): the record each keeper publishes
+//! about itself at `hint/<cell>/<zone>/<bucket>/<keeper>`, the per-bucket
+//! summary `hint/<cell>/<zone>/<bucket>/_members` ([`BucketMembers`]), and the
+//! keys both are published under. Nothing else lists keepers: there is no
+//! central roster, and no reader lists the whole cell.
+//!
+//! `bucket = h(keeper) mod B` ([`hint_bucket`]), with `B` a cell constant
+//! fixed at cell creation ([`HINT_BUCKETS`] by default; changing it is a cell
+//! migration). A node reads a fixed number of buckets per zone, so its cost
+//! does not grow with the number of keepers.
 //!
 //! A hint is liveness only. The keeper side publishes it
-//! (`logkeeper-server`'s advertiser); the client side lists and decodes it
+//! (`logkeeper-server`'s advertiser); the client side reads and decodes it
 //! to place new segments (`logkeeper`'s hint store and `keeper_set`). This
 //! module is the format both share: pure bytes, no I/O.
 
@@ -146,21 +153,132 @@ impl KeeperHint {
     }
 }
 
-fn ring(keeper: KeeperId) -> String {
-    format!("{:02x}", Sha256::digest(keeper.0.to_be_bytes())[0])
+/// `B`: the number of hint buckets per zone, a cell constant fixed at cell
+/// creation (SCALE-v1 S1). Changing it is a cell migration: keepers and nodes
+/// of one cell must agree on it.
+pub const HINT_BUCKETS: u32 = 64;
+
+/// The last path component of a bucket's summary object.
+pub const MEMBERS_OBJECT: &str = "_members";
+
+/// `h(keeper) mod buckets`: the first eight bytes of SHA-256 over the
+/// keeper id (big-endian), reduced mod `buckets` (at least 1).
+pub fn hint_bucket(keeper: KeeperId, buckets: u32) -> u32 {
+    let digest = Sha256::digest(keeper.0.to_be_bytes());
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    let bucket = u64::from_be_bytes(head) % u64::from(buckets.max(1));
+    u32::try_from(bucket).unwrap_or(0)
 }
 
+/// Every hint of `cell`: `hint/<cell>/`. Only a zone listing (one delimiter
+/// LIST) reads at this level; no reader lists the whole prefix.
 pub fn hint_prefix(cell: &str) -> String {
-    format!("keeper/{cell}/")
+    format!("hint/{cell}/")
 }
 
-pub fn hint_key(cell: &str, hint: &KeeperHint) -> String {
+/// The hints of one zone: `hint/<cell>/<zone>/`.
+pub fn hint_zone_prefix(cell: &str, zone: &str) -> String {
+    format!("hint/{cell}/{zone}/")
+}
+
+/// The hints of one bucket: `hint/<cell>/<zone>/<bucket>/` (bucket in
+/// decimal).
+pub fn hint_bucket_prefix(cell: &str, zone: &str, bucket: u32) -> String {
+    format!("hint/{cell}/{zone}/{bucket}/")
+}
+
+/// The bucket's summary object: `hint/<cell>/<zone>/<bucket>/_members`.
+pub fn hint_members_key(cell: &str, zone: &str, bucket: u32) -> String {
+    format!("{}{MEMBERS_OBJECT}", hint_bucket_prefix(cell, zone, bucket))
+}
+
+/// A hint's key under `buckets` buckets per zone:
+/// `hint/<cell>/<zone>/<bucket>/<keeper:032x>`.
+pub fn hint_key_in(cell: &str, hint: &KeeperHint, buckets: u32) -> String {
     format!(
-        "keeper/{cell}/{}/{}/{:032x}",
-        hint.zone,
-        ring(hint.keeper),
+        "{}{:032x}",
+        hint_bucket_prefix(cell, &hint.zone, hint_bucket(hint.keeper, buckets)),
         hint.keeper.0
     )
+}
+
+/// A hint's key under the default [`HINT_BUCKETS`].
+pub fn hint_key(cell: &str, hint: &KeeperHint) -> String {
+    hint_key_in(cell, hint, HINT_BUCKETS)
+}
+
+/// The summary key of the bucket `hint` lives in, under `buckets` buckets.
+pub fn hint_members_key_of(cell: &str, hint: &KeeperHint, buckets: u32) -> String {
+    hint_members_key(cell, &hint.zone, hint_bucket(hint.keeper, buckets))
+}
+
+/// One bucket's summary (`logkeeper/hint-members/v1\0`): the bucket's live
+/// members, each with its full hint (and so its load). Keepers rewrite it
+/// with compare-and-set on join, renew and leave, best effort; every writer
+/// drops the members past their TTL. A reader GETs it once per bucket and
+/// falls back to listing the bucket's prefix when it is missing.
+///
+/// The summary is liveness only, as a hint is: a stale entry naming a
+/// drained or withdrawn keeper costs a refused genesis and a fall-over to the
+/// next candidate, never an install.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BucketMembers {
+    /// One hint per keeper, ordered by keeper id.
+    pub hints: Vec<KeeperHint>,
+}
+
+const MEMBERS_TAG: &[u8] = b"logkeeper/hint-members/v1\0";
+
+impl BucketMembers {
+    /// Canonical bytes: tag, u32 count, then per hint a u32 length and the
+    /// hint's own bytes, in keeper order.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut hints: Vec<&KeeperHint> = self.hints.iter().collect();
+        hints.sort_by_key(|hint| hint.keeper.0);
+        let mut out = MEMBERS_TAG.to_vec();
+        out.extend_from_slice(&u32::try_from(hints.len()).unwrap_or(0).to_be_bytes());
+        for hint in hints {
+            let bytes = hint.bytes();
+            out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(0).to_be_bytes());
+            out.extend_from_slice(&bytes);
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut input = HintReader(bytes.strip_prefix(MEMBERS_TAG)?);
+        let count = u32::from_be_bytes(input.take(4)?.try_into().ok()?);
+        let mut hints = Vec::new();
+        for _ in 0..count {
+            let len = u32::from_be_bytes(input.take(4)?.try_into().ok()?);
+            hints.push(KeeperHint::decode(input.take(usize::try_from(len).ok()?)?)?);
+        }
+        input.0.is_empty().then_some(Self { hints })
+    }
+
+    /// `hint` joined or renewed at `now_ms`: it replaces its keeper's earlier
+    /// entry, and every member past its TTL is dropped.
+    pub fn join(mut self, hint: &KeeperHint, now_ms: u64) -> Self {
+        self.hints
+            .retain(|member| member.keeper != hint.keeper && member.live(now_ms));
+        self.hints.push(hint.clone());
+        self.hints.sort_by_key(|member| member.keeper.0);
+        self
+    }
+
+    /// `keeper` left at `now_ms`: its entry and every member past its TTL
+    /// are dropped.
+    pub fn leave(mut self, keeper: KeeperId, now_ms: u64) -> Self {
+        self.hints
+            .retain(|member| member.keeper != keeper && member.live(now_ms));
+        self
+    }
+
+    /// The members still live at `now_ms`.
+    pub fn live(&self, now_ms: u64) -> impl Iterator<Item = &KeeperHint> {
+        self.hints.iter().filter(move |hint| hint.live(now_ms))
+    }
 }
 
 #[cfg(test)]
@@ -178,5 +296,46 @@ mod tests {
         let mut old = b"logkeeper/keeper-hint/v4\0".to_vec();
         old.extend_from_slice(&bytes[TAG.len()..]);
         assert_eq!(KeeperHint::decode(&old), None);
+    }
+
+    #[test]
+    fn hint_keys_shard_by_zone_and_bucket() {
+        let hint = KeeperHint::of(KeeperId(7), "a", "h:1", HintState::Serving, 5_000, 1);
+        let bucket = hint_bucket(KeeperId(7), HINT_BUCKETS);
+        assert!(bucket < HINT_BUCKETS);
+        assert_eq!(
+            hint_key("c", &hint),
+            format!("hint/c/a/{bucket}/{:032x}", 7u128)
+        );
+        assert!(hint_key("c", &hint).starts_with(&hint_bucket_prefix("c", "a", bucket)));
+        assert_eq!(hint_members_key("c", "a", bucket), format!("hint/c/a/{bucket}/_members"));
+        assert_eq!(hint_members_key_of("c", &hint, HINT_BUCKETS), hint_members_key("c", "a", bucket));
+        assert_eq!(hint_bucket(KeeperId(7), 1), 0);
+        assert_eq!(hint_bucket(KeeperId(7), 0), 0);
+        let used: std::collections::BTreeSet<u32> =
+            (0..1_000u128).map(|k| hint_bucket(KeeperId(k), HINT_BUCKETS)).collect();
+        assert!(used.len() > 48, "keepers spread over the buckets");
+    }
+
+    #[test]
+    fn a_bucket_summary_round_trips_and_prunes_past_ttl() {
+        let hint = |k: u128, expires: u64| {
+            KeeperHint::of(KeeperId(k), "a", "h:1", HintState::Serving, expires, 1)
+        };
+        let members = BucketMembers::default()
+            .join(&hint(2, 2_000), 0)
+            .join(&hint(1, 1_000), 0)
+            .join(&hint(2, 3_000), 0);
+        assert_eq!(members.hints, vec![hint(1, 1_000), hint(2, 3_000)]);
+        assert_eq!(BucketMembers::decode(&members.bytes()), Some(members.clone()));
+        // The next writer past keeper 1's TTL drops it.
+        let pruned = members.clone().join(&hint(3, 5_000), 1_500);
+        assert_eq!(pruned.hints, vec![hint(2, 3_000), hint(3, 5_000)]);
+        assert_eq!(pruned.clone().leave(KeeperId(2), 1_500).hints, vec![hint(3, 5_000)]);
+        assert_eq!(pruned.live(4_000).count(), 1);
+        assert_eq!(BucketMembers::decode(b"garbage"), None);
+        let mut trailing = members.bytes();
+        trailing.push(0);
+        assert_eq!(BucketMembers::decode(&trailing), None);
     }
 }

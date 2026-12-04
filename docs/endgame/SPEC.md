@@ -221,10 +221,13 @@ anything beyond the writer and in-scope requests below.
 ### 2.3 Liveness Hints
 
 Keepers optionally publish `KeeperHint` (`"logkeeper/keeper-hint/v5\0"`, TTL
-default 30 s, republished every `TTL / 3`) under `keeper/<cell>/<keeper>` in the
-registers bucket. Hints are pure liveness metadata (never authority): nodes pick
-3 keepers across 3 distinct zones by rendezvous hash; stale hints fail genesis
-and retry.
+default 30 s, republished every `TTL / 3`) under `hint/<cell>/<zone>/<bucket>/<keeper>`
+in the registers bucket, `bucket = h(keeper) mod HINT_BUCKETS`, and keep the bucket's
+summary `hint/<cell>/<zone>/<bucket>/_members` current by compare-and-set, best effort
+([SCALE-v1](SCALE-v1.md) S1; built, unverified). Hints are pure liveness metadata (never
+authority): a node reads a fixed number of buckets per zone and picks 3 keepers across
+3 distinct zones by rendezvous hash; stale hints (or a stale summary) fail genesis and
+retry.
 
 ---
 

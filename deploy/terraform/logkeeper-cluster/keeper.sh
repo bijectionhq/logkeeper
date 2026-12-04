@@ -128,7 +128,7 @@ prepare_keeper() {
 # the pool's deployment and this keeper's UUID, zone and address:
 # - `data`: the WAL (`<data>/segments`) on the instance store;
 # - its TLS identity, which also signs fence replies;
-# - `hints`: its hint under `keeper/<cell>/` in the cell's registers bucket,
+# - `hints`: its hint under `hint/<cell>/` in the cell's registers bucket,
 #   from which nodes choose segment members;
 # - `quiet_ms` (the cell's writer silence `q`, equal to the nodes'),
 #   `segment_expiry_secs` (at least 60 × q) and `capacity`.

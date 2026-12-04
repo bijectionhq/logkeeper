@@ -8,7 +8,7 @@
 #   due/<pool>/<hh>/<due_at>/...    create-only timer markers           that pool's nodes; create-only, then delete
 #   route/<cell>/<name>             name → pool                         the control role only; create-only or if-match
 #   named/<cell>/, retry/<cell>/    RTDB's control records              the control role only
-#   keeper/<cell>/<zone>/...        self-written keeper hints (T9)      the keeper role (identity.tf)
+#   hint/<cell>/<zone>/<bucket>/... self-written keeper hints (S1)      the keeper role (identity.tf)
 # Registers carry no user data and no keys, so they are encrypted with
 # SSE-S3. The bucket policy denies every PutObject under head/, name/,
 # route/, due/, named/ and retry/ that is neither a create nor a

@@ -145,6 +145,7 @@ async fn start_hints(
             state: HintState::Serving,
             ttl_ms: hints.ttl_secs.max(3).saturating_mul(1000),
             capacity: config.capacity,
+            buckets: hints.buckets.max(1),
         };
         let segments = Arc::clone(segments);
         let stop = stop.clone();
@@ -156,8 +157,9 @@ async fn start_hints(
                     let hint = advertiser.hint(&segments, now_ms);
                     let directory = directory.clone();
                     let cell = advertiser.cell.clone();
+                    let buckets = advertiser.buckets;
                     tokio::task::spawn_blocking(move || {
-                        hints::publish_local(&directory, &cell, &hint)
+                        hints::publish_local(&directory, &cell, &hint, buckets, now_ms)
                     }).await.map_err(io::Error::other)??;
                 } else if let Some(store) = &store {
                     let _ = advertiser.round(store, &segments, now_ms).await;

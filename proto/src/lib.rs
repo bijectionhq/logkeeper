@@ -7,7 +7,8 @@
 //! - the segment-wire vocabulary: [`SegRequest`], [`SegReply`],
 //!   [`SegRefusal`], [`SegState`], [`Event`], [`seal_verifies`];
 //! - the keeper hint record keepers publish and clients list: [`KeeperHint`],
-//!   [`HintState`], [`hint_key`], [`hint_prefix`];
+//!   [`HintState`], the per-bucket summary [`BucketMembers`], and their keys
+//!   ([`hint_key`], [`hint_members_key`], [`hint_bucket`], [`HINT_BUCKETS`]);
 //! - [`wire`]: the segment wire's canonical bytes, also the keeper WAL's
 //!   event bytes;
 //! - [`kwire`]: the keeper frame that carries one segment-wire body, its
@@ -21,7 +22,11 @@ pub mod kwire;
 mod segment;
 pub mod wire;
 
-pub use hint::{HintState, KeeperHint, hint_key, hint_prefix};
+pub use hint::{
+    BucketMembers, HINT_BUCKETS, HintState, KeeperHint, MEMBERS_OBJECT, hint_bucket,
+    hint_bucket_prefix, hint_key, hint_key_in, hint_members_key, hint_members_key_of, hint_prefix,
+    hint_zone_prefix,
+};
 pub use segment::{
     Event, MAX_RECORDS, SegRefusal, SegReply, SegRequest, SegState, seal_verifies,
 };

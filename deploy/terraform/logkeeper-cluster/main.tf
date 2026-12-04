@@ -1,6 +1,6 @@
 # One cell's keepers (IDEAL §0): one Auto Scaling group per availability zone
 # over at least three zones, keepers on EC2 NVMe instance store. There is no
-# roster or reconciler: each keeper advertises itself under `keeper/<cell>/`
+# roster or reconciler: each keeper advertises itself under `hint/<cell>/`
 # in the cell's registers bucket, and nodes choose a segment's members from
 # those hints, one keeper per zone. Keepers store ciphertext only and need no
 # key-home or KMS access.

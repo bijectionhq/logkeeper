@@ -11,7 +11,7 @@ variable "name" {
 variable "cell" {
   description = <<-EOT
     The cell these keepers serve: their certificates' `urn:logkeeper:cell:<cell>`
-    and their hints under `keeper/<cell>/` in the registers bucket.
+    and their hints under `hint/<cell>/` in the registers bucket.
   EOT
   type        = string
 

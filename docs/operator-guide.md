@@ -26,7 +26,7 @@ fields the AWS module supplies.
   same value on the nodes. An empty segment can expire after
   `segment_expiry_secs`, which must be at least 60 times the quiet interval.
   A keeper at `capacity` can refuse new segments with `SegRefusal::Full`.
-- `hints` advertises the keeper's address and liveness under `keeper/<cell>/`.
+- `hints` advertises the keeper's address and liveness under `hint/<cell>/`.
   Hosted keepers publish to the registers bucket. For local development a
   loopback listener can publish to an absolute `hints.directory`.
 - `identity_reload_ms` controls how often the keeper checks the certificate,
