@@ -168,6 +168,15 @@ impl SignedWitness {
 /// refuses to sign: ten minutes.
 pub const MAX_WITNESS_STEP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+/// `WITNESS_REUSE` (SCALE-v1 S3): how long `Clock::bounded_time` may reuse a
+/// witnessed interval, widened, before it asks the keepers again: one second.
+pub const WITNESS_REUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The drift bound of a node's local monotonic clock against keepers' wall
+/// time while it reuses a witnessed interval (S3), in parts per million:
+/// each end of the interval widens by `ceil(elapsed × ppm / 10^6)`.
+pub const WITNESS_DRIFT_PPM: u64 = 1_000;
+
 /// What `Clock::witness` returns: keeper-witnessed time (`lo = min`,
 /// `hi = max` over the [`Witnessed::inliers`]) and every signed answer
 /// behind it.

@@ -37,10 +37,22 @@ SCALE-v1 bounds both, and removes the one cell-wide listing in key handling.
 - A witness asks `W = QUORUM + 1` zones, one keeper per zone (two if the zone's first answer fails), picked from the
   node's buckets by rendezvous on `(node, nonce)`. Success rule unchanged: verified answers from `QUORUM` distinct
   zones, inliers by the median rule.
-- Reuse: a `Witnessed{lo, hi}` obtained at local monotonic `t0` is valid at `t` as `{lo + (t − t0), hi + (t − t0) +
-  drift(t − t0)}` while `t − t0 ≤ WITNESS_REUSE` (default 1 s) and the widened bound stays under `MAX_WITNESS_STEP`;
-  after that the node asks again. Writers use the TimeWitness on their append acks and only call `witness` when idle.
-- Cost per witness: at most `2 × (QUORUM + 1)` requests; rate per node bounded by `1 / WITNESS_REUSE`.
+- Reuse is opt-in per call, never the default. `Clock::witness(scope, nonce)` is always a fresh round (bounded as
+  above): its answers are signed over the caller's nonce, which is how a caller proves freshness, and a reused
+  interval cannot carry a new caller's nonce. The separate, additive `Clock::bounded_time(scope) -> Witnessed`
+  carries no caller nonce and may reuse: a `Witnessed{lo, hi}` obtained at local monotonic `t0` (by a witness
+  round, or from a writer's append acks) is valid at `t` as `{lo + (t − t0) − drift(t − t0), hi + (t − t0) +
+  drift(t − t0)}`, widening both ends (the lower bound down and the upper bound up, never a bare shift: erasure
+  deadlines read the lower bound, deadline-margin incidents the upper), while `t − t0 ≤ WITNESS_REUSE` (default
+  1 s, `LogConfig::witness_reuse`) and neither the move of `hi` nor the widened width exceeds `MAX_WITNESS_STEP`;
+  after that it asks again. `drift(e) = ceil(e × WITNESS_DRIFT_PPM / 10^6)` (1,000 ppm); `t0` is the round's end
+  and `hi` is first raised by the round's duration. Its `answers` are the anchoring round's (none from acks), so
+  it is not `check`-able against a caller's nonce. Writers' append acks (their median inliers, at least `QUORUM`)
+  seed it, so a writing node needs no witness round; an idle node calls `witness` at most once per
+  `WITNESS_REUSE` through `bounded_time`. With `QUORUM + 1` samples the median-inlier filter still applies; fewer
+  than `QUORUM` distinct inlier zones is `Unreachable` (unwitnessed), never a trust in fewer samples.
+- Cost per witness: at most `2 × (QUORUM + 1)` requests; rate per node through `bounded_time` bounded by
+  `1 / WITNESS_REUSE`.
 
 ## S4. Per-database key paths
 
@@ -69,7 +81,7 @@ SCALE-v1 bounds both, and removes the one cell-wide listing in key handling.
 | fence / repair | 3 members | constant |
 | read / feed page | members of the segments read, head GET | that db's size |
 | checkpoint | local + head | constant |
-| witness | ≤ 2 × (QUORUM + 1), ≤ 1 per WITNESS_REUSE | constant |
+| witness | ≤ 2 × (QUORUM + 1); `bounded_time` ≤ 1 round per WITNESS_REUSE | constant |
 | placement (choose) | 2 × zones scored | constant |
 | hint refresh (per node) | ≤ (NODE_BUCKETS + 2) × zones GETs | constant |
 | drop / orphan GC | that db's K_S prefix + 3 members per segment | that db's size |
@@ -90,6 +102,8 @@ per-operation count is equal (or within the stated bound) across sizes.
 - `KeeperHint` gains `load`, `capacity` (serde default 0 / 1); the hint path changes. RTDB's hint configuration
   (`HintDiscovery`, keeper advertisement) follows the new layout; `HINT_BUCKETS` is a cell constant.
 - `LogConfig` gains `node_buckets`, `witness_reuse`.
+- `Clock` gains `bounded_time(scope)` (additive, with a default: a fresh `witness` under an all-zero nonce);
+  `witness` keeps its meaning (always fresh, now `QUORUM + 1` zones).
 
 ## Proof tasks (Codex)
 

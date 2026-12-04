@@ -74,7 +74,7 @@ mod verify;
 
 pub use api::{
     Answer, Appended, BoxFuture, Feed, Fresh, MAX_WITNESS_STEP, Page, Query, SignedWitness,
-    TimeWitness, Witnessed, check_drop,
+    TimeWitness, WITNESS_DRIFT_PPM, WITNESS_REUSE, Witnessed, check_drop,
 };
 pub use basis::{
     DurablePoint, FetchedRoot, ForkBasis, LossEvidence, NoRoots, Predecessor, RootBasis, RootFetch,

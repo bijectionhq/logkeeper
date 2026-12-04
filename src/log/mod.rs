@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use logkeeper_contract::{
     CellId, D_SEG, DbRef, HeadRecord, IdentityVerifier, KeeperId, KeyDigest, Lsn,
-    MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, ReadResult, Refusal, RootFetch, SegmentId,
+    MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, WITNESS_REUSE, ReadResult, Refusal, RootFetch, SegmentId,
     SegmentKeyError, SegmentKeys, UnknownCause, WriteError,
 };
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
@@ -85,6 +85,7 @@ impl LogConfig {
             segment_lifetime: DEFAULT_SEGMENT_LIFETIME,
             max_segment_records: MAX_SEGMENT_RECORDS,
             node_buckets: NODE_BUCKETS,
+            witness_reuse: WITNESS_REUSE,
         }
     }
 
@@ -138,6 +139,20 @@ fn score(nonce: u128, part: &[u8]) -> [u8; 32] {
     hasher.update(nonce.to_be_bytes());
     hasher.update(part);
     hasher.finalize().into()
+}
+
+/// A rendezvous score: the first eight bytes of SHA-256 over the
+/// length-prefixed `parts`.
+pub(crate) fn rank_score(parts: &[&[u8]]) -> u64 {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(u32::try_from(part.len()).unwrap_or(u32::MAX).to_be_bytes());
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(head)
 }
 
 /// The first eight bytes of [`score`], for the law's `u64` rank.
@@ -258,6 +273,10 @@ struct Inner {
     /// Fetches immutable root objects by `(db, digest)` for
     /// [`Checkpoint::verify`](logkeeper_contract::Checkpoint::verify); fixed at construction (`NoRoots` fails closed).
     roots: Arc<dyn RootFetch>,
+    /// The latest witnessed interval and the local instant it holds at,
+    /// from a witness round or a writer's append acks: what
+    /// [`Log::bounded_time`] reuses (S3).
+    time: Mutex<Option<(tokio::time::Instant, logkeeper_contract::Witnessed)>>,
 }
 
 impl Drop for Inner {
@@ -363,6 +382,7 @@ impl Log {
                 orphans: Mutex::default(),
                 verifier,
                 roots,
+                time: Mutex::default(),
             }),
         })
     }

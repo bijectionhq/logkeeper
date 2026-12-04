@@ -248,8 +248,25 @@ pub trait Maintenance: Send + Sync {
 pub trait Clock: Send + Sync {
     /// Keeper-witnessed wall time for `scope.cell`: verified answers from a
     /// quorum of distinct zones, else `Unreachable`; another cell is
-    /// `NotInScope`.
+    /// `NotInScope`. Always a fresh round: every answer is signed over the
+    /// caller's `nonce`, which is how a caller proves freshness
+    /// ([`Witnessed::check`]). Never reused.
     fn witness<'a>(&'a self, scope: &'a Scope, nonce: [u8; 32]) -> BoxFuture<'a, ReadResult<Witnessed>>;
+
+    /// Keeper-witnessed wall time for `scope.cell` with no caller nonce
+    /// (SCALE-v1 S3): an implementation may answer from a witnessed
+    /// interval it obtained (by `witness` or from append acks) at most
+    /// [`WITNESS_REUSE`](crate::WITNESS_REUSE) ago, widened at both ends by
+    /// the local time elapsed and a drift bound (`lo` down, `hi` up), never
+    /// wider than [`MAX_WITNESS_STEP`](crate::MAX_WITNESS_STEP); else it asks
+    /// the keepers again. Its `answers` are the anchoring round's (if any),
+    /// signed over that round's nonce, so the result is not
+    /// [`Witnessed::check`]-able against any nonce of the caller's: use
+    /// `witness` when freshness must be proved. The default is a fresh
+    /// `witness` under an all-zero nonce.
+    fn bounded_time<'a>(&'a self, scope: &'a Scope) -> BoxFuture<'a, ReadResult<Witnessed>> {
+        self.witness(scope, [0; 32])
+    }
 }
 
 // ---- Helpers generic over a log ---------------------------------------------

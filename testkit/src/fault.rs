@@ -309,6 +309,16 @@ impl<L: Clock> Clock for FaultLog<L> {
             self.inner.witness(scope, nonce).await
         })
     }
+
+    fn bounded_time<'a>(&'a self, scope: &'a Scope) -> BoxFuture<'a, ReadResult<Witnessed>> {
+        let fault = self.faults.take_refusal(LogCall::Witness);
+        Box::pin(async move {
+            if let Some(refusal) = fault {
+                return Err(refusal);
+            }
+            self.inner.bounded_time(scope).await
+        })
+    }
 }
 
 /// A writer of a [`FaultLog`]: the inner writer, failing `Append`,

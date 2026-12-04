@@ -25,14 +25,13 @@ use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{Member, NodeId};
 use logkeeper_law as law;
 use parking_lot::Mutex;
-use sha2::{Digest, Sha256};
 
 use logkeeper_proto::{
     BucketMembers, HINT_BUCKETS, KeeperHint, MEMBERS_OBJECT, hint_bucket_prefix, hint_key_in,
     hint_members_key, hint_members_key_of, hint_prefix,
 };
 
-use crate::log::{Candidate, KeeperSet};
+use crate::log::{Candidate, KeeperSet, rank_score};
 use crate::register::RegisterError;
 
 pub type Objects = Vec<(String, Vec<u8>)>;
@@ -182,20 +181,6 @@ impl HintStore for MemoryHints {
             Ok(())
         })
     }
-}
-
-/// A rendezvous score: the first eight bytes of SHA-256 over the
-/// length-prefixed `parts`.
-pub(crate) fn rank_score(parts: &[&[u8]]) -> u64 {
-    let mut hasher = Sha256::new();
-    for part in parts {
-        hasher.update(u32::try_from(part.len()).unwrap_or(u32::MAX).to_be_bytes());
-        hasher.update(part);
-    }
-    let digest = hasher.finalize();
-    let mut head = [0u8; 8];
-    head.copy_from_slice(&digest[..8]);
-    u64::from_be_bytes(head)
 }
 
 /// The first `take` of `node`'s buckets in `zone`, by rendezvous rank of

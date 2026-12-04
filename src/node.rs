@@ -183,6 +183,10 @@ pub struct NodeConfig {
     /// `hints.buckets`.
     #[serde(default)]
     pub hint_buckets: Option<u32>,
+    /// How long `Log::bounded_time` reuses a witnessed interval, in ms
+    /// (default `WITNESS_REUSE` = 1000; 0: never, SCALE-v1 S3).
+    #[serde(default)]
+    pub witness_reuse_ms: Option<u64>,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
     pub ca: PathBuf,
@@ -219,6 +223,9 @@ impl NodeConfig {
         }
         if let Some(buckets) = self.node_buckets {
             config.node_buckets = buckets;
+        }
+        if let Some(ms) = self.witness_reuse_ms {
+            config.witness_reuse = Duration::from_millis(ms);
         }
         config.validate().map_err(invalid)?;
         Ok(config)

@@ -202,3 +202,44 @@ mutation-controls: listed-orphan-ignores-version: file law/src/segment.rs, find 
   diagnostic; listed-orphan-ignores-floor: replace `(!has_floor || floor <= expected)` with `true` in the same body,
   expect the same diagnostic. Lean control: drop the `e < h` premise of `dropListed`, expect
   `ks_installed_kept_until_drop` to fail.
+
+## SCALE-S3-witness-reuse A reused witness widens both ends, monotonically, never past MAX_WITNESS_STEP
+status: todo
+files: law/src/scale.rs; verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/SCALE-v1.md S3
+obligation: (Needs SCALE-S1-rendezvous-best's module wiring.) Verify, as shipped, under `requires drift_ppm <=
+  1_000_000`: `fn witness_drift(elapsed_us: u64, drift_ppm: u64) -> u64` equals `drift_bound(elapsed_us,
+  drift_ppm) = ceil(elapsed × ppm / 10^6)` and is at most `elapsed_us`, with no overflow (u128); and `fn
+  witness_reuse(lo: i64, hi: i64, elapsed_us: u64, reuse_us: u64, drift_ppm: u64, max_step_us: u64) ->
+  Option<WitnessWindow>` meets its `ensures` (written in the source): `Some(w)` iff `lo <= hi`, `elapsed <= reuse`,
+  `elapsed + d <= max_step`, `(hi − lo) + 2d <= max_step` and `hi + elapsed + d <= i64::MAX`, and then `w.lo = lo +
+  elapsed − d`, `w.hi = hi + elapsed + d`, `lo <= w.lo <= w.hi`, `w.hi − hi <= max_step`, `w.hi − w.lo <=
+  max_step`. Then prove the laws `witness_reuse_monotone`: for `e1 <= e2` both `Some`, `w1.lo <= w2.lo`, `w1.hi
+  <= w2.hi` and `w1.hi − w1.lo <= w2.hi − w2.lo` (the widened bound only grows); and `witness_reuse_bounded`: every
+  `Some` window is at most `max_step` wide and its `hi` moved at most `max_step`. Caller: `Log::bounded_time`
+  (src/log/clock.rs) passes `WITNESS_DRIFT_PPM = 1_000`.
+maps-to: logkeeper_law::{witness_drift, witness_reuse}; caller `Log::bounded_time`, `Log::reused_time`
+  (src/log/clock.rs)
+mutation-controls: reuse-shift-not-widen: file law/src/scale.rs, find `let new_lo = lo as i128 + elapsed -
+  drift;` replace `let new_lo = lo as i128 + elapsed;`, expect `{file: law/src/scale.rs, function: witness_reuse,
+  category: postcondition not satisfied}`; reuse-past-window: find `if lo > hi || elapsed_us > reuse_us {` replace
+  `if lo > hi {`, expect the same diagnostic; drift-rounds-down: find `+ 999_999) / 1_000_000) as u64` replace `)
+  / 1_000_000) as u64`, expect `{file: law/src/scale.rs, function: witness_drift, category: postcondition not
+  satisfied}`.
+
+## SCALE-S3-witness-sampling Sampling QUORUM + 1 zones keeps the witness success rule and the median-inlier bound
+status: todo
+files: law/src/acceptance.rs (`witness_median`, `witness_inliers`); law/src/scale.rs (`rendezvous_best`);
+  src/log/clock.rs (`witness_picks`, `Log::witness`); docs/endgame/SCALE-v1.md S3
+obligation: State over a model of `witness_picks` and `Log::witness`: the picked zones are `min(QUORUM + 1,
+  zones)` distinct zones of the node's keeper set, each asked at most twice (so at most `2 × (QUORUM + 1)`
+  requests), every answer counted is from a distinct keeper of a distinct picked zone; and the success rule is
+  unchanged: `Ok` iff the `witness_inliers` of the counted answers span at least `QUORUM` distinct zones, with
+  `lo`/`hi` the min/max of the inliers. Prove that the existing `witness_inliers` postcondition (kept iff at most
+  `max_step` above the lower median; the least time always kept) holds for any answer multiset of size `<= QUORUM
+  + 1`, hence a single answer stuck more than `max_step` ahead among `QUORUM + 1 = 3` is dropped, and with fewer
+  than `QUORUM` inlier zones the result is `Unreachable`. Mapping only for the async caller; the law part is
+  Verus over `witness_inliers` with `times@.len() <= 3`.
+maps-to: logkeeper_law::{witness_inliers, rendezvous_best}; `Log::witness` (src/log/clock.rs)
+mutation-controls: inliers-trust-one: file src/log/clock.rs (mapping check, not Verus): find `if
+  Witnessed::zones(&Witnessed::inliers(&answers)) >= QUORUM {` replace `>= QUORUM` with `>= 1`; the test
+  `a_witness_refuses_when_no_quorum_survives_the_drop` (tests/log/witness.rs) must fail.

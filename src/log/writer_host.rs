@@ -52,6 +52,8 @@ impl Log {
             }
             .into());
         }
+        // When the batch leaves: its acks' keeper times were read after it.
+        let sent_at = Instant::now();
         let (last, batch_chain, receivers) = {
             let mut state = writer.state.lock();
             if roll_due(
@@ -176,6 +178,8 @@ impl Log {
             writer.mark(Refusal::Expired);
         }
         if acks.len() >= QUORUM {
+            // S3: the acks' keeper time is the node's reusable time too.
+            self.note_acks(&acks, sent_at);
             let witnessed = TimeWitness::of(acks);
             {
                 let mut state = writer.state.lock();
