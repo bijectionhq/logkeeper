@@ -1,5 +1,5 @@
-//! Process-wide counters a host registers in its own metrics registry. The crate exports nothing itself; each event
-//! is also logged through `tracing`.
+//! Process-wide counters a host registers in its own metrics registry, re-exported at the crate root. The crate
+//! exports nothing itself; each event is also logged through `tracing`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -17,13 +17,12 @@ use ring::rand::{SecureRandom, SystemRandom};
 use crate::{
     Error, Key32, Leaf, LineageId, LineageSecrets, PageKey, Result,
     ggm::{Cover, Node, OBJECT_BITS, PAGE_BITS, Subtree},
+    home::RETRIES,
 };
 
 /// The keyring format this build writes and the highest it reads.
 pub const KEYRING_FORMAT: u32 = 3;
 
-/// How many times a keyring write re-reads and retries before refusing [`Error::Busy`].
-pub(crate) const RETRIES: u32 = 8;
 
 /// What replaces `leaf`'s page for the databases in `scope`: entry `page` of the patch object `patch`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

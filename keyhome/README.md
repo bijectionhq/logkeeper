@@ -30,8 +30,9 @@ trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves:
   unwraps under the primary, falling back to the replica (same blob and
   encryption context) on availability errors only — never on access, key-state,
   or integrity refusals.
-- `keyhome::metrics::secondary_repair_stuck()` exposes the process-wide counter
-  `keyhome_secondary_repair_stuck_total` for Prometheus export.
+- `keyhome::secondary_repair_stuck()` exposes the process-wide counter
+  `keyhome_secondary_repair_stuck_total` (`keyhome::SECONDARY_REPAIR_STUCK_TOTAL`)
+  for Prometheus export.
 
 ## Features
 

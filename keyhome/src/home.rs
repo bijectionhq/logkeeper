@@ -19,6 +19,11 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::{Error, KeyBucket, Precondition, Result, Tag, Versioning};
 
+/// How many times a key-home write re-reads and retries before refusing [`Error::Busy`]: a keyring write
+/// (`Keyrings`), and a secondary copy's repair here. It lives with the home, the lower module, so the keyring
+/// names the home and not the other way round (no module cycle, CRATE-GRAPH R8b).
+pub(crate) const RETRIES: u32 = 8;
+
 const MAGIC: &[u8; 4] = b"RKH1";
 const TOMBSTONE: &[u8; 4] = b"RKX1";
 const HEADER: usize = MAGIC.len() + 8;
@@ -131,7 +136,7 @@ impl KeyHome {
 
     /// Brings the secondary up to `revision`, unless it already holds that revision or a later one.
     async fn follow(&self, path: &str, revision: u64, bytes: Bytes) -> Result<()> {
-        for _ in 0..crate::keyring::RETRIES {
+        for _ in 0..RETRIES {
             let (condition, corrupt) = match self.secondary.get(path).await? {
                 None => (Precondition::Absent, false),
                 Some((held, tag)) => match unwrap_envelope(&held) {
@@ -170,7 +175,7 @@ impl KeyHome {
     /// Retiring a retired object succeeds.
     pub(crate) async fn tombstone(&self, relative: &str) -> Result<()> {
         let path = self.path(relative);
-        for _ in 0..crate::keyring::RETRIES {
+        for _ in 0..RETRIES {
             let condition = match self.primary.get(&path).await? {
                 None => Precondition::Absent,
                 Some((held, tag)) => match unwrap_envelope(&held) {

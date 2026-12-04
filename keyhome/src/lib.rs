@@ -11,6 +11,11 @@
 //! - [`SegmentKeys`]: per-segment log data keys at `keys/<domain>/seg/<segment>`, wrapped under a cached pool KEK
 //!   (`keys/<domain>/kek/<pool>`).
 //! - [`FileKeyBucket`] and [`FileKms`]: a key home on the local filesystem, for standalone and development use only.
+//!   [`MemoryKeyBucket`] and [`MemoryKms`] are the in-process ones. All four are production code (RTDB's standalone
+//!   mode runs on them), not test fixtures.
+//! - [`secondary_repair_stuck`] and [`SECONDARY_REPAIR_STUCK_TOTAL`]: the process-wide counter a host registers.
+//!
+//! The modules are private; this root is the API.
 
 #[cfg(feature = "aws")]
 mod aws_kms;
@@ -24,7 +29,7 @@ mod home;
 mod key;
 mod keyring;
 mod lineage;
-pub mod metrics;
+mod metrics;
 #[cfg(feature = "object-store")]
 mod object_store_bucket;
 mod page;
@@ -41,6 +46,7 @@ pub use home::KeyHome;
 pub use key::Key32;
 pub use keyring::{KEYRING_FORMAT, Keyring, KeyringName, Keyrings, Successor};
 pub use lineage::{Kms, LineageId, LineageSecrets, MemoryKms};
+pub use metrics::{SECONDARY_REPAIR_STUCK_TOTAL, secondary_repair_stuck};
 #[cfg(feature = "object-store")]
 pub use object_store_bucket::ObjectStoreBucket;
 pub use page::{PageKey, open, seal};
