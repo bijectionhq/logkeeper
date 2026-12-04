@@ -360,6 +360,25 @@ fn w3_key_never_deleted_after_a_failed_or_ambiguous_cas(
     assert(deletable ==> !in_head_chain && orphan_base <= installed_base);
 }
 
+// ---- T: witness time -----------------------------------------------------
+
+/// T: a keeper's signed witness time never goes backwards: it is at least
+/// the last time it signed (and its clock), over any sequence of readings,
+/// and it refuses exactly when its clock is more than `max_step` past it.
+fn t_witness_time_is_monotone_and_refuses_a_jump(last: i64, now: i64, next: i64, max_step: i64) {
+    match witness_time(last, now, max_step) {
+        Ok(at) => {
+            assert(at >= last && at >= now);
+            assert(now as int <= last as int + max_step as int);
+            match witness_time(at, next, max_step) {
+                Ok(again) => assert(again >= at && again >= last),
+                Err(_) => assert(next as int > at as int + max_step as int),
+            }
+        },
+        Err(_) => assert(now as int > last as int + max_step as int),
+    }
+}
+
 // ---- Checkpoint acceptance -----------------------------------------------
 
 /// Checkpoint (`Committed`, SPEC §3.2): accepted only with a verified batch

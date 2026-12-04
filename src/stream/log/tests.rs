@@ -2593,13 +2593,29 @@ async fn a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothin
     );
 
     // `lo`/`hi` are the min/max of the keepers' own clocks.
-    world.keepers.skew(KeeperId(1), 3_600_000_000);
+    world.keepers.skew(KeeperId(1), 300_000_000);
     let skewed = log.witness(&scope, nonce).await.unwrap();
-    assert!(skewed.time.hi - skewed.time.lo >= 3_600_000_000);
+    assert!(skewed.time.hi - skewed.time.lo >= 300_000_000);
     assert_eq!(
         skewed.time.hi,
         skewed.answers.iter().map(|a| a.at_us).max().unwrap()
     );
+    let signed = |w: &logkeeper_contract::next::log::Witnessed, k: u128| {
+        w.answers.iter().find(|a| a.keeper == KeeperId(k)).map(|a| a.at_us)
+    };
+
+    // A keeper whose clock goes back signs its last time again (it cannot
+    // drag `lo` back); one whose clock jumps more than `MAX_WITNESS_STEP`
+    // ahead refuses (it cannot push `hi` out), and the rest still answer.
+    world.keepers.skew(KeeperId(1), -3_600_000_000);
+    world.keepers.skew(KeeperId(2), 3_600_000_000);
+    let bounded = log.witness(&scope, nonce).await.unwrap();
+    assert_eq!(signed(&bounded, 1), signed(&skewed, 1));
+    assert_eq!(signed(&bounded, 2), None);
+    assert_eq!(bounded.answers.len(), world.keepers.members().len() - 1);
+    assert!(bounded.time.hi < bounded.time.lo + 3_600_000_000);
+    world.keepers.skew(KeeperId(1), 0);
+    world.keepers.skew(KeeperId(2), 0);
 
     // Nothing was written anywhere.
     for member in world.keepers.members() {

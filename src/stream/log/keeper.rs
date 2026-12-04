@@ -24,14 +24,20 @@
 //!   `through`, advancing the lowest retained position `base`; `Drop` drops a
 //!   fenced segment to a tombstone (the dropper deletes `K_S` first after
 //!   verifying a covering `Checkpoint`).
-//! - **Witness**: reads no segment and writes nothing. A caller of this
-//!   keeper's own cell, naming that cell, gets the keeper's wall clock signed
+//! - **Witness**: reads no segment and writes no event. A caller of this
+//!   keeper's own cell, naming that cell, gets the keeper's time signed
 //!   over `(cell, keeper, zone, at_us, nonce)` ([`SignedWitness`],
 //!   `SignKind::Witness`); any other caller, or a keeper that knows no cell
-//!   or has no identity, refuses (`NotInScope`, `NotFound`).
+//!   or has no identity, refuses (`NotInScope`, `NotFound`). The signed time
+//!   is monotone per keeper: `max(wall clock, last signed)`
+//!   ([`rules::witness_time`]); a wall clock more than [`MAX_WITNESS_STEP`]
+//!   (plus the monotonic time since the last signature) past the last signed
+//!   time refuses (`Unavailable`). The shell persists the last signed time
+//!   ([`Segments::witness_last`]) before replying, and restores it on restart.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use logkeeper_contract::next::log::{
     BatchSeal, CellId, Digest32, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId,
@@ -214,6 +220,9 @@ pub enum SegRefusal {
     Trimmed { base: Lsn },
     Forged,
     Expired,
+    /// The keeper's clock jumped more than [`MAX_WITNESS_STEP`] past its last
+    /// signed witness time: it signs no witness.
+    Unavailable,
 }
 
 /// A durable change. The shell persists it before replying.
@@ -410,6 +419,10 @@ pub struct Segments {
     slots: HashMap<SegmentId, Slot>,
     identity: Option<Arc<dyn IdentitySigner>>,
     verifier: Option<Arc<dyn IdentityVerifier>>,
+    /// The last witness time signed, µs (persisted by the shell).
+    witness_last: Option<i64>,
+    /// The monotonic `now_ms` of the last witness signed by this incarnation.
+    witness_at_ms: Option<u64>,
 }
 
 /// Trusts no identity: a keeper without a verifier takes no signed predecessor.
@@ -480,6 +493,11 @@ pub fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn IdentityVerifi
     }
 }
 
+/// How far past its last signed witness time a keeper's wall clock may be
+/// (beyond the monotonic time elapsed since that signature) before it refuses
+/// to sign a witness (`Unavailable`): ten minutes.
+pub const MAX_WITNESS_STEP: Duration = Duration::from_secs(10 * 60);
+
 /// The default keeper expiry: six hours.
 pub const DEFAULT_EXPIRY_MS: u64 = 6 * 60 * 60 * 1000;
 
@@ -523,6 +541,8 @@ impl Segments {
             slots: HashMap::new(),
             identity: None,
             verifier: None,
+            witness_last: None,
+            witness_at_ms: None,
         }
     }
 
@@ -542,17 +562,66 @@ impl Segments {
         self
     }
 
+    /// The last witness time this keeper signed, µs: the shell persists it
+    /// before a `Witnessed` reply leaves and restores it with
+    /// [`Segments::with_witness_last`].
+    pub fn witness_last(&self) -> Option<i64> {
+        self.witness_last
+    }
+
+    /// Restores the persisted last signed witness time, so a restart never
+    /// signs an earlier one.
+    pub fn with_witness_last(mut self, last: Option<i64>) -> Self {
+        self.witness_last = last;
+        self
+    }
+
     /// `Witness`: no segment state, no event. Refuses a caller or a named
-    /// cell other than this keeper's own.
-    fn witness(&self, caller: &Caller, cell: &CellId, nonce: &[u8; 32], wall_us: i64) -> SegReply {
+    /// cell other than this keeper's own. Signs `max(wall_us, last)`
+    /// ([`rules::witness_time`]); refuses `Unavailable` if `wall_us` is more
+    /// than [`MAX_WITNESS_STEP`] plus the monotonic time since the last
+    /// signature past `last`. The first signature of an incarnation is
+    /// bounded below by `last` only (its downtime is unknown).
+    fn witness(
+        &mut self,
+        caller: &Caller,
+        cell: &CellId,
+        nonce: &[u8; 32],
+        now_ms: u64,
+        wall_us: i64,
+    ) -> SegReply {
         if caller.cell != *cell || self.cell.as_ref() != Some(cell) {
             return SegReply::Refused(SegRefusal::NotInScope);
         }
         let Some(identity) = self.identity.as_deref() else {
             return SegReply::Refused(SegRefusal::NotFound);
         };
-        match SignedWitness::sign(identity, cell, &self.zone, wall_us, nonce) {
-            Ok(signed) => SegReply::Witnessed(signed),
+        let at_us = match self.witness_last {
+            None => wall_us,
+            Some(last) => {
+                let max_step = match self.witness_at_ms {
+                    Some(at_ms) => {
+                        let elapsed_us = i64::try_from(now_ms.saturating_sub(at_ms))
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(1000);
+                        i64::try_from(MAX_WITNESS_STEP.as_micros())
+                            .unwrap_or(i64::MAX)
+                            .saturating_add(elapsed_us)
+                    }
+                    None => i64::MAX,
+                };
+                match rules::witness_time(last, wall_us, max_step) {
+                    Ok(at_us) => at_us,
+                    Err(rules::ClockJump) => return SegReply::Refused(SegRefusal::Unavailable),
+                }
+            }
+        };
+        match SignedWitness::sign(identity, cell, &self.zone, at_us, nonce) {
+            Ok(signed) => {
+                self.witness_last = Some(at_us);
+                self.witness_at_ms = Some(now_ms);
+                SegReply::Witnessed(signed)
+            }
             Err(_) => SegReply::Refused(SegRefusal::NotFound),
         }
     }
@@ -756,7 +825,7 @@ impl Segments {
     ) -> (SegReply, Vec<Event>) {
         if let SegRequest::Witness { cell, nonce } = &request {
             // Touches no segment state: not even expiry runs.
-            return (self.witness(caller, cell, nonce, wall_us), Vec::new());
+            return (self.witness(caller, cell, nonce, now_ms, wall_us), Vec::new());
         }
         let expired = self.expire(now_ms);
         let (reply, mut events) = self.decide(caller, now_ms, wall_us, request);
@@ -777,7 +846,7 @@ impl Segments {
         match request {
             SegRequest::Genesis { genesis } => return self.genesis(caller, now_ms, genesis),
             SegRequest::Witness { cell, nonce } => {
-                return (self.witness(caller, &cell, &nonce, wall_us), Vec::new());
+                return (self.witness(caller, &cell, &nonce, now_ms, wall_us), Vec::new());
             }
             _ => {}
         }
@@ -1411,5 +1480,59 @@ mod tests {
                 (SegReply::Refused(SegRefusal::NotInScope), Vec::new())
             );
         }
+    }
+
+    /// The signed witness time is monotone per keeper: a clock that goes
+    /// backwards signs the last value; one that jumps more than
+    /// `MAX_WITNESS_STEP` past it (beyond the monotonic time elapsed)
+    /// refuses `Unavailable`; the restored last value bounds a restart.
+    #[test]
+    fn witness_time_never_goes_backwards_and_refuses_a_wild_jump() {
+        let ids = Arc::new(TestIdentities::new());
+        let c1 = CellId::new("c1").unwrap();
+        let keeper = || {
+            Segments::new(KeeperId(1), "a", 1_000, 16)
+                .with_identity(Arc::new(ids.issue(KeeperId(1))))
+                .with_cell(c1.clone())
+        };
+        let step_us = i64::try_from(MAX_WITNESS_STEP.as_micros()).unwrap();
+        let ask = |k: &mut Segments, now_ms: u64, wall_us: i64| {
+            let request = SegRequest::Witness {
+                cell: c1.clone(),
+                nonce: [1; 32],
+            };
+            match k.step_witnessed(&caller(1, "control"), now_ms, wall_us, request) {
+                (SegReply::Witnessed(answer), events) => {
+                    assert!(events.is_empty());
+                    Ok(answer.at_us)
+                }
+                (SegReply::Refused(refusal), _) => Err(refusal),
+                (other, _) => panic!("unexpected {other:?}"),
+            }
+        };
+        let base = 1_800_000_000_000_000;
+        let mut k = keeper();
+        assert_eq!(ask(&mut k, 0, base), Ok(base));
+        // A clock that went backwards signs the last value.
+        assert_eq!(ask(&mut k, 1, base - 60_000_000), Ok(base));
+        assert_eq!(k.witness_last(), Some(base));
+        // Forward within the step bound signs the clock.
+        assert_eq!(ask(&mut k, 2, base + step_us), Ok(base + step_us));
+        // A jump beyond it refuses and changes nothing.
+        let wild = base + step_us + 2 * step_us;
+        assert_eq!(ask(&mut k, 3, wild), Err(SegRefusal::Unavailable));
+        assert_eq!(k.witness_last(), Some(base + step_us));
+        // Monotonic time elapsed widens the bound: an idle keeper is not stuck.
+        let idle_ms = u64::try_from(2 * step_us / 1000).unwrap();
+        assert_eq!(ask(&mut k, 3 + idle_ms, wild), Ok(wild));
+
+        // A restart restores the last signed time: a clock behind it signs it.
+        let mut restarted = keeper().with_witness_last(k.witness_last());
+        assert_eq!(ask(&mut restarted, 0, base), Ok(wild));
+        // The bound then applies from the restarted keeper's first signature.
+        assert_eq!(
+            ask(&mut restarted, 1, wild + 2 * step_us),
+            Err(SegRefusal::Unavailable)
+        );
     }
 }

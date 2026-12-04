@@ -342,7 +342,8 @@ fn refusal_error(refusal: SegRefusal) -> LogError {
         SegRefusal::NotMember
         | SegRefusal::Malformed
         | SegRefusal::Conflict { .. }
-        | SegRefusal::NotFenced => LogError::Unavailable,
+        | SegRefusal::NotFenced
+        | SegRefusal::Unavailable => LogError::Unavailable,
     }
 }
 

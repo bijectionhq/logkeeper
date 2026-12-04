@@ -100,13 +100,21 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   genesis predecessors, and `Witness` (answered before any segment lookup or
   expiry, no event; `SignedWitness` under the keeper identity, only to a
   caller of the keeper's own cell, set by `with_cell` /
-  `StoreSettings::cell`, else `NotInScope`).
+  `StoreSettings::cell`, else `NotInScope`). The signed `at_us` is monotone
+  per keeper: `max(wall, last)` through `rules::witness_time`; a wall clock
+  more than `MAX_WITNESS_STEP` (10 min) plus the monotonic time since the
+  incarnation's last signature past `last` refuses `Unavailable` (logged by
+  the store). `witness_last` / `with_witness_last` carry `last` across a
+  restart; the first signature of an incarnation is bounded below only.
 - `stream/log/rules.rs` — pure decision functions for keeper laws K1–K7, writer
-  rules, and query combination (K8 deleted).
-- `stream/log/store.rs` — durable WAL (`MAGIC = b"LKSEGW16"`, CRC-32 framed,
-  crash-safe truncation of torn tail frames).
+  rules, query combination, and the witness time (`witness_time`) (K8 deleted).
+- `stream/log/store.rs` — durable WAL (`MAGIC = b"LKSEGW17"`, CRC-32 framed,
+  crash-safe truncation of torn tail frames), and `<dir>/witness`
+  (`LKWITN01 ‖ i64 at_us ‖ crc32`, replaced atomically and synced before a
+  `Witnessed` reply leaves; damaged refuses to open).
 - `stream/log/wire.rs` — canonical `SegRequest`, `SegReply`, `Event` encoding
-  (`wire::VERSION = 0xF0`; request `11` = `Witness`, reply `0x88` = `Witnessed`).
+  (`wire::VERSION = 0xEF`; request `11` = `Witness`, reply `0x88` = `Witnessed`,
+  refusal `16` = `Unavailable`).
 - `stream/log/hints.rs` — `KeeperHint` (`v5`), `Advertiser`, `S3Hints`,
   `keeper_set`.
 - `stream/log/node.rs` — `NodeConfig`, `KeyHomeConfig` (`keys/<domain>/seg/`),
@@ -173,6 +181,7 @@ the field is kept, since plaintext records share the type):
 | --- | --- | --- |
 | `SegmentGenesis.format` | `LOG_FORMAT = 14` | 13 (masking bit outside the sealed bytes) |
 | Payload AAD tag | `"logkeeper/payload/v2\0"` | `v1` (`nonce ‖ ct ‖ tag`) |
-| Segment wire / WAL event version | `wire::VERSION = 0xF0` (exact match; adds `Witness`) | `0xF1` (no `Witness`); `0xFF` (masking u8 before each record); `0xF2..=0xFE` earlier |
-| Keeper WAL magic | `LKSEGW16` | `LKSEGW15` and older |
+| Segment wire / WAL event version | `wire::VERSION = 0xEF` (exact match; adds the `Unavailable` refusal) | `0xF0` (no `Unavailable`); `0xF1` (no `Witness`); `0xFF` (masking u8 before each record); `0xF2..=0xFE` earlier |
+| Keeper WAL magic | `LKSEGW17` | `LKSEGW16` and older |
+| Keeper witness file | `LKWITN01` (new) | none |
 | `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `v12` (masking u8 apart from the record) |

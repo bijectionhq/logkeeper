@@ -22,6 +22,7 @@
 //! | Q query | [`summary_of`], [`summary_join`], [`answer`] |
 //! | W writer | [`installs`], [`writer_may_append`], [`break_on`], [`needs_reseal`] |
 //! | W3 `K_S` at genesis | [`genesis_step`], [`after_cas`], [`orphan_deletable`] |
+//! | T witness time | [`witness_time`] |
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -609,6 +610,35 @@ pub fn orphan_deletable(in_head_chain: bool, orphan_base: u64, installed_base: u
     !in_head_chain && orphan_base <= installed_base
 }
 
+// ---- T: witness time ----------------------------------------------------
+
+/// T: a keeper's clock moved further past its last signed witness time
+/// than the step bound allows; it signs nothing.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub struct ClockJump;
+
+/// T: the time a keeper signs in a witness, given the last time it signed
+/// (`last`), its wall clock (`now`) and how far past `last` it may sign
+/// (`max_step`). It signs `max(now, last)`, so its signed time never goes
+/// backwards, and refuses iff `now > last + max_step`.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    match out {
+        Ok(at) => at >= last && at >= now && (at == last || at == now)
+            && now as int <= last as int + max_step as int,
+        Err(_) => now as int > last as int + max_step as int,
+    }
+))]
+pub fn witness_time(last: i64, now: i64, max_step: i64) -> Result<i64, ClockJump> {
+    if now as i128 > last as i128 + max_step as i128 {
+        Err(ClockJump)
+    } else if now < last {
+        Ok(last)
+    } else {
+        Ok(now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,6 +826,27 @@ mod tests {
             assert!(after == seen || after == offered);
             seen = after;
         }
+    }
+
+    #[test]
+    fn t_witness_time_is_monotone_and_bounded() {
+        let mut g = Gen::new(11);
+        let mut last = 0i64;
+        for _ in 0..10_000 {
+            let now = last + (g.below(2_000) as i64) - 1_000;
+            let step = g.below(600) as i64;
+            match witness_time(last, now, step) {
+                Ok(at) => {
+                    assert!(at >= last && at >= now && now <= last + step);
+                    last = at;
+                }
+                Err(ClockJump) => assert!(now > last + step),
+            }
+        }
+        assert_eq!(witness_time(10, 5, 0), Ok(10));
+        assert_eq!(witness_time(10, 11, 0), Err(ClockJump));
+        assert_eq!(witness_time(i64::MAX, i64::MIN, i64::MAX), Ok(i64::MAX));
+        assert_eq!(witness_time(i64::MIN, i64::MAX, 0), Err(ClockJump));
     }
 
     /// Q against the SPEC table, over every quorum of two or three.

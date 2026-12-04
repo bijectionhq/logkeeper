@@ -182,14 +182,19 @@ impl MemoryKeepers {
         self.0.faults.lock().down.insert(keeper);
     }
 
-    /// Restarts a stopped keeper from its persisted events: volatile state
-    /// (commit indexes, silence) starts afresh.
+    /// Restarts a stopped keeper from its persisted events and last signed
+    /// witness time: volatile state (commit indexes, silence) starts afresh.
     pub fn restart(&self, keeper: KeeperId) {
         self.0.faults.lock().down.remove(&keeper);
         let now = self.now_ms();
         if let Some(cell) = self.0.keepers.get(&keeper) {
             let mut k = cell.lock();
-            let mut segments = self.0.segments(keeper).expect("checked by with_expiry");
+            // The last signed witness time is persisted (the store's `witness` file).
+            let mut segments = self
+                .0
+                .segments(keeper)
+                .expect("checked by with_expiry")
+                .with_witness_last(k.segments.witness_last());
             for event in k.wal.clone() {
                 segments.replay(event, now);
             }

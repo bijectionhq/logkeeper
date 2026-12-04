@@ -20,8 +20,9 @@ pub const MAX_RECORDS: u32 = 65_536;
 /// to IDEAL §0 (`0xFF`); the byte now counts down. `0xF1` carried a record as
 /// its sealed bytes alone (`masking u8 ‖ nonce ‖ ct ‖ tag`, the masking bit
 /// derived from the leading byte, not encoded apart); `0xF0` adds the
-/// segment-free `Witness` request and its `Witnessed` reply.
-pub const VERSION: u8 = 0xF0;
+/// segment-free `Witness` request and its `Witnessed` reply; `0xEF` adds the
+/// `Unavailable` refusal (a keeper clock that jumped past its last witness).
+pub const VERSION: u8 = 0xEF;
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
@@ -373,6 +374,7 @@ fn encode_refusal(out: &mut Out, refusal: SegRefusal) {
         }
         SegRefusal::Forged => out.u8(14),
         SegRefusal::Expired => out.u8(15),
+        SegRefusal::Unavailable => out.u8(16),
     }
 }
 
@@ -399,6 +401,7 @@ fn decode_refusal(input: &mut In<'_>) -> Option<SegRefusal> {
         },
         14 => SegRefusal::Forged,
         15 => SegRefusal::Expired,
+        16 => SegRefusal::Unavailable,
         _ => return None,
     })
 }
@@ -716,6 +719,7 @@ mod tests {
             SegReply::Refused(SegRefusal::Trimmed { base: Lsn(2) }),
             SegReply::Refused(SegRefusal::Forged),
             SegReply::Refused(SegRefusal::Expired),
+            SegReply::Refused(SegRefusal::Unavailable),
         ];
         for rep in replies {
             let bytes = encode_reply(&rep);
@@ -768,7 +772,7 @@ mod tests {
         let bytes = encode_reply(&reply);
         assert_eq!(decode_reply(&bytes), Some(reply));
         let mut old = bytes.clone();
-        old[0] = 0xF1;
+        old[0] = 0xF0;
         assert_eq!(decode_reply(&old), None);
     }
 }

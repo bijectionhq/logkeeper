@@ -23,7 +23,7 @@ code in phase 2; they remain in the git history.
 | Area | Status | Production code |
 | --- | --- | --- |
 | [`stream_frame`](verus/stream_frame/README.md) | Shipped-verified | `src/stream/kwire/layout.rs`: frame fields, length and checksum |
-| [`log_rules`](verus/log_rules/README.md) | Shipped-verified (79 functions, 44 controls) | `src/stream/log/rules.rs` (the keeper step's and writer's rules, the trim gate, the `K_S` genesis ordering) and `contract/src/rules.rs` (checkpoint, fence certificate, drop, roll, masking binding) |
+| [`log_rules`](verus/log_rules/README.md) | Shipped-verified (82 functions, 46 controls) | `src/stream/log/rules.rs` (the keeper step's and writer's rules, the trim gate, the `K_S` genesis ordering, the witness time) and `contract/src/rules.rs` (checkpoint, fence certificate, drop, roll, masking binding) |
 
 ## IDEAL §0 segment keeper, writer and contract laws (`log_rules`)
 
@@ -39,10 +39,10 @@ genuine and forged repairs, trims, beacons, drops and expiry), checking K2 to K7
 step and replay at the end.
 
 **Run (2026-12-04).** Verus `0.2026.11.22.1ce6a59`, Z3 `4.16.0`, Rust `1.100.0`:
-`python3 verification/verus/run.py log_rules` verifies 79 functions with 0 errors (Verus's count; the
-35 shipped rule functions, 24 in `src/stream/log/rules.rs` and 11 in `contract/src/rules.rs`,
-and the 27 law and spec declarations are among them), and each of the 44 controls produces
-exactly its declared failure in the mutated function with 78 functions verified: a
+`python3 verification/verus/run.py log_rules` verifies 82 functions with 0 errors (Verus's count; the
+36 shipped rule functions, 25 in `src/stream/log/rules.rs` and 11 in `contract/src/rules.rs`,
+and the 28 law and spec declarations are among them), and each of the 46 controls produces
+exactly its declared failure in the mutated function with 81 functions verified: a
 postcondition, or, for the looping `fence_end` and `digest_eq`, the loop invariant or
 assertion that carries it. `stream_frame` verifies 5 functions and both of its controls. No function under proof
 uses `assume`, `admit` or `external_body`.
@@ -58,6 +58,7 @@ uses `assume`, `admit` or `external_body`.
 | K5 | Repair is accepted only as a chain-consistent continuation covered by a valid writer seal, never diverging from the keeper's prefix | `seal_covers`, `repair_keeps` | **Shipped-verified** (Verus) | `repair-unfenced`, `cover-without-a-seal` | `rules::tests::k5_*`, `keeper::tests::repair_*`, `law_tests` |
 | K6 | Trim is gated on a covering checkpoint of the segment's database that verified (`Log::trim`, through `trim_through`), and the keeper reclaims only positions ≤ its `through` and ≤ `accepted`: the retained base becomes `min(through, accepted) + 1` and never decreases; expiry applies only to an empty, never-appended segment; tombstones are permanent | `trim_through`, `trim_base`, `expires`; `Checkpoint::verify` itself (crypto, root fetch) and tombstones Rust only | **Shipped-verified** (Verus) (gate, trim rule, expiry), Tested (tombstones) | `trim-ungated`, `trim-past-coverage`, `trim-gate-passes-max`, `trim-past-through`, `trim-saturates-at-max`, `expire-a-written-segment` | `rules::tests::k6_*`, `keeper::tests::expiry_*`, `keeper::tests::a_dropped_segment_leaves_a_tombstone`, `law_tests` |
 | K7 | Within a keeper incarnation, `commit_seen` never decreases (a drop keeps it); after a restart it restarts at ≥ the max commit over replayed seals. Beacon commits are not persisted | `commit_after` | **Shipped-verified** (Verus) (step rule), Tested (restart, drop) | `commit-regresses` | `rules::tests::k7_*`, `law_tests`, `tests::a_keeper_restart_lowers_beacon_commit_and_readers_wait` |
+| T | A keeper's signed witness time never goes backwards: it signs `max(now, last)` with `last` kept in memory and persisted (`<dir>/witness`, synced before the reply), and refuses `Unavailable` iff `now > last + max_step`, `max_step` being `MAX_WITNESS_STEP` (10 min) plus the monotonic time since the incarnation's last signature (unbounded for its first) | `witness_time`; the persistence and the step bound's inputs Rust only | **Shipped-verified** (Verus) (rule), Tested (persistence, restart) | `witness-signs-backwards`, `witness-signs-a-jump` | `rules::tests::t_witness_time_is_monotone_and_bounded`, `keeper::tests::witness_time_never_goes_backwards_and_refuses_a_wild_jump`, `store::tests::the_last_witness_time_survives_a_restart`, `tests::a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothing` |
 | Q | The query combination is a pure function of the quorum (SPEC §5): `fenced` = any; `target` = max `accepted`; `commit` = max(min `accepted`, max `commit_seen`), capped at `target`; `last_masking` = max, capped at `target` | `summary_of`, `summary_join`, `answer` (used by `combine`) | **Shipped-verified** (Verus) (quorums of two and three) | `query-fenced-needs-all`, `query-commit-uncapped` | `rules::tests::q_combination_is_the_spec_table` |
 | W1 | The writer appends nothing before it observed its own head CAS succeed, nor once broken or degraded | `installs`, `writer_may_append` | **Shipped-verified** (Verus) | `install-before-cas`, `append-while-broken` | `rules::tests::w_*`, `tests::no_append_before_the_writers_own_cas` |
 | W3 | `K_S` genesis ordering (50cf34e1): a segment reaches the head CAS only from a `Ready` genesis, which needs `K_S` created; after a lost or ambiguous CAS its `K_S` is recorded as an orphan, never deleted, and an ambiguous CAS does not fence; orphaned keys are deleted only after a won CAS, never one in the installed segment's head chain or above its base | `genesis_step`, `after_cas`, `orphan_deletable` | **Shipped-verified** (Verus) | `genesis-ready-without-key`, `ambiguous-cas-deletes-orphans`, `lost-cas-forgets-the-key`, `ambiguous-cas-fences`, `orphan-in-head-chain-deleted` | `rules::tests::w3_*`, the `ambiguous_or_failed_cas` tests |

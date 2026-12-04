@@ -4,9 +4,14 @@
 //! leaves. On open the file is replayed; a torn last frame (a crash mid-write)
 //! is truncated, any other damage refuses to open.
 //!
-//! File: the magic [`MAGIC`] (`LKSEGW16`), then frames
+//! File: the magic [`MAGIC`] (`LKSEGW17`), then frames
 //! `u32 length ‖ u32 crc32(body) ‖ body`, body = `wire::encode_event`. A file
-//! with any older magic (`LKSEGW15` or earlier) refuses to open (hard cutover).
+//! with any older magic (`LKSEGW16` or earlier) refuses to open (hard cutover).
+//!
+//! Beside it, `<dir>/witness` holds the last witness time the keeper signed
+//! ([`WITNESS_MAGIC`] `‖ i64 at_us ‖ u32 crc32(at_us)`, big-endian), replaced
+//! atomically and synced before a `Witnessed` reply leaves, so a restart
+//! never signs an earlier time. A damaged file refuses to open.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -18,7 +23,7 @@ use logkeeper_contract::next::log::{CellId, KeeperId};
 use parking_lot::Mutex;
 
 use super::identity::{IdentitySigner, IdentityVerifier};
-use super::keeper::{Caller, SegReply, SegRequest, Segments};
+use super::keeper::{Caller, SegRefusal, SegReply, SegRequest, Segments};
 use super::wire;
 use crate::stream::durability;
 
@@ -26,9 +31,12 @@ use crate::stream::durability;
 const MAX_FRAME: u32 = 256 << 20;
 
 /// The segment WAL format magic, bumped with every `wire::VERSION` (its
-/// events start with that byte; `LKSEGW16` goes with `0xF0`). Older magics
+/// events start with that byte; `LKSEGW17` goes with `0xEF`). Older magics
 /// are refused.
-pub const MAGIC: &[u8; 8] = b"LKSEGW16";
+pub const MAGIC: &[u8; 8] = b"LKSEGW17";
+
+/// The magic of the keeper's last-signed-witness-time file.
+pub const WITNESS_MAGIC: &[u8; 8] = b"LKWITN01";
 
 /// A wall clock in µs since the Unix epoch.
 pub type WallClock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -86,8 +94,47 @@ struct State {
     file: File,
 }
 
+/// Reads `<dir>/witness`: none if absent, an error if damaged.
+fn read_witness(dir: &Path) -> io::Result<Option<i64>> {
+    let bytes = match std::fs::read(dir.join("witness")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if bytes.len() != 20 || &bytes[..8] != WITNESS_MAGIC {
+        return Err(corrupt_witness());
+    }
+    let at = &bytes[8..16];
+    let crc = u32::from_be_bytes(bytes[16..].try_into().expect("4 bytes"));
+    if crc32fast::hash(at) != crc {
+        return Err(corrupt_witness());
+    }
+    Ok(Some(i64::from_be_bytes(at.try_into().expect("8 bytes"))))
+}
+
+/// Replaces `<dir>/witness` atomically with `at_us`, synced.
+fn write_witness(dir: &Path, at_us: i64) -> io::Result<()> {
+    let at = at_us.to_be_bytes();
+    let mut bytes = Vec::with_capacity(20);
+    bytes.extend_from_slice(WITNESS_MAGIC);
+    bytes.extend_from_slice(&at);
+    bytes.extend_from_slice(&crc32fast::hash(&at).to_be_bytes());
+    let tmp = dir.join("witness.tmp");
+    let mut file = File::create(&tmp)?;
+    file.write_all(&bytes)?;
+    durability::sync_file(&file)?;
+    drop(file);
+    std::fs::rename(&tmp, dir.join("witness"))?;
+    durability::sync_directory(dir)
+}
+
+fn corrupt_witness() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "corrupt keeper witness file")
+}
+
 /// One keeper's segments, durable in `<dir>/segments.wal`.
 pub struct SegmentStore {
+    dir: std::path::PathBuf,
     state: Mutex<State>,
     started_at: Instant,
     clock: WallClock,
@@ -132,6 +179,7 @@ impl SegmentStore {
         if let Some(cell) = &settings.cell {
             segments = segments.with_cell(cell.clone());
         }
+        segments = segments.with_witness_last(read_witness(dir)?);
         if bytes.is_empty() {
             file.write_all(MAGIC)?;
             durability::sync_file(&file)?;
@@ -172,21 +220,36 @@ impl SegmentStore {
         }
         file.seek(SeekFrom::End(0))?;
         Ok(Self {
+            dir: dir.to_path_buf(),
             state: Mutex::new(State { segments, file }),
             started_at: Instant::now(),
             clock,
         })
     }
 
-    /// Decides one request, persists its events to `segments.wal` and fsyncs,
-    /// then returns the reply.
+    /// Decides one request, persists its events to `segments.wal` and fsyncs
+    /// (and, for a `Witnessed` reply, the signed time to `witness`), then
+    /// returns the reply.
     pub fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
         let now_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let wall = (self.clock)();
         let mut state = self.state.lock();
+        let witness_before = state.segments.witness_last();
         let (reply, events) = state
             .segments
             .step_witnessed(caller, now_ms, wall, request);
+        match &reply {
+            SegReply::Witnessed(signed) if state.segments.witness_last() != witness_before => {
+                write_witness(&self.dir, signed.at_us)?;
+            }
+            SegReply::Refused(SegRefusal::Unavailable) => eprintln!(
+                "logkeeper keeper: refusing to sign a witness: wall clock {wall} µs jumped more \
+                 than {:?} past the last signed time {:?} µs",
+                super::keeper::MAX_WITNESS_STEP,
+                witness_before,
+            ),
+            _ => {}
+        }
         if !events.is_empty() {
             let mut out = Vec::new();
             for event in events {
@@ -298,9 +361,67 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].1.bytes.as_ref(), b"\0ciphertext");
 
-        // Old LKSEGW14 magic is refused (hard cutover).
+        // Old LKSEGW16 magic is refused (hard cutover).
         let old_dir = tempfile::tempdir().unwrap();
-        std::fs::write(old_dir.path().join("segments.wal"), b"LKSEGW14").unwrap();
+        std::fs::write(old_dir.path().join("segments.wal"), b"LKSEGW16").unwrap();
         assert!(SegmentStore::open(old_dir.path(), settings).is_err());
+    }
+
+    /// The last signed witness time survives a restart: a keeper whose clock
+    /// is now behind it signs that time again, never an earlier one; a
+    /// damaged witness file refuses to open.
+    #[test]
+    fn the_last_witness_time_survives_a_restart() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ids = Arc::new(logkeeper_contract::next::log::identity::TestIdentities::new());
+        let cell = CellId::new("c1").unwrap();
+        let mut settings = StoreSettings::new(KeeperId(1), "a", 1_000);
+        settings.identity = Some(Arc::new(ids.issue(KeeperId(1))));
+        settings.cell = Some(cell.clone());
+        let wall = Arc::new(AtomicI64::new(1_800_000_000_000_000));
+        let clock: WallClock = {
+            let wall = Arc::clone(&wall);
+            Arc::new(move || wall.load(Ordering::SeqCst))
+        };
+        let caller = Caller {
+            key: [1; 32],
+            cell: cell.clone(),
+            pool: PoolId::new("control").unwrap(),
+        };
+        let witness = |store: &SegmentStore| {
+            let request = SegRequest::Witness {
+                cell: cell.clone(),
+                nonce: [3; 32],
+            };
+            match store.step(&caller, request).unwrap() {
+                SegReply::Witnessed(answer) => answer.at_us,
+                other => panic!("expected a witness, got {other:?}"),
+            }
+        };
+
+        let store = SegmentStore::open_with_clock(dir.path(), settings.clone(), Arc::clone(&clock))
+            .unwrap();
+        let signed = witness(&store);
+        assert_eq!(signed, 1_800_000_000_000_000);
+        drop(store);
+
+        // The clock went back an hour across the restart.
+        wall.store(signed - 3_600_000_000, Ordering::SeqCst);
+        let store = SegmentStore::open_with_clock(dir.path(), settings.clone(), Arc::clone(&clock))
+            .unwrap();
+        assert_eq!(witness(&store), signed);
+        // Nothing went to the segment WAL.
+        drop(store);
+        assert_eq!(
+            std::fs::read(dir.path().join("segments.wal")).unwrap(),
+            MAGIC.to_vec()
+        );
+
+        let mut damaged = std::fs::read(dir.path().join("witness")).unwrap();
+        damaged[10] ^= 1;
+        std::fs::write(dir.path().join("witness"), damaged).unwrap();
+        assert!(SegmentStore::open_with_clock(dir.path(), settings, clock).is_err());
     }
 }

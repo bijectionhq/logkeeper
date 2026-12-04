@@ -97,7 +97,16 @@ The five rulings below govern the §0 API across Logkeeper and RTDB:
     only under a `keepers`-pool certificate naming that keeper.
   - **Witness:** a keeper answers `Witness { cell, nonce }` only to a caller
     of its own cell naming its own cell (any pool, `control` included), else
-    `NotInScope`. It reads no segment and persists nothing.
+    `NotInScope`. It reads no segment and writes no segment event. Its
+    signed time never goes backwards: it keeps the last `at_us` it signed
+    (in memory and in a small file it syncs before replying, so a restart
+    cannot regress) and signs `max(now, last)`. If its clock is more than
+    `MAX_WITNESS_STEP` (10 minutes) past `last`, beyond the monotonic time
+    since its last signature, it refuses `Unavailable` and logs, rather than
+    sign a wild time. So one bad clock can neither drag a quorum's `lo`
+    back nor push its `hi` out (`rules::witness_time`, Verus-verified).
+    A keeper's first signature after a restart is bounded below by `last`
+    only, since its downtime is unknown.
 
 ---
 
@@ -296,7 +305,7 @@ pub enum RootBasis {
 | `checkpoint(segment, through, root, last_masking)` | writer | Returns `Checkpoint` (`CheckpointEvidence::Committed`) backed by the writer's `SignKind::Batch` `BatchSeal` at committed batch end `through`. |
 | `drop_segment(segment, coverage: &Checkpoint)` | successor writer / parker / drop timer | Verifies `coverage` (`through >= E(S)`), confirms fenced & non-active, deletes `K_S` first (fails closed on delete error), then asks keepers to drop bytes. |
 | `feed(db, from, max)` | in scope | Change feed (`Feed::Records` or `Feed::History { through }`). |
-| `witness(scope, nonce)` | any pool of `scope.cell` | Keeper-witnessed wall time with no write, no database and no segment: one round to every keeper the hints list. Each answer is a `SignedWitness { keeper, zone, at_us, signature }` over `cell ‖ keeper ‖ zone ‖ at_us ‖ nonce` (`SignKind::Witness`); one that does not verify, or names another keeper or zone than listed, is dropped. Returns `Witnessed { time: TimeWitness { lo = min, hi = max, acks }, answers }` once answers span `QUORUM` distinct zones, else `Unavailable`; `NotInScope` if the keepers refuse the caller's cell. A verifier replays the check with `Witnessed::check(cell, nonce, verifier)`: distinct keepers, every signature for its own `nonce` (a replay under another nonce or cell fails, `Corrupted`), `QUORUM` zones (`Unavailable`), `time` recomputed. |
+| `witness(scope, nonce)` | any pool of `scope.cell` | Keeper-witnessed wall time with no write, no database and no segment: one round to every keeper the hints list. Each answer is a `SignedWitness { keeper, zone, at_us, signature }` over `cell ‖ keeper ‖ zone ‖ at_us ‖ nonce` (`SignKind::Witness`), its `at_us` monotone per keeper (a keeper whose clock jumped more than `MAX_WITNESS_STEP` ahead refuses, §2); one that does not verify, or names another keeper or zone than listed, is dropped. Returns `Witnessed { time: TimeWitness { lo = min, hi = max, acks }, answers }` once answers span `QUORUM` distinct zones, else `Unavailable`; `NotInScope` if the keepers refuse the caller's cell. A verifier replays the check with `Witnessed::check(cell, nonce, verifier)`: distinct keepers, every signature for its own `nonce` (a replay under another nonce or cell fails, `Corrupted`), `QUORUM` zones (`Unavailable`), `time` recomputed. |
 
 ---
 
@@ -351,8 +360,8 @@ pub enum RootBasis {
 | `SegmentId` hash tag | `"logkeeper/segment/v17\0"` | `<= v16` |
 | `HeadRecord` tag | `"logkeeper/head/v13\0"` | `<= v12` |
 | `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `<= v12` |
-| Segment wire / WAL version | `wire::VERSION = 0xF0` (exact match; adds `Witness`/`Witnessed`) | every other value (`0xF1..=0xFF` were used before) |
-| Keeper WAL magic | `b"LKSEGW16"` | `LKSEGW15` and older |
+| Segment wire / WAL version | `wire::VERSION = 0xEF` (exact match; adds the `Unavailable` refusal to `Witness`) | every other value (`0xF0..=0xFF` were used before) |
+| Keeper WAL magic | `b"LKSEGW17"` | `LKSEGW16` and older |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
 | Conformance history export | `log_history::VERSION = 14` | `<= 13` |
