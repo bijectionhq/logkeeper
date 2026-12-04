@@ -32,7 +32,7 @@ use logkeeper_proto::{
     hint_members_key, hint_members_key_of, hint_prefix,
 };
 
-use crate::log::KeeperSet;
+use crate::log::{Candidate, KeeperSet};
 use crate::register::RegisterError;
 
 pub type Objects = Vec<(String, Vec<u8>)>;
@@ -287,15 +287,41 @@ pub async fn node_hints(
     Ok(out)
 }
 
-/// The keepers a node may place new segments on: the eligible hints.
+/// S2: the keepers a node may place new segments on: the eligible hints it
+/// read, with their load, capacity and bucket rank.
+pub fn keeper_set_ranked(hints: &[RankedHint], now_ms: u64) -> KeeperSet {
+    KeeperSet::ranked(
+        hints
+            .iter()
+            .filter(|ranked| ranked.hint.eligible(now_ms))
+            .map(|ranked| Candidate {
+                member: Member {
+                    keeper: ranked.hint.keeper,
+                    zone: ranked.hint.zone.clone(),
+                },
+                load: ranked.hint.load,
+                capacity: ranked.hint.capacity,
+                rank: ranked.rank,
+            })
+            .collect(),
+    )
+}
+
+/// The keepers a node may place new segments on: the eligible hints, with
+/// their load and capacity, all in one bucket.
 pub fn keeper_set(hints: &[KeeperHint], now_ms: u64) -> KeeperSet {
-    KeeperSet::new(
+    KeeperSet::ranked(
         hints
             .iter()
             .filter(|hint| hint.eligible(now_ms))
-            .map(|hint| Member {
-                keeper: hint.keeper,
-                zone: hint.zone.clone(),
+            .map(|hint| Candidate {
+                member: Member {
+                    keeper: hint.keeper,
+                    zone: hint.zone.clone(),
+                },
+                load: hint.load,
+                capacity: hint.capacity,
+                rank: 0,
             })
             .collect(),
     )

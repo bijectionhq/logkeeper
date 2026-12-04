@@ -130,6 +130,7 @@ impl Advertiser {
             now_ms.saturating_add(self.ttl_ms),
             self.capacity.saturating_sub(store.live()) as u64,
         )
+        .with_load(store.live() as u64, self.capacity as u64)
     }
 }
 
@@ -353,6 +354,7 @@ mod tests {
         assert_eq!(listed[0].keeper, KeeperId(7));
         assert_eq!(listed[0].expires_at_ms, 11_000);
         assert_eq!(listed[0].free, 100);
+        assert_eq!((listed[0].load, listed[0].capacity), (0, 100));
         assert!(published.contains_key(&hint_key("c1", &listed[0])));
         // The bucket's summary names it too.
         let (summary, _) = published.get(&hint_members_key("c1", "a", bucket)).unwrap();

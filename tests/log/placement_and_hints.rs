@@ -32,6 +32,8 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
         state: HintState::Serving,
         expires_at_ms: 2_000,
         free: 100,
+        load: 0,
+        capacity: 1,
     };
     let mut hints: Vec<KeeperHint> = live.iter().map(|m| hint(m.keeper, &m.zone)).collect();
     // A dead keeper per zone whose hints have not expired yet.

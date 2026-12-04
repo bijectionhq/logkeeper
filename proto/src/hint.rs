@@ -41,6 +41,11 @@ pub struct KeeperHint {
     pub expires_at_ms: u64,
     /// Live segments it can still take (`Full` at zero).
     pub free: u64,
+    /// Open segments it holds (SCALE-v1 S2); 0 when an older hint omits it.
+    pub load: u64,
+    /// Segments it is sized for (S2): placement compares `load / capacity`.
+    /// 1 when an older hint omits it; 0 counts as fully loaded.
+    pub capacity: u64,
 }
 
 /// Format tag (bumped for IDEAL §0: epoch report fields removed). Older `v4`
@@ -92,11 +97,22 @@ impl KeeperHint {
             state,
             expires_at_ms,
             free,
+            load: 0,
+            capacity: 1,
         }
     }
 
+    /// The same hint reporting `load` open segments of `capacity` (S2).
+    pub fn with_load(mut self, load: u64, capacity: u64) -> Self {
+        self.load = load;
+        self.capacity = capacity;
+        self
+    }
+
     /// Canonical bytes: tag, keeper u128, zone, address, formats (u16 count,
-    /// u16 each), state u8, expiry u64, free u64.
+    /// u16 each), state u8, expiry u64, free u64, load u64, capacity u64.
+    /// The last two are an optional trailer: a hint that ends after `free`
+    /// (written before S2) decodes with `load = 0`, `capacity = 1`.
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = TAG.to_vec();
         out.extend_from_slice(&self.keeper.0.to_be_bytes());
@@ -112,6 +128,8 @@ impl KeeperHint {
         });
         out.extend_from_slice(&self.expires_at_ms.to_be_bytes());
         out.extend_from_slice(&self.free.to_be_bytes());
+        out.extend_from_slice(&self.load.to_be_bytes());
+        out.extend_from_slice(&self.capacity.to_be_bytes());
         out
     }
 
@@ -130,6 +148,11 @@ impl KeeperHint {
         };
         let expires_at_ms = input.u64()?;
         let free = input.u64()?;
+        let (load, capacity) = if input.0.is_empty() {
+            (0, 1)
+        } else {
+            (input.u64()?, input.u64()?)
+        };
         input.0.is_empty().then_some(Self {
             keeper,
             zone,
@@ -138,6 +161,8 @@ impl KeeperHint {
             state,
             expires_at_ms,
             free,
+            load,
+            capacity,
         })
     }
 
@@ -296,6 +321,22 @@ mod tests {
         let mut old = b"logkeeper/keeper-hint/v4\0".to_vec();
         old.extend_from_slice(&bytes[TAG.len()..]);
         assert_eq!(KeeperHint::decode(&old), None);
+    }
+
+    /// S2: load and capacity round-trip; a hint without them (written
+    /// before S2) decodes with load 0 and capacity 1; a partial trailer is
+    /// refused.
+    #[test]
+    fn load_and_capacity_default_for_older_hints() {
+        let hint = KeeperHint::of(KeeperId(7), "a", "h:1", HintState::Serving, 5_000, 10)
+            .with_load(30, 40);
+        let bytes = hint.bytes();
+        assert_eq!(KeeperHint::decode(&bytes), Some(hint.clone()));
+        let older = &bytes[..bytes.len() - 16];
+        let decoded = KeeperHint::decode(older).unwrap();
+        assert_eq!((decoded.load, decoded.capacity), (0, 1));
+        assert_eq!(decoded.free, 10);
+        assert_eq!(KeeperHint::decode(&bytes[..bytes.len() - 8]), None);
     }
 
     #[test]

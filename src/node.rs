@@ -15,8 +15,7 @@ use logkeeper_contract::{CellId, KeeperId, Member, PoolId};
 use logkeeper_contract::{RootFetch, SegmentKeys};
 use parking_lot::Mutex;
 
-use crate::hints::{HintStore, S3Hints, keeper_set, node_hints};
-use logkeeper_proto::KeeperHint;
+use crate::hints::{HintStore, S3Hints, keeper_set_ranked, node_hints};
 use crate::net::TransportPort;
 use crate::register::{RegisterStore, S3Registers};
 use crate::log::{KeeperSet, Log, LogConfig};
@@ -467,9 +466,8 @@ impl KeeperDirectory {
                 addresses.insert(ranked.hint.keeper, ranked.hint.address.clone());
             }
         }
-        let hints: Vec<KeeperHint> = read.into_iter().map(|ranked| ranked.hint).collect();
-        let eligible = hints.iter().filter(|hint| hint.eligible(now)).count();
-        log.set_keepers(keeper_set(&hints, now));
+        let eligible = read.iter().filter(|ranked| ranked.hint.eligible(now)).count();
+        log.set_keepers(keeper_set_ranked(&read, now));
         Ok(eligible)
     }
 }

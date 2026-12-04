@@ -155,3 +155,19 @@ mutation-controls: rendezvous-ties-to-last: file law/src/scale.rs, find `Some(w)
   replace `Some(w) => scores[i] >= scores[w],`, expect `{file: law/src/scale.rs, function: rendezvous_best,
   category: postcondition not satisfied}`; rendezvous-ignores-taken: find `let free = i >= taken.len() ||
   !taken[i];` replace `let free = true;`, expect the same diagnostic.
+
+## SCALE-S2-prefer-second Power of two choices compares load ratios without overflow
+status: todo
+files: law/src/scale.rs; verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/SCALE-v1.md S2
+obligation: (Needs SCALE-S1-rendezvous-best's module wiring.) Verify, as shipped, `fn prefer_second(load_a: u64,
+  capacity_a: u64, load_b: u64, capacity_b: u64) -> bool`: no overflow (the products are in `u128`), and its
+  `ensures`: true iff `capacity_a == 0 && capacity_b != 0`, or both capacities are positive and `load_b *
+  capacity_a < load_a * capacity_b` over the integers; never true when `capacity_b == 0`. Then state and prove the
+  placement law `choose_one_per_zone` over a model of `KeeperSet::choose_scored` (src/log/mod.rs): its result,
+  when `Some`, has exactly three members in three distinct zones, none in `exclude`, each from the lowest bucket
+  rank of its zone among non-excluded candidates, and the scored count is at most twice the number of zones.
+maps-to: logkeeper_law::prefer_second; caller `KeeperSet::choose_scored` (src/log/mod.rs)
+mutation-controls: prefer-second-on-tie: file law/src/scale.rs, find `(load_b as u128) * (capacity_a as u128) <
+  (load_a as u128) * (capacity_b as u128)` replace the `<` with `<=`, expect `{file: law/src/scale.rs, function:
+  prefer_second, category: postcondition not satisfied}`; prefer-zero-capacity: find `    } else if capacity_b == 0
+  {\n        false` replace `false` with `true`, expect the same diagnostic.

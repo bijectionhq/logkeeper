@@ -27,6 +27,7 @@ use logkeeper_contract::{
     SegmentKeyError, SegmentKeys, UnknownCause, WriteError,
 };
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
+use logkeeper_law as law;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
@@ -112,11 +113,24 @@ impl LogConfig {
     }
 }
 
-/// The keepers a node may place segments on: eligible keeper hints
-/// (`hints::keeper_set`), or a configured set.
+/// One keeper a node may place segments on, as its hint reports it (S2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub member: Member,
+    /// Open segments it holds.
+    pub load: u64,
+    /// Segments it is sized for (0: fully loaded).
+    pub capacity: u64,
+    /// The rank of the hint bucket it was read from among its zone's
+    /// non-empty buckets this node read (0 first, S1).
+    pub rank: u32,
+}
+
+/// The keepers a node may place segments on: the eligible hints of its
+/// buckets (`hints::keeper_set_ranked`), or a configured set.
 #[derive(Clone, Debug)]
 pub struct KeeperSet {
-    members: Vec<Member>,
+    candidates: Vec<Candidate>,
 }
 
 fn score(nonce: u128, part: &[u8]) -> [u8; 32] {
@@ -126,29 +140,100 @@ fn score(nonce: u128, part: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// The first eight bytes of [`score`], for the law's `u64` rank.
+fn score64(nonce: u128, part: &[u8]) -> u64 {
+    let digest = score(nonce, part);
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(head)
+}
+
 impl KeeperSet {
+    /// Members with no load report (load 0, capacity 1) in one bucket.
     pub fn new(members: Vec<Member>) -> Self {
-        Self { members }
+        Self::ranked(
+            members
+                .into_iter()
+                .map(|member| Candidate {
+                    member,
+                    load: 0,
+                    capacity: 1,
+                    rank: 0,
+                })
+                .collect(),
+        )
     }
 
-    /// Three members in three distinct zones, skipping `exclude`.
+    pub fn ranked(candidates: Vec<Candidate>) -> Self {
+        Self { candidates }
+    }
+
+    /// Every member, in no particular order.
+    pub fn members(&self) -> Vec<Member> {
+        self.candidates.iter().map(|c| c.member.clone()).collect()
+    }
+
+    /// Three members in three distinct zones, skipping `exclude`
+    /// ([`KeeperSet::choose_scored`]).
     pub fn choose(&self, nonce: u128, exclude: &HashSet<KeeperId>) -> Option<Vec<Member>> {
-        let mut zones: HashMap<&str, Vec<&Member>> = HashMap::new();
-        for member in self.members.iter().filter(|m| !exclude.contains(&m.keeper)) {
-            zones.entry(member.zone.as_str()).or_default().push(member);
+        self.choose_scored(nonce, exclude).0
+    }
+
+    /// S2: three members in three distinct zones, skipping `exclude`, and
+    /// how many candidates were scored by load. Per zone, among the
+    /// non-excluded candidates of its best-ranked bucket (a zone whose
+    /// bucket is exhausted by `exclude` falls back to its next bucket), the
+    /// top two by rendezvous on `(nonce, keeper)` ([`law::rendezvous_best`]),
+    /// and of those the less loaded ([`law::prefer_second`]; ties keep the
+    /// higher-ranked): at most two scored per zone. Zones are then ranked by
+    /// rendezvous on `(nonce, zone)` and the first three taken.
+    pub fn choose_scored(
+        &self,
+        nonce: u128,
+        exclude: &HashSet<KeeperId>,
+    ) -> (Option<Vec<Member>>, usize) {
+        let mut zones: HashMap<&str, Vec<&Candidate>> = HashMap::new();
+        for candidate in self
+            .candidates
+            .iter()
+            .filter(|c| !exclude.contains(&c.member.keeper))
+        {
+            zones
+                .entry(candidate.member.zone.as_str())
+                .or_default()
+                .push(candidate);
         }
-        let mut ranked: Vec<(&str, &Member)> = zones
-            .into_iter()
-            .map(|(zone, candidates)| {
-                let best = candidates
-                    .into_iter()
-                    .max_by_key(|m| score(nonce, &m.keeper.0.to_be_bytes()))
-                    .expect("a zone has a candidate");
-                (zone, best)
-            })
-            .collect();
+        let mut scored = 0;
+        let mut ranked: Vec<(&str, &Member)> = Vec::with_capacity(zones.len());
+        for (zone, candidates) in zones {
+            let Some(rank) = candidates.iter().map(|c| c.rank).min() else {
+                continue;
+            };
+            let bucket: Vec<&Candidate> = candidates.into_iter().filter(|c| c.rank == rank).collect();
+            let scores: Vec<u64> = bucket
+                .iter()
+                .map(|c| score64(nonce, &c.member.keeper.0.to_be_bytes()))
+                .collect();
+            let mut taken = vec![false; scores.len()];
+            let Some(first) = law::rendezvous_best(&scores, &taken) else {
+                continue;
+            };
+            taken[first] = true;
+            scored += 1;
+            let mut pick = bucket[first];
+            if let Some(second) = law::rendezvous_best(&scores, &taken) {
+                scored += 1;
+                let (a, b) = (bucket[first], bucket[second]);
+                if law::prefer_second(a.load, a.capacity, b.load, b.capacity) {
+                    pick = b;
+                }
+            }
+            ranked.push((zone, &pick.member));
+        }
         ranked.sort_by_key(|(zone, _)| std::cmp::Reverse(score(nonce, zone.as_bytes())));
-        (ranked.len() >= 3).then(|| ranked.into_iter().take(3).map(|(_, m)| m.clone()).collect())
+        let chosen = (ranked.len() >= 3)
+            .then(|| ranked.into_iter().take(3).map(|(_, m)| m.clone()).collect());
+        (chosen, scored)
     }
 }
 
@@ -351,4 +436,107 @@ impl Log {
         Ok(Some((record, tag)))
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(keeper: u128, zone: &str, load: u64, capacity: u64, rank: u32) -> Candidate {
+        Candidate {
+            member: Member {
+                keeper: KeeperId(keeper),
+                zone: zone.to_owned(),
+            },
+            load,
+            capacity,
+            rank,
+        }
+    }
+
+    /// S2: one member per distinct zone, three zones, exclusion respected,
+    /// at most two candidates scored per zone whatever a bucket holds.
+    #[test]
+    fn choose_takes_one_member_per_zone_and_scores_two_per_zone() {
+        let set = KeeperSet::ranked(
+            (1..=60u128)
+                .map(|k| candidate(k, &format!("z{}", k % 4), k % 7, 10, 0))
+                .collect(),
+        );
+        for nonce in 0..50u128 {
+            let exclude: HashSet<KeeperId> = (1..=10).map(KeeperId).collect();
+            let (chosen, scored) = set.choose_scored(nonce, &exclude);
+            let chosen = chosen.unwrap();
+            assert_eq!(chosen.len(), 3);
+            let zones: HashSet<&str> = chosen.iter().map(|m| m.zone.as_str()).collect();
+            assert_eq!(zones.len(), 3);
+            assert!(chosen.iter().all(|m| !exclude.contains(&m.keeper)));
+            assert_eq!(scored, 2 * 4);
+        }
+        // Fewer than three zones left: nothing.
+        let two_zones: HashSet<KeeperId> = set
+            .members()
+            .into_iter()
+            .filter(|m| m.zone == "z0" || m.zone == "z1")
+            .map(|m| m.keeper)
+            .collect();
+        assert_eq!(set.choose(1, &two_zones), None);
+    }
+
+    /// S2: of a zone's two top candidates the less loaded wins, by
+    /// `load / capacity`; a tie keeps the higher-ranked.
+    #[test]
+    fn choose_prefers_the_less_loaded_of_two() {
+        let set = KeeperSet::ranked(vec![
+            candidate(1, "a", 90, 100, 0),
+            candidate(2, "a", 10, 100, 0),
+            candidate(3, "b", 0, 1, 0),
+            candidate(4, "c", 0, 1, 0),
+        ]);
+        for nonce in 0..64u128 {
+            let chosen = set.choose(nonce, &HashSet::new()).unwrap();
+            assert!(chosen.iter().any(|m| m.keeper == KeeperId(2)), "{nonce}");
+        }
+        // Equal load: the rendezvous winner, as before S2.
+        let even = KeeperSet::new(vec![
+            Member { keeper: KeeperId(1), zone: "a".into() },
+            Member { keeper: KeeperId(2), zone: "a".into() },
+            Member { keeper: KeeperId(3), zone: "b".into() },
+            Member { keeper: KeeperId(4), zone: "c".into() },
+        ]);
+        let mut both = HashSet::new();
+        for nonce in 0..64u128 {
+            let chosen = even.choose(nonce, &HashSet::new()).unwrap();
+            let in_a = chosen.iter().find(|m| m.zone == "a").unwrap().keeper;
+            let first = if score64(nonce, &1u128.to_be_bytes()) >= score64(nonce, &2u128.to_be_bytes()) {
+                KeeperId(1)
+            } else {
+                KeeperId(2)
+            };
+            assert_eq!(in_a, first);
+            both.insert(in_a);
+        }
+        assert_eq!(both.len(), 2, "the rendezvous spreads ties");
+    }
+
+    /// S2: only the best-ranked bucket of a zone is considered; once it is
+    /// exhausted by exclusion the zone falls back to its next bucket.
+    #[test]
+    fn an_exhausted_zone_falls_back_to_the_next_bucket() {
+        let set = KeeperSet::ranked(vec![
+            candidate(1, "a", 99, 100, 0),
+            candidate(2, "a", 0, 100, 1),
+            candidate(3, "b", 0, 1, 0),
+            candidate(4, "c", 0, 1, 0),
+        ]);
+        for nonce in 0..16u128 {
+            let chosen = set.choose(nonce, &HashSet::new()).unwrap();
+            assert!(chosen.iter().any(|m| m.keeper == KeeperId(1)), "rank 0 first");
+            let exclude = HashSet::from([KeeperId(1)]);
+            let chosen = set.choose(nonce, &exclude).unwrap();
+            assert!(chosen.iter().any(|m| m.keeper == KeeperId(2)), "then rank 1");
+        }
+        let exclude = HashSet::from([KeeperId(1), KeeperId(2)]);
+        assert_eq!(set.choose(0, &exclude), None);
+    }
 }

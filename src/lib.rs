@@ -47,9 +47,10 @@ pub use admission::Pacing;
 #[cfg(feature = "s3")]
 pub use hints::S3Hints;
 pub use hints::{
-    HintStore, MemoryHints, Objects, RankedHint, bucket_rank, keeper_set, node_hints, read_bucket,
+    HintStore, MemoryHints, Objects, RankedHint, bucket_rank, keeper_set, keeper_set_ranked,
+    node_hints, read_bucket,
 };
-pub use log::{KeeperSet, Log, LogConfig, NODE_BUCKETS};
+pub use log::{Candidate, KeeperSet, Log, LogConfig, NODE_BUCKETS};
 pub use writer::sign_seal;
 pub use net::TransportPort;
 #[cfg(feature = "stream")]

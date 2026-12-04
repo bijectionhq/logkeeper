@@ -12,7 +12,7 @@ impl Log {
     /// ([`Witnessed::inliers`]); the rest must span [`QUORUM`] distinct
     /// zones, and `lo`/`hi` are their min/max.
     pub async fn witness(&self, scope: &Scope, nonce: [u8; 32]) -> ReadResult<Witnessed> {
-        let members = self.inner.keepers.lock().members.clone();
+        let members = self.inner.keepers.lock().members();
         let replies = futures::future::join_all(members.iter().map(|member| async move {
             let request = SegRequest::Witness {
                 cell: scope.cell.clone(),

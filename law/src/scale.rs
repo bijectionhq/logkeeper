@@ -7,6 +7,7 @@
 //! | Law | Function |
 //! | --- | --- |
 //! | S1/S2/S3 rendezvous rank | [`rendezvous_best`] |
+//! | S2 power of two choices | [`prefer_second`] |
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -70,6 +71,33 @@ pub fn rendezvous_best(scores: &[u64], taken: &[bool]) -> Option<usize> {
     best
 }
 
+// ---- S2: power of two choices --------------------------------------------
+
+/// S2: of a zone's two top rendezvous candidates, whether placement takes
+/// the second: iff its `load / capacity` is strictly below the first's
+/// (cross-multiplied, no division, no overflow). A capacity of 0 counts as
+/// fully loaded; ties, both at capacity 0 included, keep the first, the
+/// higher-ranked.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (if capacity_a == 0 {
+        capacity_b != 0
+    } else if capacity_b == 0 {
+        false
+    } else {
+        (load_b as int) * (capacity_a as int) < (load_a as int) * (capacity_b as int)
+    }),
+    capacity_b == 0 ==> !out,
+))]
+pub fn prefer_second(load_a: u64, capacity_a: u64, load_b: u64, capacity_b: u64) -> bool {
+    if capacity_a == 0 {
+        capacity_b != 0
+    } else if capacity_b == 0 {
+        false
+    } else {
+        (load_b as u128) * (capacity_a as u128) < (load_a as u128) * (capacity_b as u128)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +136,19 @@ mod tests {
                 assert_eq!(walked, expected, "{scores:?}");
             }
         }
+    }
+
+    #[test]
+    fn prefer_second_takes_the_strictly_less_loaded() {
+        assert!(!prefer_second(1, 10, 1, 10), "a tie keeps the first");
+        assert!(prefer_second(5, 10, 4, 10));
+        assert!(!prefer_second(4, 10, 5, 10));
+        // Ratios, not raw loads: 3/4 > 5/10.
+        assert!(prefer_second(3, 4, 5, 10));
+        assert!(prefer_second(0, 0, 9, 10), "capacity 0 is fully loaded");
+        assert!(!prefer_second(9, 10, 0, 0));
+        assert!(!prefer_second(0, 0, 0, 0));
+        assert!(!prefer_second(u64::MAX, u64::MAX, u64::MAX, u64::MAX));
+        assert!(prefer_second(u64::MAX, 1, u64::MAX - 1, 1));
     }
 }
