@@ -572,6 +572,17 @@ def main():
         root_names = {n for _, n in at_root}
         s['named_outside_not_at_root'] = sorted(f'{t}::{n}' for t, n in used_items
                                                 if (t, n) not in at_root and (t, '*') not in at_root and n not in root_names)
+        # Of those, the ones a pub module directly under the root exports: a namespace the crate may declare
+        # deliberate (rules/endgame.json, R7b `namespaces`), such as two codecs whose functions share names.
+        tops = [m for m in pubm if m.parent is c.root]
+        top_ex = {m.id: exports(m, set()) for m in tops}
+        s['named_outside_in_namespace'] = {}
+        for x in s['named_outside_not_at_root']:
+            t, n = x.rsplit('::', 1)
+            for mid, ex in sorted(top_ex.items()):
+                if (t, n) in ex or (t, '*') in ex:
+                    s['named_outside_in_namespace'][x] = mid; break
+        s['pub_items_never_named_outside'] = sorted(f'{t}::{n}' for t, n in items if n not in ext_items[t])
         out['surface'][c.name] = s
         pr(f"{c.name}: modules={s['modules']} pub-reachable={s['pub_modules']} (named outside: {s['pub_modules_named_outside']}); "
            f"pub items incl. re-exported={s['pub_items']} (named outside: {s['pub_items_named_outside']}); pub use={s['pub_use']}; pub methods={s['pub_methods']}")

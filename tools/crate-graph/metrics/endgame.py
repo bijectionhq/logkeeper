@@ -24,12 +24,15 @@ included; dev-dependencies are not in a closure):
   crate and in no other workspace crate;
 - modrules {ids}: these rules of rules/modules.json have no violating edge in the modgraph run;
 - no_module_named {segments}: no library module path holds one of these segments;
-- facade: every pub item something outside its crate names is exported at the crate root;
+- facade {namespaces?}: every pub item something outside its crate names is exported at the crate root, or by a
+  pub module directly under the root that `namespaces` declares (`{lib: {module: why}}`);
 - max_depth {max, over?}: the longest dependency chain between members has at most `max` edges; with
   `over: "production"` only the `production` crates and the edges between them count (a dev-only crate
   such as the test kit, which depends on everything, is left out);
 - module_cycles {max}: module cycles over all production use edges;
-- unnamed_pub {max}: pub items (re-exports included) nothing outside their crate names, over production crates.
+- unnamed_pub {max, api?}: pub items (re-exports included) nothing outside their crate names, over production
+  crates, less those `api` declares (`{crate: [{items, why}]}`: named by an outside consumer such as RTDB, or
+  deliberate API).
 Any rule may also carry `modrules: [id]`, checked as in `modrules`.
 
 Progress is the share of production library lines (test modules left out) and bin lines that already sit
@@ -172,9 +175,16 @@ def evaluate(r, w):
         ok = not hits
         ev = f"{len(hits)} modules under {', '.join(heads)}" if hits else 'none'
     elif k == 'facade':
-        per = {c: len(s.get('named_outside_not_at_root', [])) for c, s in w.mg.get('surface', {}).items()}
+        decl = r.get('namespaces', {})
+        per, via = {}, {}
+        for c, s in w.mg.get('surface', {}).items():
+            ns = s.get('named_outside_in_namespace', {})
+            per[c] = len([x for x in s.get('named_outside_not_at_root', []) if ns.get(x) not in decl.get(c, {})])
+            for x, m in ns.items():
+                if m in decl.get(c, {}): via[m] = via.get(m, 0) + 1
         ok = not any(per.values())
         ev = 'items named outside but not at the root: ' + ', '.join(f'{c} {n}' for c, n in sorted(per.items()))
+        if via: ev += '; through declared namespaces: ' + ', '.join(f'{m} {n}' for m, n in sorted(via.items()))
     elif k == 'max_depth':
         over = r.get('over')
         d, chain = w.depth(w.production if over == 'production' else None); ok = d <= r['max']
@@ -185,10 +195,20 @@ def evaluate(r, w):
         ev = f"{len(cs)} cycles" + (': ' + '; '.join(' -> '.join(c) for c in cs[:4]) if cs else '')
     elif k == 'unnamed_pub':
         prod = set(r.get('crates') or w.production)
-        per = {w.lib.get(c, c): s['pub_items'] - s['pub_items_named_outside'] for c, s in w.mg.get('surface', {}).items()}
-        per = {c: n for c, n in per.items() if c in prod}
+        api = {c: {i for e in es for i in e['items']} for c, es in r.get('api', {}).items()}
+        per, kept, left = {}, 0, []
+        for c, s in w.mg.get('surface', {}).items():
+            c = w.lib.get(c, c)
+            if c not in prod: continue
+            if 'pub_items_never_named_outside' in s:
+                un = [x for x in s['pub_items_never_named_outside'] if x.rsplit('::', 1)[1] not in api.get(c, set())]
+                kept += len(s['pub_items_never_named_outside']) - len(un); per[c] = len(un); left += un
+            else:
+                per[c] = s['pub_items'] - s['pub_items_named_outside']
         total = sum(per.values()); ok = total <= r['max']
         ev = f"{total} unnamed pub items (target {r['max']}): " + ', '.join(f'{c} {n}' for c, n in sorted(per.items()))
+        if kept: ev += f"; {kept} more are declared API (named by RTDB or deliberate, rules/endgame.json)"
+        if left: ev += '; unnamed: ' + ', '.join(left[:12]) + (' ...' if len(left) > 12 else '')
     else:
         return False, f'unknown rule kind {k}'
     notes = [ev] if ev else []

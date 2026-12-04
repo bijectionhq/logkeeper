@@ -45,17 +45,20 @@ RULES = [
     rule('mod-report', 'modrules', ids=['r-bad'], enforce=False),
     rule('ns-fail', 'no_module_named', segments=['stream']),
     rule('facade-fail', 'facade'),
+    rule('facade-ns-pass', 'facade', namespaces={'app': {'app::stream': 'a deliberate namespace'}}),
     rule('depth-pass', 'max_depth', max=4),
     rule('depth-prod-pass', 'max_depth', max=2, over='production'),
     rule('depth-all-fail', 'max_depth', max=2),
     rule('cycles-pass', 'module_cycles', max=0),
     rule('unnamed-report', 'unnamed_pub', max=0, enforce=False),
+    rule('unnamed-api-pass', 'unnamed_pub', max=0, api={'app': [{'items': ['a', 'b', 'c'], 'why': 'named by a consumer'}]}),
 ]
 WANT = {'pend-crate': 'pending', 'pend-wave': 'pending', 'excl-fail': 'fail', 'excl-pass': 'pass',
         'eq-pass': 'pass', 'eq-fail': 'fail', 'nodeps-pass': 'pass', 'nodeps-fail': 'fail',
         'dev-pass': 'pass', 'dev-fail': 'fail', 'def-pass': 'pass', 'def-fail': 'fail',
         'mod-report': 'fail', 'ns-fail': 'fail', 'facade-fail': 'fail', 'depth-pass': 'pass',
-        'depth-prod-pass': 'pass', 'depth-all-fail': 'fail', 'cycles-pass': 'pass', 'unnamed-report': 'fail'}
+        'depth-prod-pass': 'pass', 'depth-all-fail': 'fail', 'cycles-pass': 'pass', 'unnamed-report': 'fail',
+        'facade-ns-pass': 'pass', 'unnamed-api-pass': 'pass'}
 GATE = sorted(k for k, v in WANT.items() if v == 'fail' and k not in ('mod-report', 'unnamed-report'))
 
 with tempfile.TemporaryDirectory(prefix='endgame-fixture-') as directory:
@@ -72,8 +75,11 @@ with tempfile.TemporaryDirectory(prefix='endgame-fixture-') as directory:
                       mod('app', 5), mod('app::stream', 40, {'Thing': ['struct', 'pub']}), mod('app::rules', 60),
                       mod('testkit', 7), mod('dirty', 3)],
           'cycles': {'all production use edges': []},
-          'surface': {'contract': {'pub_items': 3, 'pub_items_named_outside': 3, 'named_outside_not_at_root': []},
-                      'app': {'pub_items': 4, 'pub_items_named_outside': 1, 'named_outside_not_at_root': ['app::stream::Thing']}},
+          'surface': {'contract': {'pub_items': 3, 'pub_items_named_outside': 3, 'named_outside_not_at_root': [],
+                                   'pub_items_never_named_outside': []},
+                      'app': {'pub_items': 4, 'pub_items_named_outside': 1, 'named_outside_not_at_root': ['app::stream::Thing'],
+                              'named_outside_in_namespace': {'app::stream::Thing': 'app::stream'},
+                              'pub_items_never_named_outside': ['app::a', 'app::b', 'app::c']}},
           'rules': [{'id': 'r-ok', 'violations': []}, {'id': 'r-bad', 'violations': [['a', 'b', 1, [], []]]}]}
     cfg = {'targets': [{'crate': c, 'job': c} for c in ('law', 'contract', 'app', 'testkit', 'server')],
            'waves': [{'n': 1, 'name': 'one', 'status': 'done'}, {'n': 2, 'name': 'two', 'status': 'todo'}],
