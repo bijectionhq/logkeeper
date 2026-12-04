@@ -16,7 +16,7 @@ pub const MAX_RECORDS: u32 = 65_536;
 /// Whether `seal` is the segment writer's batch signature (`SignKind::Batch`)
 /// for `segment`.
 pub fn seal_verifies(genesis: &SegmentGenesis, segment: SegmentId, seal: &BatchSeal) -> bool {
-    let payload = BatchSeal::payload(segment, seal.last, &seal.chain, seal.commit);
+    let payload = seal.payload_of(segment);
     verify_signature(
         &genesis.segment_key,
         SignKind::Batch,
@@ -184,6 +184,13 @@ pub enum SegRefusal {
     /// Definite: nothing was created, and the writer places the segment on
     /// another keeper. It still serves the segments it holds.
     Draining,
+    /// HEADS-v1 H2: the seal's `previous` is not this keeper's chain at the
+    /// seal's `previous_last`, which it holds (or the seal equivocates with
+    /// one it holds). Definite: nothing was stored. Equivocation evidence:
+    /// `held` is this keeper's own writer seal at the same `last`, else the
+    /// one ending at `previous_last` (`None` once trimmed); the requester
+    /// holds the seal it sent.
+    Equivocated { held: Option<BatchSeal> },
 }
 
 /// A durable change. The shell persists it before replying.

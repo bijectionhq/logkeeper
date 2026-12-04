@@ -4,9 +4,9 @@
 //! leaves. On open the file is replayed; a torn last frame (a crash mid-write)
 //! is truncated, any other damage refuses to open.
 //!
-//! File: the magic [`MAGIC`] (`LKSEGW17`), then frames
+//! File: the magic [`MAGIC`] (`LKSEGW18`), then frames
 //! `u32 length ‖ u32 crc32(body) ‖ body`, body = `wire::encode_event`. A file
-//! with any older magic (`LKSEGW16` or earlier) refuses to open (hard cutover).
+//! with any older magic (`LKSEGW17` or earlier) refuses to open (hard cutover).
 //!
 //! Beside it, `<dir>/witness` holds the last witness time the keeper signed
 //! ([`WITNESS_MAGIC`] `‖ i64 at_us ‖ u32 crc32(at_us)`, big-endian), replaced
@@ -40,9 +40,9 @@ use logkeeper_proto::{SegRefusal, SegReply, SegRequest, wire};
 const MAX_FRAME: u32 = 256 << 20;
 
 /// The segment WAL format magic, bumped with every `wire::VERSION` (its
-/// events start with that byte; `LKSEGW17` goes with `0xEF`). Older magics
+/// events start with that byte; `LKSEGW18` goes with `0xEE`, HEADS-v1). Older magics
 /// are refused.
-pub(crate) const MAGIC: &[u8; 8] = b"LKSEGW17";
+pub(crate) const MAGIC: &[u8; 8] = b"LKSEGW18";
 
 /// The magic of the keeper's last-signed-witness-time file.
 pub(crate) const WITNESS_MAGIC: &[u8; 8] = b"LKWITN01";
@@ -435,9 +435,9 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].1.bytes.as_ref(), b"\0ciphertext");
 
-        // Old LKSEGW16 magic is refused (hard cutover).
+        // Old LKSEGW17 magic is refused (hard cutover).
         let old_dir = tempfile::tempdir().unwrap();
-        std::fs::write(old_dir.path().join("segments.wal"), b"LKSEGW16").unwrap();
+        std::fs::write(old_dir.path().join("segments.wal"), b"LKSEGW17").unwrap();
         assert!(SegmentStore::open(old_dir.path(), settings).is_err());
     }
 

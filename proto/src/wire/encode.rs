@@ -183,6 +183,10 @@ fn encode_refusal(out: &mut WireWriter, refusal: SegRefusal) {
         SegRefusal::Expired => out.u8(15),
         SegRefusal::Unavailable => out.u8(16),
         SegRefusal::Draining => out.u8(17),
+        SegRefusal::Equivocated { held } => {
+            out.u8(18);
+            out.option_seal(&held);
+        }
     }
 }
 

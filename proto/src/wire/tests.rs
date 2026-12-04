@@ -39,6 +39,8 @@ fn genesis() -> SegmentGenesis {
 fn seal(last: u64) -> BatchSeal {
     BatchSeal {
         last: Lsn(last),
+        previous_last: Lsn(last.saturating_sub(1)),
+        previous: [last.saturating_sub(1) as u8; 32],
         chain: [last as u8; 32],
         commit: Lsn(last),
         signature: Signature([0xAB; 64]),
@@ -150,13 +152,18 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         SegReply::Refused(SegRefusal::Expired),
         SegReply::Refused(SegRefusal::Unavailable),
         SegReply::Refused(SegRefusal::Draining),
+        SegReply::Refused(SegRefusal::Equivocated { held: Some(seal(3)) }),
+        SegReply::Refused(SegRefusal::Equivocated { held: None }),
     ];
     for rep in replies {
         let bytes = encode_reply(&rep);
         assert_eq!(decode_reply(&bytes), Some(rep));
-        let mut old = bytes.clone();
-        old[0] = 0xFE;
-        assert_eq!(decode_reply(&old), None);
+        // The version before HEADS-v1 (0xEF, 112-byte seals) and older are refused.
+        for older in [0xFE, 0xEF] {
+            let mut old = bytes.clone();
+            old[0] = older;
+            assert_eq!(decode_reply(&old), None);
+        }
     }
 
     let events = vec![

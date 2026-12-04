@@ -24,13 +24,30 @@ impl Segments {
         if records.is_empty() || seal.last.0 != at.0 + records.len() as u64 - 1 {
             return refused(SegRefusal::Malformed);
         }
+        // HEADS-v1 H1: the seal's own span is this request's batch.
+        if seal.previous_last.0.checked_add(1) != Some(at.0) {
+            return refused(SegRefusal::Malformed);
+        }
         let skip = match live.extension(at, &records) {
             Ok(skip) => skip,
             Err(refusal) => return refused(refusal),
         };
         if skip == records.len() {
-            if live.chain_at(seal.last) == Some(seal.chain) && live.verifies(&seal) {
-                live.note(&seal);
+            // A duplicate: noted only when its `previous` is checked here
+            // (HEADS-v1 H2); below the trim base it is not, and not refused.
+            if live.verifies(&seal) {
+                match live.admit_previous(&seal, &[]) {
+                    law::PreviousAdmission::Equivocation => return refused(live.evidence(&seal)),
+                    law::PreviousAdmission::Admit if live.chain_at(seal.last) == Some(seal.chain) => {
+                        if let Some(held) = live.seals.get(&seal.last).copied()
+                            && held.equivocates(&seal)
+                        {
+                            return refused(SegRefusal::Equivocated { held: Some(held) });
+                        }
+                        live.note(&seal);
+                    }
+                    _ => {}
+                }
             }
             return (
                 SegReply::Accepted {
@@ -54,6 +71,19 @@ impl Segments {
             seal_valid,
         ) {
             return refused(SegRefusal::Forged);
+        }
+        // HEADS-v1 H2: `previous` is the chain at `at - 1`, which a
+        // contiguous append holds (`law::previous_held`); a batch reaching
+        // past `accepted` from below the trim base cannot be checked and is
+        // answered the retryable `Gap`, never a definite refusal.
+        match live.admit_previous(&seal, &chains) {
+            law::PreviousAdmission::Admit => {}
+            law::PreviousAdmission::Equivocation => return refused(live.evidence(&seal)),
+            law::PreviousAdmission::NotYet => {
+                return refused(SegRefusal::Gap {
+                    accepted: live.accepted,
+                });
+            }
         }
         live.extend(new.clone(), &[seal]);
         (
@@ -86,6 +116,27 @@ impl Segments {
         live.last_heard = now_ms;
         if !live.verifies(&seal) {
             return refused(SegRefusal::Forged);
+        }
+        if !seal.span_valid(live.genesis.base) {
+            return refused(SegRefusal::Malformed);
+        }
+        // HEADS-v1 H2: checked against the chain at `previous_last` when
+        // held, against a held seal at the same `last`, and against the
+        // chain at `last` when held. A lagging keeper (`previous_last` above
+        // `accepted`) cannot check: it notes the commit index and answers its
+        // state, the not-yet answer.
+        if let law::PreviousAdmission::Equivocation = live.admit_previous(&seal, &[]) {
+            return refused(live.evidence(&seal));
+        }
+        if let Some(held) = live.seals.get(&seal.last).copied()
+            && held.equivocates(&seal)
+        {
+            return refused(SegRefusal::Equivocated { held: Some(held) });
+        }
+        if seal.last <= live.accepted
+            && live.chain_at(seal.last).is_some_and(|chain| chain != seal.chain)
+        {
+            return refused(live.evidence(&seal));
         }
         live.note(&seal);
         (SegReply::State(live.state()), Vec::new())

@@ -204,6 +204,9 @@ fn decode_refusal(input: &mut WireReader<'_>) -> Option<SegRefusal> {
         15 => SegRefusal::Expired,
         16 => SegRefusal::Unavailable,
         17 => SegRefusal::Draining,
+        18 => SegRefusal::Equivocated {
+            held: input.option_seal()?,
+        },
         _ => return None,
     })
 }

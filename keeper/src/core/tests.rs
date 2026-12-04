@@ -19,6 +19,10 @@ pub(crate) struct TestWriter {
     segment: SegmentId,
     chain: Digest32,
     last: Lsn,
+    /// HEADS-v1: the last batch's `previous_last` and `previous` (the
+    /// empty beacon's `base - 1` and `chain_base` before any batch).
+    previous_last: Lsn,
+    previous: Digest32,
 }
 
 #[cfg(test)]
@@ -35,18 +39,30 @@ impl TestWriter {
             segment,
             chain: chain_base(segment),
             last: genesis.predecessor_end(),
+            previous_last: genesis.predecessor_end(),
+            previous: chain_base(segment),
         }
     }
 
-    pub(crate) fn seal(&self, last: Lsn, chain: Digest32, commit: Lsn) -> BatchSeal {
-        BatchSeal::sign_batch(&self.signer, self.segment, last, chain, commit)
+    pub(crate) fn seal(
+        &self,
+        previous_last: Lsn,
+        previous: Digest32,
+        last: Lsn,
+        chain: Digest32,
+        commit: Lsn,
+    ) -> BatchSeal {
+        BatchSeal::sign_batch(&self.signer, self.segment, last, previous_last, previous, chain, commit)
     }
 
     pub(crate) fn wrong_kind_seal(&self, last: Lsn, chain: Digest32) -> BatchSeal {
         use logkeeper_contract::{SignKind, Signature};
-        let payload = BatchSeal::payload(self.segment, last, &chain, last);
+        let previous_last = self.last;
+        let payload = BatchSeal::payload(self.segment, last, previous_last, &self.chain, &chain, last);
         BatchSeal {
             last,
+            previous_last,
+            previous: self.chain,
             chain,
             commit: last,
             signature: Signature(self.signer.sign(SignKind::Checkpoint, &payload)),
@@ -62,11 +78,13 @@ impl TestWriter {
 
     pub(crate) fn append(&mut self, records: Vec<Record>, commit: Lsn) -> SegRequest {
         let at = Lsn(self.last.0 + 1);
+        self.previous_last = self.last;
+        self.previous = self.chain;
         for record in &records {
             self.chain = chain_step(&self.chain, record);
             self.last = Lsn(self.last.0 + 1);
         }
-        let seal = self.seal(self.last, self.chain, commit);
+        let seal = self.seal(self.previous_last, self.previous, self.last, self.chain, commit);
         SegRequest::Append {
             segment: self.segment,
             at,
@@ -78,7 +96,7 @@ impl TestWriter {
     pub(crate) fn beacon(&self, commit: Lsn) -> SegRequest {
         SegRequest::Beacon {
             segment: self.segment,
-            seal: self.seal(self.last, self.chain, commit),
+            seal: self.seal(self.previous_last, self.previous, self.last, self.chain, commit),
         }
     }
 }
@@ -277,4 +295,93 @@ fn a_draining_keeper_refuses_new_segments_and_serves_its_own() {
     assert!(matches!(k1.step(&w, 10, append).0, SegReply::Accepted { accepted: Lsn(1), .. }));
     k1.set_draining(false);
     assert_eq!(k1.step(&caller(2, "p1"), 0, SegRequest::Genesis { genesis: fresh }).0, SegReply::Created);
+}
+
+/// HEADS-v1 H2: a keeper that holds its chain at a seal's `previous_last`
+/// refuses a different `previous` definitely (`Equivocated`, with its own
+/// seal as evidence, nothing stored) on Append, Beacon and Repair; a
+/// lagging keeper that does not hold it answers its state (not yet).
+#[test]
+fn a_keeper_refuses_a_wrong_previous_definitely() {
+    let mut k1 = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let mut k2 = Segments::new(KeeperId(2), "b", 1_000, 16);
+    let w = caller(1, "p1");
+    let other = caller(2, "p1");
+    let g = genesis(Predecessor::Empty, 1, 1);
+    let id = g.id();
+    for k in [&mut k1, &mut k2] {
+        assert_eq!(k.step(&w, 0, SegRequest::Genesis { genesis: g.clone() }).0, SegReply::Created);
+    }
+    let signer = logkeeper_contract::Signer::from_seed(&[1; 32]);
+    let ct1 = logkeeper_testkit::sealed_fixture(false, b"ct1");
+    let ct2 = logkeeper_testkit::sealed_fixture(false, b"ct2");
+    let c1 = chain_step(&chain_base(id), &ct1);
+    let c2 = chain_step(&c1, &ct2);
+    let seal1 = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), chain_base(id), c1, Lsn(0));
+    let seal2 = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, Lsn(1));
+    let append = |at: u64, record: &Record, seal: BatchSeal| SegRequest::Append {
+        segment: id,
+        at: Lsn(at),
+        records: vec![record.clone()],
+        seal,
+    };
+    assert!(matches!(k1.step(&w, 10, append(1, &ct1, seal1)).0, SegReply::Accepted { accepted: Lsn(1), .. }));
+
+    // Append: the writer key signs batch 2 over another `previous`.
+    let forged2 = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), [9; 32], c2, Lsn(1));
+    let (reply, events) = k1.step(&w, 20, append(2, &ct2, forged2));
+    assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: Some(seal1) }));
+    assert!(events.is_empty(), "a definite refusal stores nothing");
+    assert_eq!(k1.state(id).unwrap().accepted, Lsn(1));
+    // The two signed payloads are the evidence: the held seal's chain is
+    // not the forged seal's `previous` at the same `previous_last`.
+    assert_eq!(seal1.last, forged2.previous_last);
+    assert!(seal1.equivocates(&forged2));
+    // A seal whose span is not the request's batch is malformed.
+    let shifted = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(0), chain_base(id), c2, Lsn(1));
+    assert_eq!(k1.step(&w, 20, append(2, &ct2, shifted)).0, SegReply::Refused(SegRefusal::Malformed));
+    // The genuine batch 2 is admitted.
+    assert!(matches!(k1.step(&w, 30, append(2, &ct2, seal2)).0, SegReply::Accepted { accepted: Lsn(2), .. }));
+
+    // Beacon: another `previous` at a held `previous_last`, or a span
+    // overlapping a held batch, is refused with the held seal at `last`.
+    let beacon = |seal| SegRequest::Beacon { segment: id, seal };
+    assert_eq!(
+        k1.step(&w, 40, beacon(forged2)).0,
+        SegReply::Refused(SegRefusal::Equivocated { held: Some(seal2) })
+    );
+    let overlapping = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(0), chain_base(id), c2, Lsn(2));
+    assert_eq!(
+        k1.step(&w, 40, beacon(overlapping)).0,
+        SegReply::Refused(SegRefusal::Equivocated { held: Some(seal2) })
+    );
+    // An honest beacon (seal 2 re-signed with a higher commit) is noted.
+    let resigned = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, Lsn(2));
+    let SegReply::State(state) = k1.step(&w, 50, beacon(resigned)).0 else {
+        panic!("an honest beacon is answered with the state");
+    };
+    assert_eq!(state.commit, Lsn(2));
+    // A lagging keeper (k2 holds nothing) cannot check: not yet, no refusal.
+    assert!(matches!(k2.step(&w, 50, beacon(forged2)).0, SegReply::State(_)));
+
+    // Repair: k2, fenced, offered both records with the forged seal 2.
+    assert!(matches!(
+        k2.step(&other, 5_000, SegRequest::Fence { segment: id }).0,
+        SegReply::Fenced(_)
+    ));
+    let repair = |seals: Vec<BatchSeal>| SegRequest::Repair {
+        segment: id,
+        at: Lsn(1),
+        records: vec![ct1.clone(), ct2.clone()],
+        seals,
+    };
+    let (reply, events) = k2.step(&other, 5_000, repair(vec![seal1, forged2]));
+    assert!(matches!(reply, SegReply::Refused(SegRefusal::Equivocated { .. })));
+    assert!(events.is_empty());
+    assert_eq!(k2.state(id).unwrap().accepted, Lsn(0));
+    let SegReply::State(state) = k2.step(&other, 5_000, repair(vec![seal1, seal2])).0 else {
+        panic!("the genuine repair is accepted");
+    };
+    assert_eq!(state.accepted, Lsn(2));
+    assert_eq!(state.tip, Some(seal2));
 }

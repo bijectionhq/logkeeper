@@ -55,6 +55,33 @@ impl Live {
         seal_verifies(&self.genesis, self.id, seal)
     }
 
+    /// HEADS-v1 H2: `seal.previous` against this keeper's chain at
+    /// `seal.previous_last`: held in `[base - 1, accepted]`, or in `extra`,
+    /// the chains a request's new records reach (`extra[i]` at
+    /// `accepted + 1 + i`).
+    pub(super) fn admit_previous(&self, seal: &BatchSeal, extra: &[Digest32]) -> law::PreviousAdmission {
+        let at = seal.previous_last;
+        let held = if at <= self.accepted {
+            self.chain_at(at)
+        } else {
+            usize::try_from(at.0 - self.accepted.0 - 1)
+                .ok()
+                .and_then(|i| extra.get(i).copied())
+        };
+        law::previous_admission(held.is_some(), held == Some(seal.previous))
+    }
+
+    /// HEADS-v1 H2: the `Equivocated` refusal of `seal`, with this keeper's
+    /// own seal at the same `last`, else the one ending at `previous_last`.
+    pub(super) fn evidence(&self, seal: &BatchSeal) -> SegRefusal {
+        let held = self
+            .seals
+            .get(&seal.last)
+            .or_else(|| self.seals.get(&seal.previous_last))
+            .copied();
+        SegRefusal::Equivocated { held }
+    }
+
     pub(super) fn note(&mut self, seal: &BatchSeal) {
         if seal.commit > self.commit || self.signed.is_none() {
             self.commit = Lsn(law::commit_after(self.commit.0, seal.commit.0));

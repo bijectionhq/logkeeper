@@ -20,5 +20,7 @@ mod tests;
 /// derived from the leading byte, not encoded apart); `0xF0` adds the
 /// segment-free `Witness` request and its `Witnessed` reply; `0xEF` adds the
 /// [`SegRefusal::Unavailable`](crate::SegRefusal::Unavailable) refusal
-/// (a keeper clock that jumped past its last witness).
-pub const VERSION: u8 = 0xEF;
+/// (a keeper clock that jumped past its last witness); `0xEE` (HEADS-v1)
+/// carries the 152-byte seal (`previous_last`, `previous`) and adds
+/// [`SegRefusal::Equivocated`](crate::SegRefusal::Equivocated).
+pub const VERSION: u8 = 0xEE;

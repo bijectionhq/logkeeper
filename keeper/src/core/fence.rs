@@ -86,6 +86,18 @@ impl Segments {
                 law::seal_covers(from.0, len, seal.last.0, chain_matches, seal_valid)
             })
             .collect();
+        // HEADS-v1 H2: each covering seal's `previous` is the chain at its
+        // `previous_last`, held here or reached by the repair's records; one
+        // whose `previous_last` is not held does not cover (not definite).
+        let mut admitted = Vec::with_capacity(covered.len());
+        for seal in covered {
+            match live.admit_previous(&seal, &chains) {
+                law::PreviousAdmission::Admit => admitted.push(seal),
+                law::PreviousAdmission::Equivocation => return refused(live.evidence(&seal)),
+                law::PreviousAdmission::NotYet => {}
+            }
+        }
+        let covered = admitted;
         let top = covered.iter().map(|seal| seal.last.0).max();
         let Some(kept) = law::repair_keeps(live.fenced, live.accepted.0, from.0, len, top)
         else {
