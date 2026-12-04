@@ -1,9 +1,9 @@
 # Segment keeper, writer and contract rules (IDEAL §0)
 
 **Shipped-verified.** Verus `0.2026.11.22.1ce6a59` with Z3 `4.16.0`
-verifies 78 functions (the shipped rules and the laws over them), and each
-of the 42 controls below fails at exactly its declared diagnostic in the
-mutated function (77 verified each). Nothing under proof uses `assume`, `admit` or
+verifies 79 functions (the shipped rules and the laws over them), and each
+of the 44 controls below fails at exactly its declared diagnostic in the
+mutated function (78 verified each). Nothing under proof uses `assume`, `admit` or
 `external_body`.
 
 The harness imports two shipped files:
@@ -38,7 +38,7 @@ about the decisions, not the cryptography.
 | K4 `last_masking` is the highest masking position ≤ `accepted`, or the base; monotone | `masking_step` | `k4_last_masking_is_the_highest_masking_position` | `masking-lowered` |
 | K4 masking binding: a record is accepted only if `masking == sealed[0]` | `masking_of`, `masking_bound` (contract) | `k4_masking_is_bound_to_the_sealed_byte` | `masking-bit-unbound`, `masking-from-any-byte` |
 | K5 repair only as a sealed, chain-consistent continuation of a fenced keeper's prefix | `seal_covers`, `repair_keeps` | `k5_repair_is_a_sealed_continuation`, `k5_cover_needs_chain_and_seal` | `repair-unfenced`, `cover-without-a-seal` |
-| K6 trim reclaims only positions ≤ the covering checkpoint's `through` (and ≤ `accepted`): the retained base becomes `min(through, accepted) + 1` and never decreases; expiry only of a never-appended segment | `trim_base`, `expires` | `k6_trim_reclaims_only_covered_positions`, `k6_retained_base_never_decreases`, `k6_expiry_needs_an_empty_segment` | `trim-past-through`, `expire-a-written-segment` |
+| K6 trim refuses exactly at overflow (`through == u64::MAX`, `TrimOutcome::Overflow`); otherwise it reclaims only positions ≤ the covering checkpoint's `through` (and ≤ `accepted`): the retained base becomes `min(through, accepted) + 1` and never decreases; expiry only of a never-appended segment | `trim_base`, `expires` | `k6_trim_reclaims_only_covered_positions`, `k6_retained_base_never_decreases`, `k6_expiry_needs_an_empty_segment` | `trim-past-through`, `trim-saturates-at-max`, `expire-a-written-segment` |
 | K7 `commit_seen` never decreases within a keeper incarnation | `commit_after` | `k7_commit_seen_is_monotone` | `commit-regresses` |
 | Q query combination (SPEC §5) | `summary_of`, `summary_join`, `answer` | `q_two`, `q_three` | `query-fenced-needs-all`, `query-commit-uncapped` |
 | W1 no append before the writer's own CAS, nor while broken | `installs`, `writer_may_append` | `w1_no_append_before_own_cas` | `install-before-cas`, `append-while-broken` |
@@ -46,7 +46,7 @@ about the decisions, not the cryptography.
 | Checkpoint `Committed`: `seal.last == through`, `seal.chain == chain`, `commit ≥ through` (and `through ≥ base`, seal verifies) | `committed_verdict` (contract) | `checkpoint_committed_needs_a_matching_committed_seal` | `committed-seal-elsewhere`, `committed-uncommitted` |
 | Checkpoint `Sealed`: a quorum certificate whose max accepted `E == through` | `certificate_admits` (contract) | `checkpoint_sealed_needs_a_quorum_at_e` | `sealed-below-e`, `sealed-without-quorum` |
 | Drop: `drop_admitted(coverage, end)` iff `coverage.through ≥ end` | `drop_covers` (contract) | `drop_admitted_iff_covered` | `drop-uncovered` |
-| K6 trim gate: `Log::trim` sends the covering checkpoint's own `through`, only if it is of the segment's db and verified | `trim_through` | `k6_trim_is_gated_on_a_covering_checkpoint` | `trim-ungated`, `trim-past-coverage` |
+| K6 trim gate: `Log::trim` sends the covering checkpoint's own `through`, only if it is of the segment's db and verified | `trim_through` | `k6_trim_is_gated_on_a_covering_checkpoint` | `trim-ungated`, `trim-past-coverage`, `trim-gate-passes-max` |
 | Fence certificate (`check_for`): distinct signed member replies, `E` = max `accepted`, all chains at `E` agree, quorum ≥ `QUORUM` (> half of 3 members) | `fence_end`, `is_member`, `seen_before`, `digest_eq` (contract) | `fence_certificate_quorum_and_end` | `fence-accepts-a-non-member`, `fence-counts-a-member-twice`, `fence-unsigned-reply`, `fence-chains-disagree-at-e`, `fence-quorum-of-one`, `fence-end-not-max`, `digest-eq-prefix`, `member-lookup-any` |
 | Drop `E(S)` (`admit_drop`): recorded end, else a `Sealed` checkpoint's `through`, else the queried target; admitted only with coverage ≥ it | `drop_end`, `drop_covers` (contract) | `drop_admitted_only_with_coverage_of_e` | `drop-end-ignores-recorded` |
 | W3 `K_S` genesis ordering: `Ready` needs `K_S` created; a lost or ambiguous CAS keeps `K_S` as an orphan (never deleted), an ambiguous one does not fence; orphans are deleted only after a won CAS, outside the head chain, at or below its base | `genesis_step`, `after_cas`, `orphan_deletable` | `w3_key_created_before_cas`, `w3_key_never_deleted_after_a_failed_or_ambiguous_cas` | `genesis-ready-without-key`, `ambiguous-cas-deletes-orphans`, `lost-cas-forgets-the-key`, `ambiguous-cas-fences`, `orphan-in-head-chain-deleted` |

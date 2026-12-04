@@ -23,7 +23,7 @@ code in phase 2; they remain in the git history.
 | Area | Status | Production code |
 | --- | --- | --- |
 | [`stream_frame`](verus/stream_frame/README.md) | Shipped-verified | `src/stream/kwire/layout.rs`: frame fields, length and checksum |
-| [`log_rules`](verus/log_rules/README.md) | Shipped-verified (78 functions, 42 controls) | `src/stream/log/rules.rs` (the keeper step's and writer's rules, the trim gate, the `K_S` genesis ordering) and `contract/src/rules.rs` (checkpoint, fence certificate, drop, roll, masking binding) |
+| [`log_rules`](verus/log_rules/README.md) | Shipped-verified (79 functions, 44 controls) | `src/stream/log/rules.rs` (the keeper step's and writer's rules, the trim gate, the `K_S` genesis ordering) and `contract/src/rules.rs` (checkpoint, fence certificate, drop, roll, masking binding) |
 
 ## IDEAL §0 segment keeper, writer and contract laws (`log_rules`)
 
@@ -39,10 +39,10 @@ genuine and forged repairs, trims, beacons, drops and expiry), checking K2 to K7
 step and replay at the end.
 
 **Run (2026-12-04).** Verus `0.2026.11.22.1ce6a59`, Z3 `4.16.0`, Rust `1.100.0`:
-`python3 verification/verus/run.py log_rules` verifies 78 functions with 0 errors (Verus's count; the
+`python3 verification/verus/run.py log_rules` verifies 79 functions with 0 errors (Verus's count; the
 35 shipped rule functions, 24 in `src/stream/log/rules.rs` and 11 in `contract/src/rules.rs`,
-and the 27 law and spec declarations are among them), and each of the 42 controls produces
-exactly its declared failure in the mutated function with 77 functions verified: a
+and the 27 law and spec declarations are among them), and each of the 44 controls produces
+exactly its declared failure in the mutated function with 78 functions verified: a
 postcondition, or, for the looping `fence_end` and `digest_eq`, the loop invariant or
 assertion that carries it. `stream_frame` verifies 5 functions and both of its controls. No function under proof
 uses `assume`, `admit` or `external_body`.
@@ -56,7 +56,7 @@ uses `assume`, `admit` or `external_body`.
 | K4 | `last_masking` is the highest masking position ≤ `accepted`, or `masking_base`; monotone, including across trim and drop | `masking_step` | **Shipped-verified** (Verus) (step rule), Tested (across drop) | `masking-lowered` | `rules::tests::k4_*`, `law_tests` |
 | K4 binding | A record's masking bit is accepted (keeper `Append`/`Repair`, reader open, proof) only if `masking == sealed[0]`; an empty record or a leading byte other than 0 or 1 binds no bit | `masking_of`, `masking_bound` (contract) | **Shipped-verified** (Verus) | `masking-bit-unbound`, `masking-from-any-byte` | `rules::tests::drop_roll_and_masking_rules` (contract), `segment_keys` tests, `keeper::tests` (flipped bit refused `Malformed`) |
 | K5 | Repair is accepted only as a chain-consistent continuation covered by a valid writer seal, never diverging from the keeper's prefix | `seal_covers`, `repair_keeps` | **Shipped-verified** (Verus) | `repair-unfenced`, `cover-without-a-seal` | `rules::tests::k5_*`, `keeper::tests::repair_*`, `law_tests` |
-| K6 | Trim is gated on a covering checkpoint of the segment's database that verified (`Log::trim`, through `trim_through`), and the keeper reclaims only positions ≤ its `through` and ≤ `accepted`: the retained base becomes `min(through, accepted) + 1` and never decreases; expiry applies only to an empty, never-appended segment; tombstones are permanent | `trim_through`, `trim_base`, `expires`; `Checkpoint::verify` itself (crypto, root fetch) and tombstones Rust only | **Shipped-verified** (Verus) (gate, trim rule, expiry), Tested (tombstones) | `trim-ungated`, `trim-past-coverage`, `trim-past-through`, `expire-a-written-segment` | `rules::tests::k6_*`, `keeper::tests::expiry_*`, `keeper::tests::a_dropped_segment_leaves_a_tombstone`, `law_tests` |
+| K6 | Trim is gated on a covering checkpoint of the segment's database that verified (`Log::trim`, through `trim_through`), and the keeper reclaims only positions ≤ its `through` and ≤ `accepted`: the retained base becomes `min(through, accepted) + 1` and never decreases; expiry applies only to an empty, never-appended segment; tombstones are permanent | `trim_through`, `trim_base`, `expires`; `Checkpoint::verify` itself (crypto, root fetch) and tombstones Rust only | **Shipped-verified** (Verus) (gate, trim rule, expiry), Tested (tombstones) | `trim-ungated`, `trim-past-coverage`, `trim-gate-passes-max`, `trim-past-through`, `trim-saturates-at-max`, `expire-a-written-segment` | `rules::tests::k6_*`, `keeper::tests::expiry_*`, `keeper::tests::a_dropped_segment_leaves_a_tombstone`, `law_tests` |
 | K7 | Within a keeper incarnation, `commit_seen` never decreases (a drop keeps it); after a restart it restarts at ≥ the max commit over replayed seals. Beacon commits are not persisted | `commit_after` | **Shipped-verified** (Verus) (step rule), Tested (restart, drop) | `commit-regresses` | `rules::tests::k7_*`, `law_tests`, `tests::a_keeper_restart_lowers_beacon_commit_and_readers_wait` |
 | Q | The query combination is a pure function of the quorum (SPEC §5): `fenced` = any; `target` = max `accepted`; `commit` = max(min `accepted`, max `commit_seen`), capped at `target`; `last_masking` = max, capped at `target` | `summary_of`, `summary_join`, `answer` (used by `combine`) | **Shipped-verified** (Verus) (quorums of two and three) | `query-fenced-needs-all`, `query-commit-uncapped` | `rules::tests::q_combination_is_the_spec_table` |
 | W1 | The writer appends nothing before it observed its own head CAS succeed, nor once broken or degraded | `installs`, `writer_may_append` | **Shipped-verified** (Verus) | `install-before-cas`, `append-while-broken` | `rules::tests::w_*`, `tests::no_append_before_the_writers_own_cas` |
@@ -80,7 +80,11 @@ SV = Shipped-verified (Verus). K8 (forget, epoch keys, manifests, floors) was de
 §0.1 and has no law. The first Verus run found `trim_base`'s spec (685567a0) false at
 `u64::MAX`, where `base` used to saturate; `trim_base` now uses checked arithmetic and refuses
 `TrimOutcome::Overflow` (`SegRefusal::Malformed` / `LogError::InvalidBasis`) when `through + 1`
-would overflow `u64` (no saturation).
+would overflow `u64` (no saturation), and `Log::trim` refuses such a checkpoint before
+verifying it (`trim_through`). Verified (dba1c460): `trim_base` refuses exactly when
+`through == u64::MAX` and otherwise advances the base strictly upward or leaves it unchanged;
+a gated trim never reaches the refusal (`k6_trim_is_gated_on_a_covering_checkpoint`);
+controls `trim-saturates-at-max`, `trim-gate-passes-max`.
 
 Notes on the statements as shipped:
 
