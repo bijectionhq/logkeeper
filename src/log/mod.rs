@@ -26,7 +26,7 @@ use logkeeper_contract::{
     MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, WITNESS_REUSE, ReadResult, Refusal, RootFetch, SegmentId,
     SegmentKeyError, SegmentKeys, UnknownCause, WriteError,
 };
-use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
+use logkeeper_proto::{HintState, SegRefusal, SegReply, SegRequest};
 use logkeeper_law as law;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -127,9 +127,11 @@ pub struct Candidate {
     pub load: u64,
     /// Segments it is sized for (0: fully loaded).
     pub capacity: u64,
-    /// The rank of the hint bucket it was read from among its zone's
-    /// non-empty buckets this node read (0 first, S1).
+    /// The rank of the leaf it was read from among its zone's non-empty
+    /// leaves this node read (0 first, S1, S6).
     pub rank: u32,
+    /// What its hint says (S7): `choose` skips a `Draining` keeper.
+    pub state: HintState,
 }
 
 /// The keepers a node may place segments on: the eligible hints of its
@@ -179,6 +181,7 @@ impl KeeperSet {
                     load: 0,
                     capacity: 1,
                     rank: 0,
+                    state: HintState::Active,
                 })
                 .collect(),
         )
@@ -199,9 +202,10 @@ impl KeeperSet {
         self.choose_scored(nonce, exclude).0
     }
 
-    /// S2: three members in three distinct zones, skipping `exclude`, and
-    /// how many candidates were scored by load. Per zone, among the
-    /// non-excluded candidates of its best-ranked bucket (a zone whose
+    /// S2: three members in three distinct zones, skipping `exclude` and
+    /// every `Draining` candidate (S7, [`law::placeable`]), and how many
+    /// candidates were scored by load. Per zone, among the placeable
+    /// candidates of its best-ranked bucket (a zone whose
     /// bucket is exhausted by `exclude` falls back to its next bucket), the
     /// top two by rendezvous on `(nonce, keeper)` ([`law::rendezvous_best`]),
     /// and of those the less loaded ([`law::prefer_second`]; ties keep the
@@ -213,11 +217,9 @@ impl KeeperSet {
         exclude: &HashSet<KeeperId>,
     ) -> (Option<Vec<Member>>, usize) {
         let mut zones: HashMap<&str, Vec<&Candidate>> = HashMap::new();
-        for candidate in self
-            .candidates
-            .iter()
-            .filter(|c| !exclude.contains(&c.member.keeper))
-        {
+        for candidate in self.candidates.iter().filter(|c| {
+            law::placeable(c.state == HintState::Active, exclude.contains(&c.member.keeper))
+        }) {
             zones
                 .entry(candidate.member.zone.as_str())
                 .or_default()
@@ -306,7 +308,9 @@ fn refusal_error(refusal: SegRefusal) -> Refusal {
         SegRefusal::NotSilent { remaining_ms } => Refusal::NotSilent { remaining_ms },
         SegRefusal::NotInScope => Refusal::NotInScope,
         SegRefusal::Gap { accepted } => Refusal::Gap { accepted },
-        SegRefusal::Full => Refusal::Full,
+        // S7: to a writer, a draining keeper is one that takes no new
+        // segment, as a full one.
+        SegRefusal::Full | SegRefusal::Draining => Refusal::Full,
         SegRefusal::NotFound => Refusal::NotFound,
         SegRefusal::FormatUnsupported => Refusal::FormatUnsupported,
         SegRefusal::Trimmed { base } => Refusal::Trimmed { base },
@@ -476,6 +480,7 @@ mod tests {
             load,
             capacity,
             rank,
+            state: HintState::Active,
         }
     }
 
@@ -542,6 +547,32 @@ mod tests {
             both.insert(in_a);
         }
         assert_eq!(both.len(), 2, "the rendezvous spreads ties");
+    }
+
+    /// S7: `choose` never returns a `Draining` candidate, even the only one
+    /// of its zone or the least loaded.
+    #[test]
+    fn choose_never_returns_a_draining_keeper() {
+        let mut draining = candidate(1, "a", 0, 100, 0);
+        draining.state = HintState::Draining;
+        let set = KeeperSet::ranked(vec![
+            draining,
+            candidate(2, "a", 99, 100, 0),
+            candidate(3, "b", 0, 1, 0),
+            candidate(4, "c", 0, 1, 0),
+        ]);
+        for nonce in 0..64u128 {
+            let chosen = set.choose(nonce, &HashSet::new()).unwrap();
+            assert!(chosen.iter().all(|m| m.keeper != KeeperId(1)), "{nonce}");
+        }
+        let mut alone = candidate(5, "d", 0, 1, 0);
+        alone.state = HintState::Draining;
+        let three = KeeperSet::ranked(vec![
+            candidate(3, "b", 0, 1, 0),
+            candidate(4, "c", 0, 1, 0),
+            alone,
+        ]);
+        assert_eq!(three.choose(0, &HashSet::new()), None, "a draining zone is no zone");
     }
 
     /// S2: only the best-ranked bucket of a zone is considered; once it is

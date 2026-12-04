@@ -81,6 +81,10 @@ pub struct Segments {
     cell: Option<CellId>,
     quiet_ms: u64,
     capacity: usize,
+    /// SCALE-v1.1 S7: takes no new segment (`Genesis` is refused
+    /// `Draining`); the segments it holds are served as before. Not
+    /// persisted: the shell sets it from configuration or a signal.
+    draining: bool,
     expiry_ms: u64,
     young: VecDeque<(u64, SegmentId)>,
     slots: HashMap<SegmentId, Slot>,
@@ -194,6 +198,7 @@ impl Segments {
             cell: None,
             quiet_ms,
             capacity,
+            draining: false,
             expiry_ms: DEFAULT_EXPIRY_MS.max(quiet_ms.saturating_mul(MIN_EXPIRY_QUIETS)),
             young: VecDeque::new(),
             slots: HashMap::new(),
@@ -215,6 +220,16 @@ impl Segments {
 
     pub fn quiet_ms(&self) -> u64 {
         self.quiet_ms
+    }
+
+    /// S7: enters (or leaves) draining: while draining, a genesis of a
+    /// segment not already held is refused `Draining`, definitely.
+    pub fn set_draining(&mut self, draining: bool) {
+        self.draining = draining;
+    }
+
+    pub fn draining(&self) -> bool {
+        self.draining
     }
 
     pub fn step(

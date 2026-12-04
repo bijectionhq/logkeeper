@@ -182,6 +182,7 @@ fn encode_refusal(out: &mut WireWriter, refusal: SegRefusal) {
         SegRefusal::Forged => out.u8(14),
         SegRefusal::Expired => out.u8(15),
         SegRefusal::Unavailable => out.u8(16),
+        SegRefusal::Draining => out.u8(17),
     }
 }
 

@@ -149,6 +149,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         SegReply::Refused(SegRefusal::Forged),
         SegReply::Refused(SegRefusal::Expired),
         SegReply::Refused(SegRefusal::Unavailable),
+        SegReply::Refused(SegRefusal::Draining),
     ];
     for rep in replies {
         let bytes = encode_reply(&rep);

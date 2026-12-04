@@ -29,7 +29,7 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
         zone: zone.to_owned(),
         address: String::new(),
         formats: vec![logkeeper_contract::LOG_FORMAT],
-        state: HintState::Serving,
+        state: HintState::Active,
         expires_at_ms: 2_000,
         free: 100,
         load: 0,
@@ -88,7 +88,7 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
     let store = MemoryHints::new();
     // A few keepers per zone: every keeper of a zone shares the root leaf.
     for member in world.keepers.members() {
-        let hint = KeeperHint::of(member.keeper, member.zone.clone(), "", HintState::Serving, 2_000, 100);
+        let hint = KeeperHint::of(member.keeper, member.zone.clone(), "", HintState::Active, 2_000, 100);
         store.publish_at("cell", &hint, 0).await.unwrap();
     }
     // Withdraw one keeper per zone: it stops answering, and its summary

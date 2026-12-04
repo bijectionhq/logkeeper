@@ -288,6 +288,18 @@ impl SegmentStore {
         self.state.lock().segments.live()
     }
 
+    /// SCALE-v1.1 S7: enters (or leaves) draining. While draining the
+    /// keeper refuses a new segment's genesis `SegRefusal::Draining` and
+    /// serves the segments it holds; its hint advertises `Draining`. Not
+    /// persisted: configuration or a signal sets it after a restart.
+    pub fn set_draining(&self, draining: bool) {
+        self.state.lock().segments.set_draining(draining);
+    }
+
+    pub fn draining(&self) -> bool {
+        self.state.lock().segments.draining()
+    }
+
     /// How far the last signed witness time is ahead of the wall clock now,
     /// in µs (0 if it is not ahead or none was signed). Logs an incident when
     /// it becomes more than `MAX_WITNESS_STEP` ahead, and when it recovers.

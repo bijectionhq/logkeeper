@@ -174,6 +174,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
             sync_mode: SyncMode::Full,
             quiet_ms: 1_000,
             capacity: 4096,
+            draining: false,
             segment_expiry_secs: 3600,
             hints: None,
             identity_reload_ms: 60_000,

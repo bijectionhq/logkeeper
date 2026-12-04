@@ -385,6 +385,7 @@ pub fn keeper_set_ranked(hints: &[RankedHint], now_ms: u64) -> KeeperSet {
                 load: ranked.hint.load,
                 capacity: ranked.hint.capacity,
                 rank: ranked.rank,
+                state: ranked.hint.state,
             })
             .collect(),
     )
@@ -405,6 +406,7 @@ pub fn keeper_set(hints: &[KeeperHint], now_ms: u64) -> KeeperSet {
                 load: hint.load,
                 capacity: hint.capacity,
                 rank: 0,
+                state: hint.state,
             })
             .collect(),
     )
@@ -625,7 +627,7 @@ mod tests {
             KeeperId(k),
             format!("z{}", k % zones),
             format!("h:{k}"),
-            HintState::Serving,
+            HintState::Active,
             10_000,
             100,
         )

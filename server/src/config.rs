@@ -42,6 +42,13 @@ pub struct Config {
     /// Most live segments held (`Full` beyond).
     #[serde(default = "default_capacity")]
     pub capacity: usize,
+    /// SCALE-v1.1 S7: start draining. A draining keeper refuses every new
+    /// segment's genesis (`SegRefusal::Draining`), advertises `Draining` in
+    /// its hint so placement skips it, and keeps serving the segments it
+    /// holds until they roll away. `SIGUSR1` enters draining at run time
+    /// (`docs/operator-guide.md`).
+    #[serde(default)]
+    pub draining: bool,
     /// Keeper expiry: an empty segment with no append for this long is dropped
     /// to a tombstone. Hours; at least 60 × `q`.
     #[serde(default = "default_expiry_secs")]

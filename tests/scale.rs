@@ -90,7 +90,7 @@ impl Cell {
                 member.keeper,
                 member.zone.clone(),
                 "",
-                HintState::Serving,
+                HintState::Active,
                 u64::MAX / 2,
                 1_000,
             )

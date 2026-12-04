@@ -221,12 +221,19 @@ impl Advertiser {
         hints.put(hint_key(&self.cell, bucket, &hint), hint.bytes()).await
     }
 
+    /// This keeper's hint at `now_ms`: `Draining` (S7) if the store is
+    /// draining, else the configured state.
     pub fn hint(&self, store: &SegmentStore, now_ms: u64) -> KeeperHint {
+        let state = if store.draining() {
+            HintState::Draining
+        } else {
+            self.state
+        };
         KeeperHint::of(
             self.keeper,
             self.zone.clone(),
             self.address.clone(),
-            self.state,
+            state,
             now_ms.saturating_add(self.ttl_ms),
             self.capacity.saturating_sub(store.live()) as u64,
         )
@@ -465,7 +472,7 @@ mod tests {
             keeper: KeeperId(keeper),
             zone: "a".into(),
             address: "127.0.0.1:7000".into(),
-            state: HintState::Serving,
+            state: HintState::Active,
             ttl_ms: 10_000,
             capacity: 100,
             depth: Arc::default(),
@@ -546,7 +553,7 @@ mod tests {
     #[tokio::test]
     async fn a_summary_cas_race_merges_instead_of_overwriting() {
         let hints = MemoryPublisher::default();
-        let hint = |k: u128| KeeperHint::of(KeeperId(k), "a", "h:1", HintState::Serving, 9_000, 1);
+        let hint = |k: u128| KeeperHint::of(KeeperId(k), "a", "h:1", HintState::Active, 9_000, 1);
         let depth = AtomicU32::new(0);
         for k in [1u128, 2] {
             let written = update_leaf(&hints, "c1", "a", hint_hash(KeeperId(k)), &depth, |m| {
@@ -599,10 +606,26 @@ mod tests {
         assert!(hints.0.lock().contains_key(&hint_key("c1", child, &hint)));
     }
 
+    /// S7: a draining keeper's round advertises `Draining`, which no node
+    /// places on.
+    #[tokio::test]
+    async fn a_draining_keeper_advertises_draining() {
+        let dir = tempfile::tempdir().unwrap();
+        let hints = MemoryPublisher::default();
+        let keeper = store(dir.path(), 7);
+        keeper.set_draining(true);
+        advertiser(7).round(&hints, &keeper, 1_000).await.unwrap();
+        let Some(BucketSummary::Leaf(members)) = summary(&hints, HintBucket::ROOT) else {
+            panic!("a root leaf");
+        };
+        assert_eq!(members.hints[0].state, HintState::Draining);
+        assert!(!members.hints[0].eligible(1_000));
+    }
+
     #[test]
     fn a_local_keeper_replaces_only_its_exact_hint() {
         let directory = tempfile::tempdir().unwrap();
-        let mut hint = KeeperHint::of(KeeperId(7), "zone-a", "127.0.0.1:5448", HintState::Serving, 100, 4);
+        let mut hint = KeeperHint::of(KeeperId(7), "zone-a", "127.0.0.1:5448", HintState::Active, 100, 4);
         publish_local(directory.path(), "cell-a", &hint, 0).unwrap();
         let path = directory.path().join(hint_key("cell-a", HintBucket::ROOT, &hint));
         assert_eq!(KeeperHint::decode(&std::fs::read(&path).unwrap()), Some(hint.clone()));

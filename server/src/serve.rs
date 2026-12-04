@@ -40,9 +40,11 @@ impl Config {
         let _ = reloading.acceptor()?;
         let keeper = logkeeper_contract::KeeperId(id.0);
         let segments = open_store(&self, keeper, &reloading, &cell)?;
+        segments.set_draining(self.draining);
 
         let mut background = JoinSet::new();
         start_reload(self.identity_reload_ms, &reloading, &stop, &mut background);
+        start_drain_signal(&segments, &stop, &mut background)?;
         start_hints(&self, keeper, &listener, &segments, &stop, &mut background).await?;
         metrics::start_metrics(self.metrics_listen, &segments, &stop, &mut background).await?;
 
@@ -109,6 +111,48 @@ fn start_reload(
     });
 }
 
+/// SCALE-v1.1 S7: `SIGUSR1` puts the keeper into draining, once and for
+/// the life of the process (restart without `draining` to take new
+/// segments again).
+#[cfg(unix)]
+fn start_drain_signal(
+    segments: &Arc<SegmentStore>,
+    stop: &CancellationToken,
+    background: &mut JoinSet<io::Result<()>>,
+) -> io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut drain = signal(SignalKind::user_defined1())?;
+    let segments = Arc::clone(segments);
+    let stop = stop.clone();
+    background.spawn(async move {
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return Ok::<_, io::Error>(()),
+                received = drain.recv() => {
+                    if received.is_none() {
+                        return Ok(());
+                    }
+                    if !segments.draining() {
+                        eprintln!("logkeeper keeper: SIGUSR1: draining; new segments are refused, held ones are served");
+                    }
+                    segments.set_draining(true);
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn start_drain_signal(
+    _segments: &Arc<SegmentStore>,
+    _stop: &CancellationToken,
+    _background: &mut JoinSet<io::Result<()>>,
+) -> io::Result<()> {
+    Ok(())
+}
+
 async fn start_hints(
     config: &Config,
     keeper: KeeperId,
@@ -142,7 +186,7 @@ async fn start_hints(
             keeper,
             zone: config.zone.clone(),
             address,
-            state: HintState::Serving,
+            state: HintState::Active,
             ttl_ms: hints.ttl_secs.max(3).saturating_mul(1000),
             capacity: config.capacity,
             depth: Arc::default(),

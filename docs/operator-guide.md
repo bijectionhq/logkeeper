@@ -26,9 +26,13 @@ fields the AWS module supplies.
   same value on the nodes. An empty segment can expire after
   `segment_expiry_secs`, which must be at least 60 times the quiet interval.
   A keeper at `capacity` can refuse new segments with `SegRefusal::Full`.
-- `hints` advertises the keeper's address and liveness under `hint/<cell>/`.
-  Hosted keepers publish to the registers bucket. For local development a
-  loopback listener can publish to an absolute `hints.directory`.
+- `hints` advertises the keeper's address and liveness under `hint/<cell>/`,
+  in its leaf `hint/<cell>/<zone>/b<prefix>/` of its zone's bucket trie. The
+  trie splits itself as keepers join (no leaf holds more than 64), so there
+  is no bucket count to configure. Hosted keepers publish to the registers
+  bucket. For local development a loopback listener can publish to an
+  absolute `hints.directory`.
+- `draining: true` starts the keeper draining (see below).
 - `identity_reload_ms` controls how often the keeper checks the certificate,
   private key and CA files for changes. By default it checks every second.
 - `metrics_listen` enables Prometheus text at `/metrics` over plain HTTP.
@@ -45,6 +49,31 @@ The process replays the WAL before serving. It shuts down on SIGINT or SIGTERM.
 Bring a restarted keeper back into service before stopping a second member of
 any segment ensemble. Follow the [keeper lifecycle](../deploy/README.md#keeper-lifecycle)
 for disk loss and replacements.
+
+## Drain a keeper
+
+Drain a keeper before retiring it or replacing its host. A draining keeper:
+
+- refuses every new segment's genesis with `SegRefusal::Draining`, a definite
+  refusal: it records nothing, and the writer places the segment on another
+  keeper of the zone;
+- keeps serving the segments it already holds (appends, reads, fences and
+  repairs) until their writers roll onto new segments, at the latest after
+  `D_seg`;
+- advertises `Draining` in its hint, so nodes stop choosing it at their next
+  hint refresh. A node that still holds an older `Active` hint meets the
+  refusal and retries elsewhere.
+
+Enter draining in either way:
+
+- set `"draining": true` in the configuration and restart the keeper, or
+- send `SIGUSR1` to the running process (`kill -USR1 <pid>`). It logs
+  `SIGUSR1: draining` once.
+
+Draining is not persisted and has no off switch at run time: to take new
+segments again, restart with `draining` unset. Watch
+`logkeeper_segments_live` fall to zero (or wait `D_seg`) before stopping the
+keeper, then follow the [keeper lifecycle](../deploy/README.md#keeper-lifecycle).
 
 ## Keeper loss and lost segments
 

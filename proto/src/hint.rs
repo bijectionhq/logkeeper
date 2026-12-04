@@ -22,15 +22,18 @@ use logkeeper_contract::{KeeperId, LOG_FORMAT};
 use logkeeper_law as law;
 use sha2::{Digest, Sha256};
 
-/// Whether a keeper takes new segments.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Whether a keeper takes new segments (SCALE-v1.1 S7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HintState {
-    Serving,
-    /// Takes no new segment; its writers self-seal elsewhere, paced.
+    #[default]
+    Active,
+    /// Takes no new segment (it refuses `Genesis` with
+    /// `SegRefusal::Draining`) and keeps serving the segments it holds
+    /// until they roll away; placement skips it.
     Draining,
 }
 
-/// One keeper's self-advertised record (`logkeeper/keeper-hint/v5\0`).
+/// One keeper's self-advertised record (`logkeeper/keeper-hint/v6\0`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeeperHint {
     pub keeper: KeeperId,
@@ -40,6 +43,7 @@ pub struct KeeperHint {
     pub address: String,
     /// Genesis formats it reads.
     pub formats: Vec<u16>,
+    /// `Active`, or `Draining` (S7): `Active` when a hint omits it.
     pub state: HintState,
     /// The writer's wall clock, ms since the Unix epoch, past which a reader
     /// ignores the hint.
@@ -53,9 +57,9 @@ pub struct KeeperHint {
     pub capacity: u64,
 }
 
-/// Format tag (bumped for IDEAL §0: epoch report fields removed). Older `v4`
-/// hints are refused.
-const TAG: &[u8] = b"logkeeper/keeper-hint/v5\0";
+/// Format tag (`v6`: the state moved to the optional trailer, S7). Older
+/// tags are refused.
+const TAG: &[u8] = b"logkeeper/keeper-hint/v6\0";
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&u16::try_from(s.len()).unwrap_or(u16::MAX).to_be_bytes());
@@ -115,9 +119,10 @@ impl KeeperHint {
     }
 
     /// Canonical bytes: tag, keeper u128, zone, address, formats (u16 count,
-    /// u16 each), state u8, expiry u64, free u64, load u64, capacity u64.
-    /// The last two are an optional trailer: a hint that ends after `free`
-    /// (written before S2) decodes with `load = 0`, `capacity = 1`.
+    /// u16 each), expiry u64, free u64, then an optional trailer: load u64
+    /// and capacity u64 (S2), then state u8 (S7, 0 `Active`, 1 `Draining`).
+    /// A hint that ends after `free` decodes with `load = 0`, `capacity =
+    /// 1`; one that ends after `capacity` decodes `Active`.
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = TAG.to_vec();
         out.extend_from_slice(&self.keeper.0.to_be_bytes());
@@ -127,14 +132,14 @@ impl KeeperHint {
         for format in &self.formats {
             out.extend_from_slice(&format.to_be_bytes());
         }
-        out.push(match self.state {
-            HintState::Serving => 0,
-            HintState::Draining => 1,
-        });
         out.extend_from_slice(&self.expires_at_ms.to_be_bytes());
         out.extend_from_slice(&self.free.to_be_bytes());
         out.extend_from_slice(&self.load.to_be_bytes());
         out.extend_from_slice(&self.capacity.to_be_bytes());
+        out.push(match self.state {
+            HintState::Active => 0,
+            HintState::Draining => 1,
+        });
         out
     }
 
@@ -146,17 +151,21 @@ impl KeeperHint {
         let formats = (0..input.u16()?)
             .map(|_| input.u16())
             .collect::<Option<Vec<_>>>()?;
-        let state = match input.take(1)?[0] {
-            0 => HintState::Serving,
-            1 => HintState::Draining,
-            _ => return None,
-        };
         let expires_at_ms = input.u64()?;
         let free = input.u64()?;
         let (load, capacity) = if input.0.is_empty() {
             (0, 1)
         } else {
             (input.u64()?, input.u64()?)
+        };
+        let state = if input.0.is_empty() {
+            HintState::Active
+        } else {
+            match input.take(1)?[0] {
+                0 => HintState::Active,
+                1 => HintState::Draining,
+                _ => return None,
+            }
         };
         input.0.is_empty().then_some(Self {
             keeper,
@@ -177,7 +186,7 @@ impl KeeperHint {
 
     pub fn eligible(&self, now_ms: u64) -> bool {
         self.live(now_ms)
-            && self.state == HintState::Serving
+            && self.state == HintState::Active
             && self.free > 0
             && self.formats.contains(&LOG_FORMAT)
     }
@@ -487,14 +496,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hints_round_trip_and_refuse_old_v4() {
-        let hint = KeeperHint::of(KeeperId(7), "a", "127.0.0.1:7000", HintState::Serving, 5_000, 100);
+    fn hints_round_trip_and_refuse_old_v5() {
+        let hint = KeeperHint::of(KeeperId(7), "a", "127.0.0.1:7000", HintState::Active, 5_000, 100);
         let bytes = hint.bytes();
         assert_eq!(KeeperHint::decode(&bytes), Some(hint.clone()));
         assert!(hint.eligible(4_999));
         assert!(!hint.eligible(5_000));
-        // Old v4 tag is refused.
-        let mut old = b"logkeeper/keeper-hint/v4\0".to_vec();
+        // The old v5 tag is refused.
+        let mut old = b"logkeeper/keeper-hint/v5\0".to_vec();
         old.extend_from_slice(&bytes[TAG.len()..]);
         assert_eq!(KeeperHint::decode(&old), None);
     }
@@ -504,22 +513,42 @@ mod tests {
     /// refused.
     #[test]
     fn load_and_capacity_default_for_older_hints() {
-        let hint = KeeperHint::of(KeeperId(7), "a", "h:1", HintState::Serving, 5_000, 10)
+        let hint = KeeperHint::of(KeeperId(7), "a", "h:1", HintState::Active, 5_000, 10)
             .with_load(30, 40);
         let bytes = hint.bytes();
         assert_eq!(KeeperHint::decode(&bytes), Some(hint.clone()));
-        let older = &bytes[..bytes.len() - 16];
+        let older = &bytes[..bytes.len() - 17];
         let decoded = KeeperHint::decode(older).unwrap();
         assert_eq!((decoded.load, decoded.capacity), (0, 1));
         assert_eq!(decoded.free, 10);
-        assert_eq!(KeeperHint::decode(&bytes[..bytes.len() - 8]), None);
+        assert_eq!(KeeperHint::decode(&bytes[..bytes.len() - 9]), None);
+    }
+
+    /// S7: the state is a one-byte trailer after capacity; a hint without
+    /// it decodes `Active`; a `Draining` hint round-trips and is not
+    /// eligible; an unknown state byte is refused.
+    #[test]
+    fn the_state_trailer_defaults_to_active() {
+        let mut hint = KeeperHint::of(KeeperId(7), "a", "h:1", HintState::Draining, 5_000, 10)
+            .with_load(1, 40);
+        let bytes = hint.bytes();
+        assert_eq!(KeeperHint::decode(&bytes), Some(hint.clone()));
+        assert!(!hint.eligible(1));
+        let without = KeeperHint::decode(&bytes[..bytes.len() - 1]).unwrap();
+        assert_eq!(without.state, HintState::Active);
+        assert!(without.eligible(1));
+        let mut unknown = bytes.clone();
+        *unknown.last_mut().unwrap() = 2;
+        assert_eq!(KeeperHint::decode(&unknown), None);
+        hint.state = HintState::Active;
+        assert_eq!(*hint.bytes().last().unwrap(), 0);
     }
 
     /// S6: a bucket is named by its bit prefix; a hint and its summary
     /// live under it; the hash spreads keepers across both halves.
     #[test]
     fn hint_keys_name_the_bucket_by_its_bit_prefix() {
-        let hint = KeeperHint::of(KeeperId(7), "a", "h:1", HintState::Serving, 5_000, 1);
+        let hint = KeeperHint::of(KeeperId(7), "a", "h:1", HintState::Active, 5_000, 1);
         assert_eq!(HintBucket::ROOT.name(), "b");
         assert_eq!(hint_members_key("c", "a", HintBucket::ROOT), "hint/c/a/b/_members");
         let hash = hint_hash(KeeperId(7));
@@ -545,7 +574,7 @@ mod tests {
     }
 
     fn member(k: u128, expires: u64) -> KeeperHint {
-        KeeperHint::of(KeeperId(k), "a", "h:1", HintState::Serving, expires, 1)
+        KeeperHint::of(KeeperId(k), "a", "h:1", HintState::Active, expires, 1)
     }
 
     #[test]

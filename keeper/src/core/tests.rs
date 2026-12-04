@@ -253,3 +253,28 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
     // Late append refuses Expired
     assert_eq!(k1.step(&w, 2_000, req).0, SegReply::Refused(SegRefusal::Expired));
 }
+
+/// SCALE-v1.1 S7: a draining keeper refuses a new segment's genesis
+/// `Draining` with no event (definite: nothing created), answers a retried
+/// genesis of a segment it already holds `Created`, and keeps serving
+/// appends to it; leaving draining takes new segments again.
+#[test]
+fn a_draining_keeper_refuses_new_segments_and_serves_its_own() {
+    let mut k1 = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let w = caller(1, "p1");
+    let held = genesis(Predecessor::Empty, 1, 1);
+    assert_eq!(k1.step(&w, 0, SegRequest::Genesis { genesis: held.clone() }).0, SegReply::Created);
+    k1.set_draining(true);
+    assert!(k1.draining());
+    let fresh = genesis(Predecessor::Empty, 1, 2);
+    let (reply, events) = k1.step(&caller(2, "p1"), 0, SegRequest::Genesis { genesis: fresh.clone() });
+    assert_eq!(reply, SegReply::Refused(SegRefusal::Draining));
+    assert!(events.is_empty(), "a Draining refusal records nothing");
+    assert_eq!(k1.live(), 1);
+    assert_eq!(k1.step(&w, 0, SegRequest::Genesis { genesis: held.clone() }).0, SegReply::Created);
+    let mut tw = TestWriter::new(1, &held);
+    let append = tw.append(vec![logkeeper_testkit::sealed_fixture(false, b"ct1")], Lsn(0));
+    assert!(matches!(k1.step(&w, 10, append).0, SegReply::Accepted { accepted: Lsn(1), .. }));
+    k1.set_draining(false);
+    assert_eq!(k1.step(&caller(2, "p1"), 0, SegRequest::Genesis { genesis: fresh }).0, SegReply::Created);
+}

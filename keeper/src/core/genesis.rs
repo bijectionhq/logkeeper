@@ -3,6 +3,7 @@ use std::sync::Arc;
 use logkeeper_contract::{
     IdentitySignature, IdentityVerifier, KeeperId, LOG_FORMAT, SegmentGenesis, SignKind,
 };
+use logkeeper_law as law;
 use logkeeper_proto::{Event, SegRefusal, SegReply};
 
 use super::{Caller, Segments, Slot, in_scope, predecessor_holds};
@@ -64,6 +65,11 @@ impl Segments {
             Some(Slot::Live(live)) if !live.fenced => return (SegReply::Created, Vec::new()),
             Some(_) => return refused(SegRefusal::Fenced),
             None => {}
+        }
+        // S7: a draining keeper takes no new segment. Definite: no event,
+        // nothing recorded; a segment it already holds was answered above.
+        if law::draining_refuses(self.draining, false) {
+            return refused(SegRefusal::Draining);
         }
         if self.live() >= self.capacity {
             return refused(SegRefusal::Full);
