@@ -14,8 +14,42 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 171,
+  "min_verified_functions": 175,
   "controls": {
+    "split-ignores-expected-end": {
+      "mutate": [
+        {
+          "file": "law/src/head.rs",
+          "find": "    match terminal_end(expected_end, end) {\n        Ok(_) => Ok(Transition::End { kind: EndKind::Split, end }),\n        Err(refusal) => Err(refusal),\n    }",
+          "replace": "    Ok(Transition::End { kind: EndKind::Split, end })"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/head.rs",
+          "function": "split_end",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 174
+    },
+    "settled-split-wakes": {
+      "mutate": [
+        {
+          "file": "law/src/head.rs",
+          "find": "        HeadShape::End { kind, .. } => Err(Refusal::Ended { kind }),",
+          "replace": "        HeadShape::End { kind: EndKind::Split, .. } => match next {\n            NextShape::Hot { .. } => Ok(Transition::Install { base: 0 }),\n            _ => Err(Refusal::Ended { kind: EndKind::Split }),\n        },\n        HeadShape::End { kind, .. } => Err(Refusal::Ended { kind }),"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/head.rs",
+          "function": "transition",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 174
+    },
     "recovery-bound-ignores-digest": {
       "mutate": [
         {

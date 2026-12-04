@@ -15,6 +15,7 @@
 //! | A given cut against the recovered end (Park, Moved from Hot) | `cut_at_end` |
 //! | `base = end + 1` inside the position space | `install_at` |
 //! | TERM-v1: the exact end | `terminal_end` |
+//! | Split: the exact end with a distinct ending kind | `split_end` |
 //! | Re-root (Cold → Cold), `RootBasis::fold`'s order | `reroot` |
 
 #[cfg(verus_keep_ghost)]

@@ -586,6 +586,51 @@ fn terminal_end_is_exact(head: HeadShape, next: NextShape, recovered: Recovered)
     }
 }
 
+/// A split needs the same fence as Terminal, and retains its own ending kind.
+fn hot_split_at_recovered_cut(expected_end: u64, recovered: Recovered) {
+    let split = NextShape::End(EndingShape::Split { expected_end });
+    let terminal = NextShape::End(EndingShape::Terminal { expected_end });
+    let result = transition(HeadShape::Hot, split, recovered);
+    match recovered {
+        Recovered::NotRun | Recovered::NoQuorum => {
+            let terminal_result = transition(HeadShape::Hot, terminal, recovered);
+            assert(result == terminal_result);
+        },
+        Recovered::Fenced(cut) => {
+            if expected_end == cut.through {
+                assert(result == Ok::<Transition, Refusal>(Transition::End {
+                    kind: EndKind::Split, end: cut.through,
+                }));
+            } else {
+                assert(result == Err::<Transition, Refusal>(Refusal::EndMismatch { actual: cut.through }));
+            }
+        },
+    }
+}
+
+/// A parked head splits directly at its own cut, without a fence.
+fn cold_split_at_parked_cut(through: u64, checkpointed: bool, expected_end: u64, recovered: Recovered) {
+    let head = HeadShape::Cold { through, checkpointed };
+    let next = NextShape::End(EndingShape::Split { expected_end });
+    let result = transition(head, next, recovered);
+    match recovered {
+        Recovered::NotRun => {
+            if expected_end == through {
+                assert(result == Ok::<Transition, Refusal>(Transition::End { kind: EndKind::Split, end: through }));
+            } else {
+                assert(result == Err::<Transition, Refusal>(Refusal::EndMismatch { actual: through }));
+            }
+        },
+        _ => assert(result == Err::<Transition, Refusal>(Refusal::Inconsistent)),
+    }
+}
+
+/// A settled split refuses every request, including a wake.
+fn settled_split_refuses_every_request(end: u64, next: NextShape, recovered: Recovered) {
+    let result = transition(HeadShape::End { kind: EndKind::Split, end }, next, recovered);
+    assert(result == Err::<Transition, Refusal>(Refusal::Ended { kind: EndKind::Split }));
+}
+
 /// A fence is requested only before recovery on a hot head.
 fn fence_only_from_hot(head: HeadShape, next: NextShape, recovered: Recovered) {
     let result = transition(head, next, recovered);
