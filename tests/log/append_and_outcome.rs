@@ -429,3 +429,123 @@ async fn a_degraded_writer_refuses_definitely_before_sending() {
     );
     world.assert_none_above(&segment, Lsn(2));
 }
+
+/// HEADS-v1, "Equivocation reaches the writer": one member holds the batch
+/// under another key holder's seals and refuses the writer's seal
+/// `Equivocated`, another accepts it, and the third never answers. No
+/// quorum, and a member may hold the batch, so the outcome cannot be
+/// definite: `Unknown(UnknownCause::Equivocated { held, sent })`, the
+/// evidence verifying and equivocating with the sent seal. The writer is
+/// compromised: its next append refuses `Fenced` before sending.
+#[tokio::test(start_paused = true)]
+async fn one_member_equivocating_and_one_accepting_is_unknown_equivocated() {
+    let world = World::new(Q);
+    let db = world.db(940);
+    let writer = world.log(1);
+    let (woke, w) = wake(&writer, &db, 1).await;
+    let segment = hot(&woke);
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let m = members(&segment);
+    let stolen = writer.writer_signer(segment.id).unwrap();
+    world.keepers.forge_appends(segment.id, stolen, &[m[1]]);
+    world.keepers.stop(m[2]);
+    let error = w.append(Lsn(2), vec![rec(b"b"), rec(b"c")]).await.unwrap_err();
+    let WriteError::Unknown(Unknown {
+        cause: UnknownCause::Equivocated {
+            held: Some(held),
+            sent,
+        },
+    }) = &error
+    else {
+        panic!("expected Unknown(Equivocated {{ held: Some(_), .. }}), got {error:?}");
+    };
+    assert_eq!((sent.previous_last, sent.last), (Lsn(1), Lsn(3)));
+    assert_eq!((held.previous_last, held.last), (Lsn(2), Lsn(3)));
+    assert!(held.equivocates(sent));
+    // The accepting member holds the batch: not "nothing appended".
+    assert_eq!(world.keepers.state(m[0], segment.id).unwrap().accepted, Lsn(3));
+    assert!(w.needs_reseal());
+    world.keepers.restart(m[2]);
+    assert_eq!(
+        w.append(Lsn(4), vec![rec(b"d")]).await,
+        Err(WriteError::Definite(Refusal::Fenced))
+    );
+    world.assert_none_above(&segment, Lsn(3));
+}
+
+/// HEADS-v1, "Equivocation reaches the writer": every member holds the
+/// batch under another key holder's seals, so every member refuses the
+/// writer's seal and none stored anything of this call:
+/// `Definite(Equivocated { held: Some(_), sent })`. Later appends refuse
+/// `Fenced` before sending, whatever their position.
+#[tokio::test(start_paused = true)]
+async fn every_member_equivocating_is_definite_and_later_appends_refuse() {
+    let world = World::new(Q);
+    let db = world.db(941);
+    let writer = world.log(1);
+    let (woke, w) = wake(&writer, &db, 1).await;
+    let segment = hot(&woke);
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let stolen = writer.writer_signer(segment.id).unwrap();
+    world.keepers.forge_appends(segment.id, stolen, &members(&segment));
+    let accepted = |keeper| {
+        world
+            .keepers
+            .wal(keeper)
+            .iter()
+            .filter(|event| matches!(event, logkeeper_proto::Event::Accepted { .. }))
+            .count()
+    };
+    let wal: Vec<_> = members(&segment).into_iter().map(accepted).collect();
+    let error = w.append(Lsn(2), vec![rec(b"b"), rec(b"c")]).await.unwrap_err();
+    let WriteError::Definite(Refusal::Equivocated {
+        held: Some(held),
+        sent,
+    }) = &error
+    else {
+        panic!("expected Definite(Equivocated {{ held: Some(_), .. }}), got {error:?}");
+    };
+    assert!(held.equivocates(sent));
+    // Each member stored only the impostor's two batches, nothing of the
+    // writer's refused request.
+    for (keeper, before) in members(&segment).into_iter().zip(wal) {
+        assert_eq!(accepted(keeper), before + 2, "{keeper:?}");
+    }
+    assert!(w.needs_reseal());
+    for at in [Lsn(4), Lsn(2)] {
+        assert_eq!(
+            w.append(at, vec![rec(b"d")]).await,
+            Err(WriteError::Definite(Refusal::Fenced))
+        );
+    }
+    world.assert_none_above(&segment, Lsn(3));
+}
+
+/// HEADS-v1, "Equivocation reaches the writer": a quorum acknowledges the
+/// batch and one member answers `Equivocated`. The append landed, so it
+/// succeeds, but the writer is compromised all the same: its next append
+/// refuses `Fenced` before sending.
+#[tokio::test(start_paused = true)]
+async fn an_equivocation_beside_a_quorum_still_compromises_the_writer() {
+    let world = World::new(Q);
+    let db = world.db(942);
+    let writer = world.log(1);
+    let (woke, w) = wake(&writer, &db, 1).await;
+    let segment = hot(&woke);
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let m = members(&segment);
+    let stolen = writer.writer_signer(segment.id).unwrap();
+    world.keepers.forge_appends(segment.id, stolen, &[m[2]]);
+    assert_eq!(
+        w.append(Lsn(2), vec![rec(b"b"), rec(b"c")]).await.map(|a| a.end),
+        Ok(Lsn(3))
+    );
+    // The late `Equivocated` reply is handled after the quorum returned.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(w.needs_reseal());
+    assert_eq!(
+        w.append(Lsn(4), vec![rec(b"d")]).await,
+        Err(WriteError::Definite(Refusal::Fenced))
+    );
+    world.assert_none_above(&segment, Lsn(3));
+}

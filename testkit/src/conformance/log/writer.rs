@@ -352,3 +352,43 @@ pub async fn a_handover_whose_root_does_not_fetch_is_refused_before_fencing<H: L
 async fn log_version<L: Reads + ?Sized>(log: &L, db: &DbRef) -> HeadVersion {
     log.head(db).await.unwrap().unwrap().version
 }
+
+/// HEADS-v1, "Equivocation reaches the writer": a forged re-sign of the
+/// writer's next batch end (another holder of its key got to every member
+/// first) makes every member refuse the writer's seal. Nothing of the call
+/// is stored, so the failure is definite, and it carries the evidence: a
+/// held seal that equivocates with the one sent. The writer's capability is
+/// compromised: every later append refuses `Fenced` before sending, and it
+/// needs a reseal.
+pub async fn a_forged_resign_is_a_definite_equivocation<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(420);
+    let (_, writer, segment, _) = hot_with(&log, &db, vec![record(b"a")]).await;
+    harness.forge_resign(&log, &segment);
+    assert!(!writer.needs_reseal());
+    let error = writer
+        .append(Lsn(2), vec![record(b"b"), record(b"c")])
+        .await
+        .unwrap_err();
+    let WriteError::Definite(Refusal::Equivocated {
+        held: Some(held),
+        sent,
+    }) = &error
+    else {
+        panic!("expected Definite(Equivocated {{ held: Some(_), .. }}), got {error:?}");
+    };
+    assert_eq!((sent.previous_last, sent.last), (Lsn(1), Lsn(3)));
+    assert_eq!(held.last, sent.last);
+    assert!(held.equivocates(sent), "the evidence equivocates with the sent seal");
+    assert!(sent.equivocates(held));
+    // Compromised: refused before sending, at the next position or any.
+    assert!(writer.needs_reseal());
+    assert_eq!(
+        writer.append(Lsn(4), vec![record(b"d")]).await.err(),
+        Some(Refusal::Fenced.into())
+    );
+    assert_eq!(
+        writer.append(Lsn(2), vec![record(b"b"), record(b"c")]).await.err(),
+        Some(Refusal::Fenced.into())
+    );
+}

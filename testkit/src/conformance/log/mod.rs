@@ -58,6 +58,7 @@ pub async fn run<H: LogHarness>(harness: &H) {
     seals::the_seal_chain_restarts_in_each_segment(harness).await;
     seals::seal_holding_of_a_dropped_segment_is_punctured(harness).await;
     seals::heads_answer_in_input_order(harness).await;
+    writer::a_forged_resign_is_a_definite_equivocation(harness).await;
 }
 
 #[cfg(test)]
@@ -111,6 +112,9 @@ mod tests {
         }
         fn verifier(&self) -> Arc<dyn logkeeper_contract::IdentityVerifier> {
             self.world.lock().unwrap().identities()
+        }
+        fn forge_resign(&self, _log: &MemoryLog, segment: &logkeeper_contract::SegmentRef) {
+            self.world.lock().unwrap().forge_resign(segment.id);
         }
     }
 

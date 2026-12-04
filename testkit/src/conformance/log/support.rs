@@ -25,6 +25,16 @@ pub trait LogHarness {
     fn quiet(&self) -> Duration;
     fn key(&self, n: u8) -> [u8; 32];
     fn verifier(&self) -> Arc<dyn logkeeper_contract::IdentityVerifier>;
+    /// HEADS-v1, "Equivocation reaches the writer": a second holder of
+    /// `segment`'s writer key (the writer `log` holds) gets to every member
+    /// first. The writer's next append of at least two records finds each
+    /// member holding the same records under the impostor's seals, split
+    /// after the first record, so every member refuses the writer's seal
+    /// `Equivocated` with the impostor's seal at the batch's `last` as
+    /// evidence. Logkeeper's harness steals the key (`Log::writer_signer`,
+    /// `testing` feature) for `MemoryKeepers::forge_appends`; the
+    /// reference's is `MemoryLogWorld::forge_resign`.
+    fn forge_resign(&self, log: &Self::Log, segment: &SegmentRef);
 }
 
 pub(super) fn record(bytes: &'static [u8]) -> Record {
