@@ -58,6 +58,11 @@ segment compare the full `DbRef`. Its guarantees:
   - The writer creates `K_S = Key32::random()` (create-if-absent via
     `SegmentKeys::create`) **before** the Hot CAS (`in parallel` with keeper
     `Genesis` RPCs); the CAS is never attempted unless `K_S` creation succeeded.
+  - **Each genesis attempt draws its own data key and writer key.** `K_S` data
+    keys are pairwise distinct: an attempt that loses leaves an orphan `K_S`
+    wrapping a key that never sealed anything, so an orphan `K_S` decrypts
+    nothing and dropping the installed `K_S` erases its segment while orphans
+    live (KEYREUSE-v1).
   - After a failed or ambiguous CAS, `K_S` is **never** deleted by the genesis
     path — a key whose segment actually became head would otherwise lose its
     data. (An ambiguous CAS also never fences the segment.)

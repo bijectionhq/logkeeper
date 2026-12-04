@@ -1479,12 +1479,16 @@ impl Log {
         predecessor: Predecessor,
         masking: Lsn,
     ) -> LogResult<(SegmentRef, Signer, Key32)> {
-        let (signer, _) = Signer::generate();
-        let data_key = Key32::random().map_err(|_| LogError::Unavailable)?;
         let mut exclude = HashSet::new();
         let mut last_error = LogError::Unavailable;
         let nonce = random_nonce();
         for attempt in 0..GENESIS_ATTEMPTS {
+            // A fresh writer key and data key per attempt: an attempt that
+            // loses leaves an orphan K_S, and that K_S must wrap a key that
+            // never sealed anything (one data key per K_S, one K_S per data
+            // key), so dropping the installed segment's K_S erases it.
+            let (signer, _) = Signer::generate();
+            let data_key = Key32::random().map_err(|_| LogError::Unavailable)?;
             let Some(members) = self.inner.keepers.lock().choose(nonce, &exclude) else {
                 return Err(last_error);
             };

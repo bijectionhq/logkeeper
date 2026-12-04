@@ -39,6 +39,8 @@
 //!    `Checkpoint` (`through >= E(S)`) exists.
 //! 8. Single head per version: an ambiguous CAS never yields two heads (strictly
 //!    linearizable `1, 2, ...` version sequence; strong read-after-write GETs).
+//! 9. One data key per `K_S` (KEYREUSE-v1): every data key handed to the key
+//!    home names one segment only, so an orphan `K_S` decrypts nothing.
 //!
 //! Run 1,000,000 seeds in release mode with real `keyhome`:
 //!   CARGO_INCREMENTAL=0 LOGKEEPER_CHAOS_SEEDS=1000000 \
@@ -529,6 +531,7 @@ struct ChaosSegmentKeys {
     faults: Mutex<KeyFaultState>,
     deleted: Mutex<HashSet<SegmentId>>,
     live: Mutex<HashSet<SegmentId>>,
+    data_keys: Mutex<HashMap<[u8; 32], SegmentId>>,
 }
 
 impl ChaosSegmentKeys {
@@ -543,6 +546,7 @@ impl ChaosSegmentKeys {
             faults: Mutex::default(),
             deleted: Mutex::default(),
             live: Mutex::default(),
+            data_keys: Mutex::default(),
         }
     }
 
@@ -618,6 +622,14 @@ impl SegmentKeys for ChaosSegmentKeys {
         key: &'a Key32,
     ) -> BoxFuture<'a, Result<(), SegmentKeyError>> {
         Box::pin(async move {
+            if let Some(other) = self.data_keys.lock().insert(*key.as_bytes(), segment)
+                && other != segment
+            {
+                panic!(
+                    "seed {}: invariant 9: segments {other:?} and {segment:?} share a data key",
+                    self.seed
+                );
+            }
             let fault = {
                 let mut f = self.faults.lock();
                 std::mem::take(&mut f.next_create)
@@ -1994,7 +2006,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         "seed {seed}: key home read failed when only secondary bucket was down"
                     );
                     // Create must fail closed while secondary is down!
-                    let dummy_key = Key32::new([0x77; 32]);
+                    let dummy_key = Key32::random().unwrap();
                     let dummy_id = SegmentId(rng.next_u64() as u128 | (1u128 << 127));
                     assert!(
                         segment_keys.create(&pool(), dummy_id, &dummy_key).await.is_err(),

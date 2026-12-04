@@ -34,7 +34,11 @@ empty restart, and the fresh-read steps.
 
 **Not modelled as steps.** Trim; cold restore, fork and re-root are stated at the level of
 their root bases (`Logkeeper.Ideal.Roots`); keys and encryption (§0.1); time-outs and
-liveness. Signatures are facts only their signer's step can create, so they are unforgeable by
+liveness. In particular the model assumes, and does not prove, that every segment's data key
+`K_S` is distinct from every other (an orphan `K_S` of a lost genesis attempt decrypts
+nothing), so a drop erases exactly its segment. The code check is
+`a_genesis_retry_leaves_an_orphan_k_s_that_decrypts_nothing` and chaos invariant 9
+(`docs/endgame/TRACE.md`, §0.1). Signatures are facts only their signer's step can create, so they are unforgeable by
 construction.
 -/
 

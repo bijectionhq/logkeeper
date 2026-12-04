@@ -3631,3 +3631,53 @@ async fn a_minority_accept_among_expiries_is_unavailable() {
         );
     }
 }
+
+/// KEYREUSE-v1: every genesis attempt draws its own data key. With one keeper
+/// per zone stopped, most wakes lose a genesis attempt and leave an orphan K_S
+/// beside the installed segment's. Every K_S ever created wraps a distinct
+/// data key, so an orphan K_S opens nothing the installed segment sealed, and
+/// dropping the installed K_S erases its records even while orphans live.
+#[tokio::test(start_paused = true)]
+async fn a_genesis_retry_leaves_an_orphan_k_s_that_decrypts_nothing() {
+    use logkeeper_contract::segment_keys::{open_record_payload, seal_record_payload};
+
+    let world = World::new(Q);
+    for m in world.keepers.members().iter().filter(|m| m.keeper.0 > 3) {
+        world.keepers.stop(m.keeper);
+    }
+    let writer = world.log(1);
+    let mut installed = Vec::new();
+    for n in 0..16u128 {
+        let db = world.db(7000 + n);
+        installed.push(hot(&wake(&writer, &db, 1).await).id);
+    }
+    let created = world.segment_keys.created();
+    let orphans: Vec<_> = created
+        .iter()
+        .filter(|(segment, _)| !installed.contains(segment))
+        .collect();
+    assert!(
+        orphans.len() >= 2,
+        "stopped keepers force genesis retries: {} K_S for {} segments",
+        created.len(),
+        installed.len()
+    );
+    assert_eq!(
+        world.segment_keys.shared_data_key(),
+        None,
+        "two K_S wrap the same data key"
+    );
+    for (segment, key) in created.iter().filter(|(s, _)| installed.contains(s)) {
+        let sealed = seal_record_payload(key, *segment, Lsn(1), false, b"secret").unwrap();
+        assert_eq!(
+            open_record_payload(key, *segment, Lsn(1), false, &sealed).unwrap(),
+            b"secret"
+        );
+        for (_, orphan_key) in &orphans {
+            assert!(
+                open_record_payload(orphan_key, *segment, Lsn(1), false, &sealed).is_err(),
+                "an orphan K_S opens the installed segment {segment:?}"
+            );
+        }
+    }
+}

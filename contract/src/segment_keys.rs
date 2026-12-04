@@ -283,6 +283,7 @@ enum Entry {
 #[derive(Default)]
 pub struct MemorySegmentKeys {
     entries: Mutex<HashMap<SegmentId, Entry>>,
+    created: Mutex<Vec<(SegmentId, [u8; 32])>>,
 }
 
 impl MemorySegmentKeys {
@@ -298,6 +299,29 @@ impl MemorySegmentKeys {
     /// Whether `segment`'s key was deleted (tombstoned).
     pub fn is_deleted(&self, segment: SegmentId) -> bool {
         matches!(self.entries.lock().get(&segment), Some(Entry::Deleted))
+    }
+
+    /// Every K_S ever created here, deleted ones included, in creation order.
+    pub fn created(&self) -> Vec<(SegmentId, Key32)> {
+        self.created
+            .lock()
+            .iter()
+            .map(|(segment, key)| (*segment, Key32::new(*key)))
+            .collect()
+    }
+
+    /// The K_S-uniqueness invariant: no two K_S ever created here wrap the
+    /// same data key, so an orphan K_S decrypts nothing of another segment.
+    /// Returns the first pair of segments that share a key.
+    pub fn shared_data_key(&self) -> Option<(SegmentId, SegmentId)> {
+        let created = self.created.lock();
+        let mut seen = HashMap::new();
+        for (segment, key) in created.iter() {
+            if let Some(first) = seen.insert(*key, *segment) {
+                return Some((first, *segment));
+            }
+        }
+        None
     }
 }
 
@@ -321,6 +345,7 @@ impl SegmentKeys for MemorySegmentKeys {
                             key: key.clone(),
                         },
                     );
+                    self.created.lock().push((segment, *key.as_bytes()));
                     Ok(())
                 }
             }
