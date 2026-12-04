@@ -856,7 +856,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | | `Reads::read` (fenced, no recorded end) | R | — | — |
 | `NotWriter` → `NotWriter` | `Maintenance::trim` (not this node's segment); a keeper's append refusal (internal: degrades) | C | `testkit/src/conformance/log/heads.rs::outsiders_are_refused` | — |
 | `NotSilent{remaining_ms}` → same | `Heads::seal` (fence before quiet `q`); `Maintenance::fence` | D | `testkit/src/conformance/log.rs::non_writer_fence_waits_for_silence` (c5 extends it: head version unchanged) | — |
-| `NotInScope` → same | every call (`scoped`, before any I/O); a keeper's genesis refusal in `seal` (before the CAS); `Clock::witness` | C | `testkit/src/conformance/log/heads.rs::outsiders_are_refused`; `tests/log.rs::a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothing` | — |
+| `NotInScope` → same | every call (`scoped`, before any I/O); a keeper's genesis refusal in `seal` (before the CAS); `Clock::witness` | C | `testkit/src/conformance/log/heads.rs::outsiders_are_refused`; `tests/log/witness.rs::a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothing` | — |
 | `Gap{accepted}` → same | `Writer::append` (`at != next`, before sending) | C | *`tests/log.rs::append_out_of_turn_is_a_gap_and_sends_nothing`* (c5) | — |
 | `Full` → same | `Heads::seal` (every genesis candidate refused `Full`; the CAS is never attempted) | D | *`tests/log.rs::genesis_refused_full_leaves_the_head_unchanged`* (c5) | — |
 | `NotFound` → same | `Heads::seal` and `Writer::reseal` (no head) | D | *`testkit/src/conformance/log/heads.rs::seal_of_an_absent_head_writes_nothing`* (c5) | — |
@@ -892,7 +892,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | | `Heads::{seal, create, adopt}` (CAS `Ambiguous` and the nonce re-read did not settle it) | **U** | *`tests/log.rs::an_ambiguous_cas_that_never_settles_is_unknown`* (c5) | `Reads::head`: a version still at `expected` makes a retry safe (the CAS admits one winner); a moved head is settled by `Ending::settled_by` or by comparing the head. An unknown `seal(Hot)` never yields a writer, so re-seal `Hot` from the observed version (§5.3) |
 | | `Maintenance::{fence, trim, drop_segment}` (no keeper quorum) | **U** | `tests/log.rs::drop_segment_fails_closed_when_key_delete_fails_and_retries` | Idempotent: retry. `K_S` tombstones are permanent, fence is monotone (K2), trim is monotone (K6) |
 | | `Writer::{checkpoint, committed_seal}` (not yet committed) → `Uncommitted{commit}` | C | `tests/log.rs::a_trim_below_a_pending_cut_keeps_its_seal_readable` (c5 asserts the new variant) | — |
-| | `Reads::*`, `Clock::witness` → `Unreachable` | R | `tests/log.rs::a_witness_refuses_when_no_quorum_survives_the_drop` | — |
+| | `Reads::*`, `Clock::witness` → `Unreachable` | R | `tests/log/witness.rs::a_witness_refuses_when_no_quorum_survives_the_drop` | — |
 | `Corrupted` → same | `Heads::seal` (a fence answer inconsistent; `admit`: a successor below a signed commit) | D | `tests/log.rs::a_successor_below_a_signed_commit_is_refused_by_the_new_writer` | — |
 | | `Reads::{head, read}`, `Clock::witness` (a forged answer, a key home corrupt) | R | `tests/log.rs::a_malicious_repairer_cannot_inject_records` | — |
 | *(new)* `EndMismatch{actual}` | `Heads::seal` (`Terminal`) | D | *`testkit/src/conformance/log/terminal.rs::a_terminal_seal_with_another_end_is_refused_end_mismatch`* (c2) | — |

@@ -138,6 +138,7 @@ May need repair (most likely first):
 |---|---|---|---|
 | G8 claim | Claim the client integration test split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
 | G8 support | Extract the shared client integration fixtures | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
+| G8 placement and witness | Move pool migration, keeper placement and witness scenarios | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
 
 ## Codex G9
 

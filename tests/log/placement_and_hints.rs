@@ -1,0 +1,141 @@
+use std::time::Duration;
+
+use bytes::Bytes;
+use logkeeper::KeeperSet;
+use logkeeper_contract::{DbRef, KeeperId, Lsn, Next};
+use logkeeper_testkit::MemoryKeepers;
+
+use super::support::{Q, World, hot_parts, rec};
+
+/// SPEC r4 §5.4: members come from self-advertised hints by rendezvous
+/// hashing, one per zone; a stale hint naming a dead keeper costs a failed
+/// genesis and a fall-over to its zone's next candidate.
+#[tokio::test]
+async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
+    use logkeeper::keeper_set;
+    use logkeeper_proto::{HintState, KeeperHint};
+    use std::collections::HashSet;
+
+    let world = World::new(Q);
+    let live = world.keepers.members();
+    let zones: Vec<String> = live
+        .iter()
+        .map(|m| m.zone.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let hint = |keeper: KeeperId, zone: &str| KeeperHint {
+        keeper,
+        zone: zone.to_owned(),
+        address: String::new(),
+        formats: vec![logkeeper_contract::LOG_FORMAT],
+        state: HintState::Serving,
+        expires_at_ms: 2_000,
+        free: 100,
+    };
+    let mut hints: Vec<KeeperHint> = live.iter().map(|m| hint(m.keeper, &m.zone)).collect();
+    // A dead keeper per zone whose hints have not expired yet.
+    let dead: HashSet<KeeperId> = (0..zones.len()).map(|i| KeeperId(900 + i as u128)).collect();
+    for (i, zone) in zones.iter().enumerate() {
+        hints.push(hint(KeeperId(900 + i as u128), zone));
+    }
+    let log = world.log(1);
+    log.set_keepers(keeper_set(&hints, 1_000));
+    let mut picked_dead_first = 0;
+    for n in 1..=24 {
+        let db = world.db(n);
+        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let (hot, w) = hot_parts(
+            log.seal(&db, cold.version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap(),
+        );
+        let segment = hot.value.segment().unwrap();
+        let members: HashSet<KeeperId> = segment.genesis.members.iter().map(|m| m.keeper).collect();
+        assert_eq!(members.len(), 3);
+        assert!(members.is_disjoint(&dead), "no dead keeper is a member");
+        let zones: HashSet<&str> = segment.genesis.members.iter().map(|m| m.zone.as_str()).collect();
+        assert_eq!(zones.len(), 3);
+        for member in &segment.genesis.members {
+            assert!(world.keepers.state(member.keeper, segment.id).is_some(), "created at every member");
+        }
+        let first = keeper_set(&hints, 1_000)
+            .choose(segment.genesis.nonce, &HashSet::new())
+            .unwrap();
+        if first.iter().any(|m| dead.contains(&m.keeper)) {
+            picked_dead_first += 1;
+        }
+        w.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
+    }
+    assert!(picked_dead_first > 0, "the hash did pick a dead keeper first, and fell over");
+}
+
+/// SPEC §5.6: after a zone loss every affected writer self-seals onto the
+/// surviving zones, largest unflushed tail first, through admission.
+#[tokio::test]
+async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
+    use logkeeper::Pacing;
+    use logkeeper::ResealQueue;
+    use std::collections::HashSet;
+
+    let mut world = World::new(Q);
+    world.keepers = MemoryKeepers::new(8, 4, u64::try_from(Q.as_millis()).unwrap());
+    let log = world.log(1);
+    let mut segments = Vec::new();
+    // The writers stay held (and beaconing) until the zone loss reseals.
+    let mut writers = Vec::new();
+    for n in 1..=8 {
+        let db = world.db(n);
+        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let (hot, writer) = hot_parts(
+            log.seal(&db, cold.version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap(),
+        );
+        segments.push((db, hot.value.segment().unwrap()));
+        writers.push(writer);
+    }
+    let lost = segments[0].1.genesis.members[0].zone.clone();
+    let dead: HashSet<KeeperId> = world
+        .keepers
+        .members()
+        .into_iter()
+        .filter(|m| m.zone == lost)
+        .map(|m| m.keeper)
+        .collect();
+    for keeper in &dead {
+        world.keepers.stop(*keeper);
+    }
+    // Fresh hints no longer name the lost zone's keepers.
+    log.set_keepers(KeeperSet::new(
+        world
+            .keepers
+            .members()
+            .into_iter()
+            .filter(|m| !dead.contains(&m.keeper))
+            .collect(),
+    ));
+    let affected: Vec<DbRef> = segments
+        .iter()
+        .filter(|(_, s)| s.genesis.members.iter().any(|m| dead.contains(&m.keeper)))
+        .map(|(db, _)| db.clone())
+        .collect();
+    assert!(!affected.is_empty());
+    let queue = ResealQueue::new(Pacing::per_second(100.0, 2, 2), Duration::from_millis(10));
+    let done = log
+        .reseal_paced(&queue, affected.clone(), |db| u64::try_from(db.db.0).unwrap() * 1000)
+        .await;
+    assert_eq!(done.len(), affected.len());
+    for (db, result) in done {
+        // Each reseal returns the new segment's only writer.
+        let (head, writer) = hot_parts(result.unwrap());
+        let segment = head.value.segment().unwrap();
+        assert_eq!(writer.segment(), &segment);
+        assert!(
+            segment.genesis.members.iter().all(|m| !dead.contains(&m.keeper)),
+            "{db:?} left the lost zone"
+        );
+        let zones: HashSet<&str> = segment.genesis.members.iter().map(|m| m.zone.as_str()).collect();
+        assert_eq!(zones.len(), 3);
+    }
+}
