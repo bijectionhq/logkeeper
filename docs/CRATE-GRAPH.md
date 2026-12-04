@@ -1023,7 +1023,7 @@ change:
 
 #### SCALE-v1.1 discovery delta (2026-12-04)
 
-Keeper discovery RTDB can share instead of keeping its own (`5a8916f2`, `e783de3a`, built: no). Additive: no
+Keeper discovery RTDB can share instead of keeping its own (`780f524d`, `44e707bc`, built: no). Additive: no
 signature changed.
 
 | Item | Before | Now |
