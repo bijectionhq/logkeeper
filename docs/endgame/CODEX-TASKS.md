@@ -171,3 +171,42 @@ crate's root facade is unchanged.
 caution: `keeper-not-codec` crate-graph rule applies to `logkeeper_keeper::core`; `law_tests` and keeper unit tests
 live beside it — keep their `use super::` paths resolving. Verus/link bindings: run `run.py --static`.
 done-when: `decide` under ~60 lines; no core file over ~350 lines; gates pass.
+
+> **API freeze (2026-12-04):** RTDB is migrating to 4251b865. Until it reports done, no public item of any
+> Logkeeper crate may be removed, renamed or change signature. Additive and private-layout changes only.
+
+## G7 Split `logkeeper::Log` by role
+status: todo
+files: `src/log.rs` (2,849 lines), `src/recovery.rs`, `src/writer.rs`, `src/lib.rs`
+today: `Log` (`log.rs:234`, 46 methods, ~2,300 lines in 2 impl files) implements all five API-v1 role traits
+(`Heads`, `Reads`, `Writer` host, `Maintenance`, `Clock`) plus `seal_steps`, genesis `prepare`, install, fence and
+recover, checkpoint building, orphan bookkeeping and witness, in one file.
+target: private modules under `src/log/`, each an `impl Log` / trait-impl block moved verbatim:
+`heads.rs` (create, adopt, seal, seal_steps, the `Heads` impl), `genesis.rs` (prepare, install,
+sealed_predecessors, fence_unused, admit), `reads.rs` (`Reads` impl, read, feed, query, fresh, predecessor),
+`maintenance.rs` (`Maintenance` impl: fence, trim, drop_segment, orphans), `clock.rs` (`Clock`/witness),
+`checkpoint.rs` (checkpoint, committed_seal and their predecessor walk); `log/mod.rs` keeps `Log`, `Inner`,
+construction and shared helpers. `writer.rs`'s `WriterHost` boundary stays (no `writer`→`log` cycle; crate-graph
+R8b).
+done-when: no file under `src/log/` over ~450 lines; `Log` keeps its public surface byte-identical; gates pass.
+
+## G8 Split the client integration tests by topic
+status: todo
+files: `tests/log.rs` (4,585 lines)
+target: `tests/log/main.rs` with shared fixtures in `tests/log/support.rs` and one module per topic (e.g.
+`genesis`, `seal_and_terminal`, `append_and_outcome`, `reads_and_feeds`, `fence_and_recovery`, `checkpoint`,
+`drop_and_keys`, `witness`, `placement_and_hints`, `pool_move`). Move tests verbatim; every test keeps its name
+(TRACE.md and VERIFY-DEBT.md cite them by name — update any path cited as `tests/log.rs::name` to the new module
+path).
+done-when: no test file over ~600 lines; the test name set is identical before and after (compare a
+`grep -h 'fn ' | sort` of `#[tokio::test]`/`#[test]` functions); gates pass.
+
+## G9 Split the conformance suite and the reference log
+status: todo
+files: `testkit/src/conformance/log.rs` (2,048 lines), `testkit/src/reference.rs` (1,343 lines; `MemoryLog`, 24
+methods, 1,018 lines)
+target: `conformance/log/` with one private module per contract area (heads, terminal, writer, reads, checkpoint,
+drop, witness), `run` and `LogHarness` unchanged at `logkeeper_testkit::conformance`; `reference/` with
+`MemoryLog`'s role-trait impls one per module (`heads`, `reads`, `writer`, `maintenance`, `clock`) and the world
+state in `reference/world.rs`. Public testkit surface (wave-5 facade) unchanged.
+done-when: no file over ~500 lines; conformance case names unchanged (TRACE cites them); gates pass.
