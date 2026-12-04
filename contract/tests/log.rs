@@ -622,3 +622,29 @@ fn seal_chain_links_and_a_forged_chain_equivocates() {
     assert!(first.equivocates(&off_chain));
     assert!(!off_chain.links_onto(&first));
 }
+
+/// HEADS-v1 H1 (RTDB P29): a re-signature of a batch end keeps its
+/// `previous_last` and `previous`. Batches base -> A@12 and A -> B@13; B@13
+/// re-signed over the base (`previous_last` 10, `previous = chain_base`)
+/// reaches 13 with the right chain but is not a re-signature of B: it
+/// equivocates with it. An honest re-signature (another commit) is one.
+#[test]
+fn a_reseal_keeps_its_ends_previous() {
+    let writer = Signer::from_seed(&[42; 32]);
+    let mut g = genesis();
+    g.segment_key = writer.public_key();
+    let seg = SegmentRef::new(g);
+    let base = chain_base(seg.id);
+    let c12 = chain_fold_leaves(base, &[[1; 32], [2; 32]]);
+    let c13 = chain_fold_leaves(c12, &[[3; 32]]);
+    let b = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, Lsn(12));
+    let honest = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, Lsn(13));
+    assert!(honest.reseals(&b) && !honest.equivocates(&b));
+    let over_base = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(10), base, c13, Lsn(13));
+    assert!(!over_base.reseals(&b) && over_base.equivocates(&b));
+    let other_previous = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), base, c13, Lsn(13));
+    assert!(!other_previous.reseals(&b) && other_previous.equivocates(&b));
+    // A seal at another end is never a re-signature of `b`.
+    let next = BatchSeal::sign_batch(&writer, seg.id, Lsn(14), Lsn(13), c13, [4; 32], Lsn(13));
+    assert!(!next.reseals(&b));
+}

@@ -409,6 +409,25 @@ impl BatchSeal {
         )
     }
 
+    /// HEADS-v1 H1: whether this seal is a re-signature of `held`, a seal
+    /// ending at the same `last`: it keeps `held`'s `previous_last`,
+    /// `previous` and `chain`, only `commit` may differ
+    /// (`logkeeper_law::reseal_admission`). A seal at another `last` is not
+    /// a re-signature of `held`. When this is false at one `last`, the two
+    /// seals equivocate (`equivocates`).
+    pub fn reseals(&self, held: &BatchSeal) -> bool {
+        self.last == held.last
+            && matches!(
+                logkeeper_law::reseal_admission(
+                    held.previous_last.0,
+                    self.previous_last.0,
+                    self.previous == held.previous,
+                    self.chain == held.chain,
+                ),
+                logkeeper_law::ResealAdmission::Admit
+            )
+    }
+
     pub fn put(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.last.0.to_be_bytes());
         out.extend_from_slice(&self.previous_last.0.to_be_bytes());
