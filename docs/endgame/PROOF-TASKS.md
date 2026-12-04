@@ -599,7 +599,7 @@ question: `flush` returns a WAL write or sync error with the queue mutex release
   or must source close this interval to satisfy the stated failure boundary?
 
 ## S2-advance-continuity Verified feed evidence links to a database cut
-status: claimed: codex-logkeeper 2026-12-05T00:38:54+0100
+status: written baa5c23dd52d42d02686b8042283dfd0bab91d45
 files: contract/src/advances.rs; src/log/advances.rs; keeper/src/core/advances.rs; docs/endgame/HEADS-v1.md
 obligation: Every entry returned by `PoolFeed::advances` is bound to the requested scope and feed-key interval and its
   genesis-derived segment id and verifies under that genesis's segment key. For entries verified for
