@@ -139,7 +139,7 @@ maps-to: logkeeper_law::append_outcome
 mutation-controls: as in API1-c5-append-outcome
 
 ## SCALE-S1-rendezvous-best The rendezvous winner is the greatest untaken score, lowest index first
-status: todo
+status: claimed: codex-logkeeper 2026-12-04T15:16:11+0100
 files: law/src/scale.rs; verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/SCALE-v1.md S1, S2, S3
 obligation: Add `#[path = "../../../law/src/scale.rs"] mod scale;` to `proof.rs` and `--verify-module scale` to
   `area.json`. Verify, as shipped, `fn rendezvous_best(scores: &[u64], taken: &[bool]) -> Option<usize>` under
@@ -155,6 +155,8 @@ mutation-controls: rendezvous-ties-to-last: file law/src/scale.rs, find `Some(w)
   replace `Some(w) => scores[i] >= scores[w],`, expect `{file: law/src/scale.rs, function: rendezvous_best,
   category: postcondition not satisfied}`; rendezvous-ignores-taken: find `let free = i >= taken.len() ||
   !taken[i];` replace `let free = true;`, expect the same diagnostic.
+question: Both mutations can invalidate the winner of the scanned prefix before the loop exits. The controls
+  expect a loop invariant diagnostic at that point. Confirm its wording in the final Verus pass.
 
 ## SCALE-S2-prefer-second Power of two choices compares load ratios without overflow
 status: todo

@@ -10,6 +10,7 @@ use super::acceptance::{
 use super::head::{
     transition, EndKind, EndingShape, HeadShape, NextShape, Recovered, Refusal, Transition,
 };
+use super::scale::rendezvous_best;
 use super::segment::*;
 use vstd::prelude::*;
 
@@ -593,6 +594,141 @@ fn install_base_is_end_plus_one(head: HeadShape, next: NextShape, recovered: Rec
             HeadShape::End { .. } => assert(false),
         }
     }
+}
+
+// ---- SCALE-v1 rendezvous ranking -----------------------------------------
+
+open spec fn rendezvous_precedes(scores: Seq<u64>, first: usize, second: usize) -> bool {
+    scores[first as int] > scores[second as int]
+        || (scores[first as int] == scores[second as int] && first < second)
+}
+
+/// Each pass takes the next member of the stable descending ranking.
+fn rendezvous_walk_is_a_ranking(scores: &[u64], mut taken: Vec<bool>, passes: usize)
+    -> (ranked: Vec<usize>)
+    requires
+        passes <= scores@.len(),
+        taken@.len() == scores@.len(),
+        forall|j: int| 0 <= j < taken@.len() ==> !(#[trigger] taken@[j]),
+    ensures
+        ranked@.len() == passes,
+        ranked@.no_duplicates(),
+        forall|i: int| 0 <= i < ranked@.len() ==> (#[trigger] ranked@[i]) < scores@.len(),
+        forall|i: int, j: int| 0 <= i < j < ranked@.len()
+            ==> #[trigger] rendezvous_precedes(scores@, ranked@[i], ranked@[j]),
+        forall|i: int, j: int| 0 <= i < ranked@.len() && 0 <= j < scores@.len()
+            && !ranked@.contains(j as usize)
+            ==> #[trigger] rendezvous_precedes(scores@, ranked@[i], j as usize),
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+    broadcast use vstd::set_lib::range_set_properties;
+    broadcast use vstd::set::group_set_lemmas;
+
+    let mut ranked = Vec::<usize>::new();
+    let ghost mut free = Set::range(0, scores@.len() as int);
+    while ranked.len() < passes
+        invariant
+            ranked@.len() <= passes <= scores@.len(),
+            taken@.len() == scores@.len(),
+            free.finite(),
+            free.len() + ranked@.len() == scores@.len(),
+            forall|j: int| #[trigger] free.contains(j)
+                <==> (0 <= j < scores@.len() && !taken@[j]),
+            forall|j: int| 0 <= j < scores@.len()
+                ==> (#[trigger] taken@[j]) == ranked@.contains(j as usize),
+            forall|i: int| 0 <= i < ranked@.len() ==> (#[trigger] ranked@[i]) < scores@.len(),
+            forall|i: int, j: int| 0 <= i < j < ranked@.len()
+                ==> #[trigger] rendezvous_precedes(scores@, ranked@[i], ranked@[j]),
+            forall|i: int, j: int| 0 <= i < ranked@.len() && 0 <= j < scores@.len() && !taken@[j]
+                ==> #[trigger] rendezvous_precedes(scores@, ranked@[i], j as usize),
+        decreases passes - ranked@.len(),
+    {
+        let winner = match rendezvous_best(scores, taken.as_slice()) {
+            Some(winner) => winner,
+            None => {
+                assert forall|j: int| #[trigger] free.contains(j) implies false by {
+                    assert(0 <= j < scores@.len() && !taken@[j]);
+                    assert(taken@[j]);
+                };
+                assert(free =~= Set::<int>::empty());
+                assert(false);
+                return ranked;
+            },
+        };
+        let ghost prior = ranked@;
+        let ghost prior_taken = taken@;
+        let ghost prior_free = free;
+        assert(prior_free.contains(winner as int));
+        taken[winner] = true;
+        ranked.push(winner);
+        proof {
+            free = prior_free.remove(winner as int);
+            assert(taken@ == prior_taken.update(winner as int, true));
+            assert(ranked@ == prior.push(winner));
+            assert forall|j: int| #[trigger] free.contains(j)
+                <==> (0 <= j < scores@.len() && !taken@[j]) by {
+                assert(prior_free.contains(j)
+                    <==> (0 <= j < scores@.len() && !prior_taken[j]));
+            };
+            assert forall|j: int| 0 <= j < scores@.len()
+                implies (#[trigger] taken@[j]) == ranked@.contains(j as usize) by {
+                if j == winner as int {
+                    assert(ranked@[prior.len() as int] == winner);
+                    assert(ranked@.contains(j as usize));
+                } else {
+                    assert(taken@[j] == prior_taken[j]);
+                    assert(prior_taken[j] == prior.contains(j as usize));
+                    if prior.contains(j as usize) {
+                        let i = choose|i: int| 0 <= i < prior.len() && prior[i] == j as usize;
+                        assert(ranked@[i] == prior[i]);
+                    }
+                    if ranked@.contains(j as usize) {
+                        let i = choose|i: int| 0 <= i < ranked@.len() && ranked@[i] == j as usize;
+                        assert(i < prior.len()) by {
+                            if i == prior.len() {
+                                assert(ranked@[i] == winner);
+                            }
+                        };
+                        assert(prior[i] == j as usize);
+                    }
+                }
+            };
+            assert forall|i: int, j: int| 0 <= i < j < ranked@.len()
+                implies #[trigger] rendezvous_precedes(scores@, ranked@[i], ranked@[j]) by {
+                assert(ranked@[i] == prior[i]);
+                if j < prior.len() {
+                    assert(ranked@[j] == prior[j]);
+                    assert(rendezvous_precedes(scores@, prior[i], prior[j]));
+                } else {
+                    assert(ranked@[j] == winner);
+                    assert(rendezvous_precedes(scores@, prior[i], winner));
+                }
+            };
+            assert forall|i: int, j: int| 0 <= i < ranked@.len() && 0 <= j < scores@.len() && !taken@[j]
+                implies #[trigger] rendezvous_precedes(scores@, ranked@[i], j as usize) by {
+                assert(j != winner as int && !prior_taken[j]);
+                if i < prior.len() {
+                    assert(ranked@[i] == prior[i]);
+                    assert(rendezvous_precedes(scores@, prior[i], j as usize));
+                } else {
+                    assert(ranked@[i] == winner);
+                    assert(scores@[j] <= scores@[winner as int]);
+                    if j < winner as int {
+                        assert(scores@[j] < scores@[winner as int]);
+                    }
+                }
+            };
+        }
+    }
+    assert forall|i: int, j: int| 0 <= i < ranked@.len() && 0 <= j < ranked@.len() && i != j
+        implies ranked@[i] != ranked@[j] by {
+        if i < j {
+            assert(rendezvous_precedes(scores@, ranked@[i], ranked@[j]));
+        } else {
+            assert(rendezvous_precedes(scores@, ranked@[j], ranked@[i]));
+        }
+    };
+    ranked
 }
 
 } // verus!

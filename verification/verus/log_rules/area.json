@@ -10,10 +10,46 @@
     "--verify-module",
     "head",
     "--verify-module",
+    "scale",
+    "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 104,
+  "min_verified_functions": 106,
   "controls": {
+    "rendezvous-ties-to-last": {
+      "mutate": [
+        {
+          "file": "law/src/scale.rs",
+          "find": "Some(w) => scores[i] > scores[w],",
+          "replace": "Some(w) => scores[i] >= scores[w],"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/scale.rs",
+          "function": "rendezvous_best",
+          "category": "invariant not satisfied at end of loop body"
+        }
+      ],
+      "min_verified_functions": 105
+    },
+    "rendezvous-ignores-taken": {
+      "mutate": [
+        {
+          "file": "law/src/scale.rs",
+          "find": "let free = i >= taken.len() || !taken[i];",
+          "replace": "let free = true;"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/scale.rs",
+          "function": "rendezvous_best",
+          "category": "invariant not satisfied at end of loop body"
+        }
+      ],
+      "min_verified_functions": 105
+    },
     "append-unknown-as-definite": {
       "mutate": [
         {

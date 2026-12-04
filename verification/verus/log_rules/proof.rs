@@ -7,3 +7,5 @@ mod segment;
 mod acceptance;
 #[path = "../../../law/src/head.rs"]
 mod head;
+#[path = "../../../law/src/scale.rs"]
+mod scale;
