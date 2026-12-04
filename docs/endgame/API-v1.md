@@ -906,8 +906,10 @@ the `Unavailable` rows above, and `EndMismatch` and `Exhausted` have their own.
 `Writer::append` is **Definite** in exactly two cases:
 - it sent nothing (`Gap`, `TooLarge`, a roll due, the writer already broken or degraded, or payload sealing
   failed);
-- every member answered a refusal, so none can hold the batch. The refusal is then `Fenced` if any member
-  answered `Fenced`, else `Expired` if any answered `NotFound` or `Expired`, else `Unreachable`.
+- every member answered a refusal, so none can hold the batch, AND that refusal is `Fenced` or `Expired`: the
+  outcome is `Fenced` if any member answered `Fenced`, else `Expired` if any answered `NotFound` or `Expired`.
+  A sent batch that every member refused for any other reason is `Unknown` (conservative; design partner,
+  2026-12-04). `Unreachable` is definite only when nothing was sent.
 
 In every other failure it is `Unknown(Append)`. The decision is the existing `maybe_held` flag, moved into the
 writer laws (`law/src/segment.rs`, beside `break_on`) and Verus-verified in c5:
@@ -925,7 +927,7 @@ The function returns:
 - `!sent` → `DefiniteUnreachable` (the caller substitutes its own pre-send refusal);
 - `sent && any_held` → `Unknown`;
 - otherwise `Definite(Break::Fenced)` if `any_fenced`, else `Definite(Break::Expired)` if `any_expired`, else
-  `DefiniteUnreachable`.
+  `Unknown`.
 
 ### 5.3 Replay after `Unknown`
 

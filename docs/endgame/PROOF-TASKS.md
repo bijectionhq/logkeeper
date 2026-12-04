@@ -127,3 +127,13 @@ mutation-controls: append-unknown-as-definite: file law/src/segment.rs, find `  
   AppendOutcome::Unknown\n    } else if any_fenced {` replace `    } else if any_fenced {` (ignores `any_held`),
   expect `{file: law/src/segment.rs, function: append_outcome, category: postcondition not satisfied}`;
   min_verified_functions one below the new floor.
+
+## API1-c5-append-outcome-spec-aligned API-v1 §5.2 now matches the shipped rule
+status: todo
+files: docs/endgame/API-v1.md §5.2; law/src/segment.rs (`append_outcome`)
+obligation: No new proof. The design partner accepted (2026-12-04) that a sent batch every member refused for a
+  reason other than Fenced/Expired is `Unknown`; §5.2 is corrected to say so. Prove API1-c5-append-outcome exactly
+  as its obligation states (last clause `sent && !any_held && !any_fenced && !any_expired ==> Unknown`); the NOTE
+  there about §5.2 disagreeing no longer applies.
+maps-to: logkeeper_law::append_outcome
+mutation-controls: as in API1-c5-append-outcome
