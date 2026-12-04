@@ -6,6 +6,11 @@ use logkeeper_contract::{
 use super::MemoryLog;
 
 impl MemoryLog {
+    /// The keepers' fence. A handle whose key is the segment's
+    /// `genesis.writer` is admitted at once (never `NotSilent`), as is any
+    /// caller once the segment is fenced or its writer silenced
+    /// (`MemoryLogWorld::silence`); others wait out `quiet`. Fencing again
+    /// is idempotent and answers the same `E`.
     fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, WriteResult<FenceCertificate>> {
         Box::pin(async move {
             self.scoped(segment.db())?;

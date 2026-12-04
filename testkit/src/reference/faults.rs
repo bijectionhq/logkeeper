@@ -68,7 +68,10 @@ impl MemoryLogWorld {
     }
 
     /// The keepers treat `writer` as silent for `q`: any in-scope caller may
-    /// fence its segments without `NotSilent`.
+    /// fence its segments without `NotSilent`. Not needed for the writer
+    /// itself: a handle whose key is the segment's `genesis.writer` (its
+    /// node key digest) is admitted at once, and may fence its own segment
+    /// again (a re-fence answers the same `E`).
     pub fn silence(&mut self, writer: KeyDigest) {
         self.hooks.silent.insert(writer);
     }
@@ -109,7 +112,9 @@ impl MemoryLogWorld {
 
     /// A keeper expires `segment`, to which nothing was appended: it becomes
     /// a tombstone `{ fenced, accepted: base − 1 }`. The writer's next append
-    /// is `Definite(Expired)` and its `needs_reseal()` is true. Panics if a
+    /// is `Definite(Expired)` (and so is every later one) and its
+    /// `needs_reseal()` is true; holding or opening a writer
+    /// (`MemoryLog::writer_of`) still succeeds. Panics if a
     /// record was appended (the keepers expire only an empty segment).
     pub fn expire(&mut self, segment: SegmentId) {
         let state = self

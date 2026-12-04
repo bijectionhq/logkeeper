@@ -337,3 +337,33 @@ fn untouched_hooks_leave_a_sealed_writer_alone() {
         assert_eq!(appended.witnessed.acks.len(), 2);
     });
 }
+
+#[test]
+fn the_writer_fences_its_own_segment_at_once_and_again() {
+    block_on(async {
+        // `quiet` is 60 s: only the writer's own key is admitted at once.
+        let (_, log, _, writer) = hot().await;
+        let segment = writer.segment().clone();
+        writer.append(Lsn(1), vec![record(b"a")]).await.unwrap();
+        let first = Maintenance::fence(&log, &segment).await.unwrap();
+        let again = Maintenance::fence(&log, &segment).await.unwrap();
+        assert_eq!(first.replies[0].accepted, Lsn(1));
+        assert_eq!(again.replies[0].accepted, Lsn(1));
+    });
+}
+
+#[test]
+fn a_writer_opens_on_an_expired_segment_and_its_first_append_is_expired() {
+    block_on(async {
+        let (world, log, _, writer) = hot().await;
+        let segment = writer.segment().id;
+        drop(writer);
+        hooks(&world).expire(segment);
+        let writer = log.writer_of(&db()).unwrap();
+        assert_eq!(writer.segment().id, segment);
+        assert_eq!(
+            writer.append(Lsn(1), vec![record(b"a")]).await.err(),
+            Some(WriteError::Definite(Refusal::Expired))
+        );
+    });
+}

@@ -36,7 +36,10 @@ impl MemoryLog {
     /// writer does not disarm it again, so a writer from the seal stays
     /// usable alongside any number of these; `reseal` on either consumes it
     /// as usual. Whether the segment was fenced meanwhile is told, as for
-    /// any writer, by `append` (`Fenced`) and `needs_reseal`.
+    /// any writer, by `append` (`Fenced`) and `needs_reseal`. Opening a
+    /// writer never checks the segment's keeper state: on an expired
+    /// segment (`MemoryLogWorld::expire`) it succeeds, and the expiry
+    /// surfaces at the first append as `Definite(Expired)`.
     pub fn writer_of(&self, db: &DbRef) -> ReadResult<Box<dyn Writer>> {
         self.scoped(db)?;
         let (head, version) = self.lock().heads.get(db).cloned().ok_or(Refusal::NotFound)?;
