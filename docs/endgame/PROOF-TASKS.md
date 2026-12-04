@@ -639,7 +639,7 @@ mutation-controls: Remove the feed key from the canonical segment header or rede
 
 ## SPLIT-transition A split seals exactly the terminal cut
 
-status: claimed: codex-logkeeper 2026-12-05T00:43:09+0100
+status: written 8dd2cbdb03c328dc77d834603b1cf3f349572c4c
 files: law/src/head.rs; contract/src/verify.rs; src/log/heads/seal.rs; testkit/src/reference/heads.rs
 obligation: For Hot, Split has the same pre-fence and no-quorum effects as Terminal and can settle
   only at the quorum's recovered cut. For Cold, it can settle only at the parked cut without a
