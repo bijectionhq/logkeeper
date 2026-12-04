@@ -248,6 +248,7 @@ theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
         sealed := upd s.sealed S (some ⟨E, F, s.now⟩),
         installed := nx.install s.now s.installed,
         hotAt := nx.recordHotCAS s.ver s.hotAt,
+        hotTerminal := nx.terminalRequest,
         hist := s.log S, frontier := E, now := s.now + 1 } := by
   have hos := fun T t hT hne => h.others_sealed hh (T := T) (t := t) hT hne
   have h9 := h.head_ok

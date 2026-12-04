@@ -75,7 +75,8 @@ theorem ks_listed_never_installs {s final : Sys K W R X} (hs : Reachable H d0 s)
 which is also the caller's expected end and the final cut. -/
 theorem terminal_seal_requires {s s' : Sys K W R X} (hstep : Step H d0 s s')
     (hbefore : ∃ S, s.head = .hot S) (hafter : EndedBy s' .terminal) :
-    ∃ S F E expectedEnd, s.head = .hot S ∧ Cert s S F E ∧ expectedEnd = E ∧
+    ∃ S F E expectedEnd, s.head = .hot S ∧ Cert s S F E ∧
+      s'.hotTerminal = some expectedEnd ∧ expectedEnd = E ∧
       s'.sealed S = some ⟨E, F, s.now⟩ ∧ s'.frontier = expectedEnd := by
   obtain ⟨S0, hhot⟩ := hbefore
   have hT : s'.head = .done ∧ ∀ S, s'.lost S = none := hafter
@@ -94,7 +95,7 @@ theorem terminal_seal_requires {s s' : Sys K W R X} (hstep : Step H d0 s s')
       cases hd
     | done ee =>
       have hee : ee = E := hnext
-      refine ⟨S, F, E, ee, hh, hcert, hee, ?_, hee.symm⟩
+      refine ⟨S, F, E, ee, hh, hcert, rfl, hee, ?_, hee.symm⟩
       show upd s.sealed S (some ⟨E, F, s.now⟩) S = some ⟨E, F, s.now⟩
       exact upd_same _ _ _
   | endCold th root nx hh hnext =>

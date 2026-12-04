@@ -31,7 +31,8 @@ the same fence certificate check, the same reader rule.
   ghosts: the data key and time each `K_S` was created with (`kmade`, never reset) and whether
   Drop deleted it (`erased`).
 * Ghost state: install and seal times, the recorded `E` and fence certificate `F` of each
-  sealed segment, the request and carried root of a cold terminal seal (`coldTerminal`),
+  sealed segment, the hot terminal request (`hotTerminal`), the cold terminal request and
+  carried root (`coldTerminal`),
   the sealed history `hist` up to `frontier`, the quorum facts (`facts`:
   writer acknowledgements and reader confirmations) and a global step clock `now`.
 
@@ -142,6 +143,10 @@ def Next.toHead {R : Type} (last : Option Nat) (E : Nat) : Next R → Head R
   | .done _ => .done
   | .moved root => .moved last E root
 
+def Next.terminalRequest {R : Type} : Next R → Option Nat
+  | .done expectedEnd => some expectedEnd
+  | _ => none
+
 structure Sys (K W R X : Type) where
   gen : Nat → Option (Genesis K W)
   log : Nat → Nat → R
@@ -159,6 +164,7 @@ structure Sys (K W R X : Type) where
   hotAt : Nat → Option Nat
   sealed : Nat → Option (SealRec K)
   lost : Nat → Option (LostRec K R)
+  hotTerminal : Option Nat
   coldTerminal : Option (Nat × (Nat → R))
   hist : Nat → R
   frontier : Nat
@@ -195,6 +201,7 @@ def Sys.init (root : Nat → R) (log0 : Nat → Nat → R) : Sys K W R X where
   hotAt := fun _ => none
   sealed := fun _ => none
   lost := fun _ => none
+  hotTerminal := none
   coldTerminal := none
   hist := root
   frontier := 0
@@ -483,6 +490,7 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R X → Sys K W R X → Pr
         sealed := upd s.sealed S (some ⟨E, F, s.now⟩),
         installed := nx.install s.now s.installed,
         hotAt := nx.recordHotCAS s.ver s.hotAt,
+        hotTerminal := nx.terminalRequest,
         hist := s.log S, frontier := E, now := s.now + 1 }
   /-- End a parked head at its existing cut without a keeper or key step. -/
   | endCold (s : Sys K W R X) (through : Nat) (root : Nat → R) (nx : Next R)
