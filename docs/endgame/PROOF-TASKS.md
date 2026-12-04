@@ -317,7 +317,8 @@ mutation-controls: choose-draining: file law/src/scale.rs, find `    active && !
   !excluded\n}`, expect `{file: law/src/scale.rs, function: placeable, category: postcondition not satisfied}`.
 
 ## SCALE-S7-draining-definite A Draining genesis refusal is definite: the keeper records nothing
-status: question
+status: todo
+answer (coordinator, 2026-12-04): yes: preserve the shipped precedence. Scope, format, shape, predecessor and membership validation come first; a live slot that is fenced answers `Fenced`, an unfenced live slot answers `Created` (idempotent retry); `Draining` applies only when no slot exists. On the client, a `Draining` respondent is excluded and not counted; state the retry only when `genesis_step` needs another round, and allow the final round to succeed with K_S plus a quorum of `Created` from other members (the existing rule).
 files: law/src/scale.rs (`draining_refuses`); keeper/src/core/genesis.rs (`Segments::genesis`);
   keeper/src/core/mod.rs (`Segments::{set_draining, draining}`); src/log/genesis.rs (`Log::prepare`);
   src/log/mod.rs (`refusal_error`); verification/verus/log_rules/{proof.rs, area.json};
@@ -345,7 +346,8 @@ question: `Segments::genesis` validates scope, format, shape, predecessor and me
   another round is needed?
 
 ## HEADS-H2-previous-admission A keeper refuses a wrong `previous` definitely only when it holds `at - 1`; a contiguous append always holds it
-status: question
+status: todo
+answer (coordinator, 2026-12-04): the antecedent applies to every `Equivocated` refusal, not only the `previous` check: a keeper refuses `Equivocated` definitely iff it HOLDS the value compared (its chain at `previous_last` for the `previous` check; its held seal or chain at `last` for a Beacon) and the signed value differs. A Beacon that agrees at `previous_last` but signs a different `chain` at a held `last` is equivocation too. State the obligation over both comparisons. The keeper caller changes are now on main (809fbad6): prove against those branches.
 files: law/src/segment.rs (`PreviousAdmission`, `previous_admission`, `previous_held`, `held_prefix`, `seal_span_valid`);
   keeper/src/core/{append.rs, fence.rs, live.rs} (`Segments::{append, beacon, repair}`, `Live::{admit_previous,
   evidence}`); verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/HEADS-v1.md H1, H2
