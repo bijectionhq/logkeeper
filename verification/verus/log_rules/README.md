@@ -11,7 +11,7 @@ crate (`law/`, no dependencies), as they ship, not a copy:
 
 - [`law/src/segment.rs`](../../../law/src/segment.rs): pure
   functions over scalars through which the keeper's step function
-  (`keeper/src/core.rs`, `Segments::step`) and the writer
+  (`keeper/src/core/mod.rs`, `Segments::step`) and the writer
   (`src/log.rs`, `Log::append`, `Log::seal`, `Log::query`)
   decide;
 - [`law/src/acceptance.rs`](../../../law/src/acceptance.rs): the contract's
