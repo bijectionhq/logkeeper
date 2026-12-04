@@ -1,0 +1,107 @@
+use logkeeper_contract::{BatchSeal, Digest32, IdentitySigner, Lsn, Record, SegmentId, SignedFenced};
+use logkeeper_law as law;
+use logkeeper_proto::{Event, SegRefusal, SegReply, SegState};
+
+use super::{Segments, live::Live, refused};
+
+impl Segments {
+    pub(super) fn fenced(
+        identity: Option<&dyn IdentitySigner>,
+        id: SegmentId,
+        mut state: SegState,
+        chain: Digest32,
+        wall_us: i64,
+    ) -> SegReply {
+        if let Some(identity) = identity {
+            let at_ms = u64::try_from(wall_us / 1000).unwrap_or(0);
+            state.fence = SignedFenced::sign(identity, id, state.accepted, chain, at_ms).ok();
+        }
+        SegReply::Fenced(state)
+    }
+
+    pub(super) fn fence(
+        live: &mut Live,
+        writer: bool,
+        scoped: bool,
+        now_ms: u64,
+        wall_us: i64,
+        quiet_ms: u64,
+        identity: Option<&dyn IdentitySigner>,
+    ) -> (SegReply, Vec<Event>) {
+        if !writer && !scoped {
+            return refused(SegRefusal::NotInScope);
+        }
+        let silent = now_ms.saturating_sub(live.last_heard);
+        let wait = law::fence_wait(writer, live.fenced, silent, quiet_ms);
+        if wait > 0 {
+            return refused(SegRefusal::NotSilent { remaining_ms: wait });
+        }
+        let was = live.fenced;
+        live.fenced = law::fenced_after(was, true);
+        let events = if was {
+            Vec::new()
+        } else {
+            vec![Event::Fenced { segment: live.id }]
+        };
+        let state = live.state();
+        let chain = live.chain_at(state.accepted).expect("chain held");
+        (
+            Self::fenced(identity, live.id, state, chain, wall_us),
+            events,
+        )
+    }
+
+    pub(super) fn repair(
+        live: &mut Live,
+        writer: bool,
+        scoped: bool,
+        wall_us: i64,
+        at: Lsn,
+        records: Vec<Record>,
+        seals: Vec<BatchSeal>,
+    ) -> (SegReply, Vec<Event>) {
+        if !writer && !scoped {
+            return refused(SegRefusal::NotInScope);
+        }
+        if !law::may_store(true, live.fenced) {
+            return refused(SegRefusal::NotFenced);
+        }
+        let skip = match live.extension(at, &records) {
+            Ok(skip) => skip,
+            Err(refusal) => return refused(refusal),
+        };
+        if skip == records.len() {
+            return (SegReply::State(live.state()), Vec::new());
+        }
+        let mut new: Vec<Record> = records.into_iter().skip(skip).collect();
+        let chains = live.chains_after(&new);
+        let from = Lsn(at.0 + skip as u64);
+        let len = new.len() as u64;
+        let covered: Vec<BatchSeal> = seals
+            .into_iter()
+            .filter(|seal| {
+                let chain_matches = seal.last >= from
+                    && chains.get((seal.last.0 - from.0) as usize) == Some(&seal.chain);
+                let seal_valid = chain_matches && live.verifies(seal);
+                law::seal_covers(from.0, len, seal.last.0, chain_matches, seal_valid)
+            })
+            .collect();
+        let top = covered.iter().map(|seal| seal.last.0).max();
+        let Some(kept) = law::repair_keeps(live.fenced, live.accepted.0, from.0, len, top)
+        else {
+            return refused(SegRefusal::Forged);
+        };
+        new.truncate(kept as usize);
+        live.extend(new.clone(), &covered);
+        (
+            SegReply::State(live.state()),
+            vec![Event::Accepted {
+                segment: live.id,
+                at: from,
+                records: new,
+                seals: covered,
+                witnessed_us: wall_us,
+            }],
+        )
+    }
+}

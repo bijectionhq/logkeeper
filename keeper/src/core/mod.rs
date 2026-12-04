@@ -17,7 +17,7 @@
 //!   (`Malformed`), which the leaf digest and so the seal bind (K4).
 //! - **Fence**: writer at any time; any in-scope caller once writer has been
 //!   silent for `q` here, or once already fenced. Permanent. Signs
-//!   [`SignedFenced`] under the keeper's CA-bound identity (`SignKind::Fenced`).
+//!   [`SignedFenced`](logkeeper_contract::SignedFenced) under the keeper's CA-bound identity (`SignKind::Fenced`).
 //! - **Repair**: only on a fenced segment, continuing this keeper's prefix up
 //!   to a verified writer `BatchSeal`.
 //! - **Trim & Drop**: `Trim` reclaims a checkpoint-covered prefix up to
@@ -26,7 +26,7 @@
 //!   verifying a covering `Checkpoint`).
 //! - **Witness**: reads no segment and writes no event. A caller of this
 //!   keeper's own cell, naming that cell, gets the keeper's time signed
-//!   over `(cell, keeper, zone, at_us, nonce)` ([`SignedWitness`],
+//!   over `(cell, keeper, zone, at_us, nonce)` ([`SignedWitness`](logkeeper_contract::SignedWitness),
 //!   `SignKind::Witness`); any other caller, or a keeper that knows no cell
 //!   or has no identity, refuses (`NotInScope`, `NotFound`). The signed time
 //!   is monotone per keeper: `max(wall clock, last signed)`
@@ -37,6 +37,7 @@
 
 mod append;
 mod apply;
+mod fence;
 mod genesis;
 mod live;
 mod witness;
@@ -45,8 +46,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use logkeeper_contract::{
-    BatchSeal, CellId, Digest32, IdentitySigner, IdentityVerifier, KeeperId, Lsn, Predecessor,
-    Record, SegmentGenesis, SegmentId, SignedFenced,
+    CellId, Digest32, IdentitySigner, IdentityVerifier, KeeperId, Lsn, Predecessor,
+    Record, SegmentGenesis, SegmentId,
 };
 
 use logkeeper_law as law;
@@ -229,20 +230,6 @@ impl Segments {
         self
     }
 
-    fn fenced(
-        identity: Option<&dyn IdentitySigner>,
-        id: SegmentId,
-        mut state: SegState,
-        chain: Digest32,
-        wall_us: i64,
-    ) -> SegReply {
-        if let Some(identity) = identity {
-            let at_ms = u64::try_from(wall_us / 1000).unwrap_or(0);
-            state.fence = SignedFenced::sign(identity, id, state.accepted, chain, at_ms).ok();
-        }
-        SegReply::Fenced(state)
-    }
-
     pub fn with_expiry(mut self, expiry_ms: u64) -> Result<Self, String> {
         if expiry_ms < self.quiet_ms.saturating_mul(MIN_EXPIRY_QUIETS) || expiry_ms == 0 {
             return Err(format!(
@@ -420,76 +407,12 @@ impl Segments {
                 at, records, seal, ..
             } => Self::append(live, writer, now_ms, wall_us, at, records, seal),
             SegRequest::Beacon { seal, .. } => Self::beacon(live, writer, now_ms, seal),
-            SegRequest::Fence { .. } => {
-                if !writer && !scoped {
-                    return refused(SegRefusal::NotInScope);
-                }
-                let silent = now_ms.saturating_sub(live.last_heard);
-                let wait = law::fence_wait(writer, live.fenced, silent, self.quiet_ms);
-                if wait > 0 {
-                    return refused(SegRefusal::NotSilent { remaining_ms: wait });
-                }
-                let was = live.fenced;
-                live.fenced = law::fenced_after(was, true);
-                let events = if was {
-                    Vec::new()
-                } else {
-                    vec![Event::Fenced { segment: id }]
-                };
-                let state = live.state();
-                let chain = live.chain_at(state.accepted).expect("chain held");
-                (
-                    Self::fenced(self.identity.as_deref(), id, state, chain, wall_us),
-                    events,
-                )
-            }
+            SegRequest::Fence { .. } => Self::fence(
+                live, writer, scoped, now_ms, wall_us, self.quiet_ms, self.identity.as_deref(),
+            ),
             SegRequest::Repair {
                 at, records, seals, ..
-            } => {
-                if !writer && !scoped {
-                    return refused(SegRefusal::NotInScope);
-                }
-                if !law::may_store(true, live.fenced) {
-                    return refused(SegRefusal::NotFenced);
-                }
-                let skip = match live.extension(at, &records) {
-                    Ok(skip) => skip,
-                    Err(refusal) => return refused(refusal),
-                };
-                if skip == records.len() {
-                    return (SegReply::State(live.state()), Vec::new());
-                }
-                let mut new: Vec<Record> = records.into_iter().skip(skip).collect();
-                let chains = live.chains_after(&new);
-                let from = Lsn(at.0 + skip as u64);
-                let len = new.len() as u64;
-                let covered: Vec<BatchSeal> = seals
-                    .into_iter()
-                    .filter(|seal| {
-                        let chain_matches = seal.last >= from
-                            && chains.get((seal.last.0 - from.0) as usize) == Some(&seal.chain);
-                        let seal_valid = chain_matches && live.verifies(seal);
-                        law::seal_covers(from.0, len, seal.last.0, chain_matches, seal_valid)
-                    })
-                    .collect();
-                let top = covered.iter().map(|seal| seal.last.0).max();
-                let Some(kept) = law::repair_keeps(live.fenced, live.accepted.0, from.0, len, top)
-                else {
-                    return refused(SegRefusal::Forged);
-                };
-                new.truncate(kept as usize);
-                live.extend(new.clone(), &covered);
-                (
-                    SegReply::State(live.state()),
-                    vec![Event::Accepted {
-                        segment: id,
-                        at: from,
-                        records: new,
-                        seals: covered,
-                        witnessed_us: wall_us,
-                    }],
-                )
-            }
+            } => Self::repair(live, writer, scoped, wall_us, at, records, seals),
             SegRequest::Query { .. } => {
                 if !writer && !scoped {
                     return refused(SegRefusal::NotInScope);
