@@ -8,6 +8,7 @@ use futures::future::BoxFuture;
 use crate::{
     BootClock, Error, Key32, KeyHome, L_KEY, LeaseClock, Result,
     clock::Leased,
+    custody,
 };
 
 /// Wraps and unwraps key material under one KMS key; `context` binds the wrapping to what it wraps.
@@ -136,6 +137,33 @@ impl LineageSecrets {
             self.home.delete(&lineage.path()).await?;
         }
         Ok(())
+    }
+
+    /// Creates `group`'s key, or keeps the one a concurrent creator stored first; refuses [`Error::Punctured`] for a
+    /// revoked group.
+    pub async fn create_custody(&self, lineage: LineageId, origin: [u8; 16], group: [u8; 16]) -> Result<()> {
+        let path = custody::path(&lineage.hex(), origin, group);
+        if self.home().read(&path).await?.is_some() { return Ok(()); }
+        let lineage_key = self.key(lineage).await?;
+        let sealed = crate::seal(&lineage_key, &custody::context(lineage.0, origin, group), Key32::random()?.as_bytes())?;
+        match self.home().write(&path, None, &sealed).await {
+            Ok(()) | Err(Error::Conflict) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `group`'s key; [`Error::Punctured`] once it was revoked, and `None` where it was never created.
+    pub async fn custody_key(&self, lineage: LineageId, origin: [u8; 16], group: [u8; 16]) -> Result<Option<Key32>> {
+        let Some(stored) = self.home().read(&custody::path(&lineage.hex(), origin, group)).await? else { return Ok(None) };
+        let lineage_key = self.key(lineage).await?;
+        let bytes = crate::open(&lineage_key, &custody::context(lineage.0, origin, group), &stored.payload)?;
+        let bytes: [u8; 32] = bytes.try_into().map_err(|_| Error::Corrupt("a custody key is 32 bytes".into()))?;
+        Ok(Some(Key32::new(bytes)))
+    }
+
+    /// Revokes `group`: its key is overwritten by a tombstone in both buckets. Revoking a revoked group succeeds.
+    pub async fn revoke_custody(&self, lineage: LineageId, origin: [u8; 16], group: [u8; 16]) -> Result<()> {
+        self.home().tombstone(&custody::path(&lineage.hex(), origin, group)).await
     }
 }
 
