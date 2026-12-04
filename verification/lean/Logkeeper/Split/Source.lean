@@ -5,6 +5,8 @@ namespace Logkeeper.Split.Source
 
 open Logkeeper.Ideal
 
+variable {HeadView Error : Type}
+
 inductive Operation where
   | append | fence | seal | reseal
   deriving DecidableEq
@@ -22,21 +24,21 @@ inductive Decision (Head Error : Type) where
 /-- `check_split_open`, and the corresponding first head check of seal and
 reseal. A settled split is checked before comparing the requested version.
 Only reseal has an input writer to return on an authority read error. -/
-def preflight (op : Operation) (_expected : Nat) : Authority Head Error → Decision Head Error
+def preflight (op : Operation) (_expected : Nat) : Authority HeadView Error → Decision HeadView Error
   | .openHead => .sendAllowed
   | .split current => .ended current false
   | .readFailed error => .refused error (decide (op = .reseal))
 
-def canSend : Decision Head Error → Bool
+def canSend : Decision HeadView Error → Bool
   | .sendAllowed => true
   | _ => false
 
-theorem observed_split_refuses_without_send (op : Operation) (expected : Nat) (current : Head) :
-    let decision : Decision Head Error := preflight op expected (.split current)
+theorem observed_split_refuses_without_send (op : Operation) (expected : Nat) (current : HeadView) :
+    let decision : Decision HeadView Error := preflight op expected (.split current)
     decision = .ended current false ∧ canSend decision = false := ⟨rfl, rfl⟩
 
 theorem failed_authority_read_refuses_without_send (op : Operation) (expected : Nat) (error : Error) :
-    let decision : Decision Head Error := preflight op expected (.readFailed error)
+    let decision : Decision HeadView Error := preflight op expected (.readFailed error)
     canSend decision = false := rfl
 
 /-- After the split CAS a strongly consistent head read either sees the
