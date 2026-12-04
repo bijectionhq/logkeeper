@@ -503,3 +503,26 @@ question: Duplicate Append calls `reseal_conflict` only if `previous` is admitte
   `reseal_conflict` first (lines 130–139). Should duplicate Append check the held end immediately
   after signature verification, as Beacon does, or should the obligation describe this path's
   existing precedence?
+
+## HEADS-equivocation-reaches-writer An append reports equivocation, and definitely only when no member can hold the batch
+status: todo
+files: law/src/segment.rs (`EquivocationReport`, `append_equivocation`, its `ensures`; `append_outcome` unchanged);
+  verification/verus/log_rules/{laws.rs, area.json}; src/log/writer_host.rs (`Log::writer_append`);
+  docs/endgame/HEADS-v1.md "Equivocation reaches the writer", API-v1.md §5.2
+obligation: (1) Verify, as shipped, `pub fn append_equivocation(sent: bool, any_held: bool, any_equivocated:
+  bool) -> EquivocationReport` (module `segment`, already in the harness) and its `ensures`: `!(sent &&
+  any_equivocated) ==> NotSeen`; `sent && any_equivocated && !any_held ==> Definite`; `sent && any_equivocated &&
+  any_held ==> Unknown`; `Definite ==> sent && !any_held`. `append_outcome` and its `ensures` are unchanged and must
+  still verify. (2) Add the law `append_equivocation_definite_only_if_nothing_held(sent, any_held, any_equivocated,
+  any_fenced, any_expired)`: `append_equivocation(..) == Definite` implies `!sent || !any_held`, the same
+  antecedent as `append_outcome_definite_only_if_nothing_held`; and `sent && any_equivocated` implies
+  `append_equivocation(..) != NotSeen` (an equivocation after a send is always reported). Raise
+  `min_verified_functions` by 2, counted on the run. The caller passes `any_held` exactly as for `append_outcome`
+  (a member that accepted, even short, or never answered); an `Equivocated` member is a refusal, so not held.
+maps-to: logkeeper_law::append_equivocation (law/src/segment.rs); its caller `Log::writer_append`
+  (src/log/writer_host.rs), which returns `WriteError::Definite(Refusal::Equivocated { held, sent })` on
+  `Definite` and `WriteError::Unknown(Unknown { cause: UnknownCause::Equivocated { held, sent } })` on `Unknown`
+mutation-controls: equivocation-unknown-as-definite: file law/src/segment.rs, find `    } else if any_held {\n
+  EquivocationReport::Unknown\n    } else {` replace `    } else if false {` for the first line (ignores
+  `any_held`), expect `{file: law/src/segment.rs, function: append_equivocation, category: postcondition not
+  satisfied}`; min_verified_functions one below the new floor.

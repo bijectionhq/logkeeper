@@ -22,7 +22,7 @@
 //! | K7 commit | [`commit_after`] |
 //! | Q query | [`summary_of`], [`summary_join`], [`answer`] |
 //! | W writer | [`installs`], [`writer_may_append`], [`break_on`], [`needs_reseal`] |
-//! | W append outcome | [`append_outcome`] |
+//! | W append outcome | [`append_outcome`], [`append_equivocation`] |
 //! | W3 `K_S` at genesis | [`genesis_step`], [`after_cas`], [`orphan_deletable`], [`listed_orphan_deletable`] |
 //! | T witness time | [`witness_time`] |
 //! | H HEADS-v1 seal chain | [`previous_admission`], [`previous_held`], [`seal_span_valid`], [`seal_holds`], [`seal_link`], [`seals_equivocate`] |
@@ -714,6 +714,48 @@ pub fn append_outcome(sent: bool, any_held: bool, any_fenced: bool, any_expired:
     }
 }
 
+/// What a failed append's caller learns when a member answered
+/// `Equivocated` (HEADS-v1, "Equivocation reaches the writer"). The
+/// companion of [`append_outcome`], which it leaves unchanged.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum EquivocationReport {
+    /// Nothing was sent, or no member answered `Equivocated`:
+    /// [`append_outcome`] alone decides.
+    NotSeen,
+    /// Every member refused the sent batch, so none holds it from this
+    /// request, and some answered `Equivocated`: the definite
+    /// `Refusal::Equivocated`.
+    Definite,
+    /// Some member answered `Equivocated` while another accepted or never
+    /// answered, so it may hold the batch: `UnknownCause::Equivocated`. The
+    /// caller still learns of the equivocation without a claim that
+    /// nothing was appended.
+    Unknown,
+}
+
+/// W: whether an append that no quorum acknowledged reports equivocation,
+/// and how. `sent` and `any_held` are [`append_outcome`]'s (an `Equivocated`
+/// member stored nothing, so it is not `any_held`); `any_equivocated`: some
+/// member answered `Equivocated`. Definite only if no member can hold the
+/// batch; whenever a member answered `Equivocated` after a send, it is
+/// reported.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    !(sent && any_equivocated) ==> out == EquivocationReport::NotSeen,
+    sent && any_equivocated && !any_held ==> out == EquivocationReport::Definite,
+    sent && any_equivocated && any_held ==> out == EquivocationReport::Unknown,
+    out == EquivocationReport::Definite ==> sent && !any_held,
+))]
+pub fn append_equivocation(sent: bool, any_held: bool, any_equivocated: bool) -> EquivocationReport {
+    if !sent || !any_equivocated {
+        EquivocationReport::NotSeen
+    } else if any_held {
+        EquivocationReport::Unknown
+    } else {
+        EquivocationReport::Definite
+    }
+}
+
 /// W: the writer self-seals once broken or degraded.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     out == (broken || degraded),
@@ -1247,6 +1289,25 @@ mod tests {
         // A sent batch every member refused for another reason is still
         // unknown: `Unreachable` is definite only when nothing was sent.
         assert_eq!(append_outcome(true, false, false, false), AppendOutcome::Unknown);
+    }
+
+    #[test]
+    fn append_equivocation_is_definite_only_if_nothing_is_held() {
+        for sent in [false, true] {
+            for any_held in [false, true] {
+                for any_equivocated in [false, true] {
+                    let out = append_equivocation(sent, any_held, any_equivocated);
+                    assert_eq!(out == EquivocationReport::NotSeen, !(sent && any_equivocated));
+                    if out == EquivocationReport::Definite {
+                        assert!(sent && !any_held, "definite while a member may hold the batch");
+                    }
+                    if sent && any_equivocated && any_held {
+                        assert_eq!(out, EquivocationReport::Unknown);
+                    }
+                }
+            }
+        }
+        assert_eq!(append_equivocation(true, false, true), EquivocationReport::Definite);
     }
 
     #[test]
