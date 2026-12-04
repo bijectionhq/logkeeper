@@ -97,6 +97,17 @@ impl Live {
         SegRefusal::Equivocated { held }
     }
 
+    /// HEADS-v1 H1, H7: the held seal at `seal.last` that `seal` does not
+    /// re-sign (another `previous_last`, `previous` or `chain`,
+    /// `law::reseal_admission`), which equivocates with it: the evidence of
+    /// a definite `Equivocated`. `None` when no seal is held at that end or
+    /// `seal` re-signs it.
+    pub(super) fn reseal_conflict(&self, seal: &BatchSeal) -> Option<BatchSeal> {
+        let held = self.seals.get(&seal.last).filter(|held| !seal.reseals(held)).copied();
+        debug_assert!(held.is_none_or(|held| held.equivocates(seal)));
+        held
+    }
+
     pub(super) fn note(&mut self, seal: &BatchSeal) {
         if seal.commit > self.commit || self.signed.is_none() {
             self.commit = Lsn(law::commit_after(self.commit.0, seal.commit.0));

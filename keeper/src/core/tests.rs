@@ -417,3 +417,78 @@ fn equivocation_evidence_is_a_held_seal_that_equivocates() {
     assert!(events.is_empty());
     assert!(seal3.equivocates(&s), "the evidence alone proves equivocation");
 }
+
+/// HEADS-v1 H1 (RTDB P29): base -> A@1, A -> B@2, then B@2 re-signed with
+/// `previous = base`. A keeper holding B@2 refuses it definitely, as a
+/// Beacon or as a duplicate Append, with the original B@2 as evidence
+/// (`law::reseal_admission`; the two seals equivocate), and stores nothing.
+/// An honest re-signature (same `previous_last` and `previous`, a higher
+/// commit) is admitted.
+#[test]
+fn a_reseal_with_another_previous_is_equivocation() {
+    let mut k1 = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let w = caller(1, "p1");
+    let g = genesis(Predecessor::Empty, 1, 1);
+    let id = g.id();
+    assert_eq!(k1.step(&w, 0, SegRequest::Genesis { genesis: g.clone() }).0, SegReply::Created);
+    let signer = logkeeper_contract::Signer::from_seed(&[1; 32]);
+    let ct1 = logkeeper_testkit::sealed_fixture(false, b"ct1");
+    let ct2 = logkeeper_testkit::sealed_fixture(false, b"ct2");
+    let base = chain_base(id);
+    let c1 = chain_step(&base, &ct1);
+    let c2 = chain_step(&c1, &ct2);
+    let a = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), base, c1, Lsn(0));
+    let b = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, Lsn(1));
+    let append = |at: u64, records: Vec<Record>, seal: BatchSeal| SegRequest::Append {
+        segment: id,
+        at: Lsn(at),
+        records,
+        seal,
+    };
+    let beacon = |seal| SegRequest::Beacon { segment: id, seal };
+    assert!(matches!(
+        k1.step(&w, 10, append(1, vec![ct1.clone()], a)).0,
+        SegReply::Accepted { accepted: Lsn(1), .. }
+    ));
+    assert!(matches!(
+        k1.step(&w, 20, append(2, vec![ct2.clone()], b)).0,
+        SegReply::Accepted { accepted: Lsn(2), .. }
+    ));
+
+    // B@2 re-signed over the base: `(0, 2]` with `previous = base`. Its
+    // `previous` is right at 0 and its chain right at 2, so only the held
+    // seal at 2 shows the lie.
+    let over_base = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(0), base, c2, Lsn(2));
+    assert!(!over_base.reseals(&b) && over_base.equivocates(&b));
+    let before = k1.state(id).unwrap();
+    let (reply, events) = k1.step(&w, 30, beacon(over_base));
+    assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: Some(b) }));
+    assert!(events.is_empty());
+    let (reply, events) = k1.step(&w, 30, append(1, vec![ct1.clone(), ct2.clone()], over_base));
+    assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: Some(b) }));
+    assert!(events.is_empty());
+    // `previous_last` kept, `previous = base`: refused with B@2 too.
+    let other_previous = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), base, c2, Lsn(2));
+    assert_eq!(
+        k1.step(&w, 30, beacon(other_previous)).0,
+        SegReply::Refused(SegRefusal::Equivocated { held: Some(b) })
+    );
+    assert_eq!(
+        k1.step(&w, 30, append(2, vec![ct2.clone()], other_previous)).0,
+        SegReply::Refused(SegRefusal::Equivocated { held: Some(b) })
+    );
+    assert_eq!(k1.state(id).unwrap(), before, "a definite refusal changes nothing");
+
+    // An honest re-signature of B@2 is admitted, as a Beacon and as a
+    // duplicate Append.
+    let honest = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, Lsn(2));
+    assert!(honest.reseals(&b));
+    let SegReply::State(state) = k1.step(&w, 40, beacon(honest)).0 else {
+        panic!("an honest re-signature is answered with the state");
+    };
+    assert_eq!(state.commit, Lsn(2));
+    assert!(matches!(
+        k1.step(&w, 40, append(2, vec![ct2], honest)).0,
+        SegReply::Accepted { accepted: Lsn(2), .. }
+    ));
+}

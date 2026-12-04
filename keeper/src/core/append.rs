@@ -39,9 +39,9 @@ impl Segments {
                 match live.admit_previous(&seal, &[]) {
                     law::PreviousAdmission::Equivocation => return refused(live.evidence(&seal)),
                     law::PreviousAdmission::Admit if live.chain_at(seal.last) == Some(seal.chain) => {
-                        if let Some(held) = live.seals.get(&seal.last).copied()
-                            && held.equivocates(&seal)
-                        {
+                        // HEADS-v1 H1: a re-signature keeps the held end's
+                        // `previous_last` and `previous` (`law::reseal_admission`).
+                        if let Some(held) = live.reseal_conflict(&seal) {
                             return refused(SegRefusal::Equivocated { held: Some(held) });
                         }
                         live.note(&seal);
@@ -120,18 +120,18 @@ impl Segments {
         if !seal.span_valid(live.genesis.base) {
             return refused(SegRefusal::Malformed);
         }
-        // HEADS-v1 H2: checked against the chain at `previous_last` when
-        // held, against a held seal at the same `last`, and against the
-        // chain at `last` when held. A lagging keeper (`previous_last` above
+        // HEADS-v1 H1, H2: checked against a held seal at the same `last`
+        // (a re-signature keeps its `previous_last`, `previous` and `chain`,
+        // `law::reseal_admission`; the held seal is the evidence), against
+        // the chain at `previous_last` when held, and against the chain at
+        // `last` when held. A lagging keeper (`previous_last` above
         // `accepted`) cannot check: it notes the commit index and answers its
         // state, the not-yet answer.
+        if let Some(held) = live.reseal_conflict(&seal) {
+            return refused(SegRefusal::Equivocated { held: Some(held) });
+        }
         if let law::PreviousAdmission::Equivocation = live.admit_previous(&seal, &[]) {
             return refused(live.evidence(&seal));
-        }
-        if let Some(held) = live.seals.get(&seal.last).copied()
-            && held.equivocates(&seal)
-        {
-            return refused(SegRefusal::Equivocated { held: Some(held) });
         }
         if seal.last <= live.accepted
             && live.chain_at(seal.last).is_some_and(|chain| chain != seal.chain)
