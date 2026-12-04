@@ -8,6 +8,8 @@
 //!   history recorder and checker behind its export.
 //! - [`MemoryKeepers`]: in-process Logkeeper keepers (real `Segments` state
 //!   machines) behind a [`MemoryPort`], with scripted faults.
+//! - [`FaultLog`]: a decorator over any log that fails chosen calls once
+//!   each ([`LogCall`]), writers it hands out included.
 //! - [`fuzzing`]: the keeper request-path harness of the cargo-fuzz target.
 //! - Fixtures: [`TestIdentities`] (stand-ins for CA-bound keeper and node
 //!   keys), [`MemorySegmentKeys`] (an in-memory key home) and
@@ -16,6 +18,7 @@
 use logkeeper_contract::Record;
 
 pub mod conformance;
+mod fault;
 pub mod fuzzing;
 mod identity;
 mod memory;
@@ -24,6 +27,7 @@ mod segment_keys;
 #[cfg(test)]
 mod test_support;
 
+pub use fault::{FaultLog, LogCall};
 pub use identity::{TestIdentities, TestIdentity};
 pub use memory::{MemoryKeepers, MemoryPort};
 pub use reference::{MemoryLog, MemoryLogWorld};
