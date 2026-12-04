@@ -222,6 +222,15 @@ impl MemoryKeepers {
         }
     }
 
+    /// SCALE-v1.1 S7: puts `keeper` into (or out of) draining: it refuses
+    /// a new segment's genesis `SegRefusal::Draining` and serves the
+    /// segments it holds. A restart keeps the flag only if set again.
+    pub fn drain(&self, keeper: KeeperId, draining: bool) {
+        if let Some(cell) = self.0.keepers.get(&keeper) {
+            cell.lock().segments.set_draining(draining);
+        }
+    }
+
     /// Cuts (or heals) the link between a caller key and a keeper.
     pub fn cut(&self, key: KeyDigest, keeper: KeeperId, cut: bool) {
         let mut faults = self.0.faults.lock();

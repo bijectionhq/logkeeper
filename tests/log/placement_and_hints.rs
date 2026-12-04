@@ -216,3 +216,118 @@ async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
         assert_eq!(zones.len(), 3);
     }
 }
+
+/// SCALE-v1.1 S7: a keeper whose hint says `Draining` is never chosen, so
+/// never installed, though it is live and answers.
+#[tokio::test]
+async fn a_draining_keeper_is_never_installed() {
+    use logkeeper::keeper_set;
+    use logkeeper_proto::{HintState, KeeperHint};
+    use std::collections::HashSet;
+
+    let world = World::new(Q);
+    let log = world.log(1);
+    let mut draining = HashSet::new();
+    let mut zones = HashSet::new();
+    let hints: Vec<KeeperHint> = world
+        .keepers
+        .members()
+        .into_iter()
+        .map(|m| {
+            let state = if zones.insert(m.zone.clone()) {
+                draining.insert(m.keeper);
+                world.keepers.drain(m.keeper, true);
+                HintState::Draining
+            } else {
+                HintState::Active
+            };
+            KeeperHint::of(m.keeper, m.zone, "", state, 2_000, 100)
+        })
+        .collect();
+    log.set_keepers(keeper_set(&hints, 1_000));
+    for n in 1..=24 {
+        let db = world.db(n);
+        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let (hot, w) = hot_parts(
+            log.seal(&db, cold.version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap(),
+        );
+        let segment = hot.value.segment().unwrap();
+        let members: HashSet<KeeperId> = segment.genesis.members.iter().map(|m| m.keeper).collect();
+        assert_eq!(members.len(), 3);
+        assert!(members.is_disjoint(&draining), "a draining keeper is never installed");
+        w.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
+    }
+    // `choose` never returns them for any nonce.
+    let set = keeper_set(&hints, 1_000);
+    for nonce in 0..64u128 {
+        if let Some(chosen) = set.choose(nonce, &HashSet::new()) {
+            assert!(chosen.iter().all(|m| !draining.contains(&m.keeper)));
+        }
+    }
+}
+
+/// SCALE-v1.1 S7: a stale summary still says `Active` for a keeper that is
+/// now draining. Placement may pick it; its genesis is refused `Draining`
+/// (definite: it holds nothing), the keeper is excluded, the round retries
+/// on another keeper of its zone, and the head is installed only on three
+/// keepers that took the segment.
+#[tokio::test]
+async fn a_stale_active_summary_for_a_draining_keeper_retries_elsewhere() {
+    use logkeeper::keeper_set;
+    use logkeeper_contract::SegmentId;
+    use logkeeper_proto::{HintState, KeeperHint};
+    use std::collections::HashSet;
+
+    let world = World::new(Q);
+    let log = world.log(1);
+    let hints: Vec<KeeperHint> = world
+        .keepers
+        .members()
+        .into_iter()
+        .map(|m| KeeperHint::of(m.keeper, m.zone, "", HintState::Active, 2_000, 100))
+        .collect();
+    let mut draining = HashSet::new();
+    let mut zones = HashSet::new();
+    for m in world.keepers.members() {
+        if zones.insert(m.zone.clone()) {
+            world.keepers.drain(m.keeper, true);
+            draining.insert(m.keeper);
+        }
+    }
+    log.set_keepers(keeper_set(&hints, 1_000));
+    let mut picked_draining_first = 0;
+    for n in 1..=24 {
+        let db = world.db(n);
+        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let (hot, w) = hot_parts(
+            log.seal(&db, cold.version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap(),
+        );
+        let segment = hot.value.segment().unwrap();
+        let members: HashSet<KeeperId> = segment.genesis.members.iter().map(|m| m.keeper).collect();
+        assert_eq!(members.len(), 3);
+        assert!(members.is_disjoint(&draining), "a draining keeper is never installed");
+        for member in &segment.genesis.members {
+            assert!(world.keepers.state(member.keeper, segment.id).is_some(), "a member holds it");
+        }
+        let first = keeper_set(&hints, 1_000)
+            .choose(segment.genesis.nonce, &HashSet::new())
+            .unwrap();
+        if first.iter().any(|m| draining.contains(&m.keeper)) {
+            picked_draining_first += 1;
+        }
+        // The refusal was definite: a draining keeper holds no segment.
+        for keeper in &draining {
+            let none: Option<SegmentId> = world
+                .keepers
+                .state(*keeper, segment.id)
+                .map(|_| segment.id);
+            assert_eq!(none, None);
+        }
+        w.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
+    }
+    assert!(picked_draining_first > 0, "the stale summary did pick a draining keeper first");
+}

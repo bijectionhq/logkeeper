@@ -1,9 +1,10 @@
-//! SCALE-v1 S5 (`docs/endgame/SCALE-v1.md`): every operation's cost is
-//! constant in the size of the cell. One workload runs on a cell of 10 and of
-//! 1,000 keepers, and on a cell holding 10 and 10,000 other databases' keys,
-//! through counting ports (testkit `CountingPort`, `CountingHints`,
-//! `CountingRegisters`, `CountingSegmentKeys`); each row of the S5 table is
-//! asserted equal across sizes, or within its stated bound:
+//! SCALE-v1 S5 and v1.1 (`docs/endgame/SCALE-v1.md`): every operation's
+//! cost is constant in the size of the cell. One workload runs on a cell of
+//! 10 and of 1,000 keepers, and on a cell holding 10 and 10,000 other
+//! databases' keys, through counting ports (testkit `CountingPort`,
+//! `CountingHints`, `CountingRegisters`, `CountingSegmentKeys`); each row of
+//! the S5 table is asserted equal across sizes, or within its stated bound.
+//! The hint layer alone also runs at 100,000 simulated keepers.
 //!
 //! | Operation | Bound |
 //! |---|---|
@@ -12,14 +13,14 @@
 //! | fence | 3 members |
 //! | witness | ≤ 2 × (QUORUM + 1); `bounded_time` ≤ 1 round per WITNESS_REUSE |
 //! | placement (choose) | ≤ 2 × zones scored |
-//! | hint refresh (per node) | ≤ (NODE_BUCKETS + 2) × zones GETs, 1 zone listing |
+//! | hint refresh (per node) | steady state exactly NODE_BUCKETS × zones GETs, no listing (S6, S8) |
+//! | hint summary | ≤ MAX_BUCKET_MEMBERS (64) members (S6) |
+//! | member address lookup | ≤ MEMBER_LOOKUP_READS GETs per zone once, then cached |
 //! | orphan GC (per winning seal) | that db's K_S prefix only |
 //!
-//! Hint buckets: `B` is a cell constant fixed at creation. The 1,000-keeper
-//! cell uses the default `HINT_BUCKETS` (64, about five keepers per bucket
-//! per zone); the 10-keeper cell is created with `B = 1` (a cell of three or
-//! four keepers per zone would leave most of 64 buckets empty). Both are read
-//! with the same `NODE_BUCKETS`.
+//! Hint buckets (S6): a zone's buckets form a trie that splits as keepers
+//! join; no bucket count is configured, so every cell size uses the same
+//! layout and the same `NODE_BUCKETS`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -34,7 +35,9 @@ use logkeeper_contract::{
     CellId, DbId, DbRef, Key32, KeeperId, Lsn, Next, NoRoots, NodeId, PoolId, QUORUM, Record,
     Scope, SegmentId, Writer,
 };
-use logkeeper_proto::{HintState, KeeperHint};
+use logkeeper_proto::{
+    BucketSummary, HintBucket, HintState, KeeperHint, MAX_BUCKET_MEMBERS, hint_members_key,
+};
 use logkeeper_testkit::{
     CountingHints, CountingPort, CountingRegisters, CountingSegmentKeys, MemoryKeepers,
     MemorySegmentKeys,
@@ -295,8 +298,12 @@ fn assert_table_bounds(costs: &BTreeMap<&'static str, Cost>, label: &str) {
     let refresh = &costs["refresh"];
     assert_eq!(n(refresh, "hints.children") + n(refresh, "hints.get_prefix"), 0, "{label}: no listing");
     assert!(
-        n(refresh, "hints.get") <= (NODE_BUCKETS + 2) * zones,
+        n(refresh, "hints.get") >= NODE_BUCKETS * zones,
         "{label}: refresh GETs {refresh:?}"
+    );
+    assert!(
+        refresh.keys().all(|kind| !kind.starts_with("hints.") || kind == "hints.get"),
+        "{label}: a refresh only GETs {refresh:?}"
     );
     let scored = n(&costs["placement"], "scored");
     assert!(scored >= zones && scored <= 2 * zones, "{label}: scored {scored}");
@@ -346,10 +353,11 @@ async fn per_operation_cost_is_constant_in_the_number_of_keepers() {
         }
         assert_eq!(small[op], large[op], "{op}: 10 versus 1,000 keepers");
     }
-    // A refresh reads a bounded number of buckets in both cells.
+    // A first refresh walks down once: bounded by the trie's depth.
     let zones = usize::try_from(ZONES).unwrap();
     for costs in [&small, &large] {
-        assert!(n(&costs["refresh"], "hints.get") <= (NODE_BUCKETS + 2) * zones);
+        let gets = n(&costs["refresh"], "hints.get");
+        assert!(gets <= NODE_BUCKETS * zones * logkeeper_law::MAX_BUCKET_READS as usize);
     }
 }
 
@@ -379,8 +387,8 @@ async fn a_large_cells_node_holds_only_its_buckets() {
         .await
         .unwrap();
     let keepers: HashSet<KeeperId> = read.iter().map(|r| r.hint.keeper).collect();
-    // About five keepers per bucket, three buckets per zone, three zones.
-    assert!(keepers.len() < 120, "{} keepers held of 1,000", keepers.len());
+    // At most 64 keepers per leaf, three leaves per zone, three zones.
+    assert!(keepers.len() <= 3 * 3 * MAX_BUCKET_MEMBERS, "{} keepers held of 1,000", keepers.len());
     assert!(keepers.len() >= 9);
 }
 
@@ -516,4 +524,177 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
     );
     b_log.fence(&segment).await.expect("B fences A's segment");
     assert_eq!(n(&a.take(), "hints.get"), 0, "cached until the hints' TTL");
+}
+
+/// Every leaf of `zone`'s trie, by a walk of its `Split` summaries from the
+/// root (GETs only), with its member count.
+async fn trie_leaves(store: &dyn HintStore, zone: &str) -> Vec<(HintBucket, usize)> {
+    let mut leaves = Vec::new();
+    let mut pending = vec![HintBucket::ROOT];
+    while let Some(bucket) = pending.pop() {
+        let bytes = store
+            .get(hint_members_key("cell", zone, bucket))
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("S8: {} is always written", bucket.name()));
+        match BucketSummary::decode(&bytes).expect("a summary") {
+            BucketSummary::Leaf(members) => leaves.push((bucket, members.hints.len())),
+            BucketSummary::Split { depth } => {
+                assert_eq!(depth, bucket.depth());
+                pending.extend([bucket.child(false).unwrap(), bucket.child(true).unwrap()]);
+            }
+        }
+    }
+    leaves
+}
+
+/// The hint layer of a cell of `keepers` simulated keepers over `ZONES`
+/// zones (no keeper state machines: 100,000 of those would test memory,
+/// not scale).
+async fn hint_cell(keepers: u128) -> Arc<CountingHints> {
+    let store = Arc::new(MemoryHints::new());
+    for k in 1..=keepers {
+        let hint = KeeperHint::of(
+            KeeperId(k),
+            format!("z{}", k % ZONES),
+            format!("{k:032x}"),
+            HintState::Active,
+            u64::MAX / 2,
+            1_000,
+        )
+        .with_load(u64::try_from(k % 5).unwrap(), 100);
+        store.publish_at("cell", &hint, 0).await.unwrap();
+    }
+    CountingHints::new(store)
+}
+
+/// SCALE-v1.1 S6 and S8: 10, 1,000 and 100,000 simulated keepers. Every
+/// summary holds at most 64 members; a refresh only GETs (no listing); once
+/// the node's depths are cached, a refresh is exactly `NODE_BUCKETS` GETs per
+/// zone, equal across the three sizes; placement still scores at most two
+/// per zone.
+#[tokio::test]
+async fn hint_refresh_is_constant_from_ten_to_a_hundred_thousand_keepers() {
+    let zones: Vec<String> = (0..ZONES).map(|z| format!("z{z}")).collect();
+    let mut steady = Vec::new();
+    for keepers in [10u128, 1_000, 100_000] {
+        let hints = hint_cell(keepers).await;
+        for zone in &zones {
+            let leaves = trie_leaves(hints.as_ref(), zone).await;
+            assert!(!leaves.is_empty());
+            assert!(
+                leaves.iter().all(|(_, members)| *members <= MAX_BUCKET_MEMBERS),
+                "{keepers} keepers: a summary past 64 in {zone}"
+            );
+            let total: usize = leaves.iter().map(|(_, members)| members).sum();
+            assert_eq!(total as u128, (1..=keepers).filter(|k| format!("z{}", k % ZONES) == *zone).count() as u128);
+        }
+        hints.counts.take();
+        let mut depths = BucketDepths::default();
+        let first = node_hints(hints.as_ref(), "cell", &zones, NodeId(1), NODE_BUCKETS, &mut depths, NOW_MS)
+            .await
+            .unwrap();
+        let cold = hints.counts.take();
+        assert!(cold.keys().all(|kind| *kind == "get"), "{keepers}: {cold:?}");
+        let again = node_hints(hints.as_ref(), "cell", &zones, NodeId(1), NODE_BUCKETS, &mut depths, NOW_MS)
+            .await
+            .unwrap();
+        assert_eq!(again, first);
+        let warm = hints.counts.take();
+        assert!(warm.keys().all(|kind| *kind == "get"), "{keepers}: zero listings {warm:?}");
+        assert_eq!(warm.get("get").copied().unwrap_or(0), NODE_BUCKETS * zones.len(), "{keepers} keepers");
+        steady.push(warm);
+        let set = keeper_set_ranked(&first, NOW_MS);
+        for nonce in 0..16u128 {
+            let (chosen, scored) = set.choose_scored(nonce, &HashSet::new());
+            assert_eq!(chosen.expect("three zones").len(), 3);
+            assert!(scored <= 2 * zones.len());
+        }
+    }
+    assert!(steady.windows(2).all(|w| w[0] == w[1]), "{steady:?}");
+}
+
+/// A hint store that, after `after` GETs, lets more keepers join first:
+/// enough to split leaves while a node's refresh is under way.
+struct SplitMidRefresh {
+    inner: Arc<MemoryHints>,
+    gets: std::sync::atomic::AtomicUsize,
+    after: usize,
+    joining: parking_lot::Mutex<Vec<KeeperHint>>,
+}
+
+impl HintStore for SplitMidRefresh {
+    fn put<'a>(&'a self, key: String, bytes: Vec<u8>) -> logkeeper_contract::BoxFuture<'a, Result<(), logkeeper::RegisterError>> {
+        self.inner.put(key, bytes)
+    }
+
+    fn get<'a>(&'a self, key: String) -> logkeeper_contract::BoxFuture<'a, Result<Option<Vec<u8>>, logkeeper::RegisterError>> {
+        Box::pin(async move {
+            if self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.after {
+                let joining = std::mem::take(&mut *self.joining.lock());
+                for hint in &joining {
+                    self.inner.publish_at("cell", hint, 0).await?;
+                }
+            }
+            self.inner.get(key).await
+        })
+    }
+}
+
+/// SCALE-v1.1 S6: a split that lands in the middle of a refresh is
+/// followed. The node read zone `z0`'s root leaf; before it reads `z1` and
+/// `z2`, keepers join and split their roots; the node finds `Split` at its
+/// cached root, descends, and reads members of the right zone only, each
+/// leaf within 64.
+#[tokio::test]
+async fn a_split_seen_mid_refresh_is_followed() {
+    let zones: Vec<String> = (0..ZONES).map(|z| format!("z{z}")).collect();
+    let hint = |k: u128| {
+        KeeperHint::of(KeeperId(k), format!("z{}", k % ZONES), format!("{k:032x}"), HintState::Active, u64::MAX / 2, 1_000)
+    };
+    let inner = Arc::new(MemoryHints::new());
+    // 50 keepers per zone: each zone is one root leaf.
+    for k in 1..=150u128 {
+        inner.publish_at("cell", &hint(k), 0).await.unwrap();
+    }
+    let mut depths = BucketDepths::default();
+    let before = node_hints(inner.as_ref(), "cell", &zones, NodeId(1), NODE_BUCKETS, &mut depths, NOW_MS)
+        .await
+        .unwrap();
+    assert_eq!(before.len(), 150, "three root leaves of 50");
+    // 40 more per zone join just before the node's second GET: zone z0's
+    // first point has read its old root leaf, the rest find `Split`.
+    let store = SplitMidRefresh {
+        inner: inner.clone(),
+        gets: Default::default(),
+        after: 2,
+        joining: parking_lot::Mutex::new((151..=270u128).map(hint).collect()),
+    };
+    let during = node_hints(&store, "cell", &zones, NodeId(1), NODE_BUCKETS, &mut depths, NOW_MS)
+        .await
+        .unwrap();
+    for ranked in &during {
+        assert_eq!(ranked.hint.zone, format!("z{}", ranked.hint.keeper.0 % ZONES));
+    }
+    for zone in &zones[1..] {
+        let got: Vec<&KeeperHint> = during.iter().map(|r| &r.hint).filter(|h| &h.zone == zone).collect();
+        assert!(!got.is_empty(), "{zone}: the split was followed");
+        let leaves = trie_leaves(inner.as_ref(), zone).await;
+        assert!(leaves.len() >= 2, "{zone} split");
+        assert!(leaves.iter().all(|(_, members)| *members <= MAX_BUCKET_MEMBERS));
+        assert!(got.len() <= NODE_BUCKETS * MAX_BUCKET_MEMBERS);
+    }
+    // The next refresh starts at the new depths: one GET per target.
+    let after = node_hints(&store, "cell", &zones, NodeId(1), NODE_BUCKETS, &mut depths, NOW_MS)
+        .await
+        .unwrap();
+    assert!(!after.is_empty());
+    let gets_before = store.gets.load(std::sync::atomic::Ordering::SeqCst);
+    let _ = node_hints(&store, "cell", &zones, NodeId(1), NODE_BUCKETS, &mut depths, NOW_MS)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.gets.load(std::sync::atomic::Ordering::SeqCst) - gets_before,
+        NODE_BUCKETS * zones.len()
+    );
 }
