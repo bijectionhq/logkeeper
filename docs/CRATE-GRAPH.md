@@ -603,7 +603,7 @@ in their target crate.
 
 | Wave | Content | Turns on | Status | Commit |
 |---|---|---|---|---|
-| 1 | `logkeeper-testkit` | R5, R5b | done | (this commit) |
+| 1 | `logkeeper-testkit` | R5, R5b | done | `93d82c50` |
 | 2 | `logkeeper-law`: one copy of the rules; Verus moves to the real crate | R3, R4 | todo | |
 | 3 | `logkeeper-proto` + `logkeeper-net` | R6b, R6c | todo | |
 | 4 | keeper + server split | R1, R2 | todo | |
