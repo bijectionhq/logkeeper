@@ -3,11 +3,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use logkeeper::{KeeperSet, Log, LogConfig};
+use logkeeper::{KeeperPort, KeeperSet, Log, LogConfig};
 use logkeeper_contract::{
     CellId, DbId, DbRef, FetchedRoot, Head, KeeperId, Lsn, Next, NodeId, PoolId, Record,
     RootBasis, RootFetch, Sealed, SegmentRef, Versioned, Writer, root_digest,
 };
+use logkeeper_proto::{SegReply, SegRequest};
 use logkeeper_testkit::conformance::LogHarness;
 use logkeeper_testkit::{MemoryKeepers, MemorySegmentKeys};
 use parking_lot::Mutex;
@@ -188,4 +189,103 @@ pub(super) fn sealed_head(result: logkeeper_contract::WriteResult<Sealed>) -> Ve
 
 pub(super) fn members(segment: &SegmentRef) -> Vec<KeeperId> {
     segment.genesis.members.iter().map(|m| m.keeper).collect()
+}
+
+/// A port that answers `Append` to the keepers in `expire` with
+/// `Refused(Expired)`, and to the keepers in `fence` with `Refused(Fenced)`,
+/// without delivering it: those keepers never hold the batch. With `full`
+/// set, it answers every `Genesis` with `Refused(Full)` without delivering
+/// it. Everything else goes through.
+pub(super) struct ExpiringPort {
+    inner: Arc<dyn KeeperPort>,
+    pub(super) expire: Mutex<std::collections::HashSet<KeeperId>>,
+    pub(super) fence: Mutex<std::collections::HashSet<KeeperId>>,
+    pub(super) full: std::sync::atomic::AtomicBool,
+}
+
+impl KeeperPort for ExpiringPort {
+    fn key(&self) -> logkeeper_contract::KeyDigest {
+        self.inner.key()
+    }
+
+    fn node(&self) -> NodeId {
+        self.inner.node()
+    }
+
+    fn call(
+        &self,
+        keeper: KeeperId,
+        request: SegRequest,
+    ) -> logkeeper_contract::BoxFuture<'_, Result<SegReply, logkeeper::PortError>> {
+        if matches!(request, SegRequest::Append { .. }) && self.expire.lock().contains(&keeper) {
+            return Box::pin(async {
+                Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Expired))
+            });
+        }
+        if matches!(request, SegRequest::Append { .. }) && self.fence.lock().contains(&keeper) {
+            return Box::pin(async {
+                Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Fenced))
+            });
+        }
+        if matches!(request, SegRequest::Genesis { .. })
+            && self.full.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Box::pin(async { Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Full)) });
+        }
+        self.inner.call(keeper, request)
+    }
+}
+
+impl World {
+    pub(super) fn expiring_log(&self, n: u8) -> (Log, Arc<ExpiringPort>) {
+        let port = Arc::new(ExpiringPort {
+            inner: self
+                .keepers
+                .port(key(n), NodeId(u128::from(n)), cell(), pool()),
+            expire: Mutex::new(Default::default()),
+            fence: Mutex::new(Default::default()),
+            full: std::sync::atomic::AtomicBool::new(false),
+        });
+        let log = Log::new(
+            port.clone(),
+            self.registers.clone(),
+            self.segment_keys.clone(),
+            KeeperSet::new(self.keepers.members()),
+            cell(),
+            pool(),
+            self.config.clone(),
+            self.keepers.identities(),
+            self.roots.clone(),
+        )
+        .unwrap();
+        (log, port)
+    }
+}
+
+impl World {
+    /// Node `n`'s log with its heads in `registers`.
+    pub(super) fn log_over(&self, n: u8, registers: Arc<dyn logkeeper::RegisterStore>) -> Log {
+        Log::new(
+            self.keepers
+                .port(key(n), NodeId(u128::from(n)), cell(), pool()),
+            registers,
+            self.segment_keys.clone(),
+            KeeperSet::new(self.keepers.members()),
+            cell(),
+            pool(),
+            self.config.clone(),
+            self.keepers.identities(),
+            self.roots.clone(),
+        )
+        .unwrap()
+    }
+
+    /// Asserts that no member of `segment` accepted a position above `end`:
+    /// nothing a refused append carried reached any keeper.
+    pub(super) fn assert_none_above(&self, segment: &SegmentRef, end: Lsn) {
+        for keeper in members(segment) {
+            let accepted = self.keepers.state(keeper, segment.id).unwrap().accepted;
+            assert!(accepted <= end, "{keeper:?} accepted {accepted:?} > {end:?}");
+        }
+    }
 }
