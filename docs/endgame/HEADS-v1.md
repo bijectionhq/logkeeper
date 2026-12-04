@@ -1,8 +1,8 @@
 # HEADS-v1: writer-signed heads where equivocation is evident
 
 Status: requested by RTDB's storage session (RTDB `90013ed2c6`, `71d54bd520` already code against it) for
-Bijection's rollback-trust feature; approved by the design partner 2026-12-04 with the binding conditions in H5 to
-H7. Built (unverified): written and landed, nothing compiled, run or proved until the final pass
+Bijection's rollback-trust feature; approved by the design partner 2026-12-04 with the binding conditions in H2, H6 and
+H7, and RTDB's three later asks (H1 `previous_last`, H8, H9). Built (unverified): written and landed, nothing compiled, run or proved until the final pass
 (`VERIFY-DEBT.md` § HEADS-v1; `docs/endgame/TRACE.md` § HEADS-v1).
 
 ## Goal
@@ -14,56 +14,62 @@ are evidence of equivocation that anyone can check without the records.
 
 ## H1. Seal hash chain (normative)
 
-- `BatchSeal` gains `previous: Digest32`: the chain digest at the previous batch end in the segment, or
-  `chain_base(segment)` for the segment's first batch. A beacon of a segment with no batch yet (`last = base - 1`)
-  carries `previous = chain = chain_base(segment)`.
-- Signed payload (`SignKind::Batch`): `segment u128 ‖ last u64 ‖ previous 32 ‖ chain 32 ‖ commit u64` (88 bytes).
-- Canonical encoding (`BatchSeal::put`, `BatchSeal::read`, `decode`): `last ‖ previous ‖ chain ‖ commit ‖
-  signature`; `BATCH_SEAL_BYTES = 8 + 32 + 32 + 8 + 64 = 144`.
-- `BatchSeal::sign_batch(signer, segment, last, previous, chain, commit)`; `logkeeper::sign_seal` likewise.
-- Re-signing a batch end (a beacon, `Writer::committed_seal`, `Writer::checkpoint`, a predecessor's committed
-  seal) keeps that batch's `previous`: the writer's batch ends record `(last, previous, chain)`.
+- `BatchSeal` gains `previous_last: Lsn` and `previous: Digest32`: the last position of the previous batch in the
+  segment and the chain digest there; for the segment's first batch `base - 1` and `chain_base(segment)`. A seal's
+  batch is `(previous_last, last]`, so a client checks `previous_last < cut <= last` from the seal alone. A beacon
+  of a segment with no batch yet (`last = base - 1`) carries `previous_last = last` and `previous = chain =
+  chain_base(segment)` (an empty batch).
+- Signed payload (`SignKind::Batch`): `segment u128 ‖ last u64 ‖ previous_last u64 ‖ previous 32 ‖ chain 32 ‖
+  commit u64` (96 bytes).
+- Canonical encoding (`BatchSeal::put`, `BatchSeal::read`, `decode`): `last ‖ previous_last ‖ previous ‖ chain ‖
+  commit ‖ signature`; **`BATCH_SEAL_BYTES = 8 + 8 + 32 + 32 + 8 + 64 = 152`**.
+- `BatchSeal::sign_batch(signer, segment, last, previous_last, previous, chain, commit)`; `logkeeper::sign_seal`
+  likewise.
+- A seal is well formed only if `previous_last <= last`, and `previous_last == last` only for the empty beacon
+  (`law::seal_span_valid`).
+- Re-signing a batch end (a beacon, `Writer::committed_seal`, `Writer::committed_seal_holding`,
+  `Writer::checkpoint`, a predecessor's committed seal) keeps that batch's `previous_last` and `previous`: the
+  writer's batch ends record `(last, previous_last, previous, chain)`.
 - Hard cutover, nothing deployed: the `SignKind::Batch` context becomes `logkeeper/batch/v2\0`, the segment wire
   and WAL byte `VERSION` becomes `0xEE`, `LOG_FORMAT` becomes 15 and `HEAD_TAG` `logkeeper/head/v15\0` (head
   values and geneses carry seals inside predecessor links and checkpoints). Every older value is refused.
 
 ## H2. Keeper admission of `previous` (normative)
 
-A keeper checks an Append, Beacon or Repair seal's `previous` against its own chain at the batch's `at - 1`
-(`law::previous_admission`):
+A keeper checks an Append, Beacon or Repair seal's `previous` against its own chain at the batch's `at - 1`, which
+is the seal's `previous_last` (`law::previous_admission`):
 
-| The keeper holds its chain at `at - 1` | `previous` equals it | Answer |
+| The keeper holds its chain at `previous_last` | `previous` equals it | Answer |
 |---|---|---|
 | yes | yes | admit (as before) |
 | yes | no | **definite** refusal `SegRefusal::Equivocated { held }`, nothing stored |
 | no | — | not definite: no refusal from this check (see below) |
 
-Where `at - 1` comes from, per request:
+A keeper holds its chain at the positions `[base - 1, accepted]`.
 
-- **Append:** `at` is in the request. The append is first checked for position (`law::held_prefix`): a batch past
-  `accepted + 1` is refused `Gap { accepted }`, the existing retryable "not yet". So once the position check
-  passes, `at - 1 <= accepted`: **a contiguous append never lacks `at - 1` above its base**
-  (`law::previous_held` states it and its `ensures` asserts it, with `law::held_prefix`). Below the trim base
-  (`at - 1 < base - 1`) the keeper no longer holds the chain there. A duplicate batch it already holds in full is
-  answered `Accepted` and its seal is not noted. A batch with new records that starts below `base` cannot occur: trim
-  stops at a batch end at or below `accepted`. If it does occur, the keeper answers `Gap { accepted }`, which is
-  retryable and never definite.
-- **Beacon:** if the keeper holds a seal ending at `seal.last`, that seal's `previous` (itself admitted against
-  the chain at that batch's `at - 1`) is the chain at `at - 1`. Equivocation is also decided by
-  `law::seals_equivocate`, so a different `chain` at the same `last` is refused too. A beacon of an empty segment
-  (`last = genesis.base - 1`) must carry `chain_base`. Otherwise the keeper does not hold the batch yet (a lagging
-  keeper): it notes the commit index as before and answers its `State`, the not-yet answer. That is never a
+- **Append:** the seal must have `previous_last + 1 == at` and `last == at + len - 1`. Otherwise it is `Malformed`:
+  the request contradicts its own seal. The position check comes first (`law::held_prefix`), and a batch past
+  `accepted + 1` is refused `Gap { accepted }`, the existing retryable "not yet". Once that check passes, `at - 1
+  <= accepted`: **a contiguous append never lacks `at - 1` above its base** (`law::previous_held`, whose `ensures`
+  asserts it with `law::held_prefix`). Below the trim base (`at - 1 < base - 1`) the keeper no longer holds the
+  chain there. A duplicate batch it already holds in full is answered `Accepted` and its seal is not noted. A
+  batch with new records that starts below `base` cannot occur, because trim stops at a batch end at or below
+  `accepted`. If one does occur, the keeper answers `Gap { accepted }`, which is retryable and never definite.
+- **Beacon:** checked against the chain at `previous_last` when held. If the keeper also holds `last`, the
+  beacon's `chain` must equal its chain there. If it holds a seal ending at `last`, the two must not equivocate
+  (`law::seals_equivocate`). A beacon whose `previous_last` lies above `accepted` (a lagging keeper) cannot be
+  checked: the keeper notes the commit index as before and answers its `State`, the not-yet answer, never a
   refusal.
-- **Repair:** new records start at `accepted + 1`, a batch end of this keeper. The seals that cover the records
-  (chain matches, `law::seal_covers`) are taken in ascending `last`. The first must carry `previous =` the chain at
-  `accepted`, and each later one the chain at the previous covering seal's `last`.
+- **Repair:** each seal that covers the new records (chain matches, `law::seal_covers`) is checked against the
+  chain at its `previous_last`, from the keeper's own chain or from the chain the repair's records reach. A
+  covering seal whose `previous_last` is not held is not covering (not definite).
 
 `SegRefusal::Equivocated { held: Option<BatchSeal> }` (wire code 18, followed by an optional seal) is the evidence
 the keeper has. `held` is its own writer seal at the same `last` if it holds one, else the seal of the batch ending
-at `at - 1` (`chain` there is what `previous` should have been), else `None` (that seal was trimmed). The requester
-holds the other signed payload, the seal it sent. Both verify under `genesis.segment_key`. The client maps
-`Equivocated` to `Refusal::Corrupted` (definite), and a writer that receives it is broken: equivocation means two
-holders of the writer key, and the segment must be resealed.
+at `previous_last` (its `chain` is what `previous` should have been), else `None` (that seal was trimmed). The
+requester holds the other signed payload, the seal it sent. The client maps `Equivocated` to `Refusal::Corrupted`
+(definite). A writer that receives it is broken: equivocation means two holders of the writer key, and the segment
+must be resealed.
 
 ## H3. `Reads::latest_seal`
 
@@ -84,14 +90,15 @@ else the query's `commit`. `SegReply::Records` already carries the seals of batc
 
 - Each seal verifies under `genesis.segment_key`, and its `chain` equals the chain the page's records reach at
   `last`. A keeper therefore cannot serve a seal of other records.
-- Links: `seal[i].previous == seal[i - 1].chain` (`law::seal_link`). A failed link between two verifying seals is
+- Links: `seal[i].previous_last == seal[i - 1].last` and `seal[i].previous == seal[i - 1].chain`
+  (`law::seal_link`). A failed link between two verifying seals is
   `Corrupted`: it is equivocation evidence.
 - `after + 1` below the keeper's base is `Trimmed { base }`. An empty answer means no batch ends in
   `(after, committed]`, or `max == 0`.
 - Paging: call again with `after = ` the last seal's `last`. Then the next page's first seal must carry
   `previous ==` that seal's `chain`.
-- The exact seal at a committed batch end `T` is `seals_after(segment, T - 1, 1)`, available while `T >= base`
-  (H6).
+- The exact seal at a committed batch end `T` is `seals_after(segment, T - 1, 1)` (or `seal_holding(segment, T)`), available while
+  `T >= base` (H6).
 
 ## H5. `Reads::heads`
 
@@ -105,26 +112,97 @@ Custody consequences carry the seal of the exact batch they cut, never a coverin
 receipts, terminal and fork cuts. That seal comes from `Writer::committed_seal(T)`, `Writer::checkpoint`, or
 `seals_after(T - 1, 1)` while `T` is above the trim base. `committed_seal`, `Checkpoint::committed_from`,
 `CheckpointEvidence::Committed`, `Predecessor::Segment.seal`, `RootBasis`, the history proof codec and the keeper WAL
-all serialise the 144-byte seal. A seal at `T` re-signed by the writer keeps `T`'s batch `previous`. A conformance
+all serialise the 152-byte seal. A seal at `T` re-signed by the writer keeps `T`'s batch `previous`. A conformance
 case (`seals_after_serves_the_exact_seal_at_a_cut`) checks that the seal `seals_after` serves at `T` and
 `committed_seal(T)` agree on `last`, `previous` and `chain`.
 
 ## H7. Equivocation is evident from two seals (design partner's condition 3)
 
-`law::seals_equivocate(a_last, b_last, same_previous, same_chain) -> bool`: two seals of one segment, both verifying
-under its writer key, equivocate iff `a_last == b_last && !(same_previous && same_chain)`. A re-signature with a
-different `commit` is not equivocation. `BatchSeal::equivocates(&self, other)` computes the two equalities. It
-answers only for seals of the same segment that both verified under its key, and the caller checks both. No records
-and no keeper are needed.
+`law::seals_equivocate(a, b, same_previous, same_chain, b_follows_a, a_follows_b) -> bool` takes the spans
+`a`, `b` (`law::SealSpan { previous_last, last }`) of two seals of one segment, both verifying under its writer
+key. Honest batches partition the segment, and a re-signature keeps a batch's span, `previous` and `chain`. So the
+two seals equivocate iff one of these holds:
+
+- they end at the same position and differ in `previous_last`, `previous` or `chain`;
+- one starts where the other ends (`b.previous_last == a.last`) but its `previous` is not the other's `chain`;
+- their spans overlap without being equal: `max(a.previous_last, b.previous_last) < min(a.last, b.last)`.
+
+A re-signature with a different `commit` is not equivocation. `BatchSeal::equivocates(&self, other)` computes the
+inputs. Its caller must ensure both seals are of the same segment and both verified under its key. No records and
+no keeper are needed.
+
+## H8. `Writer::committed_seal_holding` (RTDB ask 6)
+
+`fn committed_seal_holding(&self, at: Lsn) -> ReadResult<BatchSeal>` returns the writer's freshly signed seal of
+the batch holding `at` (`previous_last < at <= last`). The batch may be in the writer's current segment (`commit`
+= the writer's commit, `Uncommitted { commit }` while `commit < last`) or in a sealed predecessor whose signer this
+writer still holds, a self-seal (`commit = E(P)`, refused `NotFound` if `last > E(P)`). Otherwise it answers
+`NotFound`, which includes a batch end evicted from the bounded list. A predecessor this process did not write
+answers `Needed { through: E(P) }`, as `checkpoint` does. `committed_seal(T)` is `committed_seal_holding(T)`
+restricted to `T == last`.
+
+## H9. `Reads::seal_holding` (RTDB ask 7)
+
+`fn seal_holding(&self, segment: &SegmentRef, at: Lsn) -> BoxFuture<ReadResult<BatchSeal>>` returns the writer's
+seal of the batch holding `at`, read from the keepers. One keeper `Read` from `at` (a batch holds at most
+`MAX_APPEND_RECORDS`, so its seal ends within the page). The seal is verified, its chain is checked against the
+page's records, and `previous_last < at <= last <= committed` must hold. `committed` is `read`'s, except that a
+fenced segment with no recorded end uses the quorum's `commit`. The segment may be live or fenced but not dropped.
+Answers:
+
+- `Trimmed { base }` once `at` is below a keeper's base;
+- `Punctured` once the segment is dropped (every member answering is a tombstone, or `K_S` is gone);
+- `NotFound` when `at` is above `committed` or below `genesis.base`.
+
+The seal is the one the keepers stored with the batch, so its `commit` field may be below `last`. Its
+committedness comes from `committed`, never from that field.
+
+## Anchoring after a drop (SEALREC-v1)
+
+The design partner's ruling SEALREC-v1 is normative here. **After a segment `S` is dropped, an auditor can anchor
+only at `E(S)`, through the quorum fence certificate, and at a `Committed` checkpoint's `through`, through the
+writer seal. It can never anchor at an arbitrary cut.** RTDB therefore anchors when it issues a receipt. Each custody
+receipt carries the segment's genesis and the exact writer seal of the batch it cuts, captured before the reply
+(`Writer::committed_seal`, `committed_seal_holding`, `seals_after`, `seal_holding`), and the client keeps both. A
+fence end is offered only as labelled weaker evidence and never in a custody receipt. No segment drop waits on
+clients.
+
+What the code keeps, checked against it:
+
+- `CheckpointEvidence::Committed { genesis, batch_seal }` carries the writer's exact seal at `through`.
+  `Checkpoint::verify_evidence` requires `batch_seal.last == through`, `batch_seal.chain == chain`, `commit >=
+  through`, and a `SignKind::Batch` signature under `genesis.segment_key` (`contract/src/checkpoint.rs`). With
+  HEADS-v1 that seal also names its batch `(previous_last, through]` and `previous`.
+- `CheckpointEvidence::Sealed { genesis, fence_certificate }` carries **no** writer seal: only a keeper quorum's
+  `SignedFenced` replies over `(E, chain)`.
+- The successor genesis's `Predecessor::Segment { end, chain, fence, seal, .. }` carries the quorum fence
+  certificate. It **also** carries `seal: Option<BatchSeal>`, the writer's seal at `E`: the fenced keepers' tip,
+  bound by `Log::admit` (`src/log/genesis.rs`) to `seal.last == end`, `seal.chain == chain` and the writer
+  key, and `None` only for an empty segment. **The code guarantees more than SEALREC-v1 relies on, under two
+  caveats.** (1) That seal is the stored batch seal, and its `commit` field is usually below `end`. Its own
+  signature proves `E` was a writer batch end with that chain, never that `E` was committed: committedness at `E`
+  comes from the fence certificate alone. (2) It survives only while the successor genesis is reachable (the head,
+  or the successor's keepers until that segment is in turn dropped). A head whose basis is a `Sealed` checkpoint
+  keeps only the certificate. SEALREC-v1 therefore treats `E(S)` as fence-certified, and the link's seal is
+  never a custody anchor.
+- An arbitrary cut `c` with `previous_last < c < last` has no chain digest at `c` in any seal. After a drop, no
+  keeper holds the records that would prove it. Only a receipt that captured the seal holding `c` before the drop
+  proves which batch held `c`.
+
+## H10. Equivocation of `previous_last`
+
+`previous_last` is signed, so two seals at one `last` with different `previous_last` equivocate (H7).
 
 ## Laws (pure, in `law`, Verus-shaped)
 
 | Law | Function |
 |---|---|
+| H1 span | `seal_span_valid(previous_last, last, empty)` |
 | H2 admission | `previous_admission(held, matches) -> PreviousAdmission { Admit, Equivocation, NotYet }` |
-| H2 contiguity | `previous_held(base, accepted, at)`, with `held_prefix(accepted, at, len).is_some() && at >= base ==> previous_held` |
-| H4 link | `seal_link(prev_last, last, linked)` |
-| H7 equivocation | `seals_equivocate(a_last, b_last, same_previous, same_chain)` |
+| H2 contiguity | `previous_held(base, accepted, at, len)`: `held_prefix(accepted, at, len) is Some && base <= at ==> previous_held` |
+| H4 link | `seal_link(prev_last, last, previous_last, linked)` |
+| H7 equivocation | `seals_equivocate(a, b, same_previous, same_chain, b_follows_a, a_follows_b)` over `SealSpan` |
+| H8, H9 holding | `seal_holds(previous_last, last, at)` |
 
 Proof tasks: `HEADS-H2-previous-admission`, `HEADS-H4-seal-link`, `HEADS-H7-equivocation`, `HEADS-lean-batch-payload`,
 and `HEADS-reverify-seal-areas` (`docs/endgame/PROOF-TASKS.md`).

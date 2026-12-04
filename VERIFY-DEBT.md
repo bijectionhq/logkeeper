@@ -224,3 +224,4 @@ May need repair (most likely first):
 | Commit | Change | Checks run | Checks owed |
 |---|---|---|---|
 | HEADS-v1 spec | `docs/endgame/HEADS-v1.md`: seal hash chain (`previous`, 144-byte seal, payload, tags bumped), keeper `previous` admission and `SegRefusal::Equivocated`, `Reads::{latest_seal, seals_after, heads}`, exact-batch anchoring, `law::seals_equivocate` | `sh .githooks/pre-push`. Built: no | none (docs only) |
+| HEADS-v1 spec update | `previous_last` in the seal (152 bytes), `Writer::committed_seal_holding`, `Reads::seal_holding`, span-based `seals_equivocate`, "Anchoring after a drop" (SEALREC-v1, checked against the code) | `sh .githooks/pre-push`. Built: no | none (docs only) |
