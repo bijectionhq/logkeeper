@@ -109,7 +109,7 @@ mutation-controls: none (Lean). If `run_ideal_controls.py`-style controls exist 
   `expectedEnd = through` from `endCold` and must break `terminal_seal_requires_cold`.
 
 ## API1-c5-append-outcome An append is definite only if nothing was sent or nothing can be held
-status: claimed: codex-logkeeper 2026-12-04T13:43:53+0100
+status: written f7b4bbd9e347196322ecc33d4adad68ff4bf24ab
 files: law/src/segment.rs (`AppendOutcome`, `append_outcome`, its `ensures`); verification/verus/log_rules/{laws.rs,
   area.json}; docs/endgame/API-v1.md §5.2, §6
 obligation: Verify, as shipped, `pub fn append_outcome(sent: bool, any_held: bool, any_fenced: bool, any_expired:
@@ -129,7 +129,7 @@ mutation-controls: append-unknown-as-definite: file law/src/segment.rs, find `  
   min_verified_functions one below the new floor.
 
 ## API1-c5-append-outcome-spec-aligned API-v1 §5.2 now matches the shipped rule
-status: todo
+status: written f7b4bbd9e347196322ecc33d4adad68ff4bf24ab
 files: docs/endgame/API-v1.md §5.2; law/src/segment.rs (`append_outcome`)
 obligation: No new proof. The design partner accepted (2026-12-04) that a sent batch every member refused for a
   reason other than Fenced/Expired is `Unknown`; §5.2 is corrected to say so. Prove API1-c5-append-outcome exactly
