@@ -22,7 +22,7 @@ normal operation needs an operator.
 ## Build
 
 ```sh
-cargo build --locked --release --features stream     # keeper, reconcile, journal
+cargo build --locked --release -p logkeeper-server --bin logkeeper   # the keeper binary, target/release/logkeeper
 ```
 
 Use Rust 1.94.1 or newer. The images are built as in [`deploy/README.md`](../deploy/README.md#build-the-image).

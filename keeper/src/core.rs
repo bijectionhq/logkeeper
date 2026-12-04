@@ -50,8 +50,7 @@ use logkeeper_law as law;
 /// `{cell, pool}` its certificate names. The transport derives it.
 pub use logkeeper_contract::next::Caller;
 
-// The segment-wire vocabulary lives in `proto`; these are its earlier paths.
-pub use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
+use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 
 struct Live {
     id: SegmentId,
@@ -1056,6 +1055,9 @@ impl TestWriter {
         }
     }
 }
+
+#[cfg(test)]
+mod law_tests;
 
 #[cfg(test)]
 mod tests {

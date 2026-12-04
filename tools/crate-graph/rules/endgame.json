@@ -7,7 +7,7 @@
   {"crate": "logkeeper-net", "job": "TLS, certificate, connections, Transport trait", "depends_on": ["logkeeper-proto"]},
   {"crate": "keyhome", "job": "K_S, pool KEK, lineage, custody, KMS and bucket adapters", "depends_on": ["logkeeper-contract"]},
   {"crate": "logkeeper-history", "job": "offline verifier of history, feed and checkpoint proofs", "depends_on": ["logkeeper-contract", "logkeeper-law"]},
-  {"crate": "logkeeper-keeper", "job": "server core: segments, store and WAL, durability, recovery, admission, witness signing", "depends_on": ["logkeeper-law", "logkeeper-contract", "logkeeper-proto"]},
+  {"crate": "logkeeper-keeper", "job": "server core: segments, store and WAL, durability, witness signing", "depends_on": ["logkeeper-law", "logkeeper-contract", "logkeeper-proto"]},
   {"crate": "logkeeper", "job": "client: Log, head register, hints and placement", "depends_on": ["logkeeper-law", "logkeeper-contract", "logkeeper-proto", "logkeeper-net"]},
   {"crate": "logkeeper-server", "job": "binary: config, env, metrics, wiring", "depends_on": ["logkeeper-keeper", "logkeeper-net"]},
   {"crate": "logkeeper-testkit", "job": "reference log, in-memory stand-ins, conformance, chaos and fuzz harnesses", "depends_on": ["*"], "dev_only": true}
@@ -16,7 +16,7 @@
   {"n": 1, "name": "testkit", "status": "done"},
   {"n": 2, "name": "law (one copy of the rules; Verus moves to the real crate)", "status": "done"},
   {"n": 3, "name": "proto + net", "status": "done"},
-  {"n": 4, "name": "keeper + server split (turns on R1)", "status": "todo"},
+  {"n": 4, "name": "keeper + server split (turns on R1)", "status": "done"},
   {"n": 5, "name": "surfaces: pub(crate), facades, drop stream:: and next:: (turns on R7 and R8)", "status": "todo"}
  ],
  "map": [
@@ -31,17 +31,17 @@
   {"module": "logkeeper::stream::log::proto", "to": "logkeeper-proto"},
   {"module": "logkeeper::stream::log::wire", "to": "logkeeper-proto"},
   {"module": "logkeeper::stream::kwire", "to": "logkeeper-net", "note": "wave 3 left only a re-export of logkeeper_net::Transport for RTDB; removed at wave 5"},
-  {"module": "logkeeper::stream::transport", "to": "logkeeper-server", "note": "wave 3 moved TLS, certificates, discovery and connections to logkeeper-net; the keeper's Config and serving loop stay for the server split (wave 4)"},
+  {"module": "logkeeper::stream::transport", "to": "logkeeper-net", "note": "wave 3 moved TLS, certificates, discovery and connections to logkeeper-net; wave 4 moved the keeper's Config and serving loop to logkeeper-server (logkeeper_server::config). What is left is a re-export of four logkeeper_net items for RTDB; removed at wave 5"},
   {"module": "logkeeper::stream::certificate", "to": "logkeeper-net"},
   {"module": "logkeeper::stream::log::net", "to": "logkeeper", "note": "TransportPort, the Log's KeeperPort adapter (the port is the client seam); the wire glue moved to logkeeper_net::segment"},
-  {"module": "logkeeper::stream::log::keeper", "to": "logkeeper-keeper"},
+  {"module": "logkeeper::stream::log::keeper", "to": "logkeeper-proto", "note": "wave 4 moved the state machine to logkeeper_keeper::core; what is left is a re-export of the proto wire types and the contract's Caller for RTDB; removed at wave 5"},
   {"module": "logkeeper::stream::log::store", "to": "logkeeper-keeper"},
-  {"module": "logkeeper::stream::log::recovery", "to": "logkeeper-keeper"},
-  {"module": "logkeeper::stream::log::admission", "to": "logkeeper-keeper"},
+  {"module": "logkeeper::stream::log::recovery", "to": "logkeeper", "note": "the paced reseal queue drives the client's Log::reseal after a zone loss: a client concern, and moving it would make the keeper link the client (R2)"},
+  {"module": "logkeeper::stream::log::admission", "to": "logkeeper", "note": "admission paces the client's shared resources (key-home fetches, the reseal storm); its one user is recovery"},
   {"module": "logkeeper::stream::durability", "to": "logkeeper-keeper"},
   {"module": "logkeeper::stream::log::identity", "to": "logkeeper-contract", "note": "a 5-line shim of the contract's identity; delete"},
   {"module": "logkeeper::stream::metrics", "to": "logkeeper-server"},
-  {"bin": "logkeeper:logkeeper", "to": "logkeeper-server", "note": "src/main.rs; deploy config moves with it"}
+  {"bin": "logkeeper-server:logkeeper", "to": "logkeeper-server", "note": "server/src/main.rs (wave 4; was logkeeper:logkeeper, src/main.rs); the binary keeps its name, and deploy/ stays at the root, where external Terraform sources it"}
  ],
  "items": [
   {"item": "MemorySegmentKeys", "to": "logkeeper-testkit"},

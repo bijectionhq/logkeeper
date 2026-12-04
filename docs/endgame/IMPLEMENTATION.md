@@ -13,7 +13,9 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
 | `contract/replay/` | `contract-check` | Standalone conformance history export verifier (`log_history::VERSION = 14`) |
 | `keyhome/` | `keyhome` | Dual-bucket key home: per-segment data keys (`SegmentKeys`), pool KEKs, lineage keys, keyrings (`KEYRING_FORMAT = 3`), custody-group keys, GGM page encryption, AWS KMS multi-Region client |
 | `history/` | `logkeeper-history` | `InclusionProof` (`PROOF_TAG = logkeeper/proof/v13\0`, fork-only descent `D_FORK = 8`) and kernel identity types |
-| `.` (root) | `logkeeper` | Production `Log`, ciphertext-only keeper `SegmentStore`, mTLS transport with identity hot reload, S3 head registers, keeper hints, recovery pacing, `logkeeper keeper` binary |
+| `.` (root) | `logkeeper` | The client: production `Log`, S3 head registers, keeper-hint listing and placement, recovery pacing, `TransportPort` (never links the keeper or the server) |
+| `keeper/` | `logkeeper-keeper` | The keeper core: ciphertext-only `Segments` state machine (`core`), its WAL `SegmentStore` and `SyncMode` (`store`) |
+| `server/` | `logkeeper-server` | The `logkeeper keeper` binary: `Config`, `Config::serve`, hint publishing, Prometheus exporter |
 | `fuzz/` | `logkeeper-fuzz` | `cargo-fuzz` harness for `SegRequest` / `keeper` (excluded from workspace) |
 | `deploy/` | — | Keeper multi-arch container image, Terraform `logkeeper-cluster` module, Prometheus alerts, Grafana dashboard, config rendering tests |
 | `verification/` | — | Formal verification models (Lean §0 theorems, Verus, TLA+) |
@@ -67,9 +69,7 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   `KeeperId`, `KeyDigest`, `Scope` (no `Role`: IDEAL L7).
 
 ### `logkeeper` (`src/`)
-- `main.rs` — CLI entry point: `logkeeper keeper --config FILE` (only subcommand;
-  `logkeeper retire` deleted).
-- `stream/transport.rs` — mTLS 1.3 (`ALPN = logkeeper/kernel/2`), `NodeIdentity`,
+- `net/src/transport.rs` (`logkeeper-net`) and `server/src/config.rs` (`Config::serve`) — mTLS 1.3 (`ALPN = logkeeper/kernel/2`), `NodeIdentity`,
   `ReloadingIdentity` (content-fingerprinted hot reload of `cert`/`key`/`ca` for
   both `TlsAcceptor` and `IdentitySigner`/`IdentityVerifier`), `CaIdentityVerifier`,
   `Config::serve`, `connect`, `Transport::renew`, Prometheus `/metrics`.
@@ -94,7 +94,32 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   `witness` (one `Witness` round to every keeper in the `KeeperSet` the hints
   fill; keeps verified answers naming the listed keeper and zone; needs
   `QUORUM` distinct zones; no write, no segment).
-- `stream/log/keeper.rs` — ciphertext-only `Segments` state machine (zero keys,
+- Witness inliers (`contract/src/next/log/mod.rs`, `law/src/acceptance.rs`):
+  `Witnessed::inliers` keeps the answers at most `MAX_WITNESS_STEP` above the
+  lower median of their times (`logkeeper_law::witness_inliers` over
+  `witness_median`, Verus-verified); `Witnessed::of` computes `lo`/`hi` over
+  them and keeps every answer; `Witnessed::check` and `Log::witness` require
+  the kept answers to span `QUORUM` zones (`Unavailable`).
+- `law/src/segment.rs` — pure decision functions for keeper laws K1–K7, writer
+  rules, query combination, and the witness time (`witness_time`) (K8 deleted).
+- `proto/src/wire.rs` (`logkeeper-proto`) — canonical `SegRequest`, `SegReply`, `Event` encoding
+  (`wire::VERSION = 0xEF`; request `11` = `Witness`, reply `0x88` = `Witnessed`,
+  refusal `16` = `Unavailable`).
+- `stream/log/hints.rs` — `HintStore`, `S3Hints` (listing), `keeper_set`; the
+  `KeeperHint` record (`v5`) is `proto/src/hint.rs`'s, the `Advertiser` `server/src/hints.rs`'s.
+- `stream/log/node.rs` — `NodeConfig`, `KeyHomeConfig` (`keys/<domain>/seg/`),
+  `KeeperDirectory`, automatic client identity hot-reload task.
+- `stream/log/register.rs` — S3 conditional-PUT head register store (`If-None-Match`
+  / `If-Match`) and `MemoryRegisters`.
+- `stream/log/recovery.rs` & `admission.rs` — paced zone-loss reseal scheduler
+  and token-bucket limiter.
+- `stream/log/memory.rs` and `fuzzing.rs` (now `testkit/src/`), `net.rs`, `port.rs` — in-process fault-
+  injecting keepers, `TransportPort`, `KeeperPort`, fuzz harness.
+- `stream/log/tests.rs` (now `tests/log.rs`) & `law_tests.rs` (now `keeper/src/core/law_tests.rs`) — unit, integration, fault-injection,
+  conformance, and randomized keeper-law tests.
+
+### `logkeeper-keeper` (`keeper/src/`)
+- `core.rs` (`logkeeper_keeper::core`) — ciphertext-only `Segments` state machine (zero keys,
   zero key-home access), `BatchSeal` verification (`SignKind::Batch`),
   `SignedFenced` signing (`SignKind::Fenced`), `Checkpoint::verify_evidence` on
   genesis predecessors, and `Witness` (answered before any segment lookup or
@@ -107,16 +132,8 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   the store). `witness_last` / `with_witness_last` carry `last` across a
   restart; the first signature of an incarnation is bounded below only.
   `MAX_WITNESS_STEP` is the contract's (`next::log::MAX_WITNESS_STEP`),
-  re-exported here.
-- Witness inliers (`contract/src/next/log/mod.rs`, `law/src/acceptance.rs`):
-  `Witnessed::inliers` keeps the answers at most `MAX_WITNESS_STEP` above the
-  lower median of their times (`logkeeper_law::witness_inliers` over
-  `witness_median`, Verus-verified); `Witnessed::of` computes `lo`/`hi` over
-  them and keeps every answer; `Witnessed::check` and `Log::witness` require
-  the kept answers to span `QUORUM` zones (`Unavailable`).
-- `law/src/segment.rs` — pure decision functions for keeper laws K1–K7, writer
-  rules, query combination, and the witness time (`witness_time`) (K8 deleted).
-- `stream/log/store.rs` — durable WAL (`MAGIC = b"LKSEGW17"`, CRC-32 framed,
+  re-exported at the crate root.
+- `store.rs` (`logkeeper_keeper::store`) — durable WAL (`MAGIC = b"LKSEGW17"`, CRC-32 framed,
   crash-safe truncation of torn tail frames), and `<dir>/witness`
   (`LKWITN01 ‖ i64 at_us ‖ crc32`, replaced atomically and synced before a
   `Witnessed` reply leaves; damaged refuses to open).
@@ -124,23 +141,16 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
   of the wall clock, and whether by more than `MAX_WITNESS_STEP`; checked at
   open, after each `Witnessed` reply and at each scrape, with an incident
   logged when it becomes stuck and when it recovers. The exporter
-  (`src/stream/transport.rs`, `render_metrics`) adds
+  (`server/src/config.rs`, `render_metrics`) adds
   `logkeeper_witness_ahead_seconds` and `logkeeper_witness_stuck`.
-- `proto/src/wire.rs` (`logkeeper-proto`) — canonical `SegRequest`, `SegReply`, `Event` encoding
-  (`wire::VERSION = 0xEF`; request `11` = `Witness`, reply `0x88` = `Witnessed`,
-  refusal `16` = `Unavailable`).
-- `stream/log/hints.rs` — `KeeperHint` (`v5`), `Advertiser`, `S3Hints`,
-  `keeper_set`.
-- `stream/log/node.rs` — `NodeConfig`, `KeyHomeConfig` (`keys/<domain>/seg/`),
-  `KeeperDirectory`, automatic client identity hot-reload task.
-- `stream/log/register.rs` — S3 conditional-PUT head register store (`If-None-Match`
-  / `If-Match`) and `MemoryRegisters`.
-- `stream/log/recovery.rs` & `admission.rs` — paced zone-loss reseal scheduler
-  and token-bucket limiter.
-- `stream/log/memory.rs` and `fuzzing.rs` (now `testkit/src/`), `net.rs`, `port.rs` — in-process fault-
-  injecting keepers, `TransportPort`, `KeeperPort`, fuzz harness.
-- `stream/log/tests.rs` (now `tests/log.rs`) & `law_tests.rs` — unit, integration, fault-injection,
-  conformance, and randomized keeper-law tests.
+- `store/durability.rs` — `SyncMode` (`full`; `fsync` only in unit-test builds) and the file and directory syncs.
+
+### `logkeeper-server` (`server/src/`)
+- `main.rs` (binary `logkeeper`) — CLI entry point: `logkeeper keeper --config FILE` (only subcommand;
+  `logkeeper retire` deleted).
+- `config.rs` — `Config`, `HintConfig`, `Config::serve` (store, identity reload, hint and metrics tasks, accept loop over `logkeeper_net::serve_connection`), `KeeperService` (the store as `logkeeper_net::SegmentService`), `render_metrics`.
+- `hints.rs` — `Advertiser`, `S3Hints` (publishing), `publish_local`.
+- `metrics.rs` — the `/metrics` HTTP exporter.
 
 ---
 

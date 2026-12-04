@@ -76,11 +76,22 @@ mod tests {
     use logkeeper_proto::kwire::{Reply, Request};
 
     use super::*;
+    use logkeeper_keeper::{SegmentStore, StoreSettings};
+
     use crate::stream::log::register::MemoryRegisters;
-    use crate::stream::log::store::{SegmentStore, StoreSettings};
     use crate::stream::log::{KeeperSet, Log, LogConfig};
 
     const QUIET_MS: u64 = 1_000;
+
+    /// A keeper's store as the connection's service, as `logkeeper-server`'s
+    /// `KeeperService` serves it (this crate never links the server).
+    struct Served(Arc<SegmentStore>);
+
+    impl SegmentService for Served {
+        fn step(&self, caller: &Caller, request: SegRequest) -> std::io::Result<SegReply> {
+            self.0.step(caller, request)
+        }
+    }
 
     struct Loopback {
         caller: Caller,
@@ -107,7 +118,7 @@ mod tests {
                     .get(&keeper)
                     .cloned()
                     .ok_or(TransportError::Unreachable)?;
-                let store: Arc<dyn SegmentService> = store;
+                let store: Arc<dyn SegmentService> = Arc::new(Served(store));
                 segment::answer_segment(Some(store), &self.caller, body).await
             })
         }

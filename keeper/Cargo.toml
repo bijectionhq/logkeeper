@@ -1,0 +1,38 @@
+[package]
+name = "logkeeper-keeper"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+license = "MPL-2.0"
+publish = false
+description = "Logkeeper's keeper core: the segments state machine, its write-ahead store and durability"
+
+# The server side (CRATE-GRAPH §10): ciphertext only, zero keys. It depends on
+# the law, the contract and the wire, never on `keyhome`, the `logkeeper`
+# client or the transport (R1, R2). `core` decides (pure: no I/O, no clock);
+# `store` persists what it decides (the WAL, the witness file, file syncs).
+# Serving it over TLS is `logkeeper-server`'s.
+
+[features]
+# `SyncMode` reads from a keeper configuration.
+serde = ["dep:serde"]
+
+[dependencies]
+crc32fast = "1.5"
+logkeeper-contract = { path = "../contract" }
+logkeeper-law = { path = "../law" }
+logkeeper-proto = { path = "../proto" }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"], optional = true }
+
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+bytes = "1"
+logkeeper-testkit = { path = "../testkit" }
+serde_json = "1"
+tempfile = "3"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

@@ -37,7 +37,7 @@ Use Rust 1.94.1 or newer.
 ```sh
 cargo test --workspace --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo run --features stream -- keeper --config keeper.json
+cargo run -p logkeeper-server -- keeper --config keeper.json
 ```
 
 Keepers need no key-home configuration or KMS permissions: they store
@@ -56,9 +56,16 @@ over mutual TLS 1.3 (ALPN `logkeeper/kernel/2`).
 - `logkeeper-history` ([history/](history/)) — inclusion-proof verification
   (`InclusionProof`, `PROOF_TAG = logkeeper/proof/v13\0`, fork-only descent
   bounded by `D_FORK = 8`).
-- `logkeeper` (root crate) — the `Log` implementation, ciphertext-only
-  `SegmentStore` keeper server, mTLS transport with identity hot reload,
-  keeper hints, S3 head registers, and the `logkeeper keeper` CLI.
+- `logkeeper` (root crate) — the client: the `Log` implementation, keeper-hint
+  listing and placement, S3 head registers, recovery pacing. It never links the
+  keeper or the server.
+- `logkeeper-keeper` ([keeper/](keeper/)) — the keeper core: the ciphertext-only
+  `Segments` state machine and its WAL `SegmentStore`.
+- `logkeeper-server` ([server/](server/)) — the `logkeeper` binary
+  (`logkeeper keeper --config FILE`): configuration, hint publishing, metrics
+  and the mTLS serving loop.
+- `logkeeper-proto`, `logkeeper-net`, `logkeeper-law` — the wire, the transport
+  (mTLS with identity hot reload) and the pure safety rules.
 
 ## Integration
 

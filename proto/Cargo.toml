@@ -15,6 +15,7 @@ description = "Logkeeper's wire: segment requests, replies and events, their can
 bytes = "1"
 crc32fast = "1.5"
 logkeeper-contract = { path = "../contract" }
+sha2 = "0.10"
 
 [dev-dependencies]
 logkeeper-testkit = { path = "../testkit" }

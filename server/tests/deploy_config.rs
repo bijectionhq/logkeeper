@@ -1,15 +1,14 @@
 //! The keeper config the deployment writes (deploy/terraform/logkeeper-cluster/keeper.sh,
 //! checked against deploy/tests/keeper.example.json by deploy/tests/keeper-config.sh)
-//! is one the keeper accepts: `transport::Config` refuses unknown fields.
-#![cfg(feature = "stream")]
+//! is one the keeper accepts: `logkeeper_server::Config` refuses unknown fields.
 
 use std::path::Path;
 
-use logkeeper::stream::transport::Config;
+use logkeeper_server::Config;
 
 #[test]
 fn the_deployed_keeper_config_parses() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/tests/keeper.example.json");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/tests/keeper.example.json");
     let config = Config::read(&path).expect("deploy/tests/keeper.example.json is a keeper Config");
     assert_eq!(config.keeper.to_string(), "3f2504e0-4f89-41d3-9a0c-0305e82c3301");
     assert_eq!(config.zone, "eu-west-1a");

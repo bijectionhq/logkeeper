@@ -1,0 +1,43 @@
+[package]
+name = "logkeeper-server"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.94.1"
+license = "MPL-2.0"
+publish = false
+repository = "https://github.com/bijectionhq/logkeeper"
+description = "The Logkeeper keeper binary: configuration, hints, metrics and the serving loop"
+
+# The server side (CRATE-GRAPH §10): it depends on the keeper core and the
+# transport, never on `keyhome` or the `logkeeper` client (R1, R2). The binary
+# keeps its name, `logkeeper`, its CLI and its environment: the deployment
+# (`deploy/`) builds `cargo build -p logkeeper-server --bin logkeeper`.
+
+[[bin]]
+name = "logkeeper"
+path = "src/main.rs"
+# The `logkeeper` client library documents under the same name.
+doc = false
+
+[dependencies]
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-s3 = "1"
+logkeeper-contract = { path = "../contract" }
+logkeeper-keeper = { path = "../keeper", features = ["serde"] }
+logkeeper-net = { path = "../net", features = ["tls"] }
+logkeeper-proto = { path = "../proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+logkeeper-testkit = { path = "../testkit" }
+parking_lot = "0.12"
+rcgen = "0.14"
+tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

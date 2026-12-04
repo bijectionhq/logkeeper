@@ -1,7 +1,7 @@
 # cargo-fuzz targets. Not a member of the logkeeper workspace (the root
 # excludes `fuzz`), so normal builds never compile them.
 #
-#   cargo +nightly fuzz run segment_request   # decoder, then the keeper's step
+#   cargo +nightly fuzz run segment_request   # decoder, then the keeper's step (logkeeper-keeper, via the test kit)
 #   cargo +nightly fuzz run segment_wire      # the wire alone (logkeeper-proto)
 #
 # Seed the corpus first with the harness's valid calls:

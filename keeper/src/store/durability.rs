@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// its cache.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 #[cfg_attr(
-    feature = "stream",
+    feature = "serde",
     derive(serde::Deserialize, serde::Serialize),
     serde(rename_all = "lowercase")
 )]
@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(SyncMode::default(), SyncMode::Full);
     }
 
-    #[cfg(feature = "stream")]
+    #[cfg(feature = "serde")]
     #[test]
     fn configurations_name_the_mode_in_lowercase() {
         let parse = |text: &str| serde_json::from_str::<SyncMode>(text);

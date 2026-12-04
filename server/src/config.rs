@@ -2,13 +2,10 @@
 //! segment store it opens, the identity reload, hint and metrics tasks, and
 //! the accept loop that hands each connection to
 //! `logkeeper_net::serve_connection` with the store as its
-//! [`SegmentService`].
+//! [`SegmentService`] ([`KeeperService`]).
 //!
-//! It needs the keeper's state machine and store, so it stays in this crate
-//! until the keeper and server split (CRATE-GRAPH §10, wave 4). TLS,
-//! certificates, discovery and the client transport are `logkeeper-net`'s;
-//! the items RTDB names at this path are re-exported below until wave 5
-//! (§10.9).
+//! TLS, certificates and connections are `logkeeper-net`'s; the state
+//! machine and its store are `logkeeper-keeper`'s.
 
 use std::{
     io,
@@ -21,17 +18,15 @@ use std::{
 use logkeeper_contract::next::Caller;
 use logkeeper_contract::next::log::KeeperId;
 use logkeeper_contract::next::log::identity::{IdentitySigner, IdentityVerifier};
+use logkeeper_keeper::{SegmentStore, StoreSettings};
 use logkeeper_net::{ReloadingIdentity, SegmentService, serve_connection};
 use logkeeper_proto::{SegReply, SegRequest};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use super::{log::store::SegmentStore, metrics};
+use crate::{hints, metrics};
 
-pub use super::durability::SyncMode;
-/// Kept for RTDB at their wave-2 path (`logkeeper::stream::transport::*`);
-/// they live in `logkeeper-net` (CRATE-GRAPH §10.9).
-pub use logkeeper_net::{CaIdentityVerifier, Discovery, NodeIdentity, connect};
+pub use logkeeper_keeper::SyncMode;
 
 /// Connections one keeper serves at once.
 const CONNECTIONS: usize = 4096;
@@ -48,10 +43,14 @@ fn default_identity_reload_ms() -> u64 {
     1000
 }
 
-/// The keeper decides each segment-wire request with its store.
-impl SegmentService for SegmentStore {
+/// A keeper's store as the connection's [`SegmentService`]: it decides each
+/// segment-wire request with the store, which persists it before the reply.
+#[derive(Clone)]
+pub struct KeeperService(pub Arc<SegmentStore>);
+
+impl SegmentService for KeeperService {
     fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
-        SegmentStore::step(self, caller, request)
+        self.0.step(caller, request)
     }
 }
 
@@ -116,7 +115,7 @@ fn default_hint_ttl_secs() -> u64 {
 }
 
 fn default_expiry_secs() -> u64 {
-    crate::stream::log::keeper::DEFAULT_EXPIRY_MS / 1000
+    logkeeper_keeper::DEFAULT_EXPIRY_MS / 1000
 }
 
 fn default_capacity() -> usize {
@@ -132,7 +131,6 @@ impl Config {
     /// segment wire on `listener` until `stop`, hot-reloading the identity
     /// whenever its certificate, private key, or CA files change on disk.
     pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
-        use crate::stream::log::store::StoreSettings;
         self.sync_mode.install();
         let reloading = Arc::new(ReloadingIdentity::load(
             self.certificate.clone(),
@@ -186,7 +184,7 @@ impl Config {
             });
         }
         if let Some(hints) = self.hints.clone() {
-            use crate::stream::log::hints::{Advertiser, HintState, S3Hints};
+            use hints::{Advertiser, HintState, S3Hints};
             let (store, address) = match (&hints.bucket, &hints.directory, hints.advertise) {
                 (Some(bucket), None, Some(address)) => {
                     let bucket = bucket.strip_prefix("s3://")
@@ -218,13 +216,13 @@ impl Config {
             background.spawn(async move {
                 let period = Duration::from_millis(advertiser.ttl_ms / 3);
                 loop {
-                    let now_ms = u64::try_from(crate::stream::log::store::wall_us() / 1000).unwrap_or(0);
+                    let now_ms = u64::try_from(logkeeper_keeper::wall_us() / 1000).unwrap_or(0);
                     if let Some(directory) = &directory {
                         let hint = advertiser.hint(&segments, now_ms);
                         let directory = directory.clone();
                         let cell = advertiser.cell.clone();
                         tokio::task::spawn_blocking(move || {
-                            crate::stream::log::hints::publish_local(&directory, &cell, &hint)
+                            hints::publish_local(&directory, &cell, &hint)
                         }).await.map_err(io::Error::other)??;
                     } else if let Some(store) = &store {
                         let _ = advertiser.round(store, &segments, now_ms).await;
@@ -270,7 +268,7 @@ impl Config {
                     let Ok(acceptor) = reloading.acceptor() else {
                         continue;
                     };
-                    let service = Arc::clone(&segments) as Arc<dyn SegmentService>;
+                    let service = Arc::new(KeeperService(Arc::clone(&segments))) as Arc<dyn SegmentService>;
                     let cell = cell.clone();
                     connections.spawn(async move {
                         let _ = serve_connection(socket, acceptor, &cell, service).await;
@@ -327,6 +325,25 @@ mod serve_tests {
     use tokio_rustls::rustls::pki_types::{PrivateKeyDer, ServerName};
 
     use super::*;
+    use logkeeper_net::{NodeIdentity, Transport, TransportError, connect, segment};
+
+    /// A client's segment calls over a transport: `logkeeper_net::segment::call`,
+    /// which the client's `TransportPort` wraps. This crate never links the client.
+    struct TransportPort(Arc<dyn Transport>);
+
+    impl TransportPort {
+        fn new(transport: Arc<dyn Transport>) -> Self {
+            Self(transport)
+        }
+
+        async fn call(
+            &self,
+            keeper: logkeeper_contract::next::log::KeeperId,
+            request: SegRequest,
+        ) -> Result<SegReply, TransportError> {
+            segment::call(self.0.as_ref(), keeper, &request).await
+        }
+    }
 
     /// A certificate in cell `c` and `pool` (`keepers` for a keeper).
     fn keeper(issuer: &Issuer<'_, KeyPair>, roots: &RootCertStore, id: u128, pool: &str) -> NodeIdentity {
@@ -404,8 +421,6 @@ mod serve_tests {
 
     #[tokio::test]
     async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
-        use crate::stream::log::net::TransportPort;
-        use crate::stream::log::port::KeeperPort;
         use logkeeper_contract::next::log::{
             DbId, DbRef, KeeperId as ContractKeeperId, LOG_FORMAT, Lsn, Member, NodeId,
             Predecessor, SegmentGenesis,
@@ -436,7 +451,7 @@ mod serve_tests {
             certificate: cert_path.clone(),
             private_key: key_path.clone(),
             ca: ca_path.clone(),
-            sync_mode: SyncMode::Fsync,
+            sync_mode: SyncMode::Full,
             quiet_ms: 100,
             capacity: 128,
             segment_expiry_secs: 3600,
@@ -556,8 +571,6 @@ mod serve_tests {
     #[tokio::test]
     async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
         use logkeeper_proto::SegRefusal;
-        use crate::stream::log::net::TransportPort;
-        use crate::stream::log::port::KeeperPort;
         use logkeeper_contract::next::log::{
             DbId, DbRef, KeeperId as ContractKeeperId, LOG_FORMAT, Lsn, Member, NodeId,
             Predecessor, SegmentGenesis,
@@ -584,7 +597,7 @@ mod serve_tests {
                 certificate,
                 private_key,
                 ca: ca_path,
-                sync_mode: SyncMode::Fsync,
+                sync_mode: SyncMode::Full,
                 quiet_ms: 100,
                 capacity: 128,
                 segment_expiry_secs: 3600,
@@ -707,7 +720,7 @@ mod serve_tests {
             certificate,
             private_key,
             ca: ca_path,
-            sync_mode: SyncMode::Fsync,
+            sync_mode: SyncMode::Full,
             quiet_ms: 100,
             capacity: 128,
             segment_expiry_secs: 3600,
@@ -728,7 +741,7 @@ mod metrics_tests {
     use logkeeper_contract::next::log::{CellId, KeeperId, PoolId};
 
     use super::*;
-    use crate::stream::log::store::{StoreSettings, WallClock};
+    use logkeeper_keeper::WallClock;
 
     /// A keeper whose persisted last witness time is more than
     /// `MAX_WITNESS_STEP` ahead of its wall clock (its clock went back an

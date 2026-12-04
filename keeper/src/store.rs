@@ -20,6 +20,8 @@
 //! `logkeeper_witness_ahead_seconds`, `logkeeper_witness_stuck`). Witnesses
 //! drop its answers while it is a minority (`Witnessed::inliers`).
 
+pub mod durability;
+
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -30,10 +32,9 @@ use std::time::Instant;
 use logkeeper_contract::next::log::{CellId, KeeperId};
 use parking_lot::Mutex;
 
-use super::identity::{IdentitySigner, IdentityVerifier};
-use super::keeper::{Caller, Segments};
+use logkeeper_contract::next::log::identity::{IdentitySigner, IdentityVerifier};
+use crate::core::{Caller, Segments};
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, wire};
-use crate::stream::durability;
 
 /// Largest frame body accepted on replay.
 const MAX_FRAME: u32 = 256 << 20;
@@ -74,7 +75,7 @@ impl StoreSettings {
             zone: zone.into(),
             quiet_ms,
             capacity: 1 << 20,
-            expiry_ms: super::keeper::DEFAULT_EXPIRY_MS,
+            expiry_ms: crate::core::DEFAULT_EXPIRY_MS,
             identity: None,
             verifier: None,
             cell: None,
@@ -262,7 +263,7 @@ impl SegmentStore {
             SegReply::Refused(SegRefusal::Unavailable) => eprintln!(
                 "logkeeper keeper: refusing to sign a witness: wall clock {wall} µs jumped more \
                  than {:?} past the last signed time {:?} µs",
-                super::keeper::MAX_WITNESS_STEP,
+                crate::core::MAX_WITNESS_STEP,
                 witness_before,
             ),
             _ => {}
@@ -306,7 +307,7 @@ impl SegmentStore {
 
     fn note_witness_ahead(&self, last: i64, wall: i64) -> i64 {
         let ahead = last.saturating_sub(wall).max(0);
-        let step = i64::try_from(super::keeper::MAX_WITNESS_STEP.as_micros()).unwrap_or(i64::MAX);
+        let step = i64::try_from(crate::core::MAX_WITNESS_STEP.as_micros()).unwrap_or(i64::MAX);
         let stuck = ahead > step;
         if self.witness_stuck.swap(stuck, Ordering::SeqCst) != stuck {
             if stuck {
@@ -315,13 +316,13 @@ impl SegmentStore {
                      {ahead} µs ahead of the wall clock {wall} µs (more than {:?}); this keeper \
                      signs that time until its clock catches up, and witnesses drop its answers \
                      while it is a minority. Check the host clock",
-                    super::keeper::MAX_WITNESS_STEP,
+                    crate::core::MAX_WITNESS_STEP,
                 );
             } else {
                 eprintln!(
                     "logkeeper keeper: resolved: the last signed witness time {last} µs is no \
                      longer more than {:?} ahead of the wall clock {wall} µs",
-                    super::keeper::MAX_WITNESS_STEP,
+                    crate::core::MAX_WITNESS_STEP,
                 );
             }
         }
@@ -329,7 +330,7 @@ impl SegmentStore {
     }
 }
 
-pub(crate) fn wall_us() -> i64 {
+pub fn wall_us() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
@@ -347,7 +348,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::stream::log::keeper::TestWriter;
+    use crate::core::TestWriter;
 
     fn genesis() -> SegmentGenesis {
         SegmentGenesis {

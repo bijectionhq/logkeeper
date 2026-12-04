@@ -1,11 +1,13 @@
 {
- "zones": {"libraries": ["logkeeper-law", "logkeeper-contract", "logkeeper-proto", "logkeeper-net", "logkeeper-history", "keyhome"]},
+ "zones": {"libraries": ["logkeeper-law", "logkeeper-contract", "logkeeper-proto", "logkeeper-net", "logkeeper-history", "keyhome", "logkeeper-keeper"]},
  "boundaries": [
   {"id": "law-is-a-leaf", "from": ["logkeeper-law"], "to": [], "direct_allow": "to"},
   {"id": "contract-on-law-only", "from": ["logkeeper-contract"], "to": ["logkeeper-law"], "direct_allow": "to"},
   {"id": "history-on-contract-only", "from": ["logkeeper-history"], "to": ["logkeeper-contract"], "direct_allow": "to"},
   {"id": "proto-on-contract-only", "from": ["logkeeper-proto"], "to": ["logkeeper-contract"], "direct_allow": "to"},
   {"id": "net-on-proto-and-contract", "from": ["logkeeper-net"], "to": ["logkeeper-proto", "logkeeper-contract"], "direct_allow": "to"},
+  {"id": "keeper-on-law-contract-proto", "from": ["logkeeper-keeper"], "to": ["logkeeper-law", "logkeeper-contract", "logkeeper-proto"], "direct_allow": "to", "dev_allow": ["logkeeper-testkit"]},
+  {"id": "server-on-keeper-and-net", "from": ["logkeeper-server"], "to": ["logkeeper-keeper", "logkeeper-net", "logkeeper-proto", "logkeeper-contract"], "direct_allow": "to", "dev_allow": ["logkeeper-testkit"]},
   {"id": "keyhome-on-contract-only", "from": ["keyhome"], "to": ["logkeeper-contract"], "direct_allow": "to"},
   {"id": "nothing-below-depends-on-logkeeper", "from": ["@libraries"], "to": ["logkeeper"], "graphs": ["declared"]}
  ]

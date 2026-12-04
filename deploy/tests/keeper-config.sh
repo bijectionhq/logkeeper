@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The keeper config keeper.sh writes, from an example of the deployment the
 # Terraform module renders (`local.keeper_deployment`), must equal
-# keeper.example.json, which `cargo test --features stream --test
-# deploy_config` parses with the keeper's `transport::Config`
+# keeper.example.json, which `cargo test -p logkeeper-server --test
+# deploy_config` parses with the keeper's `logkeeper_server::Config`
 # (deny_unknown_fields). With --update, rewrites keeper.example.json.
 set -euo pipefail
 

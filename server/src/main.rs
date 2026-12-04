@@ -1,8 +1,6 @@
 use std::process::ExitCode;
 
-#[cfg(feature = "stream")]
 use tokio::net::TcpListener;
-#[cfg(feature = "stream")]
 use tokio_util::sync::CancellationToken;
 
 const USAGE: &str = "Usage: logkeeper keeper --config FILE [--parent-stdin]";
@@ -49,14 +47,13 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
         }
         return Ok(());
     }
-    #[cfg(feature = "stream")]
     if args.first().is_some_and(|arg| arg == "keeper") {
         let (file, parent_stdin) = match args {
             [_, flag, file] if flag == "--config" => (file, false),
             [_, flag, file, parent] if flag == "--config" && parent == "--parent-stdin" => (file, true),
             _ => return Err(USAGE.into()),
         };
-        let config = logkeeper::stream::transport::Config::read(std::path::Path::new(file))?;
+        let config = logkeeper_server::Config::read(std::path::Path::new(file))?;
         let listener = TcpListener::bind(config.listen).await?;
         let cancellation = CancellationToken::new();
         if parent_stdin {
@@ -81,8 +78,7 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + S
     Err(USAGE.into())
 }
 
-
-#[cfg(all(unix, feature = "stream"))]
+#[cfg(unix)]
 async fn shutdown_signal() -> std::io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -93,7 +89,7 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
-#[cfg(all(not(unix), feature = "stream"))]
+#[cfg(not(unix))]
 async fn shutdown_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }

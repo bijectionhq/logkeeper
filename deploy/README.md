@@ -72,7 +72,9 @@ deploy/tests/image.sh "$source_checkout/target/keeper-image"
 ```
 
 For an RTDB release, set `source_checkout` to a clean Logkeeper checkout at
-the exact revision in RTDB's Cargo lock. The build embeds the clean source
+the exact revision in RTDB's Cargo lock. The binary is the `logkeeper-server`
+package's `logkeeper` (`cargo build -p logkeeper-server --bin logkeeper`); the
+`logkeeper` package is the client library only. The build embeds the clean source
 revision in the `logkeeper` binary for both architectures and stages them
 under `target/keeper-image/`. Each platform image runs the staged binary
 during assembly and requires its compiled revision to match the OCI label;
@@ -178,7 +180,7 @@ to `1000` ms. Keepers take no key-home configuration.
 
 `deploy/tests/keeper-config.sh` renders the config from the example
 deployment `deploy/tests/keeper-deployment.json` and compares it with
-`deploy/tests/keeper.example.json`, which `cargo test --features stream
+`deploy/tests/keeper.example.json`, which `cargo test -p logkeeper-server
 --test deploy_config` parses with the keeper's `Config`. Change all three
 together (`keeper-config.sh --update` rewrites the example).
 

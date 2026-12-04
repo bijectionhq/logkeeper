@@ -1676,16 +1676,16 @@ dependencies = [
  "aws-sdk-kms",
  "aws-sdk-s3",
  "bytes",
- "crc32fast",
  "fs2",
  "futures",
  "keyhome",
- "libc",
  "logkeeper-contract",
  "logkeeper-history",
+ "logkeeper-keeper",
  "logkeeper-law",
  "logkeeper-net",
  "logkeeper-proto",
+ "logkeeper-server",
  "logkeeper-testkit",
  "object_store",
  "parking_lot",
@@ -1729,6 +1729,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "logkeeper-keeper"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "libc",
+ "logkeeper-contract",
+ "logkeeper-law",
+ "logkeeper-proto",
+ "logkeeper-testkit",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "logkeeper-law"
 version = "0.1.0"
 
@@ -1760,6 +1777,29 @@ dependencies = [
  "crc32fast",
  "logkeeper-contract",
  "logkeeper-testkit",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "logkeeper-server"
+version = "0.2.0"
+dependencies = [
+ "aws-config",
+ "aws-sdk-s3",
+ "logkeeper-contract",
+ "logkeeper-keeper",
+ "logkeeper-net",
+ "logkeeper-proto",
+ "logkeeper-testkit",
+ "parking_lot",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls 0.26.6",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -1769,6 +1809,7 @@ dependencies = [
  "bytes",
  "logkeeper",
  "logkeeper-contract",
+ "logkeeper-keeper",
  "logkeeper-proto",
  "parking_lot",
  "serde",

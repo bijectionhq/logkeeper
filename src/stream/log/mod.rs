@@ -2,7 +2,8 @@
 //! register, `seal`, and one `Checkpoint`. The contract types live in
 //! `logkeeper_contract::next::log`.
 //!
-//! - [`keeper`]: the per-keeper segment state machine (ciphertext only, zero keys).
+//! - the keepers themselves (the segment state machine and its store, ciphertext
+//!   only, zero keys) are `logkeeper-keeper`'s; this crate never links them.
 //! - [`register`]: the head register on an object store (CAS by conditional put).
 //! - [`port`]: how a [`Log`] reaches a keeper; `logkeeper_testkit::MemoryKeepers`
 //!   provides in-process keepers with scripted faults.
@@ -18,16 +19,19 @@
 pub mod admission;
 pub mod hints;
 pub mod identity;
-pub mod keeper;
-#[cfg(test)]
-mod law_tests;
+/// The segment-wire vocabulary at its earlier path, for what RTDB names until
+/// wave 5 (`docs/CRATE-GRAPH.md` §10.9). The state machine is
+/// `logkeeper_keeper::Segments`; the wire is `logkeeper-proto`'s.
+pub mod keeper {
+    pub use logkeeper_contract::next::Caller;
+    pub use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
+}
 pub mod net;
 #[cfg(feature = "stream")]
 pub mod node;
 pub mod port;
 pub mod recovery;
 pub mod register;
-pub mod store;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

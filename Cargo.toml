@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "contract", "history", "keyhome", "law", "net", "proto", "testkit"]
+members = [".", "contract", "history", "keeper", "keyhome", "law", "net", "proto", "server", "testkit"]
 # cargo-fuzz targets: their own workspace, built only by `cargo fuzz`.
 exclude = ["fuzz"]
 
@@ -11,7 +11,10 @@ rust-version = "1.94.1"
 license = "MPL-2.0"
 publish = false
 repository = "https://github.com/bijectionhq/logkeeper"
-description = "Per-segment-keyed durable logs: a writer-driven quorum over keepers"
+description = "Per-segment-keyed durable logs: the client (Log, head register, hints and placement) of a writer-driven quorum over keepers"
+
+# The client only (CRATE-GRAPH §10, R2): it never links `logkeeper-keeper` or
+# `logkeeper-server`, which run the keepers (the binary is `logkeeper-server`'s).
 
 [features]
 stream = ["s3", "dep:serde", "dep:serde_json", "logkeeper-net/tls", "uuid/serde", "logkeeper-contract/serde"]
@@ -35,7 +38,6 @@ logkeeper-proto = { path = "proto" }
 keyhome = { path = "keyhome", optional = true }
 object_store = { version = "0.13.2", default-features = false, features = ["aws"], optional = true }
 bytes = "1"
-crc32fast = "1.5"
 fs2 = "0.4"
 futures = "0.3"
 parking_lot = "0.12"
@@ -49,11 +51,12 @@ tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
-[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
-libc = "0.2"
-
 [dev-dependencies]
 logkeeper-history = { path = "history" }
+# Test-only: the client's tests run real segment stores (`log::net`), and the
+# measurement harness runs real keepers. Never a normal dependency (R2).
+logkeeper-keeper = { path = "keeper" }
+logkeeper-server = { path = "server" }
 logkeeper-testkit = { path = "testkit" }
 rcgen = "0.14"
 tempfile = "3"
