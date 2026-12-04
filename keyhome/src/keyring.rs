@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod format;
+mod rotation;
 
 pub use format::{KEYRING_FORMAT, Keyring, Successor};
 
@@ -51,25 +52,20 @@ impl Keyring {
         Ok(PageKey::derive(&self.cover.leaf(leaf)?, leaf))
     }
 
-    pub fn is_punctured(&self, leaf: Leaf) -> bool { matches!(self.cover.leaf(leaf), Err(Error::Punctured)) }
+    pub fn is_punctured(&self, leaf: Leaf) -> bool { rotation::is_punctured(self, leaf) }
 
     pub fn successors(&self, leaf: Leaf) -> impl Iterator<Item = &Successor> {
-        self.successors.get(&leaf).into_iter().flatten()
+        rotation::successors(self, leaf)
     }
 
     /// The successor of `leaf` a reader follows: the one recorded for the nearest of `lineage`, the reading database
     /// first and then its ancestors nearest first. A database outside every successor's scope reads the page itself.
     pub fn successor_for(&self, leaf: Leaf, lineage: &[[u8; 16]]) -> Option<&Successor> {
-        lineage.iter().find_map(|database| self.successors(leaf).find(|successor| successor.scope == *database))
+        rotation::successor_for(self, leaf, lineage)
     }
 
     pub fn add_successor(&mut self, leaf: Leaf, successor: Successor) -> Result<()> {
-        leaf.index()?;
-        if successor.patch.is_empty() || successor.patch.len() > usize::from(u16::MAX) {
-            return Err(Error::Invalid("a successor's patch name".into()));
-        }
-        self.successors.entry(leaf).or_default().insert(successor);
-        Ok(())
+        rotation::add_successor(self, leaf, successor)
     }
 
     /// Records `name` as object `object`'s; refuses [`Error::Invalid`] where the ordinal already names another object.
@@ -93,16 +89,10 @@ impl Keyring {
     /// The ordinal and name of every object the keyring names, in ordinal order.
     pub fn objects(&self) -> impl Iterator<Item = (u32, &str)> { self.names.iter().map(|(object, name)| (*object, name.as_str())) }
 
-    pub fn puncture_page(&mut self, leaf: Leaf) -> Result<()> { self.puncture(Subtree::page(leaf)?) }
+    pub fn puncture_page(&mut self, leaf: Leaf) -> Result<()> { rotation::puncture(self, Subtree::page(leaf)?) }
 
     /// Punctures every page of `object`, as when the whole object is deleted.
-    pub fn puncture_object(&mut self, object: u32) -> Result<()> { self.puncture(Subtree::object(object)?) }
-
-    fn puncture(&mut self, gone: Subtree) -> Result<()> {
-        self.cover.puncture(gone);
-        self.punctures.insert(gone);
-        Ok(())
-    }
+    pub fn puncture_object(&mut self, object: u32) -> Result<()> { rotation::puncture(self, Subtree::object(object)?) }
 }
 
 /// The keyrings of the key home, opened under their lineage keys.
