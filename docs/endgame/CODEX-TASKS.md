@@ -220,7 +220,7 @@ state in `reference/world.rs`. Public testkit surface (wave-5 facade) unchanged.
 done-when: no file over ~500 lines; conformance case names unchanged (TRACE cites them); gates pass.
 
 ## G10 Stale-reference sweep after the crate-graph and API-v1 cutovers
-status: claimed codex-g10
+status: landed 28cd3ba9
 files: every `*.md` and Rust doc/comment in the repo, except dated historical records (`docs/CRATE-GRAPH.md` §2–§9,
 `docs/endgame/drafts/`, `DECISIONS.md` history rows, `CHANGELOG*`, `VERIFY-DEBT.md` rows, `tools/crate-graph/` which
 is vendored)
