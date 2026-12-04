@@ -36,15 +36,16 @@
 //!   ([`Segments::witness_last`]) before replying, and restores it on restart.
 
 mod apply;
+mod genesis;
 mod live;
+mod witness;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use logkeeper_contract::{
-    BatchSeal, CellId, Digest32, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId,
-    LOG_FORMAT, Lsn, Predecessor, Record, SegmentGenesis, SegmentId, SignKind,
-    SignedFenced, SignedWitness,
+    BatchSeal, CellId, Digest32, IdentitySigner, IdentityVerifier, KeeperId, Lsn, Predecessor,
+    Record, SegmentGenesis, SegmentId, SignedFenced,
 };
 
 use logkeeper_law as law;
@@ -85,22 +86,6 @@ pub struct Segments {
     witness_last: Option<i64>,
     /// The monotonic `now_ms` of the last witness signed by this incarnation.
     witness_at_ms: Option<u64>,
-}
-
-/// Trusts no identity: a keeper without a verifier takes no signed predecessor.
-struct NoIdentities;
-
-impl IdentityVerifier for NoIdentities {
-    fn verify_identity(
-        &self,
-        _keeper: KeeperId,
-        _at_ms: u64,
-        _kind: SignKind,
-        _message: &[u8],
-        _signature: &IdentitySignature,
-    ) -> bool {
-        false
-    }
 }
 
 /// Whether a genesis's predecessor evidence holds (verified by keepers at
@@ -237,56 +222,6 @@ impl Segments {
     pub fn with_witness_last(mut self, last: Option<i64>) -> Self {
         self.witness_last = last;
         self
-    }
-
-    /// `Witness`: no segment state, no event. Refuses a caller or a named
-    /// cell other than this keeper's own. Signs `max(wall_us, last)`
-    /// ([`law::witness_time`]); refuses `Unavailable` if `wall_us` is more
-    /// than [`MAX_WITNESS_STEP`] plus the monotonic time since the last
-    /// signature past `last`. The first signature of an incarnation is
-    /// bounded below by `last` only (its downtime is unknown).
-    fn witness(
-        &mut self,
-        caller: &Caller,
-        cell: &CellId,
-        nonce: &[u8; 32],
-        now_ms: u64,
-        wall_us: i64,
-    ) -> SegReply {
-        if caller.scope.cell != *cell || self.cell.as_ref() != Some(cell) {
-            return SegReply::Refused(SegRefusal::NotInScope);
-        }
-        let Some(identity) = self.identity.as_deref() else {
-            return SegReply::Refused(SegRefusal::NotFound);
-        };
-        let at_us = match self.witness_last {
-            None => wall_us,
-            Some(last) => {
-                let max_step = match self.witness_at_ms {
-                    Some(at_ms) => {
-                        let elapsed_us = i64::try_from(now_ms.saturating_sub(at_ms))
-                            .unwrap_or(i64::MAX)
-                            .saturating_mul(1000);
-                        i64::try_from(MAX_WITNESS_STEP.as_micros())
-                            .unwrap_or(i64::MAX)
-                            .saturating_add(elapsed_us)
-                    }
-                    None => i64::MAX,
-                };
-                match law::witness_time(last, wall_us, max_step) {
-                    Ok(at_us) => at_us,
-                    Err(law::ClockJump) => return SegReply::Refused(SegRefusal::Unavailable),
-                }
-            }
-        };
-        match SignedWitness::sign(identity, cell, &self.zone, at_us, nonce) {
-            Ok(signed) => {
-                self.witness_last = Some(at_us);
-                self.witness_at_ms = Some(now_ms);
-                SegReply::Witnessed(signed)
-            }
-            Err(_) => SegReply::Refused(SegRefusal::NotFound),
-        }
     }
 
     fn fenced(
@@ -724,61 +659,8 @@ impl Segments {
             }
         }
     }
-
-    fn genesis(
-        &mut self,
-        caller: &Caller,
-        now_ms: u64,
-        genesis: SegmentGenesis,
-    ) -> (SegReply, Vec<Event>) {
-        let refused = |refusal| (SegReply::Refused(refusal), Vec::new());
-        if !in_scope(caller, &genesis) {
-            return refused(SegRefusal::NotInScope);
-        }
-        if genesis.format != LOG_FORMAT {
-            return refused(SegRefusal::FormatUnsupported);
-        }
-        if !genesis.well_formed() {
-            return refused(SegRefusal::Malformed);
-        }
-        let verifier: &dyn IdentityVerifier = match &self.verifier {
-            Some(verifier) => verifier.as_ref(),
-            None => &NoIdentities,
-        };
-        if !predecessor_holds(&genesis, verifier) {
-            return refused(SegRefusal::Forged);
-        }
-        if !genesis
-            .members
-            .iter()
-            .any(|m| m.keeper == self.keeper && m.zone == self.zone)
-        {
-            return refused(SegRefusal::NotMember);
-        }
-        let id = genesis.id();
-        match self.slots.get(&id) {
-            Some(Slot::Live(live)) if !live.fenced => return (SegReply::Created, Vec::new()),
-            Some(_) => return refused(SegRefusal::Fenced),
-            None => {}
-        }
-        if self.live() >= self.capacity {
-            return refused(SegRefusal::Full);
-        }
-        let event = Event::Created { genesis };
-        self.replay(event.clone(), now_ms);
-        (SegReply::Created, vec![event])
-    }
 }
 
-#[cfg(test)]
-mod law_tests;
-#[cfg(test)]
-mod test_writer;
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-pub(crate) use test_writer::TestWriter;
 #[cfg(test)]
 mod law_tests;
 #[cfg(test)]
