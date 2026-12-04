@@ -548,7 +548,7 @@ keepers forming a quorum, even when another member serves a different signed his
 
 ## S8-checkpoint-replay Keeper WAL cut and checkpoint replay
 
-status: claimed: codex-logkeeper 2026-12-05T00:35:09+0100
+status: written ed0d10e499247410fbde78403a84597c9f0e91bc
 
 Files: `keeper/src/store/{wal,checkpoint,format}.rs`, SCALE-v1 "Keeper WAL and group commit".
 
