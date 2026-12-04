@@ -35,13 +35,16 @@
 //!   time refuses (`Unavailable`). The shell persists the last signed time
 //!   ([`Segments::witness_last`]) before replying, and restores it on restart.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+mod apply;
+mod live;
+
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use logkeeper_contract::{
     BatchSeal, CellId, Digest32, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId,
     LOG_FORMAT, Lsn, Predecessor, Record, SegmentGenesis, SegmentId, SignKind,
-    SignedFenced, SignedWitness, chain_base, chain_step,
+    SignedFenced, SignedWitness,
 };
 
 use logkeeper_law as law;
@@ -50,149 +53,9 @@ use logkeeper_law as law;
 // `{cell, pool}` its certificate names. The transport derives it.
 pub(crate) use logkeeper_contract::Caller;
 
-use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
+use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
 
-struct Live {
-    id: SegmentId,
-    genesis: SegmentGenesis,
-    /// Ciphertext records `[base, accepted]`.
-    records: VecDeque<Record>,
-    /// The chain digest at each held position, beside `records`.
-    chains: VecDeque<Digest32>,
-    /// The chain digest at `base - 1`.
-    base_chain: Digest32,
-    /// Writer seals of batches ending in `[base, accepted]`.
-    seals: BTreeMap<Lsn, BatchSeal>,
-    tip: Option<BatchSeal>,
-    signed: Option<BatchSeal>,
-    /// Lowest retained position (initialized to `genesis.base`; advances on `Trim`).
-    base: Lsn,
-    accepted: Lsn,
-    commit: Lsn,
-    fenced: bool,
-    last_masking: Lsn,
-    last_heard: u64,
-    created: u64,
-}
-
-impl Live {
-    fn state(&self) -> SegState {
-        SegState {
-            fenced: self.fenced,
-            accepted: self.accepted,
-            commit: self.commit,
-            last_masking: self.last_masking,
-            base: self.base,
-            tip: self.tip,
-            signed: self.signed,
-            fence: None,
-        }
-    }
-
-    fn chain_at(&self, at: Lsn) -> Option<Digest32> {
-        if at.0 + 1 == self.base.0 {
-            return Some(self.base_chain);
-        }
-        if at < self.base || at > self.accepted {
-            return None;
-        }
-        self.chains.get((at.0 - self.base.0) as usize).copied()
-    }
-
-    fn verifies(&self, seal: &BatchSeal) -> bool {
-        seal_verifies(&self.genesis, self.id, seal)
-    }
-
-    fn note(&mut self, seal: &BatchSeal) {
-        if seal.commit > self.commit || self.signed.is_none() {
-            self.commit = Lsn(law::commit_after(self.commit.0, seal.commit.0));
-            self.signed = Some(*seal);
-        }
-    }
-
-    fn chains_after(&self, records: &[Record]) -> Vec<Digest32> {
-        let mut chain = self
-            .chain_at(self.accepted)
-            .expect("chain at accepted is always held");
-        records
-            .iter()
-            .map(|record| {
-                chain = chain_step(&chain, record);
-                chain
-            })
-            .collect()
-    }
-
-    fn trim(&mut self, through: Lsn) {
-        let law::TrimOutcome::Advance(new_base) =
-            law::trim_base(self.base.0, self.accepted.0, through.0)
-        else {
-            return;
-        };
-        let new_base = Lsn(new_base);
-        while self.base < new_base {
-            self.records.pop_front().expect("a record per position");
-            self.base_chain = self.chains.pop_front().expect("a chain per record");
-            self.base = Lsn(self.base.0 + 1);
-        }
-        let base = self.base;
-        self.seals.retain(|last, _| *last >= base);
-    }
-
-    fn held(&self, at: Lsn) -> Option<&Record> {
-        if at < self.base || at > self.accepted {
-            return None;
-        }
-        self.records.get((at.0 - self.base.0) as usize)
-    }
-
-    fn extension(&self, at: Lsn, records: &[Record]) -> Result<usize, SegRefusal> {
-        let Some(held) = law::held_prefix(self.accepted.0, at.0, records.len() as u64) else {
-            return Err(SegRefusal::Gap {
-                accepted: self.accepted,
-            });
-        };
-        if at < self.genesis.base {
-            return Err(SegRefusal::Malformed);
-        }
-        // Law K4 trusts each record's `masking` only as its sealed bytes'
-        // leading byte, which the leaf digest (and so every seal) binds.
-        if !records.iter().all(Record::masking_matches_sealed) {
-            return Err(SegRefusal::Malformed);
-        }
-        let held = usize::try_from(held).expect("at most records.len()");
-        for (i, record) in records.iter().take(held).enumerate() {
-            let position = Lsn(at.0 + i as u64);
-            if let Some(mine) = self.held(position)
-                && mine != record
-            {
-                return Err(SegRefusal::Conflict { at: position });
-            }
-        }
-        Ok(held)
-    }
-
-    fn extend(&mut self, records: Vec<Record>, seals: &[BatchSeal]) {
-        let chains = self.chains_after(&records);
-        for (record, chain) in records.into_iter().zip(chains) {
-            self.last_masking = Lsn(law::masking_step(
-                self.last_masking.0,
-                self.accepted.0,
-                record.masking,
-            ));
-            self.accepted = Lsn(self.accepted.0 + 1);
-            self.records.push_back(record);
-            self.chains.push_back(chain);
-        }
-        for seal in seals {
-            if seal.last >= self.base && seal.last <= self.accepted {
-                self.seals.insert(seal.last, *seal);
-            }
-            self.note(seal);
-        }
-        self.tip = self.seals.get(&self.accepted).copied().or(self.tip);
-    }
-}
+use live::Live;
 
 enum Slot {
     Live(Box<Live>),
@@ -526,84 +389,6 @@ impl Segments {
         match self.slots.get(&segment)? {
             Slot::Live(live) => Some(&live.genesis),
             Slot::Tombstone { .. } => None,
-        }
-    }
-
-    pub fn replay(&mut self, event: Event, now_ms: u64) {
-        match event {
-            Event::Created { genesis } => {
-                let id = genesis.id();
-                self.slots.entry(id).or_insert_with(|| {
-                    let base = genesis.base;
-                    let masking = genesis.masking_base;
-                    Slot::Live(Box::new(Live {
-                        id,
-                        genesis,
-                        records: VecDeque::new(),
-                        chains: VecDeque::new(),
-                        base_chain: chain_base(id),
-                        seals: BTreeMap::new(),
-                        tip: None,
-                        signed: None,
-                        base,
-                        accepted: Lsn(base.0 - 1),
-                        commit: Lsn(base.0 - 1),
-                        fenced: false,
-                        last_masking: masking,
-                        last_heard: now_ms,
-                        created: now_ms,
-                    }))
-                });
-                if let Some(Slot::Live(live)) = self.slots.get(&id)
-                    && live.created == now_ms
-                    && live.accepted == live.genesis.predecessor_end()
-                {
-                    self.young.push_back((now_ms, id));
-                }
-            }
-            Event::Accepted {
-                segment,
-                at,
-                records,
-                seals,
-                ..
-            } => {
-                if let Some(Slot::Live(live)) = self.slots.get_mut(&segment)
-                    && let Ok(skip) = live.extension(at, &records)
-                {
-                    let new: Vec<Record> = records.into_iter().skip(skip).collect();
-                    live.extend(new, &seals);
-                    live.last_heard = now_ms;
-                }
-            }
-            Event::Fenced { segment } => {
-                if let Some(Slot::Live(live)) = self.slots.get_mut(&segment) {
-                    live.fenced = true;
-                }
-            }
-            Event::Trimmed { segment, through } => {
-                if let Some(Slot::Live(live)) = self.slots.get_mut(&segment) {
-                    live.trim(through);
-                }
-            }
-            Event::Dropped { segment } => {
-                let tombstone = match self.slots.remove(&segment) {
-                    Some(Slot::Live(live)) => Slot::Tombstone {
-                        accepted: live.accepted,
-                        chain: live.chain_at(live.accepted).expect("chain held"),
-                        commit: live.commit,
-                        last_masking: live.last_masking,
-                    },
-                    Some(tombstone @ Slot::Tombstone { .. }) => tombstone,
-                    None => Slot::Tombstone {
-                        accepted: Lsn(0),
-                        chain: chain_base(segment),
-                        commit: Lsn(0),
-                        last_masking: Lsn(0),
-                    },
-                };
-                self.slots.insert(segment, tombstone);
-            }
         }
     }
 
