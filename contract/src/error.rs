@@ -7,7 +7,7 @@
 
 use crate::checkpoint::CheckpointError;
 use crate::head::{Head, Versioned};
-use crate::segment::{Digest32, Lsn};
+use crate::segment::{BatchSeal, Digest32, Lsn};
 use std::fmt;
 
 impl From<CheckpointError> for Refusal {
@@ -110,6 +110,20 @@ pub enum Refusal {
     Uncommitted {
         commit: Lsn,
     },
+    /// HEADS-v1, "Equivocation reaches the writer": from `append`, every
+    /// member refused the batch, so none stored it from this call, and some
+    /// answered `Equivocated`: another holder of the segment writer key
+    /// signed a seal that disagrees with `sent`, the seal this writer sent.
+    /// `held` is a keeper's evidence, kept only if it verifies under the
+    /// segment key and `held.equivocates(&sent)`; `None` when no member gave
+    /// such a seal (trimmed). The positions may already hold the other key
+    /// holder's records. The writer is compromised: its later appends refuse
+    /// `Fenced` before sending; reseal (or abandon) the segment and raise a
+    /// key-compromise incident. Boxed, so `Refusal` stays small.
+    Equivocated {
+        held: Option<Box<BatchSeal>>,
+        sent: Box<BatchSeal>,
+    },
 }
 
 /// A write's failure: definite, or unknown.
@@ -126,16 +140,17 @@ pub enum WriteError {
     Unknown(Unknown),
 }
 
-/// Diagnostics only: the outcome is unknown whatever the cause.
+/// The outcome is unknown whatever the cause. The cause is diagnostics,
+/// except [`UnknownCause::Equivocated`], which carries evidence to act on.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Unknown {
     pub cause: UnknownCause,
 }
 
 /// Why a write's outcome is unknown.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum UnknownCause {
     /// An append was sent, no quorum acknowledged it, and a member may hold it.
     Append,
@@ -145,6 +160,16 @@ pub enum UnknownCause {
     /// A keeper act (fence, genesis, trim, keeper drop) was sent and reached
     /// no quorum.
     Keepers,
+    /// HEADS-v1, "Equivocation reaches the writer": an append was sent, no
+    /// quorum acknowledged it, some member answered `Equivocated` and another
+    /// accepted or never answered, so it may hold the batch. `held` and
+    /// `sent` as in [`Refusal::Equivocated`]. The writer is compromised as
+    /// there: its later appends refuse `Fenced`. Whether the batch landed is
+    /// told as for [`UnknownCause::Append`] (a reseal recovers `E`).
+    Equivocated {
+        held: Option<Box<BatchSeal>>,
+        sent: Box<BatchSeal>,
+    },
 }
 
 impl WriteError {
