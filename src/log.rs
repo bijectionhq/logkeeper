@@ -1417,7 +1417,7 @@ impl Log {
     }
 
     /// [`Self::admit`] alone, for the integration test that hands a new
-    /// writer forged successors (`tests/log.rs`). Only under the
+    /// writer forged successors (`tests/log/genesis.rs`). Only under the
     /// off-by-default `testing` feature, which `logkeeper-testkit` turns on in
     /// test builds; no production build has it.
     #[cfg(feature = "testing")]

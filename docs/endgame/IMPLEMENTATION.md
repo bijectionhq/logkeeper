@@ -148,7 +148,7 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   and token-bucket limiter.
 - `net.rs`, `port.rs` (and, in `testkit/src/`, `memory.rs` and `fuzzing.rs`) — in-process fault-
   injecting keepers, `TransportPort`, `KeeperPort`, fuzz harness.
-- `tests/log.rs` & `law_tests.rs` (now `keeper/src/core/law_tests.rs`) — unit, integration, fault-injection,
+- `tests/log/` & `law_tests.rs` (now `keeper/src/core/law_tests.rs`) — unit, integration, fault-injection,
   conformance, and randomized keeper-law tests.
 
 ### `logkeeper-keeper` (`keeper/src/`)
