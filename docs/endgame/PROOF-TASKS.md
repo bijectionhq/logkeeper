@@ -449,7 +449,7 @@ question: The named Rust regression signs and verifies with the same `BatchSeal:
   payload-order negative control.
 
 ## HEADS-reverify-seal-areas Re-run the Verus areas and TRACE rows that bind seal checks
-status: todo
+status: deferred until final verification
 files: verification/verus/log_rules/{proof.rs, laws.rs, area.json}; law/src/segment.rs (`seal_covers`,
   `repair_keeps`, `admits_append`); law/src/acceptance.rs (the checkpoint and committed-seal rules);
   keeper/src/core/{append.rs, fence.rs}; docs/endgame/TRACE.md § HEADS-v1
@@ -462,3 +462,6 @@ obligation: No existing Verus-bound function changed its signature: `seal_covers
   commit.
 maps-to: verification/verus/log_rules (whole area)
 mutation-controls: the area's existing controls, unchanged; plus those of HEADS-H2, HEADS-H4 and HEADS-H7.
+deferred: The proof brief reserves all prover runs for the end. The binding check resolves all six HEADS
+  functions and controls, and the configured floor includes their additions. The final run must confirm the
+  count and diagnostics before the TRACE rows can be marked verified.
