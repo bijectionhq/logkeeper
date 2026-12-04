@@ -3473,3 +3473,161 @@ async fn a_trim_below_a_pending_cut_keeps_its_seal_readable() {
     cp2.verify(world.keepers.identities().as_ref(), world.roots.as_ref())
         .unwrap();
 }
+
+/// A port that answers `Append` to the keepers in `expire` with
+/// `Refused(Expired)` without delivering it: those keepers never hold the
+/// batch. Everything else goes through.
+struct ExpiringPort {
+    inner: Arc<dyn KeeperPort>,
+    expire: Mutex<std::collections::HashSet<KeeperId>>,
+}
+
+impl KeeperPort for ExpiringPort {
+    fn key(&self) -> logkeeper_contract::next::log::KeyDigest {
+        self.inner.key()
+    }
+
+    fn node(&self) -> NodeId {
+        self.inner.node()
+    }
+
+    fn call(
+        &self,
+        keeper: KeeperId,
+        request: SegRequest,
+    ) -> logkeeper_contract::BoxFuture<'_, Result<SegReply, super::port::PortError>> {
+        if matches!(request, SegRequest::Append { .. }) && self.expire.lock().contains(&keeper) {
+            return Box::pin(async {
+                Ok(SegReply::Refused(super::keeper::SegRefusal::Expired))
+            });
+        }
+        self.inner.call(keeper, request)
+    }
+}
+
+impl World {
+    fn expiring_log(&self, n: u8) -> (Log, Arc<ExpiringPort>) {
+        let port = Arc::new(ExpiringPort {
+            inner: self
+                .keepers
+                .port(key(n), NodeId(u128::from(n)), cell(), pool()),
+            expire: Mutex::new(Default::default()),
+        });
+        let log = Log::new(
+            port.clone(),
+            self.registers.clone(),
+            self.segment_keys.clone(),
+            KeeperSet::new(self.keepers.members()),
+            cell(),
+            pool(),
+            self.config.clone(),
+            self.keepers.identities(),
+        )
+        .unwrap();
+        log.set_root_fetch(self.roots.clone());
+        (log, port)
+    }
+}
+
+/// `Expired` from the pre-send roll check: nothing was sent, so no keeper
+/// holds the batch, and it can be retried on a new segment at the same position.
+#[tokio::test(start_paused = true)]
+async fn a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch() {
+    let mut world = World::new(Q);
+    world.config.max_segment_records = 2;
+    let db = world.db(80);
+    let writer = world.log(1);
+    let s1 = hot(&wake(&writer, &db, 1).await);
+    writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    assert_eq!(
+        writer
+            .append(&s1, Lsn(2), vec![rec(b"b"), rec(b"c")])
+            .await,
+        Err(LogError::Expired)
+    );
+    for keeper in members(&s1) {
+        assert_eq!(world.keepers.state(keeper, s1.id).unwrap().accepted, Lsn(1));
+    }
+    assert!(writer.needs_reseal(s1.id));
+    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
+    assert_eq!(s2.genesis.base, Lsn(2));
+    assert_eq!(
+        writer
+            .append(&s2, Lsn(2), vec![rec(b"b"), rec(b"c")])
+            .await
+            .map(|a| a.end),
+        Ok(Lsn(3))
+    );
+}
+
+/// Every member refuses the batch `Expired`: `append` is `Expired`, and no
+/// keeper holds it.
+#[tokio::test(start_paused = true)]
+async fn every_member_expiring_is_expired() {
+    let world = World::new(Q);
+    let db = world.db(81);
+    let (writer, port) = world.expiring_log(1);
+    let s1 = hot(&wake(&writer, &db, 1).await);
+    writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    port.expire.lock().extend(members(&s1));
+    assert_eq!(
+        writer.append(&s1, Lsn(2), vec![rec(b"b")]).await,
+        Err(LogError::Expired)
+    );
+    for keeper in members(&s1) {
+        assert_eq!(world.keepers.state(keeper, s1.id).unwrap().accepted, Lsn(1));
+    }
+    assert!(writer.needs_reseal(s1.id));
+    port.expire.lock().clear();
+    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
+    assert_eq!(s2.genesis.base, Lsn(2));
+    assert_eq!(
+        writer
+            .append(&s2, Lsn(2), vec![rec(b"b")])
+            .await
+            .map(|a| a.end),
+        Ok(Lsn(2))
+    );
+}
+
+/// One member accepts and the others refuse `Expired`: the batch may still
+/// land through a later fence, so `append` is `Unavailable`, not `Expired`.
+/// After the reseal, the recovered end says whether it landed.
+#[tokio::test(start_paused = true)]
+async fn a_minority_accept_among_expiries_is_unavailable() {
+    let world = World::new(Q);
+    let db = world.db(82);
+    let (writer, port) = world.expiring_log(1);
+    let s1 = hot(&wake(&writer, &db, 1).await);
+    writer.append(&s1, Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let m = members(&s1);
+    port.expire.lock().extend([m[1], m[2]]);
+    assert_eq!(
+        writer.append(&s1, Lsn(2), vec![rec(b"b")]).await,
+        Err(LogError::Unavailable)
+    );
+    assert_eq!(world.keepers.state(m[0], s1.id).unwrap().accepted, Lsn(2));
+    assert!(writer.needs_reseal(s1.id));
+    port.expire.lock().clear();
+    let s2 = hot(&writer.reseal(&db, None).await.unwrap());
+    let landed = s2.genesis.base == Lsn(3);
+    assert!(landed || s2.genesis.base == Lsn(2), "{:?}", s2.genesis.base);
+    let page = writer.read(&s1, Lsn(1), 10).await.unwrap();
+    let held: Vec<_> = page.records.iter().map(|(_, r)| r.bytes.clone()).collect();
+    if landed {
+        assert_eq!(held, vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")]);
+        assert_eq!(
+            writer.append(&s2, Lsn(2), vec![rec(b"b")]).await,
+            Err(LogError::Gap { accepted: Lsn(2) })
+        );
+    } else {
+        assert_eq!(held, vec![Bytes::from_static(b"a")]);
+        assert_eq!(
+            writer
+                .append(&s2, Lsn(2), vec![rec(b"b")])
+                .await
+                .map(|a| a.end),
+            Ok(Lsn(2))
+        );
+    }
+}

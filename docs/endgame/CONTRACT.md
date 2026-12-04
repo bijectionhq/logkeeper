@@ -207,6 +207,13 @@ Daily epoch keys, `EpochCache`, `DayManifest`, `TrimFloors`, `FloorSeal`,
     `append` refuses `LogError::Expired` (including any batch that would push
     encryptions under `K_S` past `max_segment_records`). The writer calls
     `reseal(db, checkpoint)` to roll onto a new segment with a fresh `K_S`.
+  - `Expired`: nothing of this batch was appended; retry on a new segment at
+    the same position. `append` returns it only when it sent nothing (the
+    `roll_due` check, or a writer already marked expired) or when every member
+    definitely refused the batch. If any member accepted it, or never answered,
+    without a quorum, the outcome is unknown and `append` returns
+    `Unavailable`: the writer reseals, and the recovered `E` tells whether the
+    batch landed.
 - **Guarded drop:**
   - May be invoked by the successor writer, the parker, or the drop timer, each
     holding the covering `Checkpoint`.
@@ -320,7 +327,7 @@ pub enum RootBasis {
 | `create(db, root)` | in scope | Create-only `Cold { root, through: 0, chain: EMPTY_CHAIN, basis: Empty, last_masking: 0 }` at `HeadVersion(1)`. |
 | `adopt(db, root, through, chain, basis, last_masking, after)` | in scope | Create-only `Cold` at `after + 1` (pool move or fork). Checks `Head::check_basis` including `Checkpoint::verify` via `RootFetch`; the basis checkpoint must name the same database (`cp.db.same_database(db)`: same cell and id, any pool), so a pool move adopts the old pool's checkpoint. |
 | `seal(db, expected, next)` | in scope / writer | `Next::Hot { writer, checkpoint: Option<Checkpoint> }`: fences Hot (if any), creates `K_S` in parallel with keeper genesis, CASes head. `Next::Cold { root, through, chain, leaves, last_masking }`: from Hot builds `RootBasis::Checkpoint(Sealed)`; from Cold builds `RootBasis::Reroot`. `Next::End { root, successor, lost, evidence, durable: Option<Checkpoint> }`: terminal; `lost: true` refuses `NotLost` if a quorum answers, otherwise records `RootBasis::Lost` with `durable` or birth basis (Ruling 5). |
-| `append(segment, at, records)` | installed writer | Seals payloads under `K_S` (random nonce), sends ciphertext to quorum, returns `Appended { end, chain, witnessed }`. Refuses `Expired` after `D_seg`. |
+| `append(segment, at, records)` | installed writer | Seals payloads under `K_S` (random nonce), sends ciphertext to quorum, returns `Appended { end, chain, witnessed }`. Refuses `Expired` after `D_seg`; `Expired` means nothing of this batch was appended (retry on a new segment at the same position), while a minority accept is `Unavailable`. |
 | `query(segment)` | in scope | Queries all 3 members and returns as soon as a quorum answers; if ANY responder in that quorum is fenced (including 1 fenced + 1 unfenced), returns `fenced: true` at once without waiting for the third. |
 | `fresh(db)` | in scope | Single reader rule (§6). |
 | `read(segment, from, max)` | in scope | Reads committed ciphertext from keepers, verifies batch seals, fetches `K_S` (cached `<= L_key`), opens payloads, returns `Page { records, committed, sealed, chain }`. Returns `Trimmed { base }` if `from < base`, or `Punctured` if `K_S` was deleted. |

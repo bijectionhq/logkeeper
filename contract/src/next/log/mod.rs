@@ -2250,6 +2250,9 @@ pub enum LogError {
     Trimmed { base: Lsn },
     NotFenced,
     Needed { through: Lsn },
+    /// From `append`: nothing of this batch was appended; retry on a new
+    /// segment at the same position. An append whose outcome is unknown
+    /// (some member accepted without a quorum) is `Unavailable` instead.
     Expired,
     TooLarge { max: usize },
     /// The segment's data key `K_S` was deleted from the key home.

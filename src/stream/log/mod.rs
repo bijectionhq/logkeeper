@@ -1849,7 +1849,15 @@ impl Log {
 
     /// Seals every record payload under `K_S` (random nonce, AES-256-GCM) and
     /// appends ciphertext to a quorum of keepers. Refuses `Expired` once
-    /// `D_seg` (`segment_lifetime`) has elapsed.
+    /// `D_seg` (`segment_lifetime`) has elapsed or the batch would pass
+    /// `max_segment_records`.
+    ///
+    /// `Expired`: nothing of this batch was appended; retry on a new segment
+    /// at the same position. It is returned only before anything is sent, or
+    /// when every member definitely refused the batch. If any member accepted
+    /// it (or did not answer) without a quorum, the outcome is unknown and the
+    /// error is `Unavailable`: reseal, and the recovered end `E` tells whether
+    /// the batch landed. Either way the writer is marked for reseal.
     pub async fn append(
         &self,
         segment: &SegmentRef,
@@ -1945,7 +1953,15 @@ impl Log {
         let mut acks = Vec::new();
         let mut fenced = false;
         let mut expired = false;
+        // Whether some member may hold this batch: it accepted (even below
+        // `last`), or its reply never came back, so it may have stored the
+        // batch unseen. Only when every member definitely refused is
+        // `Expired` a promise that nothing of the batch was appended.
+        let mut maybe_held = false;
         while let Some((keeper, reply)) = pending.next().await {
+            if !matches!(reply, Ok(Ok(SegReply::Refused(_)))) {
+                maybe_held = true;
+            }
             match rules::break_on(member_answer(&reply, last)) {
                 None => {
                     if let Ok(Ok(SegReply::Accepted { witnessed_us, .. })) = reply {
@@ -1996,7 +2012,7 @@ impl Log {
         } else {
             let error = if fenced {
                 LogError::Fenced
-            } else if expired {
+            } else if expired && !maybe_held {
                 LogError::Expired
             } else {
                 LogError::Unavailable

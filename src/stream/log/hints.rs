@@ -295,6 +295,7 @@ impl Advertiser {
 }
 
 /// Publish a discovery hint in the same file layout the development registers read.
+#[cfg_attr(not(feature = "stream"), allow(dead_code))]
 pub(crate) fn publish_local(root: &std::path::Path, cell: &str, hint: &KeeperHint) -> std::io::Result<()> {
     use std::{fs, io::{Error, ErrorKind, Write}, path::Path};
 
