@@ -155,6 +155,8 @@ structure Sys (K W R X : Type) where
   head : Head R
   ver : Nat
   installed : Nat → Option Nat
+  /-- Index of winning Hot CASes by the version they replaced. Other CASes leave gaps. -/
+  hotAt : Nat → Option Nat
   sealed : Nat → Option (SealRec K)
   lost : Nat → Option (LostRec K R)
   coldTerminal : Option (Nat × (Nat → R))
@@ -168,6 +170,8 @@ structure Sys (K W R X : Type) where
   now : Nat
   keys : Nat → KeyState X
   kmade : Nat → Option (X × Nat)
+  /-- The expected head version in each key envelope. Absent for legacy envelopes. -/
+  keyExpected : Nat → Option Nat
   drawn : List X
   orphan : Nat → Option Nat
   erased : Nat → Bool
@@ -188,6 +192,7 @@ def Sys.init (root : Nat → R) (log0 : Nat → Nat → R) : Sys K W R X where
   head := .cold 0 root
   ver := 0
   installed := fun _ => none
+  hotAt := fun _ => none
   sealed := fun _ => none
   lost := fun _ => none
   coldTerminal := none
@@ -201,6 +206,7 @@ def Sys.init (root : Nat → R) (log0 : Nat → Nat → R) : Sys K W R X where
   now := 0
   keys := fun _ => .absent
   kmade := fun _ => none
+  keyExpected := fun _ => none
   drawn := []
   orphan := fun _ => none
   erased := fun _ => false
@@ -254,15 +260,55 @@ def AdoptOk (H : D → R → D) (d0 : D) (s : Sys K W R X) (last : Option Nat)
   | some S => chainTo H d0 root E = chainTo H d0 (s.log S) E
   | none => True
 
+/-- A recorded CAS expectation matches only the version that the CAS would replace. -/
+def Sys.CasExpected (s : Sys K W R X) (S : Nat) : Prop :=
+  ∀ e, s.keyExpected S = some e → e = s.ver
+
 /-- The head CAS installs a segment only once its `K_S` is live (`Log::prepare` returns `Ready`
-only after the create-only `K_S` write succeeded). -/
+only after the create-only `K_S` write succeeded) and the head matches the recorded expectation. -/
 def KeyReady (s : Sys K W R X) : Next R → Prop
-  | .hot S' => ∃ k, s.keys S' = .live k
+  | .hot S' => (∃ k, s.keys S' = .live k) ∧ s.CasExpected S'
   | _ => True
 
 def Next.install {R : Type} (now : Nat) (i : Nat → Option Nat) : Next R → Nat → Option Nat
   | .hot S' => upd i S' (some now)
   | _ => i
+
+def Next.recordHotCAS {R : Type} (ver : Nat) (i : Nat → Option Nat) : Next R → Nat → Option Nat
+  | .hot S' => upd i ver (some S')
+  | _ => i
+
+/-- A predecessor walk from the Hot CAS that replaced `wonAt`. Each edge to a segment
+predecessor goes to the preceding installation, so the walked chain is an interval of
+installation versions. It includes the last predecessor named even if reading it fails.
+A complete walk starts at the first installation. An incomplete walk may get its floor
+from a later visited segment if an older envelope has no recorded expectation. Root and
+checkpoint evidence supplies additional names without extending the walked chain. -/
+structure ListedWalk (s : Sys K W R X) (wonAt : Nat) where
+  head : Nat
+  won : s.hotAt wonAt = some head
+  first : Nat
+  floor : Option Nat
+  covers : first ≤ floor.getD 0
+  recordedFloor : ∀ f, floor = some f → f ≤ wonAt ∧
+    ∃ W, s.hotAt f = some W ∧ (s.keyExpected W = some f ∨ f = wonAt)
+  carriedNames : Nat → Prop
+
+def ListedWalk.Names {s : Sys K W R X} {wonAt : Nat} (walk : ListedWalk s wonAt)
+    (T : Nat) : Prop :=
+  (∃ v, walk.first ≤ v ∧ v ≤ wonAt ∧ s.hotAt v = some T) ∨ walk.carriedNames T
+
+/-- The compared head version is the one installed by the winning CAS. -/
+def listedExpectedBefore (expected wonAt : Nat) : Prop :=
+  expected < wonAt + 1
+
+def ListedWalk.Deletable {s : Sys K W R X} {wonAt : Nat} (walk : ListedWalk s wonAt)
+    (T expected : Nat) : Prop :=
+  s.keyExpected T = some expected ∧ ¬ walk.Names T ∧
+    listedExpectedBefore expected wonAt ∧ walk.floor.getD 0 ≤ expected
+
+def Sys.discardOrphan (s : Sys K W R X) (T : Nat) : Sys K W R X :=
+  { s with keys := upd s.keys T .deleted, orphan := upd s.orphan T none, now := s.now + 1 }
 
 /-- Checkpoint evidence (IDEAL §0.2). -/
 inductive Evidence where
@@ -383,6 +429,7 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R X → Sys K W R X → Pr
         head := nx.toHead (some S) E, ver := s.ver + 1,
         sealed := upd s.sealed S (some ⟨E, F, s.now⟩),
         installed := nx.install s.now s.installed,
+        hotAt := nx.recordHotCAS s.ver s.hotAt,
         hist := s.log S, frontier := E, now := s.now + 1 }
   /-- End a parked head at its existing cut without a keeper or key step. -/
   | endCold (s : Sys K W R X) (through : Nat) (root : Nat → R) (nx : Next R)
@@ -394,10 +441,11 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R X → Sys K W R X → Pr
       (hh : s.head = .cold th root) (hg : s.gen S' = some g') (hb : g'.base = th + 1)
       (hi : s.installed S' = none)
       (hc : chainTo H d0 (s.log S') th = chainTo H d0 root th)
-      (hkey : ∃ k, s.keys S' = .live k) :
+      (hkey : KeyReady s (.hot S')) :
       Step H d0 s { s with
         head := .hot S', ver := s.ver + 1,
-        installed := upd s.installed S' (some s.now), now := s.now + 1 }
+        installed := upd s.installed S' (some s.now),
+        hotAt := upd s.hotAt s.ver (some S'), now := s.now + 1 }
   /-- Adopt a pool move: `End{successor: root}` becomes `Cold{root}` in the successor pool,
   with version `+1`. From Hot, the adopter checks the root chain against the fence
   certificate at `E`. From Cold, the carried root already covers `E`. -/
@@ -432,10 +480,11 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R X → Sys K W R X → Pr
   /-- A genesis attempt writes its `K_S` create-only, wrapping a freshly drawn data key (one per
   attempt, `Log::prepare`). It runs in parallel with the keepers' `genesis` (either may come
   first, or fail); only the head CAS waits for both. -/
-  | createKey (s : Sys K W R X) (S : Nat) (k : X)
+  | createKey (s : Sys K W R X) (S : Nat) (k : X) (expected : Option Nat)
       (hab : s.keys S = .absent) (hfresh : k ∉ s.drawn) :
       Step H d0 s { s with keys := upd s.keys S (.live k),
-        kmade := upd s.kmade S (some (k, s.now)), drawn := k :: s.drawn, now := s.now + 1 }
+        kmade := upd s.kmade S (some (k, s.now)), keyExpected := upd s.keyExpected S expected,
+        drawn := k :: s.drawn, now := s.now + 1 }
   /-- A lost or ambiguous head CAS for the prepared segment `S` (or a retried genesis attempt):
   `S` becomes an orphan candidate with its genesis base `b`, and **no key is deleted**
   (`law::after_cas`). An ambiguous CAS may have landed: the CAS is then a `wake` or `sealTo`
@@ -449,8 +498,13 @@ inductive Step (H : D → R → D) (d0 : D) : Sys K W R X → Sys K W R X → Pr
   | dropOrphan (s : Sys K W R X) (S T : Nat) (g : Genesis K W) (b : Nat)
       (hh : s.head = .hot S) (hg : s.gen S = some g) (ho : s.orphan T = some b)
       (hb : b ≤ g.base) (hout : s.installed T = none) :
-      Step H d0 s { s with keys := upd s.keys T .deleted, orphan := upd s.orphan T none,
-        now := s.now + 1 }
+      Step H d0 s (s.discardOrphan T)
+  /-- KS-ORPHAN-v1: list a database's own keys after a winning Hot CAS.
+  The walk can belong to a prior head if another CAS advanced it during the listing.
+  The key need not have an in-process orphan record. -/
+  | dropListed (s : Sys K W R X) (T wonAt expected : Nat) (walk : ListedWalk s wonAt)
+      (hdel : walk.Deletable T expected) :
+      Step H d0 s (s.discardOrphan T)
   /-- A fresh read is invoked. -/
   | invoke (s : Sys K W R X) (r : Nat) (hr : s.inv r = none) :
       Step H d0 s { s with inv := upd s.inv r (some s.now), now := s.now + 1 }

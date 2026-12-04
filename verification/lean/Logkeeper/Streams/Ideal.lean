@@ -59,6 +59,19 @@ theorem independent (database : Db) (state : State Db K W R X) (entries : List (
 
 variable [DecidableEq K]
 
+/-- The listed key is selected from one database's prefix and the deletion changes no other
+database's keys. -/
+theorem listed_cleanup_other_database {H : D → R → D} {d0 : D}
+    (state : State Db K W R X) {database other : Db} (hne : other ≠ database)
+    {T wonAt expected : Nat} (walk : ListedWalk (state database) wonAt)
+    (hdel : walk.Deletable T expected) :
+    ∃ entry : Entry Db K W R X, entry.database = database ∧
+      Step H d0 (state database) entry.after ∧
+      (entry.apply state other).keys = (state other).keys := by
+  let entry : Entry Db K W R X := ⟨database, (state database).discardOrphan T⟩
+  exact ⟨entry, rfl, Step.dropListed _ T wonAt expected walk hdel,
+    congrArg Sys.keys (entry.apply_other state other hne)⟩
+
 /-- Every entry is a legal step for its database at the point it is replayed. -/
 inductive Run (H : D → R → D) (d0 : D) : State Db K W R X → List (Entry Db K W R X) → Prop
   | nil (state) : Run H d0 state []

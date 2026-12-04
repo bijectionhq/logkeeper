@@ -166,6 +166,35 @@ def check_cold_terminal_control(lake):
         print("Cold terminal seal without an exact end rejected at terminal_seal_requires_cold")
 
 
+def check_listed_orphan_version_control(lake):
+    with tempfile.TemporaryDirectory(prefix="logkeeper-listed-orphan-") as directory:
+        root = Path(directory)
+        for file in ("lakefile.toml", "lake-manifest.json", "lean-toolchain", "Logkeeper.lean"):
+            shutil.copyfile(HERE / file, root / file)
+        shutil.copytree(HERE / "Logkeeper", root / "Logkeeper")
+
+        model = root / "Logkeeper/Ideal/System.lean"
+        source = model.read_text(encoding="utf-8")
+        guard = "  expected < wonAt + 1\n"
+        if source.count(guard) != 1:
+            raise SystemExit("expected one strict listed orphan version guard")
+        model.write_text(source.replace(guard, "  True\n"), encoding="utf-8")
+
+        proof = (root / "Logkeeper/Ideal/Keys.lean").read_text(encoding="utf-8")
+        check = "  have hlt : expected < wonAt + 1 := hbefore\n"
+        if proof.count(check) != 1:
+            raise SystemExit("expected one strict version check in ListedWalk.uninstalled")
+        line = proof[:proof.index(check)].count("\n") + 1
+        result = subprocess.run(
+            [lake, "build"], cwd=root, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, check=False,
+        )
+        mismatch = rf"^.*Logkeeper/Ideal/Keys\.lean:{line}:\d+:.*type mismatch"
+        if result.returncode == 0 or not re.search(mismatch, result.stdout, re.MULTILINE | re.IGNORECASE):
+            raise SystemExit(f"expected a type mismatch at ListedWalk.uninstalled\n{result.stdout}")
+        print("Listed cleanup without a strict version guard rejected at ListedWalk.uninstalled")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lake", default=str(Path.home() / ".elan/bin/lake"))
@@ -174,6 +203,7 @@ def main():
     if args.selftest:
         check_ideal_import_control(args.lake)
         check_cold_terminal_control(args.lake)
+        check_listed_orphan_version_control(args.lake)
         return
     library = [HERE / "Logkeeper.lean", *sorted((HERE / "Logkeeper").rglob("*.lean"))]
     standalone = sorted(set(HERE.glob("*.lean")) - set(library))

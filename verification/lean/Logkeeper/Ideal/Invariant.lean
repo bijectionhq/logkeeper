@@ -99,13 +99,13 @@ theorem inv_drop {s : Sys K W R X} (h : Inv s) (S : Nat) :
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first | assumption | grind
 
-/-- A step of the key home or the orphan list (`createKey`, `casFail`, `dropKey`,
-`dropOrphan`) touches nothing the invariant reads. -/
+/-- A step of the key home or the orphan list touches nothing the invariant reads. -/
 theorem inv_keys {s : Sys K W R X} (h : Inv s) (keys : Nat → KeyState X)
-    (kmade : Nat → Option (X × Nat)) (drawn : List X) (orphan : Nat → Option Nat)
+    (kmade : Nat → Option (X × Nat)) (keyExpected : Nat → Option Nat)
+    (drawn : List X) (orphan : Nat → Option Nat)
     (erased : Nat → Bool) :
-    Inv { s with keys := keys, kmade := kmade, drawn := drawn, orphan := orphan, erased := erased,
-      now := s.now + 1 } := by
+    Inv { s with keys := keys, kmade := kmade, keyExpected := keyExpected, drawn := drawn,
+      orphan := orphan, erased := erased, now := s.now + 1 } := by
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first | assumption | grind
@@ -247,6 +247,7 @@ theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
         head := nx.toHead (some S) E, ver := s.ver + 1,
         sealed := upd s.sealed S (some ⟨E, F, s.now⟩),
         installed := nx.install s.now s.installed,
+        hotAt := nx.recordHotCAS s.ver s.hotAt,
         hist := s.log S, frontier := E, now := s.now + 1 } := by
   have hos := fun T t hT hne => h.others_sealed hh (T := T) (t := t) hT hne
   have h9 := h.head_ok
@@ -494,7 +495,8 @@ theorem inv_wake {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
       (hc : chainTo H d0 (s.log S') th = chainTo H d0 root th) :
     Inv { s with
         head := .hot S', ver := s.ver + 1,
-        installed := upd s.installed S' (some s.now), now := s.now + 1 } := by
+        installed := upd s.installed S' (some s.now),
+        hotAt := upd s.hotAt s.ver (some S'), now := s.now + 1 } := by
   have h9 := h.head_ok
   unfold HeadOk at h9; rw [hh] at h9
   obtain ⟨hth, hroot, hall⟩ := h9
@@ -1001,10 +1003,11 @@ theorem inv_step {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s s' : 
   | declareLoss S g c hh hg hev _ hv hcov => exact inv_declareLoss hinj h S g c hh hg hev hv hcov
   | wake S' th root g' hh hg hb hi hc _ => exact inv_wake hinj h S' th root g' hh hg hb hi hc
   | drop S c sr _ _ _ _ => exact inv_drop h S
-  | dropKey S c sr _ _ _ => exact inv_keys h _ _ _ _ _
-  | createKey S k _ _ => exact inv_keys h _ _ _ _ _
-  | casFail S b _ _ => exact inv_keys h _ _ _ _ _
-  | dropOrphan S T g b _ _ _ _ _ => exact inv_keys h _ _ _ _ _
+  | dropKey S c sr _ _ _ => exact inv_keys h _ _ _ _ _ _
+  | createKey S k expected _ _ => exact inv_keys h _ _ _ _ _ _
+  | casFail S b _ _ => exact inv_keys h _ _ _ _ _ _
+  | dropOrphan S T g b _ _ _ _ _ => exact inv_keys h _ _ _ _ _ _
+  | dropListed T wonAt expected walk hdel => exact inv_keys h _ _ _ _ _ _
   | invoke r hr => exact inv_invoke h r hr
   | respond r k S g t0 hr hg hk hgone => exact inv_respond h r k S g t0 hr hg hk hgone
   | answerQuorum r t0 S t g Q x hr ha hinst hg hq hresp =>

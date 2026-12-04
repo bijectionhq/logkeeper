@@ -31,12 +31,23 @@ theorem run :
       s.keys 1 = .deleted ∧ s.dropped 1 = true ∧ s.keys 2 = .deleted ∧ s.orphan 2 = none := by
   have r0 := Reachable.init (H := H) (d0 := 0) (K := Nat) (W := Unit) (X := Nat)
     (fun _ => (0 : Nat)) (fun _ _ => 0)
-  have r1 := r0.step (Step.createKey _ 1 0 rfl (by decide))
+  have r1 := r0.step (Step.createKey _ 1 0 (some 0) rfl (by decide))
   have r2 := r1.step (Step.genesis _ 1 g (fun _ => 0) rfl (by decide))
-  have r3 := r2.step (Step.createKey _ 2 1 rfl (by decide))
+  have r3 := r2.step (Step.createKey _ 2 1 (some 0) rfl (by decide))
   have r4 := r3.step (Step.casFail _ 2 1 ⟨1, rfl⟩ (by simp [upd, Sys.init]))
-  have r5 := r4.step (Step.wake _ 1 0 (fun _ => 0) g rfl rfl rfl rfl rfl ⟨0, rfl⟩)
-  have r6 := r5.step (Step.dropOrphan _ 1 2 g 1 rfl rfl rfl (by decide) rfl)
+  have r5 := r4.step (Step.wake _ 1 0 (fun _ => 0) g rfl rfl rfl rfl rfl
+    ⟨⟨0, rfl⟩, fun _ he => (Option.some.inj he).symm⟩)
+  have r6 := r5.step (Step.dropListed _ 2 0 0
+    { head := 1, won := rfl, first := 0, floor := none,
+      covers := Nat.le_refl _, recordedFloor := by simp, carriedNames := fun _ => False }
+    ⟨rfl, by
+      intro hn
+      rcases hn with ⟨v, _, hv, hhit⟩ | hf
+      · have hz : v = 0 := Nat.eq_zero_of_le_zero hv
+        subst v
+        change some (1 : Nat) = some 2 at hhit
+        cases hhit
+      · exact hf, by decide, Nat.le_refl _⟩)
   have r7 := r6.step (Step.write _ 1 7 g 4 rfl rfl)
   have r8 := r7.step (Step.accept _ 0 1 () 1 7 g rfl (by decide) rfl rfl rfl rfl (by decide) rfl)
   have r9 := r8.step (Step.accept _ 1 1 () 1 7 g rfl (by decide) rfl rfl rfl rfl (by decide) rfl)

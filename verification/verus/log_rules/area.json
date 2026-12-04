@@ -1,5 +1,5 @@
 {
-  "summary": "Verify the IDEAL §0 keeper, query and writer laws, contract acceptance rules and witness inliers, and the API-v1 seal table over the logkeeper-law crate's own source files.",
+  "summary": "Verify the IDEAL §0 keeper, query and writer laws, including W3's listed orphan predicate, the contract acceptance rules and witness inliers, and the API-v1 seal table over logkeeper-law's source files.",
   "flags": [
     "--crate-type=lib",
     "--no-external-by-default",
@@ -14,7 +14,7 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 109,
+  "min_verified_functions": 110,
   "controls": {
     "prefer-second-on-tie": {
       "mutate": [
@@ -998,6 +998,57 @@
         }
       ],
       "min_verified_functions": 91
+    },
+    "listed-orphan-ignores-version": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "    !named && has_expected && expected < head && (!has_floor || floor <= expected)\n}",
+          "replace": "    !named && has_expected && expected <= head && (!has_floor || floor <= expected)\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "listed_orphan_deletable",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 109
+    },
+    "listed-orphan-deletes-named": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "    !named && has_expected && expected < head && (!has_floor || floor <= expected)\n}",
+          "replace": "    has_expected && expected < head && (!has_floor || floor <= expected)\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "listed_orphan_deletable",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 109
+    },
+    "listed-orphan-ignores-floor": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "    !named && has_expected && expected < head && (!has_floor || floor <= expected)\n}",
+          "replace": "    !named && has_expected && expected < head && true\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "listed_orphan_deletable",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 109
     },
     "trim-saturates-at-max": {
       "mutate": [

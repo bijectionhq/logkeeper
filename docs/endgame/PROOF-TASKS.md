@@ -175,7 +175,7 @@ mutation-controls: prefer-second-on-tie: file law/src/scale.rs, find `(load_b as
   {\n        false` replace `false` with `true`, expect the same diagnostic.
 
 ## SCALE-S4-orphan-gc Orphan K_S collection by per-database listing deletes no chain key (KS-ORPHAN-v1)
-status: todo
+status: claimed: codex-logkeeper 2026-12-04T15:33:01+0100
 files: law/src/segment.rs (`listed_orphan_deletable`, `orphan_deletable`, `after_cas`); src/log/maintenance.rs
   (`Log::drop_orphans`, `name_checkpoints`); verification/verus/log_rules/{proof.rs, area.json};
   verification/lean/Logkeeper/Ideal/{System.lean, Keys.lean}; docs/endgame/SCALE-v1.md S4; docs/endgame/SPEC.md §1

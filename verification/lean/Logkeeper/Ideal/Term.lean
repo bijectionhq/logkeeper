@@ -48,6 +48,28 @@ theorem Steps.reachable {s s' : Sys K W R X} (hrun : Steps H d0 s s')
   | refl => exact hs
   | tail _ hstep ih => exact ih.step hstep
 
+theorem Steps.keeps_stale_deleted {s s' : Sys K W R X} (hrun : Steps H d0 s s')
+    {T expected : Nat} (hi : s.installed T = none) (hk : s.keys T = .deleted)
+    (he : s.keyExpected T = some expected) (hstale : expected < s.ver) :
+    s'.installed T = none ∧ s'.keys T = .deleted ∧
+      s'.keyExpected T = some expected ∧ expected < s'.ver := by
+  induction hrun with
+  | refl => exact ⟨hi, hk, he, hstale⟩
+  | tail _ hstep ih =>
+    obtain ⟨hi', hk', he', hs'⟩ := ih
+    exact ⟨hstep.keeps_stale_uninstalled hi' he' hs',
+      hstep.keeps_deleted_expectation hk' he' hs'⟩
+
+/-- In every continuation after a listed cleanup, the deleted segment remains uninstalled. -/
+theorem ks_listed_never_installs {s final : Sys K W R X} (hs : Reachable H d0 s)
+    {T wonAt expected : Nat} (walk : ListedWalk s wonAt) (hdel : walk.Deletable T expected)
+    (hrun : Steps H d0 (s.discardOrphan T) final) :
+    final.installed T = none := by
+  have hv := (reachable_key_invariants hs).2
+  have hkey : (s.discardOrphan T).keys T = .deleted := upd_same _ _ _
+  exact (hrun.keeps_stale_deleted (walk.uninstalled hv hdel) hkey hdel.1
+    (walk.stale hv hdel)).1
+
 /-- **A hot terminal seal needs a quorum fence and `expected_end = E`.** Entering
 `End{Terminal}` from `Hot S` records a fence certificate for `S` at the recovered end `E`,
 which is also the caller's expected end and the final cut. -/

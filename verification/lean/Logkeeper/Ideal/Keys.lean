@@ -8,7 +8,8 @@ A genesis attempt draws a fresh data key and writes `K_S` create-only (`Step.cre
 head CAS installs a segment only once its `K_S` is live (`Step.wake`, `KeyReady` in
 `Step.sealTo`); a lost or ambiguous CAS only records an orphan candidate (`Step.casFail`);
 orphan cleanup deletes the `K_S` of a never-installed orphan at or below the installed head's
-base (`Step.dropOrphan`); Drop deletes `K_S` first (`Step.dropKey`), then the bytes
+base (`Step.dropOrphan`), or from a database listing subject to KS-ORPHAN-v1
+(`Step.dropListed`); Drop deletes `K_S` first (`Step.dropKey`), then the bytes
 (`Step.drop`).
 
 Encryption is abstract: a record sealed under data key `k` is a `Cipher` with `key = k`, and it
@@ -67,6 +68,136 @@ theorem kinv_init (root : Nat → R) (log0 : Nat → Nat → R) :
     KInv (Sys.init (K := K) (W := W) (X := X) root log0) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> simp [Sys.init]
 
+/-- Installation time and CAS version are two indexes of the same installed segments.
+When an installed segment has a recorded expected version, it is the CAS's prior version. -/
+structure VersionInv (s : Sys K W R X) : Prop where
+  past : ∀ v S, s.hotAt v = some S → v < s.ver
+  time_to_version : ∀ S t, s.installed S = some t → ∃ v, s.hotAt v = some S
+  version_to_time : ∀ v S, s.hotAt v = some S → ∃ t, s.installed S = some t
+  agrees : ∀ v S e, s.hotAt v = some S → s.keyExpected S = some e → v = e
+
+private theorem VersionInv.advance {s s' : Sys K W R X} (h : VersionInv s)
+    (hver : s.ver ≤ s'.ver) (hhot : s'.hotAt = s.hotAt)
+    (hinst : s'.installed = s.installed) (hexp : s'.keyExpected = s.keyExpected) :
+    VersionInv s' := by
+  constructor
+  · intro v S hv
+    rw [hhot] at hv
+    exact Nat.lt_of_lt_of_le (h.past v S hv) hver
+  · intro S t ht
+    rw [hinst] at ht
+    rw [hhot]
+    exact h.time_to_version S t ht
+  · intro v S hv
+    rw [hhot] at hv
+    rw [hinst]
+    exact h.version_to_time v S hv
+  · intro v S e hv he
+    rw [hhot] at hv
+    rw [hexp] at he
+    exact h.agrees v S e hv he
+
+private theorem VersionInv.install_hot {s : Sys K W R X} (h : VersionInv s)
+    (S : Nat) (hexp : s.CasExpected S) :
+    VersionInv { s with ver := s.ver + 1, installed := upd s.installed S (some s.now),
+      hotAt := upd s.hotAt s.ver (some S) } := by
+  constructor
+  · intro v T hT
+    change upd s.hotAt s.ver (some S) v = some T at hT
+    change v < s.ver + 1
+    by_cases hv : v = s.ver
+    · omega
+    · rw [upd_of_ne _ _ hv] at hT
+      exact Nat.lt_succ_of_lt (h.past v T hT)
+  · intro T t ht
+    change upd s.installed S (some s.now) T = some t at ht
+    change ∃ v, upd s.hotAt s.ver (some S) v = some T
+    by_cases hT : T = S
+    · subst T
+      exact ⟨s.ver, upd_same _ _ _⟩
+    · rw [upd_of_ne _ _ hT] at ht
+      obtain ⟨v, hv⟩ := h.time_to_version T t ht
+      exact ⟨v, (upd_of_ne _ _ (Nat.ne_of_lt (h.past v T hv))).trans hv⟩
+  · intro v T hv
+    change upd s.hotAt s.ver (some S) v = some T at hv
+    change ∃ t, upd s.installed S (some s.now) T = some t
+    by_cases hT : T = S
+    · subst T
+      exact ⟨s.now, upd_same _ _ _⟩
+    · have hne : v ≠ s.ver := by
+        intro he
+        rw [he, upd_same] at hv
+        exact hT (Option.some.inj hv).symm
+      rw [upd_of_ne _ _ hne] at hv
+      obtain ⟨t, ht⟩ := h.version_to_time v T hv
+      exact ⟨t, (upd_of_ne _ _ hT).trans ht⟩
+  · intro v T e hv he
+    change upd s.hotAt s.ver (some S) v = some T at hv
+    change s.keyExpected T = some e at he
+    by_cases hv' : v = s.ver
+    · subst v
+      rw [upd_same] at hv
+      have hT := Option.some.inj hv
+      subst T
+      exact (hexp e he).symm
+    · rw [upd_of_ne _ _ hv'] at hv
+      exact h.agrees v T e hv he
+
+private theorem VersionInv.step {s s' : Sys K W R X} (h : VersionInv s)
+    (hk : KInv s) (hstep : Step H d0 s s') : VersionInv s' := by
+  cases hstep with
+  | sealTo S F E nx hh hcert hrep hnext hkey =>
+    cases nx with
+    | hot T =>
+      have hv := h.install_hot T hkey.2
+      exact ⟨hv.past, hv.time_to_version, hv.version_to_time, hv.agrees⟩
+    | cold _ => exact h.advance (Nat.le_succ _) rfl rfl rfl
+    | done _ => exact h.advance (Nat.le_succ _) rfl rfl rfl
+    | moved _ => exact h.advance (Nat.le_succ _) rfl rfl rfl
+  | wake T th root g hh hg hb hi hc hkey =>
+    have hv := h.install_hot T hkey.2
+    exact ⟨hv.past, hv.time_to_version, hv.version_to_time, hv.agrees⟩
+  | createKey S k expected hab hfresh =>
+    refine ⟨h.past, h.time_to_version, h.version_to_time, ?_⟩
+    intro v T e hv he
+    change upd s.keyExpected S expected T = some e at he
+    have hne : T ≠ S := by
+      intro ht
+      subst T
+      obtain ⟨t, ht⟩ := h.version_to_time v S hv
+      obtain ⟨k', tk, hm, _⟩ := hk.inst_made S t ht
+      rw [hk.made_absent S hab] at hm
+      cases hm
+    rw [upd_of_ne _ _ hne] at he
+    exact h.agrees v T e hv he
+  | endCold through root nx hh hnext => exact h.advance (Nat.le_succ _) rfl rfl rfl
+  | adopt last E root hh hc => exact h.advance (Nat.le_succ _) rfl rfl rfl
+  | declareLoss S g c hh hg hev hminority hv hcov => exact h.advance (Nat.le_succ _) rfl rfl rfl
+  | _ => exact h.advance (Nat.le_refl _) rfl rfl rfl
+
+/-- Every installed segment either follows the winning snapshot, is named by the walk,
+or precedes its floor. In particular a listed deletion cannot target an installed key. -/
+theorem ListedWalk.uninstalled {s : Sys K W R X} {wonAt T expected : Nat}
+    (walk : ListedWalk s wonAt) (h : VersionInv s) (hdel : walk.Deletable T expected) :
+    s.installed T = none := by
+  obtain ⟨he, hnotNamed, hbefore, hfloor⟩ := hdel
+  have hlt : expected < wonAt + 1 := hbefore
+  cases hi : s.installed T with
+  | none => rfl
+  | some t =>
+    obtain ⟨v, hv⟩ := h.time_to_version T t hi
+    have heq : v = expected := h.agrees v T expected hv he
+    subst v
+    exact (hnotNamed (Or.inl ⟨expected, Nat.le_trans walk.covers hfloor, by omega, hv⟩)).elim
+
+/-- A listed deletion has already lost its opportunity to win a CAS. -/
+theorem ListedWalk.stale {s : Sys K W R X} {wonAt T expected : Nat}
+    (walk : ListedWalk s wonAt) (h : VersionInv s) (hdel : walk.Deletable T expected) :
+    expected < s.ver := by
+  have hw := h.past wonAt walk.head walk.won
+  have he : expected < wonAt + 1 := hdel.2.2.1
+  omega
+
 /-- A step that keeps the key home, may grow `sealed` and may install only segments whose
 `K_S` is live preserves `KInv`. -/
 theorem KInv.install {s s' : Sys K W R X} (h : KInv s)
@@ -120,8 +251,58 @@ theorem KInv.install {s s' : Sys K W R X} (h : KInv s)
     rw [hk]
     exact h9 S hS
 
+private theorem KInv.orphan_delete {s : Sys K W R X} (h : KInv s)
+    (T : Nat) (hout : s.installed T = none) :
+    KInv { s with keys := upd s.keys T .deleted, orphan := upd s.orphan T none,
+      now := s.now + 1 } := by
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
+  refine ⟨?_, ?_, ?_, h4, h5, ?_, ?_, h8, ?_⟩
+  · intro U hU
+    change upd s.keys T .deleted U = .absent at hU
+    by_cases e : U = T
+    · subst e
+      rw [upd_same] at hU
+      cases hU
+    · rw [upd_of_ne _ _ e] at hU
+      exact h1 U hU
+  · intro U k hU
+    change upd s.keys T .deleted U = .live k at hU
+    by_cases e : U = T
+    · subst e
+      rw [upd_same] at hU
+      cases hU
+    · rw [upd_of_ne _ _ e] at hU
+      exact h2 U k hU
+  · intro U k t hU
+    obtain ⟨a, b⟩ := h3 U k t hU
+    exact ⟨Nat.lt_succ_of_lt a, b⟩
+  · intro U t hU he
+    change s.installed U = some t at hU
+    change ∃ k, upd s.keys T .deleted U = .live k
+    by_cases e : U = T
+    · subst e
+      rw [hout] at hU
+      cases hU
+    · rw [upd_of_ne _ _ e]
+      exact h6 U t hU he
+  · intro U hU
+    change upd s.keys T .deleted U = .deleted
+    by_cases e : U = T
+    · subst e
+      exact upd_same _ _ _
+    · rw [upd_of_ne _ _ e]
+      exact h7 U hU
+  · intro U hU
+    change upd s.keys T .deleted U = .deleted
+    by_cases e : U = T
+    · subst e
+      exact upd_same _ _ _
+    · rw [upd_of_ne _ _ e]
+      exact h9 U hU
+
 /-- Every step preserves `KInv`. -/
-theorem kinv_step {s s' : Sys K W R X} (h : KInv s) (hstep : Step H d0 s s') : KInv s' := by
+theorem kinv_step {s s' : Sys K W R X} (h : KInv s) (hv : VersionInv s)
+    (hstep : Step H d0 s s') : KInv s' := by
   cases hstep with
   | sealTo S F E nx hh hcert hrep hnext hkey =>
     refine h.install ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
@@ -142,7 +323,7 @@ theorem kinv_step {s s' : Sys K W R X} (h : KInv s) (hstep : Step H d0 s s') : K
         by_cases e : T = S'
         · subst e
           rw [upd_same] at hT
-          exact Or.inr ⟨(Option.some.inj hT).symm, hkey⟩
+          exact Or.inr ⟨(Option.some.inj hT).symm, hkey.1⟩
         · rw [upd_of_ne _ _ e] at hT
           exact Or.inl hT
       | cold root => exact Or.inl hT
@@ -161,7 +342,7 @@ theorem kinv_step {s s' : Sys K W R X} (h : KInv s) (hstep : Step H d0 s s') : K
       by_cases e : T = S'
       · subst e
         rw [upd_same] at hT
-        exact Or.inr ⟨(Option.some.inj hT).symm, hkey⟩
+        exact Or.inr ⟨(Option.some.inj hT).symm, hkey.1⟩
       · rw [upd_of_ne _ _ e] at hT
         exact Or.inl hT
   | drop S c sr hsr hv hcov hkey =>
@@ -232,7 +413,7 @@ theorem kinv_step {s s' : Sys K W R X} (h : KInv s) (hstep : Step H d0 s s') : K
         exact upd_same _ _ _
       · rw [upd_of_ne _ _ e]
         exact h9 T hT
-  | createKey S k hab hfresh =>
+  | createKey S k expected hab hfresh =>
     have hS0 : s.kmade S = none := h.made_absent S hab
     have hnI : ∀ t, s.installed S ≠ some t := by
       intro t ht
@@ -324,50 +505,9 @@ theorem kinv_step {s s' : Sys K W R X} (h : KInv s) (hstep : Step H d0 s s') : K
       · rw [upd_of_ne _ _ e]
         exact h9 T hT
   | dropOrphan S T g b hh hg ho hb hout =>
-    obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
-    refine ⟨?_, ?_, ?_, h4, h5, ?_, ?_, h8, ?_⟩
-    · intro U hU
-      change upd s.keys T .deleted U = .absent at hU
-      by_cases e : U = T
-      · subst e
-        rw [upd_same] at hU
-        cases hU
-      · rw [upd_of_ne _ _ e] at hU
-        exact h1 U hU
-    · intro U k hU
-      change upd s.keys T .deleted U = .live k at hU
-      by_cases e : U = T
-      · subst e
-        rw [upd_same] at hU
-        cases hU
-      · rw [upd_of_ne _ _ e] at hU
-        exact h2 U k hU
-    · intro U k t hU
-      obtain ⟨a, b⟩ := h3 U k t hU
-      exact ⟨Nat.lt_succ_of_lt a, b⟩
-    · intro U t hU he
-      change s.installed U = some t at hU
-      change ∃ k, upd s.keys T .deleted U = .live k
-      by_cases e : U = T
-      · subst e
-        rw [hout] at hU
-        cases hU
-      · rw [upd_of_ne _ _ e]
-        exact h6 U t hU he
-    · intro U hU
-      change upd s.keys T .deleted U = .deleted
-      by_cases e : U = T
-      · subst e
-        exact upd_same _ _ _
-      · rw [upd_of_ne _ _ e]
-        exact h7 U hU
-    · intro U hU
-      change upd s.keys T .deleted U = .deleted
-      by_cases e : U = T
-      · subst e
-        exact upd_same _ _ _
-      · rw [upd_of_ne _ _ e]
-        exact h9 U hU
+    exact h.orphan_delete T hout
+  | dropListed T wonAt expected walk hdel =>
+    exact h.orphan_delete T (walk.uninstalled hv hdel)
   | _ =>
     refine h.install ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
     any_goals rfl
@@ -376,11 +516,79 @@ theorem kinv_step {s s' : Sys K W R X} (h : KInv s) (hstep : Step H d0 s s') : K
     · intro T t hT
       exact Or.inl hT
 
-/-- `KInv` holds in every reachable state. No hash premise is needed. -/
-theorem reachable_kinv {s : Sys K W R X} (hs : Reachable H d0 s) : KInv s := by
+/-- The key and version invariants hold together in every reachable state. -/
+theorem reachable_key_invariants {s : Sys K W R X} (hs : Reachable H d0 s) :
+    KInv s ∧ VersionInv s := by
   induction hs with
-  | init root log0 => exact kinv_init root log0
-  | step _ hstep ih => exact kinv_step ih hstep
+  | init root log0 =>
+    refine ⟨kinv_init root log0, ⟨?_, ?_, ?_, ?_⟩⟩ <;> simp [Sys.init]
+  | step _ hstep ih => exact ⟨kinv_step ih.1 ih.2 hstep, ih.2.step ih.1 hstep⟩
+
+/-- `KInv` holds in every reachable state. No hash premise is needed. -/
+theorem reachable_kinv {s : Sys K W R X} (hs : Reachable H d0 s) : KInv s :=
+  (reachable_key_invariants hs).1
+
+/-- A CAS for a recorded older version cannot install this segment. -/
+theorem Step.keeps_stale_uninstalled {s s' : Sys K W R X} (hstep : Step H d0 s s')
+    {T expected : Nat} (hi : s.installed T = none)
+    (he : s.keyExpected T = some expected) (hstale : expected < s.ver) :
+    s'.installed T = none := by
+  have hno : ¬ s.CasExpected T := fun h => (Nat.ne_of_lt hstale) (h expected he)
+  cases hstep with
+  | sealTo S F E nx hh hcert hrep hnext hkey =>
+    cases nx with
+    | hot U =>
+      change upd s.installed U (some s.now) T = none
+      by_cases hTU : T = U
+      · subst U
+        exact (hno hkey.2).elim
+      · exact (upd_of_ne _ _ hTU).trans hi
+    | cold _ => exact hi
+    | done _ => exact hi
+    | moved _ => exact hi
+  | wake U th root g hh hg hb hiU hc hkey =>
+    change upd s.installed U (some s.now) T = none
+    by_cases hTU : T = U
+    · subst U
+      exact (hno hkey.2).elim
+    · exact (upd_of_ne _ _ hTU).trans hi
+  | _ => exact hi
+
+/-- A deleted key's expectation is immutable, and head versions never decrease. -/
+theorem Step.keeps_deleted_expectation {s s' : Sys K W R X} (hstep : Step H d0 s s')
+    {T expected : Nat} (hk : s.keys T = .deleted)
+    (he : s.keyExpected T = some expected) (hstale : expected < s.ver) :
+    s'.keys T = .deleted ∧ s'.keyExpected T = some expected ∧ expected < s'.ver := by
+  have hle : s.ver ≤ s'.ver := by
+    cases hstep <;> first | exact Nat.le_refl _ | exact Nat.le_succ _
+  refine ⟨?_, ?_, Nat.lt_of_lt_of_le hstale hle⟩
+  · cases hstep with
+    | createKey S k version hab hfresh =>
+      have hne : T ≠ S := by
+        intro hTS
+        subst S
+        rw [hk] at hab
+        cases hab
+      exact (upd_of_ne _ _ hne).trans hk
+    | dropKey S c sr hs hv hcov =>
+      change upd s.keys S .deleted T = .deleted
+      simp [upd, hk]
+    | dropOrphan S U g b hh hg ho hb hout =>
+      change upd s.keys U .deleted T = .deleted
+      simp [upd, hk]
+    | dropListed U wonAt expected' walk hdel =>
+      change upd s.keys U .deleted T = .deleted
+      simp [upd, hk]
+    | _ => exact hk
+  · cases hstep with
+    | createKey S k version hab hfresh =>
+      have hne : T ≠ S := by
+        intro hTS
+        subst S
+        rw [hk] at hab
+        cases hab
+      exact (upd_of_ne _ _ hne).trans he
+    | _ => exact he
 
 /-! ## Creation before the head CAS -/
 
@@ -418,17 +626,16 @@ theorem ks_cas_fail_keeps_keys (s : Sys K W R X) (S b : Nat)
       s.keys :=
   ⟨Step.casFail s S b hkey hb, rfl⟩
 
-/-- The only steps that delete a `K_S` are Drop's `dropKey`, under a verified checkpoint that
-covers the sealed segment, and orphan cleanup, of a never-installed orphan at or below the
-installed head's base. -/
+/-- Key deletion requires either verified Drop coverage or an orphan cleanup guard. -/
 theorem ks_delete_only_by_drop_or_orphan {s s' : Sys K W R X} (hstep : Step H d0 s s')
     {S : Nat} (hbefore : s.keys S ≠ .deleted) (hafter : s'.keys S = .deleted) :
     (∃ (c : Checkpoint D R) (sr : SealRec K), s.sealed S = some sr ∧ c.Verified H d0 s ∧
       sr.E ≤ c.through) ∨
     (∃ T g b, s.head = .hot T ∧ s.gen T = some g ∧ s.orphan S = some b ∧ b ≤ g.base ∧
-      s.installed S = none) := by
+      s.installed S = none) ∨
+    (∃ wonAt expected (walk : ListedWalk s wonAt), walk.Deletable S expected) := by
   cases hstep with
-  | createKey T k hab hfresh =>
+  | createKey T k expected hab hfresh =>
     exfalso
     change upd s.keys T (.live k) S = .deleted at hafter
     by_cases e : S = T
@@ -448,9 +655,17 @@ theorem ks_delete_only_by_drop_or_orphan {s s' : Sys K W R X} (hstep : Step H d0
   | dropOrphan T U g b hh hg ho hb hout =>
     by_cases e : S = U
     · subst e
-      exact Or.inr ⟨T, g, b, hh, hg, ho, hb, hout⟩
+      exact Or.inr (Or.inl ⟨T, g, b, hh, hg, ho, hb, hout⟩)
     · exfalso
       change upd s.keys U .deleted S = .deleted at hafter
+      rw [upd_of_ne _ _ e] at hafter
+      exact hbefore hafter
+  | dropListed T wonAt expected walk hdel =>
+    by_cases e : S = T
+    · subst e
+      exact Or.inr (Or.inr ⟨wonAt, expected, walk, hdel⟩)
+    · exfalso
+      change upd s.keys T .deleted S = .deleted at hafter
       rw [upd_of_ne _ _ e] at hafter
       exact hbefore hafter
   | _ => exact (hbefore hafter).elim
