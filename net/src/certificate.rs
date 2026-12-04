@@ -4,18 +4,14 @@
 //! server configurations from it, and the keeper wire ([`crate::kwire`])
 //! renews it; this module depends on neither.
 
-use std::{
-    fmt, io,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{fmt, io, sync::Arc};
 
 use logkeeper_contract::KeeperId;
 use logkeeper_contract::{Caller, CellId, KeyDigest, NodeId, PoolId, Scope};
 use sha2::{Digest as _, Sha256};
 use tokio_rustls::rustls::{
     RootCertStore,
-    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    pki_types::{CertificateDer, PrivateKeyDer},
 };
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
@@ -168,106 +164,4 @@ pub struct NodeIdentity {
     pub(crate) key: PrivateKeyDer<'static>,
     pub(crate) roots: Arc<RootCertStore>,
     pub(crate) named: Named,
-}
-
-impl Clone for NodeIdentity {
-    fn clone(&self) -> Self {
-        Self {
-            chain: self.chain.clone(),
-            key: self.key.clone_key(),
-            roots: Arc::clone(&self.roots),
-            named: self.named.clone(),
-        }
-    }
-}
-
-impl fmt::Debug for NodeIdentity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("NodeIdentity")
-            .field("named", &self.named)
-            .finish_non_exhaustive()
-    }
-}
-
-impl NodeIdentity {
-    /// Load a PEM certificate chain and private key. The trust anchors are
-    /// `$LOGKEEPER_CA`, else `ca.pem` beside the certificate.
-    pub fn load(cert: &Path, key: &Path) -> io::Result<Self> {
-        let ca = match std::env::var_os(CA_ENV) {
-            Some(path) => PathBuf::from(path),
-            None => cert
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("ca.pem"),
-        };
-        Self::load_with_ca(cert, key, &ca)
-    }
-
-    pub fn load_with_ca(cert: &Path, key: &Path, ca: &Path) -> io::Result<Self> {
-        let cert_bytes = std::fs::read(cert)?;
-        let key_bytes = std::fs::read(key)?;
-        let ca_bytes = std::fs::read(ca)?;
-        Self::from_pem_bytes(&cert_bytes, &key_bytes, &ca_bytes)
-    }
-
-    /// Parse a PEM certificate chain, private key, and CA bundle from bytes.
-    pub fn from_pem_bytes(cert: &[u8], key: &[u8], ca: &[u8]) -> io::Result<Self> {
-        let chain = CertificateDer::pem_slice_iter(cert)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(display_error)?;
-        let key = PrivateKeyDer::from_pem_slice(key).map_err(display_error)?;
-        let mut roots = RootCertStore::empty();
-        for certificate in CertificateDer::pem_slice_iter(ca) {
-            roots
-                .add(certificate.map_err(display_error)?)
-                .map_err(display_error)?;
-        }
-        Self::new(chain, key, roots)
-    }
-
-    pub fn new(
-        chain: Vec<CertificateDer<'static>>,
-        key: PrivateKeyDer<'static>,
-        roots: RootCertStore,
-    ) -> io::Result<Self> {
-        let leaf = chain
-            .first()
-            .ok_or_else(|| invalid("empty certificate chain"))?;
-        let named = named(leaf)?;
-        Ok(Self {
-            chain,
-            key,
-            roots: Arc::new(roots),
-            named,
-        })
-    }
-
-    /// SHA-256 of this node's SubjectPublicKeyInfo: every ballot's identity.
-    pub fn key_digest(&self) -> KeyDigest {
-        self.named.caller.key
-    }
-
-    /// The node UUID the certificate names.
-    pub fn node(&self) -> KeeperId {
-        self.named.node
-    }
-
-    /// How a keeper sees this node.
-    pub fn caller(&self) -> &Caller {
-        &self.named.caller
-    }
-
-    /// Whether the certificate is in the reserved `keepers` pool: only such
-    /// an identity serves the keeper wire.
-    pub fn is_keeper(&self) -> bool {
-        self.named.is_keeper()
-    }
-
-    /// The SubjectPublicKeyInfo key bytes, which history keys must differ from.
-    pub fn public_key(&self) -> io::Result<Vec<u8>> {
-        let (_, certificate) =
-            parse_x509_certificate(self.chain[0].as_ref()).map_err(display_error)?;
-        Ok(certificate.public_key().subject_public_key.data.to_vec())
-    }
 }

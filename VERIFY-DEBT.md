@@ -57,6 +57,7 @@ passed.
 | G1 discovery | Move keeper discovery behind the net facade | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | Check and clippy for `logkeeper-net` with and without `tls`; test `logkeeper-net`, `logkeeper-server` and `logkeeper` with all features |
 | G1 client | Move the TLS client, including renewal and connection pooling | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | Check and clippy for `logkeeper-net` with and without `tls`; test `logkeeper-net`, `logkeeper-server` and `logkeeper` with all features |
 | G1 serve | Move serving and its connection admission gate | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | Check and clippy for `logkeeper-net` with and without `tls`; test `logkeeper-net`, `logkeeper-server` and `logkeeper` with all features |
+| G1 identity | Consolidate `NodeIdentity` impls and move the reload code | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | Check and clippy for `logkeeper-net` with and without `tls`; test `logkeeper-net`, `logkeeper-server` and `logkeeper` with all features |
 
 ## Codex G2
 
