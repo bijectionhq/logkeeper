@@ -101,7 +101,7 @@ done-when:
 - the gates pass.
 
 ## G4 keyhome: give `LineageSecrets` one home, and split `Keyring`
-status: claimed codex-g4
+status: landed b0c58464
 files: `keyhome/src/lineage.rs`, `keyhome/src/custody.rs`, `keyhome/src/keyring.rs`, `keyhome/src/lib.rs`
 today:
 - `LineageSecrets` has inherent methods in `lineage.rs:44` and `custody.rs:21`.

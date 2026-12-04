@@ -49,6 +49,7 @@ passed.
 | G4 lineage (`refactor(keyhome): consolidate LineageSecrets methods`) | Move the custody methods into `lineage.rs` | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | `cargo check -p keyhome --all-targets --all-features`; `cargo clippy -p keyhome --all-targets --all-features`; `cargo test -p keyhome --all-features` |
 | G4 format (`refactor(keyhome): isolate the keyring format`) | Move keyring format v3 and its codec behind the existing facade | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | `cargo check -p keyhome --all-targets --all-features`; `cargo clippy -p keyhome --all-targets --all-features`; `cargo test -p keyhome --all-features` |
 | G4 rotation (`refactor(keyhome): isolate keyring rotation decisions`) | Move successor selection, insertion and puncturing into functions over the decoded keyring | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | `cargo check -p keyhome --all-targets --all-features`; `cargo clippy -p keyhome --all-targets --all-features`; `cargo test -p keyhome --all-features` |
+| G4 landed (`b0c58464`) | Record completion of the G4 source split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | nothing beyond the G4 code rows above |
 
 ## Codex G1
 
