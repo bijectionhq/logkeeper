@@ -568,7 +568,7 @@ signatures are standard, so this changes no bytes on the wire or at rest. `Signe
 
 ### 2.6 `logkeeper-history`, `logkeeper-keeper`, `logkeeper-proto`, `logkeeper-server`
 
-- `history`: `InclusionProof` anchoring (`anchor_head`) treats `Head::End { cause: EndCause::Terminal { last:
+- `history`: `InclusionProof` anchoring (`InclusionProof::resolve_anchor`) treats `Head::End { cause: EndCause::Terminal { last:
   Some(g), .. }, end, .. }` as a segment anchor. It walks from `g` (capped at `end`) exactly as from
   `Head::Hot { genesis: g }`. A rootless `End` of any other cause stays `ProofError::NoAnchor`. `PROOF_TAG` is
   unchanged: proof bytes do not embed heads.
@@ -1006,7 +1006,7 @@ This specification commit itself runs nothing.
 - `Verify: cargo check --workspace --all-targets --all-features; cargo test -p logkeeper-contract -p logkeeper-testkit -p logkeeper-history; cargo test -p logkeeper --all-features --test log --test chaos_log`
 
 **c3. `client+contract+history: reads, feeds and proofs at the final cut`**
-- §4.4: `recorded_end`'s terminal branch, `feed_via`'s terminal arm, and `anchor_head`'s terminal segment anchor.
+- §4.4: `recorded_end`'s terminal branch, `feed_via`'s terminal arm, and `resolve_anchor`'s terminal segment anchor.
 - Tests:
   - conformance: `reads_and_feeds_answer_at_the_final_cut`;
   - client: `a_terminal_seal_ignores_a_minority_record_above_the_end`, `a_terminal_log_stays_readable_until_dropped`;
