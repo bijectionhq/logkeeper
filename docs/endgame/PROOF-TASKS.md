@@ -612,7 +612,7 @@ mutation-controls: Drop the genesis-id or signature check, or compare the previo
   previous digest. Each mutation must break its corresponding statement.
 
 ## S2-advance-retirement No silent keeper feed gap
-status: todo
+status: claimed: codex-logkeeper 2026-12-05T00:40:37+0100
 files: keeper/src/core/advances.rs; keeper/src/store/{advance_checkpoint,checkpoint,change,commit,wal}.rs; docs/endgame/SCALE-v1.md
 obligation: Each published live Append that advances the held end, or admitted seal note that raises
   commit, contributes exactly one sequence entry. The ordered retention index is the suffix above
