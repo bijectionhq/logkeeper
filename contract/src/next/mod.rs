@@ -105,6 +105,23 @@ pub struct Scope {
     pub pool: PoolId,
 }
 
+/// Fixed-width caller identity supplied by the transport: the SHA-256 of the
+/// authenticated peer certificate's SubjectPublicKeyInfo.
+pub type IdentityId = KeyDigest;
+
+/// The authenticated peer of one keeper request, as the transport derives it
+/// from its mTLS session. A certificate names who is speaking
+/// (`{cell, pool, node}`), never what it may do: what a caller may do follows
+/// from its key, cell and pool.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct Caller {
+    pub key: KeyDigest,
+    /// The node id the certificate names (`urn:logkeeper:node:<uuid>`).
+    pub node: NodeId,
+    /// The cell and pool the certificate names.
+    pub scope: Scope,
+}
+
 /// Where a forked database starts: the parent database id, the parent
 /// position it was forked at, and the digest of the parent's top page
 /// (catalog root) at that position. RTDB carries it inside its opaque Cold

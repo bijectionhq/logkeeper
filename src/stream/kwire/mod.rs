@@ -7,10 +7,8 @@
 
 use bytes::Bytes;
 use logkeeper_contract::BoxFuture;
-use logkeeper_history::{
-    KeeperId,
-    kernel::{IdentityId, NodeId},
-};
+use logkeeper_contract::next::log::KeeperId;
+use logkeeper_contract::next::{IdentityId, NodeId};
 
 pub mod codec;
 mod frame;

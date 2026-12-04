@@ -33,7 +33,6 @@ use logkeeper_contract::next::log::{
     CellId, DbId, DbRef, Digest32, FetchedRoot, Head, KeeperId as ContractKeeperId, Lsn, Member,
     Next, PoolId, Record, RootBasis, RootFetch, SegmentRef, root_digest,
 };
-use logkeeper_history::KeeperId as HistoryKeeperId;
 use parking_lot::Mutex;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType};
 use tokio::net::TcpListener;
@@ -157,7 +156,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        discovery_entries.push((HistoryKeeperId(k), addr.to_string()));
+        discovery_entries.push((ContractKeeperId(k), addr.to_string()));
         members.push(Member {
             keeper: ContractKeeperId(k),
             zone: zone.clone(),

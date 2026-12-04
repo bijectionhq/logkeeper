@@ -40,10 +40,7 @@ impl KeeperPort for TransportPort {
             let body = wire::encode_request(&request).into();
             let reply = self
                 .transport
-                .call(
-                    logkeeper_history::KeeperId(keeper.0),
-                    Request::Segment { body },
-                )
+                .call(keeper, Request::Segment { body })
                 .await
                 .map_err(|error| match error {
                     TransportError::TimedOut => PortError::TimedOut,
@@ -71,7 +68,7 @@ mod tests {
         CellId, DbId, DbRef, Head, Lsn, Member, Next, PoolId, Record,
     };
     use logkeeper_contract::segment_keys::MemorySegmentKeys;
-    use logkeeper_history::kernel::{Caller, Scope};
+    use logkeeper_contract::next::{Caller, Scope};
     use parking_lot::Mutex;
 
     use super::*;
@@ -87,15 +84,15 @@ mod tests {
     }
 
     impl Transport for Loopback {
-        fn identity_id(&self) -> logkeeper_history::kernel::IdentityId {
+        fn identity_id(&self) -> logkeeper_contract::next::IdentityId {
             self.caller.key
         }
-        fn node_id(&self) -> logkeeper_history::kernel::NodeId {
+        fn node_id(&self) -> logkeeper_contract::next::NodeId {
             self.caller.node
         }
         fn call(
             &self,
-            keeper: logkeeper_history::KeeperId,
+            keeper: KeeperId,
             request: Request,
         ) -> BoxFuture<'_, Result<Reply, TransportError>> {
             Box::pin(async move {
@@ -103,7 +100,7 @@ mod tests {
                 let store = self
                     .stores
                     .lock()
-                    .get(&KeeperId(keeper.0))
+                    .get(&keeper)
                     .cloned()
                     .ok_or(TransportError::Unreachable)?;
                 crate::stream::transport::answer_segment(Some(store), &self.caller, body).await
@@ -150,7 +147,7 @@ mod tests {
         let pool = PoolId::new("pool").unwrap();
         let caller = Caller {
             key: [1; 32],
-            node: logkeeper_history::kernel::NodeId(1),
+            node: logkeeper_contract::next::NodeId(1),
             scope: Scope {
                 cell: cell.clone(),
                 pool: pool.clone(),

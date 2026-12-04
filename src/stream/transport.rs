@@ -34,10 +34,8 @@ use std::{
 use futures::{StreamExt, stream::FuturesOrdered};
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::next::log::SignKind;
-use logkeeper_history::{
-    KeeperId,
-    kernel::{Caller, CellId, IdentityId, KeyDigest, NodeId, PoolId, Scope},
-};
+use logkeeper_contract::next::log::KeeperId;
+use logkeeper_contract::next::{Caller, CellId, IdentityId, KeyDigest, NodeId, PoolId, Scope};
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest as _, Sha256};
 use tokio::{
@@ -1370,11 +1368,7 @@ pub(crate) async fn answer_segment(
     let Some(request) = wire::decode_request(&body) else {
         return Ok(refused(keeper::SegRefusal::Malformed));
     };
-    let caller = keeper::Caller {
-        key: caller.key,
-        cell: caller.scope.cell.clone(),
-        pool: caller.scope.pool.clone(),
-    };
+    let caller = caller.clone();
     match tokio::task::spawn_blocking(move || store.step(&caller, request)).await {
         Ok(Ok(reply)) => Ok(Reply::Segment {
             body: wire::encode_reply(&reply).into(),
@@ -2031,8 +2025,11 @@ mod metrics_tests {
         };
         let caller = Caller {
             key: [1; 32],
-            cell: cell.clone(),
-            pool: PoolId::new("control").unwrap(),
+            node: logkeeper_contract::next::NodeId(1),
+            scope: logkeeper_contract::next::Scope {
+                cell: cell.clone(),
+                pool: PoolId::new("control").unwrap(),
+            },
         };
         let witness = |store: &SegmentStore| {
             let request = SegRequest::Witness {

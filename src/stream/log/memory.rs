@@ -168,8 +168,11 @@ impl MemoryKeepers {
     ) -> Arc<MemoryPort> {
         Arc::new(MemoryPort {
             keepers: self.clone(),
-            caller: Caller { key, cell, pool },
-            node,
+            caller: Caller {
+                key,
+                node,
+                scope: logkeeper_contract::next::Scope { cell, pool },
+            },
         })
     }
 
@@ -324,7 +327,6 @@ fn zone_of(members: &[Member], keeper: KeeperId) -> String {
 pub struct MemoryPort {
     keepers: MemoryKeepers,
     caller: Caller,
-    node: NodeId,
 }
 
 impl KeeperPort for MemoryPort {
@@ -333,7 +335,7 @@ impl KeeperPort for MemoryPort {
     }
 
     fn node(&self) -> NodeId {
-        self.node
+        self.caller.node
     }
 
     fn call(

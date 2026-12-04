@@ -314,7 +314,6 @@ dependencies = [
  "futures",
  "libc",
  "logkeeper-contract",
- "logkeeper-history",
  "parking_lot",
  "prost",
  "ring",
@@ -342,16 +341,6 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "logkeeper",
-]
-
-[[package]]
-name = "logkeeper-history"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "logkeeper-contract",
- "ring",
- "sha2",
 ]
 
 [[package]]

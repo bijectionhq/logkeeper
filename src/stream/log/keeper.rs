@@ -40,7 +40,7 @@ use std::sync::Arc;
 
 use logkeeper_contract::next::log::{
     BatchSeal, CellId, Digest32, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId,
-    KeyDigest, LOG_FORMAT, Lsn, PoolId, Predecessor, Record, SegmentGenesis, SegmentId, SignKind,
+    LOG_FORMAT, Lsn, Predecessor, Record, SegmentGenesis, SegmentId, SignKind,
     SignedFenced, SignedWitness, chain_base, chain_step, verify_signature,
 };
 
@@ -58,14 +58,9 @@ pub fn seal_verifies(genesis: &SegmentGenesis, segment: SegmentId, seal: &BatchS
     )
 }
 
-/// Who is calling, from the authenticated peer: its key and the `{cell, pool}`
-/// its certificate names.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Caller {
-    pub key: KeyDigest,
-    pub cell: CellId,
-    pub pool: PoolId,
-}
+/// Who is calling, from the authenticated peer: its key, its node and the
+/// `{cell, pool}` its certificate names. The transport derives it.
+pub use logkeeper_contract::next::Caller;
 
 /// One request on the segment wire.
 #[allow(clippy::large_enum_variant)]
@@ -522,8 +517,8 @@ fn tombstone(accepted: Lsn, commit: Lsn, last_masking: Lsn) -> SegState {
 /// `control`) names no database, so no segment is in its scope.
 fn in_scope(caller: &Caller, genesis: &SegmentGenesis) -> bool {
     rules::in_scope(
-        caller.cell == genesis.db.cell,
-        caller.pool == genesis.db.pool,
+        caller.scope.cell == genesis.db.cell,
+        caller.scope.pool == genesis.db.pool,
         genesis.db.pool.is_reserved(),
     )
 }
@@ -590,7 +585,7 @@ impl Segments {
         now_ms: u64,
         wall_us: i64,
     ) -> SegReply {
-        if caller.cell != *cell || self.cell.as_ref() != Some(cell) {
+        if caller.scope.cell != *cell || self.cell.as_ref() != Some(cell) {
             return SegReply::Refused(SegRefusal::NotInScope);
         }
         let Some(identity) = self.identity.as_deref() else {
@@ -1262,14 +1257,18 @@ mod tests {
         Checkpoint, DbId, DbRef, FenceCertificate, Member, NodeId, SegmentRef,
         identity::TestIdentities, root_digest,
     };
+    use logkeeper_contract::next::{PoolId, Scope};
 
     use super::*;
 
     fn caller(key: u8, pool: &str) -> Caller {
         Caller {
             key: [key; 32],
-            cell: CellId::new("c1").unwrap(),
-            pool: PoolId::new(pool).unwrap(),
+            node: NodeId(u128::from(key)),
+            scope: Scope {
+                cell: CellId::new("c1").unwrap(),
+                pool: PoolId::new(pool).unwrap(),
+            },
         }
     }
 
@@ -1331,10 +1330,8 @@ mod tests {
         assert_eq!(k1.step(&other, 10, req.clone()).0, SegReply::Refused(SegRefusal::NotWriter));
         // The writer's key under a certificate of another pool or cell is
         // not the writer: Append, Fence and Repair refuse `NotInScope`.
-        let other_cell = Caller {
-            cell: CellId::new("c2").unwrap(),
-            ..caller(1, "p1")
-        };
+        let mut other_cell = caller(1, "p1");
+        other_cell.scope.cell = CellId::new("c2").unwrap();
         for foreign in [caller(1, "p2"), other_cell] {
             let SegRequest::Append { records, seal, .. } = req.clone() else {
                 unreachable!()
@@ -1470,10 +1467,8 @@ mod tests {
 
         // A caller of another cell, or naming another cell, is refused.
         let c2 = CellId::new("c2").unwrap();
-        let foreign = Caller {
-            cell: c2.clone(),
-            ..caller(1, "p1")
-        };
+        let mut foreign = caller(1, "p1");
+        foreign.scope.cell = c2.clone();
         for (who, cell) in [(&foreign, &c2), (&foreign, &c1), (&caller(1, "p1"), &c2)] {
             assert_eq!(
                 k.step_witnessed(who, 0, 5, witness(cell, 1)),

@@ -14,7 +14,7 @@ repository = "https://github.com/bijectionhq/logkeeper"
 description = "Per-segment-keyed durable logs: a writer-driven quorum over keepers"
 
 [features]
-stream = ["s3", "dep:serde", "dep:serde_json", "dep:tokio-rustls", "dep:x509-parser", "dep:webpki", "uuid/serde", "logkeeper-contract/serde", "logkeeper-history/serde"]
+stream = ["s3", "dep:serde", "dep:serde_json", "dep:tokio-rustls", "dep:x509-parser", "dep:webpki", "uuid/serde", "logkeeper-contract/serde"]
 s3 = ["dep:aws-config", "dep:aws-sdk-s3"]
 # Node segment keys stored in the storage domain's key home (`keyhome`:
 # S3 key buckets + AWS KMS for the cached pool KEK). Keepers never hold keys.
@@ -30,7 +30,6 @@ aws-config = { version = "1", optional = true, features = ["behavior-version-lat
 aws-sdk-kms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "rustls"], optional = true }
 aws-sdk-s3 = { version = "1", optional = true }
 logkeeper-contract = { path = "contract" }
-logkeeper-history = { path = "history" }
 keyhome = { path = "keyhome", optional = true }
 object_store = { version = "0.13.2", default-features = false, features = ["aws"], optional = true }
 bytes = "1"
@@ -56,6 +55,7 @@ libc = "0.2"
 
 [dev-dependencies]
 logkeeper-contract = { path = "contract", features = ["conformance"] }
+logkeeper-history = { path = "history" }
 rcgen = "0.14"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }

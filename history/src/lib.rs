@@ -18,6 +18,5 @@ pub use proof::{
     record_digest,
 };
 
-/// A keeper's identity. A wiped keeper always takes a new one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct KeeperId(pub u128);
+/// A keeper's identity: the contract's. A wiped keeper always takes a new one.
+pub use logkeeper_contract::next::log::KeeperId;

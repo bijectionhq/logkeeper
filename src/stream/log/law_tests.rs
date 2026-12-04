@@ -42,8 +42,11 @@ const EXPIRY: u64 = QUIET * 60;
 fn caller(key: u8) -> Caller {
     Caller {
         key: [key; 32],
-        cell: CellId::new("c").unwrap(),
-        pool: PoolId::new("p").unwrap(),
+        node: logkeeper_contract::next::NodeId(1),
+        scope: logkeeper_contract::next::Scope {
+            cell: CellId::new("c").unwrap(),
+            pool: PoolId::new("p").unwrap(),
+        },
     }
 }
 

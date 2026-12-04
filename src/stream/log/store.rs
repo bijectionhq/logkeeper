@@ -383,8 +383,11 @@ mod tests {
         let g = genesis();
         let caller = Caller {
             key: [1; 32],
-            cell: CellId::new("c1").unwrap(),
-            pool: PoolId::new("p1").unwrap(),
+            node: logkeeper_contract::next::NodeId(1),
+            scope: logkeeper_contract::next::Scope {
+                cell: CellId::new("c1").unwrap(),
+                pool: PoolId::new("p1").unwrap(),
+            },
         };
         assert_eq!(
             store
@@ -445,8 +448,11 @@ mod tests {
         };
         let caller = Caller {
             key: [1; 32],
-            cell: cell.clone(),
-            pool: PoolId::new("control").unwrap(),
+            node: logkeeper_contract::next::NodeId(1),
+            scope: logkeeper_contract::next::Scope {
+                cell: cell.clone(),
+                pool: PoolId::new("control").unwrap(),
+            },
         };
         let witness = |store: &SegmentStore| {
             let request = SegRequest::Witness {

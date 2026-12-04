@@ -256,7 +256,7 @@ impl NodeConfig {
         }
         let discovery = HintDiscovery::new(self.keepers.iter().map(|hint| {
             (
-                logkeeper_history::KeeperId(hint.keeper.as_u128()),
+                KeeperId(hint.keeper.as_u128()),
                 hint.address.clone(),
             )
         }));
@@ -310,7 +310,7 @@ impl NodeConfig {
         let registers = Arc::new(S3Registers::from_env(self.bucket()?.to_owned()).await);
         let discovery = Arc::new(HintDiscovery::new(self.keepers.iter().map(|hint| {
             (
-                logkeeper_history::KeeperId(hint.keeper.as_u128()),
+                KeeperId(hint.keeper.as_u128()),
                 hint.address.clone(),
             )
         })));
@@ -368,7 +368,7 @@ impl NodeConfig {
         }
         let discovery = Arc::new(HintDiscovery::new(self.keepers.iter().map(|hint| {
             (
-                logkeeper_history::KeeperId(hint.keeper.as_u128()),
+                KeeperId(hint.keeper.as_u128()),
                 hint.address.clone(),
             )
         })));
@@ -385,11 +385,11 @@ impl NodeConfig {
 }
 
 pub struct HintDiscovery {
-    addresses: Mutex<HashMap<logkeeper_history::KeeperId, String>>,
+    addresses: Mutex<HashMap<KeeperId, String>>,
 }
 
 impl HintDiscovery {
-    pub fn new(seed: impl IntoIterator<Item = (logkeeper_history::KeeperId, String)>) -> Self {
+    pub fn new(seed: impl IntoIterator<Item = (KeeperId, String)>) -> Self {
         Self {
             addresses: Mutex::new(seed.into_iter().collect()),
         }
@@ -397,7 +397,7 @@ impl HintDiscovery {
 }
 
 impl Discovery for HintDiscovery {
-    fn locate(&self, keeper: logkeeper_history::KeeperId) -> BoxFuture<'_, io::Result<String>> {
+    fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<String>> {
         let address = self.addresses.lock().get(&keeper).cloned().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "no hint names this keeper")
         });
@@ -423,7 +423,7 @@ impl KeeperDirectory {
             let mut addresses = self.discovery.addresses.lock();
             for hint in hints.iter().filter(|hint| hint.live(now)) {
                 addresses.insert(
-                    logkeeper_history::KeeperId(hint.keeper.0),
+                    hint.keeper,
                     hint.address.clone(),
                 );
             }

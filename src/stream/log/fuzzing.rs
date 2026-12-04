@@ -26,9 +26,12 @@ const WRITER: u8 = 1;
 fn caller(key: u8) -> Caller {
     Caller {
         key: [key; 32],
-        cell: CellId::new("c").expect("a cell name"),
-        // Callers 0x80 and up are out of scope.
-        pool: PoolId::new(if key < 0x80 { "p" } else { "q" }).expect("a pool name"),
+        node: logkeeper_contract::next::NodeId(1),
+        scope: logkeeper_contract::next::Scope {
+            cell: CellId::new("c").expect("a cell name"),
+            // Callers 0x80 and up are out of scope.
+            pool: PoolId::new(if key < 0x80 { "p" } else { "q" }).expect("a pool name"),
+        },
     }
 }
 
