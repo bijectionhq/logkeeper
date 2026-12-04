@@ -38,7 +38,8 @@ use crate::writer::WriterCore;
 /// Default maximum lifetime of one segment key (`D_seg = 24 h`, `IDEAL.md` §0.1).
 pub(crate) const DEFAULT_SEGMENT_LIFETIME: Duration = D_SEG;
 
-/// `NODE_BUCKETS`: hint buckets a node reads per zone (SCALE-v1 S1).
+/// `NODE_BUCKETS`: hash points a node targets per zone, one leaf read each
+/// (SCALE-v1 S1, v1.1 S6).
 pub const NODE_BUCKETS: usize = 3;
 
 /// Timing of one [`Log`]. None of it decides safety.
@@ -65,9 +66,13 @@ pub struct LogConfig {
     /// rolls onto a fresh segment (default `2^30`, AES-256-GCM random-nonce
     /// safety bound).
     pub max_segment_records: u64,
-    /// `b`: hint buckets this node reads per zone (default [`NODE_BUCKETS`],
-    /// SCALE-v1 S1); a refresh reads at most `b + 2` per zone.
+    /// `b`: hash points this node targets per zone (default
+    /// [`NODE_BUCKETS`], SCALE-v1 S1, v1.1 S6); a steady-state refresh reads
+    /// `b` leaf summaries per zone.
     pub node_buckets: usize,
+    /// How long [`Log::bounded_time`] reuses a witnessed interval (default
+    /// `WITNESS_REUSE`, 1 s; zero: never, SCALE-v1 S3).
+    pub witness_reuse: Duration,
 }
 
 impl LogConfig {

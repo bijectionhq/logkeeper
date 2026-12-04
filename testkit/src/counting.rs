@@ -146,15 +146,14 @@ impl HintStore for CountingHints {
         self.inner.children(prefix)
     }
 
-    fn publish_in<'a>(
+    fn publish_at<'a>(
         &'a self,
         cell: &'a str,
         hint: &'a KeeperHint,
-        buckets: u32,
         now_ms: u64,
     ) -> BoxFuture<'a, Result<(), RegisterError>> {
         self.counts.add("publish");
-        self.inner.publish_in(cell, hint, buckets, now_ms)
+        self.inner.publish_at(cell, hint, now_ms)
     }
 }
 

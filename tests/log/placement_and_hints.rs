@@ -79,18 +79,17 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
 /// head is installed only on three live members.
 #[tokio::test]
 async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
-    use logkeeper::{HintStore, MemoryHints, keeper_set, node_hints};
-    use logkeeper_proto::{BucketMembers, HintState, KeeperHint, hint_members_key};
+    use logkeeper::{BucketDepths, HintStore, MemoryHints, keeper_set, node_hints};
+    use logkeeper_proto::{BucketSummary, HintBucket, HintState, KeeperHint, hint_members_key};
     use std::collections::HashSet;
 
     let world = World::new(Q);
     let log = world.log(1);
     let store = MemoryHints::new();
-    // One bucket per zone, so every keeper of a zone shares one summary.
-    let buckets = 1;
+    // A few keepers per zone: every keeper of a zone shares the root leaf.
     for member in world.keepers.members() {
         let hint = KeeperHint::of(member.keeper, member.zone.clone(), "", HintState::Serving, 2_000, 100);
-        store.publish_in("cell", &hint, buckets, 0).await.unwrap();
+        store.publish_at("cell", &hint, 0).await.unwrap();
     }
     // Withdraw one keeper per zone: it stops answering, and its summary
     // entry stays until its TTL.
@@ -103,13 +102,15 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
         }
     }
     for zone in &seen_zones {
-        let summary = BucketMembers::decode(
-            &store.get(hint_members_key("cell", zone, 0)).await.unwrap().unwrap(),
-        )
-        .unwrap();
+        let Some(BucketSummary::Leaf(summary)) = BucketSummary::decode(
+            &store.get(hint_members_key("cell", zone, HintBucket::ROOT)).await.unwrap().unwrap(),
+        ) else {
+            panic!("a root leaf");
+        };
         assert!(summary.hints.iter().any(|hint| withdrawn.contains(&hint.keeper)), "stale");
     }
-    let read = node_hints(&store, "cell", log.node(), log.config().node_buckets, buckets, 1_000)
+    let mut depths = BucketDepths::default();
+    let read = node_hints(&store, "cell", log.node(), log.config().node_buckets, &mut depths, 1_000)
         .await
         .unwrap();
     let hints: Vec<KeeperHint> = read.into_iter().map(|ranked| ranked.hint).collect();

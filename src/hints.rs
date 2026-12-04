@@ -1,13 +1,19 @@
-//! Keeper hints, the client's side (SCALE-v1 S1): reading the hints keepers
-//! publish at `hint/<cell>/<zone>/<bucket>/<keeper>` and choosing members
-//! from them. Nothing else lists keepers: there is no central roster, and no
-//! node reads the whole cell. A node reads `NODE_BUCKETS` buckets per zone,
-//! chosen by rendezvous rank of `h(node, zone, bucket)`, one GET of each
-//! bucket's `_members` summary (a LIST of that bucket's prefix only if the
-//! summary is missing), and an empty bucket's next-ranked bucket, up to
-//! `NODE_BUCKETS + 2` per zone ([`node_hints`]). Its cost per refresh is at
-//! most `(NODE_BUCKETS + 2) × zones` GETs and one zone listing, whatever the
-//! number of keepers and databases.
+//! Keeper hints, the client's side (SCALE-v1 S1, v1.1 S6): reading the
+//! summaries keepers keep at `hint/<cell>/<zone>/b<p>/_members` and choosing
+//! members from them. Nothing else lists keepers: there is no central
+//! roster, and no node reads the whole cell.
+//!
+//! A zone's buckets form a binary trie over hash bits (extendible hashing,
+//! `logkeeper_proto::HintBucket`). A node targets `NODE_BUCKETS` hash points
+//! per zone, `t = h(node, zone, i)` ([`node_target`]), and for each walks
+//! to `t`'s leaf from the depth that point last found its leaf at
+//! ([`BucketDepths`], the root at first): `Split` descends along `t`'s next
+//! bit, a missing bucket ascends one level ([`read_leaf`],
+//! `logkeeper_proto::bucket_step`). In steady state that is one GET per
+//! target, `NODE_BUCKETS × zones` per refresh, and a leaf holds at most
+//! `MAX_BUCKET_MEMBERS` (64) hints, whatever the number of keepers and
+//! databases ([`node_hints`]); after the cell grows, a walk costs
+//! `O(log(keepers / 64))` reads once.
 //!
 //! A hint is liveness only: a node chooses a new segment's members from hints
 //! by rendezvous hashing ([`KeeperSet::choose`]); a stale hint (or a stale
@@ -17,18 +23,17 @@
 //! certificates.
 //!
 //! The record's format is `logkeeper-proto`'s (`KeeperHint`, `HintState`,
-//! `BucketMembers`); the keeper's publishing round is `logkeeper-server`'s.
+//! `BucketSummary`); the keeper's publishing round is `logkeeper-server`'s.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{Member, NodeId};
-use logkeeper_law as law;
 use parking_lot::Mutex;
 
 use logkeeper_proto::{
-    BucketMembers, HINT_BUCKETS, KeeperHint, MEMBERS_OBJECT, hint_bucket_prefix, hint_key_in,
-    hint_members_key, hint_members_key_of, hint_prefix,
+    BucketMembers, BucketStep, BucketSummary, HINT_HASH_BITS, HintBucket, KeeperHint, LeafWrite,
+    MAX_BUCKET_READS, bucket_step, hint_hash, hint_key, hint_members_key, hint_prefix, leaf_write,
 };
 
 use crate::log::{Candidate, KeeperSet, rank_score};
@@ -44,8 +49,7 @@ pub trait HintStore: Send + Sync {
     fn get<'a>(&'a self, key: String) -> BoxFuture<'a, Result<Option<Vec<u8>>, RegisterError>>;
 
     /// Every object under `prefix` (a LIST of that prefix and a GET of each
-    /// object). A node calls it on one bucket's prefix only, when the
-    /// bucket's summary is missing.
+    /// object). Not used to read hints.
     fn get_prefix<'a>(
         &'a self,
         prefix: String,
@@ -58,40 +62,90 @@ pub trait HintStore: Send + Sync {
         prefix: String,
     ) -> BoxFuture<'a, Result<Vec<String>, RegisterError>>;
 
-    /// Publishes `hint` under `buckets` buckets per zone and joins it to its
-    /// bucket's summary (read, merge, write: no compare-and-set here, so a
-    /// concurrent publisher may lose its entry until its next round). For
-    /// tools and tests: a keeper's own round is `logkeeper-server`'s
-    /// `Advertiser`, which writes the summary by compare-and-set.
-    fn publish_in<'a>(
+    /// Joins `hint` to its leaf at `now_ms` (walking from the root, splitting
+    /// a leaf it would overfill: children first, then the parent's `Split`,
+    /// S6) and writes the hint beside it (read, merge, write: no
+    /// compare-and-set here, so a concurrent publisher may lose its entry
+    /// until its next round). For tools and tests: a keeper's own round is
+    /// `logkeeper-server`'s `Advertiser`, which writes by compare-and-set.
+    fn publish_at<'a>(
         &'a self,
         cell: &'a str,
         hint: &'a KeeperHint,
-        buckets: u32,
         now_ms: u64,
     ) -> BoxFuture<'a, Result<(), RegisterError>> {
         Box::pin(async move {
-            self.put(hint_key_in(cell, hint, buckets), hint.bytes()).await?;
-            let key = hint_members_key_of(cell, hint, buckets);
-            let members = self
-                .get(key.clone())
-                .await?
-                .and_then(|bytes| BucketMembers::decode(&bytes))
-                .unwrap_or_default()
-                .join(hint, now_ms);
-            self.put(key, members.bytes()).await
+            let hash = hint_hash(hint.keeper);
+            for _ in 0..=HINT_HASH_BITS {
+                let (bucket, members) = walk(self, cell, &hint.zone, hash, 0).await?;
+                match leaf_write(bucket, members.unwrap_or_default().join(hint, now_ms)) {
+                    LeafWrite::Leaf(members) => {
+                        let summary = BucketSummary::Leaf(members).bytes();
+                        self.put(hint_members_key(cell, &hint.zone, bucket), summary).await?;
+                        return self.put(hint_key(cell, bucket, hint), hint.bytes()).await;
+                    }
+                    LeafWrite::Split { depth, children } => {
+                        for (child, members) in children {
+                            let summary = BucketSummary::Leaf(members).bytes();
+                            self.put(hint_members_key(cell, &hint.zone, child), summary).await?;
+                        }
+                        let parent = BucketSummary::Split { depth }.bytes();
+                        self.put(hint_members_key(cell, &hint.zone, bucket), parent).await?;
+                    }
+                }
+            }
+            Ok(())
         })
     }
 
-    /// [`HintStore::publish_in`] under the default [`HINT_BUCKETS`], at the
-    /// hint's own clock (`now_ms = 0`: nothing is pruned).
+    /// [`HintStore::publish_at`] at the hint's own clock (`now_ms = 0`:
+    /// nothing is pruned).
     fn publish<'a>(
         &'a self,
         cell: &'a str,
         hint: &'a KeeperHint,
     ) -> BoxFuture<'a, Result<(), RegisterError>> {
-        self.publish_in(cell, hint, HINT_BUCKETS, 0)
+        self.publish_at(cell, hint, 0)
     }
+}
+
+/// S6: the walk toward `target` in `zone` from depth `start`
+/// ([`bucket_step`]): one GET per bucket read, at most
+/// `MAX_BUCKET_READS`. The bucket it ended at and, if that is a leaf, its
+/// members (all of them, past TTL too). A walk that ends empty (no root,
+/// or a split's child not readable yet) has no members.
+async fn walk<S: HintStore + ?Sized>(
+    store: &S,
+    cell: &str,
+    zone: &str,
+    target: u64,
+    start: u32,
+) -> Result<(HintBucket, Option<BucketMembers>), RegisterError> {
+    let mut bucket = HintBucket::of(target, start);
+    let mut descending = false;
+    for _ in 0..MAX_BUCKET_READS {
+        let summary = store
+            .get(hint_members_key(cell, zone, bucket))
+            .await?
+            .and_then(|bytes| BucketSummary::decode(&bytes));
+        match bucket_step(target, bucket, descending, summary.as_ref()) {
+            BucketStep::Found => {
+                return Ok(match summary {
+                    Some(BucketSummary::Leaf(members)) => (bucket, Some(members)),
+                    _ => (bucket, None),
+                });
+            }
+            BucketStep::Read {
+                bucket: next,
+                descending: down,
+            } => {
+                bucket = next;
+                descending = down;
+            }
+            BucketStep::Empty => return Ok((bucket, None)),
+        }
+    }
+    Ok((bucket, None))
 }
 
 /// In-memory hints, for tests.
@@ -107,6 +161,58 @@ impl MemoryHints {
 
     pub fn delete(&self, key: &str) {
         self.hints.lock().remove(key);
+    }
+}
+
+/// [`HintStore::publish_at`] on one map, under its lock.
+fn publish_map(hints: &mut BTreeMap<String, Vec<u8>>, cell: &str, hint: &KeeperHint, now_ms: u64) {
+    let hash = hint_hash(hint.keeper);
+    let zone = hint.zone.as_str();
+    for _ in 0..=HINT_HASH_BITS {
+        let (mut bucket, mut descending, mut found) = (HintBucket::ROOT, false, None);
+        for _ in 0..MAX_BUCKET_READS {
+            let summary = hints
+                .get(&hint_members_key(cell, zone, bucket))
+                .and_then(|bytes| BucketSummary::decode(bytes));
+            match bucket_step(hash, bucket, descending, summary.as_ref()) {
+                BucketStep::Found => {
+                    if let Some(BucketSummary::Leaf(members)) = summary {
+                        found = Some(members);
+                    }
+                    break;
+                }
+                BucketStep::Read {
+                    bucket: next,
+                    descending: down,
+                } => {
+                    bucket = next;
+                    descending = down;
+                }
+                BucketStep::Empty => break,
+            }
+        }
+        match leaf_write(bucket, found.unwrap_or_default().join(hint, now_ms)) {
+            LeafWrite::Leaf(members) => {
+                hints.insert(
+                    hint_members_key(cell, zone, bucket),
+                    BucketSummary::Leaf(members).bytes(),
+                );
+                hints.insert(hint_key(cell, bucket, hint), hint.bytes());
+                return;
+            }
+            LeafWrite::Split { depth, children } => {
+                for (child, members) in children {
+                    hints.insert(
+                        hint_members_key(cell, zone, child),
+                        BucketSummary::Leaf(members).bytes(),
+                    );
+                }
+                hints.insert(
+                    hint_members_key(cell, zone, bucket),
+                    BucketSummary::Split { depth }.bytes(),
+                );
+            }
+        }
     }
 }
 
@@ -160,113 +266,105 @@ impl HintStore for MemoryHints {
         })
     }
 
-    fn publish_in<'a>(
+    fn publish_at<'a>(
         &'a self,
         cell: &'a str,
         hint: &'a KeeperHint,
-        buckets: u32,
         now_ms: u64,
     ) -> BoxFuture<'a, Result<(), RegisterError>> {
         // Atomic under the lock: concurrent test publishers never lose an entry.
         Box::pin(async move {
-            let mut hints = self.hints.lock();
-            hints.insert(hint_key_in(cell, hint, buckets), hint.bytes());
-            let key = hint_members_key_of(cell, hint, buckets);
-            let members = hints
-                .get(&key)
-                .and_then(|bytes| BucketMembers::decode(bytes))
-                .unwrap_or_default()
-                .join(hint, now_ms);
-            hints.insert(key, members.bytes());
+            publish_map(&mut self.hints.lock(), cell, hint, now_ms);
             Ok(())
         })
     }
 }
 
-/// The first `take` of `node`'s buckets in `zone`, by rendezvous rank of
-/// `h(node, zone, bucket)` over `buckets` buckets ([`law::rendezvous_best`]).
-pub fn bucket_rank(node: NodeId, zone: &str, buckets: u32, take: usize) -> Vec<u32> {
-    let node = node.0.to_be_bytes();
-    let scores: Vec<u64> = (0..buckets.max(1))
-        .map(|bucket| rank_score(&[&node, zone.as_bytes(), &bucket.to_be_bytes()]))
-        .collect();
-    let mut taken = vec![false; scores.len()];
-    let mut ranked = Vec::with_capacity(take);
-    while ranked.len() < take {
-        let Some(best) = law::rendezvous_best(&scores, &taken) else {
-            break;
-        };
-        taken[best] = true;
-        ranked.push(u32::try_from(best).unwrap_or(0));
-    }
-    ranked
+/// `t = h(node, zone, i)`: `node`'s `i`-th hash point in `zone` (S6), a
+/// rendezvous score over the node, the zone and `i`.
+pub fn node_target(node: NodeId, zone: &str, i: usize) -> u64 {
+    let i = u32::try_from(i).unwrap_or(u32::MAX);
+    rank_score(&[&node.0.to_be_bytes(), zone.as_bytes(), &i.to_be_bytes()])
 }
 
-/// One bucket's live members at `now_ms`: one GET of its `_members`
-/// summary, or, if the summary is missing or unreadable, a LIST of that
-/// bucket's prefix.
-pub async fn read_bucket(
+/// S6: per zone, the depth at which each of a node's hash points last found
+/// its leaf: where its next walk starts (the root at first). A zone's
+/// leaves can sit at different depths, so the cache keeps one depth per
+/// hash point, which makes a steady-state refresh one GET per target.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BucketDepths(HashMap<String, Vec<u32>>);
+
+impl BucketDepths {
+    /// The cached depths of `zone`'s first `targets` hash points.
+    fn zone(&mut self, zone: &str, targets: usize) -> &mut Vec<u32> {
+        let depths = self.0.entry(zone.to_owned()).or_default();
+        depths.resize(targets, 0);
+        depths
+    }
+}
+
+/// S6: the live members of `target`'s leaf in `zone` at `now_ms`, walking
+/// from depth `start`, and the leaf's bucket (whose depth is where the next
+/// walk for `target` starts). A missing bucket reads as empty, or as "ascend"
+/// while the walk ascends; a leaf summary is one GET.
+pub async fn read_leaf(
     store: &dyn HintStore,
     cell: &str,
     zone: &str,
-    bucket: u32,
+    target: u64,
+    start: u32,
     now_ms: u64,
-) -> Result<Vec<KeeperHint>, RegisterError> {
-    if let Some(members) = store
-        .get(hint_members_key(cell, zone, bucket))
-        .await?
-        .and_then(|bytes| BucketMembers::decode(&bytes))
-    {
-        return Ok(members
-            .live(now_ms)
-            .filter(|hint| hint.zone == zone)
-            .cloned()
-            .collect());
-    }
-    Ok(store
-        .get_prefix(hint_bucket_prefix(cell, zone, bucket))
-        .await?
-        .into_iter()
-        .filter(|(key, _)| !key.ends_with(MEMBERS_OBJECT))
-        .filter_map(|(_, bytes)| KeeperHint::decode(&bytes))
-        .filter(|hint| hint.zone == zone && hint.live(now_ms))
-        .collect())
+) -> Result<(HintBucket, Vec<KeeperHint>), RegisterError> {
+    let (bucket, members) = walk(store, cell, zone, target, start).await?;
+    let live = members
+        .map(|members| {
+            members
+                .live(now_ms)
+                .filter(|hint| hint.zone == zone)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((bucket, live))
 }
 
-/// A live hint a node read, with the rank of the bucket it came from among
-/// that zone's non-empty buckets the node read (0 first).
+/// A live hint a node read, with the rank of the leaf it came from among
+/// that zone's non-empty leaves the node read (0 first: its first hash
+/// point's).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RankedHint {
     pub hint: KeeperHint,
     pub rank: u32,
 }
 
-/// S1: the live hints `node` reads in `cell`: per zone (one delimiter LIST
-/// of `hint/<cell>/`), its `node_buckets` highest-ranked non-empty buckets
-/// ([`bucket_rank`]), reading an empty bucket's next-ranked one instead, up
-/// to `node_buckets + 2` bucket reads ([`read_bucket`]) per zone.
+/// S6: the live hints `node` reads in `cell`: per zone (one delimiter LIST
+/// of `hint/<cell>/`), the leaves of its `node_buckets` hash points
+/// ([`node_target`], [`read_leaf`]), each walked from its cached depth in
+/// `depths` and the depth found left there. Two points in one leaf read it
+/// twice but count it once. In steady state, `node_buckets` GETs per zone.
 pub async fn node_hints(
     store: &dyn HintStore,
     cell: &str,
     node: NodeId,
     node_buckets: usize,
-    buckets: u32,
+    depths: &mut BucketDepths,
     now_ms: u64,
 ) -> Result<Vec<RankedHint>, RegisterError> {
     let zones = store.children(hint_prefix(cell)).await?;
     let mut out = Vec::new();
     for zone in zones {
-        let mut filled: u32 = 0;
-        for bucket in bucket_rank(node, &zone, buckets, node_buckets + 2) {
-            if usize::try_from(filled).unwrap_or(usize::MAX) >= node_buckets {
-                break;
-            }
-            let members = read_bucket(store, cell, &zone, bucket, now_ms).await?;
-            if members.is_empty() {
+        let cached = depths.zone(&zone, node_buckets);
+        let mut leaves: Vec<HintBucket> = Vec::new();
+        for (i, depth) in cached.iter_mut().enumerate() {
+            let target = node_target(node, &zone, i);
+            let (leaf, members) = read_leaf(store, cell, &zone, target, *depth, now_ms).await?;
+            *depth = leaf.depth();
+            if members.is_empty() || leaves.contains(&leaf) {
                 continue;
             }
-            out.extend(members.into_iter().map(|hint| RankedHint { hint, rank: filled }));
-            filled += 1;
+            let rank = u32::try_from(leaves.len()).unwrap_or(u32::MAX);
+            leaves.push(leaf);
+            out.extend(members.into_iter().map(|hint| RankedHint { hint, rank }));
         }
     }
     Ok(out)
@@ -473,7 +571,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use logkeeper_contract::KeeperId;
-    use logkeeper_proto::{HintState, hint_bucket};
+    use logkeeper_proto::{HintState, MAX_BUCKET_MEMBERS};
 
     use super::*;
 
@@ -502,14 +600,13 @@ mod tests {
             self.listings.fetch_add(1, Ordering::Relaxed);
             self.inner.children(prefix)
         }
-        fn publish_in<'a>(
+        fn publish_at<'a>(
             &'a self,
             cell: &'a str,
             hint: &'a KeeperHint,
-            buckets: u32,
             now_ms: u64,
         ) -> BoxFuture<'a, Result<(), RegisterError>> {
-            self.inner.publish_in(cell, hint, buckets, now_ms)
+            self.inner.publish_at(cell, hint, now_ms)
         }
     }
 
@@ -534,87 +631,109 @@ mod tests {
         )
     }
 
-    async fn cell(keepers: u128, zones: u128, buckets: u32) -> Counting {
+    async fn cell(keepers: u128, zones: u128) -> Counting {
         let store = Counting::default();
         for k in 1..=keepers {
-            store.publish_in("c", &hint(k, zones), buckets, 0).await.unwrap();
+            store.publish_at("c", &hint(k, zones), 0).await.unwrap();
         }
         store.reset();
         store
     }
 
-    /// S1: a refresh is one zone listing and at most `(b + 2) × zones`
-    /// summary GETs, whatever the number of keepers, and it names members
-    /// of at most `b` buckets per zone.
+    /// Every summary of `zone` that is a leaf, with its member count.
+    fn leaves(store: &Counting, zone: &str) -> Vec<(String, usize)> {
+        let prefix = format!("hint/c/{zone}/");
+        store
+            .inner
+            .hints
+            .lock()
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix) && key.ends_with(MEMBERS_OBJECT))
+            .filter_map(|(key, bytes)| match BucketSummary::decode(bytes)? {
+                BucketSummary::Leaf(members) => Some((key.clone(), members.hints.len())),
+                BucketSummary::Split { .. } => None,
+            })
+            .collect()
+    }
+
+    /// S6: whatever the number of keepers, no leaf holds more than 64; a
+    /// first refresh walks down once, and every later refresh is exactly
+    /// one GET per hash point per zone.
     #[tokio::test]
-    async fn a_node_reads_a_bounded_number_of_buckets_per_zone() {
+    async fn a_steady_refresh_is_one_get_per_target_and_leaves_stay_small() {
+        let mut steady = Vec::new();
         for keepers in [30u128, 600, 3_000] {
-            let store = cell(keepers, 3, HINT_BUCKETS).await;
-            let read = node_hints(&store, "c", NodeId(5), 3, HINT_BUCKETS, 1).await.unwrap();
-            let (gets, prefixes, listings) = store.reset();
-            assert_eq!(listings, 1);
-            assert_eq!(prefixes, 0, "every bucket has a summary");
-            assert!(gets <= (3 + 2) * 3, "{keepers} keepers: {gets} GETs");
+            let store = cell(keepers, 3).await;
+            for zone in ["z0", "z1", "z2"] {
+                let leaves = leaves(&store, zone);
+                assert!(!leaves.is_empty());
+                assert!(leaves.iter().all(|(_, n)| *n <= MAX_BUCKET_MEMBERS), "{keepers}: {leaves:?}");
+            }
+            let mut depths = BucketDepths::default();
+            let read = node_hints(&store, "c", NodeId(5), 3, &mut depths, 1).await.unwrap();
+            let (first, prefixes, listings) = store.reset();
+            assert_eq!((prefixes, listings), (0, 1));
+            assert!(first >= 3 * 3);
+            let again = node_hints(&store, "c", NodeId(5), 3, &mut depths, 1).await.unwrap();
+            let (gets, _, _) = store.reset();
+            assert_eq!(gets, 3 * 3, "{keepers} keepers: one GET per target");
+            assert_eq!(again, read);
             let mut per_zone: HashMap<String, BTreeSet<u32>> = HashMap::new();
             for ranked in &read {
                 assert!(ranked.rank < 3);
-                per_zone
-                    .entry(ranked.hint.zone.clone())
-                    .or_default()
-                    .insert(hint_bucket(ranked.hint.keeper, HINT_BUCKETS));
+                per_zone.entry(ranked.hint.zone.clone()).or_default().insert(ranked.rank);
             }
-            assert!(per_zone.values().all(|buckets| buckets.len() <= 3));
-            if keepers >= 3_000 {
-                // Every bucket is occupied: exactly `b` per zone, `b` GETs each.
-                assert_eq!(gets, 3 * 3);
-                assert!(per_zone.values().all(|buckets| buckets.len() == 3));
-            }
-            // The node's buckets follow its rendezvous rank, so the same node
-            // reads the same buckets again.
-            let again = node_hints(&store, "c", NodeId(5), 3, HINT_BUCKETS, 1).await.unwrap();
-            assert_eq!(again, read);
+            assert!(read.len() <= 3 * 3 * MAX_BUCKET_MEMBERS);
+            steady.push(gets);
         }
+        assert!(steady.windows(2).all(|w| w[0] == w[1]));
     }
 
-    /// S1: a missing summary costs a LIST of that bucket's prefix only, and
-    /// the bucket's hints are still read; an expired member is not.
+    /// S6: a walk from too deep a cached depth ascends; one from the root
+    /// descends; a missing root reads as an empty zone.
     #[tokio::test]
-    async fn a_missing_summary_falls_back_to_one_bucket_listing() {
-        let store = cell(3_000, 3, HINT_BUCKETS).await;
-        let bucket = bucket_rank(NodeId(5), "z0", HINT_BUCKETS, 1)[0];
-        let before = read_bucket(&store, "c", "z0", bucket, 1).await.unwrap();
-        assert!(!before.is_empty());
-        store.inner.delete(&hint_members_key("c", "z0", bucket));
+    async fn a_walk_ascends_on_missing_and_descends_on_split() {
+        let store = cell(3_000, 3).await;
+        let target = node_target(NodeId(5), "z0", 0);
+        let (leaf, members) = read_leaf(&store, "c", "z0", target, 0, 1).await.unwrap();
+        assert!(leaf.depth() > 0, "1,000 keepers per zone split the root");
+        assert!(!members.is_empty());
         store.reset();
-        let after = read_bucket(&store, "c", "z0", bucket, 1).await.unwrap();
-        assert_eq!(store.reset(), (1, 1, 0));
-        assert_eq!(after, before);
-        assert!(read_bucket(&store, "c", "z0", bucket, 10_000).await.unwrap().is_empty());
+        let (deep, again) = read_leaf(&store, "c", "z0", target, leaf.depth() + 3, 1).await.unwrap();
+        assert_eq!((deep, &again), (leaf, &members));
+        assert_eq!(store.reset().0, 4, "three ascents and the leaf");
+        let (root, none) = read_leaf(&store, "c", "nowhere", target, 0, 1).await.unwrap();
+        assert_eq!((root, none.len()), (HintBucket::ROOT, 0));
+        assert_eq!(store.reset().0, 1);
+        // Past every member's TTL the leaf reads as empty.
+        assert!(read_leaf(&store, "c", "z0", target, 0, 10_000).await.unwrap().1.is_empty());
     }
 
-    /// S1: in a sparse cell an empty bucket is replaced by the next-ranked
-    /// one, up to `b + 2` reads per zone; a one-bucket cell reads it once.
+    /// S6: a split that happens between two refreshes is followed: the
+    /// cached depth finds `Split` and descends one level.
     #[tokio::test]
-    async fn empty_buckets_cost_at_most_two_extra_reads_per_zone() {
-        let store = cell(9, 3, HINT_BUCKETS).await;
-        let _ = node_hints(&store, "c", NodeId(5), 3, HINT_BUCKETS, 1).await.unwrap();
-        let (gets, prefixes, _) = store.reset();
-        assert!(gets <= 5 * 3);
-        // An empty bucket has no summary: its fallback is a bucket listing.
-        assert!(gets + prefixes <= 2 * 5 * 3);
-
-        let small = cell(9, 3, 1).await;
-        let read = node_hints(&small, "c", NodeId(5), 3, 1, 1).await.unwrap();
-        assert_eq!(read.len(), 9, "one bucket per zone holds every keeper");
-        assert_eq!(small.reset(), (3, 0, 1));
+    async fn a_split_between_refreshes_is_followed() {
+        let store = cell(60, 1).await;
+        let mut depths = BucketDepths::default();
+        let before = node_hints(&store, "c", NodeId(5), 1, &mut depths, 1).await.unwrap();
+        assert_eq!(before.len(), 60);
+        assert_eq!(depths.zone("z0", 1)[0], 0);
+        for k in 61..=80 {
+            store.publish_at("c", &hint(k, 1), 0).await.unwrap();
+        }
+        store.reset();
+        let after = node_hints(&store, "c", NodeId(5), 1, &mut depths, 1).await.unwrap();
+        assert!(!after.is_empty() && after.len() <= MAX_BUCKET_MEMBERS);
+        assert!(depths.zone("z0", 1)[0] >= 1);
+        assert!(store.reset().0 >= 2, "the root's Split, then the child");
     }
 
     #[test]
-    fn bucket_rank_is_a_prefix_of_a_permutation() {
-        let all = bucket_rank(NodeId(1), "z0", 8, 8);
-        assert_eq!(all.iter().copied().collect::<BTreeSet<_>>().len(), 8);
-        assert_eq!(bucket_rank(NodeId(1), "z0", 8, 3), all[..3].to_vec());
-        assert_eq!(bucket_rank(NodeId(1), "z0", 2, 5).len(), 2);
-        assert_ne!(bucket_rank(NodeId(1), "z0", 64, 3), bucket_rank(NodeId(2), "z0", 64, 3));
+    fn node_targets_differ_by_node_zone_and_index() {
+        let t = |n: u128, z: &str, i: usize| node_target(NodeId(n), z, i);
+        assert_ne!(t(1, "z0", 0), t(1, "z0", 1));
+        assert_ne!(t(1, "z0", 0), t(1, "z1", 0));
+        assert_ne!(t(1, "z0", 0), t(2, "z0", 0));
+        assert_eq!(t(1, "z0", 0), t(1, "z0", 0));
     }
 }

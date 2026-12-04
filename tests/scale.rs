@@ -27,14 +27,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper::{
-    HintStore, KeeperSet, Log, LogConfig, MemoryHints, MemoryRegisters, NODE_BUCKETS,
-    keeper_set_ranked, node_hints,
+    BucketDepths, HintStore, KeeperSet, Log, LogConfig, MemoryHints, MemoryRegisters,
+    NODE_BUCKETS, keeper_set_ranked, node_hints,
 };
 use logkeeper_contract::{
     CellId, DbId, DbRef, Key32, KeeperId, Lsn, Next, NoRoots, NodeId, PoolId, QUORUM, Record,
     Scope, SegmentId, Writer,
 };
-use logkeeper_proto::{HINT_BUCKETS, HintState, KeeperHint};
+use logkeeper_proto::{HintState, KeeperHint};
 use logkeeper_testkit::{
     CountingHints, CountingPort, CountingRegisters, CountingSegmentKeys, MemoryKeepers,
     MemorySegmentKeys,
@@ -73,7 +73,6 @@ struct Cell {
     keys: Arc<CountingSegmentKeys>,
     memory_keys: Arc<MemorySegmentKeys>,
     log: Log,
-    buckets: u32,
     listed: usize,
 }
 
@@ -81,7 +80,7 @@ struct Cell {
 type Cost = BTreeMap<String, usize>;
 
 impl Cell {
-    async fn new(keepers: u128, buckets: u32, other_dbs: u128) -> Self {
+    async fn new(keepers: u128, other_dbs: u128) -> Self {
         let memory = MemoryKeepers::new(keepers, ZONES, u64::try_from(Q.as_millis()).unwrap())
             .in_cell(cell_id())
             .unwrap();
@@ -96,7 +95,7 @@ impl Cell {
                 1_000,
             )
             .with_load(u64::try_from(member.keeper.0 % 5).unwrap(), 100);
-            store.publish_in("cell", &hint, buckets, 0).await.unwrap();
+            store.publish_at("cell", &hint, 0).await.unwrap();
         }
         let memory_keys = Arc::new(MemorySegmentKeys::new());
         // Other databases' keys: one leftover each, never this node's.
@@ -138,7 +137,6 @@ impl Cell {
             keys,
             memory_keys,
             log,
-            buckets,
             listed,
         }
     }
@@ -177,8 +175,8 @@ fn n(cost: &Cost, key: &str) -> usize {
 
 /// One cell's costs per operation. Beacons are left out: they are a writer's
 /// background traffic to its own three members, not an operation's cost.
-async fn workload(keepers: u128, buckets: u32, other_dbs: u128) -> BTreeMap<&'static str, Cost> {
-    let mut cell = Cell::new(keepers, buckets, other_dbs).await;
+async fn workload(keepers: u128, other_dbs: u128) -> BTreeMap<&'static str, Cost> {
+    let mut cell = Cell::new(keepers, other_dbs).await;
     let mut costs = BTreeMap::new();
     cell.take();
 
@@ -188,7 +186,7 @@ async fn workload(keepers: u128, buckets: u32, other_dbs: u128) -> BTreeMap<&'st
         "cell",
         cell.log.node(),
         cell.log.config().node_buckets,
-        cell.buckets,
+        &mut BucketDepths::default(),
         NOW_MS,
     )
     .await
@@ -325,8 +323,8 @@ const EQUAL: [&str; 9] = [
 /// S5: 10 versus 1,000 keepers.
 #[tokio::test(start_paused = true)]
 async fn per_operation_cost_is_constant_in_the_number_of_keepers() {
-    let small = workload(10, 1, 10).await;
-    let large = workload(1_000, HINT_BUCKETS, 10).await;
+    let small = workload(10, 10).await;
+    let large = workload(1_000, 10).await;
     assert_table_bounds(&small, "10 keepers");
     assert_table_bounds(&large, "1,000 keepers");
     for op in EQUAL {
@@ -348,8 +346,8 @@ async fn per_operation_cost_is_constant_in_the_number_of_keepers() {
 /// orphan collection lists included, is equal.
 #[tokio::test(start_paused = true)]
 async fn per_operation_cost_is_constant_in_the_number_of_databases() {
-    let few = workload(10, 1, 10).await;
-    let many = workload(10, 1, 10_000).await;
+    let few = workload(10, 10).await;
+    let many = workload(10, 10_000).await;
     assert_table_bounds(&few, "10 databases");
     assert_table_bounds(&many, "10,000 databases");
     for op in EQUAL.iter().chain(["refresh"].iter()) {
@@ -364,8 +362,8 @@ async fn per_operation_cost_is_constant_in_the_number_of_databases() {
 /// keeps only its buckets' keepers.
 #[tokio::test(start_paused = true)]
 async fn a_large_cells_node_holds_only_its_buckets() {
-    let cell = Cell::new(1_000, HINT_BUCKETS, 0).await;
-    let read = node_hints(cell.hints.as_ref(), "cell", NodeId(1), NODE_BUCKETS, HINT_BUCKETS, NOW_MS)
+    let cell = Cell::new(1_000, 0).await;
+    let read = node_hints(cell.hints.as_ref(), "cell", NodeId(1), NODE_BUCKETS, &mut BucketDepths::default(), NOW_MS)
         .await
         .unwrap();
     let keepers: HashSet<KeeperId> = read.iter().map(|r| r.hint.keeper).collect();
