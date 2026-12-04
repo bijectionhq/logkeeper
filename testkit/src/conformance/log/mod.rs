@@ -11,6 +11,7 @@ mod checkpoint;
 mod drop;
 mod heads;
 mod reads;
+mod seals;
 mod support;
 mod terminal;
 mod witness;
@@ -52,6 +53,11 @@ pub async fn run<H: LogHarness>(harness: &H) {
     writer::a_handover_whose_root_does_not_fetch_is_refused_before_fencing(harness).await;
     reads::reads_and_feeds_answer_at_the_final_cut(harness).await;
     heads::seal_of_an_absent_head_writes_nothing(harness).await;
+    seals::latest_seal_on_empty_and_non_empty_segments(harness).await;
+    seals::seals_after_pages_links_and_refuses_trimmed(harness).await;
+    seals::the_seal_chain_restarts_in_each_segment(harness).await;
+    seals::seal_holding_of_a_dropped_segment_is_punctured(harness).await;
+    seals::heads_answer_in_input_order(harness).await;
 }
 
 #[cfg(test)]

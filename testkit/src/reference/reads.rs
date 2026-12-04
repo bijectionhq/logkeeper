@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    BoxFuture, DbRef, Fresh, Head, HeadVersion, Lsn, Member, Page, Predecessor, Query, ReadResult, Reads,
+    BatchSeal, BoxFuture, DbRef, Fresh, Head, HeadVersion, Lsn, Member, Page, Predecessor, Query, ReadResult, Reads,
     Record, Refusal, SegmentId, SegmentKeyError, SegmentKeys, SegmentRef, Versioned,
     open_record_payload,
 };
@@ -168,6 +168,90 @@ impl MemoryLog {
     }
 }
 
+impl MemoryLog {
+    /// HEADS-v1 H3: the seal of the last batch at or below the committed
+    /// position (`query`'s `commit`, the segment's end here); `None` while
+    /// no batch is.
+    fn latest_seal<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<BatchSeal>>> {
+        Box::pin(async move {
+            self.scoped(segment.db())?;
+            let world = self.lock();
+            let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
+            let commit = state.end();
+            Ok(state
+                .batch_ends
+                .iter()
+                .copied()
+                .filter(|end| *end <= commit)
+                .max()
+                .map(|last| state.seal_at(segment.id, last, commit)))
+        })
+    }
+
+    /// HEADS-v1 H4: the seals of batches ending in `(after, committed]`,
+    /// ascending, at most `max`; `Trimmed` below the retained base,
+    /// `Punctured` once dropped.
+    fn seals_after<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        after: Lsn,
+        max: usize,
+    ) -> BoxFuture<'a, ReadResult<Vec<BatchSeal>>> {
+        Box::pin(async move {
+            self.scoped(segment.db())?;
+            let world = self.lock();
+            let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
+            if state.dropped {
+                return Err(Refusal::Punctured);
+            }
+            let committed = world.ends.get(&segment.id).copied().unwrap_or_else(|| state.end());
+            let from = Lsn(after.0.saturating_add(1)).max(state.genesis.base);
+            if max == 0 || from > committed {
+                return Ok(Vec::new());
+            }
+            if from < state.base {
+                return Err(Refusal::Trimmed { base: state.base });
+            }
+            let mut ends: Vec<Lsn> = state
+                .batch_ends
+                .iter()
+                .copied()
+                .filter(|end| *end >= from && *end <= committed)
+                .collect();
+            ends.sort();
+            Ok(ends
+                .into_iter()
+                .take(max)
+                .map(|last| state.seal_at(segment.id, last, state.end()))
+                .collect())
+        })
+    }
+
+    /// HEADS-v1 H9: the seal of the batch holding `at`.
+    fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>> {
+        Box::pin(async move {
+            self.scoped(segment.db())?;
+            let world = self.lock();
+            let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
+            if state.dropped {
+                return Err(Refusal::Punctured);
+            }
+            let committed = world.ends.get(&segment.id).copied().unwrap_or_else(|| state.end());
+            if at < state.genesis.base || at > committed {
+                return Err(Refusal::NotFound);
+            }
+            if at < state.base {
+                return Err(Refusal::Trimmed { base: state.base });
+            }
+            let last = state
+                .end_holding(at)
+                .filter(|last| *last <= committed)
+                .ok_or(Refusal::NotFound)?;
+            Ok(state.seal_at(segment.id, last, state.end()))
+        })
+    }
+}
+
 impl Reads for MemoryLog {
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>> {
         MemoryLog::head(self, db)
@@ -191,5 +275,17 @@ impl Reads for MemoryLog {
 
     fn genesis<'a>(&'a self, segment: SegmentId, members: &'a [Member]) -> BoxFuture<'a, ReadResult<SegmentRef>> {
         MemoryLog::genesis(self, segment, members)
+    }
+
+    fn latest_seal<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<BatchSeal>>> {
+        MemoryLog::latest_seal(self, segment)
+    }
+
+    fn seals_after<'a>(&'a self, segment: &'a SegmentRef, after: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Vec<BatchSeal>>> {
+        MemoryLog::seals_after(self, segment, after, max)
+    }
+
+    fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>> {
+        MemoryLog::seal_holding(self, segment, at)
     }
 }

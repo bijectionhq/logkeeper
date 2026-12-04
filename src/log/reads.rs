@@ -387,6 +387,7 @@ impl Log {
         }
         let want = (committed.0 - from.0 + 1).min(u64::from(logkeeper_proto::MAX_RECORDS)) as u32;
         let mut failure = Refusal::Unreachable;
+        let mut dropped = 0;
         for member in &segment.genesis.members {
             match self
                 .call(
@@ -417,8 +418,13 @@ impl Log {
                 Ok(SegReply::Refused(SegRefusal::Trimmed { base })) => {
                     failure = Refusal::Trimmed { base };
                 }
+                // A tombstone answers a read `Fenced`: the segment was dropped.
+                Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::Expired)) => dropped += 1,
                 _ => {}
             }
+        }
+        if dropped >= QUORUM {
+            return Err(Refusal::Punctured);
         }
         Err(failure)
     }

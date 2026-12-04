@@ -65,7 +65,7 @@ impl MemoryLog {
                     return Err(Refusal::NotFound);
                 }
                 let at = pred.chain_at(*id, through);
-                let seal = BatchSeal::sign_batch(&pred.signer, *id, through, at, *end);
+                let seal = pred.seal_at(*id, through, *end);
                 return Ok(Checkpoint::committed(
                     &pred_ref,
                     through,
@@ -204,14 +204,53 @@ impl MemoryLog {
         if through < state.genesis.base || !state.batch_ends.contains(&through) {
             return Err(Refusal::NotFound);
         }
-        let chain = state.chain_at(segment.id, through);
-        Ok(BatchSeal::sign_batch(
-            &state.signer,
-            segment.id,
-            through,
-            chain,
-            state.end(),
-        ))
+        Ok(state.seal_at(segment.id, through, state.end()))
+    }
+
+    /// HEADS-v1 H8: the seal of the batch holding `at`, in `segment` or in
+    /// a sealed predecessor this handle wrote (`commit = E(P)`).
+    fn committed_seal_holding(&self, segment: &SegmentRef, at: Lsn) -> ReadResult<BatchSeal> {
+        if segment.genesis.writer != self.key
+            || !self
+                .owned
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&segment.id)
+        {
+            return Err(Refusal::NotWriter);
+        }
+        let world = self.lock();
+        let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
+        if at >= state.genesis.base {
+            let last = state.end_holding(at).ok_or(Refusal::NotFound)?;
+            return Ok(state.seal_at(segment.id, last, state.end()));
+        }
+        let mut cursor = segment.genesis.clone();
+        for _ in 0..64 {
+            let Predecessor::Segment { id, end, .. } = &cursor.predecessor else {
+                break;
+            };
+            let Some(pred) = world.segments.get(id) else {
+                break;
+            };
+            if pred.genesis.base <= at && at <= *end {
+                let authored = self
+                    .authored
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(id);
+                if !authored {
+                    return Err(Refusal::Needed { through: *end });
+                }
+                let last = pred
+                    .end_holding(at)
+                    .filter(|last| last <= end)
+                    .ok_or(Refusal::NotFound)?;
+                return Ok(pred.seal_at(*id, last, *end));
+            }
+            cursor = pred.genesis.clone();
+        }
+        Err(Refusal::NotFound)
     }
 
     fn checkpoint(
@@ -243,7 +282,7 @@ impl MemoryLog {
         }
         let chain = state.chain_at(segment.id, through);
         let commit = state.end();
-        let seal = BatchSeal::sign_batch(&state.signer, segment.id, through, chain, commit);
+        let seal = state.seal_at(segment.id, through, commit);
         Ok(Checkpoint::committed(
             segment,
             through,
@@ -294,6 +333,10 @@ impl Writer for MemoryWriter {
 
     fn committed_seal(&self, through: Lsn) -> ReadResult<BatchSeal> {
         self.log.committed_seal(&self.segment, through)
+    }
+
+    fn committed_seal_holding(&self, at: Lsn) -> ReadResult<BatchSeal> {
+        self.log.committed_seal_holding(&self.segment, at)
     }
 
     fn needs_reseal(&self) -> bool {

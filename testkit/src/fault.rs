@@ -266,6 +266,44 @@ impl<L: Reads> Reads for FaultLog<L> {
             self.inner.genesis(segment, members).await
         })
     }
+
+    /// HEADS-v1: faulted as [`LogCall::Query`] (one query round).
+    fn latest_seal<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<BatchSeal>>> {
+        let fault = self.faults.take_refusal(LogCall::Query);
+        Box::pin(async move {
+            if let Some(refusal) = fault {
+                return Err(refusal);
+            }
+            self.inner.latest_seal(segment).await
+        })
+    }
+
+    /// HEADS-v1: faulted as [`LogCall::Read`] (one keeper read).
+    fn seals_after<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        after: Lsn,
+        max: usize,
+    ) -> BoxFuture<'a, ReadResult<Vec<BatchSeal>>> {
+        let fault = self.faults.take_refusal(LogCall::Read);
+        Box::pin(async move {
+            if let Some(refusal) = fault {
+                return Err(refusal);
+            }
+            self.inner.seals_after(segment, after, max).await
+        })
+    }
+
+    /// HEADS-v1: faulted as [`LogCall::Read`] (one keeper read).
+    fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>> {
+        let fault = self.faults.take_refusal(LogCall::Read);
+        Box::pin(async move {
+            if let Some(refusal) = fault {
+                return Err(refusal);
+            }
+            self.inner.seal_holding(segment, at).await
+        })
+    }
 }
 
 impl<L: Maintenance> Maintenance for FaultLog<L> {
@@ -361,6 +399,14 @@ impl Writer for FaultWriter {
             return Err(refusal);
         }
         self.inner.committed_seal(through)
+    }
+
+    /// Faulted as [`LogCall::CommittedSeal`].
+    fn committed_seal_holding(&self, at: Lsn) -> ReadResult<BatchSeal> {
+        if let Some(refusal) = self.faults.take_refusal(LogCall::CommittedSeal) {
+            return Err(refusal);
+        }
+        self.inner.committed_seal_holding(at)
     }
 
     fn needs_reseal(&self) -> bool {

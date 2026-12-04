@@ -210,6 +210,8 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
         Lsn(0),
         BatchSeal {
             last: seg.genesis.base,
+            previous_last: Lsn(seg.genesis.base.0 - 1),
+            previous: [0; 32],
             chain: [1; 32],
             commit: seg.genesis.base,
             signature: Signature([0; 64]),

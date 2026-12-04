@@ -76,6 +76,7 @@ fn appends(segment: SegmentId, batches: &[Vec<Record>]) -> Vec<SegRequest> {
     batches
         .iter()
         .map(|records| {
+            let previous = chain;
             chain = records.iter().fold(chain, |c, r| chain_step(&c, r));
             let at = Lsn(next);
             next += records.len() as u64;
@@ -84,7 +85,7 @@ fn appends(segment: SegmentId, batches: &[Vec<Record>]) -> Vec<SegRequest> {
                 segment,
                 at,
                 records: records.clone(),
-                seal: sign_seal(&signer, segment, last, chain, Lsn(last.0 / 2)),
+                seal: sign_seal(&signer, segment, last, Lsn(at.0 - 1), previous, chain, Lsn(last.0 / 2)),
             }
         })
         .collect()
@@ -193,7 +194,11 @@ pub fn seeds() -> Vec<Vec<u8>> {
     let chain = records
         .iter()
         .fold(chain_base(one), |c, r| chain_step(&c, r));
-    let seal = sign_seal(&signer(), one, Lsn(records.len() as u64), chain, Lsn(1));
+    // The last batch of `history()`: positions 4 and 5, after 3.
+    let previous = records[..3]
+        .iter()
+        .fold(chain_base(one), |c, r| chain_step(&c, r));
+    let seal = sign_seal(&signer(), one, Lsn(records.len() as u64), Lsn(3), previous, chain, Lsn(1));
     requests.extend([
         SegRequest::Beacon { segment: one, seal },
         SegRequest::Fence { segment: one },

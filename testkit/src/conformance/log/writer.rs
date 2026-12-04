@@ -102,7 +102,17 @@ pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: 
         ref batch_seal,
     } = cp.evidence
     {
-        let payload = BatchSeal::payload(seg.id, Lsn(2), &app.chain, batch_seal.commit);
+        // HEADS-v1: the one batch `(0, 2]`, after `chain_base`.
+        assert_eq!(batch_seal.previous_last, Lsn(0));
+        assert_eq!(batch_seal.previous, logkeeper_contract::chain_base(seg.id));
+        let payload = BatchSeal::payload(
+            seg.id,
+            Lsn(2),
+            Lsn(0),
+            &logkeeper_contract::chain_base(seg.id),
+            &app.chain,
+            batch_seal.commit,
+        );
         assert!(verify_signature(
             &genesis.segment_key,
             SignKind::Batch,
@@ -134,7 +144,15 @@ pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: 
         ref mut batch_seal, ..
     } = forged.evidence
     {
-        *batch_seal = BatchSeal::sign_batch(&stranger, seg.id, Lsn(2), app.chain, Lsn(2));
+        *batch_seal = BatchSeal::sign_batch(
+            &stranger,
+            seg.id,
+            Lsn(2),
+            Lsn(0),
+            logkeeper_contract::chain_base(seg.id),
+            app.chain,
+            Lsn(2),
+        );
     }
     let (error, head_w) = kept(head_w.reseal(Some(forged)).await);
     assert_eq!(error, WriteError::Definite(Refusal::InvalidBasis));

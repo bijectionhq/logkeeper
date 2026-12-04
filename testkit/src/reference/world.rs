@@ -4,7 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use logkeeper_contract::{DbRef, Digest32, Head, KeeperId, Lsn, Record, SegmentGenesis, SegmentId};
+use logkeeper_contract::{
+    BatchSeal, DbRef, Digest32, Head, KeeperId, Lsn, Record, SegmentGenesis, SegmentId,
+};
 
 use super::fault_state::Hooks;
 use crate::{MemorySegmentKeys, TestIdentities, TestIdentity};
@@ -43,6 +45,42 @@ impl Segment {
         }
         let count = (through.0 + 1 - self.genesis.base.0) as usize;
         logkeeper_contract::chain_fold(logkeeper_contract::chain_base(id), &self.records[..count.min(self.records.len())])
+    }
+
+    /// HEADS-v1 H1: the start of the batch ending at `last`: the batch end
+    /// before it, else `base - 1`.
+    pub(super) fn previous_last(&self, last: Lsn) -> Lsn {
+        self.batch_ends
+            .iter()
+            .copied()
+            .filter(|end| *end < last)
+            .max()
+            .unwrap_or(Lsn(self.genesis.base.0 - 1))
+    }
+
+    /// HEADS-v1 H1: the writer's seal of the batch ending at `last` with
+    /// `commit`, its span and `previous` from the batch ends.
+    pub(super) fn seal_at(&self, id: SegmentId, last: Lsn, commit: Lsn) -> BatchSeal {
+        let previous_last = self.previous_last(last);
+        BatchSeal::sign_batch(
+            &self.signer,
+            id,
+            last,
+            previous_last,
+            self.chain_at(id, previous_last),
+            self.chain_at(id, last),
+            commit,
+        )
+    }
+
+    /// HEADS-v1 H8, H9: the end of the batch holding `at`, if one does.
+    pub(super) fn end_holding(&self, at: Lsn) -> Option<Lsn> {
+        self.batch_ends
+            .iter()
+            .copied()
+            .filter(|end| *end >= at)
+            .min()
+            .filter(|end| self.previous_last(*end) < at)
     }
 
     pub(super) fn last_masking(&self, through: Lsn) -> Lsn {

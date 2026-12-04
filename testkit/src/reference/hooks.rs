@@ -119,6 +119,10 @@ impl Writer for HeldWriter {
         Writer::committed_seal(&*self.inner, through)
     }
 
+    fn committed_seal_holding(&self, at: Lsn) -> ReadResult<BatchSeal> {
+        Writer::committed_seal_holding(&*self.inner, at)
+    }
+
     fn needs_reseal(&self) -> bool {
         Writer::needs_reseal(&*self.inner)
     }

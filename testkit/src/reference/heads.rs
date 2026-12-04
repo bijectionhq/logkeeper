@@ -176,8 +176,18 @@ impl MemoryLog {
                             }
                             (Head::Hot { .. }, Some((segment, end, masking, chain, certificate))) => {
                                 let seal = (*end >= segment.genesis.base).then(|| {
-                                    let signer = &world.segments[&segment.id].signer;
-                                    BatchSeal::sign_batch(signer, segment.id, *end, *chain, *end)
+                                    let state = &world.segments[&segment.id];
+                                    // HEADS-v1: the stored seal of the batch ending at `E`.
+                                    let previous_last = state.previous_last(*end);
+                                    BatchSeal::sign_batch(
+                                        &state.signer,
+                                        segment.id,
+                                        *end,
+                                        previous_last,
+                                        state.chain_at(segment.id, previous_last),
+                                        *chain,
+                                        *end,
+                                    )
                                 });
                                 (
                                     *masking,
