@@ -376,7 +376,7 @@ async fn a_trim_below_a_pending_cut_keeps_its_seal_readable() {
     cp2.verify(world.keepers.identities().as_ref(), world.roots.as_ref())
         .unwrap();
     // A batch end of S2 that no quorum acknowledged is not committed yet:
-    // `Uncommitted { commit }` (was `Unavailable`), with S2's commit at its
+    // `Uncommitted { commit }`, with S2's commit at its
     // predecessor's end 3.
     let m = members(&s2);
     world.keepers.stop(m[1]);

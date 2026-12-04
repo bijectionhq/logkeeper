@@ -47,9 +47,10 @@ over mutual TLS 1.3 (ALPN `logkeeper/kernel/2`).
 ## Workspace crates
 
 - `logkeeper-contract` ([contract/](contract/README.md)) — the consumer
-  contract (`logkeeper_contract`): `LogApi`, `Head`, `SegmentGenesis`,
-  `SegmentHeader`, `Checkpoint`, `RootBasis`, `SignKind`, `SegmentKeys`,
-  payload sealing/opening, `MemoryLog`, and the conformance suite.
+  contract (`logkeeper_contract`), with role traits `Heads`, `Reads`,
+  `Writer`, `Maintenance` and `Clock`, plus `Head`, `SegmentGenesis`,
+  `SegmentHeader`, `Checkpoint`, `RootBasis`, `SignKind`, `SegmentKeys` and
+  payload sealing and opening.
 - `keyhome` ([keyhome/](keyhome/README.md)) — dual-bucket key home for
   per-segment data keys (`keys/<domain>/seg/<segment>` wrapped under cached pool
   KEKs), lineage keys, keyrings, and custody-group keys.
@@ -66,6 +67,8 @@ over mutual TLS 1.3 (ALPN `logkeeper/kernel/2`).
   and the mTLS serving loop.
 - `logkeeper-proto`, `logkeeper-net`, `logkeeper-law` — the wire, the transport
   (mTLS with identity hot reload) and the pure safety rules.
+- `logkeeper-testkit` ([testkit/](testkit/)) is a dev dependency with
+  `MemoryLog`, `MemoryKeepers`, fault injection and the conformance suite.
 
 ## Integration
 

@@ -27,7 +27,7 @@ impl Segments {
 
     /// `Witness`: no segment state, no event. Refuses a caller or a named
     /// cell other than this keeper's own. Signs `max(wall_us, last)`
-    /// ([`law::witness_time`]); refuses `Unavailable` if `wall_us` is more
+    /// ([`law::witness_time`]); refuses [`SegRefusal::Unavailable`] if `wall_us` is more
     /// than [`MAX_WITNESS_STEP`] plus the monotonic time since the last
     /// signature past `last`. The first signature of an incarnation is
     /// bounded below by `last` only (its downtime is unknown).

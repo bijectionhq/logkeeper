@@ -102,11 +102,11 @@ pub enum Refusal {
     /// No quorum, register or key home answered, and **nothing was sent to
     /// any member**: a write is definite only when no request that could
     /// change state left this process. Any send, even an unacknowledged
-    /// one, is `WriteError::Unknown` instead. The definite half of the old
-    /// `Unavailable`. A read answers it whenever it cannot reach a quorum.
+    /// one, is `WriteError::Unknown` instead. Reads return `Unreachable`
+    /// whenever they cannot reach a quorum.
     Unreachable,
     /// `checkpoint` / `committed_seal`: `through` is not committed yet
-    /// (`commit` is the writer's commit). Was `Unavailable` there.
+    /// (`commit` is the writer's commit).
     Uncommitted {
         commit: Lsn,
     },

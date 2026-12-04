@@ -32,7 +32,7 @@
 //!   is monotone per keeper: `max(wall clock, last signed)`
 //!   ([`law::witness_time`]); a wall clock more than [`MAX_WITNESS_STEP`]
 //!   (plus the monotonic time since the last signature) past the last signed
-//!   time refuses (`Unavailable`). The shell persists the last signed time
+//!   time refuses ([`SegRefusal::Unavailable`]). The shell persists the last signed time
 //!   ([`Segments::witness_last`]) before replying, and restores it on restart.
 
 mod append;
@@ -146,7 +146,7 @@ pub(crate) fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn Identit
 
 // How far past its last signed witness time a keeper's wall clock may be
 // (beyond the monotonic time elapsed since that signature) before it refuses
-// to sign a witness (`Unavailable`), and how far above the median a witness
+// to sign a witness (`SegRefusal::Unavailable`), and how far above the median a witness
 // answer may be and still count: ten minutes.
 pub(crate) use logkeeper_contract::MAX_WITNESS_STEP;
 

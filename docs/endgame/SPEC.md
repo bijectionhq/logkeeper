@@ -95,8 +95,8 @@ segment compare the full `DbRef`. Its guarantees:
        (AES-256-GCM random-nonce safety bound), counting **every** encryption
        under `K_S` including retried and unacknowledged appends — not just
        accepted positions.
-  - Once either bound is reached (`roll_due`), `needs_reseal(segment)` returns
-    `true` and `append` refuses `LogError::Expired` (including any batch that
+  - Once either bound is reached (`roll_due`), `Writer::needs_reseal()` returns
+    `true` and `Writer::append` returns `WriteError::Definite(Refusal::Expired)` (including any batch that
     would push total encryptions under `K_S` past `max_segment_records`).
 - **Guarded drop:**
   - **Who may drop:** the successor writer, the parker, or the drop timer, each
@@ -105,7 +105,7 @@ segment compare the full `DbRef`. Its guarantees:
     1. Verifies `coverage.db == *segment.db()` and `coverage.verify(verifier, fetch)`.
     2. Verifies `segment` is not the active head segment and is fenced at a quorum.
     3. Verifies `coverage.through >= E(S)` (`drop_admitted`), else refuses
-       `LogError::Needed { through: E(S) }`.
+       `WriteError::Definite(Refusal::Needed { through: E(S) })`.
   - On refusal, `K_S` is untouched.
   - **Fail-closed:** on admission, `drop_segment` **deletes `K_S` first**
     (permanent tombstone in both key-home buckets). If deleting `K_S` fails,
@@ -113,7 +113,7 @@ segment compare the full `DbRef`. Its guarantees:
     drop retries. Only once `K_S` is deleted does `drop_segment` ask keepers to
     drop ciphertext bytes to a tombstone. Even if a minority keeper was offline
     and retained stray ciphertext bytes, subsequent reads refuse
-    `LogError::Punctured` once any cached `K_S` expires after `L_KEY`.
+    `Refusal::Punctured` once any cached `K_S` expires after `L_KEY`.
 
 ---
 
@@ -212,7 +212,7 @@ anything beyond the writer and in-scope requests below.
   at most to `min(coverage.through, accepted) + 1` using checked arithmetic
   (no saturation: `through == u64::MAX` is refused as `Malformed` / `InvalidBasis`).
   A read below `base` is a typed refusal (`SegRefusal::Trimmed { base }` /
-  `LogError::Trimmed { base }`). Empty segments untouched for
+  `Refusal::Trimmed { base }`). Empty segments untouched for
   `segment_expiry_secs` (at least `60 * q`) expire to a tombstone.
 - **K7 (Monotone commit):** `commit` seen from writer seals/beacons never
   decreases on a live keeper (across a keeper restart it recovers from persisted
@@ -266,13 +266,13 @@ Returns `Result<FetchedRoot, CheckpointError>`:
    `root_digest(&fetched.bytes) == root`, `fetched.through == through`, and
    `fetched.chain == chain` (`RootMismatch` otherwise).
 
-### 3.3 Producing One: `checkpoint(segment, through, root, last_masking)`
+### 3.3 Producing One: `Writer::checkpoint(through, root, last_masking)`
 
-Writer only (`NotWriter` unless this process writes `segment`). Synchronous:
-no keeper call.
+The writer capability names the segment. This call is synchronous and makes
+no keeper request.
 
 - **`through >= segment.base`** (own segment): `through` is a batch end of
-  `segment` (`NotFound`), `commit >= through` (`Unavailable`); evidence
+  `segment` (`NotFound`), `commit >= through` (`Uncommitted { commit }` otherwise); evidence
   `Committed { segment's header, a fresh writer seal (commit = writer's commit) }`.
 - **`through < segment.base`** (a sealed predecessor `P` of the writer's own
   chain, reached through `Predecessor::Segment` links from `segment`, at most
@@ -293,10 +293,10 @@ no keeper call.
   - `last_masking` in `[P.masking_base, through]` (`InvalidBasis`); the result
     passes `verify_evidence` (else `Needed { through: E(P) }`).
 
-**Capturing a cut's evidence: `committed_seal(segment, through)`.** Writer
+**Capturing a cut's evidence: `Writer::committed_seal(through)`.** Writer
 only, synchronous: the seal `checkpoint` would use for its own batch end
 `through` (`last = through`, chain at `through`, `commit >= through`, signed
-by `segment`'s writer key; `NotFound` off a batch end, `Unavailable` until
+by `segment`'s writer key; `NotFound` off a batch end, `Uncommitted { commit }` until
 committed). A caller that resumes a pending cut across writers (RTDB) keeps
 this seal with the cut at cut time. Any later writer, after a roll or a
 failover, builds the checkpoint as

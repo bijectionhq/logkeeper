@@ -193,3 +193,4 @@ May need repair (most likely first):
 | Commit | Change | Checks run | Checks owed |
 |---|---|---|---|
 | G11 claim | Claim the final-pass planner | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
+| G10 API reference sweep | Update the contract, spec, trace, implementation map, READMEs and Rust comments to use the current API and keeper wire terminology | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper`, `logkeeper-contract`, `logkeeper-keeper` and `logkeeper-proto` (all features; all targets for check and clippy) |

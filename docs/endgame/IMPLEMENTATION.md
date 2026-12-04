@@ -137,7 +137,7 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
 - `proto/src/wire/encode.rs` and `proto/src/wire/decode.rs` (`logkeeper-proto`) — canonical
   `SegRequest`, `SegReply`, and `Event` codecs
   (`wire::VERSION = 0xEF`; request `11` = `Witness`, reply `0x88` = `Witnessed`,
-  refusal `16` = `Unavailable`).
+  refusal `16` = `SegRefusal::Unavailable`).
 - `hints.rs` — `HintStore`, `S3Hints` (listing), `keeper_set`; the
   `KeeperHint` record (`v5`) is `proto/src/hint.rs`'s, the `Advertiser` `server/src/hints.rs`'s.
 - `node.rs` — `NodeConfig`, `KeyHomeConfig` (`keys/<domain>/seg/`),
@@ -152,7 +152,7 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   conformance, and randomized keeper-law tests.
 
 ### `logkeeper-keeper` (`keeper/src/`)
-- `core.rs` (`logkeeper_keeper`) — ciphertext-only `Segments` state machine (zero keys,
+- `keeper/src/core/` (`logkeeper_keeper`) — ciphertext-only `Segments` state machine (zero keys,
   zero key-home access), `BatchSeal` verification (`SignKind::Batch`),
   `SignedFenced` signing (`SignKind::Fenced`), `Checkpoint::verify_evidence` on
   genesis predecessors, and `Witness` (answered before any segment lookup or
@@ -161,7 +161,7 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   `StoreSettings::cell`, else `NotInScope`). The signed `at_us` is monotone
   per keeper: `max(wall, last)` through `logkeeper_law::witness_time`; a wall clock
   more than `MAX_WITNESS_STEP` (10 min) plus the monotonic time since the
-  incarnation's last signature past `last` refuses `Unavailable` (logged by
+  incarnation's last signature past `last` returns `SegRefusal::Unavailable` (logged by
   the store). `witness_last` / `with_witness_last` carry `last` across a
   restart; the first signature of an incarnation is bounded below only.
   `MAX_WITNESS_STEP` is the contract's (`logkeeper_contract::MAX_WITNESS_STEP`).
@@ -239,7 +239,7 @@ the field is kept, since plaintext records share the type):
 | --- | --- | --- |
 | `SegmentGenesis.format` | `LOG_FORMAT = 14` | 13 (masking bit outside the sealed bytes) |
 | Payload AAD tag | `"logkeeper/payload/v2\0"` | `v1` (`nonce ‖ ct ‖ tag`) |
-| Segment wire / WAL event version | `wire::VERSION = 0xEF` (exact match; adds the `Unavailable` refusal) | `0xF0` (no `Unavailable`); `0xF1` (no `Witness`); `0xFF` (masking u8 before each record); `0xF2..=0xFE` earlier |
+| Segment wire / WAL event version | `wire::VERSION = 0xEF` (exact match; adds `SegRefusal::Unavailable`) | `0xF0` (no `SegRefusal::Unavailable`); `0xF1` (no `Witness`); `0xFF` (masking u8 before each record); `0xF2..=0xFE` earlier |
 | Keeper WAL magic | `LKSEGW17` | `LKSEGW16` and older |
 | Keeper witness file | `LKWITN01` (new) | none |
 | `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `v12` (masking u8 apart from the record) |

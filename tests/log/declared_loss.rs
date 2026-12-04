@@ -7,7 +7,7 @@ use logkeeper_contract::{
 use super::support::{Q, World, hot, hot_parts, members, pool, rec, wake};
 
 /// Two of three keepers lost before a flush is a declared loss: the one
-/// CAS without a quorum fence, recorded as `End{lost}`.
+/// CAS without a quorum fence, recorded as `Head::End { cause: EndCause::Lost { .. }, .. }`.
 #[tokio::test(start_paused = true)]
 async fn losing_two_keepers_is_a_declared_loss() {
     let world = World::new(Q);

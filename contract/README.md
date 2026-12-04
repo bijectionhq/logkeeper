@@ -6,10 +6,12 @@ contract specified in [docs/endgame/CONTRACT.md](../docs/endgame/CONTRACT.md).
 
 ## Public surface (`logkeeper_contract`)
 
-- **Log API:** `LogApi` (`set_root_fetch`, `head`, `create`, `adopt`, `seal`,
-  `append`, `query`, `predecessor`, `read`, `fence`, `fresh`, `genesis`,
-  `reseal`, `needs_reseal`, `trim`, `checkpoint`, `drop_segment`, `feed`).
-- **Head register & segments:** `Head::{Hot, Cold, End}`, `HeadRecord`, `Next`,
+- **Log API:** `Heads`, `Reads`, `Writer`, `Maintenance` and `Clock`. Reads
+  return `ReadResult<T>` with `Refusal`. Writes return `WriteResult<T>` with
+  `WriteError`, which distinguishes a definite refusal from an unknown outcome.
+  Implementations accept `RootFetch` at construction. A hot seal returns the
+  `Writer` capability.
+- **Head register & segments:** `Head::{Hot, Cold, End}`, `EndCause`, `HeadRecord`, `Next`, `Ending`,
   `SegmentGenesis`, `SegmentHeader`, `SegmentRef`, `Predecessor`, `Appended`,
   `Page`, `Query`, `Answer`, `Fresh`, `Feed`, `LOG_FORMAT = 14`.
 - **One `Checkpoint` & five `RootBasis` variants:** `Checkpoint`,
@@ -24,7 +26,7 @@ contract specified in [docs/endgame/CONTRACT.md](../docs/endgame/CONTRACT.md).
   `payload_aad`, `seal_record_payload`, `seal_record_payload_with_nonce`,
   `open_record_payload`, `ciphertext_leaf`, `roll_due`, `drop_admitted`,
   `check_drop`, `admit_drop`.
-- **Closed signing domain:** `SignKind::{Batch, Checkpoint, Fenced, Attestation}`,
+- **Closed signing domain:** `SignKind::{Batch, Checkpoint, Fenced, Attestation, Witness}`,
   `Signer::sign(kind, bytes)`, `verify_signature`, `IdentitySigner`,
   `IdentityVerifier`, `IdentitySignature`, `BatchSeal`, `SignedFenced`,
   `FenceCertificate`.
@@ -35,7 +37,7 @@ contract specified in [docs/endgame/CONTRACT.md](../docs/endgame/CONTRACT.md).
 
 Every item is named at the crate root (`logkeeper_contract::Checkpoint`); the modules
 (`sign`, `identity`, `segment`, `checkpoint`, `basis`, `genesis`, `head`, `error`,
-`verify`, `api`, `keys`) are private.
+`verify`, `api`, `keys`, `roles`) are private.
 
 ## Usage
 

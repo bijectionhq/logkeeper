@@ -55,7 +55,7 @@ fn a_witness_is_signed_for_the_keepers_own_cell_only_and_touches_nothing() {
 /// The signed witness time is monotone per keeper: a clock that goes
 /// backwards signs the last value; one that jumps more than
 /// `MAX_WITNESS_STEP` past it (beyond the monotonic time elapsed)
-/// refuses `Unavailable`; the restored last value bounds a restart.
+/// refuses `SegRefusal::Unavailable`; the restored last value bounds a restart.
 #[test]
 fn witness_time_never_goes_backwards_and_refuses_a_wild_jump() {
     let ids = Arc::new(TestIdentities::new());

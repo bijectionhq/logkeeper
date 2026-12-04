@@ -129,7 +129,7 @@ with the design partner's conditions:
     (in memory and in a small file it syncs before replying, so a restart
     cannot regress) and signs `max(now, last)`. If its clock is more than
     `MAX_WITNESS_STEP` (10 minutes) past `last`, beyond the monotonic time
-    since its last signature, it refuses `Unavailable` and logs, rather than
+    since its last signature, it refuses `SegRefusal::Unavailable` and logs, rather than
     sign a wild time. So one bad clock can neither drag a quorum's `lo`
     back nor push its `hi` out (`rules::witness_time`, Verus-verified).
     A keeper's first signature after a restart is bounded below by `last`
@@ -328,7 +328,7 @@ pub enum RootBasis {
   onto `prev` (`through == prev.through + leaves.len()`,
   `chain == chain_fold_leaves(prev.chain, &leaves)`). Repeated cold re-roots
   append onto the same `prev` checkpoint with zero nesting.
-- `Lost { durable, evidence }`: declared loss (`End { lost: true }`, Ruling 5).
+- `Lost { durable, evidence }`: declared loss (`Head::End { cause: EndCause::Lost { .. }, .. }`, Ruling 5).
   `evidence` must name a quorum of distinct lost keepers; `durable` is the
   newest `Checkpoint` or birth basis (`Empty` / `Fork`).
 
@@ -419,7 +419,7 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 | `SegmentId` hash tag | `"logkeeper/segment/v17\0"` | `<= v16` |
 | `HeadRecord` tag | `"logkeeper/head/v14\0"` (TERM-v1: `End.cause`) | `<= v13` |
 | `InclusionProof` tag | `"logkeeper/proof/v13\0"` | `<= v12` |
-| Segment wire / WAL version | `wire::VERSION = 0xEF` (exact match; adds the `Unavailable` refusal to `Witness`) | every other value (`0xF0..=0xFF` were used before) |
+| Segment wire / WAL version | `wire::VERSION = 0xEF` (exact match; adds `SegRefusal::Unavailable` for `Witness`) | every other value (`0xF0..=0xFF` were used before) |
 | Keeper WAL magic | `b"LKSEGW17"` | `LKSEGW16` and older |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |

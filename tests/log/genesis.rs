@@ -290,7 +290,7 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
 
 // ---- API-v1 condition 4: the root store is a constructor argument ----
 
-/// API-v1 condition 4 (`set_root_fetch` is gone): the root store is fixed
+/// API-v1 condition 4 fixes the root store
 /// when a log is built. A handle built over `NoRoots` fails closed on every
 /// verification that needs a root and writes nothing; one built over the
 /// store verifies the same fork.

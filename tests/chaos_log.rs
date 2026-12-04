@@ -508,7 +508,7 @@ enum KeyCreateFault {
     #[default]
     None,
     Fail,
-    /// Writes K_S to key home, then returns `Unavailable` (ambiguous timeout).
+    /// Writes K_S to key home, then returns `SegmentKeyError::Unavailable` (ambiguous timeout).
     AmbiguousTimeout,
 }
 
@@ -640,7 +640,7 @@ impl SegmentKeys for ChaosSegmentKeys {
                     return Err(SegmentKeyError::Unavailable("injected create failure".into()));
                 }
                 KeyCreateFault::AmbiguousTimeout => {
-                    // Actually write K_S to key home, then return timeout/Unavailable!
+                    // Actually write K_S to key home, then report a timeout through SegmentKeyError::Unavailable.
                     #[cfg(feature = "key-home")]
                     let _ = self.backend.seg_keys.create(pool, segment, key).await;
                     #[cfg(not(feature = "key-home"))]

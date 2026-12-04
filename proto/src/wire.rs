@@ -19,5 +19,6 @@ mod tests;
 /// its sealed bytes alone (`masking u8 ‖ nonce ‖ ct ‖ tag`, the masking bit
 /// derived from the leading byte, not encoded apart); `0xF0` adds the
 /// segment-free `Witness` request and its `Witnessed` reply; `0xEF` adds the
-/// `Unavailable` refusal (a keeper clock that jumped past its last witness).
+/// [`SegRefusal::Unavailable`](crate::SegRefusal::Unavailable) refusal
+/// (a keeper clock that jumped past its last witness).
 pub const VERSION: u8 = 0xEF;
