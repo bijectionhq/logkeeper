@@ -82,6 +82,7 @@ passed.
 | G3 cursor names | Rename the private hint and wire cursors | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-proto` with all targets and features |
 | G3 wire encoder | Move segment request, reply and WAL event encoders into `wire/encode.rs` | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-proto`, `logkeeper-net`, `logkeeper-keeper`, `logkeeper-testkit` and `logkeeper` (all features; all targets for check and clippy) |
 | G3 wire decoder | Move segment decoders and existing tests into `wire/decode.rs` and `wire/tests.rs` | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-proto`, `logkeeper-net`, `logkeeper-keeper`, `logkeeper-testkit` and `logkeeper` (all features; all targets for check and clippy) |
+| G3 landed | Record `d0c7762d` as the completion commit | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
 
 ## Codex G5
 

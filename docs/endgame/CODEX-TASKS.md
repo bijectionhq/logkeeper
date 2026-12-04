@@ -81,7 +81,7 @@ done-when:
 - the gates pass.
 
 ## G3 Name proto's wire cursors, and split encode from decode
-status: claimed codex-g3
+status: landed d0c7762d
 files: `proto/src/wire.rs` (775 lines), `proto/src/hint.rs`, `proto/src/lib.rs`
 today:
 - Two different private types are both named `In` (`hint.rs:48` and `wire.rs:104`), and the tool counts
