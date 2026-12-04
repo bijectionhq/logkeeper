@@ -1,8 +1,12 @@
 //! Writes seeds from the encoders to the corresponding fuzz corpora.
 use std::{fs, io, path::Path};
 
-use logkeeper_contract::KeeperId;
-use logkeeper_proto::{BucketMembers, BucketSummary, HintState, KeeperHint};
+use logkeeper_contract::{
+    BATCH_SEAL_BYTES, BatchSeal, KeeperId, Lsn, SegmentId, Signer, chain_base,
+};
+use logkeeper_proto::{
+    BucketMembers, BucketSummary, HintState, KeeperHint, SegRefusal, SegReply, wire,
+};
 
 fn write_seeds(target: &str, seeds: impl IntoIterator<Item = Vec<u8>>) -> io::Result<()> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -53,7 +57,61 @@ fn write_hint_seeds() -> io::Result<()> {
     )
 }
 
+fn seal_bytes(seals: &[BatchSeal]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(BATCH_SEAL_BYTES * seals.len());
+    for seal in seals {
+        seal.put(&mut bytes);
+    }
+    bytes
+}
+
+fn write_seal_seeds() -> io::Result<()> {
+    let signer = Signer::from_seed(&[7; 32]);
+    let segment = SegmentId(1);
+    let base = chain_base(segment);
+    let empty = BatchSeal::sign_batch(&signer, segment, Lsn(0), Lsn(0), base, base, Lsn(0));
+    let first = BatchSeal::sign_batch(&signer, segment, Lsn(2), Lsn(0), base, [1; 32], Lsn(2));
+    let second = BatchSeal::sign_batch(
+        &signer,
+        segment,
+        Lsn(4),
+        first.last,
+        first.chain,
+        [2; 32],
+        Lsn(4),
+    );
+    let fork = BatchSeal::sign_batch(
+        &signer,
+        segment,
+        second.last,
+        first.last,
+        first.chain,
+        [3; 32],
+        Lsn(4),
+    );
+    write_seeds(
+        "batch_seal",
+        [
+            seal_bytes(&[empty]),
+            seal_bytes(&[first]),
+            seal_bytes(&[first, second]),
+            seal_bytes(&[second, fork]),
+        ],
+    )?;
+
+    let refusals = [
+        SegRefusal::Draining,
+        SegRefusal::Equivocated { held: None },
+        SegRefusal::Equivocated { held: Some(second) },
+    ];
+    write_seeds(
+        "seg_refusal",
+        refusals.map(|refusal| wire::encode_reply(&SegReply::Refused(refusal))),
+    )
+}
+
 fn main() -> io::Result<()> {
     write_seeds("segment_request", logkeeper_testkit::fuzzing::seeds())?;
-    write_hint_seeds()
+    write_hint_seeds()?;
+    write_seal_seeds()
 }

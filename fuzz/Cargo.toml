@@ -5,6 +5,8 @@
 #   cargo +nightly fuzz run segment_wire      # the wire alone (logkeeper-proto)
 #   cargo +nightly fuzz run hint_v6
 #   cargo +nightly fuzz run bucket_summary
+#   cargo +nightly fuzz run batch_seal
+#   cargo +nightly fuzz run seg_refusal
 #
 # Populate the seed corpora first:
 #
@@ -50,6 +52,20 @@ bench = false
 [[bin]]
 name = "bucket_summary"
 path = "fuzz_targets/bucket_summary.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "batch_seal"
+path = "fuzz_targets/batch_seal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seg_refusal"
+path = "fuzz_targets/seg_refusal.rs"
 test = false
 doc = false
 bench = false
