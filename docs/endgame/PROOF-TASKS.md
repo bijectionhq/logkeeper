@@ -346,7 +346,7 @@ question: `Segments::genesis` validates scope, format, shape, predecessor and me
   another round is needed?
 
 ## HEADS-H2-previous-admission A keeper refuses a wrong `previous` definitely only when it holds `at - 1`; a contiguous append always holds it
-status: claimed: codex-logkeeper 2026-12-04T16:24:25+0100
+status: written 34780587cf7334f1e977c46333ee5e09d1b483b2
 answer (coordinator, 2026-12-04): the antecedent applies to every `Equivocated` refusal, not only the `previous` check: a keeper refuses `Equivocated` definitely iff it HOLDS the value compared (its chain at `previous_last` for the `previous` check; its held seal or chain at `last` for a Beacon) and the signed value differs. A Beacon that agrees at `previous_last` but signs a different `chain` at a held `last` is equivocation too. State the obligation over both comparisons. The keeper caller changes are now on main (809fbad6): prove against those branches.
 files: law/src/segment.rs (`PreviousAdmission`, `previous_admission`, `previous_held`, `held_prefix`, `seal_span_valid`);
   keeper/src/core/{append.rs, fence.rs, live.rs} (`Segments::{append, beacon, repair}`, `Live::{admit_previous,
