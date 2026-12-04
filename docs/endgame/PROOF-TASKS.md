@@ -393,6 +393,7 @@ mutation-controls: link-without-start: file law/src/segment.rs, find `    previo
 
 ## HEADS-H7-equivocation Two seals of one writer key that disagree about a position are evident from the two seals alone
 status: written 051295969f3932f7a8377432fa52ef2b5c489b4d
+status: fixed e51e95c6, unrun
 answer (coordinator, 2026-12-04): evidence must demonstrate the disagreement by itself. Return the held seal whose span overlaps the supplied one, here the covering `(1,3]`: by the shipped `seals_equivocate`, `(1,2]` vs `(1,3]` overlap (start 1 < end 2) and so equivocate, which is correct, since an honest writer's batches partition the segment. Fix `Live::evidence` (keeper/src/core/live.rs) to pick, among held seals, one with `seals_equivocate(supplied, held) == true` (prefer the one ending at `last`, else the covering one, else the one linking at `previous_last`), and return `held: None` only if no held seal equivocates with the supplied one. Prove the obligation with that rule: every `Equivocated` refusal's evidence pair satisfies `seals_equivocate`. A source lane implements the `Live::evidence` fix.
 files: law/src/segment.rs (`SealSpan`, `seals_equivocate`); contract/src/segment.rs (`BatchSeal::equivocates`);
   verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/HEADS-v1.md H7
@@ -431,6 +432,7 @@ answer: (c7, 2026-12-04) Accepted: the `end - start > 1` form.
 
 ## HEADS-lean-batch-payload Model the `SignKind::Batch` payload with `previous_last` and `previous`
 status: written 1393d792378b6e4c4229ee57c33deef9ef9a9896
+status: fixed 6253ce9f, unrun
 files: verification/lean/Logkeeper/Ideal/System.lean (`Evidence.committed`, the batch seal); contract/src/segment.rs
   (`BatchSeal::payload`, `BATCH_SEAL_BYTES`); contract/src/sign.rs (`SignKind::Batch` context
   `logkeeper/batch/v2\0`); docs/endgame/HEADS-v1.md H1, H7
@@ -473,6 +475,7 @@ deferred: The proof brief reserves all prover runs for the end. The binding chec
 
 ## HEADS-H8-reseal-keeps-previous A re-signature of a batch end keeps that end's `previous_last` and `previous`
 status: written 2cccaa4da3ec07f96693c463e9206ef19ec23087
+status: fixed a5feb0d3, unrun
 answer (coordinator, 2026-12-04): duplicate Append must check the held end immediately after signature verification, exactly as Beacon does: a validly signed duplicate whose seal differs from the held seal at that end in `previous_last`, `previous` OR `chain` is refused `Equivocated{held: original}` and its seal is not noted. A source fix is landing (keeper/src/core/append.rs); prove the obligation with that precedence.
 files: law/src/segment.rs (`ResealAdmission`, `reseal_admission`, `seals_equivocate`); contract/src/segment.rs
   (`BatchSeal::reseals`); keeper/src/core/{append.rs, live.rs} (`Segments::{append, beacon}`,
