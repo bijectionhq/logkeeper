@@ -47,7 +47,7 @@ use parking_lot::Mutex;
 use logkeeper_contract::{
     Appended, BatchSeal, BoxFuture, Checkpoint, Clock, DbRef, Digest32, FenceCertificate, Fresh,
     Head, HeadVersion, Heads, Lsn, Maintenance, Member, Next, Page, Query, ReadResult, Reads,
-    Record, Refusal, ResealFailed, RootBasis, Scope, Sealed, SegmentId, SegmentRef, UnknownCause,
+    Record, RecoveryBound, Refusal, ResealFailed, RootBasis, Scope, Sealed, SegmentId, SegmentRef, UnknownCause,
     Versioned, Witnessed, WriteError, WriteResult, Writer,
 };
 
@@ -310,6 +310,21 @@ impl<L: Reads> Reads for FaultLog<L> {
                 return Err(refusal);
             }
             self.inner.seal_holding(segment, at).await
+        })
+    }
+
+    /// EQUIV-RECOVER: faulted as [`LogCall::Read`].
+    fn recovery_bound<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        held: &'a BatchSeal,
+    ) -> BoxFuture<'a, ReadResult<RecoveryBound>> {
+        let fault = self.faults.take_refusal(LogCall::Read);
+        Box::pin(async move {
+            if let Some(refusal) = fault {
+                return Err(refusal);
+            }
+            self.inner.recovery_bound(segment, held).await
         })
     }
 }

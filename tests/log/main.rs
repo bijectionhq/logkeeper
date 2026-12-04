@@ -14,6 +14,7 @@ mod orphan_gc;
 mod placement_and_hints;
 mod pool_move;
 mod reads_and_feeds;
+mod recovery_bound;
 mod register;
 mod seal_and_terminal;
 mod support;

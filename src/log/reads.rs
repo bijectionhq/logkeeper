@@ -3,9 +3,9 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use logkeeper_contract::{
-    BatchSeal, BoxFuture, DbRef, Digest32, EndCause, Feed, Fresh, Head, Lsn, Member, Page,
-    Predecessor, QUORUM, Query, ReadResult, Reads, Record, Refusal, SegmentId, SegmentKeyError,
-    SegmentRef, Versioned, chain_base, chain_step, feed_via, open_record_payload,
+    BatchSeal, BoxFuture, DbRef, Digest32, EndCause, Feed, Fresh, Head, KeeperId, Lsn, Member,
+    Page, Predecessor, QUORUM, Query, ReadResult, Reads, Record, RecoveryBound, Refusal, SegmentId,
+    SegmentKeyError, SegmentRef, Versioned, chain_base, chain_step, feed_via, open_record_payload,
 };
 use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
@@ -385,41 +385,25 @@ impl Log {
         if max == 0 || from > committed {
             return Ok(Vec::new());
         }
-        let want = (committed.0 - from.0 + 1).min(u64::from(logkeeper_proto::MAX_RECORDS)) as u32;
         let mut failure = Refusal::Unreachable;
         let mut dropped = 0;
         for member in &segment.genesis.members {
             match self
-                .call(
+                .read_seal_page(
+                    segment,
                     member.keeper,
-                    SegRequest::Read {
-                        segment: segment.id,
-                        from,
-                        max: want,
-                    },
+                    from,
+                    committed,
+                    logkeeper_proto::MAX_RECORDS,
+                    max,
                 )
                 .await
             {
-                Ok(SegReply::Records {
-                    chain,
-                    records,
-                    seals,
-                    ..
-                }) if records.first().map(|(at, _)| *at) == Some(from) => {
-                    let records: Vec<(Lsn, Record)> = records
-                        .into_iter()
-                        .take_while(|(at, _)| *at <= committed)
-                        .collect();
-                    match checked_seals(segment, chain, &records, seals, max) {
-                        Ok(seals) => return Ok(seals),
-                        Err(error) => failure = error,
-                    }
+                Ok((seals, _)) => return Ok(seals),
+                Err(Refusal::Punctured) => dropped += 1,
+                Err(error @ (Refusal::Corrupted | Refusal::Trimmed { .. })) => {
+                    failure = error;
                 }
-                Ok(SegReply::Refused(SegRefusal::Trimmed { base })) => {
-                    failure = Refusal::Trimmed { base };
-                }
-                // A tombstone answers a read `Fenced`: the segment was dropped.
-                Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::Expired)) => dropped += 1,
                 _ => {}
             }
         }
@@ -441,45 +425,29 @@ impl Log {
             return Err(Refusal::NotFound);
         }
         // A batch holds at most `MAX_APPEND_RECORDS`: its seal ends within.
-        let want = (committed.0 - at.0 + 1).min(logkeeper_contract::MAX_APPEND_RECORDS as u64) as u32;
         let mut failure = Refusal::Unreachable;
         let mut dropped = 0;
         for member in &segment.genesis.members {
             match self
-                .call(
+                .read_seal_page(
+                    segment,
                     member.keeper,
-                    SegRequest::Read {
-                        segment: segment.id,
-                        from: at,
-                        max: want,
-                    },
+                    at,
+                    committed,
+                    logkeeper_contract::MAX_APPEND_RECORDS as u32,
+                    1,
                 )
                 .await
             {
-                Ok(SegReply::Records {
-                    chain,
-                    records,
-                    seals,
-                    ..
-                }) if records.first().map(|(p, _)| *p) == Some(at) => {
-                    let records: Vec<(Lsn, Record)> = records
-                        .into_iter()
-                        .take_while(|(p, _)| *p <= committed)
-                        .collect();
-                    match checked_seals(segment, chain, &records, seals, 1) {
-                        Ok(seals) => match seals.first() {
-                            Some(seal) if seal.holds(at) => return Ok(*seal),
-                            Some(_) => failure = Refusal::Corrupted,
-                            None => {}
-                        },
-                        Err(error) => failure = error,
-                    }
+                Ok((seals, _)) => match seals.first() {
+                    Some(seal) if seal.holds(at) => return Ok(*seal),
+                    Some(_) => failure = Refusal::Corrupted,
+                    None => {}
+                },
+                Err(Refusal::Punctured) => dropped += 1,
+                Err(error @ (Refusal::Corrupted | Refusal::Trimmed { .. })) => {
+                    failure = error;
                 }
-                Ok(SegReply::Refused(SegRefusal::Trimmed { base })) => {
-                    failure = Refusal::Trimmed { base };
-                }
-                // A tombstone answers a read `Fenced`: the segment was dropped.
-                Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::Expired)) => dropped += 1,
                 _ => {}
             }
         }
@@ -487,6 +455,58 @@ impl Log {
             return Err(Refusal::Punctured);
         }
         Err(failure)
+    }
+
+    /// One member's seal page, clipped at the caller's cut and verified
+    /// against its ciphertext records. Recovery corroborates these pages
+    /// per member instead of taking the first answer at a numeric commit.
+    pub(super) async fn read_seal_page(
+        &self,
+        segment: &SegmentRef,
+        keeper: KeeperId,
+        from: Lsn,
+        through: Lsn,
+        record_limit: u32,
+        seal_limit: usize,
+    ) -> ReadResult<(Vec<BatchSeal>, Lsn)> {
+        let max = (through.0 - from.0 + 1).min(u64::from(record_limit)) as u32;
+        match self
+            .call(
+                keeper,
+                SegRequest::Read {
+                    segment: segment.id,
+                    from,
+                    max,
+                },
+            )
+            .await
+        {
+            Ok(SegReply::Records {
+                chain,
+                mut records,
+                seals,
+                ..
+            }) if records.first().map(|(at, _)| *at) == Some(from) => {
+                let len = records.iter().take_while(|(at, _)| *at <= through).count();
+                records.truncate(len);
+                if records
+                    .iter()
+                    .enumerate()
+                    .any(|(i, (at, _))| at.0.checked_sub(from.0) != Some(i as u64))
+                {
+                    return Err(Refusal::Corrupted);
+                }
+                let reached = Lsn(from.0 + (len - 1) as u64);
+                let seals = checked_seals(segment, chain, &records, seals, seal_limit)?;
+                Ok((seals, reached))
+            }
+            Ok(SegReply::Refused(SegRefusal::Trimmed { base })) => Err(Refusal::Trimmed { base }),
+            // A tombstone answers a read `Fenced`: the segment was dropped.
+            Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::Expired)) => Err(Refusal::Punctured),
+            Ok(SegReply::Refused(SegRefusal::NotFound)) => Err(Refusal::NotFound),
+            Ok(SegReply::Refused(SegRefusal::NotInScope)) => Err(Refusal::NotInScope),
+            _ => Err(Refusal::Unreachable),
+        }
     }
 
     /// The highest committed position of `segment` for HEADS-v1 seal reads:
@@ -669,5 +689,13 @@ impl Reads for Log {
 
     fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>> {
         Box::pin(Log::seal_holding(self, segment, at))
+    }
+
+    fn recovery_bound<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        held: &'a BatchSeal,
+    ) -> BoxFuture<'a, ReadResult<RecoveryBound>> {
+        Box::pin(Log::recovery_bound(self, segment, held))
     }
 }

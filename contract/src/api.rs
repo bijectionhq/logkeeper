@@ -12,7 +12,7 @@ use crate::error::{ReadResult, Refusal};
 use crate::genesis::SegmentRef;
 use crate::head::{Head, Versioned};
 use crate::identity::{CellId, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId};
-use crate::segment::{Digest32, Lsn, QUORUM, Record};
+use crate::segment::{BatchSeal, Digest32, Lsn, QUORUM, Record};
 use crate::sign::SignKind;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -69,6 +69,15 @@ pub struct Page {
     pub sealed: bool,
     /// Ciphertext chain digest at the end of `records` (or just before `from` if empty).
     pub chain: Digest32,
+}
+
+/// The inclusive recovery cut on the quorum-verified held seal chain.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RecoveryBound {
+    pub through: Lsn,
+    /// The supplied held seal at `through`, with its ciphertext chain digest.
+    pub seal: BatchSeal,
 }
 
 /// Keeper-witnessed wall time of one append (µs since the Unix epoch).

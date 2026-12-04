@@ -1071,6 +1071,12 @@ exhaustive matches on `Refusal` and on `UnknownCause` must add the new variants*
 | `logkeeper_testkit` | | adds `MemoryKeepers::forge_appends(segment, signer, keepers)`, `MemoryLogWorld::forge_resign(segment)`, and the **required** `LogHarness::forge_resign(&self, log: &Self::Log, segment: &SegmentRef)`; `FaultLog`: an injected `Append` fault reporting equivocation compromises the wrapped writer |
 | `logkeeper` (`testing` feature only) | | `Log::writer_signer(segment) -> Option<Arc<Signer>>`, for tests that forge a second key holder |
 
+EQUIV-RECOVER adds `logkeeper_contract::RecoveryBound { through: Lsn, seal: BatchSeal }` and the required
+`Reads::recovery_bound(&SegmentRef, &BatchSeal) -> ReadResult<RecoveryBound>`. RTDB's `Reads` wrappers forward it.
+On either equivocation outcome with held evidence, RTDB can recover through the returned seal, check the
+replay against its chain digest, and quarantine the suffix beyond `through` even if the fence recovered a
+later end. [HEADS-v1 recovery bound](endgame/HEADS-v1.md#recovery-bound-after-equivocation)
+
 Anchoring (SEALREC-v1, normative). After a drop, an auditor can anchor only at `E(S)`, through the fence
 certificate, and at a `Committed` checkpoint's `through`, through the writer seal. RTDB's custody receipts carry the
 genesis and the exact seal (`committed_seal`, `committed_seal_holding`, `seals_after`, `seal_holding`), captured

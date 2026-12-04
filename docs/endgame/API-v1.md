@@ -377,6 +377,9 @@ encodes.
 `Fresh`, `Feed` and `BoxFuture` are unchanged, except that `Witnessed::check` returns
 `ReadResult<TimeWitness>`. `check_drop` stays here and returns `ReadResult<()>`.
 
+`RecoveryBound { through: Lsn, seal: BatchSeal }` gives the inclusive cut on the quorum-verified held chain
+after equivocation. `seal` is the supplied held seal at `through`.
+
 #### `roles` (`contract/src/roles.rs`, new): seal results and log helpers
 
 ```rust
@@ -424,6 +427,8 @@ pub trait Reads: Send + Sync {
     fn read<'a>(&'a self, segment: &'a SegmentRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Page>>;
     fn predecessor<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<SegmentRef>>>;
     fn genesis<'a>(&'a self, segment: SegmentId, members: &'a [Member]) -> BoxFuture<'a, ReadResult<SegmentRef>>;
+    fn recovery_bound<'a>(&'a self, segment: &'a SegmentRef, held: &'a BatchSeal)
+        -> BoxFuture<'a, ReadResult<RecoveryBound>>;
     fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>> {
         Box::pin(feed_via(self, db, from, max))
     }
@@ -468,6 +473,7 @@ The role traits group the methods by operation:
 | Method | Role |
 | --- | --- |
 | `head`, `fresh`, `query`, `read`, `predecessor`, `genesis`, `feed` | `Reads` |
+| `recovery_bound(segment, held)` | `Reads` (EQUIV-RECOVER). Returns the inclusive cut through the quorum-verified held seal. Invalid or conflicting chains refuse `Corrupted`. See [HEADS-v1](HEADS-v1.md#recovery-bound-after-equivocation). |
 | `create`, `adopt`, `seal` | `Heads` |
 | `append`, `checkpoint`, `committed_seal`, `needs_reseal`, `reseal` | `Writer` (the segment argument is gone) |
 | `fence`, `trim`, `drop_segment` | `Maintenance` |

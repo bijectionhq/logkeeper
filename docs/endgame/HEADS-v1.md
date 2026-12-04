@@ -255,6 +255,27 @@ incident. Nothing folds it into `Corrupted`.
 
 Proof task: `HEADS-equivocation-reaches-writer` (`docs/endgame/PROOF-TASKS.md`).
 
+## Recovery bound after equivocation
+
+After a definite or unknown equivocation with `held: Some(held)`, RTDB calls
+`Reads::recovery_bound(segment, &held)` on the affected segment. It returns `RecoveryBound { through, seal }`
+with `through = held.last` and the supplied seal. RTDB verifies the replay against `seal.chain`, stops at the
+inclusive cut, and quarantines records above it even when the ordinary fence recovers a later end. With no
+held seal or no verified bound, the incident remains quarantined for review.
+
+Each keeper in a quorum must independently show the complete chain through the held batch. Recovery uses the
+ciphertext seal pages shared by `seals_after` and `seal_holding`, starting at `genesis.base - 1` with
+`chain_base(segment.id)`. It checks each signature and ciphertext chain digest and both link fields within and
+across pages. The last stored seal must match the held seal's span and both digests. A re-signature with a
+different `commit` can still name that same batch. This read uses quorum support for the chain itself and
+leaves fencing and quarantine to RTDB.
+
+An invalid signature or span, or a quorum whose chains conflict with the held seal, gives `Corrupted`.
+`Unreachable` covers insufficient corroboration, including a held seal that only one keeper can show.
+A quorum that has trimmed the genesis prefix gives `Trimmed { base }`. A dropped segment gives `Punctured`.
+The pure law can extend a verified checkpoint tip. The `Reads` method uses the segment's genesis as its anchor
+and requires the prefix from there.
+
 ## H10. Equivocation of `previous_last`
 
 `previous_last` is signed, so two seals at one `last` with different `previous_last` equivocate (H7).
@@ -271,9 +292,11 @@ Proof task: `HEADS-equivocation-reaches-writer` (`docs/endgame/PROOF-TASKS.md`).
 | H1 reseal | `reseal_admission(held_previous_last, sent_previous_last, same_previous, same_chain) -> ResealAdmission { Admit, Equivocation }`: `seals_equivocate`'s same-end case |
 | H8, H9 holding | `seal_holds(previous_last, last, at)` |
 | Equivocation reaches the writer | `append_equivocation(sent, any_held, any_equivocated) -> EquivocationReport { NotSeen, Definite, Unknown }` |
+| Recovery bound after equivocation | `recovery_bound(verified_through, held: SealSpan, linked) -> Option<u64>` |
 
 Proof tasks: `HEADS-H2-previous-admission`, `HEADS-H4-seal-link`, `HEADS-H7-equivocation`, `HEADS-lean-batch-payload`,
-`HEADS-reverify-seal-areas` and `HEADS-H8-reseal-keeps-previous` (`docs/endgame/PROOF-TASKS.md`).
+`HEADS-reverify-seal-areas`, `HEADS-H8-reseal-keeps-previous` and `HEADS-recovery-bound`
+(`docs/endgame/PROOF-TASKS.md`).
 
 ## RTDB delta
 

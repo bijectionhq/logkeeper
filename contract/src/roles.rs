@@ -14,7 +14,7 @@ use std::fmt;
 use bytes::Bytes;
 use logkeeper_law as law;
 
-use crate::api::{Appended, BoxFuture, Feed, Fresh, Page, Query, Witnessed};
+use crate::api::{Appended, BoxFuture, Feed, Fresh, Page, Query, RecoveryBound, Witnessed};
 use crate::basis::{Predecessor, RootBasis, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointEvidence, drop_admitted};
 use crate::error::{ReadResult, Refusal, WriteError, WriteResult};
@@ -206,6 +206,18 @@ pub trait Reads: Send + Sync {
     /// dropped, `NotFound` above `committed` or below `genesis.base`. The
     /// seal's own `commit` field may be below `last`.
     fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>>;
+
+    /// EQUIV-RECOVER: verify the chain from `segment`'s genesis through the
+    /// held batch on a quorum. The cut is `held.last`, inclusive, with the
+    /// supplied seal as evidence. `Corrupted` for an invalid held seal or a
+    /// quorum that rejects its chain. `Unreachable` when a quorum cannot
+    /// establish a result, `Trimmed` for a removed prefix, and `Punctured`
+    /// once dropped. This read leaves fencing and quarantine to the caller.
+    fn recovery_bound<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        held: &'a BatchSeal,
+    ) -> BoxFuture<'a, ReadResult<RecoveryBound>>;
 
     /// HEADS-v1 H5: `head` of each of `dbs`, at most
     /// [`HEADS_CONCURRENCY`] at once, answers in input order.

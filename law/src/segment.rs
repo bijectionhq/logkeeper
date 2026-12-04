@@ -301,6 +301,24 @@ pub fn seal_link(prev_last: u64, last: u64, previous_last: u64, linked: bool) ->
     previous_last == prev_last && prev_last < last && linked
 }
 
+/// EQUIV-RECOVER: extend a verified seal chain through the verified `held`
+/// seal. `verified_through` is the chain tip reached from a checkpoint or
+/// genesis anchor. `linked` says `held.previous` equals the tip's digest.
+/// The caller checks signatures and each preceding link.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    held.previous_last == verified_through && verified_through < held.last && linked
+        ==> out == Some(held.last),
+    !(held.previous_last == verified_through && verified_through < held.last && linked)
+        ==> out == None,
+))]
+pub fn recovery_bound(verified_through: u64, held: SealSpan, linked: bool) -> Option<u64> {
+    if seal_link(verified_through, held.last, held.previous_last, linked) {
+        Some(held.last)
+    } else {
+        None
+    }
+}
+
 /// HEADS-v1 H7: two seals of one segment, both verifying under its writer
 /// key, with spans `a` and `b`, equivocate iff (1) they end at one position
 /// and differ in `previous_last`, `previous` or `chain`; or (2) one starts
@@ -1308,6 +1326,17 @@ mod tests {
             }
         }
         assert_eq!(append_equivocation(true, false, true), EquivocationReport::Definite);
+    }
+
+    #[test]
+    fn recovery_bound_requires_a_strict_link_to_the_verified_tip() {
+        let held = SealSpan { previous_last: 5, last: 8 };
+        assert_eq!(recovery_bound(5, held, true), Some(8));
+        assert_eq!(recovery_bound(5, held, false), None);
+        assert_eq!(recovery_bound(4, held, true), None);
+        assert_eq!(recovery_bound(6, held, true), None);
+        let empty = SealSpan { previous_last: 5, last: 5 };
+        assert_eq!(recovery_bound(5, empty, true), None);
     }
 
     #[test]

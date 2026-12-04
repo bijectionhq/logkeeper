@@ -15,6 +15,7 @@ mod genesis;
 mod heads;
 mod maintenance;
 mod reads;
+mod recovery_bound;
 mod writer_host;
 
 use std::collections::{HashMap, HashSet};

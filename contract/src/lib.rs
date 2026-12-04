@@ -73,7 +73,7 @@ mod sign;
 mod verify;
 
 pub use api::{
-    Answer, Appended, BoxFuture, Feed, Fresh, MAX_WITNESS_STEP, Page, Query, SignedWitness,
+    Answer, Appended, BoxFuture, Feed, Fresh, MAX_WITNESS_STEP, Page, Query, RecoveryBound, SignedWitness,
     TimeWitness, WITNESS_DRIFT_PPM, WITNESS_REUSE, Witnessed, check_drop,
 };
 pub use basis::{

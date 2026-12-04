@@ -270,6 +270,8 @@ impl MemoryKeepers {
     /// `at`, so it refuses the writer's own seal (`previous_last = at - 1`)
     /// `Equivocated { held: Some(impostor's seal at last) }` and stores
     /// nothing of that request. A one-record Append leaves the hook armed.
+    /// Recovery tests can give the split chain to a quorum or a minority by
+    /// choosing `keepers`. Reads still go through the real keeper state.
     pub fn forge_appends(&self, segment: SegmentId, signer: Arc<Signer>, keepers: &[KeeperId]) {
         let mut faults = self.0.faults.lock();
         for keeper in keepers {

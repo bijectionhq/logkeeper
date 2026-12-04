@@ -526,3 +526,18 @@ mutation-controls: equivocation-unknown-as-definite: file law/src/segment.rs, fi
   EquivocationReport::Unknown\n    } else {` replace `    } else if false {` for the first line (ignores
   `any_held`), expect `{file: law/src/segment.rs, function: append_equivocation, category: postcondition not
   satisfied}`; min_verified_functions one below the new floor.
+
+## HEADS-recovery-bound Recovery stops at the held seal
+
+status: todo
+
+Verify `logkeeper_law::recovery_bound` in `law/src/segment.rs` as shipped. It returns `Some(held.last)` exactly
+when `held.previous_last` equals the verified tip, `held.last` strictly advances it, and `held.previous`
+equals its chain digest. Otherwise it returns `None`. Compose with `seal_link` by induction over verified
+pages from a genesis or checkpoint anchor. A successful extension closes exactly at the held seal and covers
+every intervening position without skipping a link. Changing the digest comparison to unconditional `true`
+must violate the refusal postcondition.
+
+The client uses this at `src/log/recovery_bound.rs::Log::read_held_chain` after checking each member's seal
+pages against its ciphertext. Show that any successful `Log::recovery_bound` has this witness on distinct
+keepers forming a quorum, even when another member serves a different signed history at the same end.

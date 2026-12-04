@@ -9,10 +9,11 @@ use bytes::Bytes;
 
 use logkeeper_contract::{
     BatchSeal, DbRef, FetchedRoot, Heads, Lsn, Maintenance, Predecessor, Reads, Refusal,
-    RootBasis, SegmentRef, chain_base, root_digest,
+    RecoveryBound, RootBasis, SegmentRef, WriteError, chain_base, root_digest,
 };
 
 use super::support::{LogHarness, Roots, hot, hot_seal, hot_with, record, resealed};
+use crate::{FaultLog, LogCall};
 
 fn verified(segment: &SegmentRef, seal: &BatchSeal) -> bool {
     seal.verifies_batch(&segment.genesis.header())
@@ -21,6 +22,35 @@ fn verified(segment: &SegmentRef, seal: &BatchSeal) -> bool {
 /// The fields a re-signature keeps (everything but `commit` and the signature).
 fn batch(seal: &BatchSeal) -> (Lsn, Lsn, [u8; 32], [u8; 32]) {
     (seal.last, seal.previous_last, seal.previous, seal.chain)
+}
+
+pub async fn recovery_is_bounded_by_the_held_seal<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let reader = FaultLog::new(harness.node(2));
+    let db = harness.db(421);
+    let (_, writer, segment, _) = hot_with(&log, &db, vec![record(b"a")]).await;
+    harness.forge_resign(&log, &segment);
+    let error = writer.append(Lsn(2), vec![record(b"b"), record(b"c")]).await.unwrap_err();
+    let WriteError::Definite(Refusal::Equivocated { held: Some(held), sent }) = error else {
+        panic!("expected a definite equivocation with evidence, got {error:?}");
+    };
+    assert!(held.equivocates(&sent));
+    reader.inject(LogCall::Read, Refusal::Unreachable.into());
+    assert_eq!(reader.recovery_bound(&segment, &held).await, Err(Refusal::Unreachable));
+    assert_eq!(
+        reader.recovery_bound(&segment, &held).await,
+        Ok(RecoveryBound { through: Lsn(3), seal: *held }),
+    );
+    assert_eq!(reader.recovery_bound(&segment, &sent).await, Err(Refusal::Corrupted));
+
+    // The quorum also holds the earlier split batch. Selecting that seal
+    // must stop there even though the next record is already held.
+    let earlier = reader.seal_holding(&segment, Lsn(2)).await.unwrap();
+    assert!(held.links_onto(&earlier));
+    assert_eq!(
+        reader.recovery_bound(&segment, &earlier).await,
+        Ok(RecoveryBound { through: Lsn(2), seal: earlier }),
+    );
 }
 
 /// `latest_seal` until it reaches `last` (a lagging member or a commit index
@@ -160,6 +190,10 @@ pub async fn seals_after_pages_links_and_refuses_trimmed<H: LogHarness>(harness:
         reader.seal_holding(&segment, Lsn(3)).await,
         Err(Refusal::Trimmed { base: Lsn(4) })
     );
+    assert_eq!(
+        reader.recovery_bound(&segment, &holding).await,
+        Err(Refusal::Trimmed { base: Lsn(4) }),
+    );
     let rest = reader.seals_after(&segment, Lsn(3), 10).await.unwrap();
     assert_eq!(rest.iter().map(batch).collect::<Vec<_>>(), vec![batch(&all[2])]);
     assert_eq!(batch(&reader.seal_holding(&segment, Lsn(5)).await.unwrap()), batch(&all[2]));
@@ -215,7 +249,8 @@ pub async fn seal_holding_of_a_dropped_segment_is_punctured<H: LogHarness>(harne
     let (_, first_w, first, _) = hot_with(&log, &db, vec![record(b"a")]).await;
     let second_w = resealed(first_w.reseal(None).await);
     let a2 = second_w.append(Lsn(2), vec![record(b"b")]).await.unwrap();
-    assert_eq!(batch(&log.seal_holding(&first, Lsn(1)).await.unwrap()).0, Lsn(1));
+    let held = log.seal_holding(&first, Lsn(1)).await.unwrap();
+    assert_eq!(held.last, Lsn(1));
     let root = Bytes::from_static(b"r@2");
     let cp = second_w.checkpoint(Lsn(2), root_digest(&root), Lsn(0)).unwrap();
     roots.put(FetchedRoot {
@@ -228,6 +263,7 @@ pub async fn seal_holding_of_a_dropped_segment_is_punctured<H: LogHarness>(harne
     assert_eq!(log.drop_segment(&first, &cp).await, Ok(()));
     assert_eq!(log.seal_holding(&first, Lsn(1)).await, Err(Refusal::Punctured));
     assert_eq!(log.seals_after(&first, Lsn(0), 1).await, Err(Refusal::Punctured));
+    assert_eq!(log.recovery_bound(&first, &held).await, Err(Refusal::Punctured));
 }
 
 /// H5: `heads` answers each database in input order, `None` for an absent

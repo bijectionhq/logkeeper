@@ -2,7 +2,7 @@ use bytes::Bytes;
 
 use logkeeper_contract::{
     BatchSeal, BoxFuture, DbRef, Fresh, Head, HeadVersion, Lsn, Member, Page, Predecessor, Query, ReadResult, Reads,
-    Record, Refusal, SegmentId, SegmentKeyError, SegmentKeys, SegmentRef, Versioned,
+    Record, RecoveryBound, Refusal, SegmentId, SegmentKeyError, SegmentKeys, SegmentRef, Versioned,
     open_record_payload,
 };
 
@@ -287,5 +287,55 @@ impl Reads for MemoryLog {
 
     fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>> {
         MemoryLog::seal_holding(self, segment, at)
+    }
+
+    fn recovery_bound<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        held: &'a BatchSeal,
+    ) -> BoxFuture<'a, ReadResult<RecoveryBound>> {
+        Box::pin(async move {
+            self.scoped(segment.db())?;
+            let genesis = segment.genesis.header();
+            if segment.id != genesis.id()
+                || !genesis.well_formed()
+                || held.previous_last >= held.last
+                || !held.span_valid(genesis.base)
+                || !held.verifies_batch(&genesis)
+            {
+                return Err(Refusal::Corrupted);
+            }
+            let world = self.lock();
+            let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
+            if state.dropped {
+                return Err(Refusal::Punctured);
+            }
+            if state.base > genesis.base {
+                return Err(Refusal::Trimmed { base: state.base });
+            }
+            if held.last > state.end() {
+                return Err(Refusal::Unreachable);
+            }
+            if !state.batch_ends.contains(&held.last) {
+                return Err(Refusal::Corrupted);
+            }
+            // These batch ends and ciphertext records are the reference
+            // quorum's authoritative chain. The held seal must name one of
+            // its batches, with the original start and both digests.
+            let stored = state.seal_at(segment.id, held.last, state.end());
+            let span = logkeeper_law::SealSpan {
+                previous_last: held.previous_last.0,
+                last: held.last.0,
+            };
+            let through = logkeeper_law::recovery_bound(
+                stored.previous_last.0,
+                span,
+                held.previous == stored.previous,
+            )
+            .filter(|_| held.reseals(&stored))
+            .map(Lsn)
+            .ok_or(Refusal::Corrupted)?;
+            Ok(RecoveryBound { through, seal: *held })
+        })
     }
 }
