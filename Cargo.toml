@@ -71,3 +71,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(tokio_unstabl
 name = "delay-proxy"
 path = "verification/measure/delay_proxy.rs"
 required-features = ["stream"]
+
+[[example]]
+name = "log-measure"
+path = "verification/measure/log_measure.rs"
+required-features = ["key-home"]
