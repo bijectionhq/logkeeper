@@ -200,6 +200,54 @@ What the code keeps, checked against it:
   keeper holds the records that would prove it. Only a receipt that captured the seal holding `c` before the drop
   proves which batch held `c`.
 
+## Continuation seal at a fenced end
+
+**Verdict: UNSOUND as a `BatchSeal`.** Suppose `P` fences at a positive end `E` with certified chain `C_P`, and
+successor `S` starts at `E + 1`. The proposed seal under `S`'s key has `previous_last = last = commit = E` and
+`previous = chain = C_P`. A segment's own batch chain starts at `chain_base(segment.id)`. For `S`, that digest
+is independent of `C_P` and generally differs from it.
+
+- **Authority and trust.** A signer could derive the proposed tuple solely from the installed genesis's
+  verified predecessor. For `Predecessor::Segment`, require the link's `id`, `base` and `members` to match
+  `P`'s same-database genesis and require `S.base.0.checked_sub(1) == Some(end.0)`. Verify the certificate
+  with `fence.admits(P, end, &chain, false, verifier)`, the quorum check in `Log::admit`. For a wake through
+  `Predecessor::Checkpoint`, require the adopted same-database `Sealed` checkpoint to verify and have
+  `through == S.base - 1`. A handover checkpoint earlier than `E` cannot supply that chain. The writer would
+  check these bindings at adoption before installing the writer, then derive both seal digests from the verified
+  `chain` when signing. A verifier would independently check the predecessor identity, scope, cut and quorum
+  certificate, then require both digests to equal the certified chain and verify the signature under `S`'s
+  genesis key. With those checks, the re-signature under the successor key adds no trust beyond the fence
+  certificate the successor already relies on. Its intended benefit is a single format for verifiers.
+- **Range and held state.** `law::seal_span_valid` admits this empty span at `S.base - 1`, but `seal_holds`
+  holds for no position. Append requires a nonempty record list with the seal's exact range starting at or above
+  `S.base`. Repair's `seal_covers` requires `last` within the new records and a matching held chain. Both exclude
+  the proposed seal. In `keeper/src/core/append.rs`, Beacon checks `previous` and `chain` against held state.
+  At genesis the held digest at `E` is `chain_base(S.id)`, so Beacon refuses `C_P` when they differ. Avoiding
+  the keeper round trip leaves that disagreement intact. The seal must never establish coverage of a record at
+  `E` or advance the keeper's held tip.
+- **Uniqueness and H7.** Two proposed seals at `E` with different chains under `S`'s key are equivocation by
+  the same-end arm of `law::seals_equivocate`. `reseal_admission` and `BatchSeal::reseals` likewise reject
+  the mismatch. The same tests flag the proposed seal and `S`'s honest empty beacon, which both sign at `E`
+  under the same key with different digests. Even if `S` skips the empty beacon, its honest first Append names
+  `previous_last = E` and `previous = chain_base(S.id)`. Paired with the proposed seal, it is H7 evidence by
+  the failed-link arm. An honest pair can therefore look exactly like a compromised writer's signed evidence.
+- **RTDB Exact evidence.** `seal_evidence::verify` currently checks the signature and span, so it can return
+  `VerifiedSeal` for this shape without checking any predecessor evidence. Exact validation additionally uses
+  `holds(E)`, which is false. Making Exact accept a bare `last == E` would let an empty seal pass a record
+  coverage check. It would also mistake the predecessor's chain for the parked cut's chain. With no new batch in
+  `S`, `fence_recover` certifies `(E, chain_base(S.id))` and returns no tip seal. Park stores that certificate
+  and digest in its `Sealed` checkpoint. Terminal from Cold carries over the parked basis and digest.
+
+**Alternative.** Add a separately tagged fence-backed terminal evidence arm to RTDB's receipt, subject to a
+change to H6 and SEALREC-v1 for this terminal case. Carry the `Sealed` checkpoint from the terminal decision's
+basis and keep it with the decision for replay. In the new verification arm, require `Sealed` evidence, match
+the checkpoint and its segment header to the receipt's database, require `(through, chain)` to equal the
+terminal decision's `(end, chain)` and `through` to equal the receipt's cut, and run
+`Checkpoint::verify_evidence` with trusted keeper identities. This checks distinct signed members, quorum
+and the certified cut. At an empty successor's positive cut the checkpoint certifies the successor's own base
+digest at `E`. The evidence proves an exact fence cut and confers no batch coverage. Terminality still comes
+from the settled head. Keep `SealKind::Exact` batch validation and H7 for writer-signed batches.
+
 ## Equivocation reaches the writer
 
 A keeper's `Equivocated { held }` is evidence that another holder of the segment writer key signed a seal that
