@@ -138,6 +138,7 @@ May need repair (most likely first):
 | G6 core module | Move the keeper core to `core/mod.rs` and separate its existing tests and law fixtures | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-keeper`, `logkeeper-server`, `logkeeper-testkit` and `logkeeper` (all features; all targets for check and clippy) |
 | G6 live state and replay | Move `Live` and WAL event application | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-keeper`, `logkeeper-server`, `logkeeper-testkit` and `logkeeper` (all features; all targets for check and clippy) |
 | G6 genesis and witness | Move genesis admission and time witness signing, and fix duplicate test module declarations | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-keeper`, `logkeeper-server`, `logkeeper-testkit` and `logkeeper` (all features; all targets for check and clippy) |
+| G6 append and beacon | Move append and beacon decisions to the append handler module | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper-keeper`, `logkeeper-server`, `logkeeper-testkit` and `logkeeper` (all features; all targets for check and clippy) |
 
 ## Codex G8
 

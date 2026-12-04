@@ -35,6 +35,7 @@
 //!   time refuses (`Unavailable`). The shell persists the last signed time
 //!   ([`Segments::witness_last`]) before replying, and restores it on restart.
 
+mod append;
 mod apply;
 mod genesis;
 mod live;
@@ -151,6 +152,10 @@ pub const DEFAULT_EXPIRY_MS: u64 = 6 * 60 * 60 * 1000;
 
 /// The least expiry allowed, in multiples of `q`: expiry must be >> `q`.
 pub(crate) const MIN_EXPIRY_QUIETS: u64 = 60;
+
+fn refused(refusal: SegRefusal) -> (SegReply, Vec<Event>) {
+    (SegReply::Refused(refusal), Vec::new())
+}
 
 fn tombstone(accepted: Lsn, commit: Lsn, last_masking: Lsn) -> SegState {
     SegState {
@@ -362,7 +367,6 @@ impl Segments {
         wall_us: i64,
         request: SegRequest,
     ) -> (SegReply, Vec<Event>) {
-        let refused = |refusal| (SegReply::Refused(refusal), Vec::new());
         match request {
             SegRequest::Genesis { genesis } => return self.genesis(caller, now_ms, genesis),
             SegRequest::Witness { cell, nonce } => {
@@ -414,77 +418,8 @@ impl Segments {
             }
             SegRequest::Append {
                 at, records, seal, ..
-            } => {
-                if !writer {
-                    return refused(SegRefusal::NotWriter);
-                }
-                if !law::may_store(false, live.fenced) {
-                    return refused(SegRefusal::Fenced);
-                }
-                live.last_heard = now_ms;
-                if records.is_empty() || seal.last.0 != at.0 + records.len() as u64 - 1 {
-                    return refused(SegRefusal::Malformed);
-                }
-                let skip = match live.extension(at, &records) {
-                    Ok(skip) => skip,
-                    Err(refusal) => return refused(refusal),
-                };
-                if skip == records.len() {
-                    if live.chain_at(seal.last) == Some(seal.chain) && live.verifies(&seal) {
-                        live.note(&seal);
-                    }
-                    return (
-                        SegReply::Accepted {
-                            accepted: live.accepted,
-                            witnessed_us: wall_us,
-                        },
-                        Vec::new(),
-                    );
-                }
-                let new: Vec<Record> = records.into_iter().skip(skip).collect();
-                let chains = live.chains_after(&new);
-                let from = Lsn(at.0 + skip as u64);
-                let chain_extends = chains.last() == Some(&seal.chain);
-                let seal_valid = chain_extends && live.verifies(&seal);
-                if !law::admits_append(
-                    writer,
-                    live.fenced,
-                    live.accepted.0,
-                    from.0,
-                    chain_extends,
-                    seal_valid,
-                ) {
-                    return refused(SegRefusal::Forged);
-                }
-                live.extend(new.clone(), &[seal]);
-                (
-                    SegReply::Accepted {
-                        accepted: live.accepted,
-                        witnessed_us: wall_us,
-                    },
-                    vec![Event::Accepted {
-                        segment: id,
-                        at: from,
-                        records: new,
-                        seals: vec![seal],
-                        witnessed_us: wall_us,
-                    }],
-                )
-            }
-            SegRequest::Beacon { seal, .. } => {
-                if !writer {
-                    return refused(SegRefusal::NotWriter);
-                }
-                if live.fenced {
-                    return refused(SegRefusal::Fenced);
-                }
-                live.last_heard = now_ms;
-                if !live.verifies(&seal) {
-                    return refused(SegRefusal::Forged);
-                }
-                live.note(&seal);
-                (SegReply::State(live.state()), Vec::new())
-            }
+            } => Self::append(live, writer, now_ms, wall_us, at, records, seal),
+            SegRequest::Beacon { seal, .. } => Self::beacon(live, writer, now_ms, seal),
             SegRequest::Fence { .. } => {
                 if !writer && !scoped {
                     return refused(SegRefusal::NotInScope);
