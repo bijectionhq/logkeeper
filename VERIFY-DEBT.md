@@ -129,6 +129,7 @@ May need repair (most likely first):
 | Commit | Change | Checks run | Checks owed |
 |---|---|---|---|
 | G7 claim | Claim the `Log` role split | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
+| G7 reads and clock | Move the log into a module directory and extract reads, feeds, and clock witnesses | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
 
 ## Codex G6
 
