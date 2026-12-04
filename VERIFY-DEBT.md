@@ -142,6 +142,7 @@ May need repair (most likely first):
 | G8 reads and checkpoints | Move read, feed, checkpoint and trim scenarios | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
 | G8 genesis, expiry and keys | Move genesis, expiry, drop and key scenarios and share the fault fixtures | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
 | G8 append and loss | Move writer append outcomes and declared loss scenarios | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
+| G8 fence, seal and register | Move fence, recovery, terminal and register scenarios | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
 
 ## Codex G9
 
