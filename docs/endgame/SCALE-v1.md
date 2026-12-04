@@ -50,6 +50,14 @@ SCALE-v1 bounds both, and removes the one cell-wide listing in key handling.
   segments only. Orphan K_S GC is implemented here: after a winning Hot CAS, delete orphans of that db below the
   installed segment and outside its chain (existing `drop_orphans` rule), now discoverable after a restart by listing
   the db's prefix rather than in-process memory only.
+- KS-ORPHAN-v1 (design partner's condition, `IDEAL.md` §0): a listing alone never licenses deleting a `K_S`. The
+  key's envelope records `expected`, the head version the creating genesis attempt's CAS expected (written at
+  `create`). After a winning CAS to head version `h`, a listed key is deleted only if `expected < h` and no head,
+  root or checkpoint names its segment (the walked predecessor chain and the checkpoints it carries); where the walk
+  stopped before the database's first segment, also `expected` at or above the lowest `expected` of the walked
+  segments. A key with no recorded `expected` (a crash leftover written before the field) is kept: undecidable. A
+  failed or ambiguous CAS deletes nothing. Rule: `law::listed_orphan_deletable`; built (unverified) `ad3a1a61`,
+  `47848f50`.
 - No migration: nothing is deployed.
 
 ## S5. Scaling table (normative; enforced by test)
@@ -72,8 +80,13 @@ per-operation count is equal (or within the stated bound) across sizes.
 
 ## RTDB delta
 
-- `SegmentKeys::{create, get, delete}` take `&DbRef` (was pool + segment). RTDB's keyhome adapter and any direct
-  callers change; keyhome's `segment_key_path` changes accordingly.
+- `SegmentKeys::{create, get, delete}` take `&DbRef` (was pool + segment); `create` also takes `expected:
+  HeadVersion`; new `list(&DbRef) -> Vec<ListedSegmentKey { segment, expected: Option<HeadVersion> }>`. RTDB's
+  keyhome adapter and any direct callers change; `segment_key_path(domain, &DbRef, segment)` and the new
+  `segment_key_prefix(domain, &DbRef)` give the path. keyhome's inherent methods take the db id
+  (`create_segment_key(pool, db, segment, expected, key)`, `segment_key`/`leased_segment_key(pool, db, segment)`,
+  `delete_segment_key(db, segment)`, new `list_segment_keys(pool, db)`); `KeyBucket` gains `list(prefix)` (default
+  `Unsupported`: a custom bucket must implement it for orphan collection to run).
 - `KeeperHint` gains `load`, `capacity` (serde default 0 / 1); the hint path changes. RTDB's hint configuration
   (`HintDiscovery`, keeper advertisement) follows the new layout; `HINT_BUCKETS` is a cell constant.
 - `LogConfig` gains `node_buckets`, `witness_reuse`.

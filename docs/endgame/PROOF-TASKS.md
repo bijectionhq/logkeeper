@@ -171,3 +171,34 @@ mutation-controls: prefer-second-on-tie: file law/src/scale.rs, find `(load_b as
   (load_a as u128) * (capacity_b as u128)` replace the `<` with `<=`, expect `{file: law/src/scale.rs, function:
   prefer_second, category: postcondition not satisfied}`; prefer-zero-capacity: find `    } else if capacity_b == 0
   {\n        false` replace `false` with `true`, expect the same diagnostic.
+
+## SCALE-S4-orphan-gc Orphan K_S collection by per-database listing deletes no chain key (KS-ORPHAN-v1)
+status: todo
+files: law/src/segment.rs (`listed_orphan_deletable`, `orphan_deletable`, `after_cas`); src/log/maintenance.rs
+  (`Log::drop_orphans`, `name_checkpoints`); verification/verus/log_rules/{proof.rs, area.json};
+  verification/lean/Logkeeper/Ideal/{System.lean, Keys.lean}; docs/endgame/SCALE-v1.md S4; docs/endgame/SPEC.md §1
+obligation: (1) Verus, as shipped: `listed_orphan_deletable(named, has_expected, expected, head, has_floor, floor)`
+  verifies its written `ensures` (`out == !named && has_expected && expected < head && (!has_floor || floor <=
+  expected)`); add it to the W3 entry of `area.json` and raise `min_verified_functions` by 1. (2) Lean, on the
+  existing K_S lifecycle (`Sys.keys`, `kmade`, `orphan`, `installed`; steps `createKey`, `casFail`, `dropOrphan`;
+  theorems `ks_delete_only_by_drop_or_orphan`, `ks_installed_kept_until_drop`, `ks_live_while_hot`): give
+  `createKey` the head version its CAS expects (record it beside `kmade`), and add a step `dropListed` that, after a
+  winning CAS to version `h` installed `S`, deletes the key of any `T` whose recorded version `e` satisfies the
+  rule: `T` is not named by the head chain from `S` nor by a checkpoint or root that chain carries, `e < h`, and,
+  if the modelled walk from `S` stopped at a segment `W` (not at the first segment), `e >= e(W)`. No in-process
+  orphan record is required (the listing is the database's own keys, crash leftovers included); a key with no
+  recorded version is never chosen. Prove that `ks_installed_kept_until_drop` and `ks_live_while_hot` still hold
+  with `dropListed`: no key of a segment that is or will be installed is deleted, using that versions rise by one
+  per CAS, that a chain segment installed by a CAS from `e` precedes every walked segment iff its `e` is lower, and
+  that a CAS from `e < h` can no longer land once the head is at `h`. Also prove the per-database scope: `dropListed`
+  for database `d` changes only keys of `d` (the listing is `d`'s prefix). Keep KEYREUSE-v1 (`ks_keys_distinct`).
+maps-to: logkeeper_law::listed_orphan_deletable (law/src/segment.rs); its caller `Log::drop_orphans`
+  (src/log/maintenance.rs), reached from `Log::seal_steps` (src/log/heads/seal.rs) only after `law::after_cas(Won)`;
+  `SegmentKeys::list` (contract/src/keys.rs; keyhome `SegmentKeys::list_segment_keys`); Lean `Step.dropOrphan`
+mutation-controls: listed-orphan-ignores-version: file law/src/segment.rs, find `!named && has_expected && expected
+  < head && (!has_floor || floor <= expected)\n}` replace `expected < head` with `expected <= head`, expect `{file:
+  law/src/segment.rs, function: listed_orphan_deletable, category: postcondition not satisfied}`;
+  listed-orphan-deletes-named: replace `!named && has_expected` with `has_expected` in the same body, expect the same
+  diagnostic; listed-orphan-ignores-floor: replace `(!has_floor || floor <= expected)` with `true` in the same body,
+  expect the same diagnostic. Lean control: drop the `e < h` premise of `dropListed`, expect
+  `ks_installed_kept_until_drop` to fail.

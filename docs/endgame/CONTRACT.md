@@ -164,23 +164,27 @@ Daily epoch keys, `EpochCache`, `DayManifest`, `TrimFloors`, `FloorSeal`,
   pub const L_KEY: Duration = Duration::from_secs(30);
 
   pub trait SegmentKeys: Send + Sync {
-      fn create<'a>(&'a self, pool: &'a PoolId, segment: SegmentId, key: &'a Key32)
-          -> BoxFuture<'a, Result<(), SegmentKeyError>>;
-      fn get<'a>(&'a self, pool: &'a PoolId, segment: SegmentId)
+      fn create<'a>(&'a self, db: &'a DbRef, segment: SegmentId, expected: HeadVersion,
+          key: &'a Key32) -> BoxFuture<'a, Result<(), SegmentKeyError>>;
+      fn get<'a>(&'a self, db: &'a DbRef, segment: SegmentId)
           -> BoxFuture<'a, Result<SegmentKey, SegmentKeyError>>;
-      fn delete<'a>(&'a self, segment: SegmentId)
+      fn delete<'a>(&'a self, db: &'a DbRef, segment: SegmentId)
           -> BoxFuture<'a, Result<(), SegmentKeyError>>;
+      // The live keys of `db`, by listing `keys/<domain>/db/<db>/seg/` only.
+      fn list<'a>(&'a self, db: &'a DbRef)
+          -> BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>>;
   }
   ```
 - **Production implementation (`keyhome::SegmentKeys`):**
-  - Stores `K_S` create-only at `keys/<domain>/seg/<segment:032x>`, wrapped with
-    AES-256-GCM (AAD binding `(pool, segment)`) under a per-pool KEK at
-    `keys/<domain>/kek/<pool>`.
+  - Stores `K_S` create-only at `keys/<domain>/db/<db:032x>/seg/<segment:032x>`
+    (SCALE-v1 S4), recording the head version its CAS expects (KS-ORPHAN-v1),
+    wrapped with AES-256-GCM (AAD binding `(pool, db, segment, expected)`) under
+    a per-pool KEK at `keys/<domain>/kek/<pool>`.
   - The pool KEK is wrapped via KMS once and cached per node: **zero KMS calls
     per segment**.
   - Readers (`read`, `feed`, recovery) fetch `K_S` and cache it for at most
     `L_key` (30 s) on the monotonic lease clock.
-  - Deletion tombstones `keys/<domain>/seg/<segment:032x>` in both key-home
+  - Deletion tombstones `keys/<domain>/db/<db:032x>/seg/<segment:032x>` in both key-home
     buckets and evicts local caches; subsequent `get` calls refuse
     `SegmentKeyError::Punctured` (`Refusal::Punctured`) once any cached `K_S`
     expires after `L_KEY`.

@@ -31,7 +31,7 @@ segment compare the full `DbRef`. Its guarantees:
   from a response, received after the read was invoked, from a quorum of the
   head segment's members that is **all unfenced** and shows `commit >= target`.
 - **Cryptographic erasure (`IDEAL.md` §0.1).** Every segment has its own data
-  key `K_S` in `keyhome` (`keys/<domain>/seg/<segment>`). `Log` seals every
+  key `K_S` in `keyhome` (`keys/<domain>/db/<db>/seg/<segment>`). `Log` seals every
   record payload under `K_S` before append; keepers store ciphertext only and
   hold no keys. Dropping a fenced segment requires a verified covering
   `Checkpoint` (`through >= E(S)`) and deletes `K_S` before asking keepers to
@@ -51,9 +51,15 @@ segment compare the full `DbRef`. Its guarantees:
     under AWS KMS (multi-Region key with replica fallback on availability errors
     only) and cached in process memory on nodes.
   - Per-segment data key `K_S` (256-bit random `Key32`, zeroized on drop) at
-    `keys/<domain>/seg/<segment>` (32 lowercase hex digits), stored create-only
-    in two unversioned buckets and wrapped under the pool's cached KEK with
-    AES-256-GCM (AAD binding `(pool, segment)`). **Zero KMS calls per segment.**
+    `keys/<domain>/db/<db>/seg/<segment>` (each 32 lowercase hex digits;
+    SCALE-v1 S4), stored create-only in two unversioned buckets and wrapped
+    under the pool's cached KEK with AES-256-GCM. Its envelope records
+    `expected`, the head version the creating genesis attempt's CAS expects,
+    and the AAD binds `(pool, db, segment, expected)`. **Zero KMS calls per
+    segment.** `SegmentKeys::{create, get, delete}` take the `DbRef` (the KEK's
+    pool is `db.pool`); `SegmentKeys::list(&DbRef)` reports the live keys of
+    one database, with their `expected`, by listing its prefix only: its cost
+    grows with that database's segments, never with the cell.
 - **Genesis:**
   - The writer creates `K_S = Key32::random()` (create-if-absent via
     `SegmentKeys::create`) **before** the Hot CAS (`in parallel` with keeper
@@ -66,10 +72,21 @@ segment compare the full `DbRef`. Its guarantees:
   - After a failed or ambiguous CAS, `K_S` is **never** deleted by the genesis
     path — a key whose segment actually became head would otherwise lose its
     data. (An ambiguous CAS also never fences the segment.)
-  - Orphaned `K_S` whose segment never became head are deleted only by the drop
-    path: when a writer installs segment `n` of `db`, after the CAS for `n`
-    succeeds, it may delete `K_S` for any segment id of `db` below `n`
-    (`base <= n.base`) that is not in the head chain.
+  - Orphaned `K_S` whose segment never became head are deleted only after a
+    winning Hot CAS (KS-ORPHAN-v1, `law::listed_orphan_deletable`): when a
+    writer installs segment `n` of `db` by a CAS from version `v`, it lists
+    `keys/<domain>/db/<db>/seg/` and may delete a listed `K_S` only if
+    - no head, root or checkpoint reached from `n` names its segment (the
+      walked predecessor chain and every checkpoint it carries);
+    - its envelope records `expected` and `expected < v + 1` (that CAS is
+      decided; a key expecting `v + 1` or later belongs to a successor);
+    - where the chain walk stopped before the database's first segment (a
+      park, a root, an unreachable predecessor), `expected` is at or above
+      the lowest `expected` among the walked segments.
+    A listing alone never licenses a delete. A key with no recorded `expected`
+    is kept. Keys this writer recorded as its own orphans also keep the W3 base
+    check (`base <= n.base`, `law::orphan_deletable`). Orphans left by a crashed
+    or restarted process are found by the listing, not only from memory.
 - **Append & read encryption inside `Log`:**
   - `Log::append` seals each record payload under `K_S` using AES-256-GCM
     (`ring`) with a fresh random 96-bit nonce. The sealed record is
@@ -87,7 +104,7 @@ segment compare the full `DbRef`. Its guarantees:
   - Keepers store ciphertext only, never see plaintext, and hold no key-home or
     KMS credentials.
   - Readers (`read`, `feed`, recovery) fetch `K_S` from `SegmentKeys::get` and
-    cache it keyed by `(pool, segment)` for at most `L_KEY = 30 s`.
+    cache it keyed by `(pool, db, segment)` for at most `L_KEY = 30 s`.
 - **Segment rolling (`D_SEG` and `MAX_SEGMENT_RECORDS`):**
   - Every writer self-seals onto a fresh segment and fresh `K_S` when either:
     1. Segment age reaches `D_SEG` (default 24 h), or

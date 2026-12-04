@@ -6,7 +6,7 @@ ciphertext-only keepers.
 
 - **Per-segment data keys (`K_S`).** At segment genesis, the node generates a
   fresh data key `K_S`, stores it create-only in `keyhome` at
-  `keys/<domain>/seg/<segment>` (wrapped under a cached pool KEK at
+  `keys/<domain>/db/<db>/seg/<segment>` (wrapped under a cached pool KEK at
   `keys/<domain>/kek/<pool>`), and seals every record payload inside `Log` with
   AES-256-GCM and a fresh random 96-bit nonce before append. Keepers store
   ciphertext only and hold no keys or key-home credentials. Writers roll `K_S`
@@ -52,7 +52,7 @@ over mutual TLS 1.3 (ALPN `logkeeper/kernel/2`).
   `SegmentHeader`, `Checkpoint`, `RootBasis`, `SignKind`, `SegmentKeys` and
   payload sealing and opening.
 - `keyhome` ([keyhome/](keyhome/README.md)) — dual-bucket key home for
-  per-segment data keys (`keys/<domain>/seg/<segment>` wrapped under cached pool
+  per-segment data keys (`keys/<domain>/db/<db>/seg/<segment>` wrapped under cached pool
   KEKs), lineage keys, keyrings, and custody-group keys.
 - `logkeeper-history` ([history/](history/)) — inclusion-proof verification
   (`InclusionProof`, `PROOF_TAG = logkeeper/proof/v13\0`, fork-only descent

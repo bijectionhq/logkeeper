@@ -7,11 +7,17 @@ trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves:
 - **Per-segment data keys** (`keyhome::SegmentKeys`, `IDEAL.md` §0.1):
   - Per-pool key-encryption keys (KEK) at `keys/<domain>/kek/<pool>`, wrapped
     under KMS and cached in process memory.
-  - Per-segment data keys (`K_S`) at `keys/<domain>/seg/<segment>` (32 lowercase
-    hex digits), written create-only and wrapped with AES-256-GCM under the
-    pool's cached KEK (zero KMS calls per segment).
-  - Readers cache unwrapped `K_S` keyed by `(pool, segment)` for at most
+  - Per-segment data keys (`K_S`) at `keys/<domain>/db/<db>/seg/<segment>`
+    (each 32 lowercase hex digits; per database since SCALE-v1 S4), written
+    create-only and wrapped with AES-256-GCM under the pool's cached KEK (zero
+    KMS calls per segment). The envelope records the head version the
+    creating genesis attempt's CAS expected (KS-ORPHAN-v1); the AAD binds
+    `(pool, db, segment, expected)`.
+  - Readers cache unwrapped `K_S` keyed by `(pool, db, segment)` for at most
     `L_KEY` (30 s).
+  - `SegmentKeys::list_segment_keys(pool, db)` lists one database's prefix
+    only (`KeyBucket::list`), leaves out tombstoned keys and reports each live
+    key's recorded version, for orphan collection.
   - Deleting `K_S` overwrites the object with a permanent tombstone in both
     buckets; subsequent reads refuse `SegmentKeyError::Punctured` once any
     cached `K_S` expires after `L_KEY`, and no future `create` can reuse the

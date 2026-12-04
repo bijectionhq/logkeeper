@@ -73,9 +73,11 @@ Private modules; the root (`lib.rs`) re-exports the vocabulary, so every item is
 
 ### `keyhome` (`keyhome/src/`)
 - `segment.rs` — `SegmentKeys`: cached per-pool KEK (`keys/<domain>/kek/<pool>`),
-  create-only per-segment key (`keys/<domain>/seg/<segment>`), AES-256-GCM
-  wrapping with `(pool, segment)` AAD, `(pool, segment)`-keyed `L_KEY` lease
-  cache, permanent tombstones on delete, `impl logkeeper_contract::SegmentKeys`.
+  create-only per-segment key (`keys/<domain>/db/<db>/seg/<segment>`, SCALE-v1
+  S4) recording its CAS's expected head version, AES-256-GCM wrapping with
+  `(pool, db, segment, expected)` AAD, `(pool, db, segment)`-keyed `L_KEY` lease
+  cache, permanent tombstones on delete, a per-database listing
+  (`list_segment_keys`), `impl logkeeper_contract::SegmentKeys`.
 - `home.rs` — dual-bucket primary/secondary replication with monotone revisions
   and permanent tombstones.
 - `aws_kms.rs`, `files.rs`, `object_store_bucket.rs` — KMS and storage backends.

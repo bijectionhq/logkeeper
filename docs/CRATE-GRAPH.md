@@ -954,6 +954,26 @@ and the four declared namespaces (§10.8).
 | `logkeeper_contract::conformance::log` | `a_declared_loss_needs_evidence`, `a_feed_walks_down_to_the_history`, `a_pool_move_and_fork_use_one_checkpoint`, `a_witness_is_write_free_signed_and_nonce_bound`, `a_writer_checkpoints_a_cut_in_its_sealed_predecessor`, `cold_reroots_move_strictly_forward_and_collapse`, `concurrent_seals_one_wins`, `create_is_create_only`, `drop_segment_requires_verified_covering_checkpoint`, `end_is_terminal`, `fence_is_seen_by_query`, `fresh_genesis_and_reseal_through_the_api`, `handover_checkpoints_verify_before_fencing`, `head_versions_rise_by_one_per_cas`, `masking_survives_parking`, `non_writer_fence_waits_for_silence`, `outsiders_are_refused`, `park_requires_through_equal_end`, `predecessors_are_walkable`, `seal_from_a_stale_version_conflicts`, `wake_append_query_read` | not public: run every scenario with `logkeeper_testkit::conformance::run` |
 | `logkeeper_contract::next::log` | `has_quorum_loss`, `put_db` | crate-private; use `LossEvidence`'s methods |
 
+#### SCALE-v1 S4 delta (2026-12-04)
+
+Per-database key paths and orphan collection ([SCALE-v1](endgame/SCALE-v1.md) S4, KS-ORPHAN-v1; `ad3a1a61`,
+`47848f50`, built, unverified). RTDB's keyhome adapter and any direct caller change:
+
+| Item | Before | Now |
+|---|---|---|
+| `K_S` key-home path | `keys/<domain>/seg/<segment>` | `keys/<domain>/db/<db:032x>/seg/<segment:032x>`; nothing deployed, no migration |
+| `logkeeper_contract::segment_key_path` | `(domain, segment)` | `(domain, &DbRef, segment)`; new `segment_key_prefix(domain, &DbRef)` |
+| `SegmentKeys::create` | `(&PoolId, SegmentId, &Key32)` | `(&DbRef, SegmentId, expected: HeadVersion, &Key32)`: `expected` is the head version the genesis attempt's CAS expects, recorded in the key's envelope |
+| `SegmentKeys::get` | `(&PoolId, SegmentId)` | `(&DbRef, SegmentId)`; the KEK's pool is `db.pool` |
+| `SegmentKeys::delete` | `(SegmentId)` | `(&DbRef, SegmentId)` |
+| `SegmentKeys::list` | none | `(&DbRef) -> Vec<ListedSegmentKey { segment, expected: Option<HeadVersion> }>`: the live keys of that database, listing its prefix only |
+| `keyhome::SegmentKeys` inherent methods | `create_segment_key(pool, segment, key)`, `segment_key(pool, segment)`, `leased_segment_key(pool, segment)`, `delete_segment_key(segment)` | `create_segment_key(pool, db, segment, expected, key)`, `segment_key(pool, db, segment)`, `leased_segment_key(pool, db, segment)`, `delete_segment_key(db, segment)`, new `list_segment_keys(pool, db)` |
+| `keyhome::KeyBucket` | `name`, `versioning`, `get`, `put`, `delete` | adds `list(prefix)`, default `Unsupported`: a custom bucket must implement it, or orphan collection deletes nothing |
+| `logkeeper_testkit::MemorySegmentKeys` | keyed by segment | keyed by `(db, segment)`; adds `plant`, `lists`, `listed_entries`, `deletes`, `entries_of` |
+
+`logkeeper::KeyHomeConfig.key_prefix` is still checked against `keys/<domain>/seg/` (`src/node.rs`, owned by the
+S1–S3 lane at the time); it is a startup check only and names no key path.
+
 #### Historical RTDB import snapshot
 
 What RTDB named before migration (a grep of `rtdb/rust` at `origin/main`, 2026-12-04):
