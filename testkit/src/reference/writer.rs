@@ -1,0 +1,361 @@
+use std::time::Instant;
+
+use bytes::Bytes;
+
+use logkeeper_contract::{
+    Appended, BatchSeal, BoxFuture, Checkpoint, Digest32, Head, KeeperId, Lsn, Next, Predecessor,
+    ReadResult, Record, Refusal, ResealFailed, Sealed, SegmentId, SegmentKeyError, SegmentKeys,
+    SegmentRef, TimeWitness, WriteResult, Writer, roll_due, seal_record_payload,
+};
+
+use super::{MemoryLog, MemoryLogWorld, MemoryWriter};
+
+impl MemoryLog {
+    /// `checkpoint` for a `through` in a sealed predecessor of `segment`'s
+    /// chain (at most 64 links): `Sealed` with the link's fence certificate
+    /// at `E`; below `E`, `Committed` with the predecessor writer's seal
+    /// (`commit = E`) only if this handle wrote it, else `Needed { E }`.
+    fn checkpoint_predecessor(
+        &self,
+        world: &MemoryLogWorld,
+        segment: &SegmentRef,
+        through: Lsn,
+        root: Digest32,
+        last_masking: Lsn,
+    ) -> ReadResult<Checkpoint> {
+        let mut cursor = segment.genesis.clone();
+        for _ in 0..64 {
+            let Predecessor::Segment {
+                id,
+                end,
+                chain,
+                fence,
+                ..
+            } = &cursor.predecessor
+            else {
+                break;
+            };
+            let Some(pred) = world.segments.get(id) else {
+                break;
+            };
+            if pred.genesis.base <= through && through <= *end {
+                if last_masking < pred.genesis.masking_base || last_masking > through {
+                    return Err(Refusal::InvalidBasis);
+                }
+                let pred_ref = SegmentRef::new(pred.genesis.clone());
+                if through == *end {
+                    return Ok(Checkpoint::sealed(
+                        &pred_ref,
+                        through,
+                        *chain,
+                        root,
+                        last_masking,
+                        fence.clone(),
+                    ));
+                }
+                let authored = self
+                    .authored
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(id);
+                if !authored {
+                    return Err(Refusal::Needed { through: *end });
+                }
+                if !pred.batch_ends.contains(&through) {
+                    return Err(Refusal::NotFound);
+                }
+                let at = pred.chain_at(*id, through);
+                let seal = BatchSeal::sign_batch(&pred.signer, *id, through, at, *end);
+                return Ok(Checkpoint::committed(
+                    &pred_ref,
+                    through,
+                    at,
+                    root,
+                    last_masking,
+                    seal,
+                ));
+            }
+            cursor = pred.genesis.clone();
+        }
+        Err(Refusal::NotFound)
+    }
+
+    fn append<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        at: Lsn,
+        records: Vec<Record>,
+    ) -> BoxFuture<'a, WriteResult<Appended>> {
+        Box::pin(async move {
+            // A seal over a held writer fences its segment: its appends are
+            // definitely `Fenced`, before anything else.
+            if segment.genesis.writer == self.key
+                && self.lock().segments.get(&segment.id).is_some_and(|state| state.fenced)
+            {
+                return Err(Refusal::Fenced.into());
+            }
+            if segment.genesis.writer != self.key
+                || !self
+                    .owned
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(&segment.id)
+            {
+                return Err(Refusal::NotWriter.into());
+            }
+            let segment_keys = self.lock().segment_keys.clone();
+            let seg_key = segment_keys
+                .get(&segment.genesis.db.pool, segment.id)
+                .await
+                .map_err(|e| match e {
+                    SegmentKeyError::Punctured => Refusal::Punctured,
+                    _ => Refusal::Unreachable,
+                })?;
+            let mut world = self.lock();
+            let lifetime = world.segment_lifetime;
+            let max_records = world.max_segment_records;
+            let state = world
+                .segments
+                .get_mut(&segment.id)
+                .ok_or(Refusal::NotFound)?;
+            if state.dropped
+                || roll_due(
+                    state.created_at.elapsed(),
+                    state.encryptions,
+                    lifetime,
+                    max_records,
+                )
+                || state.encryptions.saturating_add(records.len() as u64) > max_records
+            {
+                return Err(Refusal::Expired.into());
+            }
+            if state.fenced {
+                return Err(Refusal::Fenced.into());
+            }
+            let next = Lsn(state.end().0 + 1);
+            if at != next {
+                return Err(Refusal::Gap {
+                    accepted: state.end(),
+                }.into());
+            }
+            if records.is_empty() {
+                return Ok(Appended {
+                    end: state.end(),
+                    chain: state.chain(segment.id),
+                    witnessed: TimeWitness::default(),
+                });
+            }
+            let mut sealed = Vec::with_capacity(records.len());
+            for (i, record) in records.into_iter().enumerate() {
+                state.encryptions = state.encryptions.saturating_add(1);
+                let pos = Lsn(at.0 + i as u64);
+                let ct = seal_record_payload(
+                    &seg_key.key,
+                    segment.id,
+                    pos,
+                    record.masking,
+                    &record.bytes,
+                )
+                .map_err(|_| Refusal::Unreachable)?;
+                sealed.push(Record {
+                    bytes: Bytes::from(ct),
+                    masking: record.masking,
+                });
+            }
+            state.records.extend(sealed);
+            let end = state.end();
+            let chain = state.chain(segment.id);
+            state.batch_ends.push(end);
+            state.last_heard = Instant::now();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+            Ok(Appended {
+                end,
+                chain,
+                witnessed: TimeWitness::of(vec![(KeeperId(1), now), (KeeperId(2), now)]),
+            })
+        })
+    }
+
+    fn committed_seal(&self, segment: &SegmentRef, through: Lsn) -> ReadResult<BatchSeal> {
+        if segment.genesis.writer != self.key
+            || !self
+                .owned
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&segment.id)
+        {
+            return Err(Refusal::NotWriter);
+        }
+        let world = self.lock();
+        let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
+        if through < state.genesis.base || !state.batch_ends.contains(&through) {
+            return Err(Refusal::NotFound);
+        }
+        let chain = state.chain_at(segment.id, through);
+        Ok(BatchSeal::sign_batch(
+            &state.signer,
+            segment.id,
+            through,
+            chain,
+            state.end(),
+        ))
+    }
+
+    fn checkpoint(
+        &self,
+        segment: &SegmentRef,
+        through: Lsn,
+        root: Digest32,
+        last_masking: Lsn,
+    ) -> ReadResult<Checkpoint> {
+        if segment.genesis.writer != self.key
+            || !self
+                .owned
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&segment.id)
+        {
+            return Err(Refusal::NotWriter);
+        }
+        let world = self.lock();
+        let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
+        if through < state.genesis.base {
+            return self.checkpoint_predecessor(&world, segment, through, root, last_masking);
+        }
+        if !state.batch_ends.contains(&through) {
+            return Err(Refusal::NotFound);
+        }
+        if last_masking < state.genesis.masking_base || last_masking > through {
+            return Err(Refusal::InvalidBasis);
+        }
+        let chain = state.chain_at(segment.id, through);
+        let commit = state.end();
+        let seal = BatchSeal::sign_batch(&state.signer, segment.id, through, chain, commit);
+        Ok(Checkpoint::committed(
+            segment,
+            through,
+            chain,
+            root,
+            last_masking,
+            seal,
+        ))
+    }
+
+    fn needs_reseal(&self, segment: SegmentId) -> bool {
+        self.owned
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&segment)
+            && {
+                let world = self.lock();
+                world.segments.get(&segment).is_none_or(|state| {
+                    state.fenced
+                        || state.dropped
+                        || roll_due(
+                            state.created_at.elapsed(),
+                            state.encryptions,
+                            world.segment_lifetime,
+                            world.max_segment_records,
+                        )
+                })
+            }
+    }
+}
+
+impl Writer for MemoryWriter {
+    fn segment(&self) -> &SegmentRef {
+        &self.segment
+    }
+
+    fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>> {
+        self.log.append(&self.segment, at, records)
+    }
+
+    fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint> {
+        self.log.checkpoint(&self.segment, through, root, last_masking)
+    }
+
+    fn committed_seal(&self, through: Lsn) -> ReadResult<BatchSeal> {
+        self.log.committed_seal(&self.segment, through)
+    }
+
+    fn needs_reseal(&self) -> bool {
+        self.log.needs_reseal(self.segment.id)
+    }
+
+    fn reseal(
+        self: Box<Self>,
+        checkpoint: Option<Checkpoint>,
+    ) -> BoxFuture<'static, Result<Box<dyn Writer>, ResealFailed>> {
+        Box::pin(async move {
+            let log = self.log.clone();
+            let db = self.segment.db().clone();
+            let head = match log.head(&db).await {
+                Ok(Some(head)) => head,
+                Ok(None) => {
+                    return Err(ResealFailed {
+                        error: Refusal::NotFound.into(),
+                        writer: Some(self as Box<dyn Writer>),
+                    });
+                }
+                Err(refusal) => {
+                    return Err(ResealFailed {
+                        error: refusal.into(),
+                        writer: Some(self as Box<dyn Writer>),
+                    });
+                }
+            };
+            match &head.value {
+                // TERM-v1: an ended head is never resealed.
+                Head::End { .. } => Err(ResealFailed {
+                    error: Refusal::Ended {
+                        current: Box::new(head.clone()),
+                    }
+                    .into(),
+                    writer: None,
+                }),
+                Head::Hot { segment, .. } if *segment == self.segment.id => {
+                    match log.seal(&db, head.version, Next::Hot { checkpoint }).await {
+                        Ok(Sealed::Hot { writer, .. }) => Ok(writer),
+                        Ok(Sealed::Settled(_)) => Err(ResealFailed {
+                            error: Refusal::Corrupted.into(),
+                            writer: None,
+                        }),
+                        Err(error) => {
+                            // The writer is returned only if no fence ran.
+                            let fenced = log
+                                .lock()
+                                .segments
+                                .get(&self.segment.id)
+                                .is_some_and(|state| state.fenced);
+                            Err(ResealFailed {
+                                error,
+                                writer: (!fenced).then_some(self as Box<dyn Writer>),
+                            })
+                        }
+                    }
+                }
+                _ => Err(ResealFailed {
+                    error: Refusal::HeadMoved {
+                        current: Box::new(head.clone()),
+                    }
+                    .into(),
+                    writer: Some(self as Box<dyn Writer>),
+                }),
+            }
+        })
+    }
+}
+
+impl Drop for MemoryWriter {
+    fn drop(&mut self) {
+        // The capability is gone: nothing writes this segment any more.
+        self.log
+            .owned
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.segment.id);
+    }
+}
