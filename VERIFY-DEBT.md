@@ -41,3 +41,30 @@ passed.
 | crate-graph: vendor `bijectionhq/crate-graph` v0.2.0 (the subtree's squash and merge commits, after the removal) | `tools/crate-graph/` is the upstream tool at v0.2.0, unchanged | the vendored tests (`python3 -I -m unittest discover -s tools/crate-graph/tests -t tools/crate-graph`, 30 tests). Built: no | nothing beyond the final pass's `python3 -I tools/crate-graph/crate-graph check` |
 | crate-graph: `tools/crate-graph/VENDORED.md` (the commit after the vendoring merge) | the source, tag and commit, and how to re-vendor | `crate-graph endgame --enforce` (15 of 15 pass, 10 of 10 crates, 100%) and `crate-graph check` (0 enforced violations). Built: no | nothing beyond the final pass's `python3 -I tools/crate-graph/crate-graph check` |
 | crate-graph: every caller runs the vendored tool (the commit after `VENDORED.md`) | `.githooks/pre-push`, `docs/CRATE-GRAPH.md` (the tool note, §10 and §10.7 "How a wave gates", §10.8), `verification/verus/README.md`, `docs/endgame/API-v1.md`'s `Verify:` lines, this file's header | `sh .githooks/pre-push` (bindings and `crate-graph endgame --enforce`, exit 0). Built: no | nothing beyond the final pass's `python3 -I tools/crate-graph/crate-graph check` |
+| `aad7cf78` | lean: the `K_S` lifecycle in `Sys` and `Step` (key type `X`, `createKey`, `casFail`, `dropOrphan`, `dropKey`; `wake`, seal to `Hot` and `drop` gain key premises) | none. Built: no | the Lean final pass below |
+| `3496242b` | lean: `Logkeeper.Ideal.Keys`, the `K_S` theorems; TRACE §0.1 names them | none. Built: no | the Lean final pass below |
+| `883f14e5` | lean: `Logkeeper.Ideal.Term`, TERM-v1; `Next.done expectedEnd` | none. Built: no | the Lean final pass below |
+
+## Lean final pass: `K_S` lifecycle and TERM-v1
+
+Written without running Lean (owner directive). From `verification/lean`, run:
+
+1. `lake build` (it must also build `Logkeeper.Streams.Ideal`, which runs with `warningAsError`);
+2. `python3 audit_axioms.py`: no `sorry`, `admit` or `axiom`; every theorem depends only on `propext`,
+   `Classical.choice` and `Quot.sound`;
+3. `python3 audit_axioms.py --selftest`: prints the NX1 rejection;
+4. `python3 Logkeeper/Streams/run_ideal_controls.py`: the cross-database control still fails where it should.
+
+Expected count. The audit reported 394 theorems in 10 modules at `94b0322c`. It should now report 12 modules
+(`Logkeeper.Ideal.Keys` and `Logkeeper.Ideal.Term` are new) and at least 417 theorems: 23 written theorems are
+new (`inv_keys`, 15 in `Keys`, 7 in `Term`). The audit also counts compiler-generated lemmas (`injEq`, `inj`,
+`sizeOf_spec`) of the new types `KeyState`, `Cipher` and `EndCause` and of `Next.done`'s new argument, so
+the exact number is known only after the build. Record it here.
+
+May need repair (most likely first):
+- `Logkeeper.Ideal.Example.run`: 15 concrete steps, closed by `rfl` and `decide`; the `Verified` proofs of
+  `dropKey` and `drop` (`⟨rfl, _, rfl, rfl, rfl⟩`) and casFail's `by simp [upd, Sys.init]`;
+- `kinv_step` (`Keys.lean`): the `subst` directions and the `any_goals rfl` closing of `KInv.install`'s
+  equalities;
+- `inv_keys` and the new `inv_step` arms (`Invariant.lean`): `grind` over the larger `Sys`;
+- `terminal_seal_requires` (`Term.lean`): the `change ... at hd` reductions of `Next.toHead`.
