@@ -1,0 +1,1207 @@
+# TERM-v1 and API-v1: implementation specification
+
+Date: 2026-12-04. Tree: `origin/main` at `d993ef68` (crate-graph wave 5: the contract, client, net and
+proto behind root facades). Status: **planned**. Nothing here is built yet; [SPEC.md](SPEC.md) §9 states
+the normative rules and [TRACE.md](TRACE.md) carries the planned rows.
+
+This document covers two features:
+- **TERM-v1**, the terminal seal, as agreed with the design partner;
+- **API-v1**, the interface primitives, approved with conditions 1–5.
+
+Everything here was read from the code, not compiled (owner directive: no builds). Where the agreed design
+and the code disagree, §9 records the open question, gives the recommendation, and says whether this text
+already applies it. The commit plan is §7; each commit is meant to be mechanical given this text.
+
+Notation: `law::` is `logkeeper_law`, `contract::` is `logkeeper_contract`, `logkeeper::` is the client
+crate, `proto::` is `logkeeper_proto`, `keeper::` is `logkeeper_keeper`. All are named at their crate roots
+(CRATE-GRAPH R7b). Module paths in brackets are the private modules that define an item.
+
+---
+
+## 1. What changes, in one page
+
+| Today | API-v1 |
+| --- | --- |
+| `Head::End { .., successor: Option<(PoolId, DbId)>, lost: bool, .. }` | `Head::End { .., cause: EndCause, .. }`, where `EndCause = Moved { to } \| Lost { successor } \| Terminal { last, memo }` |
+| `Next::Cold { root, through, chain, leaves, last_masking }` | `Next::Park { root, through, chain, last_masking }` (Hot→Cold) and `Next::Reroot { root, through, chain, leaves, last_masking }` (Cold→Cold) |
+| `Next::End { root, successor, lost, evidence, durable }` | `Next::End(Ending)`, where `Ending = Moved { to, checkpoint } \| Lost { evidence, durable, successor } \| Terminal { expected_end, memo }` |
+| `Next::Hot { writer, checkpoint }` | `Next::Hot { checkpoint }`: the writer is always the sealer (§9, OQ-4) |
+| `seal`'s decisions are spread over `Log::seal` and `MemoryLog::seal` | One pure `law::transition(head, next, recovered) -> Result<Transition, law::Refusal>`, verified by Verus over the full table; both implementations only carry out its effects |
+| `seal(Hot)` installs a writer inside the `Log`; anyone with the `Log` and a `SegmentRef` may call `append` | `seal(Hot)` returns the `Writer` capability (`Box<dyn Writer>`): not `Clone` or `Copy`, zeroizes its keys on `Drop`, and is the only way to append |
+| One 20-method `LogApi` with `set_root_fetch` | Role traits `Heads`, `Reads`, `Writer`, `Maintenance` and `Clock`. `RootFetch` is a constructor argument; `set_root_fetch` is deleted |
+| `LogError` (30 variants), `Unavailable` meaning both "nothing happened" and "may have happened" | Reads return `Result<T, Refusal>`. Writes return `Result<T, WriteError>`, where `WriteError = Definite(Refusal) \| Unknown(Unknown)`. Every `Definite` refusal has a "nothing happened" test (§5) |
+
+TERM-v1 in five lines:
+1. `seal(db, expected, Next::End(Ending::Terminal { expected_end, memo }))` fences a hot head at a quorum (a
+   cold head needs no fence). It refuses `EndMismatch { actual }` unless the recovered end equals
+   `expected_end`, then CASes `End { cause: Terminal { last, memo } }`.
+2. It is irrevocable. Every `seal` of an `End` head is refused `Ended`, a wake included.
+3. Reads, feeds and proofs keep working at the final cut, `end`. They walk down from `last`, the fenced final
+   segment, and never return a record above `end`.
+4. Nothing is disposed of by the seal. Keys, keeper bytes and roots stay until `Maintenance::drop_segment`,
+   which RTDB calls only when it drops the database.
+5. Keepers learn nothing new: no wire message, no `Event`, no WAL change (§4.5).
+
+---
+
+## 2. Rust signatures, by crate and module
+
+### 2.1 `logkeeper-law`: `law/src/head.rs` (new, `pub mod head; pub use head::*;` in `law/src/lib.rs`)
+
+The law sees shapes, not values: positions as `u64`, chains as `[u8; 32]`, and booleans for anything it cannot
+compute itself (signatures, SHA-256 folds, checkpoint verification). It has no dependencies (R3). Under
+`verus_keep_ghost` the types derive only `Clone` and `Copy`, as the existing rules do.
+
+```rust
+/// Why a head ended.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum EndKind { Moved, Lost, Terminal }
+
+/// A position and the chain digest there.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub struct Cut { pub through: u64, pub chain: [u8; 32] }
+
+/// What the head register holds, as the law needs it.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum HeadShape {
+    Hot,
+    /// `checkpointed`: the basis has a checkpoint a re-root can fold onto
+    /// (`Checkpoint`, `Reroot`, or `Lost` whose durable point is a checkpoint),
+    /// exactly as `RootBasis::fold` admits today.
+    Cold { through: u64, checkpointed: bool },
+    End { kind: EndKind, end: u64 },
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum EndingShape {
+    /// `checkpoint`: the given checkpoint's cut, already verified by the caller.
+    Moved { checkpoint: Option<Cut> },
+    /// `evidence_covers`: `LossEvidence::covers` over the hot segment's members.
+    Lost { evidence_covers: bool },
+    Terminal { expected_end: u64 },
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum NextShape {
+    /// `handover`: the handover checkpoint's `through`, already verified.
+    Hot { handover: Option<u64> },
+    Park { cut: Cut },
+    /// `fold_matches`: `chain_fold_leaves(prev.chain, leaves) == chain`.
+    Reroot { through: u64, leaves: u64, fold_matches: bool },
+    End(EndingShape),
+}
+
+/// What fencing the hot segment produced.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum Recovered {
+    /// No fence ran (yet).
+    NotRun,
+    /// A quorum fenced: `E` and the chain at `E`, re-replicated to a quorum.
+    Fenced(Cut),
+    /// No quorum answered the fence.
+    NoQuorum,
+}
+
+/// The one effect a seal carries out. Effects decide nothing.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum Transition {
+    /// Fence the hot segment, then call `transition` again with what it recovered.
+    Fence,
+    /// Prepare a segment at `base` (fresh `K_S`, writer key, keeper genesis), then CAS `Hot`.
+    Install { base: u64 },
+    /// CAS `Cold` at `through` with `RootBasis::Checkpoint(Sealed)` over the fence certificate.
+    Park { through: u64 },
+    /// CAS `Cold` at `through` with `RootBasis::fold`.
+    Reroot { through: u64 },
+    /// CAS `End { cause: kind, end }`.
+    End { kind: EndKind, end: u64 },
+    /// Resolve the durable point (`durable`, else the birth basis), then CAS `End { cause: Lost }`
+    /// without a fence quorum.
+    DeclareLoss,
+}
+
+/// Why a seal changes nothing.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum Refusal {
+    Ended { kind: EndKind },
+    InvalidBasis,
+    TailBeyondRoot { end: u64 },
+    RootBeyondTail { end: u64 },
+    ChainMismatch,
+    StaleRoot { through: u64 },
+    UnprovenLoss,
+    NotLost,
+    EndMismatch { actual: u64 },
+    /// The fence reached no quorum and the next is not a declared loss.
+    Unreachable,
+    /// `base = end + 1` would leave the position space (`base < u64::MAX`).
+    Exhausted,
+    /// A fence result for a head that is not hot: a caller bug, never a panic.
+    Inconsistent,
+}
+
+/// The seal table (§3). Total: every input is a transition or a refusal.
+pub fn transition(head: HeadShape, next: NextShape, recovered: Recovered) -> Result<Transition, Refusal>;
+```
+
+`Refusal` is not a name the law already exports (`segment.rs` and `acceptance.rs` define `Answer`,
+`MemberAnswer`, `Break`, `GenesisStep`, `CasOutcome`, `AfterCas`, `TrimOutcome`, `ClockJump`,
+`CommittedVerdict`, `FenceEnd` and `WitnessInliers`). The contract names it as `law::Refusal` and never imports
+it by glob.
+
+### 2.2 `logkeeper-contract`
+
+The modules stay private behind the root (R7b). The module order, where each module names only modules before
+it (R8b), becomes: `sign`, `identity`, `segment`, `checkpoint`, `basis`, `genesis`, `head`, `error`, `verify`,
+`api`, `keys`, `roles`. `roles` is new and comes last, because it names the answer types of `api`. `api` keeps
+the answer types and `check_drop`. The `LogApi` trait is deleted, and the helpers generic over a log
+(`feed_via`, `admit_drop`) move to `roles` with `Sealed` and `ResealFailed`, which name `dyn Writer`.
+
+#### `head` (`contract/src/head.rs`)
+
+```rust
+pub const HEAD_TAG: &[u8] = b"logkeeper/head/v14\0";          // was v13
+/// Most bytes a terminal seal's memo may carry.
+pub const MAX_TERMINAL_MEMO: usize = 64;
+
+pub enum Head {
+    Hot { segment: SegmentId, writer: KeyDigest, genesis: SegmentGenesis },
+    Cold { root: Bytes, through: Lsn, chain: Digest32, basis: RootBasis, last_masking: Lsn },
+    End {
+        end: Lsn,
+        root: Option<Bytes>,
+        chain: Digest32,
+        basis: RootBasis,
+        cause: EndCause,          // replaces `successor` and `lost`
+        last_masking: Lsn,
+    },
+}
+
+pub enum EndCause {
+    /// A pool move: the successor pool adopts `root` at `end`.
+    Moved { to: (PoolId, DbId) },
+    /// A declared loss. `basis` is `RootBasis::Lost`. `successor` names the
+    /// database that continues the history, when there is one.
+    Lost { successor: Option<(PoolId, DbId)> },
+    /// The terminal seal. `last` is the fenced final segment when the head was
+    /// `Hot` (reads walk down from it), `None` when it was `Cold`. `memo` is the
+    /// caller's, at most `MAX_TERMINAL_MEMO` bytes, never interpreted.
+    Terminal { last: Option<Box<SegmentGenesis>>, memo: Bytes },
+}
+
+pub enum Next {
+    /// A new segment, `base = E + 1`, written by the sealer. `checkpoint`
+    /// (from `Hot` only) is the handover checkpoint, `through <= E`.
+    Hot { checkpoint: Option<Checkpoint> },
+    /// `Hot -> Cold`: `through == E`, `chain` the chain at `E`.
+    Park { root: Bytes, through: Lsn, chain: Digest32, last_masking: Lsn },
+    /// `Cold -> Cold`: folds `leaves` (at least one) onto the cold head's checkpoint.
+    Reroot { root: Bytes, through: Lsn, chain: Digest32, leaves: Vec<Digest32>, last_masking: Lsn },
+    End(Ending),
+}
+
+pub enum Ending {
+    /// From `Hot`, `checkpoint` is required and must be exact at `E`; the
+    /// head's `root` is the bytes its verification fetched. From `Cold` it must
+    /// be `None`, and the cold root and basis carry over.
+    Moved { to: (PoolId, DbId), checkpoint: Option<Checkpoint> },
+    /// Only from `Hot`, and only when the fence reaches no quorum. `durable` is
+    /// the newest checkpoint, or `None` for the birth basis (Ruling 5).
+    Lost { evidence: LossEvidence, durable: Option<Checkpoint>, successor: Option<(PoolId, DbId)> },
+    /// TERM-v1.
+    Terminal { expected_end: Lsn, memo: Bytes },
+}
+```
+
+`HeadRecord`, `HeadVersion` and `Versioned<T>` are unchanged. `HeadRecord::bytes`/`decode` for `End`
+(tag byte `3`) become `end u64 ‖ root opt ‖ chain 32 ‖ basis ‖ cause ‖ last_masking u64`, where `cause` is:
+- `1 ‖ pool str ‖ db u128` for `Moved`;
+- `2 ‖ opt(pool str ‖ db u128)` for `Lost`;
+- `3 ‖ opt(u32 len ‖ genesis) ‖ u16 len ‖ memo` for `Terminal`.
+
+`decode` refuses (returns `None`) in four cases:
+- a memo longer than `MAX_TERMINAL_MEMO`;
+- a `last` whose `db` differs from the record's;
+- a `last` whose `base > end + 1`;
+- any other cause byte.
+
+`Head::End`'s `lost: bool` is gone. The invariant it carried becomes `Head::check_basis`:
+`matches!(cause, EndCause::Lost { .. }) == basis.is_lost()`, else `UnprovenLoss`.
+
+#### `checkpoint` (`contract/src/checkpoint.rs`)
+
+```rust
+/// The root digest of a `Sealed` checkpoint built without a root (a rootless
+/// `End`): it names no root object, so only `verify_evidence` applies to it.
+pub const NO_ROOT: Digest32 = [0; 32];
+```
+
+Today `Log::seal` already writes `[0; 32]` there. This only names it (§9, OQ-8).
+
+#### `error` (`contract/src/error.rs`): `LogError` becomes `Refusal`
+
+```rust
+/// A definite refusal: the call changed nothing it was asked to change (§5).
+pub enum Refusal {
+    Fenced,
+    NotWriter,
+    NotSilent { remaining_ms: u64 },
+    NotInScope,
+    Gap { accepted: Lsn },
+    Full,
+    NotFound,
+    Exists,
+    FormatUnsupported,
+    HeadMoved { current: Box<Versioned<Head>> },   // was LogError::Moved
+    Ended { current: Box<Versioned<Head>> },       // was LogError::Ended (no payload)
+    TailBeyondRoot { end: Lsn },
+    RootBeyondTail { end: Lsn },
+    UnprovenLoss,
+    NotLost,
+    StaleRoot { through: Lsn },
+    ChainMismatch { chain: Digest32 },
+    InvalidFence,
+    InvalidBasis,
+    ForkParent,
+    RootUnavailable,
+    Trimmed { base: Lsn },
+    NotFenced,
+    Needed { through: Lsn },
+    Expired,
+    TooLarge { max: usize },
+    Punctured,
+    Busy,
+    Corrupted,
+    // New:
+    /// TERM-v1: the recovered (or parked) end is `actual`, not `expected_end`.
+    EndMismatch { actual: Lsn },
+    /// No quorum, register or key home answered, and nothing was written.
+    /// The definite half of the old `Unavailable`.
+    Unreachable,
+    /// `checkpoint`/`committed_seal`: `through` is not committed yet.
+    /// Was `Unavailable` there.
+    Uncommitted { commit: Lsn },
+    /// The position space is exhausted (`base` would reach `u64::MAX`).
+    Exhausted,
+}
+
+/// A write's failure: definite, or unknown.
+pub enum WriteError {
+    /// Nothing the call was asked to do took effect (§5 names the test for each).
+    Definite(Refusal),
+    /// The call may or may not have taken effect. §5 gives the replay rule.
+    Unknown(Unknown),
+}
+
+/// Diagnostics only: the outcome is unknown whatever the cause.
+pub struct Unknown { pub cause: UnknownCause }
+pub enum UnknownCause {
+    /// An append was sent, no quorum acknowledged it, and a member may hold it.
+    Append,
+    /// The register put timed out or failed ambiguously, and re-reading did not settle it.
+    Register,
+    /// An idempotent keeper act (fence, trim, keeper drop) reached no quorum.
+    Keepers,
+}
+
+pub type ReadResult<T> = Result<T, Refusal>;
+pub type WriteResult<T> = Result<T, WriteError>;
+
+impl From<CheckpointError> for Refusal { /* as today's impl for LogError */ }
+impl From<Refusal> for WriteError { fn from(r: Refusal) -> Self { WriteError::Definite(r) } }
+```
+
+`LogError`, `LogResult` and `LogError::Unavailable` are deleted. `Display` keeps the one custom case
+(`NotLost`).
+
+#### `verify` (`contract/src/verify.rs`): shapes and replay
+
+```rust
+impl Head {
+    /// The law's view of this head.
+    pub fn shape(&self) -> law::HeadShape;
+    /// `Some(kind)` for an `End` head.
+    pub fn end_kind(&self) -> Option<law::EndKind>;
+}
+
+impl Next {
+    /// The law's view of `next` against `head`. It computes the following:
+    /// - `evidence_covers` is `LossEvidence::covers` over a hot head's members
+    ///   (`false` for any other head);
+    /// - `fold_matches` is `chain_fold_leaves(cold chain, leaves) == chain`
+    ///   (`false` for a non-cold head);
+    /// - the checkpoint cuts are `(cp.through, cp.chain)`.
+    /// It verifies nothing: §4.1 step 4 verifies every checkpoint before this is called.
+    pub fn shape(&self, head: &Head) -> law::NextShape;
+}
+
+impl Ending {
+    /// Whether `head` already records this ending: the replay test after an
+    /// `Unknown` seal (§5.3). `Terminal`: `End { cause: Terminal { memo }, end }`
+    /// with `end == expected_end` and the same memo. `Moved`: `End { cause:
+    /// Moved { to } }` with the same `to`. `Lost`: `End { cause: Lost {
+    /// successor } }` with the same successor.
+    pub fn settled_by(&self, head: &Head) -> bool;
+}
+
+impl Refusal {
+    /// The contract refusal for a law refusal:
+    /// - `Ended { .. }` becomes `Ended { current }`;
+    /// - `ChainMismatch` carries `chain`, the chain the seal compared against
+    ///   (the recovered chain at `E` for `Park` and `Moved`, the fold for `Reroot`);
+    /// - positions become `Lsn`;
+    /// - `Inconsistent` becomes `Corrupted`.
+    pub fn from_law(refusal: law::Refusal, current: &Versioned<Head>, chain: Digest32) -> Refusal;
+}
+```
+
+`Head::check_basis` and `RootBasis::fold` stay. `fold`'s refusals keep their order (§3.3) and are what the law
+encodes.
+
+#### `api` (`contract/src/api.rs`)
+
+`Query`, `Answer`, `Page`, `TimeWitness`, `SignedWitness`, `MAX_WITNESS_STEP`, `Witnessed`, `Appended`,
+`Fresh`, `Feed` and `BoxFuture` are unchanged, except that `Witnessed::check` returns
+`ReadResult<TimeWitness>`. `check_drop` stays here and returns `ReadResult<()>`.
+
+#### `roles` (`contract/src/roles.rs`, new): seal results and log helpers
+
+```rust
+/// What a seal installed.
+pub enum Sealed {
+    /// `Next::Hot`: the head, and the only capability to write its segment.
+    Hot { head: Versioned<Head>, writer: Box<dyn Writer> },
+    /// Every other `Next`.
+    Settled(Versioned<Head>),
+}
+
+/// A failed `Writer::reseal`. `writer` is returned only when the refusal was
+/// decided before any fence request was sent, so the segment is still writable.
+pub struct ResealFailed { pub error: WriteError, pub writer: Option<Box<dyn Writer>> }
+
+pub async fn feed_via<L: Reads + ?Sized>(log: &L, db: &DbRef, from: Lsn, max: usize) -> ReadResult<Feed>;
+pub async fn admit_drop<L: Reads + ?Sized>(log: &L, segment: &SegmentRef, coverage: &Checkpoint,
+                  verifier: &dyn IdentityVerifier, fetch: &dyn RootFetch) -> ReadResult<()>;
+```
+
+`feed_via` gains the terminal case (§4.4).
+
+#### `roles`, continued: the five role traits
+
+All five traits are object-safe, as `LogApi` is today. RTDB holds `Arc<dyn …>` logs (§9, OQ-6).
+
+```rust
+/// Authority acts on the head register. Each is a write.
+pub trait Heads: Send + Sync {
+    fn create<'a>(&'a self, db: &'a DbRef, root: Bytes) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
+    #[allow(clippy::too_many_arguments)]
+    fn adopt<'a>(&'a self, db: &'a DbRef, root: Bytes, through: Lsn, chain: Digest32,
+                 basis: RootBasis, last_masking: Lsn, after: HeadVersion)
+        -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
+    /// The only authority act (§3, §4).
+    fn seal<'a>(&'a self, db: &'a DbRef, expected: HeadVersion, next: Next)
+        -> BoxFuture<'a, WriteResult<Sealed>>;
+}
+
+/// Everything that reads the register or the keepers. Nothing here writes.
+pub trait Reads: Send + Sync {
+    fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>>;
+    fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Fresh>>;
+    fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>>;
+    fn read<'a>(&'a self, segment: &'a SegmentRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Page>>;
+    fn predecessor<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<SegmentRef>>>;
+    fn genesis<'a>(&'a self, segment: SegmentId, members: &'a [Member]) -> BoxFuture<'a, ReadResult<SegmentRef>>;
+    fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>> {
+        Box::pin(feed_via(self, db, from, max))
+    }
+}
+
+/// The capability to write one segment, returned only by `Heads::seal(Next::Hot)`
+/// and `Writer::reseal`. Not `Clone`, not `Copy`. Dropping it zeroizes its
+/// signer, its data key `K_S` and the signers of its own sealed predecessors,
+/// and stops its beacons. Dropping it does not fence the segment. Holding it
+/// never implies liveness: any member may have fenced the segment, and only an
+/// `append` or `needs_reseal` tells.
+pub trait Writer: Send + Sync {
+    fn segment(&self) -> &SegmentRef;
+    /// Seals payloads under `K_S` and appends at `at` (§5.1 classifies every outcome).
+    fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>>;
+    /// SPEC §3.3, unchanged except that `segment` is this writer's.
+    fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint>;
+    /// SPEC §3.3 "Capturing a cut's evidence", for this writer's segment.
+    fn committed_seal(&self, through: Lsn) -> ReadResult<BatchSeal>;
+    /// A member fenced, expired or degraded the segment, or `D_seg` or `2^30` was reached.
+    fn needs_reseal(&self) -> bool;
+    /// Self-seal onto a fresh segment and `K_S`, consuming this writer.
+    fn reseal(self: Box<Self>, checkpoint: Option<Checkpoint>)
+        -> BoxFuture<'static, Result<Box<dyn Writer>, ResealFailed>>;
+}
+
+/// Keeper-side hygiene and fencing. Each is idempotent.
+pub trait Maintenance: Send + Sync {
+    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, WriteResult<FenceCertificate>>;
+    fn trim<'a>(&'a self, segment: &'a SegmentRef, coverage: &'a Checkpoint) -> BoxFuture<'a, WriteResult<()>>;
+    fn drop_segment<'a>(&'a self, segment: &'a SegmentRef, coverage: &'a Checkpoint) -> BoxFuture<'a, WriteResult<()>>;
+}
+
+/// Keeper-witnessed time. Writes nothing.
+pub trait Clock: Send + Sync {
+    fn witness<'a>(&'a self, scope: &'a Scope, nonce: [u8; 32]) -> BoxFuture<'a, ReadResult<Witnessed>>;
+}
+```
+
+`LogApi`'s 20 methods are distributed as follows:
+
+| `LogApi` method | API-v1 |
+| --- | --- |
+| `set_root_fetch` | deleted; a constructor argument |
+| `head`, `fresh`, `query`, `read`, `predecessor`, `genesis`, `feed` | `Reads` |
+| `create`, `adopt`, `seal` | `Heads` |
+| `append`, `checkpoint`, `committed_seal`, `needs_reseal`, `reseal` | `Writer` (the segment argument is gone) |
+| `fence`, `trim`, `drop_segment` | `Maintenance` |
+| `witness` | `Clock` |
+
+`Box<dyn Writer>` cannot be cloned, because `dyn Writer` does not implement `Clone`. A `compile_fail` doctest
+on `Writer` pins this:
+
+```rust,compile_fail
+fn twice(w: Box<dyn logkeeper_contract::Writer>) -> (Box<dyn logkeeper_contract::Writer>, Box<dyn logkeeper_contract::Writer>) {
+    (w.clone(), w)
+}
+```
+
+### 2.3 `logkeeper` (client): `src/log.rs` and new `src/writer.rs`
+
+```rust
+// src/log.rs
+impl Log {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(port: Arc<dyn KeeperPort>, registers: Arc<dyn RegisterStore>,
+               segment_keys: Arc<dyn SegmentKeys>, keepers: KeeperSet, cell: CellId, pool: PoolId,
+               config: LogConfig, verifier: Arc<dyn IdentityVerifier>,
+               roots: Arc<dyn RootFetch>) -> Result<Self, String>;   // `roots` is new
+    // `set_root_fetch` is deleted. `Inner::roots` becomes `Arc<dyn RootFetch>` (no Mutex, no Option).
+}
+impl Heads for Log { .. }  impl Reads for Log { .. }  impl Maintenance for Log { .. }  impl Clock for Log { .. }
+
+// src/node.rs (feature `stream`)
+impl NodeConfig {
+    pub fn log(&self, /* as today */, roots: Arc<dyn RootFetch>) -> io::Result<Log>;
+    pub async fn connect(&self, roots: Arc<dyn RootFetch>) -> io::Result<(Log, Option<KeeperDirectory>)>;
+}
+
+// src/writer.rs (new, private): moved out of log.rs
+struct WriterCore {                // was `struct Writer` in log.rs
+    segment: SegmentRef,
+    secrets: Mutex<Option<Secrets>>,   // taken (and so zeroized) by WriterHandle::drop
+    predecessors: Vec<SealedPredecessor>,  // `own` signers move into `Secrets`
+    created_at: Instant,
+    state: Mutex<WriterState>,
+    lanes: Vec<mpsc::UnboundedSender<Job>>,
+    notify: Notify,
+    stop: CancellationToken,
+    degraded: AtomicBool,
+}
+struct Secrets { signer: Arc<Signer>, data_key: Key32, own: Vec<(SegmentId, Arc<Signer>)> }
+pub(crate) struct WriterHandle { log: Log, core: Arc<WriterCore> }   // no Clone, no Copy
+impl logkeeper_contract::Writer for WriterHandle { .. }
+impl Drop for WriterHandle { fn drop(&mut self) { /* stop.cancel(); secrets.take(); writers.remove(id) */ } }
+```
+
+`Inner::writers` becomes `Mutex<HashMap<SegmentId, Weak<WriterCore>>>`. `seal` uses it only to mark a held
+writer `Fenced` before it fences that writer's own segment. Beacons and lanes hold `Arc<WriterCore>` and exit
+when `stop` is cancelled or `secrets` is `None`. The `Arc<WriterCore>` therefore outlives the handle only
+until those tasks exit, and by then it holds no key. `Signer` is the zeroizing signer of §2.5.
+
+The client's public surface gains no concrete writer type: callers hold `Box<dyn Writer>`.
+
+### 2.4 `logkeeper-testkit`
+
+- `MemoryLog` implements `Heads`, `Reads`, `Maintenance` and `Clock`. Its `seal` goes through
+  `law::transition`, as `Log::seal` does.
+- A private `MemoryWriter` implements `Writer`.
+- `MemoryLog::handle(..)` gains `roots: Arc<dyn RootFetch>`.
+- `conformance::LogHarness` becomes:
+
+```rust
+pub trait LogHarness {
+    type Log: Heads + Reads + Maintenance + Clock + 'static;
+    fn node(&self, n: u8) -> Self::Log { self.node_with(n, Arc::new(NoRoots)) }
+    fn node_with(&self, n: u8, roots: Arc<dyn RootFetch>) -> Self::Log;
+    fn outsider(&self) -> Self::Log;
+    fn db(&self, n: u128) -> DbRef;
+    fn quiet(&self) -> Duration;
+    fn key(&self, n: u8) -> [u8; 32];
+    fn verifier(&self) -> Arc<dyn IdentityVerifier>;
+}
+```
+
+`log_history::VERSION` goes from 14 to 15: the exported next kinds become `"hot" | "park" | "reroot" | "moved" |
+"lost" | "terminal"`.
+
+### 2.5 `logkeeper-contract::sign`: zeroizing `Signer` (§9, OQ-5)
+
+```rust
+/// A private Ed25519 key, zeroized on drop.
+pub struct Signer(ed25519_dalek::SigningKey);            // was ring::signature::Ed25519KeyPair
+impl Signer {
+    pub fn from_seed(seed: &[u8; 32]) -> Self;
+    pub fn from_pkcs8(pkcs8: &[u8]) -> Option<Self>;       // via ed25519_dalek::pkcs8 (feature "pkcs8")
+    pub fn generate() -> Self;                             // no longer returns the PKCS#8 bytes
+    pub fn public_key(&self) -> [u8; 32];
+    pub fn sign(&self, kind: SignKind, bytes: &[u8]) -> [u8; 64];
+}
+```
+
+The dependency is `ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize",
+"pkcs8", "rand_core"] }`, and `SigningKey` is `ZeroizeOnDrop`. `verify_signature` stays on `ring`: Ed25519
+signatures are standard, so this changes no bytes on the wire or at rest. `Signer::generate`'s callers
+(`Log::prepare`, testkit) drop the unused `_` PKCS#8 binding.
+
+### 2.6 `logkeeper-history`, `logkeeper-keeper`, `logkeeper-proto`, `logkeeper-server`
+
+- `history`: `InclusionProof` anchoring (`anchor_head`) treats `Head::End { cause: EndCause::Terminal { last:
+  Some(g), .. }, end, .. }` as a segment anchor. It walks from `g` (capped at `end`) exactly as from
+  `Head::Hot { genesis: g }`. A rootless `End` of any other cause stays `ProofError::NoAnchor`. `PROOF_TAG` is
+  unchanged: proof bytes do not embed heads.
+- `keeper`, `proto`, `server`: **no change** (§4.5).
+
+---
+
+## 3. The transition table (`law::transition`)
+
+Inputs are `head × next × recovered`; outputs are a `Transition` or a `law::Refusal`. "—" means any value. Rows
+are evaluated top to bottom within a head, and the first matching row wins. Verus proves the function equal to
+this table and total over all inputs, with no panics and no overflow (§6).
+
+### 3.1 `End { kind, end }` head
+
+| next | recovered | result |
+| --- | --- | --- |
+| — | — | `Err(Ended { kind })`: terminal for every cause. A **wake** (`Hot`) of a `Terminal` end is refused here |
+
+### 3.2 `Hot` head
+
+| next | recovered | result |
+| --- | --- | --- |
+| `Reroot{..}` | — | `Err(InvalidBasis)`: re-root is Cold→Cold |
+| `End(Moved{checkpoint: None})` | — | `Err(InvalidBasis)`: a move from Hot needs a root exact at `E` |
+| `End(Lost{evidence_covers: false})` | — | `Err(UnprovenLoss)` |
+| any other | `NotRun` | `Ok(Fence)` |
+| `End(Lost{evidence_covers: true})` | `NoQuorum` | `Ok(DeclareLoss)` |
+| any other | `NoQuorum` | `Err(Unreachable)` |
+| `End(Lost{..})` | `Fenced(_)` | `Err(NotLost)` |
+| `Hot{handover: Some(t)}`, `t > E` | `Fenced(E, _)` | `Err(InvalidBasis)` |
+| `Hot{..}`, `E >= u64::MAX - 1` | `Fenced(E, _)` | `Err(Exhausted)` |
+| `Hot{..}` | `Fenced(E, _)` | `Ok(Install { base: E + 1 })` |
+| `Park{cut: (t, c)}`, `t < E` | `Fenced(E, _)` | `Err(TailBeyondRoot { end: E })` |
+| `Park{cut: (t, c)}`, `t > E` | `Fenced(E, _)` | `Err(RootBeyondTail { end: E })` |
+| `Park{cut: (E, c)}`, `c != chain_E` | `Fenced(E, chain_E)` | `Err(ChainMismatch)` |
+| `Park{cut: (E, chain_E)}` | `Fenced(E, chain_E)` | `Ok(Park { through: E })` |
+| `End(Moved{checkpoint: Some((t, c))})`, `t < E` | `Fenced(E, _)` | `Err(TailBeyondRoot { end: E })` |
+| `End(Moved{checkpoint: Some((t, c))})`, `t > E` | `Fenced(E, _)` | `Err(RootBeyondTail { end: E })` |
+| `End(Moved{checkpoint: Some((E, c))})`, `c != chain_E` | `Fenced(E, chain_E)` | `Err(ChainMismatch)` |
+| `End(Moved{checkpoint: Some((E, chain_E))})` | `Fenced(E, chain_E)` | `Ok(End { kind: Moved, end: E })` |
+| `End(Terminal{expected_end: x})`, `x != E` | `Fenced(E, _)` | `Err(EndMismatch { actual: E })` |
+| `End(Terminal{expected_end: E})` | `Fenced(E, _)` | `Ok(End { kind: Terminal, end: E })` |
+
+`Reroot` × `Fenced` is unreachable after the first row, but the function still answers it
+(`Err(InvalidBasis)`); totality is proved, not assumed.
+
+### 3.3 `Cold { through: T, checkpointed }` head
+
+| next | recovered | result |
+| --- | --- | --- |
+| — | `Fenced(_)` or `NoQuorum` | `Err(Inconsistent)`: a cold head has no segment to fence |
+| `Hot{handover: Some(_)}` | `NotRun` | `Err(InvalidBasis)`: a handover checkpoint is from Hot only |
+| `Hot{handover: None}`, `T >= u64::MAX - 1` | `NotRun` | `Err(Exhausted)` |
+| `Hot{handover: None}` | `NotRun` | `Ok(Install { base: T + 1 })`: **wake** |
+| `Park{..}` | `NotRun` | `Err(InvalidBasis)`: park is Hot→Cold |
+| `Reroot{through: t}`, `t <= T` | `NotRun` | `Err(StaleRoot { through: T })` |
+| `Reroot{through: t, leaves: n}`, `n != t - T` | `NotRun` | `Err(InvalidBasis)` |
+| `Reroot{fold_matches: false}` | `NotRun` | `Err(ChainMismatch)` |
+| `Reroot{..}`, `!checkpointed` | `NotRun` | `Err(InvalidBasis)` |
+| `Reroot{through: t}` | `NotRun` | `Ok(Reroot { through: t })` |
+| `End(Moved{checkpoint: Some(_)})` | `NotRun` | `Err(InvalidBasis)`: the cold root carries over |
+| `End(Moved{checkpoint: None})` | `NotRun` | `Ok(End { kind: Moved, end: T })` |
+| `End(Lost{..})` | `NotRun` | `Err(UnprovenLoss)`: a cold head has nothing to lose |
+| `End(Terminal{expected_end: x})`, `x != T` | `NotRun` | `Err(EndMismatch { actual: T })` |
+| `End(Terminal{expected_end: T})` | `NotRun` | `Ok(End { kind: Terminal, end: T })` |
+
+The `Reroot` rows keep `RootBasis::fold`'s order (`StaleRoot`, count, chain, basis).
+
+### 3.4 What changes against today
+
+- **Order.** Refusals that do not depend on `E` are decided before the fence:
+  - `Hot` × `Reroot`;
+  - `Hot` × `Moved` without a checkpoint;
+  - `Hot` × `Lost` without covering evidence.
+
+  Today the first two fence and then refuse (§9, OQ-12).
+- **Moved from Hot** needs a checkpoint at `E`. RTDB always parks before it moves, so it never sends this.
+- **Terminal** is new: from `Hot` it fences; from `Cold` it is exact on `through`.
+- **`Exhausted`** replaces an unchecked `end.0 + 1` (`Log::prepare`: `base: Lsn(end.0 + 1)`).
+
+### 3.5 Lean mapping
+
+The Lean head model (`verification/lean/Logkeeper/Ideal/System.lean`, `Step`) has
+`Head = hot | cold | done | moved` and `Next = hot | cold | done | moved`. The model's `done` stands for both
+`Lost` and `Terminal`.
+
+| `law::transition` result | Lean `Step` |
+| --- | --- |
+| `Hot` × `Hot` × `Fenced` → `Install` | `Step.sealTo` with `Next.hot S'` (`NextOk`: `base = E + 1`, chain at `E`) |
+| `Hot` × `Park` × `Fenced` → `Park` | `Step.sealTo` with `Next.cold root` |
+| `Hot` × `End(Moved)` × `Fenced` → `End{Moved}` | `Step.sealTo` with `Next.moved root`; the successor's `Step.adopt` |
+| `Hot` × `End(Terminal)` × `Fenced` → `End{Terminal}` | `Step.sealTo` with `Next.done` |
+| `Hot` × `End(Lost)` × `NoQuorum` → `DeclareLoss` | `Step.declareLoss` |
+| `Cold` × `Hot` × `NotRun` → `Install` (wake) | `Step.wake` |
+| `Cold` × `Reroot` → `Reroot` | no `Step`. `Roots.lean`: `reroot_extends`, `reroot_extends_history` |
+| `Cold` × `End(Moved \| Terminal)` → `End` | **no `Step` (gap)**: planned `Step.endCold` (commit 9) |
+| every `Err(_)` | no `Step`: the state is unchanged |
+| `End` × anything → `Ended` | `done` has no outgoing `Step`; `moved` has only the successor's `adopt` |
+
+---
+
+## 4. TERM-v1 protocol
+
+### 4.1 `seal`, in order (client `Log::seal`; `MemoryLog::seal` follows the same order)
+
+1. **Scope.** `db` outside the handle's `{cell, pool}` → `Definite(NotInScope)`.
+2. **Read the head**, strongly consistent. This gives:
+   - `None` → `Definite(NotFound)`;
+   - a decode failure → `Definite(FormatUnsupported)`;
+   - another db → `Definite(Corrupted)`;
+   - register `Busy` → `Definite(Busy)`;
+   - unreachable → `Definite(Unreachable)`.
+3. **Version.** `current.version != expected` → `Definite(HeadMoved { current })`.
+4. **Validate the inputs** (contract checks, before any fence):
+   - `Ending::Terminal.memo.len() > MAX_TERMINAL_MEMO` → `TooLarge { max: 64 }`.
+   - The handover, moved and durable checkpoints must verify: `same_database`, then `Checkpoint::verify`
+     (giving `InvalidBasis`, `InvalidFence`, `RootUnavailable` or `ForkParent`). `verify`'s `FetchedRoot.bytes`
+     become the `End.root` of `Moved` and of `Lost` with `durable`.
+   - A cold head's `check_basis` (the wake path's existing check).
+   - Compute `evidence_covers` and `fold_matches`.
+   - Build `head.shape()` and `next.shape(..)`.
+5. **`law::transition(shape, next_shape, Recovered::NotRun)`.** An `Err(r)` returns
+   `Definite(Refusal::from_law(r, &current, chain))`. A result other than `Fence` is final: go to 8.
+6. **Fence** (Hot only):
+   - If this process holds a writer for the head's segment, mark its core `Fenced`.
+   - `fence_recover(segment)`: `Fence` to all members, recover `E` and the chain at `E`, and re-replicate the
+     tail to a quorum (K5).
+   - `NotSilent`, `NotInScope` and `Corrupted` from the fence return `Definite(..)` at once.
+   - A quorum gives `Recovered::Fenced(Cut { E, chain_E })`; no quorum gives `Recovered::NoQuorum`.
+7. **`law::transition(shape, next_shape, recovered)`**: map an `Err` as in step 5.
+8. **Carry out the transition**, with no further decision:
+   - `Install { base }`:
+     1. `prepare` (fresh `K_S` and writer key; `Full`, `NotInScope` or `Unreachable` from genesis are
+        definite);
+     2. `admit` against the old segment;
+     3. CAS `Hot`.
+   - `Park { through }`: CAS `Cold { basis: Checkpoint(Sealed(fence cert, root_digest(root))) }`, with
+     `last_masking = max(given, recovered).min(through)` as today.
+   - `Reroot { through }`: CAS `Cold { basis: RootBasis::fold(..)? }`.
+   - `End { kind, end }`: build the `End` head (§4.2) and CAS it.
+   - `DeclareLoss`: resolve the durable point (`durable`, else `birth_durable_point`), then CAS
+     `End { cause: Lost { successor }, basis: Lost { durable, evidence } }`.
+9. **CAS** from `expected` (`If-Match`), followed by `law::after_cas` as today:
+   - `Won`: if `Install`, return `Sealed::Hot { head, writer }`, else `Sealed::Settled(head)`.
+   - `Lost`: re-read and return `Definite(HeadMoved { current })`.
+   - `Ambiguous`, settled by the nonce re-read: as `Won` or `Lost`.
+   - `Ambiguous` and still unsettled: `Unknown(Register)`, with the prepared segment recorded as an orphan, never
+     installed.
+10. **After a won CAS over a Hot head**, the old segment's recovered end goes into `Inner::ends`. A process that
+    held that segment's writer core removes it from `writers`; the core's handle, if alive, now refuses
+    `Definite(Fenced)`.
+
+### 4.2 The terminal `End` head
+
+**From `Hot`**, at the recovered `Cut { E, chain_E }` and recovered masking `m`:
+
+```text
+End {
+    end: E,
+    root: None,
+    chain: chain_E,
+    basis: RootBasis::Checkpoint(Checkpoint::sealed(last, E, chain_E, NO_ROOT, m, fence_certificate)),
+    cause: EndCause::Terminal { last: Some(Box::new(last.genesis)), memo },
+    last_masking: m,
+}
+```
+
+**From `Cold { root, through, chain, basis, last_masking }`**:
+
+```text
+End { end: through, root: Some(root), chain, basis, cause: Terminal { last: None, memo }, last_masking }
+```
+
+`check_basis` accepts both. The cause is not `Lost` and the basis is not `Lost`. A `None` root checks the
+basis checkpoint's evidence only (`verify_evidence`), as it does today for rootless ends.
+
+The other ends, for completeness (behaviour as today unless marked):
+- **`Moved` from `Hot`** (new):
+  - `root: Some(fetched.bytes)`, where `fetched` comes from verifying the given checkpoint `cp`;
+  - `basis: Checkpoint(Checkpoint::sealed(last, E, chain_E, cp.root, max(cp.last_masking, m).min(E), cert))`.
+- **`Moved` from `Cold`:** the root, basis, chain and `last_masking` carry over, with `end = through`.
+- **`Lost`:**
+  - `basis: Lost { durable, evidence }`;
+  - `root` is the `fetched.bytes` of `durable` when there is one, else `None`;
+  - `end`, `chain` and `last_masking` come from the durable point, as `birth_durable_point` resolves it today.
+
+### 4.3 Irrevocability and wake refusal
+
+- `law::transition` refuses every `next` on an `End` head, so `seal` returns `Definite(Ended { current })`.
+  Covered by `a_wake_of_a_terminal_head_is_refused_ended`.
+- `Writer::reseal` reads the head first. An `End` head gives `Definite(Ended { current })`, with
+  `ResealFailed.writer = None`.
+- `adopt` is create-only on another register and does not read the source head. Only RTDB adopts, and only
+  from `End { cause: Moved { to } }` naming its own pool. That is the existing `adopt_moved` check, now matched
+  on `cause`.
+- Nothing un-fences a keeper (K2), and nothing rewrites an `End` (the register CAS only moves forward from
+  `expected`, and the law gives no transition out of `End`).
+
+### 4.4 Reads, feeds and proofs at the final cut
+
+- `Reads::fresh(db)` returns `Fresh::Settled(End head)`. Its cut is `end`.
+- `recorded_end(segment)` (client, private) gains a branch for `Head::End { cause: Terminal { last: Some(g) },
+  end, .. }`:
+  - it inserts `ends[g.id()] = end`;
+  - it walks `g`'s `Predecessor::Segment` links exactly as from a `Hot` genesis (at most 64).
+- `read(last, from, max)` therefore answers `committed = end`, `sealed = true`. It never returns a record above
+  `end`, even one that a minority keeper accepted above `E` without a quorum: the existing
+  `take_while(at <= committed)` caps it.
+- `feed_via` (contract) adds one arm:
+  - `Head::End { cause: Terminal { last: Some(g) }, end, .. }` → the segment is `g`, capped at `end`:
+    - `from > end` gives `Feed::Records { records: [], committed: end }`;
+    - otherwise it walks down from `g` as for `Hot`, and `read` caps at `end`.
+  - Every other `End`, `Terminal { last: None }` included, keeps today's arm (`History { through: end }` for
+    `from <= end`).
+- `predecessor` and `genesis` are unchanged. `genesis` of the final segment never needs keepers, because `last`
+  is in the head.
+- History proofs: §2.6.
+- **Key cache.** Reads fetch `K_S` as for any sealed segment (cached `<= L_KEY`). A terminal seal deletes no
+  `K_S`, so reads keep decrypting until `drop_segment`.
+
+### 4.5 Keeper side: the terminal fence and seal, the wire, `Event` and the WAL
+
+- **Fence.** The terminal fence is the ordinary `SegRequest::Fence { segment }`, with the writer's key or an
+  in-scope caller after quiet `q` (K2). Each keeper persists `Event::Fenced { segment }` to the WAL before it
+  replies `SegReply::Fenced(SegState { fence: Some(SignedFenced) .. })`. The quorum's signed replies are the
+  `FenceCertificate` in the `End` basis.
+- **Re-replication.** This is the ordinary `SegRequest::Repair` (K5), which persists `Event::Accepted`.
+- **Seal.** There is no keeper-side seal. Terminality is a fact of the head register, the only authority
+  (IDEAL §2.2). Keepers keep serving the fenced segment:
+  - `Query` → `Fenced(state)`;
+  - `Read` and `Describe` as today.
+- **Disposal.** Keepers keep the fenced segment's bytes until `SegRequest::Drop`, which `drop_segment` sends
+  only after deleting `K_S`. Empty-segment expiry (K6) can tombstone a terminal segment only if it holds no
+  record (`accepted == base - 1`), which loses nothing a reader could ask for. A stray minority record above
+  `E` stays on its keeper until the drop and is never served (§4.4).
+- **Wire and WAL impact: none.**
+  - `proto`: `SegRequest`, `SegReply`, `SegRefusal`, `SegState` and `Event` are unchanged; `wire::VERSION`
+    stays `0xEF`.
+  - `keeper`: the WAL `MAGIC` stays `LKSEGW17`, and `Segments::decide`/`step` are unchanged.
+- The only format change is the head register's: `HEAD_TAG` v13 → v14, a hard cutover (L8). Older head records
+  decode to `None` and are refused `FormatUnsupported`.
+
+### 4.6 Disposal happens only on Drop
+
+- **The seal disposes of nothing.** A terminal seal deletes no `K_S` and drops no keeper bytes. Its CAS is not
+  an `Install`, so `law::after_cas` runs no orphan sweep. Nothing else (no root, no hint) is disposed of either.
+- **The database's disposal is `Maintenance::drop_segment(segment, coverage)`**, under the IDEAL §0.1 law:
+  `coverage.through >= E(S)`, verified. RTDB calls it when it drops the database, through its existing
+  disposal marker.
+- **Covering the final segment of a rootless terminal end.** Its basis checkpoint names `NO_ROOT`, so its own
+  checkpoint cannot cover it. The dropper flushes a root at `E` and builds
+  `Checkpoint { root: root_digest(root), ..basis_checkpoint.clone() }`. The `Sealed` evidence binds `(E, chain)`,
+  not the root, so this verifies (§9, OQ-8).
+- **The writer's keys are disposed of only when its `Box<dyn Writer>` drops** (`WriterHandle::drop`).
+
+---
+
+## 5. `LogError` classification (30 variants)
+
+`LogError` today has **30** variants, not about 32 (`contract/src/error.rs`). Classes:
+- **D** (Definite): nothing the call was asked to change changed. For an append, no keeper holds the batch.
+  For a seal, create or adopt, the head is unchanged and no writer was installed.
+- **U** (Unknown): the call may have taken effect.
+- **C** (Caller-bug): definite, delivered as `Definite(..)`, but a correct caller never sees it. RTDB maps it to
+  a fault.
+- **R** (Not-a-write): returned by a read only.
+
+A seal that fenced and then refused (`NotLost`, `EndMismatch`, `TailBeyondRoot`, …) is still **D**: the head is
+unchanged. The fence is a liveness side effect, so the segment's writer must reseal. Each "nothing happened"
+test asserts both the refusal and the unchanged head version (or that no keeper holds the batch). Names in
+*italics* are new tests that the commit in brackets adds. The rest exist today.
+
+### 5.1 The table
+
+| `LogError` variant → API-v1 | APIs that return it | Class | "Nothing happened" test | Unknown replay safety |
+| --- | --- | --- | --- | --- |
+| `Fenced` → `Fenced` | `Writer::append`: the writer is already broken by a fence, or every member definitely refused and some refusal is `Fenced` | D | *`tests/log.rs::a_fenced_writer_refuses_definitely_before_sending`* (c5): no keeper's `accepted` moves | — |
+| | `Writer::append`: a member answered `Fenced` while another may hold the batch | **U** (was `Fenced`) | *`tests/log.rs::a_fenced_reply_with_a_minority_accept_is_unknown`* (c5) | Resolve by `reseal`: the batch landed iff the recovered `E >= last`. Re-append at `E + 1` only if `E < at` (§5.3) |
+| | `Reads::read` (fenced, no recorded end) | R | — | — |
+| `NotWriter` → `NotWriter` | `Maintenance::trim` (not this node's segment); a keeper's append refusal (internal: degrades) | C | `testkit/src/conformance/log.rs::outsiders_are_refused` | — |
+| `NotSilent{remaining_ms}` → same | `Heads::seal` (fence before quiet `q`); `Maintenance::fence` | D | `testkit/src/conformance/log.rs::non_writer_fence_waits_for_silence` (c5 extends it: head version unchanged) | — |
+| `NotInScope` → same | every call (`scoped`, before any I/O); a keeper's genesis refusal in `seal` (before the CAS); `Clock::witness` | C | `testkit/src/conformance/log.rs::outsiders_are_refused`; `tests/log.rs::a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothing` | — |
+| `Gap{accepted}` → same | `Writer::append` (`at != next`, before sending) | C | *`tests/log.rs::append_out_of_turn_is_a_gap_and_sends_nothing`* (c5) | — |
+| `Full` → same | `Heads::seal` (every genesis candidate refused `Full`; the CAS is never attempted) | D | *`tests/log.rs::genesis_refused_full_leaves_the_head_unchanged`* (c5) | — |
+| `NotFound` → same | `Heads::seal` and `Writer::reseal` (no head) | D | *`testkit/src/conformance/log.rs::seal_of_an_absent_head_writes_nothing`* (c5) | — |
+| | `Writer::checkpoint`, `Writer::committed_seal` (not a batch end, outside the chain) | C | `tests/log.rs::checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor` | — |
+| | `Reads::{head→None, fresh, query, genesis, feed}`, key home `NotFound` on read | R | — | — |
+| `Exists` → same | `Heads::create`, `Heads::adopt` (create-only put lost) | D | `testkit/src/conformance/log.rs::create_is_create_only` | — |
+| `FormatUnsupported` → same | `Heads::seal`, `Writer::reseal` (head decode, before any fence); genesis refusal | D | *`tests/log.rs::a_head_of_another_format_is_refused_before_any_fence`* (c2) | — |
+| | `Reads::head` | R | `contract/tests/log.rs::head_records_and_five_root_bases_round_trip` | — |
+| `Moved{current}` → `HeadMoved{current}` | `Heads::seal` (version check, or CAS lost); `Writer::reseal` | D | `testkit/src/conformance/log.rs::seal_from_a_stale_version_conflicts`; `tests/log.rs::t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty` | — |
+| `Ended` → `Ended{current}` | `Heads::seal`, `Writer::reseal` (head is `End`) | D | `testkit/src/conformance/log.rs::end_is_terminal`; *`…::a_wake_of_a_terminal_head_is_refused_ended`* (c2) | — |
+| `TailBeyondRoot{end}` → same | `Heads::seal` (`Park` or `Moved` below `E`) | D | `tests/log.rs::park_refuses_a_root_below_the_adopted_tail` | — |
+| `RootBeyondTail{end}` → same | `Heads::seal` (`Park` or `Moved` above `E`) | D | `testkit/src/conformance/log.rs::park_requires_through_equal_end` | — |
+| `UnprovenLoss` → same | `Heads::seal` (`Lost` without covering evidence, or from a non-Hot head); `Heads::adopt` (`check_basis`) | C | `testkit/src/conformance/log.rs::a_declared_loss_needs_evidence` | — |
+| `NotLost` → same | `Heads::seal` (`Lost`, and the fence reached a quorum) | D | `testkit/src/conformance/log.rs::a_declared_loss_needs_evidence` (c2 extends it: head version unchanged) | — |
+| `StaleRoot{through}` → same | `Heads::seal` (`Reroot`) | D | `testkit/src/conformance/log.rs::cold_reroots_move_strictly_forward_and_collapse` | — |
+| `ChainMismatch{chain}` → same | `Heads::seal` (`Park`, `Moved` or `Reroot`) | D | *`testkit/src/conformance/log.rs::park_with_another_chain_is_a_chain_mismatch`* (c2) | — |
+| `InvalidFence` → same | `Heads::{seal, adopt}`, `Maintenance::{trim, drop_segment}` (a checkpoint's `BadQuorum`) | C | `contract/tests/log.rs::checkpoint_verify_checks_signature_db_and_fetched_root`; `testkit/src/conformance/log.rs::handover_checkpoints_verify_before_fencing` | — |
+| `InvalidBasis` → same | `Heads::{seal, adopt}`, `Maintenance::{trim, drop_segment}`, `Writer::checkpoint` | C | `testkit/src/conformance/log.rs::handover_checkpoints_verify_before_fencing`; `…::drop_segment_requires_verified_covering_checkpoint` | — |
+| `ForkParent` → same | `Heads::{seal (wake), adopt}` (a fork basis's root mismatch) | D | `testkit/src/conformance/log.rs::a_pool_move_and_fork_use_one_checkpoint` | — |
+| `RootUnavailable` → same | `Heads::{seal, adopt}`, `Maintenance::{trim, drop_segment}` (root fetch failed; retryable) | D | *`testkit/src/conformance/log.rs::a_handover_whose_root_does_not_fetch_is_refused_before_fencing`* (c2) | — |
+| `Trimmed{base}` → same | `Reads::read` (`Reads::feed` turns it into `History`) | R | `tests/log.rs::a_trim_below_a_pending_cut_keeps_its_seal_readable` | — |
+| `NotFenced` → same | `Maintenance::drop_segment` | D | `testkit/src/conformance/log.rs::drop_segment_requires_verified_covering_checkpoint` | — |
+| `Needed{through}` → same | `Maintenance::drop_segment` | D | `tests/log.rs::drop_requires_covering_checkpoint_and_deletes_segment_key` | — |
+| | `Writer::checkpoint` (a failover predecessor below `E`) | C | `tests/log.rs::after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end` | — |
+| `Expired` → same | `Writer::append` (roll due before sending, or every member definitely refused with an expiry among them) | D | `tests/log.rs::a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch`; `tests/log.rs::every_member_expiring_is_expired` | — |
+| `TooLarge{max}` → same | `Writer::append` (more than `MAX_APPEND_RECORDS`, before sending); `Heads::seal` (memo over 64 bytes) | C | *`tests/log.rs::an_oversized_batch_is_too_large_and_sends_nothing`* (c5); *`…conformance…::a_terminal_memo_over_the_limit_is_too_large`* (c2) | — |
+| `Punctured` → same | `Reads::read` (`Reads::feed` turns it into `History`) | R | `tests/log.rs::reading_dropped_segment_after_successor_drop_returns_punctured` | — |
+| `Busy` → same | `Heads::*` (register put `409`/`429`/`503`: "nothing happened", `register.rs`; key-home `Busy` at genesis, before the CAS) | D | `tests/log.rs::register_throttling_is_busy_and_ambiguity_is_settled` | — |
+| | `Reads::head` | R | — | — |
+| `Unavailable` → **split** | `Writer::append` after sending, no quorum ack, and a member accepted or never answered | **U** | `tests/log.rs::a_minority_accept_among_expiries_is_unavailable` (renamed *`…_is_unknown`*, c5) | Same as `Fenced`/U: the position `at` is the idempotency key, and `reseal`'s recovered `E` decides exactly |
+| | `Writer::append` before sending (the writer is degraded, or payload sealing failed) → `Unreachable` | D | *`tests/log.rs::a_degraded_writer_refuses_definitely_before_sending`* (c5) | — |
+| | `Heads::seal` (fence reached no quorum; genesis on no quorum; the CAS was never attempted) → `Unreachable` | D | *`tests/log.rs::a_seal_whose_fence_reaches_no_quorum_is_unreachable_and_writes_nothing`* (c5) | — |
+| | `Heads::{seal, create, adopt}` (CAS `Ambiguous` and the nonce re-read did not settle it) | **U** | *`tests/log.rs::an_ambiguous_cas_that_never_settles_is_unknown`* (c5) | `Reads::head`: a version still at `expected` makes a retry safe (the CAS admits one winner); a moved head is settled by `Ending::settled_by` or by comparing the head. An unknown `seal(Hot)` never yields a writer, so re-seal `Hot` from the observed version (§5.3) |
+| | `Maintenance::{fence, trim, drop_segment}` (no keeper quorum) | **U** | `tests/log.rs::drop_segment_fails_closed_when_key_delete_fails_and_retries` | Idempotent: retry. `K_S` tombstones are permanent, fence is monotone (K2), trim is monotone (K6) |
+| | `Writer::{checkpoint, committed_seal}` (not yet committed) → `Uncommitted{commit}` | C | `tests/log.rs::a_trim_below_a_pending_cut_keeps_its_seal_readable` (c5 asserts the new variant) | — |
+| | `Reads::*`, `Clock::witness` → `Unreachable` | R | `tests/log.rs::a_witness_refuses_when_no_quorum_survives_the_drop` | — |
+| `Corrupted` → same | `Heads::seal` (a fence answer inconsistent; `admit`: a successor below a signed commit) | D | `tests/log.rs::a_successor_below_a_signed_commit_is_refused_by_the_new_writer` | — |
+| | `Reads::{head, read}`, `Clock::witness` (a forged answer, a key home corrupt) | R | `tests/log.rs::a_malicious_repairer_cannot_inject_records` | — |
+| *(new)* `EndMismatch{actual}` | `Heads::seal` (`Terminal`) | D | *`testkit/src/conformance/log.rs::a_terminal_seal_with_another_end_is_refused_end_mismatch`* (c2) | — |
+| *(new)* `Exhausted` | `Heads::seal` (`Install` at `u64::MAX`) | D | *`law/src/head.rs::tests::position_space_exhaustion_is_refused_not_overflowed`* (c1) | — |
+
+Every **D** row has a named test. No variant is Definite without one: `Unreachable` and `Uncommitted` come from
+the `Unavailable` rows above, and `EndMismatch` and `Exhausted` have their own.
+
+### 5.2 Append outcome rule (normative, replaces CONTRACT §3 "`Expired`")
+
+`Writer::append` is **Definite** in exactly two cases:
+- it sent nothing (`Gap`, `TooLarge`, a roll due, the writer already broken or degraded, or payload sealing
+  failed);
+- every member answered a refusal, so none can hold the batch. The refusal is then `Fenced` if any member
+  answered `Fenced`, else `Expired` if any answered `NotFound` or `Expired`, else `Unreachable`.
+
+In every other failure it is `Unknown(Append)`. The decision is the existing `maybe_held` flag, moved into the
+writer laws (`law/src/segment.rs`, beside `break_on`) and Verus-verified in c5:
+
+```rust
+pub enum AppendOutcome { Definite(Break), DefiniteUnreachable, Unknown }
+
+/// `sent`: a request went to the members. `any_held`: some member accepted (even
+/// short) or never answered. `any_fenced`/`any_expired`: the refusals seen.
+/// Called only when no quorum acknowledged.
+pub fn append_outcome(sent: bool, any_held: bool, any_fenced: bool, any_expired: bool) -> AppendOutcome;
+```
+
+The function returns:
+- `!sent` → `DefiniteUnreachable` (the caller substitutes its own pre-send refusal);
+- `sent && any_held` → `Unknown`;
+- otherwise `Definite(Break::Fenced)` if `any_fenced`, else `Definite(Break::Expired)` if `any_expired`, else
+  `DefiniteUnreachable`.
+
+### 5.3 Replay after `Unknown`
+
+- **Append.**
+  1. Call `Writer::reseal`, which fences and recovers `E`.
+  2. The batch `[at, last]` landed iff `E >= last`. It landed nowhere iff `E < at`. A keeper accepts a batch
+     whole and repair moves whole sealed batches, so `at <= E < last` cannot happen.
+  3. Append at `E + 1` on the new writer only what did not land.
+- **Seal, create and adopt.**
+  1. Call `Reads::head(db)`. If the version is still `expected`, nothing landed: retry the same call.
+  2. If the head moved and `next` was an `Ending`, `ending.settled_by(&head)` tells whether it was ours.
+  3. If `next` was `Hot` and the head is `Hot` with a segment this process did not install, seal `Hot` again
+     from the observed version. That fences the orphan, and `K_S` is swept later (W3).
+  4. RTDB's `retry_key` maps onto this: a `REPLAY_ONLY` lookup is step 1, then step 2.
+
+---
+
+## 6. Verus obligations (`verification/verus/log_rules`)
+
+- **Area.** `area.json` gains `--verify-module head`. The harness `#[path]`-includes `law/src/head.rs` as it
+  ships.
+- **Laws** (`laws.rs`):
+  - `transition_total_and_tabled`: the result for every `(head, next, recovered)` equals §3, written as
+    `ensures` clauses on `transition` (one per row).
+  - `ended_is_absorbing`: every `End` head gives `Err(Ended)`.
+  - `terminal_end_is_exact`: an `Ok(End { kind: Terminal, end })` implies `end == expected_end`, and from
+    `Hot` also `recovered == Fenced(Cut { through: end, .. })`.
+  - `fence_only_from_hot`: `Ok(Fence)` implies a hot head and `recovered == NotRun`.
+  - `loss_only_without_quorum`: `Ok(DeclareLoss)` iff the head is hot, `Lost` covers, and the fence reached
+    `NoQuorum`.
+  - `install_base_is_end_plus_one`: no overflow; `Install { base }` implies `base < u64::MAX`.
+  - `append_outcome_definite_only_if_nothing_held`.
+- **Controls.** Each mutation must fail at its declared function:
+  - `terminal-wakes`: the `End` arm returns `Install` for `Hot`;
+  - `terminal-any-end`: drops the `x != E` test;
+  - `loss-after-quorum`: `Fenced` gives `DeclareLoss`;
+  - `park-off-the-end`: drops `t > E`;
+  - `reroot-stale`: `t <= T` becomes `t < T`;
+  - `fence-a-cold-head`: `Cold` with `NotRun` returns `Fence`;
+  - `install-overflows`: drops the `Exhausted` row;
+  - `append-unknown-as-definite`: ignores `any_held`.
+- **Counts.** `min_verified_functions` rises by the new functions and laws (counted at commit time).
+- **TRACE.** The rows in TRACE.md map `transition` to the Lean `Step` relation (§3.5).
+
+---
+
+## 7. Commit plan
+
+The commits are atomic and land in this order. Each compiles on its own in principle: every commit changes a
+type together with all of its users. The `Verify:` trailers name what each commit runs when it is implemented.
+This specification commit itself runs nothing.
+
+**c1. `law: the seal table as one pure function (API-v1 condition 2)`**
+- Adds `law/src/head.rs` (§2.1) and `pub mod head; pub use head::*;`. No caller yet.
+- Tests (`law/src/head.rs::tests`):
+  - `transition_matches_the_api_v1_table` (every row of §3);
+  - `every_end_head_refuses_every_next`;
+  - `a_terminal_head_refuses_a_wake`;
+  - `a_terminal_seal_needs_the_exact_end`;
+  - `refusals_that_need_no_end_come_before_the_fence`;
+  - `position_space_exhaustion_is_refused_not_overflowed`;
+  - `a_fence_result_for_a_cold_head_is_inconsistent`.
+- Verus: the laws and controls of §6 for `transition`.
+- `Verify: cargo test -p logkeeper-law; python3 verification/verus/run.py log_rules (with controls); python3 verification/verus/check_bindings.py; tools/crate-graph/run.sh --enforce endgame`
+
+**c2. `contract+client+testkit: TERM-v1 head shape; seal through law::transition`**
+- `contract`: `EndCause`, `Ending`, `Next::{Park, Reroot, End(Ending)}`, `Next::Hot { checkpoint }`,
+  `HEAD_TAG` v14, `MAX_TERMINAL_MEMO`, `NO_ROOT`, `Head::shape`, `Next::shape`, `Ending::settled_by`, and
+  `check_basis` on `cause`. `LogError` gains `EndMismatch{actual}` and `Exhausted`; `Moved` becomes
+  `HeadMoved`, and `Ended` gains `current`.
+- `Log::seal` and `MemoryLog::seal` follow §4.1 and §4.2 (`Unavailable` stays a single variant until c5).
+- Every `Next::Cold` and `Head::End { successor, lost }` site in client, testkit, history, tests and
+  `src/net.rs` is renamed mechanically. `log_history::VERSION` becomes 15.
+- Tests:
+  - contract: `head_records_round_trip_every_end_cause`, `an_end_cause_disagreeing_with_its_basis_is_refused`;
+  - conformance (both implementations): `a_terminal_seal_from_hot_records_the_final_cut`,
+    `a_terminal_seal_from_cold_records_the_parked_cut`, `a_terminal_seal_with_another_end_is_refused_end_mismatch`,
+    `a_wake_of_a_terminal_head_is_refused_ended`, `a_terminal_seal_disposes_of_nothing`,
+    `a_terminal_memo_over_the_limit_is_too_large`, `a_move_from_hot_needs_a_checkpoint_at_the_end`,
+    `park_with_another_chain_is_a_chain_mismatch`, `a_handover_whose_root_does_not_fetch_is_refused_before_fencing`;
+  - client: `a_head_of_another_format_is_refused_before_any_fence`;
+  - extended: `a_declared_loss_needs_evidence` asserts the head version is unchanged after `NotLost`.
+- `Verify: cargo check --workspace --all-targets --all-features; cargo test -p logkeeper-contract -p logkeeper-testkit -p logkeeper-history; cargo test -p logkeeper --all-features --test log --test chaos_log`
+
+**c3. `client+contract+history: reads, feeds and proofs at the final cut`**
+- §4.4: `recorded_end`'s terminal branch, `feed_via`'s terminal arm, and `anchor_head`'s terminal segment anchor.
+- Tests:
+  - conformance: `reads_and_feeds_answer_at_the_final_cut`;
+  - client: `a_terminal_seal_ignores_a_minority_record_above_the_end`, `a_terminal_log_stays_readable_until_dropped`;
+  - history: `a_record_of_a_terminal_log_proves_through_its_last_segment`.
+- `Verify: cargo test -p logkeeper-contract -p logkeeper-history -p logkeeper-testkit; cargo test -p logkeeper --all-features --test log`
+
+**c4. `client: RootFetch is a constructor argument; set_root_fetch is gone (API-v1 condition 4)`**
+- `Log::new(.., roots)`, `NodeConfig::{log, connect}(.., roots)`, `MemoryLog::handle(.., roots)`,
+  `LogHarness::node_with`. Deletes `set_root_fetch` from `LogApi`, `Log` and `MemoryLog`. `Inner::roots`
+  becomes `Arc<dyn RootFetch>`.
+- Tests: `tests/log.rs::the_root_fetch_is_fixed_at_construction`; every `set_root_fetch` call site moves into
+  its constructor.
+- `Verify: cargo check --workspace --all-targets --all-features; cargo test -p logkeeper --all-features; cargo test -p logkeeper-testkit`
+
+**c5. `contract: outcome at the type level, Definite(Refusal) | Unknown (API-v1 condition 5)`**
+- `LogError` becomes `Refusal`; `Unavailable` splits into `Refusal::{Unreachable, Uncommitted}` and
+  `WriteError::Unknown`.
+- Adds `WriteError`, `Unknown`, `UnknownCause`, `ReadResult` and `WriteResult`, and `law::append_outcome` with
+  Verus.
+- Every `LogApi` method gets the result type of its role (§2.2). The trait itself stays until c7.
+- The client maps every site per §5.1. In particular, `append`'s post-send `Fenced` with `maybe_held` becomes
+  `Unknown`.
+- Tests:
+  - the nine new tests §5.1 marks (c5);
+  - the two extensions it marks (c5): `non_writer_fence_waits_for_silence` and
+    `a_trim_below_a_pending_cut_keeps_its_seal_readable`;
+  - the rename `a_minority_accept_among_expiries_is_unknown`;
+  - `law/src/segment.rs::tests::append_outcome_is_definite_only_if_nothing_is_held`.
+- `Verify: cargo check --workspace --all-targets --all-features; cargo test --workspace --all-features; python3 verification/verus/run.py log_rules`
+
+**c6. `contract: a zeroizing Signer (ed25519-dalek; verification stays on ring)`**
+- §2.5. `Signer::generate` returns `Self`.
+- Tests:
+  - `contract/src/sign.rs::tests::a_dalek_signature_verifies_under_ring_for_every_kind`;
+  - `…::a_signer_is_zeroize_on_drop`: a compile-time bound, `fn zod<T: zeroize::ZeroizeOnDrop>() {}` called as
+    `zod::<ed25519_dalek::SigningKey>()`;
+  - the existing `sign_kinds_have_distinct_contexts_and_never_cross_verify`.
+- `Verify: cargo test -p logkeeper-contract; cargo test -p logkeeper --all-features --test log; cargo deny check (new dependency)`
+
+**c7. `contract+client+testkit: role traits and the Writer capability (API-v1 conditions 3 and 4)`**
+- Deletes `LogApi` and adds `roles` (§2.2): the five traits, `Sealed` and `ResealFailed`. `feed_via` and
+  `admit_drop` move from `api` to `roles`, now over `Reads`.
+- Client: moves the writer internals into `src/writer.rs` (`WriterCore`, `Secrets`, `WriterHandle`), and makes
+  `Inner::writers` a map of `Weak`s.
+- Testkit: `MemoryLog` and `MemoryWriter`; `LogHarness::Log: Heads + Reads + Maintenance + Clock`.
+- Tests:
+  - client: `seal_hot_returns_the_only_writer`, `a_seal_over_a_held_writer_makes_its_appends_definitely_fenced`,
+    `a_dropped_writer_zeroizes_its_keys_and_stops_beaconing`, `a_refused_reseal_before_the_fence_returns_the_writer`,
+    `a_reseal_of_a_terminal_head_is_ended_and_returns_no_writer`;
+  - the contract's `compile_fail` doctest (§2.2);
+  - conformance: `fresh_genesis_and_reseal_through_the_api`, rewritten over `Writer::reseal`.
+- `Verify: cargo check --workspace --all-targets --all-features; cargo test --workspace --all-features; cargo test --doc -p logkeeper-contract; tools/crate-graph/run.sh --enforce endgame`
+
+**c8. `docs: TERM-v1 and API-v1 are built`**
+- Updates CONTRACT.md §1, §5 and §8; SPEC.md §4, §8 and §9 (planned → current); and IMPLEMENTATION.md.
+- Flips the TRACE rows from "planned" to their commits.
+- `Verify: docs only; nothing to run.`
+
+**c9. `lean: a cold head ends (Step.endCold); done and Terminal are absorbing`**
+- Adds `Step.endCold` (`Cold` → `done` or `moved`, at `through`) and the theorem
+  `done_has_no_successor_step`. Extends the invariant proofs.
+- `Verify: lake build in verification/lean; python3 verification/lean/audit_axioms.py`
+
+c6 depends on nothing and can land any time before c7. c9 depends only on §3.5.
+
+---
+
+## 8. RTDB delta
+
+RTDB mirrors the contract in `rust/crates/logkeeper/src/log.rs` (`rtdb-logkeeper`), adapts it in
+`log/logkeeper.rs`, implements it in `log/memory.rs`, and maps errors in `db_log.rs`.
+
+### 8.1 Removed
+
+- `Head::End.successor`, `Head::End.lost`.
+- `Next::Cold`.
+- `Next::End { root, successor, lost, evidence, durable }`.
+- `Next::Hot.writer`.
+- `LogError::Unavailable`.
+- `LogResult`.
+- From the RTDB `Log` trait:
+  - `set_root_fetch`;
+  - `append(segment, ..)`, `checkpoint(segment, ..)`, `committed_seal(segment, ..)`, `needs_reseal(segment)` and
+    `reseal(db, ..)` (all moved to `Writer`).
+
+### 8.2 Renamed
+
+- `LogError` → `Refusal`.
+- `LogError::Moved` → `Refusal::HeadMoved`.
+- `LogError::Ended` → `Refusal::Ended { current }`.
+- `LogResult<T>` → `ReadResult<T>` or `WriteResult<T>`, by the role.
+
+### 8.3 New
+
+- `EndCause`, `Ending`, `Next::{Park, Reroot, End}`.
+- `Sealed`, `ResealFailed`, `WriteError`, `Unknown`, `UnknownCause`.
+- `Refusal::{EndMismatch, Unreachable, Uncommitted, Exhausted}`.
+- `MAX_TERMINAL_MEMO`, `NO_ROOT`.
+- The traits `Heads`, `Reads`, `Writer`, `Maintenance` and `Clock`.
+
+### 8.4 Call sites
+
+| Site | Change |
+| --- | --- |
+| `multi/src/cell/lifecycle.rs` `end` (drop), `end_unbound` | `Next::End{root: Some(root), successor: None, lost: false, ..}` from `Cold` becomes `Next::End(Ending::Terminal { expected_end: through, memo: Bytes::new() })`; the disposal marker is unchanged. Matches on `End{successor: None, lost: false}` become `End{cause: Terminal{..}}` |
+| `move_db_out`, `adopt_moved` | `Ending::Moved { to, checkpoint: None }` from the parked head; match on `End { cause: Moved { to }, root: Some(root), .. }` |
+| `prepare_loss`, `seal_loss` | `Ending::Lost { evidence, durable: None, successor }`; match on `End { cause: Lost { successor: Some((_, named)) } }` |
+| `db/src/multi/log_cell.rs`, `fresh.rs`, `parent_roots.rs` | `set_root_fetch(storage.parent_roots())` moves into the constructor. `seal(.., Next::Hot { writer: key, checkpoint })` becomes `Next::Hot { checkpoint }`, and the `Sealed::Hot { writer, .. }` it returns is kept in the seat in place of `(log, segment)`. Appends go through `writer.append(at, records)` |
+| `db/src/multi/flush.rs:367` | `seat.log.committed_seal(&seat.segment, head)` becomes `seat.writer.committed_seal(head)` |
+| roll logic (`needs_reseal`, `reseal`) | `writer.needs_reseal()`, `writer.reseal(checkpoint)` (consumes; on `ResealFailed { writer: Some(w) }` keep `w`) |
+| `logkeeper/src/db_log.rs` `log_error` | Map `Refusal` and `WriteError`: `Definite(Fenced)` → `DbLogError::Fenced`; `Unknown(_)` → `DbLogError::Unavailable` (an outcome-unknown class); `Definite(Unreachable)` → `Unavailable` with "nothing applied"; `HeadMoved` → `Unavailable` as `Moved` is today; `EndMismatch`, `Exhausted`, `Uncommitted` → `Unavailable` |
+
+### 8.5 What `rtdb.adapter.v1.seal_terminal` maps to
+
+| RTDB (`66a664fca3`) | Logkeeper |
+| --- | --- |
+| `SealTerminalRequest.database_id` | `db` (`db_ref(cell, pool, DbId(uuid))`) |
+| `expected_head: Cut { position, time_micros }` | `Ending::Terminal { expected_end: Lsn(position) }`. RTDB checks `time_micros` against its own recorded time before calling. The seal's `expected` version is the one RTDB read with the head it compared |
+| `successor_database_id` (any cell), `capture_digest` | `memo = successor_database_id (16) ‖ capture_digest (32)` (48 bytes ≤ `MAX_TERMINAL_MEMO`). Logkeeper never reads it. RTDB checks the fork itself (`NotForkedAt`) before sealing |
+| `retry_key`, `mode = ORDER` | `seal`. On `Unknown`, RTDB's replay is §5.3: re-read the head, then `Ending::settled_by` |
+| `mode = REPLAY_ONLY` | `Reads::head` only: `End { cause: Terminal { memo } }` with RTDB's memo → `TerminalSealed`; no decision → `no_decision` |
+| `TerminalSealed { final }` | `End.end` as `Cut.position` (the time is RTDB's at that position) |
+| `Refusal.HeadMoved { head }` | `Definite(EndMismatch { actual })` → `head = Cut { position: actual }`. `Definite(HeadMoved { current })` with `current` not `End` → re-read and re-decide, or `HeadMoved` at `current.recorded()` |
+| `Refusal.Terminal { successor_database_id, final }` | `Definite(Ended { current })` or `HeadMoved { current }` with `current = End { cause: Terminal { memo }, end }` and another memo: decode the successor from `memo`, `final = end` |
+| `Refusal.NotForkedAt` | RTDB-only (fork edges); Logkeeper is not consulted |
+| append, erase, floor change, pin or restore after the seal | Logkeeper: every `seal` is `Ended`, and the old writer's appends are `Definite(Fenced)`. RTDB answers `Refusal.Terminal` |
+| "history stays readable" | §4.4 at `end`; disposal only through RTDB's `drop` (§4.6) |
+
+---
+
+## 9. Open questions and recommendations
+
+Each item is either applied in this text or left to the design partner, as marked. This follows the standing
+method: recommend, and apply.
+
+- **OQ-1. Variant count.** `LogError` has 30 variants, not about 32. All 30 are classified in §5.1, and so are
+  the four new ones. *Fact, nothing to decide.*
+- **OQ-2. `Terminal` carries a `memo` (≤ 64 bytes).**
+  - *Conflict:* the agreed variant is `Terminal { expected_end }`. But RTDB's proto keeps `successor_database_id`
+    (any cell) and `capture_digest` in the decision, and its `Terminal` refusal must name "the decision that
+    stands" after the retry key expires. Logkeeper's `(PoolId, DbId)` cannot name another cell.
+  - *Recommendation, applied:* an opaque memo, stored in the head and never interpreted.
+  - *Alternative:* RTDB keeps the decision in its own storage.
+- **OQ-3. `Lost` keeps a successor.**
+  - *Conflict:* the agreed variant is `Lost { evidence, durable }`. RTDB's declared-loss flow
+    (`lifecycle.rs` `prepare_loss`/`seal_loss`) reads `End { successor: Some(named), lost: true }`.
+  - *Recommendation, applied:* `Lost { evidence, durable, successor }`, and `EndCause::Lost { successor }`.
+- **OQ-4. `Next::Hot.writer` is removed.**
+  - *Reason:* `seal(Hot)` now returns the capability to the sealer alone, so the field could only ever be the
+    sealer's key (`NotWriter` otherwise).
+  - *Applied.* The law's `Hot` shape carries no key.
+- **OQ-5. "Zeroizes its signer" contradicts `ring`.**
+  - *Conflict:* `Signer` wraps `ring::signature::Ed25519KeyPair`, which has no zeroization and keeps its
+    expanded secret inside `ring`. `Signer::generate` also returns the PKCS#8 bytes, which `Log::prepare`
+    drops unzeroized.
+  - *Recommendation, applied in c6:* sign with `ed25519-dalek` (`SigningKey: ZeroizeOnDrop`) and keep `ring`
+    for verification. Bytes are unchanged.
+  - *Alternative:* keep `ring` and document that only `K_S` is zeroized.
+- **OQ-6. The capability is `Box<dyn Writer>`, not an associated type.**
+  - *Reason:* RTDB holds `Arc<dyn Log>` over two implementations (`Log` and `MemoryLog`). An associated
+    `Heads::Writer` type would make every RTDB holder generic.
+  - *Recommendation, applied:* object-safe traits, `reseal(self: Box<Self>)`.
+- **OQ-7. A post-send `Fenced` becomes `Unknown` when a member may hold the batch.**
+  - *Today:* `append` returns `Fenced` even when another member accepted the batch. A fencer's repair can then
+    carry that batch into `E`, so "Fenced" is not definite.
+  - *Applied:* the §5.2 rule. RTDB must read `Unknown` as "resolve by reseal", not "not applied".
+- **OQ-8. A rootless terminal end.**
+  - *Today:* `End` from `Hot` without a root writes a `Sealed` checkpoint whose root digest is `[0; 32]`. It
+    cannot be fetch-verified, and so it cannot cover a drop.
+  - *Recommendation, applied:* keep it, name it `NO_ROOT`, and let the dropper re-wrap the evidence with a real
+    root at `E` (§4.6).
+  - *Alternative, not applied:* `Terminal { checkpoint: Option<Checkpoint> }`.
+- **OQ-9. Meaning of "Disposal happens only on Drop".**
+  - *Read as:*
+    1. the terminal seal disposes of nothing; the database's disposal is RTDB's drop, through `drop_segment`;
+    2. a writer's keys are disposed of when its handle drops.
+  - *Both applied* (§4.6, §2.3).
+- **OQ-10. No keeper-side terminal mark.**
+  - *Rejected alternative:* `SegRequest::Seal { segment, end }` and `Event::Sealed`. Keepers would refuse
+    `Repair` above `E` and report `committed = E` without the head.
+  - *Why rejected:* it is a second authority, beside the register, and it needs a WAL bump. Readers already
+    cap at the head's `end`.
+  - *Recommendation, applied:* none (§4.5).
+- **OQ-11. Lean gaps.**
+  - The Lean model has no `Cold` → `End` step and no re-root step (re-roots are theorems in `Roots.lean`).
+  - *Recommendation:* c9 adds `Step.endCold`. Re-roots stay theorem-level. TRACE records the gap until c9.
+- **OQ-12. Refusals that need no `E` now come before the fence.**
+  - *Change:* `Hot` × `Reroot`, `Hot` × `Moved` without a checkpoint, and `Hot` × `Lost` without covering
+    evidence refuse before fencing. Today the first two fence first, which needlessly breaks the writer.
+  - *Applied.*
+- **OQ-13. RTDB's database drop maps to `Terminal`, with an empty memo.**
+  - *Reason:* RTDB's drop is `End { successor: None, lost: false }` from `Cold`, and the three causes leave no
+    other place for it. The disposal state stays RTDB's (its disposal marker).
+  - *Applied.*
+- **OQ-14. New refusals.**
+  - `Uncommitted { commit }` replaces `Unavailable` from `checkpoint`/`committed_seal`.
+  - `Exhausted` replaces an unchecked `end + 1`.
+  - Both are needed for "no panics" and "every Definite has a test". *Applied.*

@@ -457,3 +457,79 @@ disk by content SHA-256 fingerprint (`identity_reload_ms`, default 1000 ms):
 
 **Vocabulary (§0.3 item 3 & §12):** `log`, `writer`, `database id`, `segment`,
 `Publish`, `witness`, and custody-group names replace all banned legacy terms.
+
+---
+
+## 9. TERM-v1 and API-v1 (planned)
+
+> **Status: planned.** The rules below are normative once built. Until then, §4 describes the head and
+> `seal` as built. The exact signatures, the full transition table, the error classification and the commit
+> plan are in [API-v1.md](API-v1.md).
+
+### 9.1 One seal table
+
+- **S1 (One decision).** Every `seal` decides through `logkeeper_law::transition(head, next, recovered)`.
+  This is a pure, total function: each input gives a `Transition` or a typed refusal, never a panic or an
+  overflow. Verus proves it equal to API-v1.md §3. `Log::seal` and `MemoryLog::seal` only carry out the
+  transition it returns (fence, prepare, build the basis, CAS), and decide nothing of their own.
+- **S2 (Fence once, when needed).** A refusal that does not depend on the recovered end is returned before
+  any fence. Only a hot head is fenced.
+- **S3 (`Next`).** `Next = Hot { checkpoint } | Park {..} | Reroot {..} | End(Ending)`:
+  - `Park` is Hot→Cold, at exactly `E` with the chain at `E`.
+  - `Reroot` is Cold→Cold, folding at least one leaf.
+  - `Ending = Moved { to, checkpoint } | Lost { evidence, durable, successor } | Terminal { expected_end,
+    memo }`.
+  - The writer of `Hot` is always the sealer.
+
+### 9.2 Terminal seal (TERM-v1)
+
+- **TM1 (Cause).** `Head::End` carries `cause: EndCause = Moved { to } | Lost { successor } | Terminal {
+  last, memo }` in place of `successor` and `lost`. The cause is `Lost` iff the basis is `RootBasis::Lost`
+  (else `UnprovenLoss`). `HEAD_TAG` becomes `"logkeeper/head/v14\0"`.
+- **TM2 (Exact end).** `seal(Next::End(Ending::Terminal { expected_end, memo }))` fences a hot head at a
+  quorum and recovers `E`, or reads a cold head's `through`. It installs `End { end, cause: Terminal }` only
+  if that end equals `expected_end`. Otherwise it is refused `EndMismatch { actual }` and the head is unchanged.
+  A hot head with no fence quorum is refused `Unreachable`.
+- **TM3 (Irrevocable).** No transition leaves an `End` head. Every `seal` of an `End` head, a wake included,
+  is refused `Ended { current }`, and so is `Writer::reseal`.
+- **TM4 (Final cut).** A terminal end sealed from `Hot` names its fenced final segment (`last`):
+  - `fresh` settles at `end`;
+  - `read` of `last` answers `committed = end`, `sealed = true`;
+  - `feed` walks down from `last`;
+  - proofs anchor on `last`.
+
+  No read returns a position above `end`, even one a minority keeper accepted.
+- **TM5 (No disposal).** A terminal seal deletes no `K_S`, drops no keeper bytes and sweeps no orphan.
+  Disposal is only `drop_segment` under a verified covering checkpoint (§1, guarded drop), which the owner of
+  the database calls when it drops it.
+- **TM6 (Keepers).** Keepers see only the ordinary `Fence` and `Repair`. The wire, `Event` and the WAL are
+  unchanged.
+- **TM7 (Memo).** `memo` holds at most 64 bytes (`MAX_TERMINAL_MEMO`, else `TooLarge`). It is stored in the
+  head and never interpreted.
+
+### 9.3 Interface primitives (API-v1)
+
+- **A1 (Writer capability).** Only `seal(Next::Hot)` and `Writer::reseal` produce a writer. The writer is a
+  `Box<dyn Writer>`:
+  - it is neither `Clone` nor `Copy`;
+  - its methods are `append`, `checkpoint`, `committed_seal`, `needs_reseal` and `reseal(self)`, and `reseal`
+    consumes it;
+  - dropping it zeroizes its signer and `K_S` and stops its beacons;
+  - once the segment is known fenced, `append` refuses a definite `Fenced` without sending anything;
+  - holding it never implies liveness.
+- **A2 (Roles).** The log interface is five object-safe traits:
+  - `Heads` (`create`, `adopt`, `seal`);
+  - `Reads` (`head`, `fresh`, `query`, `read`, `predecessor`, `genesis`, `feed`);
+  - `Writer`;
+  - `Maintenance` (`fence`, `trim`, `drop_segment`);
+  - `Clock` (`witness`).
+
+  `RootFetch` is a constructor argument, and nothing sets it later.
+- **A3 (Outcome).**
+  - Reads return `Result<T, Refusal>`.
+  - Writes return `Result<T, WriteError>`, where `WriteError = Definite(Refusal) | Unknown(Unknown)`.
+  - `Definite` means nothing the call was asked to change changed: no keeper holds the batch, or the head is
+    unchanged and no writer was installed.
+  - Every `Definite` refusal has a named test that shows this.
+  - An append is `Definite` only if it sent nothing or every member refused it. An `Unknown` append is
+    resolved by `reseal`: it landed iff the recovered `E >= last`.
