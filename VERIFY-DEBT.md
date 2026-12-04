@@ -134,6 +134,7 @@ May need repair (most likely first):
 | G7 genesis | Move successor preparation, admission and installation with writer tasks | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
 | G7 maintenance | Move fencing, repair, trim, segment drop and orphan bookkeeping | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
 | G7 writer host and checkpoints | Move append, reseal and WriterHost wiring together and isolate checkpoint construction | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
+| G7 landed | Record the completed split at `26cafbe3` | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
 
 ## Codex G6
 

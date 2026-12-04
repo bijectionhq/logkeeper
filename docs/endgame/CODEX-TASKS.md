@@ -176,7 +176,7 @@ done-when: `decide` under ~60 lines; no core file over ~350 lines; gates pass.
 > Logkeeper crate may be removed, renamed or change signature. Additive and private-layout changes only.
 
 ## G7 Split `logkeeper::Log` by role
-status: claimed codex-g7
+status: landed 26cafbe3
 files: `src/log.rs` (2,849 lines), `src/recovery.rs`, `src/writer.rs`, `src/lib.rs`
 today: `Log` (`log.rs:234`, 46 methods, ~2,300 lines in 2 impl files) implements all five API-v1 role traits
 (`Heads`, `Reads`, `Writer` host, `Maintenance`, `Clock`) plus `seal_steps`, genesis `prepare`, install, fence and
