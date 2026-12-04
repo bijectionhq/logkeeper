@@ -1,0 +1,87 @@
+# SCALE-v1: constant per-operation cost in the size of the cell
+
+Status: approved by the owner 2026-12-04; implementation in progress (unbuilt until the final pass).
+
+## Rule (normative)
+
+Every Logkeeper operation's cost (requests, objects read, keepers contacted, CPU) is **constant in the number of
+databases, keepers and nodes in the cell**. Per-database work may grow only with that database's own size. Anything
+shared across the cell is sharded, and each caller reads a fixed number of shards.
+
+Once a segment exists its genesis names its three members; appends, reads, feeds, fences, repairs and drops address
+those members directly. The cell-wide keeper view is needed only for (a) placing a new segment and (b) the witness.
+SCALE-v1 bounds both, and removes the one cell-wide listing in key handling.
+
+## S1. Sharded keeper hints
+
+- Layout: a keeper publishes its hint at `hint/<cell>/<zone>/<bucket>/<keeper>`, `bucket = h(keeper) mod B`, with
+  `B = HINT_BUCKETS` (default 64, a cell constant fixed at cell creation; changing it is a cell migration).
+- Each bucket also has a summary object `hint/<cell>/<zone>/<bucket>/_members`: the bucket's live members with
+  their hint and load, rewritten by keepers with compare-and-set on join, renew and leave (best effort; members past
+  TTL are dropped by the next writer). A reader does one GET per bucket; if the summary is missing it falls back to a
+  prefix LIST of that bucket only.
+- A node reads `b = NODE_BUCKETS` (default 3) buckets per zone, chosen by rendezvous rank of `h(node, zone, bucket)`.
+  If a chosen bucket has no live member it reads its next-ranked bucket, up to `b + 2` per zone.
+- Cost per node refresh: at most `(b + 2) × zones` GETs. Independent of keepers and databases.
+
+## S2. Bounded placement
+
+- `KeeperHint` carries `load` (open segments) and `capacity`. `choose` ranks only the node's bucket members.
+- Per zone it takes the top two rendezvous candidates for `(nonce, keeper)` and picks the one with the lower
+  `load / capacity` ("power of two choices"); ties by rank. One member per zone, `members = 3` zones as today.
+- Exclusion and retry on genesis failure are unchanged; an exhausted zone falls back to the node's next bucket.
+- Cost per genesis: `2 × zones` candidates scored. Independent of keepers.
+
+## S3. Bounded witness
+
+- A witness asks `W = QUORUM + 1` zones, one keeper per zone (two if the zone's first answer fails), picked from the
+  node's buckets by rendezvous on `(node, nonce)`. Success rule unchanged: verified answers from `QUORUM` distinct
+  zones, inliers by the median rule.
+- Reuse: a `Witnessed{lo, hi}` obtained at local monotonic `t0` is valid at `t` as `{lo + (t − t0), hi + (t − t0) +
+  drift(t − t0)}` while `t − t0 ≤ WITNESS_REUSE` (default 1 s) and the widened bound stays under `MAX_WITNESS_STEP`;
+  after that the node asks again. Writers use the TimeWitness on their append acks and only call `witness` when idle.
+- Cost per witness: at most `2 × (QUORUM + 1)` requests; rate per node bounded by `1 / WITNESS_REUSE`.
+
+## S4. Per-database key paths
+
+- `K_S` lives at `keys/<domain>/db/<db>/seg/<segment>` (was `keys/<domain>/seg/<segment>`). `SegmentKeys` methods take
+  the `DbRef` (breaking; RTDB adapter delta below).
+- Orphan collection (item g) and drop list only `keys/<domain>/db/<db>/seg/` — cost grows with that database's
+  segments only. Orphan K_S GC is implemented here: after a winning Hot CAS, delete orphans of that db below the
+  installed segment and outside its chain (existing `drop_orphans` rule), now discoverable after a restart by listing
+  the db's prefix rather than in-process memory only.
+- No migration: nothing is deployed.
+
+## S5. Scaling table (normative; enforced by test)
+
+| Operation | Requests / objects | Depends on |
+|---|---|---|
+| append | 3 members | constant |
+| seal (Hot) | genesis to 3 + fence 3 + head CAS + K_S create | constant |
+| fence / repair | 3 members | constant |
+| read / feed page | members of the segments read, head GET | that db's size |
+| checkpoint | local + head | constant |
+| witness | ≤ 2 × (QUORUM + 1), ≤ 1 per WITNESS_REUSE | constant |
+| placement (choose) | 2 × zones scored | constant |
+| hint refresh (per node) | ≤ (NODE_BUCKETS + 2) × zones GETs | constant |
+| drop / orphan GC | that db's K_S prefix + 3 members per segment | that db's size |
+
+`tests/scale.rs` (testkit `MemoryKeepers` with counting ports and counting `HintStore`/`SegmentKeys`) runs the same
+workload on a cell of 10 and of 1,000 keepers (and 10 vs 10,000 databases for the K_S path) and asserts that every row's
+per-operation count is equal (or within the stated bound) across sizes.
+
+## RTDB delta
+
+- `SegmentKeys::{create, get, delete}` take `&DbRef` (was pool + segment). RTDB's keyhome adapter and any direct
+  callers change; keyhome's `segment_key_path` changes accordingly.
+- `KeeperHint` gains `load`, `capacity` (serde default 0 / 1); the hint path changes. RTDB's hint configuration
+  (`HintDiscovery`, keeper advertisement) follows the new layout; `HINT_BUCKETS` is a cell constant.
+- `LogConfig` gains `node_buckets`, `witness_reuse`.
+
+## Proof tasks (Codex)
+
+- Witness: sampling `QUORUM + 1` zones preserves the success rule and the median-inlier bound (law::witness_*).
+- Reuse: the widened bound is monotone and never exceeds `MAX_WITNESS_STEP`.
+- Placement: `choose` still returns one member per distinct zone; exclusion is respected.
+- Orphan GC: deletes only orphans below the installed head and outside its chain (existing `orphan_deletable`), now
+  with per-db listing.
