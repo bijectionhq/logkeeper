@@ -5,3 +5,4 @@ import Logkeeper.Ideal.Invariant
 import Logkeeper.Ideal.Theorems
 import Logkeeper.Ideal.Example
 import Logkeeper.Ideal.Roots
+import Logkeeper.Ideal.Keys
