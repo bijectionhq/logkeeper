@@ -11,10 +11,13 @@
 
 use std::fmt;
 
+use ed25519_dalek::Signer as _;
+use ed25519_dalek::pkcs8::DecodePrivateKey;
 use ring::{
-    rand::SystemRandom,
-    signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey},
+    rand::{SecureRandom, SystemRandom},
+    signature::{ED25519, UnparsedPublicKey},
 };
+use zeroize::Zeroize;
 
 /// Closed enum of every signature kind in Logkeeper (`IDEAL.md` §0.3 item 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,46 +68,48 @@ pub fn verify_signature(
         .is_ok()
 }
 
-/// A private Ed25519 key: the segment writer key (`SignKind::Batch`,
-/// `SignKind::Checkpoint`).
-pub struct Signer(Ed25519KeyPair);
+/// A private Ed25519 key, zeroized on drop: the segment writer key
+/// (`SignKind::Batch`, `SignKind::Checkpoint`).
+///
+/// Signing uses `ed25519-dalek` (its `SigningKey` is `ZeroizeOnDrop`);
+/// verification ([`verify_signature`]) stays on `ring`. Ed25519 signatures
+/// are deterministic and standard (RFC 8032), so the bytes on the wire and
+/// at rest are those `ring` produced (API-v1 §2.5, OQ-5).
+pub struct Signer(ed25519_dalek::SigningKey);
+
+/// `Signer` holds only a `SigningKey`, which zeroizes itself on drop.
+impl zeroize::ZeroizeOnDrop for Signer {}
 
 impl Signer {
     /// Parses a PKCS#8 v1 or v2 Ed25519 private key.
     pub fn from_pkcs8(pkcs8: &[u8]) -> Option<Self> {
-        Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8)
-            .ok()
-            .map(Self)
+        ed25519_dalek::SigningKey::from_pkcs8_der(pkcs8).ok().map(Self)
     }
 
     /// The key of a 32-byte Ed25519 seed.
     pub fn from_seed(seed: &[u8; 32]) -> Self {
-        Self(Ed25519KeyPair::from_seed_unchecked(seed).expect("any 32-byte seed is a key"))
+        Self(ed25519_dalek::SigningKey::from_bytes(seed))
     }
 
-    /// A fresh key and its PKCS#8 document.
-    pub fn generate() -> (Self, Vec<u8>) {
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+    /// A fresh key from the system random source. Its seed is zeroized
+    /// once the key holds it; no PKCS#8 copy is made.
+    pub fn generate() -> Self {
+        let mut seed = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut seed)
             .expect("the system random source works");
-        let signer = Self::from_pkcs8(pkcs8.as_ref()).expect("a generated key parses");
-        (signer, pkcs8.as_ref().to_vec())
+        let signer = Self::from_seed(&seed);
+        seed.zeroize();
+        signer
     }
 
     pub fn public_key(&self) -> [u8; 32] {
-        self.0
-            .public_key()
-            .as_ref()
-            .try_into()
-            .expect("an Ed25519 public key is 32 bytes")
+        self.0.verifying_key().to_bytes()
     }
 
     /// Signs `(kind, bytes)` under `kind.context()`.
     pub fn sign(&self, kind: SignKind, bytes: &[u8]) -> [u8; 64] {
-        self.0
-            .sign(&signed_bytes(kind, bytes))
-            .as_ref()
-            .try_into()
-            .expect("an Ed25519 signature is 64 bytes")
+        self.0.sign(&signed_bytes(kind, bytes)).to_bytes()
     }
 }
 
@@ -149,6 +154,58 @@ impl<'de> serde::Deserialize<'de> for Signature {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const KINDS: [SignKind; 5] = [
+        SignKind::Batch,
+        SignKind::Checkpoint,
+        SignKind::Fenced,
+        SignKind::Attestation,
+        SignKind::Witness,
+    ];
+
+    /// The design partner's condition: the wire bytes are unchanged. For a
+    /// fixed key and message, the dalek signature is byte-identical to the
+    /// one `ring` produced before this change, and the public keys agree.
+    #[test]
+    fn a_dalek_signature_is_byte_identical_to_ring() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        for seed in [[0u8; 32], [7; 32], [0xa5; 32]] {
+            let ring_key = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+            let signer = Signer::from_seed(&seed);
+            assert_eq!(signer.public_key().as_slice(), ring_key.public_key().as_ref());
+            for kind in KINDS {
+                for message in [&b""[..], &b"payload"[..], &[0xff; 300][..]] {
+                    let ring_signature = ring_key.sign(&signed_bytes(kind, message));
+                    assert_eq!(signer.sign(kind, message).as_slice(), ring_signature.as_ref());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dalek_signature_verifies_under_ring_for_every_kind() {
+        let signer = Signer::generate();
+        let key = signer.public_key();
+        for kind in KINDS {
+            let signature = signer.sign(kind, b"payload");
+            assert!(verify_signature(&key, kind, b"payload", &signature));
+            assert!(!verify_signature(&key, kind, b"payloae", &signature));
+        }
+        // A PKCS#8 document from ring parses to the same key.
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let parsed = Signer::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let ring_key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        use ring::signature::KeyPair;
+        assert_eq!(parsed.public_key().as_slice(), ring_key.public_key().as_ref());
+    }
+
+    /// Dropping a signer zeroizes its key: a compile-time bound.
+    #[test]
+    fn a_signer_is_zeroize_on_drop() {
+        fn zod<T: zeroize::ZeroizeOnDrop>() {}
+        zod::<ed25519_dalek::SigningKey>();
+        zod::<Signer>();
+    }
 
     #[test]
     fn sign_kinds_have_distinct_contexts_and_never_cross_verify() {

@@ -13,6 +13,10 @@ serde = ["dep:serde", "bytes/serde"]
 [dependencies]
 bytes = "1"
 logkeeper-law = { path = "../law" }
+# The segment writer key signs with ed25519-dalek, whose `SigningKey` zeroizes
+# on drop (API-v1 §2.5); verification stays on ring. Signatures are
+# deterministic Ed25519, so no byte on the wire or at rest changes.
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize", "pkcs8", "rand_core"] }
 ring = "0.17"
 sha2 = "0.10"
 zeroize = "1"
