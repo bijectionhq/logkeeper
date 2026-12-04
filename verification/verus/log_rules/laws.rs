@@ -731,4 +731,136 @@ fn rendezvous_walk_is_a_ranking(scores: &[u64], mut taken: Vec<bool>, passes: us
     ranked
 }
 
+// ---- SCALE-v1 bounded placement ------------------------------------------
+
+struct PlacementCandidate {
+    rank: u32,
+    excluded: bool,
+}
+
+struct ZoneNomination {
+    first: usize,
+    second: Option<usize>,
+    prefer_second: bool,
+}
+
+open spec fn lowest_eligible_bucket(candidates: Seq<PlacementCandidate>, index: usize) -> bool {
+    &&& index < candidates.len()
+    &&& !candidates[index as int].excluded
+    &&& forall|j: int| 0 <= j < candidates.len() && !(#[trigger] candidates[j]).excluded
+        ==> candidates[index as int].rank <= candidates[j].rank
+}
+
+impl ZoneNomination {
+    open spec fn selected(self) -> usize {
+        match self.second {
+            Some(second) if self.prefer_second => second,
+            _ => self.first,
+        }
+    }
+
+    open spec fn from_best_bucket(self, candidates: Seq<PlacementCandidate>) -> bool {
+        lowest_eligible_bucket(candidates, self.first)
+            && match self.second {
+                Some(second) => second != self.first && lowest_eligible_bucket(candidates, second),
+                None => true,
+            }
+    }
+}
+
+spec fn placement_scored(nominations: Seq<Option<ZoneNomination>>) -> nat
+    decreases nominations.len(),
+{
+    if nominations.len() == 0 {
+        0
+    } else {
+        placement_scored(nominations.drop_last()) + match nominations.last() {
+            None => 0,
+            Some(nomination) => if nomination.second is Some { 2 } else { 1 },
+        }
+    }
+}
+
+proof fn placement_scoring_is_bounded(nominations: Seq<Option<ZoneNomination>>)
+    ensures placement_scored(nominations) <= 2 * nominations.len(),
+    decreases nominations.len(),
+{
+    if nominations.len() > 0 {
+        placement_scoring_is_bounded(nominations.drop_last());
+        assert(nominations.drop_last().len() + 1 == nominations.len());
+        reveal_with_fuel(placement_scored, 2);
+    } else {
+        reveal_with_fuel(placement_scored, 1);
+    }
+}
+
+/// Each zone's nomination comes from filtering exclusions and selecting its
+/// lowest eligible bucket before ranking up to two candidates. The zone
+/// order is the ranking of zones with nominations. Compare either pair
+/// member by load and truncate that zone order to the first three.
+open spec fn placement_members(
+    nominations: Seq<Option<ZoneNomination>>,
+    zone_order: Seq<usize>,
+) -> Option<Seq<(usize, usize)>> {
+    if zone_order.len() < 3 {
+        None
+    } else {
+        Some(Seq::new(3, |i: int| {
+            let zone = zone_order[i];
+            let nomination = nominations[zone as int]->0;
+            (zone, nomination.selected())
+        }))
+    }
+}
+
+proof fn choose_one_per_zone(
+    zones: Seq<Seq<PlacementCandidate>>,
+    nominations: Seq<Option<ZoneNomination>>,
+    zone_order: Seq<usize>,
+)
+    requires
+        nominations.len() == zones.len(),
+        zone_order.no_duplicates(),
+        forall|i: int| 0 <= i < zone_order.len() ==> (#[trigger] zone_order[i]) < zones.len()
+            && (nominations[zone_order[i] as int] is Some),
+        forall|z: int| 0 <= z < zones.len() ==> match (#[trigger] nominations[z]) {
+            Some(nomination) => nomination.from_best_bucket(zones[z]),
+            None => true,
+        },
+    ensures
+        placement_scored(nominations) <= 2 * zones.len(),
+        match placement_members(nominations, zone_order) {
+            None => zone_order.len() < 3,
+            Some(members) => {
+                &&& members.len() == 3
+                &&& forall|i: int, j: int| 0 <= i < j < members.len()
+                    ==> (#[trigger] members[i]).0 != (#[trigger] members[j]).0
+                &&& forall|i: int| 0 <= i < members.len()
+                    ==> (#[trigger] members[i]).0 < zones.len()
+                        && lowest_eligible_bucket(zones[members[i].0 as int], members[i].1)
+            },
+        },
+{
+    placement_scoring_is_bounded(nominations);
+    if zone_order.len() >= 3 {
+        broadcast use vstd::seq::group_seq_lemmas;
+        let members = placement_members(nominations, zone_order)->0;
+        assert(members.len() == 3);
+        assert forall|i: int, j: int| 0 <= i < j < members.len()
+            implies (#[trigger] members[i]).0 != (#[trigger] members[j]).0 by {
+            assert(members[i].0 == zone_order[i]);
+            assert(members[j].0 == zone_order[j]);
+        };
+        assert forall|i: int| 0 <= i < members.len()
+            implies (#[trigger] members[i]).0 < zones.len()
+                && lowest_eligible_bucket(zones[members[i].0 as int], members[i].1) by {
+            let zone = zone_order[i];
+            assert(zone < zones.len() && (nominations[zone as int] is Some));
+            let nomination = nominations[zone as int]->0;
+            assert(nomination.from_best_bucket(zones[zone as int]));
+            assert(members[i] == (zone, nomination.selected()));
+        };
+    }
+}
+
 } // verus!

@@ -159,7 +159,7 @@ question: Both mutations can invalidate the winner of the scanned prefix before 
   expect a loop invariant diagnostic at that point. Confirm its wording in the final Verus pass.
 
 ## SCALE-S2-prefer-second Power of two choices compares load ratios without overflow
-status: todo
+status: claimed: codex-logkeeper 2026-12-04T15:22:51+0100
 files: law/src/scale.rs; verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/SCALE-v1.md S2
 obligation: (Needs SCALE-S1-rendezvous-best's module wiring.) Verify, as shipped, `fn prefer_second(load_a: u64,
   capacity_a: u64, load_b: u64, capacity_b: u64) -> bool`: no overflow (the products are in `u128`), and its

@@ -14,8 +14,47 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 106,
+  "min_verified_functions": 109,
   "controls": {
+    "prefer-second-on-tie": {
+      "mutate": [
+        {
+          "file": "law/src/scale.rs",
+          "find": "(load_b as u128) * (capacity_a as u128) < (load_a as u128) * (capacity_b as u128)",
+          "replace": "(load_b as u128) * (capacity_a as u128) <= (load_a as u128) * (capacity_b as u128)"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/scale.rs",
+          "function": "prefer_second",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 108
+    },
+    "prefer-zero-capacity": {
+      "mutate": [
+        {
+          "file": "law/src/scale.rs",
+          "find": "    } else if capacity_b == 0 {\n        false\n    } else {\n        #[cfg(verus_keep_ghost)]",
+          "replace": "    } else if capacity_b == 0 {\n        true\n    } else {\n        #[cfg(verus_keep_ghost)]"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/scale.rs",
+          "function": "prefer_second",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "law/src/scale.rs",
+          "function": "prefer_second",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 108
+    },
     "rendezvous-ties-to-last": {
       "mutate": [
         {

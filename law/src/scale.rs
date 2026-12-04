@@ -95,6 +95,15 @@ pub fn prefer_second(load_a: u64, capacity_a: u64, load_b: u64, capacity_b: u64)
     } else if capacity_b == 0 {
         false
     } else {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let max = u64::MAX as int;
+            vstd::arithmetic::mul::lemma_mul_nonnegative(load_b as int, capacity_a as int);
+            vstd::arithmetic::mul::lemma_mul_nonnegative(load_a as int, capacity_b as int);
+            vstd::arithmetic::mul::lemma_mul_upper_bound(load_b as int, max, capacity_a as int, max);
+            vstd::arithmetic::mul::lemma_mul_upper_bound(load_a as int, max, capacity_b as int, max);
+            assert((u64::MAX as int) * (u64::MAX as int) <= u128::MAX as int) by (compute);
+        }
         (load_b as u128) * (capacity_a as u128) < (load_a as u128) * (capacity_b as u128)
     }
 }
