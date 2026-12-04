@@ -206,7 +206,7 @@ mutation-controls: listed-orphan-ignores-version: file law/src/segment.rs, find 
   `ks_installed_kept_until_drop` to fail.
 
 ## SCALE-S3-witness-reuse A reused witness widens both ends, monotonically, never past MAX_WITNESS_STEP
-status: todo
+status: claimed: codex-logkeeper 2026-12-04T15:35:14+0100
 files: law/src/scale.rs; verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/SCALE-v1.md S3
 obligation: (Needs SCALE-S1-rendezvous-best's module wiring.) Verify, as shipped, under `requires drift_ppm <=
   1_000_000`: `fn witness_drift(elapsed_us: u64, drift_ppm: u64) -> u64` equals `drift_bound(elapsed_us,

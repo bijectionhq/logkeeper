@@ -131,6 +131,28 @@ pub open spec fn drift_bound(elapsed_us: u64, drift_ppm: u64) -> int {
         out <= elapsed_us,
 ))]
 pub fn witness_drift(elapsed_us: u64, drift_ppm: u64) -> u64 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        use vstd::arithmetic::div_mod::{
+            lemma_div_is_ordered, lemma_div_pos_is_pos, lemma_fundamental_div_mod_converse,
+        };
+        use vstd::arithmetic::mul::{lemma_mul_inequality, lemma_mul_nonnegative};
+
+        let elapsed = elapsed_us as int;
+        let ppm = drift_ppm as int;
+        let scale = 1_000_000int;
+        let numerator = elapsed * ppm + (scale - 1);
+        let upper = elapsed * scale + (scale - 1);
+        lemma_mul_nonnegative(elapsed, ppm);
+        lemma_mul_inequality(ppm, scale, elapsed);
+        assert(0 <= numerator <= upper);
+        assert(upper <= (u64::MAX as int) * 1_000_000 + 999_999);
+        assert((u64::MAX as int) * 1_000_000 + 999_999 <= u128::MAX as int) by (compute);
+        lemma_fundamental_div_mod_converse(upper, scale, elapsed, scale - 1);
+        lemma_div_is_ordered(numerator, upper, scale);
+        lemma_div_pos_is_pos(numerator, scale);
+        assert(0 <= numerator / scale <= elapsed);
+    }
     ((elapsed_us as u128 * drift_ppm as u128 + 999_999) / 1_000_000) as u64
 }
 
@@ -192,6 +214,12 @@ pub fn witness_reuse(
         || new_hi > i64::MAX as i128
     {
         return None;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(lo as int <= new_lo as int <= new_hi as int);
+        assert(i64::MIN as int <= new_lo as int <= i64::MAX as int);
+        assert(i64::MIN as int <= new_hi as int <= i64::MAX as int);
     }
     Some(WitnessWindow {
         lo: new_lo as i64,

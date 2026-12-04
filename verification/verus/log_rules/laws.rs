@@ -10,7 +10,7 @@ use super::acceptance::{
 use super::head::{
     transition, EndKind, EndingShape, HeadShape, NextShape, Recovered, Refusal, Transition,
 };
-use super::scale::rendezvous_best;
+use super::scale::{drift_bound, rendezvous_best, witness_reuse};
 use super::segment::*;
 use vstd::prelude::*;
 
@@ -860,6 +860,81 @@ proof fn choose_one_per_zone(
             assert(nomination.from_best_bucket(zones[zone as int]));
             assert(members[i] == (zone, nomination.selected()));
         };
+    }
+}
+
+// ---- SCALE-v1 witness reuse ------------------------------------------------
+
+/// Rounded drift is monotone and grows by at most the elapsed increment.
+proof fn drift_increment_is_bounded(earlier: u64, later: u64, ppm: u64)
+    requires
+        earlier <= later,
+        ppm <= 1_000_000,
+    ensures
+        0 <= drift_bound(later, ppm) - drift_bound(earlier, ppm)
+            <= later as int - earlier as int,
+{
+    use vstd::arithmetic::div_mod::{
+        lemma_div_is_ordered, lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse,
+        lemma_mod_division_less_than_divisor,
+    };
+    use vstd::arithmetic::mul::{
+        lemma_mul_inequality, lemma_mul_is_commutative, lemma_mul_is_distributive_sub,
+    };
+
+    let scale = 1_000_000int;
+    let rate = ppm as int;
+    let delta = later as int - earlier as int;
+    let first = earlier as int * rate + (scale - 1);
+    let last = later as int * rate + (scale - 1);
+    let upper = first + delta * scale;
+    lemma_mul_inequality(earlier as int, later as int, rate);
+    lemma_div_is_ordered(first, last, scale);
+
+    lemma_mul_is_distributive_sub(later as int, earlier as int, rate);
+    lemma_mul_inequality(rate, scale, delta);
+    lemma_mul_is_commutative(rate, delta);
+    lemma_mul_is_commutative(scale, delta);
+    assert(last <= upper);
+    lemma_div_is_ordered(last, upper, scale);
+
+    // Adding whole multiples of the divisor adds exactly that many to the quotient.
+    lemma_fundamental_div_mod(first, scale);
+    lemma_mod_division_less_than_divisor(first, scale);
+    assert(upper == (first / scale + delta) * scale + first % scale);
+    lemma_fundamental_div_mod_converse(upper, scale, first / scale + delta, first % scale);
+}
+
+fn witness_reuse_monotone(
+    lo: i64,
+    hi: i64,
+    earlier: u64,
+    later: u64,
+    reuse: u64,
+    ppm: u64,
+    max_step: u64,
+)
+    requires
+        earlier <= later,
+        ppm <= 1_000_000,
+{
+    let first = witness_reuse(lo, hi, earlier, reuse, ppm, max_step);
+    let last = witness_reuse(lo, hi, later, reuse, ppm, max_step);
+    if let (Some(first), Some(last)) = (first, last) {
+        proof { drift_increment_is_bounded(earlier, later, ppm); }
+        assert(first.lo <= last.lo);
+        assert(first.hi <= last.hi);
+        assert(first.hi as int - first.lo as int <= last.hi as int - last.lo as int);
+    }
+}
+
+fn witness_reuse_bounded(lo: i64, hi: i64, elapsed: u64, reuse: u64, ppm: u64, max_step: u64)
+    requires
+        ppm <= 1_000_000,
+{
+    if let Some(window) = witness_reuse(lo, hi, elapsed, reuse, ppm, max_step) {
+        assert(window.hi as int - hi as int <= max_step as int);
+        assert(window.hi as int - window.lo as int <= max_step as int);
     }
 }
 

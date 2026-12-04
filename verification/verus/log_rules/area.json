@@ -14,8 +14,59 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 110,
+  "min_verified_functions": 115,
   "controls": {
+    "reuse-shift-not-widen": {
+      "mutate": [
+        {
+          "file": "law/src/scale.rs",
+          "find": "let new_lo = lo as i128 + elapsed - drift;",
+          "replace": "let new_lo = lo as i128 + elapsed;"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/scale.rs",
+          "function": "witness_reuse",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 114
+    },
+    "reuse-past-window": {
+      "mutate": [
+        {
+          "file": "law/src/scale.rs",
+          "find": "if lo > hi || elapsed_us > reuse_us {",
+          "replace": "if lo > hi {"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/scale.rs",
+          "function": "witness_reuse",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 114
+    },
+    "drift-rounds-down": {
+      "mutate": [
+        {
+          "file": "law/src/scale.rs",
+          "find": "+ 999_999) / 1_000_000) as u64",
+          "replace": ") / 1_000_000) as u64"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/scale.rs",
+          "function": "witness_drift",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 114
+    },
     "prefer-second-on-tie": {
       "mutate": [
         {
