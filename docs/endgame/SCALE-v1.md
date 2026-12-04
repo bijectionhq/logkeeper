@@ -116,3 +116,48 @@ per-operation count is equal (or within the stated bound) across sizes.
 - Placement: `choose` still returns one member per distinct zone; exclusion is respected.
 - Orphan GC: deletes only orphans below the installed head and outside its chain (existing `orphan_deletable`), now
   with per-db listing.
+
+## SCALE-v1.1: bounded bucket size, draining keepers, no listings (owner-approved 2026-12-04)
+
+v1 fixes the *number* of hint objects a node reads, but with a fixed `HINT_BUCKETS` each bucket summary grows with
+keepers / B, a drained-but-alive keeper can still be chosen, and an empty bucket costs a LIST. v1.1 removes all three.
+
+### S6. Splitting buckets (extendible hashing)
+- A zone's buckets form a binary trie over `h(keeper)` bits. A bucket is named by its bit prefix `p` (`""` is the
+  root): summary at `hint/<cell>/<zone>/b<p>/_members`, keeper hint at `hint/<cell>/<zone>/b<p>/<keeper:032x>`.
+- A summary is either `Leaf{members}` or `Split{depth}` (its children are `b<p>0` and `b<p>1`).
+- Splitting: a keeper that would write a leaf with more than `MAX_BUCKET_MEMBERS` (64) members instead writes both
+  children (each with the members whose next hash bit matches, possibly empty) and then CASes the parent to `Split`.
+  Keepers whose own bucket split move their hint into the child on their next renew. Buckets never merge; a leaf only
+  shrinks by TTL.
+- Reading: a node targets `NODE_BUCKETS` hash points per zone, `t = h(node, zone, i)`. For each it reads the bucket at
+  its cached depth for that zone (start at the root); `Split` → descend along `t`'s next bit; missing → ascend one
+  level (a split may not be visible yet). Cached depth makes the steady-state cost one GET per target.
+- Cost: summary size ≤ 64 members; reads per refresh ≤ `NODE_BUCKETS × zones` GETs in steady state, plus
+  `O(log(keepers / 64))` once after the cell grows. Constant in steady state; `HINT_BUCKETS` is retired.
+
+### S7. Draining keepers
+- `KeeperHint` gains `state: Active | Draining`. A draining keeper advertises `Draining`, and refuses `Genesis` with
+  `SegRefusal::Draining` (definite, nothing created); it keeps serving its existing segments until they roll away.
+- `choose` skips `Draining` hints; a stale summary that still says `Active` meets the genesis refusal, which excludes
+  the keeper and retries (existing path).
+- Server config / admin: a keeper enters draining by config or signal; documented in the operator guide.
+
+### S8. No listings
+- Summaries are always written, including empty leaves (a split writes both children; a last member leaving writes
+  `Leaf{[]}`); a missing summary is read as empty (or "ascend" per S6). The bucket-prefix LIST fallback and the
+  zone `children` listing are removed: a refresh issues GETs only.
+
+### Tests (unrun; S5 test extended)
+- 10 vs 1,000 vs 100,000 simulated keepers: summary size ≤ 64, steady-state GETs per refresh equal across sizes, zero
+  LISTs; a split observed mid-refresh is followed correctly; a draining keeper is never installed; a stale `Active`
+  summary for a draining keeper ends in a refused genesis and a retry on another keeper.
+
+### RTDB delta
+- Hint paths gain the `b<prefix>` bucket naming; `HINT_BUCKETS` / `NodeConfig.hint_buckets` / `HintConfig.buckets`
+  are removed. `KeeperHint` gains `state`; `SegRefusal` gains `Draining`. `HintStore::children` is removed.
+
+### Proof tasks (Codex)
+- Split preserves membership: every member of a split leaf is in exactly one child.
+- Descent terminates and finds the leaf for `t` (bounded by hash width).
+- `choose` never returns a `Draining` hint; a `Draining` genesis refusal is definite.
