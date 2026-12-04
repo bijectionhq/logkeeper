@@ -2902,3 +2902,63 @@ async fn fresh_never_trusts_a_cached_cold_head() {
         other => panic!("expected Fresh::Hot after wake, got {other:?}"),
     }
 }
+
+/// Chaos regression (seed 42): `Log::trim` must not trim ahead of a lagging
+/// keeper; otherwise a subsequent single-keeper WAL loss on one of the two
+/// ahead keepers leaves the lagging keeper unrepairable (the surviving ahead
+/// keeper trimmed the bridge records).
+#[tokio::test(start_paused = true)]
+async fn trim_does_not_strand_lagging_keeper_on_single_keeper_wal_loss() {
+    let world = World::new(Q);
+    let db = world.db(70);
+    let writer = world.log(1);
+    let successor = world.log(2);
+
+    let head = wake(&writer, &db, 1).await;
+    let seg = hot(&head);
+    let k0 = seg.genesis.members[0].keeper;
+    let k1 = seg.genesis.members[1].keeper;
+
+    // Append LSN 1 to all three keepers.
+    writer.append(&seg, Lsn(1), vec![rec(b"one")]).await.unwrap();
+    // Isolate k0 while appending LSNs 2..=3 to {k1, k2}, then flush a
+    // checkpoint at LSN 3 and call `trim`.
+    world.keepers.stop(k0);
+    let a2 = writer
+        .append(&seg, Lsn(2), vec![rec(b"two"), rec(b"three")])
+        .await
+        .unwrap();
+    let root = Bytes::from_static(b"root@3");
+    let cp = writer
+        .checkpoint(&seg, Lsn(3), root_digest(&root), Lsn(0))
+        .unwrap();
+    world.roots.put(
+        root,
+        db.clone(),
+        Lsn(3),
+        a2.chain,
+        RootBasis::Checkpoint(Box::new(cp.clone())),
+    );
+    writer.trim(&seg, &cp).await.unwrap();
+
+    // k0 returns (still lagging at accepted=1), while k1 suffers single-keeper
+    // WAL loss. Successor seals after silence: k2 must still hold 2..=3 so
+    // tail repair onto k0 succeeds.
+    world.keepers.restart(k0);
+    world.keepers.restart_without_wal(k1);
+    drop(writer);
+    tokio::time::sleep(Q * 2).await;
+
+    let moved = successor
+        .seal(
+            &db,
+            head.version,
+            Next::Hot {
+                writer: key(2),
+                checkpoint: Some(cp),
+            },
+        )
+        .await
+        .expect("tail repair onto lagging keeper must succeed after single-keeper WAL loss");
+    assert_eq!(hot(&moved).genesis.base, Lsn(4));
+}

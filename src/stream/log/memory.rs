@@ -202,6 +202,21 @@ impl MemoryKeepers {
         }
     }
 
+    /// Restarts a keeper with its segment WAL wiped (simulating single-keeper
+    /// WAL loss); the persisted witness watermark is retained.
+    pub fn restart_without_wal(&self, keeper: KeeperId) {
+        self.0.faults.lock().down.remove(&keeper);
+        if let Some(cell) = self.0.keepers.get(&keeper) {
+            let mut k = cell.lock();
+            k.wal.clear();
+            k.segments = self
+                .0
+                .segments(keeper)
+                .expect("checked by with_expiry")
+                .with_witness_last(k.segments.witness_last());
+        }
+    }
+
     /// Cuts (or heals) the link between a caller key and a keeper.
     pub fn cut(&self, key: KeyDigest, keeper: KeeperId, cut: bool) {
         let mut faults = self.0.faults.lock();

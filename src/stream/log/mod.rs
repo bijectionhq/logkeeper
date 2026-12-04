@@ -2107,6 +2107,47 @@ impl Log {
             return Err(LogError::InvalidBasis);
         };
         let through = Lsn(through);
+        // Never trim a keeper past what every member of the segment has
+        // accepted: otherwise a lagging keeper at `m < through` cannot be
+        // repaired if one of the two ahead keepers later loses its WAL.
+        let mut safe_through = None;
+        for attempt in 0..4u32 {
+            let states = futures::future::join_all(segment.genesis.members.iter().map(|m| {
+                self.call(
+                    m.keeper,
+                    SegRequest::Query {
+                        segment: segment.id,
+                    },
+                )
+            }))
+            .await;
+            let mut answered = Vec::with_capacity(segment.genesis.members.len());
+            for reply in states {
+                if let Ok(SegReply::State(state)) | Ok(SegReply::Fenced(state)) = reply {
+                    answered.push(state.accepted);
+                }
+            }
+            if answered.len() < QUORUM {
+                return Err(LogError::Unavailable);
+            }
+            if answered.len() < segment.genesis.members.len() {
+                // One member is unreachable: defer trim rather than reclaiming
+                // records it may still need for future tail repair.
+                return Ok(());
+            }
+            let min_accepted = answered.into_iter().min().unwrap_or(Lsn(0));
+            let bound = through.min(min_accepted);
+            safe_through = Some(bound);
+            if bound == through || attempt == 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let through = match safe_through {
+            Some(bound) if bound >= segment.genesis.base => bound,
+            _ => return Ok(()),
+        };
         let replies = futures::future::join_all(segment.genesis.members.iter().map(|m| {
             self.call(
                 m.keeper,
