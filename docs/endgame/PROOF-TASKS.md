@@ -229,7 +229,8 @@ mutation-controls: reuse-shift-not-widen: file law/src/scale.rs, find `let new_l
   satisfied}`.
 
 ## SCALE-S3-witness-sampling Sampling QUORUM + 1 zones keeps the witness success rule and the median-inlier bound
-status: question
+status: todo
+answer (coordinator, 2026-12-04): keep the refusal precedence. A keeper's `NotInScope` is a definite caller error (wrong cell), so when a short quorum includes any `NotInScope` reply the witness returns `NotInScope`; otherwise `Unreachable`. Prove the obligation with that precedence; the foreign-cell regression stays. SCALE-v1 §S3 now says so.
 files: law/src/acceptance.rs (`witness_median`, `witness_inliers`); law/src/scale.rs (`rendezvous_best`);
   src/log/clock.rs (`witness_picks`, `Log::witness`); docs/endgame/SCALE-v1.md S3
 obligation: State over a model of `witness_picks` and `Log::witness`: the picked zones are `min(QUORUM + 1,

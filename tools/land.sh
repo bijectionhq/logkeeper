@@ -13,6 +13,8 @@
 # Exit 0: landed. Exit 2: a real code conflict needs you; resolve the listed files, `git add` them,
 # `git rebase --continue`, then run land.sh again. Exit 3: the gate failed; fix and run again.
 set -u
+# RTDB's lint needs ripgrep; use the shared copy when it is not on PATH.
+command -v rg >/dev/null 2>&1 || PATH=/private/tmp/claude-501/w4/bin:$PATH
 gate="$*"
 [ -n "$gate" ] || { echo "land.sh: give the gate command" >&2; exit 64; }
 ledger() { case "$1" in VERIFY-DEBT.md|*/VERIFY-DEBT.md) return 0;; esac; return 1; }

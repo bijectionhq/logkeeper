@@ -55,6 +55,9 @@ SCALE-v1 bounds both, and removes the one cell-wide listing in key handling.
 - Cost per witness: at most `2 × (QUORUM + 1)` requests; rate per node through `bounded_time` bounded by
   `1 / WITNESS_REUSE`.
 
+- Refusal precedence: if fewer than `QUORUM` distinct inlier zones remain and any sampled keeper answered
+  `NotInScope` (a caller in the wrong cell), the witness returns `NotInScope`; otherwise `Unreachable`.
+
 ## S4. Per-database key paths
 
 - `K_S` lives at `keys/<domain>/db/<db>/seg/<segment>` (was `keys/<domain>/seg/<segment>`). `SegmentKeys` methods take
