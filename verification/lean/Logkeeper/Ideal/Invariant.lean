@@ -9,12 +9,12 @@ import Logkeeper.Ideal.System
 
 namespace Logkeeper.Ideal
 
-variable {K W R D : Type} [DecidableEq K]
+variable {K W R D X : Type} [DecidableEq K]
 set_option linter.unusedSectionVars false
 set_option linter.unusedVariables false
 
 /-- What the head value implies. -/
-def HeadOk (s : Sys K W R) : Prop :=
+def HeadOk (s : Sys K W R X) : Prop :=
   match s.head with
   | .hot S => (∃ t, s.installed S = some t) ∧ s.sealed S = none ∧
       (∃ g, s.gen S = some g ∧ g.base = s.frontier + 1) ∧ Agree (s.log S) s.hist s.frontier
@@ -24,7 +24,7 @@ def HeadOk (s : Sys K W R) : Prop :=
   | .moved S E _ => E = s.frontier ∧ (∃ sr, s.sealed S = some sr ∧ sr.E = E) ∧
       ∀ T t, s.installed T = some t → ∃ sr, s.sealed T = some sr
 
-structure Inv (s : Sys K W R) : Prop where
+structure Inv (s : Sys K W R X) : Prop where
   inst_gen : ∀ S t, s.installed S = some t → ∃ g, s.gen S = some g
   inst_time : ∀ S t, s.installed S = some t → t < s.now
   inst_inj : ∀ S1 S2 t, s.installed S1 = some t → s.installed S2 = some t → S1 = S2
@@ -67,11 +67,11 @@ structure Inv (s : Sys K W R) : Prop where
   lost_unique : ∀ S1 S2 L1 L2, s.lost S1 = some L1 → s.lost S2 = some L2 → S1 = S2
 
 theorem inv_init (root : Nat → R) (log0 : Nat → Nat → R) :
-    Inv (Sys.init (K := K) (W := W) root log0) := by
+    Inv (Sys.init (K := K) (W := W) (X := X) root log0) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
     simp [Sys.init, HeadOk, Agree]
 
-theorem inv_beacon {s : Sys K W R} (h : Inv s) (k : K) (S : Nat) (g : Genesis K W)
+theorem inv_beacon {s : Sys K W R X} (h : Inv s) (k : K) (S : Nat) (g : Genesis K W)
       (hg : s.gen S = some g) (hk : k ∈ g.members) :
     Inv { s with
         cseen := fun k' T => if k' = k ∧ T = S then max (s.cseen k S) (s.wcommit S)
@@ -81,7 +81,7 @@ theorem inv_beacon {s : Sys K W R} (h : Inv s) (k : K) (S : Nat) (g : Genesis K 
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first | assumption | grind
 
-theorem inv_fence {s : Sys K W R} (h : Inv s) (k : K) (S : Nat) (g : Genesis K W)
+theorem inv_fence {s : Sys K W R X} (h : Inv s) (k : K) (S : Nat) (g : Genesis K W)
       (hg : s.gen S = some g) (hk : k ∈ g.members) (hgone : s.gone k S = false) :
     Inv { s with
         fenced := fun k' T => if k' = k ∧ T = S then true else s.fenced k' T,
@@ -90,13 +90,24 @@ theorem inv_fence {s : Sys K W R} (h : Inv s) (k : K) (S : Nat) (g : Genesis K W
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first | assumption | grind
 
-theorem inv_drop {s : Sys K W R} (h : Inv s) (S : Nat) :
+theorem inv_drop {s : Sys K W R X} (h : Inv s) (S : Nat) :
     Inv { s with dropped := upd s.dropped S true, now := s.now + 1 } := by
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first | assumption | grind
 
-theorem inv_repair {s : Sys K W R} (h : Inv s) (k src : K) (S n : Nat) (g : Genesis K W)
+/-- A step of the key home or the orphan list (`createKey`, `casFail`, `dropKey`,
+`dropOrphan`) touches nothing the invariant reads. -/
+theorem inv_keys {s : Sys K W R X} (h : Inv s) (keys : Nat → KeyState X)
+    (kmade : Nat → Option (X × Nat)) (drawn : List X) (orphan : Nat → Option Nat)
+    (erased : Nat → Bool) :
+    Inv { s with keys := keys, kmade := kmade, drawn := drawn, orphan := orphan, erased := erased,
+      now := s.now + 1 } := by
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals first | assumption | grind
+
+theorem inv_repair {s : Sys K W R X} (h : Inv s) (k src : K) (S n : Nat) (g : Genesis K W)
       (hg : s.gen S = some g) (hk : k ∈ g.members)
       (hf : s.fenced k S = true) (hle : s.acc k S ≤ n) (hsrc : n ≤ s.acc src S) :
     Inv { s with
@@ -107,7 +118,7 @@ theorem inv_repair {s : Sys K W R} (h : Inv s) (k src : K) (S n : Nat) (g : Gene
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first | assumption | grind
 
-theorem inv_restart {s : Sys K W R} (h : Inv s) (k : K) (S c : Nat) (hc : c ≤ s.cseen k S) :
+theorem inv_restart {s : Sys K W R X} (h : Inv s) (k : K) (S c : Nat) (hc : c ≤ s.cseen k S) :
     Inv { s with
         cseen := fun k' T => if k' = k ∧ T = S then c else s.cseen k' T,
         now := s.now + 1 } := by
@@ -115,7 +126,7 @@ theorem inv_restart {s : Sys K W R} (h : Inv s) (k : K) (S c : Nat) (hc : c ≤ 
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first | assumption | grind
 
-theorem inv_wipe {s : Sys K W R} (h : Inv s) (k : K) (S : Nat) (g : Genesis K W)
+theorem inv_wipe {s : Sys K W R X} (h : Inv s) (k : K) (S : Nat) (g : Genesis K W)
       (hg : s.gen S = some g) :
     Inv { s with
         gone := fun k' T => if k' = k ∧ T = S then true else s.gone k' T,
@@ -124,7 +135,7 @@ theorem inv_wipe {s : Sys K W R} (h : Inv s) (k : K) (S : Nat) (g : Genesis K W)
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first | assumption | grind
 
-theorem inv_write {s : Sys K W R} (h : Inv s) (S : Nat) (r : R) (g : Genesis K W) (t : Nat)
+theorem inv_write {s : Sys K W R X} (h : Inv s) (S : Nat) (r : R) (g : Genesis K W) (t : Nat)
       (hg : s.gen S = some g) (hinst : s.installed S = some t) :
     Inv { s with
         log := fun T p => if T = S ∧ p = s.wlen S + 1 then r else s.log T p,
@@ -149,7 +160,7 @@ theorem inv_write {s : Sys K W R} (h : Inv s) (S : Nat) (r : R) (g : Genesis K W
     | moved S0 E root => simp only; grind
   all_goals first | assumption | (simp only [upd_apply, Agree] at *; grind)
 
-theorem inv_accept {s : Sys K W R} (h : Inv s) (k : K) (S : Nat) (pos : Nat) (g : Genesis K W)
+theorem inv_accept {s : Sys K W R X} (h : Inv s) (k : K) (S : Nat) (pos : Nat) (g : Genesis K W)
       (hg : s.gen S = some g) (hk : k ∈ g.members) (hgone : s.gone k S = false)
       (hf : s.fenced k S = false) (hpos : pos = s.acc k S + 1) (hlen : pos ≤ s.wlen S) :
     Inv { s with
@@ -162,7 +173,7 @@ theorem inv_accept {s : Sys K W R} (h : Inv s) (k : K) (S : Nat) (pos : Nat) (g 
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first | assumption | grind
 
-theorem inv_commit {s : Sys K W R} (h : Inv s) (S c : Nat) (A : K → Bool) (g : Genesis K W)
+theorem inv_commit {s : Sys K W R X} (h : Inv s) (S c : Nat) (A : K → Bool) (g : Genesis K W)
       (t : Nat) (hg : s.gen S = some g) (hinst : s.installed S = some t)
       (hq : Quorum g.members A)
       (hacc : ∀ k ∈ g.members, A k = true → c ≤ s.aacc k S) (hbase : g.base ≤ c)
@@ -182,7 +193,7 @@ theorem inv_commit {s : Sys K W R} (h : Inv s) (S c : Nat) (A : K → Bool) (g :
   all_goals simp only [upd_apply] at *
   all_goals grind
 
-theorem inv_respond {s : Sys K W R} (h : Inv s) (r : Nat) (k : K) (S : Nat) (g : Genesis K W)
+theorem inv_respond {s : Sys K W R X} (h : Inv s) (r : Nat) (k : K) (S : Nat) (g : Genesis K W)
       (t0 : Nat) (hr : s.inv r = some t0) (hg : s.gen S = some g) (hk : k ∈ g.members)
       (hgone : s.gone k S = false) :
     Inv { s with
@@ -193,7 +204,7 @@ theorem inv_respond {s : Sys K W R} (h : Inv s) (r : Nat) (k : K) (S : Nat) (g :
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first | assumption | grind
 
-theorem inv_genesis {s : Sys K W R} (h : Inv s) (S : Nat) (g : Genesis K W) (pre : Nat → R)
+theorem inv_genesis {s : Sys K W R X} (h : Inv s) (S : Nat) (g : Genesis K W) (pre : Nat → R)
       (hfresh : s.gen S = none) (hbase : 1 ≤ g.base) :
     Inv { s with
         gen := upd s.gen S (some g), log := upd s.log S pre,
@@ -214,7 +225,7 @@ theorem inv_genesis {s : Sys K W R} (h : Inv s) (S : Nat) (g : Genesis K W) (pre
     | moved S0 E root => simp only; grind
   all_goals first | assumption | (simp only [upd_apply, Agree] at *; grind)
 
-theorem Inv.others_sealed {s : Sys K W R} (h : Inv s) {S : Nat} (hh : s.head = .hot S)
+theorem Inv.others_sealed {s : Sys K W R X} (h : Inv s) {S : Nat} (hh : s.head = .hot S)
     {T t : Nat} (hT : s.installed T = some t) (hne : T ≠ S) : ∃ sr, s.sealed T = some sr := by
   have h9 := h.head_ok
   unfold HeadOk at h9; rw [hh] at h9
@@ -226,7 +237,7 @@ theorem Inv.others_sealed {s : Sys K W R} (h : Inv s) {S : Nat} (hh : s.head = .
   · obtain ⟨sr, _, hsr, _⟩ := h.order S T tS t htS hT hgt
     rw [hsS] at hsr; cases hsr
 
-theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R} (h : Inv s)
+theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R X} (h : Inv s)
       (S : Nat) (F : K → Bool) (E : Nat) (nx : Next R)
       (hh : s.head = .hot S) (hcert : Cert s S F E) (hnext : NextOk H d0 s S E nx) :
     Inv { s with
@@ -427,7 +438,7 @@ theorem inv_seal {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
     unfold HeadOk
     exact ⟨rfl, ⟨⟨E, F, s.now⟩, by simp, rfl⟩, f_all_sealed⟩
 
-theorem inv_wake {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R} (h : Inv s)
+theorem inv_wake {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R X} (h : Inv s)
       (S' th : Nat) (root : Nat → R) (g' : Genesis K W)
       (hh : s.head = .cold th root) (hg' : s.gen S' = some g') (hb : g'.base = th + 1)
       (hi' : s.installed S' = none)
@@ -504,7 +515,7 @@ theorem inv_wake {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys
 
 /-- **T1(c)** at the level of the invariant: a quorum holding `p` on a sealed segment meets the
 fence certificate, whose frozen `accepted` values are at most `E`. -/
-theorem Inv.quorum_le_E {s : Sys K W R} (h : Inv s) {S : Nat} {sr : SealRec K} {g : Genesis K W}
+theorem Inv.quorum_le_E {s : Sys K W R X} (h : Inv s) {S : Nat} {sr : SealRec K} {g : Genesis K W}
     (hs : s.sealed S = some sr) (hg : s.gen S = some g) {A : K → Bool} {p : Nat}
     (hA : Quorum g.members A) (hp : ∀ k ∈ g.members, A k = true → p ≤ s.aacc k S) : p ≤ sr.E := by
   obtain ⟨hF, hFk⟩ := h.cert S sr g hs hg
@@ -513,7 +524,7 @@ theorem Inv.quorum_le_E {s : Sys K W R} (h : Inv s) {S : Nat} {sr : SealRec K} {
 
 /-- The heart of T2: an answer from an all-unfenced quorum of responses received after
 invocation is at least every quorum fact and every recorded `E` from before invocation. -/
-theorem Inv.hot_answer {s : Sys K W R} (h : Inv s) {r t0 S t : Nat} {g : Genesis K W}
+theorem Inv.hot_answer {s : Sys K W R X} (h : Inv s) {r t0 S t : Nat} {g : Genesis K W}
     {Q : K → Bool} {x : Nat}
     (hr : s.inv r = some t0) (hinst : s.installed S = some t)
     (hg : s.gen S = some g) (hq : Quorum g.members Q)
@@ -573,7 +584,7 @@ theorem Inv.hot_answer {s : Sys K W R} (h : Inv s) {r t0 S t : Nat} {g : Genesis
       rw [hg] at hg2; cases hg2
       omega
 
-theorem inv_answerQuorum {s : Sys K W R} (h : Inv s) (r t0 S t : Nat) (g : Genesis K W)
+theorem inv_answerQuorum {s : Sys K W R X} (h : Inv s) (r t0 S t : Nat) (g : Genesis K W)
       (Q : K → Bool) (x : Nat)
       (hr : s.inv r = some t0) (ha : s.ans r = none) (hinst : s.installed S = some t)
       (hg : s.gen S = some g) (hq : Quorum g.members Q)
@@ -650,7 +661,7 @@ theorem inv_answerQuorum {s : Sys K W R} (h : Inv s) (r t0 S t : Nat) (g : Genes
         · exact Or.inr (Or.inr i)
   all_goals first | assumption | grind
 
-theorem inv_answerBeacon {s : Sys K W R} (h : Inv s) (r t0 S t : Nat) (g : Genesis K W)
+theorem inv_answerBeacon {s : Sys K W R X} (h : Inv s) (r t0 S t : Nat) (g : Genesis K W)
       (Q : K → Bool) (x : Nat)
       (hr : s.inv r = some t0) (ha : s.ans r = none) (hinst : s.installed S = some t)
       (hg : s.gen S = some g) (hq : Quorum g.members Q)
@@ -701,7 +712,7 @@ theorem inv_answerBeacon {s : Sys K W R} (h : Inv s) (r t0 S t : Nat) (g : Genes
       exact ⟨t0', a, b, Nat.lt_succ_of_lt c, d, e', i⟩
   all_goals first | assumption | grind
 
-theorem inv_answerCold {s : Sys K W R} (h : Inv s) (r t0 th : Nat) (root : Nat → R)
+theorem inv_answerCold {s : Sys K W R X} (h : Inv s) (r t0 th : Nat) (root : Nat → R)
       (hr : s.inv r = some t0) (ha : s.ans r = none) (hh : s.head = .cold th root) :
     Inv { s with ans := upd s.ans r (some (th, s.now)), now := s.now + 1 } := by
   have h9 := h.head_ok
@@ -750,18 +761,18 @@ theorem inv_answerCold {s : Sys K W R} (h : Inv s) (r t0 th : Nat) (root : Nat �
       exact ⟨t0', a, b, Nat.lt_succ_of_lt c, d, e', i⟩
   all_goals first | assumption | grind
 
-theorem Inv.fact_committed {s : Sys K W R} (h : Inv s) {f : Fact K} (hf : f ∈ s.facts) :
+theorem Inv.fact_committed {s : Sys K W R X} (h : Inv s) {f : Fact K} (hf : f ∈ s.facts) :
     Committed s f.seg f.pos := by
   obtain ⟨g, _, hg, _, _, _, hq, hpos, _⟩ := h.facts_ok f hf
   exact ⟨g, hg, f.A, hq, hpos⟩
 
-theorem Inv.committed_le_E {s : Sys K W R} (h : Inv s) {S p : Nat} {sr : SealRec K}
+theorem Inv.committed_le_E {s : Sys K W R X} (h : Inv s) {S p : Nat} {sr : SealRec K}
     (hs : s.sealed S = some sr) (hc : Committed s S p) : p ≤ sr.E := by
   obtain ⟨g, hg, A, hA, hp⟩ := hc
   exact h.quorum_le_E hs hg hA hp
 
 /-- An installed segment is the current `Hot` one, sealed, or declared lost. -/
-theorem Inv.current_or_sealed {s : Sys K W R} (h : Inv s) {S t : Nat}
+theorem Inv.current_or_sealed {s : Sys K W R X} (h : Inv s) {S t : Nat}
     (ht : s.installed S = some t) :
     s.head = .hot S ∨ (∃ sr, s.sealed S = some sr) ∨ ∃ L, s.lost S = some L := by
   have h9 := h.head_ok
@@ -776,7 +787,7 @@ theorem Inv.current_or_sealed {s : Sys K W R} (h : Inv s) {S t : Nat}
   | moved _ _ _ => rw [hh] at h9; exact Or.inr (Or.inl (h9.2.2 S t ht))
 
 /-- A sealed segment's log is the history up to its recorded `E`. -/
-theorem Inv.history_agree {s : Sys K W R} (h : Inv s) {S : Nat} {sr : SealRec K}
+theorem Inv.history_agree {s : Sys K W R X} (h : Inv s) {S : Nat} {sr : SealRec K}
     (hs : s.sealed S = some sr) : Agree (history s) (s.log S) sr.E ∧ sr.E ≤ s.frontier := by
   obtain ⟨t, ht, _⟩ := h.sealed_inst S sr hs
   obtain ⟨g, hg⟩ := h.inst_gen S t ht
@@ -795,7 +806,7 @@ theorem Inv.history_agree {s : Sys K W R} (h : Inv s) {S : Nat} {sr : SealRec K}
 
 /-- A verified checkpoint's `chain` is the history's chain at `through`, and `through` is
 within sealed history or committed on the current segment. -/
-theorem Inv.verified_history {H : D → R → D} {d0 : D} {s : Sys K W R} (h : Inv s)
+theorem Inv.verified_history {H : D → R → D} {d0 : D} {s : Sys K W R X} (h : Inv s)
     {c : Checkpoint D R} (hv : c.Verified H d0 s) :
     chainTo H d0 (history s) c.through = c.chain ∧
     (c.through ≤ s.frontier ∨ ∃ S, s.head = .hot S ∧ Committed s S c.through) := by
@@ -825,7 +836,7 @@ theorem Inv.verified_history {H : D → R → D} {d0 : D} {s : Sys K W R} (h : I
     refine ⟨?_, Or.inl (by omega)⟩
     rw [chainTo_congr H d0 (hag.mono (Nat.le_of_eq hE.symm))]; exact hch
 
-theorem inv_adopt {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R}
+theorem inv_adopt {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R X}
     (h : Inv s) (S E : Nat) (root : Nat → R) (hh : s.head = .moved S E root)
     (hc : chainTo H d0 root E = chainTo H d0 (s.log S) E) :
     Inv { s with head := .cold E root, ver := s.ver + 1, now := s.now + 1 } := by
@@ -844,7 +855,7 @@ theorem inv_adopt {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sy
   case hd => unfold HeadOk; exact ⟨hE, hE ▸ hroot, hall⟩
   all_goals first | assumption | grind
 
-theorem inv_declareLoss {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R}
+theorem inv_declareLoss {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R X}
     (h : Inv s) (S : Nat) (g : Genesis K W) (c : Checkpoint D R)
     (hh : s.head = .hot S) (hg : s.gen S = some g)
     (hev : ∀ k ∈ g.members, s.gone k S = true ∨ s.fenced k S = true)
@@ -908,14 +919,14 @@ theorem inv_declareLoss {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {
   · intro S1 S2 L1 L2 h1 h2
     rw [(hlost' _ _ h1).1, (hlost' _ _ h2).1]
 
-theorem inv_invoke {s : Sys K W R} (h : Inv s) (r : Nat) (hr : s.inv r = none) :
+theorem inv_invoke {s : Sys K W R X} (h : Inv s) (r : Nat) (hr : s.inv r = none) :
     Inv { s with inv := upd s.inv r (some s.now), now := s.now + 1 } := by
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩ := h
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h9, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first | assumption | (simp only [upd_apply]; grind)
 
 /-- Every step preserves the invariant. -/
-theorem inv_step {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s s' : Sys K W R}
+theorem inv_step {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s s' : Sys K W R X}
     (h : Inv s) (hs : Step H d0 s s') : Inv s' := by
   cases hs with
   | genesis S g pre hfresh hbase => exact inv_genesis h S g pre hfresh hbase
@@ -929,11 +940,15 @@ theorem inv_step {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s s' : 
   | repair k src S n g hg hk _ hf hle hsrc => exact inv_repair h k src S n g hg hk hf hle hsrc
   | restart k S c hc => exact inv_restart h k S c hc
   | wipe k S g hg => exact inv_wipe h k S g hg
-  | sealTo S F E nx hh hcert _ hnext => exact inv_seal hinj h S F E nx hh hcert hnext
+  | sealTo S F E nx hh hcert _ hnext _ => exact inv_seal hinj h S F E nx hh hcert hnext
   | adopt S E root hh hc => exact inv_adopt hinj h S E root hh hc
   | declareLoss S g c hh hg hev _ hv hcov => exact inv_declareLoss hinj h S g c hh hg hev hv hcov
-  | wake S' th root g' hh hg hb hi hc => exact inv_wake hinj h S' th root g' hh hg hb hi hc
-  | drop S c sr _ _ _ => exact inv_drop h S
+  | wake S' th root g' hh hg hb hi hc _ => exact inv_wake hinj h S' th root g' hh hg hb hi hc
+  | drop S c sr _ _ _ _ => exact inv_drop h S
+  | dropKey S c sr _ _ _ => exact inv_keys h _ _ _ _ _
+  | createKey S k _ _ => exact inv_keys h _ _ _ _ _
+  | casFail S b _ _ => exact inv_keys h _ _ _ _ _
+  | dropOrphan S T g b _ _ _ _ _ => exact inv_keys h _ _ _ _ _
   | invoke r hr => exact inv_invoke h r hr
   | respond r k S g t0 hr hg hk hgone => exact inv_respond h r k S g t0 hr hg hk hgone
   | answerQuorum r t0 S t g Q x hr ha hinst hg hq hresp =>
@@ -943,7 +958,7 @@ theorem inv_step {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s s' : 
   | answerCold r t0 th root hr ha hh => exact inv_answerCold h r t0 th root hr ha hh
 
 /-- The invariant holds in every reachable state (under `H-inj`). -/
-theorem reachable_inv {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R}
+theorem reachable_inv {H : D → R → D} {d0 : D} (hinj : ChainInjective H) {s : Sys K W R X}
     (hs : Reachable H d0 s) : Inv s := by
   induction hs with
   | init root log0 => exact inv_init root log0

@@ -12,7 +12,7 @@ records; `Admits` is the check a verifier runs on the root's digest and chain.
 
 namespace Logkeeper.Ideal
 
-variable {K W R D : Type} [DecidableEq K] {H : D → R → D} {d0 : D}
+variable {K W R D X : Type} [DecidableEq K] {H : D → R → D} {d0 : D}
 set_option linter.unusedSectionVars false
 
 inductive RootBasis (D R : Type) where
@@ -44,7 +44,7 @@ def Root.Admits (H : D → R → D) (d0 : D) (r : Root D R) : Prop :=
 
 /-- **Fork.** A child root admitted under `Fork{parent, cap}`, with the parent checkpoint
 verified against the parent database, holds exactly the parent's history up to `cap`. -/
-theorem fork_child_agrees_parent (hinj : ChainInjective H) {s : Sys K W R}
+theorem fork_child_agrees_parent (hinj : ChainInjective H) {s : Sys K W R X}
     (hs : Reachable H d0 s) {parent : Checkpoint D R} (hv : parent.Verified H d0 s)
     {cap : Nat} {child : Root D R} (hb : child.basis = .fork parent cap)
     (ha : child.Admits H d0) :
@@ -79,7 +79,7 @@ theorem reroot_extends (hinj : ChainInjective H) {prev : Checkpoint D R}
 
 /-- **Re-root of a verified checkpoint** extends the database's history: up to `prev.through`
 the new root is the history. -/
-theorem reroot_extends_history (hinj : ChainInjective H) {s : Sys K W R}
+theorem reroot_extends_history (hinj : ChainInjective H) {s : Sys K W R X}
     (hs : Reachable H d0 s) {prev : Checkpoint D R} (hv : prev.Verified H d0 s)
     {n : Nat} {leaves : Nat → R} {r : Root D R} (hb : r.basis = .reroot prev n leaves)
     (ha : r.Admits H d0) : Agree r.records (history s) prev.through := by
@@ -91,7 +91,7 @@ theorem reroot_extends_history (hinj : ChainInjective H) {s : Sys K W R}
 /-- **Adopt keeps continuity.** Adopting a pool move's `End{successor: root}` is a CAS to
 `Cold{E, root}` with version `+1`; the history is unchanged and the adopted root is the history
 up to `E`. -/
-theorem adopt_continuity (hinj : ChainInjective H) {s : Sys K W R} (hs : Reachable H d0 s)
+theorem adopt_continuity (hinj : ChainInjective H) {s : Sys K W R X} (hs : Reachable H d0 s)
     {S E : Nat} {root : Nat → R} (hh : s.head = .moved S E root)
     (hc : chainTo H d0 root E = chainTo H d0 (s.log S) E) :
     Step H d0 s { s with head := .cold E root, ver := s.ver + 1, now := s.now + 1 } ∧

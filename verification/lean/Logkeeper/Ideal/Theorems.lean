@@ -21,21 +21,21 @@ declared and nothing is admitted.
 
 namespace Logkeeper.Ideal
 
-variable {K W R D : Type} [DecidableEq K] {H : D → R → D} {d0 : D}
+variable {K W R D X : Type} [DecidableEq K] {H : D → R → D} {d0 : D}
 set_option linter.unusedSectionVars false
 
 /-- The writer acknowledged position `p` of segment `S` at time `t`: it counted `p` committed
 on a quorum of `S` (`Step.commit`). -/
-def AckedAt (s : Sys K W R) (S p t : Nat) : Prop :=
+def AckedAt (s : Sys K W R X) (S p t : Nat) : Prop :=
   ∃ f ∈ s.facts, f.src = .writer ∧ f.seg = S ∧ f.pos = p ∧ f.time = t
 
-def Acked (s : Sys K W R) (S p : Nat) : Prop := ∃ t, AckedAt s S p t
+def Acked (s : Sys K W R X) (S p : Nat) : Prop := ∃ t, AckedAt s S p t
 
 /-! ## T1: one writer at a time -/
 
 /-- **T1(c).** Every record committed on a sealed segment `S` (held by a quorum of its members,
 at any time, including after the CAS) is at or below the `E` the seal recorded. -/
-theorem t1c_committed_le_end (hinj : ChainInjective H) {s : Sys K W R}
+theorem t1c_committed_le_end (hinj : ChainInjective H) {s : Sys K W R X}
     (hs : Reachable H d0 s) {S p : Nat} {sr : SealRec K}
     (hsr : s.sealed S = some sr) (hc : Committed s S p) : p ≤ sr.E :=
   (reachable_inv hinj hs).committed_le_E hsr hc
@@ -43,7 +43,7 @@ theorem t1c_committed_le_end (hinj : ChainInjective H) {s : Sys K W R}
 /-- **T1(a).** An acknowledged append on a segment later replaced by a seal is at or below the
 `E` that seal recorded. (Declared loss, the one CAS without a fence quorum, is not a step of
 this model: it is the exception SPEC r4 §7.2 names.) -/
-theorem t1a_acked_le_end (hinj : ChainInjective H) {s : Sys K W R}
+theorem t1a_acked_le_end (hinj : ChainInjective H) {s : Sys K W R X}
     (hs : Reachable H d0 s) {S p : Nat} {sr : SealRec K}
     (hack : Acked s S p) (hsr : s.sealed S = some sr) : p ≤ sr.E := by
   have h := reachable_inv hinj hs
@@ -53,7 +53,7 @@ theorem t1a_acked_le_end (hinj : ChainInjective H) {s : Sys K W R}
 /-- **T1(a), in history form.** An acknowledged record of a segment that was not declared lost
 is the history's record at its position, and that position is sealed history or on the current
 segment. -/
-theorem t1a_acked_in_history (hinj : ChainInjective H) {s : Sys K W R}
+theorem t1a_acked_in_history (hinj : ChainInjective H) {s : Sys K W R X}
     (hs : Reachable H d0 s) {S p : Nat} (hack : Acked s S p) (hnl : s.lost S = none)
     (hp : 0 < p) :
     history s p = s.log S p ∧ (p ≤ s.frontier ∨ s.head = .hot S) := by
@@ -70,7 +70,7 @@ theorem t1a_acked_in_history (hinj : ChainInjective H) {s : Sys K W R}
 
 /-- **T1(b).** Acknowledged appends of different segments of one database never share a
 position. -/
-theorem t1b_acked_positions_unique (hinj : ChainInjective H) {s : Sys K W R}
+theorem t1b_acked_positions_unique (hinj : ChainInjective H) {s : Sys K W R X}
     (hs : Reachable H d0 s) {S1 S2 p : Nat}
     (h1 : Acked s S1 p) (h2 : Acked s S2 p) : S1 = S2 := by
   have h := reachable_inv hinj hs
@@ -101,7 +101,7 @@ invoked. The answer obeys the one reader rule (`Step.answerQuorum`, `Step.answer
 quorum of responses received after invocation, all unfenced, showing `commit ≥ target`; or
 it is a `Cold` read from a strongly consistent GET (`Step.answerCold`). The reader may hold a
 stale cached `Hot`. -/
-theorem t2i_fresh_read_covers_acks (hinj : ChainInjective H) {s : Sys K W R}
+theorem t2i_fresh_read_covers_acks (hinj : ChainInjective H) {s : Sys K W R X}
     (hs : Reachable H d0 s) {r x t1 t0 S p t : Nat}
     (hans : s.ans r = some (x, t1)) (hinv : s.inv r = some t0)
     (hack : AckedAt s S p t) (hbefore : t < t0) : p ≤ x := by
@@ -113,7 +113,7 @@ theorem t2i_fresh_read_covers_acks (hinj : ChainInjective H) {s : Sys K W R}
 
 /-- **T2(iii).** Fresh reads are monotone in real time: a read invoked after another returned
 answers at a cut at least as large. -/
-theorem t2iii_fresh_reads_monotone (hinj : ChainInjective H) {s : Sys K W R}
+theorem t2iii_fresh_reads_monotone (hinj : ChainInjective H) {s : Sys K W R X}
     (hs : Reachable H d0 s) {r r' x x' t1 t1' t0' : Nat}
     (hans : s.ans r = some (x, t1)) (hans' : s.ans r' = some (x', t1'))
     (hinv' : s.inv r' = some t0') (hafter : t1 < t0') : x ≤ x' := by
@@ -130,7 +130,7 @@ theorem t2iii_fresh_reads_monotone (hinj : ChainInjective H) {s : Sys K W R}
 
 /-- **Drop safety.** If `S` is dropped with a verified checkpoint whose `through ≥ E(S)` (the
 `Step.drop` guard), every record committed on `S` is covered by the checkpoint's root. -/
-theorem drop_safe (hinj : ChainInjective H) {s : Sys K W R} (hs : Reachable H d0 s)
+theorem drop_safe (hinj : ChainInjective H) {s : Sys K W R X} (hs : Reachable H d0 s)
     {S p : Nat} {sr : SealRec K} {c : Checkpoint D R}
     (hsr : s.sealed S = some sr) (hv : c.Verified H d0 s) (hcov : sr.E ≤ c.through)
     (hc : Committed s S p) (hp : 0 < p) :
@@ -145,12 +145,12 @@ theorem drop_safe (hinj : ChainInjective H) {s : Sys K W R} (hs : Reachable H d0
 
 /-- The only step that drops a segment is `Step.drop`, and it requires a covering, verified
 checkpoint. -/
-theorem drop_requires_cover {s s' : Sys K W R} (hstep : Step H d0 s s') {S : Nat}
+theorem drop_requires_cover {s s' : Sys K W R X} (hstep : Step H d0 s s') {S : Nat}
     (hbefore : s.dropped S = false) (hafter : s'.dropped S = true) :
     ∃ (c : Checkpoint D R) (sr : SealRec K), s.sealed S = some sr ∧ c.Verified H d0 s ∧
       sr.E ≤ c.through := by
   cases hstep with
-  | drop S' c sr hs hv hcov =>
+  | drop S' c sr hs hv hcov _ =>
     by_cases e : S = S'
     · subst e; exact ⟨c, sr, hs, hv, hcov⟩
     · simp [upd_apply, e, hbefore] at hafter
@@ -160,7 +160,7 @@ theorem drop_requires_cover {s s' : Sys K W R} (hstep : Step H d0 s s') {S : Nat
 from `H prev r` at `p` with records `ext (p + 1) .. ext through` to a verified checkpoint's
 `chain`, is the history's record at `p`; and `p` is sealed history or committed on the
 current segment. The only cryptographic premise is `H-inj`. -/
-theorem p1_proof_walk_sound (hinj : ChainInjective H) {s : Sys K W R} (hs : Reachable H d0 s)
+theorem p1_proof_walk_sound (hinj : ChainInjective H) {s : Sys K W R X} (hs : Reachable H d0 s)
     {c : Checkpoint D R} (hv : c.Verified H d0 s)
     {p : Nat} (hp0 : 0 < p) (hp : p ≤ c.through) (prev : D) (r : R) (ext : Nat → R)
     (hwalk : extend H (H prev r) ext p (c.through - p) = c.chain) :
@@ -182,7 +182,7 @@ theorem p1_proof_walk_sound (hinj : ChainInjective H) {s : Sys K W R} (hs : Reac
 
 /-- **T1(c), first clause.** Once a keeper is fenced for `S`, no step changes what it admitted
 by `append`, so nothing it receives afterwards (a `repair` included) counts toward a commit. -/
-theorem t1c_no_count_after_fence {s s' : Sys K W R} (hstep : Step H d0 s s') {k : K} {S : Nat}
+theorem t1c_no_count_after_fence {s s' : Sys K W R X} (hstep : Step H d0 s s') {k : K} {S : Nat}
     {g : Genesis K W} (hg : s.gen S = some g) (hf : s.fenced k S = true) :
     s'.fenced k S = true ∧ s'.aacc k S = s.aacc k S := by
   cases hstep with
@@ -198,7 +198,7 @@ theorem t1c_no_count_after_fence {s s' : Sys K W R} (hstep : Step H d0 s s') {k 
 
 /-- Every keeper holds a prefix of its segment's writer log: `repair` copies only records some
 member already holds (K5), so a keeper's chain is the writer's chain cut at `accepted`. -/
-theorem keeper_holds_writer_prefix (hinj : ChainInjective H) {s : Sys K W R}
+theorem keeper_holds_writer_prefix (hinj : ChainInjective H) {s : Sys K W R X}
     (hs : Reachable H d0 s) {S : Nat} {g : Genesis K W} (hg : s.gen S = some g) (k : K) :
     s.aacc k S ≤ s.acc k S ∧ s.acc k S ≤ s.wlen S :=
   let h := (reachable_inv hinj hs).acc_bounds S g k hg
@@ -208,13 +208,13 @@ theorem keeper_holds_writer_prefix (hinj : ChainInjective H) {s : Sys K W R}
 
 /-- **No commit after a declared loss.** Under `LossEvidence` (every member gone for good or
 fenced), what each member admitted by `append` is frozen at the declaration. -/
-theorem loss_freezes_appends (hinj : ChainInjective H) {s : Sys K W R} (hs : Reachable H d0 s)
+theorem loss_freezes_appends (hinj : ChainInjective H) {s : Sys K W R X} (hs : Reachable H d0 s)
     {S : Nat} {L : LostRec K R} (hL : s.lost S = some L) (k : K) : s.aacc k S = L.snap k :=
   ((reachable_inv hinj hs).lost_ok S L hL).2.2.2.2.1 k
 
 /-- **No commit after a declared loss**, as commits: a position is committed on a lost segment
 now iff it was committed at the declaration. -/
-theorem loss_no_commit_after (hinj : ChainInjective H) {s : Sys K W R} (hs : Reachable H d0 s)
+theorem loss_no_commit_after (hinj : ChainInjective H) {s : Sys K W R X} (hs : Reachable H d0 s)
     {S p : Nat} {L : LostRec K R} (hL : s.lost S = some L) :
     Committed s S p ↔
       ∃ g, s.gen S = some g ∧ ∃ A, Quorum g.members A ∧ ∀ k ∈ g.members, A k = true → p ≤ L.snap k := by
@@ -227,7 +227,7 @@ theorem loss_no_commit_after (hinj : ChainInjective H) {s : Sys K W R} (hs : Rea
 `End{lost}` the history ends at the durable checkpoint's `through`; up to it, the history is
 both the checkpoint's root and the lost segment's log; and every acknowledged record of every
 other segment is at or below it, so only the lost segment's records above `through` are lost. -/
-theorem loss_rpo (hinj : ChainInjective H) {s : Sys K W R} (hs : Reachable H d0 s)
+theorem loss_rpo (hinj : ChainInjective H) {s : Sys K W R X} (hs : Reachable H d0 s)
     {S : Nat} {L : LostRec K R} (hL : s.lost S = some L) :
     s.head = .done ∧ s.frontier = L.through ∧
     (∀ p, 0 < p → p ≤ L.through → history s p = L.root p ∧ history s p = s.log S p) ∧
@@ -253,7 +253,7 @@ theorem loss_rpo (hinj : ChainInjective H) {s : Sys K W R} (hs : Reachable H d0 
 /-- **An empty restart reports nothing it cannot vouch for.** Once a keeper restarted empty for
 `S`, no step lets it accept, be repaired, fence or answer a query for `S` again. (T1 and T2 are
 proved above over runs that include these restarts.) -/
-theorem empty_restart_silent (hinj : ChainInjective H) {s s' : Sys K W R}
+theorem empty_restart_silent (hinj : ChainInjective H) {s s' : Sys K W R X}
     (hs : Reachable H d0 s) (hstep : Step H d0 s s') {k : K} {S : Nat}
     (hgone : s.gone k S = true) :
     s'.gone k S = true ∧ s'.acc k S = s.acc k S ∧ s'.aacc k S = s.aacc k S ∧
