@@ -1,6 +1,7 @@
 # SCALE-v1: constant per-operation cost in the size of the cell
 
-Status: approved by the owner 2026-12-04; implementation in progress (unbuilt until the final pass).
+Status: approved by the owner 2026-12-04; S1–S5 built (unverified): written and landed, nothing compiled, run or
+proved until the final pass (`VERIFY-DEBT.md`; `docs/endgame/TRACE.md` § SCALE-v1).
 
 ## Rule (normative)
 

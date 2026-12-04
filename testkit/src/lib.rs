@@ -8,6 +8,8 @@
 //!   history recorder and checker behind its export.
 //! - [`MemoryKeepers`]: in-process Logkeeper keepers (real `Segments` state
 //!   machines) behind a [`MemoryPort`], with scripted faults.
+//! - counting decorators for cost tests ([`CountingPort`], [`CountingHints`],
+//!   [`CountingRegisters`], [`CountingSegmentKeys`]), SCALE-v1 S5;
 //! - [`FaultLog`]: a decorator over any log that fails chosen calls once
 //!   each ([`LogCall`]), writers it hands out included.
 //! - [`fuzzing`]: the keeper request-path harness of the cargo-fuzz target.
@@ -18,6 +20,7 @@
 use logkeeper_contract::Record;
 
 pub mod conformance;
+mod counting;
 mod fault;
 pub mod fuzzing;
 mod identity;
@@ -27,6 +30,9 @@ mod segment_keys;
 #[cfg(test)]
 mod test_support;
 
+pub use counting::{
+    CountingHints, CountingPort, CountingRegisters, CountingSegmentKeys, Counts, request_kind,
+};
 pub use fault::{FaultLog, LogCall};
 pub use identity::{TestIdentities, TestIdentity};
 pub use memory::{MemoryKeepers, MemoryPort};

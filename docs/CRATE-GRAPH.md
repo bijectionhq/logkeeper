@@ -954,6 +954,27 @@ and the four declared namespaces (§10.8).
 | `logkeeper_contract::conformance::log` | `a_declared_loss_needs_evidence`, `a_feed_walks_down_to_the_history`, `a_pool_move_and_fork_use_one_checkpoint`, `a_witness_is_write_free_signed_and_nonce_bound`, `a_writer_checkpoints_a_cut_in_its_sealed_predecessor`, `cold_reroots_move_strictly_forward_and_collapse`, `concurrent_seals_one_wins`, `create_is_create_only`, `drop_segment_requires_verified_covering_checkpoint`, `end_is_terminal`, `fence_is_seen_by_query`, `fresh_genesis_and_reseal_through_the_api`, `handover_checkpoints_verify_before_fencing`, `head_versions_rise_by_one_per_cas`, `masking_survives_parking`, `non_writer_fence_waits_for_silence`, `outsiders_are_refused`, `park_requires_through_equal_end`, `predecessors_are_walkable`, `seal_from_a_stale_version_conflicts`, `wake_append_query_read` | not public: run every scenario with `logkeeper_testkit::conformance::run` |
 | `logkeeper_contract::next::log` | `has_quorum_loss`, `put_db` | crate-private; use `LossEvidence`'s methods |
 
+#### SCALE-v1 S1–S3 delta (2026-12-04)
+
+Sharded hints, bounded placement and bounded witness ([SCALE-v1](endgame/SCALE-v1.md) S1–S3; `059ae448`,
+`db8a42f0`, `ba0daa25`, `1f821c38`, built, unverified). RTDB's hint configuration (`HintDiscovery`, keeper
+advertisement), any `HintStore` it implements and any `KeeperHint` it builds change:
+
+| Item | Before | Now |
+|---|---|---|
+| Hint path | `keeper/<cell>/<zone>/<ring>/<keeper>` | `hint/<cell>/<zone>/<bucket>/<keeper:032x>`, `bucket = hint_bucket(keeper, B)`; plus the per-bucket summary `hint/<cell>/<zone>/<bucket>/_members` (`BucketMembers`). IAM: keepers get, put (conditional for `_members`) and delete under `hint/<cell>/`; nodes get and list it. Nothing deployed, no migration |
+| `logkeeper_proto` hint items | `KeeperHint`, `HintState`, `hint_key`, `hint_prefix` | adds `HINT_BUCKETS` (64, a cell constant), `hint_bucket`, `hint_key_in`, `hint_bucket_prefix`, `hint_zone_prefix`, `hint_members_key`, `hint_members_key_of`, `MEMBERS_OBJECT`, `BucketMembers`; `hint_prefix` is now `hint/<cell>/` |
+| `KeeperHint` | no load | adds `load`, `capacity` (`with_load`); bytes gain an optional trailer, a hint without it decodes as 0 / 1. A struct literal must name both |
+| `logkeeper::HintStore` | `put`, `get_prefix`, `list(cell)`, `publish` | `put`, `get(key)`, `get_prefix` (one bucket only), `children(prefix)` (zone listing), `publish_in(cell, hint, buckets, now_ms)`, `publish`; the cell-wide `list` is gone |
+| `logkeeper` hint readers | `keeper_set(&[KeeperHint], now)` | adds `node_hints`, `read_bucket`, `bucket_rank`, `RankedHint`, `keeper_set_ranked`; `KeeperDirectory::refresh` reads through `node_hints` |
+| `logkeeper::KeeperSet` | `members` field, `choose` | `Candidate` (member, load, capacity, bucket rank), `KeeperSet::ranked`, `members()`, `choose_scored`; `KeeperSet::new` and `choose` keep their signatures |
+| `logkeeper::LogConfig` | | adds `node_buckets` (`NODE_BUCKETS` = 3) and `witness_reuse` (`WITNESS_REUSE` = 1 s) |
+| `logkeeper::NodeConfig` | | adds optional `node_buckets`, `hint_buckets`, `witness_reuse_ms`; `segment_keys.key_prefix` must be `keys/<domain>/db/` |
+| `logkeeper_server::HintConfig` | | adds `buckets` (default `HINT_BUCKETS`; must equal the nodes' `hint_buckets`) |
+| `logkeeper_contract::Clock` | `witness` | `witness` unchanged in meaning (always fresh, now `QUORUM + 1` zones); adds `bounded_time(scope)` with a default; new `WITNESS_REUSE`, `WITNESS_DRIFT_PPM` |
+| `Log` | | adds `node()`, `bounded_time(scope)` |
+| `logkeeper_testkit` | | adds `CountingPort`, `CountingHints`, `CountingRegisters`, `CountingSegmentKeys`, `Counts`, `request_kind` |
+
 #### SCALE-v1 S4 delta (2026-12-04)
 
 Per-database key paths and orphan collection ([SCALE-v1](endgame/SCALE-v1.md) S4, KS-ORPHAN-v1; `ad3a1a61`,
