@@ -144,6 +144,7 @@ May need repair (most likely first):
 | G8 append and loss | Move writer append outcomes and declared loss scenarios | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
 | G8 fence, seal and register | Move fence, recovery, terminal and register scenarios | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
 | G8 test entry point | Move the log test target to tests/log/main.rs and resolve source citations | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | check, clippy and test `logkeeper` (all features; all targets for check and clippy) |
+| G8 landed | Record the completed split at `5d7276f5` | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
 
 ## Codex G9
 
