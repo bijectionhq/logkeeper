@@ -868,17 +868,17 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `Moved{current}` → `HeadMoved{current}` | `Heads::seal` (version check, or CAS lost); `Writer::reseal` | D | `testkit/src/conformance/log/heads.rs::seal_from_a_stale_version_conflicts`; `tests/log/seal_and_terminal.rs::t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty` | — |
 | `Ended` → `Ended{current}` | `Heads::seal`, `Writer::reseal` (head is `End`) | D | `testkit/src/conformance/log/terminal.rs::end_is_terminal`; *`…::a_wake_of_a_terminal_head_is_refused_ended`* (c2) | — |
 | `TailBeyondRoot{end}` → same | `Heads::seal` (`Park` or `Moved` below `E`) | D | `tests/log/seal_and_terminal.rs::park_refuses_a_root_below_the_adopted_tail` | — |
-| `RootBeyondTail{end}` → same | `Heads::seal` (`Park` or `Moved` above `E`) | D | `testkit/src/conformance/log.rs::park_requires_through_equal_end` | — |
+| `RootBeyondTail{end}` → same | `Heads::seal` (`Park` or `Moved` above `E`) | D | `testkit/src/conformance/log/checkpoint.rs::park_requires_through_equal_end` | — |
 | `UnprovenLoss` → same | `Heads::seal` (`Lost` without covering evidence, or from a non-Hot head); `Heads::adopt` (`check_basis`) | C | `testkit/src/conformance/log/heads.rs::a_declared_loss_needs_evidence` | — |
 | `NotLost` → same | `Heads::seal` (`Lost`, and the fence reached a quorum) | D | `testkit/src/conformance/log/heads.rs::a_declared_loss_needs_evidence` (c2 extends it: head version unchanged) | — |
-| `StaleRoot{through}` → same | `Heads::seal` (`Reroot`) | D | `testkit/src/conformance/log.rs::cold_reroots_move_strictly_forward_and_collapse` | — |
-| `ChainMismatch{chain}` → same | `Heads::seal` (`Park`, `Moved` or `Reroot`) | D | *`testkit/src/conformance/log.rs::park_with_another_chain_is_a_chain_mismatch`* (c2) | — |
+| `StaleRoot{through}` → same | `Heads::seal` (`Reroot`) | D | `testkit/src/conformance/log/checkpoint.rs::cold_reroots_move_strictly_forward_and_collapse` | — |
+| `ChainMismatch{chain}` → same | `Heads::seal` (`Park`, `Moved` or `Reroot`) | D | *`testkit/src/conformance/log/checkpoint.rs::park_with_another_chain_is_a_chain_mismatch`* (c2) | — |
 | `InvalidFence` → same | `Heads::{seal, adopt}`, `Maintenance::{trim, drop_segment}` (a checkpoint's `BadQuorum`) | C | `contract/tests/log.rs::checkpoint_verify_checks_signature_db_and_fetched_root`; `testkit/src/conformance/log/writer.rs::handover_checkpoints_verify_before_fencing` | — |
-| `InvalidBasis` → same | `Heads::{seal, adopt}`, `Maintenance::{trim, drop_segment}`, `Writer::checkpoint` | C | `testkit/src/conformance/log/writer.rs::handover_checkpoints_verify_before_fencing`; `…::drop_segment_requires_verified_covering_checkpoint` | — |
-| `ForkParent` → same | `Heads::{seal (wake), adopt}` (a fork basis's root mismatch) | D | `testkit/src/conformance/log.rs::a_pool_move_and_fork_use_one_checkpoint` | — |
-| `RootUnavailable` → same | `Heads::{seal, adopt}`, `Maintenance::{trim, drop_segment}` (root fetch failed; retryable) | D | *`testkit/src/conformance/log.rs::a_handover_whose_root_does_not_fetch_is_refused_before_fencing`* (c2) | — |
+| `InvalidBasis` → same | `Heads::{seal, adopt}`, `Maintenance::{trim, drop_segment}`, `Writer::checkpoint` | C | `testkit/src/conformance/log/writer.rs::handover_checkpoints_verify_before_fencing`; `testkit/src/conformance/log/drop.rs::drop_segment_requires_verified_covering_checkpoint` | — |
+| `ForkParent` → same | `Heads::{seal (wake), adopt}` (a fork basis's root mismatch) | D | `testkit/src/conformance/log/checkpoint.rs::a_pool_move_and_fork_use_one_checkpoint` | — |
+| `RootUnavailable` → same | `Heads::{seal, adopt}`, `Maintenance::{trim, drop_segment}` (root fetch failed; retryable) | D | *`testkit/src/conformance/log/writer.rs::a_handover_whose_root_does_not_fetch_is_refused_before_fencing`* (c2) | — |
 | `Trimmed{base}` → same | `Reads::read` (`Reads::feed` turns it into `History`) | R | `tests/log/checkpoint.rs::a_trim_below_a_pending_cut_keeps_its_seal_readable` | — |
-| `NotFenced` → same | `Maintenance::drop_segment` | D | `testkit/src/conformance/log.rs::drop_segment_requires_verified_covering_checkpoint` | — |
+| `NotFenced` → same | `Maintenance::drop_segment` | D | `testkit/src/conformance/log/drop.rs::drop_segment_requires_verified_covering_checkpoint` | — |
 | `Needed{through}` → same | `Maintenance::drop_segment` | D | `tests/log/drop_and_keys.rs::drop_requires_covering_checkpoint_and_deletes_segment_key` | — |
 | | `Writer::checkpoint` (a failover predecessor below `E`) | C | `tests/log/checkpoint.rs::after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end` | — |
 | `Expired` → same | `Writer::append` (roll due before sending, or every member definitely refused with an expiry among them) | D | `tests/log/append_and_outcome.rs::a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch`; `tests/log/append_and_outcome.rs::every_member_expiring_is_expired` | — |

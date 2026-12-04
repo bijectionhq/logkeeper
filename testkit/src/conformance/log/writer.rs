@@ -9,7 +9,7 @@ use logkeeper_contract::{
     verify_signature,
 };
 
-use super::support::{LogHarness, Roots, hot, hot_seal, kept, record, resealed};
+use super::support::{LogHarness, Roots, hot, hot_seal, hot_with, kept, record, resealed};
 
 pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
@@ -300,6 +300,35 @@ pub async fn a_writer_checkpoints_a_cut_in_its_sealed_predecessor<H: LogHarness>
     put(&built, b"p@4", cut3.chain);
     assert!(built.verify_evidence(harness.verifier().as_ref()).is_ok());
     assert_eq!(log.drop_segment(&s1, &at_end).await, Ok(()));
+}
+
+/// `RootUnavailable`, class D: a handover checkpoint whose root does not
+/// fetch is refused before any fence: the head is unchanged, the segment is
+/// not fenced and the writer keeps appending.
+pub async fn a_handover_whose_root_does_not_fetch_is_refused_before_fencing<H: LogHarness>(harness: &H) {
+    let log = harness.node_with(1, Arc::new(Roots::default()));
+    let db = harness.db(310);
+    let (woke, writer, segment, _) = hot_with(&log, &db, vec![record(b"a")]).await;
+    let cp = writer
+        .checkpoint(Lsn(1), root_digest(b"never-flushed"), Lsn(0))
+        .unwrap();
+    assert_eq!(
+        log.seal(&db, woke.version, Next::Hot { checkpoint: Some(cp.clone()) })
+            .await,
+        Err(WriteError::Definite(Refusal::RootUnavailable))
+    );
+    // The handover through the writer is refused the same way, before any
+    // fence, and hands the writer back.
+    let (error, writer) = kept(writer.reseal(Some(cp)).await);
+    assert_eq!(error, WriteError::Definite(Refusal::RootUnavailable));
+    assert_eq!(log.head(&db).await.unwrap(), Some(woke));
+    assert!(!log.query(&segment).await.unwrap().fenced);
+    assert_eq!(
+        writer.append(Lsn(2), vec![record(b"b")])
+            .await
+            .map(|a| a.end),
+        Ok(Lsn(2))
+    );
 }
 
 async fn log_version<L: Reads + ?Sized>(log: &L, db: &DbRef) -> HeadVersion {
