@@ -692,7 +692,7 @@ The Lean head model (`verification/lean/Logkeeper/Ideal/System.lean`, `Step`) ha
    - unreachable → `Definite(Unreachable)`.
 3. **Version.** `current.version != expected` → `Definite(HeadMoved { current })`.
 4. **Validate the inputs** (contract checks, before any fence):
-   - `Ending::Terminal.memo.len() > MAX_TERMINAL_MEMO` → `TooLarge { max: 64 }`.
+   - A terminal memo longer than `MAX_TERMINAL_MEMO` → `MemoTooLarge { len }`.
    - The handover, moved and durable checkpoints must verify: `same_database`, then `Checkpoint::verify`
      (giving `InvalidBasis`, `InvalidFence`, `RootUnavailable` or `ForkParent`). `verify`'s `FetchedRoot.bytes`
      become the `End.root` of `Moved` and of `Lost` with `durable`.

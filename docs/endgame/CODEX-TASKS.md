@@ -1,7 +1,7 @@
 # Codex source tasks: Logkeeper god-object splits
 
-Briefs for Codex agents. Claude's lanes are busy with TERM-v1 and API-v1 in `contract/`, `src/` (the
-client), `law/` and `keeper/src/core.rs`. These tasks avoid those files.
+Briefs for Codex agents. The first five splits ran alongside TERM-v1 and API-v1, which
+worked in `contract/`, `src/`, `law/` and the keeper state machine.
 
 Claim a task by editing its `status:` line (`todo` → `claimed <agent>` → `landed <sha>`). Append new
 tasks rather than editing old ones.

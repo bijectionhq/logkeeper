@@ -1,8 +1,8 @@
 #!/bin/sh
 # Versioned pre-push gate. Enable once per clone with:
 #   git config core.hooksPath .githooks
-# It checks the working tree's proof bindings statically (no Verus, no cargo build) and the committed
-# HEAD's crate graph against the enforced endgame rules (cargo metadata only). Bypass with --no-verify.
+# It checks documentation references and proof bindings statically, and checks
+# the committed crate graph against the endgame rules with cargo metadata.
 set -eu
 cd "$(git rev-parse --show-toplevel)"
 
@@ -13,6 +13,9 @@ if git grep -nE '^(<<<<<<<|=======|>>>>>>>)( |$)' HEAD -- ':!*.md' ':!*.markdown
   echo "pre-push: conflict markers committed at HEAD; resolve them before pushing" >&2
   exit 1
 fi
+
+echo "pre-push: stale documentation references" >&2
+python3 -I tools/stale-refs.py
 
 echo "pre-push: Verus static binding check" >&2
 python3 -I verification/verus/test_check_bindings.py >/dev/null 2>&1 || {

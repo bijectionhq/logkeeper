@@ -76,8 +76,9 @@ with the design partner's conditions:
   - `Head::Hot { segment, writer, genesis }`: awake; one segment, one writer.
   - `Head::Cold { root, through, chain, basis, last_masking }`: parked; no
     keeper holds records. `basis: RootBasis` is non-optional.
-  - `Head::End { end, root, chain, basis, successor, lost, last_masking }`:
-    terminal. `lost == basis.is_lost()`.
+  - `Head::End { end, root, chain, basis, cause, last_masking }`:
+    ended. `cause` is `EndCause::Moved`, `EndCause::Lost` or
+    `EndCause::Terminal`. The cause is `Lost` exactly when `basis` is `RootBasis::Lost`.
 - **Segment** has a fixed writer key digest (`writer`), a fresh Ed25519
   `segment_key`, a fresh 256-bit data key `K_S` stored in the key home, and
   `MEMBERS = 3` keepers across three distinct zones (`QUORUM = 2`).
