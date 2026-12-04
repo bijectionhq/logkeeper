@@ -345,7 +345,7 @@ question: `Segments::genesis` validates scope, format, shape, predecessor and me
   another round is needed?
 
 ## HEADS-H2-previous-admission A keeper refuses a wrong `previous` definitely only when it holds `at - 1`; a contiguous append always holds it
-status: todo
+status: question
 files: law/src/segment.rs (`PreviousAdmission`, `previous_admission`, `previous_held`, `held_prefix`, `seal_span_valid`);
   keeper/src/core/{append.rs, fence.rs, live.rs} (`Segments::{append, beacon, repair}`, `Live::{admit_previous,
   evidence}`); verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/HEADS-v1.md H1, H2
@@ -366,6 +366,11 @@ mutation-controls: admit-mismatch: file law/src/segment.rs, find `    } else if 
   accepted == 1)` replace with `(at <= accepted || at - accepted <= 2)`, expect `{file: law/src/segment.rs,
   function: previous_held, category: postcondition not satisfied}`; caller control: keeper/src/core/tests.rs
   `a_keeper_refuses_a_wrong_previous_definitely` fails if the check is removed from `Segments::append`.
+question: Does the held-and-different antecedent apply specifically to refusals from the
+  `previous` check? HEADS-v1 H2 also has Beacons compare the held chain at `last` and check for
+  equivocation against a held seal ending there. A Beacon can agree at `previous_last` and still
+  have a different signed `chain` at the same end. The keeper caller changes are also pending
+  after the contract-and-law commit `fc8c8db8`, so the precise refusal branches are not yet on main.
 
 ## HEADS-H4-seal-link Seals that link pairwise form one hash chain under the writer key
 status: todo
