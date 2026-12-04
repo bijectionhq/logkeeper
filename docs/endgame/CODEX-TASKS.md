@@ -234,7 +234,7 @@ greps for the retired set and fails on live hits outside the exempt list, and ca
 done-when: `tools/stale-refs.py` reports 0 live hits; gates pass.
 
 ## G11 A final-pass planner for VERIFY-DEBT
-status: todo
+status: claimed codex-g11
 files: new `tools/verify-debt/` (python -I, stdlib only), `.githooks/` untouched
 today: build/test/prove are deferred; `VERIFY-DEBT.md` (Logkeeper, ~180 lines) and every commit's `Verify:` trailer
 record what is owed, in free text. RTDB (`VERIFY-DEBT.md` "Per commit" lines) and Bijection (`VERIFY-DEBT.md`) keep

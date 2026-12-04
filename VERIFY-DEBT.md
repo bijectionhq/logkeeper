@@ -188,3 +188,8 @@ May need repair (most likely first):
 | Commit | Change | Checks run | Checks owed |
 |---|---|---|---|
 | G10 claim | Claim the stale-reference sweep | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
+## Codex G11
+
+| Commit | Change | Checks run | Checks owed |
+|---|---|---|---|
+| G11 claim | Claim the final-pass planner | `run.py --static`; crate-graph `endgame --enforce`; `sh .githooks/pre-push`. Built: no | none (docs only) |
