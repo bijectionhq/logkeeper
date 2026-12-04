@@ -860,7 +860,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `Gap{accepted}` → same | `Writer::append` (`at != next`, before sending) | C | *`tests/log.rs::append_out_of_turn_is_a_gap_and_sends_nothing`* (c5) | — |
 | `Full` → same | `Heads::seal` (every genesis candidate refused `Full`; the CAS is never attempted) | D | *`tests/log.rs::genesis_refused_full_leaves_the_head_unchanged`* (c5) | — |
 | `NotFound` → same | `Heads::seal` and `Writer::reseal` (no head) | D | *`testkit/src/conformance/log/heads.rs::seal_of_an_absent_head_writes_nothing`* (c5) | — |
-| | `Writer::checkpoint`, `Writer::committed_seal` (not a batch end, outside the chain) | C | `tests/log.rs::checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor` | — |
+| | `Writer::checkpoint`, `Writer::committed_seal` (not a batch end, outside the chain) | C | `tests/log/checkpoint.rs::checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor` | — |
 | | `Reads::{head→None, fresh, query, genesis, feed}`, key home `NotFound` on read | R | — | — |
 | `Exists` → same | `Heads::create`, `Heads::adopt` (create-only put lost) | D | `testkit/src/conformance/log/heads.rs::create_is_create_only` | — |
 | `FormatUnsupported` → same | `Heads::seal`, `Writer::reseal` (head decode, before any fence); genesis refusal | D | *`tests/log.rs::a_head_of_another_format_is_refused_before_any_fence`* (c2) | — |
@@ -877,10 +877,10 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `InvalidBasis` → same | `Heads::{seal, adopt}`, `Maintenance::{trim, drop_segment}`, `Writer::checkpoint` | C | `testkit/src/conformance/log.rs::handover_checkpoints_verify_before_fencing`; `…::drop_segment_requires_verified_covering_checkpoint` | — |
 | `ForkParent` → same | `Heads::{seal (wake), adopt}` (a fork basis's root mismatch) | D | `testkit/src/conformance/log.rs::a_pool_move_and_fork_use_one_checkpoint` | — |
 | `RootUnavailable` → same | `Heads::{seal, adopt}`, `Maintenance::{trim, drop_segment}` (root fetch failed; retryable) | D | *`testkit/src/conformance/log.rs::a_handover_whose_root_does_not_fetch_is_refused_before_fencing`* (c2) | — |
-| `Trimmed{base}` → same | `Reads::read` (`Reads::feed` turns it into `History`) | R | `tests/log.rs::a_trim_below_a_pending_cut_keeps_its_seal_readable` | — |
+| `Trimmed{base}` → same | `Reads::read` (`Reads::feed` turns it into `History`) | R | `tests/log/checkpoint.rs::a_trim_below_a_pending_cut_keeps_its_seal_readable` | — |
 | `NotFenced` → same | `Maintenance::drop_segment` | D | `testkit/src/conformance/log.rs::drop_segment_requires_verified_covering_checkpoint` | — |
 | `Needed{through}` → same | `Maintenance::drop_segment` | D | `tests/log.rs::drop_requires_covering_checkpoint_and_deletes_segment_key` | — |
-| | `Writer::checkpoint` (a failover predecessor below `E`) | C | `tests/log.rs::after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end` | — |
+| | `Writer::checkpoint` (a failover predecessor below `E`) | C | `tests/log/checkpoint.rs::after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end` | — |
 | `Expired` → same | `Writer::append` (roll due before sending, or every member definitely refused with an expiry among them) | D | `tests/log.rs::a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch`; `tests/log.rs::every_member_expiring_is_expired` | — |
 | `TooLarge{max}` → same | `Writer::append` (more than `MAX_APPEND_RECORDS`, before sending); `Heads::seal` (memo over 64 bytes) | C | *`tests/log.rs::an_oversized_batch_is_too_large_and_sends_nothing`* (c5); *`…conformance…::a_terminal_memo_over_the_limit_is_too_large`* (c2) | — |
 | `Punctured` → same | `Reads::read` (`Reads::feed` turns it into `History`) | R | `tests/log.rs::reading_dropped_segment_after_successor_drop_returns_punctured` | — |
@@ -891,7 +891,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | | `Heads::seal` (fence reached no quorum; genesis on no quorum; the CAS was never attempted) → `Unreachable` | D | *`tests/log.rs::a_seal_whose_fence_reaches_no_quorum_is_unreachable_and_writes_nothing`* (c5) | — |
 | | `Heads::{seal, create, adopt}` (CAS `Ambiguous` and the nonce re-read did not settle it) | **U** | *`tests/log.rs::an_ambiguous_cas_that_never_settles_is_unknown`* (c5) | `Reads::head`: a version still at `expected` makes a retry safe (the CAS admits one winner); a moved head is settled by `Ending::settled_by` or by comparing the head. An unknown `seal(Hot)` never yields a writer, so re-seal `Hot` from the observed version (§5.3) |
 | | `Maintenance::{fence, trim, drop_segment}` (no keeper quorum) | **U** | `tests/log.rs::drop_segment_fails_closed_when_key_delete_fails_and_retries` | Idempotent: retry. `K_S` tombstones are permanent, fence is monotone (K2), trim is monotone (K6) |
-| | `Writer::{checkpoint, committed_seal}` (not yet committed) → `Uncommitted{commit}` | C | `tests/log.rs::a_trim_below_a_pending_cut_keeps_its_seal_readable` (c5 asserts the new variant) | — |
+| | `Writer::{checkpoint, committed_seal}` (not yet committed) → `Uncommitted{commit}` | C | `tests/log/checkpoint.rs::a_trim_below_a_pending_cut_keeps_its_seal_readable` (c5 asserts the new variant) | — |
 | | `Reads::*`, `Clock::witness` → `Unreachable` | R | `tests/log/witness.rs::a_witness_refuses_when_no_quorum_survives_the_drop` | — |
 | `Corrupted` → same | `Heads::seal` (a fence answer inconsistent; `admit`: a successor below a signed commit) | D | `tests/log.rs::a_successor_below_a_signed_commit_is_refused_by_the_new_writer` | — |
 | | `Reads::{head, read}`, `Clock::witness` (a forged answer, a key home corrupt) | R | `tests/log.rs::a_malicious_repairer_cannot_inject_records` | — |
