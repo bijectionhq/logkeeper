@@ -562,7 +562,7 @@ refuses startup. Move generation unlink ahead of cut publication as a negative c
 
 ## S8-tombstone-retirement A retired ID cannot admit a late append
 
-status: todo
+status: claimed: codex-logkeeper 2026-12-05T00:37:15+0100
 
 Files: `keeper/src/core/retention.rs`, `keeper/src/store/{change,commit,checkpoint,wal}.rs`,
 `src/log/{genesis,reads,writer_host}.rs`, HEADS-v1 "Keeper tombstone retirement".
