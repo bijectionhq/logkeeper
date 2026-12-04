@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use logkeeper_contract::{
     IdentitySignature, IdentityVerifier, KeeperId, LOG_FORMAT, SegmentGenesis, SignKind,
 };
@@ -22,6 +24,11 @@ impl IdentityVerifier for NoIdentities {
 }
 
 impl Segments {
+    pub fn with_verifier(mut self, verifier: Arc<dyn IdentityVerifier>) -> Self {
+        self.verifier = Some(verifier);
+        self
+    }
+
     pub(super) fn genesis(
         &mut self,
         caller: &Caller,

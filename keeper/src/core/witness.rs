@@ -5,6 +5,26 @@ use logkeeper_proto::{SegRefusal, SegReply};
 use super::{Caller, MAX_WITNESS_STEP, Segments};
 
 impl Segments {
+    /// The cell this keeper's certificate names (`Witness` answers only it).
+    pub fn with_cell(mut self, cell: CellId) -> Self {
+        self.cell = Some(cell);
+        self
+    }
+
+    /// The last witness time this keeper signed, µs: the shell persists it
+    /// before a `Witnessed` reply leaves and restores it with
+    /// [`Segments::with_witness_last`].
+    pub fn witness_last(&self) -> Option<i64> {
+        self.witness_last
+    }
+
+    /// Restores the persisted last signed witness time, so a restart never
+    /// signs an earlier one.
+    pub fn with_witness_last(mut self, last: Option<i64>) -> Self {
+        self.witness_last = last;
+        self
+    }
+
     /// `Witness`: no segment state, no event. Refuses a caller or a named
     /// cell other than this keeper's own. Signs `max(wall_us, last)`
     /// ([`law::witness_time`]); refuses `Unavailable` if `wall_us` is more

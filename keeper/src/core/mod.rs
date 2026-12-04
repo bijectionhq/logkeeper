@@ -204,33 +204,8 @@ impl Segments {
         }
     }
 
-    pub fn with_verifier(mut self, verifier: Arc<dyn IdentityVerifier>) -> Self {
-        self.verifier = Some(verifier);
-        self
-    }
-
     pub fn with_identity(mut self, identity: Arc<dyn IdentitySigner>) -> Self {
         self.identity = Some(identity);
-        self
-    }
-
-    /// The cell this keeper's certificate names (`Witness` answers only it).
-    pub fn with_cell(mut self, cell: CellId) -> Self {
-        self.cell = Some(cell);
-        self
-    }
-
-    /// The last witness time this keeper signed, µs: the shell persists it
-    /// before a `Witnessed` reply leaves and restores it with
-    /// [`Segments::with_witness_last`].
-    pub fn witness_last(&self) -> Option<i64> {
-        self.witness_last
-    }
-
-    /// Restores the persisted last signed witness time, so a restart never
-    /// signs an earlier one.
-    pub fn with_witness_last(mut self, last: Option<i64>) -> Self {
-        self.witness_last = last;
         self
     }
 
@@ -240,13 +215,6 @@ impl Segments {
 
     pub fn quiet_ms(&self) -> u64 {
         self.quiet_ms
-    }
-
-    pub fn live(&self) -> usize {
-        self.slots
-            .values()
-            .filter(|slot| matches!(slot, Slot::Live(_)))
-            .count()
     }
 
     pub fn step(

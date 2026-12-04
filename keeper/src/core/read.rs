@@ -4,6 +4,13 @@ use logkeeper_proto::{Event, SegRefusal, SegReply, SegState};
 use super::{Segments, Slot, live::Live, refused, tombstone};
 
 impl Segments {
+    pub fn live(&self) -> usize {
+        self.slots
+            .values()
+            .filter(|slot| matches!(slot, Slot::Live(_)))
+            .count()
+    }
+
     pub fn state(&self, segment: SegmentId) -> Option<SegState> {
         match self.slots.get(&segment)? {
             Slot::Live(live) => Some(live.state()),
