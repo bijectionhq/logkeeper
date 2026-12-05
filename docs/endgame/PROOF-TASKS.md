@@ -1024,3 +1024,19 @@ maps-to: `Committer::decide`, `flush`, `latch_failure`
 mutation-controls: Hold the decision mutex over sync, acknowledge a
   next-buffer ticket after the first sync, or defer the failure latch
   until checkpoint cleanup. The blocked-sync regressions must fail.
+
+## AUDIT3-S1 A gap names its interval and durable resume floor
+status: todo
+files: keeper/src/advances.rs; keeper/src/store/{advance_checkpoint,change,checkpoint,wal,tests}.rs; src/log/advances.rs
+obligation: Each keeper orders observations within a scope. An entry
+  outside an interval cannot raise that interval's discarded floor. A
+  stale cursor refuses at that interval's index and returns the greatest
+  discarded sequence in its range as an exclusive resume cursor. Positive
+  empty pages advance to the scope watermark. Restarts preserve the feed
+  generation, shard floors and sequences, including when slot and feed
+  images have reached different cuts ahead of the manifest.
+maps-to: `AdvanceFeed::{page,record_at,restore_shard}`, `Checkpoint::load`,
+  `Wal::open_with_sync`, `Change::apply`
+mutation-controls: Use a scope-wide discard floor, drop the persisted
+  feed generation on reopen, or replay a covered feed frame. The interval
+  isolation, expired-shard, or partial-checkpoint regression must fail.

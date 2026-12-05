@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use logkeeper_contract::{BatchSeal, SegmentGenesis, SegmentId};
+use logkeeper_contract::{BatchSeal, Scope, SegmentGenesis, SegmentId};
 use logkeeper_proto::{Event, SegRefusal, seal_verifies, wire};
 
-use crate::advances::{AdvanceFeed, advance_seal};
+use crate::advances::{AdvanceFeed, ShardKey, advance_seal, scope_of};
 use crate::core::Segments;
 
 /// Segment slots and their feed share one durable publication boundary.
@@ -24,16 +25,28 @@ pub(super) enum Change {
     /// An advancing event and its genesis, committed in the same WAL frame.
     /// The event carries the signed seal, even if its slot image is newer
     /// than the manifest or now holds only a tombstone.
-    Advance { event: Event, genesis: Arc<SegmentGenesis> },
+    Advance { event: Event, genesis: Arc<SegmentGenesis>, sequence: u64, at_us: i64 },
     Note { id: SegmentId, seal: BatchSeal },
     Forget { id: SegmentId, issued_ms: u64 },
 }
 
 impl Change {
-    pub(super) fn from_event(event: Event, segments: &Segments) -> Self {
-        match segments.event_advance(&event) {
-            Some((_, genesis, _)) => Self::Advance { event, genesis },
-            None => Self::Segment(event),
+    pub(super) fn from_event(
+        event: Event, segments: &Segments, high: &mut HashMap<Scope, u64>, at_us: i64,
+    ) -> Self {
+        if let Some((_, genesis, _)) = segments.event_advance(&event) {
+            let sequence = high.entry(scope_of(&genesis)).or_default();
+            *sequence = sequence.checked_add(1).expect("advance sequence exhausted");
+            Self::Advance { event, genesis, sequence: *sequence, at_us }
+        } else {
+            Self::Segment(event)
+        }
+    }
+
+    pub(super) fn advance_shard(&self) -> Option<ShardKey> {
+        match self {
+            Self::Advance { genesis, .. } => Some((scope_of(genesis), genesis.feed_key.clone())),
+            _ => None,
         }
     }
 
@@ -51,7 +64,9 @@ impl Change {
         }
     }
 
-    pub(super) fn apply(self, state: &mut Published, now_ms: u64, replay: Replay) -> Result<(), SegRefusal> {
+    pub(super) fn apply(
+        self, state: &mut Published, now_ms: u64, replay: Replay, advance_covered: bool,
+    ) -> Result<(), SegRefusal> {
         let Published { segments, advances } = state;
         let apply_slot = replay == Replay::All;
         if !apply_slot
@@ -60,14 +75,16 @@ impl Change {
             check_covered_frame(event)?;
         }
         match self {
-            Self::Advance { event, genesis } => {
+            Self::Advance { event, genesis, sequence, at_us } => {
                 let (segment, seal) = advance_seal(&event).expect("advance event payload");
                 if apply_slot {
                     segments.replay(event, now_ms)?;
                 } else if !seal_verifies(&genesis, segment, &seal) {
                     return Err(SegRefusal::Forged);
                 }
-                advances.record(segment, genesis, seal);
+                if !advance_covered && !advances.record_at(sequence, segment, genesis, seal, at_us) {
+                    return Err(SegRefusal::Malformed);
+                }
             }
             Self::Segment(event) if apply_slot => segments.replay(event, now_ms)?,
             Self::Note { id, seal } if apply_slot => segments.restore_note(id, &seal)?,
@@ -82,9 +99,11 @@ impl Change {
     pub(super) fn encode(&self) -> Vec<u8> {
         match self {
             Self::Segment(event) => wire::encode_event(event),
-            Self::Advance { event, genesis } => {
+            Self::Advance { event, genesis, sequence, at_us } => {
                 let event = wire::encode_event(event);
                 let mut bytes = vec![3];
+                bytes.extend_from_slice(&sequence.to_be_bytes());
+                bytes.extend_from_slice(&at_us.to_be_bytes());
                 bytes.extend_from_slice(&u32::try_from(event.len()).expect("event length").to_be_bytes());
                 bytes.extend_from_slice(&event);
                 bytes.extend_from_slice(&genesis.bytes());
@@ -118,13 +137,17 @@ impl Change {
                 }
             }
             3 => {
-                let (len, rest) = body.split_at_checked(4)?;
+                let (fixed, rest) = body.split_at_checked(20)?;
+                let sequence = u64::from_be_bytes(fixed[..8].try_into().ok()?);
+                let at_us = i64::from_be_bytes(fixed[8..16].try_into().ok()?);
+                let len = &fixed[16..];
                 let (event, genesis) = rest.split_at_checked(u32::from_be_bytes(len.try_into().ok()?) as usize)?;
                 let event = wire::decode_event(event)?;
                 let (segment, _) = advance_seal(&event)?;
                 let genesis = SegmentGenesis::decode(genesis)?;
-                (genesis.id() == segment && genesis.well_formed())
-                    .then(|| Self::Advance { event, genesis: Arc::new(genesis) })
+                (sequence != 0 && genesis.id() == segment && genesis.well_formed()).then(|| {
+                    Self::Advance { event, genesis: Arc::new(genesis), sequence, at_us }
+                })
             }
             _ => wire::decode_event(bytes)
                 .filter(|event| !matches!(event, Event::SealNoted { .. }))

@@ -137,8 +137,8 @@ mod tests {
         let reference = Reference { world: Arc::clone(&world) };
         crate::test_support::block_on(run_advances(
             &reference,
-            |keeper, limit| world.lock().unwrap().set_advance_retention(keeper, limit),
-            |keeper| world.lock().unwrap().restart_advance_feed(keeper),
+            |keeper, limit| world.lock().unwrap().set_advance_byte_limit(keeper, limit),
+            |keeper| world.lock().unwrap().reset_advance_feed(keeper),
         ));
     }
 

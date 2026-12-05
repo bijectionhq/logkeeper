@@ -507,7 +507,7 @@ The role traits group the methods by operation.
 | --- | --- |
 | `head`, `heads`, `fresh`, `feed` | `HeadReads` |
 | `query`, `read`, `predecessor`, `genesis`, `latest_seal`, `seals_after`, `seal_holding`, `plain_batch` | `SegmentReads` |
-| `advances(keeper, scope, intervals, limit)` | `PoolFeed`. Returns verified seal evidence and one exclusive cursor per interval, or `CursorExpired { interval, floor, incarnation }`. See [SCALE-v1](SCALE-v1.md#pool-change-feed-keeper-side). |
+| `advances(keeper, scope, intervals, limit)` | `PoolFeed`. Returns verified seal evidence and one exclusive cursor per interval, or `CursorExpired { interval, floor }`. See [SCALE-v1](SCALE-v1.md#pool-change-feed-keeper-side). |
 | `recovery_bound(segment, held)` | `SegmentReads` (EQUIV-RECOVER). Returns the inclusive cut through the quorum-verified held seal. Invalid or conflicting chains refuse `Corrupted`. See [HEADS-v1](HEADS-v1.md#recovery-bound-after-equivocation). |
 | `birth`, `seal` | `Heads` |
 | `set_annex(db, expected, annex)` | `Heads`. CASes up to `MAX_HEAD_ANNEX` host-owned bytes on Hot or Cold, preserving the head state. The register version advances. See [Head annex](HEADS-v1.md#head-annex). |
@@ -650,8 +650,8 @@ signatures are standard, so this changes no bytes on the wire or at rest. `Signe
   predecessor links. `verify_with` allows `2 + 2 * walk.len() + steps.len()` root fetches, using the
   proof's encoded item counts, and returns `ProofError::RootFetchBudget` before issuing any excess fetch.
   `ProofError::ForkParent` covers a parent checkpoint mismatch.
-- Keeper fence and repair requests follow §4.5. Segment wire version `0xE8` and proof tag v19 require
-  log format 20. Keeper WAL generations use `LKSEGW26` and checkpoint files use `LKCUT007` and `LKSLOT07`.
+- Keeper fence and repair requests follow §4.5. Segment wire version `0xE7` and proof tag v19 require
+  log format 20. Keeper WAL generations use `LKSEGW27` and checkpoint files use `LKCUT008`, `LKSLOT08` and `LKADV001`.
 
 ---
 
@@ -983,7 +983,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `HeadMoved { current }`, `Ended { current }` | `Heads::set_annex` (stale version or observed End) | D | `testkit/src/conformance/log/annex.rs::an_annex_write_retries_after_a_seal` and the bound case above | Use the returned open head to reconsider the write. |
 | `Unknown(Register)` (annex) | `Heads::set_annex` (an ambiguous CAS whose re-read did not settle it) | U | `tests/log/annex.rs::ambiguous_annex_writes_settle_only_when_the_requested_bytes_are_observed` | Re-read and compare the annex bytes. |
 | `InvalidBasis` (split) | `Heads::seal` (duplicate or parent identity) | D | Same split conformance case | — |
-| `CursorExpired { interval, floor, incarnation }` | `PoolFeed::advances` | R | `conformance::run_advances` | Reconcile the interval from per-database cuts and resume at the returned floor. |
+| `CursorExpired { interval, floor }` | `PoolFeed::advances` | R | `conformance::run_advances` | Reread the head feed only for the indexed interval and resume it at the returned AdvanceCursor. |
 | `Punctured` → same | `SegmentReads::read` (`HeadReads::feed` turns it into `History`) | R | `tests/log/drop_and_keys.rs::reading_dropped_segment_after_successor_drop_returns_punctured` | — |
 | `Busy` → same | `Heads::*` (register put `409`/`429`/`503`: "nothing happened", `register.rs`; key-home `Busy` at genesis, before the CAS) | D | `tests/log/register.rs::register_throttling_is_busy_and_ambiguity_is_settled` | — |
 | | `HeadReads::head` | R | — | — |

@@ -603,14 +603,19 @@ mod tests {
 
     #[test]
     fn pool_feed_faults_are_consumed_once() {
-        use logkeeper_contract::{AdvanceInterval, FeedKeyRange, KeeperId, PoolFeed};
+        use logkeeper_contract::{AdvanceCursor, AdvanceInterval, FeedKeyRange, KeeperId, PoolFeed};
 
         block_on(async {
             let log = log();
             let db = db();
             let scope = Scope { cell: db.cell, pool: db.pool };
             let request = [AdvanceInterval { range: FeedKeyRange::default(), cursor: None }];
-            let retired = Refusal::CursorExpired { interval: 0, floor: 12, incarnation: 3 };
+            let retired = Refusal::CursorExpired {
+                interval: 0,
+                floor: AdvanceCursor {
+                    generation: 3, sequence: 12, scope: scope.clone(), range: FeedKeyRange::default(),
+                },
+            };
             log.inject(LogCall::Advances, retired.clone().into());
             assert_eq!(log.advances(KeeperId(1), &scope, &request, 1).await, Err(retired));
             assert!(log.advances(KeeperId(1), &scope, &request, 1).await.unwrap().pages[0].entries.is_empty());

@@ -6,7 +6,7 @@
 //! contract only.
 
 use logkeeper_contract::{
-    AdvanceInterval, Advances, BatchSeal, CellId, Digest32, KeeperId, Lsn, PlainBatch, Record, Scope, SegmentGenesis, SegmentId, SignKind,
+    AdvanceCursor, AdvanceInterval, Advances, BatchSeal, CellId, Digest32, KeeperId, Lsn, PlainBatch, Record, Scope, SegmentGenesis, SegmentId, SignKind,
     SignedFenced, SignedWitness, verify_signature,
 };
 
@@ -180,7 +180,7 @@ pub enum SegReply {
     Advances(Advances),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SegRefusal {
     Fenced,
     NotWriter,
@@ -214,7 +214,7 @@ pub enum SegRefusal {
     Equivocated { held: Option<BatchSeal> },
     /// Stored commitments disagree with this writer seal.
     PlainRootMismatch { seal: BatchSeal },
-    CursorExpired { interval: u32, floor: u64, incarnation: u128 },
+    CursorExpired { interval: u32, floor: AdvanceCursor },
 }
 
 /// A durable change. The shell persists it before replying.

@@ -56,8 +56,8 @@ impl WireWriter {
         }
     }
     fn cursor(&mut self, cursor: &AdvanceCursor) {
-        self.u128(cursor.incarnation);
-        self.u64(cursor.keeper_seq);
+        self.u128(cursor.generation);
+        self.u64(cursor.sequence);
         self.scope(&cursor.scope);
         self.range(&cursor.range);
     }
@@ -68,7 +68,7 @@ impl WireWriter {
             self.cursor(&page.next);
             self.u32(u32::try_from(page.entries.len()).expect("advance count"));
             for entry in &page.entries {
-                self.u64(entry.keeper_seq);
+                self.u64(entry.sequence);
                 self.segment(entry.segment);
                 self.seal(&entry.seal);
                 if segments.insert(entry.segment) {
@@ -218,13 +218,13 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
     out.0
 }
 
-fn encode_refusal(out: &mut WireWriter, refusal: SegRefusal) {
+fn encode_refusal(out: &mut WireWriter, refusal: &SegRefusal) {
     match refusal {
         SegRefusal::Fenced => out.u8(1),
         SegRefusal::NotWriter => out.u8(2),
         SegRefusal::NotSilent { remaining_ms } => {
             out.u8(3);
-            out.u64(remaining_ms);
+            out.u64(*remaining_ms);
         }
         SegRefusal::NotInScope => out.u8(4),
         SegRefusal::NotMember => out.u8(5),
@@ -232,18 +232,18 @@ fn encode_refusal(out: &mut WireWriter, refusal: SegRefusal) {
         SegRefusal::FormatUnsupported => out.u8(7),
         SegRefusal::Gap { accepted } => {
             out.u8(8);
-            out.lsn(accepted);
+            out.lsn(*accepted);
         }
         SegRefusal::Conflict { at } => {
             out.u8(9);
-            out.lsn(at);
+            out.lsn(*at);
         }
         SegRefusal::NotFenced => out.u8(10),
         SegRefusal::Full => out.u8(11),
         SegRefusal::NotFound => out.u8(12),
         SegRefusal::Trimmed { base } => {
             out.u8(13);
-            out.lsn(base);
+            out.lsn(*base);
         }
         SegRefusal::Forged => out.u8(14),
         SegRefusal::Expired => out.u8(15),
@@ -251,17 +251,16 @@ fn encode_refusal(out: &mut WireWriter, refusal: SegRefusal) {
         SegRefusal::Draining => out.u8(17),
         SegRefusal::Equivocated { held } => {
             out.u8(18);
-            out.option_seal(&held);
+            out.option_seal(held);
         }
         SegRefusal::PlainRootMismatch { seal } => {
             out.u8(20);
-            out.seal(&seal);
+            out.seal(seal);
         }
-        SegRefusal::CursorExpired { interval, floor, incarnation } => {
+        SegRefusal::CursorExpired { interval, floor } => {
             out.u8(19);
-            out.u32(interval);
-            out.u64(floor);
-            out.u128(incarnation);
+            out.u32(*interval);
+            out.cursor(floor);
         }
     }
 }
@@ -311,7 +310,7 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
         }
         SegReply::Refused(refusal) => {
             out.u8(0x87);
-            encode_refusal(&mut out, *refusal);
+            encode_refusal(&mut out, refusal);
         }
         SegReply::Witnessed(witness) => {
             out.u8(0x88);

@@ -1,10 +1,10 @@
 use logkeeper::{KeeperPort, KeeperSet, Log, PortError};
 use logkeeper_contract::{
     Birth,
-    AdvanceInterval, Advances, BoxFuture, FeedKeyRange, Heads, KeeperId, KeyDigest, Lsn, Next, NoRoots, NodeId, PoolFeed, Refusal,
+    AdvanceInterval, BoxFuture, FeedKeyRange, Heads, KeeperId, KeyDigest, Lsn, Next, NoRoots, NodeId, PoolFeed, Refusal,
     Scope,
 };
-use logkeeper_proto::{SegReply, SegRequest};
+use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
 use logkeeper_testkit::conformance::run_advances;
 use std::sync::Arc;
 
@@ -15,12 +15,12 @@ async fn the_pool_feed_conforms() {
     let world = World::new(Q);
     run_advances(
         &world,
-        |keeper, limit| world.keepers.set_advance_retention(keeper, limit),
-        |keeper| world.keepers.restart(keeper),
+        |keeper, limit| world.keepers.set_advance_byte_limit(keeper, limit),
+        |keeper| world.keepers.restart_without_wal(keeper),
     ).await;
 }
 
-struct ReplyPort(Advances);
+struct ReplyPort(SegReply);
 
 impl KeeperPort for ReplyPort {
     fn key(&self) -> KeyDigest {
@@ -33,7 +33,7 @@ impl KeeperPort for ReplyPort {
 
     fn call(&self, _keeper: KeeperId, request: SegRequest) -> BoxFuture<'_, Result<SegReply, PortError>> {
         assert!(matches!(request, SegRequest::Advances { .. }));
-        Box::pin(async { Ok(SegReply::Advances(self.0.clone())) })
+        Box::pin(async { Ok(self.0.clone()) })
     }
 }
 
@@ -62,10 +62,18 @@ async fn the_pool_feed_rejects_bad_evidence_and_cursor_progress() {
     let mut bad_scope = valid.clone();
     bad_scope.pages[0].entries[0].db.pool = logkeeper_contract::PoolId::new("other").unwrap();
     let mut bad_cursor = valid.clone();
-    bad_cursor.pages[0].next.keeper_seq += 1;
-    for page in [bad_signature, bad_scope, bad_cursor] {
+    bad_cursor.pages[0].next.sequence += 1;
+    let mut bad_floor = valid.pages[0].next.clone();
+    bad_floor.range.start = logkeeper_contract::FeedKey::new(b"other".to_vec()).unwrap();
+    let refusals = [
+        SegRefusal::CursorExpired { interval: 0, floor: bad_floor },
+        SegRefusal::CursorExpired { interval: 1, floor: valid.pages[0].next.clone() },
+    ];
+    let replies = [bad_signature, bad_scope, bad_cursor].into_iter().map(SegReply::Advances)
+        .chain(refusals.into_iter().map(SegReply::Refused));
+    for reply in replies {
         let client = Log::new(
-            Arc::new(ReplyPort(page)),
+            Arc::new(ReplyPort(reply)),
             world.registers.clone(),
             world.segment_keys.clone(),
             KeeperSet::new(world.keepers.members()),

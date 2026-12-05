@@ -409,8 +409,9 @@ the genesis needed to check the segment key and the signed span. A feed cursor m
 one keeper; a per-database seal cursor measures history. Within a segment, the consumer checks
 `previous_last` and `previous` against its saved batch end, or checks an exact re-signature with a higher
 commit. Across segments it checks the authorized successor and its predecessor evidence. A valid
-signature alone can accompany an out-of-order commit observation on a lagging keeper. Missing links and
-retired cursors require the H4 read or archive evidence. The feed never changes the quorum rules for a
+signature alone can accompany an out-of-order commit observation on a lagging keeper. A retired
+cursor requires a head-feed reread for its interval. Missing links require the H4 read or archive
+evidence. The feed never changes the quorum rules for a
 committed cut. See [SCALE-v1](SCALE-v1.md#pool-change-feed-keeper-side).
 
 ## Split ending

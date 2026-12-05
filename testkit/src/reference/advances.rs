@@ -10,17 +10,17 @@ use logkeeper_proto::SegRefusal;
 use super::{MemoryLog, MemoryLogWorld};
 
 impl MemoryLogWorld {
-    /// Replace the keeper incarnation while retaining the reference databases.
-    pub fn restart_advance_feed(&mut self, keeper: KeeperId) {
+    /// Simulate losing the keeper advance history.
+    pub fn reset_advance_feed(&mut self, keeper: KeeperId) {
         if let Some(feed) = self.advances.get_mut(&keeper) {
             *feed = AdvanceFeed::memory();
         }
     }
 
     /// Test retention without generating the default window of entries.
-    pub fn set_advance_retention(&mut self, keeper: KeeperId, limit: usize) {
+    pub fn set_advance_byte_limit(&mut self, keeper: KeeperId, limit: usize) {
         if let Some(feed) = self.advances.get_mut(&keeper) {
-            feed.set_retention(limit);
+            feed.set_byte_limit(limit);
         }
     }
 
@@ -29,7 +29,7 @@ impl MemoryLogWorld {
         for member in segment.members() {
             if let Some(feed) = self.advances.get_mut(&member.keeper) {
                 for seal in seals {
-                    feed.record(segment.id, Arc::clone(&genesis), *seal);
+                    feed.record(segment.id, Arc::clone(&genesis), *seal, logkeeper_keeper::wall_us());
                 }
             }
         }
@@ -54,10 +54,12 @@ impl PoolFeed for MemoryLog {
                 return Err(Refusal::InvalidBasis);
             }
             let limit = limit.min(MAX_ADVANCES as usize) as u32;
-            self.lock().advances.get(&keeper).ok_or(Refusal::Unreachable)?
-                .page(scope, intervals, limit)
+            let mut world = self.lock();
+            let feed = world.advances.get_mut(&keeper).ok_or(Refusal::Unreachable)?;
+            feed.prune(logkeeper_keeper::wall_us(), usize::MAX);
+            feed.page(scope, intervals, limit)
                 .map_err(|refusal| match refusal {
-                    SegRefusal::CursorExpired { interval, floor, incarnation } => Refusal::CursorExpired { interval, floor, incarnation },
+                    SegRefusal::CursorExpired { interval, floor } => Refusal::CursorExpired { interval, floor },
                     _ => Refusal::Corrupted,
                 })
         })

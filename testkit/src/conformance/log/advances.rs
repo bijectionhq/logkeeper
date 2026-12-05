@@ -7,7 +7,7 @@ use logkeeper_contract::{
 use super::support::{LogHarness, record};
 
 /// Exercise the pool feed on a fresh harness. The hooks model retention and
-/// a keeper restart without depending on the harness's storage implementation.
+/// loss of the keeper feed without depending on the harness's storage implementation.
 pub async fn run_advances<H: LogHarness>(
     harness: &H,
     retain: impl Fn(KeeperId, usize),
@@ -32,7 +32,7 @@ pub async fn run_advances<H: LogHarness>(
     let keeper = segment.members()[0].keeper;
     let origin = page(&reader, keeper, &scope, None).await.unwrap();
     assert!(origin.entries.is_empty());
-    assert_eq!(origin.next.keeper_seq, 0);
+    assert_eq!(origin.next.sequence, 0);
     assert_eq!(
         page(&harness.outsider(), keeper, &scope, None).await,
         Err(Refusal::NotInScope)
@@ -46,10 +46,10 @@ pub async fn run_advances<H: LogHarness>(
     for _ in 0..64 {
         let result = page(&reader, keeper, &scope, Some(cursor.clone())).await.unwrap();
         assert!(result.entries.len() <= 1);
-        assert!(result.next.keeper_seq >= cursor.keeper_seq);
+        assert!(result.next.sequence >= cursor.sequence);
         if let Some(entry) = result.entries.into_iter().next() {
-            assert!(entry.keeper_seq > cursor.keeper_seq);
-            assert_eq!(result.next.keeper_seq, entry.keeper_seq);
+            assert!(entry.sequence > cursor.sequence);
+            assert_eq!(result.next.sequence, entry.sequence);
             assert_eq!(entry.db, db);
             assert_eq!(entry.segment, segment.id);
             assert_eq!(entry.feed_key, key);
@@ -90,28 +90,29 @@ pub async fn run_advances<H: LogHarness>(
         Err(Refusal::CursorExpired { interval: 0, .. })
     ));
 
-    retain(keeper, 1);
-    let Err(Refusal::CursorExpired { interval: 0, floor, incarnation }) =
-        page(&reader, keeper, &scope, Some(origin.next.clone())).await
+    retain(keeper, 0);
+    let Err(Refusal::CursorExpired { interval: 1, floor }) =
+        reader.advances(keeper, &scope, &split, 1).await
     else {
-        panic!("a cursor below the retained floor must expire");
+        panic!("only the right interval lost entries");
     };
-    assert!(floor > 0);
-    assert_eq!(incarnation, cursor.incarnation);
-    assert_eq!(
-        page(&reader, keeper, &scope, None).await,
-        Err(Refusal::CursorExpired { interval: 0, floor, incarnation })
-    );
-    let resume = AdvanceCursor { incarnation, keeper_seq: floor, ..origin.next };
-    let result = page(&reader, keeper, &scope, Some(resume)).await.unwrap();
-    assert_eq!(result.entries.len(), 1);
-    assert_eq!(result.entries[0].seal.last, Lsn(3));
-    assert_eq!(result.entries[0].genesis.as_ref(), &segment.genesis);
-
+    assert!(floor.sequence > 0);
+    assert_eq!(floor.generation, cursor.generation);
+    assert_eq!(floor.scope, scope);
+    assert_eq!(floor.range, split[1].range);
+    let resumed = [
+        split[0].clone(),
+        AdvanceInterval { range: split[1].range.clone(), cursor: Some(floor.clone()) },
+    ];
+    let current = reader.advances(keeper, &scope, &resumed, 1).await.unwrap();
+    assert!(current.pages.iter().all(|page| page.entries.is_empty()));
+    assert_eq!(current.pages[0].next.sequence, current.pages[1].next.sequence);
+    assert_eq!(current.pages[1].next, floor);
+    retain(keeper, usize::MAX);
     restart(keeper);
     assert!(matches!(
-        page(&reader, keeper, &scope, Some(result.next)).await,
-        Err(Refusal::CursorExpired { incarnation: new, .. }) if new != incarnation
+        reader.advances(keeper, &scope, &resumed, 1).await,
+        Err(Refusal::CursorExpired { floor: replacement, .. }) if replacement.generation != floor.generation
     ));
 }
 

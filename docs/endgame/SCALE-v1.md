@@ -203,7 +203,7 @@ tail can be truncated.
 Format 20 stores the opaque plaintext commitment with each ciphertext record in WAL events.
 A slot checkpoint retains commitments and signed batch spans for ciphertext removed by trim, so
 rebuilding a batch root never requires reopening erased records. Both replay and checkpoint
-load refuse a mismatching batch root. WAL `LKSEGW26`, manifest `LKCUT007` and slot `LKSLOT07`
+load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT008` and slot `LKSLOT08`
 refuse earlier formats. See [HEADS-v1 plaintext commitments](HEADS-v1.md#plaintext-commitments).
 
 Every write window (2 ms) shares one WAL data sync. Mutations decide in order against staged state. The
@@ -244,34 +244,37 @@ persisted `HeadRecord` carries the key through every transition, including cold 
 `PoolFeed::advances(keeper, &scope, intervals, limit)` accepts one to 16 `AdvanceInterval` values
 and returns one `AdvancePage` per interval in request order. Each interval is lexicographic
 `[start, end)` with `None` as an unbounded end. The scope and ordered key index let the keeper seek
-only into those intervals. Each retained key has its own sequence index, so the seek skips entries at
+only into those intervals. Each feed-key shard has its own sequence index, so the seek skips entries at
 or below its cursor. Each page contains up to 128 entries. No path lists databases, reads heads or
 ciphertext, accesses the key home or writes on a feed poll.
 
 ### Retention and resumption
 
 An Append that adds held records, or a valid Beacon or duplicate Append that raises the keeper's
-commit watermark, contributes one original writer-signed `BatchSeal`. Idle beacons and unchanged
-retries contribute zero. Each append to the keeper's index can evict one oldest entry. The 4,096-entry
-window is keeper-wide. Idle databases have no feed timers or scan work. Repair and head transitions
-contribute no seal advance. The segmented WAL envelopes carry feed evidence alongside the segment
-change, and the checkpoint retains the bounded feed and its floor at the global manifest cut. WAL
-replay applies feed evidence even when a later per-segment snapshot covers its segment mutation.
+commit watermark, contributes one original writer-signed `BatchSeal`. Idle beacons, unchanged retries,
+repair and head transitions contribute zero. A keeper assigns a sequence within the advance's scope
+and indexes retention by the complete feed key in that scope. Each shard retains 60 seconds of
+timestamped observations, subject to a 64 MiB charge cap that evicts its oldest entries under pressure.
+The keeper maintains one deadline per shard with retained evidence. An expired shard keeps its last
+discarded sequence and has no recurring work.
 
-Each interval's cursor describes the greatest sequence consumed there and binds its scope and
-range. `None` starts at zero in the current incarnation. A child interval may resume from a
-containing parent's cursor. The page returns the last sequence it supplied, or the keeper's
-high-water mark if the page is empty and the limit is positive. A zero limit checks cursors without
-consuming anything. Sequence numbers are local to one keeper. They do not determine the sequence
-of any RTDB head-feed shard.
+The segmented WAL stores the advance's sequence and time alongside the signed seal, genesis and
+segment change. The checkpoint manifest durably names the feed generation before the first WAL
+request, and keeps that generation across ordinary opens. `LKADV001` shard images retain sequence,
+time and floor. Only changed feed shards are checkpointed. Shard images can be ahead of the manifest
+cut, so replay checks the slot cut and the shard cut independently.
 
-`CursorExpired { interval, floor, incarnation }` is a definite refusal for the first invalid interval
-cursor, including an incarnation mismatch or a sequence outside the inclusive interval from the
-last discarded sequence to the high-water mark. A store open creates a fresh incarnation. Bootstrap
-after expiry by using the per-database cuts with `SegmentReads::seals_after` and the archive, and using the
-returned floor in the new cursor. Reconcile again if that cursor expires during catch-up. Persist each
-cursor after processing its entries. A keeper-wide floor can conservatively expire an interval whose
-own entries are still retained.
+`AdvanceCursor { generation, sequence, scope, range }` binds the exclusive position in a keeper's
+scope and interval. `None` starts at zero in the current generation. A child interval may resume from
+a containing parent's cursor. The page returns the sequence of its last entry, or the scope's
+high-water mark when a positive-limit page is empty. A zero limit checks cursors without advancing.
+
+`CursorExpired { interval, floor }` returns the first invalid interval's request index and its
+exclusive resume cursor. The floor sequence is the greatest discarded sequence among the keys
+inside that interval, or zero when it has lost no entries. A cursor can also fail validation when
+its generation, scope, coverage or upper sequence has changed. Reread the head feed for the named
+interval and resume that interval from `Some(floor)`. Other interval cursors remain usable.
+Reconcile again if the floor expires during catch-up. Persist each cursor after processing its entries.
 
 Every returned entry carries its genesis. The wire encodes the full genesis at the first occurrence of
 each segment in each reply, including resumed replies. Request, page and entry envelopes have reserved

@@ -85,8 +85,8 @@ impl<'a> WireReader<'a> {
     }
     fn cursor(&mut self) -> Option<AdvanceCursor> {
         Some(AdvanceCursor {
-            incarnation: self.u128()?,
-            keeper_seq: self.u64()?,
+            generation: self.u128()?,
+            sequence: self.u64()?,
             scope: self.scope()?,
             range: self.range()?,
         })
@@ -115,7 +115,7 @@ impl<'a> WireReader<'a> {
         }
         let mut entries = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            let keeper_seq = self.u64()?;
+            let sequence = self.u64()?;
             let segment = self.segment()?;
             let seal = self.seal()?;
             let genesis = match segments.entry(segment) {
@@ -124,7 +124,7 @@ impl<'a> WireReader<'a> {
             };
             self.extension()?;
             entries.push(SealAdvance {
-                keeper_seq, segment, db: genesis.db.clone(), feed_key: genesis.feed_key.clone(), seal, genesis,
+                sequence, segment, db: genesis.db.clone(), feed_key: genesis.feed_key.clone(), seal, genesis,
             });
         }
         self.extension()?;
@@ -299,8 +299,7 @@ fn decode_refusal(input: &mut WireReader<'_>) -> Option<SegRefusal> {
         20 => SegRefusal::PlainRootMismatch { seal: input.seal()? },
         19 => SegRefusal::CursorExpired {
             interval: input.u32()?,
-            floor: input.u64()?,
-            incarnation: input.u128()?,
+            floor: input.cursor()?,
         },
         _ => return None,
     })

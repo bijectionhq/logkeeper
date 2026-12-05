@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use logkeeper_contract::SegmentId;
 
 use super::change::{Change, Published, Replay};
-use super::checkpoint::{Checkpoint, SlotCuts};
+use super::checkpoint::{Checkpoint, Cuts};
 use super::durability;
 use super::format::{Frame, corrupt, frame, open_append, publish, read_frame};
 
-const WAL_MAGIC: &[u8; 8] = b"LKSEGW26";
+const WAL_MAGIC: &[u8; 8] = b"LKSEGW27";
 const HEADER_BYTES: u64 = 17;
 
 pub(super) fn header(generation: u64) -> [u8; HEADER_BYTES as usize] {
@@ -47,8 +47,10 @@ impl Wal {
         }
 
         fs::create_dir_all(dir.join("slots"))?;
+        fs::create_dir_all(dir.join("advances"))?;
         durability::sync_directory(dir)?;
-        let (cut, slot_cuts) = Checkpoint::load(dir, state)?;
+        let cuts = Checkpoint::load(dir, state)?;
+        let cut = cuts.cut;
         let mut files = BTreeMap::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -66,7 +68,14 @@ impl Wal {
         let first = after(cut)?;
         let last = match files.last_key_value() {
             Some((&last, _)) if last >= first => last,
-            _ if cut == 0 && slot_cuts.is_empty() => {
+            _ if cut == 0 && cuts.slots.is_empty() && cuts.advances.is_empty() => {
+                if !cuts.has_manifest {
+                    state.advances = crate::AdvanceFeed::fresh()?;
+                    Checkpoint {
+                        cut: 0, floor: 0, slots: Vec::new(),
+                        advance_generation: state.advances.generation(), advances: Vec::new(),
+                    }.save(dir)?;
+                }
                 let file = create_segment(dir, first)?;
                 return Ok(Self {
                     dir: dir.to_owned(), generation: first, checkpointed: cut,
@@ -75,13 +84,18 @@ impl Wal {
             }
             _ => return Err(corrupt("missing WAL tail after checkpoint")),
         };
-        if slot_cuts.values().any(|generation| *generation >= last) {
-            return Err(corrupt("slot checkpoint beyond the closed WAL"));
+        if !cuts.has_manifest {
+            let path = files.get(&first).ok_or_else(|| corrupt("missing WAL generation"))?;
+            read_header(&mut File::open(path)?, first)?;
+            return Err(corrupt("missing keeper checkpoint generation"));
+        }
+        if cuts.slots.values().chain(cuts.advances.values()).any(|generation| *generation >= last) {
+            return Err(corrupt("checkpoint image beyond the closed WAL"));
         }
         let mut dirty = HashSet::new();
         for generation in first..=last {
             let path = files.get(&generation).ok_or_else(|| corrupt("missing WAL generation"))?;
-            replay(path, generation, generation == last, &slot_cuts, state, &mut dirty)?;
+            replay(path, generation, generation == last, &cuts, state, &mut dirty)?;
         }
         let path = files.get(&last).expect("last WAL exists");
         let file = open_append(path)?;
@@ -144,25 +158,29 @@ fn after(generation: u64) -> io::Result<u64> {
     generation.checked_add(1).ok_or_else(|| corrupt("WAL generation overflow"))
 }
 
+fn read_header(input: &mut impl Read, generation: u64) -> io::Result<()> {
+    let mut found = [0; HEADER_BYTES as usize];
+    match input.read_exact(&mut found) {
+        Ok(()) if found == header(generation) => Ok(()),
+        Ok(()) => Err(corrupt("unsupported WAL format or wrong generation")),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            Err(corrupt("unsupported or incomplete WAL format"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn replay(
     path: &Path,
     generation: u64,
     active: bool,
-    slot_cuts: &SlotCuts,
+    cuts: &Cuts,
     state: &mut Published,
     dirty: &mut HashSet<SegmentId>,
 ) -> io::Result<()> {
     let file = OpenOptions::new().read(true).write(active).open(path)?;
     let mut input = BufReader::new(&file);
-    let mut found = [0; HEADER_BYTES as usize];
-    match input.read_exact(&mut found) {
-        Ok(()) if found == header(generation) => {}
-        Ok(()) => return Err(corrupt("unsupported WAL format or wrong generation")),
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-            return Err(corrupt("unsupported or incomplete WAL format"));
-        }
-        Err(e) => return Err(e),
-    }
+    read_header(&mut input, generation)?;
     loop {
         let start = input.stream_position()?;
         match read_frame(&mut input)? {
@@ -176,12 +194,15 @@ fn replay(
                 let change = Change::decode(&body).ok_or_else(|| corrupt("invalid WAL event"))?;
                 let id = change.id();
                 dirty.insert(id);
-                let replay = if slot_cuts.get(&id).is_some_and(|cut| generation <= *cut) {
+                let replay = if cuts.slots.get(&id).is_some_and(|cut| generation <= *cut) {
                     Replay::SlotCovered
                 } else {
                     Replay::All
                 };
-                change.apply(state, 0, replay)
+                let advance_covered = change.advance_shard().is_some_and(|key| {
+                    cuts.advances.get(&key).is_some_and(|cut| generation <= *cut)
+                });
+                change.apply(state, 0, replay, advance_covered)
                     .map_err(|refusal| corrupt(&format!("WAL replay refused: {refusal:?}")))?;
             }
         }

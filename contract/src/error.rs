@@ -5,6 +5,7 @@
 //!   [`Refusal`]) or [`WriteError::Unknown`] (it may have taken effect).
 //!   Writes return [`WriteResult`].
 
+use crate::advances::AdvanceCursor;
 use crate::checkpoint::CheckpointError;
 use crate::head::{Head, Versioned};
 use crate::segment::{BatchSeal, Digest32, Lsn};
@@ -82,12 +83,10 @@ pub enum Refusal {
     TooLarge {
         max: usize,
     },
-    /// The keeper cannot resume this pool feed cursor. Backfill per database
-    /// before using the returned incarnation and exclusive retained floor.
+    /// Reconcile the named interval through the head feed, then resume at its exclusive floor.
     CursorExpired {
         interval: u32,
-        floor: u64,
-        incarnation: u128,
+        floor: AdvanceCursor,
     },
     /// The segment's data key `K_S` was deleted from the key home.
     Punctured,

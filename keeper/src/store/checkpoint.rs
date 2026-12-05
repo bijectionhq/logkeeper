@@ -4,33 +4,44 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use logkeeper_contract::{BatchSeal, Digest32, Lsn, MAX_APPEND_RECORDS, SealAdvance, SegmentId, chain_step};
+use logkeeper_contract::{BatchSeal, Digest32, Lsn, MAX_APPEND_RECORDS, SegmentId, chain_step};
 use logkeeper_proto::{Fencing, SegReply, wire};
 
 use crate::AdvanceFeed;
+use crate::advances::{AdvanceShard, ShardKey};
 use crate::core::{Live, Slot};
 
 use super::{advance_checkpoint, durability};
 use super::change::Published;
 use super::format::{Frame, corrupt, frame, publish, read_frame, required_frame};
 
-const CUT_MAGIC: &[u8; 8] = b"LKCUT007";
-const SLOT_MAGIC: &[u8; 8] = b"LKSLOT07";
+const CUT_MAGIC: &[u8; 8] = b"LKCUT008";
+const SLOT_MAGIC: &[u8; 8] = b"LKSLOT08";
 const PAGE_BYTES: usize = 1 << 20;
 
 pub(super) type SlotCuts = HashMap<SegmentId, u64>;
+
+pub(super) struct Cuts {
+    pub(super) cut: u64,
+    pub(super) has_manifest: bool,
+    pub(super) slots: SlotCuts,
+    pub(super) advances: HashMap<ShardKey, u64>,
+}
 
 pub(super) struct Checkpoint {
     pub cut: u64,
     pub floor: u64,
     pub slots: Vec<(SegmentId, Option<Slot>)>,
-    pub advances: (u64, Vec<SealAdvance>),
+    pub advance_generation: u128,
+    pub advances: Vec<(ShardKey, AdvanceShard)>,
 }
 
 impl Checkpoint {
-    pub(super) fn load(dir: &Path, state: &mut Published) -> io::Result<(u64, SlotCuts)> {
+    pub(super) fn load(dir: &Path, state: &mut Published) -> io::Result<Cuts> {
         let Published { segments, advances } = state;
-        let (cut, floor) = read_cut(dir, advances)?;
+        let manifest = read_cut(dir, advances)?;
+        let (cut, floor) = manifest.unwrap_or_default();
+        let advances = advance_checkpoint::load(&dir.join("advances"), cut, advances)?;
         segments.restore_genesis_floor(floor);
         let mut cuts = HashMap::new();
         for entry in fs::read_dir(dir.join("slots"))? {
@@ -56,7 +67,7 @@ impl Checkpoint {
                 fs::remove_file(entry.path())?;
             }
         }
-        Ok((cut, cuts))
+        Ok(Cuts { cut, has_manifest: manifest.is_some(), slots: cuts, advances })
     }
 
     pub(super) fn save(self, dir: &Path) -> io::Result<()> {
@@ -66,14 +77,18 @@ impl Checkpoint {
                 write_slot(&mut BufWriter::new(file), self.cut, slot.as_ref())
             })?;
         }
-        // Every slot image must be durable before this cut can hide any WAL.
+        let advances = dir.join("advances");
+        for (key, shard) in &self.advances {
+            advance_checkpoint::save(&advances, self.cut, key, shard)?;
+        }
+        // Every image must be durable before this cut can hide any WAL.
         publish(dir, "checkpoint", |file| {
             let mut body = self.cut.to_be_bytes().to_vec();
             body.extend_from_slice(&self.floor.to_be_bytes());
+            body.extend_from_slice(&self.advance_generation.to_be_bytes());
             file.write_all(CUT_MAGIC)?;
             file.write_all(&[wire::VERSION])?;
-            frame(file, &body)?;
-            advance_checkpoint::write(file, self.advances.0, &self.advances.1)
+            frame(file, &body)
         })?;
         for (id, slot) in self.slots {
             if slot.is_none() {
@@ -88,18 +103,18 @@ fn slot_name(id: SegmentId) -> String {
     format!("{:032x}.snap", id.0)
 }
 
-fn read_cut(dir: &Path, advances: &mut AdvanceFeed) -> io::Result<(u64, u64)> {
+fn read_cut(dir: &Path, advances: &mut AdvanceFeed) -> io::Result<Option<(u64, u64)>> {
     let mut file = match File::open(dir.join("checkpoint")) {
         Ok(file) => BufReader::new(file),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     read_magic(&mut file, CUT_MAGIC, "unsupported checkpoint format")?;
     let body = required_frame(&mut file)?;
-    let fields: [u8; 16] = body.try_into().map_err(|_| corrupt("invalid checkpoint cut"))?;
-    advance_checkpoint::read(&mut file, advances)?;
+    let fields: [u8; 32] = body.try_into().map_err(|_| corrupt("invalid checkpoint cut"))?;
+    advances.set_generation(u128::from_be_bytes(fields[16..].try_into().expect("fixed width")));
     require_eof(&mut file)?;
-    Ok((word(&fields[..8]), word(&fields[8..])))
+    Ok(Some((word(&fields[..8]), word(&fields[8..16]))))
 }
 
 fn write_slot(out: &mut impl Write, cut: u64, slot: Option<&Slot>) -> io::Result<()> {

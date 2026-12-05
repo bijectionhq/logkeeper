@@ -8,6 +8,7 @@ use crate::identity::{DbRef, KeeperId, Scope};
 use crate::segment::{BatchSeal, SegmentId, chain_base};
 
 /// A lexicographic `[start, end)` interval. `None` is an unbounded end.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FeedKeyRange {
     pub start: FeedKey,
@@ -31,11 +32,13 @@ impl FeedKeyRange {
     }
 }
 
-/// The greatest keeper sequence already consumed in an interval.
+/// The greatest sequence consumed in an interval of one keeper and scope.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AdvanceCursor {
-    pub incarnation: u128,
-    pub keeper_seq: u64,
+    /// Durable keeper feed generation.
+    pub generation: u128,
+    pub sequence: u64,
     pub scope: Scope,
     pub range: FeedKeyRange,
 }
@@ -54,7 +57,7 @@ pub const MAX_ADVANCE_INTERVALS: u32 = 16;
 /// A single keeper's observation of a held batch or an advancing commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealAdvance {
-    pub keeper_seq: u64,
+    pub sequence: u64,
     pub segment: SegmentId,
     pub db: DbRef,
     pub feed_key: FeedKey,

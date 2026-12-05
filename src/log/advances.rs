@@ -27,8 +27,12 @@ impl PoolFeed for Log {
             let request = SegRequest::Advances { scope: scope.clone(), intervals: intervals.to_vec(), limit: limit as u32 };
             let answer = match self.call(keeper, request).await.map_err(|_| Refusal::Unreachable)? {
                 SegReply::Advances(answer) => answer,
-                SegReply::Refused(SegRefusal::CursorExpired { interval, .. })
-                    if interval as usize >= intervals.len() => return Err(Refusal::Corrupted),
+                SegReply::Refused(SegRefusal::CursorExpired { interval, floor }) => {
+                    let valid = intervals.get(interval as usize).is_some_and(|request| {
+                        floor.scope == *scope && floor.range == request.range
+                    });
+                    return Err(if valid { Refusal::CursorExpired { interval, floor } } else { Refusal::Corrupted });
+                }
                 SegReply::Refused(refusal) => return Err(refusal_error(refusal)),
                 _ => return Err(Refusal::Corrupted),
             };
@@ -52,18 +56,18 @@ fn page_verifies(
     let next = &page.next;
     if page.entries.len() > limit || next.scope != *scope || next.range != interval.range
         || interval.cursor.as_ref().is_some_and(|cursor| {
-            next.incarnation != cursor.incarnation || cursor.scope != *scope
+            next.generation != cursor.generation || cursor.scope != *scope
                 || !cursor.range.valid() || !cursor.range.covers(&interval.range)
         })
     {
         return false;
     }
-    let mut last = interval.cursor.as_ref().map_or(0, |cursor| cursor.keeper_seq);
+    let mut last = interval.cursor.as_ref().map_or(0, |cursor| cursor.sequence);
     for entry in &page.entries {
-        if entry.keeper_seq <= last || !interval.range.contains(&entry.feed_key) || !entry.verifies(keeper, scope) {
+        if entry.sequence <= last || !interval.range.contains(&entry.feed_key) || !entry.verifies(keeper, scope) {
             return false;
         }
-        last = entry.keeper_seq;
+        last = entry.sequence;
     }
-    next.keeper_seq >= last && ((page.entries.is_empty() && limit != 0) || next.keeper_seq == last)
+    next.sequence >= last && ((page.entries.is_empty() && limit != 0) || next.sequence == last)
 }

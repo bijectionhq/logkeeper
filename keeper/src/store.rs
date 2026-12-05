@@ -99,8 +99,9 @@ impl SegmentStore {
             signer: WitnessSigner::new(settings.identity, durable_at),
             durable_at,
         });
-        let mut published = Published { segments, advances: AdvanceFeed::fresh()? };
+        let mut published = Published { segments, advances: AdvanceFeed::unloaded() };
         let wal = Wal::open(dir, &mut published)?;
+        published.advances.prune(clock(), usize::MAX);
         let commit = Committer::start(published, wal, Arc::clone(&clock), hooks)?;
         let store = Self {
             dir: dir.to_path_buf(),

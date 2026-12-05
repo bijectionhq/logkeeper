@@ -10,7 +10,7 @@ use std::sync::Arc;
 use logkeeper_contract::Caller;
 use logkeeper_keeper::{AdvanceFeed, KeeperIdentity, Segments, WitnessSigner};
 use logkeeper::{KeeperPort, PortError};
-use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
+use logkeeper_proto::{Event, SegReply, SegRequest, SegState};
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
     BatchSeal, CellId, DbId, IdentitySigner, KeeperId, KeyDigest, Lsn, Member, NodeId, PoolId,
@@ -45,12 +45,15 @@ impl Keeper {
     fn step(&mut self, caller: &Caller, cell: Option<&CellId>, now_ms: u64, wall_us: i64, request: SegRequest) -> SegReply {
         match request {
             SegRequest::Witness { cell, nonce } => self.witness.witness(caller, &cell, &nonce, now_ms, wall_us),
-            SegRequest::Advances { scope, intervals, limit } => self.advances.read(caller, cell, &scope, &intervals, limit),
+            SegRequest::Advances { scope, intervals, limit } => {
+                self.advances.prune(wall_us, usize::MAX);
+                self.advances.read(caller, cell, &scope, &intervals, limit)
+            }
             request => {
                 let (reply, events) = self.segments.step(caller, now_ms, wall_us, request);
                 for event in &events {
                     if let Some((segment, genesis, seal)) = self.segments.event_advance(event) {
-                        self.advances.record(segment, genesis, seal);
+                        self.advances.record(segment, genesis, seal, wall_us);
                     }
                 }
                 self.wal.extend(events);
@@ -59,14 +62,6 @@ impl Keeper {
         }
     }
 
-    fn replay(&mut self, event: Event, now_ms: u64) -> Result<(), SegRefusal> {
-        let advance = self.segments.event_advance(&event);
-        self.segments.replay(event, now_ms)?;
-        if let Some((segment, genesis, seal)) = advance {
-            self.advances.record(segment, genesis, seal);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -228,7 +223,7 @@ impl MemoryKeepers {
     }
 
     /// Restarts a stopped keeper from its persisted events and last signed
-    /// witness time: the feed gets a new incarnation and silence starts afresh.
+    /// witness time. The durable advance feed survives and silence starts afresh.
     pub fn restart(&self, keeper: KeeperId) {
         self.0.faults.lock().down.remove(&keeper);
         let now = self.now_ms();
@@ -237,8 +232,9 @@ impl MemoryKeepers {
             // The last signed witness time is persisted (the store's `witness` file).
             let mut fresh = self.0.keeper(keeper, k.witness.last()).expect("checked by with_expiry");
             for event in &k.wal {
-                fresh.replay(event.clone(), now).expect("valid replay event");
+                fresh.segments.replay(event.clone(), now).expect("valid replay event");
             }
+            std::mem::swap(&mut fresh.advances, &mut k.advances);
             fresh.wal = std::mem::take(&mut k.wal);
             *k = fresh;
         }
@@ -255,9 +251,9 @@ impl MemoryKeepers {
     }
 
     /// Test retention without generating the default window of entries.
-    pub fn set_advance_retention(&self, keeper: KeeperId, limit: usize) {
+    pub fn set_advance_byte_limit(&self, keeper: KeeperId, limit: usize) {
         if let Some(cell) = self.0.keepers.get(&keeper) {
-            cell.lock().advances.set_retention(limit);
+            cell.lock().advances.set_byte_limit(limit);
         }
     }
 

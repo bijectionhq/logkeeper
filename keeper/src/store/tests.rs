@@ -165,6 +165,10 @@ fn wal_round_trips_and_refuses_old_magic() {
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
+        (wal_name(1), [b"LKSEGW26".as_slice(), &[0xE8], &1u64.to_be_bytes()].concat()),
+        ("checkpoint".into(), [b"LKCUT007".as_slice(), &[0xE8]].concat()),
+        ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT07".as_slice(), &[0xE8]].concat()),
+        ("advances/obsolete.snap".into(), b"LKADV000".to_vec()),
         (wal_name(1), [b"LKSEGW25".as_slice(), &[0xE9], &1u64.to_be_bytes()].concat()),
         ("checkpoint".into(), [b"LKCUT006".as_slice(), &[0xE9]].concat()),
         ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT06".as_slice(), &[0xE9]].concat()),
@@ -185,6 +189,7 @@ fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("slots")).unwrap();
+        std::fs::create_dir(dir.path().join("advances")).unwrap();
         std::fs::write(dir.path().join(name), old).unwrap();
         let err = SegmentStore::open(dir.path(), settings()).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -282,12 +287,12 @@ fn restores_trimmed_snapshot_and_tail_after_a_torn_write() {
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
     wal.rotate().unwrap();
-    state.advances.set_retention(2);
     let image = Checkpoint {
         cut: 1,
         floor: state.segments.genesis_floor(),
         slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
-        advances: state.advances.snapshot(),
+        advance_generation: state.advances.generation(),
+        advances: state.advances.snapshot_dirty(),
     };
     image.save(dir.path()).unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
@@ -296,15 +301,11 @@ fn restores_trimmed_snapshot_and_tail_after_a_torn_write() {
 
     let store = open(dir.path());
     assert_eq!(records(&store, &g, 2), checkpointed);
-    let SegReply::Refused(SegRefusal::CursorExpired { interval: 0, floor, incarnation }) =
-        step(&store, advance_request(Some(before.next.clone())))
-    else {
-        panic!("old incarnation must expire");
-    };
-    assert_eq!(floor, 1);
-    assert_ne!(incarnation, before.next.incarnation);
-    let cursor = AdvanceCursor { incarnation, keeper_seq: floor, ..before.next };
-    assert_eq!(advances(&store, Some(cursor.clone())).entries, before.entries[1..]);
+    let cursor = before.next;
+    let resumed = advances(&store, Some(cursor.clone()));
+    assert!(resumed.entries.is_empty());
+    assert_eq!(resumed.next, cursor);
+    assert_eq!(advances(&store, None).entries, before.entries);
     step(&store, append(&mut writer, b"tail"));
     let expected = records(&store, &g, 2);
     drop(store);
@@ -315,14 +316,11 @@ fn restores_trimmed_snapshot_and_tail_after_a_torn_write() {
         .write_all(&[0, 0, 0, 16, 0, 0, 0, 0, 99]).unwrap();
     let store = open(dir.path());
     assert_eq!(records(&store, &g, 2), expected);
-    let SegReply::Refused(SegRefusal::CursorExpired { incarnation, .. }) =
-        step(&store, advance_request(Some(cursor.clone())))
-    else {
-        panic!("old incarnation must expire after tail replay");
-    };
-    let recovered = advances(&store, Some(AdvanceCursor { incarnation, ..cursor }));
-    assert_eq!(recovered.entries.len(), 3);
-    assert_eq!(recovered.entries[2].seal.last, Lsn(3));
+    let recovered = advances(&store, Some(cursor.clone()));
+    assert_eq!(recovered.next.generation, cursor.generation);
+    assert_eq!(recovered.next.sequence, cursor.sequence + 1);
+    assert_eq!(recovered.entries.len(), 1);
+    assert_eq!(recovered.entries[0].seal.last, Lsn(3));
     assert_eq!(tail.metadata().unwrap().len(), before);
 }
 
@@ -344,8 +342,9 @@ fn startup_syncs_a_complete_active_tail_before_publishing_its_advances() {
     let request = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"tail")], Lsn(0));
     let (reply, events) = decided.segments.durable_step(&caller(), 0, WALL_US, request);
     assert!(matches!(reply, SegReply::Accepted { accepted: Lsn(1), .. }));
+    let mut high = decided.advances.watermarks();
     let changes: Vec<_> = events.into_iter()
-        .map(|event| (Change::from_event(event, &decided.segments), 0))
+        .map(|event| (Change::from_event(event, &decided.segments, &mut high, WALL_US), 0))
         .collect();
     wal.write(&changes).unwrap();
     drop(wal);
@@ -363,11 +362,12 @@ fn startup_syncs_a_complete_active_tail_before_publishing_its_advances() {
 }
 
 #[test]
-fn partial_checkpoint_publication_skips_each_covered_slot_only() {
+fn partial_checkpoint_publication_skips_covered_slots_and_feed_shards_independently() {
     let dir = tempfile::tempdir().unwrap();
     let g = genesis();
     let mut other = g.clone();
     other.nonce += 1;
+    other.feed_key = FeedKey::new(b"other".to_vec()).unwrap();
     let store = open(dir.path());
     create(&store, &g);
     create(&store, &other);
@@ -392,20 +392,24 @@ fn partial_checkpoint_publication_skips_each_covered_slot_only() {
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
     wal.rotate().unwrap();
+    let manifest = std::fs::read(dir.path().join("checkpoint")).unwrap();
+    let mut shards = state.advances.snapshot_dirty();
+    shards.retain(|((_, key), _)| *key == other.feed_key);
     Checkpoint {
         cut: 1,
         floor: 0,
         slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
-        advances: state.advances.snapshot(),
+        advance_generation: state.advances.generation(),
+        advances: shards,
     }.save(dir.path()).unwrap();
-    // Model power loss after installing this slot image and before the
-    // checkpoint cut and other slot image were published.
-    std::fs::remove_file(dir.path().join("checkpoint")).unwrap();
+    // Model power loss with a slot image and a different key's feed image
+    // ahead of the published cut.
+    std::fs::write(dir.path().join("checkpoint"), manifest).unwrap();
     drop(wal);
     let store = open(dir.path());
     assert_eq!(query(&store, &g), dropped);
     assert_eq!(records(&store, &other, 1), untouched);
-    assert_eq!(advances(&store, None).entries, evidence.entries);
+    assert_eq!(advances(&store, None), evidence);
     assert!(dir.path().join(wal_name(1)).exists());
 }
 
@@ -441,8 +445,13 @@ fn expired_tombstones_cannot_be_recreated_even_after_clock_rollback() {
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
     assert!(state.segments.slot(g.id()).is_none());
     wal.rotate().unwrap();
-    Checkpoint { cut: 1, floor: state.segments.genesis_floor(), slots: vec![(g.id(), None)], advances: state.advances.snapshot() }
-        .save(dir.path()).unwrap();
+    Checkpoint {
+        cut: 1,
+        floor: state.segments.genesis_floor(),
+        slots: vec![(g.id(), None)],
+        advance_generation: state.advances.generation(),
+        advances: state.advances.snapshot_dirty(),
+    }.save(dir.path()).unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
     drop(wal);
 
@@ -687,7 +696,8 @@ fn trim_and_compaction_preserve_all_three_batch_commitments() {
         cut: 1,
         floor: state.segments.genesis_floor(),
         slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
-        advances: state.advances.snapshot(),
+        advance_generation: state.advances.generation(),
+        advances: state.advances.snapshot_dirty(),
     };
     image.save(dir.path()).unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
@@ -736,7 +746,8 @@ fn reopen_refuses_a_checkpoint_with_a_mismatching_tip_root() {
         cut: 1,
         floor: state.segments.genesis_floor(),
         slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
-        advances: state.advances.snapshot(),
+        advance_generation: state.advances.generation(),
+        advances: state.advances.snapshot_dirty(),
     }.save(dir.path()).unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
     drop(wal);
@@ -780,14 +791,107 @@ fn wal_frame_covered_by_a_slot_image_cannot_publish_mismatching_commitments() {
             segment: g.id(), at, records, seals: vec![seal], witnessed_us: WALL_US,
         },
         genesis: std::sync::Arc::new(g),
+        sequence: 1,
+        at_us: WALL_US,
     };
     let mut state = Published {
         segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
         advances: AdvanceFeed::memory(),
     };
     assert_eq!(
-        change.apply(&mut state, 0, Replay::SlotCovered),
+        change.apply(&mut state, 0, Replay::SlotCovered, false),
         Err(SegRefusal::PlainRootMismatch { seal }),
     );
-    assert!(state.advances.snapshot().1.is_empty());
+    assert!(state.advances.snapshot_dirty().is_empty());
+}
+
+#[test]
+fn the_advance_window_is_timed_and_gaps_are_local_to_the_requested_keys() {
+    use logkeeper_contract::FeedKeyRange;
+
+    let g = Arc::new(genesis());
+    let mut other = (*g).clone();
+    other.db.pool = PoolId::new("other").unwrap();
+    let other = Arc::new(other);
+    let SegRequest::Append { seal, .. } = TestWriter::new(1, &g)
+        .append(vec![logkeeper_testkit::sealed_fixture(false, b"data")], Lsn(0))
+    else {
+        unreachable!();
+    };
+    let scope = caller().scope;
+    let other_scope = crate::advances::scope_of(&other);
+    let mut feed = AdvanceFeed::memory();
+    let all = AdvanceInterval { range: FeedKeyRange::default(), cursor: None };
+    let origin = feed.page(&scope, std::slice::from_ref(&all), 1).unwrap().pages.remove(0).next;
+
+    for _ in 0..4_097 {
+        feed.record(g.id(), Arc::clone(&g), seal, WALL_US);
+    }
+    feed.record(other.id(), Arc::clone(&other), seal, WALL_US + 1);
+    let left = AdvanceInterval {
+        range: FeedKeyRange { start: FeedKey::default(), end: Some(g.feed_key.clone()) },
+        cursor: Some(origin.clone()),
+    };
+    let right = AdvanceInterval {
+        range: FeedKeyRange { start: g.feed_key.clone(), end: None },
+        cursor: Some(origin),
+    };
+    let split = [left.clone(), right.clone()];
+    feed.prune(WALL_US + 59_999_999, usize::MAX);
+    let before = feed.page(&scope, &split, 1).unwrap();
+    assert!(before.pages[0].entries.is_empty());
+    assert_eq!(before.pages[0].next.sequence, 4_097);
+    assert_eq!(before.pages[1].entries[0].sequence, 1);
+
+    feed.prune(WALL_US + 60_000_000, usize::MAX);
+    let Err(SegRefusal::CursorExpired { interval: 1, floor }) = feed.page(&scope, &split, 1) else {
+        panic!("only the right interval has a gap");
+    };
+    assert_eq!(floor.sequence, 4_097);
+    assert_eq!(floor.range, right.range);
+    let resumed = [left, AdvanceInterval { cursor: Some(floor.clone()), ..right }];
+    assert_eq!(feed.page(&scope, &resumed, 1).unwrap().pages[1].next, floor);
+    let other = feed.page(&other_scope, &[all], 1).unwrap();
+    assert_eq!(other.pages[0].entries[0].sequence, 1);
+    assert_eq!(other.pages[0].next.sequence, 1);
+}
+
+#[test]
+fn a_checkpoint_preserves_an_empty_shards_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = genesis();
+    let store = open(dir.path());
+    create(&store, &g);
+    let origin = advances(&store, None).next;
+    let append = TestWriter::new(1, &g)
+        .append(vec![logkeeper_testkit::sealed_fixture(false, b"expired")], Lsn(0));
+    assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
+    let tail = advances(&store, None).next;
+    drop(store);
+
+    let mut state = Published {
+        segments: Segments::new(settings().identity, 1_000, 16),
+        advances: AdvanceFeed::memory(),
+    };
+    let mut wal = Wal::open(dir.path(), &mut state).unwrap();
+    wal.rotate().unwrap();
+    state.advances.prune(WALL_US + 60_000_000, usize::MAX);
+    Checkpoint {
+        cut: 1,
+        floor: state.segments.genesis_floor(),
+        slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
+        advance_generation: state.advances.generation(),
+        advances: state.advances.snapshot_dirty(),
+    }.save(dir.path()).unwrap();
+    remove_covered(dir.path(), 0, 1).unwrap();
+    drop(wal);
+
+    let store = open(dir.path());
+    assert_eq!(
+        step(&store, advance_request(Some(origin))),
+        SegReply::Refused(SegRefusal::CursorExpired { interval: 0, floor: tail.clone() }),
+    );
+    let page = advances(&store, Some(tail.clone()));
+    assert!(page.entries.is_empty());
+    assert_eq!(page.next, tail);
 }

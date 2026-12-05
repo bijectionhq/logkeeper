@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use logkeeper_contract::{Caller, SegmentId};
+use logkeeper_contract::{Caller, Scope, SegmentId};
 use logkeeper_proto::{SegReply, SegRequest};
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
@@ -37,6 +37,7 @@ pub(super) type CommitHooks = ();
 
 struct Queue {
     decided: Segments,
+    advance_high: HashMap<Scope, u64>,
     pending: Vec<(Change, u64)>,
     pending_ids: HashMap<SegmentId, u64>,
     latest: u64,
@@ -98,9 +99,11 @@ impl Committer {
         #[cfg(not(test))]
         let () = hooks;
         let decided = initial.segments.clone();
+        let advance_high = initial.advances.watermarks();
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 decided,
+                advance_high,
                 pending: Vec::new(),
                 pending_ids: HashMap::new(),
                 latest: 0,
@@ -150,7 +153,8 @@ impl Committer {
             }
         } else {
             for event in events {
-                let change = Change::from_event(event, &queue.decided);
+                let Queue { decided, advance_high, .. } = &mut *queue;
+                let change = Change::from_event(event, decided, advance_high, wall_us);
                 queue.push(change, now_ms);
             }
         }
@@ -216,7 +220,12 @@ fn run_batches(
         let mut queue = shared.queue.lock();
         if Instant::now() >= maintenance_at && !queue.closing {
             let now_ms = elapsed_ms(shared.started_at);
-            let more = queue.maintain(now_ms, (shared.clock)());
+            let wall_us = (shared.clock)();
+            let more_slots = queue.maintain(now_ms, wall_us);
+            drop(queue);
+            let more_advances = shared.published.write().advances.prune(wall_us, MAINTENANCE_BATCH);
+            queue = shared.queue.lock();
+            let more = more_slots || more_advances;
             maintenance_at = Instant::now();
             if !more {
                 maintenance_at += MAINTENANCE_INTERVAL;
@@ -300,7 +309,7 @@ fn flush(
         if let Change::Forget { id, issued_ms } = &change {
             forgotten.push((*id, *issued_ms));
         }
-        change.apply(&mut shared.published.write(), now_ms, Replay::All)
+        change.apply(&mut shared.published.write(), now_ms, Replay::All, false)
             .map_err(|refusal| super::format::corrupt(&format!("durable event refused: {refusal:?}")))?;
     }
     let mut queue = shared.queue.lock();
@@ -326,8 +335,11 @@ fn start_checkpoint(shared: &Shared, wal: &mut Wal) -> io::Result<JoinHandle<io:
         let slot = shared.published.read().segments.slot(id).cloned();
         (id, slot)
     }).collect();
-    let advances = shared.published.read().advances.snapshot();
-    let image = Checkpoint { cut, floor, slots, advances };
+    let (advance_generation, advances) = {
+        let mut published = shared.published.write();
+        (published.advances.generation(), published.advances.snapshot_dirty())
+    };
+    let image = Checkpoint { cut, floor, slots, advance_generation, advances };
     let dir = wal.dir.clone();
     let previous = wal.checkpointed;
     #[cfg(test)]
