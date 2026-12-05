@@ -16,6 +16,7 @@
 //! | `base = end + 1` inside the position space | `install_at` |
 //! | TERM-v1: the exact end | `terminal_end` |
 //! | Split: the exact end with a distinct ending kind | `split_end` |
+//! | Annex: keep an open head without fencing | `transition` with `SetAnnex` |
 //! | Re-root (Cold → Cold), `RootBasis::fold`'s order | `reroot` |
 
 #[cfg(verus_keep_ghost)]

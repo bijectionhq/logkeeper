@@ -83,14 +83,16 @@ impl RegisterStore for RacingRegister {
 
 #[tokio::test(start_paused = true)]
 async fn a_displaced_seal_retries_both_definite_and_ambiguous_register_losses() {
-    for mode in [FirstPut::Pause, FirstPut::PauseAndLoseReply] {
+    for (mode, annex) in [
+        (FirstPut::Pause, Bytes::new()),
+        (FirstPut::PauseAndLoseReply, Bytes::from_static(b"new annex")),
+    ] {
         let world = World::new(Q);
         let db = world.db(700);
         let host = world.log(1);
         let cold = host.create(&db, Bytes::from_static(b"root")).await.unwrap();
         let register = RacingRegister::new(&world, mode);
         let sealer = world.log_over(2, register.clone());
-        let annex = Bytes::from_static(b"new annex");
         let (sealed, updated) = tokio::join!(
             sealer.seal(&db, cold.version, Next::Hot { checkpoint: None }),
             async {
@@ -106,6 +108,32 @@ async fn a_displaced_seal_retries_both_definite_and_ambiguous_register_losses() 
         assert_eq!(host.head(&db).await.unwrap(), Some(hot));
         assert_eq!(writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap().end, Lsn(1));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_displaced_seal_refuses_a_lifecycle_change() {
+    let world = World::new(Q);
+    let db = world.db(704);
+    let owner = world.log(1);
+    let cold = owner.create(&db, Bytes::from_static(b"root")).await.unwrap();
+    let register = RacingRegister::new(&world, FirstPut::Pause);
+    let contender = world.log_over(2, register.clone());
+    let (lost, won) = tokio::join!(
+        contender.seal(&db, cold.version, Next::Hot { checkpoint: None }),
+        async {
+            register.wait_for_put().await;
+            let won = owner.seal(&db, cold.version, Next::Hot { checkpoint: None }).await.unwrap();
+            register.resume.notify_one();
+            won
+        },
+    );
+    let (hot, writer) = hot_parts(won);
+    let Err(logkeeper_contract::WriteError::Definite(Refusal::HeadMoved { current })) = lost else {
+        panic!("a seal that lost to another lifecycle transition must report HeadMoved");
+    };
+    assert_eq!(*current, hot);
+    assert_eq!(owner.head(&db).await.unwrap(), Some(hot));
+    assert_eq!(writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap().end, Lsn(1));
 }
 
 #[tokio::test(start_paused = true)]

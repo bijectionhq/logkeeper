@@ -14,8 +14,25 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 176,
+  "min_verified_functions": 178,
   "controls": {
+    "annex-fences-hot": {
+      "mutate": [
+        {
+          "file": "law/src/head.rs",
+          "find": "            NextShape::SetAnnex => match recovered {\n                Recovered::NotRun => Ok(Transition::KeepHead),",
+          "replace": "            NextShape::SetAnnex => match recovered {\n                Recovered::NotRun => Ok(Transition::Fence),"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/head.rs",
+          "function": "transition",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 177
+    },
     "split-ignores-expected-end": {
       "mutate": [
         {

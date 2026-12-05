@@ -3,6 +3,7 @@ import Logkeeper.Feed.BirthKey
 import Logkeeper.Feed.Continuity
 import Logkeeper.Feed.Retention
 import Logkeeper.History.ForkDescent
+import Logkeeper.HeadAnnex
 import Logkeeper.Keeper.Checkpoint
 import Logkeeper.Keeper.GroupCommit
 import Logkeeper.Keeper.Retention

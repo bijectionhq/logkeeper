@@ -631,6 +631,29 @@ fn settled_split_refuses_every_request(end: u64, next: NextShape, recovered: Rec
     assert(result == Err::<Transition, Refusal>(Refusal::Ended { kind: EndKind::Split }));
 }
 
+/// Setting an annex keeps an open head only before any fencing. Every
+/// ended head refuses the write with its recorded cause.
+fn annex_is_open_head_self_transition(head: HeadShape, recovered: Recovered) {
+    let result = transition(head, NextShape::SetAnnex, recovered);
+    match head {
+        HeadShape::End { kind, .. } => {
+            assert(result == Err::<Transition, Refusal>(Refusal::Ended { kind }));
+        },
+        HeadShape::Hot | HeadShape::Cold { .. } => match recovered {
+            Recovered::NotRun => assert(result == Ok::<Transition, Refusal>(Transition::KeepHead)),
+            _ => assert(result == Err::<Transition, Refusal>(Refusal::Inconsistent)),
+        },
+    }
+}
+
+fn keep_head_requires_annex(head: HeadShape, next: NextShape, recovered: Recovered) {
+    let result = transition(head, next, recovered);
+    if let Ok(Transition::KeepHead) = result {
+        assert(next == NextShape::SetAnnex && recovered == Recovered::NotRun);
+        assert(!(head is End));
+    }
+}
+
 /// A fence is requested only before recovery on a hot head.
 fn fence_only_from_hot(head: HeadShape, next: NextShape, recovered: Recovered) {
     let result = transition(head, next, recovered);
