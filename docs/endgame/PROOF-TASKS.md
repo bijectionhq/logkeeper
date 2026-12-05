@@ -1116,7 +1116,8 @@ obligation: (a) Ingest completeness: every advance a live segment keeper accepts
   strictly increasing per (owner, stream, generation) and `src_seq` per (source incarnation,
   stream), both durable and never reused (including after an empty shard is removed); a
   state-losing restart takes a new incarnation id. (c) Exactness: a page from the issuing owner
-  returns exactly the entries after the cursor's seq. (d) Per-source readiness: an owner serves no
+  returns exactly the entries after the cursor's seq, and no page or resume advances a source past
+  a gap in that owner's per-source sub-stream. (d) Per-source readiness: an owner serves no
   resume point below a source's backfill floor before that source's backfill completes. (e) Split
   resumption never skips an entry. (f) Owner determinism and bound: `O_E(S)` is a pure function
   with at most r owners. (g) Cost: a selection over shards calls only those shards' owners.
@@ -1126,7 +1127,9 @@ obligation: (a) Ingest completeness: every advance a live segment keeper accepts
   skips: the chosen checkpoint's V lies within the delivered prefix and the resume covers every
   entry after it. (j) Duplicates after translation are bounded by one checkpoint interval.
 maps-to: (to be written)
-mutation-controls: Expire every cursor on an epoch change; translate from the least checkpoint
+mutation-controls: Expire every cursor on an epoch change; advance past a per-source gap;
+  renumber a source's entries at the owner; reconcile while another live owner can serve the
+  cursor; translate from the least checkpoint
   above the cursor; compute a checkpoint's V as a max beyond its prefix; expire when another live
   owner holds a checkpoint at or below the cursor; reuse an incarnation id after a state-losing
   restart; serve before backfill completes; compute

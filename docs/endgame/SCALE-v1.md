@@ -311,7 +311,9 @@ minimum, over sources, of each source's forwarded-watermark time at that owner.
 **Sequences.** Each source keeper numbers its own advances for S with `src_seq`, strictly increasing
 per (source keeper incarnation, S) and durable in the source's WAL. A keeper that restarts with lost
 state, or rejoins, gets a new incarnation id. Every entry carries its source identity
-`(source incarnation, src_seq)`. Each owner also numbers its stream with an owner sequence `seq`,
+`(source incarnation, src_seq)`. Owners keep each source's entries as an ordered sub-stream and never
+renumber them. A page never advances a source past a gap in the owner's copy of that sub-stream: a
+lagging forward stops that source at the gap, so nothing is skipped. Each owner also numbers its stream with an owner sequence `seq`,
 strictly increasing per (owner, S, g), durable in the owner's WAL and checkpoint, never reused.
 
 **Cursor.** `{ S, g, owner, seq }`: small and constant in size. In steady state a client reads from the
