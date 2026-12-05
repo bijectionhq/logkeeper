@@ -4,6 +4,7 @@ import Logkeeper.Feed.Continuity
 import Logkeeper.Feed.Retention
 import Logkeeper.History.ForkDescent
 import Logkeeper.HeadAnnex
+import Logkeeper.LocalSegments
 import Logkeeper.Keeper.Checkpoint
 import Logkeeper.Keeper.GroupCommit
 import Logkeeper.Keeper.Retention

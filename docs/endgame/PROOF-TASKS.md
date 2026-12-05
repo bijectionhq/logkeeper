@@ -874,7 +874,7 @@ question: What is the settlement rule when a covered loss with `durable: None` f
   continue to an `Empty` or `Fork` birth basis?
 
 ## W4d-local-segments Local segment states and bounded fence caching
-status: todo
+status: claimed: codex-logkeeper 2026-12-05T09:43:07+0100
 files: src/log/local.rs; src/log/heads/seal.rs; src/log/reads.rs; src/log/maintenance.rs
 obligation: A segment has one local state. A winning head CAS may take the
   old writer and record its recovered end. A concurrent read cannot displace
