@@ -372,7 +372,7 @@ would then skip new entries. The retention and per-interval discard floors above
 owner stream unchanged. After a shard split a child resumes from its parent's cursor at the same owner
 and generation when the owner is unchanged, and otherwise through `CursorExpired`.
 
-**RTDB side.** Polling and `feed_position` address `O_E(shard)` and persist the per-owner cursor. The
+**RTDB side.** Delete the pool feed's 5 s idle recheck that asks every keeper (audit-5): owner-addressed streams make it redundant. Polling and `feed_position` address `O_E(shard)` and persist the per-owner cursor. The
 audit-4 B5 summary cache stays the wake filter. Obligations: PROOF-TASKS `POOLFEED-OWNER-*`.
 
 ## S14. Multiplexed keeper transport
