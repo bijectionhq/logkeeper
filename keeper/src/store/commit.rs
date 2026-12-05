@@ -118,10 +118,8 @@ impl Committer {
         let writer = Arc::clone(&shared);
         let worker = thread::Builder::new().name("keeper-wal".into()).spawn(move || {
             if let Err(e) = run(&writer, wal) {
-                let mut queue = writer.queue.lock();
-                queue.failed = Some((e.kind(), e.to_string()));
+                latch_failure(&writer, &e);
                 eprintln!("logkeeper keeper: WAL persistence stopped: {e}");
-                writer.changed.notify_all();
             }
         })?;
         Ok(Self { shared, worker: Some(worker) })
@@ -197,6 +195,9 @@ impl Drop for Committer {
 fn run(shared: &Shared, wal: Wal) -> io::Result<()> {
     let mut checkpoint = None;
     let result = run_batches(shared, wal, &mut checkpoint);
+    if let Err(error) = &result {
+        latch_failure(shared, error);
+    }
     // Keep ownership of the store directory until every checkpoint writer has
     // stopped, including when a later WAL sync fails.
     let completion = checkpoint.map(finished).transpose();
@@ -210,6 +211,7 @@ fn run_batches(
 ) -> io::Result<()> {
     let mut maintenance_at = Instant::now() + MAINTENANCE_INTERVAL;
     let mut checkpoint_at = Instant::now() + CHECKPOINT_INTERVAL;
+    let mut syncing = Vec::new();
     loop {
         let mut queue = shared.queue.lock();
         if Instant::now() >= maintenance_at && !queue.closing {
@@ -238,7 +240,7 @@ fn run_batches(
             while !queue.closing && Instant::now() < deadline {
                 shared.changed.wait_until(&mut queue, deadline);
             }
-            flush(shared, &mut wal, queue)?;
+            flush(shared, &mut wal, queue, &mut syncing)?;
         } else {
             drop(queue);
         }
@@ -262,10 +264,24 @@ fn run_batches(
     }
 }
 
-fn flush(shared: &Shared, wal: &mut Wal, mut queue: MutexGuard<'_, Queue>) -> io::Result<()> {
-    let changes = std::mem::take(&mut queue.pending);
+fn latch_failure(shared: &Shared, error: &io::Error) {
+    let mut queue = shared.queue.lock();
+    queue.failed.get_or_insert_with(|| (error.kind(), error.to_string()));
+    shared.changed.notify_all();
+}
+
+fn flush(
+    shared: &Shared,
+    wal: &mut Wal,
+    mut queue: MutexGuard<'_, Queue>,
+    syncing: &mut Vec<(Change, u64)>,
+) -> io::Result<()> {
+    std::mem::swap(syncing, &mut queue.pending);
     let ticket = queue.latest;
-    let result = wal.write(&changes).and_then(|()| {
+    // Keep the per-slot tickets across both buffers. A decision that
+    // observes the staged state of this batch still waits for its ticket.
+    drop(queue);
+    let result = wal.write(syncing).and_then(|()| {
         #[cfg(test)]
         if let Some(before_sync) = &shared.hooks.before_sync {
             before_sync()?;
@@ -274,14 +290,12 @@ fn flush(shared: &Shared, wal: &mut Wal, mut queue: MutexGuard<'_, Queue>) -> io
     });
     if let Err(error) = result {
         // Admission must see the failure even while the worker joins a checkpoint.
-        queue.failed = Some((error.kind(), error.to_string()));
-        shared.changed.notify_all();
+        latch_failure(shared, &error);
         return Err(error);
     }
-    drop(queue);
-    let mut ids = Vec::with_capacity(changes.len());
+    let mut ids = Vec::with_capacity(syncing.len());
     let mut forgotten = Vec::new();
-    for (change, now_ms) in changes {
+    for (change, now_ms) in syncing.drain(..) {
         ids.push(change.id());
         if let Change::Forget { id, issued_ms } = &change {
             forgotten.push((*id, *issued_ms));

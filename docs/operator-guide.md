@@ -38,6 +38,11 @@ fields the AWS module supplies.
 - `metrics_listen` enables Prometheus text at `/metrics` over plain HTTP.
   Use loopback for a node-local scraper or restrict access to the metrics
   security group on AWS.
+- The connection cap reserves an estimated 16 MiB per live connection. The
+  budget defaults to a quarter of the smaller available Linux host or
+  container memory limit, or 256 MiB when neither is available. Set
+  `LOGKEEPER_CONNECTION_MEMORY_MIB` to reserve a different budget, measured
+  in MiB. Leave process memory for large requests and the segment store.
 
 ## Run and restart
 

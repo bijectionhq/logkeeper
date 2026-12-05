@@ -207,9 +207,12 @@ load refuse a mismatching batch root. WAL `LKSEGW26`, manifest `LKCUT007` and sl
 refuse earlier formats. See [HEADS-v1 plaintext commitments](HEADS-v1.md#plaintext-commitments).
 
 Every write window (2 ms) shares one WAL data sync. Mutations decide in order against staged state. The
-keeper publishes events to a separate read view after the sync and then releases their replies. Queries,
+worker swaps the pending and syncing buffers under the decision mutex, then releases it before writing
+or syncing. Requests can decide into the next buffer during the sync. Per-slot tickets span both buffers.
+The keeper publishes events to a separate read view after the sync and then releases their replies. Queries,
 reads and describes can use the previous durable view while the new group is syncing. Witness files use
-their own synchronization. A failed WAL write or sync stops mutation admission until reopen.
+their own synchronization. A failed WAL write or sync is latched under the decision mutex before waiting
+for checkpoint cleanup. It wakes both buffers' waiters and stops further mutation admission until reopen.
 
 A generation rotates at a group boundary after 64 MiB or every 30 s of pending checkpoint work.
 Checkpoint I/O runs in a background worker and visits only slot IDs changed since the preceding cut.

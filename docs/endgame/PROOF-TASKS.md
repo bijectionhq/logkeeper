@@ -1010,3 +1010,17 @@ obligation: A complete active WAL frame surviving an unacknowledged
 maps-to: `Wal::open_with_sync`, `wal::replay`, `SegmentStore::open_inner`
 mutation-controls: Remove the active-tail sync. The startup regression
   with an injected sync failure must fail.
+
+## AUDIT3-S13 Double-buffered WAL commit
+status: todo
+files: keeper/src/store/{commit,tests}.rs
+obligation: A detached group owns a fixed ticket frontier. Decisions into
+  the next buffer may observe staged state while the first group syncs.
+  A mutation reply observing either buffer waits for its slot ticket.
+  Only an ordered, synced group publishes records and advances. A failed
+  write or sync latches under the decision mutex and refuses later
+  decisions and outstanding tickets before checkpoint cleanup.
+maps-to: `Committer::decide`, `flush`, `latch_failure`
+mutation-controls: Hold the decision mutex over sync, acknowledge a
+  next-buffer ticket after the first sync, or defer the failure latch
+  until checkpoint cleanup. The blocked-sync regressions must fail.

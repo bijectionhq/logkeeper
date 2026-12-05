@@ -456,7 +456,7 @@ fn expired_tombstones_cannot_be_recreated_even_after_clock_rollback() {
 }
 
 #[test]
-fn a_group_is_ordered_and_reads_during_fsync_see_only_synced_records() {
+fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     let dir = tempfile::tempdir().unwrap();
     let armed = Arc::new(AtomicBool::new(false));
     let (group_started, collecting) = mpsc::channel();
@@ -529,17 +529,26 @@ fn a_group_is_ordered_and_reads_during_fsync_see_only_synced_records() {
     let witness = step(&store, SegRequest::Witness { cell: caller().scope.cell, nonce: [4; 32] });
     assert!(matches!(witness, SegReply::Witnessed(signed) if signed.at_us == WALL_US));
     assert!(first.try_recv().is_err(), "witness publication does not release the WAL group");
-
+    let (fourth, t4) = submit(4);
+    wait_until(|| store.commit.pending() == 1);
+    assert!(fourth.try_recv().is_err(), "staged decision still waits for sync");
 
     release.send(()).unwrap();
+    collecting.recv_timeout(WAIT).unwrap();
     assert!(matches!(first.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(1), .. }));
     assert!(matches!(second.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(2), .. }));
     assert!(matches!(third.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(3), .. }));
-    for task in [t1, t2, t3] {
+    assert_eq!(advances(&store, None).entries.len(), 3);
+    finish_group.send(()).unwrap();
+    started.recv_timeout(WAIT).unwrap();
+    assert!(fourth.try_recv().is_err());
+    assert_eq!(advances(&store, None).entries.len(), 3);
+    release.send(()).unwrap();
+    assert!(matches!(fourth.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(4), .. }));
+    for task in [t1, t2, t3, t4] {
         task.join().unwrap();
     }
-    assert!(started.try_recv().is_err(), "all three appends shared one sync");
-    assert_eq!(advances(&store, None).entries.len(), 3);
+    assert_eq!(advances(&store, None).entries.len(), 4);
     let expected = records(&store, &g, 1);
     drop(store);
     assert_eq!(records(&open(dir.path()), &g, 1), expected);
@@ -597,14 +606,17 @@ fn failed_sync_stops_decisions_while_a_checkpoint_is_in_flight() {
     let (checkpoint_started, checkpoint_in_flight) = mpsc::channel();
     let (checkpoint_resume, checkpoint_release) = mpsc::channel();
     let checkpoint_release = Mutex::new(checkpoint_release);
-    let (sync_failed, failing_sync) = mpsc::channel();
+    let (sync_started, syncing) = mpsc::channel();
+    let (fail_sync, fail_signal) = mpsc::channel();
+    let fail_signal = Mutex::new(fail_signal);
     let hooks = CommitHooks {
         before_checkpoint: Some(Arc::new(move || {
             checkpoint_started.send(()).map_err(io::Error::other)?;
             checkpoint_release.lock().recv().map_err(io::Error::other)
         })),
         before_sync: Some(Arc::new(move || {
-            sync_failed.send(()).map_err(io::Error::other)?;
+            sync_started.send(()).map_err(io::Error::other)?;
+            fail_signal.lock().recv_timeout(WAIT).map_err(io::Error::other)?;
             Err(io::Error::other("simulated failed WAL sync"))
         })),
         ..CommitHooks::default()
@@ -616,7 +628,8 @@ fn failed_sync_stops_decisions_while_a_checkpoint_is_in_flight() {
     let release_checkpoint = checkpoint_resume;
     checkpoint_in_flight.recv_timeout(WAIT).unwrap();
 
-    let append = TestWriter::new(1, &g).append(
+    let mut writer = TestWriter::new(1, &g);
+    let append = writer.append(
         vec![logkeeper_testkit::sealed_fixture(false, b"unsynced")], Lsn(0),
     );
     let submit = |request| {
@@ -626,16 +639,23 @@ fn failed_sync_stops_decisions_while_a_checkpoint_is_in_flight() {
         (result, task)
     };
     let (append_result, append_task) = submit(append);
-    failing_sync.recv_timeout(WAIT).unwrap();
+    syncing.recv_timeout(WAIT).unwrap();
+    let next = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"staged")], Lsn(0));
+    let (next_result, next_task) = submit(next);
+    wait_until(|| store.commit.pending() == 1);
+    fail_sync.send(()).unwrap();
+    let error = append_result.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(error.to_string(), "simulated failed WAL sync");
     // A duplicate genesis on another slot would reply without waiting for a ticket.
     let (duplicate_result, duplicate_task) = submit(SegRequest::Genesis { genesis: other });
-    for result in [duplicate_result, append_result] {
+    for result in [duplicate_result, next_result] {
         let error = result.recv_timeout(WAIT).unwrap().unwrap_err();
         assert_eq!(error.to_string(), "simulated failed WAL sync");
     }
     release_checkpoint.send(()).unwrap();
     duplicate_task.join().unwrap();
     append_task.join().unwrap();
+    next_task.join().unwrap();
 }
 
 #[test]
