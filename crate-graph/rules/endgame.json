@@ -108,6 +108,7 @@
     "logkeeper-contract": [
      {"items": ["check_drop", "drop_admitted", "kek_path", "segment_key_path", "MEMBERS", "SegmentHeader", "chain_link", "ciphertext_leaf"],
       "why": "named by RTDB (its log module re-exports them)"},
+     {"items": ["UnbornFenceReceipt"], "why": "named by RTDB: its fork discard and scoped head keep and check the unborn fence receipt"},
      {"items": ["EMPTY_PLAIN_ROOT", "PlainBatch", "PlainCommitmentPath", "plain_root"],
       "why": "deliberate: keyless plaintext custody verification and RTDB integration"},
      {"items": ["segment_key_prefix"], "why": "deliberate: key-home enumeration for a database's segments"},
@@ -123,13 +124,15 @@
      {"items": ["Candidate", "node_target", "read_leaf", "resolve_member"],
       "why": "deliberate: keeper placement inputs and hint lookups for hosts building their own keeper directory"},
      {"items": ["NodeConfig", "KeyHomeConfig", "ConfiguredKeeper", "HintDiscovery", "KeeperDirectory"],
-      "why": "deliberate: feature stream's node wiring from configuration, for a host that does not build its Log by hand"}],
+      "why": "deliberate: feature stream's node wiring from configuration, for a host that does not build its Log by hand"},
+     {"items": ["ConnectedLog", "Discovery"], "why": "deliberate: the type NodeConfig::connect returns and the type of NodeConfig's discovery field"}],
     "logkeeper-net": [
      {"items": ["CaIdentityVerifier"], "why": "named by RTDB"},
      {"items": ["CA_ENV", "DISCOVERY_ENV", "KEEPERS_ENV", "KEEPER_PORT", "DnsDiscovery", "environment_discovery", "CallerError", "Named", "caller", "named"],
       "why": "deliberate: the environment and port operators set, the discovery implementations, and what a certificate names (for any server that derives a Caller)"}],
     "logkeeper-proto": [
      {"items": ["PhysicalFrame", "VERSION"], "why": "deliberate: the type physical_frames returns, and the segment wire's version byte"},
+     {"items": ["MAX_FRAME_BYTES"], "why": "named by RTDB: its adapter sizes frame input against the keeper frame limit"},
      {"items": ["hint_bucket_prefix", "hint_zone_prefix"], "why": "deliberate: hint object paths for external publishers and readers"}],
     "logkeeper-server": [
      {"items": ["HintConfig"], "why": "deliberate: the type of Config's hints field, read from the keeper's JSON"}]}}
