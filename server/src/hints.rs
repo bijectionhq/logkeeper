@@ -105,7 +105,7 @@ impl Advertiser {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use logkeeper_keeper::StoreSettings;
+    use logkeeper_keeper::{KeeperIdentity, StoreSettings};
     use logkeeper_proto::{
         BucketMembers, BucketSummary, Condition, MAX_BUCKET_MEMBERS, hint_key, hint_members_key,
         hint_prefix,
@@ -149,7 +149,7 @@ mod tests {
     fn store(dir: &std::path::Path, k: u128) -> SegmentStore {
         SegmentStore::open(
             &dir.join(k.to_string()),
-            StoreSettings::new(KeeperId(k), "a", 1_000),
+            StoreSettings::new(KeeperIdentity::unsigned(KeeperId(k), "a", None), 1_000),
         )
         .unwrap()
     }
@@ -158,7 +158,7 @@ mod tests {
     async fn a_keeper_advertises_its_free_capacity_until_the_ttl() {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            SegmentStore::open(dir.path(), StoreSettings::new(KeeperId(7), "a", 1_000)).unwrap();
+            SegmentStore::open(dir.path(), StoreSettings::new(KeeperIdentity::unsigned(KeeperId(7), "a", None), 1_000)).unwrap();
         let hints = MemoryHints::new();
         let mut adv = advertiser(7);
         adv.round(&hints, &store, 1_000).await.unwrap();

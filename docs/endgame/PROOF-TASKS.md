@@ -921,3 +921,17 @@ mutation-controls: Evict an end while the head still names that writer epoch
   protected-epoch assertions in `evicted_fence_end_cannot_reopen_the_writer_epoch`
   must fail. Bypass the writer-epoch check after eviction and the same test's
   definite refusal and no-send assertions must fail.
+
+## W4d-keeper-publication Advance and witness publication
+status: todo
+files: keeper/src/store.rs; keeper/src/store/{commit,change,wal}.rs; keeper/src/witness.rs; keeper/src/advances.rs
+obligation: Only synced events publish an advance, even when a checkpoint
+  already covers the corresponding slot. Queries and feed reads observe a
+  consistent published state. The independent WitnessSigner updates its
+  watermark under the witness lock and can reply during a WAL sync after
+  persisting its own watermark. Sharing the immutable KeeperIdentity does
+  not couple witness decisions to segment custody or feed retention.
+maps-to: `Change::apply`, `Committer::read`, `SegmentStore::witness`, `WitnessSigner::witness`
+mutation-controls: Publish an advance into the decision queue before sync,
+  or serialize witness dispatch with the WAL mutex. The held-sync regression
+  must fail.

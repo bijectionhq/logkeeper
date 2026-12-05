@@ -24,18 +24,7 @@
 //!   `through`, advancing the lowest retained position `base`; `Drop` drops a
 //!   fenced segment to a tombstone (the dropper deletes `K_S` first after
 //!   verifying a covering `Checkpoint`).
-//! - **Witness**: reads no segment and writes no event. A caller of this
-//!   keeper's own cell, naming that cell, gets the keeper's time signed
-//!   over `(cell, keeper, zone, at_us, nonce)` ([`SignedWitness`](logkeeper_contract::SignedWitness),
-//!   `SignKind::Witness`); any other caller, or a keeper that knows no cell
-//!   or has no identity, refuses (`NotInScope`, `NotFound`). The signed time
-//!   is monotone per keeper: `max(wall clock, last signed)`
-//!   ([`law::witness_time`]); a wall clock more than [`MAX_WITNESS_STEP`]
-//!   (plus the monotonic time since the last signature) past the last signed
-//!   time refuses ([`SegRefusal::Unavailable`]). The shell persists the last signed time
-//!   ([`Segments::witness_last`]) before replying, and restores it on restart.
 
-mod advances;
 mod append;
 mod apply;
 mod retention;
@@ -44,10 +33,8 @@ mod genesis;
 mod live;
 mod read;
 mod trim;
-mod witness;
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
 
 use logkeeper_contract::{
     CellId, Digest32, IdentitySigner, IdentityVerifier, KeeperId, Lsn, Predecessor,
@@ -56,14 +43,14 @@ use logkeeper_contract::{
 
 use logkeeper_law as law;
 
+use crate::identity::KeeperIdentity;
+
 // Who is calling, from the authenticated peer: its key, its node and the
 // `{cell, pool}` its certificate names. The transport derives it.
 pub(crate) use logkeeper_contract::Caller;
 
 use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
 
-pub(crate) use advances::{ADVANCE_RETENTION, advance_seal};
-pub use advances::AdvanceFeed;
 pub(crate) use live::Live;
 
 #[derive(Clone)]
@@ -82,10 +69,7 @@ pub(crate) enum Slot {
 /// Every segment one keeper holds.
 #[derive(Clone)]
 pub struct Segments {
-    keeper: KeeperId,
-    zone: String,
-    /// The cell this keeper's certificate names: the only cell it witnesses for.
-    cell: Option<CellId>,
+    identity: KeeperIdentity,
     quiet_ms: u64,
     capacity: usize,
     /// SCALE-v1.1 S7: takes no new segment (`Genesis` is refused
@@ -98,13 +82,6 @@ pub struct Segments {
     live_count: usize,
     genesis_floor: u64,
     slots: HashMap<SegmentId, Slot>,
-    identity: Option<Arc<dyn IdentitySigner>>,
-    verifier: Option<Arc<dyn IdentityVerifier>>,
-    /// The last witness time signed, µs (persisted by the shell).
-    witness_last: Option<i64>,
-    /// The monotonic `now_ms` of the last witness signed by this incarnation.
-    witness_at_ms: Option<u64>,
-    pub(crate) advances: AdvanceFeed,
 }
 
 /// Whether a genesis's predecessor evidence holds (verified by keepers at
@@ -202,11 +179,9 @@ fn in_scope(caller: &Caller, genesis: &SegmentGenesis) -> bool {
 }
 
 impl Segments {
-    pub fn new(keeper: KeeperId, zone: impl Into<String>, quiet_ms: u64, capacity: usize) -> Self {
+    pub fn new(identity: KeeperIdentity, quiet_ms: u64, capacity: usize) -> Self {
         Self {
-            keeper,
-            zone: zone.into(),
-            cell: None,
+            identity,
             quiet_ms,
             capacity,
             draining: false,
@@ -216,31 +191,15 @@ impl Segments {
             live_count: 0,
             genesis_floor: 0,
             slots: HashMap::new(),
-            identity: None,
-            verifier: None,
-            witness_last: None,
-            witness_at_ms: None,
-            advances: AdvanceFeed::memory(),
         }
     }
 
-    pub fn with_identity(mut self, identity: Arc<dyn IdentitySigner>) -> Self {
-        self.identity = Some(identity);
-        self
-    }
-
-    pub(crate) fn with_advance_feed(mut self, advances: AdvanceFeed) -> Self {
-        self.advances = advances;
-        self
-    }
-
-    /// Set the count of advances retained, up to the keeper limit.
-    pub fn set_advance_retention(&mut self, limit: usize) {
-        self.advances.set_retention(limit);
+    pub(crate) fn cell(&self) -> Option<&CellId> {
+        self.identity.cell()
     }
 
     pub fn keeper(&self) -> KeeperId {
-        self.keeper
+        self.identity.keeper()
     }
 
     pub fn quiet_ms(&self) -> u64 {
@@ -261,31 +220,16 @@ impl Segments {
         &mut self,
         caller: &Caller,
         now_ms: u64,
-        request: SegRequest,
-    ) -> (SegReply, Vec<Event>) {
-        self.step_witnessed(caller, now_ms, 0, request)
-    }
-
-    pub fn step_witnessed(
-        &mut self,
-        caller: &Caller,
-        now_ms: u64,
         wall_us: i64,
         request: SegRequest,
     ) -> (SegReply, Vec<Event>) {
         if matches!(request, SegRequest::Witness { .. } | SegRequest::Advances { .. }) {
-            // Touches no segment state: not even expiry runs.
-            return self.decide(caller, now_ms, wall_us, request);
+            return refused(SegRefusal::Malformed);
         }
         let expired = self.expire(now_ms);
         let (reply, mut events) = self.decide(caller, now_ms, wall_us, request);
         if !expired.is_empty() {
             events.splice(0..0, expired);
-        }
-        for event in &events {
-            if let Some((segment, genesis, seal)) = self.event_advance(event) {
-                self.advances.record(segment, genesis, seal);
-            }
         }
         (reply, events)
     }
@@ -299,11 +243,8 @@ impl Segments {
     ) -> Decision {
         match request {
             SegRequest::Genesis { genesis } => return self.genesis(caller, now_ms, genesis),
-            SegRequest::Witness { cell, nonce } => {
-                return (self.witness(caller, &cell, &nonce, now_ms, wall_us), Vec::new());
-            }
-            SegRequest::Advances { scope, intervals, limit } => {
-                return (self.read_advances(caller, &scope, &intervals, limit), Vec::new());
+            SegRequest::Witness { .. } | SegRequest::Advances { .. } => {
+                return refused(SegRefusal::Malformed);
             }
             _ => {}
         }
@@ -311,7 +252,7 @@ impl Segments {
             return refused(SegRefusal::Malformed);
         };
         let (live, writer, scoped) = match Self::live_request(
-            &mut self.slots, self.identity.as_deref(), caller, id, &request, wall_us,
+            &mut self.slots, self.identity.signer(), caller, id, &request, wall_us,
         ) {
             Ok(live) => live,
             Err(decision) => return decision,
@@ -325,7 +266,7 @@ impl Segments {
             } => Self::append(live, writer, now_ms, wall_us, at, records, seal),
             SegRequest::Beacon { seal, .. } => Self::beacon(live, writer, now_ms, seal),
             SegRequest::Fence { .. } => Self::fence(
-                live, writer, scoped, now_ms, wall_us, self.quiet_ms, self.identity.as_deref(),
+                live, writer, scoped, now_ms, wall_us, self.quiet_ms, self.identity.signer(),
             ),
             SegRequest::Repair {
                 at, records, seals, ..

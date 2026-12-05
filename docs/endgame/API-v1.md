@@ -645,6 +645,12 @@ signatures are standard, so this changes no bytes on the wire or at rest. `Signe
 
 ---
 
+`logkeeper-keeper` composes `Segments` for the slot state machine, `AdvanceFeed`
+for the durable advance index and `WitnessSigner` for the independently durable
+clock. Construct the store with a `KeeperIdentity`. See the crate-graph RTDB delta
+for the constructor and direct dispatch signatures.
+
+
 ## 3. The transition table (`law::transition`)
 
 Inputs are `head × next × recovered`; outputs are a `Transition` or a `law::Refusal`. "—" means any value. Rows

@@ -1161,6 +1161,17 @@ Import `HeadReads` for `head`, `heads`, `fresh` and `feed`. Import `SegmentReads
 A wrapper implements `feed` explicitly. To walk through the wrapper's own overrides,
 call `feed_via(self, self, db, from, max)`. Drop admission also takes both ports explicitly.
 
+#### W4d keeper construction
+
+`KeeperIdentity::signed(zone, cell, signer, verifier)` takes the keeper ID from
+the signer. Pass that identity to `StoreSettings::new(identity, quiet_ms)` or
+`Segments::new(identity, quiet_ms, capacity)`. An embedded unsigned keeper uses
+`KeeperIdentity::unsigned(keeper, zone, cell)`. Direct callers supply both
+monotonic and wall time to `Segments::step(caller, now_ms, wall_us, request)`.
+Route witness requests to `WitnessSigner` and advances to `AdvanceFeed`.
+`SegmentStore::step` dispatches all three and publishes durable segment changes
+and advances under the same lock.
+
 #### Historical RTDB import snapshot
 
 What RTDB named before migration (a grep of `rtdb/rust` at `origin/main`, 2026-12-04):

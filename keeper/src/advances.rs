@@ -5,12 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use logkeeper_contract::{
-    AdvanceCursor, AdvanceInterval, AdvancePage, Advances, BatchSeal, FeedKey, MAX_ADVANCE_INTERVALS,
+    AdvanceCursor, AdvanceInterval, AdvancePage, Advances, BatchSeal, Caller, CellId, FeedKey, MAX_ADVANCE_INTERVALS,
     MAX_ADVANCES, Scope, SealAdvance, SegmentGenesis, SegmentId,
 };
 use logkeeper_proto::{Event, SegRefusal, SegReply};
-
-use super::{Caller, Segments, Slot};
 
 /// Number of advances retained per keeper, across all scopes.
 pub(crate) const ADVANCE_RETENTION: usize = 4096;
@@ -175,12 +173,11 @@ impl AdvanceFeed {
     pub(crate) fn restore_floor(&mut self, floor: u64) {
         self.floor = floor;
     }
-}
 
-impl Segments {
-    pub(crate) fn read_advances(
+    pub fn read(
         &self,
         caller: &Caller,
+        keeper_cell: Option<&CellId>,
         scope: &Scope,
         intervals: &[AdvanceInterval],
         limit: u32,
@@ -190,18 +187,11 @@ impl Segments {
             caller.scope.pool == scope.pool,
             scope.pool.is_reserved(),
         );
-        if !scoped || self.cell.as_ref().is_some_and(|cell| *cell != scope.cell) {
+        if !scoped || keeper_cell.is_some_and(|cell| *cell != scope.cell) {
             return SegReply::Refused(SegRefusal::NotInScope);
         }
-        self.advances.page(scope, intervals, limit)
+        self.page(scope, intervals, limit)
             .map_or_else(SegReply::Refused, SegReply::Advances)
-    }
-
-    /// Repair emits Accepted on a fenced segment and has no feed entry.
-    pub(crate) fn event_advance(&self, event: &Event) -> Option<(SegmentId, Arc<SegmentGenesis>, BatchSeal)> {
-        let (segment, seal) = advance_seal(event)?;
-        let Slot::Live(live) = self.slots.get(&segment)? else { return None };
-        (!live.fenced).then(|| (segment, Arc::clone(&live.genesis), seal))
     }
 }
 

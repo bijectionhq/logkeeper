@@ -11,9 +11,6 @@ impl Segments {
 
     /// The published state is immutable to queries while a batch is syncing.
     pub(crate) fn read_durable(&self, caller: &Caller, request: SegRequest) -> SegReply {
-        if let SegRequest::Advances { scope, intervals, limit } = &request {
-            return self.read_advances(caller, scope, intervals, *limit);
-        }
         let id = request.segment().expect("a segment read names a segment");
         let live = match self.slots.get(&id) {
             None => return SegReply::Refused(SegRefusal::NotFound),

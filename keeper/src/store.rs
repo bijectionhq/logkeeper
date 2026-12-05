@@ -18,12 +18,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use logkeeper_contract::{Caller, CellId, IdentitySigner, IdentityVerifier, KeeperId};
+use logkeeper_contract::{Caller, CellId};
+#[cfg(test)]
+use logkeeper_contract::KeeperId;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
 use parking_lot::Mutex;
 
-use crate::core::{AdvanceFeed, Segments};
+use crate::core::Segments;
+use crate::{AdvanceFeed, KeeperIdentity, WitnessSigner};
 
+use self::change::Published;
 use self::commit::{CommitHooks, Committer, elapsed_ms};
 use self::wal::Wal;
 use self::witness::{read_witness, write_witness};
@@ -31,55 +35,22 @@ use self::witness::{read_witness, write_witness};
 pub use self::commit::WallClock;
 
 /// What a keeper's store is configured with.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct StoreSettings {
-    pub keeper: KeeperId,
-    pub zone: String,
+    pub identity: KeeperIdentity,
     pub quiet_ms: u64,
     pub capacity: usize,
     pub expiry_ms: u64,
-    /// The keeper's CA-bound identity: signs `Fenced` replies (`SignKind::Fenced`).
-    pub identity: Option<Arc<dyn IdentitySigner>>,
-    /// Checks genesis predecessors (fence certificates and checkpoints) against
-    /// the cell CA.
-    pub verifier: Option<Arc<dyn IdentityVerifier>>,
-    /// The cell the keeper's certificate names: the only cell it answers
-    /// `Witness` for (none: it answers no `Witness`).
-    pub cell: Option<CellId>,
 }
 
 impl StoreSettings {
-    pub fn new(keeper: KeeperId, zone: impl Into<String>, quiet_ms: u64) -> Self {
-        Self {
-            keeper,
-            zone: zone.into(),
-            quiet_ms,
-            capacity: 1 << 20,
-            expiry_ms: crate::core::DEFAULT_EXPIRY_MS,
-            identity: None,
-            verifier: None,
-            cell: None,
-        }
-    }
-}
-
-impl std::fmt::Debug for StoreSettings {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoreSettings")
-            .field("keeper", &self.keeper)
-            .field("zone", &self.zone)
-            .field("quiet_ms", &self.quiet_ms)
-            .field("capacity", &self.capacity)
-            .field("expiry_ms", &self.expiry_ms)
-            .field("identity", &self.identity.as_ref().map(|i| i.keeper()))
-            .field("verifier", &self.verifier.is_some())
-            .field("cell", &self.cell)
-            .finish()
+    pub fn new(identity: KeeperIdentity, quiet_ms: u64) -> Self {
+        Self { identity, quiet_ms, capacity: 1 << 20, expiry_ms: crate::core::DEFAULT_EXPIRY_MS }
     }
 }
 
 struct WitnessState {
-    segments: Segments,
+    signer: WitnessSigner,
     durable_at: Option<i64>,
 }
 
@@ -120,31 +91,17 @@ impl SegmentStore {
         let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
             .open(dir.join("keeper.lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
-        let mut segments = Segments::new(
-            settings.keeper,
-            &settings.zone,
-            settings.quiet_ms,
-            settings.capacity,
-        )
-        .with_advance_feed(AdvanceFeed::fresh()?)
-        .with_expiry(settings.expiry_ms)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        if let Some(identity) = settings.identity {
-            segments = segments.with_identity(identity);
-        }
-        if let Some(verifier) = settings.verifier {
-            segments = segments.with_verifier(verifier);
-        }
-        if let Some(cell) = settings.cell {
-            segments = segments.with_cell(cell);
-        }
+        let segments = Segments::new(settings.identity.clone(), settings.quiet_ms, settings.capacity)
+            .with_expiry(settings.expiry_ms)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let durable_at = read_witness(dir)?;
         let witness = Mutex::new(WitnessState {
-            segments: segments.clone().with_witness_last(durable_at),
+            signer: WitnessSigner::new(settings.identity, durable_at),
             durable_at,
         });
-        let wal = Wal::open(dir, &mut segments)?;
-        let commit = Committer::start(segments, wal, Arc::clone(&clock), hooks)?;
+        let mut published = Published { segments, advances: AdvanceFeed::fresh()? };
+        let wal = Wal::open(dir, &mut published)?;
+        let commit = Committer::start(published, wal, Arc::clone(&clock), hooks)?;
         let store = Self {
             dir: dir.to_path_buf(),
             commit,
@@ -161,7 +118,7 @@ impl SegmentStore {
     /// Decides a request and replies after any changes it depends on are durable.
     pub fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
         match request {
-            SegRequest::Witness { .. } => self.witness(caller, request),
+            SegRequest::Witness { cell, nonce } => self.witness(caller, &cell, &nonce),
             SegRequest::Query { .. } | SegRequest::Read { .. } | SegRequest::Describe { .. } | SegRequest::PlainBatch { .. }
             | SegRequest::Advances { .. } => {
                 Ok(self.commit.read(caller, request))
@@ -170,13 +127,13 @@ impl SegmentStore {
         }
     }
 
-    fn witness(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
+    fn witness(&self, caller: &Caller, cell: &CellId, nonce: &[u8; 32]) -> io::Result<SegReply> {
         let wall = (self.clock)();
         // Witness files serialize only with other witnesses, independently of
         // WAL decisions, writes and publication.
         let mut state = self.witness.lock();
-        let before = state.segments.witness_last();
-        let (reply, _) = state.segments.step_witnessed(caller, elapsed_ms(self.started_at), wall, request);
+        let before = state.signer.last();
+        let reply = state.signer.witness(caller, cell, nonce, elapsed_ms(self.started_at), wall);
         match &reply {
             SegReply::Witnessed(signed) => {
                 if state.durable_at != Some(signed.at_us) {

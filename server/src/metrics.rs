@@ -149,7 +149,7 @@ mod metrics_tests {
     };
 
     use logkeeper_contract::{Caller, CellId, KeeperId, PoolId};
-    use logkeeper_keeper::{SegmentStore, StoreSettings, WallClock};
+    use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings, WallClock};
     use logkeeper_proto::{SegReply, SegRequest};
 
     use super::render_metrics;
@@ -163,9 +163,10 @@ mod metrics_tests {
         let dir = tempfile::tempdir().unwrap();
         let ids = Arc::new(logkeeper_testkit::TestIdentities::new());
         let cell = CellId::new("c1").unwrap();
-        let mut settings = StoreSettings::new(KeeperId(1), "a", 1_000);
-        settings.identity = Some(Arc::new(ids.issue(KeeperId(1))));
-        settings.cell = Some(cell.clone());
+        let settings = StoreSettings::new(
+            KeeperIdentity::signed("a", Some(cell.clone()), Arc::new(ids.issue(KeeperId(1))), ids.clone()),
+            1_000,
+        );
         let signed = 1_800_000_000_000_000;
         let wall = Arc::new(AtomicI64::new(signed));
         let clock: WallClock = {

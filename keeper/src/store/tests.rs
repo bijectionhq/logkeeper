@@ -11,7 +11,7 @@ use logkeeper_contract::{
 
 use logkeeper_proto::Event;
 
-use super::change::Change;
+use super::change::{Change, Replay};
 use super::checkpoint::Checkpoint;
 use super::wal::{header, remove_covered, wal_name};
 use super::*;
@@ -48,7 +48,7 @@ fn genesis() -> SegmentGenesis {
 }
 
 fn settings() -> StoreSettings {
-    StoreSettings::new(KeeperId(1), "a", 1_000)
+    StoreSettings::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000)
 }
 
 fn caller() -> Caller {
@@ -196,9 +196,10 @@ fn the_last_witness_time_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let ids = Arc::new(logkeeper_testkit::TestIdentities::new());
     let cell = CellId::new("c1").unwrap();
-    let mut settings = StoreSettings::new(KeeperId(1), "a", 1_000);
-    settings.identity = Some(Arc::new(ids.issue(KeeperId(1))));
-    settings.cell = Some(cell.clone());
+    let settings = StoreSettings::new(
+        KeeperIdentity::signed("a", Some(cell.clone()), Arc::new(ids.issue(KeeperId(1))), ids.clone()),
+        1_000,
+    );
     let wall = Arc::new(AtomicI64::new(1_800_000_000_000_000));
     let clock: WallClock = {
         let wall = Arc::clone(&wall);
@@ -271,15 +272,18 @@ fn restores_trimmed_snapshot_and_tail_after_a_torn_write() {
     let checkpointed = records(&store, &g, 2);
     drop(store);
 
-    let mut segments = Segments::new(KeeperId(1), "a", 1_000, 16);
-    let mut wal = Wal::open(dir.path(), &mut segments).unwrap();
+    let mut state = Published {
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        advances: AdvanceFeed::memory(),
+    };
+    let mut wal = Wal::open(dir.path(), &mut state).unwrap();
     wal.rotate().unwrap();
-    segments.set_advance_retention(2);
+    state.advances.set_retention(2);
     let image = Checkpoint {
         cut: 1,
-        floor: segments.genesis_floor(),
-        slots: vec![(g.id(), segments.slot(g.id()).cloned())],
-        advances: segments.advances.snapshot(),
+        floor: state.segments.genesis_floor(),
+        slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
+        advances: state.advances.snapshot(),
     };
     image.save(dir.path()).unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
@@ -342,14 +346,17 @@ fn partial_checkpoint_publication_skips_each_covered_slot_only() {
     let evidence = advances(&store, None);
     drop(store);
 
-    let mut slots = Segments::new(KeeperId(1), "a", 1_000, 16);
-    let mut wal = Wal::open(dir.path(), &mut slots).unwrap();
+    let mut state = Published {
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        advances: AdvanceFeed::memory(),
+    };
+    let mut wal = Wal::open(dir.path(), &mut state).unwrap();
     wal.rotate().unwrap();
     Checkpoint {
         cut: 1,
         floor: 0,
-        slots: vec![(g.id(), slots.slot(g.id()).cloned())],
-        advances: slots.advances.snapshot(),
+        slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
+        advances: state.advances.snapshot(),
     }.save(dir.path()).unwrap();
     // Model power loss after installing this slot image and before the
     // checkpoint cut and other slot image were published.
@@ -387,11 +394,14 @@ fn expired_tombstones_cannot_be_recreated_even_after_clock_rollback() {
     wait_until(|| query(&store, &g) == SegReply::Refused(SegRefusal::NotFound));
     drop(store);
     // Force checkpoint and deletion of the WAL carrying the cutoff.
-    let mut slots = Segments::new(KeeperId(1), "a", 1_000, 16);
-    let mut wal = Wal::open(dir.path(), &mut slots).unwrap();
-    assert!(slots.slot(g.id()).is_none());
+    let mut state = Published {
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        advances: AdvanceFeed::memory(),
+    };
+    let mut wal = Wal::open(dir.path(), &mut state).unwrap();
+    assert!(state.segments.slot(g.id()).is_none());
     wal.rotate().unwrap();
-    Checkpoint { cut: 1, floor: slots.genesis_floor(), slots: vec![(g.id(), None)], advances: slots.advances.snapshot() }
+    Checkpoint { cut: 1, floor: state.segments.genesis_floor(), slots: vec![(g.id(), None)], advances: state.advances.snapshot() }
         .save(dir.path()).unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
     drop(wal);
@@ -440,8 +450,12 @@ fn a_group_is_ordered_and_reads_during_fsync_see_only_synced_records() {
         before_sync: Some(before_sync),
         ..CommitHooks::default()
     };
+    let identities = Arc::new(logkeeper_testkit::TestIdentities::new());
+    let identity = KeeperIdentity::signed(
+        "a", Some(caller().scope.cell), Arc::new(identities.issue(KeeperId(1))), identities,
+    );
     let store = Arc::new(SegmentStore::open_inner(
-        dir.path(), settings(), Arc::new(|| WALL_US), hooks,
+        dir.path(), StoreSettings::new(identity, 1_000), Arc::new(|| WALL_US), hooks,
     ).unwrap());
     let g = genesis();
     create(&store, &g);
@@ -472,6 +486,10 @@ fn a_group_is_ordered_and_reads_during_fsync_see_only_synced_records() {
     assert!(third.try_recv().is_err());
     assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty()));
     assert!(advances(&store, None).entries.is_empty());
+    let witness = step(&store, SegRequest::Witness { cell: caller().scope.cell, nonce: [4; 32] });
+    assert!(matches!(witness, SegReply::Witnessed(signed) if signed.at_us == WALL_US));
+    assert!(first.try_recv().is_err(), "witness publication does not release the WAL group");
+
 
     release.send(()).unwrap();
     assert!(matches!(first.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(1), .. }));
@@ -528,8 +546,11 @@ fn failed_sync_stops_decisions_while_a_checkpoint_is_in_flight() {
     create(&store, &other);
     drop(store);
 
-    let mut segments = Segments::new(KeeperId(1), "a", 1_000, 16);
-    let mut wal = Wal::open(dir.path(), &mut segments).unwrap();
+    let mut state = Published {
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        advances: AdvanceFeed::memory(),
+    };
+    let mut wal = Wal::open(dir.path(), &mut state).unwrap();
     wal.rotate().unwrap();
     drop(wal);
 
@@ -596,14 +617,17 @@ fn trim_and_compaction_preserve_all_three_batch_commitments() {
     step(&store, SegRequest::Trim { segment: g.id(), through: Lsn(1) });
     drop(store);
 
-    let mut segments = Segments::new(KeeperId(1), "a", 1_000, 16);
-    let mut wal = Wal::open(dir.path(), &mut segments).unwrap();
+    let mut state = Published {
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        advances: AdvanceFeed::memory(),
+    };
+    let mut wal = Wal::open(dir.path(), &mut state).unwrap();
     wal.rotate().unwrap();
     let image = Checkpoint {
         cut: 1,
-        floor: segments.genesis_floor(),
-        slots: vec![(g.id(), segments.slot(g.id()).cloned())],
-        advances: segments.advances.snapshot(),
+        floor: state.segments.genesis_floor(),
+        slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
+        advances: state.advances.snapshot(),
     };
     image.save(dir.path()).unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
@@ -642,14 +666,17 @@ fn reopen_refuses_a_checkpoint_with_a_mismatching_tip_root() {
     assert!(matches!(step(&store, writer.beacon(Lsn(1))), SegReply::State(_)));
     drop(store);
 
-    let mut segments = Segments::new(KeeperId(1), "a", 1_000, 16);
-    let mut wal = Wal::open(dir.path(), &mut segments).unwrap();
+    let mut state = Published {
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        advances: AdvanceFeed::memory(),
+    };
+    let mut wal = Wal::open(dir.path(), &mut state).unwrap();
     wal.rotate().unwrap();
     Checkpoint {
         cut: 1,
-        floor: segments.genesis_floor(),
-        slots: vec![(g.id(), segments.slot(g.id()).cloned())],
-        advances: segments.advances.snapshot(),
+        floor: state.segments.genesis_floor(),
+        slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
+        advances: state.advances.snapshot(),
     }.save(dir.path()).unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
     drop(wal);
@@ -694,10 +721,13 @@ fn wal_frame_covered_by_a_slot_image_cannot_publish_mismatching_commitments() {
         },
         genesis: std::sync::Arc::new(g),
     };
-    let mut segments = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let mut state = Published {
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        advances: AdvanceFeed::memory(),
+    };
     assert_eq!(
-        change.apply(&mut segments, 0, false),
+        change.apply(&mut state, 0, Replay::SlotCovered),
         Err(SegRefusal::PlainRootMismatch { seal }),
     );
-    assert!(segments.advances.snapshot().1.is_empty());
+    assert!(state.advances.snapshot().1.is_empty());
 }

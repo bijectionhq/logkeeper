@@ -13,6 +13,7 @@ use logkeeper_contract::{BatchSeal, KeeperId, Lsn, Record};
 use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
 
 use super::{Segments, TestWriter};
+use crate::KeeperIdentity;
 use fixtures::{EXPIRY, Gen, QUIET, caller, genesis, tamper};
 
 /// What the writer wrote: every record and the seal of every batch.
@@ -46,7 +47,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
     let masking_base = g.below(base);
     let g0 = genesis(base, masking_base, u128::from(seed));
     let id = g0.id();
-    let mut keeper = Segments::new(KeeperId(1), "a", QUIET, 16)
+    let mut keeper = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), QUIET, 16)
         .with_expiry(EXPIRY)
         .unwrap();
     let mut writer = TestWriter::new(1, &g0);
@@ -59,6 +60,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
     let (reply, events) = keeper.step(
         &caller(1),
         now,
+        0,
         SegRequest::Genesis {
             genesis: g0.clone(),
         },
@@ -156,7 +158,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
             SegRequest::Trim { through, .. } if who == 1 => Some(through.0),
             _ => None,
         };
-        let (reply, events) = keeper.step(&caller(who), now, request);
+        let (reply, events) = keeper.step(&caller(who), now, 0, request);
         log.extend(events);
         let after = keeper.state(id).unwrap();
 
@@ -192,7 +194,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
             // no scalar below the live segment's.
             assert_eq!(after.accepted, before.accepted);
             let answer = keeper
-                .step(&caller(2), now, SegRequest::Query { segment: id })
+                .step(&caller(2), now, 0, SegRequest::Query { segment: id })
                 .0;
             let SegReply::Fenced(answer) = answer else {
                 panic!("a tombstone answers Fenced, got {answer:?}");
@@ -230,6 +232,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
             .step(
                 &caller(1),
                 now,
+                0,
                 SegRequest::Read {
                     segment: id,
                     from: after.base,
@@ -267,7 +270,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
     }
 
     // Replay restores what the run left (commit is volatile).
-    let mut restarted = Segments::new(KeeperId(1), "a", QUIET, 16)
+    let mut restarted = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), QUIET, 16)
         .with_expiry(EXPIRY)
         .unwrap();
     // K7 after a restart: at least the max commit over replayed seals.

@@ -7,9 +7,11 @@ use std::sync::Arc;
 use logkeeper_contract::{BatchSeal, Digest32, Lsn, MAX_APPEND_RECORDS, SealAdvance, SegmentId, chain_step};
 use logkeeper_proto::{SegReply, wire};
 
-use crate::core::{Live, Segments, Slot};
+use crate::AdvanceFeed;
+use crate::core::{Live, Slot};
 
 use super::{advance_checkpoint, durability};
+use super::change::Published;
 use super::format::{Frame, corrupt, frame, publish, read_frame, required_frame};
 
 const CUT_MAGIC: &[u8; 8] = b"LKCUT006";
@@ -26,8 +28,9 @@ pub(super) struct Checkpoint {
 }
 
 impl Checkpoint {
-    pub(super) fn load(dir: &Path, segments: &mut Segments) -> io::Result<(u64, SlotCuts)> {
-        let (cut, floor) = read_cut(dir, segments)?;
+    pub(super) fn load(dir: &Path, state: &mut Published) -> io::Result<(u64, SlotCuts)> {
+        let Published { segments, advances } = state;
+        let (cut, floor) = read_cut(dir, advances)?;
         segments.restore_genesis_floor(floor);
         let mut cuts = HashMap::new();
         for entry in fs::read_dir(dir.join("slots"))? {
@@ -85,7 +88,7 @@ fn slot_name(id: SegmentId) -> String {
     format!("{:032x}.snap", id.0)
 }
 
-fn read_cut(dir: &Path, segments: &mut Segments) -> io::Result<(u64, u64)> {
+fn read_cut(dir: &Path, advances: &mut AdvanceFeed) -> io::Result<(u64, u64)> {
     let mut file = match File::open(dir.join("checkpoint")) {
         Ok(file) => BufReader::new(file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
@@ -94,7 +97,7 @@ fn read_cut(dir: &Path, segments: &mut Segments) -> io::Result<(u64, u64)> {
     read_magic(&mut file, CUT_MAGIC, "unsupported checkpoint format")?;
     let body = required_frame(&mut file)?;
     let fields: [u8; 16] = body.try_into().map_err(|_| corrupt("invalid checkpoint cut"))?;
-    advance_checkpoint::read(&mut file, &mut segments.advances)?;
+    advance_checkpoint::read(&mut file, advances)?;
     require_eof(&mut file)?;
     Ok((word(&fields[..8]), word(&fields[8..])))
 }

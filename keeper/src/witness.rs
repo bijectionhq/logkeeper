@@ -1,28 +1,23 @@
-use logkeeper_contract::{CellId, SignedWitness};
+use logkeeper_contract::{Caller, CellId, MAX_WITNESS_STEP, SignedWitness};
 use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply};
 
-use super::{Caller, MAX_WITNESS_STEP, Segments};
+use crate::identity::KeeperIdentity;
 
-impl Segments {
-    /// The cell this keeper's certificate names (`Witness` answers only it).
-    pub fn with_cell(mut self, cell: CellId) -> Self {
-        self.cell = Some(cell);
-        self
+/// Keeper-witnessed time is independent of the segment WAL and advance index.
+pub struct WitnessSigner {
+    identity: KeeperIdentity,
+    last: Option<i64>,
+    last_at_ms: Option<u64>,
+}
+
+impl WitnessSigner {
+    pub fn new(identity: KeeperIdentity, last: Option<i64>) -> Self {
+        Self { identity, last, last_at_ms: None }
     }
 
-    /// The last witness time this keeper signed, µs: the shell persists it
-    /// before a `Witnessed` reply leaves and restores it with
-    /// [`Segments::with_witness_last`].
-    pub fn witness_last(&self) -> Option<i64> {
-        self.witness_last
-    }
-
-    /// Restores the persisted last signed witness time, so a restart never
-    /// signs an earlier one.
-    pub fn with_witness_last(mut self, last: Option<i64>) -> Self {
-        self.witness_last = last;
-        self
+    pub fn last(&self) -> Option<i64> {
+        self.last
     }
 
     /// `Witness`: no segment state, no event. Refuses a caller or a named
@@ -31,7 +26,7 @@ impl Segments {
     /// than [`MAX_WITNESS_STEP`] plus the monotonic time since the last
     /// signature past `last`. The first signature of an incarnation is
     /// bounded below by `last` only (its downtime is unknown).
-    pub(super) fn witness(
+    pub fn witness(
         &mut self,
         caller: &Caller,
         cell: &CellId,
@@ -39,16 +34,16 @@ impl Segments {
         now_ms: u64,
         wall_us: i64,
     ) -> SegReply {
-        if caller.scope.cell != *cell || self.cell.as_ref() != Some(cell) {
+        if caller.scope.cell != *cell || self.identity.cell() != Some(cell) {
             return SegReply::Refused(SegRefusal::NotInScope);
         }
-        let Some(identity) = self.identity.as_deref() else {
+        let Some(identity) = self.identity.signer() else {
             return SegReply::Refused(SegRefusal::NotFound);
         };
-        let at_us = match self.witness_last {
+        let at_us = match self.last {
             None => wall_us,
             Some(last) => {
-                let max_step = match self.witness_at_ms {
+                let max_step = match self.last_at_ms {
                     Some(at_ms) => {
                         let elapsed_us = i64::try_from(now_ms.saturating_sub(at_ms))
                             .unwrap_or(i64::MAX)
@@ -65,10 +60,10 @@ impl Segments {
                 }
             }
         };
-        match SignedWitness::sign(identity, cell, &self.zone, at_us, nonce) {
+        match SignedWitness::sign(identity, cell, self.identity.zone(), at_us, nonce) {
             Ok(signed) => {
-                self.witness_last = Some(at_us);
-                self.witness_at_ms = Some(now_ms);
+                self.last = Some(at_us);
+                self.last_at_ms = Some(now_ms);
                 SegReply::Witnessed(signed)
             }
             Err(_) => SegReply::Refused(SegRefusal::NotFound),

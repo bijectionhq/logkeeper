@@ -1,22 +1,23 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use logkeeper_contract::{Lsn, Record, chain_base};
+use logkeeper_contract::{BatchSeal, Lsn, Record, SegmentGenesis, SegmentId, chain_base};
 use logkeeper_proto::{Event, SegRefusal};
+
+use crate::advances::advance_seal;
 
 use super::{Segments, Slot, live::Live};
 
 impl Segments {
-    pub fn replay(&mut self, event: Event, now_ms: u64) -> Result<(), SegRefusal> {
-        let advance = self.event_advance(&event);
-        self.replay_slot(event, now_ms)?;
-        if let Some((segment, genesis, seal)) = advance {
-            self.advances.record(segment, genesis, seal);
-        }
-        Ok(())
+    /// Repair emits Accepted on a fenced segment and has no feed entry.
+    pub fn event_advance(&self, event: &Event) -> Option<(SegmentId, Arc<SegmentGenesis>, BatchSeal)> {
+        let (segment, seal) = advance_seal(event)?;
+        let Slot::Live(live) = self.slots.get(&segment)? else { return None };
+        (!live.fenced).then(|| (segment, Arc::clone(&live.genesis), seal))
     }
 
-    pub(crate) fn replay_slot(&mut self, event: Event, now_ms: u64) -> Result<(), SegRefusal> {
+    /// Replays one persisted change to the segment slots.
+    pub fn replay(&mut self, event: Event, now_ms: u64) -> Result<(), SegRefusal> {
         match event {
             Event::Created { genesis } => {
                 let id = genesis.id();

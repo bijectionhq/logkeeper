@@ -8,9 +8,9 @@ use logkeeper_contract::{Caller, SegmentId};
 use logkeeper_proto::{SegReply, SegRequest};
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
-use crate::core::{AdvanceFeed, Segments};
+use crate::core::Segments;
 
-use super::change::Change;
+use super::change::{Change, Published, Replay};
 use super::checkpoint::Checkpoint;
 use super::wal::{Wal, remove_covered};
 
@@ -76,7 +76,7 @@ impl Queue {
 struct Shared {
     queue: Mutex<Queue>,
     changed: Condvar,
-    published: RwLock<Segments>,
+    published: RwLock<Published>,
     started_at: Instant,
     clock: WallClock,
     #[cfg(test)]
@@ -90,16 +90,14 @@ pub(super) struct Committer {
 
 impl Committer {
     pub(super) fn start(
-        initial: Segments,
+        initial: Published,
         wal: Wal,
         clock: WallClock,
         hooks: CommitHooks,
     ) -> io::Result<Self> {
         #[cfg(not(test))]
         let () = hooks;
-        let mut decided = initial.clone();
-        // Only the published state needs a materialized feed.
-        decided.advances = AdvanceFeed::memory();
+        let decided = initial.segments.clone();
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 decided,
@@ -130,7 +128,13 @@ impl Committer {
     }
 
     pub(super) fn read(&self, caller: &Caller, request: SegRequest) -> SegReply {
-        self.shared.published.read().read_durable(caller, request)
+        let state = self.shared.published.read();
+        match request {
+            SegRequest::Advances { scope, intervals, limit } => {
+                state.advances.read(caller, state.segments.cell(), &scope, &intervals, limit)
+            }
+            request => state.segments.read_durable(caller, request),
+        }
     }
 
     pub(super) fn decide(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
@@ -163,7 +167,7 @@ impl Committer {
     }
 
     pub(super) fn live(&self) -> usize {
-        self.shared.published.read().live()
+        self.shared.published.read().segments.live()
     }
 
     pub(super) fn set_draining(&self, draining: bool) {
@@ -282,7 +286,7 @@ fn flush(shared: &Shared, wal: &mut Wal, mut queue: MutexGuard<'_, Queue>) -> io
         if let Change::Forget { id, issued_ms } = &change {
             forgotten.push((*id, *issued_ms));
         }
-        change.apply(&mut shared.published.write(), now_ms, true)
+        change.apply(&mut shared.published.write(), now_ms, Replay::All)
             .map_err(|refusal| super::format::corrupt(&format!("durable event refused: {refusal:?}")))?;
     }
     let mut queue = shared.queue.lock();
@@ -303,9 +307,9 @@ fn flush(shared: &Shared, wal: &mut Wal, mut queue: MutexGuard<'_, Queue>) -> io
 
 fn start_checkpoint(shared: &Shared, wal: &mut Wal) -> io::Result<JoinHandle<io::Result<u64>>> {
     let cut = wal.generation - 1;
-    let floor = shared.published.read().genesis_floor();
+    let floor = shared.published.read().segments.genesis_floor();
     let slots = wal.dirty.drain().map(|id| {
-        let slot = shared.published.read().slot(id).cloned();
+        let slot = shared.published.read().segments.slot(id).cloned();
         (id, slot)
     }).collect();
     let advances = shared.published.read().advances.snapshot();

@@ -13,7 +13,7 @@
 //! (or [`mutate`]) starts from requests that reach deep paths.
 
 use logkeeper_contract::Caller;
-use logkeeper_keeper::Segments;
+use logkeeper_keeper::{KeeperIdentity, Segments};
 use logkeeper_proto::{Event, SegRequest, SegState};
 use logkeeper::sign_seal;
 use logkeeper_proto::wire;
@@ -105,19 +105,19 @@ fn history() -> Vec<Vec<Record>> {
 /// A keeper holding segment 1 (records 1 and 2) and an empty segment 2,
 /// with the events that built it.
 fn keeper() -> (Segments, Vec<Event>, [SegmentId; 2]) {
-    let mut keeper = Segments::new(KeeperId(1), "a", QUIET_MS, 8);
+    let mut keeper = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), QUIET_MS, 8);
     let (one, two) = (genesis(1), genesis(2));
     let ids = [one.id(), two.id()];
     let mut events = Vec::new();
     for g in [one, two] {
         events.extend(
             keeper
-                .step(&caller(WRITER), 0, SegRequest::Genesis { genesis: g })
+                .step(&caller(WRITER), 0, 0, SegRequest::Genesis { genesis: g })
                 .1,
         );
     }
     let first = appends(ids[0], &history()).remove(0);
-    events.extend(keeper.step(&caller(WRITER), 0, first).1);
+    events.extend(keeper.step(&caller(WRITER), 0, 0, first).1);
     (keeper, events, ids)
 }
 
@@ -144,7 +144,7 @@ pub fn run(data: &[u8]) {
         let Some(request) = wire::decode_request(body) else {
             continue;
         };
-        let (reply, stepped) = keeper.step(&caller(who), now, request);
+        let (reply, stepped) = keeper.step(&caller(who), now, 0, request);
         assert_eq!(wire::decode_reply(&wire::encode_reply(&reply)), Some(reply));
         for event in &stepped {
             assert_eq!(
@@ -155,7 +155,7 @@ pub fn run(data: &[u8]) {
         events.extend(stepped);
     }
     // Replay rebuilds what the steps left (commit and silence are volatile).
-    let mut replayed = Segments::new(KeeperId(1), "a", QUIET_MS, 8);
+    let mut replayed = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), QUIET_MS, 8);
     for event in events {
         replayed.replay(event, 0).expect("valid replay event");
     }

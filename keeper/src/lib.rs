@@ -4,7 +4,7 @@
 //!
 //! - `core`: the pure per-keeper segment state machine ([`Segments`]):
 //!   every rule a keeper applies is decided there, with no I/O and no clock
-//!   of its own; witness signing is one of its steps.
+//!   of its own.
 //! - `store`: [`SegmentStore`], the state machine behind a write-ahead
 //!   file: every event a step produces is synced before the reply leaves,
 //!   and replayed on open. `store::durability` holds the process's
@@ -16,9 +16,15 @@
 //! Serving a store over TLS (configuration, hints, metrics, the accept loop)
 //! is `logkeeper-server`'s.
 
+mod advances;
 mod core;
+mod identity;
 mod store;
+mod witness;
 
-pub use crate::core::{AdvanceFeed, DEFAULT_EXPIRY_MS, Segments};
+pub use advances::AdvanceFeed;
+pub use crate::core::{DEFAULT_EXPIRY_MS, Segments};
+pub use identity::KeeperIdentity;
+pub use witness::WitnessSigner;
 pub use store::durability::SyncMode;
 pub use store::{SegmentStore, StoreSettings, WallClock, wall_us};

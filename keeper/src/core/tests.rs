@@ -11,6 +11,7 @@ use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
 use logkeeper_testkit::TestIdentities;
 
 use super::{Caller, Segments};
+use crate::KeeperIdentity;
 
 /// A test writer: a segment key and the chain it signs.
 #[cfg(test)]
@@ -148,12 +149,8 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
     let ids = Arc::new(TestIdentities::new());
     let id1 = Arc::new(ids.issue(KeeperId(1)));
     let id2 = Arc::new(ids.issue(KeeperId(2)));
-    let mut k1 = Segments::new(KeeperId(1), "a", 1_000, 16)
-        .with_identity(id1)
-        .with_verifier(ids.clone());
-    let mut k2 = Segments::new(KeeperId(2), "b", 1_000, 16)
-        .with_identity(id2)
-        .with_verifier(ids.clone());
+    let mut k1 = Segments::new(KeeperIdentity::signed("a", None, id1, ids.clone()), 1_000, 16);
+    let mut k2 = Segments::new(KeeperIdentity::signed("b", None, id2, ids.clone()), 1_000, 16);
 
     let g1 = genesis(Predecessor::Empty, 1, 1);
     let w = caller(1, "p1");
@@ -162,17 +159,17 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
     let mut bad_fmt = g1.clone();
     bad_fmt.format = LOG_FORMAT + 1;
     assert_eq!(
-        k1.step(&w, 0, SegRequest::Genesis { genesis: bad_fmt }).0,
+        k1.step(&w, 0, 0, SegRequest::Genesis { genesis: bad_fmt }).0,
         SegReply::Refused(SegRefusal::FormatUnsupported)
     );
-    assert_eq!(k1.step(&w, 0, SegRequest::Genesis { genesis: g1.clone() }).0, SegReply::Created);
-    assert_eq!(k2.step(&w, 0, SegRequest::Genesis { genesis: g1.clone() }).0, SegReply::Created);
+    assert_eq!(k1.step(&w, 0, 0, SegRequest::Genesis { genesis: g1.clone() }).0, SegReply::Created);
+    assert_eq!(k2.step(&w, 0, 0, SegRequest::Genesis { genesis: g1.clone() }).0, SegReply::Created);
 
     let mut tw = TestWriter::new(1, &g1);
     let req = tw.append(vec![logkeeper_testkit::sealed_fixture(false, b"ct1")], Lsn(0));
-    assert!(matches!(k1.step(&w, 10, req.clone()).0, SegReply::Accepted { accepted: Lsn(1), .. }));
+    assert!(matches!(k1.step(&w, 10, 0, req.clone()).0, SegReply::Accepted { accepted: Lsn(1), .. }));
     // Non-writer refused
-    assert_eq!(k1.step(&other, 10, req.clone()).0, SegReply::Refused(SegRefusal::NotWriter));
+    assert_eq!(k1.step(&other, 10, 0, req.clone()).0, SegReply::Refused(SegRefusal::NotWriter));
     // The writer's key under a certificate of another pool or cell is
     // not the writer: Append, Fence and Repair refuse `NotInScope`.
     let mut other_cell = caller(1, "p1");
@@ -186,18 +183,19 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
             SegRequest::Fence { segment: g1.id() },
             SegRequest::Repair { segment: g1.id(), at: Lsn(1), records, seals: vec![seal] },
         ] {
-            assert_eq!(k2.step(&foreign, 10, request).0, SegReply::Refused(SegRefusal::NotInScope));
+            assert_eq!(k2.step(&foreign, 10, 0, request).0, SegReply::Refused(SegRefusal::NotInScope));
         }
     }
     assert_eq!(k2.state(g1.id()).unwrap().accepted, Lsn(0));
     assert!(!k2.state(g1.id()).unwrap().fenced);
     // The same key in the segment's cell and pool is the writer.
-    assert!(matches!(k1.step(&w, 10, req.clone()).0, SegReply::Accepted { accepted: Lsn(1), .. }));
+    assert!(matches!(k1.step(&w, 10, 0, req.clone()).0, SegReply::Accepted { accepted: Lsn(1), .. }));
     // Trim at u64::MAX refuses Malformed (no saturation) and leaves base unchanged.
     assert_eq!(
         k1.step(
             &w,
             10,
+            0,
             SegRequest::Trim {
                 segment: g1.id(),
                 through: Lsn(u64::MAX),
@@ -214,17 +212,17 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
         records: vec![logkeeper_testkit::sealed_fixture(false, b"ct2")],
         seal: tw.wrong_kind_seal(Lsn(2), chain_step(&tw.chain, &logkeeper_testkit::sealed_fixture(false, b"ct2"))),
     };
-    assert_eq!(k1.step(&w, 10, bad_append).0, SegReply::Refused(SegRefusal::Forged));
+    assert_eq!(k1.step(&w, 10, 0, bad_append).0, SegReply::Refused(SegRefusal::Forged));
 
     // Fence after silence
     assert!(matches!(
-        k1.step(&other, 500, SegRequest::Fence { segment: g1.id() }).0,
+        k1.step(&other, 500, 0, SegRequest::Fence { segment: g1.id() }).0,
         SegReply::Refused(SegRefusal::NotSilent { .. })
     ));
-    let SegReply::Fenced(s1) = k1.step_witnessed(&other, 2_000, 10_000, SegRequest::Fence { segment: g1.id() }).0 else {
+    let SegReply::Fenced(s1) = k1.step(&other, 2_000, 10_000, SegRequest::Fence { segment: g1.id() }).0 else {
         panic!("expected fenced");
     };
-    let SegReply::Fenced(s2) = k2.step_witnessed(&other, 2_000, 10_000, SegRequest::Fence { segment: g1.id() }).0 else {
+    let SegReply::Fenced(s2) = k2.step(&other, 2_000, 10_000, SegRequest::Fence { segment: g1.id() }).0 else {
         panic!("expected fenced");
     };
     // A repair of k2 (which never got ct1) with ct1's masking bit
@@ -240,12 +238,12 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
     };
     let mut flipped = written[0].clone();
     flipped.masking = !flipped.masking;
-    assert_eq!(k2.step(&other, 2_000, repair(vec![flipped])).0, SegReply::Refused(SegRefusal::Malformed));
+    assert_eq!(k2.step(&other, 2_000, 0, repair(vec![flipped])).0, SegReply::Refused(SegRefusal::Malformed));
     // Flipped with its leading byte too, the leaf no longer meets the seal.
     let relabelled = logkeeper_testkit::sealed_fixture(true, &written[0].bytes[1..]);
-    assert_eq!(k2.step(&other, 2_000, repair(vec![relabelled])).0, SegReply::Refused(SegRefusal::Forged));
+    assert_eq!(k2.step(&other, 2_000, 0, repair(vec![relabelled])).0, SegReply::Refused(SegRefusal::Forged));
     assert_eq!(k2.state(g1.id()).unwrap().accepted, Lsn(0));
-    let SegReply::State(repaired) = k2.step(&other, 2_000, repair(written)).0 else {
+    let SegReply::State(repaired) = k2.step(&other, 2_000, 0, repair(written)).0 else {
         panic!("the genuine repair is accepted");
     };
     assert_eq!((repaired.accepted, repaired.last_masking), (Lsn(1), Lsn(0)));
@@ -263,18 +261,18 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
     );
     // Successor woken from Predecessor::Checkpoint(cp) accepted
     let g2 = genesis(Predecessor::Checkpoint(Box::new(cp.clone())), 2, 2);
-    assert_eq!(k1.step(&other, 2_000, SegRequest::Genesis { genesis: g2 }).0, SegReply::Created);
+    assert_eq!(k1.step(&other, 2_000, 0, SegRequest::Genesis { genesis: g2 }).0, SegReply::Created);
 
     // Forged checkpoint predecessor refused
     let mut bad_cp = cp;
     bad_cp.chain[0] ^= 1;
     let g_bad = genesis(Predecessor::Checkpoint(Box::new(bad_cp)), 2, 3);
-    assert_eq!(k1.step(&other, 2_000, SegRequest::Genesis { genesis: g_bad }).0, SegReply::Refused(SegRefusal::Forged));
+    assert_eq!(k1.step(&other, 2_000, 0, SegRequest::Genesis { genesis: g_bad }).0, SegReply::Refused(SegRefusal::Forged));
 
     // Drop fenced segment
-    assert!(matches!(k1.step(&other, 2_000, SegRequest::Drop { segment: g1.id() }).0, SegReply::Fenced(_)));
+    assert!(matches!(k1.step(&other, 2_000, 0, SegRequest::Drop { segment: g1.id() }).0, SegReply::Fenced(_)));
     // Late append refuses Expired
-    assert_eq!(k1.step(&w, 2_000, req).0, SegReply::Refused(SegRefusal::Expired));
+    assert_eq!(k1.step(&w, 2_000, 0, req).0, SegReply::Refused(SegRefusal::Expired));
 }
 
 /// SCALE-v1.1 S7: a draining keeper refuses a new segment's genesis
@@ -283,23 +281,23 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
 /// appends to it; leaving draining takes new segments again.
 #[test]
 fn a_draining_keeper_refuses_new_segments_and_serves_its_own() {
-    let mut k1 = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
     let w = caller(1, "p1");
     let held = genesis(Predecessor::Empty, 1, 1);
-    assert_eq!(k1.step(&w, 0, SegRequest::Genesis { genesis: held.clone() }).0, SegReply::Created);
+    assert_eq!(k1.step(&w, 0, 0, SegRequest::Genesis { genesis: held.clone() }).0, SegReply::Created);
     k1.set_draining(true);
     assert!(k1.draining());
     let fresh = genesis(Predecessor::Empty, 1, 2);
-    let (reply, events) = k1.step(&caller(2, "p1"), 0, SegRequest::Genesis { genesis: fresh.clone() });
+    let (reply, events) = k1.step(&caller(2, "p1"), 0, 0, SegRequest::Genesis { genesis: fresh.clone() });
     assert_eq!(reply, SegReply::Refused(SegRefusal::Draining));
     assert!(events.is_empty(), "a Draining refusal records nothing");
     assert_eq!(k1.live(), 1);
-    assert_eq!(k1.step(&w, 0, SegRequest::Genesis { genesis: held.clone() }).0, SegReply::Created);
+    assert_eq!(k1.step(&w, 0, 0, SegRequest::Genesis { genesis: held.clone() }).0, SegReply::Created);
     let mut tw = TestWriter::new(1, &held);
     let append = tw.append(vec![logkeeper_testkit::sealed_fixture(false, b"ct1")], Lsn(0));
-    assert!(matches!(k1.step(&w, 10, append).0, SegReply::Accepted { accepted: Lsn(1), .. }));
+    assert!(matches!(k1.step(&w, 10, 0, append).0, SegReply::Accepted { accepted: Lsn(1), .. }));
     k1.set_draining(false);
-    assert_eq!(k1.step(&caller(2, "p1"), 0, SegRequest::Genesis { genesis: fresh }).0, SegReply::Created);
+    assert_eq!(k1.step(&caller(2, "p1"), 0, 0, SegRequest::Genesis { genesis: fresh }).0, SegReply::Created);
 }
 
 /// HEADS-v1 H2: a keeper that holds its chain at a seal's `previous_last`
@@ -308,14 +306,14 @@ fn a_draining_keeper_refuses_new_segments_and_serves_its_own() {
 /// lagging keeper that does not hold it answers its state (not yet).
 #[test]
 fn a_keeper_refuses_a_wrong_previous_definitely() {
-    let mut k1 = Segments::new(KeeperId(1), "a", 1_000, 16);
-    let mut k2 = Segments::new(KeeperId(2), "b", 1_000, 16);
+    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
+    let mut k2 = Segments::new(KeeperIdentity::unsigned(KeeperId(2), "b", None), 1_000, 16);
     let w = caller(1, "p1");
     let other = caller(2, "p1");
     let g = genesis(Predecessor::Empty, 1, 1);
     let id = g.id();
     for k in [&mut k1, &mut k2] {
-        assert_eq!(k.step(&w, 0, SegRequest::Genesis { genesis: g.clone() }).0, SegReply::Created);
+        assert_eq!(k.step(&w, 0, 0, SegRequest::Genesis { genesis: g.clone() }).0, SegReply::Created);
     }
     let signer = logkeeper_contract::Signer::from_seed(&[1; 32]);
     let ct1 = logkeeper_testkit::sealed_fixture(false, b"ct1");
@@ -330,11 +328,11 @@ fn a_keeper_refuses_a_wrong_previous_definitely() {
         records: vec![record.clone()],
         seal,
     };
-    assert!(matches!(k1.step(&w, 10, append(1, &ct1, seal1)).0, SegReply::Accepted { accepted: Lsn(1), .. }));
+    assert!(matches!(k1.step(&w, 10, 0, append(1, &ct1, seal1)).0, SegReply::Accepted { accepted: Lsn(1), .. }));
 
     // Append: the writer key signs batch 2 over another `previous`.
     let forged2 = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), [9; 32], c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(1)), Lsn(1));
-    let (reply, events) = k1.step(&w, 20, append(2, &ct2, forged2));
+    let (reply, events) = k1.step(&w, 20, 0, append(2, &ct2, forged2));
     assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: Some(seal1) }));
     assert!(events.is_empty(), "a definite refusal stores nothing");
     assert_eq!(k1.state(id).unwrap().accepted, Lsn(1));
@@ -344,34 +342,34 @@ fn a_keeper_refuses_a_wrong_previous_definitely() {
     assert!(seal1.equivocates(&forged2));
     // A seal whose span is not the request's batch is malformed.
     let shifted = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(0), chain_base(id), c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(0)), Lsn(1));
-    assert_eq!(k1.step(&w, 20, append(2, &ct2, shifted)).0, SegReply::Refused(SegRefusal::Malformed));
+    assert_eq!(k1.step(&w, 20, 0, append(2, &ct2, shifted)).0, SegReply::Refused(SegRefusal::Malformed));
     // The genuine batch 2 is admitted.
-    assert!(matches!(k1.step(&w, 30, append(2, &ct2, seal2)).0, SegReply::Accepted { accepted: Lsn(2), .. }));
+    assert!(matches!(k1.step(&w, 30, 0, append(2, &ct2, seal2)).0, SegReply::Accepted { accepted: Lsn(2), .. }));
 
     // Beacon: another `previous` at a held `previous_last`, or a span
     // overlapping a held batch, is refused with the held seal at `last`.
     let beacon = |seal| SegRequest::Beacon { segment: id, seal };
     assert_eq!(
-        k1.step(&w, 40, beacon(forged2)).0,
+        k1.step(&w, 40, 0, beacon(forged2)).0,
         SegReply::Refused(SegRefusal::Equivocated { held: Some(seal2) })
     );
     let overlapping = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(0), chain_base(id), c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(0)), Lsn(2));
     assert_eq!(
-        k1.step(&w, 40, beacon(overlapping)).0,
+        k1.step(&w, 40, 0, beacon(overlapping)).0,
         SegReply::Refused(SegRefusal::Equivocated { held: Some(seal2) })
     );
     // An honest beacon (seal 2 re-signed with a higher commit) is noted.
     let resigned = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(1)), Lsn(2));
-    let SegReply::State(state) = k1.step(&w, 50, beacon(resigned)).0 else {
+    let SegReply::State(state) = k1.step(&w, 50, 0, beacon(resigned)).0 else {
         panic!("an honest beacon is answered with the state");
     };
     assert_eq!(state.commit, Lsn(2));
     // A lagging keeper (k2 holds nothing) cannot check: not yet, no refusal.
-    assert!(matches!(k2.step(&w, 50, beacon(forged2)).0, SegReply::State(_)));
+    assert!(matches!(k2.step(&w, 50, 0, beacon(forged2)).0, SegReply::State(_)));
 
     // Repair: k2, fenced, offered both records with the forged seal 2.
     assert!(matches!(
-        k2.step(&other, 5_000, SegRequest::Fence { segment: id }).0,
+        k2.step(&other, 5_000, 0, SegRequest::Fence { segment: id }).0,
         SegReply::Fenced(_)
     ));
     let repair = |seals: Vec<BatchSeal>| SegRequest::Repair {
@@ -380,11 +378,11 @@ fn a_keeper_refuses_a_wrong_previous_definitely() {
         records: vec![ct1.clone(), ct2.clone()],
         seals,
     };
-    let (reply, events) = k2.step(&other, 5_000, repair(vec![seal1, forged2]));
+    let (reply, events) = k2.step(&other, 5_000, 0, repair(vec![seal1, forged2]));
     assert!(matches!(reply, SegReply::Refused(SegRefusal::Equivocated { .. })));
     assert!(events.is_empty());
     assert_eq!(k2.state(id).unwrap().accepted, Lsn(0));
-    let SegReply::State(state) = k2.step(&other, 5_000, repair(vec![seal1, seal2])).0 else {
+    let SegReply::State(state) = k2.step(&other, 5_000, 0, repair(vec![seal1, seal2])).0 else {
         panic!("the genuine repair is accepted");
     };
     assert_eq!(state.accepted, Lsn(2));
@@ -395,11 +393,11 @@ fn a_keeper_refuses_a_wrong_previous_definitely() {
 /// when no held seal signs the chain at the disputed position.
 #[test]
 fn beacon_refuses_a_wrong_chain_inside_a_held_batch_without_evidence() {
-    let mut k1 = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
     let w = caller(1, "p1");
     let g = genesis(Predecessor::Empty, 1, 1);
     let id = g.id();
-    assert_eq!(k1.step(&w, 0, SegRequest::Genesis { genesis: g }).0, SegReply::Created);
+    assert_eq!(k1.step(&w, 0, 0, SegRequest::Genesis { genesis: g }).0, SegReply::Created);
     let signer = logkeeper_contract::Signer::from_seed(&[1; 32]);
     let ct1 = logkeeper_testkit::sealed_fixture(false, b"ct1");
     let ct2 = logkeeper_testkit::sealed_fixture(false, b"ct2");
@@ -411,8 +409,8 @@ fn beacon_refuses_a_wrong_chain_inside_a_held_batch_without_evidence() {
     let seal3 = BatchSeal::sign_batch(&signer, id, Lsn(3), Lsn(1), c1, c3, logkeeper_testkit::fixture_plain_root(Lsn(3), Lsn(1)), Lsn(1));
     let first = SegRequest::Append { segment: id, at: Lsn(1), records: vec![ct1], seal: seal1 };
     let second = SegRequest::Append { segment: id, at: Lsn(2), records: vec![ct2, ct3], seal: seal3 };
-    assert!(matches!(k1.step(&w, 10, first).0, SegReply::Accepted { accepted: Lsn(1), .. }));
-    assert!(matches!(k1.step(&w, 20, second).0, SegReply::Accepted { accepted: Lsn(3), .. }));
+    assert!(matches!(k1.step(&w, 10, 0, first).0, SegReply::Accepted { accepted: Lsn(1), .. }));
+    assert!(matches!(k1.step(&w, 20, 0, second).0, SegReply::Accepted { accepted: Lsn(3), .. }));
     // `(1, 2]`: the right `previous` at 1, another chain at 2.
     let mut wrong_chain = c2;
     wrong_chain[0] ^= 1;
@@ -420,7 +418,7 @@ fn beacon_refuses_a_wrong_chain_inside_a_held_batch_without_evidence() {
     assert!(s.links_onto(&seal1) && !seal1.equivocates(&s));
     assert!(seal3.equivocates(&s), "the spans overlap");
     let before = k1.state(id).unwrap();
-    let (reply, events) = k1.step(&w, 30, SegRequest::Beacon { segment: id, seal: s });
+    let (reply, events) = k1.step(&w, 30, 0, SegRequest::Beacon { segment: id, seal: s });
     assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: None }));
     assert!(events.is_empty());
     assert_eq!(k1.state(id).unwrap(), before);
@@ -434,11 +432,11 @@ fn beacon_refuses_a_wrong_chain_inside_a_held_batch_without_evidence() {
 /// commit) is admitted.
 #[test]
 fn a_reseal_with_another_previous_is_equivocation() {
-    let mut k1 = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
     let w = caller(1, "p1");
     let g = genesis(Predecessor::Empty, 1, 1);
     let id = g.id();
-    assert_eq!(k1.step(&w, 0, SegRequest::Genesis { genesis: g.clone() }).0, SegReply::Created);
+    assert_eq!(k1.step(&w, 0, 0, SegRequest::Genesis { genesis: g.clone() }).0, SegReply::Created);
     let signer = logkeeper_contract::Signer::from_seed(&[1; 32]);
     let ct1 = logkeeper_testkit::sealed_fixture(false, b"ct1");
     let ct2 = logkeeper_testkit::sealed_fixture(false, b"ct2");
@@ -455,11 +453,11 @@ fn a_reseal_with_another_previous_is_equivocation() {
     };
     let beacon = |seal| SegRequest::Beacon { segment: id, seal };
     assert!(matches!(
-        k1.step(&w, 10, append(1, vec![ct1.clone()], a)).0,
+        k1.step(&w, 10, 0, append(1, vec![ct1.clone()], a)).0,
         SegReply::Accepted { accepted: Lsn(1), .. }
     ));
     assert!(matches!(
-        k1.step(&w, 20, append(2, vec![ct2.clone()], b)).0,
+        k1.step(&w, 20, 0, append(2, vec![ct2.clone()], b)).0,
         SegReply::Accepted { accepted: Lsn(2), .. }
     ));
 
@@ -469,20 +467,20 @@ fn a_reseal_with_another_previous_is_equivocation() {
     let over_base = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(0), base, c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(0)), Lsn(2));
     assert!(!over_base.reseals(&b) && over_base.equivocates(&b));
     let before = k1.state(id).unwrap();
-    let (reply, events) = k1.step(&w, 30, beacon(over_base));
+    let (reply, events) = k1.step(&w, 30, 0, beacon(over_base));
     assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: Some(b) }));
     assert!(events.is_empty());
-    let (reply, events) = k1.step(&w, 30, append(1, vec![ct1.clone(), ct2.clone()], over_base));
+    let (reply, events) = k1.step(&w, 30, 0, append(1, vec![ct1.clone(), ct2.clone()], over_base));
     assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: Some(b) }));
     assert!(events.is_empty());
     // `previous_last` kept, `previous = base`: refused with B@2 too.
     let other_previous = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), base, c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(1)), Lsn(2));
     assert_eq!(
-        k1.step(&w, 30, beacon(other_previous)).0,
+        k1.step(&w, 30, 0, beacon(other_previous)).0,
         SegReply::Refused(SegRefusal::Equivocated { held: Some(b) })
     );
     assert_eq!(
-        k1.step(&w, 30, append(2, vec![ct2.clone()], other_previous)).0,
+        k1.step(&w, 30, 0, append(2, vec![ct2.clone()], other_previous)).0,
         SegReply::Refused(SegRefusal::Equivocated { held: Some(b) })
     );
     assert_eq!(k1.state(id).unwrap(), before, "a definite refusal changes nothing");
@@ -491,12 +489,12 @@ fn a_reseal_with_another_previous_is_equivocation() {
     // duplicate Append.
     let honest = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(1)), Lsn(2));
     assert!(honest.reseals(&b));
-    let SegReply::State(state) = k1.step(&w, 40, beacon(honest)).0 else {
+    let SegReply::State(state) = k1.step(&w, 40, 0, beacon(honest)).0 else {
         panic!("an honest re-signature is answered with the state");
     };
     assert_eq!(state.commit, Lsn(2));
     assert!(matches!(
-        k1.step(&w, 40, append(2, vec![ct2], honest)).0,
+        k1.step(&w, 40, 0, append(2, vec![ct2], honest)).0,
         SegReply::Accepted { accepted: Lsn(2), .. }
     ));
 }
@@ -508,11 +506,11 @@ fn a_reseal_with_another_previous_is_equivocation() {
 /// An honest duplicate is still `Accepted` and can advance the commit.
 #[test]
 fn a_duplicate_append_with_another_chain_is_equivocation() {
-    let mut k1 = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
     let w = caller(1, "p1");
     let g = genesis(Predecessor::Empty, 1, 1);
     let id = g.id();
-    assert_eq!(k1.step(&w, 0, SegRequest::Genesis { genesis: g.clone() }).0, SegReply::Created);
+    assert_eq!(k1.step(&w, 0, 0, SegRequest::Genesis { genesis: g.clone() }).0, SegReply::Created);
     let signer = logkeeper_contract::Signer::from_seed(&[1; 32]);
     let ct1 = logkeeper_testkit::sealed_fixture(false, b"ct1");
     let ct2 = logkeeper_testkit::sealed_fixture(false, b"ct2");
@@ -528,11 +526,11 @@ fn a_duplicate_append_with_another_chain_is_equivocation() {
         seal,
     };
     assert!(matches!(
-        k1.step(&w, 10, append(1, vec![ct1], a)).0,
+        k1.step(&w, 10, 0, append(1, vec![ct1], a)).0,
         SegReply::Accepted { accepted: Lsn(1), .. }
     ));
     assert!(matches!(
-        k1.step(&w, 20, append(2, vec![ct2.clone()], b)).0,
+        k1.step(&w, 20, 0, append(2, vec![ct2.clone()], b)).0,
         SegReply::Accepted { accepted: Lsn(2), .. }
     ));
 
@@ -543,14 +541,14 @@ fn a_duplicate_append_with_another_chain_is_equivocation() {
     );
     assert!(!other_chain.reseals(&b) && other_chain.equivocates(&b));
     let before = k1.state(id).unwrap();
-    let (reply, events) = k1.step(&w, 30, append(2, vec![ct2.clone()], other_chain));
+    let (reply, events) = k1.step(&w, 30, 0, append(2, vec![ct2.clone()], other_chain));
     assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: Some(b) }));
     assert!(events.is_empty(), "a definite refusal stores nothing");
     assert_eq!(k1.state(id).unwrap(), before, "a definite refusal changes nothing");
 
     let honest = BatchSeal::sign_batch(&signer, id, b.last, b.previous_last, b.previous, b.chain, b.plain_root, Lsn(2));
     assert!(matches!(
-        k1.step(&w, 40, append(2, vec![ct2], honest)).0,
+        k1.step(&w, 40, 0, append(2, vec![ct2], honest)).0,
         SegReply::Accepted { accepted: Lsn(2), .. }
     ));
     let after = k1.state(id).unwrap();
@@ -563,8 +561,8 @@ fn plaintext_root_mismatch_refuses_append_repair_replay_and_serving() {
     let g = genesis(Predecessor::Empty, 1, 1);
     let id = g.id();
     let w = caller(1, "p1");
-    let mut keeper = Segments::new(KeeperId(1), "a", 1_000, 16);
-    keeper.step(&w, 0, SegRequest::Genesis { genesis: g.clone() });
+    let mut keeper = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
+    keeper.step(&w, 0, 0, SegRequest::Genesis { genesis: g.clone() });
     let mut writer = TestWriter::new(1, &g);
     let genuine = writer.append(
         vec![logkeeper_testkit::sealed_fixture(false, b"ct")], Lsn(0),
@@ -573,7 +571,7 @@ fn plaintext_root_mismatch_refuses_append_repair_replay_and_serving() {
         unreachable!();
     };
     records[0].plain_commit[0] ^= 1;
-    let (reply, events) = keeper.step(&w, 1, SegRequest::Append {
+    let (reply, events) = keeper.step(&w, 1, 0, SegRequest::Append {
         segment: id, at: Lsn(1), records: records.clone(), seal,
     });
     assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: None }));
@@ -585,16 +583,16 @@ fn plaintext_root_mismatch_refuses_append_repair_replay_and_serving() {
     assert_eq!(keeper.replay(event, 1), Err(SegRefusal::PlainRootMismatch { seal }));
     assert_eq!(keeper.state(id).unwrap().accepted, Lsn(0));
 
-    keeper.step(&w, 2, SegRequest::Fence { segment: id });
-    let (reply, events) = keeper.step(&w, 3, SegRequest::Repair {
+    keeper.step(&w, 2, 0, SegRequest::Fence { segment: id });
+    let (reply, events) = keeper.step(&w, 3, 0, SegRequest::Repair {
         segment: id, at: Lsn(1), records, seals: vec![seal],
     });
     assert_eq!(reply, SegReply::Refused(SegRefusal::PlainRootMismatch { seal }));
     assert!(events.is_empty());
 
-    let mut keeper = Segments::new(KeeperId(1), "a", 1_000, 16);
-    keeper.step(&w, 0, SegRequest::Genesis { genesis: g });
-    assert!(matches!(keeper.step(&w, 1, genuine).0, SegReply::Accepted { .. }));
+    let mut keeper = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
+    keeper.step(&w, 0, 0, SegRequest::Genesis { genesis: g });
+    assert!(matches!(keeper.step(&w, 1, 0, genuine).0, SegReply::Accepted { .. }));
     let Some(super::Slot::Live(live)) = keeper.slots.get_mut(&id) else {
         panic!("live slot");
     };
@@ -603,6 +601,6 @@ fn plaintext_root_mismatch_refuses_append_repair_replay_and_serving() {
         SegRequest::Read { segment: id, from: Lsn(1), max: 1 },
         SegRequest::PlainBatch { segment: id, at: Lsn(1) },
     ] {
-        assert_eq!(keeper.step(&w, 4, request).0, SegReply::Refused(SegRefusal::PlainRootMismatch { seal }));
+        assert_eq!(keeper.step(&w, 4, 0, request).0, SegReply::Refused(SegRefusal::PlainRootMismatch { seal }));
     }
 }

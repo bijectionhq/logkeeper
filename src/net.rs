@@ -81,7 +81,7 @@ mod tests {
     use logkeeper_proto::kwire::{Reply, Request};
 
     use super::*;
-    use logkeeper_keeper::{SegmentStore, StoreSettings};
+    use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
 
     use crate::register::MemoryRegisters;
     use crate::log::{KeeperSet, Log, LogConfig};
@@ -148,11 +148,11 @@ mod tests {
     fn open(dir: &Path) -> Arc<Mutex<HashMap<KeeperId, Arc<SegmentStore>>>> {
         let mut stores = HashMap::new();
         for m in members() {
-            let mut settings = StoreSettings::new(m.keeper, m.zone.clone(), QUIET_MS);
+            let identity = KeeperIdentity::signed(
+                m.zone, CellId::new("cell"), Arc::new(identities().issue(m.keeper)), identities(),
+            );
+            let mut settings = StoreSettings::new(identity, QUIET_MS);
             settings.capacity = 64;
-            settings.identity = Some(Arc::new(identities().issue(m.keeper)));
-            settings.verifier = Some(identities());
-            settings.cell = CellId::new("cell");
             let store = SegmentStore::open(&dir.join(format!("{}", m.keeper.0)), settings).unwrap();
             stores.insert(m.keeper, Arc::new(store));
         }

@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 
 use logkeeper_contract::SegmentId;
 
-use crate::core::Segments;
-
-use super::change::Change;
+use super::change::{Change, Published, Replay};
 use super::checkpoint::{Checkpoint, SlotCuts};
 use super::durability;
 use super::format::{Frame, corrupt, frame, open_append, publish, read_frame};
@@ -33,7 +31,7 @@ pub(super) struct Wal {
 }
 
 impl Wal {
-    pub(super) fn open(dir: &Path, segments: &mut Segments) -> io::Result<Self> {
+    pub(super) fn open(dir: &Path, state: &mut Published) -> io::Result<Self> {
         match fs::symlink_metadata(dir.join("segments.wal")) {
             Ok(_) => return Err(corrupt("unsupported legacy segments.wal format; segmented WAL required")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -42,7 +40,7 @@ impl Wal {
 
         fs::create_dir_all(dir.join("slots"))?;
         durability::sync_directory(dir)?;
-        let (cut, slot_cuts) = Checkpoint::load(dir, segments)?;
+        let (cut, slot_cuts) = Checkpoint::load(dir, state)?;
         let mut files = BTreeMap::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -75,7 +73,7 @@ impl Wal {
         let mut dirty = HashSet::new();
         for generation in first..=last {
             let path = files.get(&generation).ok_or_else(|| corrupt("missing WAL generation"))?;
-            replay(path, generation, generation == last, &slot_cuts, segments, &mut dirty)?;
+            replay(path, generation, generation == last, &slot_cuts, state, &mut dirty)?;
         }
         let path = files.get(&last).expect("last WAL exists");
         let file = open_append(path)?;
@@ -138,7 +136,7 @@ fn replay(
     generation: u64,
     active: bool,
     slot_cuts: &SlotCuts,
-    segments: &mut Segments,
+    state: &mut Published,
     dirty: &mut HashSet<SegmentId>,
 ) -> io::Result<()> {
     let file = OpenOptions::new().read(true).write(active).open(path)?;
@@ -165,8 +163,12 @@ fn replay(
                 let change = Change::decode(&body).ok_or_else(|| corrupt("invalid WAL event"))?;
                 let id = change.id();
                 dirty.insert(id);
-                let apply_slot = slot_cuts.get(&id).is_none_or(|cut| generation > *cut);
-                change.apply(segments, 0, apply_slot)
+                let replay = if slot_cuts.get(&id).is_some_and(|cut| generation <= *cut) {
+                    Replay::SlotCovered
+                } else {
+                    Replay::All
+                };
+                change.apply(state, 0, replay)
                     .map_err(|refusal| corrupt(&format!("WAL replay refused: {refusal:?}")))?;
             }
         }

@@ -10,7 +10,7 @@
 use std::{io, sync::Arc, time::Duration};
 
 use logkeeper_contract::{CellId, IdentitySigner, IdentityVerifier, KeeperId};
-use logkeeper_keeper::{SegmentStore, StoreSettings};
+use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
 use logkeeper_net::{NodeIdentity, ReloadingIdentity, SegmentService, serve_connection};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -39,7 +39,7 @@ impl Config {
         let (id, cell) = validate_identity(&self, &identity)?;
         let _ = reloading.acceptor()?;
         let keeper = logkeeper_contract::KeeperId(id.0);
-        let segments = open_store(&self, keeper, &reloading, &cell)?;
+        let segments = open_store(&self, &reloading, &cell)?;
         segments.set_draining(self.draining);
 
         let mut background = JoinSet::new();
@@ -71,21 +71,21 @@ fn validate_identity(config: &Config, identity: &NodeIdentity) -> io::Result<(Ke
 
 fn open_store(
     config: &Config,
-    keeper: KeeperId,
     reloading: &Arc<ReloadingIdentity>,
     cell: &CellId,
 ) -> io::Result<Arc<SegmentStore>> {
     Ok(Arc::new(SegmentStore::open(
         &config.data.join("segments"),
         StoreSettings {
-            keeper,
-            zone: config.zone.clone(),
+            identity: KeeperIdentity::signed(
+                config.zone.clone(),
+                Some(cell.clone()),
+                Arc::clone(reloading) as Arc<dyn IdentitySigner>,
+                Arc::clone(reloading) as Arc<dyn IdentityVerifier>,
+            ),
             quiet_ms: config.quiet_ms,
             capacity: config.capacity,
             expiry_ms: config.segment_expiry_secs.saturating_mul(1000),
-            identity: Some(Arc::clone(reloading) as Arc<dyn IdentitySigner>),
-            verifier: Some(Arc::clone(reloading) as Arc<dyn IdentityVerifier>),
-            cell: Some(cell.clone()),
         },
     )?))
 }

@@ -1,35 +1,12 @@
-use std::sync::Arc;
-
 use logkeeper_contract::{
-    IdentitySignature, IdentityVerifier, KeeperId, LOG_FORMAT, SegmentGenesis, SignKind,
+    LOG_FORMAT, SegmentGenesis,
 };
 use logkeeper_law as law;
 use logkeeper_proto::{Event, SegRefusal, SegReply};
 
 use super::{Caller, Segments, Slot, in_scope, predecessor_holds};
 
-/// Trusts no identity: a keeper without a verifier takes no signed predecessor.
-struct NoIdentities;
-
-impl IdentityVerifier for NoIdentities {
-    fn verify_identity(
-        &self,
-        _keeper: KeeperId,
-        _at_ms: u64,
-        _kind: SignKind,
-        _message: &[u8],
-        _signature: &IdentitySignature,
-    ) -> bool {
-        false
-    }
-}
-
 impl Segments {
-    pub fn with_verifier(mut self, verifier: Arc<dyn IdentityVerifier>) -> Self {
-        self.verifier = Some(verifier);
-        self
-    }
-
     pub(super) fn genesis(
         &mut self,
         caller: &Caller,
@@ -46,17 +23,13 @@ impl Segments {
         if !genesis.well_formed() {
             return refused(SegRefusal::Malformed);
         }
-        let verifier: &dyn IdentityVerifier = match &self.verifier {
-            Some(verifier) => verifier.as_ref(),
-            None => &NoIdentities,
-        };
-        if !predecessor_holds(&genesis, verifier) {
+        if !predecessor_holds(&genesis, self.identity.verifier()) {
             return refused(SegRefusal::Forged);
         }
         if !genesis
             .members
             .iter()
-            .any(|m| m.keeper == self.keeper && m.zone == self.zone)
+            .any(|m| m.keeper == self.identity.keeper() && m.zone == self.identity.zone())
         {
             return refused(SegRefusal::NotMember);
         }

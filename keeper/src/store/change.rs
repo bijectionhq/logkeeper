@@ -3,7 +3,20 @@ use std::sync::Arc;
 use logkeeper_contract::{BatchSeal, SegmentGenesis, SegmentId};
 use logkeeper_proto::{Event, SegRefusal, seal_verifies, wire};
 
-use crate::core::{Segments, advance_seal};
+use crate::advances::{AdvanceFeed, advance_seal};
+use crate::core::Segments;
+
+/// Segment slots and their feed share one durable publication boundary.
+pub(super) struct Published {
+    pub(super) segments: Segments,
+    pub(super) advances: AdvanceFeed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Replay {
+    All,
+    SlotCovered,
+}
 
 #[derive(Debug)]
 pub(super) enum Change {
@@ -38,7 +51,9 @@ impl Change {
         }
     }
 
-    pub(super) fn apply(self, segments: &mut Segments, now_ms: u64, apply_slot: bool) -> Result<(), SegRefusal> {
+    pub(super) fn apply(self, state: &mut Published, now_ms: u64, replay: Replay) -> Result<(), SegRefusal> {
+        let Published { segments, advances } = state;
+        let apply_slot = replay == Replay::All;
         if !apply_slot
             && let Self::Segment(event) | Self::Advance { event, .. } = &self
         {
@@ -48,13 +63,13 @@ impl Change {
             Self::Advance { event, genesis } => {
                 let (segment, seal) = advance_seal(&event).expect("advance event payload");
                 if apply_slot {
-                    segments.replay_slot(event, now_ms)?;
+                    segments.replay(event, now_ms)?;
                 } else if !seal_verifies(&genesis, segment, &seal) {
                     return Err(SegRefusal::Forged);
                 }
-                segments.advances.record(segment, genesis, seal);
+                advances.record(segment, genesis, seal);
             }
-            Self::Segment(event) if apply_slot => segments.replay_slot(event, now_ms)?,
+            Self::Segment(event) if apply_slot => segments.replay(event, now_ms)?,
             Self::Note { id, seal } if apply_slot => segments.restore_note(id, &seal)?,
             Self::Forget { id, issued_ms } if apply_slot => segments.forget(id, issued_ms),
             // The global floor outlives slot images already reflecting the removal.

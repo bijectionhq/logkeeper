@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use logkeeper_contract::{BATCH_SEAL_BYTES, BatchSeal, SealAdvance, SegmentGenesis, SegmentId};
 
-use crate::core::{ADVANCE_RETENTION, AdvanceFeed};
+use crate::advances::{ADVANCE_RETENTION, AdvanceFeed};
 
 use super::format::{corrupt, frame, required_frame};
 
