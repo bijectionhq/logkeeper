@@ -57,7 +57,7 @@ impl Log {
             // key), so dropping the installed segment's K_S erases it.
             let signer = Signer::generate();
             let data_key = Key32::random().map_err(|_| Refusal::Unreachable)?;
-            let Some(members) = self.inner.keepers.lock().choose(placement_nonce, &exclude) else {
+            let Some(members) = self.segments.io.keepers.lock().choose(placement_nonce, &exclude) else {
                 return Err(last_error);
             };
             let genesis = SegmentGenesis {
@@ -65,7 +65,7 @@ impl Log {
                 db: db.clone(),
                 feed_key: feed_key.clone(),
                 writer: self.key(),
-                writer_node: self.inner.port.node(),
+                writer_node: self.segments.io.port.node(),
                 segment_key: signer.public_key(),
                 base,
                 predecessor: predecessor.clone(),
@@ -74,7 +74,7 @@ impl Log {
                 nonce,
             };
             let seg_id = genesis.id();
-            let key_fut = self.inner.segment_keys.create(db, seg_id, expected, &data_key);
+            let key_fut = self.segments.segment_keys.create(db, seg_id, expected, &data_key);
             let keepers_fut = futures::future::join_all(members.iter().map(|m| {
                 self.call(
                     m.keeper,
@@ -142,8 +142,8 @@ impl Log {
             .map(|member| {
                 let (tx, rx) = mpsc::unbounded_channel::<Job>();
                 tokio::spawn(lane(
-                    self.inner.port.clone(),
-                    self.inner.config.clone(),
+                    self.segments.io.port.clone(),
+                    self.segments.io.config.clone(),
                     member.keeper,
                     rx,
                     stop.clone(),
@@ -176,11 +176,8 @@ impl Log {
             stop,
             degraded: AtomicBool::new(false),
         });
-        tokio::spawn(beacons(writer.clone(), self.inner.config.clone()));
-        self.inner
-            .writers
-            .lock()
-            .insert(segment.id, Arc::downgrade(&writer));
+        tokio::spawn(beacons(writer.clone(), self.segments.io.config.clone()));
+        self.segments.local.lock().install(segment.id, &writer);
         WriterHandle {
             host: Arc::new(self.clone()),
             core: writer,

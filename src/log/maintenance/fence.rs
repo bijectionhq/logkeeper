@@ -4,16 +4,16 @@ use logkeeper_contract::{
 };
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 
-use super::super::{Log, reads::{checked_seals, plain_fault}};
+use super::super::{SegmentReader, reads::{checked_seals, plain_fault}};
 
 /// Most records one repair or read page carries.
 const PAGE: u32 = 1024;
 
-impl Log {
+impl SegmentReader {
     pub(in crate::log) async fn fence_recover(&self, segment: &SegmentRef) -> ReadResult<FenceRecovery> {
         let members = &segment.genesis.members;
         let replies = futures::future::join_all(members.iter().map(|m| {
-            self.call(
+            self.io.call(
                 m.keeper,
                 SegRequest::Fence {
                     segment: segment.id,
@@ -84,7 +84,7 @@ impl Log {
                 .filter_map(|(keeper, state)| state.signed_fenced(*keeper))
                 .collect(),
         };
-        certificate.admits(segment, end, &chain, logkeeper_contract::Admit::Fenced, self.verifier())?;
+        certificate.admits(segment, end, &chain, logkeeper_contract::Admit::Fenced, self.heads.verifier.as_ref())?;
         let mut holding = fenced.iter().filter(|(_, s)| s.accepted == end).count();
         for (keeper, state) in fenced.iter().filter(|(_, s)| s.accepted < end) {
             if holding >= QUORUM {
@@ -102,7 +102,7 @@ impl Log {
                 .iter()
                 .find(|m| !fenced.iter().any(|(k, _)| *k == m.keeper))
             && let Ok(SegReply::Fenced(state)) = self
-                .call(
+                .io.call(
                     third.keeper,
                     SegRequest::Fence {
                         segment: segment.id,
@@ -146,7 +146,7 @@ impl Log {
             while next <= end && seals.is_empty() {
                 let want = u32::try_from((end.0 - next.0 + 1).min(u64::from(PAGE))).unwrap_or(PAGE);
                 let (page, page_seals) = match self
-                    .call(
+                    .io.call(
                         source,
                         SegRequest::Read {
                             segment: segment.id,
@@ -189,7 +189,7 @@ impl Log {
                 return Ok(false);
             }
             match self
-                .call(
+                .io.call(
                     target,
                     SegRequest::Repair {
                         segment: segment.id,

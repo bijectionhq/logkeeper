@@ -688,7 +688,7 @@ files: contract/src/{head,roles}.rs; src/log/reads.rs; history/src/proof/anchor.
 obligation: A rootless split anchors only at the genesis whose id is bound by the sealed checkpoint.
   Feed and proof walks use valid predecessor links. The final segment's committed cut is capped at
   the split end, and a parked split admits proofs through its carried root basis.
-maps-to: `Head::split_segment`, `feed_via`, `Log::find_recorded_end`, `InclusionProof::resolve_anchor`
+maps-to: `Head::split_segment`, `feed_via`, `SegmentReader::find_recorded_end`, `InclusionProof::resolve_anchor`
 mutation-controls: Ignore the genesis id at the proof's first walk entry or the split end cap.
 
 ## FORK-DESCENT proof-sized termination and cost
@@ -826,7 +826,7 @@ obligation: `SetAnnex` yields `KeepHead` only on Hot or Cold with `Recovered::No
   the seal's expected head and the current head, the seal fails as before (design partner,
   2026-12-05).
 maps-to: `transition`, `HeadRecord::decode`, `Versioned<Head>::differs_only_by_annex`,
-  `Log::{set_annex,put_head,seal_steps,seal_attempt}`, `MemoryLog::set_annex`
+  `HeadAuthority::{set_annex,put_head}`, `Log::{seal_steps,seal_attempt}`, `MemoryLog::set_annex`
 mutation-controls: In law/src/head.rs change the Hot `SetAnnex` arm for `Recovered::NotRun`
   from `KeepHead` to `Fence` and require the open-head self-transition assertion to fail.
   In src/log/heads/seal.rs construct the CAS record with an empty annex or skip the retry
@@ -861,3 +861,18 @@ maps-to: `cold_successor`, `fenced_successor`, `BirthLoss::{step,finish}`
 mutation-controls: Drop the certificate from a park, change its masking fold, or
   use a lost segment's volatile end as its durable point. Each mutation must fail
   its obligation.
+
+## W4d-local-segments Local segment states and bounded fence caching
+status: todo
+files: src/log/local.rs; src/log/heads/seal.rs; src/log/reads.rs; src/log/maintenance.rs
+obligation: A segment has one local state. A winning head CAS may take the
+  old writer and record its recovered end. A concurrent read cannot displace
+  the writer, and releasing that writer cannot remove a recorded end.
+  Only a certified or head-recorded end can enter the bounded FIFO. Eviction
+  may require finding the end again from the register and its reachable
+  lineage. Dropping the key forgets the cache entry. Orphan collection uses
+  the key listing for the target database and retains a local orphan's base
+  guard across failed or concurrent collection attempts.
+maps-to: `LocalSegments::{settle,release,remember_end,forget,orphan_base}`, `Log::drop_orphans`
+mutation-controls: Let a read overwrite Writing, let release erase Fenced,
+  or let FIFO eviction remove Orphan. Each mutation must fail the obligation.

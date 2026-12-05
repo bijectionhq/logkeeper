@@ -11,16 +11,15 @@ use logkeeper_contract::{
 
 use crate::register::{Condition, RegisterError, Tag, head_key};
 
-use super::{Log, after_send, random_nonce, register_error};
+use super::{HeadAuthority, Log, after_send, random_nonce, register_error};
 
-impl Log {
+impl HeadAuthority {
     async fn write_head_record(
         &self,
         record: &HeadRecord,
         condition: Condition,
     ) -> Result<Tag, RegisterError> {
-        self.inner
-            .registers
+        self.registers
             .put(&head_key(&record.db), Bytes::from(record.bytes()), condition)
             .await
     }
@@ -71,10 +70,10 @@ impl Log {
             annex,
             head: value,
         };
-        let roots = self.roots();
+        let roots = self.roots.as_ref();
         record
             .head
-            .check_basis(db, self.verifier(), Some(roots.as_ref()))?;
+            .check_basis(db, self.verifier.as_ref(), Some(roots))?;
         if self.put_head(&record, Condition::Absent).await? {
             Ok(record.into())
         } else {
@@ -123,6 +122,21 @@ impl Log {
             }
             Err(error) => Err(register_error(error).into()),
         }
+    }
+}
+
+impl Log {
+    pub async fn birth(&self, db: &DbRef, birth: Birth) -> WriteResult<Versioned<Head>> {
+        self.heads.birth(db, birth).await
+    }
+
+    pub async fn set_annex(
+        &self,
+        db: &DbRef,
+        expected: HeadVersion,
+        annex: Bytes,
+    ) -> WriteResult<Versioned<Head>> {
+        self.heads.set_annex(db, expected, annex).await
     }
 
     /// Walks predecessors of a lost segment to determine its birth basis

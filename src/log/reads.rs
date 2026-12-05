@@ -11,15 +11,9 @@ use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 use tokio::time::Instant;
 
-use super::{Log, segment_key_error};
+use super::{HeadAuthority, Log, SegmentReader, segment_key_error};
 
-impl Log {
-    /// The head, by a strongly consistent read. Never caches.
-    pub async fn head(&self, db: &DbRef) -> ReadResult<Option<Versioned<Head>>> {
-        self.scoped(db)?;
-        Ok(self.read_head(db).await?.map(|(record, _)| record.into()))
-    }
-
+impl SegmentReader {
     /// One fresh-read query (`IDEAL.md` §0.3 item 1, single reader rule):
     /// asks all three members and returns as soon as a quorum answers; if ANY
     /// responder in that quorum is fenced, the result is `fenced: true` at once
@@ -30,13 +24,13 @@ impl Log {
 
     /// One query round: the combined answer and the quorum's states.
     async fn query_states(&self, segment: &SegmentRef) -> ReadResult<(Query, Vec<SegState>)> {
-        self.scoped(segment.db())?;
+        self.heads.scoped(segment.db())?;
         let mut pending: FuturesUnordered<_> = segment
             .genesis
             .members
             .iter()
             .map(|m| {
-                self.call(
+                self.io.call(
                     m.keeper,
                     SegRequest::Query {
                         segment: segment.id,
@@ -67,70 +61,11 @@ impl Log {
         })
     }
 
-    /// The single reader rule (`IDEAL.md` §0.3 item 1): re-read the head (never
-    /// a cached `Cold`), query its segment, re-read on `fenced`, re-query
-    /// until one post-invocation response from an all-unfenced quorum shows
-    /// `commit >= target`.
-    pub async fn fresh(&self, db: &DbRef) -> ReadResult<Fresh> {
-        let deadline = Instant::now() + self.inner.config.fresh_deadline;
-        let mut pause = Duration::from_millis(1);
-        let mut last_head_version = None;
-        loop {
-            let head = self.head(db).await?.ok_or(Refusal::NotFound)?;
-            let same_head = last_head_version == Some(head.version);
-            last_head_version = Some(head.version);
-            let segment = match &head.value {
-                Head::Hot { genesis, .. } => SegmentRef::new(genesis.clone()),
-                _ => return Ok(Fresh::Settled(head)),
-            };
-            if same_head {
-                if Instant::now() >= deadline {
-                    return Err(Refusal::Unreachable);
-                }
-                tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(
-                    self.inner
-                        .config
-                        .beacon_interval
-                        .max(Duration::from_millis(1)),
-                );
-            }
-            loop {
-                match self.query(&segment).await {
-                    Ok(query) if query.fenced => break,
-                    Ok(query) if query.committed() => {
-                        return Ok(Fresh::Hot {
-                            head,
-                            segment,
-                            query,
-                        });
-                    }
-                    Ok(_) | Err(Refusal::Unreachable) => {}
-                    Err(Refusal::NotFound) => break,
-                    Err(error) => return Err(error),
-                }
-                if Instant::now() >= deadline {
-                    return Err(Refusal::Unreachable);
-                }
-                tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(
-                    self.inner
-                        .config
-                        .beacon_interval
-                        .max(Duration::from_millis(1)),
-                );
-            }
-            if Instant::now() >= deadline {
-                return Err(Refusal::Unreachable);
-            }
-        }
-    }
-
     pub async fn genesis(&self, segment: SegmentId, members: &[Member]) -> ReadResult<SegmentRef> {
         let replies = futures::future::join_all(
             members
                 .iter()
-                .map(|m| self.call(m.keeper, SegRequest::Describe { segment })),
+                .map(|m| self.io.call(m.keeper, SegRequest::Describe { segment })),
         )
         .await;
         replies
@@ -145,12 +80,17 @@ impl Log {
     }
 
     pub async fn predecessor(&self, segment: &SegmentRef) -> ReadResult<Option<SegmentRef>> {
-        self.scoped(segment.db())?;
+        self.heads.scoped(segment.db())?;
         match &segment.genesis.predecessor {
-            Predecessor::Segment {
-                id, members, end, ..
-            } => {
-                self.inner.ends.lock().insert(*id, *end);
+            Predecessor::Segment { id, base, members, end, chain, fence, .. } => {
+                if let Some(before) = base.0.checked_sub(1).map(Lsn)
+                    && fence.admits_for(
+                        *id, before, members, *end, chain, logkeeper_contract::Admit::Fenced,
+                        self.heads.verifier.as_ref(),
+                    ).is_ok()
+                {
+                    self.local.lock().remember_end(*id, *end);
+                }
                 Ok(Some(self.genesis(*id, members).await?))
             }
             _ => Ok(None),
@@ -158,7 +98,7 @@ impl Log {
     }
 
     async fn recorded_end(&self, segment: &SegmentRef) -> ReadResult<Option<Lsn>> {
-        let cached = self.inner.ends.lock().get(&segment.id).copied();
+        let cached = self.local.lock().end(segment.id);
         if cached.is_some() {
             return Ok(cached);
         }
@@ -166,13 +106,13 @@ impl Log {
     }
 
     pub(super) async fn find_recorded_end(&self, segment: &SegmentRef) -> ReadResult<Option<Lsn>> {
-        let Some(head) = self.head(segment.db()).await? else {
+        let Some(head) = self.heads.head(segment.db()).await? else {
             return Ok(None);
         };
         if let Some(checkpoint) = head.value.checkpoint()
             && let logkeeper_contract::CheckpointEvidence::Sealed { genesis, .. } = &checkpoint.evidence
             && genesis.id() == segment.id
-            && checkpoint.verify_evidence(self.verifier()).is_ok()
+            && checkpoint.verify_evidence(self.heads.verifier.as_ref()).is_ok()
         {
             return Ok(Some(checkpoint.through));
         }
@@ -197,7 +137,7 @@ impl Log {
                 ..
             } => {
                 let last = *last;
-                self.inner.ends.lock().insert(last.id(), end);
+                self.local.lock().remember_end(last.id(), end);
                 if last.id() == segment.id {
                     return Ok(Some(end));
                 }
@@ -211,15 +151,15 @@ impl Log {
                 return Ok(None);
             };
             let before = base.0.checked_sub(1).map(Lsn).ok_or(Refusal::Corrupted)?;
-            fence.admits_for(*id, before, members, *end, chain, logkeeper_contract::Admit::Fenced, self.verifier())?;
-            self.inner.ends.lock().insert(*id, *end);
+            fence.admits_for(*id, before, members, *end, chain, logkeeper_contract::Admit::Fenced, self.heads.verifier.as_ref())?;
+            self.local.lock().remember_end(*id, *end);
             if *id == segment.id {
                 return Ok(Some(*end));
             }
             let mut next = None;
             for member in members {
                 if let Ok(SegReply::Described { genesis }) = self
-                    .call(member.keeper, SegRequest::Describe { segment: *id })
+                    .io.call(member.keeper, SegRequest::Describe { segment: *id })
                     .await
                     && genesis.id() == *id
                 {
@@ -239,7 +179,7 @@ impl Log {
     /// seals, fetches `K_S` from the key home (cached <= `L_key`), opens
     /// payloads, and returns plaintext records plus the ciphertext chain digest.
     pub async fn read(&self, segment: &SegmentRef, from: Lsn, max: usize) -> ReadResult<Page> {
-        self.scoped(segment.db())?;
+        self.heads.scoped(segment.db())?;
         let (committed, sealed) = match self.recorded_end(segment).await? {
             Some(end) => (end, true),
             None => {
@@ -248,9 +188,7 @@ impl Log {
                     match self.recorded_end(segment).await? {
                         Some(end) => (end, true),
                         None => {
-                            if let Err(SegmentKeyError::Punctured) = self
-                                .inner
-                                .segment_keys
+                            if let Err(SegmentKeyError::Punctured) = self.segment_keys
                                 .get(segment.db(), segment.id)
                                 .await
                             {
@@ -274,9 +212,7 @@ impl Log {
             });
         }
         // Fetch K_S (cached <= L_key): if deleted, refuses Punctured immediately.
-        let seg_key = self
-            .inner
-            .segment_keys
+        let seg_key = self.segment_keys
             .get(segment.db(), segment.id)
             .await
             .map_err(segment_key_error)?;
@@ -288,7 +224,7 @@ impl Log {
         let mut trimmed = None;
         for member in &segment.genesis.members {
             match self
-                .call(
+                .io.call(
                     member.keeper,
                     SegRequest::Read {
                         segment: segment.id,
@@ -365,10 +301,6 @@ impl Log {
         })
     }
 
-    pub async fn feed(&self, db: &DbRef, from: Lsn, max: usize) -> ReadResult<Feed> {
-        feed_via(self, self, db, from, max).await
-    }
-
     /// HEADS-v1 H3: one query round; the verified writer seal with the
     /// highest `last` at or below the quorum's committed position, from the
     /// responders' tip and signed seals. `None` for an empty segment (or
@@ -406,7 +338,7 @@ impl Log {
         after: Lsn,
         max: usize,
     ) -> ReadResult<Vec<BatchSeal>> {
-        self.scoped(segment.db())?;
+        self.heads.scoped(segment.db())?;
         let committed = self.committed_bound(segment).await?;
         let from = Lsn(after.0.saturating_add(1)).max(segment.genesis.base);
         if max == 0 || from > committed {
@@ -444,7 +376,7 @@ impl Log {
     /// HEADS-v1 H9: the writer's seal of the batch holding `at`, read from
     /// the keepers, of a live or fenced segment not yet dropped.
     pub async fn seal_holding(&self, segment: &SegmentRef, at: Lsn) -> ReadResult<BatchSeal> {
-        self.scoped(segment.db())?;
+        self.heads.scoped(segment.db())?;
         if at < segment.genesis.base {
             return Err(Refusal::NotFound);
         }
@@ -488,14 +420,14 @@ impl Log {
 
     /// Reads all commitments of the committed batch holding `at`, without `K_S`.
     pub async fn plain_batch(&self, segment: &SegmentRef, at: Lsn) -> ReadResult<PlainBatch> {
-        self.scoped(segment.db())?;
+        self.heads.scoped(segment.db())?;
         let committed = self.committed_bound(segment).await?;
         if at < segment.genesis.base || at > committed {
             return Err(Refusal::NotFound);
         }
         let mut dropped = 0;
         for member in segment.members() {
-            match self.call(member.keeper, SegRequest::PlainBatch { segment: segment.id, at }).await {
+            match self.io.call(member.keeper, SegRequest::PlainBatch { segment: segment.id, at }).await {
                 Ok(SegReply::PlainBatch(batch))
                     if batch.seal.holds(at)
                         && batch.seal.last <= committed
@@ -529,7 +461,7 @@ impl Log {
     ) -> ReadResult<(Vec<BatchSeal>, Lsn)> {
         let max = (through.0 - from.0 + 1).min(u64::from(record_limit)) as u32;
         match self
-            .call(
+            .io.call(
                 keeper,
                 SegRequest::Read {
                     segment: segment.id,
@@ -696,6 +628,117 @@ fn combine(states: &[SegState]) -> Query {
         target: Lsn(combined.target),
         commit: Lsn(combined.commit),
         last_masking: Lsn(combined.last_masking),
+    }
+}
+
+impl HeadAuthority {
+    /// The head, by a strongly consistent read. Never caches.
+    pub async fn head(&self, db: &DbRef) -> ReadResult<Option<Versioned<Head>>> {
+        self.scoped(db)?;
+        Ok(self.read_head(db).await?.map(|(record, _)| record.into()))
+    }
+}
+
+impl Log {
+    pub async fn head(&self, db: &DbRef) -> ReadResult<Option<Versioned<Head>>> {
+        self.heads.head(db).await
+    }
+
+    /// The single reader rule (`IDEAL.md` §0.3 item 1): re-read the head (never
+    /// a cached `Cold`), query its segment, re-read on `fenced`, re-query
+    /// until one post-invocation response from an all-unfenced quorum shows
+    /// `commit >= target`.
+    pub async fn fresh(&self, db: &DbRef) -> ReadResult<Fresh> {
+        let deadline = Instant::now() + self.config().fresh_deadline;
+        let mut pause = Duration::from_millis(1);
+        let mut last_head_version = None;
+        loop {
+            let head = self.head(db).await?.ok_or(Refusal::NotFound)?;
+            let same_head = last_head_version == Some(head.version);
+            last_head_version = Some(head.version);
+            let segment = match &head.value {
+                Head::Hot { genesis, .. } => SegmentRef::new(genesis.clone()),
+                _ => return Ok(Fresh::Settled(head)),
+            };
+            if same_head {
+                if Instant::now() >= deadline {
+                    return Err(Refusal::Unreachable);
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(
+                    self.config()
+                        .beacon_interval
+                        .max(Duration::from_millis(1)),
+                );
+            }
+            loop {
+                match self.query(&segment).await {
+                    Ok(query) if query.fenced => break,
+                    Ok(query) if query.committed() => {
+                        return Ok(Fresh::Hot {
+                            head,
+                            segment,
+                            query,
+                        });
+                    }
+                    Ok(_) | Err(Refusal::Unreachable) => {}
+                    Err(Refusal::NotFound) => break,
+                    Err(error) => return Err(error),
+                }
+                if Instant::now() >= deadline {
+                    return Err(Refusal::Unreachable);
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(
+                    self.config()
+                        .beacon_interval
+                        .max(Duration::from_millis(1)),
+                );
+            }
+            if Instant::now() >= deadline {
+                return Err(Refusal::Unreachable);
+            }
+        }
+    }
+
+    pub async fn feed(&self, db: &DbRef, from: Lsn, max: usize) -> ReadResult<Feed> {
+        feed_via(self, self, db, from, max).await
+    }
+
+    pub async fn query(&self, segment: &SegmentRef) -> ReadResult<Query> {
+        self.segments.query(segment).await
+    }
+
+    pub async fn read(&self, segment: &SegmentRef, from: Lsn, max: usize) -> ReadResult<Page> {
+        self.segments.read(segment, from, max).await
+    }
+
+    pub async fn predecessor(&self, segment: &SegmentRef) -> ReadResult<Option<SegmentRef>> {
+        self.segments.predecessor(segment).await
+    }
+
+    pub async fn genesis(&self, segment: SegmentId, members: &[Member]) -> ReadResult<SegmentRef> {
+        self.segments.genesis(segment, members).await
+    }
+
+    pub async fn latest_seal(&self, segment: &SegmentRef) -> ReadResult<Option<BatchSeal>> {
+        self.segments.latest_seal(segment).await
+    }
+
+    pub async fn seals_after(&self, segment: &SegmentRef, after: Lsn, max: usize) -> ReadResult<Vec<BatchSeal>> {
+        self.segments.seals_after(segment, after, max).await
+    }
+
+    pub async fn plain_batch(&self, segment: &SegmentRef, at: Lsn) -> ReadResult<PlainBatch> {
+        self.segments.plain_batch(segment, at).await
+    }
+
+    pub async fn seal_holding(&self, segment: &SegmentRef, at: Lsn) -> ReadResult<BatchSeal> {
+        self.segments.seal_holding(segment, at).await
+    }
+
+    pub async fn recovery_bound(&self, segment: &SegmentRef, held: &BatchSeal) -> ReadResult<RecoveryBound> {
+        self.segments.recovery_bound(segment, held).await
     }
 }
 

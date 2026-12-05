@@ -15,7 +15,7 @@ impl PoolFeed for Log {
         limit: usize,
     ) -> BoxFuture<'a, ReadResult<Advances>> {
         Box::pin(async move {
-            if self.inner.cell != scope.cell || self.inner.pool != scope.pool || scope.pool.is_reserved() {
+            if self.heads.cell != scope.cell || self.heads.pool != scope.pool || scope.pool.is_reserved() {
                 return Err(Refusal::NotInScope);
             }
             if intervals.is_empty() || intervals.len() > MAX_ADVANCE_INTERVALS as usize

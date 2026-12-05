@@ -6,7 +6,7 @@ use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
 use tokio::time::Instant;
 
-use super::{Log, rank_score};
+use super::{Log, WitnessClock, rank_score};
 
 /// Keepers asked per witness zone at most: the first, and a second if the
 /// first's answer fails (S3).
@@ -54,7 +54,7 @@ pub(crate) fn witness_picks(members: &[Member], node: u128, nonce: &[u8; 32]) ->
     picks
 }
 
-impl Log {
+impl WitnessClock {
     /// Keeper-witnessed wall time for `scope.cell`, with no write and no
     /// segment: one fresh round to `QUORUM + 1` zones of the node's keepers,
     /// one keeper each, and a second keeper in a zone whose first answer
@@ -68,8 +68,8 @@ impl Log {
     /// keeper refused the cell), and `lo`/`hi` are their min/max. Never
     /// reused: every answer is signed over the caller's `nonce`.
     pub async fn witness(&self, scope: &Scope, nonce: [u8; 32]) -> ReadResult<Witnessed> {
-        let members = self.inner.keepers.lock().members();
-        let picks = witness_picks(&members, self.node().0, &nonce);
+        let members = self.io.keepers.lock().members();
+        let picks = witness_picks(&members, self.io.port.node().0, &nonce);
         let sent_at = Instant::now();
         let zones = futures::future::join_all(picks.iter().map(|asked| async move {
             let mut refused = false;
@@ -78,11 +78,11 @@ impl Log {
                     cell: scope.cell.clone(),
                     nonce,
                 };
-                match self.call(member.keeper, request).await {
+                match self.io.call(member.keeper, request).await {
                     Ok(SegReply::Witnessed(answer))
                         if answer.keeper == member.keeper
                             && answer.zone == member.zone
-                            && answer.verifies(&scope.cell, &nonce, self.verifier()) =>
+                            && answer.verifies(&scope.cell, &nonce, self.verifier.as_ref()) =>
                     {
                         return (Some(answer), refused);
                     }
@@ -105,7 +105,7 @@ impl Log {
         }
         if Witnessed::zones(&Witnessed::inliers(&answers)) >= QUORUM {
             let witnessed = Witnessed::of(answers);
-            if scope.cell == self.inner.cell {
+            if scope.cell == self.cell {
                 self.note_time(witnessed.clone(), sent_at);
             }
             Ok(witnessed)
@@ -127,7 +127,7 @@ impl Log {
     /// result carries the anchoring round's answers, if any, and is not
     /// checkable against a caller's nonce.
     pub async fn bounded_time(&self, scope: &Scope) -> ReadResult<Witnessed> {
-        if scope.cell == self.inner.cell {
+        if scope.cell == self.cell {
             if let Some(reused) = self.reused_time() {
                 return Ok(reused);
             }
@@ -139,12 +139,12 @@ impl Log {
     }
 
     fn reused_time(&self) -> Option<Witnessed> {
-        let (at, anchor) = self.inner.time.lock().clone()?;
+        let (at, anchor) = self.time.lock().clone()?;
         let window = law::witness_reuse(
             anchor.time.lo,
             anchor.time.hi,
             micros(Instant::now().saturating_duration_since(at)),
-            micros(self.inner.config.witness_reuse),
+            micros(self.io.config.witness_reuse),
             WITNESS_DRIFT_PPM,
             micros(MAX_WITNESS_STEP),
         )?;
@@ -167,7 +167,7 @@ impl Log {
         let at = Instant::now();
         let round = i64::try_from(micros(at.saturating_duration_since(sent_at))).unwrap_or(i64::MAX);
         witnessed.time.hi = witnessed.time.hi.saturating_add(round);
-        *self.inner.time.lock() = Some((at, witnessed));
+        *self.time.lock() = Some((at, witnessed));
     }
 
     /// Records a writer's append acks (`(keeper, wall µs)` of distinct
@@ -197,6 +197,16 @@ impl Log {
             },
             sent_at,
         );
+    }
+}
+
+impl Log {
+    pub async fn witness(&self, scope: &Scope, nonce: [u8; 32]) -> ReadResult<Witnessed> {
+        self.clock.witness(scope, nonce).await
+    }
+
+    pub async fn bounded_time(&self, scope: &Scope) -> ReadResult<Witnessed> {
+        self.clock.bounded_time(scope).await
     }
 }
 

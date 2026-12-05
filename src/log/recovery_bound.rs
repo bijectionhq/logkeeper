@@ -5,9 +5,9 @@ use logkeeper_contract::{
 };
 use logkeeper_law as law;
 
-use super::Log;
+use super::SegmentReader;
 
-impl Log {
+impl SegmentReader {
     /// The inclusive recovery cut after equivocation, corroborated by a
     /// quorum of keepers on the chain of the supplied held seal.
     pub async fn recovery_bound(
@@ -15,7 +15,7 @@ impl Log {
         segment: &SegmentRef,
         held: &BatchSeal,
     ) -> ReadResult<RecoveryBound> {
-        self.scoped(segment.db())?;
+        self.heads.scoped(segment.db())?;
         let genesis = segment.genesis.header();
         if segment.id != genesis.id()
             || !genesis.well_formed()

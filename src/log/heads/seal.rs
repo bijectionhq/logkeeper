@@ -1,5 +1,3 @@
-use std::sync::Weak;
-
 use logkeeper_contract::{
     DbRef, FenceOutcome, Head, HeadRecord, HeadVersion, Next, Planned, Recovered, Refusal,
     Sealed, Versioned, WriteResult, check_seal_inputs, successor,
@@ -21,7 +19,7 @@ impl Log {
         sent: &mut bool,
     ) -> WriteResult<Sealed> {
         self.scoped(db)?;
-        let (mut current, mut tag) = self.read_head(db).await?.ok_or(Refusal::NotFound)?;
+        let (mut current, mut tag) = self.heads.read_head(db).await?.ok_or(Refusal::NotFound)?;
         // A writer's reseal already read its head. Accept an annex-only
         // update between that observation and this one.
         let annex_only = current.version > expected
@@ -36,7 +34,7 @@ impl Log {
             if let Some(sealed) = self.seal_attempt(db, &current, tag, next.clone(), sent).await? {
                 return Ok(sealed);
             }
-            let Ok(Some((now, now_tag))) = self.read_head(db).await else {
+            let Ok(Some((now, now_tag))) = self.heads.read_head(db).await else {
                 return Err(seal_conflict(current).into());
             };
             if now.version <= current.version || now.nonce != current.nonce || now.head != current.head {
@@ -68,11 +66,11 @@ impl Log {
         let initial = successor(&observed, next.clone(), Recovered::NotRun, fetched_root.clone())?;
         let (plan, hot, fenced_end) = match initial {
             Planned::Fence(segment) => {
-                if let Some(writer) = self.inner.writers.lock().get(&segment.id).and_then(Weak::upgrade) {
+                if let Some(writer) = self.segments.local.lock().writer(segment.id) {
                     writer.mark(Refusal::Fenced);
                 }
                 *sent = true;
-                let (outcome, end) = match self.fence_recover(&segment).await {
+                let (outcome, end) = match self.segments.fence_recover(&segment).await {
                     Ok(recovered) => {
                         let end = recovered.end;
                         (FenceOutcome::Fenced(Box::new(recovered)), Some(end))
@@ -119,7 +117,7 @@ impl Log {
             head: value,
             annex: current.annex.clone(),
         };
-        let (outcome, cas_error) = match self.put_head(&record, Condition::Matches(tag)).await {
+        let (outcome, cas_error) = match self.heads.put_head(&record, Condition::Matches(tag)).await {
             Ok(true) => (law::CasOutcome::Won, None),
             Ok(false) => (law::CasOutcome::Lost, None),
             Err(error) => (law::CasOutcome::Ambiguous, Some(error)),
@@ -150,12 +148,9 @@ impl Log {
         // a writer this process held for it stops.
         let mut old_writer = None;
         if let Some(old) = &hot {
-            if let Some(end) = fenced_end {
-                self.inner.ends.lock().insert(old.id, end);
-            }
             // The old core stops; its handle, if alive, now refuses
             // `Definite(Fenced)` (it was marked before the fence).
-            if let Some(writer) = self.inner.writers.lock().remove(&old.id).and_then(|w| w.upgrade()) {
+            if let Some(writer) = self.segments.local.lock().settle(old.id, fenced_end) {
                 writer.stop.cancel();
                 old_writer = Some(writer);
             }

@@ -15,18 +15,19 @@ mod clock;
 mod genesis;
 mod heads;
 mod maintenance;
+mod local;
 mod reads;
 mod recovery_bound;
 mod writer_host;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use logkeeper_contract::{
     BatchSeal, CellId, D_SEG, DbRef, HeadRecord, IdentityVerifier, KeeperId, KeyDigest, Lsn,
     MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, WITNESS_REUSE, ReadResult, Refusal, RootFetch, SegmentId,
-    SegmentKeyError, SegmentKeys, UnknownCause, WriteError,
+    SegmentKeyError, SegmentKeys, UnknownCause, Witnessed, WriteError,
 };
 use logkeeper_proto::{HintState, SegRefusal, SegReply, SegRequest};
 use logkeeper_law as law;
@@ -35,7 +36,8 @@ use sha2::{Digest, Sha256};
 
 use crate::port::{KeeperPort, PortError};
 use crate::register::{self, RegisterError, RegisterStore, head_key};
-use crate::writer::WriterCore;
+use self::local::LocalSegments;
+use tokio::time::Instant;
 
 /// Default maximum lifetime of one segment key (`D_seg = 24 h`, `IDEAL.md` §0.1).
 pub(crate) const DEFAULT_SEGMENT_LIFETIME: Duration = D_SEG;
@@ -261,46 +263,42 @@ impl KeeperSet {
     }
 }
 
-struct Inner {
-    port: Arc<dyn KeeperPort>,
+/// The one head register authority and its verification dependencies.
+struct HeadAuthority {
     registers: Arc<dyn RegisterStore>,
-    segment_keys: Arc<dyn SegmentKeys>,
-    keepers: Mutex<KeeperSet>,
     cell: CellId,
     pool: PoolId,
-    config: LogConfig,
-    /// Cores of the writers this process holds, by segment. Weak: a core
-    /// lives only as long as its `WriterHandle` (and its tasks, briefly).
-    writers: Mutex<HashMap<SegmentId, Weak<WriterCore>>>,
-    ends: Mutex<HashMap<SegmentId, Lsn>>,
-    /// Prepared segments whose Hot CAS failed or was ambiguous (or whose
-    /// genesis did not complete). `K_S` is never deleted on the genesis path;
-    /// orphaned keys below an installed head and outside its chain are deleted
-    /// only after a subsequent winning CAS (`SPEC-REVIEW-1` item 7).
-    orphans: Mutex<HashMap<DbRef, Vec<(SegmentId, Lsn)>>>,
     verifier: Arc<dyn IdentityVerifier>,
-    /// Fetches immutable root objects by `(db, digest)` for
-    /// [`Checkpoint::verify`](logkeeper_contract::Checkpoint::verify); fixed at construction (`NoRoots` fails closed).
     roots: Arc<dyn RootFetch>,
-    /// The latest witnessed interval and the local instant it holds at,
-    /// from a witness round or a writer's append acks: what
-    /// [`Log::bounded_time`] reuses (S3).
-    time: Mutex<Option<(tokio::time::Instant, logkeeper_contract::Witnessed)>>,
 }
 
-impl Drop for Inner {
-    fn drop(&mut self) {
-        for writer in self.writers.lock().values().filter_map(Weak::upgrade) {
-            writer.stop.cancel();
-        }
-    }
+/// Shared keeper transport, timing configuration and placement view.
+struct KeeperIo {
+    port: Arc<dyn KeeperPort>,
+    keepers: Mutex<KeeperSet>,
+    config: LogConfig,
 }
 
-/// One node's handle on the log tier: keepers through `port`, heads through
-/// `registers`, and per-segment data keys through `segment_keys`.
+struct SegmentReader {
+    io: Arc<KeeperIo>,
+    heads: Arc<HeadAuthority>,
+    segment_keys: Arc<dyn SegmentKeys>,
+    local: Mutex<LocalSegments>,
+}
+
+struct WitnessClock {
+    io: Arc<KeeperIo>,
+    cell: CellId,
+    verifier: Arc<dyn IdentityVerifier>,
+    time: Mutex<Option<(Instant, Witnessed)>>,
+}
+
+/// One node's head, segment and keeper-clock capabilities.
 #[derive(Clone)]
 pub struct Log {
-    inner: Arc<Inner>,
+    heads: Arc<HeadAuthority>,
+    segments: Arc<SegmentReader>,
+    clock: Arc<WitnessClock>,
 }
 
 /// The caller's refusal for a keeper's `refusal`. `sent` is the seal the
@@ -395,71 +393,82 @@ impl Log {
         roots: Arc<dyn RootFetch>,
     ) -> Result<Self, String> {
         config.validate()?;
-        Ok(Self {
-            inner: Arc::new(Inner {
-                port,
-                registers,
-                segment_keys,
-                keepers: Mutex::new(keepers),
-                cell,
-                pool,
-                config,
-                writers: Mutex::default(),
-                ends: Mutex::default(),
-                orphans: Mutex::default(),
-                verifier,
-                roots,
-                time: Mutex::default(),
-            }),
-        })
+        let io = Arc::new(KeeperIo { port, keepers: Mutex::new(keepers), config });
+        let heads = Arc::new(HeadAuthority {
+            registers,
+            cell: cell.clone(),
+            pool,
+            verifier: verifier.clone(),
+            roots,
+        });
+        let segments = Arc::new(SegmentReader {
+            io: io.clone(),
+            heads: heads.clone(),
+            segment_keys,
+            local: Mutex::default(),
+        });
+        let clock = Arc::new(WitnessClock { io, cell, verifier, time: Mutex::default() });
+        Ok(Self { heads, segments, clock })
     }
 
     pub fn verifier(&self) -> &dyn IdentityVerifier {
-        self.inner.verifier.as_ref()
+        self.heads.verifier.as_ref()
     }
 
     pub fn segment_keys(&self) -> &Arc<dyn SegmentKeys> {
-        &self.inner.segment_keys
+        &self.segments.segment_keys
     }
 
     fn roots(&self) -> Arc<dyn RootFetch> {
-        self.inner.roots.clone()
+        self.heads.roots.clone()
     }
 
     pub fn key(&self) -> KeyDigest {
-        self.inner.port.key()
+        self.segments.io.port.key()
     }
 
     pub fn config(&self) -> &LogConfig {
-        &self.inner.config
+        &self.segments.io.config
     }
 
     /// This node's id: what its hint buckets and witness keepers are ranked by.
     pub fn node(&self) -> NodeId {
-        self.inner.port.node()
+        self.segments.io.port.node()
     }
 
     pub fn set_keepers(&self, keepers: KeeperSet) {
-        *self.inner.keepers.lock() = keepers;
+        *self.segments.io.keepers.lock() = keepers;
     }
 
     fn scoped(&self, db: &DbRef) -> ReadResult<()> {
-        if db.cell == self.inner.cell && db.pool == self.inner.pool {
-            Ok(())
-        } else {
-            Err(Refusal::NotInScope)
-        }
+        self.heads.scoped(db)
     }
 
     async fn call(&self, keeper: KeeperId, request: SegRequest) -> Result<SegReply, PortError> {
+        self.segments.io.call(keeper, request).await
+    }
+}
+
+impl KeeperIo {
+    async fn call(&self, keeper: KeeperId, request: SegRequest) -> Result<SegReply, PortError> {
         match tokio::time::timeout(
-            self.inner.config.call_timeout,
-            self.inner.port.call(keeper, request),
+            self.config.call_timeout,
+            self.port.call(keeper, request),
         )
         .await
         {
             Ok(reply) => reply,
             Err(_) => Err(PortError::TimedOut),
+        }
+    }
+}
+
+impl HeadAuthority {
+    fn scoped(&self, db: &DbRef) -> ReadResult<()> {
+        if db.cell == self.cell && db.pool == self.pool {
+            Ok(())
+        } else {
+            Err(Refusal::NotInScope)
         }
     }
 
@@ -468,7 +477,6 @@ impl Log {
     async fn read_head(&self, db: &DbRef) -> ReadResult<Option<(HeadRecord, register::Tag)>> {
         let key = head_key(db);
         let Some((bytes, tag)) = self
-            .inner
             .registers
             .get(&key)
             .await
@@ -492,7 +500,6 @@ impl Log {
         }
         Ok(())
     }
-
 }
 
 #[cfg(test)]

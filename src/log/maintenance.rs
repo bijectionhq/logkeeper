@@ -1,7 +1,7 @@
 mod fence;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use logkeeper_contract::{
@@ -19,11 +19,11 @@ impl Log {
     /// returns `Ended` before sending. Otherwise the fence is idempotent and
     /// a sent fence without a quorum returns `Unknown(Keepers)`.
     pub async fn fence(&self, segment: &SegmentRef) -> WriteResult<FenceCertificate> {
-        self.check_split_open(segment.db()).await?;
-        if let Some(writer) = self.inner.writers.lock().get(&segment.id).and_then(Weak::upgrade) {
+        self.heads.check_split_open(segment.db()).await?;
+        if let Some(writer) = self.segments.local.lock().writer(segment.id) {
             writer.mark(Refusal::Fenced);
         }
-        self.fence_recover(segment)
+        self.segments.fence_recover(segment)
             .await
             .map(|recovered| recovered.certificate)
             .map_err(|e| after_send(e, UnknownCause::Keepers))
@@ -104,7 +104,7 @@ impl Log {
         }))
         .await;
         if replies.iter().any(|r| matches!(r, Ok(SegReply::State(_)))) {
-            if let Some(writer) = self.inner.writers.lock().get(&segment.id).and_then(Weak::upgrade) {
+            if let Some(writer) = self.segments.local.lock().writer(segment.id) {
                 let mut state = writer.state.lock();
                 let ends = Arc::make_mut(&mut state.ends);
                 while ends.get(1).is_some_and(|end| end.last <= through) {
@@ -131,11 +131,11 @@ impl Log {
         // Cryptographic erasure first: delete K_S in the key home. Once the
         // delete is sent, an unreachable key home is an unknown outcome
         // (idempotent: a `K_S` tombstone is permanent; retry).
-        self.inner
-            .segment_keys
+        self.segments.segment_keys
             .delete(segment.db(), segment.id)
             .await
             .map_err(|e| after_send(segment_key_error(e), UnknownCause::Keepers))?;
+        self.segments.local.lock().forget(segment.id);
         // Hygiene: ask keepers to drop ciphertext bytes. `admit_drop` already
         // proved a quorum is fenced and `K_S` is now permanently deleted, so a
         // lagging minority keeper that missed the earlier fence gets fenced and
@@ -174,12 +174,7 @@ impl Log {
     }
 
     pub(super) fn record_orphan(&self, db: &DbRef, segment: SegmentId, base: Lsn) {
-        self.inner
-            .orphans
-            .lock()
-            .entry(db.clone())
-            .or_default()
-            .push((segment, base));
+        self.segments.local.lock().orphan(db, segment, base);
     }
 
     /// After a winning CAS from head version `expected` installed `installed`
@@ -198,20 +193,8 @@ impl Log {
     /// Fails closed: a failed listing deletes nothing, and a key whose delete
     /// fails stays for the next winning CAS.
     pub(super) async fn drop_orphans(&self, db: &DbRef, installed: &SegmentRef, expected: HeadVersion) {
-        let recorded: HashMap<SegmentId, Lsn> = self
-            .inner
-            .orphans
-            .lock()
-            .remove(db)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        let listed = match self.inner.segment_keys.list(db).await {
-            Ok(listed) => listed,
-            Err(_) => {
-                self.keep_orphans(db, recorded.into_iter().collect());
-                return;
-            }
+        let Ok(listed) = self.segments.segment_keys.list(db).await else {
+            return;
         };
         let head = expected.0.saturating_add(1);
         // Nothing listed could pass the version test: no chain walk needed.
@@ -219,11 +202,6 @@ impl Log {
             key.segment != installed.id && key.expected.is_some_and(|v| v.0 < head)
         };
         if !listed.iter().any(maybe) {
-            let live: HashSet<SegmentId> = listed.iter().map(|key| key.segment).collect();
-            self.keep_orphans(
-                db,
-                recorded.into_iter().filter(|(id, _)| live.contains(id)).collect(),
-            );
             return;
         }
         // Every segment a head, root or checkpoint reached from `installed`
@@ -269,49 +247,25 @@ impl Log {
                 .min()
                 .unwrap_or(expected.0)
         });
-        let mut remaining = Vec::new();
         for key in listed {
-            if key.segment == installed.id {
+            if named.contains(&key.segment) {
+                self.segments.local.lock().forget_orphan(db, key.segment);
                 continue;
             }
+            let recorded = self.segments.local.lock().orphan_base(db, key.segment);
             let deletable = law::listed_orphan_deletable(
-                named.contains(&key.segment),
+                false,
                 key.expected.is_some(),
                 key.expected.map_or(0, |v| v.0),
                 head,
                 floor.is_some(),
                 floor.unwrap_or(0),
-            ) && recorded.get(&key.segment).is_none_or(|base| {
+            ) && recorded.is_none_or(|base| {
                 law::orphan_deletable(false, base.0, installed.genesis.base.0)
             });
-            if !deletable {
-                // A named key is never a candidate again; any other is kept
-                // for a later install.
-                if !named.contains(&key.segment)
-                    && let Some(base) = recorded.get(&key.segment)
-                {
-                    remaining.push((key.segment, *base));
-                }
-                continue;
+            if deletable && self.segments.segment_keys.delete(db, key.segment).await.is_ok() {
+                self.segments.local.lock().forget_orphan(db, key.segment);
             }
-            if self.inner.segment_keys.delete(db, key.segment).await.is_err()
-                && let Some(base) = recorded.get(&key.segment)
-            {
-                remaining.push((key.segment, *base));
-            }
-        }
-        self.keep_orphans(db, remaining);
-    }
-
-    /// Puts `orphans` back among `db`'s in-process orphan records.
-    fn keep_orphans(&self, db: &DbRef, orphans: Vec<(SegmentId, Lsn)>) {
-        if !orphans.is_empty() {
-            self.inner
-                .orphans
-                .lock()
-                .entry(db.clone())
-                .or_default()
-                .extend(orphans);
         }
     }
 
@@ -357,11 +311,12 @@ impl Log {
         }
         // The delete was sent: an unreachable key home is an unknown outcome
         // (idempotent: retry).
-        self.inner
-            .segment_keys
+        self.segments.segment_keys
             .delete(db, orphan.id)
             .await
-            .map_err(|e| after_send(segment_key_error(e), UnknownCause::Keepers))
+            .map_err(|e| after_send(segment_key_error(e), UnknownCause::Keepers))?;
+        self.segments.local.lock().forget_orphan(db, orphan.id);
+        Ok(())
     }
 }
 

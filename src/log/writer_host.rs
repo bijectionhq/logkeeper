@@ -52,7 +52,7 @@ impl Log {
     ) -> WriteResult<Appended> {
         let writer = writer.clone();
         let segment = &writer.segment;
-        self.check_split_open(segment.db()).await?;
+        self.heads.check_split_open(segment.db()).await?;
         // The handle's keys: absent once it dropped (nothing may seal then).
         let (signer, data_key) = {
             let secrets = writer.secrets.lock();
@@ -72,10 +72,10 @@ impl Log {
             if roll_due(
                 writer.created_at.elapsed(),
                 state.encryptions,
-                self.inner.config.segment_lifetime,
-                self.inner.config.max_segment_records,
+                self.config().segment_lifetime,
+                self.config().max_segment_records,
             ) || state.encryptions.saturating_add(records.len() as u64)
-                > self.inner.config.max_segment_records
+                > self.config().max_segment_records
             {
                 state.broken = Some(Refusal::Expired);
                 return Err(Refusal::Expired.into());
@@ -219,7 +219,7 @@ impl Log {
         // A missing slot carries no fence evidence. On the slow path, use
         // the database's own head chain to recognize a retired segment.
         if acks.len() < QUORUM && missing && !fenced {
-            fenced = matches!(self.find_recorded_end(segment).await, Ok(Some(_)));
+            fenced = matches!(self.segments.find_recorded_end(segment).await, Ok(Some(_)));
         }
         if fenced {
             writer.mark(Refusal::Fenced);
@@ -228,7 +228,7 @@ impl Log {
         }
         if acks.len() >= QUORUM {
             // S3: the acks' keeper time is the node's reusable time too.
-            self.note_acks(&acks, sent_at);
+            self.clock.note_acks(&acks, sent_at);
             let witnessed = TimeWitness::of(acks);
             {
                 let mut state = writer.state.lock();
@@ -296,7 +296,7 @@ impl Log {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn writer_signer(&self, segment: SegmentId) -> Option<Arc<logkeeper_contract::Signer>> {
-        let core = self.inner.writers.lock().get(&segment)?.upgrade()?;
+        let core = self.segments.local.lock().writer(segment)?;
         core.signer()
     }
 
@@ -308,8 +308,8 @@ impl Log {
         let expired = roll_due(
             w.created_at.elapsed(),
             state.encryptions,
-            self.inner.config.segment_lifetime,
-            self.inner.config.max_segment_records,
+            self.config().segment_lifetime,
+            self.config().max_segment_records,
         );
         expired || law::needs_reseal(state.broken.is_some(), w.is_degraded())
     }
@@ -434,13 +434,6 @@ impl WriterHost for Log {
     }
 
     fn release(&self, segment: SegmentId) {
-        let mut writers = self.inner.writers.lock();
-        // Only a core that no handle holds any more is forgotten.
-        if writers
-            .get(&segment)
-            .is_some_and(|core| core.upgrade().is_none_or(|core| core.released()))
-        {
-            writers.remove(&segment);
-        }
+        self.segments.local.lock().release(segment);
     }
 }
