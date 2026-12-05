@@ -26,7 +26,7 @@ use std::time::Duration;
 use logkeeper_contract::{
     CellId, D_SEG, DbRef, HeadRecord, IdentityVerifier, KeeperId, KeyDigest, Lsn,
     MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, WITNESS_REUSE, ReadResult, Refusal, RootFetch, SegmentId,
-    SegmentKeyError, SegmentKeys, UnknownCause, Witnessed, WriteError,
+    SegmentKeyError, SegmentKeys, SegmentRef, UnknownCause, Witnessed, WriteError,
 };
 use logkeeper_proto::{HintState, SegRefusal, SegReply, SegRequest};
 use logkeeper_law as law;
@@ -475,6 +475,18 @@ impl HeadAuthority {
             return Err(Refusal::Corrupted);
         }
         Ok(Some((record, tag)))
+    }
+
+    /// A fresh register read authorizes only the current Hot segment.
+    async fn check_writer_epoch(&self, segment: &SegmentRef) -> ReadResult<()> {
+        let current = self.head(segment.db()).await?.ok_or(Refusal::Fenced)?;
+        if current.value.end_kind() == Some(law::EndKind::Split) {
+            return Err(Refusal::Ended { current: Box::new(current) });
+        }
+        if local::writer_epoch(&current.value) != Some(segment.id) {
+            return Err(Refusal::Fenced);
+        }
+        Ok(())
     }
 
     /// Detect a settled split even when a different node won its CAS.

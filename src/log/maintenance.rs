@@ -130,7 +130,7 @@ impl Log {
             .delete(segment.db(), segment.id)
             .await
             .map_err(|e| after_send(segment_key_error(e), UnknownCause::Keepers))?;
-        self.segments.local.lock().forget(segment.id);
+        self.segments.local.lock().forget_end(segment.id);
         // Hygiene: ask keepers to drop ciphertext bytes. `admit_drop` already
         // proved a quorum is fenced and `K_S` is now permanently deleted, so a
         // lagging minority keeper that missed the earlier fence gets fenced and

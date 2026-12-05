@@ -902,3 +902,22 @@ maps-to: `WriterCore::{start,append}`, `Lifecycle::{break_with,degrade}`,
   `WriterHandle::drop`, `Log::reseal_segment`
 mutation-controls: Let a late response make a released writer live or let
   expiration override a Fenced refusal. Each mutation must fail the obligation.
+
+## W4d-fence-eviction Eviction requires durable writer retirement
+status: todo
+files: src/log/local.rs; src/log/heads/seal.rs; src/log/reads.rs; src/log/segment_io.rs; src/writer/append.rs
+obligation: A fence end can enter the eviction queue only once a successful
+  head CAS or the observed durable head chain excludes that writer epoch.
+  Every new append first reads the head and can send only for its exact Hot
+  segment ID. Annex CASes retain that identity. Evicting a retired end
+  cannot re-admit its writer or an earlier writer. An append already in
+  flight is bounded by the fence quorum. Retired keeper tombstones cannot
+  recreate the old ID because their durable Genesis floor survives restart
+  and clock rollback.
+maps-to: `LocalSegments::{settle,remember_retired_end}`,
+  `HeadAuthority::check_writer_epoch`, `WriterCore::append`
+mutation-controls: Evict an end while the head still names that writer epoch
+  by bypassing the current-epoch check in `remember_retired_end`. The
+  protected-epoch assertions in `evicted_fence_end_cannot_reopen_the_writer_epoch`
+  must fail. Bypass the writer-epoch check after eviction and the same test's
+  definite refusal and no-send assertions must fail.

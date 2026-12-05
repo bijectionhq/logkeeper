@@ -580,9 +580,10 @@ The client composes `HeadAuthority` for the register and its CAS, `SegmentReader
 for keeper reads and segment-local state, and `WitnessClock` for the reusable interval.
 The latter two share the configured keeper transport and directory view. The segment reader
 owns one local map of `Writing(Weak<WriterCore>)`, `Fenced(Lsn)`, or `Orphan { db, base }`.
-The fence-end cache evicts its oldest entry at 4096 ends and forgets an entry after key
-deletion. Readers rediscover evicted evidence from the durable head and its reachable
-predecessors. Orphan collection uses the database's listed key IDs for local lookups.
+The fence-end cache admits only durably retired epochs and evicts its oldest entry at
+4096 ends. Dropping a segment forgets its cached end. Every append checks its segment ID
+against the current Hot head before sending. Readers rediscover evicted evidence from
+the durable head and its reachable predecessors. Orphan collection uses the database's listed key IDs for local lookups.
 
 The client's public surface gains no concrete writer type: callers hold `Box<dyn Writer>`.
 

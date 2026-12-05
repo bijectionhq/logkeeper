@@ -6,7 +6,7 @@ use logkeeper_law as law;
 
 use crate::register::{Condition, Tag};
 
-use super::super::{Log, random_nonce};
+use super::super::{Log, local::writer_epoch, random_nonce};
 
 impl Log {
     /// [`Self::seal`]'s steps; sets `sent` before the first keeper request.
@@ -150,7 +150,7 @@ impl Log {
         if let Some(old) = &hot {
             // The old core stops; its handle, if alive, now refuses
             // `Definite(Fenced)` (it was marked before the fence).
-            if let Some(writer) = self.segments.local.lock().settle(old.id, fenced_end) {
+            if let Some(writer) = self.segments.local.lock().settle(writer_epoch(&record.head), old.id, fenced_end) {
                 writer.halt();
                 old_writer = Some(writer);
             }

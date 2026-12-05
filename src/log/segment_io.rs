@@ -1,5 +1,5 @@
 use logkeeper_contract::{
-    BoxFuture, Checkpoint, DbRef, IdentityVerifier, KeeperId, Lsn, Head, Next, ReadResult,
+    BoxFuture, Checkpoint, IdentityVerifier, KeeperId, Lsn, Head, Next, ReadResult,
     Refusal, Sealed, SegmentId, SegmentRef, UnknownCause, Writer,
 };
 use tokio::time::Instant;
@@ -60,8 +60,8 @@ impl Log {
 }
 
 impl SegmentIo for Log {
-    fn check_split_open<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<()>> {
-        Box::pin(self.heads.check_split_open(db))
+    fn check_writer_epoch<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<()>> {
+        Box::pin(self.heads.check_writer_epoch(segment))
     }
 
     fn recorded_end<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<Lsn>>> {

@@ -275,6 +275,12 @@ another definite refusal settles the call. Resolving it uses the usual reseal an
 rule. A client never recreates a missing ID. This retirement rule leaves the SEALREC-v1 anchor
 set unchanged.
 
+The client's bounded cache admits a fence end only when a successful head CAS or a
+head-chain observation has retired that writer epoch. Appends first read the register
+and send only for its current Hot segment ID. Annex writes keep the ID. Eviction cannot
+restore append authority. An append already in flight still meets the durable quorum
+fence and the keepers' Genesis retirement floor.
+
 ## Continuation seal at a fenced end
 
 **Verdict: UNSOUND as a `BatchSeal`.** Suppose `P` fences at a positive end `E` with certified chain `C_P`, and

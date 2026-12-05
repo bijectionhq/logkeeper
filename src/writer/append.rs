@@ -48,7 +48,12 @@ impl WriterCore {
         records: Vec<Record>,
     ) -> WriteResult<Appended> {
         let segment = &self.segment;
-        io.check_split_open(segment.db()).await?;
+        if let Err(error) = io.check_writer_epoch(segment).await {
+            if error == Refusal::Fenced {
+                self.mark(Refusal::Fenced);
+            }
+            return Err(error.into());
+        }
         if records.len() > logkeeper_contract::MAX_APPEND_RECORDS {
             return Err(Refusal::TooLarge {
                 max: logkeeper_contract::MAX_APPEND_RECORDS,

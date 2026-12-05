@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use logkeeper_contract::{
-    Appended, BatchSeal, EMPTY_PLAIN_ROOT, BoxFuture, Checkpoint, DbRef, Digest32, FenceCertificate, IdentityVerifier, KeeperId, Key32, Lsn, ReadResult,
+    Appended, BatchSeal, EMPTY_PLAIN_ROOT, BoxFuture, Checkpoint, Digest32, FenceCertificate, IdentityVerifier, KeeperId, Key32, Lsn, ReadResult,
     Record, Refusal, ResealFailed, SegmentId, SegmentRef, Signer, WriteError, WriteResult, Writer, roll_due,
 };
 use logkeeper_proto::{SegReply, SegRequest};
@@ -254,7 +254,7 @@ pub(crate) enum ResealRefusal {
 
 /// Effects a writer needs from the node that installed it.
 pub(crate) trait SegmentIo: Send + Sync {
-    fn check_split_open<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<()>>;
+    fn check_writer_epoch<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<()>>;
     fn recorded_end<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<Lsn>>>;
     fn note_acks(&self, acks: &[(KeeperId, i64)], sent_at: Instant);
     fn verifier(&self) -> &dyn IdentityVerifier;

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -11,7 +12,7 @@ use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 use tokio::time::Instant;
 
-use super::{HeadAuthority, Log, SegmentReader, segment_key_error};
+use super::{HeadAuthority, Log, SegmentReader, local::writer_epoch, segment_key_error};
 
 impl SegmentReader {
     /// One fresh-read query (`IDEAL.md` §0.3 item 1, single reader rule):
@@ -82,17 +83,7 @@ impl SegmentReader {
     pub async fn predecessor(&self, segment: &SegmentRef) -> ReadResult<Option<SegmentRef>> {
         self.heads.scoped(segment.db())?;
         match &segment.genesis.predecessor {
-            Predecessor::Segment { id, base, members, end, chain, fence, .. } => {
-                if let Some(before) = base.0.checked_sub(1).map(Lsn)
-                    && fence.admits_for(
-                        *id, before, members, *end, chain, logkeeper_contract::Admit::Fenced,
-                        self.heads.verifier.as_ref(),
-                    ).is_ok()
-                {
-                    self.local.lock().remember_end(*id, *end);
-                }
-                Ok(Some(self.genesis(*id, members).await?))
-            }
+            Predecessor::Segment { id, members, .. } => Ok(Some(self.genesis(*id, members).await?)),
             _ => Ok(None),
         }
     }
@@ -109,6 +100,10 @@ impl SegmentReader {
         let Some(head) = self.heads.head(segment.db()).await? else {
             return Ok(None);
         };
+        let epoch = writer_epoch(&head.value);
+        if epoch == Some(segment.id) {
+            return Ok(None);
+        }
         if let Some(checkpoint) = head.value.checkpoint()
             && let logkeeper_contract::CheckpointEvidence::Sealed { genesis, .. } = &checkpoint.evidence
             && genesis.id() == segment.id
@@ -137,7 +132,7 @@ impl SegmentReader {
                 ..
             } => {
                 let last = *last;
-                self.local.lock().remember_end(last.id(), end);
+                self.local.lock().remember_retired_end(epoch, last.id(), end);
                 if last.id() == segment.id {
                     return Ok(Some(end));
                 }
@@ -145,14 +140,18 @@ impl SegmentReader {
             }
             _ => return Ok(None),
         };
-        for _ in 0..64 {
+        let mut visited = HashSet::from([cursor.id()]);
+        loop {
             let Predecessor::Segment { id, base, end, chain, members, fence, .. } = &cursor.predecessor
             else {
                 return Ok(None);
             };
+            if !visited.insert(*id) {
+                return Err(Refusal::Corrupted);
+            }
             let before = base.0.checked_sub(1).map(Lsn).ok_or(Refusal::Corrupted)?;
             fence.admits_for(*id, before, members, *end, chain, logkeeper_contract::Admit::Fenced, self.heads.verifier.as_ref())?;
-            self.local.lock().remember_end(*id, *end);
+            self.local.lock().remember_retired_end(epoch, *id, *end);
             if *id == segment.id {
                 return Ok(Some(*end));
             }
@@ -172,7 +171,6 @@ impl SegmentReader {
                 None => return Ok(None),
             }
         }
-        Ok(None)
     }
 
     /// Reads committed ciphertext records from keepers, verifies writer batch
