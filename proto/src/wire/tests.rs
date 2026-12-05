@@ -1,3 +1,4 @@
+use logkeeper_contract::Zone;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -31,7 +32,7 @@ fn genesis() -> SegmentGenesis {
             .zip(1u128..)
             .map(|(z, k)| Member {
                 keeper: KeeperId(k),
-                zone: z.to_owned(),
+                zone: Zone::new(z).unwrap(),
             })
             .collect(),
         masking_base: Lsn(0),
@@ -238,7 +239,7 @@ fn witness_requests_and_replies_round_trip() {
     assert_eq!(decode_request(&encode_request(&request)), Some(request));
     let ids = logkeeper_testkit::TestIdentities::new();
     let reply = SegReply::Witnessed(
-        SignedWitness::sign(&ids.issue(KeeperId(4)), &CellId::new("c1").unwrap(), "z", -5, &[9; 32])
+        SignedWitness::sign(&ids.issue(KeeperId(4)), &CellId::new("c1").unwrap(), &Zone::new("z").unwrap(), -5, &[9; 32])
             .unwrap(),
     );
     let bytes = encode_reply(&reply);

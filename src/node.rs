@@ -4,6 +4,7 @@
 //! `D_seg`, and keeper discovery. Keepers never access the key home; only
 //! nodes do.
 
+use logkeeper_contract::Zone;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ use logkeeper_net::{Discovery, NodeIdentity, ReloadingIdentity, connect};
 #[serde(deny_unknown_fields)]
 pub struct ConfiguredKeeper {
     pub keeper: uuid::Uuid,
-    pub zone: String,
+    pub zone: Zone,
     pub address: String,
 }
 
@@ -180,7 +181,7 @@ pub struct NodeConfig {
     /// nothing is listed, so the node is told its zones). Default: the
     /// distinct zones of `keepers`. Required with `keeper_hints`.
     #[serde(default)]
-    pub zones: Vec<String>,
+    pub zones: Vec<Zone>,
     /// `b`: hash points targeted per zone, one leaf read each (default
     /// `NODE_BUCKETS` = 3, SCALE-v1 S1, v1.1 S6).
     #[serde(default)]
@@ -235,8 +236,8 @@ impl NodeConfig {
 
     /// The cell's zones: `zones`, or else the distinct zones of `keepers`;
     /// sorted, without duplicates.
-    pub fn zones(&self) -> Vec<String> {
-        let mut zones: Vec<String> = if self.zones.is_empty() {
+    pub fn zones(&self) -> Vec<Zone> {
+        let mut zones: Vec<Zone> = if self.zones.is_empty() {
             self.keepers.iter().map(|keeper| keeper.zone.clone()).collect()
         } else {
             self.zones.clone()
@@ -246,7 +247,7 @@ impl NodeConfig {
         zones
     }
 
-    fn hint_zones(&self) -> io::Result<Vec<String>> {
+    fn hint_zones(&self) -> io::Result<Vec<Zone>> {
         let zones = self.zones();
         if zones.is_empty() {
             return Err(invalid("keeper hints need the cell's zones (`zones`, or `keepers`)"));
@@ -494,7 +495,7 @@ impl HintDiscovery {
     }
 
     /// The zones a member lookup searches.
-    pub fn set_zones(&self, zones: Vec<String>) {
+    pub fn set_zones(&self, zones: Vec<Zone>) {
         if let Some(lookup) = &self.lookup {
             lookup.set_zones(zones);
         }
@@ -552,7 +553,7 @@ pub struct KeeperDirectory {
     /// logs sharing this directory may run as different nodes.
     depths: Mutex<HashMap<NodeId, BucketDepths>>,
     /// The cell's zones (S8: from configuration, never listed).
-    zones: Vec<String>,
+    zones: Vec<Zone>,
 }
 
 impl KeeperDirectory {
@@ -565,7 +566,7 @@ impl KeeperDirectory {
     pub fn new(
         hints: Arc<dyn HintStore>,
         cell: impl Into<String>,
-        zones: Vec<String>,
+        zones: Vec<Zone>,
         discovery: Arc<HintDiscovery>,
     ) -> Self {
         Self {
@@ -670,7 +671,7 @@ mod tests {
         use logkeeper_proto::HintState;
 
         let hint = |keeper: u128, address: &str, expires_at_ms: u64| {
-            KeeperHint::of(KeeperId(keeper), "a", address, HintState::Active, expires_at_ms, 10)
+            KeeperHint::of(KeeperId(keeper), Zone::new("a").unwrap(), address, HintState::Active, expires_at_ms, 10)
         };
         let far = u64::MAX / 2;
         let discovery = HintDiscovery::new([(KeeperId(1), "seed:1".to_owned())]);

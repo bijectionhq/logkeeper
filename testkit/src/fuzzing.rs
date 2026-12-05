@@ -12,6 +12,7 @@
 //! Any panic is a finding. [`seeds`] are encoded valid calls, so a fuzzer
 //! (or [`mutate`]) starts from requests that reach deep paths.
 
+use logkeeper_contract::Zone;
 use logkeeper_contract::Caller;
 use logkeeper_keeper::{KeeperIdentity, Segments};
 use logkeeper_proto::{Event, SegRequest, SegState};
@@ -58,7 +59,7 @@ fn genesis(nonce: u128) -> SegmentGenesis {
             .zip(1..)
             .map(|(zone, k)| Member {
                 keeper: KeeperId(k),
-                zone: (*zone).to_owned(),
+                zone: Zone::new(*zone).unwrap(),
             })
             .collect(),
         masking_base: Lsn(0),
@@ -105,7 +106,7 @@ fn history() -> Vec<Vec<Record>> {
 /// A keeper holding segment 1 (records 1 and 2) and an empty segment 2,
 /// with the events that built it.
 fn keeper() -> (Segments, Vec<Event>, [SegmentId; 2]) {
-    let mut keeper = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), QUIET_MS, 8);
+    let mut keeper = Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), QUIET_MS, 8);
     let (one, two) = (genesis(1), genesis(2));
     let ids = [one.id(), two.id()];
     let mut events = Vec::new();
@@ -155,7 +156,7 @@ pub fn run(data: &[u8]) {
         events.extend(stepped);
     }
     // Replay rebuilds what the steps left (commit and silence are volatile).
-    let mut replayed = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), QUIET_MS, 8);
+    let mut replayed = Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), QUIET_MS, 8);
     for event in events {
         replayed.replay(event, 0).expect("valid replay event");
     }

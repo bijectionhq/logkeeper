@@ -11,7 +11,7 @@ fn the_deployed_keeper_config_parses() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/tests/keeper.example.json");
     let config = Config::read(&path).expect("deploy/tests/keeper.example.json is a keeper Config");
     assert_eq!(config.keeper.to_string(), "3f2504e0-4f89-41d3-9a0c-0305e82c3301");
-    assert_eq!(config.zone, "eu-west-1a");
+    assert_eq!(config.zone.as_str(), "eu-west-1a");
     assert_eq!(config.data, Path::new("/var/lib/logkeeper/data"));
     assert!(config.metrics_listen.is_some());
     let hints = config.hints.expect("the deployment advertises keepers");

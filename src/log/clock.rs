@@ -1,3 +1,4 @@
+use logkeeper_contract::Zone;
 use logkeeper_contract::{
     BoxFuture, Clock, KeeperId, MAX_WITNESS_STEP, Member, QUORUM, ReadResult, Refusal, Scope,
     SignedWitness, TimeWitness, WITNESS_DRIFT_PPM, Witnessed,
@@ -21,12 +22,12 @@ fn micros(duration: std::time::Duration) -> u64 {
 /// two keepers by `h(node, nonce, keeper)`, in the order they are asked.
 pub(crate) fn witness_picks(members: &[Member], node: u128, nonce: &[u8; 32]) -> Vec<Vec<Member>> {
     let node = node.to_be_bytes();
-    let mut zones: Vec<&str> = members.iter().map(|m| m.zone.as_str()).collect();
+    let mut zones: Vec<&Zone> = members.iter().map(|m| &m.zone).collect();
     zones.sort_unstable();
     zones.dedup();
     let zone_scores: Vec<u64> = zones
         .iter()
-        .map(|zone| rank_score(&[&node, nonce, zone.as_bytes()]))
+        .map(|zone| rank_score(&[&node, nonce, zone.as_str().as_bytes()]))
         .collect();
     let mut zones_taken = vec![false; zones.len()];
     let mut picks = Vec::with_capacity(QUORUM + 1);
@@ -35,7 +36,7 @@ pub(crate) fn witness_picks(members: &[Member], node: u128, nonce: &[u8; 32]) ->
             break;
         };
         zones_taken[z] = true;
-        let in_zone: Vec<&Member> = members.iter().filter(|m| m.zone == zones[z]).collect();
+        let in_zone: Vec<&Member> = members.iter().filter(|m| &m.zone == zones[z]).collect();
         let scores: Vec<u64> = in_zone
             .iter()
             .map(|m| rank_score(&[&node, nonce, &m.keeper.0.to_be_bytes()]))
@@ -232,7 +233,7 @@ mod tests {
         (1..=n)
             .map(|k| Member {
                 keeper: KeeperId(k),
-                zone: format!("z{}", k % zones),
+                zone: Zone::new(format!("z{}", k % zones)).unwrap(),
             })
             .collect()
     }

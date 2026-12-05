@@ -32,7 +32,7 @@ pub type KeyDigest = [u8; 32];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u128);
 
-/// Longest cell or pool name, in bytes.
+/// Longest cell, pool or zone name, in bytes.
 pub const MAX_SCOPE_NAME: usize = 255;
 
 fn valid_scope_name(name: &str) -> bool {
@@ -89,6 +89,11 @@ scope_name!(
 scope_name!(
     /// A pool's name within its cell, as written in node certificates.
     PoolId
+);
+
+scope_name!(
+    /// A keeper placement zone.
+    Zone
 );
 
 impl PoolId {
@@ -174,7 +179,7 @@ pub struct KeeperId(pub u128);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Member {
     pub keeper: KeeperId,
-    pub zone: String,
+    pub zone: Zone,
 }
 
 /// A signature by a keeper's or node's CA-bound identity key.

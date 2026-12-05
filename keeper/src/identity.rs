@@ -1,13 +1,13 @@
 use std::fmt;
 use std::sync::Arc;
 
-use logkeeper_contract::{CellId, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, SignKind};
+use logkeeper_contract::{CellId, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, SignKind, Zone};
 
 /// The immutable identity and trust roots of one keeper.
 #[derive(Clone)]
 pub struct KeeperIdentity {
     keeper: KeeperId,
-    zone: String,
+    zone: Zone,
     cell: Option<CellId>,
     trust: Trust,
 }
@@ -23,25 +23,25 @@ enum Trust {
 
 impl KeeperIdentity {
     /// An embedded keeper without signing or predecessor-verification keys.
-    pub fn unsigned(keeper: KeeperId, zone: impl Into<String>, cell: Option<CellId>) -> Self {
-        Self { keeper, zone: zone.into(), cell, trust: Trust::Unsigned }
+    pub fn unsigned(keeper: KeeperId, zone: Zone, cell: Option<CellId>) -> Self {
+        Self { keeper, zone, cell, trust: Trust::Unsigned }
     }
 
     /// The signer supplies the keeper ID. The cell scopes witness and feed reads.
     pub fn signed(
-        zone: impl Into<String>,
+        zone: Zone,
         cell: Option<CellId>,
         signer: Arc<dyn IdentitySigner>,
         verifier: Arc<dyn IdentityVerifier>,
     ) -> Self {
-        Self { keeper: signer.keeper(), zone: zone.into(), cell, trust: Trust::Signed { signer, verifier } }
+        Self { keeper: signer.keeper(), zone, cell, trust: Trust::Signed { signer, verifier } }
     }
 
     pub(crate) fn keeper(&self) -> KeeperId {
         self.keeper
     }
 
-    pub(crate) fn zone(&self) -> &str {
+    pub(crate) fn zone(&self) -> &Zone {
         &self.zone
     }
 

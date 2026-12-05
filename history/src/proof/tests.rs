@@ -2,6 +2,7 @@
 //! Rulings 1, 2, 4, 5): geneses, writer seals, checkpoints and heads laid out
 //! as `Log::seal` and the writer lay them out.
 
+use logkeeper_contract::Zone;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
@@ -30,7 +31,7 @@ fn members(first: u128) -> Vec<Member> {
         .zip(first..)
         .map(|(zone, keeper)| Member {
             keeper: KeeperId(keeper),
-            zone: zone.to_owned(),
+            zone: Zone::new(zone).unwrap(),
         })
         .collect()
 }

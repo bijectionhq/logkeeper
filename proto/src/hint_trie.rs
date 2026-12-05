@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use logkeeper_contract::BoxFuture;
+use logkeeper_contract::{BoxFuture, Zone};
 
 use crate::hint::{
     BucketMembers, BucketStep, BucketSummary, HINT_HASH_BITS, HintBucket, KeeperHint, LeafWrite,
@@ -15,7 +15,7 @@ const MEMBERS_ATTEMPTS: usize = 3;
 pub async fn walk_leaf<'a, T>(
     mut get: impl FnMut(String) -> BoxFuture<'a, Result<Option<(Bytes, T)>, RegisterError>>,
     cell: &str,
-    zone: &str,
+    zone: &Zone,
     hash: u64,
     start: u32,
 ) -> Result<(HintBucket, BucketMembers, Option<T>), RegisterError> {
@@ -53,7 +53,7 @@ pub async fn walk_leaf<'a, T>(
 pub async fn join_leaf(
     objects: &dyn Objects,
     cell: &str,
-    zone: &str,
+    zone: &Zone,
     hash: u64,
     depth: &mut u32,
     change: impl Fn(BucketMembers) -> BucketMembers,

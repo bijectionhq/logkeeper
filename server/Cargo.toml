@@ -21,7 +21,7 @@ doc = false
 
 [dependencies]
 bytes = "1"
-logkeeper-contract = { path = "../contract" }
+logkeeper-contract = { path = "../contract", features = ["serde"] }
 logkeeper-keeper = { path = "../keeper", features = ["serde"] }
 logkeeper-net = { path = "../net", features = ["s3", "tls"] }
 logkeeper-proto = { path = "../proto" }

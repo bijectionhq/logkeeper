@@ -29,6 +29,7 @@
 //! The record's format is `logkeeper-proto`'s (`KeeperHint`, `HintState`,
 //! `BucketSummary`); the keeper's publishing round is `logkeeper-server`'s.
 
+use logkeeper_contract::Zone;
 use std::collections::HashMap;
 
 use bytes::Bytes;
@@ -49,7 +50,7 @@ pub trait HintStore: Send + Sync {
 async fn walk(
     store: &dyn HintStore,
     cell: &str,
-    zone: &str,
+    zone: &Zone,
     hash: u64,
     start: u32,
 ) -> Result<(HintBucket, BucketMembers), RegisterError> {
@@ -64,9 +65,9 @@ async fn walk(
 
 /// `t = h(node, zone, i)`: `node`'s `i`-th hash point in `zone` (S6), a
 /// rendezvous score over the node, the zone and `i`.
-pub fn node_target(node: NodeId, zone: &str, i: usize) -> u64 {
+pub fn node_target(node: NodeId, zone: &Zone, i: usize) -> u64 {
     let i = u32::try_from(i).unwrap_or(u32::MAX);
-    rank_score(&[&node.0.to_be_bytes(), zone.as_bytes(), &i.to_be_bytes()])
+    rank_score(&[&node.0.to_be_bytes(), zone.as_str().as_bytes(), &i.to_be_bytes()])
 }
 
 /// S6: per zone, the depth at which each of a node's hash points last found
@@ -74,11 +75,11 @@ pub fn node_target(node: NodeId, zone: &str, i: usize) -> u64 {
 /// leaves can sit at different depths, so the cache keeps one depth per
 /// hash point, which makes a steady-state refresh one GET per target.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BucketDepths(HashMap<String, Vec<u32>>);
+pub struct BucketDepths(HashMap<Zone, Vec<u32>>);
 
 impl BucketDepths {
     /// The cached depths of `zone`'s first `targets` hash points.
-    fn zone(&mut self, zone: &str, targets: usize) -> &mut Vec<u32> {
+    fn zone(&mut self, zone: &Zone, targets: usize) -> &mut Vec<u32> {
         let depths = self.0.entry(zone.to_owned()).or_default();
         depths.resize(targets, 0);
         depths
@@ -92,7 +93,7 @@ impl BucketDepths {
 pub async fn read_leaf(
     store: &dyn HintStore,
     cell: &str,
-    zone: &str,
+    zone: &Zone,
     target: u64,
     start: u32,
     now_ms: u64,
@@ -100,7 +101,7 @@ pub async fn read_leaf(
     let (bucket, members) = walk(store, cell, zone, target, start).await?;
     let live = members
         .live(now_ms)
-        .filter(|hint| hint.zone == zone)
+        .filter(|hint| &hint.zone == zone)
         .cloned()
         .collect();
     Ok((bucket, live))
@@ -124,7 +125,7 @@ pub struct RankedHint {
 pub async fn node_hints(
     store: &dyn HintStore,
     cell: &str,
-    zones: &[String],
+    zones: &[Zone],
     node: NodeId,
     node_buckets: usize,
     depths: &mut BucketDepths,
@@ -132,7 +133,6 @@ pub async fn node_hints(
 ) -> Result<Vec<RankedHint>, RegisterError> {
     let mut out = Vec::new();
     for zone in zones {
-        let zone = zone.as_str();
         let cached = depths.zone(zone, node_buckets);
         let mut leaves: Vec<HintBucket> = Vec::new();
         for (i, depth) in cached.iter_mut().enumerate() {
@@ -158,13 +158,13 @@ pub async fn node_hints(
 pub async fn resolve_member(
     store: &dyn HintStore,
     cell: &str,
-    zone: &str,
+    zone: &Zone,
     keeper: KeeperId,
     start: u32,
     now_ms: u64,
 ) -> Result<(Option<KeeperHint>, u32), RegisterError> {
     let hash = hint_hash(keeper);
-    let usable = |hint: &KeeperHint| hint.keeper == keeper && hint.zone == zone && hint.live(now_ms);
+    let usable = |hint: &KeeperHint| hint.keeper == keeper && &hint.zone == zone && hint.live(now_ms);
     let direct = store
         .get(hint_object_key(cell, zone, HintBucket::of(hash, start), keeper))
         .await?
@@ -188,8 +188,8 @@ pub async fn resolve_member(
 pub struct MemberLookup {
     store: std::sync::Arc<dyn HintStore>,
     cell: String,
-    zones: Mutex<Vec<String>>,
-    depths: Mutex<HashMap<String, u32>>,
+    zones: Mutex<Vec<Zone>>,
+    depths: Mutex<HashMap<Zone, u32>>,
     found: Mutex<HashMap<KeeperId, KeeperHint>>,
 }
 
@@ -205,7 +205,7 @@ impl MemberLookup {
     }
 
     /// The cell's zones, where a lookup searches.
-    pub fn set_zones(&self, zones: Vec<String>) {
+    pub fn set_zones(&self, zones: Vec<Zone>) {
         *self.zones.lock() = zones;
     }
 
@@ -313,14 +313,14 @@ mod tests {
         }
     }
 
-    fn zones(n: u128) -> Vec<String> {
-        (0..n).map(|z| format!("z{z}")).collect()
+    fn zones(n: u128) -> Vec<Zone> {
+        (0..n).map(|z| Zone::new(format!("z{z}")).unwrap()).collect()
     }
 
     fn hint(k: u128, zones: u128) -> KeeperHint {
         KeeperHint::of(
             KeeperId(k),
-            format!("z{}", k % zones),
+            Zone::new(format!("z{}", k % zones)).unwrap(),
             format!("h:{k}"),
             HintState::Active,
             10_000,
@@ -338,7 +338,7 @@ mod tests {
     }
 
     /// Every summary of `zone` that is a leaf, with its member count.
-    async fn leaves(store: &Counting, zone: &str) -> Vec<(String, usize)> {
+    async fn leaves(store: &Counting, zone: &Zone) -> Vec<(String, usize)> {
         let prefix = format!("hint/c/{zone}/");
         let mut leaves = Vec::new();
         for key in store.inner.keys() {
@@ -361,7 +361,7 @@ mod tests {
         for keepers in [30u128, 600, 3_000] {
             let store = cell(keepers, 3).await;
             for zone in ["z0", "z1", "z2"] {
-                let leaves = leaves(&store, zone).await;
+                let leaves = leaves(&store, &Zone::new(zone).unwrap()).await;
                 assert!(!leaves.is_empty());
                 assert!(leaves.iter().all(|(_, n)| *n <= MAX_BUCKET_MEMBERS), "{keepers}: {leaves:?}");
             }
@@ -373,7 +373,7 @@ mod tests {
             let (gets,) = store.reset();
             assert_eq!(gets, 3 * 3, "{keepers} keepers: one GET per target");
             assert_eq!(again, read);
-            let mut per_zone: HashMap<String, BTreeSet<u32>> = HashMap::new();
+            let mut per_zone: HashMap<Zone, BTreeSet<u32>> = HashMap::new();
             for ranked in &read {
                 assert!(ranked.rank < 3);
                 per_zone.entry(ranked.hint.zone.clone()).or_default().insert(ranked.rank);
@@ -389,19 +389,19 @@ mod tests {
     #[tokio::test]
     async fn a_walk_ascends_on_missing_and_descends_on_split() {
         let store = cell(3_000, 3).await;
-        let target = node_target(NodeId(5), "z0", 0);
-        let (leaf, members) = read_leaf(&store, "c", "z0", target, 0, 1).await.unwrap();
+        let target = node_target(NodeId(5), &Zone::new("z0").unwrap(), 0);
+        let (leaf, members) = read_leaf(&store, "c", &Zone::new("z0").unwrap(), target, 0, 1).await.unwrap();
         assert!(leaf.depth() > 0, "1,000 keepers per zone split the root");
         assert!(!members.is_empty());
         store.reset();
-        let (deep, again) = read_leaf(&store, "c", "z0", target, leaf.depth() + 3, 1).await.unwrap();
+        let (deep, again) = read_leaf(&store, "c", &Zone::new("z0").unwrap(), target, leaf.depth() + 3, 1).await.unwrap();
         assert_eq!((deep, &again), (leaf, &members));
         assert_eq!(store.reset().0, 4, "three ascents and the leaf");
-        let (root, none) = read_leaf(&store, "c", "nowhere", target, 0, 1).await.unwrap();
+        let (root, none) = read_leaf(&store, "c", &Zone::new("nowhere").unwrap(), target, 0, 1).await.unwrap();
         assert_eq!((root, none.len()), (HintBucket::ROOT, 0));
         assert_eq!(store.reset().0, 1);
         // Past every member's TTL the leaf reads as empty.
-        assert!(read_leaf(&store, "c", "z0", target, 0, 10_000).await.unwrap().1.is_empty());
+        assert!(read_leaf(&store, "c", &Zone::new("z0").unwrap(), target, 0, 10_000).await.unwrap().1.is_empty());
     }
 
     /// S6: a split that happens between two refreshes is followed: the
@@ -412,14 +412,14 @@ mod tests {
         let mut depths = BucketDepths::default();
         let before = node_hints(&store, "c", &zones(1), NodeId(5), 1, &mut depths, 1).await.unwrap();
         assert_eq!(before.len(), 60);
-        assert_eq!(depths.zone("z0", 1)[0], 0);
+        assert_eq!(depths.zone(&Zone::new("z0").unwrap(), 1)[0], 0);
         for k in 61..=80 {
             store.inner.join("c", &hint(k, 1), 0).await.unwrap();
         }
         store.reset();
         let after = node_hints(&store, "c", &zones(1), NodeId(5), 1, &mut depths, 1).await.unwrap();
         assert!(!after.is_empty() && after.len() <= MAX_BUCKET_MEMBERS);
-        assert!(depths.zone("z0", 1)[0] >= 1);
+        assert!(depths.zone(&Zone::new("z0").unwrap(), 1)[0] >= 1);
         assert!(store.reset().0 >= 2, "the root's Split, then the child");
     }
 
@@ -430,7 +430,7 @@ mod tests {
     async fn a_member_outside_the_nodes_leaves_is_found_in_bounded_gets() {
         let store = std::sync::Arc::new(cell(3_000, 3).await);
         let lookup = MemberLookup::new(store.clone(), "c");
-        lookup.set_zones(vec!["z0".into(), "z1".into(), "z2".into()]);
+        lookup.set_zones(zones(3));
         let first = lookup.hint(KeeperId(1_234), 1).await.unwrap().unwrap();
         assert_eq!(first.address, "h:1234");
         let cold = store.reset().0;
@@ -440,9 +440,9 @@ mod tests {
         // Steady state: from the depth of its leaf, where its last renew
         // wrote its hint object, one GET.
         store.inner.join("c", &hint(1_234, 3), 0).await.unwrap();
-        let (_, depth) = resolve_member(store.as_ref(), "c", "z1", KeeperId(1_234), 0, 1).await.unwrap();
+        let (_, depth) = resolve_member(store.as_ref(), "c", &Zone::new("z1").unwrap(), KeeperId(1_234), 0, 1).await.unwrap();
         store.reset();
-        let (found, again) = resolve_member(store.as_ref(), "c", "z1", KeeperId(1_234), depth, 1).await.unwrap();
+        let (found, again) = resolve_member(store.as_ref(), "c", &Zone::new("z1").unwrap(), KeeperId(1_234), depth, 1).await.unwrap();
         assert!(found.is_some());
         assert_eq!(again, depth);
         assert_eq!(store.reset().0, 1, "one GET of the hint object");

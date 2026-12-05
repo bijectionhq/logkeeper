@@ -2,6 +2,7 @@
 //! `GET /metrics` server and the text-format helpers. The kernel keeper and
 //! the repairer render their own families through it.
 
+use logkeeper_contract::Zone;
 use std::{fmt::Write as _, future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use logkeeper_keeper::SegmentStore;
@@ -164,7 +165,7 @@ mod metrics_tests {
         let ids = Arc::new(logkeeper_testkit::TestIdentities::new());
         let cell = CellId::new("c1").unwrap();
         let settings = StoreSettings::new(
-            KeeperIdentity::signed("a", Some(cell.clone()), Arc::new(ids.issue(KeeperId(1))), ids.clone()),
+            KeeperIdentity::signed(Zone::new("a").unwrap(), Some(cell.clone()), Arc::new(ids.issue(KeeperId(1))), ids.clone()),
             1_000,
         );
         let signed = 1_800_000_000_000_000;

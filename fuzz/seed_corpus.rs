@@ -1,4 +1,5 @@
 //! Writes seeds from the encoders to the corresponding fuzz corpora.
+use logkeeper_contract::Zone;
 use std::{fs, io, path::Path};
 
 use logkeeper_contract::{
@@ -22,7 +23,7 @@ fn write_seeds(target: &str, seeds: impl IntoIterator<Item = Vec<u8>>) -> io::Re
 fn write_hint_seeds() -> io::Result<()> {
     let active = KeeperHint::of(
         KeeperId(1),
-        "a",
+        Zone::new("a").unwrap(),
         "keeper-a:1234",
         HintState::Active,
         5_000,
@@ -31,7 +32,7 @@ fn write_hint_seeds() -> io::Result<()> {
     .with_load(2, 12);
     let draining = KeeperHint::of(
         KeeperId(2),
-        "a",
+        Zone::new("a").unwrap(),
         "keeper-b:1234",
         HintState::Draining,
         5_000,

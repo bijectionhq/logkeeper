@@ -9,6 +9,7 @@
 
 mod fixtures;
 
+use logkeeper_contract::Zone;
 use logkeeper_contract::{BatchSeal, KeeperId, Lsn, Record};
 use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
 
@@ -47,7 +48,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
     let masking_base = g.below(base);
     let g0 = genesis(base, masking_base, u128::from(seed));
     let id = g0.id();
-    let mut keeper = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), QUIET, 16)
+    let mut keeper = Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), QUIET, 16)
         .with_expiry(EXPIRY)
         .unwrap();
     let mut writer = TestWriter::new(1, &g0);
@@ -272,7 +273,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
     }
 
     // Replay restores what the run left (commit is volatile).
-    let mut restarted = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), QUIET, 16)
+    let mut restarted = Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), QUIET, 16)
         .with_expiry(EXPIRY)
         .unwrap();
     // K7 after a restart: at least the max commit over replayed seals.

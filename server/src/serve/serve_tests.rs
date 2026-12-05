@@ -3,6 +3,7 @@
 
 use std::{sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 
+use logkeeper_contract::Zone;
 use logkeeper_contract::{CellId, KeeperId, PoolId};
 use logkeeper_keeper::SyncMode;
 use logkeeper_net::{NodeIdentity, StaticDiscovery, Transport, TransportError, connect};
@@ -143,7 +144,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
         listen: addr,
         metrics_listen: None,
         data: data_dir,
-        zone: "z1".into(),
+        zone: Zone::new("z1").unwrap(),
         certificate: cert_path.clone(),
         private_key: key_path.clone(),
         ca: ca_path.clone(),
@@ -180,9 +181,9 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
         base: Lsn(1),
         predecessor: Predecessor::Empty,
         members: vec![
-            Member { keeper: ContractKeeperId(10), zone: "z1".into() },
-            Member { keeper: ContractKeeperId(11), zone: "z2".into() },
-            Member { keeper: ContractKeeperId(12), zone: "z3".into() },
+            Member { keeper: ContractKeeperId(10), zone: Zone::new("z1").unwrap() },
+            Member { keeper: ContractKeeperId(11), zone: Zone::new("z2").unwrap() },
+            Member { keeper: ContractKeeperId(12), zone: Zone::new("z3").unwrap() },
         ],
         masking_base: Lsn(0),
         nonce: segment_nonce(suffix),
@@ -291,7 +292,7 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
             listen: addr,
             metrics_listen: None,
             data: dir.path().join("data"),
-            zone: "z1".into(),
+            zone: Zone::new("z1").unwrap(),
             certificate,
             private_key,
             ca: ca_path,
@@ -327,7 +328,7 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
         members: (10..=12)
             .map(|k| Member {
                 keeper: ContractKeeperId(k),
-                zone: format!("z{}", k - 9),
+                zone: Zone::new(format!("z{}", k - 9)).unwrap(),
             })
             .collect(),
         masking_base: Lsn(0),
@@ -416,7 +417,7 @@ async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
         listen: addr,
         metrics_listen: None,
         data: dir.path().join("data"),
-        zone: "z1".into(),
+        zone: Zone::new("z1").unwrap(),
         certificate,
         private_key,
         ca: ca_path,

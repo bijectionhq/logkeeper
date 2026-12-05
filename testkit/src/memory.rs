@@ -3,6 +3,7 @@
 //! a cut link, dropped beacons). Time is `tokio::time`, so tests can run on
 //! a paused clock.
 
+use logkeeper_contract::Zone;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -142,7 +143,7 @@ impl MemoryKeepers {
         let members: Vec<Member> = (1..=n)
             .map(|k| Member {
                 keeper: KeeperId(k),
-                zone: format!("z{}", (k - 1) % zones),
+                zone: Zone::new(format!("z{}", (k - 1) % zones)).unwrap(),
             })
             .collect();
         let identities = Arc::new(TestIdentities::new());
@@ -436,12 +437,12 @@ fn forged_split(signer: &Signer, request: &SegRequest) -> Vec<SegRequest> {
     ]
 }
 
-fn zone_of(members: &[Member], keeper: KeeperId) -> String {
+fn zone_of(members: &[Member], keeper: KeeperId) -> Zone {
     members
         .iter()
         .find(|m| m.keeper == keeper)
         .map(|m| m.zone.clone())
-        .unwrap_or_default()
+        .expect("configured keeper has a zone")
 }
 
 /// One caller's port onto [`MemoryKeepers`].

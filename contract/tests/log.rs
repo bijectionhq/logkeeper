@@ -2,6 +2,7 @@
 //! head-record and reader rules. An integration test because the identities
 //! come from the dev-only `logkeeper-testkit`, which depends on this crate.
 
+use logkeeper_contract::Zone;
 use bytes::Bytes;
 use logkeeper_contract::*;
 use logkeeper_testkit::TestIdentities;
@@ -10,7 +11,7 @@ use logkeeper_testkit::TestIdentities;
 fn member(keeper: u128, zone: &str) -> Member {
     Member {
         keeper: KeeperId(keeper),
-        zone: zone.to_owned(),
+        zone: Zone::new(zone).unwrap(),
     }
 }
 
@@ -954,4 +955,13 @@ fn successor_requests_the_birth_lookup_only_after_a_covered_loss() {
         loss.finish(DurablePoint::Empty),
         Head::End { end: Lsn(0), chain: EMPTY_CHAIN, root: None, cause: EndCause::Lost { .. }, .. }
     ));
+}
+
+#[test]
+fn zone_names_have_the_genesis_byte_bound() {
+    assert!(Zone::new("").is_none());
+    assert!(Zone::new("a".repeat(256)).is_none());
+    let zone = Zone::new("ü".repeat(127)).unwrap();
+    assert_eq!(zone.as_str().len(), 254);
+    assert!(Zone::new("ü".repeat(128)).is_none());
 }

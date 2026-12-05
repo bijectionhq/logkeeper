@@ -136,7 +136,7 @@ fn genesis(predecessor: Predecessor, base: u64, writer_seed: u8) -> SegmentGenes
             .zip(1u128..)
             .map(|(z, k)| Member {
                 keeper: KeeperId(k),
-                zone: z.to_owned(),
+                zone: Zone::new(z).unwrap(),
             })
             .collect(),
         masking_base: Lsn(0),
@@ -149,8 +149,8 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
     let ids = Arc::new(TestIdentities::new());
     let id1 = Arc::new(ids.issue(KeeperId(1)));
     let id2 = Arc::new(ids.issue(KeeperId(2)));
-    let mut k1 = Segments::new(KeeperIdentity::signed("a", None, id1, ids.clone()), 1_000, 16);
-    let mut k2 = Segments::new(KeeperIdentity::signed("b", None, id2, ids.clone()), 1_000, 16);
+    let mut k1 = Segments::new(KeeperIdentity::signed(Zone::new("a").unwrap(), None, id1, ids.clone()), 1_000, 16);
+    let mut k2 = Segments::new(KeeperIdentity::signed(Zone::new("b").unwrap(), None, id2, ids.clone()), 1_000, 16);
 
     let g1 = genesis(Predecessor::Empty, 1, 1);
     let w = caller(1, "p1");
@@ -281,7 +281,7 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
 /// appends to it; leaving draining takes new segments again.
 #[test]
 fn a_draining_keeper_refuses_new_segments_and_serves_its_own() {
-    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
+    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16);
     let w = caller(1, "p1");
     let held = genesis(Predecessor::Empty, 1, 1);
     assert_eq!(k1.step(&w, 0, 0, SegRequest::Genesis { genesis: held.clone() }).0, SegReply::Created);
@@ -306,8 +306,8 @@ fn a_draining_keeper_refuses_new_segments_and_serves_its_own() {
 /// lagging keeper that does not hold it answers its state (not yet).
 #[test]
 fn a_keeper_refuses_a_wrong_previous_definitely() {
-    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
-    let mut k2 = Segments::new(KeeperIdentity::unsigned(KeeperId(2), "b", None), 1_000, 16);
+    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16);
+    let mut k2 = Segments::new(KeeperIdentity::unsigned(KeeperId(2), Zone::new("b").unwrap(), None), 1_000, 16);
     let w = caller(1, "p1");
     let other = caller(2, "p1");
     let g = genesis(Predecessor::Empty, 1, 1);
@@ -393,7 +393,7 @@ fn a_keeper_refuses_a_wrong_previous_definitely() {
 /// when no held seal signs the chain at the disputed position.
 #[test]
 fn beacon_refuses_a_wrong_chain_inside_a_held_batch_without_evidence() {
-    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
+    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16);
     let w = caller(1, "p1");
     let g = genesis(Predecessor::Empty, 1, 1);
     let id = g.id();
@@ -432,7 +432,7 @@ fn beacon_refuses_a_wrong_chain_inside_a_held_batch_without_evidence() {
 /// commit) is admitted.
 #[test]
 fn a_reseal_with_another_previous_is_equivocation() {
-    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
+    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16);
     let w = caller(1, "p1");
     let g = genesis(Predecessor::Empty, 1, 1);
     let id = g.id();
@@ -506,7 +506,7 @@ fn a_reseal_with_another_previous_is_equivocation() {
 /// An honest duplicate is still `Accepted` and can advance the commit.
 #[test]
 fn a_duplicate_append_with_another_chain_is_equivocation() {
-    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
+    let mut k1 = Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16);
     let w = caller(1, "p1");
     let g = genesis(Predecessor::Empty, 1, 1);
     let id = g.id();
@@ -561,7 +561,7 @@ fn plaintext_root_mismatch_refuses_append_repair_replay_and_serving() {
     let g = genesis(Predecessor::Empty, 1, 1);
     let id = g.id();
     let w = caller(1, "p1");
-    let mut keeper = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
+    let mut keeper = Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16);
     keeper.step(&w, 0, 0, SegRequest::Genesis { genesis: g.clone() });
     let mut writer = TestWriter::new(1, &g);
     let genuine = writer.append(
@@ -590,7 +590,7 @@ fn plaintext_root_mismatch_refuses_append_repair_replay_and_serving() {
     assert_eq!(reply, SegReply::Refused(SegRefusal::PlainRootMismatch { seal }));
     assert!(events.is_empty());
 
-    let mut keeper = Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16);
+    let mut keeper = Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16);
     keeper.step(&w, 0, 0, SegRequest::Genesis { genesis: g });
     assert!(matches!(keeper.step(&w, 1, 0, genuine).0, SegReply::Accepted { .. }));
     let Some(super::Slot::Live(live)) = keeper.slots.get_mut(&id) else {

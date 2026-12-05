@@ -316,7 +316,7 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
         SegReply::Witnessed(witness) => {
             out.u8(0x88);
             out.u128(witness.keeper.0);
-            out.blob(witness.zone.as_bytes());
+            out.blob(witness.zone.as_str().as_bytes());
             out.u64(witness.at_us as u64);
             witness.signature.put(&mut out.0);
         }

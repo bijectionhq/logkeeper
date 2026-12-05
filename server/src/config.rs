@@ -1,5 +1,6 @@
 //! Configuration read by the keeper process.
 
+use logkeeper_contract::Zone;
 use std::{
     io,
     net::SocketAddr,
@@ -30,7 +31,7 @@ pub struct Config {
     /// The data mount: the segment WAL.
     pub data: PathBuf,
     /// This keeper's zone. Geneses must name it under this zone (Q6(d)).
-    pub zone: String,
+    pub zone: Zone,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
     pub ca: PathBuf,

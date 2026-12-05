@@ -5,7 +5,7 @@ use logkeeper_contract::{
     AdvanceCursor, AdvanceInterval, AdvancePage, Advances, BATCH_SEAL_BYTES, BatchSeal, CellId,
     FeedKey, FeedKeyRange, IdentitySignature, KeeperId, Lsn, MAX_ADVANCE_INTERVALS, MAX_ADVANCES, MAX_FEED_KEY_BYTES,
     PlainBatch, PoolId, Record, Scope, SealAdvance,
-    SegmentGenesis, SegmentId, SignedFenced, SignedWitness,
+    SegmentGenesis, SegmentId, SignedFenced, SignedWitness, Zone,
 };
 
 use super::VERSION;
@@ -342,7 +342,7 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
         0x87 => SegReply::Refused(decode_refusal(&mut input)?),
         0x88 => SegReply::Witnessed(SignedWitness {
             keeper: KeeperId(input.u128()?),
-            zone: input.text()?,
+            zone: Zone::new(input.text()?)?,
             at_us: input.u64()? as i64,
             signature: input.signature()?,
         }),

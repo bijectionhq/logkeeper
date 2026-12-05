@@ -104,7 +104,7 @@ pub use head::{
 };
 pub use identity::{
     Caller, CellId, DbId, DbRef, ED25519, IdentityId, IdentitySignature, IdentitySigner,
-    IdentityVerifier, KeeperId, KeyDigest, MAX_SCOPE_NAME, Member, NodeId, PoolId, Scope,
+    IdentityVerifier, KeeperId, KeyDigest, MAX_SCOPE_NAME, Member, NodeId, PoolId, Scope, Zone,
     signed_message,
 };
 pub use keys::{

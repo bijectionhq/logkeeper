@@ -1,3 +1,5 @@
+use crate::identity::Zone;
+
 //! The canonical byte layout every signed or stored contract encoding shares:
 //! length-prefixed strings and bytes, members and database addresses, and
 //! the [`Cursor`] that reads them back. Crate-private.
@@ -19,7 +21,7 @@ pub(crate) fn put_members(out: &mut Vec<u8>, members: &[Member]) {
     out.push(u8::try_from(members.len()).unwrap_or(u8::MAX));
     for member in members.iter().take(usize::from(u8::MAX)) {
         out.extend_from_slice(&member.keeper.0.to_be_bytes());
-        put_str(out, &member.zone);
+        put_str(out, member.zone.as_str());
     }
 }
 
@@ -67,7 +69,7 @@ impl<'a> Cursor<'a> {
             .map(|_| {
                 Some(Member {
                     keeper: KeeperId(self.u128()?),
-                    zone: self.string()?,
+                    zone: Zone::new(self.string()?)?,
                 })
             })
             .collect()

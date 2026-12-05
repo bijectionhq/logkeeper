@@ -1,3 +1,4 @@
+use logkeeper_contract::Zone;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -18,15 +19,15 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
 
     let world = World::new(Q);
     let live = world.keepers.members();
-    let zones: Vec<String> = live
+    let zones: Vec<Zone> = live
         .iter()
         .map(|m| m.zone.clone())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let hint = |keeper: KeeperId, zone: &str| KeeperHint {
+    let hint = |keeper: KeeperId, zone: &Zone| KeeperHint {
         keeper,
-        zone: zone.to_owned(),
+        zone: zone.clone(),
         address: String::new(),
         formats: vec![logkeeper_contract::LOG_FORMAT],
         state: HintState::Active,
@@ -111,7 +112,7 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
         assert!(summary.hints.iter().any(|hint| withdrawn.contains(&hint.keeper)), "stale");
     }
     let mut depths = BucketDepths::default();
-    let zones: Vec<String> = seen_zones.iter().cloned().collect();
+    let zones: Vec<Zone> = seen_zones.iter().cloned().collect();
     let read = node_hints(&store, "cell", &zones, log.node(), log.config().node_buckets, &mut depths, 1_000)
         .await
         .unwrap();

@@ -12,6 +12,7 @@
 //!
 //! The shared trie operations live in `logkeeper-proto`.
 
+use logkeeper_contract::Zone;
 use logkeeper_contract::KeeperId;
 use logkeeper_keeper::SegmentStore;
 use logkeeper_proto::{
@@ -27,7 +28,7 @@ pub(crate) use local::publish_local;
 pub struct Advertiser {
     pub cell: String,
     pub keeper: KeeperId,
-    pub zone: String,
+    pub zone: Zone,
     pub address: String,
     pub state: HintState,
     pub ttl_ms: u64,
@@ -118,7 +119,7 @@ mod tests {
         Advertiser {
             cell: "c1".into(),
             keeper: KeeperId(keeper),
-            zone: "a".into(),
+            zone: Zone::new("a").unwrap(),
             address: "127.0.0.1:7000".into(),
             state: HintState::Active,
             ttl_ms: 10_000,
@@ -128,7 +129,7 @@ mod tests {
     }
 
     async fn summary(hints: &MemoryHints, bucket: HintBucket) -> Option<BucketSummary> {
-        let key = hint_members_key("c1", "a", bucket);
+        let key = hint_members_key("c1", &Zone::new("a").unwrap(), bucket);
         Objects::get(hints, &key)
             .await
             .unwrap()
@@ -149,7 +150,7 @@ mod tests {
     fn store(dir: &std::path::Path, k: u128) -> SegmentStore {
         SegmentStore::open(
             &dir.join(k.to_string()),
-            StoreSettings::new(KeeperIdentity::unsigned(KeeperId(k), "a", None), 1_000),
+            StoreSettings::new(KeeperIdentity::unsigned(KeeperId(k), Zone::new("a").unwrap(), None), 1_000),
         )
         .unwrap()
     }
@@ -158,7 +159,7 @@ mod tests {
     async fn a_keeper_advertises_its_free_capacity_until_the_ttl() {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            SegmentStore::open(dir.path(), StoreSettings::new(KeeperIdentity::unsigned(KeeperId(7), "a", None), 1_000)).unwrap();
+            SegmentStore::open(dir.path(), StoreSettings::new(KeeperIdentity::unsigned(KeeperId(7), Zone::new("a").unwrap(), None), 1_000)).unwrap();
         let hints = MemoryHints::new();
         let mut adv = advertiser(7);
         adv.round(&hints, &store, 1_000).await.unwrap();
@@ -247,7 +248,7 @@ mod tests {
             }
         }
 
-        let hint = |k| KeeperHint::of(KeeperId(k), "a", "h:1", HintState::Active, 9_000, 1);
+        let hint = |k| KeeperHint::of(KeeperId(k), Zone::new("a").unwrap(), "h:1", HintState::Active, 9_000, 1);
         let store = Race {
             hints: MemoryHints::new(),
             rival: hint(1),
@@ -266,7 +267,7 @@ mod tests {
     #[tokio::test]
     async fn a_split_keeps_a_child_already_split_by_another_publisher() {
         let hints = MemoryHints::new();
-        let hint = |k| KeeperHint::of(KeeperId(k), "a", "h:1", HintState::Active, 9_000, 1);
+        let hint = |k| KeeperHint::of(KeeperId(k), Zone::new("a").unwrap(), "h:1", HintState::Active, 9_000, 1);
         for k in 1..=MAX_BUCKET_MEMBERS as u128 {
             hints.join("c1", &hint(k), 0).await.unwrap();
         }
@@ -276,7 +277,7 @@ mod tests {
         for descendant in [child.child(false).unwrap(), child.child(true).unwrap()] {
             hints
                 .put_if(
-                    &hint_members_key("c1", "a", descendant),
+                    &hint_members_key("c1", &Zone::new("a").unwrap(), descendant),
                     Bytes::from(BucketSummary::Leaf(BucketMembers::default()).bytes()),
                     Condition::Absent,
                 )
@@ -285,7 +286,7 @@ mod tests {
         }
         hints
             .put_if(
-                &hint_members_key("c1", "a", child),
+                &hint_members_key("c1", &Zone::new("a").unwrap(), child),
                 Bytes::from(BucketSummary::Split { depth: 1 }.bytes()),
                 Condition::Absent,
             )
@@ -371,7 +372,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut hint = KeeperHint::of(
             KeeperId(7),
-            "zone-a",
+            Zone::new("zone-a").unwrap(),
             "127.0.0.1:5448",
             HintState::Active,
             100,
@@ -397,7 +398,7 @@ mod tests {
         );
         let summary = directory
             .path()
-            .join(hint_members_key("cell-a", "zone-a", HintBucket::ROOT));
+            .join(hint_members_key("cell-a", &Zone::new("zone-a").unwrap(), HintBucket::ROOT));
         assert_eq!(
             BucketSummary::decode(&std::fs::read(summary).unwrap()),
             Some(BucketSummary::Leaf(BucketMembers {

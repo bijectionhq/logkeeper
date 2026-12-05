@@ -1,3 +1,4 @@
+use logkeeper_contract::Zone;
 use logkeeper_contract::{
     BatchSeal, CellId, Checkpoint, DbId, DbRef, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId,
     Predecessor, Record, SegmentGenesis, SegmentRef, Signer, chain_base, root_digest,
@@ -62,7 +63,7 @@ fn root_at(through: u64, masking_base: u64) -> Predecessor {
             .zip(1..)
             .map(|(zone, k)| Member {
                 keeper: KeeperId(k),
-                zone: (*zone).to_owned(),
+                zone: Zone::new(*zone).unwrap(),
             })
             .collect(),
         masking_base: Lsn(0),
@@ -111,7 +112,7 @@ pub(super) fn genesis(base: u64, masking_base: u64, nonce: u128) -> SegmentGenes
             .zip(1..)
             .map(|(zone, k)| Member {
                 keeper: KeeperId(k),
-                zone: (*zone).to_owned(),
+                zone: Zone::new(*zone).unwrap(),
             })
             .collect(),
         masking_base: Lsn(masking_base),

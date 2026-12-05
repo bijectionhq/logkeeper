@@ -14,6 +14,7 @@ pub use s3::S3Registers;
 use std::sync::Arc;
 
 use logkeeper_contract::BoxFuture;
+use logkeeper_contract::Zone;
 use logkeeper_contract::{KeeperId, KeyDigest, NodeId};
 
 use logkeeper_net::{Transport, TransportError};
@@ -140,7 +141,7 @@ mod tests {
         (1..=3)
             .map(|k| Member {
                 keeper: KeeperId(k),
-                zone: format!("z{k}"),
+                zone: Zone::new(format!("z{k}")).unwrap(),
             })
             .collect()
     }

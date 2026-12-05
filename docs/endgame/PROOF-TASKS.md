@@ -959,3 +959,14 @@ maps-to: `Fencing`, `SegState::signed_fenced`, `SegmentReader::fence_recover`,
 mutation-controls: Accept the retired fenced-reply tag or return a signed
   fence from an Open state. The respective canonical-wire or recovery test
   must fail.
+
+## W4d-zone-domain One typed placement zone
+status: todo
+files: contract/src/{identity,segment,codec,api}.rs; proto/src/{hint,hint_trie}.rs
+obligation: Every admitted member, hint and witness has a zone of 1 to 255
+  UTF-8 bytes. The typed zone preserves the bytes of a valid genesis, hint or
+  witness and defines the same distinct-zone and placement ordering.
+maps-to: `Zone::new`, `SegmentHeader::well_formed`, `KeeperHint::decode`,
+  `SignedWitness::message`
+mutation-controls: Admit the empty name or a name of 256 bytes. The zone
+  constructor regression must fail.

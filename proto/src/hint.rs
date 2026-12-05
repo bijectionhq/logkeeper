@@ -18,7 +18,7 @@
 //! to place new segments (`logkeeper`'s hint store and `keeper_set`). This
 //! module is the format both share: pure bytes, no I/O.
 
-use logkeeper_contract::{KeeperId, LOG_FORMAT};
+use logkeeper_contract::{KeeperId, LOG_FORMAT, Zone};
 use logkeeper_law as law;
 use sha2::{Digest, Sha256};
 
@@ -38,7 +38,7 @@ pub enum HintState {
 pub struct KeeperHint {
     pub keeper: KeeperId,
     /// The zone its certificate names.
-    pub zone: String,
+    pub zone: Zone,
     /// `host:port` of its segment wire.
     pub address: String,
     /// Genesis formats it reads.
@@ -92,7 +92,7 @@ impl<'a> HintReader<'a> {
 impl KeeperHint {
     pub fn of(
         keeper: KeeperId,
-        zone: impl Into<String>,
+        zone: Zone,
         address: impl Into<String>,
         state: HintState,
         expires_at_ms: u64,
@@ -100,7 +100,7 @@ impl KeeperHint {
     ) -> Self {
         Self {
             keeper,
-            zone: zone.into(),
+            zone,
             address: address.into(),
             formats: vec![LOG_FORMAT],
             state,
@@ -126,7 +126,7 @@ impl KeeperHint {
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = TAG.to_vec();
         out.extend_from_slice(&self.keeper.0.to_be_bytes());
-        put_str(&mut out, &self.zone);
+        put_str(&mut out, self.zone.as_str());
         put_str(&mut out, &self.address);
         out.extend_from_slice(&u16::try_from(self.formats.len()).unwrap_or(0).to_be_bytes());
         for format in &self.formats {
@@ -146,7 +146,7 @@ impl KeeperHint {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut input = HintReader(bytes.strip_prefix(TAG)?);
         let keeper = KeeperId(input.u128()?);
-        let zone = input.str()?;
+        let zone = Zone::new(input.str()?)?;
         let address = input.str()?;
         let formats = (0..input.u16()?)
             .map(|_| input.u16())
@@ -274,17 +274,17 @@ pub fn hint_prefix(cell: &str) -> String {
 }
 
 /// The hints of one zone: `hint/<cell>/<zone>/`.
-pub fn hint_zone_prefix(cell: &str, zone: &str) -> String {
+pub fn hint_zone_prefix(cell: &str, zone: &Zone) -> String {
     format!("hint/{cell}/{zone}/")
 }
 
 /// One bucket's directory: `hint/<cell>/<zone>/b<p>/`.
-pub fn hint_bucket_prefix(cell: &str, zone: &str, bucket: HintBucket) -> String {
+pub fn hint_bucket_prefix(cell: &str, zone: &Zone, bucket: HintBucket) -> String {
     format!("hint/{cell}/{zone}/{}/", bucket.name())
 }
 
 /// The bucket's summary object: `hint/<cell>/<zone>/b<p>/_members`.
-pub fn hint_members_key(cell: &str, zone: &str, bucket: HintBucket) -> String {
+pub fn hint_members_key(cell: &str, zone: &Zone, bucket: HintBucket) -> String {
     format!("{}{MEMBERS_OBJECT}", hint_bucket_prefix(cell, zone, bucket))
 }
 
@@ -298,7 +298,7 @@ pub fn hint_key(cell: &str, bucket: HintBucket, hint: &KeeperHint) -> String {
 
 /// `keeper`'s hint object in `bucket` of `zone`: what a node GETs to find
 /// the address of a segment member its own leaves do not hold.
-pub fn hint_object_key(cell: &str, zone: &str, bucket: HintBucket, keeper: KeeperId) -> String {
+pub fn hint_object_key(cell: &str, zone: &Zone, bucket: HintBucket, keeper: KeeperId) -> String {
     format!("{}{:032x}", hint_bucket_prefix(cell, zone, bucket), keeper.0)
 }
 
@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn hints_round_trip_and_refuse_old_v5() {
-        let hint = KeeperHint::of(KeeperId(7), "a", "127.0.0.1:7000", HintState::Active, 5_000, 100);
+        let hint = KeeperHint::of(KeeperId(7), Zone::new("a").unwrap(), "127.0.0.1:7000", HintState::Active, 5_000, 100);
         let bytes = hint.bytes();
         assert_eq!(KeeperHint::decode(&bytes), Some(hint.clone()));
         assert!(hint.eligible(4_999));
@@ -515,7 +515,7 @@ mod tests {
     /// refused.
     #[test]
     fn load_and_capacity_default_for_older_hints() {
-        let hint = KeeperHint::of(KeeperId(7), "a", "h:1", HintState::Active, 5_000, 10)
+        let hint = KeeperHint::of(KeeperId(7), Zone::new("a").unwrap(), "h:1", HintState::Active, 5_000, 10)
             .with_load(30, 40);
         let bytes = hint.bytes();
         assert_eq!(KeeperHint::decode(&bytes), Some(hint.clone()));
@@ -531,7 +531,7 @@ mod tests {
     /// eligible; an unknown state byte is refused.
     #[test]
     fn the_state_trailer_defaults_to_active() {
-        let mut hint = KeeperHint::of(KeeperId(7), "a", "h:1", HintState::Draining, 5_000, 10)
+        let mut hint = KeeperHint::of(KeeperId(7), Zone::new("a").unwrap(), "h:1", HintState::Draining, 5_000, 10)
             .with_load(1, 40);
         let bytes = hint.bytes();
         assert_eq!(KeeperHint::decode(&bytes), Some(hint.clone()));
@@ -550,9 +550,9 @@ mod tests {
     /// live under it; the hash spreads keepers across both halves.
     #[test]
     fn hint_keys_name_the_bucket_by_its_bit_prefix() {
-        let hint = KeeperHint::of(KeeperId(7), "a", "h:1", HintState::Active, 5_000, 1);
+        let hint = KeeperHint::of(KeeperId(7), Zone::new("a").unwrap(), "h:1", HintState::Active, 5_000, 1);
         assert_eq!(HintBucket::ROOT.name(), "b");
-        assert_eq!(hint_members_key("c", "a", HintBucket::ROOT), "hint/c/a/b/_members");
+        assert_eq!(hint_members_key("c", &Zone::new("a").unwrap(), HintBucket::ROOT), "hint/c/a/b/_members");
         let hash = hint_hash(KeeperId(7));
         let bucket = HintBucket::of(hash, 3);
         let bits = format!("{:064b}", hash);
@@ -563,7 +563,7 @@ mod tests {
             format!("hint/c/a/b{}/{:032x}", &bits[..3], 7u128)
         );
         assert_eq!(
-            hint_members_key("c", "a", bucket),
+            hint_members_key("c", &Zone::new("a").unwrap(), bucket),
             format!("hint/c/a/b{}/_members", &bits[..3])
         );
         let (zero, one) = (bucket.child(false).unwrap(), bucket.child(true).unwrap());
@@ -576,7 +576,7 @@ mod tests {
     }
 
     fn member(k: u128, expires: u64) -> KeeperHint {
-        KeeperHint::of(KeeperId(k), "a", "h:1", HintState::Active, expires, 1)
+        KeeperHint::of(KeeperId(k), Zone::new("a").unwrap(), "h:1", HintState::Active, expires, 1)
     }
 
     #[test]

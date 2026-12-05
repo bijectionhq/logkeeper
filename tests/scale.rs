@@ -22,6 +22,7 @@
 //! join; no bucket count is configured, so every cell size uses the same
 //! layout and the same `NODE_BUCKETS`.
 
+use logkeeper_contract::Zone;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -170,7 +171,7 @@ impl Cell {
     }
 
     /// The cell's zones, as a node is configured with them (S8).
-    fn zones(&self) -> Vec<String> {
+    fn zones(&self) -> Vec<Zone> {
         self.memory
             .members()
             .into_iter()
@@ -474,7 +475,7 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
         }
         found.expect("some node's leaves miss a member")
     };
-    let zones: Vec<String> = a
+    let zones: Vec<Zone> = a
         .memory
         .members()
         .into_iter()
@@ -533,7 +534,7 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
 
 /// Every leaf of `zone`'s trie, by a walk of its `Split` summaries from the
 /// root (GETs only), with its member count.
-async fn trie_leaves(store: &dyn HintStore, zone: &str) -> Vec<(HintBucket, usize)> {
+async fn trie_leaves(store: &dyn HintStore, zone: &Zone) -> Vec<(HintBucket, usize)> {
     let mut leaves = Vec::new();
     let mut pending = vec![HintBucket::ROOT];
     while let Some(bucket) = pending.pop() {
@@ -561,7 +562,7 @@ async fn hint_cell(keepers: u128) -> Arc<CountingHints> {
     for k in 1..=keepers {
         let hint = KeeperHint::of(
             KeeperId(k),
-            format!("z{}", k % ZONES),
+            Zone::new(format!("z{}", k % ZONES)).unwrap(),
             format!("{k:032x}"),
             HintState::Active,
             u64::MAX / 2,
@@ -580,7 +581,7 @@ async fn hint_cell(keepers: u128) -> Arc<CountingHints> {
 /// per zone.
 #[tokio::test]
 async fn hint_refresh_is_constant_from_ten_to_a_hundred_thousand_keepers() {
-    let zones: Vec<String> = (0..ZONES).map(|z| format!("z{z}")).collect();
+    let zones: Vec<Zone> = (0..ZONES).map(|z| Zone::new(format!("z{z}")).unwrap()).collect();
     let mut steady = Vec::new();
     for keepers in [10u128, 1_000, 100_000] {
         let hints = hint_cell(keepers).await;
@@ -592,7 +593,7 @@ async fn hint_refresh_is_constant_from_ten_to_a_hundred_thousand_keepers() {
                 "{keepers} keepers: a summary past 64 in {zone}"
             );
             let total: usize = leaves.iter().map(|(_, members)| members).sum();
-            assert_eq!(total as u128, (1..=keepers).filter(|k| format!("z{}", k % ZONES) == *zone).count() as u128);
+            assert_eq!(total as u128, (1..=keepers).filter(|k| format!("z{}", k % ZONES) == zone.as_str()).count() as u128);
         }
         hints.counts.take();
         let mut depths = BucketDepths::default();
@@ -649,9 +650,9 @@ impl HintStore for SplitMidRefresh {
 /// leaf within 64.
 #[tokio::test]
 async fn a_split_seen_mid_refresh_is_followed() {
-    let zones: Vec<String> = (0..ZONES).map(|z| format!("z{z}")).collect();
+    let zones: Vec<Zone> = (0..ZONES).map(|z| Zone::new(format!("z{z}")).unwrap()).collect();
     let hint = |k: u128| {
-        KeeperHint::of(KeeperId(k), format!("z{}", k % ZONES), format!("{k:032x}"), HintState::Active, u64::MAX / 2, 1_000)
+        KeeperHint::of(KeeperId(k), Zone::new(format!("z{}", k % ZONES)).unwrap(), format!("{k:032x}"), HintState::Active, u64::MAX / 2, 1_000)
     };
     let inner = Arc::new(MemoryHints::new());
     // 50 keepers per zone: each zone is one root leaf.
@@ -675,7 +676,7 @@ async fn a_split_seen_mid_refresh_is_followed() {
         .await
         .unwrap();
     for ranked in &during {
-        assert_eq!(ranked.hint.zone, format!("z{}", ranked.hint.keeper.0 % ZONES));
+        assert_eq!(ranked.hint.zone.as_str(), format!("z{}", ranked.hint.keeper.0 % ZONES));
     }
     for zone in &zones[1..] {
         let got: Vec<&KeeperHint> = during.iter().map(|r| &r.hint).filter(|h| &h.zone == zone).collect();

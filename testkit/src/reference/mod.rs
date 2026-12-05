@@ -2,6 +2,7 @@
 //! per-segment keys, shared by handles that each act as one node key in one
 //! `{cell, pool}`.
 
+use logkeeper_contract::Zone;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -168,7 +169,7 @@ fn members() -> Vec<Member> {
         .zip(1..)
         .map(|(zone, keeper)| Member {
             keeper: KeeperId(keeper),
-            zone: zone.to_owned(),
+            zone: Zone::new(zone).unwrap(),
         })
         .collect()
 }

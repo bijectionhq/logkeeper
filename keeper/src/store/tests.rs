@@ -1,3 +1,4 @@
+use logkeeper_contract::Zone;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc;
@@ -39,7 +40,7 @@ fn genesis() -> SegmentGenesis {
             .zip(1u128..)
             .map(|(z, k)| Member {
                 keeper: KeeperId(k),
-                zone: z.to_owned(),
+                zone: Zone::new(z).unwrap(),
             })
             .collect(),
         masking_base: Lsn(0),
@@ -48,7 +49,7 @@ fn genesis() -> SegmentGenesis {
 }
 
 fn settings() -> StoreSettings {
-    StoreSettings::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000)
+    StoreSettings::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000)
 }
 
 fn caller() -> Caller {
@@ -200,7 +201,7 @@ fn the_last_witness_time_survives_a_restart() {
     let ids = Arc::new(logkeeper_testkit::TestIdentities::new());
     let cell = CellId::new("c1").unwrap();
     let settings = StoreSettings::new(
-        KeeperIdentity::signed("a", Some(cell.clone()), Arc::new(ids.issue(KeeperId(1))), ids.clone()),
+        KeeperIdentity::signed(Zone::new("a").unwrap(), Some(cell.clone()), Arc::new(ids.issue(KeeperId(1))), ids.clone()),
         1_000,
     );
     let wall = Arc::new(AtomicI64::new(1_800_000_000_000_000));
@@ -276,7 +277,7 @@ fn restores_trimmed_snapshot_and_tail_after_a_torn_write() {
     drop(store);
 
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
         advances: AdvanceFeed::memory(),
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
@@ -350,7 +351,7 @@ fn partial_checkpoint_publication_skips_each_covered_slot_only() {
     drop(store);
 
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
         advances: AdvanceFeed::memory(),
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
@@ -398,7 +399,7 @@ fn expired_tombstones_cannot_be_recreated_even_after_clock_rollback() {
     drop(store);
     // Force checkpoint and deletion of the WAL carrying the cutoff.
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
         advances: AdvanceFeed::memory(),
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
@@ -455,7 +456,7 @@ fn a_group_is_ordered_and_reads_during_fsync_see_only_synced_records() {
     };
     let identities = Arc::new(logkeeper_testkit::TestIdentities::new());
     let identity = KeeperIdentity::signed(
-        "a", Some(caller().scope.cell), Arc::new(identities.issue(KeeperId(1))), identities,
+        Zone::new("a").unwrap(), Some(caller().scope.cell), Arc::new(identities.issue(KeeperId(1))), identities,
     );
     let store = Arc::new(SegmentStore::open_inner(
         dir.path(), StoreSettings::new(identity, 1_000), Arc::new(|| WALL_US), hooks,
@@ -550,7 +551,7 @@ fn failed_sync_stops_decisions_while_a_checkpoint_is_in_flight() {
     drop(store);
 
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
         advances: AdvanceFeed::memory(),
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
@@ -621,7 +622,7 @@ fn trim_and_compaction_preserve_all_three_batch_commitments() {
     drop(store);
 
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
         advances: AdvanceFeed::memory(),
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
@@ -670,7 +671,7 @@ fn reopen_refuses_a_checkpoint_with_a_mismatching_tip_root() {
     drop(store);
 
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
         advances: AdvanceFeed::memory(),
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
@@ -725,7 +726,7 @@ fn wal_frame_covered_by_a_slot_image_cannot_publish_mismatching_commitments() {
         genesis: std::sync::Arc::new(g),
     };
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), "a", None), 1_000, 16),
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
         advances: AdvanceFeed::memory(),
     };
     assert_eq!(

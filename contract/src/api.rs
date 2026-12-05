@@ -11,7 +11,7 @@ use crate::checkpoint::{Checkpoint, drop_admitted};
 use crate::error::{ReadResult, Refusal};
 use crate::genesis::SegmentRef;
 use crate::head::{Head, Versioned};
-use crate::identity::{CellId, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId};
+use crate::identity::{CellId, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, Zone};
 use crate::segment::{BatchSeal, Digest32, Lsn, QUORUM, Record};
 use crate::sign::SignKind;
 
@@ -105,7 +105,7 @@ impl TimeWitness {
 pub struct SignedWitness {
     pub keeper: KeeperId,
     /// The zone this keeper's certificate names, as the keeper states it.
-    pub zone: String,
+    pub zone: Zone,
     /// The keeper's wall clock when it answered, µs since the Unix epoch.
     pub at_us: i64,
     pub signature: IdentitySignature,
@@ -117,7 +117,7 @@ impl SignedWitness {
     pub fn message(
         cell: &CellId,
         keeper: KeeperId,
-        zone: &str,
+        zone: &Zone,
         at_us: i64,
         nonce: &[u8; 32],
     ) -> Vec<u8> {
@@ -125,10 +125,10 @@ impl SignedWitness {
             out.extend_from_slice(&u16::try_from(text.len()).unwrap_or(u16::MAX).to_be_bytes());
             out.extend_from_slice(text.as_bytes());
         }
-        let mut out = Vec::with_capacity(2 + cell.as_str().len() + 16 + 2 + zone.len() + 8 + 32);
+        let mut out = Vec::with_capacity(2 + cell.as_str().len() + 16 + 2 + zone.as_str().len() + 8 + 32);
         put(&mut out, cell.as_str());
         out.extend_from_slice(&keeper.0.to_be_bytes());
-        put(&mut out, zone);
+        put(&mut out, zone.as_str());
         out.extend_from_slice(&at_us.to_be_bytes());
         out.extend_from_slice(nonce);
         out
@@ -137,7 +137,7 @@ impl SignedWitness {
     pub fn sign(
         signer: &dyn IdentitySigner,
         cell: &CellId,
-        zone: &str,
+        zone: &Zone,
         at_us: i64,
         nonce: &[u8; 32],
     ) -> std::io::Result<Self> {
@@ -145,7 +145,7 @@ impl SignedWitness {
         let message = Self::message(cell, keeper, zone, at_us, nonce);
         Ok(Self {
             keeper,
-            zone: zone.to_owned(),
+            zone: zone.clone(),
             at_us,
             signature: signer.sign(SignKind::Witness, &message)?,
         })

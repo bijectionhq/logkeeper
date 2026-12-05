@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use logkeeper_contract::Zone;
 use logkeeper_contract::{CellId, IdentitySigner, IdentityVerifier, KeeperId, PoolId, SignKind};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType,
@@ -120,7 +121,7 @@ fn a_fence_certificate_survives_the_keepers_certificate_renewal() {
         members: (1..=3)
             .map(|k| Member {
                 keeper: KeeperId(k),
-                zone: format!("z{k}"),
+                zone: Zone::new(format!("z{k}")).unwrap(),
             })
             .collect(),
         masking_base: Lsn(0),

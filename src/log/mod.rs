@@ -19,6 +19,7 @@ mod reads;
 mod recovery_bound;
 mod segment_io;
 
+use logkeeper_contract::Zone;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -508,7 +509,7 @@ mod tests {
         Candidate {
             member: Member {
                 keeper: KeeperId(keeper),
-                zone: zone.to_owned(),
+                zone: Zone::new(zone).unwrap(),
             },
             load,
             capacity,
@@ -540,7 +541,7 @@ mod tests {
         let two_zones: HashSet<KeeperId> = set
             .members()
             .into_iter()
-            .filter(|m| m.zone == "z0" || m.zone == "z1")
+            .filter(|m| m.zone.as_str() == "z0" || m.zone.as_str() == "z1")
             .map(|m| m.keeper)
             .collect();
         assert_eq!(set.choose(1, &two_zones), None);
@@ -562,15 +563,15 @@ mod tests {
         }
         // Equal load: the rendezvous winner, as before S2.
         let even = KeeperSet::new(vec![
-            Member { keeper: KeeperId(1), zone: "a".into() },
-            Member { keeper: KeeperId(2), zone: "a".into() },
-            Member { keeper: KeeperId(3), zone: "b".into() },
-            Member { keeper: KeeperId(4), zone: "c".into() },
+            Member { keeper: KeeperId(1), zone: Zone::new("a").unwrap() },
+            Member { keeper: KeeperId(2), zone: Zone::new("a").unwrap() },
+            Member { keeper: KeeperId(3), zone: Zone::new("b").unwrap() },
+            Member { keeper: KeeperId(4), zone: Zone::new("c").unwrap() },
         ]);
         let mut both = HashSet::new();
         for nonce in 0..64u128 {
             let chosen = even.choose(nonce, &HashSet::new()).unwrap();
-            let in_a = chosen.iter().find(|m| m.zone == "a").unwrap().keeper;
+            let in_a = chosen.iter().find(|m| m.zone.as_str() == "a").unwrap().keeper;
             let first = if score64(nonce, &1u128.to_be_bytes()) >= score64(nonce, &2u128.to_be_bytes()) {
                 KeeperId(1)
             } else {

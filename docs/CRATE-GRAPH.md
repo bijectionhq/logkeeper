@@ -1181,6 +1181,14 @@ Update exhaustive reply matches and code that reads the old fence fields.
 Segment wire `0xE8`, keeper WAL `LKSEGW26`, manifest `LKCUT007`, and slot
 `LKSLOT07` refuse older formats.
 
+#### W4d zone vocabulary
+
+Import `logkeeper_contract::Zone` and construct it with `Zone::new(name)`.
+`Member`, `KeeperHint`, `SignedWitness`, keeper identity and node/server
+configuration use the same type. Hint key and lookup functions take `&Zone`.
+Valid values retain their string representation in JSON, signed payloads,
+genesis bytes and hint keys.
+
 #### Historical RTDB import snapshot
 
 What RTDB named before migration (a grep of `rtdb/rust` at `origin/main`, 2026-12-04):

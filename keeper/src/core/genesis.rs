@@ -29,7 +29,7 @@ impl Segments {
         if !genesis
             .members
             .iter()
-            .any(|m| m.keeper == self.identity.keeper() && m.zone == self.identity.zone())
+            .any(|m| m.keeper == self.identity.keeper() && &m.zone == self.identity.zone())
         {
             return refused(SegRefusal::NotMember);
         }

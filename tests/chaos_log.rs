@@ -90,6 +90,7 @@
 //!   CARGO_INCREMENTAL=0 LOGKEEPER_CHAOS_SEEDS=1000000 \
 //!     cargo test --release --locked --features key-home --test chaos_log -- --nocapture
 
+use logkeeper_contract::Zone;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1380,7 +1381,7 @@ async fn inject_equivocation(
     counts: &mut LocalCounts,
 ) {
     let port = keepers.port(key_of(ROGUE), NodeId(u128::from(ROGUE)), cell(), pool());
-    let mut by_zone: BTreeMap<String, Vec<Member>> = BTreeMap::new();
+    let mut by_zone: BTreeMap<Zone, Vec<Member>> = BTreeMap::new();
     for member in keepers.members() {
         by_zone.entry(member.zone.clone()).or_default().push(member);
     }
@@ -1603,7 +1604,7 @@ fn check_hint_refresh(
 
 /// S-b: what a refresh read is bounded by its leaves (S6): per zone at most
 /// `NODE_BUCKETS × MAX_BUCKET_MEMBERS` hints, each of that zone.
-fn check_refresh_size(seed: u64, read: &[RankedHint], zones: &[String], node_buckets: usize) {
+fn check_refresh_size(seed: u64, read: &[RankedHint], zones: &[Zone], node_buckets: usize) {
     for zone in zones {
         let n = read.iter().filter(|ranked| &ranked.hint.zone == zone).count();
         assert!(
@@ -1698,8 +1699,8 @@ enum Advert {
 struct ScaleCell {
     keepers: MemoryKeepers,
     store: Arc<MemoryHints>,
-    zones: Vec<String>,
-    zone_of: HashMap<KeeperId, String>,
+    zones: Vec<Zone>,
+    zone_of: HashMap<KeeperId, Zone>,
     adverts: BTreeMap<KeeperId, Advert>,
     /// Keepers draining now (`MemoryKeepers::drain`), advertised or not.
     draining: BTreeSet<KeeperId>,
@@ -1731,12 +1732,12 @@ impl ScaleCell {
     }
 
     /// Keepers a fresh refresh could place on in `zone`.
-    fn placeable_in(&self, zone: &str) -> usize {
+    fn placeable_in(&self, zone: &Zone) -> usize {
         self.adverts
             .iter()
             .filter(|(keeper, advert)| {
                 **advert == Advert::Active
-                    && self.zone_of[*keeper] == zone
+                    && &self.zone_of[*keeper] == zone
                     && !self.draining.contains(*keeper)
                     && !self.stopped.contains(*keeper)
             })
@@ -1844,7 +1845,7 @@ async fn scale_churn(seed: u64, counts: &mut LocalCounts) {
     let keepers = MemoryKeepers::new(per_zone * 3, 3, Q.as_millis() as u64)
         .in_cell(cell())
         .expect("in_cell");
-    let zones: Vec<String> = (0..3).map(|z| format!("z{z}")).collect();
+    let zones: Vec<Zone> = (0..3).map(|z| Zone::new(format!("z{z}")).unwrap()).collect();
     let members = keepers.members();
     let mut cell_state = ScaleCell {
         keepers: keepers.clone(),

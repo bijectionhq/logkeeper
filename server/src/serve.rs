@@ -63,9 +63,6 @@ fn validate_identity(config: &Config, identity: &NodeIdentity) -> io::Result<(Ke
     {
         return Err(invalid("hints.cell must equal the certificate's cell"));
     }
-    if config.zone.is_empty() || config.zone.len() > usize::from(u8::MAX) {
-        return Err(invalid("a keeper zone is 1 to 255 bytes"));
-    }
     Ok((id, cell))
 }
 

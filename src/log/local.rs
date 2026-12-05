@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 
+use logkeeper_contract::Zone;
 use logkeeper_contract::{DbRef, Head, Lsn, SegmentId};
 
 use crate::writer::WriterCore;
@@ -197,7 +198,7 @@ mod tests {
         let registers = Arc::new(MemoryRegisters::new());
         let members: Vec<_> = (1..=3).map(|id| Member {
             keeper: KeeperId(id),
-            zone: format!("z{id}").into(),
+            zone: Zone::new(format!("z{id}")).unwrap(),
         }).collect();
         let log = Log::new(
             port.clone(), registers.clone(), Arc::new(MemorySegmentKeys::new()),

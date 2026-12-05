@@ -1,3 +1,4 @@
+use logkeeper_contract::Zone;
 use std::sync::Arc;
 
 use logkeeper_contract::{CellId, KeeperId};
@@ -14,20 +15,20 @@ fn a_witness_is_signed_for_the_keepers_own_cell_only_and_touches_nothing() {
     let ids = Arc::new(TestIdentities::new());
     let c1 = CellId::new("c1").unwrap();
     let mut bare = WitnessSigner::new(
-        KeeperIdentity::signed("a", None, Arc::new(ids.issue(KeeperId(1))), ids.clone()), None,
+        KeeperIdentity::signed(Zone::new("a").unwrap(), None, Arc::new(ids.issue(KeeperId(1))), ids.clone()), None,
     );
     assert_eq!(
         bare.witness(&caller(1, "p1"), &c1, &[1; 32], 0, 5),
         SegReply::Refused(SegRefusal::NotInScope)
     );
-    let mut anonymous = WitnessSigner::new(KeeperIdentity::unsigned(KeeperId(1), "a", Some(c1.clone())), None);
+    let mut anonymous = WitnessSigner::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), Some(c1.clone())), None);
     assert_eq!(
         anonymous.witness(&caller(1, "p1"), &c1, &[1; 32], 0, 5),
         SegReply::Refused(SegRefusal::NotFound)
     );
 
     let mut signer = WitnessSigner::new(
-        KeeperIdentity::signed("a", Some(c1.clone()), Arc::new(ids.issue(KeeperId(1))), ids.clone()), None,
+        KeeperIdentity::signed(Zone::new("a").unwrap(), Some(c1.clone()), Arc::new(ids.issue(KeeperId(1))), ids.clone()), None,
     );
     let reply = signer.witness(&caller(1, "control"), &c1, &[1; 32], 0, 1_234_567);
     let SegReply::Witnessed(answer) = reply else {
@@ -58,7 +59,7 @@ fn witness_time_never_goes_backwards_and_refuses_a_wild_jump() {
     let ids = Arc::new(TestIdentities::new());
     let c1 = CellId::new("c1").unwrap();
     let keeper = |last| WitnessSigner::new(
-        KeeperIdentity::signed("a", Some(c1.clone()), Arc::new(ids.issue(KeeperId(1))), ids.clone()),
+        KeeperIdentity::signed(Zone::new("a").unwrap(), Some(c1.clone()), Arc::new(ids.issue(KeeperId(1))), ids.clone()),
         last,
     );
     let step_us = i64::try_from(MAX_WITNESS_STEP.as_micros()).unwrap();

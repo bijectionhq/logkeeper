@@ -213,10 +213,6 @@ impl SegmentHeader {
     /// keepers in three distinct non-empty zones, `masking_base < base`.
     pub fn well_formed(&self) -> bool {
         let zones_distinct = self.members.len() == MEMBERS
-            && self
-                .members
-                .iter()
-                .all(|m| !m.zone.is_empty() && m.zone.len() <= 255)
             && (0..MEMBERS).all(|i| {
                 (i + 1..MEMBERS).all(|j| {
                     self.members[i].zone != self.members[j].zone
