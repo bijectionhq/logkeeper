@@ -657,7 +657,7 @@ mutation-controls: Admit an expected end different from the recovered cut, or al
 
 ## SPLIT-successors Bounded successor digests survive the head CAS and replay
 
-status: todo
+status: claimed: codex-logkeeper 2026-12-05T09:30:59+0100
 files: law/src/head.rs; contract/src/{head,verify}.rs; src/log/heads/seal.rs; testkit/src/reference/heads.rs
 obligation: Changing successor metadata at a fixed expected cut leaves the projection into
   `law::transition` unchanged. The contract refuses an oversized list, a repeated identity or

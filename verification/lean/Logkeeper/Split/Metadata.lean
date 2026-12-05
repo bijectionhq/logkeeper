@@ -10,10 +10,22 @@ structure DbRef where
 
 def DbRef.identity (db : DbRef) : Nat × Nat := (db.cell, db.db)
 
-abbrev Successor := DbRef × List UInt8
+abbrev Digest32 := { bytes : List UInt8 // bytes.length = 32 }
+abbrev Successor := DbRef × Digest32
 
 def maxSuccessors : Nat := 16
-def maxFilterBytes : Nat := 256
+
+structure SplitRequest where
+  expectedEnd : Nat
+  successors : List Successor
+
+/-- `Next::shape` projects the split's exact cut before the law runs. -/
+def SplitRequest.shape (request : SplitRequest) : Nat := request.expectedEnd
+
+theorem successor_metadata_does_not_change_transition (transition : Nat → E) (expected : Nat)
+    (before after : List Successor) :
+    transition (SplitRequest.mk expected before).shape =
+      transition (SplitRequest.mk expected after).shape := rfl
 
 def distinct (parent : DbRef) : List Successor → Bool
   | [] => true
@@ -21,8 +33,7 @@ def distinct (parent : DbRef) : List Successor → Bool
       rest.all (fun other => other.1.identity != db.identity) && distinct parent rest
 
 def valid (parent : DbRef) (successors : List Successor) : Bool :=
-  decide (successors.length ≤ maxSuccessors) &&
-    successors.all (fun child => decide (child.2.length ≤ maxFilterBytes)) && distinct parent successors
+  decide (successors.length ≤ maxSuccessors) && distinct parent successors
 
 theorem distinct_iff (parent : DbRef) (successors : List Successor) :
     distinct parent successors = true ↔
@@ -31,7 +42,7 @@ theorem distinct_iff (parent : DbRef) (successors : List Successor) :
   induction successors with
   | nil => simp [distinct]
   | cons child rest ih =>
-    rcases child with ⟨db, filter⟩
+    rcases child with ⟨db, digest⟩
     simp only [distinct, Bool.and_eq_true, bne_iff_ne, List.all_eq_true, ih, List.pairwise_cons]
     constructor
     · rintro ⟨⟨parentOk, unique⟩, parents, pairs⟩
@@ -45,7 +56,6 @@ theorem distinct_iff (parent : DbRef) (successors : List Successor) :
 
 theorem valid_metadata_iff (parent : DbRef) (successors : List Successor) :
     valid parent successors = true ↔ successors.length ≤ maxSuccessors ∧
-      (∀ child ∈ successors, child.2.length ≤ maxFilterBytes) ∧
       (∀ child ∈ successors, child.1.identity ≠ parent.identity) ∧
       successors.Pairwise (fun a b => b.1.identity ≠ a.1.identity) := by
   simp [valid, distinct_iff, and_assoc]
@@ -61,60 +71,72 @@ theorem invalid_metadata_cannot_fence_or_cas (hot : Bool) (parent : DbRef) (succ
     (invalid : valid parent successors = false) : preflight hot parent successors = .refused := by
   simp [preflight, invalid]
 
-/-- A grouped view of `Cursor` after canonical `DbRef` parsing. Each byte
-slice still has its declared u32 length, and the count comes from the u8. -/
+/-- Each settled pair writes the canonical `DbRef` followed by the digest.
+Only the list has a count byte. A digest has no length field. -/
+def pairBytes (putDb : DbRef → List UInt8) (child : Successor) : List UInt8 :=
+  putDb child.1 ++ child.2.val
+
+theorem encoded_pair_has_exact_width (putDb : DbRef → List UInt8) (child : Successor) :
+    (pairBytes putDb child).length = (putDb child.1).length + 32 := by
+  simp [pairBytes, child.2.property]
+
+/-- A grouped view after `Cursor::db` reads the reference. The decoder
+consumes one fixed-width digest, and the outer framing checks the tail. -/
 structure EncodedSuccessor where
   db : DbRef
-  size : Nat
   bytes : List UInt8
 
-def encode (child : Successor) : EncodedSuccessor := ⟨child.1, child.2.length, child.2⟩
+def encode (child : Successor) : EncodedSuccessor := ⟨child.1, child.2.val⟩
 
 def readPairs : Nat → List EncodedSuccessor → Option (List Successor)
   | 0, [] => some []
-  | n + 1, pair :: rest => do
-    if decide (maxFilterBytes < pair.size) || pair.size != pair.bytes.length then none
-    else return (pair.db, pair.bytes) :: (← readPairs n rest)
+  | n + 1, pair :: rest =>
+    if fits : pair.bytes.length = 32 then do
+      return (pair.db, ⟨pair.bytes, fits⟩) :: (← readPairs n rest)
+    else none
   | _, _ => none
 
-private theorem read_encoded_pairs (successors : List Successor)
-    (sizes : ∀ child ∈ successors, child.2.length ≤ maxFilterBytes) :
+private theorem read_encoded_pairs (successors : List Successor) :
     readPairs successors.length (successors.map encode) = some successors := by
   induction successors with
   | nil => rfl
   | cons child rest ih =>
-    have size := sizes child (by simp)
-    have restSizes : ∀ child ∈ rest, child.2.length ≤ maxFilterBytes :=
-      fun child h => sizes child (by simp [h])
-    simp [readPairs, encode, Nat.not_lt_of_ge size, ih restSizes]
+    rcases child with ⟨db, ⟨bytes, width⟩⟩
+    simp [readPairs, encode, width, ih]
 
 def decode (tag format : Nat) (framingOk : Bool) (parent : DbRef) (count : Nat)
     (entries : List EncodedSuccessor) : Option (List Successor) := do
-  if tag != 17 || format != 17 || !framingOk || decide (maxSuccessors < count) then none
+  if tag != 20 || format != 20 || !framingOk || decide (maxSuccessors < count) then none
   else
     let pairs ← readPairs count entries
     if distinct parent pairs then some pairs else none
 
 theorem split_codec_round_trip (parent : DbRef) (successors : List Successor)
     (validPairs : valid parent successors = true) :
-    decode 17 17 true parent successors.length (successors.map encode) = some successors := by
-  simp only [valid, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at validPairs
-  obtain ⟨⟨count, sizes⟩, identities⟩ := validPairs
-  simp [decode, Nat.not_lt_of_ge count, read_encoded_pairs successors sizes, identities]
+    decode 20 20 true parent successors.length (successors.map encode) = some successors := by
+  simp only [valid, Bool.and_eq_true, decide_eq_true_eq] at validPairs
+  obtain ⟨count, identities⟩ := validPairs
+  simp [decode, Nat.not_lt_of_ge count, read_encoded_pairs successors, identities]
+
+theorem settled_split_retains_exact_digest_pairs (source : Source D R Fence Parked)
+    (parent : DbRef) (pairs : List Successor) (admitted : valid parent pairs = true) :
+    let settled := settle source pairs
+    decode 20 20 true parent settled.successors.length (settled.successors.map encode) = some pairs := by
+  cases source <;> exact split_codec_round_trip parent pairs admitted
 
 theorem refuses_wrong_format_or_framing (tag format : Nat) (framingOk : Bool) (parent : DbRef)
     (count : Nat) (entries : List EncodedSuccessor)
-    (wrong : tag ≠ 17 ∨ format ≠ 17 ∨ framingOk = false ∨ maxSuccessors < count) :
+    (wrong : tag ≠ 20 ∨ format ≠ 20 ∨ framingOk = false ∨ maxSuccessors < count) :
     decode tag format framingOk parent count entries = none := by
   rcases wrong with ht | hv | hf | hc <;> simp [decode, *]
 
 theorem refuses_malformed_pairs (parent : DbRef) (count : Nat) (entries : List EncodedSuccessor)
-    (malformed : readPairs count entries = none) : decode 17 17 true parent count entries = none := by
+    (malformed : readPairs count entries = none) : decode 20 20 true parent count entries = none := by
   by_cases large : maxSuccessors < count <;> simp [decode, large, malformed]
 
 theorem refuses_repeated_identity (parent : DbRef) (count : Nat) (entries : List EncodedSuccessor)
     (pairs : List Successor) (decoded : readPairs count entries = some pairs)
-    (invalid : distinct parent pairs = false) : decode 17 17 true parent count entries = none := by
+    (invalid : distinct parent pairs = false) : decode 20 20 true parent count entries = none := by
   by_cases large : maxSuccessors < count <;> simp [decode, large, decoded, invalid]
 
 def settledBy (cut expected : Nat) (recorded requested : List Successor) : Bool :=
@@ -124,12 +146,19 @@ theorem replay_recognizes_exact_cut_and_order (cut expected : Nat) (recorded req
     settledBy cut expected recorded requested = true ↔ cut = expected ∧ recorded = requested := by
   simp [settledBy]
 
-/-- The two pairs differ in placement and filter but name one database. -/
+private def digestByte (byte : UInt8) : Digest32 := ⟨List.replicate 32 byte, by simp⟩
+
+/-- The two pairs differ in placement and digest but name one database. -/
 theorem pool_independent_identity_control :
-    valid ⟨0, 0, 0⟩ [(⟨1, 0, 2⟩, [3]), (⟨1, 1, 2⟩, [4])] = false := rfl
+    valid ⟨0, 0, 0⟩ [(⟨1, 0, 2⟩, digestByte 3), (⟨1, 1, 2⟩, digestByte 4)] = false := rfl
 
 theorem comparing_only_successor_refs_control :
     let db : DbRef := ⟨1, 0, 2⟩
-    settledBy 4 4 [(db, [3])] [(db, [4])] = false := rfl
+    settledBy 4 4 [(db, digestByte 3)] [(db, digestByte 4)] = false := rfl
+
+theorem v19_tag_control (parent : DbRef) : decode 19 20 true parent 0 [] = none := rfl
+
+theorem length_prefix_control (parent : DbRef) :
+    decode 20 20 true parent 1 [⟨⟨1, 0, 2⟩, [0, 0, 0, 32] ++ (digestByte 3).val⟩] = none := rfl
 
 end Logkeeper.Split.Metadata
