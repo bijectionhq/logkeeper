@@ -837,7 +837,7 @@ mutation-controls: In law/src/head.rs change the Hot `SetAnnex` arm for `Recover
   non-annex-change seal regression to fail.
 
 ## W2d-successor-admission A seal plan refines the admission table
-status: claimed: codex-logkeeper 2026-12-05T09:36:32+0100
+status: written 48500897fcb4d22fd6c66dd6f3615309a602a03d
 files: contract/src/seal_plan.rs; law/src/head.rs
 obligation: For checked inputs, prove that each refusal and effect of `successor`
   agrees with `law::transition`. A fence is requested only for a Hot head before
