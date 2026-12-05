@@ -716,7 +716,7 @@ mutation-controls: Let a fetched fork basis supply a fork without advancing the 
   `an_honest_declared_loss_descent_reaches_the_fetch_bound` must fail.
 
 ## PLAIN-H1 Honest append signs the ciphertext chain and the plaintext root of one batch
-status: claimed: codex-logkeeper 2026-12-05T01:31:08+0100
+status: written 1341a6e47cc59de6e47249b3e82523bc6f352c84
 files: contract/src/{segment,plain}.rs; src/log/writer_host.rs; src/writer.rs; docs/endgame/HEADS-v1.md H1
 obligation: An honest append starting at `at` signs v3 at exactly its span `(at - 1, last]`. Its
   root equals the RFC 6962-shaped root recomputed from the identical ordered caller commitments
