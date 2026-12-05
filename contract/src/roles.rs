@@ -23,7 +23,8 @@ use crate::feed_key::FeedKey;
 use crate::genesis::SegmentRef;
 use crate::head::{EndCause, Head, HeadVersion, Next, Versioned};
 use crate::identity::{KeeperId, DbRef, IdentityVerifier, Member, Scope};
-use crate::segment::{BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, Lsn, PlainBatch, Record, SegmentId};
+use crate::plain::PlainBatch;
+use crate::segment::{BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, Lsn, Record, SegmentId};
 
 // ---- What a seal installed --------------------------------------------------
 
