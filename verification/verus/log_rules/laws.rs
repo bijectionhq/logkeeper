@@ -670,6 +670,160 @@ fn loss_only_without_quorum(head: HeadShape, next: NextShape, recovered: Recover
             && recovered == Recovered::NoQuorum));
 }
 
+struct PlannerObservation {
+    head: HeadShape,
+    version: u64,
+    // Opaque identity for the annex bytes in this observation.
+    annex: u64,
+}
+
+enum SuccessorEffect {
+    Fence,
+    Install { base: u64 },
+    Commit(Transition),
+    FindBirth,
+}
+
+enum SuccessorRefusal<'a> {
+    Ended(&'a PlannerObservation),
+    ChainMismatch { chain: [u8; 32] },
+    Corrupted,
+    RootUnavailable,
+    // Position newtypes are erased in the projection.
+    Retained(Refusal),
+}
+
+/// Effect and refusal projection of `seal_plan::{admission, successor}`.
+/// `folded_chain` is the cold chain folded over the request's leaves.
+/// `check_seal_inputs` supplies root bytes for an explicit verified checkpoint.
+fn successor_refines_admission<'a>(
+    current: &'a PlannerObservation,
+    next: NextShape,
+    recovered: Recovered,
+    folded_chain: [u8; 32],
+    durable_supplied: bool,
+    fetched_root: bool,
+) -> (out: (Result<Transition, Refusal>, Result<SuccessorEffect, SuccessorRefusal<'a>>))
+    requires
+        !(next is SetAnnex),
+        match (current.head, next) {
+            (HeadShape::Hot, NextShape::End(EndingShape::Moved { checkpoint: Some(_) })) =>
+                fetched_root,
+            (HeadShape::Hot, NextShape::End(EndingShape::Lost { .. })) =>
+                durable_supplied ==> fetched_root,
+            _ => true,
+        },
+    ensures
+        match out.0 {
+            Err(Refusal::Ended { .. }) => out.1 == Err(SuccessorRefusal::Ended(current)),
+            Err(Refusal::ChainMismatch) => match (recovered, current.head, next) {
+                (Recovered::Fenced(cut), _, _) =>
+                    out.1 == Err(SuccessorRefusal::ChainMismatch { chain: cut.chain }),
+                (_, HeadShape::Cold { .. }, NextShape::Reroot { .. }) =>
+                    out.1 == Err(SuccessorRefusal::ChainMismatch { chain: folded_chain }),
+                _ => false,
+            },
+            Err(Refusal::Inconsistent) => out.1 == Err(SuccessorRefusal::Corrupted),
+            Err(refusal) => out.1 == Err(SuccessorRefusal::Retained(refusal)),
+            Ok(Transition::Fence) =>
+                out.1 == Ok(SuccessorEffect::Fence)
+                    && current.head == HeadShape::Hot && recovered == Recovered::NotRun,
+            Ok(Transition::Install { base }) => out.1 == Ok(SuccessorEffect::Install { base }),
+            Ok(Transition::DeclareLoss) =>
+                current.head == HeadShape::Hot && recovered == Recovered::NoQuorum
+                    && next == NextShape::End(EndingShape::Lost { evidence_covers: true })
+                    && out.1 == (if durable_supplied {
+                        Ok(SuccessorEffect::Commit(Transition::DeclareLoss))
+                    } else {
+                        Ok(SuccessorEffect::FindBirth)
+                    }),
+            Ok(Transition::KeepHead) => false,
+            Ok(effect) => out.1 == Ok(SuccessorEffect::Commit(effect)),
+        },
+        match current.head {
+            HeadShape::End { kind, .. } =>
+                out.0 == Err(Refusal::Ended { kind })
+                    && out.1 == Err(SuccessorRefusal::Ended(current)),
+            _ => true,
+        },
+{
+    let decision = transition(current.head, next, recovered);
+    let planned = match decision {
+        Err(Refusal::Ended { .. }) => Err(SuccessorRefusal::Ended(current)),
+        Err(Refusal::ChainMismatch) => {
+            let chain = match (recovered, current.head, next) {
+                (Recovered::Fenced(cut), _, _) => cut.chain,
+                (_, HeadShape::Cold { .. }, NextShape::Reroot { .. }) => folded_chain,
+                // A chain mismatch compares either the recovered cut or the cold fold.
+                _ => {
+                    proof { assert(false); }
+                    folded_chain
+                },
+            };
+            Err(SuccessorRefusal::ChainMismatch { chain })
+        },
+        Err(Refusal::Inconsistent) => Err(SuccessorRefusal::Corrupted),
+        Err(refusal) => Err(SuccessorRefusal::Retained(refusal)),
+        Ok(effect) => match (current.head, recovered, effect, next) {
+            (HeadShape::Hot, Recovered::NotRun, Transition::Fence, _) =>
+                Ok(SuccessorEffect::Fence),
+            (HeadShape::Hot, Recovered::Fenced(_), Transition::Install { base }, NextShape::Hot { .. })
+            | (HeadShape::Cold { .. }, Recovered::NotRun, Transition::Install { base },
+                NextShape::Hot { handover: None }) => Ok(SuccessorEffect::Install { base }),
+            (HeadShape::Hot, Recovered::Fenced(_), Transition::Park { .. }, NextShape::Park { .. })
+            | (HeadShape::Cold { .. }, Recovered::NotRun, Transition::End { kind: EndKind::Moved, .. },
+                NextShape::End(EndingShape::Moved { checkpoint: None }))
+            | (HeadShape::Hot, Recovered::Fenced(_), Transition::End { kind: EndKind::Terminal, .. },
+                NextShape::End(EndingShape::Terminal { .. }))
+            | (HeadShape::Cold { .. }, Recovered::NotRun, Transition::End { kind: EndKind::Terminal, .. },
+                NextShape::End(EndingShape::Terminal { .. }))
+            | (HeadShape::Hot, Recovered::Fenced(_), Transition::End { kind: EndKind::Split, .. },
+                NextShape::End(EndingShape::Split { .. }))
+            | (HeadShape::Cold { .. }, Recovered::NotRun, Transition::End { kind: EndKind::Split, .. },
+                NextShape::End(EndingShape::Split { .. })) => Ok(SuccessorEffect::Commit(effect)),
+            (
+                HeadShape::Cold { through, checkpointed },
+                Recovered::NotRun,
+                Transition::Reroot { .. },
+                NextShape::Reroot { through: to, leaves, fold_matches },
+            ) => {
+                // RootBasis::fold repeats these checks when it builds the basis.
+                if to <= through {
+                    Err(SuccessorRefusal::Retained(Refusal::StaleRoot { through }))
+                } else if leaves != to - through {
+                    Err(SuccessorRefusal::Retained(Refusal::InvalidBasis))
+                } else if !fold_matches {
+                    Err(SuccessorRefusal::ChainMismatch { chain: folded_chain })
+                } else if !checkpointed {
+                    Err(SuccessorRefusal::Retained(Refusal::InvalidBasis))
+                } else {
+                    Ok(SuccessorEffect::Commit(effect))
+                }
+            },
+            (HeadShape::Hot, Recovered::Fenced(_), Transition::End { kind: EndKind::Moved, .. },
+                NextShape::End(EndingShape::Moved { checkpoint: Some(_) })) => {
+                if fetched_root {
+                    Ok(SuccessorEffect::Commit(effect))
+                } else {
+                    Err(SuccessorRefusal::RootUnavailable)
+                }
+            },
+            (HeadShape::Hot, Recovered::NoQuorum, Transition::DeclareLoss,
+                NextShape::End(EndingShape::Lost { .. })) => {
+                if !durable_supplied {
+                    Ok(SuccessorEffect::FindBirth)
+                } else if fetched_root {
+                    Ok(SuccessorEffect::Commit(effect))
+                } else {
+                    Err(SuccessorRefusal::RootUnavailable)
+                }
+            },
+            _ => Err(SuccessorRefusal::Corrupted),
+        },
+    };
+    (decision, planned)
+}
+
 /// An installed base is one past the cut and stays in the position space.
 fn install_base_is_end_plus_one(head: HeadShape, next: NextShape, recovered: Recovered) {
     let result = transition(head, next, recovered);

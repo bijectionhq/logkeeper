@@ -61,3 +61,4 @@ abstract and is not generated from these Rust functions
 | `verification/verus/log_rules/laws.rs` | `w3_key_never_deleted_after_a_failed_or_ambiguous_cas` | — | Local |
 | `verification/verus/log_rules/laws.rs` | `t_witness_time_is_monotone_and_refuses_a_jump` | — | Local |
 | `verification/verus/log_rules/laws.rs` | `t_witness_inliers_bound_hi_and_keep_lo` | — | Local |
+| `verification/verus/log_rules/laws.rs` | `successor_refines_admission` | — | Local |

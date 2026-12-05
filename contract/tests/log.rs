@@ -909,11 +909,40 @@ fn successor_requests_the_birth_lookup_only_after_a_covered_loss() {
         successor(&current, next(vec![KeeperId(4)]), Recovered::NotRun, None).unwrap_err(),
         Refusal::UnprovenLoss,
     );
+    assert_eq!(
+        successor(
+            &current,
+            next(vec![KeeperId(4)]),
+            Recovered::Ran(FenceOutcome::NoQuorum),
+            None,
+        )
+        .unwrap_err(),
+        Refusal::UnprovenLoss,
+    );
     let next = next(vec![KeeperId(4), KeeperId(5)]);
     assert!(matches!(
         successor(&current, next.clone(), Recovered::NotRun, None).unwrap(),
         Planned::Fence(old) if old == segment
     ));
+    let fence_end = Lsn(14);
+    let chain = [11; 32];
+    let fenced = FenceRecovery {
+        end: fence_end,
+        chain,
+        masking: Lsn(7),
+        seal: None,
+        certificate: certificate(segment.id, &[(4, fence_end.0, chain), (5, fence_end.0, chain)]),
+    };
+    assert_eq!(
+        successor(
+            &current,
+            next.clone(),
+            Recovered::Ran(FenceOutcome::Fenced(Box::new(fenced))),
+            None,
+        )
+        .unwrap_err(),
+        Refusal::NotLost,
+    );
     let Planned::FindBirth { segment: lost, loss } =
         successor(&current, next, Recovered::Ran(FenceOutcome::NoQuorum), None).unwrap()
     else {

@@ -14,7 +14,7 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 178,
+  "min_verified_functions": 179,
   "controls": {
     "annex-fences-hot": {
       "mutate": [

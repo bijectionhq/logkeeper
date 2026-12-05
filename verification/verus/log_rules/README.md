@@ -63,6 +63,16 @@ about the decisions, not the cryptography.
 | W3 listed orphan GC (KS-ORPHAN-v1, verification pending): a key is unnamed, has a recorded version below the winning head's version, and is at or above any walk floor | `listed_orphan_deletable` | Source postcondition | `listed-orphan-ignores-version`, `listed-orphan-deletes-named`, `listed-orphan-ignores-floor` |
 | Roll: `roll_due(age, records, d_seg, max)` iff `age ≥ d_seg` or `records ≥ max` | `roll_due` (contract; `Duration`s as whole nanoseconds) | `roll_due_iff_a_bound_is_reached` | `roll-late` |
 
+W2d successor admission runs the shipped `transition` against the projections
+used by `seal_plan::{admission, successor}`. `successor_refines_admission`
+checks the refusal payloads and the dispatch of all admitted effects. The
+`loss-after-quorum` control mutates the law. The contract test
+`successor_requests_the_birth_lookup_only_after_a_covered_loss` checks the same
+case through the planner. For the observation control, construct a fresh
+`Versioned` with version zero and an empty annex in `Refusal::from_law`'s
+`Ended` arm. That change must fail
+`successor_preserves_the_observed_head_on_ended_refusal`.
+
 What Verus does not see, and Rust tests cover instead:
 
 - **K3's byte comparison.** `Live::extension` compares held records
