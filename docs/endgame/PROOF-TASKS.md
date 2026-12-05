@@ -1110,22 +1110,22 @@ mutation-controls: Dial for each call or disable idle expiry. The TLS pool
 ## POOLFEED-OWNER Owner-addressed advance streams (audit-4 B4; design, not built)
 status: todo (blocked: not implemented; design in SCALE-v1 "Owner-addressed advance streams")
 files: (to be written) keeper advances, PoolFeed client, RTDB pool watch and feed_position
-obligation: (a) Ingest completeness: every advance a live segment keeper accepts at epoch E
-  eventually appears in every live owner's stream for its shard, and `complete_through >= T`
-  implies every advance accepted before T is present. (b) Sequence: strictly monotone per
-  (owner, stream, generation), durable across restart, never restarted within a generation,
-  including after an empty shard is removed. (c) Cursor exactness: a page for a valid cursor
-  returns exactly the next entries of its interval; every invalid cursor gets `CursorExpired`
-  with a floor at or above every discarded sequence in the interval. (d) Hand-off readiness: a
-  new owner serves no page before backfill from every source at the new epoch completes.
-  (e) Split resumption never skips an entry. (f) Owner determinism and bound: `O_E(S)` is a pure
-  function with at most r owners. (g) Cost: a selection over shards calls only those shards'
-  owners. (h) Cursor stability: a membership epoch change expires no cursor whose owner keeps
-  its shard range; a moved range translates cursors through the backfilled hand-off without
-  skipping; `CursorExpired` arises only from a retention gap and names only the affected
-  (shard range, interval).
+obligation: (a) Ingest completeness: every advance a live segment keeper accepts eventually appears
+  in every live owner's sub-stream for its source and shard, and `complete_through >= T` implies
+  every advance accepted before T is present at that owner. (b) Per-source monotonicity: `src_seq`
+  is strictly increasing per (source incarnation, stream), durable across restart, never reused
+  within an incarnation (including after an empty shard is removed); a state-losing restart takes a
+  new incarnation id. (c) Per-source contiguity and exactness: a page returns, per source, exactly
+  the contiguous entries after `V[src]`, never advances a source past a gap in the owner's copy, and
+  repeats nothing. (d) Per-source readiness: an owner serves no cursor below a source's backfill
+  floor before that source's backfill completes. (e) Split resumption never skips an entry.
+  (f) Owner determinism and bound: `O_E(S)` is a pure function with at most r owners. (g) Cost: a
+  selection over shards calls only those shards' owners. (h) Cursor stability: no membership change,
+  hand-off or owner crash expires a cursor; `CursorExpired` arises only when every live owner lacks
+  entries below a source's own retention floor, and names only the affected (shard range, interval).
 maps-to: (to be written)
-mutation-controls: Expire every cursor on an epoch change; translate a cursor past the backfill
-  watermark; serve before backfill completes; restart the sequence after shard removal;
-  accept a cursor issued by another owner; compute `complete_through` with max instead of min;
-  block Append on forwarding (a latency or acknowledgement-order test must fail).
+mutation-controls: Expire every cursor on an epoch change; advance V past a per-source gap;
+  renumber entries at the owner; reconcile when another live owner can serve the cursor; reuse an
+  incarnation id after a state-losing restart; serve before backfill completes; compute
+  `complete_through` with max instead of min; block Append on forwarding (a latency or
+  acknowledgement-order test must fail).
