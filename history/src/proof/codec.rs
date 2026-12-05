@@ -6,6 +6,7 @@ impl InclusionProof {
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = PROOF_TAG.to_vec();
         out.extend_from_slice(&self.position.0.to_be_bytes());
+        out.extend_from_slice(&self.record.plain_commit);
         put_bytes(&mut out, &self.record.bytes);
         put_bytes(&mut out, &self.segment.bytes());
         out.extend_from_slice(&self.before);
@@ -53,7 +54,8 @@ impl InclusionProof {
 
     fn read(input: &mut Input<'_>) -> Option<Self> {
         let position = Lsn(u64::from_be_bytes(input.array()?));
-        let record = Record::sealed(bytes::Bytes::copy_from_slice(input.sized()?))?;
+        let commit = input.array()?;
+        let record = Record::sealed(bytes::Bytes::copy_from_slice(input.sized()?), commit)?;
         let segment = SegmentGenesis::decode(input.sized()?)?;
         let before = input.array()?;
         let seal = BatchSeal::decode(input.take(BATCH_SEAL_BYTES)?)?;

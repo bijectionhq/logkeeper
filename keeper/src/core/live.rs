@@ -11,11 +11,13 @@ pub(crate) struct Live {
     pub(crate) genesis: Arc<SegmentGenesis>,
     /// Ciphertext records `[base, accepted]`.
     pub(crate) records: VecDeque<Record>,
+    /// Opaque commitments of trimmed records, starting at genesis.base.
+    pub(crate) trimmed_commits: Vec<Digest32>,
     /// The chain digest at each held position, beside `records`.
     pub(crate) chains: VecDeque<Digest32>,
     /// The chain digest at `base - 1`.
     pub(crate) base_chain: Digest32,
-    /// Writer seals of batches ending in `[base, accepted]`.
+    /// Writer seals through `accepted`, including trimmed batches.
     pub(crate) seals: BTreeMap<Lsn, BatchSeal>,
     pub(crate) tip: Option<BatchSeal>,
     pub(crate) signed: Option<BatchSeal>,
@@ -131,12 +133,11 @@ impl Live {
         };
         let new_base = Lsn(new_base);
         while self.base < new_base {
-            self.records.pop_front().expect("a record per position");
+            let record = self.records.pop_front().expect("a record per position");
+            self.trimmed_commits.push(record.plain_commit);
             self.base_chain = self.chains.pop_front().expect("a chain per record");
             self.base = Lsn(self.base.0 + 1);
         }
-        let base = self.base;
-        self.seals.retain(|last, _| *last >= base);
     }
 
     pub(super) fn held(&self, at: Lsn) -> Option<&Record> {
@@ -146,7 +147,76 @@ impl Live {
         self.records.get((at.0 - self.base.0) as usize)
     }
 
+    pub(super) fn plain_commit(&self, at: Lsn) -> Option<Digest32> {
+        if at < self.base {
+            let index = usize::try_from(at.0.checked_sub(self.genesis.base.0)?).ok()?;
+            self.trimmed_commits.get(index).copied()
+        } else {
+            self.held(at).map(|record| record.plain_commit)
+        }
+    }
+
+    /// The complete ordered batch, combining held commits with an incoming range.
+    pub(crate) fn batch_commits(&self, seal: &BatchSeal, at: Lsn, records: &[Record]) -> Option<Vec<Digest32>> {
+        let count = seal.last.0.checked_sub(seal.previous_last.0)?;
+        if count > logkeeper_contract::MAX_APPEND_RECORDS as u64 {
+            return None;
+        }
+        (0..count).map(|i| {
+            let pos = Lsn(seal.previous_last.0 + 1 + i);
+            pos.0.checked_sub(at.0)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| records.get(offset))
+                .map(|record| record.plain_commit)
+                .or_else(|| self.plain_commit(pos))
+        }).collect()
+    }
+
+    pub(crate) fn check_plain(&self, seal: &BatchSeal, at: Lsn, records: &[Record]) -> Result<(), SegRefusal> {
+        if self.batch_commits(seal, at, records)
+            .is_some_and(|commits| seal.matches_plain_commits(commits.into_iter()))
+        {
+            Ok(())
+        } else {
+            Err(SegRefusal::PlainRootMismatch { seal: *seal })
+        }
+    }
+
+    pub(super) fn check_state_plain(&self) -> Result<(), SegRefusal> {
+        for seal in [self.tip, self.signed.filter(|seal| Some(*seal) != self.tip)].into_iter().flatten() {
+            if seal.last <= self.accepted {
+                self.check_plain(&seal, Lsn(0), &[])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every new record must be covered by an admitted seal whose commitments
+    /// match. A seal may start in an already held (possibly trimmed) prefix.
+    pub(super) fn check_plain_extension(&self, from: Lsn, records: &[Record], seals: &[BatchSeal]) -> Result<(), SegRefusal> {
+        let through = Lsn(from.0.checked_add(records.len() as u64).ok_or(SegRefusal::Malformed)? - 1);
+        let mut covered = Lsn(from.0 - 1);
+        let mut previous: Option<&BatchSeal> = None;
+        for seal in seals {
+            self.check_plain(seal, from, records)?;
+            if let Some(held) = previous
+                && held.equivocates(seal)
+            {
+                return Err(SegRefusal::Equivocated { held: Some(*held) });
+            }
+            if seal.previous_last > covered || seal.last > through {
+                return Err(SegRefusal::Forged);
+            }
+            covered = covered.max(seal.last);
+            previous = Some(seal);
+        }
+        if covered == through { Ok(()) } else { Err(SegRefusal::Forged) }
+    }
+
     pub(super) fn extension(&self, at: Lsn, records: &[Record]) -> Result<usize, SegRefusal> {
+        if at.0.checked_add(records.len() as u64).is_none() {
+            return Err(SegRefusal::Malformed);
+        }
         let Some(held) = law::held_prefix(self.accepted.0, at.0, records.len() as u64) else {
             return Err(SegRefusal::Gap {
                 accepted: self.accepted,

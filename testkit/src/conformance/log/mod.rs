@@ -60,6 +60,7 @@ pub async fn run<H: LogHarness>(harness: &H) {
     reads::reads_and_feeds_answer_at_the_final_cut(harness).await;
     heads::seal_of_an_absent_head_writes_nothing(harness).await;
     seals::latest_seal_on_empty_and_non_empty_segments(harness).await;
+    seals::plaintext_commitments_verify_without_the_data_key(harness).await;
     seals::seals_after_pages_links_and_refuses_trimmed(harness).await;
     seals::the_seal_chain_restarts_in_each_segment(harness).await;
     seals::seal_holding_of_a_dropped_segment_is_punctured(harness).await;

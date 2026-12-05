@@ -26,7 +26,7 @@ mod verify;
 /// The tag of [`InclusionProof::bytes`] (bumped when the record's masking
 /// bit moved into its sealed bytes, v13, and when the seal gained
 /// `previous_last` and `previous`, HEADS-v1 v14).
-pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v16\0";
+pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v17\0";
 
 /// Most chain steps or walk entries one proof may carry.
 pub const MAX_PROOF_ITEMS: usize = 1 << 20;
@@ -59,12 +59,14 @@ pub enum Anchor {
     Root,
 }
 
-/// A record's inclusion proof (format `logkeeper/proof/v16`).
+/// A record's inclusion proof (format `logkeeper/proof/v17`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InclusionProof {
     pub position: Lsn,
     /// Ciphertext record as stored on keepers (leaf = SHA-256 over ciphertext).
+    /// For multi-record batches, authenticate its plaintext commitment
+    /// separately with `BatchSeal::verifies_plain_commitment`.
     pub record: Record,
     /// Genesis of the segment `S` holding the record.
     pub segment: SegmentGenesis,

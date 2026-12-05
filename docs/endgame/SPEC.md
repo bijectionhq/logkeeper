@@ -140,10 +140,10 @@ segment compare the full `DbRef`. Its guarantees:
 ### 2.1 Segment Genesis & Fixed-Size `SegmentHeader`
 
 Each segment is named by `SegmentId` = first 16 bytes of
-`SHA-256("logkeeper/segment/v18\0" ‖ header.bytes())`, where `SegmentHeader`
+`SHA-256("logkeeper/segment/v19\0" ‖ header.bytes())`, where `SegmentHeader`
 carries:
 
-- `format: u16` (`LOG_FORMAT = 17`; older formats are refused)
+- `format: u16` (`LOG_FORMAT = 18`; older formats are refused)
 - `db: DbRef` (`cell`, `pool`, `db`)
 - `feed_key: FeedKey`, the immutable birth key bound to the segment id
 - `writer: KeyDigest` (writer mTLS SPKI SHA-256)
@@ -236,9 +236,9 @@ anything beyond the writer and in-scope requests below.
   one that does not hold it never refuses definitely (an Append is `Gap`, a
   Beacon is noted, a Repair seal does not cover). A contiguous append always
   holds `at - 1` (`law::previous_held`). A re-signature of a batch end (a
-  beacon, a re-signed `committed_seal`) keeps that end's `previous_last` and
-  `previous`: a Beacon or duplicate Append seal at the `last` of a held seal
-  with another `previous_last`, `previous` or `chain` is refused
+  beacon, a re-signed `committed_seal`) keeps that end's `previous_last`,
+  `previous`, `chain` and `plain_root`: a Beacon or duplicate Append seal at the `last` of a held seal
+  with another `previous_last`, `previous`, `chain` or `plain_root` is refused
   `Equivocated { held }` with the original seal (`law::reseal_admission`).
   See [HEADS-v1](HEADS-v1.md).
 - **K6 (Trim & empty expiry):** `Trim` reclaims a prefix covered by a verified
@@ -379,7 +379,7 @@ Every `Cold` or `End` head carries a non-optional `RootBasis`:
 ## 4. Head Register & Lifecycle (`seal`)
 
 One register object per database at `head/<pool>/<hh>/<db>` holds a
-`HeadRecord` (`"logkeeper/head/v17\0"`):
+`HeadRecord` (`"logkeeper/head/v18\0"`):
 
 - `Head::Hot { segment, writer, genesis }`
 - `Head::Cold { root, through, chain, basis, last_masking }`
@@ -450,7 +450,7 @@ backing off exponentially on unchanged fenced heads up to `fresh_deadline`.
 
 ## 6. History Proofs (`logkeeper-history`)
 
-`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v16\0"`):
+`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v17\0"`):
 - **Masking:** `proof.record.masking` must equal the sealed record's byte 0
   (`ProofError::Masking`); the leaf then binds it.
 - **Anchor:** `Anchor::Segment` (walk from `Head::Hot` to the record's segment)
@@ -478,7 +478,7 @@ Every signature passes through `sign(kind: SignKind, bytes: &[u8])`, signing
 
 | `SignKind` | Context string | Key | Purpose |
 | --- | --- | --- | --- |
-| `Batch` | `"logkeeper/batch/v2\0"` | Segment writer key (Ed25519) | Append, beacon, and `CheckpointEvidence::Committed` `BatchSeal`s over `segment ‖ last ‖ previous_last ‖ previous ‖ chain ‖ commit` (HEADS-v1) |
+| `Batch` | `"logkeeper/batch/v3\0"` | Segment writer key (Ed25519) | Append, beacon, and `CheckpointEvidence::Committed` `BatchSeal`s over `segment ‖ last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit` (HEADS-v1) |
 | `Checkpoint` | `"logkeeper/checkpoint/v1\0"` | Segment writer key (Ed25519) | Reserved domain-separated context (never accepted on `BatchSeal`) |
 | `Fenced` | `"logkeeper/fenced/v1\0"` | Keeper CA identity key | `SignedFenced` quorum fence replies |
 | `Attestation` | `"logkeeper/attestation/v1\0"` | Node CA identity key | Node attestations |
@@ -511,19 +511,19 @@ forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#
 
 | Artifact | Current Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 17` | `<= 16` |
-| `BatchSeal` | 152 bytes, `last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ signature` (HEADS-v1) | 112-byte seals |
+| `SegmentGenesis.format` | `LOG_FORMAT = 18` | `<= 17` |
+| `BatchSeal` | 184 bytes, `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature` (HEADS-v1) | 152-byte and 112-byte seals |
 | Payload AAD tag | `"logkeeper/payload/v2\0"` (`masking u8 ‖ nonce ‖ ct ‖ tag`) | `v1` (`nonce ‖ ct ‖ tag`) |
-| `SegmentId` hash tag | `"logkeeper/segment/v18\0"` | `<= v17` |
-| `HeadRecord` tag | `"logkeeper/head/v17\0"` | `<= v16` |
-| `InclusionProof` tag | `"logkeeper/proof/v16\0"` | `<= v15` |
+| `SegmentId` hash tag | `"logkeeper/segment/v19\0"` | `<= v18` |
+| `HeadRecord` tag | `"logkeeper/head/v18\0"` | `<= v17` |
+| `InclusionProof` tag | `"logkeeper/proof/v17\0"` | `<= v16` |
 | `kwire` frame version | `VERSION = 2` | `!= 2` |
-| Segment wire / WAL version | `logkeeper_proto::wire::VERSION = 0xEC` (exact match) | every other value |
-| Keeper WAL magic | `LKSEGW22` | Legacy file and older generations |
-| Keeper manifest and slot images | `LKCUT003`, `LKSLOT03` | Every earlier tag |
+| Segment wire / WAL version | `logkeeper_proto::wire::VERSION = 0xEB` (exact match) | every other value |
+| Keeper WAL magic | `LKSEGW23` | Legacy file and older generations |
+| Keeper manifest and slot images | `LKCUT004`, `LKSLOT04` | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
-| Conformance history export | `logkeeper_testkit::conformance::VERSION = 17` (adds the `split` next kind) | `<= 16` |
+| Conformance history export | `logkeeper_testkit::conformance::VERSION = 18` (v3 seals) | `<= 17` |
 
 **Vocabulary (§0.3 item 3 & §12):** `log`, `writer`, `database id`, `segment`,
 `Publish`, `witness`, and custody-group names replace all banned legacy terms.
@@ -620,8 +620,8 @@ forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#
 
 [HEADS-v1](HEADS-v1.md) makes a segment's writer seals a hash chain, so that equivocation is evident from two seals:
 
-- **H1.** A seal is `last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ signature` (152 bytes), signed under
-  `logkeeper/batch/v2`. A re-signature keeps `previous_last` and `previous`.
+- **H1.** A seal is `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature` (184 bytes), signed under
+  `logkeeper/batch/v3`. A re-signature keeps `previous_last`, `previous`, `chain` and `plain_root`.
 - **H2.** Keeper admission of `previous`: K8 in §2.2.
 - **H3 to H5, H8, H9.** Seal reads:
   - `Reads::latest_seal`: one query round;

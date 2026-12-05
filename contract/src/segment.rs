@@ -31,6 +31,8 @@ pub const MAX_APPEND_RECORDS: usize = 4096;
 /// records that change answers at older cuts; Logkeeper never learns what it
 /// means and reports the highest masking position in `Head` and `Query`.
 ///
+/// Callers supply `plain_commit`, an opaque 32-byte commitment, with each
+/// record. They own the salts and verify openings against plaintext.
 /// A record as callers append and read it holds plaintext `bytes`. A record on
 /// the log (at keepers, in a page's chain, in an inclusion proof) holds the
 /// sealed bytes `masking u8 ‖ nonce ‖ ct ‖ tag`: the bit leads the sealed bytes,
@@ -39,36 +41,39 @@ pub const MAX_APPEND_RECORDS: usize = 4096;
 /// [`Record::masking_matches_sealed`]); keepers, readers and proof verifiers
 /// refuse any sealed record where it does not.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Record {
     pub bytes: Bytes,
     pub masking: bool,
+    pub plain_commit: Digest32,
 }
 
 impl Record {
     /// A record without the masking bit.
-    pub fn plain(bytes: impl Into<Bytes>) -> Self {
+    pub fn plain(bytes: impl Into<Bytes>, plain_commit: Digest32) -> Self {
         Self {
             bytes: bytes.into(),
             masking: false,
+            plain_commit,
         }
     }
 
     /// A record with the masking bit.
-    pub fn masking(bytes: impl Into<Bytes>) -> Self {
+    pub fn masking(bytes: impl Into<Bytes>, plain_commit: Digest32) -> Self {
         Self {
             bytes: bytes.into(),
             masking: true,
+            plain_commit,
         }
     }
 
     /// A sealed record (`masking u8 ‖ nonce ‖ ct ‖ tag`) with its masking
     /// bit derived from the leading byte, or `None` if that byte is not `0`
     /// or `1` (or the bytes are empty).
-    pub fn sealed(bytes: impl Into<Bytes>) -> Option<Self> {
+    pub fn sealed(bytes: impl Into<Bytes>, plain_commit: Digest32) -> Option<Self> {
         let bytes = bytes.into();
         let masking = sealed_masking(&bytes)?;
-        Some(Self { bytes, masking })
+        Some(Self { bytes, masking, plain_commit })
     }
 
     /// Whether this sealed record's `masking` equals its leading byte: the
@@ -94,8 +99,8 @@ impl AsRef<[u8]> for Record {
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper or node refuses any format it does not know.
-/// Split endings use format 17.
-pub const LOG_FORMAT: u16 = 17;
+/// Plaintext commitments use format 18.
+pub const LOG_FORMAT: u16 = 18;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -103,7 +108,7 @@ pub const MEMBERS: usize = 3;
 /// A quorum of a segment: any two of its three members.
 pub const QUORUM: usize = 2;
 
-/// A segment's id: first 16 bytes of `SHA-256("logkeeper/segment/v18\0" ‖
+/// A segment's id: first 16 bytes of `SHA-256("logkeeper/segment/v19\0" ‖
 /// canonical header)`. Commits to every field of the genesis including the
 /// predecessor digest.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -119,7 +124,7 @@ impl fmt::Display for SegmentId {
 /// A SHA-256 digest.
 pub type Digest32 = [u8; 32];
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v18\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v19\0";
 
 const CHAIN_TAG: &[u8] = b"logkeeper/chain/v1\0";
 
@@ -193,7 +198,7 @@ impl SegmentHeader {
         input.0.is_empty().then_some(header)
     }
 
-    /// First 16 bytes of `SHA-256("logkeeper/segment/v18\0" ‖ canonical header)`.
+    /// First 16 bytes of `SHA-256("logkeeper/segment/v19\0" ‖ canonical header)`.
     pub fn id(&self) -> SegmentId {
         let mut hasher = Sha256::new();
         hasher.update(SEGMENT_TAG);
@@ -285,7 +290,7 @@ pub fn chain_link(previous: &Digest32, leaf: &Digest32) -> Digest32 {
 }
 
 /// The segment writer's Ed25519 signature over `(segment, last,
-/// previous_last, previous, chain, commit)` (HEADS-v1 H1). Signed with
+/// previous_last, previous, chain, plain_root, commit)` (HEADS-v1 H1). Signed with
 /// [`SignKind::Batch`] for append and beacon batches and for the
 /// `CheckpointEvidence::Committed` seal.
 ///
@@ -294,7 +299,8 @@ pub fn chain_link(previous: &Digest32, leaf: &Digest32) -> Digest32 {
 /// the chain digest there (`chain_base(segment)` for the first), so a seal's
 /// batch is `(previous_last, last]`. The empty beacon of a segment with no
 /// batch has `previous_last == last == base - 1` and `previous == chain ==
-/// chain_base(segment)`. Re-signing a batch end keeps both.
+/// chain_base(segment)`. Its plaintext root is `EMPTY_PLAIN_ROOT`.
+/// Re-signing a batch end keeps its span, chain digests and plaintext root.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BatchSeal {
@@ -302,31 +308,34 @@ pub struct BatchSeal {
     pub previous_last: Lsn,
     pub previous: Digest32,
     pub chain: Digest32,
+    pub plain_root: Digest32,
     pub commit: Lsn,
     pub signature: Signature,
 }
 
 /// Size of a [`BatchSeal`]'s canonical bytes:
-/// `last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ signature`.
-pub const BATCH_SEAL_BYTES: usize = 8 + 8 + 32 + 32 + 8 + 64;
+/// `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature`.
+pub const BATCH_SEAL_BYTES: usize = 8 + 8 + 32 + 32 + 32 + 8 + 64;
 
 impl BatchSeal {
     /// Canonical payload bytes (without the [`SignKind`] prefix):
-    /// `segment u128 ‖ last u64 ‖ previous_last u64 ‖ previous 32 ‖ chain 32 ‖ commit u64`.
+    /// `segment u128 ‖ last u64 ‖ previous_last u64 ‖ previous 32 ‖ chain 32 ‖ plain_root 32 ‖ commit u64`.
     pub fn payload(
         segment: SegmentId,
         last: Lsn,
         previous_last: Lsn,
         previous: &Digest32,
         chain: &Digest32,
+        plain_root: &Digest32,
         commit: Lsn,
     ) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 + 8 + 8 + 32 + 32 + 8);
+        let mut out = Vec::with_capacity(16 + 8 + 8 + 32 + 32 + 32 + 8);
         out.extend_from_slice(&segment.0.to_be_bytes());
         out.extend_from_slice(&last.0.to_be_bytes());
         out.extend_from_slice(&previous_last.0.to_be_bytes());
         out.extend_from_slice(previous);
         out.extend_from_slice(chain);
+        out.extend_from_slice(plain_root);
         out.extend_from_slice(&commit.0.to_be_bytes());
         out
     }
@@ -339,11 +348,13 @@ impl BatchSeal {
             self.previous_last,
             &self.previous,
             &self.chain,
+            &self.plain_root,
             self.commit,
         )
     }
 
     /// Signs a batch, beacon, or committed-checkpoint seal with [`SignKind::Batch`].
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_batch(
         signer: &Signer,
         segment: SegmentId,
@@ -351,14 +362,16 @@ impl BatchSeal {
         previous_last: Lsn,
         previous: Digest32,
         chain: Digest32,
+        plain_root: Digest32,
         commit: Lsn,
     ) -> Self {
-        let payload = Self::payload(segment, last, previous_last, &previous, &chain, commit);
+        let payload = Self::payload(segment, last, previous_last, &previous, &chain, &plain_root, commit);
         Self {
             last,
             previous_last,
             previous,
             chain,
+            plain_root,
             commit,
             signature: Signature(signer.sign(SignKind::Batch, &payload)),
         }
@@ -411,7 +424,7 @@ impl BatchSeal {
             span(self),
             span(other),
             self.previous == other.previous,
-            self.chain == other.chain,
+            self.chain == other.chain && self.plain_root == other.plain_root,
             other.previous == self.chain,
             self.previous == other.chain,
         )
@@ -419,7 +432,7 @@ impl BatchSeal {
 
     /// HEADS-v1 H1: whether this seal is a re-signature of `held`, a seal
     /// ending at the same `last`: it keeps `held`'s `previous_last`,
-    /// `previous` and `chain`, only `commit` may differ
+    /// `previous`, `chain` and `plain_root`, only `commit` may differ
     /// (`logkeeper_law::reseal_admission`). A seal at another `last` is not
     /// a re-signature of `held`. When this is false at one `last`, the two
     /// seals equivocate (`equivocates`).
@@ -430,7 +443,7 @@ impl BatchSeal {
                     held.previous_last.0,
                     self.previous_last.0,
                     self.previous == held.previous,
-                    self.chain == held.chain,
+                    self.chain == held.chain && self.plain_root == held.plain_root,
                 ),
                 logkeeper_law::ResealAdmission::Admit
             )
@@ -441,6 +454,7 @@ impl BatchSeal {
         out.extend_from_slice(&self.previous_last.0.to_be_bytes());
         out.extend_from_slice(&self.previous);
         out.extend_from_slice(&self.chain);
+        out.extend_from_slice(&self.plain_root);
         out.extend_from_slice(&self.commit.0.to_be_bytes());
         out.extend_from_slice(&self.signature.0);
     }
@@ -451,6 +465,7 @@ impl BatchSeal {
             previous_last: Lsn(input.u64()?),
             previous: input.array()?,
             chain: input.array()?,
+            plain_root: input.array()?,
             commit: Lsn(input.u64()?),
             signature: Signature(input.array()?),
         })

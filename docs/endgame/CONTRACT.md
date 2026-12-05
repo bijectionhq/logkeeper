@@ -82,13 +82,13 @@ with the design partner's conditions:
 - **Segment** has a fixed writer key digest (`writer`), a fresh Ed25519
   `segment_key`, a fresh 256-bit data key `K_S` stored in the key home, and
   `MEMBERS = 3` keepers across three distinct zones (`QUORUM = 2`).
-  - `SegmentGenesis` carries `format = LOG_FORMAT (16)`, `db`, `feed_key`, `writer`,
+  - `SegmentGenesis` carries `format = LOG_FORMAT (18)`, `db`, `feed_key`, `writer`,
     `writer_node`, `segment_key`, `base` (`E + 1`), `predecessor`, `members`,
     `masking_base`, and `nonce`.
   - `SegmentHeader` is the fixed-size commitment to every field of
     `SegmentGenesis`, replacing `predecessor` with `predecessor_digest = SHA-256(predecessor.bytes())`.
   - `SegmentGenesis::id() == SegmentHeader::id()`: first 16 bytes of
-    `SHA-256("logkeeper/segment/v18\0" ‖ SegmentHeader::bytes())`.
+    `SHA-256("logkeeper/segment/v19\0" ‖ SegmentHeader::bytes())`.
   - `Predecessor` is one of:
     - `Empty`: first segment woken from `Cold { basis: Empty }`.
     - `Checkpoint(Box<Checkpoint>)`: woken from `Cold { basis: Checkpoint(cp) }`.
@@ -386,8 +386,8 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
    register GET). Writer self-seal is hygiene only, never a second reader rule.
 2. **One signing operation:** `sign(kind: SignKind, bytes)` with closed
    `SignKind`:
-   - `SignKind::Batch` → `"logkeeper/batch/v2\0"` (segment writer key; `v2` since HEADS-v1: the payload is
-     `segment ‖ last ‖ previous_last ‖ previous ‖ chain ‖ commit`)
+   - `SignKind::Batch` → `"logkeeper/batch/v3\0"` (segment writer key; batch/v3 payload
+     `segment ‖ last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit`)
    - `SignKind::Checkpoint` → `"logkeeper/checkpoint/v1\0"` (segment writer key)
    - `SignKind::Fenced` → `"logkeeper/fenced/v1\0"` (keeper CA identity key)
    - `SignKind::Attestation` → `"logkeeper/attestation/v1\0"` (node CA identity key)
@@ -433,14 +433,14 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 
 | Artifact | New Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 17` (split cutover) | `<= 16` |
-| `BatchSeal` | `last ‖ previous_last ‖ previous ‖ chain ‖ commit ‖ signature`, `BATCH_SEAL_BYTES = 152`, signed under `"logkeeper/batch/v2\0"` (HEADS-v1) | 112-byte seals, `batch/v1` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 18` (plaintext commitments) | `<= 17` |
+| `BatchSeal` | `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature`, `BATCH_SEAL_BYTES = 184`, signed under `"logkeeper/batch/v3\0"` (HEADS-v1) | 152-byte `batch/v2`; 112-byte `batch/v1` |
 | Sealed record / payload AAD | `masking u8 ‖ nonce ‖ ct ‖ tag`, `"logkeeper/payload/v2\0"` | `nonce ‖ ct ‖ tag`, `v1` |
-| `SegmentId` hash tag | `"logkeeper/segment/v18\0"` | `<= v17` |
-| `HeadRecord` tag | `"logkeeper/head/v17\0"` (split ending) | `<= v16` |
-| `InclusionProof` tag | `"logkeeper/proof/v16\0"` | `<= v15` |
-| Segment wire / WAL version | `wire::VERSION = 0xEC` (exact match) | every other value |
-| Keeper WAL and checkpoints | `LKSEGW22`, `LKCUT003`, `LKSLOT03` | Every earlier tag |
+| `SegmentId` hash tag | `"logkeeper/segment/v19\0"` | `<= v18` |
+| `HeadRecord` tag | `"logkeeper/head/v18\0"` | `<= v17` |
+| `InclusionProof` tag | `"logkeeper/proof/v17\0"` | `<= v16` |
+| Segment wire / WAL version | `wire::VERSION = 0xEB` (exact match) | every other value |
+| Keeper WAL and checkpoints | `LKSEGW23`, `LKCUT004`, `LKSLOT04` | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
-| Conformance history export | `log_history::VERSION = 17` | `<= 16` |
+| Conformance history export | `log_history::VERSION = 18` | `<= 17` |

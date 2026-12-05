@@ -2,24 +2,26 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use logkeeper_contract::{Lsn, Record, chain_base};
-use logkeeper_proto::Event;
+use logkeeper_proto::{Event, SegRefusal};
 
 use super::{Segments, Slot, live::Live};
 
 impl Segments {
-    pub fn replay(&mut self, event: Event, now_ms: u64) {
-        if let Some((segment, genesis, seal)) = self.event_advance(&event) {
+    pub fn replay(&mut self, event: Event, now_ms: u64) -> Result<(), SegRefusal> {
+        let advance = self.event_advance(&event);
+        self.replay_slot(event, now_ms)?;
+        if let Some((segment, genesis, seal)) = advance {
             self.advances.record(segment, genesis, seal);
         }
-        self.replay_slot(event, now_ms);
+        Ok(())
     }
 
-    pub(crate) fn replay_slot(&mut self, event: Event, now_ms: u64) {
+    pub(crate) fn replay_slot(&mut self, event: Event, now_ms: u64) -> Result<(), SegRefusal> {
         match event {
             Event::Created { genesis } => {
                 let id = genesis.id();
                 if self.slots.contains_key(&id) {
-                    return;
+                    return Ok(());
                 }
                 let base = genesis.base;
                 let masking = genesis.masking_base;
@@ -27,6 +29,7 @@ impl Segments {
                     id,
                     genesis: Arc::new(genesis),
                     records: VecDeque::new(),
+                    trimmed_commits: Vec::new(),
                     chains: VecDeque::new(),
                     base_chain: chain_base(id),
                     seals: BTreeMap::new(),
@@ -48,17 +51,31 @@ impl Segments {
                 seals,
                 ..
             } => {
-                if let Some(Slot::Live(live)) = self.slots.get_mut(&segment)
-                    && let Ok(skip) = live.extension(at, &records)
-                {
-                    let new: Vec<Record> = records.into_iter().skip(skip).collect();
-                    live.extend(new, &seals);
-                    live.last_heard = now_ms;
+                let Some(Slot::Live(live)) = self.slots.get_mut(&segment) else {
+                    return Err(SegRefusal::NotFound);
+                };
+                let skip = live.extension(at, &records)?;
+                for seal in &seals {
+                    if !live.verifies(seal) || !seal.span_valid(live.genesis.base) {
+                        return Err(SegRefusal::Forged);
+                    }
+                    if let Some(held) = live.reseal_conflict(seal) {
+                        return Err(SegRefusal::Equivocated { held: Some(held) });
+                    }
+                    if skip == records.len() {
+                        live.check_plain(seal, at, &records)?;
+                    }
                 }
+                let new: Vec<Record> = records.into_iter().skip(skip).collect();
+                if !new.is_empty() {
+                    live.check_plain_extension(Lsn(at.0 + skip as u64), &new, &seals)?;
+                }
+                live.extend(new, &seals);
+                live.last_heard = now_ms;
                 self.untrack_populated(segment);
             }
             Event::SealNoted { segment, seal } => {
-                self.restore_note(segment, &seal);
+                self.restore_note(segment, &seal)?;
             }
             Event::Fenced { segment } => {
                 if let Some(Slot::Live(live)) = self.slots.get_mut(&segment) {
@@ -79,7 +96,7 @@ impl Segments {
                         commit: live.commit,
                         last_masking: live.last_masking,
                     },
-                    Some(Slot::Tombstone { .. }) => return,
+                    Some(Slot::Tombstone { .. }) => return Ok(()),
                     None => Slot::Tombstone {
                         issued_ms: 0,
                         accepted: Lsn(0),
@@ -91,5 +108,6 @@ impl Segments {
                 self.restore_slot(segment, tombstone);
             }
         }
+        Ok(())
     }
 }

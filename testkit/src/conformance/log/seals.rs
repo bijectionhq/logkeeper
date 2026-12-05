@@ -101,6 +101,44 @@ pub async fn latest_seal_on_empty_and_non_empty_segments<H: LogHarness>(harness:
     assert!(!one.equivocates(&two));
 }
 
+pub async fn plaintext_commitments_verify_without_the_data_key<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let reader = harness.node(2);
+    let db = harness.db(422);
+    let commits = [[1; 32], [2; 32], [3; 32]];
+    let records = [
+        logkeeper_contract::Record::plain(Bytes::from_static(b"fork"), commits[0]),
+        logkeeper_contract::Record::masking(Bytes::from_static(b"frame"), commits[1]),
+        logkeeper_contract::Record::plain(Bytes::from_static(b"header"), commits[2]),
+    ];
+    let (_, writer, segment, _) = hot_with(&log, &db, records.to_vec()).await;
+    let seal = writer.committed_seal_holding(Lsn(2)).unwrap();
+    latest_at(&reader, &db, &segment, Lsn(3)).await;
+    let batch = reader.plain_batch(&segment, Lsn(2)).await.unwrap();
+    assert!(batch.seal.reseals(&seal));
+    assert_eq!(batch.commits, commits);
+    let header = segment.genesis.header();
+    for (index, commit) in commits.iter().enumerate() {
+        let at = Lsn(index as u64 + 1);
+        let path = batch.path(at).unwrap();
+        assert_eq!(path.index, index as u64);
+        assert!(seal.verifies_plain_commitment(&header, at, commit, &path));
+        let other_pos = Lsn(at.0 % 3 + 1);
+        assert!(!seal.verifies_plain_commitment(&header, other_pos, commit, &path));
+        assert!(!seal.verifies_plain_commitment(&header, at, &[99; 32], &path));
+        let mut wrong_index = path.clone();
+        wrong_index.index = other_pos.0 - 1;
+        assert!(!seal.verifies_plain_commitment(&header, at, commit, &wrong_index));
+        let mut wrong_root = seal;
+        wrong_root.plain_root[0] ^= 1;
+        assert!(!wrong_root.verifies_plain_commitment(&header, at, commit, &path));
+    }
+    assert!(batch.path(Lsn(0)).is_none());
+    assert!(batch.path(Lsn(4)).is_none());
+    let page = reader.read(&segment, Lsn(2), 1).await.unwrap();
+    assert_eq!(page.records, vec![(Lsn(2), records[1].clone())]);
+}
+
 /// H4, H6, H8, H9: the seals after a position, ascending and linked, paged
 /// by `max`; the exact seal at a cut agrees with `committed_seal`,
 /// `committed_seal_holding` and `seal_holding`; a seal whose `previous` is

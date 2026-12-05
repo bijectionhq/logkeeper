@@ -57,6 +57,7 @@ pub fn request_kind(request: &SegRequest) -> &'static str {
         SegRequest::Repair { .. } => "repair",
         SegRequest::Query { .. } => "query",
         SegRequest::Read { .. } => "read",
+        SegRequest::PlainBatch { .. } => "plain_batch",
         SegRequest::Describe { .. } => "describe",
         SegRequest::Trim { .. } => "trim",
         SegRequest::Drop { .. } => "drop",

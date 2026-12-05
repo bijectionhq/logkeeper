@@ -164,8 +164,6 @@ impl Log {
             state: Mutex::new(WriterState {
                 next: segment.genesis.base,
                 chain: chain_base(segment.id),
-                previous_last: pred_end,
-                previous: chain_base(segment.id),
                 commit: pred_end,
                 broken: None,
                 beaconed: pred_end,

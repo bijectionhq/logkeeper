@@ -1163,6 +1163,7 @@ impl SealLedger {
                     previous_last: batch.previous_last,
                     previous: self.previous_of(segment, batch.previous_last)?,
                     chain: batch.chain,
+                    plain_root: logkeeper_testkit::fixture_plain_root(last, batch.previous_last),
                     commit: last,
                     signature: Signature([0; 64]),
                 })
@@ -1434,11 +1435,11 @@ async fn inject_equivocation(
     let base = chain_base(id);
     let first = record(b'a', 0);
     let chain_a = chain_step(&base, &first);
-    let seal_a = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), base, chain_a, Lsn(0));
+    let seal_a = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), base, chain_a, logkeeper_testkit::fixture_plain_root(Lsn(1), Lsn(0)), Lsn(0));
     let batch_b: Vec<Record> = (0..1 + rng.below(2) as u64).map(|i| record(b'b', i)).collect();
     let chain_b = chain_fold(chain_a, &batch_b);
     let last_b = Lsn(1 + batch_b.len() as u64);
-    let seal_b = BatchSeal::sign_batch(&signer, id, last_b, Lsn(1), chain_a, chain_b, Lsn(1));
+    let seal_b = BatchSeal::sign_batch(&signer, id, last_b, Lsn(1), chain_a, chain_b, logkeeper_testkit::fixture_plain_root(last_b, Lsn(1)), Lsn(1));
     for member in &members {
         let _ = port
             .call(
@@ -1466,7 +1467,7 @@ async fn inject_equivocation(
 
     let junk = rng.nonce32();
     let sign = |last: Lsn, previous_last: Lsn, previous: Digest32, chain: Digest32| {
-        BatchSeal::sign_batch(&signer, id, last, previous_last, previous, chain, last)
+        BatchSeal::sign_batch(&signer, id, last, previous_last, previous, chain, logkeeper_testkit::fixture_plain_root(last, previous_last), last)
     };
     let beacon = |seal: BatchSeal| SegRequest::Beacon { segment: id, seal };
     let (kind, request, forged, honest) = match rng.below(5) {
@@ -2232,7 +2233,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     {
         if let Some(writer) = writers.get(&seg.id) {
             let _ = writer
-                .append(Lsn(1), vec![Record::plain(b"unflushed".to_vec())])
+                .append(Lsn(1), vec![Record::plain(b"unflushed".to_vec(), [0; 32])])
                 .await;
         }
         let k0 = seg.genesis.members[0].keeper;
@@ -2312,9 +2313,9 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     payload.extend_from_slice(&seed.to_le_bytes());
                     payload.extend_from_slice(&pos.to_le_bytes());
                     let rec = if rng.chance(1, 5) {
-                        Record::masking(payload)
+                        Record::masking(payload, [0; 32])
                     } else {
-                        Record::plain(payload)
+                        Record::plain(payload, [0; 32])
                     };
                     batch.push(rec);
                 }
@@ -2511,7 +2512,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     let res = match writers.get(&old_seg.id) {
                         Some(writer) => {
                             writer
-                                .append(old_lsn, vec![Record::plain(b"stale".to_vec())])
+                                .append(old_lsn, vec![Record::plain(b"stale".to_vec(), [0; 32])])
                                 .await
                         }
                         // Never held (an ambiguous install): nothing can append.
@@ -2532,7 +2533,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             }
                             ledger.lock().note_append(old_seg.id, app.end);
                             seal_ledger.note_batch(&old_seg, old_lsn, app.end, app.chain);
-                            acked.insert(old_lsn, Record::plain(b"stale".to_vec()));
+                            acked.insert(old_lsn, Record::plain(b"stale".to_vec(), [0; 32]));
                             high_water_acked = high_water_acked.max(app.end);
                             if active_seg.as_ref().map(|s| s.id) == Some(old_seg.id) {
                                 active_next_lsn = active_next_lsn.max(Lsn(app.end.0 + 1));
@@ -2937,7 +2938,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 if let Some(writer) = writers.get(&pre_park_seg.id) {
                     assert!(
                         writer
-                            .append(pre_park_lsn, vec![Record::plain(b"pre-park".to_vec())])
+                            .append(pre_park_lsn, vec![Record::plain(b"pre-park".to_vec(), [0; 32])])
                             .await
                             .is_err(),
                         "seed {seed}: stale pre-park writer append succeeded!"
@@ -3039,7 +3040,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 assert_eq!(c_seg.genesis.base, Lsn(cap.0 + 1));
                 assert_eq!(c_seg.genesis.masking_base, f_mask);
                 let _ = writers[&c_seg.id]
-                    .append(Lsn(cap.0 + 1), vec![Record::plain(b"child".to_vec())])
+                    .append(Lsn(cap.0 + 1), vec![Record::plain(b"child".to_vec(), [0; 32])])
                     .await
                     .expect("child append");
 

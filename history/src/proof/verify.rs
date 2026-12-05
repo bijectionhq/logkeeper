@@ -98,6 +98,12 @@ fn check_record_seal(proof: &InclusionProof, min_position: Lsn) -> Result<Segmen
     if proof.position < proof.segment.base || proof.seal.last < proof.position {
         return Err(ProofError::Chain);
     }
+    if proof.seal.last == proof.position
+        && proof.seal.previous_last.0.checked_add(1) == Some(proof.position.0)
+        && !proof.seal.matches_plain_commits(std::iter::once(proof.record.plain_commit))
+    {
+        return Err(ProofError::Seal);
+    }
     Ok(segment)
 }
 

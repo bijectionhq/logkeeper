@@ -435,6 +435,7 @@ pub trait Reads: Send + Sync {
     fn read<'a>(&'a self, segment: &'a SegmentRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Page>>;
     fn predecessor<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<SegmentRef>>>;
     fn genesis<'a>(&'a self, segment: SegmentId, members: &'a [Member]) -> BoxFuture<'a, ReadResult<SegmentRef>>;
+    fn plain_batch<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<PlainBatch>>;
     fn recovery_bound<'a>(&'a self, segment: &'a SegmentRef, held: &'a BatchSeal)
         -> BoxFuture<'a, ReadResult<RecoveryBound>>;
     fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>> {
@@ -456,7 +457,7 @@ pub trait PoolFeed: Send + Sync {
 /// `append` or `needs_reseal` tells.
 pub trait Writer: Send + Sync {
     fn segment(&self) -> &SegmentRef;
-    /// Seals payloads under `K_S` and appends at `at` (§5.1 classifies every outcome).
+    /// Seals bytes under `K_S` and appends at `at` with each record’s caller-supplied `plain_commit`.
     fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>>;
     /// SPEC §3.3, unchanged except that `segment` is this writer's.
     fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint>;
@@ -495,10 +496,21 @@ The role traits group the methods by operation:
 | `fence`, `trim`, `drop_segment` | `Maintenance` |
 | `witness` | `Clock` |
 
-Feed-key genesis was a hard cutover to `LOG_FORMAT = 16`. Split endings advance it to 17. `SegmentGenesis`,
+Plaintext commitments require `LOG_FORMAT = 18` and contract package 0.3.0. `SegmentGenesis`,
 `SegmentHeader` and `HeadRecord` encode the key immediately after the database reference as a u8
-length followed by the bytes. Old formats are refused. Segment IDs use `logkeeper/segment/v18\0`,
-head records use `logkeeper/head/v17\0`, and inclusion proofs use `logkeeper/proof/v16\0`.
+length followed by the bytes. Old formats are refused. Segment IDs use `logkeeper/segment/v19\0`,
+head records use `logkeeper/head/v18\0`, and inclusion proofs use `logkeeper/proof/v17\0`.
+
+| Boundary | Plaintext commitment contract |
+|---|---|
+| `Writer::append` | Each `Record` carries a mandatory `plain_commit: Digest32`. Construct it with `Record::plain(bytes, plain_commit)` or `Record::masking(bytes, plain_commit)`. Callers own salts, semantics and the check that decrypted evidence opens the commitment. |
+| `BatchSeal` | `plain_root: Digest32` is signed in `logkeeper/batch/v3\0`. The 184-byte encoding places the root after `chain`. A re-signature preserves the root. |
+| `Reads::plain_batch` | Required on wrappers. Returns `PlainBatch { seal, commits }` for the committed batch holding the position, including after ciphertext trim. Neither this read nor offline verification fetches `K_S`. |
+| Verification | `PlainBatch::path(at) -> Option<PlainCommitmentPath>` and `BatchSeal::verifies_plain_commitment(&SegmentHeader, at, &Digest32, &PlainCommitmentPath) -> bool`. The authorized genesis supplies the writer’s public signing key. |
+| Structural refusal | `Refusal::Equivocated { held: None, sent }` when the signed root disagrees with the stored commitments. A seal plus a mismatch is a writer-fault incident. Two verifying seals are required for H7 evidence. |
+| Fence-only end | A FenceBacked cut carries no writer-signed plaintext root. |
+
+See [HEADS-v1](HEADS-v1.md#plaintext-commitments) for the hash domains, signed span rules, retention and custody.
 
 `Box<dyn Writer>` cannot be cloned, because `dyn Writer` does not implement `Clone`. A `compile_fail` doctest
 on `Writer` pins this:
@@ -610,8 +622,8 @@ signatures are standard, so this changes no bytes on the wire or at rest. `Signe
   predecessor links. `verify_with` allows `2 + 2 * walk.len() + steps.len()` root fetches, using the
   proof's encoded item counts, and returns `ProofError::RootFetchBudget` before issuing any excess fetch.
   `ProofError::ForkParent` covers a parent checkpoint mismatch.
-- Keeper fence and repair requests follow §4.5. Segment wire version `0xEC` and proof tag v16 require
-  log format 17. Keeper WAL generations use `LKSEGW22` and checkpoint files use `LKCUT003` and `LKSLOT03`.
+- Keeper fence and repair requests follow §4.5. Segment wire version `0xEB` and proof tag v17 require
+  log format 18. Keeper WAL generations use `LKSEGW23` and checkpoint files use `LKCUT004` and `LKSLOT04`.
 
 ---
 

@@ -1119,7 +1119,23 @@ See [Split ending](endgame/HEADS-v1.md#split-ending) for the persistence and fin
 The fixed fork-depth export is retired. `InclusionProof::verify_with` follows the supplied predecessor
 walk and returns `ProofError::RootFetchBudget` when it runs out of root-fetch credits. Match the new
 variant in exhaustive `ProofError` matches. See [the proof contract](endgame/CONTRACT.md#7-history-proofs-logkeeper_history)
-for the budget formula and walk requirements. Proof encoding remains at v16.
+for the budget formula and walk requirements. That change kept proof encoding at v16.
+
+#### Plaintext commitment cutover
+
+The RTDB `frame-headers` lane supplies a salted commitment for each record before append. Frame
+headers, recorded time and fork birth fields are RTDB's evidence format. RTDB and Bijection can
+verify these openings against the following contract without obtaining the data key.
+
+| Boundary | RTDB integration |
+|---|---|
+| Append | Set `logkeeper_contract::Record::plain_commit: Digest32` using `Record::plain(bytes, plain_commit)` or `Record::masking(bytes, plain_commit)`. `Writer::append(at, Vec<Record>)` takes these records. `Record::sealed(bytes, plain_commit)` builds a ciphertext record. |
+| Keyless read | Forward the required `Reads::plain_batch(&SegmentRef, Lsn) -> BoxFuture<'_, ReadResult<PlainBatch>>` in wrappers. `PlainBatch` exposes `seal: BatchSeal` and ordered `commits: Vec<Digest32>`. `logkeeper::Log::plain_batch` provides the same operation as an inherent async method. |
+| Custody | Use `PlainBatch::path(at)` and retain the genesis header, seal, commitment and `PlainCommitmentPath { index, siblings }`. Verify through `BatchSeal::verifies_plain_commitment(&SegmentHeader, Lsn, &Digest32, &PlainCommitmentPath)`, and check the RTDB opening independently. A FenceBacked end supplies no writer-signed plaintext evidence. |
+| Batch seal | `BatchSeal::sign_batch` and `logkeeper::sign_seal` take `plain_root` between `chain` and `commit`. `BatchSeal::payload` takes `&plain_root` in the same position. `BATCH_SEAL_BYTES = 184`. Existing `Refusal::Equivocated` carries root mismatch incidents. |
+| Formats | Contract `0.3.0`, `LOG_FORMAT = 18`, batch/v3, segment ID v19, head v18, inclusion proof v17, wire `0xEB`, keeper WAL `LKSEGW23`, manifest `LKCUT004`, slot `LKSLOT04`. Earlier formats are refused. |
+
+See [HEADS-v1 plaintext commitments](endgame/HEADS-v1.md#plaintext-commitments).
 
 #### Historical RTDB import snapshot
 

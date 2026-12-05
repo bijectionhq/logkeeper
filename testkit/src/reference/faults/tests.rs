@@ -37,7 +37,7 @@ fn node(world: &Arc<Mutex<MemoryLogWorld>>, n: u8) -> MemoryLog {
 }
 
 fn record(bytes: &'static [u8]) -> Record {
-    Record::plain(bytes)
+    Record::plain(bytes, [0; 32])
 }
 
 /// A world, node 1's handle, and node 1's writer of a hot head of `db()`.

@@ -208,7 +208,7 @@ async fn a_malicious_repairer_cannot_inject_records() {
     // no longer meets the writer's seal.
     let mut bytes = genuine_record.bytes.to_vec();
     bytes[0] = 1;
-    let relabelled = Record::sealed(bytes).unwrap();
+    let relabelled = Record::sealed(bytes, [0; 32]).unwrap();
     assert!(relabelled.masking);
     for forged in [logkeeper_testkit::sealed_fixture(false, b"evil"), relabelled] {
         assert_eq!(

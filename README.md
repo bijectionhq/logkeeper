@@ -2,7 +2,7 @@
 
 Logkeeper is a Rust durable log engine for virtual databases: totally ordered,
 fenced, encrypted sequences of opaque records backed by a pool of stateless,
-ciphertext-only keepers.
+keepers that store ciphertext and opaque plaintext commitments.
 
 - **Per-segment data keys (`K_S`).** At segment genesis, the node generates a
   fresh data key `K_S`, stores it create-only in `keyhome` at

@@ -23,7 +23,7 @@ use crate::feed_key::FeedKey;
 use crate::genesis::SegmentRef;
 use crate::head::{EndCause, Head, HeadVersion, Next, Versioned};
 use crate::identity::{KeeperId, DbRef, IdentityVerifier, Member, Scope};
-use crate::segment::{BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, Lsn, Record, SegmentId};
+use crate::segment::{BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, Lsn, PlainBatch, Record, SegmentId};
 
 // ---- What a seal installed --------------------------------------------------
 
@@ -249,6 +249,11 @@ pub trait Reads: Send + Sync {
     /// seal's own `commit` field may be below `last`.
     fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>>;
 
+    /// The signed batch holding `at` and all of its opaque commitments.
+    /// Works without `K_S` and after ciphertext trim, until the segment is
+    /// dropped. The batch must be committed. Callers verify plaintext openings.
+    fn plain_batch<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<PlainBatch>>;
+
     /// EQUIV-RECOVER: verify the chain from `segment`'s genesis through the
     /// held batch on a quorum. The cut is `held.last`, inclusive, with the
     /// supplied seal as evidence. `Corrupted` for an invalid held seal or a
@@ -342,6 +347,7 @@ pub trait Writer: Send + Sync {
 
     /// Seals payloads under `K_S` and appends at `at` (API-v1 §5.2 classifies
     /// every outcome).
+    /// Each record carries the caller's opaque `Record::plain_commit`.
     fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>>;
 
     /// SPEC §3.3: a [`Checkpoint`] for the durable root digest `root` and

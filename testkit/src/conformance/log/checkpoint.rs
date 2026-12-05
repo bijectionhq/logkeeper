@@ -189,7 +189,7 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
         .append(
             Lsn(1),
             vec![
-                Record::masking(Bytes::from_static(b"a")),
+                Record::masking(Bytes::from_static(b"a"), [0; 32]),
                 record(b"b"),
                 record(b"c"),
             ],

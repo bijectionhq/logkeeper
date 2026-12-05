@@ -12,7 +12,7 @@ use super::checkpoint::{Checkpoint, SlotCuts};
 use super::durability;
 use super::format::{Frame, corrupt, frame, open_append, publish, read_frame};
 
-const WAL_MAGIC: &[u8; 8] = b"LKSEGW22";
+const WAL_MAGIC: &[u8; 8] = b"LKSEGW23";
 const HEADER_BYTES: u64 = 17;
 
 pub(super) fn header(generation: u64) -> [u8; HEADER_BYTES as usize] {
@@ -166,7 +166,8 @@ fn replay(
                 let id = change.id();
                 dirty.insert(id);
                 let apply_slot = slot_cuts.get(&id).is_none_or(|cut| generation > *cut);
-                change.apply(segments, 0, apply_slot);
+                change.apply(segments, 0, apply_slot)
+                    .map_err(|refusal| corrupt(&format!("WAL replay refused: {refusal:?}")))?;
             }
         }
     }

@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    BatchSeal, BoxFuture, DbRef, Fresh, Head, HeadVersion, Lsn, Member, Page, Predecessor, Query, ReadResult, Reads,
+    BatchSeal, BoxFuture, DbRef, Fresh, Head, HeadVersion, Lsn, Member, Page, PlainBatch, Predecessor, Query, ReadResult, Reads,
     Record, RecoveryBound, Refusal, SegmentId, SegmentKeyError, SegmentKeys, SegmentRef, Versioned,
     open_record_payload,
 };
@@ -79,6 +79,12 @@ impl MemoryLog {
                     .take(max)
                     .map(|at| (Lsn(at), state.records[(at - base) as usize].clone()))
                     .collect();
+                if let Some((last, _)) = raw.last() {
+                    let end = state.end_holding(*last).ok_or(Refusal::Corrupted)?;
+                    for batch_end in state.batch_ends.range(from..=end).map(|(end, _)| *end) {
+                        state.checked_plain_batch(segment.id, batch_end)?;
+                    }
+                }
                 let chain = match raw.last() {
                     Some((last, _)) => state.chain_at(segment.id, *last),
                     None => state.chain_at(segment.id, Lsn(start.saturating_sub(1))),
@@ -116,6 +122,7 @@ impl MemoryLog {
                     Record {
                         bytes: Bytes::from(pt),
                         masking: rec.masking,
+                        plain_commit: rec.plain_commit,
                     },
                 ));
             }
@@ -178,13 +185,9 @@ impl MemoryLog {
             let world = self.lock();
             let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
             let commit = state.end();
-            Ok(state
-                .batch_ends
-                .iter()
-                .copied()
-                .filter(|end| *end <= commit)
-                .max()
-                .map(|last| state.seal_at(segment.id, last, commit)))
+            state.batch_ends.range(..=commit).next_back()
+                .map(|(last, _)| state.checked_plain_batch(segment.id, *last).map(|batch| batch.seal))
+                .transpose()
         })
     }
 
@@ -214,16 +217,15 @@ impl MemoryLog {
             }
             let mut ends: Vec<Lsn> = state
                 .batch_ends
-                .iter()
+                .keys()
                 .copied()
                 .filter(|end| *end >= from && *end <= committed)
                 .collect();
             ends.sort();
-            Ok(ends
-                .into_iter()
+            ends.into_iter()
                 .take(max)
-                .map(|last| state.seal_at(segment.id, last, state.end()))
-                .collect())
+                .map(|last| state.checked_plain_batch(segment.id, last).map(|batch| batch.seal))
+                .collect()
         })
     }
 
@@ -247,7 +249,7 @@ impl MemoryLog {
                 .end_holding(at)
                 .filter(|last| *last <= committed)
                 .ok_or(Refusal::NotFound)?;
-            Ok(state.seal_at(segment.id, last, state.end()))
+            state.checked_plain_batch(segment.id, last).map(|batch| batch.seal)
         })
     }
 }
@@ -285,6 +287,20 @@ impl Reads for MemoryLog {
         MemoryLog::seals_after(self, segment, after, max)
     }
 
+    fn plain_batch<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<PlainBatch>> {
+        Box::pin(async move {
+            self.scoped(segment.db())?;
+            let world = self.lock();
+            let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
+            if state.dropped {
+                return Err(Refusal::Punctured);
+            }
+            let committed = world.ends.get(&segment.id).copied().unwrap_or_else(|| state.end());
+            let last = state.end_holding(at).filter(|last| *last <= committed).ok_or(Refusal::NotFound)?;
+            state.checked_plain_batch(segment.id, last)
+        })
+    }
+
     fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>> {
         MemoryLog::seal_holding(self, segment, at)
     }
@@ -316,12 +332,15 @@ impl Reads for MemoryLog {
             if held.last > state.end() {
                 return Err(Refusal::Unreachable);
             }
-            if !state.batch_ends.contains(&held.last) {
+            if !state.batch_ends.contains_key(&held.last) {
                 return Err(Refusal::Corrupted);
             }
             // These batch ends and ciphertext records are the reference
             // quorum's authoritative chain. The held seal must name one of
             // its batches, with the original start and both digests.
+            for (end, _) in state.batch_ends.range(..=held.last) {
+                state.checked_plain_batch(segment.id, *end)?;
+            }
             let stored = state.seal_at(segment.id, held.last, state.end());
             let span = logkeeper_law::SealSpan {
                 previous_last: held.previous_last.0,

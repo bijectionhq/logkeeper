@@ -161,6 +161,9 @@ fn wal_round_trips_and_refuses_old_magic() {
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
+        (wal_name(1), [b"LKSEGW22".as_slice(), &[0xEC], &1u64.to_be_bytes()].concat()),
+        ("checkpoint".into(), [b"LKCUT003".as_slice(), &[0xEC]].concat()),
+        ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT03".as_slice(), &[0xEC]].concat()),
         (wal_name(1), [b"LKSEGW21".as_slice(), &[0xED], &1u64.to_be_bytes()].concat()),
         ("checkpoint".into(), [b"LKCUT002".as_slice(), &[0xED]].concat()),
         ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT02".as_slice(), &[0xED]].concat()),
@@ -486,4 +489,55 @@ fn failed_sync_never_publishes_or_acknowledges_the_batch() {
     assert!(store.step(&caller(), request).is_err());
     assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty()));
     assert!(advances(&store, None).entries.is_empty());
+}
+
+#[test]
+fn trim_and_compaction_preserve_all_three_batch_commitments() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = genesis();
+    let mut writer = TestWriter::new(1, &g);
+    let store = open(dir.path());
+    create(&store, &g);
+    let commits = [[1; 32], [2; 32], [3; 32]];
+    let ciphertexts = commits.map(|plain_commit| {
+        let mut record = logkeeper_testkit::sealed_fixture(false, b"ciphertext");
+        record.plain_commit = plain_commit;
+        record
+    });
+    let append = writer.append(ciphertexts.to_vec(), Lsn(0));
+    assert!(matches!(step(&store, append), SegReply::Accepted { accepted: Lsn(3), .. }));
+    step(&store, writer.beacon(Lsn(3)));
+    step(&store, SegRequest::Trim { segment: g.id(), through: Lsn(1) });
+    drop(store);
+
+    let mut segments = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let mut wal = Wal::open(dir.path(), &mut segments).unwrap();
+    wal.rotate().unwrap();
+    let image = Checkpoint {
+        cut: 1,
+        floor: segments.genesis_floor(),
+        slots: vec![(g.id(), segments.slot(g.id()).cloned())],
+        advances: segments.advances.snapshot(),
+    };
+    image.save(dir.path()).unwrap();
+    remove_covered(dir.path(), 0, 1).unwrap();
+    drop(wal);
+
+    let store = open(dir.path());
+    assert_eq!(
+        records(&store, &g, 1),
+        SegReply::Refused(SegRefusal::Trimmed { base: Lsn(2) }),
+    );
+    let SegReply::Records { records: remaining, plain_prefix, .. } = records(&store, &g, 2) else {
+        panic!("expected retained ciphertext");
+    };
+    assert_eq!(plain_prefix, vec![commits[0]]);
+    assert_eq!(remaining, vec![(Lsn(2), ciphertexts[1].clone()), (Lsn(3), ciphertexts[2].clone())]);
+    let SegReply::PlainBatch(batch) = step(&store, SegRequest::PlainBatch { segment: g.id(), at: Lsn(1) }) else {
+        panic!("expected commitments including the trimmed position");
+    };
+    assert_eq!(batch.commits, commits);
+    for (at, record) in remaining {
+        assert!(batch.seal.verifies_plain_commitment(&g.header(), at, &record.plain_commit, &batch.path(at).unwrap()));
+    }
 }

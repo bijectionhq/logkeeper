@@ -69,8 +69,8 @@ fn write_seal_seeds() -> io::Result<()> {
     let signer = Signer::from_seed(&[7; 32]);
     let segment = SegmentId(1);
     let base = chain_base(segment);
-    let empty = BatchSeal::sign_batch(&signer, segment, Lsn(0), Lsn(0), base, base, Lsn(0));
-    let first = BatchSeal::sign_batch(&signer, segment, Lsn(2), Lsn(0), base, [1; 32], Lsn(2));
+    let empty = BatchSeal::sign_batch(&signer, segment, Lsn(0), Lsn(0), base, base, logkeeper_contract::EMPTY_PLAIN_ROOT, Lsn(0));
+    let first = BatchSeal::sign_batch(&signer, segment, Lsn(2), Lsn(0), base, [1; 32], logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(0)), Lsn(2));
     let second = BatchSeal::sign_batch(
         &signer,
         segment,
@@ -78,6 +78,7 @@ fn write_seal_seeds() -> io::Result<()> {
         first.last,
         first.chain,
         [2; 32],
+        logkeeper_testkit::fixture_plain_root(Lsn(4), first.last),
         Lsn(4),
     );
     let fork = BatchSeal::sign_batch(
@@ -87,6 +88,7 @@ fn write_seal_seeds() -> io::Result<()> {
         first.last,
         first.chain,
         [3; 32],
+        second.plain_root,
         Lsn(4),
     );
     write_seeds(
@@ -103,6 +105,7 @@ fn write_seal_seeds() -> io::Result<()> {
         SegRefusal::Draining,
         SegRefusal::Equivocated { held: None },
         SegRefusal::Equivocated { held: Some(second) },
+        SegRefusal::PlainRootMismatch { seal: second },
     ];
     write_seeds(
         "seg_refusal",

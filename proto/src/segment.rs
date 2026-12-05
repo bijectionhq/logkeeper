@@ -6,7 +6,7 @@
 //! contract only.
 
 use logkeeper_contract::{
-    AdvanceInterval, Advances, BatchSeal, CellId, Digest32, KeeperId, Lsn, Record, Scope, SegmentGenesis, SegmentId, SignKind,
+    AdvanceInterval, Advances, BatchSeal, CellId, Digest32, KeeperId, Lsn, PlainBatch, Record, Scope, SegmentGenesis, SegmentId, SignKind,
     SignedFenced, SignedWitness, verify_signature,
 };
 
@@ -63,6 +63,8 @@ pub enum SegRequest {
         from: Lsn,
         max: u32,
     },
+    /// Signed commitments for the batch holding `at`, including after trim.
+    PlainBatch { segment: SegmentId, at: Lsn },
     /// The segment's genesis, for walking predecessors.
     Describe {
         segment: SegmentId,
@@ -102,6 +104,7 @@ impl SegRequest {
             | SegRequest::Repair { segment, .. }
             | SegRequest::Query { segment }
             | SegRequest::Read { segment, .. }
+            | SegRequest::PlainBatch { segment, .. }
             | SegRequest::Describe { segment }
             | SegRequest::Trim { segment, .. }
             | SegRequest::Drop { segment } => *segment,
@@ -155,7 +158,10 @@ pub enum SegReply {
         records: Vec<(Lsn, Record)>,
         /// The writer's seals of batches ending within the page.
         seals: Vec<BatchSeal>,
+        /// The commitments before the page for the first batch ending in it.
+        plain_prefix: Vec<Digest32>,
     },
+    PlainBatch(PlainBatch),
     Described {
         genesis: SegmentGenesis,
     },
@@ -197,6 +203,8 @@ pub enum SegRefusal {
     /// one ending at `previous_last` (`None` once trimmed); the requester
     /// holds the seal it sent.
     Equivocated { held: Option<BatchSeal> },
+    /// Stored commitments disagree with this writer seal.
+    PlainRootMismatch { seal: BatchSeal },
     CursorExpired { interval: u32, floor: u64, incarnation: u128 },
 }
 

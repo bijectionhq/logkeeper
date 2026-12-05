@@ -213,8 +213,8 @@ mod tests {
             .append(
                 Lsn(1),
                 vec![
-                    Record::plain(Bytes::from_static(b"a")),
-                    Record::masking(Bytes::from_static(b"m")),
+                    Record::plain(Bytes::from_static(b"a"), [0; 32]),
+                    Record::masking(Bytes::from_static(b"m"), [0; 32]),
                 ],
             )
             .await

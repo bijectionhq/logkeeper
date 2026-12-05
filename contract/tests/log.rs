@@ -73,6 +73,7 @@ fn genesis() -> SegmentGenesis {
                 previous_last: Lsn(7),
                 previous: [4; 32],
                 chain: [6; 32],
+                plain_root: [0; 32],
                 commit: Lsn(9),
                 signature: Signature([7; 64]),
             }),
@@ -147,6 +148,7 @@ fn a_batch_signature_binds_the_genesis_feed_key() {
     let segment = genesis.id();
     let seal = BatchSeal::sign_batch(
         &signer, segment, genesis.base, genesis.predecessor_end(), chain_base(segment), [1; 32],
+        [0; 32],
         genesis.predecessor_end(),
     );
     assert!(seal.verifies_batch(&genesis.header()));
@@ -164,7 +166,7 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
     let root_bytes = Bytes::from_static(b"root@12");
     let root_dig = root_digest(&root_bytes);
     // Ordinary BatchSeal (`SignKind::Batch`) at `through` is valid Committed evidence.
-    let seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), Lsn(10), chain_base(seg.id), chain, Lsn(12));
+    let seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), Lsn(10), chain_base(seg.id), chain, [0; 32], Lsn(12));
     let cp = Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), seal);
 
     let mut roots = MapRoots(Default::default());
@@ -204,12 +206,13 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
     );
 
     // A SignKind::Checkpoint signature is refused on Committed BatchSeal evidence.
-    let payload = BatchSeal::payload(seg.id, Lsn(12), Lsn(10), &chain_base(seg.id), &chain, Lsn(12));
+    let payload = BatchSeal::payload(seg.id, Lsn(12), Lsn(10), &chain_base(seg.id), &chain, &[0; 32], Lsn(12));
     let wrong_kind_seal = BatchSeal {
         last: Lsn(12),
         previous_last: Lsn(10),
         previous: chain_base(seg.id),
         chain,
+        plain_root: [0; 32],
         commit: Lsn(12),
         signature: Signature(writer.sign(SignKind::Checkpoint, &payload)),
     };
@@ -226,11 +229,11 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
     assert_eq!(wrong_db.verify(ids(), &roots), Err(CheckpointError::WrongDb));
 
     // Committed evidence refusals: BelowBase (Malformed), SealMismatch, Uncommitted.
-    let below_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(10), Lsn(10), chain_base(seg.id), chain, Lsn(10));
+    let below_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(10), Lsn(10), chain_base(seg.id), chain, [0; 32], Lsn(10));
     let below = Checkpoint::committed(&seg, Lsn(10), chain, root_dig, Lsn(10), below_seal);
     assert_eq!(below.verify_evidence(ids()), Err(CheckpointError::Malformed));
 
-    let wrong_last_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(10), chain_base(seg.id), chain, Lsn(13));
+    let wrong_last_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(10), chain_base(seg.id), chain, [0; 32], Lsn(13));
     let wrong_last =
         Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), wrong_last_seal);
     assert_eq!(
@@ -241,7 +244,7 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
     let mut wrong_chain = chain;
     wrong_chain[0] ^= 1;
     let wrong_chain_seal =
-        BatchSeal::sign_batch(&writer, seg.id, Lsn(12), Lsn(10), chain_base(seg.id), wrong_chain, Lsn(12));
+        BatchSeal::sign_batch(&writer, seg.id, Lsn(12), Lsn(10), chain_base(seg.id), wrong_chain, [0; 32], Lsn(12));
     let bad_chain =
         Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), wrong_chain_seal);
     assert_eq!(
@@ -249,7 +252,7 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
         Err(CheckpointError::SealMismatch)
     );
 
-    let uncommitted_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), Lsn(10), chain_base(seg.id), chain, Lsn(11));
+    let uncommitted_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), Lsn(10), chain_base(seg.id), chain, [0; 32], Lsn(11));
     let uncommitted =
         Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), uncommitted_seal);
     assert_eq!(
@@ -350,7 +353,7 @@ fn head_records_and_five_root_bases_round_trip() {
         chain,
         root_digest(b"r"),
         Lsn(5),
-        BatchSeal::sign_batch(&writer, seg.id, Lsn(11), Lsn(10), chain_base(seg.id), chain, Lsn(11)),
+        BatchSeal::sign_batch(&writer, seg.id, Lsn(11), Lsn(10), chain_base(seg.id), chain, [0; 32], Lsn(11)),
     );
     for head in [
         Head::hot(g.clone()),
@@ -415,7 +418,7 @@ fn head_records_and_five_root_bases_round_trip() {
         let encoded = record.bytes();
         assert_eq!(HeadRecord::decode(&encoded), Some(record.clone()));
         // L8: old HEAD_TAG and unknown LOG_FORMAT are refused.
-        let mut old_tag = b"logkeeper/head/v16\0".to_vec();
+        let mut old_tag = b"logkeeper/head/v17\0".to_vec();
         old_tag.extend_from_slice(&encoded[HEAD_TAG.len()..]);
         assert_eq!(HeadRecord::decode(&old_tag), None);
         for bad_fmt in [LOG_FORMAT - 1, LOG_FORMAT + 1] {
@@ -641,53 +644,68 @@ fn an_end_cause_disagreeing_with_its_basis_is_refused() {
 
 #[test]
 fn batch_seal_payload_and_signature_match_known_answer() {
-    const CONTEXT: &[u8] = b"logkeeper/batch/v2\0";
-    // Segment, last, previous_last, previous, chain, commit in signing order.
-    const PAYLOAD: &[u8; 104] = b"\
+    const CONTEXT: &[u8] = b"logkeeper/batch/v3\0";
+    // Independently encoded, with three leaves at positions previous_last + 1 through + 3.
+    const PAYLOAD: &[u8; 136] = b"\
         \x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\
-        \x21\x22\x23\x24\x25\x26\x27\x28\
+        \x11\x12\x13\x14\x15\x16\x17\x1b\
         \x11\x12\x13\x14\x15\x16\x17\x18\
         0123456789abcdef0123456789abcdef\
         ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef\
-        \x19\x1a\x1b\x1c\x1d\x1e\x1f\x20";
-    // OpenSSL Ed25519 over CONTEXT followed by PAYLOAD, from seed [0x42; 32].
+        \xd7\x4f\x3d\x0e\x0c\x6f\x4d\xe3\x7a\xf8\xb6\x0a\xd2\x79\x90\x4f\
+        \x5e\x8e\xe4\x81\x53\x7a\x06\xcb\x87\xfd\x17\x0a\x28\xfa\x71\x32\
+        \x11\x12\x13\x14\x15\x16\x17\x18";
+    const EMPTY_PAYLOAD: &[u8; 136] = b"\
+        \x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\
+        \x11\x12\x13\x14\x15\x16\x17\x18\
+        \x11\x12\x13\x14\x15\x16\x17\x18\
+        0123456789abcdef0123456789abcdef\
+        0123456789abcdef0123456789abcdef\
+        \x13\xef\x1a\xe7\xd1\x40\xae\xda\x90\xa0\xd4\x7f\xb2\x33\xb6\xcb\
+        \xc7\xc3\x2a\xba\x52\xd7\xca\x85\x3a\x4d\x9d\x5b\xdf\x9f\x67\x9b\
+        \x11\x12\x13\x14\x15\x16\x17\x18";
+    const ROOT: [u8; 32] = [0xd7, 0x4f, 0x3d, 0x0e, 0x0c, 0x6f, 0x4d, 0xe3, 0x7a, 0xf8, 0xb6, 0x0a, 0xd2, 0x79, 0x90, 0x4f, 0x5e, 0x8e, 0xe4, 0x81, 0x53, 0x7a, 0x06, 0xcb, 0x87, 0xfd, 0x17, 0x0a, 0x28, 0xfa, 0x71, 0x32];
+    const EMPTY: [u8; 32] = [0x13, 0xef, 0x1a, 0xe7, 0xd1, 0x40, 0xae, 0xda, 0x90, 0xa0, 0xd4, 0x7f, 0xb2, 0x33, 0xb6, 0xcb, 0xc7, 0xc3, 0x2a, 0xba, 0x52, 0xd7, 0xca, 0x85, 0x3a, 0x4d, 0x9d, 0x5b, 0xdf, 0x9f, 0x67, 0x9b];
+    // OpenSSL Ed25519 over CONTEXT followed by the hand-encoded payload, from seed [0x42; 32].
     const PUBLIC_KEY: [u8; 32] = [
         0x21, 0x52, 0xf8, 0xd1, 0x9b, 0x79, 0x1d, 0x24, 0x45, 0x32, 0x42, 0xe1, 0x5f, 0x2e, 0xab,
         0x6c, 0xb7, 0xcf, 0xfa, 0x7b, 0x6a, 0x5e, 0xd3, 0x00, 0x97, 0x96, 0x0e, 0x06, 0x98, 0x81,
         0xdb, 0x12,
     ];
-    const SIGNATURE: [u8; 64] = [
-        0x16, 0x47, 0xda, 0xcc, 0x72, 0xc0, 0x64, 0xcf, 0xbf, 0x8e, 0xbd, 0x0f, 0x4d, 0x7c, 0x9d,
-        0x91, 0xfc, 0xd3, 0x31, 0x9a, 0xb5, 0xac, 0x4d, 0xa8, 0x45, 0xa8, 0x0a, 0xa6, 0xce, 0xd1,
-        0x6f, 0x21, 0x94, 0x96, 0xe9, 0x02, 0x98, 0x23, 0xd7, 0x70, 0x79, 0xa1, 0x96, 0x55, 0x53,
-        0xdc, 0xfa, 0x88, 0x09, 0x44, 0xb3, 0x36, 0x76, 0x47, 0x7d, 0xba, 0x4a, 0x65, 0x19, 0x0d,
-        0xff, 0xd6, 0xf8, 0x0e,
-    ];
+    const SIGNATURE: [u8; 64] = [0x74, 0x3f, 0xb8, 0x11, 0xcd, 0xd2, 0xc3, 0x0a, 0x94, 0x2d, 0xe9, 0x72, 0x5b, 0xc4, 0x2c, 0x66, 0x54, 0xb2, 0x54, 0x0f, 0x8d, 0xe0, 0x2f, 0x1a, 0x61, 0x2c, 0x00, 0xc2, 0xf7, 0xd8, 0x73, 0x76, 0x32, 0xdd, 0x4e, 0x6f, 0x11, 0x26, 0xfa, 0x35, 0xfd, 0xea, 0x89, 0x17, 0xbd, 0xe6, 0xc8, 0x18, 0x83, 0xb6, 0xc4, 0x3c, 0xa4, 0xab, 0x33, 0x48, 0x66, 0xa6, 0x50, 0x1e, 0xef, 0x3d, 0x3c, 0x0d];
+    const EMPTY_SIGNATURE: [u8; 64] = [0x68, 0x9d, 0x18, 0x59, 0x8b, 0x17, 0x41, 0x09, 0x6f, 0x52, 0x83, 0x0f, 0x89, 0x91, 0xe7, 0x21, 0x62, 0xa5, 0xff, 0x6c, 0xe7, 0xa4, 0x9e, 0xaf, 0x97, 0x46, 0xc5, 0x18, 0x41, 0x56, 0xc3, 0x46, 0x40, 0x11, 0xa6, 0x9f, 0x5e, 0xfb, 0xbc, 0xf1, 0x1e, 0x79, 0x4c, 0x03, 0x13, 0x42, 0x50, 0xcd, 0x4b, 0x5e, 0x9f, 0x98, 0x58, 0x61, 0xd3, 0x43, 0x19, 0x62, 0x3b, 0x0e, 0x82, 0x0e, 0xe6, 0x03];
 
     let signer = Signer::from_seed(&[0x42; 32]);
     let segment = SegmentId(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+    let previous_last = Lsn(0x1112_1314_1516_1718);
+    let first = Lsn(previous_last.0 + 1);
+    let commits = [[1; 32], [2; 32], [3; 32]];
+    assert_eq!(plain_root(first, commits.into_iter()), Some(ROOT));
+    assert_eq!(plain_root(first, std::iter::empty()), Some(EMPTY));
+    assert_eq!(EMPTY_PLAIN_ROOT, EMPTY);
+    let previous = *b"0123456789abcdef0123456789abcdef";
     let seal = BatchSeal::sign_batch(
-        &signer,
-        segment,
-        Lsn(0x2122_2324_2526_2728),
-        Lsn(0x1112_1314_1516_1718),
-        *b"0123456789abcdef0123456789abcdef",
-        *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef",
-        Lsn(0x191a_1b1c_1d1e_1f20),
+        &signer, segment, Lsn(previous_last.0 + 3), previous_last, previous,
+        *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef", ROOT, previous_last,
+    );
+    let beacon = BatchSeal::sign_batch(
+        &signer, segment, previous_last, previous_last, previous, previous, EMPTY_PLAIN_ROOT, previous_last,
     );
     assert_eq!(SignKind::Batch.context(), CONTEXT);
-    assert_eq!(seal.payload_of(segment).as_slice(), PAYLOAD);
     assert_eq!(signer.public_key(), PUBLIC_KEY);
-    assert_eq!(seal.signature.0, SIGNATURE);
-    assert!(verify_signature(&PUBLIC_KEY, SignKind::Batch, PAYLOAD, &SIGNATURE));
+    for (seal, payload, signature) in [(seal, PAYLOAD, SIGNATURE), (beacon, EMPTY_PAYLOAD, EMPTY_SIGNATURE)] {
+        assert_eq!(seal.payload_of(segment).as_slice(), payload);
+        assert_eq!(seal.signature.0, signature);
+        assert!(verify_signature(&PUBLIC_KEY, SignKind::Batch, payload, &signature));
+    }
 }
 
-/// HEADS-v1 H1, H7: the seal is 152 bytes, round-trips, links onto the seal
+/// HEADS-v1 H1, H7: the seal is 184 bytes, round-trips, links onto the seal
 /// of the batch before it, and two seals of one writer key that disagree
 /// about a position equivocate, decided from the two seals alone.
 #[test]
 fn seal_chain_links_and_a_forged_chain_equivocates() {
-    assert_eq!(logkeeper_contract::BATCH_SEAL_BYTES, 152);
+    assert_eq!(logkeeper_contract::BATCH_SEAL_BYTES, 184);
     let writer = Signer::from_seed(&[42; 32]);
     let mut g = genesis();
     g.segment_key = writer.public_key();
@@ -696,8 +714,8 @@ fn seal_chain_links_and_a_forged_chain_equivocates() {
     // Batches (10, 12] and (12, 13] of segment base 11.
     let c12 = chain_fold_leaves(chain_base(seg.id), &[[1; 32], [2; 32]]);
     let c13 = chain_fold_leaves(c12, &[[3; 32]]);
-    let first = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), Lsn(10), chain_base(seg.id), c12, Lsn(10));
-    let second = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, Lsn(12));
+    let first = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), Lsn(10), chain_base(seg.id), c12, [0; 32], Lsn(10));
+    let second = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, [0; 32], Lsn(12));
     assert!(first.verifies_batch(&header) && second.verifies_batch(&header));
     assert!(first.span_valid(Lsn(11)) && second.span_valid(Lsn(11)));
     assert!(first.holds(Lsn(11)) && first.holds(Lsn(12)) && !first.holds(Lsn(13)));
@@ -705,8 +723,16 @@ fn seal_chain_links_and_a_forged_chain_equivocates() {
     assert!(!first.links_onto(&second));
     let mut bytes = Vec::new();
     second.put(&mut bytes);
-    assert_eq!(bytes.len(), 152);
+    assert_eq!(bytes.len(), 184);
     assert_eq!(BatchSeal::decode(&bytes), Some(second));
+    let mut old = bytes.clone();
+    old.drain(80..112); // The v2 seal omitted plain_root.
+    assert_eq!(BatchSeal::decode(&old), None);
+    let other_root = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, [1; 32], Lsn(12));
+    assert!(other_root.verifies_batch(&header));
+    assert!(second.equivocates(&other_root) && other_root.equivocates(&second));
+    assert!(!other_root.reseals(&second));
+
     // Changing `previous` or `previous_last` breaks the signature.
     let mut moved = second;
     moved.previous[0] ^= 1;
@@ -715,18 +741,18 @@ fn seal_chain_links_and_a_forged_chain_equivocates() {
     shifted.previous_last = Lsn(11);
     assert!(!shifted.verifies_batch(&header));
     // An honest re-signature (another commit) does not equivocate.
-    let resigned = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, Lsn(13));
+    let resigned = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, [0; 32], Lsn(13));
     assert!(!second.equivocates(&resigned));
     assert!(!first.equivocates(&second) && !second.equivocates(&first));
     // A forged chain: the same key signs another history at 13 (another
     // `previous`), or a batch that overlaps (11, 13], or a successor of 12
     // that does not chain onto it. Each pair alone is evidence.
-    let forged_previous = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), [9; 32], c13, Lsn(12));
+    let forged_previous = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), [9; 32], c13, [0; 32], Lsn(12));
     assert!(second.equivocates(&forged_previous));
-    let overlapping = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(11), c12, c13, Lsn(12));
+    let overlapping = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(11), c12, c13, [0; 32], Lsn(12));
     assert!(second.equivocates(&overlapping));
     assert!(first.equivocates(&overlapping));
-    let off_chain = BatchSeal::sign_batch(&writer, seg.id, Lsn(14), Lsn(12), [9; 32], [8; 32], Lsn(12));
+    let off_chain = BatchSeal::sign_batch(&writer, seg.id, Lsn(14), Lsn(12), [9; 32], [8; 32], [0; 32], Lsn(12));
     assert!(first.equivocates(&off_chain));
     assert!(!off_chain.links_onto(&first));
 }
@@ -745,14 +771,14 @@ fn a_reseal_keeps_its_ends_previous() {
     let base = chain_base(seg.id);
     let c12 = chain_fold_leaves(base, &[[1; 32], [2; 32]]);
     let c13 = chain_fold_leaves(c12, &[[3; 32]]);
-    let b = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, Lsn(12));
-    let honest = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, Lsn(13));
+    let b = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, [0; 32], Lsn(12));
+    let honest = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, [0; 32], Lsn(13));
     assert!(honest.reseals(&b) && !honest.equivocates(&b));
-    let over_base = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(10), base, c13, Lsn(13));
+    let over_base = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(10), base, c13, [0; 32], Lsn(13));
     assert!(!over_base.reseals(&b) && over_base.equivocates(&b));
-    let other_previous = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), base, c13, Lsn(13));
+    let other_previous = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), base, c13, [0; 32], Lsn(13));
     assert!(!other_previous.reseals(&b) && other_previous.equivocates(&b));
     // A seal at another end is never a re-signature of `b`.
-    let next = BatchSeal::sign_batch(&writer, seg.id, Lsn(14), Lsn(13), c13, [4; 32], Lsn(13));
+    let next = BatchSeal::sign_batch(&writer, seg.id, Lsn(14), Lsn(13), c13, [4; 32], [0; 32], Lsn(13));
     assert!(!next.reseals(&b));
 }

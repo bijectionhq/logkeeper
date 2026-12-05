@@ -127,6 +127,8 @@ pub enum Refusal {
     /// holder's records. The writer is compromised: its later appends refuse
     /// `Fenced` before sending; reseal (or abandon) the segment and raise a
     /// key-compromise incident. Boxed, so `Refusal` stays small.
+    /// On a read, `sent` may be the disputed seal whose plaintext root
+    /// disagrees with stored commitments. Such a mismatch carries no second seal.
     Equivocated {
         held: Option<Box<BatchSeal>>,
         sent: Box<BatchSeal>,

@@ -6,7 +6,7 @@ use futures::stream::FuturesUnordered;
 use logkeeper_contract::{
     Appended, BatchSeal, BoxFuture, Checkpoint, Digest32, Head, Lsn, Next, QUORUM, ReadResult,
     Record, Refusal, ResealFailed, Sealed, SegmentId, TimeWitness, UnknownCause, WriteError,
-    WriteResult, Writer, chain_step, roll_due, seal_record_payload,
+    WriteResult, Writer, chain_step, plain_root, roll_due, seal_record_payload,
 };
 use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, seal_verifies};
@@ -98,7 +98,9 @@ impl Log {
                     witnessed: TimeWitness::default(),
                 });
             }
-            // Seal payloads under K_S with random nonces; keepers store ciphertext only.
+            let next = at.0.checked_add(records.len() as u64).ok_or(Refusal::Exhausted)?;
+            let last = Lsn(next - 1);
+            // Seal payloads under K_S with random nonces; keepers also store the opaque commitments.
             // Count every encryption under K_S (including unacknowledged/failed appends).
             let mut sealed_records = Vec::with_capacity(records.len());
             for (i, record) in records.into_iter().enumerate() {
@@ -115,9 +117,9 @@ impl Log {
                 sealed_records.push(Record {
                     bytes: ct.into(),
                     masking: record.masking,
+                    plain_commit: record.plain_commit,
                 });
             }
-            let last = Lsn(at.0 + sealed_records.len() as u64 - 1);
             // HEADS-v1 H1: this batch is `(at - 1, last]`, and `previous` the
             // chain at `at - 1` (`chain_base` for the first batch).
             let end = BatchEnd {
@@ -125,6 +127,8 @@ impl Log {
                 previous_last: Lsn(at.0 - 1),
                 previous: state.chain,
                 chain: state.chain,
+                plain_root: plain_root(at, sealed_records.iter().map(|record| record.plain_commit))
+                    .ok_or(Refusal::Corrupted)?,
             };
             state.chain = sealed_records
                 .iter()
@@ -134,9 +138,7 @@ impl Log {
                 chain: batch_chain,
                 ..end
             };
-            state.next = Lsn(last.0 + 1);
-            state.previous_last = end.previous_last;
-            state.previous = end.previous;
+            state.next = Lsn(next);
             state.last_activity = Instant::now();
             let seal = end.seal(&signer, segment.id, state.commit);
             let ends = Arc::make_mut(&mut state.ends);

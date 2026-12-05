@@ -38,7 +38,7 @@ pub trait LogHarness {
 }
 
 pub(super) fn record(bytes: &'static [u8]) -> Record {
-    Record::plain(Bytes::from_static(bytes))
+    Record::plain(Bytes::from_static(bytes), [0; 32])
 }
 
 /// Shared mutable root store implementing [`RootFetch`].

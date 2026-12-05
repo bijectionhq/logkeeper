@@ -123,7 +123,7 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
     let writer = world.log(1);
     let (first, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&first);
-    let masking = Record::masking(Bytes::from_static(b"m"));
+    let masking = Record::masking(Bytes::from_static(b"m"), [0; 32]);
     w1
         .append(Lsn(1), vec![rec(b"a"), masking, rec(b"b")])
         .await

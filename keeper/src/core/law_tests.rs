@@ -279,7 +279,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
         })
         .max();
     for event in log {
-        restarted.replay(event, 0);
+        restarted.replay(event, 0).expect("valid replay event");
     }
     let (a, b) = (restarted.state(id).unwrap(), keeper.state(id).unwrap());
     let shape = |s: &SegState| (s.fenced, s.accepted, s.last_masking, s.base);

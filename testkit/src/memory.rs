@@ -205,7 +205,7 @@ impl MemoryKeepers {
                 .expect("checked by with_expiry")
                 .with_witness_last(k.segments.witness_last());
             for event in k.wal.clone() {
-                segments.replay(event, now);
+                segments.replay(event, now).expect("valid replay event");
             }
             k.segments = segments;
         }
@@ -390,9 +390,12 @@ fn forged_split(signer: &Signer, request: &SegRequest) -> Vec<SegRequest> {
         Lsn(at.0 - 1),
         seal.previous,
         first,
+        logkeeper_contract::plain_root(*at, std::iter::once(records[0].plain_commit)).expect("one record"),
         seal.commit,
     );
-    let tail = BatchSeal::sign_batch(signer, *segment, seal.last, *at, first, seal.chain, seal.commit);
+    let root = logkeeper_contract::plain_root(Lsn(at.0 + 1), records[1..].iter().map(|r| r.plain_commit))
+        .expect("bounded batch");
+    let tail = BatchSeal::sign_batch(signer, *segment, seal.last, *at, first, seal.chain, root, seal.commit);
     vec![
         SegRequest::Append {
             segment: *segment,

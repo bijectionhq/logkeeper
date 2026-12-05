@@ -65,7 +65,7 @@ fn db(n: u128) -> DbRef {
 }
 
 fn rec(bytes: &'static [u8]) -> Record {
-    Record::plain(Bytes::from_static(bytes))
+    Record::plain(Bytes::from_static(bytes), [0; 32])
 }
 
 /// One cell and one node over counting ports.

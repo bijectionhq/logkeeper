@@ -86,7 +86,8 @@ fn appends(segment: SegmentId, batches: &[Vec<Record>]) -> Vec<SegRequest> {
                 segment,
                 at,
                 records: records.clone(),
-                seal: sign_seal(&signer, segment, last, Lsn(at.0 - 1), previous, chain, Lsn(last.0 / 2)),
+                seal: sign_seal(&signer, segment, last, Lsn(at.0 - 1), previous, chain,
+                    crate::fixture_plain_root(last, Lsn(at.0 - 1)), Lsn(last.0 / 2)),
             }
         })
         .collect()
@@ -156,7 +157,7 @@ pub fn run(data: &[u8]) {
     // Replay rebuilds what the steps left (commit and silence are volatile).
     let mut replayed = Segments::new(KeeperId(1), "a", QUIET_MS, 8);
     for event in events {
-        replayed.replay(event, 0);
+        replayed.replay(event, 0).expect("valid replay event");
     }
     let mut left: Vec<_> = keeper
         .list()
@@ -199,7 +200,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
     let previous = records[..3]
         .iter()
         .fold(chain_base(one), |c, r| chain_step(&c, r));
-    let seal = sign_seal(&signer(), one, Lsn(records.len() as u64), Lsn(3), previous, chain, Lsn(1));
+    let seal = sign_seal(&signer(), one, Lsn(records.len() as u64), Lsn(3), previous, chain, crate::fixture_plain_root(Lsn(records.len() as u64), Lsn(3)), Lsn(1));
     requests.extend([
         SegRequest::Beacon { segment: one, seal },
         SegRequest::Fence { segment: one },

@@ -21,14 +21,26 @@ impl Segments {
             return refused(SegRefusal::Fenced);
         }
         live.last_heard = now_ms;
-        if records.is_empty() || seal.last.0 != at.0 + records.len() as u64 - 1 {
+        if records.is_empty() || at.0.checked_add(records.len() as u64).map(|next| next - 1) != Some(seal.last.0)
+            || records.len() > logkeeper_contract::MAX_APPEND_RECORDS
+        {
             return refused(SegRefusal::Malformed);
         }
         // HEADS-v1 H1: the seal's own span is this request's batch.
         if seal.previous_last.0.checked_add(1) != Some(at.0) {
             return refused(SegRefusal::Malformed);
         }
-        let skip = match live.extension(at, &records) {
+        let extension = live.extension(at, &records);
+        let verifies = live.verifies(&seal);
+        if verifies && !matches!(extension, Err(SegRefusal::Malformed | SegRefusal::Gap { .. })) {
+            if let Some(held) = live.reseal_conflict(&seal) {
+                return refused(SegRefusal::Equivocated { held: Some(held) });
+            }
+            if !seal.matches_plain_commits(records.iter().map(|record| record.plain_commit)) {
+                return refused(SegRefusal::Equivocated { held: None });
+            }
+        }
+        let skip = match extension {
             Ok(skip) => skip,
             Err(refusal) => return refused(refusal),
         };
@@ -40,13 +52,8 @@ impl Segments {
                 },
                 Vec::new(),
             );
-            if !live.verifies(&seal) {
+            if !verifies {
                 return accepted;
-            }
-            // HEADS-v1 H1: as in Beacon, check the held end before the
-            // records-match fallback can acknowledge a duplicate.
-            if let Some(held) = live.reseal_conflict(&seal) {
-                return refused(SegRefusal::Equivocated { held: Some(held) });
             }
             // HEADS-v1 H2: note a duplicate only if both chains match.
             match live.admit_previous(&seal, &[]) {
@@ -64,7 +71,7 @@ impl Segments {
         let chains = live.chains_after(&new);
         let from = Lsn(at.0 + skip as u64);
         let chain_extends = chains.last() == Some(&seal.chain);
-        let seal_valid = chain_extends && live.verifies(&seal);
+        let seal_valid = chain_extends && verifies;
         if !law::admits_append(
             writer,
             live.fenced,
@@ -142,6 +149,11 @@ impl Segments {
             && live.chain_at(seal.last).is_some_and(|chain| chain != seal.chain)
         {
             return refused(live.evidence(&seal, seal.last, seal.chain));
+        }
+        if seal.last <= live.accepted
+            && live.check_plain(&seal, Lsn(0), &[]).is_err()
+        {
+            return refused(SegRefusal::Equivocated { held: None });
         }
         let events = note_commit(live, seal);
         (SegReply::State(live.state()), events)

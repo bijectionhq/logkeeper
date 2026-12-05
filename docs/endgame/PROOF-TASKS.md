@@ -697,3 +697,64 @@ maps-to: `InclusionProof::verify_with`, `BudgetedRoots::fetch_root`, `descend_fo
   `walk_checkpoint_predecessors`, `verify_checkpoint_anchor`
 mutation-controls: Let a fetched fork basis supply a fork without advancing the walk,
   or forward a fetch after the budget runs out. The corresponding bounds must fail.
+
+## PLAIN-H1 Honest append signs the ciphertext chain and the plaintext root of one batch
+status: todo
+files: contract/src/{segment,plain}.rs; src/log/writer_host.rs; src/writer.rs; docs/endgame/HEADS-v1.md H1
+obligation: An honest append starting at `at` signs v3 at exactly its span `(at - 1, last]`. Its
+  root equals the RFC 6962-shaped root recomputed from the identical ordered caller commitments
+  stored beside the encrypted records, at the same LSNs. Re-signing maintains span, `previous`,
+  `chain` and `plain_root`. The empty beacon signs the specified empty root and holds no LSN.
+maps-to: `Log::writer_append`, `BatchEnd::seal`, `WriterState::beacon_end`, `BatchSeal::reseals`
+mutation-controls: replace the appended root by the empty root, or replace a nonempty beacon's
+  stored root during re-signing. Each mutation violates the signed batch invariant.
+
+## PLAIN-H7 Equivocation over the signed v3 payload
+status: todo
+files: contract/src/segment.rs; law/src/segment.rs; verification/verus/log_rules/; docs/endgame/HEADS-v1.md H7
+obligation: Restate HEADS-H7-equivocation and HEADS-H8-reseal-keeps-previous for v3. For any two
+  verified seals under the same segment key at one end, a disagreement in `previous_last`,
+  `previous`, `chain` or `plain_root` is equivocation. Commit changes alone remain valid reseals.
+  Adjacent and overlapping spans retain H7's existing rules. The pure law's same-end equality
+  argument includes equality of both digests. A root mismatch alone carries no second signed seal.
+maps-to: `BatchSeal::{equivocates,reseals}`, `Live::reseal_conflict`
+mutation-controls: remove the `plain_root` comparison from either contract method and exhibit
+  same-range, same-chain seals with different roots.
+
+## PLAIN-lean-batch-v3 Model the batch v3 signing bytes
+status: todo
+files: contract/src/{segment,sign}.rs; contract/tests/log.rs; verification/lean/
+obligation: Supersede HEADS-lean-batch-payload with `logkeeper/batch/v3\0` and a 136-byte big-endian
+  payload `segment ‖ last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit`. Model the
+  ordered 184-byte seal encoding and recheck all seal, checkpoint, recovery and equivocation
+  theorems under the amended payload. Match the independent three-leaf and empty-root vectors.
+maps-to: `SignKind::context`, `BatchSeal::{payload,payload_of,put,decode}`
+mutation-controls: omit or reorder the root in the signing payload. The v3 vector must disagree.
+
+## PLAIN-leaf-index A verified path binds the commitment to one signed position
+status: todo
+files: contract/src/plain.rs; docs/endgame/HEADS-v1.md "Plaintext commitments"
+obligation: Under SHA-256 collision resistance and Ed25519 unforgeability, the distinct leaf,
+  node and empty domains separate their encodings. Verification uses the signed size and
+  `lsn - (previous_last + 1)`; the path index equals that offset and its sibling count and
+  ordering match the RFC 6962 tree. A witness for one LSN cannot be replayed at another. The
+  verification inputs contain a public genesis signing key and no segment data key.
+maps-to: `leaf`, `node`, `split`, `fold_path`, `BatchSeal::verifies_plain_commitment`
+mutation-controls: omit the LSN bytes from the leaf, remove the explicit index check, or ignore
+  extra siblings. The corresponding position, shape or exact-consumption property must fail.
+
+## PLAIN-reader Every admitted batch matches the stored commitments
+status: todo
+files: keeper/src/core/{append,apply,fence,live,read}.rs; keeper/src/store/{checkpoint,wal}.rs;
+  src/log/{reads,maintenance/fence}.rs; testkit/src/reference/reads.rs
+obligation: Append, repair and replay cannot admit a record in the absence of matching signed
+  plaintext coverage. When a batch's commitments are available, every serving or restoring reader
+  recomputes its root before accepting that batch. A mismatch refuses it on the writer-fault
+  path, or refuses local store recovery before publication. Trim moves the same commitments to
+  the retained prefix, and compaction/reopen preserve the exact batch spans and commitment order,
+  so proofs for neighbours remain available after trim.
+maps-to: `Live::{check_plain,check_plain_extension,trim}`, `Segments::{read,plain_batch,replay_slot}`,
+  `read_live`, `checked_seals`, `Log::plain_batch`
+mutation-controls: skip the structural check in each reader, mutate a commitment without altering
+  its ciphertext or signed seal, and require refusal. Discard the trimmed prefix and require the
+  three-record retention regression to fail after restart.

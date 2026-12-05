@@ -1,4 +1,4 @@
-use logkeeper_contract::{Lsn, Record, SegmentGenesis, SegmentId};
+use logkeeper_contract::{Lsn, PlainBatch, Record, SegmentGenesis, SegmentId};
 use logkeeper_law as law;
 use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
 
@@ -36,6 +36,7 @@ impl Segments {
             SegRequest::Query { .. } => Self::query(live, writer, scoped).0,
             SegRequest::Read { from, max, .. } => Self::read(live, writer, scoped, from, max).0,
             SegRequest::Describe { .. } => Self::describe(live, writer, scoped).0,
+            SegRequest::PlainBatch { at, .. } => Self::plain_batch(live, writer, scoped, at).0,
             _ => unreachable!("only read requests use the published state"),
         }
     }
@@ -70,6 +71,9 @@ impl Segments {
         if !writer && !scoped {
             return refused(SegRefusal::NotInScope);
         }
+        if let Err(refusal) = live.check_state_plain() {
+            return refused(refusal);
+        }
         (SegReply::State(live.state()), Vec::new())
     }
 
@@ -103,20 +107,52 @@ impl Segments {
         let end = records
             .last()
             .map_or(Lsn(live.base.0.saturating_sub(1)), |(at, _)| *at);
-        let seals = if start <= end {
-            live.seals.range(start..=end).map(|(_, s)| *s).collect()
-        } else {
-            Vec::new()
-        };
+        let mut seals = Vec::new();
+        let mut plain_prefix = Vec::new();
+        if start <= end {
+            for (_, seal) in live.seals.range(start..) {
+                if seal.previous_last >= end {
+                    break;
+                }
+                if let Err(refusal) = live.check_plain(seal, Lsn(0), &[]) {
+                    return refused(refusal);
+                }
+                if seal.last > end {
+                    break;
+                }
+                if seals.is_empty() && seal.previous_last < start {
+                    plain_prefix.extend((seal.previous_last.0 + 1..start.0).map(|at| {
+                        live.plain_commit(Lsn(at)).expect("checked above")
+                    }));
+                }
+                seals.push(*seal);
+            }
+        }
         (
             SegReply::Records {
                 state: live.state(),
                 chain,
                 records,
                 seals,
+                plain_prefix,
             },
             Vec::new(),
         )
+    }
+
+    pub(super) fn plain_batch(live: &Live, writer: bool, scoped: bool, at: Lsn) -> (SegReply, Vec<Event>) {
+        if !writer && !scoped {
+            return refused(SegRefusal::NotInScope);
+        }
+        let Some((_, seal)) = live.seals.range(at..).next().filter(|(_, seal)| seal.holds(at)) else {
+            return refused(SegRefusal::NotFound);
+        };
+        let Some(commits) = live.batch_commits(seal, Lsn(0), &[])
+            .filter(|commits| seal.matches_plain_commits(commits.iter().copied()))
+        else {
+            return refused(SegRefusal::PlainRootMismatch { seal: *seal });
+        };
+        (SegReply::PlainBatch(PlainBatch { seal: *seal, commits }), Vec::new())
     }
 
     pub(super) fn describe(live: &Live, writer: bool, scoped: bool) -> (SegReply, Vec<Event>) {

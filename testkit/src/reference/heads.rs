@@ -3,7 +3,7 @@ use std::time::Instant;
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    BatchSeal, BoxFuture, Checkpoint, DbRef, Digest32, EMPTY_CHAIN, EndCause, Ending, FeedKey, Head, HeadVersion,
+    BoxFuture, Checkpoint, DbRef, Digest32, EMPTY_CHAIN, EndCause, Ending, FeedKey, Head, HeadVersion,
     Heads, Key32, KeyedHeads, LOG_FORMAT, Lsn, NO_ROOT, Next, Predecessor, Refusal,
     RootBasis, Sealed, SegmentGenesis, SegmentId, SegmentKeys, SegmentRef, UnknownCause, Versioned,
     WriteError, WriteResult, root_digest,
@@ -195,16 +195,7 @@ impl MemoryLog {
                                 let seal = (*end >= segment.genesis.base).then(|| {
                                     let state = &world.segments[&segment.id];
                                     // HEADS-v1: the stored seal of the batch ending at `E`.
-                                    let previous_last = state.previous_last(*end);
-                                    BatchSeal::sign_batch(
-                                        &state.signer,
-                                        segment.id,
-                                        *end,
-                                        previous_last,
-                                        state.chain_at(segment.id, previous_last),
-                                        *chain,
-                                        *end,
-                                    )
+                                    state.seal_at(segment.id, *end, *end)
                                 });
                                 (
                                     *masking,
@@ -252,7 +243,7 @@ impl MemoryLog {
                                 genesis,
                                 signer,
                                 records: Vec::new(),
-                                batch_ends: Vec::new(),
+                                batch_ends: Default::default(),
                                 fenced: false,
                                 base,
                                 last_heard: now,

@@ -323,7 +323,7 @@ fn refusal_error(refusal: SegRefusal, sent: Option<&BatchSeal>) -> Refusal {
         SegRefusal::NotFound => Refusal::NotFound,
         SegRefusal::FormatUnsupported => Refusal::FormatUnsupported,
         SegRefusal::Trimmed { base } => Refusal::Trimmed { base },
-        SegRefusal::Forged => Refusal::Corrupted,
+        SegRefusal::Forged | SegRefusal::PlainRootMismatch { .. } => Refusal::Corrupted,
         // HEADS-v1 H2: a definite refusal; two holders of the writer key.
         SegRefusal::Equivocated { held } => match sent {
             Some(sent) => Refusal::Equivocated {

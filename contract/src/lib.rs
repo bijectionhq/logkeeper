@@ -14,7 +14,8 @@
 //!   prepare `next`, CAS the head. `Next::Hot` returns the only [`Writer`].
 //! - [`Writer::append`]: seals record payloads under `K_S` (random nonce) and
 //!   appends ciphertext in one keeper round trip. Returns [`Appended`] with the
-//!   ciphertext chain digest at `end`.
+//!   ciphertext chain digest at `end`. Each record supplies its opaque plaintext commitment.
+//! - [`Reads::plain_batch`]: fetches a batch seal and its commitments without the data key.
 //! - [`Reads::query`]: one fresh-read keeper round trip. One reader rule: a
 //!   fresh read answers only from a response, received after it was invoked,
 //!   from a quorum that is all unfenced and shows `commit >= target`
@@ -41,6 +42,7 @@
 //!   database's address, and CA-bound identity signing;
 //! - `segment`: positions, records, the segment header, the ciphertext chain,
 //!   batch seals and fence replies;
+//! - `plain`: plaintext commitments and keyless Merkle inclusion verification;
 //! - `checkpoint`: the [`Checkpoint`] and its evidence;
 //! - `basis`: what a segment or a cold head starts from;
 //! - `genesis`: a segment's signed genesis and [`SegmentRef`];
@@ -69,6 +71,7 @@ mod genesis;
 mod head;
 mod identity;
 mod keys;
+mod plain;
 mod roles;
 mod segment;
 mod sign;
@@ -107,6 +110,7 @@ pub use keys::{
     roll_due, seal_record_payload, seal_record_payload_with_nonce, segment_key_path,
     segment_key_prefix,
 };
+pub use plain::{EMPTY_PLAIN_ROOT, PlainBatch, PlainCommitmentPath, plain_root};
 pub use segment::{
     BATCH_SEAL_BYTES, BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, LOG_FORMAT, Lsn,
     MAX_APPEND_RECORDS, MEMBERS, QUORUM, Record, SegmentHeader, SegmentId, SignedFenced,

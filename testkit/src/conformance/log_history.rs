@@ -28,7 +28,7 @@ use logkeeper_contract::{
 };
 
 /// The export format's version.
-pub const VERSION: u8 = 17;
+pub const VERSION: u8 = 18;
 
 /// One operation on one database.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -368,7 +368,7 @@ mod tests {
         let writer = writer.unwrap();
         let segment: SegmentRef = writer.segment().clone();
         recorder
-            .append(writer.as_ref(), Lsn(1), vec![Record::plain(&b"a"[..])])
+            .append(writer.as_ref(), Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])])
             .await
             .unwrap();
         recorder

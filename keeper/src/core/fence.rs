@@ -36,6 +36,9 @@ impl Segments {
         if wait > 0 {
             return refused(SegRefusal::NotSilent { remaining_ms: wait });
         }
+        if let Err(refusal) = live.check_state_plain() {
+            return refused(refusal);
+        }
         let was = live.fenced;
         live.fenced = law::fenced_after(was, true);
         let events = if was {
@@ -92,20 +95,29 @@ impl Segments {
         let mut admitted = Vec::with_capacity(covered.len());
         for seal in covered {
             match live.admit_previous(&seal, &chains) {
-                law::PreviousAdmission::Admit => admitted.push(seal),
+                law::PreviousAdmission::Admit => {
+                    if let Some(held) = live.reseal_conflict(&seal) {
+                        return refused(SegRefusal::Equivocated { held: Some(held) });
+                    }
+                    admitted.push(seal);
+                }
                 law::PreviousAdmission::Equivocation => {
                     return refused(live.evidence(&seal, seal.previous_last, seal.previous));
                 }
                 law::PreviousAdmission::NotYet => {}
             }
         }
-        let covered = admitted;
+        let mut covered = admitted;
+        covered.sort_by_key(|seal| seal.last);
         let top = covered.iter().map(|seal| seal.last.0).max();
         let Some(kept) = law::repair_keeps(live.fenced, live.accepted.0, from.0, len, top)
         else {
             return refused(SegRefusal::Forged);
         };
         new.truncate(kept as usize);
+        if let Err(refusal) = live.check_plain_extension(from, &new, &covered) {
+            return refused(refusal);
+        }
         live.extend(new.clone(), &covered);
         (
             SegReply::State(live.state()),

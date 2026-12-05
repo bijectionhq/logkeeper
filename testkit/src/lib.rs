@@ -45,5 +45,14 @@ pub fn sealed_fixture(masking: bool, body: &[u8]) -> Record {
     let mut bytes = Vec::with_capacity(1 + body.len());
     bytes.push(u8::from(masking));
     bytes.extend_from_slice(body);
-    Record::sealed(bytes).expect("a 0 or 1 leading byte")
+    Record::sealed(bytes, [0; 32]).expect("a 0 or 1 leading byte")
+}
+
+/// Plain root for a fixture batch whose opaque commitments are all zero.
+pub fn fixture_plain_root(last: logkeeper_contract::Lsn, previous_last: logkeeper_contract::Lsn) -> logkeeper_contract::Digest32 {
+    logkeeper_contract::plain_root(
+        logkeeper_contract::Lsn(previous_last.0.saturating_add(1)),
+        std::iter::repeat_n([0; 32], last.0.saturating_sub(previous_last.0) as usize),
+    )
+    .expect("bounded fixture batch")
 }

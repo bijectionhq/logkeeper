@@ -1,11 +1,11 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use logkeeper_contract::{
-    BatchSeal, DbRef, Digest32, FeedKey, Head, HeadVersion, KeeperId, Lsn, ReadResult, Record,
+    BatchSeal, DbRef, Digest32, PlainBatch, FeedKey, Head, HeadVersion, KeeperId, Lsn, ReadResult, Record,
     Refusal, SegmentGenesis, SegmentId, Versioned,
 };
 
@@ -20,8 +20,8 @@ pub(super) struct Segment {
     pub(super) signer: logkeeper_contract::Signer,
     /// Ciphertext records sealed under `K_S`.
     pub(super) records: Vec<Record>,
-    /// The last position of every appended batch.
-    pub(super) batch_ends: Vec<Lsn>,
+    /// The signed root at each batch end, kept independently of the records.
+    pub(super) batch_ends: BTreeMap<Lsn, Digest32>,
     pub(super) fenced: bool,
     /// Lowest retained position (initialized to `genesis.base`; advances on `trim`).
     pub(super) base: Lsn,
@@ -54,10 +54,9 @@ impl Segment {
     /// before it, else `base - 1`.
     pub(super) fn previous_last(&self, last: Lsn) -> Lsn {
         self.batch_ends
-            .iter()
-            .copied()
-            .filter(|end| *end < last)
-            .max()
+            .range(..last)
+            .next_back()
+            .map(|(end, _)| *end)
             .unwrap_or(Lsn(self.genesis.base.0 - 1))
     }
 
@@ -72,6 +71,7 @@ impl Segment {
             previous_last,
             self.chain_at(id, previous_last),
             self.chain_at(id, last),
+            self.batch_ends[&last],
             commit,
         )
     }
@@ -79,11 +79,31 @@ impl Segment {
     /// HEADS-v1 H8, H9: the end of the batch holding `at`, if one does.
     pub(super) fn end_holding(&self, at: Lsn) -> Option<Lsn> {
         self.batch_ends
-            .iter()
-            .copied()
-            .filter(|end| *end >= at)
-            .min()
+            .range(at..)
+            .next()
+            .map(|(end, _)| *end)
             .filter(|end| self.previous_last(*end) < at)
+    }
+
+    pub(super) fn checked_plain_batch(&self, id: SegmentId, last: Lsn) -> ReadResult<PlainBatch> {
+        let seal = self.seal_at(id, last, self.end());
+        let start = (seal.previous_last.0 + 1 - self.genesis.base.0) as usize;
+        let end = (last.0 + 1 - self.genesis.base.0) as usize;
+        let commits: Vec<_> = self.records[start..end].iter().map(|record| record.plain_commit).collect();
+        if seal.matches_plain_commits(commits.iter().copied()) {
+            Ok(PlainBatch { seal, commits })
+        } else {
+            Err(Refusal::Equivocated { held: None, sent: Box::new(seal) })
+        }
+    }
+
+    pub(super) fn append_batch(&mut self, records: impl ExactSizeIterator<Item = Record>) {
+        let at = Lsn(self.end().0 + 1);
+        let start = self.records.len();
+        self.records.extend(records);
+        let root = logkeeper_contract::plain_root(at, self.records[start..].iter().map(|r| r.plain_commit))
+            .expect("bounded batch");
+        self.batch_ends.insert(self.end(), root);
     }
 
     pub(super) fn last_masking(&self, through: Lsn) -> Lsn {

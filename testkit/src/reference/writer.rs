@@ -61,7 +61,7 @@ impl MemoryLog {
                 if !authored {
                     return Err(Refusal::Needed { through: *end });
                 }
-                if !pred.batch_ends.contains(&through) {
+                if !pred.batch_ends.contains_key(&through) {
                     return Err(Refusal::NotFound);
                 }
                 let at = pred.chain_at(*id, through);
@@ -166,6 +166,7 @@ impl MemoryLog {
             if let Some(error) = unacknowledged {
                 return Err(error);
             }
+            at.0.checked_add(records.len() as u64).ok_or(Refusal::Exhausted)?;
             let mut sealed = Vec::with_capacity(records.len());
             for (i, record) in records.into_iter().enumerate() {
                 state.encryptions = state.encryptions.saturating_add(1);
@@ -181,6 +182,7 @@ impl MemoryLog {
                 sealed.push(Record {
                     bytes: Bytes::from(ct),
                     masking: record.masking,
+                    plain_commit: record.plain_commit,
                 });
             }
             if forged && sealed.len() >= 2 {
@@ -188,9 +190,12 @@ impl MemoryLog {
                 // impostor's split seals and refuse the writer's seal.
                 let commit = state.end();
                 let previous = state.chain(segment.id);
-                state.records.extend(sealed);
+                let root = logkeeper_contract::plain_root(at, sealed.iter().map(|r| r.plain_commit))
+                    .expect("bounded batch");
+                let mut sealed = sealed.into_iter();
+                state.append_batch(sealed.by_ref().take(1));
+                state.append_batch(sealed);
                 let last = state.end();
-                state.batch_ends.extend([at, last]);
                 state.last_heard = Instant::now();
                 let first = state.seal_at(segment.id, at, commit);
                 let held = state.seal_at(segment.id, last, commit);
@@ -201,6 +206,7 @@ impl MemoryLog {
                     Lsn(at.0 - 1),
                     previous,
                     state.chain(segment.id),
+                    root,
                     commit,
                 );
                 world.record_advances(segment, &[first, held]);
@@ -212,10 +218,9 @@ impl MemoryLog {
                 }
                 .into());
             }
-            state.records.extend(sealed);
+            state.append_batch(sealed.into_iter());
             let end = state.end();
             let chain = state.chain(segment.id);
-            state.batch_ends.push(end);
             state.last_heard = Instant::now();
             let seal = state.seal_at(segment.id, end, end);
             world.record_advances(segment, &[seal]);
@@ -240,7 +245,7 @@ impl MemoryLog {
         }
         let world = self.lock();
         let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
-        if through < state.genesis.base || !state.batch_ends.contains(&through) {
+        if through < state.genesis.base || !state.batch_ends.contains_key(&through) {
             return Err(Refusal::NotFound);
         }
         Ok(state.seal_at(segment.id, through, state.end()))
@@ -313,7 +318,7 @@ impl MemoryLog {
         if through < state.genesis.base {
             return self.checkpoint_predecessor(&world, segment, through, root, last_masking);
         }
-        if !state.batch_ends.contains(&through) {
+        if !state.batch_ends.contains_key(&through) {
             return Err(Refusal::NotFound);
         }
         if last_masking < state.genesis.masking_base || last_masking > through {

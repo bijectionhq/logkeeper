@@ -80,7 +80,7 @@ pub async fn a_terminal_seal_from_hot_records_the_final_cut<H: LogHarness>(harne
     let (woke, _writer, segment, app) = hot_with(
         &log,
         &db,
-        vec![Record::masking(Bytes::from_static(b"m")), record(b"b")],
+        vec![Record::masking(Bytes::from_static(b"m"), [0; 32]), record(b"b")],
     )
     .await;
     let memo: &'static [u8] = b"\x01ids-cuts-and-digests";

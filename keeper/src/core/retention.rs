@@ -67,10 +67,20 @@ impl Segments {
         }
     }
 
-    pub(crate) fn restore_note(&mut self, id: SegmentId, seal: &BatchSeal) {
+    pub(crate) fn restore_note(&mut self, id: SegmentId, seal: &BatchSeal) -> Result<(), SegRefusal> {
         if let Some(Slot::Live(live)) = self.slots.get_mut(&id) {
+            if !live.verifies(seal) || !seal.span_valid(live.genesis.base) {
+                return Err(SegRefusal::Forged);
+            }
+            if let Some(held) = live.reseal_conflict(seal) {
+                return Err(SegRefusal::Equivocated { held: Some(held) });
+            }
+            if seal.last <= live.accepted {
+                live.check_plain(seal, logkeeper_contract::Lsn(0), &[])?;
+            }
             live.note(seal);
         }
+        Ok(())
     }
 
     pub(crate) fn slot(&self, id: SegmentId) -> Option<&Slot> {

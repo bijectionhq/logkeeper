@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use logkeeper_contract::{BatchSeal, SegmentGenesis, SegmentId};
-use logkeeper_proto::{Event, wire};
+use logkeeper_proto::{Event, SegRefusal, wire};
 
 use crate::core::{Segments, advance_seal};
 
@@ -38,22 +38,23 @@ impl Change {
         }
     }
 
-    pub(super) fn apply(self, segments: &mut Segments, now_ms: u64, apply_slot: bool) {
+    pub(super) fn apply(self, segments: &mut Segments, now_ms: u64, apply_slot: bool) -> Result<(), SegRefusal> {
         match self {
             Self::Advance { event, genesis } => {
                 let (segment, seal) = advance_seal(&event).expect("advance event payload");
-                segments.advances.record(segment, genesis, seal);
                 if apply_slot {
-                    segments.replay_slot(event, now_ms);
+                    segments.replay_slot(event, now_ms)?;
                 }
+                segments.advances.record(segment, genesis, seal);
             }
-            Self::Segment(event) if apply_slot => segments.replay_slot(event, now_ms),
-            Self::Note { id, seal } if apply_slot => segments.restore_note(id, &seal),
+            Self::Segment(event) if apply_slot => segments.replay_slot(event, now_ms)?,
+            Self::Note { id, seal } if apply_slot => segments.restore_note(id, &seal)?,
             Self::Forget { id, issued_ms } if apply_slot => segments.forget(id, issued_ms),
             // The global floor outlives slot images already reflecting the removal.
             Self::Forget { issued_ms, .. } => segments.restore_genesis_floor(issued_ms),
             _ => {}
         }
+        Ok(())
     }
 
     pub(super) fn encode(&self) -> Vec<u8> {

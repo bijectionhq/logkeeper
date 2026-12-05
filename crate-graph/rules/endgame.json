@@ -108,6 +108,8 @@
     "logkeeper-contract": [
      {"items": ["check_drop", "drop_admitted", "kek_path", "segment_key_path", "MEMBERS", "SegmentHeader", "chain_link", "ciphertext_leaf"],
       "why": "named by RTDB (its log module re-exports them)"},
+     {"items": ["EMPTY_PLAIN_ROOT", "PlainBatch", "PlainCommitmentPath", "plain_root"],
+      "why": "deliberate: keyless plaintext custody verification and RTDB integration"},
      {"items": ["segment_key_prefix"], "why": "deliberate: key-home enumeration for a database's segments"},
      {"items": ["HEADS_CONCURRENCY", "join_bounded"], "why": "deliberate: the Reads::heads bound and ordered join for external Reads implementations"},
      {"items": ["ForkBasis", "HEAD_TAG", "MAX_SCOPE_NAME", "MASKING_LEN", "PAYLOAD_TAG", "payload_aad", "seal_record_payload_with_nonce", "sealed_masking", "signed_bytes"],

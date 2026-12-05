@@ -213,6 +213,7 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
             previous_last: Lsn(seg.genesis.base.0 - 1),
             previous: [0; 32],
             chain: [1; 32],
+            plain_root: [0; 32],
             commit: seg.genesis.base,
             signature: Signature([0; 64]),
         },

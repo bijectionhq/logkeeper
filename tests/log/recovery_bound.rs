@@ -46,12 +46,12 @@ async fn recovery_bound_refuses_the_wrong_key_and_a_signed_bad_link() {
     let signer = log.writer_signer(segment.id).unwrap();
     let wrong_key = Signer::generate();
     let wrong_signature = BatchSeal::sign_batch(
-        &wrong_key, segment.id, held.last, held.previous_last, held.previous, held.chain, held.commit,
+        &wrong_key, segment.id, held.last, held.previous_last, held.previous, held.chain, held.plain_root, held.commit,
     );
     let mut wrong_previous = held.previous;
     wrong_previous[0] ^= 1;
     let unlinked = BatchSeal::sign_batch(
-        &signer, segment.id, held.last, held.previous_last, wrong_previous, held.chain, held.commit,
+        &signer, segment.id, held.last, held.previous_last, wrong_previous, held.chain, held.plain_root, held.commit,
     );
     assert!(unlinked.verifies_batch(&segment.genesis.header()));
     for seal in [wrong_signature, unlinked] {

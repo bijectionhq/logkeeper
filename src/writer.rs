@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use logkeeper_contract::{
-    Appended, BatchSeal, BoxFuture, Checkpoint, Digest32, FenceCertificate, Key32, Lsn, ReadResult,
+    Appended, BatchSeal, EMPTY_PLAIN_ROOT, BoxFuture, Checkpoint, Digest32, FenceCertificate, Key32, Lsn, ReadResult,
     Record, Refusal, ResealFailed, SegmentId, SegmentRef, Signer, WriteResult, Writer,
 };
 use logkeeper_proto::{SegReply, SegRequest};
@@ -33,6 +33,7 @@ pub(crate) type Job = (SegRequest, oneshot::Sender<Result<SegReply, PortError>>)
 /// Signs one batch seal (`SignKind::Batch`) with a segment writer key:
 /// the batch `(previous_last, last]`, the chain digest `previous` at
 /// `previous_last` and `chain` at `last` (HEADS-v1 H1).
+#[allow(clippy::too_many_arguments)]
 pub fn sign_seal(
     signer: &Signer,
     segment: SegmentId,
@@ -40,20 +41,16 @@ pub fn sign_seal(
     previous_last: Lsn,
     previous: Digest32,
     chain: Digest32,
+    plain_root: Digest32,
     commit: Lsn,
 ) -> BatchSeal {
-    BatchSeal::sign_batch(signer, segment, last, previous_last, previous, chain, commit)
+    BatchSeal::sign_batch(signer, segment, last, previous_last, previous, chain, plain_root, commit)
 }
 
 pub(crate) struct WriterState {
     pub(crate) next: Lsn,
     /// Ciphertext chain digest at `next - 1`.
     pub(crate) chain: Digest32,
-    /// HEADS-v1: the last batch's `previous_last` and `previous` (for a
-    /// segment with no batch yet, `base - 1` and `chain_base`), which a
-    /// beacon at `next - 1` re-signs.
-    pub(crate) previous_last: Lsn,
-    pub(crate) previous: Digest32,
     pub(crate) commit: Lsn,
     pub(crate) broken: Option<Refusal>,
     pub(crate) beaconed: Lsn,
@@ -68,64 +65,39 @@ pub(crate) struct WriterState {
 pub(crate) const MAX_BATCH_ENDS: usize = 1 << 16;
 
 /// One batch a writer sealed: its span `(previous_last, last]` and the
-/// chain digests at both ends. Re-signing it keeps all four (HEADS-v1 H1).
+/// chain digests at both ends and the plaintext root. Re-signing it keeps them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BatchEnd {
     pub(crate) last: Lsn,
     pub(crate) previous_last: Lsn,
     pub(crate) previous: Digest32,
     pub(crate) chain: Digest32,
+    pub(crate) plain_root: Digest32,
 }
 
 impl BatchEnd {
     /// Its seal under `signer` for `segment` with `commit`.
     pub(crate) fn seal(&self, signer: &Signer, segment: SegmentId, commit: Lsn) -> BatchSeal {
-        sign_seal(signer, segment, self.last, self.previous_last, self.previous, self.chain, commit)
+        sign_seal(signer, segment, self.last, self.previous_last, self.previous, self.chain, self.plain_root, commit)
     }
 
     /// Whether its batch holds `at`.
     pub(crate) fn holds(&self, at: Lsn) -> bool {
         logkeeper_law::seal_holds(self.previous_last.0, self.last.0, at.0)
     }
-
-    /// HEADS-v1 H1: whether a seal of `other` re-signs this end: same
-    /// `last`, and `previous_last`, `previous` and `chain` kept
-    /// (`logkeeper_law::reseal_admission`). A keeper holding one refuses the
-    /// other `Equivocated` otherwise.
-    pub(crate) fn keeps(&self, other: &BatchEnd) -> bool {
-        self.last == other.last
-            && matches!(
-                logkeeper_law::reseal_admission(
-                    self.previous_last.0,
-                    other.previous_last.0,
-                    self.previous == other.previous,
-                    self.chain == other.chain,
-                ),
-                logkeeper_law::ResealAdmission::Admit
-            )
-    }
 }
 
 impl WriterState {
-    /// HEADS-v1 H1: the batch end a beacon re-signs at `next - 1`: the last
-    /// of `ends` when it ends there, so the re-signature reuses its stored
-    /// `previous_last` and `previous`, else (no batch yet) the empty beacon's
-    /// `(base - 1, base - 1]` over `chain_base`. `previous_last` and
-    /// `previous` mirror the last end; asserted.
+    /// A beacon re-signs the stored batch end, or signs the empty batch.
     pub(crate) fn beacon_end(&self) -> BatchEnd {
-        let tip = BatchEnd {
-            last: Lsn(self.next.0 - 1),
-            previous_last: self.previous_last,
-            previous: self.previous,
+        let last = Lsn(self.next.0 - 1);
+        self.ends.back().copied().unwrap_or(BatchEnd {
+            last,
+            previous_last: last,
+            previous: self.chain,
             chain: self.chain,
-        };
-        match self.ends.back() {
-            Some(end) if end.last == tip.last => {
-                debug_assert!(end.keeps(&tip), "a beacon re-signs the last batch end as stored");
-                *end
-            }
-            _ => tip,
-        }
+            plain_root: EMPTY_PLAIN_ROOT,
+        })
     }
 }
 

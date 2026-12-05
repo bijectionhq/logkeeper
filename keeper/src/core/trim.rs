@@ -41,7 +41,7 @@ impl Segments {
                 )
             {
                 let event = Event::Dropped { segment: id };
-                self.replay(event.clone(), now_ms);
+                self.replay(event.clone(), now_ms).expect("valid replay event");
                 events.push(event);
             }
         }
@@ -89,7 +89,7 @@ impl Segments {
         }
         let state = live.state();
         let event = Event::Dropped { segment: id };
-        self.replay(event.clone(), 0);
+        self.replay(event.clone(), 0).expect("valid replay event");
         (SegReply::Fenced(state), vec![event])
     }
 }

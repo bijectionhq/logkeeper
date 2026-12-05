@@ -21,26 +21,70 @@ are evidence of equivocation that anyone can check without the records.
   batch is `(previous_last, last]`, so a client checks `previous_last < cut <= last` from the seal alone. A beacon
   of a segment with no batch yet (`last = base - 1`) carries `previous_last = last` and `previous = chain =
   chain_base(segment)` (an empty batch).
-- Signed payload (`SignKind::Batch`): `segment u128 ‖ last u64 ‖ previous_last u64 ‖ previous 32 ‖ chain 32 ‖
-  commit u64` (104 bytes, before the signing context).
-- Canonical encoding (`BatchSeal::put`, `BatchSeal::read`, `decode`): `last ‖ previous_last ‖ previous ‖ chain ‖
-  commit ‖ signature`; **`BATCH_SEAL_BYTES = 8 + 8 + 32 + 32 + 8 + 64 = 152`**.
-- `BatchSeal::sign_batch(signer, segment, last, previous_last, previous, chain, commit)`; `logkeeper::sign_seal`
-  likewise.
+- Signed payload in `logkeeper/batch/v3\0` (`SignKind::Batch`): `segment u128 ‖ last u64 ‖
+  previous_last u64 ‖ previous 32 ‖ chain 32 ‖ plain_root 32 ‖ commit u64` (136 bytes, before the context).
+- Canonical encoding (`BatchSeal::put`, `BatchSeal::decode`): `last ‖ previous_last ‖ previous ‖ chain ‖
+  plain_root ‖ commit ‖ signature`; **`BATCH_SEAL_BYTES = 184`**.
+- `BatchSeal::sign_batch(signer, segment, last, previous_last, previous, chain, plain_root, commit)` and
+  `logkeeper::sign_seal` take the same fields.
 - A seal is well formed only if `previous_last <= last`, and `previous_last == last` only for the empty beacon
   (`law::seal_span_valid`).
 - Re-signing a batch end (a beacon, `Writer::committed_seal`, `Writer::committed_seal_holding`,
-  `Writer::checkpoint`, a predecessor's committed seal) keeps that batch's `previous_last` and `previous`: the
-  writer's batch ends record `(last, previous_last, previous, chain)`, and a beacon re-signs the stored end.
+  `Writer::checkpoint`, a predecessor's committed seal) keeps that batch's `previous_last`, `previous`, `chain` and `plain_root`: the
+  writer's batch ends record `(last, previous_last, previous, chain, plain_root)`, and a beacon re-signs the stored end.
   **A keeper enforces it (RTDB P29):** a seal sent at the `last` of a seal the keeper holds is admitted only if it
-  keeps the held seal's `previous_last`, `previous` and `chain` (`law::reseal_admission`, `BatchSeal::reseals`);
+  keeps the held seal's `previous_last`, `previous`, `chain` and `plain_root` (`law::reseal_admission`, `BatchSeal::reseals`);
   otherwise it is refused with the definite `SegRefusal::Equivocated { held }`, `held` the original seal at that
   end, which equivocates with it (H7, same `last`). Example: base -> A@1, A -> B@2, then B@2 re-signed with
   `previous = base` (span `(0, 2]`, or `(1, 2]` with another `previous`) is refused with the original B@2.
-- Hard cutover, nothing deployed: the `SignKind::Batch` context becomes `logkeeper/batch/v2\0`, the segment wire
-  and WAL byte `VERSION` becomes `0xEE`, `LOG_FORMAT` becomes 15 and `HEAD_TAG` `logkeeper/head/v15\0` (head
-  values and geneses carry seals inside predecessor links and checkpoints). This records the HEADS-v1
-  cutover. The [keeper feed](SCALE-v1.md#pool-change-feed-keeper-side) versions these formats again.
+- The v3 seal ships in contract package 0.3.0 and requires `LOG_FORMAT = 18`. Its encodings use
+  segment ID v19, head v18, inclusion proof v17, segment wire `0xEB`, WAL `LKSEGW23`, keeper
+  checkpoint tags `LKCUT004` and `LKSLOT04`, and conformance history v18. Readers refuse earlier formats.
+
+## Plaintext commitments
+
+RTDB supplies `Record::plain_commit` on every append. It is an opaque 32-byte value. RTDB chooses
+the evidence, salts and commitment calculation, and checks that the evidence and opening produce
+the supplied commitment. Logkeeper carries the value alongside the ciphertext and authenticates
+its position separately from the ciphertext chain. The honest writer derives both from the same
+ordered records. The ciphertext leaf and chain calculations are unchanged.
+
+Use SHA-256 with these domains. Here `lsn` is an unsigned 64-bit big-endian position.
+
+| Tree input | Digest |
+|---|---|
+| One commitment | `H("logkeeper/plain-leaf/v1\0" ‖ lsn ‖ commit)` |
+| Internal node | `H("logkeeper/plain-node/v1\0" ‖ left ‖ right)` |
+| Empty batch or empty beacon | `H("logkeeper/plain-empty/v1\0")` (`EMPTY_PLAIN_ROOT`) |
+
+For `n > 1`, split the ordered leaves at the largest power of two strictly below `n` (RFC 6962).
+For three leaves the root is `node(node(L1, L2), L3)`. The signed span fixes the size
+`last - previous_last`. A `PlainCommitmentPath` contains the zero-based `index` and the sibling
+hashes in leaf-to-root order. The verifier derives the directions from the signed size and
+`lsn - (previous_last + 1)`, checks that index against the path, and consumes exactly the nodes
+required by that shape.
+
+`Reads::plain_batch(&segment, at)` returns a committed `PlainBatch { seal, commits }`.
+Use `PlainBatch::path(at)` to build a path and
+`BatchSeal::verifies_plain_commitment(&genesis_header, at, &commit, &path)` to check the opening's
+commitment under the writer's public signing key from an authorized genesis. The latter checks
+signature and inclusion. It does not establish that the supplied genesis is authorized, that a batch
+was committed, or that a plaintext opens the commitment. Neither path construction nor signature
+and inclusion verification need the segment data key `K_S`.
+
+Keepers retain the commitments and their signed batch spans when trim removes ciphertext, including
+through WAL replay and slot compaction. Reads that end inside a batch may bring back its seal on
+a later page. The keeper supplies the leading commitments for the first seal whose end is on a
+page when that batch starts before the page. A keeper checks a stored batch before serving it.
+Repair, client reads, WAL replay and checkpoint load recompute the root from the complete ordered
+commitments when admitting the batch. A mismatch refuses the batch as a writer-fault incident.
+When there is no second signed seal, reads report `Refusal::Equivocated { held: None, sent }` with
+the disputed seal. Only two independently verifying and disagreeing seals establish H7 evidence.
+A whole-segment drop removes the keeper copy. For offline custody, retain the authorized genesis,
+seal, commitment and path before the drop.
+
+A fence-only end (FenceBacked) has keeper signatures on the fenced ciphertext cut. It carries no
+writer signature on a plaintext root and supplies no plaintext evidence.
 
 ## H2. Keeper admission of `previous` (normative)
 
@@ -124,7 +168,7 @@ Custody consequences carry the seal of the exact batch they cut, never a coverin
 receipts, terminal and fork cuts. That seal comes from `Writer::committed_seal(T)`, `Writer::checkpoint`, or
 `seals_after(T - 1, 1)` while `T` is above the trim base. `committed_seal`, `Checkpoint::committed_from`,
 `CheckpointEvidence::Committed`, `Predecessor::Segment.seal`, `RootBasis`, the history proof codec and the keeper WAL
-all serialise the 152-byte seal. A seal at `T` re-signed by the writer keeps `T`'s batch `previous`. A conformance
+all serialise the 184-byte seal. A seal at `T` re-signed by the writer keeps `T`'s batch `previous` and `plain_root`. A conformance
 case (`seals_after_serves_the_exact_seal_at_a_cut`) checks that the seal `seals_after` serves at `T` and
 `committed_seal(T)` agree on `last`, `previous` and `chain`.
 
@@ -132,15 +176,15 @@ case (`seals_after_serves_the_exact_seal_at_a_cut`) checks that the seal `seals_
 
 `law::seals_equivocate(a, b, same_previous, same_chain, b_follows_a, a_follows_b) -> bool` takes the spans
 `a`, `b` (`law::SealSpan { previous_last, last }`) of two seals of one segment, both verifying under its writer
-key. Honest batches partition the segment, and a re-signature keeps a batch's span, `previous` and `chain`. So the
+key. Honest batches partition the segment, and a re-signature keeps a batch's span, `previous`, `chain` and `plain_root`. So the
 two seals equivocate iff one of these holds:
 
-- they end at the same position and differ in `previous_last`, `previous` or `chain`;
+- they end at the same position and differ in `previous_last`, `previous`, `chain` or `plain_root`;
 - one starts where the other ends (`b.previous_last == a.last`) but its `previous` is not the other's `chain`;
 - their spans overlap without being equal: `max(a.previous_last, b.previous_last) < min(a.last, b.last)`.
 
 A re-signature with a different `commit` is not equivocation. `BatchSeal::equivocates(&self, other)` computes the
-inputs. Its caller must ensure both seals are of the same segment and both verified under its key. No records and
+inputs. For the same-end case the law’s `same_chain` input is equality of both `chain` and `plain_root`. Its caller must ensure both seals are of the same segment and both verified under its key. No records and
 no keeper are needed.
 
 ## H8. `Writer::committed_seal_holding` (RTDB ask 6)
@@ -395,11 +439,10 @@ position and the complete ordered list of refs and filter bytes. If the head is 
 expected version, retry the same split. A hot fence without a quorum follows terminal
 `Unknown(Keepers)` handling. The split creates no segment and deletes no keys.
 
-Contract package version `0.2.0` uses `LOG_FORMAT = 17` and head tag `logkeeper/head/v17\0`.
+The split ending shipped in contract 0.2.0 with log format 17 and head tag v17.
 The split is cause tag 4, encoded as a count byte and ordered pairs of canonical `DbRef` and
 length-prefixed filter bytes. Old head values are refused as `FormatUnsupported`. The same log
-format cutover uses proof v16, segment wire `0xEC`, WAL `LKSEGW22`, and keeper checkpoints
-`LKCUT003` and `LKSLOT03`. Their decoders refuse earlier versions.
+format preceded the [plaintext commitment cutover](#plaintext-commitments).
 
 See [API-v1](API-v1.md#3-the-transition-table-lawtransition) for transition and outcome rows and
 [the RTDB delta](../CRATE-GRAPH.md#split-ending-delta) for integration names.

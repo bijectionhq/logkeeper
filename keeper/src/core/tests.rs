@@ -23,6 +23,7 @@ pub(crate) struct TestWriter {
     /// empty beacon's `base - 1` and `chain_base` before any batch).
     previous_last: Lsn,
     previous: Digest32,
+    plain_root: Digest32,
 }
 
 #[cfg(test)]
@@ -41,6 +42,7 @@ impl TestWriter {
             last: genesis.predecessor_end(),
             previous_last: genesis.predecessor_end(),
             previous: chain_base(segment),
+            plain_root: logkeeper_contract::EMPTY_PLAIN_ROOT,
         }
     }
 
@@ -52,18 +54,19 @@ impl TestWriter {
         chain: Digest32,
         commit: Lsn,
     ) -> BatchSeal {
-        BatchSeal::sign_batch(&self.signer, self.segment, last, previous_last, previous, chain, commit)
+        BatchSeal::sign_batch(&self.signer, self.segment, last, previous_last, previous, chain, logkeeper_testkit::fixture_plain_root(last, previous_last), commit)
     }
 
     pub(crate) fn wrong_kind_seal(&self, last: Lsn, chain: Digest32) -> BatchSeal {
         use logkeeper_contract::{SignKind, Signature};
         let previous_last = self.last;
-        let payload = BatchSeal::payload(self.segment, last, previous_last, &self.chain, &chain, last);
+        let payload = BatchSeal::payload(self.segment, last, previous_last, &self.chain, &chain, &[0; 32], last);
         BatchSeal {
             last,
             previous_last,
             previous: self.chain,
             chain,
+            plain_root: [0; 32],
             commit: last,
             signature: Signature(self.signer.sign(SignKind::Checkpoint, &payload)),
         }
@@ -84,7 +87,8 @@ impl TestWriter {
             self.chain = chain_step(&self.chain, record);
             self.last = Lsn(self.last.0 + 1);
         }
-        let seal = self.seal(self.previous_last, self.previous, self.last, self.chain, commit);
+        self.plain_root = logkeeper_contract::plain_root(at, records.iter().map(|record| record.plain_commit)).unwrap();
+        let seal = BatchSeal::sign_batch(&self.signer, self.segment, self.last, self.previous_last, self.previous, self.chain, self.plain_root, commit);
         SegRequest::Append {
             segment: self.segment,
             at,
@@ -96,7 +100,7 @@ impl TestWriter {
     pub(crate) fn beacon(&self, commit: Lsn) -> SegRequest {
         SegRequest::Beacon {
             segment: self.segment,
-            seal: self.seal(self.previous_last, self.previous, self.last, self.chain, commit),
+            seal: BatchSeal::sign_batch(&self.signer, self.segment, self.last, self.previous_last, self.previous, self.chain, self.plain_root, commit),
         }
     }
 }
@@ -318,8 +322,8 @@ fn a_keeper_refuses_a_wrong_previous_definitely() {
     let ct2 = logkeeper_testkit::sealed_fixture(false, b"ct2");
     let c1 = chain_step(&chain_base(id), &ct1);
     let c2 = chain_step(&c1, &ct2);
-    let seal1 = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), chain_base(id), c1, Lsn(0));
-    let seal2 = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, Lsn(1));
+    let seal1 = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), chain_base(id), c1, logkeeper_testkit::fixture_plain_root(Lsn(1), Lsn(0)), Lsn(0));
+    let seal2 = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(1)), Lsn(1));
     let append = |at: u64, record: &Record, seal: BatchSeal| SegRequest::Append {
         segment: id,
         at: Lsn(at),
@@ -329,7 +333,7 @@ fn a_keeper_refuses_a_wrong_previous_definitely() {
     assert!(matches!(k1.step(&w, 10, append(1, &ct1, seal1)).0, SegReply::Accepted { accepted: Lsn(1), .. }));
 
     // Append: the writer key signs batch 2 over another `previous`.
-    let forged2 = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), [9; 32], c2, Lsn(1));
+    let forged2 = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), [9; 32], c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(1)), Lsn(1));
     let (reply, events) = k1.step(&w, 20, append(2, &ct2, forged2));
     assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: Some(seal1) }));
     assert!(events.is_empty(), "a definite refusal stores nothing");
@@ -339,7 +343,7 @@ fn a_keeper_refuses_a_wrong_previous_definitely() {
     assert_eq!(seal1.last, forged2.previous_last);
     assert!(seal1.equivocates(&forged2));
     // A seal whose span is not the request's batch is malformed.
-    let shifted = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(0), chain_base(id), c2, Lsn(1));
+    let shifted = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(0), chain_base(id), c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(0)), Lsn(1));
     assert_eq!(k1.step(&w, 20, append(2, &ct2, shifted)).0, SegReply::Refused(SegRefusal::Malformed));
     // The genuine batch 2 is admitted.
     assert!(matches!(k1.step(&w, 30, append(2, &ct2, seal2)).0, SegReply::Accepted { accepted: Lsn(2), .. }));
@@ -351,13 +355,13 @@ fn a_keeper_refuses_a_wrong_previous_definitely() {
         k1.step(&w, 40, beacon(forged2)).0,
         SegReply::Refused(SegRefusal::Equivocated { held: Some(seal2) })
     );
-    let overlapping = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(0), chain_base(id), c2, Lsn(2));
+    let overlapping = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(0), chain_base(id), c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(0)), Lsn(2));
     assert_eq!(
         k1.step(&w, 40, beacon(overlapping)).0,
         SegReply::Refused(SegRefusal::Equivocated { held: Some(seal2) })
     );
     // An honest beacon (seal 2 re-signed with a higher commit) is noted.
-    let resigned = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, Lsn(2));
+    let resigned = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(1)), Lsn(2));
     let SegReply::State(state) = k1.step(&w, 50, beacon(resigned)).0 else {
         panic!("an honest beacon is answered with the state");
     };
@@ -403,8 +407,8 @@ fn beacon_refuses_a_wrong_chain_inside_a_held_batch_without_evidence() {
     let c1 = chain_step(&chain_base(id), &ct1);
     let c2 = chain_step(&c1, &ct2);
     let c3 = chain_step(&c2, &ct3);
-    let seal1 = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), chain_base(id), c1, Lsn(0));
-    let seal3 = BatchSeal::sign_batch(&signer, id, Lsn(3), Lsn(1), c1, c3, Lsn(1));
+    let seal1 = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), chain_base(id), c1, logkeeper_testkit::fixture_plain_root(Lsn(1), Lsn(0)), Lsn(0));
+    let seal3 = BatchSeal::sign_batch(&signer, id, Lsn(3), Lsn(1), c1, c3, logkeeper_testkit::fixture_plain_root(Lsn(3), Lsn(1)), Lsn(1));
     let first = SegRequest::Append { segment: id, at: Lsn(1), records: vec![ct1], seal: seal1 };
     let second = SegRequest::Append { segment: id, at: Lsn(2), records: vec![ct2, ct3], seal: seal3 };
     assert!(matches!(k1.step(&w, 10, first).0, SegReply::Accepted { accepted: Lsn(1), .. }));
@@ -412,7 +416,7 @@ fn beacon_refuses_a_wrong_chain_inside_a_held_batch_without_evidence() {
     // `(1, 2]`: the right `previous` at 1, another chain at 2.
     let mut wrong_chain = c2;
     wrong_chain[0] ^= 1;
-    let s = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, wrong_chain, Lsn(2));
+    let s = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, wrong_chain, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(1)), Lsn(2));
     assert!(s.links_onto(&seal1) && !seal1.equivocates(&s));
     assert!(seal3.equivocates(&s), "the spans overlap");
     let before = k1.state(id).unwrap();
@@ -441,8 +445,8 @@ fn a_reseal_with_another_previous_is_equivocation() {
     let base = chain_base(id);
     let c1 = chain_step(&base, &ct1);
     let c2 = chain_step(&c1, &ct2);
-    let a = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), base, c1, Lsn(0));
-    let b = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, Lsn(1));
+    let a = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), base, c1, logkeeper_testkit::fixture_plain_root(Lsn(1), Lsn(0)), Lsn(0));
+    let b = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(1)), Lsn(1));
     let append = |at: u64, records: Vec<Record>, seal: BatchSeal| SegRequest::Append {
         segment: id,
         at: Lsn(at),
@@ -462,7 +466,7 @@ fn a_reseal_with_another_previous_is_equivocation() {
     // B@2 re-signed over the base: `(0, 2]` with `previous = base`. Its
     // `previous` is right at 0 and its chain right at 2, so only the held
     // seal at 2 shows the lie.
-    let over_base = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(0), base, c2, Lsn(2));
+    let over_base = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(0), base, c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(0)), Lsn(2));
     assert!(!over_base.reseals(&b) && over_base.equivocates(&b));
     let before = k1.state(id).unwrap();
     let (reply, events) = k1.step(&w, 30, beacon(over_base));
@@ -472,7 +476,7 @@ fn a_reseal_with_another_previous_is_equivocation() {
     assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: Some(b) }));
     assert!(events.is_empty());
     // `previous_last` kept, `previous = base`: refused with B@2 too.
-    let other_previous = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), base, c2, Lsn(2));
+    let other_previous = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), base, c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(1)), Lsn(2));
     assert_eq!(
         k1.step(&w, 30, beacon(other_previous)).0,
         SegReply::Refused(SegRefusal::Equivocated { held: Some(b) })
@@ -485,7 +489,7 @@ fn a_reseal_with_another_previous_is_equivocation() {
 
     // An honest re-signature of B@2 is admitted, as a Beacon and as a
     // duplicate Append.
-    let honest = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, Lsn(2));
+    let honest = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(1)), Lsn(2));
     assert!(honest.reseals(&b));
     let SegReply::State(state) = k1.step(&w, 40, beacon(honest)).0 else {
         panic!("an honest re-signature is answered with the state");
@@ -515,8 +519,8 @@ fn a_duplicate_append_with_another_chain_is_equivocation() {
     let base = chain_base(id);
     let c1 = chain_step(&base, &ct1);
     let c2 = chain_step(&c1, &ct2);
-    let a = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), base, c1, Lsn(0));
-    let b = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, Lsn(1));
+    let a = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), base, c1, logkeeper_testkit::fixture_plain_root(Lsn(1), Lsn(0)), Lsn(0));
+    let b = BatchSeal::sign_batch(&signer, id, Lsn(2), Lsn(1), c1, c2, logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(1)), Lsn(1));
     let append = |at: u64, records: Vec<Record>, seal: BatchSeal| SegRequest::Append {
         segment: id,
         at: Lsn(at),
@@ -535,7 +539,7 @@ fn a_duplicate_append_with_another_chain_is_equivocation() {
     let mut wrong_chain = b.chain;
     wrong_chain[0] ^= 1;
     let other_chain = BatchSeal::sign_batch(
-        &signer, id, b.last, b.previous_last, b.previous, wrong_chain, Lsn(2),
+        &signer, id, b.last, b.previous_last, b.previous, wrong_chain, b.plain_root, Lsn(2),
     );
     assert!(!other_chain.reseals(&b) && other_chain.equivocates(&b));
     let before = k1.state(id).unwrap();
@@ -544,7 +548,7 @@ fn a_duplicate_append_with_another_chain_is_equivocation() {
     assert!(events.is_empty(), "a definite refusal stores nothing");
     assert_eq!(k1.state(id).unwrap(), before, "a definite refusal changes nothing");
 
-    let honest = BatchSeal::sign_batch(&signer, id, b.last, b.previous_last, b.previous, b.chain, Lsn(2));
+    let honest = BatchSeal::sign_batch(&signer, id, b.last, b.previous_last, b.previous, b.chain, b.plain_root, Lsn(2));
     assert!(matches!(
         k1.step(&w, 40, append(2, vec![ct2], honest)).0,
         SegReply::Accepted { accepted: Lsn(2), .. }
@@ -552,4 +556,53 @@ fn a_duplicate_append_with_another_chain_is_equivocation() {
     let after = k1.state(id).unwrap();
     assert_eq!(after.commit, Lsn(2));
     assert_eq!(after.signed, Some(honest));
+}
+
+#[test]
+fn plaintext_root_mismatch_refuses_append_repair_replay_and_serving() {
+    let g = genesis(Predecessor::Empty, 1, 1);
+    let id = g.id();
+    let w = caller(1, "p1");
+    let mut keeper = Segments::new(KeeperId(1), "a", 1_000, 16);
+    keeper.step(&w, 0, SegRequest::Genesis { genesis: g.clone() });
+    let mut writer = TestWriter::new(1, &g);
+    let genuine = writer.append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"ct")], Lsn(0),
+    );
+    let SegRequest::Append { mut records, seal, .. } = genuine.clone() else {
+        unreachable!();
+    };
+    records[0].plain_commit[0] ^= 1;
+    let (reply, events) = keeper.step(&w, 1, SegRequest::Append {
+        segment: id, at: Lsn(1), records: records.clone(), seal,
+    });
+    assert_eq!(reply, SegReply::Refused(SegRefusal::Equivocated { held: None }));
+    assert!(events.is_empty());
+    assert_eq!(keeper.state(id).unwrap().accepted, Lsn(0));
+    let event = logkeeper_proto::Event::Accepted {
+        segment: id, at: Lsn(1), records: records.clone(), seals: vec![seal], witnessed_us: 0,
+    };
+    assert_eq!(keeper.replay(event, 1), Err(SegRefusal::PlainRootMismatch { seal }));
+    assert_eq!(keeper.state(id).unwrap().accepted, Lsn(0));
+
+    keeper.step(&w, 2, SegRequest::Fence { segment: id });
+    let (reply, events) = keeper.step(&w, 3, SegRequest::Repair {
+        segment: id, at: Lsn(1), records, seals: vec![seal],
+    });
+    assert_eq!(reply, SegReply::Refused(SegRefusal::PlainRootMismatch { seal }));
+    assert!(events.is_empty());
+
+    let mut keeper = Segments::new(KeeperId(1), "a", 1_000, 16);
+    keeper.step(&w, 0, SegRequest::Genesis { genesis: g });
+    assert!(matches!(keeper.step(&w, 1, genuine).0, SegReply::Accepted { .. }));
+    let Some(super::Slot::Live(live)) = keeper.slots.get_mut(&id) else {
+        panic!("live slot");
+    };
+    live.records[0].plain_commit[0] ^= 1;
+    for request in [
+        SegRequest::Read { segment: id, from: Lsn(1), max: 1 },
+        SegRequest::PlainBatch { segment: id, at: Lsn(1) },
+    ] {
+        assert_eq!(keeper.step(&w, 4, request).0, SegReply::Refused(SegRefusal::PlainRootMismatch { seal }));
+    }
 }

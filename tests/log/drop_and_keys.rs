@@ -25,8 +25,8 @@ async fn keepers_store_ciphertext_only_and_never_see_plaintext() {
     let a1 = w
         .append(Lsn(1),
             vec![
-                Record::plain(Bytes::from_static(secret)),
-                Record::plain(Bytes::from_static(secret)),
+                Record::plain(Bytes::from_static(secret), [0; 32]),
+                Record::plain(Bytes::from_static(secret), [0; 32]),
             ],
         )
         .await

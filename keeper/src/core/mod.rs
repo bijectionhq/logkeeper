@@ -333,6 +333,7 @@ impl Segments {
             SegRequest::Query { .. } => Self::query(live, writer, scoped),
             SegRequest::Read { from, max, .. } => Self::read(live, writer, scoped, from, max),
             SegRequest::Describe { .. } => Self::describe(live, writer, scoped),
+            SegRequest::PlainBatch { at, .. } => Self::plain_batch(live, writer, scoped, at),
             SegRequest::Trim { through, .. } => Self::trim(live, writer, through),
             SegRequest::Drop { .. } => self.drop_segment(id, writer, scoped),
         };

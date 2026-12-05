@@ -162,7 +162,7 @@ impl LogHarness for World {
 }
 
 pub(super) fn rec(bytes: &'static [u8]) -> Record {
-    Record::plain(Bytes::from_static(bytes))
+    Record::plain(Bytes::from_static(bytes), [0; 32])
 }
 
 pub(super) fn hot(head: &Versioned<Head>) -> SegmentRef {
@@ -211,6 +211,7 @@ pub(super) struct ExpiringPort {
     pub(super) fence: Mutex<std::collections::HashSet<KeeperId>>,
     pub(super) missing: Mutex<std::collections::HashSet<KeeperId>>,
     pub(super) full: std::sync::atomic::AtomicBool,
+    pub(super) corrupt_commit: std::sync::atomic::AtomicBool,
 }
 
 impl KeeperPort for ExpiringPort {
@@ -247,6 +248,21 @@ impl KeeperPort for ExpiringPort {
         {
             return Box::pin(async { Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Full)) });
         }
+        if self.corrupt_commit.load(std::sync::atomic::Ordering::Relaxed) {
+            return Box::pin(async move {
+                let mut reply = self.inner.call(keeper, request).await?;
+                match &mut reply {
+                    SegReply::Records { records, .. } => {
+                        if let Some((_, record)) = records.first_mut() {
+                            record.plain_commit[0] ^= 1;
+                        }
+                    }
+                    SegReply::PlainBatch(batch) => batch.commits[0][0] ^= 1,
+                    _ => {}
+                }
+                Ok(reply)
+            });
+        }
         self.inner.call(keeper, request)
     }
 }
@@ -261,6 +277,7 @@ impl World {
             fence: Mutex::new(Default::default()),
             missing: Mutex::new(Default::default()),
             full: std::sync::atomic::AtomicBool::new(false),
+            corrupt_commit: std::sync::atomic::AtomicBool::new(false),
         });
         let log = Log::new(
             port.clone(),

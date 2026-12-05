@@ -38,8 +38,8 @@ impl SignKind {
     /// The unique NUL-terminated context prefix `"logkeeper/<kind>/v<n>\0"`.
     pub const fn context(self) -> &'static [u8] {
         match self {
-            // HEADS-v1: the seal payload gained `previous_last` and `previous`.
-            Self::Batch => b"logkeeper/batch/v2\0",
+            // HEADS-v1: batch/v3 signs the ciphertext chain and plaintext root.
+            Self::Batch => b"logkeeper/batch/v3\0",
             Self::Checkpoint => b"logkeeper/checkpoint/v1\0",
             Self::Fenced => b"logkeeper/fenced/v1\0",
             Self::Attestation => b"logkeeper/attestation/v1\0",

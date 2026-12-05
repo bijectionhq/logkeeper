@@ -81,7 +81,7 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
     let segment = hot(&head);
     let records = vec![
         record(b"a"),
-        Record::masking(Bytes::from_static(b"erase")),
+        Record::masking(Bytes::from_static(b"erase"), [0; 32]),
         record(b"c"),
     ];
     let app = head_w.append(Lsn(1), records.clone()).await.unwrap();

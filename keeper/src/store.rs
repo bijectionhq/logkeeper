@@ -162,7 +162,7 @@ impl SegmentStore {
     pub fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
         match request {
             SegRequest::Witness { .. } => self.witness(caller, request),
-            SegRequest::Query { .. } | SegRequest::Read { .. } | SegRequest::Describe { .. }
+            SegRequest::Query { .. } | SegRequest::Read { .. } | SegRequest::Describe { .. } | SegRequest::PlainBatch { .. }
             | SegRequest::Advances { .. } => {
                 Ok(self.commit.read(caller, request))
             }

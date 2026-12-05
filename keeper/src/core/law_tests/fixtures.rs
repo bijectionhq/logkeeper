@@ -78,6 +78,7 @@ fn root_at(through: u64, masking_base: u64) -> Predecessor {
         Lsn(0),
         chain_base(prev_ref.id),
         chain,
+        [0; 32],
         Lsn(through),
     );
     let cp = Checkpoint::committed(
@@ -129,7 +130,7 @@ pub(super) fn tamper(g: &mut Gen, record: &Record) -> Record {
         1 => {
             let mut bytes = record.bytes.to_vec();
             bytes[0] ^= 1;
-            record = Record::sealed(bytes).expect("a 0 or 1 leading byte");
+            record = Record::sealed(bytes, [0; 32]).expect("a 0 or 1 leading byte");
         }
         _ => record = logkeeper_testkit::sealed_fixture(record.masking, b"forged"),
     }

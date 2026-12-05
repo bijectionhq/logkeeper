@@ -136,12 +136,13 @@ impl MemoryLog {
         // `accept_on_minority`: the fence adopts the minority's records.
         let adopted = hooks.take_minority(id);
         if !adopted.is_empty() {
-            segment.records.extend(adopted);
-            let end = segment.end();
-            segment.batch_ends.push(end);
+            segment.append_batch(adopted.into_iter());
+        }
+        let end = segment.end();
+        if end >= segment.genesis.base {
+            segment.checked_plain_batch(id, end)?;
         }
         segment.fenced = true;
-        let end = segment.end();
         let chain = segment.chain(id);
         let hooks = &*hooks;
         let certificate = FenceCertificate {

@@ -1,10 +1,10 @@
 use logkeeper_contract::{
     BatchSeal, Digest32, FenceCertificate, KeeperId, Lsn, QUORUM, ReadResult, Record, Refusal,
-    SegmentId, SegmentRef, chain_base,
+    SegmentRef, chain_base,
 };
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
 
-use super::super::Log;
+use super::super::{Log, reads::{checked_seals, plain_fault}};
 
 /// Most records one repair or read page carries.
 const PAGE: u32 = 1024;
@@ -43,6 +43,7 @@ impl Log {
                     silent = Some(silent.unwrap_or(0).max(remaining_ms));
                 }
                 Ok(SegReply::Refused(SegRefusal::NotInScope)) => out_of_scope += 1,
+                Ok(SegReply::Refused(SegRefusal::PlainRootMismatch { seal })) => return Err(plain_fault(segment, seal)),
                 _ => {}
             }
         }
@@ -100,8 +101,8 @@ impl Log {
                 break;
             }
             if self
-                .repair(segment.id, source, *keeper, state.accepted, end)
-                .await
+                .repair(segment, source, *keeper, state.accepted, end)
+                .await?
             {
                 holding += 1;
             }
@@ -120,8 +121,8 @@ impl Log {
                 .await
             && (state.accepted >= end
                 || self
-                    .repair(segment.id, source, third.keeper, state.accepted, end)
-                    .await)
+                    .repair(segment, source, third.keeper, state.accepted, end)
+                    .await?)
         {
             holding += 1;
         }
@@ -139,50 +140,71 @@ impl Log {
 
     async fn repair(
         &self,
-        segment: SegmentId,
+        segment: &SegmentRef,
         source: KeeperId,
         target: KeeperId,
         mut have: Lsn,
         end: Lsn,
-    ) -> bool {
+    ) -> ReadResult<bool> {
         while have < end {
-            let mut records: Vec<Record> = Vec::new();
+            let from = Lsn(have.0 + 1);
+            let mut records: Vec<(Lsn, Record)> = Vec::new();
             let mut seals: Vec<BatchSeal> = Vec::new();
-            let mut next = Lsn(have.0 + 1);
+            let mut next = from;
+            let mut base_chain = None;
+            let mut prefix = Vec::new();
             while next <= end && seals.is_empty() {
                 let want = u32::try_from((end.0 - next.0 + 1).min(u64::from(PAGE))).unwrap_or(PAGE);
                 let (page, page_seals) = match self
                     .call(
                         source,
                         SegRequest::Read {
-                            segment,
+                            segment: segment.id,
                             from: next,
                             max: want,
                         },
                     )
                     .await
                 {
-                    Ok(SegReply::Records { records, seals, .. }) if !records.is_empty() => {
+                    Ok(SegReply::Records { chain, records, seals, mut plain_prefix, .. }) if !records.is_empty() => {
+                        base_chain.get_or_insert(chain);
+                        // A seal may arrive on a later page. Keep only the
+                        // prefix before the first record of this repair.
+                        plain_prefix.truncate(plain_prefix.len().saturating_sub((next.0 - from.0) as usize));
+                        prefix = plain_prefix;
                         (records, seals)
                     }
-                    _ => return false,
+                    Ok(SegReply::Refused(SegRefusal::PlainRootMismatch { seal })) => return Err(plain_fault(segment, seal)),
+                    _ => return Ok(false),
                 };
-                if page[0].0 != next {
-                    return false;
-                }
+                let before = next;
                 for (at, record) in page.into_iter().take_while(|(at, _)| *at <= end) {
+                    if at != next {
+                        return Ok(false);
+                    }
                     next = Lsn(at.0 + 1);
-                    records.push(record);
+                    records.push((at, record));
                 }
                 seals.extend(page_seals.into_iter().filter(|seal| seal.last <= end));
+                if next == before || (seals.is_empty() && records.len() >= logkeeper_contract::MAX_APPEND_RECORDS) {
+                    return Ok(false);
+                }
+            }
+            let seals = match checked_seals(segment, base_chain.expect("read a page"), &records, seals, &prefix, usize::MAX) {
+                Ok(seals) => seals,
+                Err(error @ Refusal::Equivocated { .. }) => return Err(error),
+                Err(_) => return Ok(false),
+            };
+            if seals.is_empty() {
+                return Ok(false);
             }
             match self
                 .call(
                     target,
                     SegRequest::Repair {
-                        segment,
-                        at: Lsn(have.0 + 1),
-                        records,
+                        segment: segment.id,
+                        at: from,
+                        records: records.into_iter().map(|(_, record)| record).collect(),
                         seals,
                     },
                 )
@@ -191,9 +213,10 @@ impl Log {
                 Ok(SegReply::State(state)) if state.accepted > have => {
                     have = state.accepted.min(end)
                 }
-                _ => return false,
+                Ok(SegReply::Refused(SegRefusal::PlainRootMismatch { seal })) => return Err(plain_fault(segment, seal)),
+                _ => return Ok(false),
             }
         }
-        true
+        Ok(true)
     }
 }

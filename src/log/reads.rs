@@ -4,7 +4,7 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use logkeeper_contract::{
     BatchSeal, BoxFuture, DbRef, Digest32, EndCause, Feed, Fresh, Head, KeeperId, Lsn, Member,
-    Page, Predecessor, QUORUM, Query, ReadResult, Reads, Record, RecoveryBound, Refusal, SegmentId,
+    Page, PlainBatch, Predecessor, QUORUM, Query, ReadResult, Reads, Record, RecoveryBound, Refusal, SegmentId,
     SegmentKeyError, SegmentRef, Versioned, chain_base, chain_step, feed_via, open_record_payload,
 };
 use logkeeper_law as law;
@@ -53,6 +53,7 @@ impl Log {
             match reply {
                 Ok(SegReply::State(state)) | Ok(SegReply::Fenced(state)) => states.push(state),
                 Ok(SegReply::Refused(SegRefusal::NotFound)) => not_found += 1,
+                Ok(SegReply::Refused(SegRefusal::PlainRootMismatch { seal })) => return Err(plain_fault(segment, seal)),
                 Ok(SegReply::Refused(SegRefusal::NotInScope)) => out_of_scope += 1,
                 _ => {}
             }
@@ -304,13 +305,20 @@ impl Log {
                     chain,
                     records,
                     seals,
+                    plain_prefix,
                     ..
                 }) if records.first().map(|(at, _)| *at) == Some(from) => {
                     let mut records: Vec<(Lsn, Record)> = records
                         .into_iter()
                         .take_while(|(at, _)| *at <= committed)
                         .collect();
-                    records.truncate(verified_prefix(segment, chain, &records, &seals));
+                    let verified = match checked_seals(segment, chain, &records, seals, &plain_prefix, usize::MAX) {
+                        Ok(verified) => verified,
+                        Err(error @ Refusal::Equivocated { .. }) => return Err(error),
+                        Err(_) => continue,
+                    };
+                    let covered = verified.last().map_or(0, |seal| (seal.last.0 - from.0 + 1) as usize);
+                    records.truncate(covered);
                     records.truncate(page_max);
                     if records.len() > best.len() {
                         best = records;
@@ -321,6 +329,7 @@ impl Log {
                     }
                 }
                 Ok(SegReply::Refused(SegRefusal::Trimmed { base })) => trimmed = Some(base),
+                Ok(SegReply::Refused(SegRefusal::PlainRootMismatch { seal })) => return Err(plain_fault(segment, seal)),
                 _ => {}
             }
         }
@@ -347,6 +356,7 @@ impl Log {
                 Record {
                     bytes: plaintext.into(),
                     masking: ct_record.masking,
+                    plain_commit: ct_record.plain_commit,
                 },
             ));
         }
@@ -421,6 +431,7 @@ impl Log {
             {
                 Ok((seals, _)) => return Ok(seals),
                 Err(Refusal::Punctured) => dropped += 1,
+                Err(error @ Refusal::Equivocated { .. }) => return Err(error),
                 Err(error @ (Refusal::Corrupted | Refusal::Trimmed { .. })) => {
                     failure = error;
                 }
@@ -465,6 +476,7 @@ impl Log {
                     None => {}
                 },
                 Err(Refusal::Punctured) => dropped += 1,
+                Err(error @ Refusal::Equivocated { .. }) => return Err(error),
                 Err(error @ (Refusal::Corrupted | Refusal::Trimmed { .. })) => {
                     failure = error;
                 }
@@ -475,6 +487,35 @@ impl Log {
             return Err(Refusal::Punctured);
         }
         Err(failure)
+    }
+
+    /// Reads all commitments of the committed batch holding `at`, without `K_S`.
+    pub async fn plain_batch(&self, segment: &SegmentRef, at: Lsn) -> ReadResult<PlainBatch> {
+        self.scoped(segment.db())?;
+        let committed = self.committed_bound(segment).await?;
+        if at < segment.genesis.base || at > committed {
+            return Err(Refusal::NotFound);
+        }
+        let mut dropped = 0;
+        for member in segment.members() {
+            match self.call(member.keeper, SegRequest::PlainBatch { segment: segment.id, at }).await {
+                Ok(SegReply::PlainBatch(batch))
+                    if batch.seal.holds(at)
+                        && batch.seal.last <= committed
+                        && batch.seal.span_valid(segment.genesis.base)
+                        && seal_verifies(&segment.genesis, segment.id, &batch.seal) =>
+                {
+                    if !batch.seal.matches_plain_commits(batch.commits.iter().copied()) {
+                        return Err(plain_fault(segment, batch.seal));
+                    }
+                    return Ok(batch);
+                }
+                Ok(SegReply::Refused(SegRefusal::PlainRootMismatch { seal })) => return Err(plain_fault(segment, seal)),
+                Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::Expired)) => dropped += 1,
+                _ => {}
+            }
+        }
+        if dropped >= QUORUM { Err(Refusal::Punctured) } else { Err(Refusal::Unreachable) }
     }
 
     /// One member's seal page, clipped at the caller's cut and verified
@@ -505,22 +546,17 @@ impl Log {
                 chain,
                 mut records,
                 seals,
+                plain_prefix,
                 ..
             }) if records.first().map(|(at, _)| *at) == Some(from) => {
                 let len = records.iter().take_while(|(at, _)| *at <= through).count();
                 records.truncate(len);
-                if records
-                    .iter()
-                    .enumerate()
-                    .any(|(i, (at, _))| at.0.checked_sub(from.0) != Some(i as u64))
-                {
-                    return Err(Refusal::Corrupted);
-                }
                 let reached = Lsn(from.0 + (len - 1) as u64);
-                let seals = checked_seals(segment, chain, &records, seals, seal_limit)?;
+                let seals = checked_seals(segment, chain, &records, seals, &plain_prefix, seal_limit)?;
                 Ok((seals, reached))
             }
             Ok(SegReply::Refused(SegRefusal::Trimmed { base })) => Err(Refusal::Trimmed { base }),
+            Ok(SegReply::Refused(SegRefusal::PlainRootMismatch { seal })) => Err(plain_fault(segment, seal)),
             // A tombstone answers a read `Fenced`: the segment was dropped.
             Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::Expired)) => Err(Refusal::Punctured),
             Ok(SegReply::Refused(SegRefusal::NotFound)) => Err(Refusal::NotFound),
@@ -545,11 +581,12 @@ impl Log {
 /// chain the records reach at its `last`, carry `previous` = that chain at
 /// its `previous_last` when it lies in the page, and link onto the seal
 /// before it; else `Corrupted` (equivocation evidence when both verify).
-fn checked_seals(
+pub(super) fn checked_seals(
     segment: &SegmentRef,
     chain: Digest32,
     records: &[(Lsn, Record)],
     seals: Vec<BatchSeal>,
+    plain_prefix: &[Digest32],
     max: usize,
 ) -> ReadResult<Vec<BatchSeal>> {
     let (Some(first), Some(end)) = (
@@ -560,7 +597,10 @@ fn checked_seals(
     };
     let mut chains = Vec::with_capacity(records.len());
     let mut current = chain;
-    for (_, record) in records {
+    for (i, (at, record)) in records.iter().enumerate() {
+        if at.0.checked_sub(first.0) != Some(i as u64) || !record.masking_matches_sealed() {
+            return Err(Refusal::Corrupted);
+        }
         current = chain_step(&current, record);
         chains.push(current);
     }
@@ -580,23 +620,57 @@ fn checked_seals(
     seals.sort_by_key(|seal| seal.last);
     let mut out: Vec<BatchSeal> = Vec::new();
     for seal in seals {
-        if out.len() >= max {
-            break;
-        }
-        if out.last().is_some_and(|before| before.last == seal.last && *before == seal) {
-            continue;
-        }
-        let sound = chain_at(seal.last) == Some(seal.chain)
-            && seal.span_valid(segment.genesis.base)
-            && seal_verifies(&segment.genesis, segment.id, &seal)
-            && chain_at(seal.previous_last).is_none_or(|previous| previous == seal.previous)
-            && out.last().is_none_or(|before| seal.links_onto(before));
-        if !sound {
+        if !seal.span_valid(segment.genesis.base)
+            || !seal_verifies(&segment.genesis, segment.id, &seal)
+        {
             return Err(Refusal::Corrupted);
+        }
+        if let Some(before) = out.last() {
+            if before.equivocates(&seal) {
+                return Err(Refusal::Equivocated {
+                    held: Some(Box::new(*before)),
+                    sent: Box::new(seal),
+                });
+            }
+            if before.last == seal.last {
+                continue;
+            }
+            if !seal.links_onto(before) {
+                return Err(Refusal::Corrupted);
+            }
+        }
+        if chain_at(seal.last) != Some(seal.chain)
+            || chain_at(seal.previous_last).is_some_and(|previous| previous != seal.previous)
+        {
+            return Err(Refusal::Corrupted);
+        }
+        let start = seal.previous_last.0 + 1;
+        let before_page = first.0.saturating_sub(start) as usize;
+        let prefix: &[_] = if before_page > 0 { plain_prefix } else { &[] };
+        let start_index = start.saturating_sub(first.0) as usize;
+        let end_index = (seal.last.0 - first.0) as usize;
+        if out.is_empty() && (start > first.0 || plain_prefix.len() != before_page) {
+            return Err(plain_fault(segment, seal));
+        }
+        let page_commits = &records[start_index..=end_index];
+        let commits = (0..prefix.len() + page_commits.len()).map(|i| {
+            if i < prefix.len() { prefix[i] } else { page_commits[i - prefix.len()].1.plain_commit }
+        });
+        if !seal.matches_plain_commits(commits) {
+            return Err(plain_fault(segment, seal));
         }
         out.push(seal);
     }
+    out.truncate(max);
     Ok(out)
+}
+
+pub(super) fn plain_fault(segment: &SegmentRef, seal: BatchSeal) -> Refusal {
+    if seal_verifies(&segment.genesis, segment.id, &seal) {
+        Refusal::Equivocated { held: None, sent: Box::new(seal) }
+    } else {
+        Refusal::Corrupted
+    }
 }
 
 fn combine(states: &[SegState]) -> Query {
@@ -626,35 +700,6 @@ fn combine(states: &[SegState]) -> Query {
         commit: Lsn(combined.commit),
         last_masking: Lsn(combined.last_masking),
     }
-}
-
-/// The prefix of ciphertext `records` (laid after `chain`) that a verified
-/// writer batch seal covers.
-fn verified_prefix(
-    segment: &SegmentRef,
-    chain: Digest32,
-    records: &[(Lsn, Record)],
-    seals: &[BatchSeal],
-) -> usize {
-    let Some(first) = records.first().map(|(at, _)| *at) else {
-        return 0;
-    };
-    let mut chains = Vec::with_capacity(records.len());
-    let mut current = chain;
-    for (_, record) in records {
-        current = chain_step(&current, record);
-        chains.push(current);
-    }
-    seals
-        .iter()
-        .filter(|seal| {
-            seal.last >= first
-                && chains.get((seal.last.0 - first.0) as usize) == Some(&seal.chain)
-                && seal_verifies(&segment.genesis, segment.id, seal)
-        })
-        .map(|seal| (seal.last.0 - first.0 + 1) as usize)
-        .max()
-        .unwrap_or(0)
 }
 
 impl Reads for Log {
@@ -705,6 +750,10 @@ impl Reads for Log {
         max: usize,
     ) -> BoxFuture<'a, ReadResult<Vec<BatchSeal>>> {
         Box::pin(Log::seals_after(self, segment, after, max))
+    }
+
+    fn plain_batch<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<PlainBatch>> {
+        Box::pin(Log::plain_batch(self, segment, at))
     }
 
     fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>> {

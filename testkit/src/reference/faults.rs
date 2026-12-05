@@ -55,6 +55,7 @@ impl MemoryLogWorld {
         pending.push(Record {
             bytes: Bytes::from(sealed),
             masking: record.masking,
+            plain_commit: record.plain_commit,
         });
     }
 

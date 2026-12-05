@@ -46,6 +46,7 @@ impl Log {
                     }
                 }
                 Err(Refusal::Trimmed { base }) => trimmed.push(base),
+                Err(error @ Refusal::Equivocated { .. }) => return Err(error),
                 Err(error) => refusals.push(error),
             }
         }

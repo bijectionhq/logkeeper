@@ -45,6 +45,7 @@ fn seal(last: u64) -> BatchSeal {
         previous_last: Lsn(last.saturating_sub(1)),
         previous: [last.saturating_sub(1) as u8; 32],
         chain: [last as u8; 32],
+        plain_root: [0; 32],
         commit: Lsn(last),
         signature: Signature([0xAB; 64]),
     }
@@ -54,7 +55,8 @@ fn seal(last: u64) -> BatchSeal {
 fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
     let g = genesis();
     let id = g.id();
-    let rec = logkeeper_testkit::sealed_fixture(false, b"ciphertext");
+    let mut rec = logkeeper_testkit::sealed_fixture(false, b"ciphertext");
+    rec.plain_commit = [6; 32];
     let scope = Scope { cell: g.db.cell.clone(), pool: g.db.pool.clone() };
     let range = FeedKeyRange::default();
     let cursor = AdvanceCursor { incarnation: 7, keeper_seq: 2, scope: scope.clone(), range: range.clone() };
@@ -88,6 +90,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
             from: Lsn(1),
             max: 64,
         },
+        SegRequest::PlainBatch { segment: id, at: Lsn(1) },
         SegRequest::Describe { segment: id },
         SegRequest::Trim {
             segment: id,
@@ -99,14 +102,14 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_request(&req);
         assert_eq!(bytes[0], VERSION);
         assert_eq!(decode_request(&bytes), Some(req));
-        for older in [0xED, 0xEE, 0xFE, 0xFF] {
+        for older in [0xEC, 0xED, 0xEE, 0xFE, 0xFF] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_request(&old), None, "old {older:#x} version refused");
         }
         assert_eq!(decode_request(&bytes[..bytes.len() - 1]), None);
     }
-    // A record is its sealed bytes alone: the masking bit is the leading
+    // A record carries sealed bytes and its commitment. The masking bit is the leading
     // byte, and a byte other than 0 or 1 does not decode.
     let bad = SegRequest::Repair {
         segment: id,
@@ -114,6 +117,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         records: vec![Record {
             bytes: Bytes::from_static(b"\x02x"),
             masking: false,
+            plain_commit: [0; 32],
         }],
         seals: vec![seal(1)],
     };
@@ -165,7 +169,13 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
             chain: [7; 32],
             records: vec![(Lsn(1), rec.clone())],
             seals: vec![seal(1)],
+            plain_prefix: vec![[9; 32]],
         },
+        SegReply::PlainBatch(logkeeper_contract::PlainBatch {
+            seal: seal(1),
+            commits: vec![rec.plain_commit],
+        }),
+        SegReply::Refused(SegRefusal::PlainRootMismatch { seal: seal(2) }),
         SegReply::Described { genesis: g.clone() },
         SegReply::Refused(SegRefusal::Fenced),
         SegReply::Refused(SegRefusal::NotSilent { remaining_ms: 500 }),
@@ -183,7 +193,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_reply(&rep);
         assert_eq!(decode_reply(&bytes), Some(rep));
         // The version before HEADS-v1 (0xEF, 112-byte seals) and older are refused.
-        for older in [0xED, 0xEE, 0xEF, 0xFE] {
+        for older in [0xEC, 0xED, 0xEE, 0xEF, 0xFE] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_reply(&old), None);
@@ -211,7 +221,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_event(&ev);
         assert_eq!(decode_event(&bytes), Some(ev));
         let mut old = bytes.clone();
-        old[0] = 0xED;
+        old[0] = 0xEC;
         assert_eq!(decode_event(&old), None);
     }
 

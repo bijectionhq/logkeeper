@@ -50,7 +50,7 @@ fn ids() -> &'static TestIdentities {
 fn sealed(masking: bool, body: &[u8]) -> Record {
     let mut bytes = vec![u8::from(masking)];
     bytes.extend_from_slice(body);
-    Record::sealed(bytes).unwrap()
+    Record::sealed(bytes, [0; 32]).unwrap()
 }
 
 fn rec(bytes: &'static [u8]) -> Record {
@@ -127,13 +127,19 @@ impl Seg {
         let commit = Lsn(commit);
         // One batch from the segment's base (HEADS-v1: `previous_last`, `previous`).
         let (previous_last, previous) = (self.genesis.base.0 - 1, chain_base(self.id()));
+        let len = (last - previous_last) as usize;
+        let plain_root = logkeeper_contract::plain_root(
+            self.genesis.base,
+            self.records[..len].iter().map(|record| record.plain_commit),
+        ).unwrap();
         let payload =
-            BatchSeal::payload(self.id(), Lsn(last), Lsn(previous_last), &previous, &chain, commit);
+            BatchSeal::payload(self.id(), Lsn(last), Lsn(previous_last), &previous, &chain, &plain_root, commit);
         BatchSeal {
             last: Lsn(last),
             previous_last: Lsn(previous_last),
             previous,
             chain,
+            plain_root: plain_root,
             commit,
             signature: Signature(signer.sign(SignKind::Batch, &payload)),
         }
@@ -143,13 +149,19 @@ impl Seg {
     fn checkpoint_seal(&self, signer: &Signer, last: u64) -> BatchSeal {
         let chain = self.chain(last);
         let (previous_last, previous) = (self.genesis.base.0 - 1, chain_base(self.id()));
+        let len = (last - previous_last) as usize;
+        let plain_root = logkeeper_contract::plain_root(
+            self.genesis.base,
+            self.records[..len].iter().map(|record| record.plain_commit),
+        ).unwrap();
         let payload =
-            BatchSeal::payload(self.id(), Lsn(last), Lsn(previous_last), &previous, &chain, Lsn(last));
+            BatchSeal::payload(self.id(), Lsn(last), Lsn(previous_last), &previous, &chain, &plain_root, Lsn(last));
         BatchSeal {
             last: Lsn(last),
             previous_last: Lsn(previous_last),
             previous,
             chain,
+            plain_root: plain_root,
             commit: Lsn(last),
             signature: Signature(signer.sign(SignKind::Checkpoint, &payload)),
         }
@@ -738,7 +750,7 @@ fn proofs_round_trip_and_refuse_old_version_tag() {
         InclusionProof::decode(&bytes[..bytes.len() - 1]),
         Err(ProofError::Encoding)
     );
-    let mut old = b"logkeeper/proof/v15\0".to_vec();
+    let mut old = b"logkeeper/proof/v16\0".to_vec();
     old.extend_from_slice(&bytes[PROOF_TAG.len()..]);
     assert_eq!(InclusionProof::decode(&old), Err(ProofError::Encoding));
     // The record is encoded as its sealed bytes alone; a leading byte that

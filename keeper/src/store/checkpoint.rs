@@ -4,7 +4,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use logkeeper_contract::{Lsn, SealAdvance, SegmentId, chain_step};
+use logkeeper_contract::{BatchSeal, Digest32, Lsn, MAX_APPEND_RECORDS, SealAdvance, SegmentId, chain_step};
 use logkeeper_proto::{SegReply, wire};
 
 use crate::core::{Live, Segments, Slot};
@@ -12,8 +12,8 @@ use crate::core::{Live, Segments, Slot};
 use super::{advance_checkpoint, durability};
 use super::format::{Frame, corrupt, frame, publish, read_frame, required_frame};
 
-const CUT_MAGIC: &[u8; 8] = b"LKCUT003";
-const SLOT_MAGIC: &[u8; 8] = b"LKSLOT03";
+const CUT_MAGIC: &[u8; 8] = b"LKCUT004";
+const SLOT_MAGIC: &[u8; 8] = b"LKSLOT04";
 const PAGE_BYTES: usize = 1 << 20;
 
 pub(super) type SlotCuts = HashMap<SegmentId, u64>;
@@ -123,6 +123,16 @@ fn write_slot(out: &mut impl Write, cut: u64, slot: Option<&Slot>) -> io::Result
             frame(out, &live.genesis.bytes())?;
             let state = SegReply::State(live.state());
             frame(out, &wire::encode_reply(&state))?;
+            for chunk in live.trimmed_commits.chunks(MAX_APPEND_RECORDS) {
+                frame(out, chunk.as_flattened())?;
+            }
+            frame(out, &[])?;
+            for (_, seal) in live.seals.range(..live.base) {
+                let mut bytes = Vec::new();
+                seal.put(&mut bytes);
+                frame(out, &bytes)?;
+            }
+            frame(out, &[])?;
             let mut records = live.records.iter().enumerate().peekable();
             while records.peek().is_some() {
                 let mut bytes = 0;
@@ -135,7 +145,7 @@ fn write_slot(out: &mut impl Write, cut: u64, slot: Option<&Slot>) -> io::Result
                     seals.extend(live.seals.get(&at).copied());
                 }
                 let SegReply::State(state) = state.clone() else { unreachable!() };
-                let page = SegReply::Records { state, chain: [0; 32], records: entries, seals };
+                let page = SegReply::Records { state, chain: [0; 32], records: entries, seals, plain_prefix: Vec::new() };
                 frame(out, &wire::encode_reply(&page))?;
             }
         }
@@ -191,7 +201,35 @@ fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::
     let mut next = state.base.0;
     let mut records = VecDeque::new();
     let mut chains = VecDeque::new();
+    let mut trimmed_commits: Vec<Digest32> = Vec::new();
+    let trimmed_count = state.base.0 - genesis.base.0;
+    loop {
+        let page = required_frame(input)?;
+        if page.is_empty() {
+            break;
+        }
+        let (commits, rest) = page.as_chunks::<32>();
+        if !rest.is_empty() || commits.len() > MAX_APPEND_RECORDS
+            || trimmed_commits.len() as u64 + commits.len() as u64 > trimmed_count
+        {
+            return Err(corrupt("invalid trimmed commitment page"));
+        }
+        trimmed_commits.extend_from_slice(commits);
+    }
+    if trimmed_commits.len() as u64 != trimmed_count {
+        return Err(corrupt("missing trimmed commitments"));
+    }
     let mut seals = BTreeMap::new();
+    loop {
+        let page = required_frame(input)?;
+        if page.is_empty() {
+            break;
+        }
+        let seal = BatchSeal::decode(&page).ok_or_else(|| corrupt("invalid trimmed seal"))?;
+        if seal.last >= state.base || seals.insert(seal.last, seal).is_some() {
+            return Err(corrupt("invalid trimmed seal range"));
+        }
+    }
     loop {
         let page = required_frame(input)?;
         if page.is_empty() {
@@ -221,10 +259,11 @@ fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::
     if next - 1 != state.accepted.0 {
         return Err(corrupt("checkpoint records end before accepted"));
     }
-    Ok(Slot::Live(Box::new(Live {
+    let live = Live {
         id,
         genesis: Arc::new(genesis),
         records,
+        trimmed_commits,
         chains,
         base_chain,
         seals,
@@ -237,7 +276,24 @@ fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::
         last_masking: state.last_masking,
         last_heard: 0,
         created: 0,
-    })))
+    };
+    let mut through = live.genesis.predecessor_end();
+    for seal in live.seals.values() {
+        if !live.verifies(seal) || !seal.span_valid(live.genesis.base) || seal.previous_last > through {
+            return Err(corrupt("invalid checkpoint commitment coverage"));
+        }
+        live.check_plain(seal, Lsn(0), &[])
+            .map_err(|_| corrupt("checkpoint plaintext root mismatch"))?;
+        through = seal.last;
+    }
+    if through != live.accepted {
+        return Err(corrupt("missing checkpoint plaintext seal"));
+    }
+    if let Some(seal) = live.signed.filter(|seal| seal.last <= live.accepted) {
+        live.check_plain(&seal, Lsn(0), &[])
+            .map_err(|_| corrupt("checkpoint beacon plaintext root mismatch"))?;
+    }
+    Ok(Slot::Live(Box::new(live)))
 }
 
 fn read_magic(input: &mut impl Read, magic: &[u8; 8], error: &str) -> io::Result<()> {

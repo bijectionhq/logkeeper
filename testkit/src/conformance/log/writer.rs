@@ -111,6 +111,7 @@ pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: 
             Lsn(0),
             &logkeeper_contract::chain_base(seg.id),
             &app.chain,
+            &batch_seal.plain_root,
             batch_seal.commit,
         );
         assert!(verify_signature(
@@ -151,6 +152,7 @@ pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: 
             Lsn(0),
             logkeeper_contract::chain_base(seg.id),
             app.chain,
+            [0; 32],
             Lsn(2),
         );
     }

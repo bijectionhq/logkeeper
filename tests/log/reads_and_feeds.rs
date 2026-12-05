@@ -204,7 +204,7 @@ async fn reads_of_old_segments_stop_at_the_recorded_end() {
 /// binding of the masking bit (CONTRACT §5a).
 #[test]
 fn the_chain_leaf_is_the_history_record_digest() {
-    for record in [rec(b"x"), Record::masking(Bytes::from_static(b"x"))] {
+    for record in [rec(b"x"), Record::masking(Bytes::from_static(b"x"), [0; 32])] {
         assert_eq!(
             logkeeper_contract::leaf_digest(&record),
             logkeeper_history::record_digest(&record)
@@ -523,5 +523,39 @@ async fn fresh_never_trusts_a_cached_cold_head() {
             assert_eq!(query.target, Lsn(1));
         }
         other => panic!("expected Fresh::Hot after wake, got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_reader_refuses_mismatching_plaintext_commitments() {
+    let world = World::new(Q);
+    let db = world.db(423);
+    let log = world.log(1);
+    let (reader, port) = world.expiring_log(2);
+    let (head, writer) = wake(&log, &db, 1).await;
+    let segment = hot(&head);
+    let mut first = rec(b"a");
+    let mut second = rec(b"b");
+    first.plain_commit = [1; 32];
+    second.plain_commit = [2; 32];
+    writer.append(Lsn(1), vec![first, second]).await.unwrap();
+    for _ in 0..8 {
+        if reader.query(&segment).await.unwrap().commit == Lsn(2) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    assert_eq!(reader.query(&segment).await.unwrap().commit, Lsn(2));
+    port.corrupt_commit.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    for error in [
+        reader.read(&segment, Lsn(2), 1).await.unwrap_err(),
+        reader.plain_batch(&segment, Lsn(2)).await.unwrap_err(),
+        reader.seal_holding(&segment, Lsn(2)).await.unwrap_err(),
+    ] {
+        let Refusal::Equivocated { held: None, sent } = error else {
+            panic!("expected a writer-fault incident, got {error:?}");
+        };
+        assert!(sent.reseals(&writer.committed_seal_holding(Lsn(2)).unwrap()));
     }
 }

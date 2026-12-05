@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use logkeeper_contract::{AdvanceCursor, Advances, BatchSeal, FeedKeyRange, Lsn, Record, Scope, SegmentId};
+use logkeeper_contract::{AdvanceCursor, Advances, BatchSeal, Digest32, FeedKeyRange, Lsn, Record, Scope, SegmentId};
 
 use super::VERSION;
 use crate::segment::{Event, SegRefusal, SegReply, SegRequest, SegState};
@@ -89,10 +89,20 @@ impl WireWriter {
         self.u32(u32::try_from(bytes.len()).expect("blob below 4 GiB"));
         self.0.extend_from_slice(bytes);
     }
+    fn commits(&mut self, commits: &[Digest32]) {
+        self.u32(u32::try_from(commits.len()).expect("commitment count"));
+        for commit in commits {
+            self.0.extend_from_slice(commit);
+        }
+    }
+    fn record(&mut self, record: &Record) {
+        self.0.extend_from_slice(&record.plain_commit);
+        self.blob(&record.bytes);
+    }
     fn records<'a>(&mut self, records: impl ExactSizeIterator<Item = &'a Record>) {
         self.u32(u32::try_from(records.len()).expect("record count"));
         for record in records {
-            self.blob(&record.bytes);
+            self.record(record);
         }
     }
     fn state(&mut self, s: &SegState) {
@@ -167,6 +177,11 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.lsn(*from);
             out.u32(*max);
         }
+        SegRequest::PlainBatch { segment, at } => {
+            out.u8(13);
+            out.segment(*segment);
+            out.lsn(*at);
+        }
         SegRequest::Describe { segment } => {
             out.u8(8);
             out.segment(*segment);
@@ -238,6 +253,10 @@ fn encode_refusal(out: &mut WireWriter, refusal: SegRefusal) {
             out.u8(18);
             out.option_seal(&held);
         }
+        SegRefusal::PlainRootMismatch { seal } => {
+            out.u8(20);
+            out.seal(&seal);
+        }
         SegRefusal::CursorExpired { interval, floor, incarnation } => {
             out.u8(19);
             out.u32(interval);
@@ -272,6 +291,7 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
             chain,
             records,
             seals,
+            plain_prefix,
         } => {
             out.u8(0x85);
             out.state(state);
@@ -279,9 +299,15 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
             out.u32(u32::try_from(records.len()).expect("record count"));
             for (at, record) in records {
                 out.lsn(*at);
-                out.blob(&record.bytes);
+                out.record(record);
             }
             out.seals(seals);
+            out.commits(plain_prefix);
+        }
+        SegReply::PlainBatch(batch) => {
+            out.u8(0x8A);
+            out.seal(&batch.seal);
+            out.commits(&batch.commits);
         }
         SegReply::Described { genesis } => {
             out.u8(0x86);

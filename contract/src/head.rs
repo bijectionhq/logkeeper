@@ -16,7 +16,7 @@ use crate::segment::{Digest32, LOG_FORMAT, Lsn, SegmentHeader, SegmentId};
 use bytes::Bytes;
 
 /// The head record's format tag, its first bytes ([`HeadRecord::bytes`]).
-pub const HEAD_TAG: &[u8] = b"logkeeper/head/v17\0";
+pub const HEAD_TAG: &[u8] = b"logkeeper/head/v18\0";
 
 /// Most bytes a terminal seal's memo may carry ([`Ending::Terminal`]).
 ///

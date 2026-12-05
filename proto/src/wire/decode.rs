@@ -4,7 +4,7 @@ use bytes::Bytes;
 use logkeeper_contract::{
     AdvanceCursor, AdvanceInterval, AdvancePage, Advances, BATCH_SEAL_BYTES, BatchSeal, CellId,
     FeedKey, FeedKeyRange, IdentitySignature, KeeperId, Lsn, MAX_ADVANCE_INTERVALS, MAX_ADVANCES, MAX_FEED_KEY_BYTES,
-    PoolId, Record, Scope, SealAdvance,
+    PlainBatch, PoolId, Record, Scope, SealAdvance,
     SegmentGenesis, SegmentId, SignedFenced, SignedWitness,
 };
 
@@ -151,17 +151,23 @@ impl<'a> WireReader<'a> {
         self.0 = rest;
         Some(signature)
     }
+    fn commits(&mut self) -> Option<Vec<[u8; 32]>> {
+        let count = self.u32()? as usize;
+        if count > logkeeper_contract::MAX_APPEND_RECORDS {
+            return None;
+        }
+        (0..count).map(|_| self.digest()).collect()
+    }
+    fn record(&mut self) -> Option<Record> {
+        let commit = self.digest()?;
+        Record::sealed(self.blob()?, commit)
+    }
     fn records(&mut self) -> Option<Vec<Record>> {
         let count = self.u32()?;
         if count > MAX_RECORDS {
             return None;
         }
-        (0..count)
-            .map(|_| {
-                let bytes = self.blob()?;
-                Record::sealed(bytes)
-            })
-            .collect()
+        (0..count).map(|_| self.record()).collect()
     }
     fn state(&mut self) -> Option<SegState> {
         Some(SegState {
@@ -227,6 +233,7 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
             from: input.lsn()?,
             max: input.u32()?,
         },
+        13 => SegRequest::PlainBatch { segment: input.segment()?, at: input.lsn()? },
         8 => SegRequest::Describe {
             segment: input.segment()?,
         },
@@ -289,6 +296,7 @@ fn decode_refusal(input: &mut WireReader<'_>) -> Option<SegRefusal> {
         18 => SegRefusal::Equivocated {
             held: input.option_seal()?,
         },
+        20 => SegRefusal::PlainRootMismatch { seal: input.seal()? },
         19 => SegRefusal::CursorExpired {
             interval: input.u32()?,
             floor: input.u64()?,
@@ -318,8 +326,7 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
             let records = (0..count)
                 .map(|_| {
                     let at = input.lsn()?;
-                    let bytes = input.blob()?;
-                    Some((at, Record::sealed(bytes)?))
+                    Some((at, input.record()?))
                 })
                 .collect::<Option<Vec<_>>>()?;
             SegReply::Records {
@@ -327,6 +334,7 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
                 chain,
                 records,
                 seals: input.seals()?,
+                plain_prefix: input.commits()?,
             }
         }
         0x86 => SegReply::Described {
@@ -340,6 +348,7 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
             signature: input.signature()?,
         }),
         0x89 => SegReply::Advances(input.advances()?),
+        0x8A => SegReply::PlainBatch(PlainBatch { seal: input.seal()?, commits: input.commits()? }),
         _ => return None,
     };
     input.done(reply)

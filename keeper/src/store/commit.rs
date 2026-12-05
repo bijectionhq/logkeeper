@@ -262,7 +262,8 @@ fn flush(shared: &Shared, wal: &mut Wal, changes: Vec<(Change, u64)>, ticket: u6
         if let Change::Forget { id, issued_ms } = &change {
             forgotten.push((*id, *issued_ms));
         }
-        change.apply(&mut shared.published.write(), now_ms, true);
+        change.apply(&mut shared.published.write(), now_ms, true)
+            .map_err(|refusal| super::format::corrupt(&format!("durable event refused: {refusal:?}")))?;
     }
     let mut queue = shared.queue.lock();
     // Only advance admission's floor after the retirement is durable. While

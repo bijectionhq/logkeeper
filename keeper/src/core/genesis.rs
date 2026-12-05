@@ -75,7 +75,7 @@ impl Segments {
             return refused(SegRefusal::Full);
         }
         let event = Event::Created { genesis };
-        self.replay(event.clone(), now_ms);
+        self.replay(event.clone(), now_ms).expect("valid replay event");
         (SegReply::Created, vec![event])
     }
 }
