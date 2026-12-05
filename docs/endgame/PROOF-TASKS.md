@@ -1042,7 +1042,7 @@ mutation-controls: Use a scope-wide discard floor, drop the persisted
   isolation, expired-shard, or partial-checkpoint regression must fail.
 
 ## UNBORN-FENCE An unborn fence and a birth never both succeed
-status: todo
+status: blocked
 files: contract/src/head.rs; src/log/heads.rs; src/log/mod.rs
 obligation: For one database, `retire_unborn` and `birth` both write the
   head key with `Condition::Absent`, so at most one of them installs a
@@ -1060,3 +1060,12 @@ mutation-controls: Write the retired slot with `Condition::Any`, let a
   birth overwrite a retired slot, or settle an ambiguous retire as
   `RetiredUnborn` when the re-read finds a different receipt. The
   register regressions must fail.
+
+question: Should retirement take precedence over birth preflight? For an in-scope
+  child with a stored `RetiredUnborn` slot, pass an empty `Birth` with
+  `after: HeadVersion(u64::MAX)`. `Birth::initial_head` returns `Corrupted`
+  on the version overflow, before `HeadAuthority::birth` reads or writes the
+  head key. The basis check can likewise return `RootUnavailable` before
+  the create-only put. The reference log has the same preflight order.
+  Please specify whether the `RetiredUnborn` refusal is required before
+  these checks or applies to births that pass them.
