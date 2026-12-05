@@ -289,10 +289,8 @@ fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::
     if through != live.accepted {
         return Err(corrupt("missing checkpoint plaintext seal"));
     }
-    if let Some(seal) = live.signed.filter(|seal| seal.last <= live.accepted) {
-        live.check_plain(&seal, Lsn(0), &[])
-            .map_err(|_| corrupt("checkpoint beacon plaintext root mismatch"))?;
-    }
+    live.check_state_plain()
+        .map_err(|_| corrupt("checkpoint state plaintext root mismatch"))?;
     Ok(Slot::Live(Box::new(live)))
 }
 

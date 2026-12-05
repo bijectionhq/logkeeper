@@ -55,7 +55,7 @@ impl Live {
         self.chains.get((at.0 - self.base.0) as usize).copied()
     }
 
-    pub(super) fn verifies(&self, seal: &BatchSeal) -> bool {
+    pub(crate) fn verifies(&self, seal: &BatchSeal) -> bool {
         seal_verifies(&self.genesis, self.id, seal)
     }
 
@@ -182,7 +182,7 @@ impl Live {
         }
     }
 
-    pub(super) fn check_state_plain(&self) -> Result<(), SegRefusal> {
+    pub(crate) fn check_state_plain(&self) -> Result<(), SegRefusal> {
         for seal in [self.tip, self.signed.filter(|seal| Some(*seal) != self.tip)].into_iter().flatten() {
             if seal.last <= self.accepted {
                 self.check_plain(&seal, Lsn(0), &[])?;

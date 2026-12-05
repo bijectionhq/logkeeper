@@ -623,6 +623,56 @@ fn trim_and_compaction_preserve_all_three_batch_commitments() {
 }
 
 #[test]
+fn reopen_refuses_a_checkpoint_with_a_mismatching_tip_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = genesis();
+    let store = open(dir.path());
+    create(&store, &g);
+    let mut writer = TestWriter::new(1, &g);
+    let append = writer.append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"ciphertext")], Lsn(0),
+    );
+    assert!(matches!(step(&store, append), SegReply::Accepted { accepted: Lsn(1), .. }));
+    assert!(matches!(step(&store, writer.beacon(Lsn(1))), SegReply::State(_)));
+    drop(store);
+
+    let mut segments = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let mut wal = Wal::open(dir.path(), &mut segments).unwrap();
+    wal.rotate().unwrap();
+    Checkpoint {
+        cut: 1,
+        floor: segments.genesis_floor(),
+        slots: vec![(g.id(), segments.slot(g.id()).cloned())],
+        advances: segments.advances.snapshot(),
+    }.save(dir.path()).unwrap();
+    remove_covered(dir.path(), 0, 1).unwrap();
+    drop(wal);
+    drop(open(dir.path()));
+
+    let path = dir.path().join("slots").join(format!("{:032x}.snap", g.id().0));
+    let image = std::fs::read(&path).unwrap();
+    let mut frames = &image[9..]; // Skip slot magic and wire version.
+    format::required_frame(&mut frames).unwrap(); // Slot header.
+    format::required_frame(&mut frames).unwrap(); // Genesis.
+    let mut damaged = image[..image.len() - frames.len()].to_vec();
+    let body = format::required_frame(&mut frames).unwrap();
+    let Some(SegReply::State(mut state)) = logkeeper_proto::wire::decode_reply(&body) else {
+        panic!("expected a checkpoint state frame");
+    };
+    assert_eq!(state.signed.unwrap().commit, Lsn(1));
+    state.tip.as_mut().unwrap().plain_root[0] ^= 1;
+    let body = logkeeper_proto::wire::encode_reply(&SegReply::State(state));
+    format::frame(&mut damaged, &body).unwrap();
+    damaged.extend_from_slice(frames);
+    std::fs::write(path, damaged).unwrap();
+
+    let error = SegmentStore::open(dir.path(), settings()).err()
+        .expect("mismatching tip must refuse reopen");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "keeper store: checkpoint state plaintext root mismatch");
+}
+
+#[test]
 fn wal_frame_covered_by_a_slot_image_cannot_publish_mismatching_commitments() {
     let g = genesis();
     let mut writer = TestWriter::new(1, &g);

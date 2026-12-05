@@ -768,7 +768,7 @@ mutation-controls: omit the LSN bytes from the leaf, remove the explicit index c
   extra siblings. The corresponding position, shape or exact-consumption property must fail.
 
 ## PLAIN-reader Every admitted batch matches the stored commitments
-status: blocked
+status: todo
 files: keeper/src/core/{append,apply,fence,live,read}.rs; keeper/src/store/{checkpoint,wal}.rs;
   src/log/{reads,maintenance/fence}.rs; testkit/src/reference/reads.rs
 obligation: Append, repair and replay cannot admit a record in the absence of matching signed
@@ -777,11 +777,12 @@ obligation: Append, repair and replay cannot admit a record in the absence of ma
   path, or refuses local store recovery before publication. Trim moves the same commitments to
   the retained prefix, and compaction/reopen preserve the exact batch spans and commitment order,
   so proofs for neighbours remain available after trim.
-maps-to: `Live::{check_plain,check_plain_extension,trim}`, `Segments::{read,plain_batch,replay_slot}`,
+maps-to: `Live::{check_plain,check_state_plain,check_plain_extension,trim}`, `Segments::{read,plain_batch,replay_slot}`,
   `read_live`, `checked_seals`, `Log::plain_batch`
 mutation-controls: skip the structural check in each reader, mutate a commitment without altering
   its ciphertext or signed seal, and require refusal. Discard the trimmed prefix and require the
-  three-record retention regression to fail after restart.
+  three-record retention regression to fail after restart. Skip the restored tip check while retaining
+  the signed-watermark check. The corrupted checkpoint then reopens and fails the regression.
 
 question: `read_live` copies `state.tip` into the restored slot without checking it. In a valid
   nonempty slot image, change only the tip's `plain_root` in the State frame and recompute
@@ -789,6 +790,10 @@ question: `read_live` copies `state.tip` into the restored slot without checking
   checks, so startup publishes the slot even though the restored tip disagrees with its
   available commitments. Should reopen run `check_state_plain` for the tip as well as
   the signed watermark before publishing the slot?
+answered: `read_live` runs `Live::check_state_plain` before returning the restored slot. A
+  mismatch in the tip or signed watermark refuses local recovery with invalid data. The
+  regression `reopen_refuses_a_checkpoint_with_a_mismatching_tip_root` changes only the tip
+  root in the State frame and recomputes that frame's CRC.
 
 ## PLAIN-covered-wal Slot coverage cannot bypass the retained WAL frame check
 status: written 51dc8dfa613cd6eb07ffebf30a9ac70c6148c0fe
