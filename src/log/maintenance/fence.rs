@@ -1,5 +1,5 @@
 use logkeeper_contract::{
-    BatchSeal, Digest32, FenceCertificate, KeeperId, Lsn, QUORUM, ReadResult, Record, Refusal,
+    BatchSeal, Digest32, FenceCertificate, FenceRecovery, KeeperId, Lsn, QUORUM, ReadResult, Record, Refusal,
     SegmentRef, chain_base,
 };
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
@@ -9,18 +9,8 @@ use super::super::{Log, reads::{checked_seals, plain_fault}};
 /// Most records one repair or read page carries.
 const PAGE: u32 = 1024;
 
-/// What a fence recovered: `E`, `last_masking` at `E`, ciphertext chain digest
-/// at `E`, writer seal at `E`, and quorum [`FenceCertificate`].
-pub(in crate::log) struct Recovered {
-    pub(in crate::log) end: Lsn,
-    pub(in crate::log) masking: Lsn,
-    pub(in crate::log) chain: Digest32,
-    pub(in crate::log) seal: Option<BatchSeal>,
-    pub(in crate::log) certificate: FenceCertificate,
-}
-
 impl Log {
-    pub(in crate::log) async fn fence_recover(&self, segment: &SegmentRef) -> ReadResult<Recovered> {
+    pub(in crate::log) async fn fence_recover(&self, segment: &SegmentRef) -> ReadResult<FenceRecovery> {
         let members = &segment.genesis.members;
         let replies = futures::future::join_all(members.iter().map(|m| {
             self.call(
@@ -49,7 +39,7 @@ impl Log {
         }
         if fenced.len() < QUORUM {
             // `Unreachable` here means no quorum fenced: `seal` reads it as
-            // `Recovered::NoQuorum`, `fence` as an unknown outcome.
+            // `FenceOutcome::NoQuorum`, `fence` as an unknown outcome.
             return Err(if reached < QUORUM {
                 Refusal::Unreachable
             } else if out_of_scope >= QUORUM {
@@ -129,7 +119,7 @@ impl Log {
         if holding < QUORUM {
             return Err(Refusal::Unreachable);
         }
-        Ok(Recovered {
+        Ok(FenceRecovery {
             end,
             masking,
             chain,

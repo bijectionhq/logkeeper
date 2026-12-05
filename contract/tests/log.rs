@@ -810,3 +810,119 @@ fn a_reseal_keeps_its_ends_previous() {
     let next = BatchSeal::sign_batch(&writer, seg.id, Lsn(14), Lsn(13), c13, [4; 32], [0; 32], Lsn(13));
     assert!(!next.reseals(&b));
 }
+
+#[test]
+fn successor_preserves_the_observed_head_on_ended_refusal() {
+    let cold = Versioned {
+        value: Head::Cold {
+            root: Bytes::from_static(b"parked root"),
+            through: Lsn(0),
+            chain: EMPTY_CHAIN,
+            basis: RootBasis::Empty,
+            last_masking: Lsn(0),
+        },
+        version: HeadVersion(8),
+        annex: Bytes::from_static(b"host annex"),
+    };
+    let next = Next::End(Ending::Terminal {
+        expected_end: Lsn(0),
+        memo: Bytes::from_static(b"done"),
+    });
+    let Planned::Commit(value) = successor(&cold, next, Recovered::NotRun, None).unwrap() else {
+        panic!("a cold terminal seal commits directly");
+    };
+    assert!(matches!(
+        &value,
+        Head::End { root: Some(root), basis: RootBasis::Empty, .. } if root.as_ref() == b"parked root"
+    ));
+    let ended = Versioned { value, ..cold };
+    assert_eq!(
+        successor(&ended, Next::Hot { checkpoint: None }, Recovered::NotRun, None).unwrap_err(),
+        Refusal::Ended { current: Box::new(ended) },
+    );
+}
+
+#[test]
+fn successor_carries_the_recovered_certificate_and_cut_into_a_park() {
+    let segment = SegmentRef::new(genesis());
+    let current = Versioned {
+        value: Head::hot(segment.genesis.clone()),
+        version: HeadVersion(4),
+        annex: Bytes::new(),
+    };
+    let root = Bytes::from_static(b"new root");
+    let end = Lsn(14);
+    let chain = [11; 32];
+    let fence = certificate(segment.id, &[(4, end.0, chain), (5, end.0, chain)]);
+    let next = Next::Park { root: root.clone(), through: end, chain, last_masking: Lsn(2) };
+    assert!(matches!(
+        successor(&current, next.clone(), Recovered::NotRun, None).unwrap(),
+        Planned::Fence(old) if old == segment
+    ));
+    let recovered = || Recovered::Ran(FenceOutcome::Fenced(Box::new(FenceRecovery {
+        end,
+        chain,
+        masking: Lsn(7),
+        seal: None,
+        certificate: fence.clone(),
+    })));
+    assert_eq!(
+        successor(
+            &current,
+            Next::Park { root: root.clone(), through: end, chain: [12; 32], last_masking: Lsn(2) },
+            recovered(),
+            None,
+        ).unwrap_err(),
+        Refusal::ChainMismatch { chain },
+    );
+    let Planned::Commit(value) = successor(&current, next, recovered(), None).unwrap() else {
+        panic!("a recovered park commits directly");
+    };
+    assert_eq!(
+        value,
+        Head::Cold {
+            root: root.clone(),
+            through: end,
+            chain,
+            basis: RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
+                &segment, end, chain, root_digest(&root), Lsn(7), fence,
+            ))),
+            last_masking: Lsn(7),
+        },
+    );
+}
+
+#[test]
+fn successor_requests_the_birth_lookup_only_after_a_covered_loss() {
+    let segment = SegmentRef::new(genesis());
+    let current = Versioned {
+        value: Head::hot(segment.genesis.clone()),
+        version: HeadVersion(4),
+        annex: Bytes::new(),
+    };
+    let next = |keepers| Next::End(Ending::Lost {
+        evidence: LossEvidence { keepers, statement: Bytes::from_static(b"destroyed") },
+        durable: None,
+        successor: None,
+    });
+    assert_eq!(
+        successor(&current, next(vec![KeeperId(4)]), Recovered::NotRun, None).unwrap_err(),
+        Refusal::UnprovenLoss,
+    );
+    let next = next(vec![KeeperId(4), KeeperId(5)]);
+    assert!(matches!(
+        successor(&current, next.clone(), Recovered::NotRun, None).unwrap(),
+        Planned::Fence(old) if old == segment
+    ));
+    let Planned::FindBirth { segment: lost, loss } =
+        successor(&current, next, Recovered::Ran(FenceOutcome::NoQuorum), None).unwrap()
+    else {
+        panic!("a loss without a checkpoint needs a birth lookup");
+    };
+    assert_eq!(lost, segment);
+    assert!(matches!(BirthLoss::step(&lost.genesis.predecessor), BirthStep::Fetch { id: SegmentId(9), .. }));
+    assert!(matches!(
+        loss.finish(DurablePoint::Empty),
+        Head::End { end: Lsn(0), chain: EMPTY_CHAIN, root: None, cause: EndCause::Lost { .. }, .. }
+    ));
+}

@@ -835,3 +835,29 @@ mutation-controls: In law/src/head.rs change the Hot `SetAnnex` arm for `Recover
   ambiguous annex settlement and require the corresponding register regression to fail.
   In src/log/heads/seal.rs retry when `differs_only_by_annex` is false and require the
   non-annex-change seal regression to fail.
+
+## W2d-successor-admission A seal plan refines the admission table
+status: todo
+files: contract/src/seal_plan.rs; law/src/head.rs
+obligation: For checked inputs, prove that each refusal and effect of `successor`
+  agrees with `law::transition`. A fence is requested only for a Hot head before
+  it recovers. NoQuorum permits declared loss only with covering evidence. An
+  End head returns the observed version and annex in its refusal.
+maps-to: `successor`, `admission`, `law::transition`
+mutation-controls: Admit loss after a successful fence or substitute a fresh
+  observation in an Ended refusal. Each mutation must fail its obligation.
+
+## W2d-successor-effects A seal plan carries the cut into the committed head
+status: todo
+files: contract/src/seal_plan.rs; src/log/heads/seal.rs; testkit/src/reference/heads.rs
+obligation: Prove that a plan either supplies the complete settled head or
+  requests exactly the genesis or birth lookup needed to complete it. A hot
+  install inherits the recovered predecessor cut, certificate and seal. Park,
+  Moved, Terminal and Split preserve the admitted cut and its evidence. Reroot
+  preserves the previous checkpoint and extends its chain. A loss uses its
+  verified durable checkpoint or the birth walk's durable point, with Empty
+  as the bounded walk's unavailable-predecessor fallback.
+maps-to: `cold_successor`, `fenced_successor`, `BirthLoss::{step,finish}`
+mutation-controls: Drop the certificate from a park, change its masking fold, or
+  use a lost segment's volatile end as its durable point. Each mutation must fail
+  its obligation.

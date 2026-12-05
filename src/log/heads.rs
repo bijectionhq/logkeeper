@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    BoxFuture, DbRef, Digest32, DurablePoint, EMPTY_CHAIN, FeedKey, Head, HeadRecord, HeadVersion, Heads, KeyedHeads,
-    Lsn, MAX_HEAD_ANNEX, Next, Predecessor, ReadResult, Refusal, RootBasis, Sealed, SegmentRef, UnknownCause,
-    Versioned, WriteError, WriteResult, fork_chain,
+    BirthLoss, BirthStep, BoxFuture, DbRef, Digest32, DurablePoint, EMPTY_CHAIN, FeedKey, Head, HeadRecord, HeadVersion, Heads, KeyedHeads,
+    Lsn, MAX_HEAD_ANNEX, Next, Refusal, RootBasis, Sealed, SegmentRef, UnknownCause,
+    Versioned, WriteError, WriteResult,
 };
 
 use crate::register::{Condition, RegisterError, Tag, head_key};
@@ -172,91 +172,18 @@ impl Log {
 
     /// Walks predecessors of a lost segment to determine its birth basis
     /// (`Empty` or `Fork`, Ruling 5) when no flush checkpoint was supplied.
-    async fn birth_durable_point(&self, segment: &SegmentRef) -> ReadResult<(DurablePoint, Lsn, Digest32, Lsn)> {
+    async fn birth_durable_point(&self, segment: &SegmentRef) -> DurablePoint {
         let mut cursor = segment.genesis.clone();
-        for _ in 0..64 {
-            match &cursor.predecessor {
-                Predecessor::Empty => {
-                    return Ok((DurablePoint::Empty, Lsn(0), EMPTY_CHAIN, Lsn(0)));
-                }
-                Predecessor::Checkpoint(cp) => {
-                    return Ok((
-                        DurablePoint::Checkpoint(cp.clone()),
-                        cp.through,
-                        cp.chain,
-                        cp.last_masking,
-                    ));
-                }
-                Predecessor::Root { basis, .. } => {
-                    return match basis {
-                        RootBasis::Empty => Ok((DurablePoint::Empty, Lsn(0), EMPTY_CHAIN, Lsn(0))),
-                        RootBasis::Fork { parent, cap } => Ok((
-                            DurablePoint::Fork {
-                                parent: parent.clone(),
-                                cap: *cap,
-                            },
-                            *cap,
-                            fork_chain(parent, *cap),
-                            parent.last_masking.min(*cap),
-                        )),
-                        RootBasis::Checkpoint(cp) => Ok((
-                            DurablePoint::Checkpoint(cp.clone()),
-                            cp.through,
-                            cp.chain,
-                            cp.last_masking,
-                        )),
-                        RootBasis::Reroot { prev, .. } => Ok((
-                            DurablePoint::Checkpoint(prev.clone()),
-                            prev.through,
-                            prev.chain,
-                            prev.last_masking,
-                        )),
-                        RootBasis::Lost { durable, .. } => match durable {
-                            DurablePoint::Empty => {
-                                Ok((DurablePoint::Empty, Lsn(0), EMPTY_CHAIN, Lsn(0)))
-                            }
-                            DurablePoint::Fork { parent, cap } => Ok((
-                                DurablePoint::Fork {
-                                    parent: parent.clone(),
-                                    cap: *cap,
-                                },
-                                *cap,
-                                fork_chain(parent, *cap),
-                                parent.last_masking.min(*cap),
-                            )),
-                            DurablePoint::Checkpoint(cp) => Ok((
-                                DurablePoint::Checkpoint(cp.clone()),
-                                cp.through,
-                                cp.chain,
-                                cp.last_masking,
-                            )),
-                        },
-                    };
-                }
-                Predecessor::Segment {
-                    checkpoint: Some(cp),
-                    ..
-                } => {
-                    return Ok((
-                        DurablePoint::Checkpoint(cp.clone()),
-                        cp.through,
-                        cp.chain,
-                        cp.last_masking,
-                    ));
-                }
-                Predecessor::Segment { id, members, .. } => {
-                    match self.genesis(*id, members).await {
-                        Ok(older) => cursor = older.genesis,
-                        Err(_) => {
-                            // Unreachable older segment with no checkpoint provided:
-                            // declared loss is never refused for being unrooted (Ruling 5).
-                            return Ok((DurablePoint::Empty, Lsn(0), EMPTY_CHAIN, Lsn(0)));
-                        }
-                    }
-                }
+        for _ in 0..BirthLoss::MAX_LOOKUPS {
+            match BirthLoss::step(&cursor.predecessor) {
+                BirthStep::Found(point) => return point,
+                BirthStep::Fetch { id, members } => match self.genesis(id, members).await {
+                    Ok(older) => cursor = older.genesis,
+                    Err(_) => break,
+                },
             }
         }
-        Ok((DurablePoint::Empty, Lsn(0), EMPTY_CHAIN, Lsn(0)))
+        DurablePoint::Empty
     }
 
     /// Changes the head's lifecycle state (`IDEAL.md` §0.2; API-v1 §4.1).

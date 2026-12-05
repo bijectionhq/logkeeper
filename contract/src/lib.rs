@@ -76,6 +76,7 @@ mod plain;
 mod roles;
 mod segment;
 mod sign;
+mod seal_plan;
 mod verify;
 
 pub use advances::{
@@ -123,3 +124,8 @@ pub use roles::{
     feed_via, join_bounded,
 };
 pub use sign::{SignKind, Signature, Signer, signed_bytes, verify_signature};
+
+pub use seal_plan::{
+    BirthLoss, BirthStep, FenceOutcome, FenceRecovery, Planned, Recovered, check_seal_inputs,
+    successor,
+};

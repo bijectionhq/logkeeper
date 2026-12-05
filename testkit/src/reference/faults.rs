@@ -10,9 +10,8 @@
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    Checkpoint, DbId, Digest32, DurablePoint, EMPTY_CHAIN, EndCause, FenceCertificate, Head,
-    KeeperId, KeyDigest, LossEvidence, Lsn, PoolId, Predecessor, ReadResult, Record, Refusal,
-    RootBasis, SegmentId, SegmentRef, fork_chain, seal_record_payload,
+    FenceOutcome, FenceRecovery, KeeperId, KeyDigest, Lsn, ReadResult, Record, Refusal, SegmentId, SegmentRef,
+    seal_record_payload,
 };
 
 use super::{MemoryLog, MemoryLogWorld};
@@ -20,7 +19,7 @@ use super::{MemoryLog, MemoryLogWorld};
 impl MemoryLogWorld {
     /// Two of `segment`'s three members are destroyed. A fence then reaches
     /// no quorum: `Maintenance::fence` is `Unknown(Keepers)`, and
-    /// `Heads::seal` over the hot head recovers `Recovered::NoQuorum`, so
+    /// `Heads::seal` over the hot head recovers `FenceOutcome::NoQuorum`, so
     /// `End(Lost)` with evidence covering a lost quorum declares the loss
     /// (`End { cause: Lost }` at `durable`, else at the birth basis, as
     /// `logkeeper::Log` does) and every other `next` is
@@ -149,119 +148,29 @@ impl MemoryLogWorld {
     }
 }
 
-/// What a seal's fence recovered.
-pub(super) type Fenced = (Lsn, Lsn, Digest32, FenceCertificate);
-
 impl MemoryLog {
-    /// The fence a seal runs over `segment`: `Ok(None)` when no quorum
-    /// answered (`lose_quorum`), and a short certificate (`short_fence`)
-    /// verified as `logkeeper::Log` verifies every one (`InvalidFence`).
+    /// Fences the segment for a seal. The short-fence hook still goes through
+    /// the quorum certificate check, as every fence does in the client.
     pub(super) fn seal_fence(
         &self,
         world: &mut MemoryLogWorld,
         segment: &SegmentRef,
-    ) -> ReadResult<Option<Fenced>> {
+    ) -> ReadResult<FenceOutcome> {
         match self.fence_locked(world, segment.id) {
-            Err(Refusal::Unreachable) if world.hooks.lost_quorum(segment.id) => Ok(None),
+            Err(Refusal::Unreachable) if world.hooks.lost_quorum(segment.id) => Ok(FenceOutcome::NoQuorum),
             Err(refusal) => Err(refusal),
             Ok((end, masking, chain, certificate)) => {
                 if world.hooks.short_fence.contains_key(&segment.id) {
                     certificate.admits(segment, end, &chain, false, world.identities.as_ref())?;
                 }
-                Ok(Some((end, masking, chain, certificate)))
+                let state = world.segments.get(&segment.id).ok_or(Refusal::Corrupted)?;
+                let seal = (end >= segment.genesis.base).then(|| state.seal_at(segment.id, end, end));
+                Ok(FenceOutcome::Fenced(Box::new(FenceRecovery {
+                    end, masking, chain, seal, certificate,
+                })))
             }
         }
     }
-
-    /// The `End { cause: Lost }` head of a declared loss of `segment`
-    /// (`logkeeper::Log`'s `DeclareLoss`): at `durable`, else at the birth
-    /// basis found down `segment`'s predecessors.
-    pub(super) fn declared_loss(
-        world: &MemoryLogWorld,
-        segment: &SegmentRef,
-        evidence: LossEvidence,
-        durable: Option<Checkpoint>,
-        successor: Option<(PoolId, DbId)>,
-        root: Option<Bytes>,
-    ) -> Head {
-        let (point, end, chain, masking) = match durable {
-            Some(cp) => {
-                let (through, chain, masking) = (cp.through, cp.chain, cp.last_masking);
-                (DurablePoint::Checkpoint(Box::new(cp)), through, chain, masking)
-            }
-            None => birth_durable_point(world, segment),
-        };
-        Head::End {
-            end,
-            root,
-            chain,
-            basis: RootBasis::Lost {
-                durable: point,
-                evidence,
-            },
-            cause: EndCause::Lost { successor },
-            last_masking: masking,
-        }
-    }
-}
-
-fn empty_point() -> (DurablePoint, Lsn, Digest32, Lsn) {
-    (DurablePoint::Empty, Lsn(0), EMPTY_CHAIN, Lsn(0))
-}
-
-fn checkpoint_point(cp: &Checkpoint) -> (DurablePoint, Lsn, Digest32, Lsn) {
-    (
-        DurablePoint::Checkpoint(Box::new(cp.clone())),
-        cp.through,
-        cp.chain,
-        cp.last_masking,
-    )
-}
-
-fn fork_point(parent: &Checkpoint, cap: Lsn) -> (DurablePoint, Lsn, Digest32, Lsn) {
-    (
-        DurablePoint::Fork {
-            parent: Box::new(parent.clone()),
-            cap,
-        },
-        cap,
-        fork_chain(parent, cap),
-        parent.last_masking.min(cap),
-    )
-}
-
-/// `logkeeper::Log::birth_durable_point` over the world's segments.
-fn birth_durable_point(world: &MemoryLogWorld, segment: &SegmentRef) -> (DurablePoint, Lsn, Digest32, Lsn) {
-    let mut cursor = segment.genesis.clone();
-    for _ in 0..64 {
-        match &cursor.predecessor {
-            Predecessor::Empty => return empty_point(),
-            Predecessor::Checkpoint(cp) => return checkpoint_point(cp),
-            Predecessor::Root { basis, .. } => {
-                return match basis {
-                    RootBasis::Empty => empty_point(),
-                    RootBasis::Fork { parent, cap } => fork_point(parent, *cap),
-                    RootBasis::Checkpoint(cp) => checkpoint_point(cp),
-                    RootBasis::Reroot { prev, .. } => checkpoint_point(prev),
-                    RootBasis::Lost { durable, .. } => match durable {
-                        DurablePoint::Empty => empty_point(),
-                        DurablePoint::Fork { parent, cap } => fork_point(parent, *cap),
-                        DurablePoint::Checkpoint(cp) => checkpoint_point(cp),
-                    },
-                };
-            }
-            Predecessor::Segment {
-                checkpoint: Some(cp),
-                ..
-            } => return checkpoint_point(cp),
-            Predecessor::Segment { id, .. } => match world.segments.get(id) {
-                Some(older) => cursor = older.genesis.clone(),
-                // Declared loss is never refused for being unrooted (Ruling 5).
-                None => return empty_point(),
-            },
-        }
-    }
-    empty_point()
 }
 
 #[cfg(test)]
