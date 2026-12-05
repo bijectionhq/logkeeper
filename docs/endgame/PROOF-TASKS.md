@@ -784,7 +784,7 @@ question: `read_live` copies `state.tip` into the restored slot without checking
   the signed watermark before publishing the slot?
 
 ## PLAIN-covered-wal Slot coverage cannot bypass the retained WAL frame check
-status: claimed: codex-logkeeper 2026-12-05T01:38:42+0100
+status: written 51dc8dfa613cd6eb07ffebf30a9ac70c6148c0fe
 files: keeper/src/store/{change,checkpoint,wal}.rs
 obligation: If a slot image covers a frame above the global WAL cut, replay checks every complete
   batch in that frame against its signed root before publishing an advance. A mismatch fails
