@@ -4,8 +4,8 @@ use bytes::Bytes;
 
 use logkeeper_contract::{
     Birth, BirthLoss, BirthStep, BoxFuture, DbRef, DurablePoint, EMPTY_CHAIN, FenceOutcome, Head,
-    HeadVersion, Heads, Key32, LOG_FORMAT, MAX_HEAD_ANNEX, Next, Planned,
-    Recovered, Refusal, Sealed, SegmentGenesis, SegmentId, SegmentKeys, SegmentRef,
+    HeadRecord, HeadSlot, HeadVersion, Heads, Key32, LOG_FORMAT, MAX_HEAD_ANNEX, Next, Planned,
+    Recovered, Refusal, RetireUnborn, RetireUnbornOutcome, Sealed, SegmentGenesis, SegmentId, SegmentKeys, SegmentRef,
     UnknownCause, Versioned, WriteError, WriteResult, check_seal_inputs, successor,
 };
 use logkeeper_law as law;
@@ -31,7 +31,9 @@ impl MemoryLog {
             let mut created_key: Option<(SegmentId, Key32)> = None;
             let result: WriteResult<Versioned<Head>> = {
                 let mut world = self.lock();
-                let (observed, feed_key) = world.heads.get(db).cloned().ok_or(Refusal::NotFound)?;
+                let record = world.head_record(db)?.cloned().ok_or(Refusal::NotFound)?;
+                let feed_key = record.feed_key.clone();
+                let observed = Versioned::from(record);
                 let annex_only = observed.version > expected
                     && previous.is_some_and(|head| head.differs_only_by_annex(&observed));
                 if observed.version != expected && !annex_only
@@ -130,7 +132,10 @@ impl MemoryLog {
                     version,
                     annex: observed.annex,
                 };
-                world.heads.insert(db.clone(), (head.clone(), feed_key));
+                world.heads.insert(db.clone(), HeadSlot::Head(HeadRecord {
+                    db: db.clone(), feed_key, version, nonce: u128::from(version.0),
+                    head: head.value.clone(), annex: head.annex.clone(),
+                }));
                 Ok(head)
             };
             let head = result?;
@@ -184,11 +189,33 @@ impl Heads for MemoryLog {
             let roots = self.roots();
             head.value.check_basis(db, verifier.as_ref(), Some(roots.as_ref()))?;
             let mut world = self.lock();
-            if world.heads.contains_key(db) {
+            if world.head_record(db)?.is_some() {
                 return Err(Refusal::Exists.into());
             }
-            world.heads.insert(db.clone(), (head.clone(), feed_key));
+            world.heads.insert(db.clone(), HeadSlot::Head(HeadRecord {
+                db: db.clone(), feed_key, version: head.version, nonce: u128::from(head.version.0),
+                head: head.value.clone(), annex: head.annex.clone(),
+            }));
             Ok(head)
+        })
+    }
+
+    fn retire_unborn(&self, order: RetireUnborn) -> BoxFuture<'_, WriteResult<RetireUnbornOutcome>> {
+        Box::pin(async move {
+            self.scoped(&order.child)?;
+            let receipt = order.receipt();
+            let mut world = self.lock();
+            match world.heads.entry(order.child) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(HeadSlot::RetiredUnborn(receipt.clone()));
+                    Ok(RetireUnbornOutcome::RetiredUnborn(receipt))
+                }
+                std::collections::hash_map::Entry::Occupied(slot) => match slot.get() {
+                    HeadSlot::Head(record) => Ok(RetireUnbornOutcome::Occupied(record.clone())),
+                    HeadSlot::RetiredUnborn(prior) if prior == &receipt => Ok(RetireUnbornOutcome::RetiredUnborn(prior.clone())),
+                    HeadSlot::RetiredUnborn(_) => Err(Refusal::RetireUnbornConflict.into()),
+                },
+            }
         })
     }
 
@@ -210,10 +237,14 @@ impl Heads for MemoryLog {
         Box::pin(async move {
             self.scoped(db)?;
             let mut world = self.lock();
-            let (current, _) = world.heads.get_mut(db).ok_or(Refusal::NotFound)?;
+            let record = match world.heads.get_mut(db).ok_or(Refusal::NotFound)? {
+                HeadSlot::Head(record) => record,
+                HeadSlot::RetiredUnborn(receipt) => return Err(Refusal::RetiredUnborn { receipt: Box::new(receipt.clone()) }.into()),
+            };
+            let current = Versioned::from(record.clone());
             match law::transition(current.value.shape(), law::NextShape::SetAnnex, law::Recovered::NotRun) {
                 Ok(law::Transition::KeepHead) => {}
-                Err(refusal) => return Err(Refusal::from_law(refusal, current, EMPTY_CHAIN).into()),
+                Err(refusal) => return Err(Refusal::from_law(refusal, &current, EMPTY_CHAIN).into()),
                 _ => return Err(Refusal::Corrupted.into()),
             }
             if current.version != expected {
@@ -222,9 +253,9 @@ impl Heads for MemoryLog {
             if annex.len() > MAX_HEAD_ANNEX {
                 return Err(Refusal::TooLarge { max: MAX_HEAD_ANNEX }.into());
             }
-            current.version = HeadVersion(expected.0.checked_add(1).ok_or(Refusal::Exhausted)?);
-            current.annex = annex;
-            Ok(current.clone())
+            record.version = HeadVersion(expected.0.checked_add(1).ok_or(Refusal::Exhausted)?);
+            record.annex = annex;
+            Ok(record.clone().into())
         })
     }
 }

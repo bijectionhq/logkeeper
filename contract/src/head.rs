@@ -17,6 +17,7 @@ use bytes::Bytes;
 
 /// The head record's format tag, its first bytes ([`HeadRecord::bytes`]).
 pub const HEAD_TAG: &[u8] = b"logkeeper/head/v20\0";
+const RETIRED_UNBORN_TAG: &[u8] = b"logkeeper/retired-unborn/v1\0";
 
 /// Maximum number of opaque, host-owned bytes in a head register annex.
 pub const MAX_HEAD_ANNEX: usize = 256;
@@ -200,6 +201,86 @@ pub struct HeadRecord {
     pub nonce: u128,
     pub head: Head,
     pub annex: Bytes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RetireUnborn {
+    pub child: DbRef,
+    pub feed_key: FeedKey,
+    pub reservation: Digest32,
+    pub decision: Digest32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct UnbornFenceReceipt {
+    pub child: DbRef,
+    pub feed_key: FeedKey,
+    pub reservation: Digest32,
+    pub decision: Digest32,
+    pub head_version: HeadVersion,
+}
+
+impl RetireUnborn {
+    pub fn receipt(&self) -> UnbornFenceReceipt {
+        UnbornFenceReceipt {
+            child: self.child.clone(), feed_key: self.feed_key.clone(),
+            reservation: self.reservation, decision: self.decision, head_version: HeadVersion(1),
+        }
+    }
+}
+
+impl UnbornFenceReceipt {
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = RETIRED_UNBORN_TAG.to_vec();
+        put_db(&mut out, &self.child);
+        self.feed_key.put(&mut out);
+        out.extend_from_slice(&self.reservation);
+        out.extend_from_slice(&self.decision);
+        out.extend_from_slice(&self.head_version.0.to_be_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut input = Cursor(bytes.strip_prefix(RETIRED_UNBORN_TAG)?);
+        let receipt = Self {
+            child: input.db()?, feed_key: FeedKey::read(&mut input)?,
+            reservation: input.array()?, decision: input.array()?, head_version: HeadVersion(input.u64()?),
+        };
+        (receipt.head_version == HeadVersion(1) && input.0.is_empty()).then_some(receipt)
+    }
+}
+
+/// A retired unborn slot occupies the head key without carrying database history.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeadSlot {
+    Head(HeadRecord),
+    RetiredUnborn(UnbornFenceReceipt),
+}
+
+impl HeadSlot {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(RETIRED_UNBORN_TAG) {
+            UnbornFenceReceipt::decode(bytes).map(Self::RetiredUnborn)
+        } else {
+            HeadRecord::decode(bytes).map(Self::Head)
+        }
+    }
+
+    pub fn database(&self) -> &DbRef {
+        match self {
+            Self::Head(record) => &record.db,
+            Self::RetiredUnborn(receipt) => &receipt.child,
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RetireUnbornOutcome {
+    RetiredUnborn(UnbornFenceReceipt),
+    Occupied(HeadRecord),
 }
 
 impl HeadRecord {

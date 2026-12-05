@@ -21,7 +21,7 @@ use crate::basis::{Predecessor, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointEvidence, drop_admitted};
 use crate::error::{ReadResult, Refusal, WriteError, WriteResult};
 use crate::genesis::SegmentRef;
-use crate::head::{Birth, EndCause, Head, HeadVersion, Next, Versioned};
+use crate::head::{Birth, EndCause, Head, HeadVersion, Next, RetireUnborn, RetireUnbornOutcome, Versioned};
 use crate::identity::{KeeperId, DbRef, IdentityVerifier, Member, Scope};
 use crate::plain::PlainBatch;
 use crate::segment::{BatchSeal, Digest32, FenceCertificate, Lsn, Record, SegmentId};
@@ -125,6 +125,9 @@ impl fmt::Debug for dyn Writer {
 pub trait Heads: Send + Sync {
     /// Publishes an initial cold image with an empty annex, create-only.
     fn birth<'a>(&'a self, db: &'a DbRef, birth: Birth) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
+
+    /// Occupies an absent head key permanently or returns the ordinary head that won it.
+    fn retire_unborn(&self, order: RetireUnborn) -> BoxFuture<'_, WriteResult<RetireUnbornOutcome>>;
 
     /// Changes the head's lifecycle state and carries its annex forward.
     /// `Next::Hot` returns the only [`Writer`] of the new segment.

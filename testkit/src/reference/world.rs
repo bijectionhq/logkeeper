@@ -5,8 +5,8 @@ use std::{
 };
 
 use logkeeper_contract::{
-    BatchSeal, DbRef, Digest32, PlainBatch, FeedKey, Head, KeeperId, Lsn, ReadResult, Record,
-    Refusal, SegmentGenesis, SegmentId, Versioned,
+    BatchSeal, DbRef, Digest32, HeadRecord, HeadSlot, KeeperId, Lsn, PlainBatch, ReadResult, Record,
+    Refusal, SegmentGenesis, SegmentId,
 };
 
 use logkeeper_keeper::AdvanceFeed;
@@ -120,7 +120,7 @@ impl Segment {
 /// The shared state behind every handle.
 pub struct MemoryLogWorld {
     pub(super) advances: HashMap<KeeperId, AdvanceFeed>,
-    pub(super) heads: HashMap<DbRef, (Versioned<Head>, FeedKey)>,
+    pub(super) heads: HashMap<DbRef, HeadSlot>,
     pub(super) segments: HashMap<SegmentId, Segment>,
     pub(super) ends: HashMap<SegmentId, Lsn>,
     pub(super) quiet: Duration,
@@ -135,12 +135,20 @@ pub struct MemoryLogWorld {
 }
 
 impl MemoryLogWorld {
+    pub(super) fn head_record(&self, db: &DbRef) -> ReadResult<Option<&HeadRecord>> {
+        match self.heads.get(db) {
+            Some(HeadSlot::Head(record)) => Ok(Some(record)),
+            Some(HeadSlot::RetiredUnborn(receipt)) => Err(Refusal::RetiredUnborn { receipt: Box::new(receipt.clone()) }),
+            None => Ok(None),
+        }
+    }
+
     pub(super) fn check_split_open(&self, db: &DbRef) -> ReadResult<()> {
-        if let Some((head, _)) = self.heads.get(db)
-            && head.value.end_kind() == Some(logkeeper_law::EndKind::Split)
+        if let Some(record) = self.head_record(db)?
+            && record.head.end_kind() == Some(logkeeper_law::EndKind::Split)
         {
             return Err(Refusal::Ended {
-                current: Box::new(head.clone()),
+                current: Box::new(record.clone().into()),
             });
         }
         Ok(())

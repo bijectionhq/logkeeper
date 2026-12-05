@@ -4,10 +4,60 @@ use bytes::Bytes;
 use logkeeper::{MemoryRegisters, RegisterFaults, RegisterStore};
 use logkeeper_contract::{
     Birth,
-    EndCause, Ending, Head, HeadVersion, Lsn, Next, Refusal, Unknown, UnknownCause, WriteError,
+    EndCause, Ending, FeedKey, Head, HeadReads, HeadVersion, Lsn, Next, Refusal, RetireUnborn,
+    RetireUnbornOutcome, Unknown, UnknownCause, WriteError,
 };
 
 use super::support::{Q, World, hot, hot_parts, members, rec, wake};
+
+#[tokio::test]
+async fn retirement_and_birth_compete_for_the_same_head_slot() {
+    let world = World::new(Q);
+    let child = world.db(18);
+    let log = world.log(1);
+    let other = world.log(2);
+    let order = RetireUnborn {
+        child: child.clone(), feed_key: FeedKey::for_database(child.db), reservation: [2; 32], decision: [3; 32],
+    };
+    let (birth, retire) = tokio::join!(
+        log.birth(&child, Birth::empty(child.db, Bytes::from_static(b"root"))),
+        other.retire_unborn(order.clone()),
+    );
+    match (birth, retire) {
+        (Ok(born), Ok(RetireUnbornOutcome::Occupied(record))) => {
+            assert_eq!(record.db, child);
+            assert_eq!(record.version, born.version);
+            assert_eq!(record.head, born.value);
+        }
+        (Err(WriteError::Definite(Refusal::RetiredUnborn { receipt })), Ok(RetireUnbornOutcome::RetiredUnborn(saved))) => {
+            assert_eq!(*receipt, saved);
+        }
+        other => panic!("unexpected head race: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_ambiguous_retirement_replays_the_receipt_and_fences_writes() {
+    let world = World::new(Q);
+    let child = world.db(19);
+    let unused = world.db(20);
+    let log = world.log(1);
+    let order = RetireUnborn {
+        child: child.clone(), feed_key: FeedKey::for_database(child.db), reservation: [2; 32], decision: [3; 32],
+    };
+    world.registers.fault(RegisterFaults { busy: 0, ambiguous: 1 });
+    let receipt = order.receipt();
+    let expected = RetireUnbornOutcome::RetiredUnborn(receipt.clone());
+    assert_eq!(log.retire_unborn(order.clone()).await, Ok(expected.clone()));
+    assert_eq!(world.log(2).retire_unborn(order.clone()).await, Ok(expected));
+    assert_eq!(log.retire_unborn(RetireUnborn { decision: [4; 32], ..order }).await,
+        Err(Refusal::RetireUnbornConflict.into()));
+    let retired = Refusal::RetiredUnborn { receipt: Box::new(receipt) };
+    assert_eq!(log.heads(&[unused, child.clone()]).await, vec![Ok(None), Err(retired.clone())]);
+    assert_eq!(log.birth(&child, Birth::empty(child.db, Bytes::new())).await, Err(retired.clone().into()));
+    assert_eq!(log.set_annex(&child, HeadVersion(1), Bytes::new()).await, Err(retired.clone().into()));
+    assert_eq!(log.seal(&child, HeadVersion(1), Next::Hot { checkpoint: None }).await, Err(retired.into()));
+}
 
 /// Q8: throttling is `Busy`, and an ambiguous put is settled by the nonce.
 #[tokio::test(start_paused = true)]

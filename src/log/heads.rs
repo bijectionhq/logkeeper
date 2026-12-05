@@ -5,7 +5,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use logkeeper_contract::{
     Birth, BirthLoss, BirthStep, BoxFuture, DbRef, DurablePoint, EMPTY_CHAIN, Head, HeadRecord, HeadVersion, Heads,
-    MAX_HEAD_ANNEX, Next, Refusal, Sealed, SegmentRef, UnknownCause,
+    HeadSlot, MAX_HEAD_ANNEX, Next, Refusal, RetireUnborn, RetireUnbornOutcome, Sealed, SegmentRef, UnknownCause,
     Versioned, WriteError, WriteResult,
 };
 
@@ -28,6 +28,7 @@ impl HeadAuthority {
         for _ in 0..4 {
             match self.read_head(db).await {
                 Ok(Some((current, _))) => return Ok(current),
+                Err(retired @ Refusal::RetiredUnborn { .. }) => return Err(retired.into()),
                 Err(Refusal::Busy) => tokio::time::sleep(Duration::from_millis(20)).await,
                 Ok(None) | Err(_) => break,
             }
@@ -77,7 +78,26 @@ impl HeadAuthority {
         if self.put_head(&record, Condition::Absent).await? {
             Ok(record.into())
         } else {
+            let _winner = self.read_head(db).await?;
             Err(Refusal::Exists.into())
+        }
+    }
+
+    async fn retire_unborn(&self, order: RetireUnborn) -> WriteResult<RetireUnbornOutcome> {
+        let db = &order.child;
+        self.scoped(db)?;
+        let receipt = order.receipt();
+        match self.registers.put(&head_key(db), receipt.bytes().into(), Condition::Absent).await {
+            Ok(_) => Ok(RetireUnbornOutcome::RetiredUnborn(receipt)),
+            Err(RegisterError::Lost | RegisterError::Ambiguous) => match self.read_slot(db).await {
+                Ok(Some((HeadSlot::Head(record), _))) => Ok(RetireUnbornOutcome::Occupied(record)),
+                Ok(Some((HeadSlot::RetiredUnborn(prior), _))) if prior == receipt => {
+                    Ok(RetireUnbornOutcome::RetiredUnborn(prior))
+                }
+                Ok(Some((HeadSlot::RetiredUnborn(_), _))) => Err(Refusal::RetireUnbornConflict.into()),
+                Ok(None) | Err(_) => Err(WriteError::unknown(UnknownCause::Register)),
+            },
+            Err(error) => Err(register_error(error).into()),
         }
     }
 
@@ -128,6 +148,10 @@ impl HeadAuthority {
 impl Log {
     pub async fn birth(&self, db: &DbRef, birth: Birth) -> WriteResult<Versioned<Head>> {
         self.heads.birth(db, birth).await
+    }
+
+    pub async fn retire_unborn(&self, order: RetireUnborn) -> WriteResult<RetireUnbornOutcome> {
+        self.heads.retire_unborn(order).await
     }
 
     pub async fn set_annex(
@@ -190,6 +214,10 @@ impl Log {
 impl Heads for Log {
     fn birth<'a>(&'a self, db: &'a DbRef, birth: Birth) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
         Box::pin(Log::birth(self, db, birth))
+    }
+
+    fn retire_unborn(&self, order: RetireUnborn) -> BoxFuture<'_, WriteResult<RetireUnbornOutcome>> {
+        Box::pin(Log::retire_unborn(self, order))
     }
 
     fn seal<'a>(

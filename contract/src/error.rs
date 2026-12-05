@@ -7,7 +7,7 @@
 
 use crate::advances::AdvanceCursor;
 use crate::checkpoint::CheckpointError;
-use crate::head::{Head, Versioned};
+use crate::head::{Head, UnbornFenceReceipt, Versioned};
 use crate::segment::{BatchSeal, Digest32, Lsn};
 use std::fmt;
 
@@ -40,6 +40,10 @@ pub enum Refusal {
     Full,
     NotFound,
     Exists,
+    /// An absent head was permanently retired, so it cannot be born or adopted.
+    RetiredUnborn { receipt: Box<UnbornFenceReceipt> },
+    /// This head key was retired under a different reservation or decision.
+    RetireUnbornConflict,
     FormatUnsupported,
     /// The head is no longer at the expected version (was `Moved`).
     HeadMoved {

@@ -22,6 +22,17 @@ crate, `proto::` is `logkeeper_proto`, `keeper::` is `logkeeper_keeper`. All are
 
 ---
 
+### Retiring an unborn database
+
+`Heads::retire_unborn` authorizes the same database scope as `birth` and writes a typed retirement to the same head key with the same absence condition.
+The immutable slot carries the child's address, feed key, opaque reservation and decision digests, and head version 1.
+It carries no segment or cut.
+The winning retirement returns that receipt and permanently refuses birth and later head writes at this key.
+Head reads distinguish retirement from a never-used key.
+If birth wins first, retirement returns the occupied head so the host can authenticate and dispose of the installed child.
+After a possibly successful put, a strongly consistent read settles the same retirement, reports a different retirement as conflict, or reports an occupied head.
+An unresolved put remains `Unknown(Register)`.
+
 ## 1. What changes, in one page
 
 | Today | API-v1 |

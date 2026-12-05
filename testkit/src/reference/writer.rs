@@ -12,7 +12,7 @@ use super::{MemoryLog, MemoryLogWorld, MemoryWriter};
 
 fn check_writer_epoch(world: &MemoryLogWorld, segment: &SegmentRef) -> ReadResult<()> {
     world.check_split_open(segment.db())?;
-    match world.heads.get(segment.db()).map(|(head, _)| &head.value) {
+    match world.head_record(segment.db())?.map(|record| &record.head) {
         Some(Head::Hot { segment: current, .. }) if *current == segment.id => Ok(()),
         _ => Err(Refusal::Fenced),
     }

@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use logkeeper_contract::{
-    CellId, D_SEG, DbRef, HeadRecord, IdentityVerifier, KeeperId, KeyDigest, Lsn,
+    CellId, D_SEG, DbRef, HeadRecord, HeadSlot, IdentityVerifier, KeeperId, KeyDigest, Lsn,
     MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, WITNESS_REUSE, ReadResult, Refusal, RootFetch, SegmentId,
     SegmentKeyError, SegmentKeys, SegmentRef, UnknownCause, Witnessed, WriteError,
 };
@@ -449,6 +449,14 @@ impl HeadAuthority {
     // ---- the head register ------------------------------------------
 
     async fn read_head(&self, db: &DbRef) -> ReadResult<Option<(HeadRecord, register::Tag)>> {
+        match self.read_slot(db).await? {
+            Some((HeadSlot::Head(record), tag)) => Ok(Some((record, tag))),
+            Some((HeadSlot::RetiredUnborn(receipt), _)) => Err(Refusal::RetiredUnborn { receipt: Box::new(receipt) }),
+            None => Ok(None),
+        }
+    }
+
+    async fn read_slot(&self, db: &DbRef) -> ReadResult<Option<(HeadSlot, register::Tag)>> {
         let key = head_key(db);
         let Some((bytes, tag)) = self
             .registers
@@ -458,8 +466,8 @@ impl HeadAuthority {
         else {
             return Ok(None);
         };
-        let record = HeadRecord::decode(&bytes).ok_or(Refusal::FormatUnsupported)?;
-        if &record.db != db {
+        let record = HeadSlot::decode(&bytes).ok_or(Refusal::FormatUnsupported)?;
+        if record.database() != db {
             return Err(Refusal::Corrupted);
         }
         Ok(Some((record, tag)))

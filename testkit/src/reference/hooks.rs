@@ -43,7 +43,7 @@ impl MemoryLog {
     /// surfaces at the first append as `Definite(Expired)`.
     pub fn writer_of(&self, db: &DbRef) -> ReadResult<Box<dyn Writer>> {
         self.scoped(db)?;
-        let (head, _) = self.lock().heads.get(db).cloned().ok_or(Refusal::NotFound)?;
+        let head = logkeeper_contract::Versioned::from(self.lock().head_record(db)?.cloned().ok_or(Refusal::NotFound)?);
         match &head.value {
             Head::End { .. } => Err(Refusal::Ended {
                 current: Box::new(head),

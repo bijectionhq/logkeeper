@@ -100,7 +100,7 @@ pub use genesis::{SegmentGenesis, SegmentRef};
 pub use head::{
     Birth, ColdImage, Cut,
     EndCause, Ending, HEAD_TAG, Head, HeadRecord, HeadVersion, MAX_HEAD_ANNEX, MAX_SPLIT_SUCCESSORS,
-    MAX_TERMINAL_MEMO, Next, Versioned,
+    HeadSlot, MAX_TERMINAL_MEMO, Next, RetireUnborn, RetireUnbornOutcome, UnbornFenceReceipt, Versioned,
 };
 pub use identity::{
     Caller, CellId, DbId, DbRef, ED25519, IdentityId, IdentitySignature, IdentitySigner,
