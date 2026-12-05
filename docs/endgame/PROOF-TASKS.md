@@ -739,7 +739,7 @@ mutation-controls: remove the `plain_root` comparison from either contract metho
   same-range, same-chain seals with different roots.
 
 ## PLAIN-lean-batch-v3 Model the batch v3 signing bytes
-status: todo
+status: claimed: codex-logkeeper 2026-12-05T01:35:28+0100
 files: contract/src/{segment,sign}.rs; contract/tests/log.rs; verification/lean/
 obligation: Supersede HEADS-lean-batch-payload with `logkeeper/batch/v3\0` and a 136-byte big-endian
   payload `segment ‖ last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit`. Model the

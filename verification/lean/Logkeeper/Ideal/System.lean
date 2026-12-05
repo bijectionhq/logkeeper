@@ -317,16 +317,17 @@ def ListedWalk.Deletable {s : Sys K W R X} {wonAt : Nat} (walk : ListedWalk s wo
 def Sys.discardOrphan (s : Sys K W R X) (T : Nat) : Sys K W R X :=
   { s with keys := upd s.keys T .deleted, orphan := upd s.orphan T none, now := s.now + 1 }
 
-/-- The writer's five signed fields. The segment belongs to the message, rather than to
-the 152-byte seal stored in a checkpoint or predecessor. -/
+/-- The writer's six signed fields. The segment belongs to the message, while
+the 184-byte seal stored in a checkpoint or predecessor includes the signature. -/
 structure BatchSeal (D : Type) where
   last : Nat
   previousLast : Nat
   previous : D
   chain : D
+  plainRoot : D
   commit : Nat
 
-def BatchSeal.context : String := "logkeeper/batch/v2".push (Char.ofNat 0)
+def BatchSeal.context : String := "logkeeper/batch/v3".push (Char.ofNat 0)
 
 /-- The abstract signature token records the signing key and the ordered, domain-separated
 payload. Records and signatures are symbolic in this model. -/
@@ -353,7 +354,7 @@ def BatchSeal.Accepted (seal : BatchSeal D) (H : D → R → D) (d0 : D)
 /-- HEADS-v1 H7, on two verified seals of one segment. Commit can vary when a seal is re-signed. -/
 def BatchSeal.Equivocates (a b : BatchSeal D) : Prop :=
   if a.last = b.last then
-    a.previousLast ≠ b.previousLast ∨ a.previous ≠ b.previous ∨ a.chain ≠ b.chain
+    a.previousLast ≠ b.previousLast ∨ a.previous ≠ b.previous ∨ a.chain ≠ b.chain ∨ a.plainRoot ≠ b.plainRoot
   else if b.previousLast = a.last then
     b.previous ≠ a.chain
   else if a.previousLast = b.last then

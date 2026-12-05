@@ -88,16 +88,18 @@ def Advance.LinksOnto (next prior : Advance D W) : Prop :=
         next.seal.previous = prior.seal.chain) ∨
       (next.seal.last = prior.seal.last ∧ next.seal.previousLast = prior.seal.previousLast ∧
         next.seal.previous = prior.seal.previous ∧ next.seal.chain = prior.seal.chain ∧
+        next.seal.plainRoot = prior.seal.plainRoot ∧
         prior.seal.commit < next.seal.commit))
 
 theorem linked_advance_preserves_cut {next prior : Advance D W} (h : next.LinksOnto prior) :
     (next.seal.previousLast = prior.seal.last ∧ next.seal.previous = prior.seal.chain) ∨
     (next.seal.previousLast = prior.seal.previousLast ∧ next.seal.last = prior.seal.last ∧
       next.seal.previous = prior.seal.previous ∧ next.seal.chain = prior.seal.chain ∧
+      next.seal.plainRoot = prior.seal.plainRoot ∧
       prior.seal.commit < next.seal.commit) := by
-  rcases h.2.2 with ⟨pos, _, digest⟩ | ⟨last, start, previous, chain, commit⟩
+  rcases h.2.2 with ⟨pos, _, digest⟩ | ⟨last, start, previous, chain, root, commit⟩
   · exact Or.inl ⟨pos, digest⟩
-  · exact Or.inr ⟨start, last, previous, chain, commit⟩
+  · exact Or.inr ⟨start, last, previous, chain, root, commit⟩
 
 private def scope : Scope := ⟨0, 1⟩
 private def db : Database := ⟨scope, 1⟩
@@ -110,7 +112,7 @@ private def wellFormed (_ : Genesis Nat) : Prop := True
 private def advance (seq segment signer : Nat) (seal : BatchSeal Nat) : Advance Nat Nat :=
   ⟨seq, segment, db, genesis.feedKey, genesis, seal, seal.signedPayload signer 9⟩
 
-private def first : BatchSeal Nat := ⟨1, 0, 0, 4, 1⟩
+private def first : BatchSeal Nat := ⟨1, 0, 0, 4, 0, 1⟩
 
 /-- Negative control for the genesis ID check: every remaining guard passes. -/
 theorem wrong_genesis_id_control :
@@ -137,7 +139,7 @@ theorem wrong_signer_control :
 are signed under the genesis key and arrive in order, but their chains disagree. -/
 theorem ordered_signatures_do_not_supply_continuity :
     let a := advance 1 9 7 first
-    let b := advance 2 9 7 ⟨2, 1, 5, 6, 2⟩
+    let b := advance 2 9 7 ⟨2, 1, 5, 6, 0, 2⟩
     PageChecks 1 scope ⟨0, none⟩ reserved wellFormed segmentId chainBase 0 [a, b] ∧
       b.seal.previousLast = a.seal.last ∧ ¬ b.LinksOnto a := by
   simp [PageChecks, Interval.Contains, Advance.Verifies, Advance.HeaderChecks, Advance.LinksOnto,
