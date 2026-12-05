@@ -580,7 +580,7 @@ comparison as a negative control.
 
 ## S8-group-commit Group sync covers acknowledgements and read publication
 
-status: todo
+status: claimed: codex-logkeeper 2026-12-05T02:18:09+0100
 
 Files: `keeper/src/store/{commit,wal,witness}.rs`, SCALE-v1 "Keeper WAL and group commit".
 
