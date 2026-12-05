@@ -287,6 +287,47 @@ transitions or conflicting seals against the database's authoritative history. A
 report an advancing commit before it holds the corresponding batch. Existing HEADS-v1 quorum rules
 establish commitment.
 
+### Owner-addressed advance streams (audit-4 B4; design, not built)
+
+Status: design ruled 2026-12-05 by the design partner; not implemented. Today a pool watch must name a
+keeper for each `PoolFeed::advances` call, so RTDB polling and `feed_position` ask every keeper. This
+section removes that: a selection over feed-key shards calls only those shards' owners.
+
+**Stream and owners.** A stream is `S = (cell, pool, shard range)`, where the range is one of RTDB's
+splitting feed-key shards. Its owners at membership epoch E are `O_E(S)`: the first r = 3 keepers by
+rendezvous hash of S over the pool's membership at E. It is a pure function; no directory names owners.
+
+**Ingest.** A segment keeper that durably accepts an advance treats its existing WAL record as an
+outbox and forwards the advance to every owner of the stream holding its feed key. Forwarding is
+idempotent by (segment id, end, commit) and never delays the Append acknowledgement. Each owner durably
+records, per source keeper, that source's forwarded watermark (its local advance sequence and time).
+Every owner ingests from every source independently, so each owner's stream is complete on its own; no
+consensus among owners is needed.
+
+**Read.** `PoolFeed::advances(S, cursor, intervals, limit)` goes to one owner. A selection costs
+O(owners of its shards), independent of the keeper count. Each page returns `complete_through`: the
+minimum, over the sources at E, of their forwarded-watermark times.
+
+**Cursor.** `{ stream S, owner keeper id, membership epoch E, owner generation g, sequence }`. The
+sequence is strictly increasing per (owner, S, g), durable in the owner's WAL and checkpoint, and never
+reused. Within one owner and generation a page returns exactly the entries in (cursor sequence, last].
+Any change of owner, epoch, generation, scope or range returns `CursorExpired { interval, floor }`: the
+client reconciles that interval from RTDB's head feed and resumes at the current owner. Duplicates
+across a reconcile are harmless: dedupe by (segment, end, commit) and `SealAdvance::links_onto`.
+
+**Hand-off.** A new owner at E' backfills from every source (each re-forwards its retained advances
+for S) and refuses with `Busy` until every source has acknowledged backfill through its watermark at
+the switch. The old owner keeps serving until E' plus a grace period, then expires its cursors.
+
+**Interactions.** Removing an empty shard (audit-4 B6) keeps its last discarded sequence as a floor
+tombstone or bumps g; a sequence never restarts from zero within a generation, because an old cursor
+would then skip new entries. The retention and per-interval discard floors above (AUDIT3-S1) apply per
+owner stream unchanged. After a shard split a child resumes from its parent's cursor at the same owner
+and generation when the owner is unchanged, and otherwise through `CursorExpired`.
+
+**RTDB side.** Polling and `feed_position` address `O_E(shard)` and persist the per-owner cursor. The
+audit-4 B5 summary cache stays the wake filter. Obligations: PROOF-TASKS `POOLFEED-OWNER-*`.
+
 ## S14. Multiplexed keeper transport
 
 A node opens one TLS connection on demand for each keeper it calls. It adds

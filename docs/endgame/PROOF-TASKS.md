@@ -1106,3 +1106,22 @@ obligation: For each keeper and current certificate, the node selects from
 maps-to: `Client::{channel,renew_identity}`, `KeeperPool::{select,install,remove}`, `serve_streams`
 mutation-controls: Dial for each call or disable idle expiry. The TLS pool
   and keeper idle regressions must fail.
+
+## POOLFEED-OWNER Owner-addressed advance streams (audit-4 B4; design, not built)
+status: todo (blocked: not implemented; design in SCALE-v1 "Owner-addressed advance streams")
+files: (to be written) keeper advances, PoolFeed client, RTDB pool watch and feed_position
+obligation: (a) Ingest completeness: every advance a live segment keeper accepts at epoch E
+  eventually appears in every live owner's stream for its shard, and `complete_through >= T`
+  implies every advance accepted before T is present. (b) Sequence: strictly monotone per
+  (owner, stream, generation), durable across restart, never restarted within a generation,
+  including after an empty shard is removed. (c) Cursor exactness: a page for a valid cursor
+  returns exactly the next entries of its interval; every invalid cursor gets `CursorExpired`
+  with a floor at or above every discarded sequence in the interval. (d) Hand-off readiness: a
+  new owner serves no page before backfill from every source at the new epoch completes.
+  (e) Split resumption never skips an entry. (f) Owner determinism and bound: `O_E(S)` is a pure
+  function with at most r owners. (g) Cost: a selection over shards calls only those shards'
+  owners.
+maps-to: (to be written)
+mutation-controls: Serve before backfill completes; restart the sequence after shard removal;
+  accept a cursor issued by another owner; compute `complete_through` with max instead of min;
+  block Append on forwarding (a latency or acknowledgement-order test must fail).
