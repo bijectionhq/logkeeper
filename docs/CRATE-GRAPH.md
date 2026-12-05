@@ -751,7 +751,7 @@ crates; the contract's own size grew by its new module headers and docs.
 - `logkeeper_proto::kwire` (19): `ALPN`, `assemble`, `Assembly`, `decode_reply`, `decode_request`, `Decoder`, `encode_reply`, `encode_request`, `frame_len`, `MAX_FRAME_BYTES`, `physical_frames`, `PhysicalFrame`, `read_reply_body`, `read_request_body`, `Reassembly`, `Reply`, `reply_body`, `Request`, `request_body`
 - `logkeeper_net` (22): `answer_segment`, `CA_ENV`, `CaIdentityVerifier`, `call`, `caller`, `CallerError`, `connect`, `Discovery`, `DISCOVERY_ENV`, `DnsDiscovery`, `environment_discovery`, `KEEPER_PORT`, `KEEPERS_ENV`, `Named`, `named`, `NodeIdentity`, `ReloadingIdentity`, `SegmentService`, `serve_connection`, `StaticDiscovery`, `Transport`, `TransportError`
 - `keyhome` (34): `AwsKms`, `BootClock`, `Error`, `FileKeyBucket`, `FileKms`, `Key32`, `KeyBucket`, `KeyHome`, `Keyring`, `KEYRING_FORMAT`, `KeyringName`, `Keyrings`, `Kms`, `L_KEY`, `Leaf`, `LeaseClock`, `LineageId`, `LineageSecrets`, `MemoryKeyBucket`, `MemoryKms`, `OBJECT_BITS`, `ObjectStoreBucket`, `open`, `PAGE_BITS`, `PageKey`, `Precondition`, `Result`, `seal`, `secondary_repair_stuck`, `SECONDARY_REPAIR_STUCK_TOTAL`, `SegmentKeys`, `Successor`, `Tag`, `Versioning`
-- `logkeeper_history` (10): `Anchor`, `D_FORK`, `InclusionProof`, `leaf_steps`, `MAX_PROOF_ITEMS`, `PROOF_TAG`, `ProofError`, `record_digest`, `Step`, `Verified`
+- `logkeeper_history` (9): `Anchor`, `InclusionProof`, `leaf_steps`, `MAX_PROOF_ITEMS`, `PROOF_TAG`, `ProofError`, `record_digest`, `Step`, `Verified`
 - `logkeeper_keeper` (7): `DEFAULT_EXPIRY_MS`, `Segments`, `SegmentStore`, `StoreSettings`, `SyncMode`, `wall_us`, `WallClock`
 - `logkeeper` (27): `Condition`, `ConfiguredKeeper`, `head_key`, `HintDiscovery`, `HintStore`, `keeper_set`, `KeeperDirectory`, `KeeperPort`, `KeeperSet`, `KeyHomeConfig`, `Log`, `LogConfig`, `MemoryHints`, `MemoryRegisters`, `NodeConfig`, `Objects`, `Pacing`, `PortError`, `RegisterError`, `RegisterFaults`, `RegisterStore`, `ResealQueue`, `S3Hints`, `S3Registers`, `sign_seal`, `Tag`, `TransportPort`
 - `logkeeper_server` (2): `Config`, `HintConfig`
@@ -915,7 +915,7 @@ and the four declared namespaces (§10.8).
 | `logkeeper_contract::next::log::identity` | `TestIdentities`, `TestIdentity` | `logkeeper_testkit::{..}` |
 | `logkeeper_contract::segment_keys` | `D_SEG`, `Key32`, `L_KEY`, `MASKING_LEN`, `MAX_SEGMENT_RECORDS`, `PAYLOAD_TAG`, `SegmentKey`, `SegmentKeyError`, `SegmentKeys`, `ciphertext_leaf`, `kek_path`, `open_record_payload`, `payload_aad`, `roll_due`, `seal_record_payload`, `seal_record_payload_with_nonce`, `sealed_masking`, `segment_key_path` | `logkeeper_contract::{..}` |
 | `logkeeper_contract::segment_keys` | `MemorySegmentKeys` | `logkeeper_testkit::{..}` |
-| `logkeeper_history::proof` | `Anchor`, `D_FORK`, `InclusionProof`, `MAX_PROOF_ITEMS`, `PROOF_TAG`, `ProofError`, `Step`, `Verified`, `leaf_steps`, `record_digest` | `logkeeper_history::{..}` |
+| `logkeeper_history::proof` | `Anchor`, `InclusionProof`, `MAX_PROOF_ITEMS`, `PROOF_TAG`, `ProofError`, `Step`, `Verified`, `leaf_steps`, `record_digest` | `logkeeper_history::{..}` |
 
 **Re-export paths.** `8b0f5fa7` also exposed items through re-exports; each maps like the item it names:
 
@@ -1113,6 +1113,13 @@ The RTDB `split-terminal` lane can use these names directly from `logkeeper_cont
 | Testkit | `MemoryLog` and `FaultLog` exercise split through the existing role traits. Fault injection uses `LogCall::Seal`, with no new harness method. |
 
 See [Split ending](endgame/HEADS-v1.md#split-ending) for the persistence and final-cut rules.
+
+#### Inherited proof descent delta
+
+The fixed fork-depth export is retired. `InclusionProof::verify_with` follows the supplied predecessor
+walk and returns `ProofError::RootFetchBudget` when it runs out of root-fetch credits. Match the new
+variant in exhaustive `ProofError` matches. See [the proof contract](endgame/CONTRACT.md#7-history-proofs-logkeeper_history)
+for the budget formula and walk requirements. Proof encoding remains at v16.
 
 #### Historical RTDB import snapshot
 

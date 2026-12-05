@@ -1,12 +1,14 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use logkeeper_contract::{
-    BatchSeal, DbRef, Digest32, DurablePoint, Head, IdentityVerifier, Lsn, NoRoots, Predecessor,
-    RootBasis, RootFetch, SegmentGenesis, SegmentId, SegmentRef, SignKind, chain_base, leaf_digest,
-    verify_signature,
+    BatchSeal, DbRef, Digest32, DurablePoint, FetchedRoot, Head, IdentityVerifier, Lsn, NoRoots,
+    Predecessor, RootBasis, RootFetch, SegmentGenesis, SegmentId, SegmentRef, SignKind, chain_base,
+    leaf_digest, verify_signature,
 };
 use sha2::{Digest as _, Sha256};
 
 use super::anchor::{descend_forks, fenced, map_checkpoint_err};
-use super::{InclusionProof, ProofError, Step, Verified};
+use super::{InclusionProof, MAX_PROOF_ITEMS, ProofError, Step, Verified};
 
 impl InclusionProof {
     /// Checks the proof against `head` with `NoRoots` and minimum position `0`.
@@ -21,6 +23,8 @@ impl InclusionProof {
 
     /// Checks the proof against `head`, fetching checkpoint roots through
     /// `roots` and refusing any record below `min_position` (`HistoryWindow`).
+    /// The budget is `2 + 2 * walk.len() + steps.len()` root fetches, using
+    /// the item counts in the proof encoding. Exceeding it returns `RootFetchBudget`.
     pub fn verify_with(
         &self,
         db: &DbRef,
@@ -29,14 +33,43 @@ impl InclusionProof {
         roots: &dyn RootFetch,
         min_position: Lsn,
     ) -> Result<Verified, ProofError> {
+        if self.walk.len() > MAX_PROOF_ITEMS || self.steps.len() > MAX_PROOF_ITEMS {
+            return Err(ProofError::Encoding);
+        }
         let segment = check_record_seal(self, min_position)?;
-        let target = check_anchor(self, db, head, segment, verifier, roots)?;
-        walk_steps(self, segment, target, verifier, roots)?;
+        let roots = BudgetedRoots {
+            source: roots,
+            // Head anchor and its first parent, up to two checkpoint checks
+            // per encoded walk entry, and one per encoded chain step.
+            limit: 2 + 2 * self.walk.len() + self.steps.len(),
+            attempts: AtomicUsize::new(0),
+        };
+        let result = check_anchor(self, db, head, segment, verifier, &roots)
+            .and_then(|target| walk_steps(self, segment, target, verifier, &roots));
+        if roots.attempts.load(Ordering::Relaxed) > roots.limit {
+            return Err(ProofError::RootFetchBudget);
+        }
+        result?;
         Ok(Verified {
             position: self.position,
             segment,
             anchor: self.anchor,
         })
+    }
+}
+
+struct BudgetedRoots<'a> {
+    source: &'a dyn RootFetch,
+    limit: usize,
+    attempts: AtomicUsize,
+}
+
+impl RootFetch for BudgetedRoots<'_> {
+    fn fetch_root(&self, db: &DbRef, digest: &Digest32) -> Option<FetchedRoot> {
+        if self.attempts.fetch_add(1, Ordering::Relaxed) >= self.limit {
+            return None;
+        }
+        self.source.fetch_root(db, digest)
     }
 }
 

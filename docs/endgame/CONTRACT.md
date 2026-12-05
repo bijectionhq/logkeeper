@@ -404,7 +404,7 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 
 ## 7. History Proofs (`logkeeper_history`)
 
-- `InclusionProof::verify_with(&db, &head, verifier, roots, min_position)` (`PROOF_TAG = "logkeeper/proof/v13\0"`):
+- `InclusionProof::verify_with(&db, &head, verifier, roots, min_position)` (`PROOF_TAG = "logkeeper/proof/v16\0"`):
   - Refuses a record whose `masking` is not its sealed bytes' leading byte
     (`ProofError::Masking`); the leaf then binds the bit.
   - Verifies the record's ciphertext leaf digest and `BatchSeal` (`SignKind::Batch`) under `segment.segment_key`.
@@ -413,11 +413,19 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
     `Checkpoint` reachable from `head` (for `Anchor::Root`) or a segment along
     the predecessor walk (for `Anchor::Segment`), extending the ciphertext chain
     to `(through, chain)`.
-  - **Inherited records (another cell or database id, Ruling 1):** descends strictly
-    across fork boundaries (bounded by `D_FORK = 8`), checking `position <= cap`
-    at every fork (`BeyondEnd` above cap) and verifying each parent `Checkpoint`
-    via `Checkpoint::verify(verifier, roots)`, then verifies the record directly
-    against that parent checkpoint's chain.
+  - **Inherited records (another cell or database id, Ruling 1).** The verified start can
+    carry a fork directly. Each later fork boundary is reached by consuming at least one
+    full `SegmentGenesis` from `walk`, starting at the verified checkpoint's segment ID
+    and following authenticated predecessors. A missing or mismatched entry returns
+    `Unreachable`. Ordinary and declared-loss fork boundaries both check `position <= cap`
+    (`BeyondEnd` above cap) and verify the parent `Checkpoint` (`ForkParent` for a parent
+    root mismatch). The record's chain must reach the ancestor checkpoint.
+  - **Verification budget.** With `W = walk.len()` and `S = steps.len()` from the proof's
+    encoding, each at most `MAX_PROOF_ITEMS`, the verifier allows `2 + 2W + S` calls to
+    `RootFetch::fetch_root`. This gives two credits for the initial anchor and a direct
+    parent, two per length-prefixed walk entry, and one per encoded chain step. The
+    call count grows at most linearly with encoded proof size. An attempted fetch
+    beyond that budget returns `RootFetchBudget` without calling the root source.
 
 ---
 

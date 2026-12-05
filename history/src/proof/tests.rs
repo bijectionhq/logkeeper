@@ -977,10 +977,10 @@ fn a_reroot_anchors_proofs_through_its_folded_leaves() {
 /// - Fork child's chain is seeded by `fork_chain(&parent, cap)` and its
 ///   `masking_base = min(parent.last_masking, cap)`.
 /// - Inherited records are proved directly through `parent` with `p <= cap`,
-///   descending across fork boundaries up to `D_FORK` = 8.
+///   using the fork basis carried by the head.
 /// - Records above `cap` are refused with `BeyondEnd`.
 #[test]
-fn inherited_records_verify_directly_through_parent_checkpoint_up_to_d_fork() {
+fn inherited_records_verify_directly_through_parent_checkpoint() {
     let (_, s2) = failover();
     let child = DbRef {
         db: DbId(8),
@@ -1047,156 +1047,194 @@ fn inherited_records_verify_directly_through_parent_checkpoint_up_to_d_fork() {
         proof.verify_with(&child, &child_head(4), ids(), &swapped, Lsn(0)),
         Err(ProofError::ForkParent)
     );
+}
 
-    // Nested forks: `D_FORK` deep succeeds, `D_FORK + 1` fails with `ForkParent`.
-    let build_nested = |depth: usize| {
-        let mut r = DbRoots::new();
-        r.insert(
-            b"parent-root",
-            db(),
-            5,
-            parent_cp.chain,
-            RootBasis::Checkpoint(Box::new(parent_cp.clone())),
-        );
-        let mut prev_cp = parent_cp.clone();
-        for level in 1..depth {
-            let level_db = DbRef {
-                db: DbId(100 + level as u128),
-                ..db()
-            };
-            let fork_basis = RootBasis::Fork {
-                parent: Box::new(prev_cp.clone()),
-                cap: Lsn(5),
-            };
-            let fork_root = Bytes::from(format!("fork-root-{level}"));
-            // Wake the fork child into one segment and park it to produce a Checkpoint for the next fork.
-            let mut seg = Seg::new(
-                20 + level as u8,
-                6,
-                Predecessor::Root {
-                    digest: root_digest(&fork_root),
-                    through: Lsn(5),
-                    chain: fork_chain(&prev_cp, Lsn(5)),
-                    basis: fork_basis,
-                },
-            );
-            seg.genesis.db = level_db.clone();
-            seg.genesis.masking_base = prev_cp.last_masking.min(Lsn(5));
-            seg.records = vec![rec(b"child-rec")];
-            let next_root = Bytes::from(format!("parked-root-{level}"));
-            let next_cp = seg.sealed_checkpoint(6, &next_root, seg.genesis.masking_base.0);
-            r.insert_cp(
-                next_root,
-                &next_cp,
-                RootBasis::Checkpoint(Box::new(next_cp.clone())),
-            );
-            prev_cp = next_cp;
-        }
-        // Final child is a Cold fork of `prev_cp`.
-        let leaf_db = DbRef {
-            db: DbId(999),
-            ..db()
-        };
-        let leaf_head = Head::Cold {
-            root: Bytes::from_static(b"leaf-root"),
-            through: Lsn(5),
-            chain: fork_chain(&prev_cp, Lsn(5)),
-            basis: RootBasis::Fork {
-                parent: Box::new(prev_cp.clone()),
-                cap: Lsn(5),
-            },
-            last_masking: prev_cp.last_masking.min(Lsn(5)),
-        };
-        (leaf_db, leaf_head, r)
-    };
-
-    // Depth 1 (direct fork) works with empty walk.
-    let (leaf_db, leaf_head, r) = build_nested(1);
-    assert!(
-        proof
-            .verify_with(&leaf_db, &leaf_head, ids(), &r, Lsn(0))
-            .is_ok()
+/// Nineteen intermediate children woke and parked, and the twentieth is cold
+/// at birth. Every edge still inherits the record of the original database.
+fn unmaterialized_forks() -> (DbRef, Head, DbRoots, InclusionProof) {
+    let (_, ancestor) = failover();
+    let mut previous = ancestor.sealed_checkpoint(5, b"ancestor-root", 2);
+    let mut roots = DbRoots::new();
+    roots.insert_cp(
+        Bytes::from_static(b"ancestor-root"),
+        &previous,
+        RootBasis::Checkpoint(Box::new(previous.clone())),
     );
-
-    // Depth D_FORK (8) with walks for each woken intermediate child succeeds; D_FORK + 1 fails.
-    let build_chain_with_walk = |depth: usize| {
-        let mut r = DbRoots::new();
-        r.insert(
-            b"parent-root",
-            db(),
-            5,
-            parent_cp.chain,
-            RootBasis::Checkpoint(Box::new(parent_cp.clone())),
-        );
-        let mut prev_cp = parent_cp.clone();
-        let mut walk_rev = Vec::new();
-        for level in 1..depth {
-            let level_db = DbRef {
-                db: DbId(100 + level as u128),
-                ..db()
-            };
-            let fork_basis = RootBasis::Fork {
-                parent: Box::new(prev_cp.clone()),
-                cap: Lsn(5),
-            };
-            let fork_root = Bytes::from(format!("fork-root-{level}"));
-            let mut seg = Seg::new(
-                20 + level as u8,
-                6,
-                Predecessor::Root {
-                    digest: root_digest(&fork_root),
-                    through: Lsn(5),
-                    chain: fork_chain(&prev_cp, Lsn(5)),
-                    basis: fork_basis,
+    let cap = Lsn(5);
+    let mut walk = Vec::new();
+    for level in 1..20 {
+        let mut segment = Seg::new(
+            3,
+            6,
+            Predecessor::Root {
+                digest: root_digest(format!("fork-root-{level}").as_bytes()),
+                through: cap,
+                chain: fork_chain(&previous, cap),
+                basis: RootBasis::Fork {
+                    parent: Box::new(previous.clone()),
+                    cap,
                 },
-            );
-            seg.genesis.db = level_db.clone();
-            seg.genesis.masking_base = prev_cp.last_masking.min(Lsn(5));
-            seg.records = vec![rec(b"child-rec")];
-            let next_root = Bytes::from(format!("parked-root-{level}"));
-            let next_cp = seg.sealed_checkpoint(6, &next_root, seg.genesis.masking_base.0);
-            r.insert_cp(
-                next_root,
-                &next_cp,
-                RootBasis::Checkpoint(Box::new(next_cp.clone())),
-            );
-            walk_rev.push(seg.genesis.clone());
-            prev_cp = next_cp;
-        }
-        // `descend_forks` descends from newest to oldest, so reverse the walk.
-        walk_rev.reverse();
-        let leaf_db = DbRef {
-            db: DbId(999),
-            ..db()
-        };
-        let leaf_head = Head::Cold {
-            root: Bytes::from_static(b"leaf-root"),
-            through: Lsn(5),
-            chain: fork_chain(&prev_cp, Lsn(5)),
-            basis: RootBasis::Fork {
-                parent: Box::new(prev_cp.clone()),
-                cap: Lsn(5),
             },
-            last_masking: prev_cp.last_masking.min(Lsn(5)),
-        };
-        (leaf_db, leaf_head, r, walk_rev)
+        );
+        segment.genesis.db.db = DbId(100 + level);
+        segment.genesis.masking_base = previous.last_masking.min(cap);
+        segment.records = vec![rec(b"child-rec")];
+        let parked_root = Bytes::from(format!("parked-root-{level}"));
+        previous = segment.sealed_checkpoint(6, &parked_root, segment.genesis.masking_base.0);
+        roots.insert_cp(
+            parked_root,
+            &previous,
+            RootBasis::Checkpoint(Box::new(previous.clone())),
+        );
+        walk.push(segment.genesis);
+    }
+    walk.reverse();
+
+    let leaf = DbRef {
+        db: DbId(120),
+        ..db()
     };
+    let head = Head::Cold {
+        root: Bytes::from_static(b"leaf-root"),
+        through: cap,
+        chain: fork_chain(&previous, cap),
+        last_masking: previous.last_masking.min(cap),
+        basis: RootBasis::Fork {
+            parent: Box::new(previous),
+            cap,
+        },
+    };
+    let mut proof = ancestor.proof(4, 4, walk, Anchor::Root);
+    proof.steps.extend(ancestor.rest(4));
+    (leaf, head, roots, proof)
+}
 
-    let (leaf_db, leaf_head, r, walk) = build_chain_with_walk(D_FORK);
-    let mut p_ok = proof.clone();
-    p_ok.walk = walk;
-    assert!(
-        p_ok.verify_with(&leaf_db, &leaf_head, ids(), &r, Lsn(0))
-            .is_ok()
-    );
-
-    let (leaf_db, leaf_head, r, walk) = build_chain_with_walk(D_FORK + 1);
-    let mut p_deep = proof.clone();
-    p_deep.walk = walk;
+#[test]
+fn an_inherited_record_verifies_through_twenty_forks() {
+    let (leaf, head, roots, proof) = unmaterialized_forks();
+    let proof = InclusionProof::decode(&proof.bytes()).unwrap();
+    let verified = Verified {
+        position: Lsn(4),
+        segment: proof.segment.id(),
+        anchor: Anchor::Root,
+    };
     assert_eq!(
-        p_deep.verify_with(&leaf_db, &leaf_head, ids(), &r, Lsn(0)),
-        Err(ProofError::ForkParent)
+        proof.verify_with(&leaf, &head, ids(), &roots, Lsn(0)),
+        Ok(verified),
     );
+
+    let Head::Cold {
+        root,
+        through,
+        chain,
+        basis: RootBasis::Fork { parent, cap },
+        last_masking,
+    } = head
+    else {
+        unreachable!();
+    };
+    let lost = Head::End {
+        end: through,
+        root: Some(root),
+        chain,
+        basis: RootBasis::Lost {
+            durable: DurablePoint::Fork { parent, cap },
+            evidence: LossEvidence {
+                keepers: vec![KeeperId(1), KeeperId(2)],
+                statement: Bytes::from_static(b"lost"),
+            },
+        },
+        cause: EndCause::Lost { successor: None },
+        last_masking,
+    };
+    assert_eq!(
+        proof.verify_with(&leaf, &lost, ids(), &roots, Lsn(0)),
+        Ok(verified),
+    );
+}
+
+#[test]
+fn a_truncated_or_reordered_fork_walk_is_refused() {
+    let (leaf, head, mut roots, mut proof) = unmaterialized_forks();
+    // The root source's advertised fork still needs the checkpoint's genesis.
+    let oldest = proof.walk.last().unwrap();
+    let Predecessor::Root { basis, .. } = &oldest.predecessor else {
+        unreachable!();
+    };
+    let root = roots.0.values_mut().find(|root| root.db == oldest.db).unwrap();
+    root.basis = basis.clone();
+    assert!(proof.verify_with(&leaf, &head, ids(), &roots, Lsn(0)).is_ok());
+
+    proof.walk.truncate(proof.walk.len() - 1);
+    assert_eq!(
+        proof.verify_with(&leaf, &head, ids(), &roots, Lsn(0)),
+        Err(ProofError::Unreachable),
+    );
+    proof.walk.swap(0, 1);
+    assert_eq!(
+        proof.verify_with(&leaf, &head, ids(), &roots, Lsn(0)),
+        Err(ProofError::Unreachable),
+    );
+}
+
+#[test]
+fn a_fetched_root_cycle_exhausts_the_proof_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRoots {
+        roots: DbRoots,
+        fetches: AtomicUsize,
+    }
+
+    impl RootFetch for CountingRoots {
+        fn fetch_root(&self, db: &DbRef, digest: &Digest32) -> Option<FetchedRoot> {
+            assert!(self.fetches.fetch_add(1, Ordering::Relaxed) < 2);
+            self.roots.fetch_root(db, digest)
+        }
+    }
+
+    // The fetched root refers back to the same checkpoint through a reroot.
+    // The proof supplies no walk or chain steps, so only two fetches are allowed.
+    let mut parent = Seg::new(1, 1, Predecessor::Empty);
+    parent.genesis.db.db = DbId(8);
+    parent.records.push(rec(b"parent"));
+    let cp = parent.committed_checkpoint(1, b"parent-root", 0);
+    let mut roots = DbRoots::new();
+    roots.insert_cp(
+        Bytes::from_static(b"parent-root"),
+        &cp,
+        RootBasis::Reroot {
+            prev: Box::new(cp.clone()),
+            leaves: Vec::new(),
+        },
+    );
+    let roots = CountingRoots {
+        roots,
+        fetches: AtomicUsize::new(0),
+    };
+    let cap = cp.through;
+    let head = Head::Cold {
+        root: Bytes::from_static(b"child-root"),
+        through: cap,
+        chain: fork_chain(&cp, cap),
+        basis: RootBasis::Fork {
+            parent: Box::new(cp),
+            cap,
+        },
+        last_masking: Lsn(0),
+    };
+    let mut ancestor = Seg::new(2, 1, Predecessor::Empty);
+    ancestor.records.push(rec(b"ancestor"));
+    let proof = ancestor.proof(1, 1, Vec::new(), Anchor::Root);
+    let child = DbRef {
+        db: DbId(9),
+        ..db()
+    };
+    assert_eq!(
+        proof.verify_with(&child, &head, ids(), &roots, Lsn(0)),
+        Err(ProofError::RootFetchBudget),
+    );
+    assert_eq!(roots.fetches.load(Ordering::Relaxed), 2);
 }
 
 /// A fork from an awake parent's `Committed` checkpoint (flush root `F`) works

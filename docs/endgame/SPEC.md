@@ -39,8 +39,8 @@ segment compare the full `DbRef`. Its guarantees:
 - **Verifiable history (`IDEAL.md` §0.2).** Every durable claim ("history of
   `db` through `through` is in `root`") is one `Checkpoint` verified by one
   rule (`Checkpoint::verify`). Inclusion proofs anchor on the newest checkpoint
-  reachable from the head and descend only across fork boundaries up to
-  `D_FORK = 8`.
+  reachable from the head. The supplied walk and the proof's root-fetch budget
+  bound inherited proof descent through forks.
 
 ---
 
@@ -459,10 +459,13 @@ backing off exponentially on unchanged fenced heads up to `fresh_deadline`.
 - **Own records (`segment.db.same_database(db)`, any pool):** Chain steps (`Step::Leaf` and
   `Step::Genesis`) extend from `position` through `seal` to the anchor's
   `(through, chain)`.
-- **Inherited records (another cell or database id):** Descend strictly across fork
-  boundaries (`RootBasis::Fork { parent, cap }`), bounded by `D_FORK = 8`,
-  verifying `parent` via `Checkpoint::verify(verifier, roots)` and proving the
-  record directly against `parent` with `position <= cap`.
+- **Inherited records (another cell or database id).** Verify each fork parent
+  via `Checkpoint::verify(verifier, roots)` with `position <= cap`, including
+  declared-loss fork bases. After the initial anchor, each further fork needs
+  authenticated predecessor geneses from `walk`. Verification allows
+  `2 + 2 * walk.len() + steps.len()` root fetches and refuses an excess attempt
+  with `ProofError::RootFetchBudget`. The record's chain must reach the ancestor
+  checkpoint.
 
 ---
 

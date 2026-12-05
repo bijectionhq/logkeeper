@@ -1,10 +1,9 @@
 use logkeeper_contract::{
     Checkpoint, DbRef, Digest32, DurablePoint, EndCause, FenceCertificate, Head, IdentityVerifier,
-    Refusal,
-    Lsn, Predecessor, RootBasis, RootFetch, SegmentGenesis, SegmentId, SegmentRef,
+    Lsn, Predecessor, Refusal, RootBasis, RootFetch, SegmentGenesis, SegmentId, SegmentRef,
 };
 
-use super::{Anchor, D_FORK, InclusionProof, ProofError};
+use super::{Anchor, InclusionProof, ProofError};
 
 impl InclusionProof {
     pub(super) fn resolve_anchor(
@@ -215,11 +214,21 @@ fn verify_checkpoint_anchor(
     let fetched = cp
         .verify(verifier, roots)
         .map_err(|e| map_checkpoint_err(e, fork))?;
+    let basis = match fetched.basis {
+        // A fork discovered after fetching a checkpoint needs a walk from
+        // its authenticated segment header to the fork's genesis.
+        RootBasis::Fork { .. }
+        | RootBasis::Lost {
+            durable: DurablePoint::Fork { .. },
+            ..
+        } => RootBasis::Checkpoint(Box::new(cp.clone())),
+        basis => basis,
+    };
     Ok(RootAnchor {
         db: cp.db.clone(),
         through: cp.through,
         chain: cp.chain,
-        basis: fetched.basis,
+        basis,
     })
 }
 
@@ -260,8 +269,9 @@ fn walk_segments<'a>(
     Ok((current, end))
 }
 
-/// Descends from `start` across fork boundaries (bounded by `D_FORK`) until
-/// reaching an anchor belonging to `target_db`.
+/// Descends from `start` across fork boundaries until reaching an anchor
+/// belonging to `target_db`. The start can carry a fork directly. Each later
+/// fork is reached by consuming geneses from `walk`.
 ///
 /// If a database woke and parked after forking (so its newest root has
 /// `RootBasis::Checkpoint(cp)` rather than `RootBasis::Fork`), `walk`
@@ -277,34 +287,20 @@ pub(super) fn descend_forks(
     roots: &dyn RootFetch,
 ) -> Result<RootAnchor, ProofError> {
     let mut current = start;
-    let mut forks = 0usize;
     while !current.db.same_database(target_db) {
         match current.basis {
-            RootBasis::Fork { parent, cap } => {
-                if position > cap {
-                    return Err(ProofError::BeyondEnd);
-                }
-                forks += 1;
-                if forks > D_FORK {
-                    return Err(ProofError::ForkParent);
-                }
-                current = verify_checkpoint_anchor(&parent, verifier, roots, true)?;
-            }
-            RootBasis::Lost {
+            RootBasis::Fork { parent, cap }
+            | RootBasis::Lost {
                 durable: DurablePoint::Fork { parent, cap },
                 ..
             } => {
                 if position > cap {
                     return Err(ProofError::BeyondEnd);
                 }
-                forks += 1;
-                if forks > D_FORK {
-                    return Err(ProofError::ForkParent);
-                }
                 current = verify_checkpoint_anchor(&parent, verifier, roots, true)?;
             }
             RootBasis::Reroot { prev, .. } => {
-                if position > prev.through {
+                if !prev.db.same_database(&current.db) || position > prev.through {
                     return Err(ProofError::Genesis);
                 }
                 current = verify_checkpoint_anchor(&prev, verifier, roots, false)?;
@@ -366,6 +362,9 @@ fn walk_checkpoint_predecessors(
                 cur_gen = next_gen;
             }
             Predecessor::Checkpoint(older) => {
+                if !older.db.same_database(db) {
+                    return Err(ProofError::Unreachable);
+                }
                 return verify_checkpoint_anchor(older, verifier, roots, false);
             }
             Predecessor::Root {

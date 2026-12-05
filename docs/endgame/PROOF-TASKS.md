@@ -680,3 +680,20 @@ obligation: A rootless split anchors only at the genesis whose id is bound by th
   the split end, and a parked split admits proofs through its carried root basis.
 maps-to: `Head::split_segment`, `feed_via`, `Log::find_recorded_end`, `InclusionProof::resolve_anchor`
 mutation-controls: Ignore the genesis id at the proof's first walk entry or the split end cap.
+
+## FORK-DESCENT proof-sized termination and cost
+
+status: todo
+files: history/src/proof/{anchor,verify,codec}.rs; docs/endgame/CONTRACT.md §7
+obligation: Given a proof with `W` walk entries and `S` chain steps, each at most
+  `MAX_PROOF_ITEMS`, verification terminates for returning root fetches. The initial
+  verified anchor can supply a fork. Every further ordinary or declared-loss fork
+  advances the walk cursor through at least one authenticated genesis before checking
+  the parent. Every descent iteration either returns, advances that cursor or charges
+  a root fetch. Verification issues at most `2 + 2W + S` fetches and refuses an excess
+  attempt. Work on the supplied proof and the number of root fetches are linear in
+  its encoded size. Account separately for fetch latency and hashing fetched bytes.
+maps-to: `InclusionProof::verify_with`, `BudgetedRoots::fetch_root`, `descend_forks`,
+  `walk_checkpoint_predecessors`, `verify_checkpoint_anchor`
+mutation-controls: Let a fetched fork basis supply a fork without advancing the walk,
+  or forward a fetch after the budget runs out. The corresponding bounds must fail.

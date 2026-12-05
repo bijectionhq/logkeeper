@@ -605,6 +605,11 @@ signatures are standard, so this changes no bytes on the wire or at rest. `Signe
   Some(g), .. }, end, .. }` as a segment anchor. It walks from `g` (capped at `end`) exactly as from
   `Head::Hot { genesis: g }`. A rootless split anchors from its verified sealed checkpoint header. A proof
   of an earlier segment begins its walk with the full genesis matching that header.
+- Inherited proofs follow their authenticated `walk` through successive forks. The verified initial anchor
+  can supply the first fork. Each subsequent fork needs a checkpoint-to-genesis walk with matching
+  predecessor links. `verify_with` allows `2 + 2 * walk.len() + steps.len()` root fetches, using the
+  proof's encoded item counts, and returns `ProofError::RootFetchBudget` before issuing any excess fetch.
+  `ProofError::ForkParent` covers a parent checkpoint mismatch.
 - Keeper fence and repair requests follow §4.5. Segment wire version `0xEC` and proof tag v16 require
   log format 17. Keeper WAL generations use `LKSEGW22` and checkpoint files use `LKCUT003` and `LKSLOT03`.
 
@@ -1166,6 +1171,7 @@ RTDB mirrors the contract in `rust/crates/logkeeper/src/log.rs` (`rtdb-logkeeper
 - `EndCause`, `Ending`, `Next::{Park, Reroot, End}`.
 - `Sealed`, `ResealFailed`, `WriteError`, `Unknown`, `UnknownCause`.
 - `Refusal::{EndMismatch, Unreachable, Uncommitted, Exhausted}`.
+- `logkeeper_history::ProofError::RootFetchBudget` for exhaustive proof-error matches.
 - `MAX_TERMINAL_MEMO`, `NO_ROOT`.
 - The traits `Heads`, `Reads`, `Writer`, `Maintenance` and `Clock`.
 

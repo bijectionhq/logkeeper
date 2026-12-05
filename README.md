@@ -55,8 +55,8 @@ over mutual TLS 1.3 (ALPN `logkeeper/kernel/2`).
   per-segment data keys (`keys/<domain>/db/<db>/seg/<segment>` wrapped under cached pool
   KEKs), lineage keys, keyrings, and custody-group keys.
 - `logkeeper-history` ([history/](history/)) — inclusion-proof verification
-  (`InclusionProof`, `PROOF_TAG = logkeeper/proof/v14\0`, fork-only descent
-  bounded by `D_FORK = 8`).
+  (`InclusionProof`, `PROOF_TAG = logkeeper/proof/v16\0`). The supplied walk
+  and a proof-sized root-fetch budget bound descent through forks.
 - `logkeeper` (root crate) — the client: the `Log` implementation, keeper-hint
   listing and placement, S3 head registers, recovery pacing. It never links the
   keeper or the server.

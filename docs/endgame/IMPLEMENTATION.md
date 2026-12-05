@@ -12,7 +12,7 @@ to [SPEC.md](SPEC.md) and [CONTRACT.md](CONTRACT.md).
 | `contract/` | `logkeeper-contract` | Consumer contract (role traits `Heads`, `Reads`, `Writer`, `Maintenance`, `Clock`; `Head`, `SegmentGenesis`, `SegmentHeader`, `Checkpoint`, `RootBasis`, `SignKind`, `SegmentKeys`, payload sealing) |
 | `contract/replay/` | `contract-check` | Standalone conformance history export verifier (`conformance::VERSION = 17`) |
 | `keyhome/` | `keyhome` | Dual-bucket key home: per-segment data keys (`SegmentKeys`), pool KEKs, lineage keys, keyrings (`KEYRING_FORMAT = 3`), custody-group keys, GGM page encryption, AWS KMS multi-Region client |
-| `history/` | `logkeeper-history` | `InclusionProof` (`PROOF_TAG = logkeeper/proof/v16\0`, fork-only descent `D_FORK = 8`) |
+| `history/` | `logkeeper-history` | `InclusionProof` (`PROOF_TAG = logkeeper/proof/v16\0`, fork descent bounded by the walk and root-fetch budget) |
 | `.` (root) | `logkeeper` | The client: production `Log`, S3 head registers, keeper-hint listing and placement, recovery pacing, `TransportPort` (never links the keeper or the server) |
 | `keeper/` | `logkeeper-keeper` | The keeper core: ciphertext-only `Segments` state machine (`core`), its WAL `SegmentStore` and `SyncMode` (`store`) |
 | `server/` | `logkeeper-server` | The `logkeeper keeper` binary: `Config`, `Config::serve`, hint publishing, Prometheus exporter |
@@ -86,7 +86,8 @@ Private modules; the root (`lib.rs`) re-exports the vocabulary, so every item is
 
 ### `logkeeper-history` (`history/src/`)
 - `proof.rs` & `proof/tests.rs` — `InclusionProof` (`PROOF_TAG = v16`),
-  checkpoint-anchored verification, fork-only descent (`D_FORK = 8`), minimum-position
+  checkpoint-anchored verification, fork descent with authenticated walk entries and at most
+  `2 + 2 * walk.len() + steps.len()` root fetches, minimum-position
   history window checks, and refusal tests.
 - The root re-exports the proof API only; the identity types (`Caller`, `KeeperId`, ...)
   are the contract's (no `Role`: IDEAL L7).

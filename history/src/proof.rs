@@ -12,8 +12,8 @@
 //! - **Inherited records (another database id, Ruling 1):** a fork child starts
 //!   a fresh chain seeded by `fork_chain(parent, cap)`. The cap is only a read
 //!   filter, so inherited records are proved directly through the parent
-//!   checkpoint with `position <= cap`, descending only across fork boundaries
-//!   up to [`D_FORK`] = 8.
+//!   checkpoint with `position <= cap`. The head can supply the first fork
+//!   boundary, and deeper boundaries are backed by the proof's walk.
 
 use logkeeper_contract::{
     BatchSeal, Digest32, FenceCertificate, Lsn, Record, SegmentGenesis, SegmentId, leaf_digest,
@@ -30,10 +30,6 @@ pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v16\0";
 
 /// Most chain steps or walk entries one proof may carry.
 pub const MAX_PROOF_ITEMS: usize = 1 << 20;
-
-/// Most fork boundaries a proof may descend (`D_fork`).
-pub const D_FORK: usize = 8;
-
 
 /// A record's leaf digest: plain `SHA-256` over the sealed record bytes
 /// `masking u8 ‖ nonce ‖ ct ‖ tag` (`ciphertext_leaf(&record.bytes)`).
@@ -79,9 +75,8 @@ pub struct InclusionProof {
     pub steps: Vec<Step>,
     /// `S`'s writer's batch seal (`SignKind::Batch`) covering `position`.
     pub seal: BatchSeal,
-    /// Geneses walked from the head (or from a checkpoint's `SegmentHeader`
-    /// down to a fork boundary when descending across a woken-and-parked fork
-    /// child).
+    /// Geneses walked from the head, or from a verified checkpoint's
+    /// `SegmentHeader` down to the next fork boundary.
     pub walk: Vec<SegmentGenesis>,
     pub anchor: Anchor,
     /// Optional quorum fence certificate of `S` for a record of the head's own
@@ -103,6 +98,7 @@ pub enum ProofError {
     Fence,
     NoAnchor,
     ForkParent,
+    RootFetchBudget,
     RootUnavailable,
     HistoryWindow,
     Masking,
@@ -121,7 +117,8 @@ impl std::fmt::Display for ProofError {
             Self::Basis => "a root's basis or checkpoint does not hold",
             Self::Fence => "a recorded end's fence certificate does not hold",
             Self::NoAnchor => "the head has no anchor for this proof",
-            Self::ForkParent => "a fork's parent checkpoint does not match or exceeds D_FORK",
+            Self::ForkParent => "a fork's parent checkpoint does not match",
+            Self::RootFetchBudget => "verification exceeded the proof's root-fetch budget",
             Self::RootUnavailable => "a checkpoint's root object is unavailable",
             Self::HistoryWindow => "the record is below the caller's minimum position",
             Self::Masking => "the record's masking bit is not its sealed bytes' leading byte",
