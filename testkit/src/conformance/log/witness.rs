@@ -1,4 +1,4 @@
-use logkeeper_contract::{Clock, QUORUM, Reads, Refusal, Scope, Witnessed};
+use logkeeper_contract::{Clock, QUORUM, HeadReads, Refusal, Scope, Witnessed};
 
 use super::support::LogHarness;
 

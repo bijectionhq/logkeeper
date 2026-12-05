@@ -1,9 +1,9 @@
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    BatchSeal, BoxFuture, DbRef, Fresh, Head, Lsn, Member, Page, PlainBatch, Predecessor, Query, ReadResult, Reads,
+    BatchSeal, BoxFuture, DbRef, Feed, Fresh, Head, HeadReads, Lsn, Member, Page, PlainBatch, Predecessor, Query, ReadResult, SegmentReads,
     Record, RecoveryBound, Refusal, SegmentId, SegmentKeyError, SegmentKeys, SegmentRef, Versioned,
-    open_record_payload,
+    feed_via, open_record_payload,
 };
 
 use super::MemoryLog;
@@ -251,7 +251,7 @@ impl MemoryLog {
     }
 }
 
-impl Reads for MemoryLog {
+impl HeadReads for MemoryLog {
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>> {
         MemoryLog::head(self, db)
     }
@@ -260,6 +260,12 @@ impl Reads for MemoryLog {
         MemoryLog::fresh(self, db)
     }
 
+    fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>> {
+        Box::pin(feed_via(self, self, db, from, max))
+    }
+}
+
+impl SegmentReads for MemoryLog {
     fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>> {
         MemoryLog::query(self, segment)
     }

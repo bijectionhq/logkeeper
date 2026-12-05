@@ -71,7 +71,7 @@ impl MemoryLog {
                 (w.identities.clone(), w.segment_keys.clone())
             };
             let roots = self.roots();
-            admit_drop(self, segment, coverage, verifier.as_ref(), roots.as_ref()).await?;
+            admit_drop(self, self, segment, coverage, verifier.as_ref(), roots.as_ref()).await?;
             // Delete K_S first, then drop keeper bytes (IDEAL §0.1).
             segment_keys
                 .delete(segment.db(), segment.id)

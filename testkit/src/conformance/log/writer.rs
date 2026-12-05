@@ -5,7 +5,7 @@ use bytes::Bytes;
 
 use logkeeper_contract::{
     BatchSeal, CheckpointEvidence, DbRef, FetchedRoot, Fresh, Heads, HeadVersion, Lsn, Maintenance,
-    Next, Predecessor, Reads, Refusal, RootBasis, Signer, SignKind, WriteError, root_digest,
+    Next, Predecessor, HeadReads, SegmentReads, Refusal, RootBasis, Signer, SignKind, WriteError, root_digest,
     verify_signature,
 };
 
@@ -351,7 +351,7 @@ pub async fn a_handover_whose_root_does_not_fetch_is_refused_before_fencing<H: L
     );
 }
 
-async fn log_version<L: Reads + ?Sized>(log: &L, db: &DbRef) -> HeadVersion {
+async fn log_version<L: HeadReads + ?Sized>(log: &L, db: &DbRef) -> HeadVersion {
     log.head(db).await.unwrap().unwrap().version
 }
 

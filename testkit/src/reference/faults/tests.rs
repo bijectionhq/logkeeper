@@ -8,7 +8,7 @@ use std::{
 use bytes::Bytes;
 use logkeeper_contract::{
     CellId, Clock, DbId, DbRef, EndCause, Ending, Head, Heads, KeeperId, LossEvidence, Lsn,
-    Maintenance, Next, NoRoots, NodeId, PoolId, Reads, Record, Refusal, Scope, UnknownCause,
+    Maintenance, Next, NoRoots, NodeId, PoolId, HeadReads, SegmentReads, Record, Refusal, Scope, UnknownCause,
     Versioned, WriteError, Writer,
 };
 
@@ -68,7 +68,7 @@ fn a_lost_quorum_fails_fences_and_seals_and_declares_a_covered_loss() {
             writer.append(Lsn(1), vec![record(b"a")]).await.err(),
             Some(WriteError::unknown(UnknownCause::Append))
         );
-        assert_eq!(Reads::query(&log, &segment).await.unwrap().commit, Lsn(0));
+        assert_eq!(SegmentReads::query(&log, &segment).await.unwrap().commit, Lsn(0));
 
         assert_eq!(
             Maintenance::fence(&log, &segment).await.err(),
@@ -128,18 +128,18 @@ fn a_minority_record_counts_in_the_target_and_a_fence_adopts_it() {
         writer.append(Lsn(1), vec![record(b"a")]).await.unwrap();
         hooks(&world).accept_on_minority(segment.id, record(b"b"));
 
-        let query = Reads::query(&log, &segment).await.unwrap();
+        let query = SegmentReads::query(&log, &segment).await.unwrap();
         assert_eq!((query.target, query.commit), (Lsn(2), Lsn(1)));
         // Never read before a fence adopts it.
-        let page = Reads::read(&log, &segment, Lsn(1), 10).await.unwrap();
+        let page = SegmentReads::read(&log, &segment, Lsn(1), 10).await.unwrap();
         assert_eq!(page.records.len(), 1);
         assert_eq!(page.committed, Lsn(1));
 
         Maintenance::fence(&log, &segment).await.unwrap();
-        let query = Reads::query(&log, &segment).await.unwrap();
+        let query = SegmentReads::query(&log, &segment).await.unwrap();
         assert!(query.fenced);
         assert_eq!((query.target, query.commit), (Lsn(2), Lsn(2)));
-        let page = Reads::read(&log, &segment, Lsn(1), 10).await.unwrap();
+        let page = SegmentReads::read(&log, &segment, Lsn(1), 10).await.unwrap();
         assert_eq!(page.records.len(), 2);
         assert_eq!(page.records[1].0, Lsn(2));
         assert_eq!(&page.records[1].1.bytes[..], b"b");
@@ -153,7 +153,7 @@ fn a_committed_append_supersedes_a_minority_record() {
         let segment = writer.segment().clone();
         hooks(&world).accept_on_minority(segment.id, record(b"minority"));
         writer.append(Lsn(1), vec![record(b"quorum")]).await.unwrap();
-        let query = Reads::query(&log, &segment).await.unwrap();
+        let query = SegmentReads::query(&log, &segment).await.unwrap();
         assert_eq!((query.target, query.commit), (Lsn(1), Lsn(1)));
     });
 }
@@ -169,7 +169,7 @@ fn a_seal_over_a_short_fence_is_invalid_fence() {
             Some(WriteError::Definite(Refusal::InvalidFence))
         );
         // The head did not move.
-        assert_eq!(Reads::head(&log, &db()).await.unwrap(), Some(head));
+        assert_eq!(HeadReads::head(&log, &db()).await.unwrap(), Some(head));
         let certificate = Maintenance::fence(&log, &segment).await.unwrap();
         assert_eq!(certificate.replies.len(), 1);
     });
@@ -273,7 +273,7 @@ fn a_spent_append_budget_is_unknown_and_a_reseal_recovers_below_it() {
             writer.append(Lsn(2), vec![record(b"b")]).await.err(),
             Some(WriteError::unknown(UnknownCause::Append))
         );
-        assert_eq!(Reads::query(&log, &segment).await.unwrap().commit, Lsn(1));
+        assert_eq!(SegmentReads::query(&log, &segment).await.unwrap().commit, Lsn(1));
 
         // The reseal recovers E = 1 < at = 2: the next segment starts at 2.
         let writer = writer.reseal(None).await.unwrap();
@@ -311,7 +311,7 @@ fn an_expired_empty_segment_is_a_fenced_tombstone() {
             writer.append(Lsn(1), vec![record(b"a")]).await.err(),
             Some(WriteError::Definite(Refusal::Expired))
         );
-        let query = Reads::query(&log, &segment).await.unwrap();
+        let query = SegmentReads::query(&log, &segment).await.unwrap();
         assert!(query.fenced);
         assert_eq!(query.commit, Lsn(segment.genesis.base.0 - 1));
     });

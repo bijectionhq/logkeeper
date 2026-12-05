@@ -64,7 +64,7 @@ hashes in leaf-to-root order. The verifier derives the directions from the signe
 `lsn - (previous_last + 1)`, checks that index against the path, and consumes exactly the nodes
 required by that shape.
 
-`Reads::plain_batch(&segment, at)` returns a committed `PlainBatch { seal, commits }`.
+`SegmentReads::plain_batch(&segment, at)` returns a committed `PlainBatch { seal, commits }`.
 Use `PlainBatch::path(at)` to build a path and
 `BatchSeal::verifies_plain_commitment(&genesis_header, at, &commit, &path)` to check the opening's
 commitment under the writer's public signing key from an authorized genesis. The latter checks
@@ -126,7 +126,7 @@ and `(1, 3]` that receives `(1, 2]` with the right `previous` but another chain 
 holds the seal it sent, and the client hands the available evidence to the writer's caller ("Equivocation reaches
 the writer", below). A writer that receives the refusal must reseal the segment.
 
-## H3. `Reads::latest_seal`
+## H3. `SegmentReads::latest_seal`
 
 `fn latest_seal(&self, segment: &SegmentRef) -> BoxFuture<ReadResult<Option<BatchSeal>>>`: one query round of the
 segment's members, the same quorum rule as `query`. The answer is the verified writer seal (`genesis.segment_key`,
@@ -137,7 +137,7 @@ verifying seal at or below its committed position (its states name only later ba
 `Unreachable`, which is retryable. It never fences, never seals, and writes nothing. Refusals are `query`'s
 (`NotInScope`, `NotFound`, `Unreachable`).
 
-## H4. `Reads::seals_after`
+## H4. `SegmentReads::seals_after`
 
 `fn seals_after(&self, segment: &SegmentRef, after: Lsn, max: usize) -> BoxFuture<ReadResult<Vec<BatchSeal>>>`: the
 seals of batches ending in `(after, committed]`, ascending by `last`, at most `max`, from one keeper `Read` (the
@@ -156,7 +156,7 @@ else the query's `commit`. `SegReply::Records` already carries the seals of batc
 - The exact seal at a committed batch end `T` is `seals_after(segment, T - 1, 1)` (or `seal_holding(segment, T)`), available while
   `T >= base` (H6).
 
-## H5. `Reads::heads`
+## H5. `HeadReads::heads`
 
 `fn heads(&self, dbs: &[DbRef]) -> BoxFuture<Vec<ReadResult<Option<Versioned<Head>>>>>`: a default
 method that calls `head` for each database, at most `HEADS_CONCURRENCY = 32` at once, with answers in input order.
@@ -197,7 +197,7 @@ writer still holds, a self-seal (`commit = E(P)`, refused `NotFound` if `last > 
 answers `Needed { through: E(P) }`, as `checkpoint` does. `committed_seal(T)` is `committed_seal_holding(T)`
 restricted to `T == last`.
 
-## H9. `Reads::seal_holding` (RTDB ask 7)
+## H9. `SegmentReads::seal_holding` (RTDB ask 7)
 
 `fn seal_holding(&self, segment: &SegmentRef, at: Lsn) -> BoxFuture<ReadResult<BatchSeal>>` returns the writer's
 seal of the batch holding `at`, read from the keepers. One keeper `Read` from `at` (a batch holds at most
@@ -378,7 +378,7 @@ Proof task: `HEADS-equivocation-reaches-writer` (`docs/endgame/PROOF-TASKS.md`).
 ## Recovery bound after equivocation
 
 After a definite or unknown equivocation with `held: Some(held)`, RTDB calls
-`Reads::recovery_bound(segment, &held)` on the affected segment. It returns `RecoveryBound { through, seal }`
+`SegmentReads::recovery_bound(segment, &held)` on the affected segment. It returns `RecoveryBound { through, seal }`
 with `through = held.last` and the supplied seal. RTDB verifies the replay against `seal.chain`, stops at the
 inclusive cut, and quarantines records above it even when the ordinary fence recovers a later end. With no
 held seal or no verified bound, the incident remains quarantined for review.
@@ -393,7 +393,7 @@ leaves fencing and quarantine to RTDB.
 An invalid signature or span, or a quorum whose chains conflict with the held seal, gives `Corrupted`.
 `Unreachable` covers insufficient corroboration, including a held seal that only one keeper can show.
 A quorum that has trimmed the genesis prefix gives `Trimmed { base }`. A dropped segment gives `Punctured`.
-The pure law can extend a verified checkpoint tip. The `Reads` method uses the segment's genesis as its anchor
+The pure law can extend a verified checkpoint tip. The `SegmentReads` method uses the segment's genesis as its anchor
 and requires the prefix from there.
 
 ## Keeper pool change feed
@@ -450,7 +450,7 @@ See [API-v1](API-v1.md#3-the-transition-table-lawtransition) for transition and 
 
 ## Head annex
 
-`Reads::head` and `Reads::heads` return `Versioned<Head> { value, version, annex }`.
+`HeadReads::head` and `HeadReads::heads` return `Versioned<Head> { value, version, annex }`.
 The annex is an opaque `Bytes` value owned by the host. Logkeeper stores and compares the
 bytes without interpreting them. Create and adopt start a new register with an empty annex.
 Every seal carries forward the annex of the exact register version it replaces, including
@@ -481,7 +481,7 @@ identical bytes and changes that were later reversed. Compare observations from 
 register and retry the same seal at the newer version. A different head requires the
 normal lifecycle conflict handling.
 
-On `Unknown(Register)`, re-read with `Reads::head`. An annex update is settled when the
+On `Unknown(Register)`, re-read with `HeadReads::head`. An annex update is settled when the
 head carries the requested bytes. The client can resolve its own ambiguous put when it
 observes those bytes at a version newer than the expected one. If another operation has
 superseded the bytes, use the new observation to decide whether to attempt a new CAS.

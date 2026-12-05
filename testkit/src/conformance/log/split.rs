@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use logkeeper_contract::{
-    EndCause, Ending, Feed, Head, Heads, Lsn, MAX_SPLIT_SUCCESSORS, Maintenance, Next, Reads,
+    EndCause, Ending, Feed, Head, Heads, Lsn, MAX_SPLIT_SUCCESSORS, Maintenance, Next, HeadReads, SegmentReads,
     Refusal, ResealFailed, UnknownCause, WriteError,
 };
 

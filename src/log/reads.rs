@@ -3,8 +3,8 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use logkeeper_contract::{
-    BatchSeal, BoxFuture, DbRef, Digest32, EndCause, Feed, Fresh, Head, KeeperId, Lsn, Member,
-    Page, PlainBatch, Predecessor, QUORUM, Query, ReadResult, Reads, Record, RecoveryBound, Refusal, SegmentId,
+    BatchSeal, BoxFuture, DbRef, Digest32, EndCause, Feed, Fresh, Head, HeadReads, KeeperId, Lsn, Member,
+    Page, PlainBatch, Predecessor, QUORUM, Query, ReadResult, SegmentReads, Record, RecoveryBound, Refusal, SegmentId,
     SegmentKeyError, SegmentRef, Versioned, chain_base, chain_step, feed_via, open_record_payload,
 };
 use logkeeper_law as law;
@@ -366,7 +366,7 @@ impl Log {
     }
 
     pub async fn feed(&self, db: &DbRef, from: Lsn, max: usize) -> ReadResult<Feed> {
-        feed_via(self, db, from, max).await
+        feed_via(self, self, db, from, max).await
     }
 
     /// HEADS-v1 H3: one query round; the verified writer seal with the
@@ -699,7 +699,7 @@ fn combine(states: &[SegState]) -> Query {
     }
 }
 
-impl Reads for Log {
+impl HeadReads for Log {
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>> {
         Box::pin(Log::head(self, db))
     }
@@ -708,6 +708,12 @@ impl Reads for Log {
         Box::pin(Log::fresh(self, db))
     }
 
+    fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>> {
+        Box::pin(Log::feed(self, db, from, max))
+    }
+}
+
+impl SegmentReads for Log {
     fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>> {
         Box::pin(Log::query(self, segment))
     }

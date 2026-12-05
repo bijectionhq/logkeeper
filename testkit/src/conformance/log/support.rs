@@ -5,13 +5,13 @@ use bytes::Bytes;
 
 use logkeeper_contract::{
     Clock, DbRef, Ending, FetchedRoot, Head, Heads, HeadVersion, Lsn, Maintenance, Next, NoRoots,
-    Reads, Record, ResealFailed, RootFetch, Sealed, SegmentRef, Versioned, WriteError, Writer,
+    HeadReads, SegmentReads, Record, ResealFailed, RootFetch, Sealed, SegmentRef, Versioned, WriteError, Writer,
     root_digest,
 };
 
 /// A source of handles for one world.
 pub trait LogHarness {
-    type Log: Heads + Reads + Maintenance + Clock + 'static;
+    type Log: Heads + HeadReads + SegmentReads + Maintenance + Clock + 'static;
 
     /// Node `n`'s handle, with no root store (`NoRoots`: every root fetch
     /// fails closed).

@@ -4,7 +4,8 @@ use bytes::Bytes;
 
 use logkeeper_contract::{
     EndCause, Feed, FetchedRoot, Fresh, Head, Heads, HeadVersion, Lsn, Maintenance, Next,
-    Predecessor, ReadResult, Reads, Record, Refusal, RootBasis, WriteError, root_digest,
+    HeadReads, Predecessor, ReadResult, Record, Refusal, RootBasis, SegmentReads, WriteError,
+    feed_via, root_digest,
 };
 
 use super::support::{LogHarness, Roots, hot, hot_seal, hot_with, record, resealed, terminal};
@@ -145,6 +146,8 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
     let reader = harness.node(2);
     let db = harness.db(260);
     assert_eq!(reader.feed(&db, Lsn(1), 16).await, Err(Refusal::NotFound));
+    let heads: &dyn HeadReads = &reader;
+    let segments: &dyn SegmentReads = &log;
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     assert_eq!(
         reader.feed(&db, Lsn(1), 16).await,
@@ -182,7 +185,7 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
         other => panic!("expected records, got {other:?}"),
     };
     assert_eq!(
-        records(reader.feed(&db, Lsn(1), 16).await),
+        records(feed_via(heads, segments, &db, Lsn(1), 16).await),
         vec![(Lsn(1), record(b"a")), (Lsn(2), record(b"b"))]
     );
     assert_eq!(

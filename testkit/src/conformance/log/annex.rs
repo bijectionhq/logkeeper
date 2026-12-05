@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use logkeeper_contract::{HeadVersion, Heads, Lsn, MAX_HEAD_ANNEX, Next, Reads, Refusal, WriteError};
+use logkeeper_contract::{HeadVersion, Heads, Lsn, MAX_HEAD_ANNEX, Next, HeadReads, Refusal, WriteError};
 
 use super::support::{LogHarness, Roots, hot_seal, record, terminal};
 

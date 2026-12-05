@@ -127,7 +127,7 @@ impl Log {
     ) -> WriteResult<()> {
         self.scoped(segment.db())?;
         let roots = self.roots();
-        admit_drop(self, segment, coverage, self.verifier(), roots.as_ref()).await?;
+        admit_drop(self, self, segment, coverage, self.verifier(), roots.as_ref()).await?;
         // Cryptographic erasure first: delete K_S in the key home. Once the
         // delete is sent, an unreachable key home is an unknown outcome
         // (idempotent: a `K_S` tombstone is permanent; retry).

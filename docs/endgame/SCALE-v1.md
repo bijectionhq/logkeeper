@@ -252,7 +252,7 @@ of any RTDB head-feed shard.
 `CursorExpired { interval, floor, incarnation }` is a definite refusal for the first invalid interval
 cursor, including an incarnation mismatch or a sequence outside the inclusive interval from the
 last discarded sequence to the high-water mark. A store open creates a fresh incarnation. Bootstrap
-after expiry by using the per-database cuts with `Reads::seals_after` and the archive, and using the
+after expiry by using the per-database cuts with `SegmentReads::seals_after` and the archive, and using the
 returned floor in the new cursor. Reconcile again if that cursor expires during catch-up. Persist each
 cursor after processing its entries. A keeper-wide floor can conservatively expire an interval whose
 own entries are still retained.

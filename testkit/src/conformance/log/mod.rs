@@ -4,7 +4,7 @@
 //! as distinct node keys of one `{cell, pool}`, plus one handle outside it.
 //! Logkeeper runs the suite over its `Log` on in-process keepers; the
 //! contract runs it over `MemoryLog`. A handle implements the role traits
-//! `Heads`, `Reads`, `Maintenance` and `Clock`; every append goes through
+//! `Heads`, `HeadReads`, `SegmentReads`, `Maintenance` and `Clock`; every append goes through
 //! the `Writer` a `Next::Hot` seal returned (API-v1 §2.2).
 
 mod advances;

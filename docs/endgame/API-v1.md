@@ -32,7 +32,7 @@ crate, `proto::` is `logkeeper_proto`, `keeper::` is `logkeeper_keeper`. All are
 | `Next::Hot { writer, checkpoint }` | `Next::Hot { checkpoint }`: the writer is always the sealer (§9, OQ-4) |
 | `seal`'s decisions are spread over `Log::seal` and `MemoryLog::seal` | One pure `law::transition(head, next, recovered) -> Result<Transition, law::Refusal>`, verified by Verus over the full table; both implementations only carry out its effects |
 | `seal(Hot)` installs a writer inside the `Log`; anyone with the `Log` and a `SegmentRef` may call `append` | `seal(Hot)` returns the `Writer` capability (`Box<dyn Writer>`): not `Clone` or `Copy`, zeroizes its keys on `Drop`, and is the only way to append |
-| One 20-method `LogApi` with `set_root_fetch` | Role traits `Heads`, `Reads`, `Writer`, `Maintenance` and `Clock`. `RootFetch` is a constructor argument |
+| One 20-method `LogApi` with `set_root_fetch` | Role traits `Heads`, `HeadReads`, `SegmentReads`, `Writer`, `Maintenance` and `Clock`. `RootFetch` is a constructor argument |
 | The head register carries only lifecycle state | `Versioned<Head>::annex` is host-owned. `Heads::set_annex` CASes it without a lifecycle event. All seals carry it forward. |
 | `LogError` (30 variants), `Unavailable` meaning both "nothing happened" and "may have happened" | Reads return `Result<T, Refusal>`. Writes return `Result<T, WriteError>`, where `WriteError = Definite(Refusal) \| Unknown(Unknown)`. Every `Definite` refusal has a "nothing happened" test (§5) |
 
@@ -410,9 +410,11 @@ pub enum Sealed {
 /// decided before any fence request was sent, so the segment is still writable.
 pub struct ResealFailed { pub error: WriteError, pub writer: Option<Box<dyn Writer>> }
 
-pub async fn feed_via<L: Reads + ?Sized>(log: &L, db: &DbRef, from: Lsn, max: usize) -> ReadResult<Feed>;
-pub async fn admit_drop<L: Reads + ?Sized>(log: &L, segment: &SegmentRef, coverage: &Checkpoint,
-                  verifier: &dyn IdentityVerifier, fetch: &dyn RootFetch) -> ReadResult<()>;
+pub async fn feed_via(heads: &(impl HeadReads + ?Sized), segments: &(impl SegmentReads + ?Sized),
+                      db: &DbRef, from: Lsn, max: usize) -> ReadResult<Feed>;
+pub async fn admit_drop(heads: &(impl HeadReads + ?Sized), segments: &(impl SegmentReads + ?Sized),
+                        segment: &SegmentRef, coverage: &Checkpoint,
+                        verifier: &dyn IdentityVerifier, fetch: &dyn RootFetch) -> ReadResult<()>;
 ```
 
 `feed_via` gains the terminal case (§4.4).
@@ -435,10 +437,15 @@ pub trait Heads: Send + Sync {
         -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
 }
 
-/// Everything that reads the register or the keepers. Nothing here writes.
-pub trait Reads: Send + Sync {
+/// Database reads that begin at the head register.
+pub trait HeadReads: Send + Sync {
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>>;
     fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Fresh>>;
+    fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>>;
+    // The default heads(dbs) reads at most HEADS_CONCURRENCY heads at once.
+}
+
+pub trait SegmentReads: Send + Sync {
     fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>>;
     fn read<'a>(&'a self, segment: &'a SegmentRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Page>>;
     fn predecessor<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<SegmentRef>>>;
@@ -446,9 +453,7 @@ pub trait Reads: Send + Sync {
     fn plain_batch<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<PlainBatch>>;
     fn recovery_bound<'a>(&'a self, segment: &'a SegmentRef, held: &'a BatchSeal)
         -> BoxFuture<'a, ReadResult<RecoveryBound>>;
-    fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>> {
-        Box::pin(feed_via(self, db, from, max))
-    }
+    // Also latest_seal, seals_after and seal_holding (HEADS-v1).
 }
 
 /// Pool-scoped seal advances from one keeper.
@@ -495,9 +500,10 @@ The role traits group the methods by operation:
 
 | Method | Role |
 | --- | --- |
-| `head`, `fresh`, `query`, `read`, `predecessor`, `genesis`, `feed` | `Reads` |
+| `head`, `heads`, `fresh`, `feed` | `HeadReads` |
+| `query`, `read`, `predecessor`, `genesis`, `latest_seal`, `seals_after`, `seal_holding`, `plain_batch` | `SegmentReads` |
 | `advances(keeper, scope, intervals, limit)` | `PoolFeed`. Returns verified seal evidence and one exclusive cursor per interval, or `CursorExpired { interval, floor, incarnation }`. See [SCALE-v1](SCALE-v1.md#pool-change-feed-keeper-side). |
-| `recovery_bound(segment, held)` | `Reads` (EQUIV-RECOVER). Returns the inclusive cut through the quorum-verified held seal. Invalid or conflicting chains refuse `Corrupted`. See [HEADS-v1](HEADS-v1.md#recovery-bound-after-equivocation). |
+| `recovery_bound(segment, held)` | `SegmentReads` (EQUIV-RECOVER). Returns the inclusive cut through the quorum-verified held seal. Invalid or conflicting chains refuse `Corrupted`. See [HEADS-v1](HEADS-v1.md#recovery-bound-after-equivocation). |
 | `create`, `adopt`, `seal` | `Heads` |
 | `set_annex(db, expected, annex)` | `Heads`. CASes up to `MAX_HEAD_ANNEX` host-owned bytes on Hot or Cold, preserving the head state. The register version advances. See [Head annex](HEADS-v1.md#head-annex). |
 | `create_with_feed_key`, `adopt_with_feed_key` | `KeyedHeads`. Persist a caller-supplied `FeedKey` at birth. All Hot transitions take the same key from the head record. |
@@ -514,7 +520,7 @@ Older formats are refused. Segment IDs use `logkeeper/segment/v21\0`, head recor
 |---|---|
 | `Writer::append` | Each `Record` carries a mandatory `plain_commit: Digest32`. Construct it with `Record::plain(bytes, plain_commit)` or `Record::masking(bytes, plain_commit)`. Callers own salts, semantics and the check that decrypted evidence opens the commitment. |
 | `BatchSeal` | `plain_root: Digest32` is signed in `logkeeper/batch/v3\0`. The 184-byte encoding places the root after `chain`. A re-signature preserves the root. |
-| `Reads::plain_batch` | Required on wrappers. Returns `PlainBatch { seal, commits }` for the committed batch holding the position, including after ciphertext trim. Neither this read nor offline verification fetches `K_S`. |
+| `SegmentReads::plain_batch` | Required on wrappers. Returns `PlainBatch { seal, commits }` for the committed batch holding the position, including after ciphertext trim. Neither this read nor offline verification fetches `K_S`. |
 | Verification | `PlainBatch::path(at) -> Option<PlainCommitmentPath>` and `BatchSeal::verifies_plain_commitment(&SegmentHeader, at, &Digest32, &PlainCommitmentPath) -> bool`. The authorized genesis supplies the writer’s public signing key. |
 | Structural refusal | `Refusal::Equivocated { held: None, sent }` when the signed root disagrees with the stored commitments. A seal plus a mismatch is a writer-fault incident. Two verifying seals are required for H7 evidence. |
 | Fence-only end | A FenceBacked cut carries no writer-signed plaintext root. |
@@ -541,7 +547,7 @@ impl Log {
                config: LogConfig, verifier: Arc<dyn IdentityVerifier>,
                roots: Arc<dyn RootFetch>) -> Result<Self, String>;
 }
-impl Heads for Log { .. }  impl Reads for Log { .. }  impl Maintenance for Log { .. }  impl Clock for Log { .. }
+impl Heads for Log { .. }  impl HeadReads for Log { .. }  impl SegmentReads for Log { .. }  impl Maintenance for Log { .. }  impl Clock for Log { .. }
 
 // src/node.rs (feature `stream`)
 impl NodeConfig {
@@ -580,7 +586,7 @@ The client's public surface gains no concrete writer type: callers hold `Box<dyn
 
 ### 2.4 `logkeeper-testkit`
 
-- `MemoryLog` implements `Heads`, `Reads`, `Maintenance` and `Clock`. Its `seal` goes through
+- `MemoryLog` implements `Heads`, `HeadReads`, `SegmentReads`, `Maintenance` and `Clock`. Its `seal` goes through
   `law::transition`, as `Log::seal` does.
 - A private `MemoryWriter` implements `Writer`.
 - `MemoryLog::handle(..)` gains `roots: Arc<dyn RootFetch>`.
@@ -588,7 +594,7 @@ The client's public surface gains no concrete writer type: callers hold `Box<dyn
 
 ```rust
 pub trait LogHarness {
-    type Log: Heads + Reads + Maintenance + Clock + 'static;
+    type Log: Heads + HeadReads + SegmentReads + Maintenance + Clock + 'static;
     fn node(&self, n: u8) -> Self::Log { self.node_with(n, Arc::new(NoRoots)) }
     fn node_with(&self, n: u8, roots: Arc<dyn RootFetch>) -> Self::Log;
     fn outsider(&self) -> Self::Log;
@@ -843,7 +849,7 @@ The other ends, for completeness (behaviour as today unless marked):
 
 ### 4.4 Reads, feeds and proofs at the final cut
 
-- `Reads::fresh(db)` returns `Fresh::Settled(End head)`. Its cut is `end`.
+- `HeadReads::fresh(db)` returns `Fresh::Settled(End head)`. Its cut is `end`.
 - `recorded_end(segment)` (client, private) gains a branch for `Head::End { cause: Terminal { last: Some(g) },
   end, .. }`:
   - it inserts `ends[g.id()] = end`;
@@ -922,7 +928,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | --- | --- | --- | --- | --- |
 | `Fenced` → `Fenced` | `Writer::append`: the writer is already broken by a fence, or every member definitely refused and a member or the database's head chain established the fence | D | *`tests/log/append_and_outcome.rs::a_fenced_writer_refuses_definitely_before_sending`* (c5): no keeper's `accepted` moves | — |
 | | `Writer::append`: a member answered `Fenced` while another may hold the batch | **U** (was `Fenced`) | *`tests/log/append_and_outcome.rs::a_fenced_reply_with_a_minority_accept_is_unknown`* (c5) | Resolve by `reseal`: the batch landed iff the recovered `E >= last`. Re-append at `E + 1` only if `E < at` (§5.3) |
-| | `Reads::read` (fenced, no recorded end) | R | — | — |
+| | `SegmentReads::read` (fenced, no recorded end) | R | — | — |
 | `NotWriter` → `NotWriter` | `Maintenance::trim` (not this node's segment); a keeper's append refusal (internal: degrades) | C | `testkit/src/conformance/log/heads.rs::outsiders_are_refused` | — |
 | `NotSilent{remaining_ms}` → same | `Heads::seal` (fence before quiet `q`); `Maintenance::fence` | D | `testkit/src/conformance/log/writer.rs::non_writer_fence_waits_for_silence` (c5 extends it: head version unchanged) | — |
 | `NotInScope` → same | every call (`scoped`, before any I/O); a keeper's genesis refusal in `seal` (before the CAS); `Clock::witness` | C | `testkit/src/conformance/log/heads.rs::outsiders_are_refused`; `tests/log/witness.rs::a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothing` | — |
@@ -930,10 +936,10 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `Full` → same | `Heads::seal` (every genesis candidate refused `Full`; the CAS is never attempted) | D | *`tests/log/genesis.rs::genesis_refused_full_leaves_the_head_unchanged`* (c5) | — |
 | `NotFound` → same | `Heads::seal` and `Writer::reseal` (no head) | D | *`testkit/src/conformance/log/heads.rs::seal_of_an_absent_head_writes_nothing`* (c5) | — |
 | | `Writer::checkpoint`, `Writer::committed_seal` (not a batch end, outside the chain) | C | `tests/log/checkpoint.rs::checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor` | — |
-| | `Reads::{head→None, fresh, query, genesis, feed}`, key home `NotFound` on read | R | — | — |
+| | `HeadReads::{head, fresh, feed}`, `SegmentReads::{query, genesis}`, key home `NotFound` on read | R | — | — |
 | `Exists` → same | `Heads::create`, `Heads::adopt` (create-only put lost) | D | `testkit/src/conformance/log/heads.rs::create_is_create_only` | — |
 | `FormatUnsupported` → same | `Heads::seal`, `Writer::reseal` (head decode, before any fence); genesis refusal | D | *`tests/log/seal_and_terminal.rs::a_head_of_another_format_is_refused_before_any_fence`* (c2) | — |
-| | `Reads::head` | R | `contract/tests/log.rs::head_records_and_five_root_bases_round_trip` | — |
+| | `HeadReads::head` | R | `contract/tests/log.rs::head_records_and_five_root_bases_round_trip` | — |
 | `Moved{current}` → `HeadMoved{current}` | `Heads::seal` (version check, or CAS lost); `Writer::reseal` | D | `testkit/src/conformance/log/heads.rs::seal_from_a_stale_version_conflicts`; `tests/log/seal_and_terminal.rs::t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty` | — |
 | `Ended` → `Ended{current}` | `Heads::seal`, `Writer::reseal` (head is `End`) | D | `testkit/src/conformance/log/terminal.rs::end_is_terminal`; *`…::a_wake_of_a_terminal_head_is_refused_ended`* (c2) | — |
 | `Ended { current }` (split) | `Heads::seal`, `Writer::{append, reseal}`, `Maintenance::fence` | D | `testkit/src/conformance/log/split.rs::a_hot_split_settles_and_closes_the_source` | Check `Ending::settled_by` for an earlier split attempt. |
@@ -947,7 +953,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `InvalidBasis` → same | `Heads::{seal, adopt}`, `Maintenance::{trim, drop_segment}`, `Writer::checkpoint` | C | `testkit/src/conformance/log/writer.rs::handover_checkpoints_verify_before_fencing`; `testkit/src/conformance/log/drop.rs::drop_segment_requires_verified_covering_checkpoint` | — |
 | `ForkParent` → same | `Heads::{seal (wake), adopt}` (a fork basis's root mismatch) | D | `testkit/src/conformance/log/checkpoint.rs::a_pool_move_and_fork_use_one_checkpoint` | — |
 | `RootUnavailable` → same | `Heads::{seal, adopt}`, `Maintenance::{trim, drop_segment}` (root fetch failed; retryable) | D | *`testkit/src/conformance/log/writer.rs::a_handover_whose_root_does_not_fetch_is_refused_before_fencing`* (c2) | — |
-| `Trimmed{base}` → same | `Reads::read` (`Reads::feed` turns it into `History`) | R | `tests/log/checkpoint.rs::a_trim_below_a_pending_cut_keeps_its_seal_readable` | — |
+| `Trimmed{base}` → same | `SegmentReads::read` (`HeadReads::feed` turns it into `History`) | R | `tests/log/checkpoint.rs::a_trim_below_a_pending_cut_keeps_its_seal_readable` | — |
 | `NotFenced` → same | `Maintenance::drop_segment` | D | `testkit/src/conformance/log/drop.rs::drop_segment_requires_verified_covering_checkpoint` | — |
 | `Needed{through}` → same | `Maintenance::drop_segment` | D | `tests/log/drop_and_keys.rs::drop_requires_covering_checkpoint_and_deletes_segment_key` | — |
 | | `Writer::checkpoint` (a failover predecessor below `E`) | C | `tests/log/checkpoint.rs::after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end` | — |
@@ -959,18 +965,18 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `Unknown(Register)` (annex) | `Heads::set_annex` (an ambiguous CAS whose re-read did not settle it) | U | `tests/log/annex.rs::ambiguous_annex_writes_settle_only_when_the_requested_bytes_are_observed` | Re-read and compare the annex bytes. |
 | `InvalidBasis` (split) | `Heads::seal` (duplicate or parent identity) | D | Same split conformance case | — |
 | `CursorExpired { interval, floor, incarnation }` | `PoolFeed::advances` | R | `conformance::run_advances` | Reconcile the interval from per-database cuts and resume at the returned floor. |
-| `Punctured` → same | `Reads::read` (`Reads::feed` turns it into `History`) | R | `tests/log/drop_and_keys.rs::reading_dropped_segment_after_successor_drop_returns_punctured` | — |
+| `Punctured` → same | `SegmentReads::read` (`HeadReads::feed` turns it into `History`) | R | `tests/log/drop_and_keys.rs::reading_dropped_segment_after_successor_drop_returns_punctured` | — |
 | `Busy` → same | `Heads::*` (register put `409`/`429`/`503`: "nothing happened", `register.rs`; key-home `Busy` at genesis, before the CAS) | D | `tests/log/register.rs::register_throttling_is_busy_and_ambiguity_is_settled` | — |
-| | `Reads::head` | R | — | — |
+| | `HeadReads::head` | R | — | — |
 | `Unavailable` → **split** | `Writer::append` after sending, no quorum ack, and a member accepted or never answered | **U** | `tests/log/append_and_outcome.rs::a_minority_accept_among_expiries_is_unknown` (renamed from `a_minority_accept_among_expiries_is_unavailable` in c5) | Same as `Fenced`/U: the position `at` is the idempotency key, and `reseal`'s recovered `E` decides exactly |
 | | `Writer::append` before sending (the writer is degraded, or payload sealing failed) → `Unreachable` | D | *`tests/log/append_and_outcome.rs::a_degraded_writer_refuses_definitely_before_sending`* (c5) | — |
 | | `Heads::seal` (fence or genesis was sent and did not reach quorum) → `Unknown(Keepers)` | **U** | *`tests/log/fence_and_recovery.rs::a_seal_whose_fence_reaches_no_quorum_is_unknown_and_writes_nothing`* (c5) | — |
-| | `Heads::{seal, create, adopt}` (CAS `Ambiguous` and the nonce re-read did not settle it) | **U** | *`tests/log/register.rs::an_ambiguous_cas_that_never_settles_is_unknown`* (c5) | `Reads::head`: a version still at `expected` makes a retry safe (the CAS admits one winner); a moved head is settled by `Ending::settled_by` or by comparing the head. An unknown `seal(Hot)` never yields a writer, so re-seal `Hot` from the observed version (§5.3) |
+| | `Heads::{seal, create, adopt}` (CAS `Ambiguous` and the nonce re-read did not settle it) | **U** | *`tests/log/register.rs::an_ambiguous_cas_that_never_settles_is_unknown`* (c5) | `HeadReads::head`: a version still at `expected` makes a retry safe (the CAS admits one winner); a moved head is settled by `Ending::settled_by` or by comparing the head. An unknown `seal(Hot)` never yields a writer, so re-seal `Hot` from the observed version (§5.3) |
 | | `Maintenance::{fence, trim, drop_segment}` (no keeper quorum) | **U** | `tests/log/drop_and_keys.rs::drop_segment_fails_closed_when_key_delete_fails_and_retries` | Idempotent: retry. `K_S` tombstones are permanent, fence is monotone (K2), trim is monotone (K6) |
 | | `Writer::{checkpoint, committed_seal}` (not yet committed) → `Uncommitted{commit}` | C | `tests/log/checkpoint.rs::a_trim_below_a_pending_cut_keeps_its_seal_readable` (c5 asserts the new variant) | — |
-| | `Reads::*`, `Clock::witness` → `Unreachable` | R | `tests/log/witness.rs::a_witness_refuses_when_no_quorum_survives_the_drop` | — |
+| | `HeadReads`, `SegmentReads`, `Clock::witness` → `Unreachable` | R | `tests/log/witness.rs::a_witness_refuses_when_no_quorum_survives_the_drop` | — |
 | `Corrupted` → same | `Heads::seal` (a fence answer inconsistent; `admit`: a successor below a signed commit) | D | `tests/log/genesis.rs::a_successor_below_a_signed_commit_is_refused_by_the_new_writer` | — |
-| | `Reads::{head, read}`, `Clock::witness` (a forged answer, a key home corrupt) | R | `tests/log/fence_and_recovery.rs::a_malicious_repairer_cannot_inject_records` | — |
+| | `HeadReads::head`, `SegmentReads::read`, `Clock::witness` (a forged answer, a key home corrupt) | R | `tests/log/fence_and_recovery.rs::a_malicious_repairer_cannot_inject_records` | — |
 | *(new)* `EndMismatch{actual}` | `Heads::seal` (`Terminal` or `Split`) | D | *`testkit/src/conformance/log/terminal.rs::a_terminal_seal_with_another_end_is_refused_end_mismatch`* (c2) | — |
 | *(new)* `MemoTooLarge { len }` | `Heads::seal` (memo over `MAX_TERMINAL_MEMO`, before fencing) | D | `testkit/src/conformance/log/terminal.rs::a_terminal_memo_over_the_limit_is_too_large` | — |
 | *(new)* `Exhausted` | `Heads::seal` (`Install` at `u64::MAX`) | D | *`law/src/head.rs::tests::position_space_exhaustion_is_refused_not_overflowed`* (c1) | — |
@@ -1025,14 +1031,14 @@ head chain as described in [HEADS-v1](HEADS-v1.md#keeper-tombstone-retirement).
      whole and repair moves whole sealed batches, so `at <= E < last` cannot happen.
   3. Append at `E + 1` on the new writer only what did not land.
 - **Seal, create and adopt.**
-  1. Call `Reads::head(db)`. If the version is still `expected`, nothing landed: retry the same call.
+  1. Call `HeadReads::head(db)`. If the version is still `expected`, nothing landed: retry the same call.
      For a seal, also retry at the newer version if `Versioned<Head>::differs_only_by_annex` is true
      against the original same-register observation.
   2. If the head moved and `next` was an `Ending`, `ending.settled_by(&head)` tells whether it was ours.
   3. If `next` was `Hot` and the head is `Hot` with a segment this process did not install, seal `Hot` again
      from the observed version. That fences the orphan, and `K_S` is swept later (W3).
   4. RTDB's `retry_key` maps onto this: a `REPLAY_ONLY` lookup is step 1, then step 2.
-- **Annex.** Re-read with `Reads::head`. The requested value is settled when the observed head
+- **Annex.** Re-read with `HeadReads::head`. The requested value is settled when the observed head
   carries the requested annex bytes. If the bytes differ, reconsider the write from the new
   observation before retrying. An observed End refuses further annex writes.
 
@@ -1148,10 +1154,10 @@ This specification commit itself runs nothing.
 
 **c7. `contract+client+testkit: role traits and the Writer capability (API-v1 conditions 3 and 4)`**
 - Deletes `LogApi` and adds `roles` (§2.2): the five traits, `Sealed` and `ResealFailed`. `feed_via` and
-  `admit_drop` move from `api` to `roles`, now over `Reads`.
+  `admit_drop` move from `api` to `roles`, now over the read roles.
 - Client: moves the writer internals into `src/writer.rs` (`WriterCore`, `Secrets`, `WriterHandle`), and makes
   `Inner::writers` a map of `Weak`s.
-- Testkit: `MemoryLog` and `MemoryWriter`; `LogHarness::Log: Heads + Reads + Maintenance + Clock`.
+- Testkit: `MemoryLog` and `MemoryWriter`; `LogHarness::Log: Heads + HeadReads + SegmentReads + Maintenance + Clock`.
 - Tests:
   - client: `seal_hot_returns_the_only_writer`, `a_seal_over_a_held_writer_makes_its_appends_definitely_fenced`,
     `a_dropped_writer_zeroizes_its_keys_and_stops_beaconing`, `a_refused_reseal_before_the_fence_returns_the_writer`,
@@ -1206,7 +1212,7 @@ RTDB mirrors the contract in `rust/crates/logkeeper/src/log.rs` (`rtdb-logkeeper
 - `Refusal::{EndMismatch, Unreachable, Uncommitted, Exhausted}`.
 - `logkeeper_history::ProofError::RootFetchBudget` for exhaustive proof-error matches.
 - `MAX_TERMINAL_MEMO`, `NO_ROOT`.
-- The traits `Heads`, `Reads`, `Writer`, `Maintenance` and `Clock`.
+- The traits `Heads`, `HeadReads`, `SegmentReads`, `Writer`, `Maintenance` and `Clock`.
 
 ### 8.4 Call sites
 
@@ -1231,7 +1237,7 @@ The RTDB split filter digest integration is listed under [Split ending](HEADS-v1
 | `expected_head: Cut { position, time_micros }` | `Ending::Terminal { expected_end: Lsn(position) }`. RTDB checks `time_micros` against its own recorded time before calling. The seal's `expected` version is the one RTDB read with the head it compared |
 | `successor_database_id` (any cell), `capture_digest` | `memo = successor_database_id (16) ‖ capture_digest (32)` (48 bytes ≤ `MAX_TERMINAL_MEMO`). Logkeeper never reads it. RTDB checks the fork itself (`NotForkedAt`) before sealing |
 | `retry_key`, `mode = ORDER` | `seal`. On `Unknown`, RTDB's replay is §5.3: re-read the head, then `Ending::settled_by` |
-| `mode = REPLAY_ONLY` | `Reads::head` only: `End { cause: Terminal { memo } }` with RTDB's memo → `TerminalSealed`; no decision → `no_decision` |
+| `mode = REPLAY_ONLY` | `HeadReads::head` only: `End { cause: Terminal { memo } }` with RTDB's memo → `TerminalSealed`; no decision → `no_decision` |
 | `TerminalSealed { final }` | `End.end` as `Cut.position` (the time is RTDB's at that position) |
 | `Refusal.HeadMoved { head }` | `Definite(EndMismatch { actual })` → `head = Cut { position: actual }`. `Definite(HeadMoved { current })` with `current` not `End` → re-read and re-decide, or `HeadMoved` at `current.recorded()` |
 | `Refusal.Terminal { successor_database_id, final }` | `Definite(Ended { current })` or `HeadMoved { current }` with `current = End { cause: Terminal { memo }, end }` and another memo: decode the successor from `memo`, `final = end` |

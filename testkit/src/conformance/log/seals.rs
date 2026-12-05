@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    BatchSeal, DbRef, FetchedRoot, Heads, Lsn, Maintenance, Predecessor, Reads, Refusal,
+    BatchSeal, DbRef, FetchedRoot, Heads, Lsn, Maintenance, Predecessor, HeadReads, SegmentReads, Refusal,
     RecoveryBound, RootBasis, SegmentRef, WriteError, chain_base, root_digest,
 };
 
@@ -56,7 +56,7 @@ pub async fn recovery_is_bounded_by_the_held_seal<H: LogHarness>(harness: &H) {
 /// `latest_seal` until it reaches `last` (a lagging member or a commit index
 /// not yet beaconed may answer an earlier committed batch first; never a
 /// later one).
-async fn latest_at<L: Reads + ?Sized>(log: &L, db: &DbRef, segment: &SegmentRef, last: Lsn) -> BatchSeal {
+async fn latest_at<L: HeadReads + SegmentReads + ?Sized>(log: &L, db: &DbRef, segment: &SegmentRef, last: Lsn) -> BatchSeal {
     for _ in 0..1_000 {
         let seal = log.latest_seal(segment).await.unwrap();
         if let Some(seal) = seal {

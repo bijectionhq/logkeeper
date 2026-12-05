@@ -3,7 +3,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    FetchedRoot, Heads, Lsn, Maintenance, Next, Reads, Refusal, RootBasis, WriteError, chain_base,
+    FetchedRoot, Heads, Lsn, Maintenance, Next, SegmentReads, Refusal, RootBasis, WriteError, chain_base,
     root_digest,
 };
 

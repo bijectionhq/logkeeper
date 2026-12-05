@@ -1,11 +1,11 @@
 //! The role traits (API-v1 §2.2, conditions 3 and 4): [`Heads`] (authority
-//! acts on the head register), [`Reads`], [`Writer`] (the capability to
+//! acts on the head register), [`HeadReads`], [`SegmentReads`], [`Writer`] (the capability to
 //! write one segment), [`Maintenance`] (keeper-side hygiene and fencing) and
 //! [`Clock`] (keeper-witnessed time); what a seal installed ([`Sealed`]) and a
 //! failed reseal ([`ResealFailed`]); and the helpers generic over a log,
 //! [`feed_via`] and [`admit_drop`].
 //!
-//! Every trait is object-safe: a consumer holds `Arc<dyn Reads>` or
+//! Every trait is object-safe: a consumer holds `Arc<dyn HeadReads>` or
 //! `Box<dyn Writer>` over either implementation (`logkeeper::Log`,
 //! `logkeeper_testkit::MemoryLog`).
 
@@ -205,12 +205,27 @@ pub trait PoolFeed: Send + Sync {
     ) -> BoxFuture<'a, ReadResult<Advances>>;
 }
 
-/// Everything that reads the register or the keepers. Nothing here writes.
-pub trait Reads: Send + Sync {
+/// Database reads that begin at the head register.
+pub trait HeadReads: Send + Sync {
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>>;
 
     fn fresh<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Fresh>>;
 
+    /// Read a page from the database's current lineage.
+    fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>>;
+
+    /// HEADS-v1 H5: `head` of each of `dbs`, at most
+    /// [`HEADS_CONCURRENCY`] at once, answers in input order.
+    fn heads<'a>(
+        &'a self,
+        dbs: &'a [DbRef],
+    ) -> BoxFuture<'a, Vec<ReadResult<Option<Versioned<Head>>>>> {
+        join_bounded(dbs.iter().map(|db| self.head(db)).collect(), HEADS_CONCURRENCY)
+    }
+}
+
+/// Reads addressed to a segment and its keepers.
+pub trait SegmentReads: Send + Sync {
     fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>>;
 
     fn read<'a>(
@@ -230,10 +245,6 @@ pub trait Reads: Send + Sync {
         segment: SegmentId,
         members: &'a [Member],
     ) -> BoxFuture<'a, ReadResult<SegmentRef>>;
-
-    fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>> {
-        Box::pin(feed_via(self, db, from, max))
-    }
 
     /// HEADS-v1 H3: one query round of `segment`'s members. The verified
     /// writer seal (`genesis.segment_key`, `SignKind::Batch`) with the
@@ -282,17 +293,9 @@ pub trait Reads: Send + Sync {
         held: &'a BatchSeal,
     ) -> BoxFuture<'a, ReadResult<RecoveryBound>>;
 
-    /// HEADS-v1 H5: `head` of each of `dbs`, at most
-    /// [`HEADS_CONCURRENCY`] at once, answers in input order.
-    fn heads<'a>(
-        &'a self,
-        dbs: &'a [DbRef],
-    ) -> BoxFuture<'a, Vec<ReadResult<Option<Versioned<Head>>>>> {
-        join_bounded(dbs.iter().map(|db| self.head(db)).collect(), HEADS_CONCURRENCY)
-    }
 }
 
-/// HEADS-v1 H5: most `head` reads [`Reads::heads`] runs at once.
+/// HEADS-v1 H5: most `head` reads [`HeadReads::heads`] runs at once.
 pub const HEADS_CONCURRENCY: usize = 32;
 
 /// Runs `futures` at most `bound` at once (at least one) and returns their
@@ -445,13 +448,14 @@ pub trait Clock: Send + Sync {
 
 // ---- Helpers generic over a log ---------------------------------------------
 
-pub async fn feed_via<L: Reads + ?Sized>(
-    log: &L,
+pub async fn feed_via(
+    heads: &(impl HeadReads + ?Sized),
+    segments: &(impl SegmentReads + ?Sized),
     db: &DbRef,
     from: Lsn,
     max: usize,
 ) -> ReadResult<Feed> {
-    let head = log.head(db).await?.ok_or(Refusal::NotFound)?;
+    let head = heads.head(db).await?.ok_or(Refusal::NotFound)?;
     let mut segment = match head.value {
         Head::Hot { genesis, .. } => SegmentRef::new(genesis),
         ref split @ Head::End { end, root: None, cause: EndCause::Split { .. }, .. } => {
@@ -459,7 +463,7 @@ pub async fn feed_via<L: Reads + ?Sized>(
                 return Ok(Feed::Records { records: Vec::new(), committed: end });
             }
             let header = split.split_segment().ok_or(Refusal::Corrupted)?;
-            log.genesis(header.id(), &header.members).await?
+            segments.genesis(header.id(), &header.members).await?
         }
         // TERM-v1 (API-v1 §4.4): a terminal end from Hot keeps its fenced
         // final segment; feeds walk down from it, and `read` caps at `end`.
@@ -491,7 +495,7 @@ pub async fn feed_via<L: Reads + ?Sized>(
         }
     };
     while from < segment.genesis.base {
-        match log.predecessor(&segment).await? {
+        match segments.predecessor(&segment).await? {
             Some(older) => segment = older,
             None => {
                 return Ok(Feed::History {
@@ -500,7 +504,7 @@ pub async fn feed_via<L: Reads + ?Sized>(
             }
         }
     }
-    match log.read(&segment, from, max).await {
+    match segments.read(&segment, from, max).await {
         Ok(page) => Ok(Feed::Records {
             records: page.records,
             committed: page.committed,
@@ -519,8 +523,9 @@ pub async fn feed_via<L: Reads + ?Sized>(
 /// [`Maintenance::drop_segment`]: confirms `segment` is fenced and not the
 /// active head, determines `E(S)`, and admits the drop as
 /// [`crate::check_drop`] does.
-pub async fn admit_drop<L: Reads + ?Sized>(
-    log: &L,
+pub async fn admit_drop(
+    heads: &(impl HeadReads + ?Sized),
+    segments: &(impl SegmentReads + ?Sized),
     segment: &SegmentRef,
     coverage: &Checkpoint,
     verifier: &dyn IdentityVerifier,
@@ -531,7 +536,7 @@ pub async fn admit_drop<L: Reads + ?Sized>(
         return Err(Refusal::InvalidBasis);
     }
     coverage.verify(verifier, fetch)?;
-    let head = log.head(db).await?.ok_or(Refusal::NotFound)?;
+    let head = heads.head(db).await?.ok_or(Refusal::NotFound)?;
     let mut recorded_end = None;
     if let Head::Hot { genesis, .. } = &head.value {
         let mut current = SegmentRef::new(genesis.clone());
@@ -549,7 +554,7 @@ pub async fn admit_drop<L: Reads + ?Sized>(
                     recorded_end = Some(*end);
                     break;
                 }
-                Predecessor::Segment { .. } => match log.predecessor(&current).await {
+                Predecessor::Segment { .. } => match segments.predecessor(&current).await {
                     Ok(Some(older)) => current = older,
                     Ok(None) | Err(Refusal::NotFound) => break,
                     Err(e) => return Err(e),
@@ -557,7 +562,7 @@ pub async fn admit_drop<L: Reads + ?Sized>(
             }
         }
     }
-    let query = log.query(segment).await?;
+    let query = segments.query(segment).await?;
     if !query.fenced {
         return Err(Refusal::NotFenced);
     }

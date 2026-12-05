@@ -329,7 +329,7 @@ impl Recorder {
 mod tests {
     use super::*;
     use crate::MemoryLog;
-    use logkeeper_contract::{CellId, DbId, PoolId, Reads, SegmentRef};
+    use logkeeper_contract::{CellId, DbId, PoolId, SegmentReads, SegmentRef};
 
     fn db() -> DbRef {
         DbRef {
@@ -373,7 +373,7 @@ mod tests {
             .unwrap();
         recorder
             .fresh(&db, async {
-                let query = Reads::query(&log, &segment).await?;
+                let query = SegmentReads::query(&log, &segment).await?;
                 Ok(query.target)
             })
             .await

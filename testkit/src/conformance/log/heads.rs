@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use logkeeper_contract::{
     BatchSeal, Checkpoint, EMPTY_CHAIN, Ending, Head, Heads, HeadVersion, LossEvidence, Lsn, Next,
-    Predecessor, Reads, Refusal, RootBasis, Signature, WriteError, root_digest,
+    Predecessor, HeadReads, Refusal, RootBasis, Signature, WriteError, root_digest,
 };
 
 use super::support::{LogHarness, Roots, hot, hot_seal, parts, record};

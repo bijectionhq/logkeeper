@@ -16,8 +16,8 @@
 //! - [`Writer::append`]: seals record payloads under `K_S` (random nonce) and
 //!   appends ciphertext in one keeper round trip. Returns [`Appended`] with the
 //!   ciphertext chain digest at `end`. Each record supplies its opaque plaintext commitment.
-//! - [`Reads::plain_batch`]: fetches a batch seal and its commitments without the data key.
-//! - [`Reads::query`]: one fresh-read keeper round trip. One reader rule: a
+//! - [`SegmentReads::plain_batch`]: fetches a batch seal and its commitments without the data key.
+//! - [`SegmentReads::query`]: one fresh-read keeper round trip. One reader rule: a
 //!   fresh read answers only from a response, received after it was invoked,
 //!   from a quorum that is all unfenced and shows `commit >= target`
 //!   ([`Query::answerable`]).
@@ -54,7 +54,7 @@
 //! - `keys`: per-segment data keys (`K_S`): the sealed record format, key-home
 //!   paths and the [`SegmentKeys`] seam, implemented by `keyhome::SegmentKeys`
 //!   and `logkeeper_testkit::MemorySegmentKeys`;
-//! - `roles`: the role traits [`Heads`], [`Reads`], [`Writer`],
+//! - `roles`: the role traits [`Heads`], [`HeadReads`], [`SegmentReads`], [`Writer`],
 //!   [`Maintenance`] and [`Clock`], what a seal installed ([`Sealed`],
 //!   [`ResealFailed`]), and [`feed_via`] and [`admit_drop`].
 //!
@@ -120,7 +120,7 @@ pub use segment::{
     leaf_digest, sealed_masking,
 };
 pub use roles::{
-    Clock, HEADS_CONCURRENCY, Heads, KeyedHeads, Maintenance, PoolFeed, Reads, ResealFailed, Sealed, Writer, admit_drop,
+    Clock, HEADS_CONCURRENCY, Heads, KeyedHeads, Maintenance, PoolFeed, HeadReads, SegmentReads, ResealFailed, Sealed, Writer, admit_drop,
     feed_via, join_bounded,
 };
 pub use sign::{SignKind, Signature, Signer, signed_bytes, verify_signature};

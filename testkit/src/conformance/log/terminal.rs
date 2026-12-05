@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use logkeeper_contract::{
     CheckpointEvidence, DbId, EMPTY_CHAIN, EndCause, Ending, Head, Heads, HeadVersion, Lsn,
-    MAX_TERMINAL_MEMO, Next, NO_ROOT, Reads, Record, Refusal, ResealFailed, RootBasis, WriteError,
+    MAX_TERMINAL_MEMO, Next, NO_ROOT, HeadReads, SegmentReads, Record, Refusal, ResealFailed, RootBasis, WriteError,
 };
 
 use super::support::{LogHarness, Roots, hot_with, record, terminal};

@@ -1072,7 +1072,7 @@ exhaustive matches on `Refusal` and on `UnknownCause` must add the new variants*
 | `logkeeper` (`testing` feature only) | | `Log::writer_signer(segment) -> Option<Arc<Signer>>`, for tests that forge a second key holder |
 
 EQUIV-RECOVER adds `logkeeper_contract::RecoveryBound { through: Lsn, seal: BatchSeal }` and the required
-`Reads::recovery_bound(&SegmentRef, &BatchSeal) -> ReadResult<RecoveryBound>`. RTDB's `Reads` wrappers forward it.
+`SegmentReads::recovery_bound(&SegmentRef, &BatchSeal) -> ReadResult<RecoveryBound>`. RTDB's `Reads` wrappers forward it.
 On either equivocation outcome with held evidence, RTDB can recover through the returned seal, check the
 replay against its chain digest, and quarantine the suffix beyond `through` even if the fence recovered a
 later end. [HEADS-v1 recovery bound](endgame/HEADS-v1.md#recovery-bound-after-equivocation)
@@ -1090,7 +1090,7 @@ long as the successor genesis is reachable. It is never a custody anchor (HEADS-
 |---|---|
 | `logkeeper_contract` | Import `FeedKey`, `KeyedHeads`, `PoolFeed`, `FeedKeyRange`, `AdvanceInterval`, `AdvanceCursor`, `AdvancePage`, `Advances`, `SealAdvance`, `MAX_ADVANCE_INTERVALS`, and `MAX_ADVANCES` from the crate root. |
 | Database birth | Call `KeyedHeads::create_with_feed_key(db, feed_key, root)` or `KeyedHeads::adopt_with_feed_key(db, feed_key, root, through, chain, basis, last_masking, after)` for a caller-supplied key. Keep it in the RTDB birth record and supply it unchanged on a pool move. |
-| `logkeeper::Log` | Implements `PoolFeed::advances(keeper: KeeperId, scope: &Scope, intervals: &[AdvanceInterval], limit: usize) -> BoxFuture<'_, ReadResult<Advances>>` over the authenticated `KeeperPort`. Pages follow interval order. On `Refusal::CursorExpired { interval, floor, incarnation }`, reconcile the interval's database cuts via `Reads::seals_after` and the archive. Check per-database continuity with `SealAdvance::links_onto` and the authorized segment history. |
+| `logkeeper::Log` | Implements `PoolFeed::advances(keeper: KeeperId, scope: &Scope, intervals: &[AdvanceInterval], limit: usize) -> BoxFuture<'_, ReadResult<Advances>>` over the authenticated `KeeperPort`. Pages follow interval order. On `Refusal::CursorExpired { interval, floor, incarnation }`, reconcile the interval's database cuts via `SegmentReads::seals_after` and the archive. Check per-database continuity with `SealAdvance::links_onto` and the authorized segment history. |
 | Format cutover | `SegmentGenesis.feed_key`, `SegmentHeader.feed_key` and `HeadRecord.feed_key` are mandatory. `LOG_FORMAT` 16, segment IDs v18, head records v16, inclusion proofs v15, segment wire `0xED`. Decoders refuse old versions. |
 | Wire | `SegRequest::Advances`, `SegReply::Advances`, `SegRefusal::CursorExpired`. Consumers call `PoolFeed` without importing the wire or keeper crate. |
 | `logkeeper-testkit` | `MemoryLog` and `FaultLog` implement `PoolFeed` and `KeyedHeads`. `LogCall::Advances` faults the call. `MemoryKeepers` serves it over the port. `conformance::run_advances` exercises both logs. |
@@ -1130,7 +1130,7 @@ verify these openings against the following contract without obtaining the data 
 | Boundary | RTDB integration |
 |---|---|
 | Append | Set `logkeeper_contract::Record::plain_commit: Digest32` using `Record::plain(bytes, plain_commit)` or `Record::masking(bytes, plain_commit)`. `Writer::append(at, Vec<Record>)` takes these records. `Record::sealed(bytes, plain_commit)` builds a ciphertext record. |
-| Keyless read | Forward the required `Reads::plain_batch(&SegmentRef, Lsn) -> BoxFuture<'_, ReadResult<PlainBatch>>` in wrappers. `PlainBatch` exposes `seal: BatchSeal` and ordered `commits: Vec<Digest32>`. `logkeeper::Log::plain_batch` provides the same operation as an inherent async method. |
+| Keyless read | Forward the required `SegmentReads::plain_batch(&SegmentRef, Lsn) -> BoxFuture<'_, ReadResult<PlainBatch>>` in wrappers. `PlainBatch` exposes `seal: BatchSeal` and ordered `commits: Vec<Digest32>`. `logkeeper::Log::plain_batch` provides the same operation as an inherent async method. |
 | Custody | Use `PlainBatch::path(at)` and retain the genesis header, seal, commitment and `PlainCommitmentPath { index, siblings }`. Verify through `BatchSeal::verifies_plain_commitment(&SegmentHeader, Lsn, &Digest32, &PlainCommitmentPath)`, and check the RTDB opening independently. A FenceBacked end supplies no writer-signed plaintext evidence. |
 | Batch seal | `BatchSeal::sign_batch` and `logkeeper::sign_seal` take `plain_root` between `chain` and `commit`. `BatchSeal::payload` takes `&plain_root` in the same position. `BATCH_SEAL_BYTES = 184`. Existing `Refusal::Equivocated` carries root mismatch incidents. |
 | Formats | Contract `0.3.0`, `LOG_FORMAT = 18`, batch/v3, segment ID v19, head v18, inclusion proof v17, wire `0xEB`, keeper WAL `LKSEGW23`, manifest `LKCUT004`, slot `LKSLOT04`. Earlier formats are refused. |
@@ -1143,7 +1143,7 @@ The RTDB restorable-floor lane can store its value in the same register observat
 
 | Boundary | RTDB integration |
 |---|---|
-| Read | `logkeeper_contract::Versioned<Head>::annex: Bytes` is returned by `Reads::head`, `Reads::heads` and head writes alongside `value` and `version`. New registers start empty. |
+| Read | `logkeeper_contract::Versioned<Head>::annex: Bytes` is returned by `HeadReads::head`, `HeadReads::heads` and head writes alongside `value` and `version`. New registers start empty. |
 | Write | Forward required `logkeeper_contract::Heads::set_annex(&DbRef, HeadVersion, Bytes) -> BoxFuture<'_, WriteResult<Versioned<Head>>>` in wrappers. `logkeeper::Log::set_annex` is also an inherent async method. `logkeeper_contract::MAX_HEAD_ANNEX = 256`. |
 | Conflicts | On `HeadMoved { current }`, reconsider the annex write at the returned head. An ended head refuses an annex CAS as `Ended { current }`. Re-read `Unknown(Register)` and compare the requested and observed bytes. |
 | Seal retry | `Versioned<Head>::differs_only_by_annex(&self, other: &Self) -> bool` compares same-register observations. Retry a stale seal at the newer version when this comparison succeeds. Logkeeper retries an in-flight seal after an annex-only CAS loss. Seals carry the winning observation's annex. |
@@ -1152,6 +1152,14 @@ The RTDB restorable-floor lane can store its value in the same register observat
 | Testkit | `MemoryLog` and `FaultLog` support the same method. `LogCall::SetAnnex` injects the annex write outcome. |
 
 See [Head annex](endgame/HEADS-v1.md#head-annex) for ordering and error semantics.
+
+#### W4d read ports
+
+Import `HeadReads` for `head`, `heads`, `fresh` and `feed`. Import `SegmentReads` for
+`query`, `read`, `predecessor`, `genesis`, `latest_seal`, `seals_after`, `seal_holding`,
+`plain_batch` and `recovery_bound`. Keep separate trait objects where both are needed.
+A wrapper implements `feed` explicitly. To walk through the wrapper's own overrides,
+call `feed_via(self, self, db, from, max)`. Drop admission also takes both ports explicitly.
 
 #### Historical RTDB import snapshot
 

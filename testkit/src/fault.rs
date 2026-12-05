@@ -9,7 +9,7 @@
 //!   takes effect, even when the injected error is `WriteError::Unknown` (an
 //!   unknown outcome whose truth is "not applied"). A test that needs an
 //!   unknown outcome that did apply uses the reference world's hooks instead.
-//! - Read calls ([`Reads`], [`Clock::witness`], [`Writer::checkpoint`],
+//! - Read calls ([`HeadReads`], [`SegmentReads`], [`Clock::witness`], [`Writer::checkpoint`],
 //!   [`Writer::committed_seal`]) answer a [`Refusal`]: `Definite(r)` answers
 //!   `r`; `Unknown(_)` answers [`Refusal::Unreachable`], the refusal a real
 //!   read gives when no quorum answered (a read has no unknown outcome).
@@ -29,8 +29,8 @@
 //!   writer, as a real one: its later appends are `Definite(Fenced)` without
 //!   reaching the inner log, and its `needs_reseal()` is true.
 //! - `Maintenance::trim`, `Writer::segment` and `Writer::needs_reseal` have
-//!   no [`LogCall`] and always reach the inner log. `Reads::feed` keeps the
-//!   trait default ([`logkeeper_contract::feed_via`] over this decorator), so
+//!   no [`LogCall`] and always reach the inner log. [`HeadReads::feed`] calls
+//!   [`logkeeper_contract::feed_via`] with both decorated ports, so
 //!   `Head`, `Predecessor` and `Read` faults reach a feed's inner calls.
 
 use std::{
@@ -45,16 +45,16 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 
 use logkeeper_contract::{
-    AdvanceInterval, Advances, Appended, BatchSeal, BoxFuture, Checkpoint, Clock, DbRef, Digest32, FeedKey, FenceCertificate, Fresh,
-    Head, HeadVersion, Heads, KeeperId, KeyedHeads, Lsn, Maintenance, Member, Next, Page, PlainBatch, PoolFeed, Query, ReadResult, Reads,
+    AdvanceInterval, Advances, Appended, BatchSeal, BoxFuture, Checkpoint, Clock, DbRef, Digest32, FeedKey, FenceCertificate, Feed, Fresh,
+    Head, HeadReads, HeadVersion, Heads, KeeperId, KeyedHeads, Lsn, Maintenance, Member, Next, Page, PlainBatch, PoolFeed, Query, ReadResult, SegmentReads,
     Record, RecoveryBound, Refusal, ResealFailed, RootBasis, Scope, Sealed, SegmentId, SegmentRef, UnknownCause,
-    Versioned, Witnessed, WriteError, WriteResult, Writer,
+    Versioned, Witnessed, WriteError, WriteResult, Writer, feed_via,
 };
 
 /// One kind of log call a [`FaultLog`] can fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LogCall {
-    /// [`Reads::head`].
+    /// [`HeadReads::head`].
     Head,
     /// [`Heads::create`].
     Create,
@@ -66,15 +66,15 @@ pub enum LogCall {
     SetAnnex,
     /// [`Writer::append`] of a wrapped writer.
     Append,
-    /// [`Reads::query`].
+    /// [`SegmentReads::query`].
     Query,
-    /// [`Reads::fresh`].
+    /// [`HeadReads::fresh`].
     Fresh,
-    /// [`Reads::predecessor`].
+    /// [`SegmentReads::predecessor`].
     Predecessor,
-    /// [`Reads::genesis`].
+    /// [`SegmentReads::genesis`].
     Genesis,
-    /// [`Reads::read`].
+    /// [`SegmentReads::read`].
     Read,
     /// [`Maintenance::fence`].
     Fence,
@@ -233,7 +233,7 @@ fn wrap_sealed(sealed: Sealed, faults: &Arc<Faults>) -> Sealed {
     }
 }
 
-impl<L: Reads> Reads for FaultLog<L> {
+impl<L: HeadReads + SegmentReads> HeadReads for FaultLog<L> {
     fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>> {
         let fault = self.faults.take_refusal(LogCall::Head);
         Box::pin(async move {
@@ -254,6 +254,12 @@ impl<L: Reads> Reads for FaultLog<L> {
         })
     }
 
+    fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>> {
+        Box::pin(feed_via(self, self, db, from, max))
+    }
+}
+
+impl<L: SegmentReads> SegmentReads for FaultLog<L> {
     fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>> {
         let fault = self.faults.take_refusal(LogCall::Query);
         Box::pin(async move {
@@ -594,7 +600,7 @@ mod tests {
 
     use bytes::Bytes;
     use logkeeper_contract::{
-        CellId, DbId, DbRef, Heads, Lsn, Maintenance, Next, NoRoots, NodeId, PoolId, Reads, Record,
+        CellId, DbId, DbRef, Heads, Lsn, Maintenance, Next, NoRoots, NodeId, PoolId, HeadReads, SegmentReads, Record,
         Refusal, Scope, UnknownCause, WriteError,
     };
 

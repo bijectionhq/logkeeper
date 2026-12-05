@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use logkeeper_contract::{
     CheckpointEvidence, DbId, Digest32, EndCause, Ending, FetchedRoot, Head, Heads, HeadVersion,
-    Lsn, Next, Predecessor, Reads, Record, Refusal, RootBasis, WriteError, chain_fold_leaves,
+    Lsn, Next, Predecessor, HeadReads, SegmentReads, Record, Refusal, RootBasis, WriteError, chain_fold_leaves,
     fork_chain, leaf_digest, root_digest,
 };
 

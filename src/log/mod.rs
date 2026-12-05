@@ -1,6 +1,6 @@
 //! [`Log`]: one node's handle on its databases' logs (`IDEAL.md` §0,
-//! API-v1): the role traits `Heads` (`create`, `adopt`, `seal`), `Reads`
-//! (`head`, `fresh`, `query`, `read`, `predecessor`, `genesis`, `feed`),
+//! API-v1): the role traits `Heads` (`create`, `adopt`, `seal`), `HeadReads`
+//! (`head`, `fresh`, `feed`), `SegmentReads` (`query`, `read`, `predecessor`, `genesis`),
 //! `Maintenance` (`fence`, `trim`, `drop_segment`) and `Clock` (`witness`:
 //! keeper-signed time, no segment, no write). `seal(Next::Hot)` returns the
 //! segment's only `Writer` (`crate::writer`), through which every append,

@@ -143,7 +143,7 @@ mod tests {
     use bytes::Bytes;
     use logkeeper_contract::{
         CellId, DbId, DbRef, Ending, Head, Heads, Lsn, Maintenance, Next, NoRoots, NodeId, PoolId,
-        Reads, Record, Refusal, WriteError,
+        HeadReads, Record, Refusal, WriteError,
     };
 
     use crate::MemoryLog;
@@ -258,7 +258,7 @@ mod tests {
             let held = log.writer_of(&db).unwrap();
             let next = held.reseal(None).await.unwrap();
             assert_ne!(next.segment().id, first);
-            match Reads::head(&log, &db).await.unwrap().unwrap().value {
+            match HeadReads::head(&log, &db).await.unwrap().unwrap().value {
                 Head::Hot { segment, .. } => assert_eq!(segment, next.segment().id),
                 other => panic!("expected a hot head, got {other:?}"),
             }
@@ -309,7 +309,7 @@ mod tests {
 
             // The second world's register is empty...
             let there = node(&second, 1);
-            assert_eq!(Reads::head(&there, &db).await, Ok(None));
+            assert_eq!(HeadReads::head(&there, &db).await, Ok(None));
             // ...and its verifier admits the first world's fence.
             let verifier = second.lock().unwrap().identities();
             assert_eq!(
