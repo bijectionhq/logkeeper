@@ -1120,8 +1120,12 @@ obligation: (a) Ingest completeness: every advance a live segment keeper accepts
   new owner serves no page before backfill from every source at the new epoch completes.
   (e) Split resumption never skips an entry. (f) Owner determinism and bound: `O_E(S)` is a pure
   function with at most r owners. (g) Cost: a selection over shards calls only those shards'
-  owners.
+  owners. (h) Cursor stability: a membership epoch change expires no cursor whose owner keeps
+  its shard range; a moved range translates cursors through the backfilled hand-off without
+  skipping; `CursorExpired` arises only from a retention gap and names only the affected
+  (shard range, interval).
 maps-to: (to be written)
-mutation-controls: Serve before backfill completes; restart the sequence after shard removal;
+mutation-controls: Expire every cursor on an epoch change; translate a cursor past the backfill
+  watermark; serve before backfill completes; restart the sequence after shard removal;
   accept a cursor issued by another owner; compute `complete_through` with max instead of min;
   block Append on forwarding (a latency or acknowledgement-order test must fail).
