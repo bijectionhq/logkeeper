@@ -94,3 +94,62 @@ Its cost is that participants hold back later local work (W3).
 | **O** | The stage-2 analysis showing that per-shard logs need not reopen the one reader rule. The base-case lemma "no order records ⇒ identity" as the refinement proof. Pre-specifying stage 2 now |
 | **M** | Undeclared tables at home. Narrowing the class of meta changes that block resolve. The plaintext place tag in the frame, so a tailing reader skips other shards' frames without decrypting them. Fresh reads at N > 1 served by the shard that holds the range. "All global state is a keyed row or a definition" as the scope test |
 | **Draft 1** | The time-site inventory (now used as the audit list for `Version` against `Lsn`). Record-scope tags. L0 files tagged with their place. The N-shard testkit in the gate |
+
+---
+
+# Round 2: red-team of draft 2
+
+2026-12-05. Inputs: `reviews/round2/ordering.md`, `reviews/round2/engine.md` and `reviews/round2/minimal.md`. In this round the same designers read everything, including each other's work. The result is **draft 3**; draft 2 is in git (`323b3a78`).
+
+**Verdicts:**
+- **All three:** early binding stands and fixes every draft-1 defect they raised.
+- **None:** found a blocker at N = 1.
+- **Ordering:** found three blockers for N > 1.
+- **Minimal:** six major gaps.
+- **Engine:** four fidelity errors of severity S1, a full candidate §6, and a 63-entry `Version`/`Lsn` audit.
+
+## R2.1 Found by two or more reviewers
+
+| Finding | Reviewers | Draft 3 |
+|---|---|---|
+| Grants and frames carry no **epoch**, so a slow or deposed shard writes versions that were already voided (stage 1), or holds grants it can never write, which stalls readers for ever (stage 2) | O-B2, M-R4, E-FD3 | **V9 Epoch.** Every grant and frame names `(shard, epoch)` and the home epoch. Home appends only current-epoch frames, and a stale one gets a definite `Stale` refusal. In stage 1 a failover is a home-side `Place` with the epoch bumped |
+| **V6 is wrong in both directions.** As an all-shard transaction, one dead shard stalls every write and every split pauses every shard (M-R3). Its class also misses `Restored`, erase-ledger and masking records (O-M3) | O-M3, M-R3, E-§6.7 | **V6:** a global write is **home's own record**. The sequencer grants nothing above it until it commits, and ships it with the next grant to every shard. No shard participates, so none can block. The class is: definitions, custody revocations, placement, `Restored`, erase-ledger records, and every masking record |
+| **`v = Lsn` at N = 1 holds only until the first split** | M-R5, E-FD2, E-FD8 | **Aligned mode:** at N = 1, `v − lsn` is a constant `d` (0 for a database that never split). The assertion checks that the difference is constant. Byte-identity with today holds for databases that never split, semantic identity for all |
+| **Split under crashes,** and the shard handoff | O-M5, M-R8, E-FD3 | `Adopted` is idempotent, keyed by the `Place` version. In stage 1 it is a reference into the shared log, with no bytes copied. A failover `Place` is unilateral. In stage 2: a `Prepare` record precedes the creation of B, B is created with `RootBasis::Empty` (no fork edge), and a new home disposes of any prepared B with no `Place` |
+| **Stage-1 trim and forced flush** | M-R7, E-FD5 | Trim below `min replay_start` (an Lsn). An idle shard's replay start is the log tail. A shard is forced to flush when **its own** frames exceed `U`. Home admits shard frames only while the log above the minimum replay start is below `2U` |
+| **The grant request lost its inputs:** time floors (receiver time, store reading floor), slot count, and the timed-write frame `(v, v+1)` | M-R9, E-FD7 | Restored in §3 |
+| The **place tag** is ill-defined for a frame that batches several places. As plaintext it links a tenant's writes, and it is in fact inside `K_S` | M-R2, O-M7 | A **stream tag** (the shard ordinal, elided for home). Home forwards each shard its own frames, so shard writers never tail the whole log |
+
+## R2.2 Single-reviewer findings, adopted
+
+| Finding | Draft 3 |
+|---|---|
+| **O-B1:** completeness has no durable record of which versions were granted | **Completeness rule:** shard s is complete through `v` iff its stream holds a frame with version ≥ `v` (streams are version-monotone, so every lower version is then final), or the sequencer's `last_grant(s) ≤ v` is in the stream or closed by an epoch fence. A busy shard needs no hop; an idle one, one hop to the sequencer |
+| **O-B3:** home failover leaves the versions below the lease undecided, and system time can go backwards | **Stage 1** needs no lease: the new home bumps the home epoch, refuses frames granted under the old one, and resumes above the maximum `(v, t)` in the log. **Stage 2:** `VersionLease{through_v, through_t}`, and a new sequencer issues one beacon version to every shard. Monotonicity closes all lower holes; a shard that does not answer is failed over |
+| **O-M1:** a single-shard fresh read "at the head" breaks strict serializability across shards at N > 1 | Before answering, a shard waits until every grant it requested before the read is committed or voided. No hop is needed. At N = 1 this holds at the head, because the stream is dense |
+| **E-FD1:** a multi-shard fresh read needs no sequencer hop for `v_r` | `v_r` is the maximum of the touched shards' heads after the rule above, then completeness through `v_r` |
+| **O-M2:** "fence and read E" is not a decision, because two participants' certificates can differ | A participant decides from the **installed** end: the coordinator's failover (`seal` in stage 2, the home `Place` in stage 1), never from a fence certificate |
+| **O-M4:** stage 1 → stage 2 is not transport-only | Admitted. Authority, hole closing and the witness differ; §0 now says "same history, different authority". A `Stream{shard → DbRef}` global record moves a shard to stage 2 |
+| **E-FD4:** a shard root needs `frontier: Version` and `through: Lsn` | Adopted; `RootPublish` gains `frontier` |
+| **E-FD6:** merged files become "inherited" (`fold/src/pages/publish.rs:36`), which skews erase checks | A merge re-admits B's files under `producer = H` in a catalog-only `Publish` |
+| **E-FD8:** the F1 classification is wrong for the flush tail and `RootPublish.through` | The engine audit's corrected classification; work list `reviews/round2/engine.md` Part 2b |
+| **M-R6:** the keyring unit name `log-records/<db>/<position>` collides under versions | The frame AAD and the unit name bind `(database, stream, version, ordinal)` |
+| **M-R10:** `rtdb$batches` "per shard" contradicts V3 | A **stream-local** system-table class: owned by its stream, keyed by version, never placed; a merge unions it |
+| **E Part 2a:** the full cross-shard protocol | Adopted as §6, the candidate, with O-M2's decision rule substituted, and global writes taken out of it (V6) |
+
+## R2.3 Coordinator rulings
+
+1. **Forks and restore at N > 1** (M-R1, O-M7). The ruling keeps Logkeeper unchanged:
+   - A fork is taken from roots: every shard first flushes to a frontier ≥ version(c), as IDEAL already requires root `through ≥ c`.
+   - The child is born at N = 1. Its Logkeeper basis is `RootBasis::Fork` on home's checkpoint, and its RTDB catalog lists each parent shard's root under the cap.
+   - No shard log record is inherited, so Logkeeper's single-parent fork proof and `masking_base` stay correct. In stage 1 every frame is in home's log anyway.
+   - Restore is a V6 global write.
+2. **The fix-now set is split into two tiers.** The minimal lens argued that only persisted bytes must be fixed now; the owner chose "everything now".
+   - **Tier A**, required: formats that outlive the log.
+   - **Tier B**, chosen: formats that are transient or additive, done now to finish the foundations in one cutover.
+
+   Both are listed, so the owner can still trim Tier B.
+3. **The `collect_at` rule (F10)** becomes `version % 64`, which equals today's rule at N = 1. It is not a new policy, so the differential replay stays exact.
+4. **Differential replay** compares **plaintext** frames and keyring names modulo the naming scheme, not ciphertext (M-§3).
+5. **The `prev_v` chain in frames** (O-B1) is not adopted: the completeness rule in R2.2 does not need it.
+6. **Logkeeper limit noted:** 2^30 records per segment is about 18 min at 10^6 tx/s, so segments roll by count (O-D9).
