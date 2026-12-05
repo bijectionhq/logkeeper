@@ -32,6 +32,14 @@ pub(super) struct Wal {
 
 impl Wal {
     pub(super) fn open(dir: &Path, state: &mut Published) -> io::Result<Self> {
+        Self::open_with_sync(dir, state, durability::sync_data)
+    }
+
+    pub(super) fn open_with_sync(
+        dir: &Path,
+        state: &mut Published,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<Self> {
         match fs::symlink_metadata(dir.join("segments.wal")) {
             Ok(_) => return Err(corrupt("unsupported legacy segments.wal format; segmented WAL required")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -78,6 +86,11 @@ impl Wal {
         let path = files.get(&last).expect("last WAL exists");
         let file = open_append(path)?;
         let bytes = file.metadata()?.len() - HEADER_BYTES;
+        // A complete frame can survive a process exit before its group sync.
+        // Make the validated active tail durable before publishing its replay.
+        if bytes != 0 {
+            sync(&file)?;
+        }
         for (_, path) in files.range(..=cut) {
             fs::remove_file(path)?;
         }

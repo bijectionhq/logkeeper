@@ -218,6 +218,10 @@ retirement use deadline-ordered indexes on a keeper timer. An idle database with
 has no recurring slot I/O or replay work during another database's operations. Head resolution on a
 missing slot reads only that database's chain. See [HEADS-v1](HEADS-v1.md#keeper-tombstone-retirement).
 
+On startup, a complete active WAL frame that survived an unacknowledged write
+is validated during replay. Recovery syncs the active file before exposing any
+of its records or advances. A failed sync aborts the open.
+
 ## Pool change feed (keeper side)
 
 This is the Logkeeper half of audit-2 finding 2 (C11, RTDB `pool_watch`) and the keeper source for

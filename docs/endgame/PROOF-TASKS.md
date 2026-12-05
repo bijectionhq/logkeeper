@@ -923,7 +923,7 @@ mutation-controls: Evict an end while the head still names that writer epoch
   definite refusal and no-send assertions must fail.
 
 ## W4d-keeper-publication Advance and witness publication
-status: blocked
+status: todo
 files: keeper/src/store.rs; keeper/src/store/{commit,change,wal}.rs; keeper/src/witness.rs; keeper/src/advances.rs
 obligation: Only synced events publish an advance, even when a checkpoint
   already covers the corresponding slot. Queries and feed reads observe a
@@ -936,15 +936,8 @@ mutation-controls: Publish an advance into the decision queue before sync,
   or serialize witness dispatch with the WAL mutex. The held-sync regression
   must fail.
 
-question: Does the sync prerequisite apply to startup replay of a complete active WAL
-  frame? A process can stop after `Wal::write` flushes a complete `Advance` frame
-  and before `Wal::sync` succeeds. If the frame survives, `wal::replay` accepts
-  it and `Change::apply` records the advance. On a clean EOF `Wal::open` syncs
-  the directory but does not sync the active WAL file before `Committer::start`
-  makes the replayed state readable. S8-checkpoint-replay allows a complete
-  surviving unacknowledged tail. Should recovery explicitly sync that tail
-  before exposing it, or does the proof use the surviving validated prefix
-  for replay and require a successful group sync only for live publication?
+Startup replay shares this publication rule through the active-tail sync
+in W4d-replay-publication.
 
 ## W4d-fencing-format Only a fenced state carries fence evidence
 status: todo
@@ -1005,3 +998,15 @@ obligation: Registering a writer after its head CAS cannot displace an
 maps-to: `LocalSegments::install`, `Log::install`, `HeadAuthority::check_writer_epoch`
 mutation-controls: Let writer registration replace Fenced. The delayed
   installation assertions in the fence-eviction regression must fail.
+
+## W4d-replay-publication The validated active WAL tail is synced before publication
+status: todo
+files: keeper/src/store/wal.rs; keeper/src/store/tests.rs
+obligation: A complete active WAL frame surviving an unacknowledged
+  write is replayed only into private startup state. The file is synced
+  before the replay becomes readable or covered generations are pruned.
+  A failure aborts open. A subsequent successful open can publish the same
+  valid tail once.
+maps-to: `Wal::open_with_sync`, `wal::replay`, `SegmentStore::open_inner`
+mutation-controls: Remove the active-tail sync. The startup regression
+  with an injected sync failure must fail.

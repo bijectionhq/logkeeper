@@ -327,6 +327,42 @@ fn restores_trimmed_snapshot_and_tail_after_a_torn_write() {
 }
 
 #[test]
+fn startup_syncs_a_complete_active_tail_before_publishing_its_advances() {
+    let dir = tempfile::tempdir().unwrap();
+    let genesis = genesis();
+    let store = open(dir.path());
+    create(&store, &genesis);
+    drop(store);
+
+    let blank = || Published {
+        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
+        advances: AdvanceFeed::memory(),
+    };
+    let mut decided = blank();
+    let mut wal = Wal::open(dir.path(), &mut decided).unwrap();
+    let mut writer = TestWriter::new(1, &genesis);
+    let request = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"tail")], Lsn(0));
+    let (reply, events) = decided.segments.durable_step(&caller(), 0, WALL_US, request);
+    assert!(matches!(reply, SegReply::Accepted { accepted: Lsn(1), .. }));
+    let changes: Vec<_> = events.into_iter()
+        .map(|event| (Change::from_event(event, &decided.segments), 0))
+        .collect();
+    wal.write(&changes).unwrap();
+    drop(wal);
+
+    let failed = Wal::open_with_sync(dir.path(), &mut blank(), |_| {
+        Err(io::Error::other("active tail sync failed"))
+    });
+    let error = failed.err().expect("recovery must require a successful tail sync");
+    assert_eq!(error.to_string(), "active tail sync failed");
+
+    let recovered = open(dir.path());
+    let page = advances(&recovered, None);
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].seal.last, Lsn(1));
+}
+
+#[test]
 fn partial_checkpoint_publication_skips_each_covered_slot_only() {
     let dir = tempfile::tempdir().unwrap();
     let g = genesis();
