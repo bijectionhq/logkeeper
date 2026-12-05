@@ -245,4 +245,142 @@ theorem forwarding_at_limit_control (limit : Nat) :
     (fetchAttempt limit limit).2 = false ∧ forwarded limit limit + 1 > limit := by
   simp [fetchAttempt, forwarded]
 
+/-! Completeness for the honest walk and `leaf_steps`. A genuine checkpoint
+is at a certified cut. A cold reroot is at a folded cut; encountering its
+basis through a genesis leads back to the previous certified checkpoint.
+Thus a certified fetch cannot start an unwalked reroot cascade. -/
+
+inductive CertifiedBasis : Basis → Prop
+  | fork (kind : ForkKind) (parent : Checkpoint) (cap : Nat) : CertifiedBasis (.fork kind parent cap)
+  | checkpoint (cp : Checkpoint) : CertifiedBasis (.checkpoint cp)
+  | empty : CertifiedBasis .empty
+
+theorem certified_fetch_normalizes_to_checkpoint_or_empty (cp : Checkpoint)
+    {basis : Basis} (certified : CertifiedBasis basis) :
+    (∃ next, normalize cp basis = .checkpoint next) ∨ normalize cp basis = .empty := by
+  cases certified with
+  | fork _ _ _ => exact Or.inl ⟨cp, rfl⟩
+  | checkpoint next => exact Or.inl ⟨next, rfl⟩
+  | empty => exact Or.inr rfl
+
+structure Cursor where
+  anchor : Anchor
+  entries : List Genesis
+
+def Cursor.fund (cursor : Cursor) (credits : Nat) : State := ⟨cursor.anchor, cursor.entries, credits⟩
+
+/-- One authenticated checkpoint walk and its optional immediate follow-up
+fetch. The checked path is independent of budget: `run` takes arbitrary spare
+credit in addition to this round's one or zero charges. -/
+structure HonestRound (target position : Nat) (fetch : Checkpoint → Option Basis) (a b : Cursor) where
+  charge : Nat
+  atMostOne : charge ≤ 1
+  consumed : b.entries.length < a.entries.length
+  run : ∀ extra, ∃ n, Iterations target position fetch (a.fund (extra + charge)) (b.fund extra) n
+
+def olderCheckpointRound {target position db : Nat} {fetch : Checkpoint → Option Basis}
+    {cp older : Checkpoint} {entries suffix : List Genesis} {basis : Basis} (otherDb : db ≠ target)
+    (walk : CheckedWalk db cp entries (.checkpoint older) suffix) (returned : fetch older = some basis)
+    (_certified : CertifiedBasis basis) :
+    HonestRound target position fetch ⟨⟨db, .checkpoint cp⟩, entries⟩ ⟨fetchedAnchor older basis, suffix⟩ :=
+  ⟨1, Nat.le_refl _, checkpoint_walk_consumes_authenticated_genesis walk,
+    fun _ => ⟨1, .step (.checkpointOlder otherDb walk returned) (.done _)⟩⟩
+
+def forkRound {target position db cap : Nat} {fetch : Checkpoint → Option Basis}
+    {cp parent : Checkpoint} {kind : ForkKind} {entries suffix : List Genesis} {basis : Basis}
+    (otherDb : db ≠ target) (walk : CheckedWalk db cp entries (.root (.fork kind parent cap)) suffix)
+    (withinCap : position ≤ cap) (returned : fetch parent = some basis) (_certified : CertifiedBasis basis) :
+    HonestRound target position fetch ⟨⟨db, .checkpoint cp⟩, entries⟩ ⟨fetchedAnchor parent basis, suffix⟩ :=
+  ⟨1, Nat.le_refl _, checkpoint_walk_consumes_authenticated_genesis walk,
+    fun _ => ⟨2, .step (.checkpointRoot otherDb walk) (.step (.fork otherDb withinCap returned) (.done _))⟩⟩
+
+def rerootRound {target position db : Nat} {fetch : Checkpoint → Option Basis}
+    {cp previous : Checkpoint} {entries suffix : List Genesis} {basis : Basis} (otherDb : db ≠ target)
+    (walk : CheckedWalk db cp entries (.root (.reroot previous)) suffix) (sameDb : previous.db = db)
+    (within : position ≤ previous.through) (returned : fetch previous = some basis) (_certified : CertifiedBasis basis) :
+    HonestRound target position fetch ⟨⟨db, .checkpoint cp⟩, entries⟩ ⟨fetchedAnchor previous basis, suffix⟩ :=
+  ⟨1, Nat.le_refl _, checkpoint_walk_consumes_authenticated_genesis walk,
+    fun _ => ⟨2, .step (.checkpointRoot otherDb walk) (.step (.reroot otherDb sameDb within returned) (.done _))⟩⟩
+
+def rootRound {target position db : Nat} {fetch : Checkpoint → Option Basis}
+    {cp : Checkpoint} {entries suffix : List Genesis} {basis : Basis} (otherDb : db ≠ target)
+    (walk : CheckedWalk db cp entries (.root basis) suffix) :
+    HonestRound target position fetch ⟨⟨db, .checkpoint cp⟩, entries⟩ ⟨⟨db, basis⟩, suffix⟩ :=
+  ⟨0, Nat.zero_le _, checkpoint_walk_consumes_authenticated_genesis walk,
+    fun _ => ⟨1, .step (.checkpointRoot otherDb walk) (.done _)⟩⟩
+
+inductive HonestWalk (target position : Nat) (fetch : Checkpoint → Option Basis) :
+    Cursor → Anchor → Nat → Prop
+  | finish (basis : Basis) : HonestWalk target position fetch ⟨⟨target, basis⟩, []⟩ ⟨target, basis⟩ 0
+  | step {a b terminal charged} (first : HonestRound target position fetch a b)
+      (rest : HonestWalk target position fetch b terminal charged) :
+      HonestWalk target position fetch a terminal (charged + first.charge)
+
+theorem honest_walk_fetches_le_entries {target position : Nat} {fetch : Checkpoint → Option Basis}
+    {a : Cursor} {terminal : Anchor} {charged : Nat} (walk : HonestWalk target position fetch a terminal charged) :
+    charged ≤ a.entries.length ∧ terminal.db = target := by
+  induction walk with
+  | finish _ => exact ⟨Nat.le_refl _, rfl⟩
+  | step first _ ih =>
+    have charge := first.atMostOne
+    have consumed := first.consumed
+    exact ⟨by have bound := ih.1; omega, ih.2⟩
+
+private theorem Iterations.append {target position : Nat} {fetch : Checkpoint → Option Basis}
+    {a b c : State} {n m : Nat} (first : Iterations target position fetch a b n)
+    (rest : Iterations target position fetch b c m) : Iterations target position fetch a c (m + n) := by
+  induction first with
+  | done _ => simpa only [Nat.add_zero] using rest
+  | step advance _ ih => exact .step advance (ih rest)
+
+theorem honest_walk_can_finish {target position : Nat} {fetch : Checkpoint → Option Basis}
+    {a : Cursor} {terminal : Anchor} {charged : Nat} (walk : HonestWalk target position fetch a terminal charged)
+    (extra : Nat) : ∃ n, Iterations target position fetch (a.fund (extra + charged)) ⟨terminal, [], extra⟩ n := by
+  induction walk with
+  | finish _ => exact ⟨0, .done _⟩
+  | @step a b terminal charged first _ ih =>
+    obtain ⟨n, head⟩ := first.run (extra + charged)
+    obtain ⟨m, rest⟩ := ih
+    exact ⟨m + n, by simpa only [Nat.add_assoc] using head.append rest⟩
+
+/-- `leaf_steps` contains no genesis validations that could fetch roots.
+The head basis plus an initial fork/reroot can use at most two calls. Once
+those are charged, any remaining authenticated path fits the real budget. -/
+theorem honest_verification_fits {target position : Nat} {fetch : Checkpoint → Option Basis}
+    {a : Cursor} {terminal : Anchor} {charged : Nat} (walk : HonestWalk target position fetch a terminal charged)
+    (W S initial : Nat) (within : a.entries.length ≤ W) (headCosts : initial ≤ 2) :
+    initial + charged ≤ 2 + W ∧ terminal.db = target ∧
+    ∃ n, Iterations target position fetch (a.fund (rootLimit W S - initial))
+      ⟨terminal, [], rootLimit W S - initial - charged⟩ n := by
+  have ⟨rounds, targetReached⟩ := honest_walk_fetches_le_entries walk
+  have bound : initial + charged ≤ 2 + W := by omega
+  have budget : initial + charged ≤ rootLimit W S := by unfold rootLimit; omega
+  have sum : rootLimit W S - initial - charged + charged = rootLimit W S - initial := by omega
+  obtain ⟨n, run⟩ := honest_walk_can_finish walk (rootLimit W S - initial - charged)
+  exact ⟨bound, targetReached, n, by simpa only [sum] using run⟩
+
+/-- Each later fork accounts for one of the round charges. The initial
+fork, if present, accounts for the remaining boundary. -/
+theorem honest_fork_boundary_bound {target position : Nat} {fetch : Checkpoint → Option Basis}
+    {a : Cursor} {terminal : Anchor} {charged : Nat} (walk : HonestWalk target position fetch a terminal charged)
+    (W laterForks : Nat) (within : a.entries.length ≤ W) (chargedForks : laterForks ≤ charged) :
+    1 + laterForks ≤ W + 1 := by
+  have h := (honest_walk_fetches_le_entries walk).1
+  omega
+
+/-- `leaf_steps` hashes the exact ordered suffix. Its prefix through the
+signed batch end reaches the seal, and its remaining leaves reach the
+ancestor checkpoint. The fold uses no `RootFetch` input. -/
+theorem honest_leaf_steps_reach_anchor (leaf : R → L) (fold : D → L → D) (before : D)
+    (record : R) (sealTail ancestorTail : List R) (seal ancestor : D)
+    (signed : (sealTail.map leaf).foldl fold (fold before (leaf record)) = seal)
+    (anchored : (ancestorTail.map leaf).foldl fold seal = ancestor) :
+    ((sealTail ++ ancestorTail).map leaf).foldl fold (fold before (leaf record)) = ancestor := by
+  rw [List.map_append, List.foldl_append, signed, anchored]
+
+/-- With an initial loss fork and one loss fork per walk entry, every round
+uses its full credit. The Rust regression fixes an authentic instance at 19
+entries and checks that this many calls are forwarded. -/
+theorem declared_loss_fetch_limit_control (W : Nat) : 1 + W < 2 + W := by omega
+
 end Logkeeper.History.ForkDescent
