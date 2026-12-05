@@ -768,7 +768,7 @@ mutation-controls: omit the LSN bytes from the leaf, remove the explicit index c
   extra siblings. The corresponding position, shape or exact-consumption property must fail.
 
 ## PLAIN-reader Every admitted batch matches the stored commitments
-status: claimed: codex-logkeeper 2026-12-05T02:19:52+0100
+status: written cff5a4717956091690e8f7c4e17d32739133f14b
 files: keeper/src/core/{append,apply,fence,live,read}.rs; keeper/src/store/{checkpoint,wal}.rs;
   src/log/{reads,maintenance/fence}.rs; testkit/src/reference/reads.rs
 obligation: Append, repair and replay cannot admit a record in the absence of matching signed
