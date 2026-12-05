@@ -683,7 +683,7 @@ mutation-controls: Ignore the genesis id at the proof's first walk entry or the 
 
 ## FORK-DESCENT proof-sized termination and cost
 
-status: claimed: codex-logkeeper 2026-12-05T01:25:40+0100
+status: written 1bcfacd1a977c919ad3aa7934c025b83611f7752
 files: history/src/proof/{anchor,verify,codec}.rs; docs/endgame/CONTRACT.md §7
 obligation: Given a proof with `W` walk entries and `S` chain steps, each at most
   `MAX_PROOF_ITEMS`, verification terminates for returning root fetches. The initial
