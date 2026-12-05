@@ -9,15 +9,19 @@
 //! only until those tasks exit, and by then it holds no key.
 //!
 //! This module names nothing of `crate::log` (CRATE-GRAPH R8b): the log
-//! reaches the handle's operations through [`WriterHost`].
+//! supplies register, witness and keeper access through [`SegmentIo`].
+
+mod append;
+mod checkpoint;
+mod lanes;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use logkeeper_contract::{
-    Appended, BatchSeal, EMPTY_PLAIN_ROOT, BoxFuture, Checkpoint, Digest32, FenceCertificate, Key32, Lsn, ReadResult,
-    Record, Refusal, ResealFailed, SegmentId, SegmentRef, Signer, WriteResult, Writer,
+    Appended, BatchSeal, EMPTY_PLAIN_ROOT, BoxFuture, Checkpoint, DbRef, Digest32, FenceCertificate, IdentityVerifier, KeeperId, Key32, Lsn, ReadResult,
+    Record, Refusal, ResealFailed, SegmentId, SegmentRef, Signer, WriteError, WriteResult, Writer, roll_due,
 };
 use logkeeper_proto::{SegReply, SegRequest};
 use parking_lot::Mutex;
@@ -28,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use crate::port::PortError;
 
 /// One request on a member's lane and where its reply goes.
-pub(crate) type Job = (SegRequest, oneshot::Sender<Result<SegReply, PortError>>);
+type Job = (SegRequest, oneshot::Sender<Result<SegReply, PortError>>);
 
 /// Signs one batch seal (`SignKind::Batch`) with a segment writer key:
 /// the batch `(previous_last, last]`, the chain digest `previous` at
@@ -47,49 +51,49 @@ pub fn sign_seal(
     BatchSeal::sign_batch(signer, segment, last, previous_last, previous, chain, plain_root, commit)
 }
 
-pub(crate) struct WriterState {
-    pub(crate) next: Lsn,
+struct WriterState {
+    next: Lsn,
     /// Ciphertext chain digest at `next - 1`.
-    pub(crate) chain: Digest32,
-    pub(crate) commit: Lsn,
-    pub(crate) broken: Option<Refusal>,
-    pub(crate) beaconed: Lsn,
-    pub(crate) last_activity: Instant,
+    chain: Digest32,
+    commit: Lsn,
+    lifecycle: Lifecycle,
+    beaconed: Lsn,
+    last_activity: Instant,
     /// Every untrimmed batch this writer sealed, oldest first.
-    pub(crate) ends: Arc<BatchEnds>,
+    ends: Arc<BatchEnds>,
     /// Total AES-256-GCM record encryptions performed under this segment's `K_S`,
     /// including unacknowledged or failed appends (`IDEAL.md` §0.1, `2^30` bound).
-    pub(crate) encryptions: u64,
+    encryptions: u64,
 }
 
-pub(crate) const MAX_BATCH_ENDS: usize = 1 << 16;
+const MAX_BATCH_ENDS: usize = 1 << 16;
 
 /// One batch a writer sealed: its span `(previous_last, last]` and the
 /// chain digests at both ends and the plaintext root. Re-signing it keeps them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BatchEnd {
-    pub(crate) last: Lsn,
-    pub(crate) previous_last: Lsn,
-    pub(crate) previous: Digest32,
-    pub(crate) chain: Digest32,
-    pub(crate) plain_root: Digest32,
+    last: Lsn,
+    previous_last: Lsn,
+    previous: Digest32,
+    chain: Digest32,
+    plain_root: Digest32,
 }
 
 impl BatchEnd {
     /// Its seal under `signer` for `segment` with `commit`.
-    pub(crate) fn seal(&self, signer: &Signer, segment: SegmentId, commit: Lsn) -> BatchSeal {
+    fn seal(&self, signer: &Signer, segment: SegmentId, commit: Lsn) -> BatchSeal {
         sign_seal(signer, segment, self.last, self.previous_last, self.previous, self.chain, self.plain_root, commit)
     }
 
     /// Whether its batch holds `at`.
-    pub(crate) fn holds(&self, at: Lsn) -> bool {
+    fn holds(&self, at: Lsn) -> bool {
         logkeeper_law::seal_holds(self.previous_last.0, self.last.0, at.0)
     }
 }
 
 impl WriterState {
     /// A beacon re-signs the stored batch end, or signs the empty batch.
-    pub(crate) fn beacon_end(&self) -> BatchEnd {
+    fn beacon_end(&self) -> BatchEnd {
         let last = Lsn(self.next.0 - 1);
         self.ends.back().copied().unwrap_or(BatchEnd {
             last,
@@ -125,39 +129,77 @@ pub(crate) struct SealedPredecessor {
     pub(crate) own: Option<(Arc<Signer>, Arc<BatchEnds>)>,
 }
 
-/// Every key a writer holds: taken (and so zeroized: `Signer` and `Key32`
-/// zeroize on drop) when its handle drops.
-pub(crate) struct Secrets {
-    pub(crate) signer: Arc<Signer>,
-    /// Per-segment data key `K_S` used to seal every payload before `append`.
-    pub(crate) data_key: Key32,
-    /// Sealed predecessors of the segment, newest first, with the signers of
-    /// those this process wrote.
-    pub(crate) predecessors: Vec<SealedPredecessor>,
+/// Every key a writer holds while its handle lives.
+struct Secrets {
+    signer: Arc<Signer>,
+    data_key: Key32,
+    predecessors: Vec<SealedPredecessor>,
 }
 
-/// One segment this process writes: installed by its own winning CAS.
+enum Lifecycle {
+    Live(Secrets),
+    Degraded(Secrets),
+    Broken(Refusal, Secrets),
+    Released,
+}
+
+impl Lifecycle {
+    fn secrets(&self) -> Option<&Secrets> {
+        match self {
+            Self::Live(secrets) | Self::Degraded(secrets) | Self::Broken(_, secrets) => Some(secrets),
+            Self::Released => None,
+        }
+    }
+
+    fn break_with(&mut self, refusal: Refusal) {
+        let state = std::mem::replace(self, Self::Released);
+        *self = match state {
+            Self::Live(keys) | Self::Degraded(keys) => Self::Broken(refusal, keys),
+            Self::Broken(_, keys) if refusal == Refusal::Fenced => Self::Broken(refusal, keys),
+            state => state,
+        };
+    }
+
+    fn degrade(&mut self) {
+        let state = std::mem::replace(self, Self::Released);
+        *self = match state {
+            Self::Live(keys) => Self::Degraded(keys),
+            state => state,
+        };
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WriterTuning {
+    pub(crate) call_timeout: Duration,
+    pub(crate) retries: u32,
+    pub(crate) beacon_interval: Duration,
+    pub(crate) beacon_delay: Duration,
+    pub(crate) segment_lifetime: Duration,
+    pub(crate) max_segment_records: u64,
+}
+
+/// One segment this process writes after its winning CAS.
 pub(crate) struct WriterCore {
-    pub(crate) segment: SegmentRef,
-    /// `None` once the handle dropped: nothing may sign or seal any more.
-    pub(crate) secrets: Mutex<Option<Secrets>>,
-    pub(crate) created_at: Instant,
-    pub(crate) state: Mutex<WriterState>,
-    pub(crate) lanes: Vec<mpsc::UnboundedSender<Job>>,
-    pub(crate) notify: Notify,
-    pub(crate) stop: CancellationToken,
-    pub(crate) degraded: AtomicBool,
+    segment: SegmentRef,
+    created_at: Instant,
+    state: Mutex<WriterState>,
+    lanes: Vec<mpsc::UnboundedSender<Job>>,
+    notify: Notify,
+    stop: CancellationToken,
+    tuning: WriterTuning,
 }
 
 impl WriterCore {
     pub(crate) fn mark(&self, error: Refusal) {
-        let mut state = self.state.lock();
-        if state.broken.is_none() || error == Refusal::Fenced {
-            state.broken = Some(error);
-        }
+        self.state.lock().lifecycle.break_with(error);
     }
 
-    pub(crate) fn send(&self, request: &SegRequest) -> Vec<oneshot::Receiver<Result<SegReply, PortError>>> {
+    pub(crate) fn halt(&self) {
+        self.stop.cancel();
+    }
+
+    fn send(&self, request: &SegRequest) -> Vec<oneshot::Receiver<Result<SegReply, PortError>>> {
         self.lanes
             .iter()
             .map(|lane| {
@@ -168,49 +210,72 @@ impl WriterCore {
             .collect()
     }
 
-    /// The segment signer, while the handle lives.
+    #[cfg(feature = "testing")]
     pub(crate) fn signer(&self) -> Option<Arc<Signer>> {
-        self.secrets.lock().as_ref().map(|secrets| secrets.signer.clone())
+        Some(self.state.lock().lifecycle.secrets()?.signer.clone())
     }
 
-    /// Whether the handle dropped (its keys are gone).
     pub(crate) fn released(&self) -> bool {
-        self.secrets.lock().is_none()
+        matches!(self.state.lock().lifecycle, Lifecycle::Released)
     }
 
-    pub(crate) fn is_degraded(&self) -> bool {
-        self.degraded.load(Ordering::Relaxed)
+    pub(crate) fn trim_ends(&self, through: Lsn) {
+        let mut state = self.state.lock();
+        let ends = Arc::make_mut(&mut state.ends);
+        while ends.get(1).is_some_and(|end| end.last <= through) {
+            ends.pop_front();
+        }
+    }
+
+    pub(crate) fn predecessor_material(
+        &self,
+    ) -> Option<(Arc<Signer>, Arc<BatchEnds>, Vec<SealedPredecessor>)> {
+        let state = self.state.lock();
+        let secrets = state.lifecycle.secrets()?;
+        Some((secrets.signer.clone(), state.ends.clone(), secrets.predecessors.clone()))
+    }
+
+    fn needs_reseal(&self) -> bool {
+        let state = self.state.lock();
+        !matches!(state.lifecycle, Lifecycle::Live(_)) || roll_due(
+            self.created_at.elapsed(),
+            state.encryptions,
+            self.tuning.segment_lifetime,
+            self.tuning.max_segment_records,
+        )
     }
 }
 
-/// What a [`WriterHandle`] asks of the log that installed it.
-pub(crate) trait WriterHost: Send + Sync {
-    fn append<'a>(
+/// A reseal refusal before any fence may return the original capability.
+pub(crate) enum ResealRefusal {
+    Retain(WriteError),
+    Consume(WriteError),
+}
+
+/// Effects a writer needs from the node that installed it.
+pub(crate) trait SegmentIo: Send + Sync {
+    fn check_split_open<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<()>>;
+    fn recorded_end<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<Lsn>>>;
+    fn note_acks(&self, acks: &[(KeeperId, i64)], sent_at: Instant);
+    fn verifier(&self) -> &dyn IdentityVerifier;
+    fn reseal<'a>(
         &'a self,
-        core: &'a Arc<WriterCore>,
-        at: Lsn,
-        records: Vec<Record>,
-    ) -> BoxFuture<'a, WriteResult<Appended>>;
-    fn checkpoint(&self, core: &WriterCore, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint>;
-    fn committed_seal(&self, core: &WriterCore, through: Lsn) -> ReadResult<BatchSeal>;
-    fn committed_seal_holding(&self, core: &WriterCore, at: Lsn) -> ReadResult<BatchSeal>;
-    fn needs_reseal(&self, core: &WriterCore) -> bool;
-    /// Self-seals `handle`'s segment, consuming it.
-    fn reseal(
-        &self,
-        handle: WriterHandle,
+        segment: &'a SegmentRef,
         checkpoint: Option<Checkpoint>,
-    ) -> BoxFuture<'static, Result<Box<dyn Writer>, ResealFailed>>;
-    /// Forgets the core (the handle dropped).
+    ) -> BoxFuture<'a, Result<Box<dyn Writer>, ResealRefusal>>;
     fn release(&self, segment: SegmentId);
 }
 
-/// The capability to write one segment. Not `Clone`, not `Copy`: the only
-/// way to append. Dropping it stops the beacons and lanes and zeroizes the
-/// keys; it does not fence the segment.
+/// The unique writer handle. Dropping it stops its tasks and releases its keys.
 pub(crate) struct WriterHandle {
-    pub(crate) host: Arc<dyn WriterHost>,
-    pub(crate) core: Arc<WriterCore>,
+    io: Arc<dyn SegmentIo>,
+    core: Arc<WriterCore>,
+}
+
+impl WriterHandle {
+    pub(crate) fn new(core: Arc<WriterCore>, io: Arc<dyn SegmentIo>) -> Self {
+        Self { core, io }
+    }
 }
 
 impl Writer for WriterHandle {
@@ -219,39 +284,71 @@ impl Writer for WriterHandle {
     }
 
     fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>> {
-        self.host.append(&self.core, at, records)
+        Box::pin(self.core.append(self.io.as_ref(), at, records))
     }
 
     fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint> {
-        self.host.checkpoint(&self.core, through, root, last_masking)
+        self.core.checkpoint(through, root, last_masking, self.io.verifier())
     }
 
     fn committed_seal(&self, through: Lsn) -> ReadResult<BatchSeal> {
-        self.host.committed_seal(&self.core, through)
+        self.core.committed_seal(through)
     }
 
     fn committed_seal_holding(&self, at: Lsn) -> ReadResult<BatchSeal> {
-        self.host.committed_seal_holding(&self.core, at)
+        self.core.committed_seal_holding(at)
     }
 
     fn needs_reseal(&self) -> bool {
-        self.host.needs_reseal(&self.core)
+        self.core.needs_reseal()
     }
 
     fn reseal(
         self: Box<Self>,
         checkpoint: Option<Checkpoint>,
     ) -> BoxFuture<'static, Result<Box<dyn Writer>, ResealFailed>> {
-        let host = self.host.clone();
-        host.reseal(*self, checkpoint)
+        Box::pin(async move {
+            match self.io.reseal(&self.core.segment, checkpoint).await {
+                Ok(writer) => Ok(writer),
+                Err(ResealRefusal::Retain(error)) => Err(ResealFailed { error, writer: Some(self) }),
+                Err(ResealRefusal::Consume(error)) => Err(ResealFailed { error, writer: None }),
+            }
+        })
     }
 }
 
 impl Drop for WriterHandle {
     fn drop(&mut self) {
-        self.core.stop.cancel();
-        // Taking the secrets drops the last handle-side copy of every key.
-        drop(self.core.secrets.lock().take());
-        self.host.release(self.core.segment.id);
+        self.core.halt();
+        self.core.state.lock().lifecycle = Lifecycle::Released;
+        self.io.release(self.core.segment.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_preserves_fence_and_cannot_reacquire_released_keys() {
+        let mut lifecycle = Lifecycle::Live(Secrets {
+            signer: Arc::new(Signer::from_seed(&[3; 32])),
+            data_key: Key32::new([7; 32]),
+            predecessors: Vec::new(),
+        });
+        lifecycle.degrade();
+        assert!(matches!(lifecycle, Lifecycle::Degraded(_)));
+        lifecycle.break_with(Refusal::Expired);
+        lifecycle.break_with(Refusal::Fenced);
+        lifecycle.degrade();
+        lifecycle.break_with(Refusal::Expired);
+        assert!(matches!(lifecycle, Lifecycle::Broken(Refusal::Fenced, _)));
+        assert!(lifecycle.secrets().is_some());
+
+        lifecycle = Lifecycle::Released;
+        lifecycle.break_with(Refusal::Fenced);
+        lifecycle.degrade();
+        assert!(matches!(lifecycle, Lifecycle::Released));
+        assert!(lifecycle.secrets().is_none());
     }
 }

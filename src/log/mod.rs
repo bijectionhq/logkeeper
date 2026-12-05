@@ -10,7 +10,6 @@
 //! only decide how fast things happen.
 
 mod advances;
-mod checkpoint;
 mod clock;
 mod genesis;
 mod heads;
@@ -18,14 +17,14 @@ mod maintenance;
 mod local;
 mod reads;
 mod recovery_bound;
-mod writer_host;
+mod segment_io;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use logkeeper_contract::{
-    BatchSeal, CellId, D_SEG, DbRef, HeadRecord, IdentityVerifier, KeeperId, KeyDigest, Lsn,
+    CellId, D_SEG, DbRef, HeadRecord, IdentityVerifier, KeeperId, KeyDigest, Lsn,
     MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, WITNESS_REUSE, ReadResult, Refusal, RootFetch, SegmentId,
     SegmentKeyError, SegmentKeys, UnknownCause, Witnessed, WriteError,
 };
@@ -301,14 +300,8 @@ pub struct Log {
     clock: Arc<WitnessClock>,
 }
 
-/// The caller's refusal for a keeper's `refusal`. `sent` is the seal the
-/// refused request carried (Append, Beacon, Repair), if any: an
-/// `Equivocated` refusal reaches the caller with the keeper's evidence and
-/// that seal (HEADS-v1, "Equivocation reaches the writer"). A request that
-/// carried no seal cannot be refused `Equivocated`; if a keeper does, the
-/// answer is `Corrupted`. The caller filters `held` first (it must verify
-/// under the segment key and equivocate with `sent`).
-fn refusal_error(refusal: SegRefusal, sent: Option<&BatchSeal>) -> Refusal {
+/// The caller's refusal for a request without a batch seal.
+fn refusal_error(refusal: SegRefusal) -> Refusal {
     match refusal {
         SegRefusal::Fenced => Refusal::Fenced,
         SegRefusal::NotWriter => Refusal::NotWriter,
@@ -322,14 +315,7 @@ fn refusal_error(refusal: SegRefusal, sent: Option<&BatchSeal>) -> Refusal {
         SegRefusal::FormatUnsupported => Refusal::FormatUnsupported,
         SegRefusal::Trimmed { base } => Refusal::Trimmed { base },
         SegRefusal::Forged | SegRefusal::PlainRootMismatch { .. } => Refusal::Corrupted,
-        // HEADS-v1 H2: a definite refusal; two holders of the writer key.
-        SegRefusal::Equivocated { held } => match sent {
-            Some(sent) => Refusal::Equivocated {
-                held: held.map(Box::new),
-                sent: Box::new(*sent),
-            },
-            None => Refusal::Corrupted,
-        },
+        SegRefusal::Equivocated { .. } => Refusal::Corrupted,
         SegRefusal::Expired => Refusal::Expired,
         SegRefusal::CursorExpired { interval, floor, incarnation } => Refusal::CursorExpired { interval, floor, incarnation },
         SegRefusal::NotMember

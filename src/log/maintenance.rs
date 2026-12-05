@@ -1,7 +1,6 @@
 mod fence;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::time::Duration;
 
 use logkeeper_contract::{
@@ -105,11 +104,7 @@ impl Log {
         .await;
         if replies.iter().any(|r| matches!(r, Ok(SegReply::State(_)))) {
             if let Some(writer) = self.segments.local.lock().writer(segment.id) {
-                let mut state = writer.state.lock();
-                let ends = Arc::make_mut(&mut state.ends);
-                while ends.get(1).is_some_and(|end| end.last <= through) {
-                    ends.pop_front();
-                }
+                writer.trim_ends(through);
             }
             Ok(())
         } else {

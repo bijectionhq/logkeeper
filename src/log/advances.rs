@@ -29,7 +29,7 @@ impl PoolFeed for Log {
                 SegReply::Advances(answer) => answer,
                 SegReply::Refused(SegRefusal::CursorExpired { interval, .. })
                     if interval as usize >= intervals.len() => return Err(Refusal::Corrupted),
-                SegReply::Refused(refusal) => return Err(refusal_error(refusal, None)),
+                SegReply::Refused(refusal) => return Err(refusal_error(refusal)),
                 _ => return Err(Refusal::Corrupted),
             };
             if answer.pages.len() != intervals.len() || !answer.pages.iter().zip(intervals)

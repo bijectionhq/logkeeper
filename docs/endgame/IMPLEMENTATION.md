@@ -124,7 +124,7 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
 - `writer.rs` — the `Writer` capability: `WriterCore` (state, lanes, beacons'
   target), `Secrets` (signer, `K_S`, own predecessors' signers: taken, and so
   zeroized, when the handle drops), `WriterHandle` (`Box<dyn Writer>`; not `Clone`),
-  and `WriterHost`, through which the handle reaches the `Log` (no module cycle).
+  and `SegmentIo`, through which the writer requests register, witness and reseal effects.
   `Log`'s `Inner::writers` holds `Weak<WriterCore>` only.
 - Witness inliers (`contract/src/api.rs`, `law/src/acceptance.rs`):
   `Witnessed::inliers` keeps the answers at most `MAX_WITNESS_STEP` above the

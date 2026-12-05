@@ -1,6 +1,5 @@
 use std::collections::HashSet;
-use std::sync::{Arc, atomic::AtomicBool};
-use std::time::Duration;
+use std::sync::Arc;
 
 use logkeeper_contract::{
     DbRef, FeedKey, HeadVersion, KeeperId, Key32, LOG_FORMAT, Lsn, Predecessor, QUORUM, ReadResult, Refusal,
@@ -8,18 +7,12 @@ use logkeeper_contract::{
 };
 use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, seal_verifies};
-use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc};
-use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
-use crate::port::{KeeperPort, PortError};
 use crate::writer::{
-    Job, MAX_PREDECESSORS, SealedPredecessor, Secrets, WriterCore, WriterHandle,
-    WriterState,
+    MAX_PREDECESSORS, SealedPredecessor, WriterCore, WriterHandle, WriterTuning,
 };
 
-use super::{Log, LogConfig, random_nonce, refusal_error, segment_key_error};
+use super::{Log, random_nonce, refusal_error, segment_key_error};
 
 /// Genesis rounds before a seal settles for two live members of three.
 const GENESIS_ATTEMPTS: usize = 4;
@@ -95,7 +88,7 @@ impl Log {
                         return Err(Refusal::NotInScope);
                     }
                     Ok(SegReply::Refused(refusal)) => {
-                        last_error = refusal_error(refusal, None);
+                        last_error = refusal_error(refusal);
                         exclude.insert(member.keeper);
                     }
                     _ => {
@@ -134,54 +127,21 @@ impl Log {
         data_key: Key32,
         predecessors: Vec<SealedPredecessor>,
     ) -> WriterHandle {
-        let stop = CancellationToken::new();
-        let lanes = segment
-            .genesis
-            .members
-            .iter()
-            .map(|member| {
-                let (tx, rx) = mpsc::unbounded_channel::<Job>();
-                tokio::spawn(lane(
-                    self.segments.io.port.clone(),
-                    self.segments.io.config.clone(),
-                    member.keeper,
-                    rx,
-                    stop.clone(),
-                ));
-                tx
-            })
-            .collect();
-        let pred_end = segment.genesis.predecessor_end();
-        let now = Instant::now();
-        let writer = Arc::new(WriterCore {
-            segment: segment.clone(),
-            secrets: Mutex::new(Some(Secrets {
-                signer: Arc::new(signer),
-                data_key,
-                predecessors,
-            })),
-            created_at: now,
-            state: Mutex::new(WriterState {
-                next: segment.genesis.base,
-                chain: chain_base(segment.id),
-                commit: pred_end,
-                broken: None,
-                beaconed: pred_end,
-                last_activity: now,
-                ends: Arc::default(),
-                encryptions: 0,
-            }),
-            lanes,
-            notify: Notify::new(),
-            stop,
-            degraded: AtomicBool::new(false),
-        });
-        tokio::spawn(beacons(writer.clone(), self.segments.io.config.clone()));
-        self.segments.local.lock().install(segment.id, &writer);
-        WriterHandle {
-            host: Arc::new(self.clone()),
-            core: writer,
-        }
+        let config = self.config();
+        let tuning = WriterTuning {
+            call_timeout: config.call_timeout,
+            retries: config.retries,
+            beacon_interval: config.beacon_interval,
+            beacon_delay: config.beacon_delay,
+            segment_lifetime: config.segment_lifetime,
+            max_segment_records: config.max_segment_records,
+        };
+        let id = segment.id;
+        let writer = WriterCore::start(
+            segment, signer, data_key, predecessors, self.segments.io.port.clone(), tuning,
+        );
+        self.segments.local.lock().install(id, &writer);
+        WriterHandle::new(writer, Arc::new(self.clone()))
     }
 
     /// The sealed predecessors of a just-installed segment, newest first: the
@@ -219,16 +179,7 @@ impl Log {
         };
         let mut predecessors = Vec::new();
         // The old writer's keys, while its handle lives (a self-seal).
-        let own = old_writer.and_then(|writer| {
-            let secrets = writer.secrets.lock();
-            secrets.as_ref().map(|secrets| {
-                (
-                    secrets.signer.clone(),
-                    writer.state.lock().ends.clone(),
-                    secrets.predecessors.clone(),
-                )
-            })
-        });
+        let own = old_writer.and_then(WriterCore::predecessor_material);
         if let Some((signer, ends, older)) = own {
             first.own = Some((signer, ends));
             predecessors.push(first);
@@ -333,103 +284,5 @@ impl Log {
             return Err(Refusal::Corrupted);
         }
         Ok(())
-    }
-}
-
-async fn lane(
-    port: Arc<dyn KeeperPort>,
-    config: LogConfig,
-    keeper: KeeperId,
-    mut jobs: mpsc::UnboundedReceiver<Job>,
-    stop: CancellationToken,
-) {
-    loop {
-        let (request, reply) = tokio::select! {
-            _ = stop.cancelled() => return,
-            job = jobs.recv() => match job { Some(job) => job, None => return },
-        };
-        let mut outcome = Err(PortError::Unreachable);
-        for attempt in 0..=config.retries {
-            outcome =
-                match tokio::time::timeout(config.call_timeout, port.call(keeper, request.clone()))
-                    .await
-                {
-                    Ok(reply) => reply,
-                    Err(_) => Err(PortError::TimedOut),
-                };
-            match &outcome {
-                Ok(_) => break,
-                Err(_) if matches!(request, SegRequest::Beacon { .. }) => break,
-                Err(_) if attempt < config.retries => {
-                    tokio::time::sleep(Duration::from_millis(5 << attempt)).await;
-                }
-                Err(_) => {}
-            }
-        }
-        let _ = reply.send(outcome);
-    }
-}
-
-async fn beacons(writer: Arc<WriterCore>, config: LogConfig) {
-    loop {
-        let idle_at = writer.state.lock().last_activity + config.beacon_interval;
-        let notified = tokio::select! {
-            _ = writer.stop.cancelled() => return,
-            _ = writer.notify.notified() => true,
-            _ = tokio::time::sleep_until(idle_at) => false,
-        };
-        if notified {
-            tokio::time::sleep(config.beacon_delay).await;
-        }
-        let strong = &writer;
-        // The handle dropped: no key signs any more.
-        let Some(signer) = strong.signer() else {
-            return;
-        };
-        let request = {
-            let mut state = strong.state.lock();
-            let now = Instant::now();
-            if strong.created_at.elapsed() >= config.segment_lifetime {
-                state.broken = Some(Refusal::Expired);
-                return;
-            }
-            let due = state.commit > state.beaconed
-                || now >= state.last_activity + config.beacon_interval;
-            if state.broken.is_some() {
-                return;
-            }
-            if !due {
-                continue;
-            }
-            state.beaconed = state.commit;
-            state.last_activity = now;
-            SegRequest::Beacon {
-                segment: strong.segment.id,
-                // HEADS-v1 H1: the last batch end re-signed from `ends`, its
-                // span and `previous` kept (the empty beacon before any
-                // batch): a keeper refuses any other `previous` at that end.
-                seal: state.beacon_end().seal(&signer, strong.segment.id, state.commit),
-            }
-        };
-        for receiver in strong.send(&request) {
-            let watch = Arc::downgrade(strong);
-            tokio::spawn(async move {
-                let error = match receiver.await {
-                    Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => Refusal::Fenced,
-                    Ok(Ok(SegReply::Refused(SegRefusal::Expired | SegRefusal::NotFound))) => {
-                        Refusal::Expired
-                    }
-                    // HEADS-v1, "Equivocation reaches the writer": another
-                    // holder of the writer key signed a disagreeing seal.
-                    // The capability is compromised: its next append
-                    // refuses `Fenced` before sending, and it reseals.
-                    Ok(Ok(SegReply::Refused(SegRefusal::Equivocated { .. }))) => Refusal::Fenced,
-                    _ => return,
-                };
-                if let Some(writer) = watch.upgrade() {
-                    writer.mark(error);
-                }
-            });
-        }
     }
 }

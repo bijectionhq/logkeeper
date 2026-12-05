@@ -1,10 +1,8 @@
-use logkeeper_contract::{BatchSeal, Checkpoint, Digest32, Lsn, ReadResult, Refusal};
+use logkeeper_contract::{BatchSeal, Checkpoint, Digest32, IdentityVerifier, Lsn, ReadResult, Refusal};
 
-use crate::writer::WriterCore;
+use super::WriterCore;
 
-use super::Log;
-
-impl Log {
+impl WriterCore {
     /// Produces a [`Checkpoint`] for a cut at `through`, under the authority
     /// of the writer of the writer's segment:
     ///
@@ -28,21 +26,21 @@ impl Log {
     /// `last_masking` must lie in `[masking_base, through]` of the segment
     /// the evidence names (`InvalidBasis` otherwise). Every result verifies
     /// under [`Checkpoint::verify_evidence`].
-    pub(super) fn writer_checkpoint(
+    pub(super) fn checkpoint(
         &self,
-        writer: &WriterCore,
         through: Lsn,
         root: Digest32,
         last_masking: Lsn,
+        verifier: &dyn IdentityVerifier,
     ) -> ReadResult<Checkpoint> {
-        let segment = &writer.segment;
+        let segment = &self.segment;
         if through < segment.genesis.base {
-            return self.checkpoint_predecessor(writer, through, root, last_masking);
+            return self.checkpoint_predecessor(through, root, last_masking, verifier);
         }
         if last_masking < segment.genesis.masking_base || last_masking > through {
             return Err(Refusal::InvalidBasis);
         }
-        let seal = Self::own_committed_seal(writer, through)?;
+        let seal = self.committed_seal(through)?;
         Ok(Checkpoint::committed(
             segment,
             through,
@@ -53,9 +51,9 @@ impl Log {
         ))
     }
 
-    pub(super) fn own_committed_seal(writer: &WriterCore, through: Lsn) -> ReadResult<BatchSeal> {
-        let signer = writer.signer().ok_or(Refusal::NotWriter)?;
-        let state = writer.state.lock();
+    pub(super) fn committed_seal(&self, through: Lsn) -> ReadResult<BatchSeal> {
+        let state = self.state.lock();
+        let signer = &state.lifecycle.secrets().ok_or(Refusal::NotWriter)?.signer;
         let end = state
             .ends
             .iter()
@@ -68,16 +66,16 @@ impl Log {
             });
         }
         // HEADS-v1 H1: the re-signature keeps the batch's span and `previous`.
-        Ok(end.seal(&signer, writer.segment.id, state.commit))
+        Ok(end.seal(signer, self.segment.id, state.commit))
     }
 
     /// `Writer::committed_seal_holding` (HEADS-v1 H8): the seal of the batch
     /// holding `at`, in this writer's segment (`commit` = the writer's) or
     /// in a sealed predecessor it wrote (`commit = E(P)`).
-    pub(super) fn own_committed_seal_holding(writer: &WriterCore, at: Lsn) -> ReadResult<BatchSeal> {
-        if at >= writer.segment.genesis.base {
-            let signer = writer.signer().ok_or(Refusal::NotWriter)?;
-            let state = writer.state.lock();
+    pub(super) fn committed_seal_holding(&self, at: Lsn) -> ReadResult<BatchSeal> {
+        if at >= self.segment.genesis.base {
+            let state = self.state.lock();
+            let signer = &state.lifecycle.secrets().ok_or(Refusal::NotWriter)?.signer;
             let end = state
                 .ends
                 .iter()
@@ -89,12 +87,9 @@ impl Log {
                     commit: state.commit,
                 });
             }
-            return Ok(end.seal(&signer, writer.segment.id, state.commit));
+            return Ok(end.seal(signer, self.segment.id, state.commit));
         }
-        let pred = writer
-            .secrets
-            .lock()
-            .as_ref()
+        let pred = self.state.lock().lifecycle.secrets()
             .ok_or(Refusal::NotWriter)?
             .predecessors
             .iter()
@@ -119,15 +114,12 @@ impl Log {
     /// `Writer::checkpoint` for a `through` in a sealed predecessor.
     fn checkpoint_predecessor(
         &self,
-        writer: &WriterCore,
         through: Lsn,
         root: Digest32,
         last_masking: Lsn,
+        verifier: &dyn IdentityVerifier,
     ) -> ReadResult<Checkpoint> {
-        let pred = writer
-            .secrets
-            .lock()
-            .as_ref()
+        let pred = self.state.lock().lifecycle.secrets()
             .ok_or(Refusal::NotWriter)?
             .predecessors
             .iter()
@@ -167,7 +159,7 @@ impl Log {
             Checkpoint::committed(&pred.segment, through, end.chain, root, last_masking, seal)
         };
         checkpoint
-            .verify_evidence(self.verifier())
+            .verify_evidence(verifier)
             .map_err(|_| Refusal::Needed { through: pred.end })?;
         Ok(checkpoint)
     }

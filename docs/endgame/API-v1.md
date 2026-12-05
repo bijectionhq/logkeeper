@@ -561,22 +561,20 @@ impl NodeConfig {
 }
 
 // src/writer.rs (private)
-struct WriterCore {
-    segment: SegmentRef,
-    secrets: Mutex<Option<Secrets>>,   // taken (and so zeroized) by WriterHandle::drop
-    predecessors: Vec<SealedPredecessor>,  // `own` signers move into `Secrets`
-    created_at: Instant,
-    state: Mutex<WriterState>,
-    lanes: Vec<mpsc::UnboundedSender<Job>>,
-    notify: Notify,
-    stop: CancellationToken,
-    degraded: AtomicBool,
+enum Lifecycle {
+    Live(Secrets),
+    Degraded(Secrets),
+    Broken(Refusal, Secrets),
+    Released,
 }
-struct Secrets { signer: Arc<Signer>, data_key: Key32, own: Vec<(SegmentId, Arc<Signer>)> }
-pub(crate) struct WriterHandle { host: Arc<dyn WriterHost>, core: Arc<WriterCore> }   // no Clone, no Copy
-impl logkeeper_contract::Writer for WriterHandle { .. }
-impl Drop for WriterHandle { fn drop(&mut self) { /* stop.cancel(); secrets.take(); host.release(segment) */ } }
+// WriterCore owns append, beacon, checkpoint and commitment handling.
+// WriterHandle implements Writer and uses SegmentIo for node effects.
 ```
+
+Append requires a live writer. Degradation still permits beacons. A broken writer retains
+its keys for checkpoint evidence until its handle is released. Fence evidence continues
+to refuse subsequent appends even after the roll deadline. Release drops the keys and
+cancels the lanes and beacons.
 
 The client composes `HeadAuthority` for the register and its CAS, `SegmentReader`
 for keeper reads and segment-local state, and `WitnessClock` for the reusable interval.

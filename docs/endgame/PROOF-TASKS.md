@@ -122,7 +122,7 @@ obligation: Verify, as shipped, `pub fn append_outcome(sent: bool, any_held: boo
   name) `append_outcome_definite_only_if_nothing_held(sent, any_held, any_fenced, any_expired)`: for every
   input, `append_outcome(..)` is not `Unknown` implies `!sent || !any_held`, and is `DefiniteUnreachable`
   implies `!sent`. Raise `min_verified_functions` by 2 (the function and the law), counted on the run.
-maps-to: logkeeper_law::append_outcome (law/src/segment.rs); its caller `Log::writer_append` (src/log/writer_host.rs)
+maps-to: logkeeper_law::append_outcome (law/src/segment.rs); its caller `WriterCore::append` (src/writer/append.rs)
 mutation-controls: append-unknown-as-definite: file law/src/segment.rs, find `    } else if any_held {\n
   AppendOutcome::Unknown\n    } else if any_fenced {` replace `    } else if any_fenced {` (ignores `any_held`),
   expect `{file: law/src/segment.rs, function: append_outcome, category: postcondition not satisfied}`;
@@ -511,7 +511,7 @@ answer: (c7, 2026-12-04) FIX: duplicate Append checks the held seal at the end i
 ## HEADS-equivocation-reaches-writer An append reports equivocation, and definitely only when no member can hold the batch
 status: written c0b5839ee53a53ea279c5707bd7a8ad1f5c82a74
 files: law/src/segment.rs (`EquivocationReport`, `append_equivocation`, its `ensures`; `append_outcome` unchanged);
-  verification/verus/log_rules/{laws.rs, area.json}; src/log/writer_host.rs (`Log::writer_append`);
+  verification/verus/log_rules/{laws.rs, area.json}; src/writer/append.rs (`WriterCore::append`);
   docs/endgame/HEADS-v1.md "Equivocation reaches the writer", API-v1.md §5.2
 obligation: (1) Verify, as shipped, `pub fn append_equivocation(sent: bool, any_held: bool, any_equivocated:
   bool) -> EquivocationReport` (module `segment`, already in the harness) and its `ensures`: `!(sent &&
@@ -523,8 +523,8 @@ obligation: (1) Verify, as shipped, `pub fn append_equivocation(sent: bool, any_
   `append_equivocation(..) != NotSeen` (an equivocation after a send is always reported). Raise
   `min_verified_functions` by 2, counted on the run. The caller passes `any_held` exactly as for `append_outcome`
   (a member that accepted, even short, or never answered); an `Equivocated` member is a refusal, so not held.
-maps-to: logkeeper_law::append_equivocation (law/src/segment.rs); its caller `Log::writer_append`
-  (src/log/writer_host.rs), which returns `WriteError::Definite(Refusal::Equivocated { held, sent })` on
+maps-to: logkeeper_law::append_equivocation (law/src/segment.rs); its caller `WriterCore::append`
+  (src/writer/append.rs), which returns `WriteError::Definite(Refusal::Equivocated { held, sent })` on
   `Definite` and `WriteError::Unknown(Unknown { cause: UnknownCause::Equivocated { held, sent } })` on `Unknown`
 mutation-controls: equivocation-unknown-as-definite: file law/src/segment.rs, find `    } else if any_held {\n
   EquivocationReport::Unknown\n    } else {` replace `    } else if false {` for the first line (ignores
@@ -678,7 +678,7 @@ obligation: A source call invoked after a committed split observes the irreversi
   the split return definite Ended with the current head. Reseal yields no writer. For calls
   that overlap the split, fencing and quorum intersection preserve the cut and an ambiguous
   keeper outcome remains Unknown when a keeper may hold what was sent.
-maps-to: `Log::check_split_open`, `Log::{writer_append, fence, seal_steps, reseal_handle}`
+maps-to: `HeadAuthority::check_split_open`, `WriterCore::append`, `Log::{fence, seal_steps, reseal_segment}`
 mutation-controls: Remove the append authority check or let an ended reseal return its writer.
 
 ## SPLIT-anchor The fenced split header anchors its final segment
@@ -727,12 +727,12 @@ mutation-controls: Let a fetched fork basis supply a fork without advancing the 
 
 ## PLAIN-H1 Honest append signs the ciphertext chain and the plaintext root of one batch
 status: written 1341a6e47cc59de6e47249b3e82523bc6f352c84
-files: contract/src/{segment,plain}.rs; src/log/writer_host.rs; src/writer.rs; docs/endgame/HEADS-v1.md H1
+files: contract/src/{segment,plain}.rs; src/writer/append.rs; src/writer.rs; docs/endgame/HEADS-v1.md H1
 obligation: An honest append starting at `at` signs v3 at exactly its span `(at - 1, last]`. Its
   root equals the RFC 6962-shaped root recomputed from the identical ordered caller commitments
   stored beside the encrypted records, at the same LSNs. Re-signing maintains span, `previous`,
   `chain` and `plain_root`. The empty beacon signs the specified empty root and holds no LSN.
-maps-to: `Log::writer_append`, `BatchEnd::seal`, `WriterState::beacon_end`, `BatchSeal::reseals`
+maps-to: `WriterCore::append`, `BatchEnd::seal`, `WriterState::beacon_end`, `BatchSeal::reseals`
 mutation-controls: replace the appended root by the empty root, or replace a nonempty beacon's
   stored root during re-signing. Each mutation violates the signed batch invariant.
 
@@ -887,3 +887,18 @@ obligation: A segment has one local state. A winning head CAS may take the
 maps-to: `LocalSegments::{settle,release,remember_end,forget,orphan_base}`, `Log::drop_orphans`
 mutation-controls: Let a read overwrite Writing, let release erase Fenced,
   or let FIFO eviction remove Orphan. Each mutation must fail the obligation.
+
+## W4d-writer-lifecycle Writer authority and key release
+status: todo
+files: src/writer.rs; src/writer/append.rs; src/writer/lanes.rs; src/log/segment_io.rs
+obligation: A writer starts only after its own successful installation. In
+  the live state it may enqueue an append. A degraded writer can beacon to
+  preserve the ability to self-seal. A broken writer keeps evidence keys
+  and refuses new appends, retaining Fenced even after expiration. Release
+  cancels its tasks, discards its keys and is absorbing under late replies.
+  A head-directed reseal returns the original capability only on a refusal
+  that permits retaining it before a fence leaves the process.
+maps-to: `WriterCore::{start,append}`, `Lifecycle::{break_with,degrade}`,
+  `WriterHandle::drop`, `Log::reseal_segment`
+mutation-controls: Let a late response make a released writer live or let
+  expiration override a Fenced refusal. Each mutation must fail the obligation.

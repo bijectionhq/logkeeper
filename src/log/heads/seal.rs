@@ -151,7 +151,7 @@ impl Log {
             // The old core stops; its handle, if alive, now refuses
             // `Definite(Fenced)` (it was marked before the fence).
             if let Some(writer) = self.segments.local.lock().settle(old.id, fenced_end) {
-                writer.stop.cancel();
+                writer.halt();
                 old_writer = Some(writer);
             }
         }

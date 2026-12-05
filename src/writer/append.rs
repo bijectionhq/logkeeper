@@ -1,12 +1,10 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use logkeeper_contract::{
-    Appended, BatchSeal, BoxFuture, Checkpoint, Digest32, Head, Lsn, Next, QUORUM, ReadResult,
-    Record, Refusal, ResealFailed, Sealed, SegmentId, TimeWitness, UnknownCause, WriteError,
-    WriteResult, Writer, chain_step, plain_root, roll_due, seal_record_payload,
+    Appended, BatchSeal, Lsn, QUORUM, Record, Refusal, TimeWitness, UnknownCause, WriteError,
+    WriteResult, chain_step, plain_root, roll_due, seal_record_payload,
 };
 use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, seal_verifies};
@@ -14,11 +12,10 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::port::PortError;
-use crate::writer::{BatchEnd, MAX_BATCH_ENDS, WriterCore, WriterHandle, WriterHost};
 
-use super::{Log, after_send, refusal_error};
+use super::{BatchEnd, Lifecycle, MAX_BATCH_ENDS, SegmentIo, WriterCore};
 
-impl Log {
+impl WriterCore {
     /// Seals every record payload under `K_S` (random nonce, AES-256-GCM) and
     /// appends ciphertext to a quorum of keepers. Refuses `Expired` once
     /// `D_seg` (`segment_lifetime`) has elapsed or the batch would pass
@@ -44,21 +41,14 @@ impl Log {
     /// the batch, marks the writer `Fenced`: its capability is compromised,
     /// so every later append refuses `Fenced` before sending, as a withdrawn
     /// handle's would.
-    async fn writer_append(
-        &self,
-        writer: &Arc<WriterCore>,
+    pub(super) async fn append(
+        self: &Arc<Self>,
+        io: &dyn SegmentIo,
         at: Lsn,
         records: Vec<Record>,
     ) -> WriteResult<Appended> {
-        let writer = writer.clone();
-        let segment = &writer.segment;
-        self.heads.check_split_open(segment.db()).await?;
-        // The handle's keys: absent once it dropped (nothing may seal then).
-        let (signer, data_key) = {
-            let secrets = writer.secrets.lock();
-            let secrets = secrets.as_ref().ok_or(Refusal::NotWriter)?;
-            (secrets.signer.clone(), secrets.data_key.clone())
-        };
+        let segment = &self.segment;
+        io.check_split_open(segment.db()).await?;
         if records.len() > logkeeper_contract::MAX_APPEND_RECORDS {
             return Err(Refusal::TooLarge {
                 max: logkeeper_contract::MAX_APPEND_RECORDS,
@@ -68,23 +58,27 @@ impl Log {
         // When the batch leaves: its acks' keeper times were read after it.
         let sent_at = Instant::now();
         let (last, batch_chain, sent, receivers) = {
-            let mut state = writer.state.lock();
+            let mut state = self.state.lock();
+            match &state.lifecycle {
+                Lifecycle::Broken(refusal, _) => return Err(refusal.clone().into()),
+                Lifecycle::Released => return Err(Refusal::NotWriter.into()),
+                Lifecycle::Live(_) | Lifecycle::Degraded(_) => {}
+            }
             if roll_due(
-                writer.created_at.elapsed(),
+                self.created_at.elapsed(),
                 state.encryptions,
-                self.config().segment_lifetime,
-                self.config().max_segment_records,
+                self.tuning.segment_lifetime,
+                self.tuning.max_segment_records,
             ) || state.encryptions.saturating_add(records.len() as u64)
-                > self.config().max_segment_records
+                > self.tuning.max_segment_records
             {
-                state.broken = Some(Refusal::Expired);
+                state.lifecycle.break_with(Refusal::Expired);
                 return Err(Refusal::Expired.into());
             }
-            // Nothing is sent below: each refusal here is definite.
-            let degraded = writer.degraded.load(Ordering::Relaxed);
-            if !law::writer_may_append(true, state.broken.is_some(), degraded) {
-                return Err(state.broken.clone().unwrap_or(Refusal::Unreachable).into());
-            }
+            let Lifecycle::Live(secrets) = &state.lifecycle else {
+                return Err(Refusal::Unreachable.into());
+            };
+            let (signer, data_key) = (secrets.signer.clone(), secrets.data_key.clone());
             if at != state.next {
                 return Err(Refusal::Gap {
                     accepted: Lsn(state.next.0 - 1),
@@ -152,7 +146,7 @@ impl Log {
                 records: sealed_records,
                 seal,
             };
-            (last, batch_chain, seal, writer.send(&request))
+            (last, batch_chain, seal, self.send(&request))
         };
         let mut pending: FuturesUnordered<_> = receivers
             .into_iter()
@@ -194,14 +188,14 @@ impl Log {
                 Some(law::Break::Expired) => {
                     expired |= matches!(reply, Ok(Ok(SegReply::Refused(SegRefusal::Expired))));
                 }
-                Some(law::Break::Degraded) => writer.degraded.store(true, Ordering::Relaxed),
+                Some(law::Break::Degraded) => self.state.lock().lifecycle.degrade(),
             }
             if acks.len() >= QUORUM {
                 break;
             }
         }
         if !pending.is_empty() {
-            let rest = Arc::downgrade(&writer);
+            let rest = Arc::downgrade(self);
             tokio::spawn(async move {
                 while let Some((_, reply)) = pending.next().await {
                     let Some(writer) = rest.upgrade() else { return };
@@ -210,7 +204,7 @@ impl Log {
                         Some(law::Break::Fenced) => writer.mark(Refusal::Fenced),
                         Some(law::Break::Expired) => writer.mark(Refusal::Expired),
                         Some(law::Break::Degraded) => {
-                            writer.degraded.store(true, Ordering::Relaxed)
+                            writer.state.lock().lifecycle.degrade()
                         }
                     }
                 }
@@ -219,22 +213,22 @@ impl Log {
         // A missing slot carries no fence evidence. On the slow path, use
         // the database's own head chain to recognize a retired segment.
         if acks.len() < QUORUM && missing && !fenced {
-            fenced = matches!(self.segments.find_recorded_end(segment).await, Ok(Some(_)));
+            fenced = matches!(io.recorded_end(segment).await, Ok(Some(_)));
         }
         if fenced {
-            writer.mark(Refusal::Fenced);
+            self.mark(Refusal::Fenced);
         } else if expired || (missing && acks.len() >= QUORUM) {
-            writer.mark(Refusal::Expired);
+            self.mark(Refusal::Expired);
         }
         if acks.len() >= QUORUM {
             // S3: the acks' keeper time is the node's reusable time too.
-            self.clock.note_acks(&acks, sent_at);
+            io.note_acks(&acks, sent_at);
             let witnessed = TimeWitness::of(acks);
             {
-                let mut state = writer.state.lock();
+                let mut state = self.state.lock();
                 state.commit = state.commit.max(last);
             }
-            writer.notify.notify_one();
+            self.notify.notify_one();
             Ok(Appended {
                 end: last,
                 chain: batch_chain,
@@ -246,14 +240,14 @@ impl Log {
             // compromised (marked `Fenced` above), whatever else answered.
             match law::append_equivocation(true, maybe_held, equivocation.is_some()) {
                 law::EquivocationReport::Definite => {
-                    writer.mark(Refusal::Fenced);
-                    let held = equivocation.flatten();
-                    return Err(
-                        refusal_error(SegRefusal::Equivocated { held }, Some(&sent)).into(),
-                    );
+                    self.mark(Refusal::Fenced);
+                    return Err(Refusal::Equivocated {
+                        held: equivocation.flatten().map(Box::new),
+                        sent: Box::new(sent),
+                    }.into());
                 }
                 law::EquivocationReport::Unknown => {
-                    writer.mark(Refusal::Fenced);
+                    self.mark(Refusal::Fenced);
                     return Err(WriteError::unknown(UnknownCause::Equivocated {
                         held: equivocation.flatten().map(Box::new),
                         sent: Box::new(sent),
@@ -263,18 +257,18 @@ impl Log {
             }
             match law::append_outcome(true, maybe_held, fenced, expired) {
                 law::AppendOutcome::Definite(law::Break::Fenced) => {
-                    writer.mark(Refusal::Fenced);
+                    self.mark(Refusal::Fenced);
                     Err(Refusal::Fenced.into())
                 }
                 law::AppendOutcome::Definite(law::Break::Expired) => {
-                    writer.mark(Refusal::Expired);
+                    self.mark(Refusal::Expired);
                     Err(Refusal::Expired.into())
                 }
                 // A member may hold the batch (or every member refused it for
                 // another reason): unknown. The writer is broken either way,
                 // so its next append refuses before sending.
                 _ => {
-                    writer.mark(if fenced {
+                    self.mark(if fenced {
                         Refusal::Fenced
                     } else if expired {
                         Refusal::Expired
@@ -284,95 +278,6 @@ impl Log {
                     Err(WriteError::unknown(UnknownCause::Append))
                 }
             }
-        }
-    }
-
-    /// The writer key of `segment`'s writer in this process, while its handle
-    /// lives: a stolen key, for the integration tests that forge a second
-    /// holder's seals (HEADS-v1, "Equivocation reaches the writer"). Only
-    /// under the off-by-default `testing` feature, which
-    /// `logkeeper-testkit` turns on in test builds; no production build has
-    /// it.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn writer_signer(&self, segment: SegmentId) -> Option<Arc<logkeeper_contract::Signer>> {
-        let core = self.segments.local.lock().writer(segment)?;
-        core.signer()
-    }
-
-    /// Whether the writer should self-seal its segment: a member fenced it,
-    /// was lost, `D_seg` (`segment_lifetime`) elapsed, or `max_segment_records`
-    /// (`2^30`) encryptions have been performed under `K_S`.
-    fn writer_needs_reseal(&self, w: &WriterCore) -> bool {
-        let state = w.state.lock();
-        let expired = roll_due(
-            w.created_at.elapsed(),
-            state.encryptions,
-            self.config().segment_lifetime,
-            self.config().max_segment_records,
-        );
-        expired || law::needs_reseal(state.broken.is_some(), w.is_degraded())
-    }
-
-    /// `Writer::reseal` (`IDEAL.md` §0.1 `D_seg` roll & hygiene, Ruling 3):
-    /// seals the head onto fresh members and a fresh key `K_S`, carrying an
-    /// optional handover [`Checkpoint`], from the head's current version.
-    /// Refusals decided before any fence request was sent return the handle;
-    /// an `End` head is `Ended { current }` and returns none.
-    async fn reseal_handle(
-        &self,
-        handle: WriterHandle,
-        checkpoint: Option<Checkpoint>,
-    ) -> Result<Box<dyn Writer>, ResealFailed> {
-        let keep = |error: WriteError, handle: WriterHandle| ResealFailed {
-            error,
-            writer: Some(Box::new(handle) as Box<dyn Writer>),
-        };
-        let db = handle.core.segment.db().clone();
-        let head = match self.head(&db).await {
-            Ok(Some(head)) => head,
-            Ok(None) => return Err(keep(Refusal::NotFound.into(), handle)),
-            Err(refusal) => return Err(keep(refusal.into(), handle)),
-        };
-        match &head.value {
-            // TERM-v1: an ended head is never resealed.
-            Head::End { .. } => Err(ResealFailed {
-                error: Refusal::Ended {
-                    current: Box::new(head.clone()),
-                }
-                .into(),
-                writer: None,
-            }),
-            Head::Hot { segment, .. } if *segment == handle.core.segment.id => {
-                let mut sent = false;
-                match self
-                    .seal_steps(&db, head.version, Some(&head.value), Next::Hot { checkpoint }, &mut sent)
-                    .await
-                {
-                    // The old handle drops here: its keys are zeroized.
-                    Ok(Sealed::Hot { writer, .. }) => Ok(writer),
-                    Ok(Sealed::Settled(_)) => Err(ResealFailed {
-                        error: Refusal::Corrupted.into(),
-                        writer: None,
-                    }),
-                    Err(error) if matches!(error.definite(), Some(Refusal::Ended { .. })) => {
-                        Err(ResealFailed { error, writer: None })
-                    }
-                    Err(error) if sent => Err(ResealFailed {
-                        error: after_send(error, UnknownCause::Keepers),
-                        writer: None,
-                    }),
-                    Err(error) => Err(keep(error, handle)),
-                }
-            }
-            // Another seal moved the head past this writer's segment.
-            _ => Err(keep(
-                Refusal::HeadMoved {
-                    current: Box::new(head.clone()),
-                }
-                .into(),
-                handle,
-            )),
         }
     }
 }
@@ -391,49 +296,8 @@ fn member_answer(
         // HEADS-v1, "Equivocation reaches the writer": another holder of the
         // writer key signed a disagreeing seal. The writer breaks as if
         // fenced (its capability is compromised: later appends refuse
-        // `Fenced`); `Log::writer_append` reports the equivocation itself.
+        // `Fenced`); `WriterCore::append` reports the equivocation itself.
         Ok(Ok(SegReply::Refused(SegRefusal::Equivocated { .. }))) => law::MemberAnswer::Fenced,
         _ => law::MemberAnswer::Other,
-    }
-}
-
-/// A [`WriterHandle`] reaches the log that installed it through this.
-impl WriterHost for Log {
-    fn append<'a>(
-        &'a self,
-        core: &'a Arc<WriterCore>,
-        at: Lsn,
-        records: Vec<Record>,
-    ) -> BoxFuture<'a, WriteResult<Appended>> {
-        Box::pin(self.writer_append(core, at, records))
-    }
-
-    fn checkpoint(&self, core: &WriterCore, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint> {
-        self.writer_checkpoint(core, through, root, last_masking)
-    }
-
-    fn committed_seal(&self, core: &WriterCore, through: Lsn) -> ReadResult<BatchSeal> {
-        Self::own_committed_seal(core, through)
-    }
-
-    fn committed_seal_holding(&self, core: &WriterCore, at: Lsn) -> ReadResult<BatchSeal> {
-        Self::own_committed_seal_holding(core, at)
-    }
-
-    fn needs_reseal(&self, core: &WriterCore) -> bool {
-        self.writer_needs_reseal(core)
-    }
-
-    fn reseal(
-        &self,
-        handle: WriterHandle,
-        checkpoint: Option<Checkpoint>,
-    ) -> BoxFuture<'static, Result<Box<dyn Writer>, ResealFailed>> {
-        let log = self.clone();
-        Box::pin(async move { log.reseal_handle(handle, checkpoint).await })
-    }
-
-    fn release(&self, segment: SegmentId) {
-        self.segments.local.lock().release(segment);
     }
 }
