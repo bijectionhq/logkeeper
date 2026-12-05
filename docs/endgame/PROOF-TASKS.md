@@ -904,7 +904,7 @@ mutation-controls: Let a late response make a released writer live or let
   expiration override a Fenced refusal. Each mutation must fail the obligation.
 
 ## W4d-fence-eviction Eviction requires durable writer retirement
-status: claimed: codex-logkeeper 2026-12-05T09:51:07+0100
+status: written b874e1ec0ed81bb3e39fab964f8bfdbffbfd071b
 files: src/log/local.rs; src/log/heads/seal.rs; src/log/reads.rs; src/log/segment_io.rs; src/writer/append.rs
 obligation: A fence end can enter the eviction queue only once a successful
   head CAS or the observed durable head chain excludes that writer epoch.
