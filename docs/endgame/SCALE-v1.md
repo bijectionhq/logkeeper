@@ -321,11 +321,15 @@ same owner, and a page from the issuing owner returns exactly the entries in (se
 
 **Replicated checkpoints.** Each owner records, every second or every 256 entries, a checkpoint
 `seq <-> V_seq`, where V maps each source incarnation to the highest `src_seq` inside its prefix through
-seq, and replicates each checkpoint to the other owners of S. This costs O(sources) per interval, paid
-once per owner, never per cursor or per poll.
+seq, and replicates each checkpoint to the other owners of S. Checkpoints are delta-encoded: each one
+records only the sources whose `src_seq` changed since the owner's previous checkpoint, with a full
+checkpoint every 64 deltas. The cost is O(sources active in the interval), paid once per owner, never
+per cursor or per poll. (A split trigger on retained source count was considered and declined: a range
+cannot split below one feed key, and it would couple RTDB's shard topology to keeper placement.)
 
 **Translation.** Owner B given a cursor `{A, g, p}` takes A's greatest checkpoint s <= p and resumes
-from `V_s` in its own per-source sub-streams. Entries between s and p are delivered again: duplicates
+from `V_s`, reconstructed by replaying from the nearest full checkpoint through the deltas, in its own
+per-source sub-streams. Entries between s and p are delivered again: duplicates
 are bounded by one checkpoint interval and harmless (dedupe by (segment, end, commit) and
 `SealAdvance::links_onto`). Nothing is skipped, because `V_s` lies inside the prefix the client already
 received. This works after A crashes, because A's checkpoints already live at B. If B holds no

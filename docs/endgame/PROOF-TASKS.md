@@ -1125,12 +1125,12 @@ obligation: (a) Ingest completeness: every advance a live segment keeper accepts
   `CursorExpired` arises only when no live owner holds a checkpoint of the issuing owner at or
   below the cursor, and names only the affected (shard range, interval). (i) Translation never
   skips: the chosen checkpoint's V lies within the delivered prefix and the resume covers every
-  entry after it. (j) Duplicates after translation are bounded by one checkpoint interval.
+  entry after it; a delta chain from the nearest full checkpoint reconstructs exactly the full V. (j) Duplicates after translation are bounded by one checkpoint interval.
 maps-to: (to be written)
 mutation-controls: Expire every cursor on an epoch change; advance past a per-source gap;
   renumber a source's entries at the owner; reconcile while another live owner can serve the
   cursor; translate from the least checkpoint
-  above the cursor; compute a checkpoint's V as a max beyond its prefix; expire when another live
+  above the cursor; compute a checkpoint's V as a max beyond its prefix; omit a changed source from a delta checkpoint; expire when another live
   owner holds a checkpoint at or below the cursor; reuse an incarnation id after a state-losing
   restart; serve before backfill completes; compute
   `complete_through` with max instead of min; block Append on forwarding (a latency or
