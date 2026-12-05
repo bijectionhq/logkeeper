@@ -683,7 +683,7 @@ mutation-controls: Ignore the genesis id at the proof's first walk entry or the 
 
 ## FORK-DESCENT proof-sized termination and cost
 
-status: claimed: codex-logkeeper 2026-12-05T01:29:45+0100
+status: written 095dbcf602d53351ecef7d0e85e8dbe389bd1af7
 termination and cost proof: written 1bcfacd1a977c919ad3aa7934c025b83611f7752
 files: history/src/proof.rs; history/src/proof/{anchor,verify,codec,tests}.rs; docs/endgame/CONTRACT.md §7
 obligation: Given a proof with `W` walk entries and `S` chain steps, each at most
