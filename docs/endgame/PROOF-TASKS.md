@@ -818,6 +818,10 @@ obligation: `SetAnnex` yields `KeepHead` only on Hot or Cold with `Recovered::No
   its nonce through later annex writes without attributing their version to its writer. An
   ambiguous annex may report settlement only after observing the requested bytes at an
   advanced version. The annex transition generates no keeper or lifecycle event.
+  A seal's retry after an annex-only race re-issues the IDENTICAL head transition at the new
+  version with only the annex carried forward; if anything other than the annex differs between
+  the seal's expected head and the current head, the seal fails as before (design partner,
+  2026-12-05).
 maps-to: `transition`, `HeadRecord::decode`, `Versioned<Head>::differs_only_by_annex`,
   `Log::{set_annex,put_head,seal_steps,seal_attempt}`, `MemoryLog::set_annex`
 mutation-controls: In law/src/head.rs change the Hot `SetAnnex` arm for `Recovered::NotRun`
@@ -826,3 +830,5 @@ mutation-controls: In law/src/head.rs change the Hot `SetAnnex` arm for `Recover
   after an annex-only win and require the carryover or retry regression to fail.
   In src/log/heads.rs change the nonce in `set_annex` or remove the byte equality from
   ambiguous annex settlement and require the corresponding register regression to fail.
+  In src/log/heads/seal.rs retry when `differs_only_by_annex` is false and require the
+  non-annex-change seal regression to fail.
