@@ -2004,12 +2004,14 @@ struct ModeledSeal {
     span: SealSpan,
     previous: u64,
     chain: u64,
+    plain_root: u64,
     commit: u64,
 }
 
 open spec fn seals_conflict(a: ModeledSeal, b: ModeledSeal) -> bool {
     if a.span.last == b.span.last {
-        a.span.previous_last != b.span.previous_last || a.previous != b.previous || a.chain != b.chain
+        a.span.previous_last != b.span.previous_last || a.previous != b.previous
+            || a.chain != b.chain || a.plain_root != b.plain_root
     } else if b.span.previous_last == a.span.last {
         b.previous != a.chain
     } else if a.span.previous_last == b.span.last {
@@ -2026,7 +2028,7 @@ fn modeled_seals_equivocate(a: ModeledSeal, b: ModeledSeal) -> (conflict: bool)
     ensures conflict == seals_conflict(a, b),
 {
     seals_equivocate(
-        a.span, b.span, a.previous == b.previous, a.chain == b.chain,
+        a.span, b.span, a.previous == b.previous, a.chain == b.chain && a.plain_root == b.plain_root,
         b.previous == a.chain, a.previous == b.chain,
     )
 }
@@ -2042,7 +2044,7 @@ fn reseal_refusal_is_evidence(held: ModeledSeal, sent: ModeledSeal) -> (admissio
 {
     let admission = reseal_admission(
         held.span.previous_last, sent.span.previous_last,
-        held.previous == sent.previous, held.chain == sent.chain,
+        held.previous == sent.previous, held.chain == sent.chain && held.plain_root == sent.plain_root,
     );
     let evidence = modeled_seals_equivocate(held, sent);
     assert((admission == ResealAdmission::Equivocation) == evidence);
@@ -2078,11 +2080,11 @@ fn base_to_b_reseal_is_refused(base: u64, a: u64, b: u64)
 {
     let held = ModeledSeal {
         span: SealSpan { previous_last: 1, last: 2 },
-        previous: a, chain: b, commit: 1,
+        previous: a, chain: b, plain_root: 0, commit: 1,
     };
     let sent = ModeledSeal {
         span: SealSpan { previous_last: 0, last: 2 },
-        previous: base, chain: b, commit: 2,
+        previous: base, chain: b, plain_root: 0, commit: 2,
     };
     let out = held_reseal_step(held, sent, ());
     assert(out is Err);
@@ -2091,16 +2093,32 @@ fn base_to_b_reseal_is_refused(base: u64, a: u64, b: u64)
     assert(out is Err);
 }
 
+/// A v3 seal with the same span and ciphertext digests but another signed
+/// plaintext root is evidence at the held end. Commit-only reseals pass.
+fn same_span_different_plain_roots_conflict(held: ModeledSeal, other_root: u64, commit: u64)
+    requires other_root != held.plain_root,
+{
+    let changed = ModeledSeal { plain_root: other_root, commit, ..held };
+    let resigned = ModeledSeal { commit, ..held };
+    let conflict = modeled_seals_equivocate(held, changed);
+    let refuses = reseal_refusal_is_evidence(held, changed);
+    let admits = reseal_refusal_is_evidence(held, resigned);
+    assert(conflict && refuses == ResealAdmission::Equivocation);
+    assert(admits == ResealAdmission::Admit);
+}
+
 open spec fn seal_is_from_batch(
     seal: ModeledSeal,
     spans: Seq<SealSpan>,
     digests: spec_fn(u64) -> u64,
+    roots: spec_fn(int) -> u64,
     i: int,
 ) -> bool {
     &&& 0 <= i < spans.len()
     &&& seal.span == spans[i]
     &&& seal.previous == digests(seal.span.previous_last)
     &&& seal.chain == digests(seal.span.last)
+    &&& seal.plain_root == roots(i)
 }
 
 /// The spans partition the segment apart from an optional initial empty
@@ -2113,6 +2131,7 @@ fn honest_never_equivocates(
     end: u64,
     Ghost(spans): Ghost<Seq<SealSpan>>,
     Ghost(digests): Ghost<spec_fn(u64) -> u64>,
+    Ghost(roots): Ghost<spec_fn(int) -> u64>,
     Ghost(i): Ghost<int>,
     Ghost(j): Ghost<int>,
 ) -> (conflict: bool)
@@ -2123,8 +2142,8 @@ fn honest_never_equivocates(
         spans[0].previous_last <= spans[0].last,
         spans[spans.len() - 1].last == end,
         spans_link_in_order(spans),
-        seal_is_from_batch(a, spans, digests, i),
-        seal_is_from_batch(b, spans, digests, j),
+        seal_is_from_batch(a, spans, digests, roots, i),
+        seal_is_from_batch(b, spans, digests, roots, j),
     ensures
         !conflict,
 {
@@ -2146,7 +2165,8 @@ fn honest_never_equivocates(
             assert(b.span.last <= a.span.previous_last && b.span.last < a.span.last);
             assert(a.span.previous_last == b.span.last ==> a.previous == b.chain);
         } else {
-            assert(a.span == b.span && a.previous == b.previous && a.chain == b.chain);
+            assert(a.span == b.span && a.previous == b.previous
+                && a.chain == b.chain && a.plain_root == b.plain_root);
         }
     }
     conflict
@@ -2159,7 +2179,8 @@ open spec fn proper_seal_span(seal: ModeledSeal) -> bool {
 
 open spec fn seal_disagreement(a: ModeledSeal, b: ModeledSeal) -> bool {
     ||| (a.span.last == b.span.last
-        && (a.span.previous_last != b.span.previous_last || a.previous != b.previous || a.chain != b.chain))
+        && (a.span.previous_last != b.span.previous_last || a.previous != b.previous
+            || a.chain != b.chain || a.plain_root != b.plain_root))
     ||| (b.span.previous_last == a.span.last && b.previous != a.chain)
     ||| (a.span.previous_last == b.span.last && a.previous != b.chain)
     ||| (a.span != b.span && a.span.previous_last < b.span.last && b.span.previous_last < a.span.last
@@ -2176,48 +2197,44 @@ fn disagreement_is_evident(a: ModeledSeal, b: ModeledSeal) -> (conflict: bool)
     modeled_seals_equivocate(a, b)
 }
 
-/// Model `Live::evidence`. The caller supplies the indices it found at the
-/// requested end, covering the requested end, and at its previous end,
-/// in that order. Every candidate, including the fallback scan, goes
-/// through the same conflict check before a seal is returned.
+open spec fn seal_disputes_at(seal: ModeledSeal, at: u64, digest: u64) -> bool {
+    seal.span.last >= at && ((seal.span.last == at && seal.chain != digest)
+        || (seal.span.previous_last == at && seal.previous != digest))
+}
+
+/// Model `Live::evidence`: a root-only mismatch with the records contributes
+/// no second signed seal. Evidence here requires a disputed ciphertext
+/// digest at the given position as well as a two-seal conflict.
 fn held_equivocation_evidence(
     supplied: ModeledSeal,
     held: &[ModeledSeal],
-    preferred: &[usize],
+    at: u64,
+    digest: u64,
 ) -> (out: Option<usize>)
-    requires
-        preferred@.len() <= 3,
-        forall|i: int| 0 <= i < preferred@.len() ==> (#[trigger] preferred@[i]) < held@.len(),
     ensures
         match out {
-            Some(i) => i < held@.len() && seals_conflict(held@[i as int], supplied),
-            None => forall|i: int| 0 <= i < held@.len() ==> !seals_conflict(#[trigger] held@[i], supplied),
+            Some(i) => i < held@.len() && seal_disputes_at(held@[i as int], at, digest)
+                && seals_conflict(held@[i as int], supplied),
+            None => forall|i: int| 0 <= i < held@.len()
+                ==> !(seal_disputes_at(#[trigger] held@[i], at, digest) && seals_conflict(held@[i], supplied)),
         },
 {
     let mut i = 0usize;
-    while i < preferred.len()
+    while i < held.len()
         invariant
-            i <= preferred@.len(),
-            forall|j: int| 0 <= j < preferred@.len() ==> (#[trigger] preferred@[j]) < held@.len(),
-        decreases preferred@.len() - i,
+            i <= held@.len(),
+            forall|j: int| 0 <= j < i
+                ==> !(seal_disputes_at(#[trigger] held@[j], at, digest) && seals_conflict(held@[j], supplied)),
+        decreases held@.len() - i,
     {
-        let candidate = preferred[i];
-        if modeled_seals_equivocate(held[candidate], supplied) {
-            return Some(candidate);
+        let candidate = held[i];
+        let disputes = candidate.span.last >= at && ((candidate.span.last == at && candidate.chain != digest)
+            || (candidate.span.previous_last == at && candidate.previous != digest));
+        assert(disputes == seal_disputes_at(candidate, at, digest));
+        if disputes && modeled_seals_equivocate(candidate, supplied) {
+            return Some(i);
         }
         i += 1;
-    }
-    let mut j = 0usize;
-    while j < held.len()
-        invariant
-            j <= held@.len(),
-            forall|i: int| 0 <= i < j ==> !seals_conflict(#[trigger] held@[i], supplied),
-        decreases held@.len() - j,
-    {
-        if modeled_seals_equivocate(held[j], supplied) {
-            return Some(j);
-        }
-        j += 1;
     }
     None
 }

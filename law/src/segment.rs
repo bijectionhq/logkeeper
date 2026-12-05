@@ -321,12 +321,12 @@ pub fn recovery_bound(verified_through: u64, held: SealSpan, linked: bool) -> Op
 
 /// HEADS-v1 H7: two seals of one segment, both verifying under its writer
 /// key, with spans `a` and `b`, equivocate iff (1) they end at one position
-/// and differ in `previous_last`, `previous` or `chain`; or (2) one starts
+/// and differ in `previous_last`, `previous`, `chain` or `plain_root`; or (2) one starts
 /// where the other ends and its `previous` is not the other's `chain`
 /// (`b_follows_a`: `b.previous == a.chain`; `a_follows_b` likewise); or (3)
 /// their spans overlap without being equal. Honest batches partition a
-/// segment and a re-signature keeps span, `previous` and `chain`, so an
-/// honest writer's two seals never equivocate, whatever their `commit`.
+/// segment and a re-signature keeps span, `previous`, `chain` and `plain_root`.
+/// For v3, `same_chain` compares both `chain` and `plain_root` at the same end.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     out == if a.last == b.last {
         !(a.previous_last == b.previous_last && same_previous && same_chain)
@@ -371,19 +371,19 @@ pub fn seals_equivocate(
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub enum ResealAdmission {
     /// A re-signature of the held seal: same `previous_last`, `previous` and
-    /// `chain` (only `commit` may differ).
+    /// `chain` and `plain_root` (only `commit` may differ).
     Admit,
-    /// Another `previous_last`, `previous` or `chain` at the same end: a
+    /// Another `previous_last`, `previous`, `chain` or `plain_root` at the same end: a
     /// definite refusal (`SegRefusal::Equivocated { held }`, `held` the held
     /// seal, which equivocates with it by `seals_equivocate`'s same-end case).
     Equivocation,
 }
 
 /// HEADS-v1 H1: a re-signature of a batch end keeps that end's
-/// `previous_last`, `previous` and `chain`. `held_previous_last` and
+/// `previous_last`, `previous`, `chain` and `plain_root`. `held_previous_last` and
 /// `sent_previous_last` are the two seals' `previous_last` at one `last`;
-/// `same_previous` and `same_chain` whether their `previous` and `chain`
-/// are equal. Exactly `seals_equivocate`'s same-end case, negated.
+/// `same_previous` compares `previous`. `same_chain` compares both `chain`
+/// and `plain_root`. Exactly `seals_equivocate`'s same-end case, negated.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     (out == ResealAdmission::Admit)
         == (sent_previous_last == held_previous_last && same_previous && same_chain),

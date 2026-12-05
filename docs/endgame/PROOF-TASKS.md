@@ -727,7 +727,7 @@ mutation-controls: replace the appended root by the empty root, or replace a non
   stored root during re-signing. Each mutation violates the signed batch invariant.
 
 ## PLAIN-H7 Equivocation over the signed v3 payload
-status: todo
+status: claimed: codex-logkeeper 2026-12-05T01:32:36+0100
 files: contract/src/segment.rs; law/src/segment.rs; verification/verus/log_rules/; docs/endgame/HEADS-v1.md H7
 obligation: Restate HEADS-H7-equivocation and HEADS-H8-reseal-keeps-previous for v3. For any two
   verified seals under the same segment key at one end, a disagreement in `previous_last`,

@@ -14,7 +14,7 @@
     "--verify-module",
     "laws"
   ],
-  "min_verified_functions": 175,
+  "min_verified_functions": 176,
   "controls": {
     "split-ignores-expected-end": {
       "mutate": [
