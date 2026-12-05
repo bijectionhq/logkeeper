@@ -889,7 +889,7 @@ mutation-controls: Let a read overwrite Writing, let release erase Fenced,
   or let FIFO eviction remove Orphan. Each mutation must fail the obligation.
 
 ## W4d-writer-lifecycle Writer authority and key release
-status: todo
+status: claimed: codex-logkeeper 2026-12-05T09:46:28+0100
 files: src/writer.rs; src/writer/append.rs; src/writer/lanes.rs; src/log/segment_io.rs
 obligation: A writer starts only after its own successful installation. In
   the live state it may enqueue an append. A degraded writer can beacon to
