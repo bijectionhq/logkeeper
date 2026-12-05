@@ -761,7 +761,7 @@ mutation-controls: omit the LSN bytes from the leaf, remove the explicit index c
   extra siblings. The corresponding position, shape or exact-consumption property must fail.
 
 ## PLAIN-reader Every admitted batch matches the stored commitments
-status: todo
+status: blocked
 files: keeper/src/core/{append,apply,fence,live,read}.rs; keeper/src/store/{checkpoint,wal}.rs;
   src/log/{reads,maintenance/fence}.rs; testkit/src/reference/reads.rs
 obligation: Append, repair and replay cannot admit a record in the absence of matching signed
@@ -775,6 +775,13 @@ maps-to: `Live::{check_plain,check_plain_extension,trim}`, `Segments::{read,plai
 mutation-controls: skip the structural check in each reader, mutate a commitment without altering
   its ciphertext or signed seal, and require refusal. Discard the trimmed prefix and require the
   three-record retention regression to fail after restart.
+
+question: `read_live` copies `state.tip` into the restored slot without checking it. In a valid
+  nonempty slot image, change only the tip's `plain_root` in the State frame and recompute
+  that frame's CRC. The seal map and `state.signed` remain valid and pass the existing
+  checks, so startup publishes the slot even though the restored tip disagrees with its
+  available commitments. Should reopen run `check_state_plain` for the tip as well as
+  the signed watermark before publishing the slot?
 
 ## PLAIN-covered-wal Slot coverage cannot bypass the retained WAL frame check
 status: todo
