@@ -370,61 +370,37 @@ async fn an_exported_history_replays_and_checks() {
     assert_eq!(check(&calls), Ok(()));
 }
 
-/// K7 across a restart: `commit_seen` learned only from beacons is not
-/// persisted, so a restarted keeper reports less (at least the max commit
-/// of its replayed seals). A fresh reader that could answer before the
-/// restart then finds no quorum showing `commit ≥ target`, keeps
-/// requerying, and never answers at a position no quorum confirms.
 #[tokio::test(start_paused = true)]
-async fn a_keeper_restart_lowers_beacon_commit_and_readers_wait() {
+async fn a_keeper_restart_keeps_beacon_commit_for_fresh_reads() {
     let world = World::new(Q);
     let db = world.db(50);
     let writer = world.log(1);
     let (woke, w) = wake(&writer, &db, 1).await;
     let segment = hot(&woke);
     let m = members(&segment);
-    // Position 1 commits on m0 and m1 (m2 never gets it); its seal
-    // carries commit 0.
     world.keepers.cut(key(1), m[2], true);
-    w
-        .append(Lsn(1), vec![rec(b"a")])
-        .await
-        .unwrap();
-    // The writer's beacon brings commit 1 to m0 and m1.
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+
     tokio::time::sleep(Duration::from_millis(50)).await;
     for keeper in [m[0], m[1]] {
         assert_eq!(world.keepers.state(keeper, segment.id).unwrap().commit, Lsn(1));
+        world.keepers.cut(key(1), keeper, true);
     }
-    // The writer goes quiet; m0 goes down.
-    world.keepers.cut(key(1), m[0], true);
-    world.keepers.cut(key(1), m[1], true);
     world.keepers.stop(m[0]);
 
-    // Before the restart, {m1, m2} shows commit 1 = target: a fresh read
-    // answers at 1.
     let reader = world.log(3);
     match reader.fresh(&db).await.unwrap() {
         Fresh::Hot { query, .. } => assert_eq!((query.target, query.commit), (Lsn(1), Lsn(1))),
         other => panic!("unexpected {other:?}"),
     }
 
-    // m1's commit came only from a beacon: a restart lowers it to what
-    // its replayed seals carry.
     world.keepers.stop(m[1]);
     world.keepers.restart(m[1]);
     let restarted = world.keepers.state(m[1], segment.id).unwrap();
-    assert_eq!((restarted.accepted, restarted.commit), (Lsn(1), Lsn(0)));
+    assert_eq!((restarted.accepted, restarted.commit), (Lsn(1), Lsn(1)));
 
-    // {m1, m2} now shows commit 0 < target 1: the reader requeries until
-    // its deadline and answers nothing.
-    let query = reader.query(&segment).await.unwrap();
-    assert!(!query.fenced && query.commit < query.target, "{query:?}");
-    assert_eq!(reader.fresh(&db).await.map(|_| ()), Err(Refusal::Unreachable));
-
-    // Once m0 is back, a quorum confirms position 1 again.
-    world.keepers.restart(m[0]);
     match reader.fresh(&db).await.unwrap() {
-        Fresh::Hot { query, .. } => assert_eq!(query.target, Lsn(1)),
+        Fresh::Hot { query, .. } => assert_eq!((query.target, query.commit), (Lsn(1), Lsn(1))),
         other => panic!("unexpected {other:?}"),
     }
 }

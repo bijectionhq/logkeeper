@@ -1,7 +1,7 @@
 //! The keeper's serving loop end to end: TLS, the connection gate and
 //! the segment store, through `logkeeper_net`'s client.
 
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 use logkeeper_contract::{CellId, KeeperId, PoolId};
 use logkeeper_keeper::SyncMode;
@@ -34,6 +34,11 @@ impl TransportPort {
     ) -> Result<SegReply, TransportError> {
         logkeeper_net::call(self.0.as_ref(), keeper, &request).await
     }
+}
+
+fn segment_nonce(suffix: u64) -> u128 {
+    let issued_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    (issued_ms << 64) | u128::from(suffix)
 }
 
 /// A certificate in cell `c` and `pool` (`keepers` for a keeper).
@@ -161,7 +166,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
     let port = TransportPort::new(transport);
     let verifier = client_id.identity_verifier();
 
-    let make_genesis = |nonce: u128| SegmentGenesis {
+    let make_genesis = |suffix: u64| SegmentGenesis {
         format: LOG_FORMAT,
         feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
@@ -180,7 +185,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
             Member { keeper: ContractKeeperId(12), zone: "z3".into() },
         ],
         masking_base: Lsn(0),
-        nonce,
+        nonce: segment_nonce(suffix),
     };
 
     // 1. Before rotation: create & fence segment 1; capture its signed chain.
@@ -306,7 +311,7 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
             Arc::new(StaticDiscovery::new([(KeeperId(10), addr.to_string())])),
         ))
     };
-    let genesis = |writer: &NodeIdentity, pool: &str, nonce: u128| SegmentGenesis {
+    let genesis = |writer: &NodeIdentity, pool: &str, suffix: u64| SegmentGenesis {
         format: LOG_FORMAT,
         feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
@@ -326,7 +331,7 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
             })
             .collect(),
         masking_base: Lsn(0),
-        nonce,
+        nonce: segment_nonce(suffix),
     };
     let k10 = ContractKeeperId(10);
 
