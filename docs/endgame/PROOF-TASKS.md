@@ -1040,3 +1040,23 @@ maps-to: `AdvanceFeed::{page,record_at,restore_shard}`, `Checkpoint::load`,
 mutation-controls: Use a scope-wide discard floor, drop the persisted
   feed generation on reopen, or replay a covered feed frame. The interval
   isolation, expired-shard, or partial-checkpoint regression must fail.
+
+## UNBORN-FENCE An unborn fence and a birth never both succeed
+status: todo
+files: contract/src/head.rs; src/log/heads.rs; src/log/mod.rs
+obligation: For one database, `retire_unborn` and `birth` both write the
+  head key with `Condition::Absent`, so at most one of them installs a
+  slot. Once a `RetiredUnborn` slot exists, every later birth, seal or
+  read of that head refuses with `RetiredUnborn` and never installs or
+  reports history. An ambiguous retire resolves only to the identical
+  receipt, an occupying head (`Occupied`), a `RetireUnbornConflict`, or
+  `Unknown`. The receipt is unsigned: RTDB's fork-disposition register
+  must hold only a receipt taken from this CAS reply (or its identical
+  re-read). RTDB's staging-only disposal (b04dc7db30, `LogEnded::retired_unborn`)
+  depends on this obligation.
+maps-to: `HeadAuthority::retire_unborn`, `HeadAuthority::write_head_record`,
+  `Log::read_head` (the `RetiredUnborn` refusal), `UnbornFenceReceipt::decode`
+mutation-controls: Write the retired slot with `Condition::Any`, let a
+  birth overwrite a retired slot, or settle an ambiguous retire as
+  `RetiredUnborn` when the re-read finds a different receipt. The
+  register regressions must fail.
