@@ -5,11 +5,8 @@
 //! No message carries the caller's identity as proof. The keeper takes the
 //! caller (key digest, cell, pool, node) from the authenticated mTLS peer.
 //!
-//! Pure bytes: the codec ([`encode_request`], [`decode_reply`], ...) encodes
-//! and decodes one message; the frame layer ([`physical_frames`],
-//! [`Decoder`], [`assemble`]) splits a large message into physical frames and
-//! reassembles them. Reading and writing them on a socket is
-//! `logkeeper-net`'s.
+//! The codec encodes and decodes one frame. [`assemble`] also reads
+//! messages split across continuation frames.
 
 use bytes::Bytes;
 
@@ -17,13 +14,8 @@ mod codec;
 mod frame;
 mod layout;
 
-pub use codec::{
-    decode_reply, decode_request, encode_reply, encode_request, read_reply_body, read_request_body,
-    reply_body, request_body,
-};
-pub use frame::{
-    Assembly, Decoder, PhysicalFrame, Reassembly, assemble, frame_len, physical_frames,
-};
+pub use codec::{decode_reply, decode_request, encode_reply, encode_request, read_request_body};
+pub use frame::{Assembly, Decoder, Reassembly, assemble, frame_len};
 
 #[cfg(test)]
 mod tests;

@@ -3,9 +3,8 @@ use std::io::ErrorKind;
 use bytes::Bytes;
 
 use super::{
-    Reply, Request,
-    codec::{decode_reply, decode_request, encode_reply, encode_request, read_request_body, request_body},
-    frame::{Assembly, Decoder, assemble, frame_len, physical_frames},
+    Assembly, Decoder, Reply, Request, assemble, decode_reply, decode_request, encode_reply,
+    encode_request, frame_len, read_request_body,
 };
 
 fn request() -> Request {
@@ -85,33 +84,42 @@ fn encoder_rejects_an_oversized_frame_before_copying_the_payload() {
     );
 }
 
-/// A message larger than a frame is laid out as continuation frames and
-/// reassembled, without I/O; `logkeeper-net`'s frame I/O runs the same over a
-/// socket.
 #[test]
-fn a_large_message_splits_into_frames_and_reassembles() {
-    let request = Request::Segment {
-        body: Bytes::from(vec![0xa7; super::MAX_FRAME_BYTES + 1024]),
+fn a_whole_request_can_be_read_through_the_frame_layer() {
+    let wire = encode_request(&request()).unwrap();
+    let len = u32::from_be_bytes(wire[..4].try_into().unwrap());
+    assert_eq!(frame_len(len).unwrap(), wire.len());
+    let Assembly::Message(message) = assemble(Decoder::frame(wire).unwrap()).unwrap() else {
+        panic!("a whole frame completes the message");
     };
-    let body = request_body(&request).unwrap();
-    let frames: Vec<Vec<u8>> = physical_frames(&body)
-        .iter()
-        .map(|frame| frame.parts().concat())
-        .collect();
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[0].len(), super::MAX_FRAME_BYTES);
-    let decode = |frame: &[u8]| {
+    assert_eq!(read_request_body(message).unwrap(), request());
+}
+
+#[test]
+fn a_large_request_reassembles_from_canonical_continuations() {
+    let payload = vec![0xa7; super::MAX_FRAME_BYTES];
+    let mut body = vec![19];
+    body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    body.extend_from_slice(&payload);
+    let checksum = crc32fast::hash(&body).to_be_bytes();
+    let fragment_size = super::MAX_FRAME_BYTES - 12 - 21;
+    let decode = |offset: usize| {
+        let mut fragment = vec![0xff];
+        fragment.extend_from_slice(&(body.len() as u64).to_be_bytes());
+        fragment.extend_from_slice(&(offset as u64).to_be_bytes());
+        fragment.extend_from_slice(&checksum);
+        fragment.extend_from_slice(&body[offset..(offset + fragment_size).min(body.len())]);
+        let frame = frame_with_valid_checksum(&fragment);
         let len = u32::from_be_bytes(frame[..4].try_into().unwrap());
         assert_eq!(frame_len(len).unwrap(), frame.len());
-        Decoder::frame(Bytes::copy_from_slice(frame)).unwrap()
+        Decoder::frame(frame).unwrap()
     };
-    let Assembly::Partial(partial) = assemble(decode(&frames[0])).unwrap() else {
-        panic!("the first of two frames is not a message");
+    let Assembly::Partial(partial) = assemble(decode(0)).unwrap() else {
+        panic!("the first of two frames is partial");
     };
-    let Assembly::Message(message) = partial.push(decode(&frames[1])).unwrap() else {
-        panic!("the last frame completes the message");
+    assert!(assemble(decode(fragment_size)).is_err());
+    let Assembly::Message(message) = partial.push(decode(fragment_size)).unwrap() else {
+        panic!("the final frame completes the message");
     };
-    assert!(read_request_body(message).unwrap() == request);
-    // A continuation alone is not a message.
-    assert!(assemble(decode(&frames[1])).is_err());
+    assert_eq!(read_request_body(message).unwrap(), Request::Segment { body: payload.into() });
 }

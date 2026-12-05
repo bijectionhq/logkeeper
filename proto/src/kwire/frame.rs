@@ -3,9 +3,8 @@
 //! frame is `length u32 ‖ "LKW1" ‖ content ‖ crc32 u32`; a continuation's
 //! content starts with `0xff ‖ total u64 ‖ offset u64 ‖ message crc32 u32`.
 //!
-//! Pure bytes: [`physical_frames`] lays a message out, [`frame_len`] and
-//! [`Decoder::frame`] check one frame read from a socket, and [`assemble`]
-//! reassembles a message. `logkeeper-net` does the reading and writing.
+//! [`frame_len`] and [`Decoder::frame`] check a physical frame.
+//! [`assemble`] reads a whole message or begins reassembling one.
 
 use std::io;
 
@@ -33,13 +32,6 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
-    pub fn body() -> Self {
-        Self {
-            bytes: Vec::new(),
-            limit: isize::MAX as usize,
-        }
-    }
-
     pub fn frame() -> Self {
         Self {
             bytes: vec![0; HEADER_BYTES],
@@ -47,14 +39,10 @@ impl Encoder {
         }
     }
 
-    pub fn finish_body(self) -> Bytes {
-        self.bytes.into()
-    }
-
     pub fn finish_frame(mut self) -> Bytes {
         let body = &self.bytes[HEADER_BYTES..];
         let header = physical_header(body.len());
-        let crc = physical_checksum(&[], body);
+        let crc = physical_checksum(body);
         self.bytes[..HEADER_BYTES].copy_from_slice(&header);
         self.bytes.extend_from_slice(&crc);
         self.bytes.into()
@@ -93,7 +81,6 @@ impl Encoder {
         self.count(bytes.len())?;
         self.put(bytes)
     }
-
 }
 
 /// The content of one physical frame, or of one reassembled logical message,
@@ -184,68 +171,11 @@ fn physical_header(body_len: usize) -> [u8; HEADER_BYTES] {
     header
 }
 
-fn physical_checksum(prefix: &[u8], body: &[u8]) -> [u8; CHECKSUM_BYTES] {
+fn physical_checksum(body: &[u8]) -> [u8; CHECKSUM_BYTES] {
     let mut crc = crc32fast::Hasher::new();
     crc.update(&MAGIC);
-    crc.update(prefix);
     crc.update(body);
     crc.finalize().to_be_bytes()
-}
-
-/// One physical frame of a message, as the four byte runs written in order:
-/// the header, a continuation's fragment header (empty for a whole message),
-/// the payload, and the checksum.
-pub struct PhysicalFrame<'a> {
-    header: [u8; HEADER_BYTES],
-    fragment: [u8; FRAGMENT_HEADER_BYTES],
-    fragment_len: usize,
-    payload: &'a [u8],
-    crc: [u8; CHECKSUM_BYTES],
-}
-
-impl<'a> PhysicalFrame<'a> {
-    fn new(prefix: &[u8], payload: &'a [u8]) -> Self {
-        let mut fragment = [0; FRAGMENT_HEADER_BYTES];
-        fragment[..prefix.len()].copy_from_slice(prefix);
-        Self {
-            header: physical_header(prefix.len() + payload.len()),
-            fragment,
-            fragment_len: prefix.len(),
-            payload,
-            crc: physical_checksum(prefix, payload),
-        }
-    }
-
-    /// The frame's bytes, in the order they go on the wire.
-    pub fn parts(&self) -> [&[u8]; 4] {
-        [
-            &self.header,
-            &self.fragment[..self.fragment_len],
-            self.payload,
-            &self.crc,
-        ]
-    }
-}
-
-/// Lay out one logical message without changing its canonical body
-/// encoding: one physical frame when it fits, else continuation frames.
-pub fn physical_frames(body: &[u8]) -> Vec<PhysicalFrame<'_>> {
-    if body.len() <= MAX_BODY_BYTES {
-        return vec![PhysicalFrame::new(&[], body)];
-    }
-    let total = (body.len() as u64).to_be_bytes();
-    let checksum = crc32fast::hash(body).to_be_bytes();
-    let mut offset = 0usize;
-    body.chunks(MAX_FRAGMENT_BYTES)
-        .map(|chunk| {
-            let mut header = [FRAGMENT; FRAGMENT_HEADER_BYTES];
-            header[1..9].copy_from_slice(&total);
-            header[9..17].copy_from_slice(&(offset as u64).to_be_bytes());
-            header[17..].copy_from_slice(&checksum);
-            offset += chunk.len();
-            PhysicalFrame::new(&header, chunk)
-        })
-        .collect()
 }
 
 /// The whole length of a physical frame whose leading length field is

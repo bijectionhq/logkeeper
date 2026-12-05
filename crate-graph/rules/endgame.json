@@ -131,7 +131,7 @@
      {"items": ["CA_ENV", "DISCOVERY_ENV", "KEEPERS_ENV", "KEEPER_PORT", "DnsDiscovery", "environment_discovery", "CallerError", "Named", "caller", "named"],
       "why": "deliberate: the environment and port operators set, the discovery implementations, and what a certificate names (for any server that derives a Caller)"}],
     "logkeeper-proto": [
-     {"items": ["PhysicalFrame", "VERSION"], "why": "deliberate: the type physical_frames returns, and the segment wire's version byte"},
+     {"items": ["VERSION"], "why": "deliberate: the segment wire's version byte"},
      {"items": ["MAX_FRAME_BYTES"], "why": "named by RTDB: its adapter sizes frame input against the keeper frame limit"},
      {"items": ["hint_bucket_prefix", "hint_zone_prefix"], "why": "deliberate: hint object paths for external publishers and readers"}],
     "logkeeper-server": [

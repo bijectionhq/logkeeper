@@ -1084,6 +1084,12 @@ before the reply. The code keeps a little more than the ruling relies on. A succ
 `Predecessor::Segment.seal` is the writer's seal at `E`, but its `commit` is usually below `E`, and it lives only as
 long as the successor genesis is reachable. It is never a custody anchor (HEADS-v1 "Anchoring after a drop").
 
+#### Keeper frame API cleanup (audit-4 R8c)
+
+`logkeeper_proto::kwire` drops `request_body`, `reply_body`,
+`physical_frames` and its result type `PhysicalFrame`. `read_reply_body`
+is crate-private. The request and reply codecs still use the same frame bytes.
+
 #### Pool change feed delta
 
 | Boundary | RTDB integration |
