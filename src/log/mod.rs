@@ -19,7 +19,6 @@ mod reads;
 mod recovery_bound;
 mod segment_io;
 
-use logkeeper_contract::Zone;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -491,6 +490,8 @@ impl HeadAuthority {
 
 #[cfg(test)]
 mod tests {
+    use logkeeper_contract::Zone;
+
     use super::*;
 
     fn candidate(keeper: u128, zone: &str, load: u64, capacity: u64, rank: u32) -> Candidate {

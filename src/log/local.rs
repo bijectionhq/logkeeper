@@ -11,7 +11,7 @@ const MAX_FENCED_ENDS: usize = 4096;
 pub(super) fn writer_epoch(head: &Head) -> Option<SegmentId> {
     match head {
         Head::Hot { segment, .. } => Some(*segment),
-        Head::Cold { .. } | Head::End { .. } => None,
+        Head::Cold(_) | Head::End { .. } => None,
     }
 }
 
@@ -156,6 +156,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
+        use logkeeper_contract::{ColdImage, Cut};
         use bytes::Bytes;
         use logkeeper_contract::{
             BoxFuture, FeedKey, HeadRecord, HeadVersion, KeeperId, Key32, KeyDigest, LOG_FORMAT,
@@ -238,10 +239,11 @@ mod tests {
         // client's writer still believes it is live when it attempts the append.
         record.version = HeadVersion(2);
         record.nonce = 3;
-        record.head = Head::Cold {
-            root: Bytes::new(), through: Lsn(0), chain: EMPTY_CHAIN,
-            basis: RootBasis::Empty, last_masking: Lsn(0),
-        };
+        record.head = Head::Cold(ColdImage {
+            root: Bytes::new(),
+            basis: RootBasis::Empty,
+            cut: Cut { through: Lsn(0), chain: EMPTY_CHAIN, last_masking: Lsn(0) },
+        });
         registers.put(&key, record.bytes().into(), Condition::Matches(tag)).await.unwrap();
         {
             let epoch = writer_epoch(&record.head);

@@ -1,3 +1,4 @@
+use logkeeper_contract::{ColdImage, Cut};
 use logkeeper_contract::{
     Checkpoint, DbRef, Digest32, DurablePoint, EndCause, FenceCertificate, Head, IdentityVerifier,
     Lsn, Predecessor, Refusal, RootBasis, RootFetch, SegmentGenesis, SegmentId, SegmentRef,
@@ -47,12 +48,11 @@ impl InclusionProof {
                 final_end = Some(*end);
                 &**last
             }
-            Head::Cold {
-                through,
-                chain,
+            Head::Cold(ColdImage {
                 basis,
+                cut: Cut { through, chain, .. },
                 ..
-            }
+            })
             | Head::End {
                 end: through,
                 root: Some(_),

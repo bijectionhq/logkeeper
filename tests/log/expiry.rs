@@ -1,3 +1,4 @@
+use logkeeper_contract::ColdImage;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -157,10 +158,10 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
         .await
         .unwrap()
         .into_head();
-    let Head::Cold {
+    let Head::Cold(ColdImage {
         basis: RootBasis::Checkpoint(cp),
         ..
-    } = parked.value
+    }) = parked.value
     else {
         panic!("expected Checkpoint basis");
     };

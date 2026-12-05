@@ -394,14 +394,11 @@ for the CAS, retry and writer epoch rules.
 
 Transitions (§9 states the rules; API-v1.md §3 the full table):
 
-- **`create(db, root)`:** Create-only `Head::Cold` at version 1 with
-  `through = 0`, `chain = EMPTY_CHAIN`, `basis = RootBasis::Empty`,
-  `last_masking = 0`.
-- **`adopt(db, root, through, chain, basis, last_masking, after)`:** Create-only
-  `Head::Cold` at `after + 1` (for fork children or pool-move successors) after
-  checking `Head::check_basis` including `Checkpoint::verify`. The basis
-  checkpoint must name the same database (`cp.db.same_database(db)`), so a
-  pool-move successor adopts the old pool's checkpoint.
+- **`birth(db, Birth { image, feed_key, after })`:** Create-only `Head::Cold(image)`
+  at `HeadVersion(after + 1)` with an empty annex. The empty constructor supplies
+  `EMPTY_CHAIN`, an empty basis and version zero. For a pool move or fork, submit the
+  root and its authenticated cut and basis. The feed key is assigned at birth and carried
+  unchanged across a pool move.
 - **`seal(db, expected, next) -> Sealed`:** `logkeeper_law::transition` decides
   (§9.1):
   - `Next::Hot { checkpoint: Option<Checkpoint> }`: fences & recovers the
@@ -631,11 +628,11 @@ forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#
   `logkeeper/batch/v3`. A re-signature keeps `previous_last`, `previous`, `chain` and `plain_root`.
 - **H2.** Keeper admission of `previous`: K8 in §2.2.
 - **H3 to H5, H8, H9.** Seal reads:
-  - `Reads::latest_seal`: one query round;
-  - `Reads::seals_after`: one keeper read, verified and linked;
-  - `Reads::seal_holding`: the stored seal of the batch holding a position;
+  - `SegmentReads::latest_seal`: one query round;
+  - `SegmentReads::seals_after`: one keeper read, verified and linked;
+  - `SegmentReads::seal_holding`: the stored seal of the batch holding a position;
   - `Writer::committed_seal_holding`: a fresh seal of the batch holding a position;
-  - `Reads::heads`: a default method, at most 32 at once, answers in input order.
+  - `HeadReads::heads`: a default method, at most 32 at once, answers in input order.
 - **H6.** Custody consequences carry the exact batch's seal.
 - **H7.** `law::seals_equivocate` decides equivocation from two seals.
 - **SEALREC-v1.** After a drop, an auditor can anchor only at `E(S)`, through the fence certificate, and at a

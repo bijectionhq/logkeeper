@@ -42,13 +42,11 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
         )
         .await,
     );
-    let Head::Cold {
+    let Head::Cold(ColdImage {
         root: parked_root,
-        through: parked_through,
-        chain: parked_chain,
         basis: parked_basis,
-        ..
-    } = parked.value.clone()
+        cut: Cut { through: parked_through, chain: parked_chain, .. },
+    }) = parked.value.clone()
     else {
         panic!("expected a parked head, got {:?}", parked.value)
     };
@@ -89,13 +87,11 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
 
     let new = world.log_in(2, pool_b.clone());
     let verifier = world.keepers.identities();
-    let adopted = Head::Cold {
+    let adopted = Head::Cold(ColdImage {
         root: root.clone(),
-        through: end,
-        chain,
         basis: basis.clone(),
-        last_masking,
-    };
+        cut: Cut { through: end, chain, last_masking },
+    });
     // Another database id in the new pool, or the same id in another cell,
     // is not the checkpoint's database.
     let other_db = DbRef {

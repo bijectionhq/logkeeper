@@ -2,6 +2,7 @@
 //! Rulings 1, 2, 4, 5): geneses, writer seals, checkpoints and heads laid out
 //! as `Log::seal` and the writer lay them out.
 
+use logkeeper_contract::{ColdImage, Cut};
 use logkeeper_contract::Zone;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -344,13 +345,11 @@ fn failover() -> (Seg, Seg) {
 
 /// A cold head parked from `seg` at `through`, with a `Sealed` checkpoint.
 fn cold(seg: &Seg, through: u64) -> Head {
-    Head::Cold {
+    Head::Cold(ColdImage {
         root: Bytes::from_static(b"root"),
-        through: Lsn(through),
-        chain: seg.chain(through),
         basis: seg.basis_at(through),
-        last_masking: Lsn(0),
-    }
+        cut: Cut { through: Lsn(through), chain: seg.chain(through), last_masking: Lsn(0) },
+    })
 }
 
 /// A cold head parked from `seg` at `through`, with a `Sealed` checkpoint,
@@ -358,12 +357,11 @@ fn cold(seg: &Seg, through: u64) -> Head {
 fn cold_with_roots(seg: &Seg, through: u64) -> (Head, DbRoots) {
     let head = cold(seg, through);
     let mut roots = DbRoots::new();
-    if let Head::Cold {
-        through,
-        chain,
+    if let Head::Cold(ColdImage {
         basis,
+        cut: Cut { through, chain, .. },
         ..
-    } = &head
+    }) = &head
     {
         roots.insert(b"root", db(), through.0, *chain, basis.clone());
     }
@@ -820,7 +818,7 @@ fn a_link_whose_end_is_not_its_fence_certificates_is_refused() {
 
     // A parked head whose `through` is below its certificate's max.
     let mut low = parked(&s2);
-    if let Head::Cold { through, chain, .. } = &mut low {
+    if let Head::Cold(ColdImage { cut: Cut { through, chain, .. }, .. }) = &mut low {
         *through = Lsn(4);
         *chain = s2.chain(4);
     }
@@ -914,13 +912,11 @@ fn a_root_whose_basis_does_not_hold_anchors_nothing() {
             )
             .is_ok()
     );
-    let stripped = Head::Cold {
+    let stripped = Head::Cold(ColdImage {
         root: Bytes::from_static(b"root"),
-        through: Lsn(5),
-        chain: s2.chain(5),
         basis: RootBasis::Empty,
-        last_masking: Lsn(0),
-    };
+        cut: Cut { through: Lsn(5), chain: s2.chain(5), last_masking: Lsn(0) },
+    });
     assert_eq!(proof.verify(&db(), &stripped, ids()), Err(ProofError::Basis));
     assert_eq!(
         proof.verify(&db(), &end(s2.chain(5), s2.sealed(), EndCause::Lost { successor: None }), ids()),
@@ -968,13 +964,11 @@ fn a_reroot_anchors_proofs_through_its_folded_leaves() {
     let mut roots = DbRoots::new();
     roots.insert(b"root", db(), 5, prev.chain, RootBasis::Checkpoint(Box::new(prev)));
 
-    let restored = |chain| Head::Cold {
+    let restored = |chain| Head::Cold(ColdImage {
         root: Bytes::from_static(b"restored"),
-        through: Lsn(7),
-        chain,
         basis: basis.clone(),
-        last_masking: Lsn(0),
-    };
+        cut: Cut { through: Lsn(7), chain, last_masking: Lsn(0) },
+    });
     let mut proof = s2.proof(4, 4, vec![], Anchor::Root);
     proof.steps.extend(s2.rest(4));
     proof
@@ -1023,16 +1017,14 @@ fn inherited_records_verify_directly_through_parent_checkpoint() {
         parent_cp.chain,
         RootBasis::Checkpoint(Box::new(parent_cp.clone())),
     );
-    let child_head = |cap: u64| Head::Cold {
+    let child_head = |cap: u64| Head::Cold(ColdImage {
         root: Bytes::from_static(b"child-root"),
-        through: Lsn(cap),
-        chain: fork_chain(&parent_cp, Lsn(cap)),
         basis: RootBasis::Fork {
             parent: Box::new(parent_cp.clone()),
             cap: Lsn(cap),
         },
-        last_masking: parent_cp.last_masking.min(Lsn(cap)),
-    };
+        cut: Cut { through: Lsn(cap), chain: fork_chain(&parent_cp, Lsn(cap)), last_masking: parent_cp.last_masking.min(Lsn(cap)) },
+    });
 
     // At cap = 4 (< parent.through = 5): record 4 extends to parent's chain at 5.
     let mut proof = s2.proof(4, 4, vec![], Anchor::Root);
@@ -1130,13 +1122,11 @@ fn unmaterialized_forks(loss: Option<&LossEvidence>) -> (DbRef, Head, DbRoots, I
         db: DbId(120),
         ..db()
     };
-    let head = Head::Cold {
+    let head = Head::Cold(ColdImage {
         root: Bytes::from_static(b"leaf-root"),
-        through: cap,
-        chain: fork_chain(&previous, cap),
-        last_masking: previous.last_masking.min(cap),
         basis: fork_basis(previous),
-    };
+        cut: Cut { through: cap, chain: fork_chain(&previous, cap), last_masking: previous.last_masking.min(cap) },
+    });
     let mut proof = ancestor.proof(4, 4, walk, Anchor::Root);
     proof.steps.extend(ancestor.rest(4));
     (leaf, head, roots, proof)
@@ -1156,13 +1146,11 @@ fn an_inherited_record_verifies_through_twenty_forks() {
         Ok(verified),
     );
 
-    let Head::Cold {
+    let Head::Cold(ColdImage {
         root,
-        through,
-        chain,
         basis: RootBasis::Fork { parent, cap },
-        last_masking,
-    } = head
+        cut: Cut { through, chain, last_masking },
+    }) = head
     else {
         unreachable!();
     };
@@ -1261,16 +1249,14 @@ fn a_fetched_root_cycle_exhausts_the_proof_budget() {
         max_fetches: 2,
     };
     let cap = cp.through;
-    let head = Head::Cold {
+    let head = Head::Cold(ColdImage {
         root: Bytes::from_static(b"child-root"),
-        through: cap,
-        chain: fork_chain(&cp, cap),
         basis: RootBasis::Fork {
             parent: Box::new(cp),
             cap,
         },
-        last_masking: Lsn(0),
-    };
+        cut: Cut { through: cap, chain: fork_chain(&cp, cap), last_masking: Lsn(0) },
+    });
     let mut ancestor = Seg::new(2, 1, Predecessor::Empty);
     ancestor.records.push(rec(b"ancestor"));
     let proof = ancestor.proof(1, 1, Vec::new(), Anchor::Root);
@@ -1304,16 +1290,14 @@ fn a_fork_from_an_awake_parents_committed_checkpoint() {
         f_cp.chain,
         RootBasis::Checkpoint(Box::new(f_cp.clone())),
     );
-    let head = Head::Cold {
+    let head = Head::Cold(ColdImage {
         root: Bytes::from_static(b"child-root"),
-        through: Lsn(4),
-        chain: fork_chain(&f_cp, Lsn(4)),
         basis: RootBasis::Fork {
             parent: Box::new(f_cp.clone()),
             cap: Lsn(4),
         },
-        last_masking: Lsn(2),
-    };
+        cut: Cut { through: Lsn(4), chain: fork_chain(&f_cp, Lsn(4)), last_masking: Lsn(2) },
+    });
     assert_eq!(head.check_basis(&child, ids(), Some(&roots)), Ok(()));
 
     let mut proof = s2.proof(4, 4, vec![], Anchor::Root);
@@ -1427,13 +1411,11 @@ fn proofs_anchor_across_a_database_moved_to_another_pool() {
     proof.steps.extend(s2.rest(3));
 
     // (1) The adopted cold head in the new pool.
-    let adopted = Head::Cold {
+    let adopted = Head::Cold(ColdImage {
         root: Bytes::from_static(b"root"),
-        through: Lsn(5),
-        chain: cp.chain,
         basis: RootBasis::Checkpoint(Box::new(cp.clone())),
-        last_masking: Lsn(0),
-    };
+        cut: Cut { through: Lsn(5), chain: cp.chain, last_masking: Lsn(0) },
+    });
     assert!(proof.verify_with(&moved, &adopted, ids(), &roots, Lsn(0)).is_ok());
 
     // (2) Woken in the new pool from `Predecessor::Checkpoint(cp)`.
@@ -1456,13 +1438,11 @@ fn proofs_anchor_across_a_database_moved_to_another_pool() {
         cp3.chain,
         RootBasis::Checkpoint(Box::new(cp3.clone())),
     );
-    let parked = Head::Cold {
+    let parked = Head::Cold(ColdImage {
         root: Bytes::from_static(b"root3"),
-        through: Lsn(7),
-        chain: cp3.chain,
         basis: RootBasis::Checkpoint(Box::new(cp3)),
-        last_masking: Lsn(0),
-    };
+        cut: Cut { through: Lsn(7), chain: cp3.chain, last_masking: Lsn(0) },
+    });
     let mut across = proof.clone();
     across
         .steps

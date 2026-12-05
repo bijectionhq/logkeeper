@@ -5,6 +5,7 @@
 //! its genesis attempt's CAS expected) is below the new head. A failed or
 //! ambiguous CAS deletes nothing; a key without a recorded version is kept.
 
+use logkeeper_contract::{ColdImage, Cut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -287,13 +288,11 @@ async fn an_orphan_named_by_a_checkpoint_or_root_is_kept() {
         )
         .await,
     );
-    let Head::Cold {
+    let Head::Cold(ColdImage {
         root,
-        through,
-        chain,
         basis,
-        ..
-    } = parked.value.clone()
+        cut: Cut { through, chain, .. },
+    }) = parked.value.clone()
     else {
         panic!("expected a parked head, got {:?}", parked.value)
     };

@@ -1,3 +1,4 @@
+use logkeeper_contract::{ColdImage, Cut};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -118,11 +119,11 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
     roots.record_head(&db, &parked.value);
     assert!(matches!(
         &parked.value,
-        Head::Cold {
-            last_masking: Lsn(2),
+        Head::Cold(ColdImage {
             basis: RootBasis::Checkpoint(cp),
+            cut: Cut { last_masking: Lsn(2), .. },
             ..
-        } if cp.last_masking == Lsn(2)
+        }) if cp.last_masking == Lsn(2)
     ));
     let (woke, _woke_w) = hot_seal(&log, &db, parked.version).await;
     assert_eq!(hot(&woke).genesis.masking_base, Lsn(2));

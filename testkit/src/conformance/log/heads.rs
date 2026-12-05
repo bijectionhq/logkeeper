@@ -1,3 +1,4 @@
+use logkeeper_contract::{ColdImage, Cut};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -23,13 +24,11 @@ pub async fn create_is_create_only<H: LogHarness>(harness: &H) {
     let created = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"root"))).await.unwrap();
     assert!(matches!(
         &created.value,
-        Head::Cold {
-            through: Lsn(0),
-            chain: EMPTY_CHAIN,
+        Head::Cold(ColdImage {
             basis: RootBasis::Empty,
-            last_masking: Lsn(0),
+            cut: Cut { through: Lsn(0), chain: EMPTY_CHAIN, last_masking: Lsn(0) },
             ..
-        }
+        })
     ));
     assert_eq!(log.head(&db).await.unwrap(), Some(created.clone()));
     assert_eq!(

@@ -1,5 +1,5 @@
 use logkeeper_contract::{
-    BatchSeal, Digest32, FenceCertificate, FenceRecovery, KeeperId, Lsn, QUORUM, ReadResult, Record, Refusal,
+    BatchSeal, Cut, Digest32, FenceCertificate, FenceRecovery, KeeperId, Lsn, QUORUM, ReadResult, Record, Refusal,
     SegmentRef, chain_base,
 };
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
@@ -121,9 +121,7 @@ impl SegmentReader {
             return Err(Refusal::Unreachable);
         }
         Ok(FenceRecovery {
-            end,
-            masking,
-            chain,
+            cut: Cut { through: end, chain, last_masking: masking },
             seal,
             certificate,
         })

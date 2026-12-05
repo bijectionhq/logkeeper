@@ -1189,6 +1189,13 @@ configuration use the same type. Hint key and lookup functions take `&Zone`.
 Valid values retain their string representation in JSON, signed payloads,
 genesis bytes and hint keys.
 
+#### W4d cold images and fence cuts
+
+Match `Head::Cold(image)` and read `image.root`, `image.basis` and `image.cut`.
+The same `ColdImage` is the input to `Heads::birth`. A recovered fence exposes
+`FenceRecovery::cut` with `through`, `chain` and `last_masking`. The register
+codec retains format 20 and its established bytes.
+
 #### W4d discovery cutover
 
 For hint placement construct one `KeeperDirectory::new(hints, cell, zones, buckets, seed)?`

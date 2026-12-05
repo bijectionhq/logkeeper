@@ -61,12 +61,11 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
     roots.record_head(&db, &parked.value);
     assert!(matches!(
         &parked.value,
-        Head::Cold {
-            through: Lsn(2),
-            chain: c,
+        Head::Cold(ColdImage {
             basis: RootBasis::Checkpoint(cp),
+            cut: Cut { through: Lsn(2), chain: c, .. },
             ..
-        } if *c == chain && cp.through == Lsn(2)
+        }) if *c == chain && cp.through == Lsn(2)
     ));
     let (woke, _woke_w) = hot_seal(&log, &db, parked.version).await;
     assert_eq!(hot(&woke).genesis.base, Lsn(3));
@@ -135,10 +134,10 @@ pub async fn cold_reroots_move_strictly_forward_and_collapse<H: LogHarness>(harn
         .into_head();
     roots.record_head(&db, &restored1.value);
     match &restored1.value {
-        Head::Cold {
+        Head::Cold(ColdImage {
             basis: RootBasis::Reroot { prev, leaves },
             ..
-        } => {
+        }) => {
             assert_eq!(prev.through, Lsn(2));
             assert_eq!(prev.chain, parked_chain);
             assert_eq!(leaves, &folded1);
@@ -155,10 +154,10 @@ pub async fn cold_reroots_move_strictly_forward_and_collapse<H: LogHarness>(harn
         .into_head();
     roots.record_head(&db, &restored2.value);
     match &restored2.value {
-        Head::Cold {
+        Head::Cold(ColdImage {
             basis: RootBasis::Reroot { prev, leaves },
             ..
-        } => {
+        }) => {
             assert_eq!(prev.through, Lsn(2));
             assert_eq!(leaves, &[folded1[0], folded2[0]]);
         }

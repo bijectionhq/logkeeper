@@ -2,7 +2,6 @@
 //! head-record and reader rules. An integration test because the identities
 //! come from the dev-only `logkeeper-testkit`, which depends on this crate.
 
-use logkeeper_contract::Zone;
 use bytes::Bytes;
 use logkeeper_contract::*;
 use logkeeper_testkit::TestIdentities;
@@ -358,40 +357,32 @@ fn head_records_and_five_root_bases_round_trip() {
     );
     for head in [
         Head::hot(g.clone()),
-        Head::Cold {
+        Head::Cold(ColdImage {
             root: Bytes::from_static(b"empty"),
-            through: Lsn(0),
-            chain: EMPTY_CHAIN,
             basis: RootBasis::Empty,
-            last_masking: Lsn(0),
-        },
-        Head::Cold {
+            cut: Cut { through: Lsn(0), chain: EMPTY_CHAIN, last_masking: Lsn(0) },
+        }),
+        Head::Cold(ColdImage {
             root: Bytes::from_static(b"r"),
-            through: Lsn(11),
-            chain,
             basis: RootBasis::Checkpoint(Box::new(cp.clone())),
-            last_masking: Lsn(5),
-        },
-        Head::Cold {
+            cut: Cut { through: Lsn(11), chain, last_masking: Lsn(5) },
+        }),
+        Head::Cold(ColdImage {
             root: Bytes::from_static(b"fork"),
-            through: Lsn(7),
-            chain: fork_chain(&cp, Lsn(7)),
             basis: RootBasis::Fork {
                 parent: Box::new(cp.clone()),
                 cap: Lsn(7),
             },
-            last_masking: Lsn(5),
-        },
-        Head::Cold {
+            cut: Cut { through: Lsn(7), chain: fork_chain(&cp, Lsn(7)), last_masking: Lsn(5) },
+        }),
+        Head::Cold(ColdImage {
             root: Bytes::from_static(b"reroot"),
-            through: Lsn(12),
-            chain: chain_fold_leaves(chain, &[[9; 32]]),
             basis: RootBasis::Reroot {
                 prev: Box::new(cp.clone()),
                 leaves: vec![[9; 32]],
             },
-            last_masking: Lsn(12),
-        },
+            cut: Cut { through: Lsn(12), chain: chain_fold_leaves(chain, &[[9; 32]]), last_masking: Lsn(12) },
+        }),
         Head::End {
             end: Lsn(11),
             root: Some(Bytes::from_static(b"r")),
@@ -815,13 +806,11 @@ fn a_reseal_keeps_its_ends_previous() {
 #[test]
 fn successor_preserves_the_observed_head_on_ended_refusal() {
     let cold = Versioned {
-        value: Head::Cold {
+        value: Head::Cold(ColdImage {
             root: Bytes::from_static(b"parked root"),
-            through: Lsn(0),
-            chain: EMPTY_CHAIN,
             basis: RootBasis::Empty,
-            last_masking: Lsn(0),
-        },
+            cut: Cut { through: Lsn(0), chain: EMPTY_CHAIN, last_masking: Lsn(0) },
+        }),
         version: HeadVersion(8),
         annex: Bytes::from_static(b"host annex"),
     };
@@ -861,9 +850,7 @@ fn successor_carries_the_recovered_certificate_and_cut_into_a_park() {
         Planned::Fence(old) if old == segment
     ));
     let recovered = || Recovered::Ran(FenceOutcome::Fenced(Box::new(FenceRecovery {
-        end,
-        chain,
-        masking: Lsn(7),
+        cut: Cut { through: end, chain, last_masking: Lsn(7) },
         seal: None,
         certificate: fence.clone(),
     })));
@@ -881,15 +868,13 @@ fn successor_carries_the_recovered_certificate_and_cut_into_a_park() {
     };
     assert_eq!(
         value,
-        Head::Cold {
+        Head::Cold(ColdImage {
             root: root.clone(),
-            through: end,
-            chain,
             basis: RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
                 &segment, end, chain, root_digest(&root), Lsn(7), fence,
             ))),
-            last_masking: Lsn(7),
-        },
+            cut: Cut { through: end, chain, last_masking: Lsn(7) },
+        }),
     );
 }
 
@@ -928,9 +913,7 @@ fn successor_requests_the_birth_lookup_only_after_a_covered_loss() {
     let fence_end = Lsn(14);
     let chain = [11; 32];
     let fenced = FenceRecovery {
-        end: fence_end,
-        chain,
-        masking: Lsn(7),
+        cut: Cut { through: fence_end, chain, last_masking: Lsn(7) },
         seal: None,
         certificate: certificate(segment.id, &[(4, fence_end.0, chain), (5, fence_end.0, chain)]),
     };
@@ -964,4 +947,33 @@ fn zone_names_have_the_genesis_byte_bound() {
     let zone = Zone::new("ü".repeat(127)).unwrap();
     assert_eq!(zone.as_str().len(), 254);
     assert!(Zone::new("ü".repeat(128)).is_none());
+}
+
+#[test]
+fn the_cold_image_uses_the_canonical_register_field_order() {
+    let record = HeadRecord {
+        db: db(),
+        feed_key: FeedKey::default(),
+        version: HeadVersion(3),
+        nonce: 8,
+        head: Head::Cold(ColdImage {
+            root: Bytes::from_static(b"r"),
+            cut: Cut { through: Lsn(17), chain: [23; 32], last_masking: Lsn(12) },
+            basis: RootBasis::Empty,
+        }),
+        annex: Bytes::from_static(b"x"),
+    };
+    let mut body = vec![2];
+    body.extend_from_slice(&1u32.to_be_bytes());
+    body.push(b'r');
+    body.extend_from_slice(&17u64.to_be_bytes());
+    body.extend_from_slice(&[23; 32]);
+    body.push(0);
+    body.extend_from_slice(&12u64.to_be_bytes());
+    body.extend_from_slice(&1u32.to_be_bytes());
+    body.push(b'x');
+
+    let bytes = record.bytes();
+    assert!(bytes.ends_with(&body));
+    assert_eq!(HeadRecord::decode(&bytes), Some(record));
 }

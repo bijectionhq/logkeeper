@@ -285,7 +285,7 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
         .await
         .unwrap()
         .into_head();
-    assert!(matches!(parked.value, Head::Cold { .. }));
+    assert!(matches!(parked.value, Head::Cold(_)));
     assert_eq!(
         reader.feed(&db, Lsn(2), 16).await.unwrap(),
         Feed::History { through: Lsn(3) }

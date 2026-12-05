@@ -10,7 +10,7 @@
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    FenceOutcome, FenceRecovery, KeeperId, KeyDigest, Lsn, ReadResult, Record, Refusal, SegmentId, SegmentRef,
+    Cut, FenceOutcome, FenceRecovery, KeeperId, KeyDigest, Lsn, ReadResult, Record, Refusal, SegmentId, SegmentRef,
     seal_record_payload,
 };
 
@@ -166,7 +166,8 @@ impl MemoryLog {
                 let state = world.segments.get(&segment.id).ok_or(Refusal::Corrupted)?;
                 let seal = (end >= segment.genesis.base).then(|| state.seal_at(segment.id, end, end));
                 Ok(FenceOutcome::Fenced(Box::new(FenceRecovery {
-                    end, masking, chain, seal, certificate,
+                    cut: Cut { through: end, chain, last_masking: masking },
+                    seal, certificate,
                 })))
             }
         }

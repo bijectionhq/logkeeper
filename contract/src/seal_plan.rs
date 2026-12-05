@@ -2,7 +2,7 @@ use bytes::Bytes;
 use logkeeper_law as law;
 
 use crate::{
-    BatchSeal, Checkpoint, DbRef, Digest32, DurablePoint, EMPTY_CHAIN, EndCause, Ending,
+    BatchSeal, Checkpoint, ColdImage, Cut, DbRef, DurablePoint, EMPTY_CHAIN, EndCause, Ending,
     FenceCertificate, Head, IdentityVerifier, LossEvidence, Lsn, Member, NO_ROOT, Next,
     Predecessor, Refusal, RootBasis, RootFetch, SegmentId, SegmentRef, Versioned,
     chain_fold_leaves, fork_chain, root_digest,
@@ -25,9 +25,7 @@ pub enum FenceOutcome {
 /// The verified result of fencing and recovering a quorum.
 #[derive(Debug)]
 pub struct FenceRecovery {
-    pub end: Lsn,
-    pub masking: Lsn,
-    pub chain: Digest32,
+    pub cut: Cut,
     pub seal: Option<BatchSeal>,
     pub certificate: FenceCertificate,
 }
@@ -137,7 +135,7 @@ fn admission(
     law::transition(head.shape(), next.shape(head), recovered).map_err(|refusal| {
         let chain = match (recovered, head, next) {
             (law::Recovered::Fenced(cut), _, _) => cut.chain,
-            (_, Head::Cold { chain, .. }, Next::Reroot { leaves, .. }) => {
+            (_, Head::Cold(ColdImage { cut: Cut { chain, .. }, .. }), Next::Reroot { leaves, .. }) => {
                 chain_fold_leaves(*chain, leaves)
             }
             _ => EMPTY_CHAIN,
@@ -172,7 +170,7 @@ pub fn check_seal_inputs(
         Some(_) => return Err(Refusal::InvalidBasis),
         None => None,
     };
-    if let Head::Cold { .. } = &current.value {
+    if let Head::Cold(_) = &current.value {
         current.value.check_basis(db, verifier, Some(roots))?;
     }
     Ok(fetched_root)
@@ -191,8 +189,8 @@ pub fn successor(
         Recovered::NotRun => law::Recovered::NotRun,
         Recovered::Ran(FenceOutcome::NoQuorum) => law::Recovered::NoQuorum,
         Recovered::Ran(FenceOutcome::Fenced(r)) => law::Recovered::Fenced(law::Cut {
-            through: r.end.0,
-            chain: r.chain,
+            through: r.cut.through.0,
+            chain: r.cut.chain,
         }),
     };
     let transition = admission(current, &next, shape)?;
@@ -239,7 +237,7 @@ pub fn successor(
                 _ => Err(Refusal::Corrupted),
             }
         }
-        (head @ Head::Cold { .. }, Recovered::NotRun) => cold_successor(head, transition, next),
+        (head @ Head::Cold(_), Recovered::NotRun) => cold_successor(head, transition, next),
         _ => Err(Refusal::Corrupted),
     }
 }
@@ -249,13 +247,11 @@ fn cold_successor(
     transition: law::Transition,
     next: Next,
 ) -> Result<Planned, Refusal> {
-    let Head::Cold {
+    let Head::Cold(ColdImage {
         root,
-        through,
-        chain,
         basis,
-        last_masking,
-    } = head
+        cut: Cut { through, chain, last_masking },
+    }) = head
     else {
         return Err(Refusal::Corrupted);
     };
@@ -288,13 +284,11 @@ fn cold_successor(
             },
         ) => {
             let basis = RootBasis::fold(*through, *chain, basis, to, folded, leaves)?;
-            return Ok(Planned::Commit(Head::Cold {
+            return Ok(Planned::Commit(Head::Cold(ColdImage {
                 root,
-                through: to,
-                chain: folded,
                 basis,
-                last_masking: masking.max(*last_masking).min(to),
-            }));
+                cut: Cut { through: to, chain: folded, last_masking: masking.max(*last_masking).min(to) },
+            })));
         }
         (
             law::Transition::End {
@@ -343,13 +337,13 @@ fn fenced_successor(
         (law::Transition::Install { base }, Next::Hot { checkpoint }) => {
             return Ok(Planned::Install {
                 base: Lsn(base),
-                masking: r.masking,
+                masking: r.cut.last_masking,
                 predecessor: Box::new(Predecessor::Segment {
                     id: segment.id,
                     base: segment.genesis.base,
-                    end: r.end,
+                    end: r.cut.through,
                     members: segment.genesis.members,
-                    chain: r.chain,
+                    chain: r.cut.chain,
                     seal: r.seal,
                     fence: r.certificate,
                     checkpoint: checkpoint.map(Box::new),
@@ -366,22 +360,20 @@ fn fenced_successor(
             },
         ) => {
             let through = Lsn(through);
-            let masking = last_masking.max(r.masking).min(through);
+            let masking = last_masking.max(r.cut.last_masking).min(through);
             let cp = Checkpoint::sealed(
                 &segment,
-                r.end,
-                r.chain,
+                r.cut.through,
+                r.cut.chain,
                 root_digest(&root),
                 masking,
                 r.certificate,
             );
-            return Ok(Planned::Commit(Head::Cold {
+            return Ok(Planned::Commit(Head::Cold(ColdImage {
                 root,
-                through,
-                chain,
                 basis: RootBasis::Checkpoint(Box::new(cp)),
-                last_masking: masking,
-            }));
+                cut: Cut { through, chain, last_masking: masking },
+            })));
         }
         (
             law::Transition::End {
@@ -393,7 +385,7 @@ fn fenced_successor(
                 checkpoint: Some(cp),
             }),
         ) => {
-            let masking = cp.last_masking.max(r.masking).min(r.end);
+            let masking = cp.last_masking.max(r.cut.last_masking).min(r.cut.through);
             let root = fetched_root.ok_or(Refusal::RootUnavailable)?;
             (EndCause::Moved { to }, Some(root), cp.root, masking)
         }
@@ -408,7 +400,7 @@ fn fenced_successor(
                 last: Some(Box::new(segment.genesis.clone())),
                 memo,
             };
-            (cause, None, NO_ROOT, r.masking)
+            (cause, None, NO_ROOT, r.cut.last_masking)
         }
         (
             law::Transition::End {
@@ -416,14 +408,14 @@ fn fenced_successor(
                 ..
             },
             Next::End(Ending::Split { successors, .. }),
-        ) => (EndCause::Split { successors }, None, NO_ROOT, r.masking),
+        ) => (EndCause::Split { successors }, None, NO_ROOT, r.cut.last_masking),
         _ => return Err(Refusal::Corrupted),
     };
-    let cp = Checkpoint::sealed(&segment, r.end, r.chain, digest, masking, r.certificate);
+    let cp = Checkpoint::sealed(&segment, r.cut.through, r.cut.chain, digest, masking, r.certificate);
     Ok(Planned::Commit(Head::End {
-        end: r.end,
+        end: r.cut.through,
         root,
-        chain: r.chain,
+        chain: r.cut.chain,
         basis: RootBasis::Checkpoint(Box::new(cp)),
         cause,
         last_masking: masking,

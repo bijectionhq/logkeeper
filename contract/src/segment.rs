@@ -253,7 +253,7 @@ pub fn chain_base(segment: SegmentId) -> Digest32 {
     hasher.finalize().into()
 }
 
-/// The chain digest of the empty history (`Head::Cold.chain` after `create`,
+/// The chain digest of the empty history (`ColdImage::cut.chain` at empty birth,
 /// `through = 0`).
 pub const EMPTY_CHAIN: Digest32 = [0; 32];
 

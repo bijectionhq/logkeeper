@@ -9,6 +9,7 @@
 //! `Box<dyn Writer>` over either implementation (`logkeeper::Log`,
 //! `logkeeper_testkit::MemoryLog`).
 
+use crate::{ColdImage, Cut};
 use std::fmt;
 
 use bytes::Bytes;
@@ -442,7 +443,7 @@ pub async fn feed_via(
             }
             SegmentRef::new(*last)
         }
-        Head::Cold { through, .. } | Head::End { end: through, .. } => {
+        Head::Cold(ColdImage { cut: Cut { through, .. }, .. }) | Head::End { end: through, .. } => {
             return Ok(if from <= through {
                 Feed::History { through }
             } else {

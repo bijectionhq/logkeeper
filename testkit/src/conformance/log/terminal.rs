@@ -1,3 +1,4 @@
+use logkeeper_contract::{ColdImage, Cut};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -146,13 +147,11 @@ pub async fn a_terminal_seal_from_cold_records_the_parked_cut<H: LogHarness>(har
         .unwrap()
         .into_head();
     roots.record_head(&db, &parked.value);
-    let Head::Cold {
+    let Head::Cold(ColdImage {
         root,
-        through,
-        chain,
         basis,
-        last_masking,
-    } = parked.value.clone()
+        cut: Cut { through, chain, last_masking },
+    }) = parked.value.clone()
     else {
         panic!("expected a parked head");
     };

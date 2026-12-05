@@ -62,7 +62,7 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
         .await
         .unwrap()
         .into_head();
-    let Head::Cold { basis, .. } = parked.value.clone() else {
+    let Head::Cold(ColdImage { basis, .. }) = parked.value.clone() else {
         panic!()
     };
     let RootBasis::Checkpoint(ref cp) = basis else {
@@ -90,13 +90,11 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
         }
         RootBasis::Checkpoint(Box::new(c))
     };
-    let cold = |basis| Head::Cold {
+    let cold = |basis| Head::Cold(ColdImage {
         root: Bytes::from_static(b"r@1"),
-        through: Lsn(1),
-        chain,
         basis,
-        last_masking: Lsn(0),
-    };
+        cut: Cut { through: Lsn(1), chain, last_masking: Lsn(0) },
+    });
     let target0 = world.db(41);
     plant(&target0, cold(RootBasis::Empty)).await;
     let cur0 = writer.head(&target0).await.unwrap().unwrap();
@@ -446,7 +444,7 @@ async fn failed_k_s_create_never_installs_segment_as_head() {
     // Head register was never advanced to Hot without K_S.
     let after = writer.head(&db).await.unwrap().unwrap();
     assert_eq!(after.version, cold.version);
-    assert!(matches!(after.value, Head::Cold { .. }));
+    assert!(matches!(after.value, Head::Cold(_)));
     // Any keeper that took the parallel genesis was fenced by `prepare`.
     let created = world.keepers.all();
     assert!(!created.is_empty(), "parallel keeper genesis ran");

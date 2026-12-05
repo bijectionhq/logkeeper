@@ -252,11 +252,11 @@ impl TruthLedger {
                     *prev_end = (*prev_end).max(*end);
                 }
             }
-            Head::Cold {
-                through,
+            Head::Cold(ColdImage {
                 basis: RootBasis::Checkpoint(_),
+                cut: Cut { through, .. },
                 ..
-            } => {
+            }) => {
                 let entry = self.verified_cp.entry(rec.db.clone()).or_insert(Lsn(0));
                 *entry = (*entry).max(*through);
             }
@@ -2157,7 +2157,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         assert!(matches!(err, WriteError::Unknown(_)), "{err:?}");
         let still_cold = nodes[0].head(&db).await.unwrap().unwrap();
         assert_eq!(still_cold.version, cold.version);
-        assert!(matches!(still_cold.value, Head::Cold { .. }));
+        assert!(matches!(still_cold.value, Head::Cold(_)));
     }
 
     // Every writer a seal handed this test, by segment: a stale one stays
@@ -2803,12 +2803,11 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
 
                 // Extract the Sealed checkpoint from the parked Cold head, store root, verify!
                 let parked_cp = match &parked.value {
-                    Head::Cold {
+                    Head::Cold(ColdImage {
                         basis: RootBasis::Checkpoint(cp),
-                        through,
-                        chain,
+                        cut: Cut { through, chain, .. },
                         ..
-                    } => {
+                    }) => {
                         roots.put(
                             park_root.clone(),
                             db.clone(),
@@ -2876,10 +2875,10 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         .unwrap_or_else(|e| panic!("seed {seed}: Reroot check_basis failed: {e:?}"));
                     assert!(matches!(
                         &rerooted.value,
-                        Head::Cold {
+                        Head::Cold(ColdImage {
                             basis: RootBasis::Reroot { .. },
                             ..
-                        }
+                        })
                     ));
                     roots.put(
                         rr_root,
@@ -2887,7 +2886,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         rr_through,
                         rr_chain,
                         match &rerooted.value {
-                            Head::Cold { basis, .. } => basis.clone(),
+                            Head::Cold(ColdImage { basis, .. }) => basis.clone(),
                             _ => unreachable!(),
                         },
                     );

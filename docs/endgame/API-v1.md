@@ -492,11 +492,14 @@ pub trait Clock: Send + Sync {
 }
 ```
 
-`Birth { image: ColdImage { root, cut: Cut { through, chain, last_masking }, basis }, feed_key, after }`
-publishes a Cold head at `after + 1` with an empty annex. `Birth::empty(db.db, root)` supplies the database-ID
-feed key, empty cut and version zero. For a pool move, carry the original feed key and source version.
-`FenceCertificate::{admits, admits_for}` take `Admit::Fenced` for ordinary evidence or `Admit::Lost` for
-a declared loss. These typed inputs keep the head encoding and certificate evidence bytes.
+`Head::Cold(ColdImage { root, cut: Cut { through, chain, last_masking }, basis })` carries
+the same image as `Birth { image, feed_key, after }`. Birth publishes the head at `after + 1`
+with an empty annex. `Birth::empty(db.db, root)` supplies the database-ID feed key, empty cut
+and version zero. For a pool move, carry the original feed key and source version.
+A recovered fence carries `FenceRecovery { cut, seal, certificate }`.
+`FenceCertificate::{admits, admits_for}` take `Admit::Fenced` for ordinary evidence or
+`Admit::Lost` for a declared loss. The canonical head register and certificate encodings
+retain their field order.
 
 The role traits group the methods by operation.
 

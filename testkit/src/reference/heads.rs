@@ -47,7 +47,7 @@ impl MemoryLog {
                     Planned::Fence(segment) => {
                         let outcome = self.seal_fence(&mut world, &segment)?;
                         let end = match &outcome {
-                            FenceOutcome::Fenced(recovered) => Some(recovered.end),
+                            FenceOutcome::Fenced(recovered) => Some(recovered.cut.through),
                             FenceOutcome::NoQuorum => None,
                         };
                         let plan = successor(&observed, next, Recovered::Ran(outcome), fetched_root)?;

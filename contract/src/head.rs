@@ -41,6 +41,7 @@ pub(crate) fn distinct_split_successors(parent: &DbRef, successors: &[(DbRef, Di
 }
 
 /// A position, its ciphertext-chain digest and the last masking record at that cut.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Cut {
     pub through: Lsn,
@@ -49,6 +50,7 @@ pub struct Cut {
 }
 
 /// The root and evidence of a cold database at one cut.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ColdImage {
     pub root: Bytes,
@@ -97,13 +99,7 @@ pub enum Head {
         genesis: SegmentGenesis,
     },
     /// Parked: no keeper holds anything for the database.
-    Cold {
-        root: Bytes,
-        through: Lsn,
-        chain: Digest32,
-        basis: RootBasis,
-        last_masking: Lsn,
-    },
+    Cold(ColdImage),
     /// Ended, for good: every seal of it is refused `Ended` (TERM-v1).
     End {
         end: Lsn,
@@ -158,7 +154,8 @@ impl Head {
     /// The checkpoint recorded in a `Cold` or `End` head's basis, if any.
     pub fn checkpoint(&self) -> Option<&Checkpoint> {
         match self {
-            Head::Cold { basis, .. } | Head::End { basis, .. } => basis.checkpoint(),
+            Head::Cold(image) => image.basis.checkpoint(),
+            Head::End { basis, .. } => basis.checkpoint(),
             Head::Hot { .. } => None,
         }
     }
@@ -182,7 +179,7 @@ impl Head {
     pub fn recorded(&self) -> Lsn {
         match self {
             Head::Hot { genesis, .. } => genesis.predecessor_end(),
-            Head::Cold { through, .. } => *through,
+            Head::Cold(image) => image.cut.through,
             Head::End { end, .. } => *end,
         }
     }
@@ -199,7 +196,7 @@ pub struct HeadRecord {
     pub db: DbRef,
     pub feed_key: FeedKey,
     pub version: HeadVersion,
-    /// Identifies the create, adopt or seal that wrote `head`.
+    /// Identifies the birth or seal that wrote `head`.
     pub nonce: u128,
     pub head: Head,
     pub annex: Bytes,
@@ -221,13 +218,11 @@ impl HeadRecord {
                 put_bytes(&mut out, &genesis.bytes());
                 out.extend_from_slice(writer);
             }
-            Head::Cold {
+            Head::Cold(ColdImage {
                 root,
-                through,
-                chain,
                 basis,
-                last_masking,
-            } => {
+                cut: Cut { through, chain, last_masking },
+            }) => {
                 out.push(2);
                 put_bytes(&mut out, root);
                 out.extend_from_slice(&through.0.to_be_bytes());
@@ -321,13 +316,12 @@ impl HeadRecord {
             }
             2 => {
                 let len = input.u32()? as usize;
-                Head::Cold {
-                    root: Bytes::copy_from_slice(input.take(len)?),
-                    through: Lsn(input.u64()?),
-                    chain: input.array()?,
-                    basis: RootBasis::read(&mut input)?,
-                    last_masking: Lsn(input.u64()?),
-                }
+                let root = Bytes::copy_from_slice(input.take(len)?);
+                let through = Lsn(input.u64()?);
+                let chain = input.array()?;
+                let basis = RootBasis::read(&mut input)?;
+                let last_masking = Lsn(input.u64()?);
+                Head::Cold(ColdImage { root, cut: Cut { through, chain, last_masking }, basis })
             }
             3 => {
                 let end = Lsn(input.u64()?);

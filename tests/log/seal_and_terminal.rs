@@ -1,3 +1,4 @@
+use logkeeper_contract::{ColdImage, Cut};
 use bytes::Bytes;
 use logkeeper_contract::{
     Birth,
@@ -147,10 +148,10 @@ async fn park_refuses_a_root_below_the_adopted_tail() {
     let parked = writer.seal(&db, head.version, park(2)).await.unwrap().into_head();
     assert!(matches!(
         parked.value,
-        Head::Cold {
-            through: Lsn(2),
+        Head::Cold(ColdImage {
+            cut: Cut { through: Lsn(2), .. },
             ..
-        }
+        })
     ));
 }
 
@@ -327,20 +328,18 @@ async fn seal_hot_returns_the_only_writer() {
         )
         .await
         .unwrap();
-    assert!(matches!(&parked, Sealed::Settled(h) if matches!(h.value, Head::Cold { through: Lsn(2), .. })));
+    assert!(matches!(&parked, Sealed::Settled(h) if matches!(h.value, Head::Cold(ColdImage { cut: Cut { through: Lsn(2), .. }, .. }))));
     // The park fenced the writer's segment: its handle refuses definitely.
     assert_eq!(
         writer.append(Lsn(3), vec![rec(b"c")]).await,
         Err(WriteError::Definite(Refusal::Fenced))
     );
     let parked = parked.into_head();
-    let Head::Cold {
+    let Head::Cold(ColdImage {
         root,
-        through,
-        chain,
         basis,
-        ..
-    } = parked.value.clone()
+        cut: Cut { through, chain, .. },
+    }) = parked.value.clone()
     else {
         panic!("expected a parked head, got {:?}", parked.value)
     };

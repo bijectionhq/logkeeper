@@ -1,10 +1,8 @@
-use crate::identity::Zone;
-
 //! The canonical byte layout every signed or stored contract encoding shares:
 //! length-prefixed strings and bytes, members and database addresses, and
 //! the [`Cursor`] that reads them back. Crate-private.
 
-use crate::identity::{CellId, DbId, DbRef, KeeperId, Member, PoolId};
+use crate::identity::{CellId, DbId, DbRef, KeeperId, Member, PoolId, Zone};
 
 pub(crate) fn put_str(out: &mut Vec<u8>, value: &str) {
     let len = u8::try_from(value.len()).unwrap_or(u8::MAX);

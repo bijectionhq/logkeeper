@@ -14,7 +14,6 @@ pub use s3::S3Registers;
 use std::sync::Arc;
 
 use logkeeper_contract::BoxFuture;
-use logkeeper_contract::Zone;
 use logkeeper_contract::{KeeperId, KeyDigest, NodeId};
 
 use logkeeper_net::{Transport, TransportError};
@@ -70,9 +69,10 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
+    use logkeeper_contract::{ColdImage, Cut};
     use bytes::Bytes;
     use logkeeper_contract::{
-        Birth, CellId, DbId, DbRef, Head, Lsn, Member, Next, PoolId, Record,
+        Birth, CellId, DbId, DbRef, Head, Lsn, Member, Next, PoolId, Record, Zone,
     };
     use logkeeper_contract::{Caller, Scope};
     use logkeeper_testkit::MemorySegmentKeys;
@@ -248,11 +248,10 @@ mod tests {
             .into_head();
         assert!(matches!(
             parked.value,
-            Head::Cold {
-                through: Lsn(2),
-                last_masking: Lsn(2),
+            Head::Cold(ColdImage {
+                cut: Cut { through: Lsn(2), last_masking: Lsn(2), .. },
                 ..
-            }
+            })
         ));
         let page = second.read(&segment, Lsn(1), 10).await.unwrap();
         assert_eq!(page.records.len(), 2);

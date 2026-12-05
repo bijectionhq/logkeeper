@@ -72,7 +72,7 @@ impl Log {
                 *sent = true;
                 let (outcome, end) = match self.segments.fence_recover(&segment).await {
                     Ok(recovered) => {
-                        let end = recovered.end;
+                        let end = recovered.cut.through;
                         (FenceOutcome::Fenced(Box::new(recovered)), Some(end))
                     }
                     Err(Refusal::Unreachable) => (FenceOutcome::NoQuorum, None),

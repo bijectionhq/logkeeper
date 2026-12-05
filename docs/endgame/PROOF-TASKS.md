@@ -983,3 +983,14 @@ maps-to: `Discovery`, `KeeperDirectory::{new,refresh}`, `MemberLookup::{new,hint
 mutation-controls: Let an earlier-expiring observation replace a later one
   or read the default budget instead of the directory budget. The address
   freshness or one-bucket directory regression must fail.
+
+## W4d-cold-image One cut in a cold head
+status: todo
+files: contract/src/{head,verify,seal_plan}.rs; contract/tests/log.rs
+obligation: Birth, a parked head and a recovered fence share the Cut value
+  without changing which position, chain or masking point their transition
+  admits. A cold head's canonical register encoding retains the root, cut
+  position, chain, basis and masking position in their prior order.
+maps-to: `Birth::initial_head`, `HeadRecord::{bytes,decode}`, `fenced_successor`
+mutation-controls: Swap the cut position and masking position in the head
+  encoder. The cold-image byte-order regression must fail.

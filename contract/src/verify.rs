@@ -27,15 +27,10 @@ use logkeeper_law as law;
 impl Birth {
     /// The initial register observation and its permanent feed key.
     pub fn initial_head(self) -> ReadResult<(Versioned<Head>, FeedKey)> {
-        let ColdImage { root, cut, basis } = self.image;
         let version = HeadVersion(self.after.0.checked_add(1).ok_or(Refusal::Corrupted)?);
-        let value = Head::Cold {
-            root,
-            through: cut.through,
-            chain: cut.chain,
-            last_masking: cut.last_masking.min(cut.through),
-            basis,
-        };
+        let mut image = self.image;
+        image.cut.last_masking = image.cut.last_masking.min(image.cut.through);
+        let value = Head::Cold(image);
         Ok((Versioned { value, version, annex: Bytes::new() }, self.feed_key))
     }
 }
@@ -410,13 +405,11 @@ impl Head {
     ) -> ReadResult<()> {
         match self {
             Head::Hot { .. } => Ok(()),
-            Head::Cold {
+            Head::Cold(ColdImage {
                 root,
-                through,
-                chain,
                 basis,
-                last_masking,
-            } => basis.check(
+                cut: Cut { through, chain, last_masking },
+            }) => basis.check(
                 db,
                 *through,
                 chain,
@@ -475,7 +468,7 @@ impl Head {
     pub fn shape(&self) -> law::HeadShape {
         match self {
             Head::Hot { .. } => law::HeadShape::Hot,
-            Head::Cold { through, basis, .. } => law::HeadShape::Cold {
+            Head::Cold(ColdImage { basis, cut: Cut { through, .. }, .. }) => law::HeadShape::Cold {
                 through: through.0,
                 checkpointed: matches!(
                     basis,
@@ -546,7 +539,7 @@ impl Next {
                 through: through.0,
                 leaves: u64::try_from(leaves.len()).unwrap_or(u64::MAX),
                 fold_matches: match head {
-                    Head::Cold { chain: cold, .. } => chain_fold_leaves(*cold, leaves) == *chain,
+                    Head::Cold(ColdImage { cut: Cut { chain: cold, .. }, .. }) => chain_fold_leaves(*cold, leaves) == *chain,
                     _ => false,
                 },
             },

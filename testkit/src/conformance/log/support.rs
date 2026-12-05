@@ -1,3 +1,4 @@
+use logkeeper_contract::{ColdImage, Cut};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,13 +53,11 @@ impl Roots {
     }
 
     pub(super) fn record_head(&self, db: &DbRef, head: &Head) {
-        if let Head::Cold {
+        if let Head::Cold(ColdImage {
             root,
-            through,
-            chain,
             basis,
-            ..
-        } = head
+            cut: Cut { through, chain, .. },
+        }) = head
         {
             self.put(FetchedRoot {
                 bytes: root.clone(),

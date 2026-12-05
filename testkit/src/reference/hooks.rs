@@ -61,7 +61,7 @@ impl MemoryLog {
                     }),
                 }))
             }
-            Head::Hot { .. } | Head::Cold { .. } => Err(Refusal::NotWriter),
+            Head::Hot { .. } | Head::Cold(_) => Err(Refusal::NotWriter),
         }
     }
 

@@ -2,7 +2,6 @@
 //! `GET /metrics` server and the text-format helpers. The kernel keeper and
 //! the repairer render their own families through it.
 
-use logkeeper_contract::Zone;
 use std::{fmt::Write as _, future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use logkeeper_keeper::SegmentStore;
@@ -150,6 +149,7 @@ mod metrics_tests {
     };
 
     use logkeeper_contract::{Caller, CellId, KeeperId, PoolId};
+    use logkeeper_contract::Zone;
     use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings, WallClock};
     use logkeeper_proto::{SegReply, SegRequest};
 
