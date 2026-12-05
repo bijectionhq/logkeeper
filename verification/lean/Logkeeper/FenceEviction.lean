@@ -111,6 +111,48 @@ theorem retired_end_cannot_reauthorize {before after : EpochState} {seg : Segmen
   have excluded := (retired_stays_excluded retired run).2
   cases split <;> simp [appendKeys, checkWriterEpoch, excluded]
 
+/-- Log::install starts a core after the CAS. Its return path marks the core
+fenced and cancels its tasks if the local map refuses registration. -/
+def registerWriter (s : Local) (seg : SegmentId) (writer : Writer)
+    (core : WriterLifecycle.Core Keys) : Local × WriterLifecycle.Core Keys :=
+  let (installed, localState) := LocalSegments.install s seg writer
+  (localState, if installed then core else
+    { lifecycle := WriterLifecycle.breakWith core.lifecycle .fenced, stopRequested := true })
+
+theorem delayed_registration_keeps_retirement {s : Local} {seg : SegmentId} {e : Lsn}
+    (fenced : s.entries seg = some (.fenced e)) (writer : Writer) (keys : Keys) :
+    registerWriter s seg writer ⟨.live keys, false⟩ =
+      (s, (⟨.broken .fenced keys, true⟩ : WriterLifecycle.Core Keys)) := by
+  simp [registerWriter, install_preserves_fence fenced, WriterLifecycle.breakWith]
+
+theorem delayed_registration_returns_fenced_capability {s : Local} {seg : SegmentId} {e : Lsn}
+    (fenced : s.entries seg = some (.fenced e)) (writer : Writer) (keys : Keys) (rollDue : Bool) :
+    let (localState, core) := registerWriter s seg writer ⟨.live keys, false⟩
+    localState.entries seg = some (.fenced e) ∧ localState.fifo = s.fifo ∧
+      core.stopRequested = true ∧ WriterLifecycle.appendGate core.lifecycle rollDue = .error .fenced := by
+  rw [delayed_registration_keeps_retirement fenced]
+  exact ⟨fenced, rfl, rfl, rfl⟩
+
+/-- The reference writer checks the head before its preflight and rechecks
+with the world lock held before changing records. Project the admission to
+record mutation, with the second observation taken inside that lock. -/
+def referenceMayTouchRecords (initial locked : HeadView) (seg : SegmentId) : Bool :=
+  match checkWriterEpoch (.ok initial) seg, checkWriterEpoch (.ok locked) seg with
+  | .ok (), .ok () => true
+  | _, _ => false
+
+theorem reference_locked_check_excludes_retired_writer
+    {before after : EpochState} {seg : SegmentId} (retired : Retired before seg)
+    (run : HeadRun before after) (initial : HeadView) (split : Bool) :
+    referenceMayTouchRecords initial ⟨after.current, split⟩ seg = false := by
+  have excluded := (retired_stays_excluded retired run).2
+  have inactive : checkWriterEpoch (.ok ⟨after.current, split⟩) seg =
+      .error (if split then .ended else .fenced) := by
+    cases split <;> simp [checkWriterEpoch, excluded]
+  cases initialCheck : checkWriterEpoch (.ok initial) seg with
+  | error e => simp [referenceMayTouchRecords, initialCheck, inactive]
+  | ok unit => cases unit; simp [referenceMayTouchRecords, initialCheck, inactive]
+
 theorem read_only_caches_a_retired_head_end {cap : Nat} {s : Local} {epoch : Option SegmentId}
     {seg : SegmentId} {source : ReadEvidence} {e : Lsn} (emptySlot : s.entries seg = none)
     (cached : (learnEnd cap s epoch seg source).entries seg = some (.fenced e)) :
@@ -200,6 +242,14 @@ theorem retirement_eviction_controls :
       settled.entries 1 = some (.fenced 7) ∧ evicted.entries 1 = none ∧
       checkWriterEpoch (.ok ⟨none, false⟩) 1 = .error .fenced ∧
       appendKeys (.ok ⟨none, false⟩) 1 (.live (4 : Nat)) false = none := by
+  decide
+
+theorem delayed_install_control :
+    let observed := rememberRetiredEnd 1 empty none 1 7
+    let (localState, core) := registerWriter observed 1 9
+      (⟨.live (4 : Nat), false⟩ : WriterLifecycle.Core Nat)
+    localState.entries 1 = some (.fenced 7) ∧ localState.fifo = [1] ∧
+      core.stopRequested = true ∧ WriterLifecycle.appendGate core.lifecycle false = .error .fenced := by
   decide
 
 end Logkeeper.FenceEviction

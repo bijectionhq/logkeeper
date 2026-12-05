@@ -89,12 +89,22 @@ private theorem put_nonfence_valid {cap : Nat} {s : Local} (ok : Valid cap s)
     simp [put, outside, notFenced]
   · simpa [put, same] using ok.2.2 i
 
-def install (s : Local) (seg : SegmentId) (writer : Writer) : Local :=
-  put (forget s seg) seg (some (.writing (some writer)))
+def install (s : Local) (seg : SegmentId) (writer : Writer) : Bool × Local :=
+  if s.entries seg = none then (true, put s seg (some (.writing (some writer)))) else (false, s)
 
 theorem install_valid {cap : Nat} {s : Local} (ok : Valid cap s) (seg : SegmentId)
-    (writer : Writer) : Valid cap (install s seg writer) :=
-  put_nonfence_valid (forget_valid ok _) (forgotten_slot_is_clear s seg).2 (by intro e; simp)
+    (writer : Writer) : Valid cap (install s seg writer).2 := by
+  unfold install
+  split
+  · rename_i vacant
+    have outside := outside_fifo ok.2.2 (seg := seg) (by intro e; simp [vacant])
+    exact put_nonfence_valid ok outside (by intro e; simp)
+  · exact ok
+
+theorem install_preserves_fence {s : Local} {seg : SegmentId} {e : Lsn}
+    (fenced : s.entries seg = some (.fenced e)) (writer : Writer) :
+    install s seg writer = (false, s) := by
+  simp [install, fenced]
 
 def markOrphan (s : Local) (db : Db) (seg : SegmentId) (base : Lsn) : Local :=
   if s.entries seg = none then put s seg (some (.orphan db base)) else s
@@ -402,7 +412,7 @@ theorem other_collection_keeps_guard {s : Local} {db otherDb : Db} {seg other : 
 /-- The cap-one instances exercise the three mutations at the operation that
 would lose the state. The Rust regression uses the production cap. -/
 theorem local_state_controls :
-    let writing := install empty 1 4
+    let writing := (install empty 1 4).2
     let settled := (settle 1 writing none 1 (some 6)).2
     let orphan := markOrphan empty 2 3 8
     (rememberRetiredEnd 1 writing none 1 6).entries 1 = some (.writing (some 4)) ∧
