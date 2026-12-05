@@ -71,7 +71,7 @@ mod tests {
 
     use bytes::Bytes;
     use logkeeper_contract::{
-        CellId, DbId, DbRef, Head, Lsn, Member, Next, PoolId, Record,
+        Birth, CellId, DbId, DbRef, Head, Lsn, Member, Next, PoolId, Record,
     };
     use logkeeper_contract::{Caller, Scope};
     use logkeeper_testkit::MemorySegmentKeys;
@@ -202,7 +202,7 @@ mod tests {
         };
         let keys = Arc::new(MemorySegmentKeys::new());
         let first = log(open(dir.path()), registers.clone(), keys.clone());
-        let cold = first.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let cold = first.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
         let woke = first
             .seal(
                 &db,

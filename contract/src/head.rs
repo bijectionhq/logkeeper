@@ -12,7 +12,7 @@ use crate::checkpoint::{Checkpoint, CheckpointEvidence};
 use crate::codec::{Cursor, put_bytes, put_db, put_str};
 use crate::genesis::{SegmentGenesis, SegmentRef};
 use crate::identity::{DbId, DbRef, KeyDigest, PoolId};
-use crate::segment::{Digest32, LOG_FORMAT, Lsn, SegmentHeader, SegmentId};
+use crate::segment::{Digest32, EMPTY_CHAIN, LOG_FORMAT, Lsn, SegmentHeader, SegmentId};
 use bytes::Bytes;
 
 /// The head record's format tag, its first bytes ([`HeadRecord::bytes`]).
@@ -38,6 +38,51 @@ pub(crate) fn distinct_split_successors(parent: &DbRef, successors: &[(DbRef, Di
         !child.same_database(parent)
             && !successors[..i].iter().any(|(earlier, _)| child.same_database(earlier))
     })
+}
+
+/// A position, its ciphertext-chain digest and the last masking record at that cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Cut {
+    pub through: Lsn,
+    pub chain: Digest32,
+    pub last_masking: Lsn,
+}
+
+/// The root and evidence of a cold database at one cut.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ColdImage {
+    pub root: Bytes,
+    pub cut: Cut,
+    pub basis: RootBasis,
+}
+
+impl ColdImage {
+    pub fn empty(root: Bytes) -> Self {
+        Self {
+            root,
+            cut: Cut { through: Lsn(0), chain: EMPTY_CHAIN, last_masking: Lsn(0) },
+            basis: RootBasis::Empty,
+        }
+    }
+}
+
+/// A create-only publication of a cold head. `after` carries a source
+/// register version across a pool move. The feed key survives later seals.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Birth {
+    pub image: ColdImage,
+    pub feed_key: FeedKey,
+    pub after: HeadVersion,
+}
+
+impl Birth {
+    pub fn empty(db: DbId, root: Bytes) -> Self {
+        Self {
+            image: ColdImage::empty(root),
+            feed_key: FeedKey::for_database(db),
+            after: HeadVersion(0),
+        }
+    }
 }
 
 /// The value of a database's head register (`head/<pool>/<hh>/<db>`).

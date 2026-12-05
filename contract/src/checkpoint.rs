@@ -157,7 +157,7 @@ impl Checkpoint {
                     &genesis.members,
                     self.through,
                     &self.chain,
-                    false,
+                    crate::Admit::Fenced,
                     verifier,
                 )
                 .map_err(|_| CheckpointError::BadQuorum),

@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    BirthLoss, BirthStep, BoxFuture, DbRef, Digest32, DurablePoint, EMPTY_CHAIN, FeedKey, Head, HeadRecord, HeadVersion, Heads, KeyedHeads,
-    Lsn, MAX_HEAD_ANNEX, Next, Refusal, RootBasis, Sealed, SegmentRef, UnknownCause,
+    Birth, BirthLoss, BirthStep, BoxFuture, DbRef, DurablePoint, EMPTY_CHAIN, Head, HeadRecord, HeadVersion, Heads,
+    MAX_HEAD_ANNEX, Next, Refusal, Sealed, SegmentRef, UnknownCause,
     Versioned, WriteError, WriteResult,
 };
 
@@ -59,62 +59,17 @@ impl Log {
         }
     }
 
-    /// Creates `head = Cold{root, through: 0, basis: Empty}` create-only.
-    pub async fn create(&self, db: &DbRef, root: Bytes) -> WriteResult<Versioned<Head>> {
-        self.adopt(
-            db,
-            root,
-            Lsn(0),
-            EMPTY_CHAIN,
-            RootBasis::Empty,
-            Lsn(0),
-            HeadVersion(0),
-        )
-        .await
-    }
-
-    /// Creates `head = Cold{root, through, chain, basis, last_masking}`
-    /// create-only (pool-move successor or fork child).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn adopt(
-        &self,
-        db: &DbRef,
-        root: Bytes,
-        through: Lsn,
-        chain: Digest32,
-        basis: RootBasis,
-        last_masking: Lsn,
-        after: HeadVersion,
-    ) -> WriteResult<Versioned<Head>> {
-        self.adopt_with_feed_key(db, FeedKey::for_database(db.db), root, through, chain, basis, last_masking, after).await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn adopt_keyed(
-        &self,
-        db: &DbRef,
-        feed_key: FeedKey,
-        root: Bytes,
-        through: Lsn,
-        chain: Digest32,
-        basis: RootBasis,
-        last_masking: Lsn,
-        after: HeadVersion,
-    ) -> WriteResult<Versioned<Head>> {
+    /// Publishes the initial cold head by a create-only register write.
+    pub async fn birth(&self, db: &DbRef, birth: Birth) -> WriteResult<Versioned<Head>> {
         self.scoped(db)?;
+        let (Versioned { value, version, annex }, feed_key) = birth.initial_head()?;
         let record = HeadRecord {
             db: db.clone(),
             feed_key,
-            version: HeadVersion(after.0.checked_add(1).ok_or(Refusal::Corrupted)?),
+            version,
             nonce: random_nonce(),
-            annex: Bytes::new(),
-            head: Head::Cold {
-                root,
-                through,
-                chain,
-                basis,
-                last_masking: last_masking.min(through),
-            },
+            annex,
+            head: value,
         };
         let roots = self.roots();
         record
@@ -219,34 +174,8 @@ impl Log {
 }
 
 impl Heads for Log {
-    fn create<'a>(
-        &'a self,
-        db: &'a DbRef,
-        root: Bytes,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        Box::pin(Log::create(self, db, root))
-    }
-
-    fn adopt<'a>(
-        &'a self,
-        db: &'a DbRef,
-        root: Bytes,
-        through: Lsn,
-        chain: Digest32,
-        basis: RootBasis,
-        last_masking: Lsn,
-        after: HeadVersion,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        Box::pin(Log::adopt(
-            self,
-            db,
-            root,
-            through,
-            chain,
-            basis,
-            last_masking,
-            after,
-        ))
+    fn birth<'a>(&'a self, db: &'a DbRef, birth: Birth) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+        Box::pin(Log::birth(self, db, birth))
     }
 
     fn seal<'a>(
@@ -275,21 +204,5 @@ fn annex_conflict(record: HeadRecord) -> Refusal {
         Refusal::Ended { current }
     } else {
         Refusal::HeadMoved { current }
-    }
-}
-
-impl KeyedHeads for Log {
-    fn adopt_with_feed_key<'a>(
-        &'a self,
-        db: &'a DbRef,
-        feed_key: FeedKey,
-        root: Bytes,
-        through: Lsn,
-        chain: Digest32,
-        basis: RootBasis,
-        last_masking: Lsn,
-        after: HeadVersion,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        Box::pin(self.adopt_keyed(db, feed_key, root, through, chain, basis, last_masking, after))
     }
 }

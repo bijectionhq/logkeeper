@@ -3,6 +3,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use logkeeper_contract::{
+    Birth,
     BatchSeal, Checkpoint, EMPTY_CHAIN, Ending, Head, Heads, HeadVersion, LossEvidence, Lsn, Next,
     Predecessor, HeadReads, Refusal, RootBasis, Signature, WriteError, root_digest,
 };
@@ -12,7 +13,14 @@ use super::support::{LogHarness, Roots, hot, hot_seal, parts, record};
 pub async fn create_is_create_only<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(100);
-    let created = log.create(&db, Bytes::from_static(b"root")).await.unwrap();
+    let mut exhausted = Birth::empty(db.db, Bytes::from_static(b"never written"));
+    exhausted.after = HeadVersion(u64::MAX);
+    assert_eq!(
+        log.birth(&db, exhausted).await,
+        Err(WriteError::Definite(Refusal::Corrupted)),
+    );
+    assert_eq!(log.head(&db).await.unwrap(), None);
+    let created = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"root"))).await.unwrap();
     assert!(matches!(
         &created.value,
         Head::Cold {
@@ -27,7 +35,7 @@ pub async fn create_is_create_only<H: LogHarness>(harness: &H) {
     assert_eq!(
         harness
             .node(2)
-            .create(&db, Bytes::from_static(b"other"))
+            .birth(&db, Birth::empty(db.db, Bytes::from_static(b"other")))
             .await,
         Err(WriteError::Definite(Refusal::Exists))
     );
@@ -38,7 +46,7 @@ pub async fn create_is_create_only<H: LogHarness>(harness: &H) {
 pub async fn seal_from_a_stale_version_conflicts<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(120);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (woke, _woke_w) = hot_seal(&log, &db, cold.version).await;
     match log
         .seal(
@@ -61,7 +69,7 @@ pub async fn seal_from_a_stale_version_conflicts<H: LogHarness>(harness: &H) {
 pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
     let db = harness.db(130);
     let (a, b) = (harness.node(1), harness.node(2));
-    let cold = a.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = a.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (ra, rb) = futures_join(
         a.seal(
             &db,
@@ -125,7 +133,7 @@ pub async fn seal_of_an_absent_head_writes_nothing<H: LogHarness>(harness: &H) {
         );
         assert_eq!(log.head(&db).await, Ok(None));
     }
-    let created = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let created = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     assert_eq!(created.version, HeadVersion(1));
 }
 
@@ -134,7 +142,7 @@ pub async fn outsiders_are_refused<H: LogHarness>(harness: &H) {
     assert_eq!(
         harness
             .outsider()
-            .create(&db, Bytes::from_static(b"r"))
+            .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
             .await,
         Err(WriteError::Definite(Refusal::NotInScope))
     );
@@ -144,7 +152,7 @@ pub async fn head_versions_rise_by_one_per_cas<H: LogHarness>(harness: &H) {
     let roots = Roots::default();
     let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(270);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     assert_eq!(cold.version, HeadVersion(1));
     let (woke, woke_w) = hot_seal(&log, &db, cold.version).await;
     assert_eq!(woke.version, HeadVersion(2));
@@ -171,7 +179,7 @@ pub async fn head_versions_rise_by_one_per_cas<H: LogHarness>(harness: &H) {
 pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(230);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (woke, _woke_w) = hot_seal(&log, &db, cold.version).await;
     let seg = hot(&woke);
     let members = seg.genesis.members.clone();
@@ -195,7 +203,7 @@ pub async fn a_declared_loss_needs_evidence<H: LogHarness>(harness: &H) {
     }
     // A loss from a cold head: nothing to lose.
     let other_db = harness.db(231);
-    let other = log.create(&other_db, Bytes::from_static(b"r")).await.unwrap();
+    let other = log.birth(&other_db, Birth::empty(other_db.db, Bytes::from_static(b"r"))).await.unwrap();
     assert_eq!(
         log.seal(&other_db, other.version, lost(evidence(2), None)).await,
         Err(WriteError::Definite(Refusal::UnprovenLoss))

@@ -161,7 +161,7 @@ impl MemoryLog {
             Err(refusal) => Err(refusal),
             Ok((end, masking, chain, certificate)) => {
                 if world.hooks.short_fence.contains_key(&segment.id) {
-                    certificate.admits(segment, end, &chain, false, world.identities.as_ref())?;
+                    certificate.admits(segment, end, &chain, logkeeper_contract::Admit::Fenced, world.identities.as_ref())?;
                 }
                 let state = world.segments.get(&segment.id).ok_or(Refusal::Corrupted)?;
                 let seal = (end >= segment.genesis.base).then(|| state.seal_at(segment.id, end, end));

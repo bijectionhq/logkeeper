@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper::LogConfig;
-use logkeeper_contract::{Lsn, Next, Refusal, Unknown, UnknownCause, WriteError};
+use logkeeper_contract::{Birth, Lsn, Next, Refusal, Unknown, UnknownCause, WriteError};
 
 use super::support::{Q, World, hot, hot_parts, members, rec, wake};
 
@@ -51,7 +51,7 @@ async fn no_append_before_the_writers_own_cas() {
     let world = World::new(Q);
     let db = world.db(47);
     let (winner, loser) = (world.log(1), world.log(2));
-    let cold = winner.create(&db, Bytes::from_static(b"root")).await.unwrap();
+    let cold = winner.birth(&db, Birth::empty(db.db, Bytes::from_static(b"root"))).await.unwrap();
     let (won, w) = hot_parts(
         winner
             .seal(&db, cold.version, Next::Hot { checkpoint: None })

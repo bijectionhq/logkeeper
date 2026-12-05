@@ -16,15 +16,14 @@ use logkeeper_law as law;
 
 use crate::advances::{AdvanceInterval, Advances};
 use crate::api::{Appended, BoxFuture, Feed, Fresh, Page, Query, RecoveryBound, Witnessed};
-use crate::basis::{Predecessor, RootBasis, RootFetch};
+use crate::basis::{Predecessor, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointEvidence, drop_admitted};
 use crate::error::{ReadResult, Refusal, WriteError, WriteResult};
-use crate::feed_key::FeedKey;
 use crate::genesis::SegmentRef;
-use crate::head::{EndCause, Head, HeadVersion, Next, Versioned};
+use crate::head::{Birth, EndCause, Head, HeadVersion, Next, Versioned};
 use crate::identity::{KeeperId, DbRef, IdentityVerifier, Member, Scope};
 use crate::plain::PlainBatch;
-use crate::segment::{BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, Lsn, Record, SegmentId};
+use crate::segment::{BatchSeal, Digest32, FenceCertificate, Lsn, Record, SegmentId};
 
 // ---- What a seal installed --------------------------------------------------
 
@@ -123,22 +122,8 @@ impl fmt::Debug for dyn Writer {
 
 /// Authority acts on the head register. Each is a write.
 pub trait Heads: Send + Sync {
-    /// Creates `head = Cold { root, through: 0, basis: Empty }` with an empty annex, create-only.
-    fn create<'a>(&'a self, db: &'a DbRef, root: Bytes) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
-
-    /// Creates `head = Cold { root, through, chain, basis, last_masking }`
-    /// with an empty annex, create-only (a pool-move successor or a fork child).
-    #[allow(clippy::too_many_arguments)]
-    fn adopt<'a>(
-        &'a self,
-        db: &'a DbRef,
-        root: Bytes,
-        through: Lsn,
-        chain: Digest32,
-        basis: RootBasis,
-        last_masking: Lsn,
-        after: HeadVersion,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
+    /// Publishes an initial cold image with an empty annex, create-only.
+    fn birth<'a>(&'a self, db: &'a DbRef, birth: Birth) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
 
     /// Changes the head's lifecycle state and carries its annex forward.
     /// `Next::Hot` returns the only [`Writer`] of the new segment.
@@ -162,32 +147,6 @@ pub trait Heads: Send + Sync {
         db: &'a DbRef,
         expected: HeadVersion,
         annex: Bytes,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
-}
-
-/// Birth operations for a caller-owned feed key. Later seals copy the key
-/// from the persisted head, across rolls, parking and waking.
-pub trait KeyedHeads: Send + Sync {
-    fn create_with_feed_key<'a>(
-        &'a self,
-        db: &'a DbRef,
-        feed_key: FeedKey,
-        root: Bytes,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        self.adopt_with_feed_key(db, feed_key, root, Lsn(0), EMPTY_CHAIN, RootBasis::Empty, Lsn(0), HeadVersion(0))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn adopt_with_feed_key<'a>(
-        &'a self,
-        db: &'a DbRef,
-        feed_key: FeedKey,
-        root: Bytes,
-        through: Lsn,
-        chain: Digest32,
-        basis: RootBasis,
-        last_masking: Lsn,
-        after: HeadVersion,
     ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
 }
 

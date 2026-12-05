@@ -3,6 +3,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use logkeeper::KeeperPort;
 use logkeeper_contract::{
+    Birth,
     Answer, Feed, Fresh, Head, Lsn, Next, NodeId, ReadResult, Record, Refusal, RootBasis, Unknown,
     UnknownCause, WriteError, root_digest,
 };
@@ -304,7 +305,7 @@ async fn an_exported_history_replays_and_checks() {
     let (a, b) = (world.log(1), world.log(2));
     let recorder = Recorder::new();
     let cold = recorder
-        .create(&a, &db, Bytes::from_static(b"r"))
+        .birth_empty(&a, &db, Bytes::from_static(b"r"))
         .await
         .unwrap();
     let (woke, writer_a) = hot_parts(
@@ -471,7 +472,7 @@ async fn fresh_never_trusts_a_cached_cold_head() {
     let reader = world.log(2);
 
     let cold = writer
-        .create(&db, Bytes::from_static(b"empty"))
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"empty")))
         .await
         .unwrap();
     match reader.fresh(&db).await.unwrap() {

@@ -211,7 +211,7 @@ impl Log {
                 return Ok(None);
             };
             let before = base.0.checked_sub(1).map(Lsn).ok_or(Refusal::Corrupted)?;
-            fence.admits_for(*id, before, members, *end, chain, false, self.verifier())?;
+            fence.admits_for(*id, before, members, *end, chain, logkeeper_contract::Admit::Fenced, self.verifier())?;
             self.inner.ends.lock().insert(*id, *end);
             if *id == segment.id {
                 return Ok(Some(*end));

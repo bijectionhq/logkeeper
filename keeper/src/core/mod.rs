@@ -132,7 +132,7 @@ pub(crate) fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn Identit
             base.0 >= 1
                 && base.0 - 1 <= end.0
                 && fence
-                    .admits_for(*id, Lsn(base.0 - 1), members, *end, chain, false, verifier)
+                    .admits_for(*id, Lsn(base.0 - 1), members, *end, chain, logkeeper_contract::Admit::Fenced, verifier)
                     .is_ok()
                 && checkpoint.as_ref().is_none_or(|cp| {
                     cp.db.same_database(&genesis.db)

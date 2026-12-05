@@ -4,6 +4,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use logkeeper_contract::{
+    Birth,
     BatchSeal, CheckpointEvidence, DbRef, FetchedRoot, Fresh, Heads, HeadVersion, Lsn, Maintenance,
     Next, Predecessor, HeadReads, SegmentReads, Refusal, RootBasis, Signer, SignKind, WriteError, root_digest,
     verify_signature,
@@ -14,7 +15,7 @@ use super::support::{LogHarness, Roots, hot, hot_seal, hot_with, kept, record, r
 pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(150);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (head, head_w) = hot_seal(&log, &db, cold.version).await;
     let segment = hot(&head);
     head_w
@@ -40,7 +41,7 @@ pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
 pub async fn non_writer_fence_waits_for_silence<H: LogHarness>(harness: &H) {
     let (writer, other) = (harness.node(1), harness.node(2));
     let db = harness.db(170);
-    let cold = writer.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = writer.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (head, head_w) = hot_seal(&writer, &db, cold.version).await;
     assert_eq!(head_w.segment(), &hot(&head));
     head_w
@@ -80,7 +81,7 @@ pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: 
     let roots = Roots::default();
     let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(290);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (head, head_w) = hot_seal(&log, &db, cold.version).await;
     let seg = hot(&head);
     let app = head_w
@@ -174,7 +175,7 @@ pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H
     let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(240);
     assert_eq!(log.fresh(&db).await, Err(Refusal::NotFound));
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     assert!(matches!(log.fresh(&db).await, Ok(Fresh::Settled(head)) if head == cold));
     let (woke, woke_w) = hot_seal(&log, &db, cold.version).await;
     let s1 = hot(&woke);
@@ -248,7 +249,7 @@ pub async fn a_writer_checkpoints_a_cut_in_its_sealed_predecessor<H: LogHarness>
     let roots = Roots::default();
     let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(252);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (first, first_w) = hot_seal(&log, &db, cold.version).await;
     let s1 = hot(&first);
     let cut = first_w.append(Lsn(1), vec![record(b"a")]).await.unwrap();

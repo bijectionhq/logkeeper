@@ -298,7 +298,7 @@ impl Log {
         if *id != old.id {
             return Err(Refusal::Corrupted);
         }
-        fence.admits(old, *end, chain, false, self.verifier())?;
+        fence.admits(old, *end, chain, logkeeper_contract::Admit::Fenced, self.verifier())?;
         let bound = match seal {
             None => *end == old.genesis.predecessor_end() && *chain == chain_base(old.id),
             Some(seal) => {

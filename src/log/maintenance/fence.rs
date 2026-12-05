@@ -84,7 +84,7 @@ impl Log {
                 .filter_map(|(keeper, state)| state.signed_fenced(*keeper))
                 .collect(),
         };
-        certificate.admits(segment, end, &chain, false, self.verifier())?;
+        certificate.admits(segment, end, &chain, logkeeper_contract::Admit::Fenced, self.verifier())?;
         let mut holding = fenced.iter().filter(|(_, s)| s.accepted == end).count();
         for (keeper, state) in fenced.iter().filter(|(_, s)| s.accepted < end) {
             if holding >= QUORUM {

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper::KeeperSet;
-use logkeeper_contract::{DbRef, KeeperId, Lsn, Next};
+use logkeeper_contract::{Birth, DbRef, KeeperId, Lsn, Next};
 use logkeeper_testkit::MemoryKeepers;
 
 use super::support::{Q, World, hot_parts, rec};
@@ -46,7 +46,7 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
     let mut picked_dead_first = 0;
     for n in 1..=24 {
         let db = world.db(n);
-        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
         let (hot, w) = hot_parts(
             log.seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await
@@ -122,7 +122,7 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
     let mut picked_withdrawn_first = 0;
     for n in 1..=24 {
         let db = world.db(n);
-        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
         let (hot, w) = hot_parts(
             log.seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await
@@ -164,7 +164,7 @@ async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
     let mut writers = Vec::new();
     for n in 1..=8 {
         let db = world.db(n);
-        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
         let (hot, writer) = hot_parts(
             log.seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await
@@ -248,7 +248,7 @@ async fn a_draining_keeper_is_never_installed() {
     log.set_keepers(keeper_set(&hints, 1_000));
     for n in 1..=24 {
         let db = world.db(n);
-        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
         let (hot, w) = hot_parts(
             log.seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await
@@ -301,7 +301,7 @@ async fn a_stale_active_summary_for_a_draining_keeper_retries_elsewhere() {
     let mut picked_draining_first = 0;
     for n in 1..=24 {
         let db = world.db(n);
-        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
         let (hot, w) = hot_parts(
             log.seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await

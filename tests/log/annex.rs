@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper::{Condition, MemoryRegisters, RegisterFaults, RegisterError, RegisterStore, Tag};
-use logkeeper_contract::{BoxFuture, HeadVersion, Lsn, Next, Refusal, UnknownCause};
+use logkeeper_contract::{Birth, BoxFuture, HeadVersion, Lsn, Next, Refusal, UnknownCause};
 use tokio::sync::Notify;
 
 use super::support::{Q, World, hot_parts, rec};
@@ -90,7 +90,7 @@ async fn a_displaced_seal_retries_both_definite_and_ambiguous_register_losses() 
         let world = World::new(Q);
         let db = world.db(700);
         let host = world.log(1);
-        let cold = host.create(&db, Bytes::from_static(b"root")).await.unwrap();
+        let cold = host.birth(&db, Birth::empty(db.db, Bytes::from_static(b"root"))).await.unwrap();
         let register = RacingRegister::new(&world, mode);
         let sealer = world.log_over(2, register.clone());
         let (sealed, updated) = tokio::join!(
@@ -115,7 +115,7 @@ async fn a_displaced_seal_refuses_a_lifecycle_change() {
     let world = World::new(Q);
     let db = world.db(704);
     let owner = world.log(1);
-    let cold = owner.create(&db, Bytes::from_static(b"root")).await.unwrap();
+    let cold = owner.birth(&db, Birth::empty(db.db, Bytes::from_static(b"root"))).await.unwrap();
     let register = RacingRegister::new(&world, FirstPut::Pause);
     let contender = world.log_over(2, register.clone());
     let (lost, won) = tokio::join!(
@@ -141,7 +141,7 @@ async fn an_ambiguous_winning_seal_keeps_its_installation_version_after_an_annex
     let world = World::new(Q);
     let db = world.db(701);
     let host = world.log(1);
-    let cold = host.create(&db, Bytes::from_static(b"root")).await.unwrap();
+    let cold = host.birth(&db, Birth::empty(db.db, Bytes::from_static(b"root"))).await.unwrap();
     let register = RacingRegister::new(&world, FirstPut::CommitAndLoseReply);
     let sealer = world.log_over(2, register.clone());
     let annex = Bytes::from_static(b"new annex");
@@ -169,7 +169,7 @@ async fn a_displaced_annex_cas_refuses_and_can_retry_with_the_seals_head() {
     let world = World::new(Q);
     let db = world.db(702);
     let sealer = world.log(1);
-    let cold = sealer.create(&db, Bytes::from_static(b"root")).await.unwrap();
+    let cold = sealer.birth(&db, Birth::empty(db.db, Bytes::from_static(b"root"))).await.unwrap();
     let register = RacingRegister::new(&world, FirstPut::Pause);
     let host = world.log_over(2, register.clone());
     let annex = Bytes::from_static(b"new annex");
@@ -193,7 +193,7 @@ async fn ambiguous_annex_writes_settle_only_when_the_requested_bytes_are_observe
     let world = World::new(Q);
     let db = world.db(703);
     let log = world.log(1);
-    let cold = log.create(&db, Bytes::from_static(b"root")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"root"))).await.unwrap();
     world.registers.fault(RegisterFaults { ambiguous: 1, ..RegisterFaults::default() });
     let updated = log.set_annex(&db, cold.version, Bytes::from_static(b"applied")).await.unwrap();
     assert_eq!(log.head(&db).await.unwrap(), Some(updated.clone()));

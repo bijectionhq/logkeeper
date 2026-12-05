@@ -3,6 +3,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use logkeeper_contract::{
+    Birth,
     CheckpointEvidence, DbId, EMPTY_CHAIN, EndCause, Ending, Head, Heads, HeadVersion, Lsn,
     MAX_TERMINAL_MEMO, Next, NO_ROOT, HeadReads, SegmentReads, Record, Refusal, ResealFailed, RootBasis, WriteError,
 };
@@ -12,7 +13,7 @@ use super::support::{LogHarness, Roots, hot_with, record, terminal};
 pub async fn end_is_terminal<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(160);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let ended = log
         .seal(
             &db,
@@ -188,7 +189,7 @@ pub async fn a_terminal_seal_with_another_end_is_refused_end_mismatch<H: LogHarn
         assert_eq!(log.head(&db).await.unwrap(), Some(woke.clone()));
     }
     let cold_db = harness.db(303);
-    let cold = log.create(&cold_db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&cold_db, Birth::empty(cold_db.db, Bytes::from_static(b"r"))).await.unwrap();
     assert_eq!(
         log.seal(&cold_db, cold.version, terminal(5, b"")).await,
         Err(WriteError::Definite(Refusal::EndMismatch { actual: Lsn(0) }))

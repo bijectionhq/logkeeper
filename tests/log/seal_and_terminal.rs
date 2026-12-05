@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use logkeeper_contract::{
+    Birth,
     NO_ROOT, Checkpoint, Ending, Feed, Head, Lsn, Next, Refusal, ResealFailed, RootBasis, Sealed,
     Unknown, UnknownCause, WriteError, root_digest,
 };
@@ -15,7 +16,7 @@ async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
     for round in 0..16u128 {
         let db = world.db(1000 + round);
         let (a, b) = (world.log(1), world.log(2));
-        let cold = a.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let cold = a.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
         let (ra, rb) = tokio::join!(
             a.seal(&db, cold.version, Next::Hot { checkpoint: None }),
             b.seal(&db, cold.version, Next::Hot { checkpoint: None }),
@@ -292,7 +293,7 @@ async fn seal_hot_returns_the_only_writer() {
     let world = World::new(Q);
     let db = world.db(99);
     let log = world.log(1);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let sealed = log
         .seal(&db, cold.version, Next::Hot { checkpoint: None })
         .await

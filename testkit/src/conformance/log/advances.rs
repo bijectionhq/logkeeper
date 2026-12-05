@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use logkeeper_contract::{
-    AdvanceCursor, AdvanceInterval, AdvancePage, FeedKey, FeedKeyRange, Heads, KeeperId, KeyedHeads,
+    AdvanceCursor, AdvanceInterval, AdvancePage, FeedKey, FeedKeyRange, Heads, KeeperId, Birth, ColdImage, HeadVersion,
     Lsn, Next, PoolFeed, Refusal, Scope,
 };
 
@@ -13,14 +13,18 @@ pub async fn run_advances<H: LogHarness>(
     retain: impl Fn(KeeperId, usize),
     restart: impl Fn(KeeperId),
 ) where
-    H::Log: PoolFeed + KeyedHeads,
+    H::Log: PoolFeed,
 {
     let db = harness.db(1);
     let scope = Scope { cell: db.cell.clone(), pool: db.pool.clone() };
     let writer_node = harness.node(1);
     let reader = harness.node(2);
     let key = FeedKey::new(Bytes::from_static(b"m")).unwrap();
-    let cold = writer_node.create_with_feed_key(&db, key.clone(), Bytes::from_static(b"root")).await.unwrap();
+    let cold = writer_node.birth(&db, Birth {
+        feed_key: key.clone(),
+        image: ColdImage::empty(Bytes::from_static(b"root")),
+        after: HeadVersion(0),
+    }).await.unwrap();
     let writer = writer_node.seal(&db, cold.version, Next::Hot { checkpoint: None })
         .await.unwrap().into_parts().1.unwrap();
     let segment = writer.segment();

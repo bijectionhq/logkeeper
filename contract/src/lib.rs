@@ -98,6 +98,7 @@ pub use error::{ReadResult, Refusal, Unknown, UnknownCause, WriteError, WriteRes
 pub use feed_key::{FeedKey, MAX_FEED_KEY_BYTES};
 pub use genesis::{SegmentGenesis, SegmentRef};
 pub use head::{
+    Birth, ColdImage, Cut,
     EndCause, Ending, HEAD_TAG, Head, HeadRecord, HeadVersion, MAX_HEAD_ANNEX, MAX_SPLIT_SUCCESSORS,
     MAX_TERMINAL_MEMO, Next, Versioned,
 };
@@ -114,13 +115,14 @@ pub use keys::{
 };
 pub use plain::{EMPTY_PLAIN_ROOT, PlainBatch, PlainCommitmentPath, plain_root};
 pub use segment::{
+    Admit,
     BATCH_SEAL_BYTES, BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, LOG_FORMAT, Lsn,
     MAX_APPEND_RECORDS, MEMBERS, QUORUM, Record, SegmentHeader, SegmentId, SignedFenced,
     chain_base, chain_fold, chain_fold_leaves, chain_link, chain_step, ciphertext_leaf,
     leaf_digest, sealed_masking,
 };
 pub use roles::{
-    Clock, HEADS_CONCURRENCY, Heads, KeyedHeads, Maintenance, PoolFeed, HeadReads, SegmentReads, ResealFailed, Sealed, Writer, admit_drop,
+    Clock, HEADS_CONCURRENCY, Heads, Maintenance, PoolFeed, HeadReads, SegmentReads, ResealFailed, Sealed, Writer, admit_drop,
     feed_via, join_bounded,
 };
 pub use sign::{SignKind, Signature, Signer, signed_bytes, verify_signature};

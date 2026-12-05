@@ -3,6 +3,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use logkeeper_contract::{
+    Birth, ColdImage, Cut, FeedKey,
     CheckpointEvidence, DbId, Digest32, EndCause, Ending, FetchedRoot, Head, Heads, HeadVersion,
     Lsn, Next, Predecessor, HeadReads, SegmentReads, Record, Refusal, RootBasis, WriteError, chain_fold_leaves,
     fork_chain, leaf_digest, root_digest,
@@ -14,7 +15,7 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
     let roots = Roots::default();
     let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(140);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (head, head_w) = hot_seal(&log, &db, cold.version).await;
     let segment = hot(&head);
     assert_eq!(head_w.segment(), &segment);
@@ -79,7 +80,7 @@ pub async fn cold_reroots_move_strictly_forward_and_collapse<H: LogHarness>(harn
     let roots = Roots::default();
     let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(200);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (woke, woke_w) = hot_seal(&log, &db, cold.version).await;
     let app = woke_w
         .append(Lsn(1), vec![record(b"a"), record(b"b")])
@@ -182,7 +183,7 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
     let roots = Roots::default();
     let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(210);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (woke, woke_w) = hot_seal(&log, &db, cold.version).await;
     assert_eq!(woke_w.segment(), &hot(&woke));
     let app = woke_w
@@ -218,34 +219,48 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
     let expected_chain = fork_chain(&flush_cp, Lsn(2));
     // Wrong chain or wrong masking_base refused.
     assert_eq!(
-        log.adopt(
+        log.birth(
             &child_db,
-            Bytes::from_static(b"fork-root"),
-            Lsn(2),
-            app.chain,
-            RootBasis::Fork {
-                parent: Box::new(flush_cp.clone()),
-                cap: Lsn(2),
+            Birth {
+                feed_key: FeedKey::for_database(child_db.db),
+                after: HeadVersion(0),
+                image: ColdImage {
+                    root: Bytes::from_static(b"fork-root"),
+                    basis: RootBasis::Fork {
+                        parent: Box::new(flush_cp.clone()),
+                        cap: Lsn(2),
+                    },
+                    cut: Cut {
+                        through: Lsn(2),
+                        chain: app.chain,
+                        last_masking: Lsn(1),
+                    },
+                },
             },
-            Lsn(1),
-            HeadVersion(0),
         )
         .await,
         Err(WriteError::Definite(Refusal::InvalidBasis)),
         "fork chain must be fork_chain(parent, cap)"
     );
     assert_eq!(
-        log.adopt(
+        log.birth(
             &child_db,
-            Bytes::from_static(b"fork-root"),
-            Lsn(2),
-            expected_chain,
-            RootBasis::Fork {
-                parent: Box::new(flush_cp.clone()),
-                cap: Lsn(2),
+            Birth {
+                feed_key: FeedKey::for_database(child_db.db),
+                after: HeadVersion(0),
+                image: ColdImage {
+                    root: Bytes::from_static(b"fork-root"),
+                    basis: RootBasis::Fork {
+                        parent: Box::new(flush_cp.clone()),
+                        cap: Lsn(2),
+                    },
+                    cut: Cut {
+                        through: Lsn(2),
+                        chain: expected_chain,
+                        last_masking: Lsn(2),
+                    },
+                },
             },
-            Lsn(2),
-            HeadVersion(0),
         )
         .await,
         Err(WriteError::Definite(Refusal::InvalidBasis)),
@@ -255,33 +270,47 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
     assert_eq!(
         harness
             .node(2)
-            .adopt(
+            .birth(
                 &child_db,
-                Bytes::from_static(b"fork-root"),
-                Lsn(2),
-                expected_chain,
-                RootBasis::Fork {
-                    parent: Box::new(flush_cp.clone()),
-                    cap: Lsn(2),
+                Birth {
+                    feed_key: FeedKey::for_database(child_db.db),
+                    after: HeadVersion(0),
+                    image: ColdImage {
+                        root: Bytes::from_static(b"fork-root"),
+                        basis: RootBasis::Fork {
+                            parent: Box::new(flush_cp.clone()),
+                            cap: Lsn(2),
+                        },
+                        cut: Cut {
+                            through: Lsn(2),
+                            chain: expected_chain,
+                            last_masking: Lsn(1),
+                        },
+                    },
                 },
-                Lsn(1),
-                HeadVersion(0),
             )
             .await,
         Err(WriteError::Definite(Refusal::RootUnavailable)),
     );
     let forked = log
-        .adopt(
+        .birth(
             &child_db,
-            Bytes::from_static(b"fork-root"),
-            Lsn(2),
-            expected_chain,
-            RootBasis::Fork {
-                parent: Box::new(flush_cp.clone()),
-                cap: Lsn(2),
+            Birth {
+                feed_key: FeedKey::for_database(child_db.db),
+                after: HeadVersion(0),
+                image: ColdImage {
+                    root: Bytes::from_static(b"fork-root"),
+                    basis: RootBasis::Fork {
+                        parent: Box::new(flush_cp.clone()),
+                        cap: Lsn(2),
+                    },
+                    cut: Cut {
+                        through: Lsn(2),
+                        chain: expected_chain,
+                        last_masking: Lsn(1),
+                    },
+                },
             },
-            Lsn(1),
-            HeadVersion(0),
         )
         .await
         .unwrap();
@@ -335,14 +364,21 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
         fence_certificate.replies[0].signature.signature[0] ^= 1;
     }
     assert_eq!(
-        log.adopt(
+        log.birth(
             &target,
-            root.clone(),
-            end,
-            chain,
-            forged,
-            last_masking,
-            moved_version
+            Birth {
+                feed_key: FeedKey::for_database(target.db),
+                after: moved_version,
+                image: ColdImage {
+                    root: root.clone(),
+                    basis: forged,
+                    cut: Cut {
+                        through: end,
+                        chain,
+                        last_masking,
+                    },
+                },
+            },
         )
         .await,
         Err(WriteError::Definite(Refusal::InvalidBasis)),
@@ -354,28 +390,42 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
         cp.db = target.clone();
     }
     assert_eq!(
-        log.adopt(
+        log.birth(
             &target,
-            root.clone(),
-            end,
-            chain,
-            forged_db,
-            last_masking,
-            moved_version
+            Birth {
+                feed_key: FeedKey::for_database(target.db),
+                after: moved_version,
+                image: ColdImage {
+                    root: root.clone(),
+                    basis: forged_db,
+                    cut: Cut {
+                        through: end,
+                        chain,
+                        last_masking,
+                    },
+                },
+            },
         )
         .await,
         Err(WriteError::Definite(Refusal::InvalidBasis)),
     );
     // Same database id in another pool would have the same db id; here check `Exists` on db itself.
     assert_eq!(
-        log.adopt(
+        log.birth(
             &db,
-            root,
-            end,
-            chain,
-            basis,
-            last_masking,
-            moved_version
+            Birth {
+                feed_key: FeedKey::for_database(db.db),
+                after: moved_version,
+                image: ColdImage {
+                    root,
+                    basis,
+                    cut: Cut {
+                        through: end,
+                        chain,
+                        last_masking,
+                    },
+                },
+            },
         )
         .await,
         Err(WriteError::Definite(Refusal::Exists))

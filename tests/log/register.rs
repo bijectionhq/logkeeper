@@ -3,6 +3,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use logkeeper::{MemoryRegisters, RegisterFaults, RegisterStore};
 use logkeeper_contract::{
+    Birth,
     EndCause, Ending, Head, HeadVersion, Lsn, Next, Refusal, Unknown, UnknownCause, WriteError,
 };
 
@@ -14,7 +15,7 @@ async fn register_throttling_is_busy_and_ambiguity_is_settled() {
     let world = World::new(Q);
     let db = world.db(8);
     let log = world.log(1);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     world.registers.fault(RegisterFaults {
         busy: 1,
         ambiguous: 0,
@@ -161,7 +162,7 @@ async fn an_ambiguous_cas_that_never_settles_is_unknown() {
     let db = world.db(98);
     let registers = FaultyRegisters::over(world.registers.clone());
     let writer = world.log_over(1, registers.clone());
-    let cold = writer.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = writer.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     registers.ambiguous_put.store(true, Relaxed);
     assert_eq!(
         writer
@@ -192,7 +193,7 @@ async fn an_unknown_split_is_settled_by_the_committed_head() {
     let db = world.db(99);
     let registers = FaultyRegisters::over(world.registers.clone());
     let log = world.log_over(1, registers.clone());
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let ending = Ending::Split {
         expected_end: Lsn(0),
         successors: vec![(world.db(100), [0xa7; 32])],

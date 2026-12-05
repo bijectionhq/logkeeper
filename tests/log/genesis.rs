@@ -4,6 +4,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use logkeeper::{KeeperPort, KeeperSet, Log};
 use logkeeper_contract::{
+    Birth, ColdImage, Cut, FeedKey,
     DbRef, EndCause, FenceCertificate, Head, HeadVersion, Lsn, Next, NoRoots, NodeId, Predecessor,
     Refusal, RootBasis, SignedFenced, Unknown, UnknownCause, WriteError, fork_chain, root_digest,
 };
@@ -326,14 +327,21 @@ async fn the_root_fetch_is_fixed_at_construction() {
     let rootless = world.log_with(2, pool(), Arc::new(NoRoots));
     assert_eq!(
         rootless
-            .adopt(
+            .birth(
                 &child,
-                Bytes::from_static(b"fork"),
-                Lsn(1),
-                fork_chain(&cp, Lsn(1)),
-                fork(),
-                Lsn(0),
-                HeadVersion(0),
+                Birth {
+                    feed_key: FeedKey::for_database(child.db),
+                    after: HeadVersion(0),
+                    image: ColdImage {
+                        root: Bytes::from_static(b"fork"),
+                        basis: fork(),
+                        cut: Cut {
+                            through: Lsn(1),
+                            chain: fork_chain(&cp, Lsn(1)),
+                            last_masking: Lsn(0),
+                        },
+                    },
+                },
             )
             .await,
         Err(WriteError::Definite(Refusal::RootUnavailable))
@@ -341,14 +349,21 @@ async fn the_root_fetch_is_fixed_at_construction() {
     assert_eq!(rootless.head(&child).await.unwrap(), None);
     let rooted = world.log_with(3, pool(), world.roots.clone());
     let adopted = rooted
-        .adopt(
+        .birth(
             &child,
-            Bytes::from_static(b"fork"),
-            Lsn(1),
-            fork_chain(&cp, Lsn(1)),
-            fork(),
-            Lsn(0),
-            HeadVersion(0),
+            Birth {
+                feed_key: FeedKey::for_database(child.db),
+                after: HeadVersion(0),
+                image: ColdImage {
+                    root: Bytes::from_static(b"fork"),
+                    basis: fork(),
+                    cut: Cut {
+                        through: Lsn(1),
+                        chain: fork_chain(&cp, Lsn(1)),
+                        last_masking: Lsn(0),
+                    },
+                },
+            },
         )
         .await
         .unwrap();
@@ -419,7 +434,7 @@ async fn failed_k_s_create_never_installs_segment_as_head() {
     .unwrap();
     let db = world.db(68);
     let cold = writer
-        .create(&db, Bytes::from_static(b"empty"))
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"empty")))
         .await
         .unwrap();
 
@@ -499,7 +514,7 @@ async fn genesis_refused_full_leaves_the_head_unchanged() {
     let world = World::new(Q);
     let db = world.db(93);
     let (writer, port) = world.expiring_log(1);
-    let cold = writer.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = writer.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     port.full.store(true, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(
         writer

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use logkeeper_contract::{HeadVersion, Heads, Lsn, MAX_HEAD_ANNEX, Next, HeadReads, Refusal, WriteError};
+use logkeeper_contract::{Birth, HeadVersion, Heads, Lsn, MAX_HEAD_ANNEX, Next, HeadReads, Refusal, WriteError};
 
 use super::support::{LogHarness, Roots, hot_seal, record, terminal};
 
@@ -10,7 +10,7 @@ pub(super) async fn annex_survives_seals_and_keeps_the_writer<H: LogHarness>(har
     let log = harness.node_with(1, Arc::new(roots.clone()));
     let host = harness.node(2);
     let db = harness.db(600);
-    let cold = log.create(&db, Bytes::from_static(b"root")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"root"))).await.unwrap();
     assert!(cold.annex.is_empty());
     assert_eq!(
         host.set_annex(&db, cold.version, Bytes::from(vec![0; MAX_HEAD_ANNEX + 1])).await,
@@ -73,7 +73,7 @@ pub(super) async fn annex_survives_seals_and_keeps_the_writer<H: LogHarness>(har
 pub(super) async fn a_seal_retries_after_an_annex_write<H: LogHarness>(harness: &H) {
     let db = harness.db(601);
     let (sealer, host) = (harness.node(1), harness.node(2));
-    let expected = sealer.create(&db, Bytes::from_static(b"root")).await.unwrap();
+    let expected = sealer.birth(&db, Birth::empty(db.db, Bytes::from_static(b"root"))).await.unwrap();
     let annex = Bytes::from_static(b"new annex");
     let updated = host.set_annex(&db, expected.version, annex.clone()).await.unwrap();
     let next = Next::Hot { checkpoint: None };
@@ -96,7 +96,7 @@ pub(super) async fn a_seal_retries_after_an_annex_write<H: LogHarness>(harness: 
 pub(super) async fn an_annex_write_retries_after_a_seal<H: LogHarness>(harness: &H) {
     let db = harness.db(602);
     let (sealer, host) = (harness.node(1), harness.node(2));
-    let expected = sealer.create(&db, Bytes::from_static(b"root")).await.unwrap();
+    let expected = sealer.birth(&db, Birth::empty(db.db, Bytes::from_static(b"root"))).await.unwrap();
     let (sealed, _writer) = hot_seal(&sealer, &db, expected.version).await;
     let annex = Bytes::from_static(b"new annex");
 

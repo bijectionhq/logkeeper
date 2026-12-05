@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use logkeeper_contract::{
+    Birth,
     EndCause, Ending, Feed, Head, Heads, Lsn, MAX_SPLIT_SUCCESSORS, Maintenance, Next, HeadReads, SegmentReads,
     Refusal, ResealFailed, UnknownCause, WriteError,
 };
@@ -100,7 +101,7 @@ pub(super) async fn a_parked_split_carries_the_exact_cut<H: LogHarness>(harness:
     let log = harness.node(1);
     let db = harness.db(443);
     let root = Bytes::from_static(b"birth");
-    let parked = log.create(&db, root.clone()).await.unwrap();
+    let parked = log.birth(&db, Birth::empty(db.db, root.clone())).await.unwrap();
     let successors = vec![(harness.db(444), [0; 32])];
     let split = |expected_end| {
         Next::End(Ending::Split {

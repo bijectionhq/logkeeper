@@ -3,6 +3,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use logkeeper::{KeeperSet, Log, MemoryRegisters};
 use logkeeper_contract::{
+    Birth,
     Lsn, Next, NodeId, Record, Refusal, RootBasis, Unknown, UnknownCause, WriteError, root_digest,
 };
 use logkeeper_proto::Event;
@@ -218,7 +219,7 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
     let db = world.db(66);
     let w1 = make_log(1);
     let w2 = make_log(2);
-    let cold = w1.create(&db, Bytes::from_static(b"empty")).await.unwrap();
+    let cold = w1.birth(&db, Birth::empty(db.db, Bytes::from_static(b"empty"))).await.unwrap();
 
     // 1. Ambiguous CAS that ACTUALLY succeeded in the register: seal returns
     //    Unknown(Register), but K_S MUST stay live and the installed segment MUST NOT be fenced!

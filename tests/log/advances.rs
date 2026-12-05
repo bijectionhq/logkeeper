@@ -1,5 +1,6 @@
 use logkeeper::{KeeperPort, KeeperSet, Log, PortError};
 use logkeeper_contract::{
+    Birth,
     AdvanceInterval, Advances, BoxFuture, FeedKeyRange, Heads, KeeperId, KeyDigest, Lsn, Next, NoRoots, NodeId, PoolFeed, Refusal,
     Scope,
 };
@@ -43,7 +44,7 @@ async fn the_pool_feed_rejects_bad_evidence_and_cursor_progress() {
     let db = World::db(&world, 1);
     let scope = Scope { cell: cell(), pool: pool() };
     let request = [AdvanceInterval { range: FeedKeyRange::default(), cursor: None }];
-    let cold = log.create(&db, bytes::Bytes::from_static(b"root")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, bytes::Bytes::from_static(b"root"))).await.unwrap();
     let writer = log.seal(&db, cold.version, Next::Hot { checkpoint: None })
         .await.unwrap().into_parts().1.unwrap();
     writer.append(Lsn(1), vec![rec(b"first")]).await.unwrap();

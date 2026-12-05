@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 use logkeeper::{Condition, KeeperSet, Log, MemoryRegisters, RegisterError, RegisterStore, Tag};
 use logkeeper_contract::{
+    Birth,
     Head, HeadVersion, Key32, Lsn, Next, NodeId, SegmentId, Unknown, UnknownCause, WriteError,
 };
 
@@ -118,7 +119,7 @@ async fn an_ambiguous_cas_deletes_nothing() {
     )
     .unwrap();
     let db = world.db(901);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     // An orphan a won CAS from `cold.version` would collect.
     let orphan = leftover(2);
     world

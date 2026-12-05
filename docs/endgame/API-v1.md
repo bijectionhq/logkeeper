@@ -426,11 +426,7 @@ The role traits are object-safe. RTDB holds `Arc<dyn …>` logs (§9, OQ-6).
 ```rust
 /// Authority acts on the head register. Each is a write.
 pub trait Heads: Send + Sync {
-    fn create<'a>(&'a self, db: &'a DbRef, root: Bytes) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
-    #[allow(clippy::too_many_arguments)]
-    fn adopt<'a>(&'a self, db: &'a DbRef, root: Bytes, through: Lsn, chain: Digest32,
-                 basis: RootBasis, last_masking: Lsn, after: HeadVersion)
-        -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
+    fn birth<'a>(&'a self, db: &'a DbRef, birth: Birth) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
     fn seal<'a>(&'a self, db: &'a DbRef, expected: HeadVersion, next: Next)
         -> BoxFuture<'a, WriteResult<Sealed>>;
     fn set_annex<'a>(&'a self, db: &'a DbRef, expected: HeadVersion, annex: Bytes)
@@ -496,7 +492,13 @@ pub trait Clock: Send + Sync {
 }
 ```
 
-The role traits group the methods by operation:
+`Birth { image: ColdImage { root, cut: Cut { through, chain, last_masking }, basis }, feed_key, after }`
+publishes a Cold head at `after + 1` with an empty annex. `Birth::empty(db.db, root)` supplies the database-ID
+feed key, empty cut and version zero. For a pool move, carry the original feed key and source version.
+`FenceCertificate::{admits, admits_for}` take `Admit::Fenced` for ordinary evidence or `Admit::Lost` for
+a declared loss. These typed inputs keep the head encoding and certificate evidence bytes.
+
+The role traits group the methods by operation.
 
 | Method | Role |
 | --- | --- |
@@ -504,9 +506,8 @@ The role traits group the methods by operation:
 | `query`, `read`, `predecessor`, `genesis`, `latest_seal`, `seals_after`, `seal_holding`, `plain_batch` | `SegmentReads` |
 | `advances(keeper, scope, intervals, limit)` | `PoolFeed`. Returns verified seal evidence and one exclusive cursor per interval, or `CursorExpired { interval, floor, incarnation }`. See [SCALE-v1](SCALE-v1.md#pool-change-feed-keeper-side). |
 | `recovery_bound(segment, held)` | `SegmentReads` (EQUIV-RECOVER). Returns the inclusive cut through the quorum-verified held seal. Invalid or conflicting chains refuse `Corrupted`. See [HEADS-v1](HEADS-v1.md#recovery-bound-after-equivocation). |
-| `create`, `adopt`, `seal` | `Heads` |
+| `birth`, `seal` | `Heads` |
 | `set_annex(db, expected, annex)` | `Heads`. CASes up to `MAX_HEAD_ANNEX` host-owned bytes on Hot or Cold, preserving the head state. The register version advances. See [Head annex](HEADS-v1.md#head-annex). |
-| `create_with_feed_key`, `adopt_with_feed_key` | `KeyedHeads`. Persist a caller-supplied `FeedKey` at birth. All Hot transitions take the same key from the head record. |
 | `append`, `checkpoint`, `committed_seal`, `needs_reseal`, `reseal` | `Writer` (the segment argument is gone) |
 | `fence`, `trim`, `drop_segment` | `Maintenance` |
 | `witness` | `Clock` |
@@ -937,7 +938,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `NotFound` → same | `Heads::seal` and `Writer::reseal` (no head) | D | *`testkit/src/conformance/log/heads.rs::seal_of_an_absent_head_writes_nothing`* (c5) | — |
 | | `Writer::checkpoint`, `Writer::committed_seal` (not a batch end, outside the chain) | C | `tests/log/checkpoint.rs::checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor` | — |
 | | `HeadReads::{head, fresh, feed}`, `SegmentReads::{query, genesis}`, key home `NotFound` on read | R | — | — |
-| `Exists` → same | `Heads::create`, `Heads::adopt` (create-only put lost) | D | `testkit/src/conformance/log/heads.rs::create_is_create_only` | — |
+| `Exists` → same | `Heads::birth` (create-only put lost) | D | `testkit/src/conformance/log/heads.rs::create_is_create_only` | — |
 | `FormatUnsupported` → same | `Heads::seal`, `Writer::reseal` (head decode, before any fence); genesis refusal | D | *`tests/log/seal_and_terminal.rs::a_head_of_another_format_is_refused_before_any_fence`* (c2) | — |
 | | `HeadReads::head` | R | `contract/tests/log.rs::head_records_and_five_root_bases_round_trip` | — |
 | `Moved{current}` → `HeadMoved{current}` | `Heads::seal` (version check, or CAS lost); `Writer::reseal` | D | `testkit/src/conformance/log/heads.rs::seal_from_a_stale_version_conflicts`; `tests/log/seal_and_terminal.rs::t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty` | — |
@@ -945,7 +946,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `Ended { current }` (split) | `Heads::seal`, `Writer::{append, reseal}`, `Maintenance::fence` | D | `testkit/src/conformance/log/split.rs::a_hot_split_settles_and_closes_the_source` | Check `Ending::settled_by` for an earlier split attempt. |
 | `TailBeyondRoot{end}` → same | `Heads::seal` (`Park` or `Moved` below `E`) | D | `tests/log/seal_and_terminal.rs::park_refuses_a_root_below_the_adopted_tail` | — |
 | `RootBeyondTail{end}` → same | `Heads::seal` (`Park` or `Moved` above `E`) | D | `testkit/src/conformance/log/checkpoint.rs::park_requires_through_equal_end` | — |
-| `UnprovenLoss` → same | `Heads::seal` (`Lost` without covering evidence, or from a non-Hot head); `Heads::adopt` (`check_basis`) | C | `testkit/src/conformance/log/heads.rs::a_declared_loss_needs_evidence` | — |
+| `UnprovenLoss` → same | `Heads::seal` (`Lost` without covering evidence, or from a non-Hot head); `Heads::birth` (`check_basis`) | C | `testkit/src/conformance/log/heads.rs::a_declared_loss_needs_evidence` | — |
 | `NotLost` → same | `Heads::seal` (`Lost`, and the fence reached a quorum) | D | `testkit/src/conformance/log/heads.rs::a_declared_loss_needs_evidence` (c2 extends it: head version unchanged) | — |
 | `StaleRoot{through}` → same | `Heads::seal` (`Reroot`) | D | `testkit/src/conformance/log/checkpoint.rs::cold_reroots_move_strictly_forward_and_collapse` | — |
 | `ChainMismatch{chain}` → same | `Heads::seal` (`Park`, `Moved` or `Reroot`) | D | *`testkit/src/conformance/log/checkpoint.rs::park_with_another_chain_is_a_chain_mismatch`* (c2) | — |
@@ -971,7 +972,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `Unavailable` → **split** | `Writer::append` after sending, no quorum ack, and a member accepted or never answered | **U** | `tests/log/append_and_outcome.rs::a_minority_accept_among_expiries_is_unknown` (renamed from `a_minority_accept_among_expiries_is_unavailable` in c5) | Same as `Fenced`/U: the position `at` is the idempotency key, and `reseal`'s recovered `E` decides exactly |
 | | `Writer::append` before sending (the writer is degraded, or payload sealing failed) → `Unreachable` | D | *`tests/log/append_and_outcome.rs::a_degraded_writer_refuses_definitely_before_sending`* (c5) | — |
 | | `Heads::seal` (fence or genesis was sent and did not reach quorum) → `Unknown(Keepers)` | **U** | *`tests/log/fence_and_recovery.rs::a_seal_whose_fence_reaches_no_quorum_is_unknown_and_writes_nothing`* (c5) | — |
-| | `Heads::{seal, create, adopt}` (CAS `Ambiguous` and the nonce re-read did not settle it) | **U** | *`tests/log/register.rs::an_ambiguous_cas_that_never_settles_is_unknown`* (c5) | `HeadReads::head`: a version still at `expected` makes a retry safe (the CAS admits one winner); a moved head is settled by `Ending::settled_by` or by comparing the head. An unknown `seal(Hot)` never yields a writer, so re-seal `Hot` from the observed version (§5.3) |
+| | `Heads::{seal, birth}` (CAS `Ambiguous` and the nonce re-read did not settle it) | **U** | *`tests/log/register.rs::an_ambiguous_cas_that_never_settles_is_unknown`* (c5) | `HeadReads::head`: a version still at `expected` makes a retry safe (the CAS admits one winner); a moved head is settled by `Ending::settled_by` or by comparing the head. An unknown `seal(Hot)` never yields a writer, so re-seal `Hot` from the observed version (§5.3) |
 | | `Maintenance::{fence, trim, drop_segment}` (no keeper quorum) | **U** | `tests/log/drop_and_keys.rs::drop_segment_fails_closed_when_key_delete_fails_and_retries` | Idempotent: retry. `K_S` tombstones are permanent, fence is monotone (K2), trim is monotone (K6) |
 | | `Writer::{checkpoint, committed_seal}` (not yet committed) → `Uncommitted{commit}` | C | `tests/log/checkpoint.rs::a_trim_below_a_pending_cut_keeps_its_seal_readable` (c5 asserts the new variant) | — |
 | | `HeadReads`, `SegmentReads`, `Clock::witness` → `Unreachable` | R | `tests/log/witness.rs::a_witness_refuses_when_no_quorum_survives_the_drop` | — |

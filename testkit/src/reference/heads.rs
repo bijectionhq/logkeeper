@@ -3,78 +3,14 @@ use std::time::Instant;
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    BirthLoss, BirthStep, BoxFuture, DbRef, Digest32, DurablePoint, EMPTY_CHAIN, FeedKey, FenceOutcome, Head,
-    HeadVersion, Heads, Key32, KeyedHeads, LOG_FORMAT, Lsn, MAX_HEAD_ANNEX, Next, Planned,
-    Recovered, Refusal, RootBasis, Sealed, SegmentGenesis, SegmentId, SegmentKeys, SegmentRef,
+    Birth, BirthLoss, BirthStep, BoxFuture, DbRef, DurablePoint, EMPTY_CHAIN, FenceOutcome, Head,
+    HeadVersion, Heads, Key32, LOG_FORMAT, MAX_HEAD_ANNEX, Next, Planned,
+    Recovered, Refusal, Sealed, SegmentGenesis, SegmentId, SegmentKeys, SegmentRef,
     UnknownCause, Versioned, WriteError, WriteResult, check_seal_inputs, successor,
 };
 use logkeeper_law as law;
 
 use super::{MemoryLog, MemoryWriter, members, world::{MemoryLogWorld, Segment}};
-
-impl MemoryLog {
-    fn create<'a>(
-        &'a self,
-        db: &'a DbRef,
-        root: Bytes,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        self.adopt(db, root, Lsn(0), EMPTY_CHAIN, RootBasis::Empty, Lsn(0), HeadVersion(0))
-    }
-
-    fn adopt<'a>(
-        &'a self,
-        db: &'a DbRef,
-        root: Bytes,
-        through: Lsn,
-        chain: Digest32,
-        basis: RootBasis,
-        last_masking: Lsn,
-        after: HeadVersion,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        self.adopt_with_feed_key(db, FeedKey::for_database(db.db), root, through, chain, basis, last_masking, after)
-    }
-}
-
-impl KeyedHeads for MemoryLog {
-    fn adopt_with_feed_key<'a>(
-        &'a self,
-        db: &'a DbRef,
-        feed_key: FeedKey,
-        root: Bytes,
-        through: Lsn,
-        chain: Digest32,
-        basis: RootBasis,
-        last_masking: Lsn,
-        after: HeadVersion,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        Box::pin(async move {
-            self.scoped(db)?;
-            let version = after.0.checked_add(1).ok_or(Refusal::Corrupted)?;
-            let value = Head::Cold {
-                root,
-                through,
-                chain,
-                basis,
-                last_masking: last_masking.min(through),
-            };
-            let verifier = self.lock().identities.clone();
-            let roots = self.roots();
-            value.check_basis(db, verifier.as_ref(), Some(roots.as_ref()))?;
-            let mut world = self.lock();
-            if world.heads.contains_key(db) {
-                return Err(Refusal::Exists.into());
-            }
-            let head = Versioned {
-                value,
-                version: HeadVersion(version),
-                annex: Bytes::new(),
-            };
-            world.heads.insert(db.clone(), (head.clone(), feed_key));
-            Ok(head)
-        })
-    }
-
-}
 
 impl MemoryLog {
     pub(super) fn seal<'a>(
@@ -240,21 +176,20 @@ fn birth_durable_point(world: &MemoryLogWorld, segment: &SegmentRef) -> DurableP
 }
 
 impl Heads for MemoryLog {
-    fn create<'a>(&'a self, db: &'a DbRef, root: Bytes) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        MemoryLog::create(self, db, root)
-    }
-
-    fn adopt<'a>(
-        &'a self,
-        db: &'a DbRef,
-        root: Bytes,
-        through: Lsn,
-        chain: Digest32,
-        basis: RootBasis,
-        last_masking: Lsn,
-        after: HeadVersion,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        MemoryLog::adopt(self, db, root, through, chain, basis, last_masking, after)
+    fn birth<'a>(&'a self, db: &'a DbRef, birth: Birth) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+        Box::pin(async move {
+            self.scoped(db)?;
+            let (head, feed_key) = birth.initial_head()?;
+            let verifier = self.lock().identities.clone();
+            let roots = self.roots();
+            head.value.check_basis(db, verifier.as_ref(), Some(roots.as_ref()))?;
+            let mut world = self.lock();
+            if world.heads.contains_key(db) {
+                return Err(Refusal::Exists.into());
+            }
+            world.heads.insert(db.clone(), (head.clone(), feed_key));
+            Ok(head)
+        })
     }
 
     fn seal<'a>(

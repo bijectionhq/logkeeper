@@ -45,9 +45,9 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 
 use logkeeper_contract::{
-    AdvanceInterval, Advances, Appended, BatchSeal, BoxFuture, Checkpoint, Clock, DbRef, Digest32, FeedKey, FenceCertificate, Feed, Fresh,
-    Head, HeadReads, HeadVersion, Heads, KeeperId, KeyedHeads, Lsn, Maintenance, Member, Next, Page, PlainBatch, PoolFeed, Query, ReadResult, SegmentReads,
-    Record, RecoveryBound, Refusal, ResealFailed, RootBasis, Scope, Sealed, SegmentId, SegmentRef, UnknownCause,
+    AdvanceInterval, Advances, Appended, BatchSeal, Birth, BoxFuture, Checkpoint, Clock, DbRef, Digest32, FenceCertificate, Feed, Fresh,
+    Head, HeadReads, HeadVersion, Heads, KeeperId, Lsn, Maintenance, Member, Next, Page, PlainBatch, PoolFeed, Query, ReadResult, SegmentReads,
+    Record, RecoveryBound, Refusal, ResealFailed, Scope, Sealed, SegmentId, SegmentRef, UnknownCause,
     Versioned, Witnessed, WriteError, WriteResult, Writer, feed_via,
 };
 
@@ -56,10 +56,8 @@ use logkeeper_contract::{
 pub enum LogCall {
     /// [`HeadReads::head`].
     Head,
-    /// [`Heads::create`].
-    Create,
-    /// [`Heads::adopt`].
-    Adopt,
+    /// [`Heads::birth`].
+    Birth,
     /// [`Heads::seal`].
     Seal,
     /// [`Heads::set_annex`].
@@ -160,34 +158,13 @@ impl<L> FaultLog<L> {
 }
 
 impl<L: Heads> Heads for FaultLog<L> {
-    fn create<'a>(&'a self, db: &'a DbRef, root: Bytes) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        let fault = self.faults.take(LogCall::Create);
+    fn birth<'a>(&'a self, db: &'a DbRef, birth: Birth) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+        let fault = self.faults.take(LogCall::Birth);
         Box::pin(async move {
             if let Some(error) = fault {
                 return Err(error);
             }
-            self.inner.create(db, root).await
-        })
-    }
-
-    fn adopt<'a>(
-        &'a self,
-        db: &'a DbRef,
-        root: Bytes,
-        through: Lsn,
-        chain: Digest32,
-        basis: RootBasis,
-        last_masking: Lsn,
-        after: HeadVersion,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        let fault = self.faults.take(LogCall::Adopt);
-        Box::pin(async move {
-            if let Some(error) = fault {
-                return Err(error);
-            }
-            self.inner
-                .adopt(db, root, through, chain, basis, last_masking, after)
-                .await
+            self.inner.birth(db, birth).await
         })
     }
 
@@ -360,43 +337,6 @@ impl<L: SegmentReads> SegmentReads for FaultLog<L> {
                 return Err(refusal);
             }
             self.inner.recovery_bound(segment, held).await
-        })
-    }
-}
-
-impl<L: KeyedHeads> KeyedHeads for FaultLog<L> {
-    fn create_with_feed_key<'a>(
-        &'a self,
-        db: &'a DbRef,
-        feed_key: FeedKey,
-        root: Bytes,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        let fault = self.faults.take(LogCall::Create);
-        Box::pin(async move {
-            if let Some(error) = fault {
-                return Err(error);
-            }
-            self.inner.create_with_feed_key(db, feed_key, root).await
-        })
-    }
-
-    fn adopt_with_feed_key<'a>(
-        &'a self,
-        db: &'a DbRef,
-        feed_key: FeedKey,
-        root: Bytes,
-        through: Lsn,
-        chain: Digest32,
-        basis: RootBasis,
-        last_masking: Lsn,
-        after: HeadVersion,
-    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
-        let fault = self.faults.take(LogCall::Adopt);
-        Box::pin(async move {
-            if let Some(error) = fault {
-                return Err(error);
-            }
-            self.inner.adopt_with_feed_key(db, feed_key, root, through, chain, basis, last_masking, after).await
         })
     }
 }
@@ -600,7 +540,7 @@ mod tests {
 
     use bytes::Bytes;
     use logkeeper_contract::{
-        CellId, DbId, DbRef, Heads, Lsn, Maintenance, Next, NoRoots, NodeId, PoolId, HeadReads, SegmentReads, Record,
+        Birth, CellId, DbId, DbRef, Heads, Lsn, Maintenance, Next, NoRoots, NodeId, PoolId, HeadReads, SegmentReads, Record,
         Refusal, Scope, UnknownCause, WriteError,
     };
 
@@ -633,15 +573,15 @@ mod tests {
         block_on(async {
             let log = log();
             let db = db();
-            log.inject(LogCall::Create, WriteError::unknown(UnknownCause::Register));
+            log.inject(LogCall::Birth, WriteError::unknown(UnknownCause::Register));
             assert_eq!(
-                log.create(&db, Bytes::from_static(b"r")).await,
+                log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await,
                 Err(WriteError::unknown(UnknownCause::Register))
             );
             // Nothing was created, and the fault is spent.
             assert_eq!(log.head(&db).await, Ok(None));
-            assert_eq!(log.pending(LogCall::Create), 0);
-            assert!(log.create(&db, Bytes::from_static(b"r")).await.is_ok());
+            assert_eq!(log.pending(LogCall::Birth), 0);
+            assert!(log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.is_ok());
         });
     }
 
@@ -650,7 +590,7 @@ mod tests {
         block_on(async {
             let log = log();
             let db = db();
-            let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+            let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
             let annex = Bytes::from_static(b"host");
             let unknown = WriteError::unknown(UnknownCause::Register);
             log.inject(LogCall::SetAnnex, unknown.clone());
@@ -698,7 +638,7 @@ mod tests {
             let db = db();
             log.inject(LogCall::Fence, Refusal::Unreachable.into());
             assert_eq!(log.head(&db).await, Ok(None));
-            assert!(log.create(&db, Bytes::from_static(b"r")).await.is_ok());
+            assert!(log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.is_ok());
             assert_eq!(log.pending(LogCall::Fence), 1);
         });
     }
@@ -727,7 +667,7 @@ mod tests {
         block_on(async {
             let log = log();
             let db = db();
-            let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+            let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
             let (_, writer) = log
                 .seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await
@@ -767,7 +707,7 @@ mod tests {
         block_on(async {
             let log = log();
             let db = db();
-            let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+            let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
             let (_, writer) = log
                 .seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await
@@ -800,7 +740,7 @@ mod tests {
             // The definite check owns a separate fault queue.
             let log = self::log();
             let other = DbRef { db: DbId(2), ..db.clone() };
-            let cold = log.create(&other, Bytes::from_static(b"r")).await.unwrap();
+            let cold = log.birth(&other, Birth::empty(other.db, Bytes::from_static(b"r"))).await.unwrap();
             let (_, writer) = log
                 .seal(&other, cold.version, Next::Hot { checkpoint: None })
                 .await
@@ -829,7 +769,7 @@ mod tests {
         block_on(async {
             let log = log();
             let db = db();
-            let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+            let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
             let writer = log
                 .seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await
@@ -867,7 +807,7 @@ mod tests {
         block_on(async {
             let log = log();
             let db = db();
-            let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+            let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
             let writer = log
                 .seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await

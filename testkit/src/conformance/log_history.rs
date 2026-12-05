@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 
 use logkeeper_contract::{
+    Birth,
     Appended, DbRef, EndCause, Ending, Head, HeadVersion, Heads, Lsn, Next, ReadResult, Sealed,
     Record, SegmentId, WriteError, WriteResult, Writer,
     Versioned,
@@ -247,14 +248,14 @@ impl Recorder {
         }
     }
 
-    pub async fn create(
+    pub async fn birth_empty(
         &self,
         log: &dyn Heads,
         db: &DbRef,
         root: bytes::Bytes,
     ) -> WriteResult<Versioned<Head>> {
         let invoked = self.tick();
-        let result = log.create(db, root).await;
+        let result = log.birth(db, Birth::empty(db.db, root)).await;
         self.record(invoked, db, Op::Create, Self::head(&result));
         result
     }
@@ -357,7 +358,7 @@ mod tests {
         let recorder = Recorder::new();
         let db = db();
         let cold = recorder
-            .create(&log, &db, bytes::Bytes::from_static(b"r"))
+            .birth_empty(&log, &db, bytes::Bytes::from_static(b"r"))
             .await
             .unwrap();
         let (hot, writer) = recorder

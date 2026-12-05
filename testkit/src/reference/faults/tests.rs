@@ -7,6 +7,7 @@ use std::{
 
 use bytes::Bytes;
 use logkeeper_contract::{
+    Birth,
     CellId, Clock, DbId, DbRef, EndCause, Ending, Head, Heads, KeeperId, LossEvidence, Lsn,
     Maintenance, Next, NoRoots, NodeId, PoolId, HeadReads, SegmentReads, Record, Refusal, Scope, UnknownCause,
     Versioned, WriteError, Writer,
@@ -44,7 +45,7 @@ fn record(bytes: &'static [u8]) -> Record {
 async fn hot() -> (Arc<Mutex<MemoryLogWorld>>, MemoryLog, Versioned<Head>, Box<dyn Writer>) {
     let world = MemoryLog::world(Duration::from_secs(60));
     let log = node(&world, 1);
-    let cold = Heads::create(&log, &db(), Bytes::from_static(b"r")).await.unwrap();
+    let cold = Heads::birth(&log, &db(), Birth::empty(db().db, Bytes::from_static(b"r"))).await.unwrap();
     let (head, writer) = Heads::seal(&log, &db(), cold.version, Next::Hot { checkpoint: None })
         .await
         .unwrap()
@@ -201,7 +202,7 @@ fn the_set_clock_and_skew_drive_acks_witness_and_fence_times() {
             w.skew(KeeperId(2), 5_000);
         }
         let log = node(&world, 1);
-        let cold = Heads::create(&log, &db(), Bytes::from_static(b"r")).await.unwrap();
+        let cold = Heads::birth(&log, &db(), Birth::empty(db().db, Bytes::from_static(b"r"))).await.unwrap();
         let writer = Heads::seal(&log, &db(), cold.version, Next::Hot { checkpoint: None })
             .await
             .unwrap()
@@ -243,7 +244,7 @@ fn the_set_clock_ages_a_segment_past_d_seg() {
             w.set_segment_lifetime(Duration::from_secs(10));
         }
         let log = node(&world, 1);
-        let cold = Heads::create(&log, &db(), Bytes::from_static(b"r")).await.unwrap();
+        let cold = Heads::birth(&log, &db(), Birth::empty(db().db, Bytes::from_static(b"r"))).await.unwrap();
         let writer = Heads::seal(&log, &db(), cold.version, Next::Hot { checkpoint: None })
             .await
             .unwrap()

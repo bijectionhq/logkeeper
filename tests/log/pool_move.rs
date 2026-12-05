@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use logkeeper_contract::{
+    Birth, ColdImage, Cut, FeedKey,
     CellId, DbId, DbRef, EndCause, Ending, Head, HeadVersion, Lsn, Next, PoolId, Predecessor,
     Refusal, RootBasis, WriteError,
 };
@@ -112,14 +113,21 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
         );
     }
     assert_eq!(
-        new.adopt(
+        new.birth(
             &other_db,
-            root.clone(),
-            end,
-            chain,
-            basis.clone(),
-            last_masking,
-            ended.version
+            Birth {
+                feed_key: FeedKey::for_database(other_db.db),
+                after: ended.version,
+                image: ColdImage {
+                    root: root.clone(),
+                    basis: basis.clone(),
+                    cut: Cut {
+                        through: end,
+                        chain,
+                        last_masking,
+                    },
+                },
+            },
         )
         .await,
         Err(WriteError::Definite(Refusal::InvalidBasis))
@@ -131,14 +139,21 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
         Ok(())
     );
     let cold = new
-        .adopt(
+        .birth(
             &moved_db,
-            root.clone(),
-            end,
-            chain,
-            basis.clone(),
-            last_masking,
-            ended.version,
+            Birth {
+                feed_key: FeedKey::for_database(moved_db.db),
+                after: ended.version,
+                image: ColdImage {
+                    root: root.clone(),
+                    basis: basis.clone(),
+                    cut: Cut {
+                        through: end,
+                        chain,
+                        last_masking,
+                    },
+                },
+            },
         )
         .await
         .unwrap();

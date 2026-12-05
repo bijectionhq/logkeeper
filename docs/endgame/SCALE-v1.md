@@ -219,7 +219,7 @@ Logkeeper supplies verified seal evidence from individual keepers through the au
 ### Feed keys and filtering
 
 A database's immutable `FeedKey` is a lexicographic byte string of up to 64 bytes.
-`KeyedHeads::{create_with_feed_key, adopt_with_feed_key}` write it at birth. A fork supplies its own
+`Heads::birth` writes it from `Birth::feed_key`. A fork supplies its own
 key. An RTDB pool move carries the database's original key into the destination adoption. The
 database-id placement used by `Heads::{create, adopt}` assigns the big-endian database id. The
 persisted `HeadRecord` carries the key through every transition, including cold heads. Every new

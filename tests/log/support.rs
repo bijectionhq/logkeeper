@@ -6,6 +6,7 @@ use bytes::Bytes;
 use logkeeper::MemoryRegisters;
 use logkeeper::{KeeperPort, KeeperSet, Log, LogConfig};
 use logkeeper_contract::{
+    Birth,
     CellId, DbId, DbRef, FetchedRoot, Head, KeeperId, Lsn, Next, NodeId, PoolId, Record,
     RootBasis, RootFetch, Sealed, SegmentRef, Versioned, Writer, root_digest,
 };
@@ -183,7 +184,7 @@ pub(super) fn hot_parts(sealed: Sealed) -> (Versioned<Head>, Box<dyn Writer>) {
 /// Creates `db` and wakes it on `log`: the hot head and its only writer.
 /// Keep the writer bound for as long as the segment must beacon.
 pub(super) async fn wake(log: &Log, db: &DbRef, _n: u8) -> (Versioned<Head>, Box<dyn Writer>) {
-    let cold = log.create(db, Bytes::from_static(b"root")).await.unwrap();
+    let cold = log.birth(db, Birth::empty(db.db, Bytes::from_static(b"root"))).await.unwrap();
     hot_parts(
         log.seal(db, cold.version, Next::Hot { checkpoint: None })
             .await

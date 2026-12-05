@@ -537,6 +537,15 @@ impl SignedFenced {
     }
 }
 
+/// The evidence a fence admission requires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Admit {
+    /// A signed quorum identifies the recovered cut.
+    Fenced,
+    /// The declared-loss cut may fall back to the segment base.
+    Lost,
+}
+
 /// A quorum's signed fence replies: `E` is their max `accepted`, with its chain.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]

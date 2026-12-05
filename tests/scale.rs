@@ -32,6 +32,7 @@ use logkeeper::{
     NODE_BUCKETS, keeper_set_ranked, node_hints,
 };
 use logkeeper_contract::{
+    Birth,
     CellId, DbId, DbRef, Key32, KeeperId, Lsn, Next, NoRoots, NodeId, PoolId, QUORUM, Record,
     Scope, SegmentId, Writer,
 };
@@ -225,7 +226,7 @@ async fn workload(keepers: u128, other_dbs: u128) -> BTreeMap<&'static str, Cost
 
     // Create, then wake (seal a cold head Hot): genesis, K_S, head CAS.
     let db = db(42);
-    let cold = cell.log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = cell.log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     cell.settle().await;
     costs.insert("create", cell.take());
     let (head, writer) = cell
@@ -444,7 +445,7 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
         .unwrap();
     a.log.set_keepers(keeper_set_ranked(&read_a, NOW_MS));
     let db = db(7);
-    let cold = a.log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = a.log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (head, writer) = a
         .log
         .seal(&db, cold.version, Next::Hot { checkpoint: None })
@@ -752,7 +753,7 @@ async fn a_directory_built_with_its_constructor_refreshes_and_places() {
             pool,
             db: DbId(100 + n),
         };
-        let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+        let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
         let (head, writer) = log
             .seal(&db, cold.version, Next::Hot { checkpoint: None })
             .await

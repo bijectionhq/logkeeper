@@ -107,6 +107,7 @@ use logkeeper::{
     node_hints,
 };
 use logkeeper_contract::{
+    Birth, ColdImage, Cut, FeedKey,
     BatchSeal, CellId, Checkpoint, CheckpointEvidence, DbId, DbRef, Digest32, DurablePoint,
     EndCause, Ending, FetchedRoot, Fresh, Head, HeadRecord, HeadVersion, KeeperId, Key32,
     KeyDigest, LOG_FORMAT, LossEvidence, Lsn, MAX_WITNESS_STEP, Member, Next, NodeId, PoolId,
@@ -1946,7 +1947,7 @@ async fn scale_churn(seed: u64, counts: &mut LocalCounts) {
             pool: pool(),
             db: DbId((2u128 << 100) | (u128::from(seed) << 8) | round as u128),
         };
-        if let Ok(cold) = log.create(&db, Bytes::from_static(b"scale")).await {
+        if let Ok(cold) = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"scale"))).await {
             let draining_now = cell_state.draining.clone();
             match log
                 .seal(
@@ -2120,7 +2121,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     // Create + initial wake.
     let inv = next_tick();
     let cold = nodes[0]
-        .create(&db, Bytes::from_static(b"empty"))
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"empty")))
         .await
         .expect("create");
     calls.push(Call {
@@ -2993,28 +2994,42 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 bad_chain[0] ^= 1;
                 assert_eq!(
                     nodes[1]
-                        .adopt(
+                        .birth(
                             &child_db,
-                            Bytes::from_static(b"bad-fork"),
-                            cap,
-                            bad_chain,
-                            basis.clone(),
-                            f_mask,
-                            HeadVersion(0),
+                            Birth {
+                                feed_key: FeedKey::for_database(child_db.db),
+                                after: HeadVersion(0),
+                                image: ColdImage {
+                                    root: Bytes::from_static(b"bad-fork"),
+                                    basis: basis.clone(),
+                                    cut: Cut {
+                                        through: cap,
+                                        chain: bad_chain,
+                                        last_masking: f_mask,
+                                    },
+                                },
+                            },
                         )
                         .await,
                     Err(WriteError::Definite(Refusal::InvalidBasis))
                 );
                 // Valid fork child adopts cleanly and verifies against parent checkpoint!
                 let child_cold = nodes[1]
-                    .adopt(
+                    .birth(
                         &child_db,
-                        Bytes::from_static(b"fork-root"),
-                        cap,
-                        f_chain,
-                        basis,
-                        f_mask,
-                        HeadVersion(0),
+                        Birth {
+                            feed_key: FeedKey::for_database(child_db.db),
+                            after: HeadVersion(0),
+                            image: ColdImage {
+                                root: Bytes::from_static(b"fork-root"),
+                                basis,
+                                cut: Cut {
+                                    through: cap,
+                                    chain: f_chain,
+                                    last_masking: f_mask,
+                                },
+                            },
+                        },
                     )
                     .await
                     .unwrap_or_else(|e| panic!("seed {seed}: valid fork adopt failed: {e:?}"));

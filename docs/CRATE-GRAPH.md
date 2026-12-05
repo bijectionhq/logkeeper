@@ -1088,12 +1088,12 @@ long as the successor genesis is reachable. It is never a custody anchor (HEADS-
 
 | Boundary | RTDB integration |
 |---|---|
-| `logkeeper_contract` | Import `FeedKey`, `KeyedHeads`, `PoolFeed`, `FeedKeyRange`, `AdvanceInterval`, `AdvanceCursor`, `AdvancePage`, `Advances`, `SealAdvance`, `MAX_ADVANCE_INTERVALS`, and `MAX_ADVANCES` from the crate root. |
-| Database birth | Call `KeyedHeads::create_with_feed_key(db, feed_key, root)` or `KeyedHeads::adopt_with_feed_key(db, feed_key, root, through, chain, basis, last_masking, after)` for a caller-supplied key. Keep it in the RTDB birth record and supply it unchanged on a pool move. |
+| `logkeeper_contract` | Import `FeedKey`, `Birth`, `ColdImage`, `Cut`, `PoolFeed`, `FeedKeyRange`, `AdvanceInterval`, `AdvanceCursor`, `AdvancePage`, `Advances`, `SealAdvance`, `MAX_ADVANCE_INTERVALS`, and `MAX_ADVANCES` from the crate root. |
+| Database birth | Call `Heads::birth(db, Birth { feed_key, image, after })` with a `ColdImage { root, cut: Cut { through, chain, last_masking }, basis }`. Keep it in the RTDB birth record and supply it unchanged on a pool move. |
 | `logkeeper::Log` | Implements `PoolFeed::advances(keeper: KeeperId, scope: &Scope, intervals: &[AdvanceInterval], limit: usize) -> BoxFuture<'_, ReadResult<Advances>>` over the authenticated `KeeperPort`. Pages follow interval order. On `Refusal::CursorExpired { interval, floor, incarnation }`, reconcile the interval's database cuts via `SegmentReads::seals_after` and the archive. Check per-database continuity with `SealAdvance::links_onto` and the authorized segment history. |
 | Format cutover | `SegmentGenesis.feed_key`, `SegmentHeader.feed_key` and `HeadRecord.feed_key` are mandatory. `LOG_FORMAT` 16, segment IDs v18, head records v16, inclusion proofs v15, segment wire `0xED`. Decoders refuse old versions. |
 | Wire | `SegRequest::Advances`, `SegReply::Advances`, `SegRefusal::CursorExpired`. Consumers call `PoolFeed` without importing the wire or keeper crate. |
-| `logkeeper-testkit` | `MemoryLog` and `FaultLog` implement `PoolFeed` and `KeyedHeads`. `LogCall::Advances` faults the call. `MemoryKeepers` serves it over the port. `conformance::run_advances` exercises both logs. |
+| `logkeeper-testkit` | `MemoryLog` and `FaultLog` implement `PoolFeed` and `Heads::birth`. `LogCall::Advances` faults the call. `MemoryKeepers` serves it over the port. `conformance::run_advances` exercises both logs. |
 
 The RTDB pool-feed lane handles discovery, authorization, fallback and serving pool watches. This path
 replaces the full name sweep cited by audit-2 finding 2 (C11). See

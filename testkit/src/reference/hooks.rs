@@ -13,6 +13,7 @@ use std::{
 };
 
 use logkeeper_contract::{
+    Birth,
     Appended, BatchSeal, BoxFuture, Checkpoint, DbRef, Digest32, Head, Lsn,
     ReadResult, Record, Refusal, ResealFailed, SegmentId, SegmentRef, WriteResult,
     Writer,
@@ -176,7 +177,7 @@ mod tests {
             let db = db(1);
             assert_eq!(log.writer_of(&db).err(), Some(Refusal::NotFound));
 
-            let cold = Heads::create(&log, &db, Bytes::from_static(b"r")).await.unwrap();
+            let cold = Heads::birth(&log, &db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
             assert_eq!(log.writer_of(&db).err(), Some(Refusal::NotWriter));
 
             let (hot, sealed) = Heads::seal(&log, &db, cold.version, Next::Hot { checkpoint: None })
@@ -247,7 +248,7 @@ mod tests {
             let world = MemoryLog::world(Duration::from_secs(60));
             let log = node(&world, 1);
             let db = db(1);
-            let cold = Heads::create(&log, &db, Bytes::from_static(b"r")).await.unwrap();
+            let cold = Heads::birth(&log, &db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
             let sealed = Heads::seal(&log, &db, cold.version, Next::Hot { checkpoint: None })
                 .await
                 .unwrap()
@@ -271,7 +272,7 @@ mod tests {
             let world = MemoryLog::world(Duration::from_secs(60));
             let log = node(&world, 1);
             let db = db(1);
-            let cold = Heads::create(&log, &db, Bytes::from_static(b"r")).await.unwrap();
+            let cold = Heads::birth(&log, &db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
             let writer = Heads::seal(&log, &db, cold.version, Next::Hot { checkpoint: None })
                 .await
                 .unwrap()
@@ -296,7 +297,7 @@ mod tests {
 
             let log = node(&first, 1);
             let db = db(1);
-            let cold = Heads::create(&log, &db, Bytes::from_static(b"r")).await.unwrap();
+            let cold = Heads::birth(&log, &db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
             let writer = Heads::seal(&log, &db, cold.version, Next::Hot { checkpoint: None })
                 .await
                 .unwrap()
@@ -313,7 +314,7 @@ mod tests {
             // ...and its verifier admits the first world's fence.
             let verifier = second.lock().unwrap().identities();
             assert_eq!(
-                certificate.admits(&segment, appended.end, &appended.chain, false, verifier.as_ref()),
+                certificate.admits(&segment, appended.end, &appended.chain, logkeeper_contract::Admit::Fenced, verifier.as_ref()),
                 Ok(())
             );
         });

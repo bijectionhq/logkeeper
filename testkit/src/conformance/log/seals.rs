@@ -8,6 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use logkeeper_contract::{
+    Birth,
     BatchSeal, DbRef, FetchedRoot, Heads, Lsn, Maintenance, Predecessor, HeadReads, SegmentReads, Refusal,
     RecoveryBound, RootBasis, SegmentRef, WriteError, chain_base, root_digest,
 };
@@ -77,7 +78,7 @@ pub async fn latest_seal_on_empty_and_non_empty_segments<H: LogHarness>(harness:
     let log = harness.node(1);
     let reader = harness.node(2);
     let db = harness.db(400);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (head, writer) = hot_seal(&log, &db, cold.version).await;
     let segment = hot(&head);
     assert_eq!(log.latest_seal(&segment).await, Ok(None));
@@ -309,8 +310,8 @@ pub async fn seal_holding_of_a_dropped_segment_is_punctured<H: LogHarness>(harne
 pub async fn heads_answer_in_input_order<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let (a, b, absent) = (harness.db(405), harness.db(406), harness.db(407));
-    let made_a = log.create(&a, Bytes::from_static(b"ra")).await.unwrap();
-    let cold_b = log.create(&b, Bytes::from_static(b"rb")).await.unwrap();
+    let made_a = log.birth(&a, Birth::empty(a.db, Bytes::from_static(b"ra"))).await.unwrap();
+    let cold_b = log.birth(&b, Birth::empty(b.db, Bytes::from_static(b"rb"))).await.unwrap();
     let (made_b, _writer) = hot_seal(&log, &b, cold_b.version).await;
     let answers = log.heads(&[b.clone(), absent.clone(), a.clone(), b.clone()]).await;
     assert_eq!(

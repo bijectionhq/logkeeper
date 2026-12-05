@@ -7,20 +7,38 @@
 //! sit above all of them: each is an `impl` of the type it checks, kept here
 //! so the module graph has no cycle (CRATE-GRAPH R8b).
 
+use bytes::Bytes;
+
 use crate::basis::{DurablePoint, FetchedRoot, RootBasis, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointError, CheckpointEvidence, fork_chain, root_digest};
 use crate::error::{ReadResult, Refusal};
 use crate::genesis::SegmentRef;
 use crate::head::{
-    EndCause, Ending, Head, MAX_SPLIT_SUCCESSORS, MAX_TERMINAL_MEMO, Next, Versioned,
+    Birth, ColdImage, EndCause, Ending, Head, HeadVersion, MAX_SPLIT_SUCCESSORS, MAX_TERMINAL_MEMO, Next, Versioned,
     distinct_split_successors,
 };
 use crate::identity::{DbRef, IdentityVerifier, Member};
 use crate::segment::{
-    BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, Lsn, QUORUM, SegmentHeader, SegmentId,
+    Admit, BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, Lsn, QUORUM, SegmentHeader, SegmentId,
     chain_base, chain_fold_leaves,
 };
 use logkeeper_law as law;
+
+impl Birth {
+    /// The initial register observation and its permanent feed key.
+    pub fn initial_head(self) -> ReadResult<(Versioned<Head>, FeedKey)> {
+        let ColdImage { root, cut, basis } = self.image;
+        let version = HeadVersion(self.after.0.checked_add(1).ok_or(Refusal::Corrupted)?);
+        let value = Head::Cold {
+            root,
+            through: cut.through,
+            chain: cut.chain,
+            last_masking: cut.last_masking.min(cut.through),
+            basis,
+        };
+        Ok((Versioned { value, version, annex: Bytes::new() }, self.feed_key))
+    }
+}
 
 fn check_checkpoint(
     cp: &Checkpoint,
@@ -190,7 +208,7 @@ impl FenceCertificate {
         segment: &SegmentRef,
         end: Lsn,
         chain: &Digest32,
-        lost: bool,
+        admit: Admit,
         verifier: &dyn IdentityVerifier,
     ) -> ReadResult<()> {
         self.admits_for(
@@ -199,7 +217,7 @@ impl FenceCertificate {
             &segment.genesis.members,
             end,
             chain,
-            lost,
+            admit,
             verifier,
         )
     }
@@ -212,10 +230,11 @@ impl FenceCertificate {
         members: &[Member],
         end: Lsn,
         chain: &Digest32,
-        lost: bool,
+        admit: Admit,
         verifier: &dyn IdentityVerifier,
     ) -> ReadResult<()> {
         let (max, at, quorum) = self.check_for(id, predecessor_end, members, verifier)?;
+        let lost = admit == Admit::Lost;
         let ok = law::certificate_admits(
             lost,
             quorum,

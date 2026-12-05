@@ -4,6 +4,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use logkeeper_contract::{
+    Birth,
     Clock, DbRef, Ending, FetchedRoot, Head, Heads, HeadVersion, Lsn, Maintenance, Next, NoRoots,
     HeadReads, SegmentReads, Record, ResealFailed, RootFetch, Sealed, SegmentRef, Versioned, WriteError, Writer,
     root_digest,
@@ -157,7 +158,7 @@ pub(super) async fn hot_with<L: Heads + ?Sized>(
     SegmentRef,
     logkeeper_contract::Appended,
 ) {
-    let cold = log.create(db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (woke, writer) = hot_seal(log, db, cold.version).await;
     let segment = hot(&woke);
     let app = writer.append(Lsn(1), records).await.unwrap();

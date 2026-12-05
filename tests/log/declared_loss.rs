@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use logkeeper_contract::{
+    Birth, ColdImage, Cut, FeedKey,
     Checkpoint, DbId, DurablePoint, EndCause, Ending, Head, HeadVersion, KeeperId, LossEvidence,
     Lsn, Next, Refusal, RootBasis, Unknown, UnknownCause, WriteError, fork_chain, root_digest,
 };
@@ -87,14 +88,21 @@ async fn losing_two_keepers_is_a_declared_loss() {
     );
     let successor = world.db(3);
     writer
-        .adopt(
+        .birth(
             &successor,
-            Bytes::from_static(b"r"),
-            Lsn(0),
-            chain,
-            basis,
-            Lsn(0),
-            HeadVersion(0),
+            Birth {
+                feed_key: FeedKey::for_database(successor.db),
+                after: HeadVersion(0),
+                image: ColdImage {
+                    root: Bytes::from_static(b"r"),
+                    basis,
+                    cut: Cut {
+                        through: Lsn(0),
+                        chain,
+                        last_masking: Lsn(0),
+                    },
+                },
+            },
         )
         .await
         .unwrap();
@@ -228,17 +236,24 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     let child_db = world.db(3);
     let child_root = Bytes::from_static(b"child-fork-root");
     let child_cold = writer
-        .adopt(
+        .birth(
             &child_db,
-            child_root.clone(),
-            Lsn(2),
-            fork_chain(&cp, Lsn(2)),
-            RootBasis::Fork {
-                parent: Box::new(cp.clone()),
-                cap: Lsn(2),
+            Birth {
+                feed_key: FeedKey::for_database(child_db.db),
+                after: HeadVersion(0),
+                image: ColdImage {
+                    root: child_root.clone(),
+                    basis: RootBasis::Fork {
+                        parent: Box::new(cp.clone()),
+                        cap: Lsn(2),
+                    },
+                    cut: Cut {
+                        through: Lsn(2),
+                        chain: fork_chain(&cp, Lsn(2)),
+                        last_masking: Lsn(0),
+                    },
+                },
             },
-            Lsn(0),
-            HeadVersion(0),
         )
         .await
         .unwrap();

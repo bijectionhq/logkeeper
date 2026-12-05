@@ -3,6 +3,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use logkeeper_contract::{
+    Birth,
     EndCause, Feed, FetchedRoot, Fresh, Head, Heads, HeadVersion, Lsn, Maintenance, Next,
     HeadReads, Predecessor, ReadResult, Record, Refusal, RootBasis, SegmentReads, WriteError,
     feed_via, root_digest,
@@ -13,7 +14,7 @@ use super::support::{LogHarness, Roots, hot, hot_seal, hot_with, record, reseale
 pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(110);
-    let cold = log.create(&db, Bytes::from_static(b"r0")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r0"))).await.unwrap();
     let (head, head_w) = hot_seal(&log, &db, cold.version).await;
     assert!(head.version > cold.version);
     let segment = hot(&head);
@@ -77,7 +78,7 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
     let roots = Roots::default();
     let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(190);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (head, head_w) = hot_seal(&log, &db, cold.version).await;
     let segment = hot(&head);
     let records = vec![
@@ -130,7 +131,7 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
 pub async fn predecessors_are_walkable<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(220);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (first, first_w) = hot_seal(&log, &db, cold.version).await;
     let s1 = hot(&first);
     assert_eq!(log.predecessor(&s1).await, Ok(None));
@@ -148,7 +149,7 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
     assert_eq!(reader.feed(&db, Lsn(1), 16).await, Err(Refusal::NotFound));
     let heads: &dyn HeadReads = &reader;
     let segments: &dyn SegmentReads = &log;
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     assert_eq!(
         reader.feed(&db, Lsn(1), 16).await,
         Ok(Feed::Records {
@@ -279,7 +280,7 @@ pub async fn reads_and_feeds_answer_at_the_final_cut<H: LogHarness>(harness: &H)
 
     // From Cold: no final segment, so a feed below the end is history.
     let cold_db = harness.db(312);
-    let cold = log.create(&cold_db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&cold_db, Birth::empty(cold_db.db, Bytes::from_static(b"r"))).await.unwrap();
     let ended = log.seal(&cold_db, cold.version, terminal(0, b"")).await.unwrap().into_head();
     assert!(matches!(
         ended.value,

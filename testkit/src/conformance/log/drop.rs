@@ -3,6 +3,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use logkeeper_contract::{
+    Birth,
     FetchedRoot, Heads, Lsn, Maintenance, Next, SegmentReads, Refusal, RootBasis, WriteError, chain_base,
     root_digest,
 };
@@ -15,7 +16,7 @@ pub async fn drop_segment_requires_verified_covering_checkpoint<H: LogHarness>(h
     let roots = Roots::default();
     let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(250);
-    let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (first, first_w) = hot_seal(&log, &db, cold.version).await;
     let s1 = hot(&first);
     let app1 = first_w

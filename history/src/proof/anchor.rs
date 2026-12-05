@@ -393,6 +393,6 @@ pub(super) fn fenced(
     verifier: &dyn IdentityVerifier,
 ) -> Result<(), ProofError> {
     fence
-        .admits(&SegmentRef::new(genesis.clone()), end, chain, false, verifier)
+        .admits(&SegmentRef::new(genesis.clone()), end, chain, logkeeper_contract::Admit::Fenced, verifier)
         .map_err(|_| ProofError::Fence)
 }
