@@ -923,7 +923,7 @@ mutation-controls: Evict an end while the head still names that writer epoch
   definite refusal and no-send assertions must fail.
 
 ## W4d-keeper-publication Advance and witness publication
-status: todo
+status: blocked
 files: keeper/src/store.rs; keeper/src/store/{commit,change,wal}.rs; keeper/src/witness.rs; keeper/src/advances.rs
 obligation: Only synced events publish an advance, even when a checkpoint
   already covers the corresponding slot. Queries and feed reads observe a
@@ -935,3 +935,13 @@ maps-to: `Change::apply`, `Committer::read`, `SegmentStore::witness`, `WitnessSi
 mutation-controls: Publish an advance into the decision queue before sync,
   or serialize witness dispatch with the WAL mutex. The held-sync regression
   must fail.
+
+question: Does the sync prerequisite apply to startup replay of a complete active WAL
+  frame? A process can stop after `Wal::write` flushes a complete `Advance` frame
+  and before `Wal::sync` succeeds. If the frame survives, `wal::replay` accepts
+  it and `Change::apply` records the advance. On a clean EOF `Wal::open` syncs
+  the directory but does not sync the active WAL file before `Committer::start`
+  makes the replayed state readable. S8-checkpoint-replay allows a complete
+  surviving unacknowledged tail. Should recovery explicitly sync that tail
+  before exposing it, or does the proof use the surviving validated prefix
+  for replay and require a successful group sync only for live publication?
