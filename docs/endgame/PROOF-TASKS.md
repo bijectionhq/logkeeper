@@ -749,7 +749,7 @@ maps-to: `SignKind::context`, `BatchSeal::{payload,payload_of,put,decode}`
 mutation-controls: omit or reorder the root in the signing payload. The v3 vector must disagree.
 
 ## PLAIN-leaf-index A verified path binds the commitment to one signed position
-status: todo
+status: claimed: codex-logkeeper 2026-12-05T01:37:00+0100
 files: contract/src/plain.rs; docs/endgame/HEADS-v1.md "Plaintext commitments"
 obligation: Under SHA-256 collision resistance and Ed25519 unforgeability, the distinct leaf,
   node and empty domains separate their encodings. Verification uses the signed size and

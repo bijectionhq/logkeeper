@@ -40,8 +40,7 @@ private theorem unpack_flatten (chunks : List Bytes) :
   | cons chunk chunks ih =>
     have fits : chunk.length ≤ (chunk ++ chunks.flatten).length := by simp
     simp only [List.map_cons, List.flatten_cons, readFields, if_neg (Nat.not_lt_of_ge fits),
-      List.take_append_length, List.drop_append_length, ih, Option.bind_some]
-    rfl
+      List.take_append_length, List.drop_append_length, ih, Option.bind_some] <;> rfl
 
 theorem stored_seal_round_trips (seal : BatchSeal Nat) (signature : Nat) :
     decode (sealBytes seal signature) = some (storedFields seal signature) := by
