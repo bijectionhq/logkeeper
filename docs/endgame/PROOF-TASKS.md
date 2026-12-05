@@ -806,7 +806,7 @@ mutation-controls: Remove `check_covered_frame` from the covered replay path. Th
   a modified commitment in a covered frame must fail to refuse it.
 
 ## HEAD-ANNEX-transition An annex CAS preserves the head and serializes with seals
-status: claimed: codex-logkeeper 2026-12-05T02:23:02+0100
+status: written ffe253f0d2a1301d2f928b51cc40d53bf421a4f5
 files: law/src/head.rs; contract/src/head.rs; src/log/heads.rs; src/log/heads/seal.rs;
   testkit/src/reference/heads.rs; docs/endgame/HEADS-v1.md "Head annex"
 obligation: `SetAnnex` yields `KeepHead` only on Hot or Cold with `Recovered::NotRun`, and
