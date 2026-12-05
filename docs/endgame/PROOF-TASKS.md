@@ -848,7 +848,7 @@ mutation-controls: Admit loss after a successful fence or substitute a fresh
   observation in an Ended refusal. Each mutation must fail its obligation.
 
 ## W2d-successor-effects A seal plan carries the cut into the committed head
-status: todo
+status: blocked
 files: contract/src/seal_plan.rs; src/log/heads/seal.rs; testkit/src/reference/heads.rs
 obligation: Prove that a plan either supplies the complete settled head or
   requests exactly the genesis or birth lookup needed to complete it. A hot
@@ -861,6 +861,17 @@ maps-to: `cold_successor`, `fenced_successor`, `BirthLoss::{step,finish}`
 mutation-controls: Drop the certificate from a park, change its masking fold, or
   use a lost segment's volatile end as its durable point. Each mutation must fail
   its obligation.
+
+question: What is the settlement rule when a covered loss with `durable: None` follows a
+  wake from a checkpointed Cold head? `cold_successor` installs a
+  `Predecessor::Checkpoint`, so `BirthLoss::step` finds that checkpoint even
+  without any predecessor fetch. `BirthLoss::finish` sets `root: None`, and both
+  seal implementations can commit the resulting `Lost` head.
+  `Head::check_basis` then returns `InvalidBasis` for the checkpoint-backed
+  `Lost` basis. API-v1 §4.2 describes using the durable checkpoint's fetched root,
+  while SPEC §9 describes the omitted-checkpoint fallback as `Empty` or `Fork`.
+  Should the walker verify and fetch the discovered checkpoint before CAS, or
+  continue to an `Empty` or `Fork` birth basis?
 
 ## W4d-local-segments Local segment states and bounded fence caching
 status: todo
