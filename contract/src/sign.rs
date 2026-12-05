@@ -221,7 +221,7 @@ mod tests {
         ];
         for (i, &a) in kinds.iter().enumerate() {
             assert!(a.context().starts_with(b"logkeeper/"));
-            let version: &[u8] = if a == SignKind::Batch { b"/v2\0" } else { b"/v1\0" };
+            let version: &[u8] = if a == SignKind::Batch { b"/v3\0" } else { b"/v1\0" };
             assert!(a.context().ends_with(version));
             let sig = signer.sign(a, b"payload");
             assert!(verify_signature(&key, a, b"payload", &sig));
