@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use logkeeper_contract::{BatchSeal, SegmentGenesis, SegmentId};
-use logkeeper_proto::{Event, SegRefusal, wire};
+use logkeeper_proto::{Event, SegRefusal, seal_verifies, wire};
 
 use crate::core::{Segments, advance_seal};
 
@@ -39,11 +39,18 @@ impl Change {
     }
 
     pub(super) fn apply(self, segments: &mut Segments, now_ms: u64, apply_slot: bool) -> Result<(), SegRefusal> {
+        if !apply_slot
+            && let Self::Segment(event) | Self::Advance { event, .. } = &self
+        {
+            check_covered_frame(event)?;
+        }
         match self {
             Self::Advance { event, genesis } => {
                 let (segment, seal) = advance_seal(&event).expect("advance event payload");
                 if apply_slot {
                     segments.replay_slot(event, now_ms)?;
+                } else if !seal_verifies(&genesis, segment, &seal) {
+                    return Err(SegRefusal::Forged);
                 }
                 segments.advances.record(segment, genesis, seal);
             }
@@ -109,4 +116,27 @@ impl Change {
                 .map(Self::Segment),
         }
     }
+}
+
+// A slot image can be ahead of the global WAL cut. Those frames still
+// replay for the advance feed, so check every complete batch in the frame
+// before publishing an advance. The slot image checks its own full spans.
+fn check_covered_frame(event: &Event) -> Result<(), SegRefusal> {
+    let Event::Accepted { at, records, seals, .. } = event else {
+        return Ok(());
+    };
+    for seal in seals {
+        let start = seal.previous_last.0.checked_add(1)
+            .and_then(|first| first.checked_sub(at.0))
+            .and_then(|offset| usize::try_from(offset).ok());
+        let end = seal.last.0.checked_sub(at.0)
+            .and_then(|offset| usize::try_from(offset).ok());
+        if let (Some(start), Some(end)) = (start, end)
+            && let Some(batch) = records.get(start..=end)
+            && !seal.matches_plain_commits(batch.iter().map(|record| record.plain_commit))
+        {
+            return Err(SegRefusal::PlainRootMismatch { seal: *seal });
+        }
+    }
+    Ok(())
 }

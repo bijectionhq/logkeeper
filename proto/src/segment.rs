@@ -200,8 +200,8 @@ pub enum SegRefusal {
     /// seal's `previous_last`, which it holds (or the seal equivocates with
     /// one it holds). Definite: nothing was stored. Equivocation evidence:
     /// `held` is this keeper's own writer seal at the same `last`, else the
-    /// one ending at `previous_last` (`None` once trimmed); the requester
-    /// holds the seal it sent.
+    /// one signing a different digest at a disputed position. When no held
+    /// seal demonstrates the disagreement, `held` is `None`.
     Equivocated { held: Option<BatchSeal> },
     /// Stored commitments disagree with this writer seal.
     PlainRootMismatch { seal: BatchSeal },

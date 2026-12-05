@@ -9,6 +9,9 @@ use logkeeper_contract::{
     SegmentGenesis,
 };
 
+use logkeeper_proto::Event;
+
+use super::change::Change;
 use super::checkpoint::Checkpoint;
 use super::wal::{header, remove_covered, wal_name};
 use super::*;
@@ -540,4 +543,28 @@ fn trim_and_compaction_preserve_all_three_batch_commitments() {
     for (at, record) in remaining {
         assert!(batch.seal.verifies_plain_commitment(&g.header(), at, &record.plain_commit, &batch.path(at).unwrap()));
     }
+}
+
+#[test]
+fn wal_frame_covered_by_a_slot_image_cannot_publish_mismatching_commitments() {
+    let g = genesis();
+    let mut writer = TestWriter::new(1, &g);
+    let SegRequest::Append { at, mut records, seal, .. } =
+        writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"ct")], Lsn(0))
+    else {
+        unreachable!();
+    };
+    records[0].plain_commit[0] ^= 1;
+    let change = Change::Advance {
+        event: Event::Accepted {
+            segment: g.id(), at, records, seals: vec![seal], witnessed_us: WALL_US,
+        },
+        genesis: std::sync::Arc::new(g),
+    };
+    let mut segments = Segments::new(KeeperId(1), "a", 1_000, 16);
+    assert_eq!(
+        change.apply(&mut segments, 0, false),
+        Err(SegRefusal::PlainRootMismatch { seal }),
+    );
+    assert!(segments.advances.snapshot().1.is_empty());
 }

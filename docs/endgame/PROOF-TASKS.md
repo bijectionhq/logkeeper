@@ -758,3 +758,13 @@ maps-to: `Live::{check_plain,check_plain_extension,trim}`, `Segments::{read,plai
 mutation-controls: skip the structural check in each reader, mutate a commitment without altering
   its ciphertext or signed seal, and require refusal. Discard the trimmed prefix and require the
   three-record retention regression to fail after restart.
+
+## PLAIN-covered-wal Slot coverage cannot bypass the retained WAL frame check
+status: todo
+files: keeper/src/store/{change,checkpoint,wal}.rs
+obligation: If a slot image covers a frame above the global WAL cut, replay checks every complete
+  batch in that frame against its signed root before publishing an advance. A mismatch fails
+  reopening even though the slot mutation would have been skipped.
+maps-to: `Change::apply`, `check_covered_frame`
+mutation-controls: Remove `check_covered_frame` from the covered replay path. The regression with
+  a modified commitment in a covered frame must fail to refuse it.
