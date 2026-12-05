@@ -884,7 +884,7 @@ obligation: A segment has one local state. A winning head CAS may take the
   lineage. Dropping the key forgets the cache entry. Orphan collection uses
   the key listing for the target database and retains a local orphan's base
   guard across failed or concurrent collection attempts.
-maps-to: `LocalSegments::{settle,release,remember_end,forget,orphan_base}`, `Log::drop_orphans`
+maps-to: `LocalSegments::{settle,release,remember_retired_end,forget_end,orphan_base}`, `Log::drop_orphans`
 mutation-controls: Let a read overwrite Writing, let release erase Fenced,
   or let FIFO eviction remove Orphan. Each mutation must fail the obligation.
 
@@ -904,7 +904,7 @@ mutation-controls: Let a late response make a released writer live or let
   expiration override a Fenced refusal. Each mutation must fail the obligation.
 
 ## W4d-fence-eviction Eviction requires durable writer retirement
-status: todo
+status: claimed: codex-logkeeper 2026-12-05T09:51:07+0100
 files: src/log/local.rs; src/log/heads/seal.rs; src/log/reads.rs; src/log/segment_io.rs; src/writer/append.rs
 obligation: A fence end can enter the eviction queue only once a successful
   head CAS or the observed durable head chain excludes that writer epoch.

@@ -36,8 +36,8 @@ theorem empty_valid (cap : Nat) : Valid cap empty := by
 private def put (s : Local) (seg : SegmentId) (entry : Option Entry) : Local :=
   { s with entries := fun i => if i = seg then entry else s.entries i }
 
-/-- Filtering any key outside the queue has no effect. Thus this implements
-the conditional retain in `LocalSegments::forget` when `Indexed` holds. -/
+/-- Remove a slot and its queue key. Filtering a key outside the queue has
+no effect when an install replaces a non-fenced entry. -/
 def forget (s : Local) (seg : SegmentId) : Local :=
   { put s seg none with fifo := s.fifo.filter (fun i => decide (i ≠ seg)) }
 
@@ -49,9 +49,29 @@ theorem forget_valid {cap : Nat} {s : Local} (ok : Valid cap s) (seg : SegmentId
   · simp [forget, put, same]
   · simpa [forget, put, same] using ok.2.2 i
 
-theorem successful_drop_forgets (s : Local) (seg : SegmentId) :
+private theorem forgotten_slot_is_clear (s : Local) (seg : SegmentId) :
     (forget s seg).entries seg = none ∧ seg ∉ (forget s seg).fifo := by
   simp [forget, put]
+
+def forgetEnd (s : Local) (seg : SegmentId) : Local :=
+  match s.entries seg with
+  | some (.fenced _) => forget s seg
+  | _ => s
+
+theorem successful_drop_forgets {s : Local} {seg : SegmentId} {e : Lsn}
+    (fenced : s.entries seg = some (.fenced e)) :
+    (forgetEnd s seg).entries seg = none ∧ seg ∉ (forgetEnd s seg).fifo := by
+  simpa [forgetEnd, fenced] using forgotten_slot_is_clear s seg
+
+theorem forget_end_valid {cap : Nat} {s : Local} (ok : Valid cap s) (seg : SegmentId) :
+    Valid cap (forgetEnd s seg) := by
+  cases entry : s.entries seg with
+  | none => simpa [forgetEnd, entry] using ok
+  | some entry' =>
+    cases entry' with
+    | fenced e => simpa [forgetEnd, entry] using forget_valid ok seg
+    | writing w => simpa [forgetEnd, entry] using ok
+    | orphan db base => simpa [forgetEnd, entry] using ok
 
 private theorem outside_fifo {s : Local} (index : Indexed s) {seg : SegmentId}
     (notFenced : ∀ e, s.entries seg ≠ some (.fenced e)) : seg ∉ s.fifo := by
@@ -74,7 +94,7 @@ def install (s : Local) (seg : SegmentId) (writer : Writer) : Local :=
 
 theorem install_valid {cap : Nat} {s : Local} (ok : Valid cap s) (seg : SegmentId)
     (writer : Writer) : Valid cap (install s seg writer) :=
-  put_nonfence_valid (forget_valid ok _) (successful_drop_forgets s seg).2 (by intro e; simp)
+  put_nonfence_valid (forget_valid ok _) (forgotten_slot_is_clear s seg).2 (by intro e; simp)
 
 def markOrphan (s : Local) (db : Db) (seg : SegmentId) (base : Lsn) : Local :=
   if s.entries seg = none then put s seg (some (.orphan db base)) else s
@@ -197,6 +217,22 @@ theorem cache_keeps_orphan {s : Local} (index : Indexed s) {seg : SegmentId} {db
       by_cases vacant : s.entries learned = none <;>
       simp [rememberEnd, full, vacant, pushEnd, put, same, kept, orphan]
 
+def rememberRetiredEnd (cap : Nat) (s : Local) (current : Option SegmentId)
+    (seg : SegmentId) (e : Lsn) : Local :=
+  if current = some seg then s else rememberEnd cap s seg e
+
+theorem current_writer_cannot_use_fifo (s : Local) (cap : Nat) (seg : SegmentId) (e : Lsn) :
+    rememberRetiredEnd cap s (some seg) seg e = s := by
+  simp [rememberRetiredEnd]
+
+theorem remember_retired_end_valid {cap : Nat} {s : Local} (ok : Valid cap s) (positive : 0 < cap)
+    (current : Option SegmentId) (seg : SegmentId) (e : Lsn) :
+    Valid cap (rememberRetiredEnd cap s current seg e) := by
+  unfold rememberRetiredEnd
+  split
+  · exact ok
+  · exact remember_end_valid ok positive seg e
+
 def writer (s : Local) (seg : SegmentId) : Option Writer :=
   match s.entries seg with
   | some (.writing writer) => writer
@@ -227,37 +263,40 @@ theorem release_keeps_fence {s : Local} {seg : SegmentId} {e : Lsn}
     release s seg releasable = s := by
   simp [release, fenced]
 
-/-- After a won hot-head CAS, `settle` extracts the writer before forgetting
-the slot and optionally records the cut returned by successful recovery. -/
-def settle (cap : Nat) (s : Local) (old : SegmentId) (recovered : Option Lsn) :
+/-- After a won hot-head CAS, settle takes a Writing entry and optionally
+records the recovered cut. It keeps an end or orphan already in the slot. -/
+def settle (cap : Nat) (s : Local) (current : Option SegmentId) (old : SegmentId) (recovered : Option Lsn) :
     Option Writer × Local :=
-  let cleared := forget s old
-  (writer s old, match recovered with
-    | none => cleared
-    | some e => rememberEnd cap cleared old e)
+  if current = some old then (none, s) else
+    let cleared := release s old true
+    (writer s old, match recovered with
+      | none => cleared
+      | some e => rememberRetiredEnd cap cleared current old e)
 
-def afterSealCAS (won : Bool) (cap : Nat) (s : Local) (old : SegmentId)
+def afterSealCAS (won : Bool) (cap : Nat) (s : Local) (current : Option SegmentId) (old : SegmentId)
     (recovered : Option Lsn) : Option Writer × Local :=
-  if won then settle cap s old recovered else (none, s)
+  if won then settle cap s current old recovered else (none, s)
 
-theorem lost_cas_keeps_local (s : Local) (cap : Nat) (old : SegmentId) (recovered : Option Lsn) :
-    afterSealCAS false cap s old recovered = (none, s) := rfl
+theorem lost_cas_keeps_local (s : Local) (cap : Nat) (current : Option SegmentId)
+    (old : SegmentId) (recovered : Option Lsn) :
+    afterSealCAS false cap s current old recovered = (none, s) := rfl
 
 theorem settle_valid {cap : Nat} {s : Local} (ok : Valid cap s) (positive : 0 < cap)
-    (old : SegmentId) (recovered : Option Lsn) :
-    Valid cap (settle cap s old recovered).2 := by
-  cases recovered with
-  | none => exact forget_valid ok old
-  | some e => exact remember_end_valid (forget_valid ok old) positive old e
+    (current : Option SegmentId) (old : SegmentId) (recovered : Option Lsn) :
+    Valid cap (settle cap s current old recovered).2 := by
+  unfold settle
+  split
+  · exact ok
+  · cases recovered with
+    | none => exact release_valid ok old true
+    | some e => exact remember_retired_end_valid (release_valid ok old true) positive current old e
 
-theorem settle_takes_writer_and_records_recovered_end (s : Local) (cap : Nat)
-    (old : SegmentId) (e : Lsn) :
-    (settle cap s old (some e)).1 = writer s old ∧
-      (settle cap s old (some e)).2.entries old = some (.fenced e) := by
-  constructor
-  · rfl
-  · have absent := (successful_drop_forgets s old).1
-    simp [settle, rememberEnd, absent, pushEnd, put]
+theorem settle_takes_writer_and_records_recovered_end {s : Local} (cap : Nat)
+    {current : Option SegmentId} {old : SegmentId} {core : Option Writer} (e : Lsn)
+    (retired : current ≠ some old) (writing : s.entries old = some (.writing core)) :
+    (settle cap s current old (some e)).1 = core ∧
+      (settle cap s current old (some e)).2.entries old = some (.fenced e) := by
+  simp [settle, retired, writer, writing, release, rememberRetiredEnd, rememberEnd, pushEnd, put]
 
 /-- The call sites supply the certificate check or a terminal head observation.
 An ordinary keeper state report has no path to the fence cache. -/
@@ -266,28 +305,32 @@ inductive ReadEvidence where
   | terminalHead (endAt : Lsn)
   | keeperReport (endAt : Lsn)
 
-def learnEnd (cap : Nat) (s : Local) (seg : SegmentId) (source : ReadEvidence) : Local :=
+def learnEnd (cap : Nat) (s : Local) (current : Option SegmentId)
+    (seg : SegmentId) (source : ReadEvidence) : Local :=
   match source with
-  | .predecessor true e | .terminalHead e => rememberEnd cap s seg e
+  | .predecessor true e | .terminalHead e => rememberRetiredEnd cap s current seg e
   | _ => s
 
 theorem learn_end_valid {cap : Nat} {s : Local} (ok : Valid cap s) (positive : 0 < cap)
-    (seg : SegmentId) (source : ReadEvidence) : Valid cap (learnEnd cap s seg source) := by
+    (current : Option SegmentId) (seg : SegmentId) (source : ReadEvidence) :
+    Valid cap (learnEnd cap s current seg source) := by
   cases source with
   | predecessor certificateOk endAt =>
     cases certificateOk
     · exact ok
-    · exact remember_end_valid ok positive seg endAt
-  | terminalHead endAt => exact remember_end_valid ok positive seg endAt
+    · exact remember_retired_end_valid ok positive current seg endAt
+  | terminalHead endAt => exact remember_retired_end_valid ok positive current seg endAt
   | keeperReport _ => exact ok
 
 theorem production_fifo_bounded {s : Local} (ok : Valid maxFencedEnds s)
-    (seg : SegmentId) (source : ReadEvidence) :
-    (learnEnd maxFencedEnds s seg source).fifo.length ≤ maxFencedEnds :=
-  (learn_end_valid ok (by decide) seg source).1
+    (current : Option SegmentId) (seg : SegmentId) (source : ReadEvidence) :
+    (learnEnd maxFencedEnds s current seg source).fifo.length ≤ maxFencedEnds :=
+  (learn_end_valid ok (by decide) current seg source).1
 
-theorem uncertified_read_keeps_cache (s : Local) (cap : Nat) (seg : SegmentId) (e : Lsn) :
-    learnEnd cap s seg (.predecessor false e) = s ∧ learnEnd cap s seg (.keeperReport e) = s :=
+theorem uncertified_read_keeps_cache (s : Local) (cap : Nat) (current : Option SegmentId)
+    (seg : SegmentId) (e : Lsn) :
+    learnEnd cap s current seg (.predecessor false e) = s ∧
+      learnEnd cap s current seg (.keeperReport e) = s :=
   ⟨rfl, rfl⟩
 
 def recordedEnd (s : Local) (seg : SegmentId) (findInHeadAndLineage : SegmentId → Option Lsn) :
@@ -360,12 +403,12 @@ theorem other_collection_keeps_guard {s : Local} {db otherDb : Db} {seg other : 
 would lose the state. The Rust regression uses the production cap. -/
 theorem local_state_controls :
     let writing := install empty 1 4
-    let settled := (settle 1 writing 1 (some 6)).2
+    let settled := (settle 1 writing none 1 (some 6)).2
     let orphan := markOrphan empty 2 3 8
-    (rememberEnd 1 writing 1 6).entries 1 = some (.writing (some 4)) ∧
+    (rememberRetiredEnd 1 writing none 1 6).entries 1 = some (.writing (some 4)) ∧
       (release settled 1 true).entries 1 = some (.fenced 6) ∧
-      orphanBase (rememberEnd 1 (rememberEnd 1 orphan 1 6) 2 7) 2 3 = some 8 ∧
-      (rememberEnd 1 (rememberEnd 1 orphan 1 6) 2 7).entries 1 = none := by
+      orphanBase (rememberRetiredEnd 1 (rememberRetiredEnd 1 orphan none 1 6) none 2 7) 2 3 = some 8 ∧
+      (rememberRetiredEnd 1 (rememberRetiredEnd 1 orphan none 1 6) none 2 7).entries 1 = none := by
   decide
 
 end Logkeeper.LocalSegments
