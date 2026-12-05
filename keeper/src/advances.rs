@@ -1,120 +1,48 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+mod index;
+mod shard;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
-use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use logkeeper_contract::{
-    AdvanceCursor, AdvanceInterval, AdvancePage, Advances, BatchSeal, Caller, CellId, FeedKey, FeedKeyRange,
+    AdvanceCursor, AdvanceInterval, AdvancePage, Advances, BatchSeal, Caller, CellId, FeedKey,
     MAX_ADVANCE_INTERVALS, MAX_ADVANCES, Scope, SealAdvance, SegmentGenesis, SegmentId,
 };
 use logkeeper_proto::{Event, SegRefusal, SegReply};
 
-const RETENTION_US: i64 = 60_000_000;
-pub(crate) const SHARD_BYTES: usize = 64 << 20;
+use index::RangeIndex;
+pub(crate) use shard::{AdvanceMeta, AdvanceShard, SHARD_BYTES};
+
 pub(crate) type ShardKey = (Scope, FeedKey);
 
-#[derive(Clone)]
-pub(crate) struct TimedAdvance {
-    pub(crate) at_us: i64,
-    pub(crate) entry: SealAdvance,
-    charge: usize,
+pub(crate) enum ShardImage {
+    Live(AdvanceShard),
+    Removed(u64),
 }
 
-impl TimedAdvance {
-    pub(crate) fn new(at_us: i64, entry: SealAdvance) -> Self {
-        // Charge the full genesis even when multiple entries share it.
-        let charge = 512 + entry.genesis.bytes().len();
-        Self { at_us, entry, charge }
-    }
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct AdvanceShard {
-    pub(crate) floor: u64,
-    pub(crate) entries: VecDeque<TimedAdvance>,
-    pub(crate) bytes: usize,
-}
-
-impl AdvanceShard {
-    pub(crate) fn push(&mut self, entry: TimedAdvance) -> bool {
-        if entry.entry.sequence <= self.high()
-            || self.entries.back().is_some_and(|back| entry.at_us < back.at_us)
-        {
-            return false;
-        }
-        self.bytes += entry.charge;
-        self.entries.push_back(entry);
-        true
-    }
-
-    fn high(&self) -> u64 {
-        self.entries.back().map_or(self.floor, |entry| entry.entry.sequence)
-    }
-
-    fn expires_at(&self) -> Option<i64> {
-        self.entries.front()?.at_us.checked_add(RETENTION_US)
-    }
-
-    fn evict(&mut self, now_us: i64, byte_limit: usize) {
-        while self.bytes > byte_limit || self.expires_at().is_some_and(|at| at <= now_us) {
-            let removed = self.entries.pop_front().expect("over retention");
-            self.floor = removed.entry.sequence;
-            self.bytes -= removed.charge;
-        }
-    }
+#[derive(Default)]
+pub(crate) struct AdvanceSnapshot {
+    pub(crate) shards: Vec<(ShardKey, ShardImage)>,
+    pub(crate) floors: Vec<(Scope, u64)>,
 }
 
 #[derive(Clone, Default)]
 struct ScopeFeed {
     high: u64,
-    max_floor: u64,
+    retired_floor: u64,
     shards: BTreeMap<FeedKey, AdvanceShard>,
-    active: BTreeSet<FeedKey>,
+    index: RangeIndex,
 }
 
 impl ScopeFeed {
-    fn update(&mut self, key: &FeedKey) {
-        let shard = &self.shards[key];
-        self.high = self.high.max(shard.high());
-        self.max_floor = self.max_floor.max(shard.floor);
-        if shard.entries.is_empty() {
-            self.active.remove(key);
-        } else {
-            self.active.insert(key.clone());
-        }
-    }
-
-    fn floor(&self, range: &FeedKeyRange, after: u64) -> u64 {
-        if after >= self.max_floor {
-            return 0;
-        }
-        let bounds = (Included(&range.start), range.end.as_ref().map_or(Unbounded, Excluded));
-        self.shards.range::<FeedKey, _>(bounds).map(|(_, shard)| shard.floor).max().unwrap_or(0)
-    }
-
-    fn entries(&self, interval: &AdvanceInterval, after: u64, limit: usize) -> Vec<SealAdvance> {
+    fn entries(&self, interval: &AdvanceInterval, after: u64, limit: usize) -> io::Result<Vec<SealAdvance>> {
         if limit == 0 || after == self.high {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let range = &interval.range;
-        let bounds = (Included(&range.start), range.end.as_ref().map_or(Unbounded, Excluded));
-        let mut first = BTreeMap::new();
-        for key in self.active.range::<FeedKey, _>(bounds) {
-            let entries = &self.shards[key].entries;
-            let start = entries.partition_point(|entry| entry.entry.sequence <= after);
-            for timed in entries.iter().skip(start) {
-                let seq = timed.entry.sequence;
-                if first.len() == limit {
-                    if first.last_key_value().is_some_and(|(&last, _)| seq >= last) {
-                        break;
-                    }
-                    first.pop_last();
-                }
-                first.insert(seq, &timed.entry);
-            }
-        }
-        first.into_values().cloned().collect()
+        self.index.first(&interval.range, after, limit).into_iter()
+            .map(|seq| self.shards[self.index.key(seq)].entry(seq)).collect()
     }
 }
 
@@ -126,6 +54,8 @@ pub struct AdvanceFeed {
     scopes: HashMap<Scope, ScopeFeed>,
     deadlines: BTreeSet<(i64, Scope, FeedKey)>,
     dirty: HashSet<ShardKey>,
+    removed: HashMap<ShardKey, u64>,
+    dirty_floors: HashSet<Scope>,
 }
 
 impl AdvanceFeed {
@@ -136,6 +66,8 @@ impl AdvanceFeed {
             scopes: HashMap::new(),
             deadlines: BTreeSet::new(),
             dirty: HashSet::new(),
+            removed: HashMap::new(),
+            dirty_floors: HashSet::new(),
         }
     }
 
@@ -170,7 +102,9 @@ impl AdvanceFeed {
     /// Change the per-key byte budget. In-process harnesses use this to exercise overflow.
     pub fn set_byte_limit(&mut self, bytes: usize) {
         self.byte_limit = bytes.min(SHARD_BYTES);
-        let keys: Vec<_> = self.deadlines.iter().map(|(_, scope, key)| (scope.clone(), key.clone())).collect();
+        let keys: Vec<_> = self.scopes.iter().flat_map(|(scope, state)| {
+            state.shards.keys().map(move |key| (scope.clone(), key.clone()))
+        }).collect();
         for (scope, key) in keys {
             self.evict_shard(&scope, &key, i64::MIN);
         }
@@ -190,20 +124,23 @@ impl AdvanceFeed {
         let scope = scope_of(&genesis);
         let key = genesis.feed_key.clone();
         let state = self.scopes.entry(scope.clone()).or_default();
-        let shard = state.shards.entry(key.clone()).or_default();
-        let deadline = shard.expires_at();
-        let at_us = shard.entries.back().map_or(at_us, |last| at_us.max(last.at_us));
+        let previous = state.shards.get(&key);
+        if sequence <= previous.map_or(0, AdvanceShard::high) || !state.index.insert(&key, sequence) {
+            return false;
+        }
+        let old = previous.and_then(AdvanceShard::deadline);
+        let shard = state.shards.entry(key.clone()).or_insert_with(|| AdvanceShard::new(at_us));
         let entry = SealAdvance {
             sequence, segment, db: genesis.db.clone(), feed_key: key.clone(), seal, genesis,
         };
-        if !shard.push(TimedAdvance::new(at_us, entry)) {
-            return false;
-        }
-        shard.evict(at_us, self.byte_limit);
-        let next = shard.expires_at();
-        state.update(&key);
-        self.update_deadline(&scope, &key, deadline, next);
-        self.dirty.insert((scope, key));
+        shard.push(entry, at_us);
+        state.high = state.high.max(sequence);
+        let next = shard.deadline();
+        self.update_deadline(&scope, &key, old, next);
+        let shard_key = (scope, key);
+        self.removed.remove(&shard_key);
+        self.dirty.insert(shard_key.clone());
+        self.evict_shard(&shard_key.0, &shard_key.1, at_us);
         true
     }
 
@@ -221,14 +158,28 @@ impl AdvanceFeed {
     fn evict_shard(&mut self, scope: &Scope, key: &FeedKey, now_us: i64) {
         let state = self.scopes.get_mut(scope).expect("indexed scope");
         let shard = state.shards.get_mut(key).expect("indexed shard");
+        let old = shard.deadline();
         let before = shard.floor;
-        let old = shard.expires_at();
-        shard.evict(now_us, self.byte_limit);
-        let next = shard.expires_at();
-        if shard.floor != before {
-            self.dirty.insert((scope.clone(), key.clone()));
-        }
-        state.update(key);
+        shard.evict(now_us, self.byte_limit, |sequence| state.index.remove(key, sequence));
+        let floor = shard.floor;
+        let next = if shard.retired(now_us) {
+            state.shards.remove(key);
+            state.index.set_floor(key, 0);
+            if floor > state.retired_floor {
+                state.retired_floor = floor;
+                self.dirty_floors.insert(scope.clone());
+            }
+            let removed = (scope.clone(), key.clone());
+            self.dirty.remove(&removed);
+            self.removed.insert(removed, floor);
+            None
+        } else {
+            if floor != before {
+                state.index.set_floor(key, floor);
+                self.dirty.insert((scope.clone(), key.clone()));
+            }
+            shard.deadline()
+        };
         self.update_deadline(scope, key, old, next);
     }
 
@@ -243,21 +194,53 @@ impl AdvanceFeed {
         self.deadlines.first().is_some_and(|(at, _, _)| *at <= now_us)
     }
 
-    pub(crate) fn snapshot_dirty(&mut self) -> Vec<(ShardKey, AdvanceShard)> {
-        let scopes = &self.scopes;
-        self.dirty.drain().map(|(scope, key)| {
-            let shard = scopes[&scope].shards[&key].clone();
-            ((scope, key), shard)
-        }).collect()
+    pub(crate) fn has_dirty(&self) -> bool {
+        !self.dirty.is_empty() || self.has_removals()
     }
 
-    pub(crate) fn restore_shard(&mut self, (scope, key): ShardKey, shard: AdvanceShard) {
-        if let Some(at) = shard.expires_at() {
+    pub(crate) fn has_removals(&self) -> bool {
+        !self.removed.is_empty()
+    }
+
+    pub(crate) fn snapshot_dirty(&mut self) -> AdvanceSnapshot {
+        let scopes = &self.scopes;
+        let shards = std::mem::take(&mut self.dirty).into_iter().map(|(scope, key)| {
+            let shard = scopes[&scope].shards[&key].clone();
+            ((scope, key), ShardImage::Live(shard))
+        }).chain(std::mem::take(&mut self.removed).into_iter().map(|(key, floor)| (key, ShardImage::Removed(floor))))
+            .collect();
+        let floors = std::mem::take(&mut self.dirty_floors).into_iter().map(|scope| {
+            let floor = scopes[&scope].retired_floor;
+            (scope, floor)
+        }).collect();
+        AdvanceSnapshot { shards, floors }
+    }
+
+    pub(crate) fn restore_floor(&mut self, scope: Scope, floor: u64) {
+        let state = self.scopes.entry(scope).or_default();
+        state.high = state.high.max(floor);
+        state.retired_floor = state.retired_floor.max(floor);
+    }
+
+    pub(crate) fn restore_removed(&mut self, key: ShardKey, floor: u64) {
+        self.restore_floor(key.0.clone(), floor);
+        self.dirty_floors.insert(key.0.clone());
+        self.removed.insert(key, floor);
+    }
+
+    pub(crate) fn restore_shard(&mut self, (scope, key): ShardKey, shard: AdvanceShard) -> bool {
+        if let Some(at) = shard.deadline() {
             self.deadlines.insert((at, scope.clone(), key.clone()));
         }
         let state = self.scopes.entry(scope).or_default();
-        state.shards.insert(key.clone(), shard);
-        state.update(&key);
+        state.high = state.high.max(shard.high());
+        if shard.floor != 0 {
+            state.index.set_floor(&key, shard.floor);
+        }
+        if !shard.index.iter().all(|meta| state.index.insert(&key, meta.sequence)) {
+            return false;
+        }
+        state.shards.insert(key, shard).is_none()
     }
 
     /// Read requested intervals in one scope. The caller must authorize the scope.
@@ -270,22 +253,31 @@ impl AdvanceFeed {
         let limit = limit.min(MAX_ADVANCES) as usize;
         let state = self.scopes.get(scope);
         let high = state.map_or(0, |state| state.high);
-        let pages = intervals.iter().enumerate().map(|(index, interval)| {
+        let cursor = |interval: &AdvanceInterval, sequence| AdvanceCursor {
+            generation: self.generation, sequence, scope: scope.clone(), range: interval.range.clone(),
+        };
+        let mut positions = Vec::with_capacity(intervals.len());
+        for (index, interval) in intervals.iter().enumerate() {
             let after = interval.cursor.as_ref().map_or(0, |cursor| cursor.sequence);
             let valid = after <= high && interval.cursor.as_ref().is_none_or(|cursor| {
                 cursor.generation == self.generation && cursor.scope == *scope
                     && cursor.range.valid() && cursor.range.covers(&interval.range)
             });
-            let cursor = |sequence| AdvanceCursor {
-                generation: self.generation, sequence, scope: scope.clone(), range: interval.range.clone(),
-            };
-            let floor = state.map_or(0, |state| state.floor(&interval.range, if valid { after } else { 0 }));
+            let floor = state.map_or(0, |state| {
+                // Removed keys leave only a scope watermark. Floors of
+                // remaining shards still apply to their exact key ranges.
+                state.retired_floor.max(state.index.floor(&interval.range))
+            });
             if !valid || after < floor {
-                return Err(SegRefusal::CursorExpired { interval: index as u32, floor: cursor(floor) });
+                return Err(SegRefusal::CursorExpired { interval: index as u32, floor: cursor(interval, floor) });
             }
-            let entries = state.map_or_else(Vec::new, |state| state.entries(interval, after, limit));
+            positions.push(after);
+        }
+        let pages = intervals.iter().zip(positions).map(|(interval, after)| {
+            let entries = state.map_or_else(|| Ok(Vec::new()), |state| state.entries(interval, after, limit))
+                .map_err(|_| SegRefusal::Unavailable)?;
             let sequence = entries.last().map_or(if limit == 0 { after } else { high }, |entry| entry.sequence);
-            Ok(AdvancePage { entries, next: cursor(sequence) })
+            Ok(AdvancePage { entries, next: cursor(interval, sequence) })
         }).collect::<Result<_, _>>()?;
         Ok(Advances { pages })
     }

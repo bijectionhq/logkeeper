@@ -203,7 +203,7 @@ tail can be truncated.
 Format 20 stores the opaque plaintext commitment with each ciphertext record in WAL events.
 A slot checkpoint retains commitments and signed batch spans for ciphertext removed by trim, so
 rebuilding a batch root never requires reopening erased records. Both replay and checkpoint
-load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT008` and slot `LKSLOT08`
+load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT009` and slot `LKSLOT08`
 refuse earlier formats. See [HEADS-v1 plaintext commitments](HEADS-v1.md#plaintext-commitments).
 
 Every write window (2 ms) shares one WAL data sync. Mutations decide in order against staged state. The
@@ -255,14 +255,25 @@ commit watermark, contributes one original writer-signed `BatchSeal`. Idle beaco
 repair and head transitions contribute zero. A keeper assigns a sequence within the advance's scope
 and indexes retention by the complete feed key in that scope. Each shard retains 60 seconds of
 timestamped observations, subject to a 64 MiB charge cap that evicts its oldest entries under pressure.
-The keeper maintains one deadline per shard with retained evidence. An expired shard keeps its last
-discarded sequence and has no recurring work.
+The keeper maintains one deadline per shard. A shard emptied by byte pressure keeps its exact floor
+until the last observation reaches the retention deadline. An empty shard past that deadline leaves
+the live index and its last discarded sequence joins the scope's retirement watermark by `max`.
+The watermark also bounds the next assigned sequence, including after the scope loses its last shard.
 
 The segmented WAL stores the advance's sequence and time alongside the signed seal, genesis and
 segment change. The checkpoint manifest durably names the feed generation before the first WAL
-request, and keeps that generation across ordinary opens. `LKADV001` shard images retain sequence,
-time and floor. Only changed feed shards are checkpointed. Shard images can be ahead of the manifest
-cut, so replay checks the slot cut and the shard cut independently.
+request, and keeps that generation across ordinary opens. Only changed shards and scope watermarks
+are checkpointed. A checkpoint publishes the affected `LKAFLO01` scope watermarks before `LKADV002`
+shard images or removal markers, then publishes the `LKCUT009` manifest. The covered removal files
+are unlinked after the manifest, including during idle maintenance. Ahead-of-cut markers cover WAL
+advances for their own keys only. Slot replay has its own cut.
+
+Startup lists checkpoint files and reads the shard headers and entry indexes. Seals and genesis data
+are decoded and verified when a page selects evidence or a checkpoint rewrites retained payloads.
+A feed-key prefix index decomposes each interval into disjoint prefixes and boundary keys. Subtree
+maxima give the live floor, and each covered prefix seeks past the cursor in sequence order. A page
+merges the first entries from those seeks up to the requested limit. Work depends on key width,
+ordered index seeks and page size.
 
 `AdvanceCursor { generation, sequence, scope, range }` binds the exclusive position in a keeper's
 scope and interval. `None` starts at zero in the current generation. A child interval may resume from
@@ -270,9 +281,11 @@ a containing parent's cursor. The page returns the sequence of its last entry, o
 high-water mark when a positive-limit page is empty. A zero limit checks cursors without advancing.
 
 `CursorExpired { interval, floor }` returns the first invalid interval's request index and its
-exclusive resume cursor. The floor sequence is the greatest discarded sequence among the keys
-inside that interval, or zero when it has lost no entries. A cursor can also fail validation when
-its generation, scope, coverage or upper sequence has changed. Reread the head feed for the named
+exclusive resume cursor. The floor sequence is the greater of the scope retirement watermark and
+the greatest discarded sequence among the remaining keys inside that interval, with zero as the
+initial value. Since reclamation removes the retired key identities, a cursor below the scope
+watermark may need reconciliation even for an interval with no previously discarded entry.
+A cursor can also fail validation when its generation, scope, coverage or upper sequence has changed. Reread the head feed for the named
 interval and resume that interval from `Some(floor)`. Other interval cursors remain usable.
 Reconcile again if the floor expires during catch-up. Persist each cursor after processing its entries.
 

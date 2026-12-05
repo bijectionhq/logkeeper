@@ -166,6 +166,9 @@ fn wal_round_trips_and_refuses_old_magic() {
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
         (wal_name(1), [b"LKSEGW26".as_slice(), &[0xE8], &1u64.to_be_bytes()].concat()),
+        ("checkpoint".into(), [b"LKCUT008".as_slice(), &[logkeeper_proto::wire::VERSION]].concat()),
+        ("advances/obsolete.snap".into(), b"LKADV001".to_vec()),
+        ("advances/obsolete.floor".into(), b"LKAFLO00".to_vec()),
         ("checkpoint".into(), [b"LKCUT007".as_slice(), &[0xE8]].concat()),
         ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT07".as_slice(), &[0xE8]].concat()),
         ("advances/obsolete.snap".into(), b"LKADV000".to_vec()),
@@ -394,7 +397,7 @@ fn partial_checkpoint_publication_skips_covered_slots_and_feed_shards_independen
     wal.rotate().unwrap();
     let manifest = std::fs::read(dir.path().join("checkpoint")).unwrap();
     let mut shards = state.advances.snapshot_dirty();
-    shards.retain(|((_, key), _)| *key == other.feed_key);
+    shards.shards.retain(|((_, key), _)| *key == other.feed_key);
     Checkpoint {
         cut: 1,
         floor: 0,
@@ -802,7 +805,7 @@ fn wal_frame_covered_by_a_slot_image_cannot_publish_mismatching_commitments() {
         change.apply(&mut state, 0, Replay::SlotCovered, false),
         Err(SegRefusal::PlainRootMismatch { seal }),
     );
-    assert!(state.advances.snapshot_dirty().is_empty());
+    assert!(!state.advances.has_dirty());
 }
 
 #[test]
@@ -843,28 +846,43 @@ fn the_advance_window_is_timed_and_gaps_are_local_to_the_requested_keys() {
     assert_eq!(before.pages[0].next.sequence, 4_097);
     assert_eq!(before.pages[1].entries[0].sequence, 1);
 
-    feed.prune(WALL_US + 60_000_000, usize::MAX);
+    let isolated = feed.page(&other_scope, std::slice::from_ref(&all), 1).unwrap();
+    assert_eq!(isolated.pages[0].next.sequence, 1);
+    feed.set_byte_limit(0);
     let Err(SegRefusal::CursorExpired { interval: 1, floor }) = feed.page(&scope, &split, 1) else {
         panic!("only the right interval has a gap");
     };
     assert_eq!(floor.sequence, 4_097);
     assert_eq!(floor.range, right.range);
-    let resumed = [left, AdvanceInterval { cursor: Some(floor.clone()), ..right }];
-    assert_eq!(feed.page(&scope, &resumed, 1).unwrap().pages[1].next, floor);
-    let other = feed.page(&other_scope, &[all], 1).unwrap();
-    assert_eq!(other.pages[0].entries[0].sequence, 1);
-    assert_eq!(other.pages[0].next.sequence, 1);
+    let left_current = AdvanceInterval { cursor: Some(before.pages[0].next.clone()), ..left };
+    assert_eq!(feed.page(&scope, &[left_current.clone(), AdvanceInterval {
+        cursor: Some(floor.clone()), ..right.clone()
+    }], 1).unwrap().pages[1].next, floor);
+
+    feed.prune(WALL_US + 60_000_000, usize::MAX);
+    assert_eq!(feed.page(&scope, &[left_current, right], 0), Err(SegRefusal::CursorExpired {
+        interval: 1, floor,
+    }));
+    // Once the key is reclaimed, an older cursor uses the scope watermark.
+    let Err(SegRefusal::CursorExpired { interval: 0, floor }) = feed.page(&scope, &split, 1) else {
+        panic!("a cursor below the reclaimed floor must reconcile");
+    };
+    assert_eq!(floor.sequence, 4_097);
+    assert_eq!(floor.range, split[0].range);
+    assert!(matches!(feed.page(&other_scope, &[all], 1), Err(SegRefusal::CursorExpired {
+        floor: AdvanceCursor { sequence: 1, .. }, ..
+    })));
 }
 
 #[test]
-fn a_checkpoint_preserves_an_empty_shards_floor() {
+fn idle_maintenance_removes_the_checkpoint_and_reopen_preserves_floor_and_sequence() {
     let dir = tempfile::tempdir().unwrap();
     let g = genesis();
     let store = open(dir.path());
     create(&store, &g);
     let origin = advances(&store, None).next;
-    let append = TestWriter::new(1, &g)
-        .append(vec![logkeeper_testkit::sealed_fixture(false, b"expired")], Lsn(0));
+    let mut writer = TestWriter::new(1, &g);
+    let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"expired")], Lsn(0));
     assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
     let tail = advances(&store, None).next;
     drop(store);
@@ -875,7 +893,6 @@ fn a_checkpoint_preserves_an_empty_shards_floor() {
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
     wal.rotate().unwrap();
-    state.advances.prune(WALL_US + 60_000_000, usize::MAX);
     Checkpoint {
         cut: 1,
         floor: state.segments.genesis_floor(),
@@ -886,6 +903,17 @@ fn a_checkpoint_preserves_an_empty_shards_floor() {
     remove_covered(dir.path(), 0, 1).unwrap();
     drop(wal);
 
+    let shard_files = || std::fs::read_dir(dir.path().join("advances")).unwrap()
+        .filter_map(|file| file.unwrap().file_name().to_str().map(str::to_owned))
+        .filter(|name| name.ends_with(".snap")).count();
+    assert_eq!(shard_files(), 1);
+    let now = Arc::new(AtomicI64::new(WALL_US));
+    let clock = Arc::clone(&now);
+    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::new(move || clock.load(Ordering::SeqCst))).unwrap();
+    now.store(WALL_US + 60_000_000, Ordering::SeqCst);
+    wait_until(|| shard_files() == 0);
+    drop(store);
+
     let store = open(dir.path());
     assert_eq!(
         step(&store, advance_request(Some(origin))),
@@ -894,4 +922,92 @@ fn a_checkpoint_preserves_an_empty_shards_floor() {
     let page = advances(&store, Some(tail.clone()));
     assert!(page.entries.is_empty());
     assert_eq!(page.next, tail);
+    let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"reopened shard")], Lsn(0));
+    assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
+    let page = advances(&store, Some(tail.clone()));
+    assert_eq!(page.entries[0].sequence, tail.sequence + 1);
+    assert_eq!(page.next.generation, tail.generation);
+}
+
+#[test]
+fn a_removal_marker_ahead_of_the_cut_covers_only_its_shard() {
+    use crate::advances::ShardImage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let g = genesis();
+    let mut other = g.clone();
+    other.nonce += 1;
+    other.feed_key = FeedKey::new(b"other".to_vec()).unwrap();
+    let scope = caller().scope;
+    let store = open(dir.path());
+    let origin = advances(&store, None).next;
+    for genesis in [&g, &other] {
+        create(&store, genesis);
+        let append = TestWriter::new(1, genesis)
+            .append(vec![logkeeper_testkit::sealed_fixture(false, b"data")], Lsn(0));
+        assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
+    }
+    drop(store);
+
+    let mut state = Published {
+        segments: Segments::new(settings().identity, 1_000, 16),
+        advances: AdvanceFeed::memory(),
+    };
+    let mut wal = Wal::open(dir.path(), &mut state).unwrap();
+    wal.rotate().unwrap();
+    let advance_dir = dir.path().join("advances");
+    super::advance_checkpoint::save_floor(&advance_dir, &scope, 1).unwrap();
+    super::advance_checkpoint::save(&advance_dir, 1, &(scope, g.feed_key.clone()), &ShardImage::Removed(1)).unwrap();
+    // Crash before the manifest commits this cut. The active WAL still has
+    // both keys' advances, but only the first is covered by the marker.
+    drop(wal);
+    let store = open(dir.path());
+    let SegReply::Refused(SegRefusal::CursorExpired { interval: 0, floor }) =
+        step(&store, advance_request(Some(origin))) else {
+            panic!("expected a durable retirement floor");
+        };
+    assert_eq!(floor.sequence, 1);
+    let page = advances(&store, Some(floor));
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].feed_key, other.feed_key);
+    assert_eq!(page.next.sequence, 2);
+    assert!(matches!(records(&store, &g, 1), SegReply::Records { .. }));
+}
+
+#[test]
+fn checkpoint_advance_payloads_are_loaded_only_when_selected() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = genesis();
+    let store = open(dir.path());
+    create(&store, &g);
+    let append = TestWriter::new(1, &g)
+        .append(vec![logkeeper_testkit::sealed_fixture(false, b"checkpointed")], Lsn(0));
+    assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
+    drop(store);
+
+    let mut state = Published {
+        segments: Segments::new(settings().identity, 1_000, 16),
+        advances: AdvanceFeed::memory(),
+    };
+    let mut wal = Wal::open(dir.path(), &mut state).unwrap();
+    wal.rotate().unwrap();
+    Checkpoint {
+        cut: 1,
+        floor: state.segments.genesis_floor(),
+        slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
+        advance_generation: state.advances.generation(),
+        advances: state.advances.snapshot_dirty(),
+    }.save(dir.path()).unwrap();
+    remove_covered(dir.path(), 0, 1).unwrap();
+    drop(wal);
+
+    let path = std::fs::read_dir(dir.path().join("advances")).unwrap().next().unwrap().unwrap().path();
+    let mut bytes = std::fs::read(&path).unwrap();
+    // Leave the header and index frames intact and break a payload frame CRC.
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    let store = open(dir.path());
+    let SegRequest::Advances { scope, intervals, .. } = advance_request(None) else { unreachable!() };
+    assert!(matches!(step(&store, SegRequest::Advances { scope, intervals, limit: 0 }), SegReply::Advances(_)));
+    assert_eq!(step(&store, advance_request(None)), SegReply::Refused(SegRefusal::Unavailable));
 }

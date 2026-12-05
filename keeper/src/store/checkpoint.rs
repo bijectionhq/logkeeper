@@ -8,14 +8,14 @@ use logkeeper_contract::{BatchSeal, Digest32, Lsn, MAX_APPEND_RECORDS, SegmentId
 use logkeeper_proto::{Fencing, SegReply, wire};
 
 use crate::AdvanceFeed;
-use crate::advances::{AdvanceShard, ShardKey};
+use crate::advances::{AdvanceSnapshot, ShardImage, ShardKey};
 use crate::core::{Live, Slot};
 
 use super::{advance_checkpoint, durability};
 use super::change::Published;
 use super::format::{Frame, corrupt, frame, publish, read_frame, required_frame};
 
-const CUT_MAGIC: &[u8; 8] = b"LKCUT008";
+const CUT_MAGIC: &[u8; 8] = b"LKCUT009";
 const SLOT_MAGIC: &[u8; 8] = b"LKSLOT08";
 const PAGE_BYTES: usize = 1 << 20;
 
@@ -33,7 +33,7 @@ pub(super) struct Checkpoint {
     pub floor: u64,
     pub slots: Vec<(SegmentId, Option<Slot>)>,
     pub advance_generation: u128,
-    pub advances: Vec<(ShardKey, AdvanceShard)>,
+    pub advances: AdvanceSnapshot,
 }
 
 impl Checkpoint {
@@ -41,7 +41,7 @@ impl Checkpoint {
         let Published { segments, advances } = state;
         let manifest = read_cut(dir, advances)?;
         let (cut, floor) = manifest.unwrap_or_default();
-        let advances = advance_checkpoint::load(&dir.join("advances"), cut, advances)?;
+        let advances = advance_checkpoint::load(&dir.join("advances"), cut, manifest.is_some(), advances)?;
         segments.restore_genesis_floor(floor);
         let mut cuts = HashMap::new();
         for entry in fs::read_dir(dir.join("slots"))? {
@@ -78,8 +78,13 @@ impl Checkpoint {
             })?;
         }
         let advances = dir.join("advances");
-        for (key, shard) in &self.advances {
-            advance_checkpoint::save(&advances, self.cut, key, shard)?;
+        // A scope floor can be published ahead of the cut. Replay skips a
+        // key only when its own image or removal marker covers the WAL.
+        for (scope, floor) in &self.advances.floors {
+            advance_checkpoint::save_floor(&advances, scope, *floor)?;
+        }
+        for (key, image) in &self.advances.shards {
+            advance_checkpoint::save(&advances, self.cut, key, image)?;
         }
         // Every image must be durable before this cut can hide any WAL.
         publish(dir, "checkpoint", |file| {
@@ -95,7 +100,13 @@ impl Checkpoint {
                 fs::remove_file(slots.join(slot_name(id)))?;
             }
         }
-        durability::sync_directory(&slots)
+        durability::sync_directory(&slots)?;
+        for (key, image) in &self.advances.shards {
+            if matches!(image, ShardImage::Removed(_)) {
+                advance_checkpoint::remove(&advances, key)?;
+            }
+        }
+        durability::sync_directory(&advances)
     }
 }
 

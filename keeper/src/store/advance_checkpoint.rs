@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -10,82 +10,231 @@ use logkeeper_contract::{
 };
 use logkeeper_proto::seal_verifies;
 
-use crate::advances::{AdvanceFeed, AdvanceShard, SHARD_BYTES, ShardKey, TimedAdvance, scope_of};
+use crate::advances::{AdvanceFeed, AdvanceMeta, AdvanceShard, SHARD_BYTES, ShardImage, ShardKey, scope_of};
 
+use super::durability::sync_directory;
 use super::format::{Frame, corrupt, frame, publish, read_frame, required_frame};
 
-const MAGIC: &[u8; 8] = b"LKADV001";
+const MAGIC: &[u8; 8] = b"LKADV002";
+const FLOOR_MAGIC: &[u8; 8] = b"LKAFLO01";
+const LIVE: u8 = 0;
+const REMOVED: u8 = 1;
 
-pub(super) fn save(dir: &Path, cut: u64, key: &ShardKey, shard: &AdvanceShard) -> io::Result<()> {
+struct Header {
+    generation: u64,
+    kind: u8,
+    floor: u64,
+    last_at: i64,
+    key: ShardKey,
+}
+
+pub(super) fn save_floor(dir: &Path, scope: &Scope, floor: u64) -> io::Result<()> {
+    let identity = encode_scope(scope);
+    publish(dir, &name(&identity, "floor"), |file| {
+        let mut bytes = floor.to_be_bytes().to_vec();
+        bytes.extend_from_slice(&identity);
+        file.write_all(FLOOR_MAGIC)?;
+        frame(file, &bytes)
+    })
+}
+
+pub(super) fn save(dir: &Path, cut: u64, key: &ShardKey, image: &ShardImage) -> io::Result<()> {
     let identity = encode_key(key);
-    publish(dir, &name(&identity), |file| {
+    publish(dir, &name(&identity, "snap"), |file| {
         let mut out = BufWriter::new(file);
         out.write_all(MAGIC)?;
+        let (kind, floor, last_at) = match image {
+            ShardImage::Live(shard) => (LIVE, shard.floor, shard.last_at),
+            ShardImage::Removed(floor) => (REMOVED, *floor, 0),
+        };
         let mut header = cut.to_be_bytes().to_vec();
-        header.extend_from_slice(&shard.floor.to_be_bytes());
-        header.extend_from_slice(&(shard.entries.len() as u32).to_be_bytes());
+        header.push(kind);
+        header.extend_from_slice(&floor.to_be_bytes());
+        header.extend_from_slice(&last_at.to_be_bytes());
         header.extend_from_slice(&identity);
         frame(&mut out, &header)?;
-        let mut seen = HashSet::new();
-        for timed in &shard.entries {
-            let entry = &timed.entry;
-            let mut bytes = entry.sequence.to_be_bytes().to_vec();
-            bytes.extend_from_slice(&timed.at_us.to_be_bytes());
-            bytes.extend_from_slice(&entry.segment.0.to_be_bytes());
-            entry.seal.put(&mut bytes);
-            if seen.insert(entry.segment) {
-                bytes.extend_from_slice(&entry.genesis.bytes());
-            }
-            frame(&mut out, &bytes)?;
+        if let ShardImage::Live(shard) = image {
+            write_entries(&mut out, shard)?;
         }
         out.flush()
     })
 }
 
-pub(super) fn load(dir: &Path, cut: u64, feed: &mut AdvanceFeed) -> io::Result<HashMap<ShardKey, u64>> {
+pub(super) fn remove(dir: &Path, key: &ShardKey) -> io::Result<()> {
+    fs::remove_file(dir.join(name(&encode_key(key), "snap")))
+}
+
+fn write_entries(out: &mut impl Write, shard: &AdvanceShard) -> io::Result<()> {
+    let mut index = Vec::with_capacity(shard.index.len() * 20);
+    for meta in &shard.index {
+        index.extend_from_slice(&meta.sequence.to_be_bytes());
+        index.extend_from_slice(&meta.at_us.to_be_bytes());
+        index.extend_from_slice(&(meta.charge as u32).to_be_bytes());
+    }
+    frame(out, &index)?;
+    let mut seen = HashSet::new();
+    for meta in &shard.index {
+        // Loading also fills the cache shared with the published shard before
+        // publish replaces the file backing any of its surviving entries.
+        let entry = shard.entry(meta.sequence)?;
+        let mut bytes = meta.sequence.to_be_bytes().to_vec();
+        bytes.extend_from_slice(&meta.at_us.to_be_bytes());
+        bytes.extend_from_slice(&entry.segment.0.to_be_bytes());
+        entry.seal.put(&mut bytes);
+        if seen.insert(entry.segment) {
+            bytes.extend_from_slice(&entry.genesis.bytes());
+        }
+        frame(out, &bytes)?;
+    }
+    Ok(())
+}
+
+pub(super) fn load(dir: &Path, cut: u64, has_manifest: bool, feed: &mut AdvanceFeed) -> io::Result<HashMap<ShardKey, u64>> {
     let mut covered = HashMap::new();
+    let mut cleaned = false;
     for file in fs::read_dir(dir)? {
         let file = file?;
         let filename = file.file_name();
-        let filename = filename.to_str().ok_or_else(|| corrupt("invalid advance shard name"))?;
+        let filename = filename.to_str().ok_or_else(|| corrupt("invalid advance checkpoint name"))?;
         if filename.ends_with(".tmp") {
             continue;
         }
-        let mut input = BufReader::new(File::open(file.path())?);
-        let mut found = [0; 8];
-        if input.read_exact(&mut found).is_err() || &found != MAGIC {
-            return Err(corrupt("unsupported advance shard format"));
+        let path = file.path();
+        let mut input = BufReader::new(File::open(&path)?);
+        if filename.ends_with(".floor") {
+            let (scope, floor) = read_floor(&mut input, filename)?;
+            require_manifest(has_manifest)?;
+            feed.restore_floor(scope, floor);
+            continue;
         }
-        let header = required_frame(&mut input)?;
-        let fixed = header.get(..20).ok_or_else(|| corrupt("invalid advance shard header"))?;
-        let generation = u64::from_be_bytes(fixed[..8].try_into().expect("fixed width"));
-        let floor = u64::from_be_bytes(fixed[8..16].try_into().expect("fixed width"));
-        let count = u32::from_be_bytes(fixed[16..].try_into().expect("fixed width")) as usize;
-        let key = decode_key(&header[20..]).filter(|key| filename == name(&encode_key(key)))
-            .ok_or_else(|| corrupt("invalid advance shard identity"))?;
-        if generation == 0 || count > SHARD_BYTES / 512 || (floor == 0 && count == 0) {
-            return Err(corrupt("invalid advance shard bounds"));
+        let Header { generation, kind, floor, last_at, key } = read_header(&mut input)?;
+        if filename != name(&encode_key(&key), "snap") {
+            return Err(corrupt("invalid advance shard identity"));
         }
-        let shard = read_entries(&mut input, &key, floor, count)?;
+        require_manifest(has_manifest)?;
         if generation > cut {
             covered.insert(key.clone(), generation);
         }
-        feed.restore_shard(key, shard);
+        if kind == REMOVED {
+            require_eof(&mut input)?;
+            if generation > cut {
+                feed.restore_removed(key, floor);
+            } else {
+                remove(dir, &key)?;
+                cleaned = true;
+            }
+        } else {
+            let index = read_index(&mut input, floor, last_at)?;
+            let identity = key.clone();
+            let shard = AdvanceShard::restore(floor, last_at, index, move || {
+                let mut input = BufReader::new(File::open(&path)?);
+                let header = read_header(&mut input)?;
+                if header.generation != generation || header.kind != LIVE || header.key != identity {
+                    return Err(corrupt("advance checkpoint changed before loading its entries"));
+                }
+                let index = read_index(&mut input, header.floor, header.last_at)?;
+                read_entries(&mut input, &header.key, &index)
+            });
+            if !feed.restore_shard(key, shard) {
+                return Err(corrupt("duplicate advance checkpoint sequence or shard"));
+            }
+        }
+    }
+    if cleaned {
+        sync_directory(dir)?;
     }
     Ok(covered)
 }
 
-fn read_entries(input: &mut impl Read, key: &ShardKey, floor: u64, count: usize) -> io::Result<AdvanceShard> {
-    let mut shard = AdvanceShard { floor, ..AdvanceShard::default() };
+fn require_manifest(has_manifest: bool) -> io::Result<()> {
+    if !has_manifest {
+        return Err(corrupt("missing keeper checkpoint generation"));
+    }
+    Ok(())
+}
+
+fn read_header(input: &mut impl Read) -> io::Result<Header> {
+    read_magic(input, MAGIC, "unsupported advance shard format")?;
+    let header = required_frame(input)?;
+    let (fixed, identity) = header.split_at_checked(25).ok_or_else(|| corrupt("invalid advance shard header"))?;
+    let generation = word(&fixed[..8]);
+    let kind = fixed[8];
+    let floor = word(&fixed[9..17]);
+    let last_at = i64::from_be_bytes(fixed[17..25].try_into().expect("fixed width"));
+    let key = decode_key(identity).ok_or_else(|| corrupt("invalid advance shard key"))?;
+    if generation == 0 || !matches!(kind, LIVE | REMOVED) || (kind == REMOVED && (floor == 0 || last_at != 0)) {
+        return Err(corrupt("invalid advance shard bounds"));
+    }
+    Ok(Header { generation, kind, floor, last_at, key })
+}
+
+fn read_floor(input: &mut impl Read, filename: &str) -> io::Result<(Scope, u64)> {
+    read_magic(input, FLOOR_MAGIC, "unsupported advance floor format")?;
+    let bytes = required_frame(input)?;
+    let (floor, mut identity) = bytes.split_at_checked(8).ok_or_else(|| corrupt("invalid advance floor"))?;
+    let scope = decode_scope(&mut identity).filter(|scope| {
+        identity.is_empty() && filename == name(&encode_scope(scope), "floor")
+    }).ok_or_else(|| corrupt("invalid advance floor identity"))?;
+    let floor = word(floor);
+    if floor == 0 {
+        return Err(corrupt("invalid advance floor sequence"));
+    }
+    require_eof(input)?;
+    Ok((scope, floor))
+}
+
+fn read_magic(input: &mut impl Read, magic: &[u8; 8], error: &str) -> io::Result<()> {
+    let mut found = [0; 8];
+    match input.read_exact(&mut found) {
+        Ok(()) if &found == magic => Ok(()),
+        Ok(()) => Err(corrupt(error)),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(corrupt(error)),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_index(input: &mut impl Read, floor: u64, last_at: i64) -> io::Result<VecDeque<AdvanceMeta>> {
+    let bytes = required_frame(input)?;
+    let (records, rest) = bytes.as_chunks::<20>();
+    if !rest.is_empty() || records.len() > SHARD_BYTES / 512 || (records.is_empty() && floor == 0) {
+        return Err(corrupt("invalid advance checkpoint index length"));
+    }
+    let mut index = VecDeque::with_capacity(records.len());
+    let mut previous = floor;
+    let mut at = i64::MIN;
+    let mut charge_total = 0;
+    for record in records {
+        let sequence = word(&record[..8]);
+        let at_us = i64::from_be_bytes(record[8..16].try_into().expect("fixed width"));
+        let charge = u32::from_be_bytes(record[16..].try_into().expect("fixed width")) as usize;
+        if sequence <= previous || at_us < at || !(512..=SHARD_BYTES - charge_total).contains(&charge) {
+            return Err(corrupt("invalid advance checkpoint index order or size"));
+        }
+        index.push_back(AdvanceMeta { sequence, at_us, charge });
+        previous = sequence;
+        at = at_us;
+        charge_total += charge;
+    }
+    if !index.is_empty() && at != last_at {
+        return Err(corrupt("invalid advance checkpoint last observation"));
+    }
+    if index.is_empty() {
+        require_eof(input)?;
+    }
+    Ok(index)
+}
+
+fn read_entries(input: &mut impl Read, key: &ShardKey, index: &VecDeque<AdvanceMeta>) -> io::Result<Vec<SealAdvance>> {
+    let mut entries = Vec::with_capacity(index.len());
     let mut segments: HashMap<SegmentId, Arc<SegmentGenesis>> = HashMap::new();
-    for _ in 0..count {
+    for meta in index {
         let bytes = required_frame(input)?;
-        let fixed = bytes.get(..32).ok_or_else(|| corrupt("invalid advance shard entry"))?;
-        let sequence = u64::from_be_bytes(fixed[..8].try_into().expect("fixed width"));
-        let at_us = i64::from_be_bytes(fixed[8..16].try_into().expect("fixed width"));
+        let (fixed, rest) = bytes.split_at_checked(32).ok_or_else(|| corrupt("invalid advance shard entry"))?;
+        if word(&fixed[..8]) != meta.sequence || fixed[8..16] != meta.at_us.to_be_bytes() {
+            return Err(corrupt("advance checkpoint entry does not match its index"));
+        }
         let segment = SegmentId(u128::from_be_bytes(fixed[16..].try_into().expect("fixed width")));
-        let (seal, genesis) = bytes[32..].split_at_checked(BATCH_SEAL_BYTES)
-            .ok_or_else(|| corrupt("missing advance seal"))?;
+        let (seal, genesis) = rest.split_at_checked(BATCH_SEAL_BYTES).ok_or_else(|| corrupt("missing advance seal"))?;
         let seal = BatchSeal::decode(seal).ok_or_else(|| corrupt("invalid advance seal"))?;
         let genesis = match segments.entry(segment) {
             Entry::Occupied(entry) if genesis.is_empty() => Arc::clone(entry.get()),
@@ -102,43 +251,68 @@ fn read_entries(input: &mut impl Read, key: &ShardKey, floor: u64, count: usize)
             return Err(corrupt("invalid checkpoint advance signature"));
         }
         let entry = SealAdvance {
-            sequence, segment, db: genesis.db.clone(), feed_key: key.1.clone(), seal, genesis,
+            sequence: meta.sequence, segment, db: genesis.db.clone(), feed_key: key.1.clone(), seal, genesis,
         };
-        if !shard.push(TimedAdvance::new(at_us, entry)) || shard.bytes > SHARD_BYTES {
-            return Err(corrupt("invalid advance shard entry order or size"));
+        if AdvanceMeta::new(&entry, meta.at_us) != *meta {
+            return Err(corrupt("invalid advance checkpoint entry charge"));
         }
+        entries.push(entry);
     }
+    require_eof(input)?;
+    Ok(entries)
+}
+
+fn require_eof(input: &mut impl Read) -> io::Result<()> {
     if !matches!(read_frame(input)?, Frame::Eof) {
         return Err(corrupt("trailing advance checkpoint data"));
     }
-    Ok(shard)
+    Ok(())
 }
 
-fn encode_key((scope, key): &ShardKey) -> Vec<u8> {
+fn word(bytes: &[u8]) -> u64 {
+    u64::from_be_bytes(bytes.try_into().expect("fixed width"))
+}
+
+fn put_part(bytes: &mut Vec<u8>, part: &[u8]) {
+    bytes.push(part.len() as u8);
+    bytes.extend_from_slice(part);
+}
+
+fn encode_scope(scope: &Scope) -> Vec<u8> {
     let mut bytes = Vec::new();
-    for part in [scope.cell.as_str().as_bytes(), scope.pool.as_str().as_bytes(), key.as_bytes()] {
-        bytes.push(part.len() as u8);
-        bytes.extend_from_slice(part);
-    }
+    put_part(&mut bytes, scope.cell.as_str().as_bytes());
+    put_part(&mut bytes, scope.pool.as_str().as_bytes());
     bytes
 }
 
-fn decode_key(mut bytes: &[u8]) -> Option<ShardKey> {
-    fn part<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
-        let (&len, rest) = input.split_first()?;
-        let (part, tail) = rest.split_at_checked(len as usize)?;
-        *input = tail;
-        Some(part)
-    }
-    let cell = CellId::new(std::str::from_utf8(part(&mut bytes)?).ok()?)?;
-    let pool = PoolId::new(std::str::from_utf8(part(&mut bytes)?).ok()?)?;
-    let key = FeedKey::new(part(&mut bytes)?.to_vec())?;
-    (bytes.is_empty() && !pool.is_reserved()).then_some((Scope { cell, pool }, key))
+fn encode_key((scope, key): &ShardKey) -> Vec<u8> {
+    let mut bytes = encode_scope(scope);
+    put_part(&mut bytes, key.as_bytes());
+    bytes
 }
 
-fn name(key: &[u8]) -> String {
+fn part<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (&len, rest) = input.split_first()?;
+    let (value, tail) = rest.split_at_checked(len as usize)?;
+    *input = tail;
+    Some(value)
+}
+
+fn decode_scope(input: &mut &[u8]) -> Option<Scope> {
+    let cell = CellId::new(std::str::from_utf8(part(input)?).ok()?)?;
+    let pool = PoolId::new(std::str::from_utf8(part(input)?).ok()?)?;
+    (!pool.is_reserved()).then_some(Scope { cell, pool })
+}
+
+fn decode_key(mut bytes: &[u8]) -> Option<ShardKey> {
+    let scope = decode_scope(&mut bytes)?;
+    let key = FeedKey::new(part(&mut bytes)?.to_vec())?;
+    bytes.is_empty().then_some((scope, key))
+}
+
+fn name(key: &[u8], extension: &str) -> String {
     let digest = root_digest(key);
-    format!("{:032x}{:032x}.snap",
+    format!("{:032x}{:032x}.{extension}",
         u128::from_be_bytes(digest[..16].try_into().expect("fixed width")),
         u128::from_be_bytes(digest[16..].try_into().expect("fixed width")))
 }

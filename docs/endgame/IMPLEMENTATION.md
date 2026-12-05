@@ -173,8 +173,8 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   the store). `witness_last` / `with_witness_last` carry `last` across a
   restart; the first signature of an incarnation is bounded below only.
   `MAX_WITNESS_STEP` is the contract's (`logkeeper_contract::MAX_WITNESS_STEP`).
-- `store/{wal,checkpoint,commit}.rs` — `LKSEGW27` generation files, `LKCUT008`
-  checkpoint cuts, `LKSLOT08` slot images and `LKADV001` feed shards. Formats also bind the segment
+- `store/{wal,checkpoint,commit}.rs` — `LKSEGW27` generation files, `LKCUT009`
+  checkpoint cuts, `LKSLOT08` slot images, `LKADV002` feed shards and `LKAFLO01` feed watermarks. Formats also bind the segment
   wire version. Group commit syncs the WAL before publishing the durable read
   view and acknowledging writes. Startup replays only the uncovered generation
   tail. See [SCALE-v1](SCALE-v1.md#keeper-wal-and-group-commit-audit-2-s8).
@@ -254,6 +254,6 @@ the field is kept, since plaintext records share the type):
 | `BatchSeal` | 184 bytes, signed under `"logkeeper/batch/v3\0"` (signs `plain_root`) | 112 bytes, `batch/v1` |
 | Payload AAD tag | `"logkeeper/payload/v2\0"` | `v1` (`nonce ‖ ct ‖ tag`) |
 | Segment wire / WAL event version | `wire::VERSION = 0xE7` (exact match; log format 20) | `0xE8` (keeper-wide advance feed); `0xEA` (head annex); `0xEB` (plaintext commitments); `0xEC` (split ending); `0xED` (pool advances); `0xEE` (no pool advances); `0xEF` (112-byte seals); `0xF0` (no `SegRefusal::Unavailable`); `0xF1` (no `Witness`); `0xFF` (masking u8 before each record); `0xF2..=0xFE` earlier |
-| Keeper WAL and checkpoints | `LKSEGW27`, `LKCUT008`, `LKSLOT08`, `LKADV001` | Every earlier tag |
+| Keeper WAL and checkpoints | `LKSEGW27`, `LKCUT009`, `LKSLOT08`, `LKADV002`, `LKAFLO01` | Every earlier tag |
 | Keeper witness file | `LKWITN01` (new) | none |
 | `InclusionProof` tag | `"logkeeper/proof/v19\0"` | `v18` (head annex); `v17` (plaintext commitments); `v16` (split ending); `v15` (log format 16); `v14` (no feed key); `v13` (112-byte seal); `v12` (masking u8 apart from the record) |

@@ -1105,6 +1105,13 @@ The RTDB pool-feed lane handles discovery, authorization, fallback and serving p
 replaces the full name sweep cited by audit-2 finding 2 (C11). See
 [SCALE-v1](endgame/SCALE-v1.md#pool-change-feed-keeper-side).
 
+#### Advance shard reclamation (audit-4 B6)
+
+The keeper opens `LKCUT009` manifests and `LKADV002` advance shard images. It persists one
+`LKAFLO01` retirement watermark per scope that has reclaimed a shard. Earlier manifest and
+advance shard formats are refused. `CursorExpired` keeps its existing wire layout and
+interval reconciliation procedure. Old cursors can reach the scope retirement watermark.
+
 #### Split ending delta
 
 The RTDB `header-privacy` lane can use these names directly from `logkeeper_contract`.

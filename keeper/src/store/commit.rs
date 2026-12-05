@@ -257,7 +257,11 @@ fn run_batches(
         if checkpoint.as_ref().is_some_and(|job| job.is_finished()) {
             wal.checkpointed = finished(checkpoint.take().expect("completed job"))?;
         }
-        if wal.bytes >= SEGMENT_BYTES || (wal.bytes > 0 && Instant::now() >= checkpoint_at) {
+        let checkpoint_due = Instant::now() >= checkpoint_at
+            && (wal.bytes > 0 || (checkpoint.is_none() && shared.published.read().advances.has_dirty()));
+        let reclaim_due = checkpoint.is_none() && wal.generation - 1 == wal.checkpointed
+            && shared.published.read().advances.has_removals();
+        if wal.bytes >= SEGMENT_BYTES || checkpoint_due || reclaim_due {
             wal.rotate()?;
         }
         let cut = wal.generation - 1;

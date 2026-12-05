@@ -73,7 +73,7 @@ impl Wal {
                     state.advances = crate::AdvanceFeed::fresh()?;
                     Checkpoint {
                         cut: 0, floor: 0, slots: Vec::new(),
-                        advance_generation: state.advances.generation(), advances: Vec::new(),
+                        advance_generation: state.advances.generation(), advances: Default::default(),
                     }.save(dir)?;
                 }
                 let file = create_segment(dir, first)?;

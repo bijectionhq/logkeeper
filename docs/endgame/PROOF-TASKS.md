@@ -1028,16 +1028,17 @@ mutation-controls: Hold the decision mutex over sync, acknowledge a
 ## AUDIT3-S1 A gap names its interval and durable resume floor
 status: todo
 files: keeper/src/advances.rs; keeper/src/store/{advance_checkpoint,change,checkpoint,wal,tests}.rs; src/log/advances.rs
-obligation: Each keeper orders observations within a scope. An entry
-  outside an interval cannot raise that interval's discarded floor. A
-  stale cursor refuses at that interval's index and returns the greatest
-  discarded sequence in its range as an exclusive resume cursor. Positive
-  empty pages advance to the scope watermark. Restarts preserve the feed
+obligation: Each keeper orders observations within a scope. A live shard
+  outside an interval cannot raise that interval's exact discarded floor.
+  A stale cursor refuses at that interval's index and returns the greatest
+  discarded sequence in its range, subject to AUDIT4-B6's scope retirement
+  watermark, as an exclusive resume cursor. Positive empty pages advance
+  to the scope high water. Restarts preserve the feed
   generation, shard floors and sequences, including when slot and feed
   images have reached different cuts ahead of the manifest.
 maps-to: `AdvanceFeed::{page,record_at,restore_shard}`, `Checkpoint::load`,
   `Wal::open_with_sync`, `Change::apply`
-mutation-controls: Use a scope-wide discard floor, drop the persisted
+mutation-controls: Use a scope-wide discard floor for live shards, drop the persisted
   feed generation on reopen, or replay a covered feed frame. The interval
   isolation, expired-shard, or partial-checkpoint regression must fail.
 
@@ -1135,3 +1136,23 @@ mutation-controls: Expire every cursor on an epoch change; advance past a per-so
   restart; serve before backfill completes; compute
   `complete_through` with max instead of min; block Append on forwarding (a latency or
   acknowledgement-order test must fail).
+
+## AUDIT4-B6 Advance shard reclamation preserves the resume floor
+status: todo
+files: keeper/src/advances.rs; keeper/src/advances/{index,shard}.rs; keeper/src/store/{advance_checkpoint,checkpoint,commit,tests,wal}.rs
+obligation: A shard leaves the live index only after it is empty and its last
+  observation is past retention. Its final floor lifts the scope retirement
+  watermark monotonically. An interval's resume floor is the maximum of
+  that watermark and AUDIT3-S1's exact discard floor over the remaining keys.
+  A cursor below this floor receives `CursorExpired` at that interval's index.
+  Cursors resuming there only receive greater sequences. Each new observation
+  exceeds the scope's high water even when the last shard has been removed or
+  the same key reappears. The prefix queries refine the interval maximum and
+  the ordered prefix of eligible live evidence. After any checkpoint crash,
+  a removed key's advances are covered only by its own image or marker, and
+  the durable scope watermark precedes unlinking the covered marker.
+maps-to: `AdvanceFeed::{evict_shard,page,record_at,restore_removed}`,
+  `RangeIndex::{floor,first}`, `Checkpoint::{load,save}`, `Wal::open_with_sync`
+mutation-controls: Drop the scope watermark, unlink before publishing the
+  cut, apply a removal marker to the whole scope, include the exclusive
+  end in a range, or load a checkpoint payload for a zero-limit poll.

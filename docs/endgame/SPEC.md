@@ -524,7 +524,7 @@ forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#
 | `kwire` frame version | `VERSION = 2` | `!= 2` |
 | Segment wire / WAL version | `logkeeper_proto::wire::VERSION = 0xE7` (exact match) | every other value |
 | Keeper WAL magic | `LKSEGW27` | Legacy file and older generations |
-| Keeper manifest and slot images | `LKCUT008`, `LKSLOT08`, `LKADV001` | Every earlier tag |
+| Keeper manifest and slot images | `LKCUT009`, `LKSLOT08`, `LKADV002`, `LKAFLO01` | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
 | Conformance history export | `logkeeper_testkit::conformance::VERSION = 20` | `<= 19` |
