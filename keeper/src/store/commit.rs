@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use logkeeper_contract::{Caller, SegmentId};
 use logkeeper_proto::{SegReply, SegRequest};
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
 use crate::core::{AdvanceFeed, Segments};
 
@@ -24,9 +24,16 @@ const MAINTENANCE_BATCH: usize = 128;
 pub type WallClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 #[cfg(test)]
-pub(super) type SyncHook = Option<Arc<dyn Fn() -> io::Result<()> + Send + Sync>>;
+pub(super) type Hook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct CommitHooks {
+    pub(super) before_group: Option<Hook>,
+    pub(super) before_sync: Option<Hook>,
+    pub(super) before_checkpoint: Option<Hook>,
+}
 #[cfg(not(test))]
-pub(super) type SyncHook = ();
+pub(super) type CommitHooks = ();
 
 struct Queue {
     decided: Segments,
@@ -73,7 +80,7 @@ struct Shared {
     started_at: Instant,
     clock: WallClock,
     #[cfg(test)]
-    before_sync: SyncHook,
+    hooks: CommitHooks,
 }
 
 pub(super) struct Committer {
@@ -86,10 +93,10 @@ impl Committer {
         initial: Segments,
         wal: Wal,
         clock: WallClock,
-        before_sync: SyncHook,
+        hooks: CommitHooks,
     ) -> io::Result<Self> {
         #[cfg(not(test))]
-        let () = before_sync;
+        let () = hooks;
         let mut decided = initial.clone();
         // Only the published state needs a materialized feed.
         decided.advances = AdvanceFeed::memory();
@@ -108,7 +115,7 @@ impl Committer {
             started_at: Instant::now(),
             clock,
             #[cfg(test)]
-            before_sync,
+            hooks,
         });
         let writer = Arc::clone(&shared);
         let worker = thread::Builder::new().name("keeper-wal".into()).spawn(move || {
@@ -217,14 +224,17 @@ fn run_batches(
             shared.changed.wait_until(&mut queue, maintenance_at);
         }
         if !queue.pending.is_empty() {
+            #[cfg(test)]
+            if let Some(before_group) = &shared.hooks.before_group {
+                drop(queue);
+                before_group()?;
+                queue = shared.queue.lock();
+            }
             let deadline = Instant::now() + GROUP_WINDOW;
             while !queue.closing && Instant::now() < deadline {
                 shared.changed.wait_until(&mut queue, deadline);
             }
-            let changes = std::mem::take(&mut queue.pending);
-            let ticket = queue.latest;
-            drop(queue);
-            flush(shared, &mut wal, changes, ticket)?;
+            flush(shared, &mut wal, queue)?;
         } else {
             drop(queue);
         }
@@ -248,13 +258,23 @@ fn run_batches(
     }
 }
 
-fn flush(shared: &Shared, wal: &mut Wal, changes: Vec<(Change, u64)>, ticket: u64) -> io::Result<()> {
-    wal.write(&changes)?;
-    #[cfg(test)]
-    if let Some(before_sync) = &shared.before_sync {
-        before_sync()?;
+fn flush(shared: &Shared, wal: &mut Wal, mut queue: MutexGuard<'_, Queue>) -> io::Result<()> {
+    let changes = std::mem::take(&mut queue.pending);
+    let ticket = queue.latest;
+    let result = wal.write(&changes).and_then(|()| {
+        #[cfg(test)]
+        if let Some(before_sync) = &shared.hooks.before_sync {
+            before_sync()?;
+        }
+        wal.sync()
+    });
+    if let Err(error) = result {
+        // Admission must see the failure even while the worker joins a checkpoint.
+        queue.failed = Some((error.kind(), error.to_string()));
+        shared.changed.notify_all();
+        return Err(error);
     }
-    wal.sync()?;
+    drop(queue);
     let mut ids = Vec::with_capacity(changes.len());
     let mut forgotten = Vec::new();
     for (change, now_ms) in changes {
@@ -292,7 +312,13 @@ fn start_checkpoint(shared: &Shared, wal: &mut Wal) -> io::Result<JoinHandle<io:
     let image = Checkpoint { cut, floor, slots, advances };
     let dir = wal.dir.clone();
     let previous = wal.checkpointed;
+    #[cfg(test)]
+    let before_checkpoint = shared.hooks.before_checkpoint.clone();
     thread::Builder::new().name("keeper-checkpoint".into()).spawn(move || {
+        #[cfg(test)]
+        if let Some(before_checkpoint) = before_checkpoint {
+            before_checkpoint()?;
+        }
         image.save(&dir)?;
         remove_covered(&dir, previous, cut)?;
         Ok(cut)

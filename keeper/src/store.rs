@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 
 use crate::core::{AdvanceFeed, Segments};
 
-use self::commit::{Committer, SyncHook, elapsed_ms};
+use self::commit::{CommitHooks, Committer, elapsed_ms};
 use self::wal::Wal;
 use self::witness::{read_witness, write_witness};
 
@@ -107,14 +107,14 @@ impl SegmentStore {
         settings: StoreSettings,
         clock: WallClock,
     ) -> io::Result<Self> {
-        Self::open_inner(dir, settings, clock, SyncHook::default())
+        Self::open_inner(dir, settings, clock, CommitHooks::default())
     }
 
     fn open_inner(
         dir: &Path,
         settings: StoreSettings,
         clock: WallClock,
-        before_sync: SyncHook,
+        hooks: CommitHooks,
     ) -> io::Result<Self> {
         format::ensure_dir(dir)?;
         let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
@@ -144,7 +144,7 @@ impl SegmentStore {
             durable_at,
         });
         let wal = Wal::open(dir, &mut segments)?;
-        let commit = Committer::start(segments, wal, Arc::clone(&clock), before_sync)?;
+        let commit = Committer::start(segments, wal, Arc::clone(&clock), hooks)?;
         let store = Self {
             dir: dir.to_path_buf(),
             commit,

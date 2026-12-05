@@ -403,8 +403,21 @@ fn expired_tombstones_cannot_be_recreated_even_after_clock_rollback() {
 fn a_group_is_ordered_and_reads_during_fsync_see_only_synced_records() {
     let dir = tempfile::tempdir().unwrap();
     let armed = Arc::new(AtomicBool::new(false));
+    let (group_started, collecting) = mpsc::channel();
+    let (finish_group, group_release) = mpsc::channel();
     let (sync_started, started) = mpsc::channel();
     let (release, sync_release) = mpsc::channel();
+    let before_group = {
+        let armed = Arc::clone(&armed);
+        let group_release = Mutex::new(group_release);
+        Arc::new(move || {
+            if armed.load(Ordering::SeqCst) {
+                group_started.send(()).map_err(io::Error::other)?;
+                group_release.lock().recv_timeout(WAIT).map_err(io::Error::other)?;
+            }
+            Ok(())
+        })
+    };
     let before_sync = {
         let armed = Arc::clone(&armed);
         let sync_release = Mutex::new(sync_release);
@@ -416,8 +429,13 @@ fn a_group_is_ordered_and_reads_during_fsync_see_only_synced_records() {
             Ok(())
         })
     };
+    let hooks = CommitHooks {
+        before_group: Some(before_group),
+        before_sync: Some(before_sync),
+        ..CommitHooks::default()
+    };
     let store = Arc::new(SegmentStore::open_inner(
-        dir.path(), settings(), Arc::new(|| WALL_US), Some(before_sync),
+        dir.path(), settings(), Arc::new(|| WALL_US), hooks,
     ).unwrap());
     let g = genesis();
     create(&store, &g);
@@ -436,30 +454,28 @@ fn a_group_is_ordered_and_reads_during_fsync_see_only_synced_records() {
         (result, task)
     };
     let (first, t1) = submit(1);
-    started.recv_timeout(WAIT).unwrap();
+    collecting.recv_timeout(WAIT).unwrap();
     let (second, t2) = submit(2);
-    wait_until(|| store.commit.pending() == 1);
-    let (third, t3) = submit(3);
     wait_until(|| store.commit.pending() == 2);
+    let (third, t3) = submit(3);
+    wait_until(|| store.commit.pending() == 3);
+    finish_group.send(()).unwrap();
+    started.recv_timeout(WAIT).unwrap();
     assert!(first.try_recv().is_err());
+    assert!(second.try_recv().is_err());
+    assert!(third.try_recv().is_err());
     assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty()));
     assert!(advances(&store, None).entries.is_empty());
 
     release.send(()).unwrap();
-    started.recv_timeout(WAIT).unwrap();
     assert!(matches!(first.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(1), .. }));
-    assert!(second.try_recv().is_err());
-    assert!(third.try_recv().is_err());
-    assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.len() == 1));
-    assert_eq!(advances(&store, None).entries.len(), 1);
-
-    release.send(()).unwrap();
     assert!(matches!(second.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(2), .. }));
     assert!(matches!(third.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(3), .. }));
     for task in [t1, t2, t3] {
         task.join().unwrap();
     }
-    assert!(started.try_recv().is_err(), "two queued appends shared one sync");
+    assert!(started.try_recv().is_err(), "all three appends shared one sync");
+    assert_eq!(advances(&store, None).entries.len(), 3);
     let expected = records(&store, &g, 1);
     drop(store);
     assert_eq!(records(&open(dir.path()), &g, 1), expected);
@@ -479,7 +495,8 @@ fn failed_sync_never_publishes_or_acknowledges_the_batch() {
         })
     };
     let store = SegmentStore::open_inner(
-        dir.path(), settings(), Arc::new(|| WALL_US), Some(before_sync),
+        dir.path(), settings(), Arc::new(|| WALL_US),
+        CommitHooks { before_sync: Some(before_sync), ..CommitHooks::default() },
     ).unwrap();
     let g = genesis();
     create(&store, &g);
@@ -492,6 +509,66 @@ fn failed_sync_never_publishes_or_acknowledges_the_batch() {
     assert!(store.step(&caller(), request).is_err());
     assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty()));
     assert!(advances(&store, None).entries.is_empty());
+}
+
+#[test]
+fn failed_sync_stops_decisions_while_a_checkpoint_is_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = genesis();
+    let mut other = g.clone();
+    other.nonce += 1;
+    let store = open(dir.path());
+    create(&store, &g);
+    create(&store, &other);
+    drop(store);
+
+    let mut segments = Segments::new(KeeperId(1), "a", 1_000, 16);
+    let mut wal = Wal::open(dir.path(), &mut segments).unwrap();
+    wal.rotate().unwrap();
+    drop(wal);
+
+    let (checkpoint_started, checkpoint_in_flight) = mpsc::channel();
+    let (checkpoint_resume, checkpoint_release) = mpsc::channel();
+    let checkpoint_release = Mutex::new(checkpoint_release);
+    let (sync_failed, failing_sync) = mpsc::channel();
+    let hooks = CommitHooks {
+        before_checkpoint: Some(Arc::new(move || {
+            checkpoint_started.send(()).map_err(io::Error::other)?;
+            checkpoint_release.lock().recv().map_err(io::Error::other)
+        })),
+        before_sync: Some(Arc::new(move || {
+            sync_failed.send(()).map_err(io::Error::other)?;
+            Err(io::Error::other("simulated failed WAL sync"))
+        })),
+        ..CommitHooks::default()
+    };
+    let store = Arc::new(SegmentStore::open_inner(
+        dir.path(), settings(), Arc::new(|| WALL_US), hooks,
+    ).unwrap());
+    // Drop the sender before the store if an assertion fails, unblocking the checkpoint.
+    let release_checkpoint = checkpoint_resume;
+    checkpoint_in_flight.recv_timeout(WAIT).unwrap();
+
+    let append = TestWriter::new(1, &g).append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"unsynced")], Lsn(0),
+    );
+    let submit = |request| {
+        let (reply, result) = mpsc::channel();
+        let store = Arc::clone(&store);
+        let task = thread::spawn(move || reply.send(store.step(&caller(), request)).unwrap());
+        (result, task)
+    };
+    let (append_result, append_task) = submit(append);
+    failing_sync.recv_timeout(WAIT).unwrap();
+    // A duplicate genesis on another slot would reply without waiting for a ticket.
+    let (duplicate_result, duplicate_task) = submit(SegRequest::Genesis { genesis: other });
+    for result in [duplicate_result, append_result] {
+        let error = result.recv_timeout(WAIT).unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "simulated failed WAL sync");
+    }
+    release_checkpoint.send(()).unwrap();
+    duplicate_task.join().unwrap();
+    append_task.join().unwrap();
 }
 
 #[test]

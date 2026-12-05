@@ -580,7 +580,7 @@ comparison as a negative control.
 
 ## S8-group-commit Group sync covers acknowledgements and read publication
 
-status: blocked
+status: todo
 
 Files: `keeper/src/store/{commit,wal,witness}.rs`, SCALE-v1 "Keeper WAL and group commit".
 
@@ -597,6 +597,13 @@ question: `flush` returns a WAL write or sync error with the queue mutex release
   interval `decide` can pass `queue.result()` and stage a later mutation, or return an
   eventless reply for an unrelated slot. Should decisions stop at the queue failure latch,
   or must source close this interval to satisfy the stated failure boundary?
+answered: `flush` holds the queue mutex through the WAL write and data sync. On either error
+  it records `queue.failed` and wakes ticket waiters before releasing the mutex, so `decide`
+  refuses even while the worker is waiting for a checkpoint. The regression
+  `failed_sync_stops_decisions_while_a_checkpoint_is_in_flight` injects a sync error while
+  holding the checkpoint open and requires refusal of an eventless duplicate on another slot.
+mutation-controls: Release the queue mutex before setting `queue.failed` and defer the latch
+  to the worker after it joins the checkpoint. The duplicate must expose the reopened interval.
 
 ## S2-advance-continuity Verified feed evidence links to a database cut
 status: written baa5c23dd52d42d02686b8042283dfd0bab91d45
