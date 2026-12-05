@@ -24,5 +24,5 @@ mod tests;
 /// carries the 152-byte seal (`previous_last`, `previous`) and adds
 /// [`SegRefusal::Equivocated`](crate::SegRefusal::Equivocated).
 /// `0xED` adds pool advances, cursor retirement and the durable seal note.
-/// `0xEA` admits log format 19.
-pub const VERSION: u8 = 0xEA;
+/// `0xE9` admits log format 20.
+pub const VERSION: u8 = 0xE9;

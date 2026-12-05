@@ -411,12 +411,13 @@ committed cut. See [SCALE-v1](SCALE-v1.md#pool-change-feed-keeper-side).
 
 Bijection SC-SCALE-9 can close a source database with
 `Heads::seal(db, expected, Next::End(Ending::Split { successors, expected_end }))`.
-The ordered `Vec<(DbRef, Bytes)>` records up to `MAX_SPLIT_SUCCESSORS = 16` successors with at most
-`MAX_SPLIT_FILTER_BYTES = 256` opaque bytes per filter. Bounds include zero. Successors must have
-distinct database identities (cell and database id), all different from the parent, regardless of
-pool placement or filter. The sealer checks these inputs before any keeper fence. A bound violation
-gives `Definite(TooLarge { max })` with the applicable limit. A duplicate or self-reference gives
-`Definite(InvalidBasis)`. RTDB supplies the filters and owns their meaning and the children’s lifecycle.
+The ordered `Vec<(DbRef, Digest32)>` records zero to `MAX_SPLIT_SUCCESSORS = 16` successors. Each
+pair holds the successor reference and an opaque, host-supplied 32-byte filter digest. The head
+register stores only the refs and digests for a split. RTDB owns filter storage, digest derivation
+and salting, and the children’s lifecycle. Successor database identities (cell and database id)
+must be distinct from one another and from the parent, regardless of pool placement or digest.
+The sealer checks the list before any keeper fence. A list over the limit gives
+`Definite(TooLarge { max })`. A duplicate or self-reference gives `Definite(InvalidBasis)`.
 
 Like a terminal seal, a hot split fences a quorum and recovers its cut. A parked split uses the
 stored cut and carries forward its root, basis and masking position. Either form settles only at
@@ -435,14 +436,14 @@ flight can overlap the split. Quorum fencing bounds its effects and existing amb
 outcomes still apply.
 
 For `Unknown(Register)`, re-read the head and apply `Ending::settled_by`. It compares the final
-position and the complete ordered list of refs and filter bytes. If the head is still at the
+position and the complete ordered list of refs and filter digests. If the head is still at the
 expected version, retry the same split. A hot fence without a quorum follows terminal
 `Unknown(Keepers)` handling. The split creates no segment and deletes no keys.
 
-The split ending shipped in contract 0.2.0 with log format 17 and head tag v17.
-The split is cause tag 4, encoded as a count byte and ordered pairs of canonical `DbRef` and
-length-prefixed filter bytes. Old head values are refused as `FormatUnsupported`. The same log
-format preceded the [plaintext commitment cutover](#plaintext-commitments).
+The digest encoding ships in contract 0.5.0 with `LOG_FORMAT = 20` and head tag
+`logkeeper/head/v20\0`. Cause tag 4 is followed by a count byte and ordered pairs of canonical
+`DbRef` and 32 digest bytes. Earlier head values, including the length-prefixed plaintext filter
+encoding, are refused as `FormatUnsupported`.
 
 See [API-v1](API-v1.md#3-the-transition-table-lawtransition) for transition and outcome rows and
 [the RTDB delta](../CRATE-GRAPH.md#split-ending-delta) for integration names.
@@ -494,9 +495,9 @@ writer keeps that installation version for the life of that writer. An annex CAS
 the writer, segment and epoch unchanged. Even when a later annex write is visible while
 recovering an ambiguous Hot seal, `Sealed::Hot.head.version` is the installation version.
 
-Contract 0.4.0 uses `LOG_FORMAT = 19` and head tag `logkeeper/head/v19\0`. The annex is
-a mandatory `u32` big-endian byte length followed by that many bytes after the encoded
-head state. Older head values and out-of-bounds annex fields are refused as
+The annex shipped in contract 0.4.0. After the encoded head state, a mandatory
+big-endian `u32` gives the length of the annex bytes that follow. Older head
+values and out-of-bounds annex fields are refused as
 `FormatUnsupported`. See [the RTDB delta](../CRATE-GRAPH.md#head-annex-delta).
 
 ## H10. Equivocation of `previous_last`

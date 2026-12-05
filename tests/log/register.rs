@@ -195,7 +195,7 @@ async fn an_unknown_split_is_settled_by_the_committed_head() {
     let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
     let ending = Ending::Split {
         expected_end: Lsn(0),
-        successors: vec![(world.db(100), Bytes::from_static(b"opaque"))],
+        successors: vec![(world.db(100), [0xa7; 32])],
     };
     let next = Next::End(ending.clone());
     registers.commit_ambiguous.store(true, Relaxed);

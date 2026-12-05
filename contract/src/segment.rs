@@ -99,8 +99,8 @@ impl AsRef<[u8]> for Record {
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper or node refuses any format it does not know.
-/// Plaintext commitments use format 18.
-pub const LOG_FORMAT: u16 = 19;
+/// Format 20 stores split filter digests in the head register.
+pub const LOG_FORMAT: u16 = 20;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -108,7 +108,7 @@ pub const MEMBERS: usize = 3;
 /// A quorum of a segment: any two of its three members.
 pub const QUORUM: usize = 2;
 
-/// A segment's id: first 16 bytes of `SHA-256("logkeeper/segment/v20\0" ‖
+/// A segment's id: first 16 bytes of `SHA-256("logkeeper/segment/v21\0" ‖
 /// canonical header)`. Commits to every field of the genesis including the
 /// predecessor digest.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -124,7 +124,7 @@ impl fmt::Display for SegmentId {
 /// A SHA-256 digest.
 pub type Digest32 = [u8; 32];
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v20\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v21\0";
 
 const CHAIN_TAG: &[u8] = b"logkeeper/chain/v1\0";
 
@@ -198,7 +198,7 @@ impl SegmentHeader {
         input.0.is_empty().then_some(header)
     }
 
-    /// First 16 bytes of `SHA-256("logkeeper/segment/v20\0" ‖ canonical header)`.
+    /// First 16 bytes of `SHA-256("logkeeper/segment/v21\0" ‖ canonical header)`.
     pub fn id(&self) -> SegmentId {
         let mut hasher = Sha256::new();
         hasher.update(SEGMENT_TAG);

@@ -12,8 +12,8 @@ use crate::checkpoint::{Checkpoint, CheckpointError, CheckpointEvidence, fork_ch
 use crate::error::{ReadResult, Refusal};
 use crate::genesis::SegmentRef;
 use crate::head::{
-    EndCause, Ending, Head, MAX_SPLIT_FILTER_BYTES, MAX_SPLIT_SUCCESSORS, MAX_TERMINAL_MEMO,
-    Next, Versioned, distinct_split_successors,
+    EndCause, Ending, Head, MAX_SPLIT_SUCCESSORS, MAX_TERMINAL_MEMO, Next, Versioned,
+    distinct_split_successors,
 };
 use crate::identity::{DbRef, IdentityVerifier, Member};
 use crate::segment::{
@@ -502,7 +502,8 @@ impl Next {
     ///   members (`false` for any other head);
     /// - `fold_matches` is `chain_fold_leaves(cold chain, leaves) == chain`
     ///   (`false` for a non-cold head);
-    /// - the checkpoint cuts are `(cp.through, cp.chain)`.
+    /// - the checkpoint cuts are `(cp.through, cp.chain)`;
+    /// - a split projects only its `expected_end`.
     ///
     /// It verifies nothing: a seal verifies every checkpoint before it calls
     /// this (API-v1 §4.1 step 4).
@@ -557,7 +558,7 @@ impl Next {
 
 impl Ending {
     /// Validates opaque ending metadata before sending a fence.
-    /// Split bounds return `TooLarge`; a duplicate or parent identity
+    /// A split list above the limit returns `TooLarge`. A duplicate or parent identity
     /// returns `InvalidBasis`.
     pub fn check_metadata(&self, parent: &DbRef) -> ReadResult<()> {
         match self {
@@ -567,9 +568,6 @@ impl Ending {
             Ending::Split { successors, .. } => {
                 if successors.len() > MAX_SPLIT_SUCCESSORS {
                     return Err(Refusal::TooLarge { max: MAX_SPLIT_SUCCESSORS });
-                }
-                if successors.iter().any(|(_, filter)| filter.len() > MAX_SPLIT_FILTER_BYTES) {
-                    return Err(Refusal::TooLarge { max: MAX_SPLIT_FILTER_BYTES });
                 }
                 if !distinct_split_successors(parent, successors) {
                     return Err(Refusal::InvalidBasis);
@@ -584,7 +582,7 @@ impl Ending {
     /// seal whose outcome is unknown (API-v1 §5.3).
     /// - `Terminal`: `End { cause: Terminal { memo }, end }` with
     ///   `end == expected_end` and the same memo;
-    /// - `Split`: the same expected end and ordered successor refs and filters;
+    /// - `Split`: the same expected end and ordered successor refs and filter digests;
     /// - `Moved`: `End { cause: Moved { to } }` with the same `to`;
     /// - `Lost`: `End { cause: Lost { successor } }` with the same successor.
     pub fn settled_by(&self, head: &Head) -> bool {

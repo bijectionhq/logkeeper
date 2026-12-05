@@ -655,16 +655,19 @@ obligation: For Hot, Split has the same pre-fence and no-quorum effects as Termi
 maps-to: `transition`, `split_end`, `Log::seal_steps`, `MemoryLog::seal`
 mutation-controls: Admit an expected end different from the recovered cut, or allow a split to wake.
 
-## SPLIT-successors Bounded successor metadata survives the head CAS and replay
+## SPLIT-successors Bounded successor digests survive the head CAS and replay
 
-status: written 6ea373dd8c2b7c6727b0ca730f8d221ab73659dc
-files: contract/src/{head,verify}.rs; src/log/heads/seal.rs; testkit/src/reference/heads.rs
-obligation: A split with an oversized list or filter, repeated identity or parent identity cannot
-  fence a segment or change the head. For a settled split, the head codec preserves the ordered
-  refs and opaque bytes, and replay recognizes exactly the same cut and pairs. The current head
-  decoder refuses earlier formats, malformed records and split metadata outside its bounds.
-maps-to: `Ending::{check_metadata, settled_by}`, `HeadRecord::{bytes, decode}`
-mutation-controls: Ignore the pool-independent identity check or a filter when matching replay.
+status: todo
+files: law/src/head.rs; contract/src/{head,verify}.rs; src/log/heads/seal.rs; testkit/src/reference/heads.rs
+obligation: Changing successor metadata at a fixed expected cut leaves the projection into
+  `law::transition` unchanged. The contract refuses an oversized list, a repeated identity or
+  a parent identity before any fence or head change. Each admitted pair contributes only its
+  canonical `DbRef` and 32 opaque digest bytes to the settled head's split payload. The codec
+  preserves caller order and refuses earlier formats and malformed records. Replay recognizes
+  exactly the same cut and ordered pairs, including each digest.
+maps-to: `Next::shape`, `transition`, `Ending::{check_metadata, settled_by}`, `HeadRecord::{bytes, decode}`
+mutation-controls: Drop the pool-independent identity check, admit the v19 head tag, insert a
+  filter length into the new pair layout, or ignore a digest when matching replay.
 
 ## SPLIT-source A settled split refuses source operations before sending
 

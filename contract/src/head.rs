@@ -16,7 +16,7 @@ use crate::segment::{Digest32, LOG_FORMAT, Lsn, SegmentHeader, SegmentId};
 use bytes::Bytes;
 
 /// The head record's format tag, its first bytes ([`HeadRecord::bytes`]).
-pub const HEAD_TAG: &[u8] = b"logkeeper/head/v19\0";
+pub const HEAD_TAG: &[u8] = b"logkeeper/head/v20\0";
 
 /// Maximum number of opaque, host-owned bytes in a head register annex.
 pub const MAX_HEAD_ANNEX: usize = 256;
@@ -33,10 +33,7 @@ pub const MAX_TERMINAL_MEMO: usize = 64;
 /// Maximum number of successors that a split seal can name.
 pub const MAX_SPLIT_SUCCESSORS: usize = 16;
 
-/// Maximum number of opaque filter bytes per split successor.
-pub const MAX_SPLIT_FILTER_BYTES: usize = 256;
-
-pub(crate) fn distinct_split_successors(parent: &DbRef, successors: &[(DbRef, Bytes)]) -> bool {
+pub(crate) fn distinct_split_successors(parent: &DbRef, successors: &[(DbRef, Digest32)]) -> bool {
     successors.iter().enumerate().all(|(i, (child, _))| {
         !child.same_database(parent)
             && !successors[..i].iter().any(|(earlier, _)| child.same_database(earlier))
@@ -91,10 +88,10 @@ pub enum EndCause {
         last: Option<Box<SegmentGenesis>>,
         memo: Bytes,
     },
-    /// A split at the final cut. The successors and their opaque filters are
-    /// recorded in caller order. A split from Hot is rootless, and the sealed
-    /// checkpoint's evidence holds the final segment header.
-    Split { successors: Vec<(DbRef, Bytes)> },
+    /// A split at the final cut. The successors and their host-supplied filter
+    /// digests are recorded in caller order. A split from Hot is rootless,
+    /// and the sealed checkpoint's evidence holds the final segment header.
+    Split { successors: Vec<(DbRef, Digest32)> },
 }
 
 impl Head {
@@ -245,9 +242,9 @@ impl HeadRecord {
                     EndCause::Split { successors } => {
                         out.push(4);
                         out.push(u8::try_from(successors.len()).unwrap_or(u8::MAX));
-                        for (child, filter) in successors {
+                        for (child, filter_digest) in successors {
                             put_db(&mut out, child);
-                            put_bytes(&mut out, filter);
+                            out.extend_from_slice(filter_digest);
                         }
                     }
                 }
@@ -343,11 +340,8 @@ impl HeadRecord {
                         let mut successors = Vec::with_capacity(count);
                         for _ in 0..count {
                             let child = input.db()?;
-                            let len = input.u32()? as usize;
-                            if len > MAX_SPLIT_FILTER_BYTES {
-                                return None;
-                            }
-                            successors.push((child, Bytes::copy_from_slice(input.take(len)?)));
+                            let filter_digest: Digest32 = input.array()?;
+                            successors.push((child, filter_digest));
                         }
                         if !distinct_split_successors(&db, &successors) {
                             return None;
@@ -471,9 +465,10 @@ pub enum Ending {
     /// `EndMismatch { actual }`). `memo` is stored and never interpreted;
     /// see [`MAX_TERMINAL_MEMO`].
     Terminal { expected_end: Lsn, memo: Bytes },
-    /// End exactly at `expected_end` and record the ordered successors.
-    /// [`MAX_SPLIT_SUCCESSORS`] and [`MAX_SPLIT_FILTER_BYTES`] bound the list
-    /// and each filter. Identities (cell and database id) must be distinct
-    /// from each other and the parent. See [`Ending::check_metadata`].
-    Split { successors: Vec<(DbRef, Bytes)>, expected_end: Lsn },
+    /// End exactly at `expected_end` and record the ordered successors, each
+    /// paired with an opaque, host-supplied filter digest. The host owns the
+    /// digest derivation and the filter itself. The list is bounded by
+    /// [`MAX_SPLIT_SUCCESSORS`]. Successor identities (cell and database id)
+    /// must be distinct from each other and the parent. See [`Ending::check_metadata`].
+    Split { successors: Vec<(DbRef, Digest32)>, expected_end: Lsn },
 }

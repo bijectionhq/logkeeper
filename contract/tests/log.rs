@@ -419,7 +419,7 @@ fn head_records_and_five_root_bases_round_trip() {
         let encoded = record.bytes();
         assert_eq!(HeadRecord::decode(&encoded), Some(record.clone()));
         // L8: old HEAD_TAG and unknown LOG_FORMAT are refused.
-        let mut old_tag = b"logkeeper/head/v18\0".to_vec();
+        let mut old_tag = b"logkeeper/head/v19\0".to_vec();
         old_tag.extend_from_slice(&encoded[HEAD_TAG.len()..]);
         assert_eq!(HeadRecord::decode(&old_tag), None);
         for bad_fmt in [LOG_FORMAT - 1, LOG_FORMAT + 1] {
@@ -561,7 +561,7 @@ fn split_head_encoding_bounds_the_ordered_successors() {
     let successors: Vec<_> = (0..MAX_SPLIT_SUCCESSORS)
         .map(|i| {
             let child = DbRef { db: DbId(100 + i as u128), ..g.db.clone() };
-            (child, Bytes::from(vec![i as u8; MAX_SPLIT_FILTER_BYTES]))
+            (child, [i as u8; 32])
         })
         .collect();
     let record = |successors| HeadRecord {
@@ -582,22 +582,41 @@ fn split_head_encoding_bounds_the_ordered_successors() {
     let ordered = record(successors.clone());
     let bytes = ordered.bytes();
     assert_eq!(HeadRecord::decode(&bytes), Some(ordered.clone()));
-    assert!(HeadRecord::decode(&bytes[..bytes.len() - 9]).is_none());
+
+    let mut suffix = vec![4, MAX_SPLIT_SUCCESSORS as u8];
+    for (child, digest) in &successors {
+        for name in [child.cell.as_str(), child.pool.as_str()] {
+            suffix.push(name.len() as u8);
+            suffix.extend_from_slice(name.as_bytes());
+        }
+        suffix.extend_from_slice(&child.db.0.to_be_bytes());
+        suffix.extend_from_slice(digest);
+    }
+    suffix.extend_from_slice(&0u64.to_be_bytes()); // last_masking
+    suffix.extend_from_slice(&0u32.to_be_bytes()); // empty annex
+    assert!(bytes.ends_with(&suffix));
+
+    let tail_len = 8 + 4; // last_masking and empty annex length
+    assert!(HeadRecord::decode(&bytes[..bytes.len() - tail_len - 1]).is_none());
+
     let mut extra = successors.clone();
-    extra.push((DbRef { db: DbId(1000), ..g.db.clone() }, Bytes::new()));
+    extra.push((DbRef { db: DbId(1000), ..g.db.clone() }, [0; 32]));
     let first = successors[0].clone();
-    for invalid in [
-        extra,
-        vec![first.clone(), first.clone()],
-        vec![(g.db.clone(), Bytes::new())],
-        vec![(first.0, Bytes::from(vec![0; MAX_SPLIT_FILTER_BYTES + 1]))],
-    ] {
+    for invalid in [extra, vec![first.clone(), first.clone()], vec![(g.db.clone(), [0; 32])]] {
         assert!(HeadRecord::decode(&record(invalid).bytes()).is_none());
     }
 
-    let mut other_filter = successors;
-    other_filter[0].1 = Bytes::new();
-    assert!(!Ending::Split { expected_end: Lsn(0), successors: other_filter }.settled_by(&ordered.head));
+    let one = record(vec![first]).bytes();
+    let digest_at = one.len() - tail_len - 32;
+    let mut legacy = one[..digest_at].to_vec();
+    let filter = b"private bound";
+    legacy.extend_from_slice(&(filter.len() as u32).to_be_bytes());
+    legacy.extend_from_slice(filter);
+    legacy.extend_from_slice(&one[digest_at + 32..]);
+    assert!(HeadRecord::decode(&legacy).is_none(), "old payload under current tag");
+    legacy[..HEAD_TAG.len()].copy_from_slice(b"logkeeper/head/v19\0");
+    legacy[HEAD_TAG.len()..HEAD_TAG.len() + 2].copy_from_slice(&19u16.to_be_bytes());
+    assert!(HeadRecord::decode(&legacy).is_none(), "v19 plaintext split");
 }
 
 /// TM1: an `End` head's cause is `Lost` iff its basis is `RootBasis::Lost`;

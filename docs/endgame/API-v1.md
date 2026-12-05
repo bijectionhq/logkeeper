@@ -178,12 +178,11 @@ a `dyn Writer`.
 #### `head` (`contract/src/head.rs`)
 
 ```rust
-pub const HEAD_TAG: &[u8] = b"logkeeper/head/v19\0";
+pub const HEAD_TAG: &[u8] = b"logkeeper/head/v20\0";
 pub const MAX_HEAD_ANNEX: usize = 256;
 /// Most bytes a terminal seal's memo may carry.
 pub const MAX_TERMINAL_MEMO: usize = 64;
 pub const MAX_SPLIT_SUCCESSORS: usize = 16;
-pub const MAX_SPLIT_FILTER_BYTES: usize = 256;
 
 pub enum Head {
     Hot { segment: SegmentId, writer: KeyDigest, genesis: SegmentGenesis },
@@ -208,7 +207,7 @@ pub enum EndCause {
     /// `Hot` (reads walk down from it), `None` when it was `Cold`. `memo` is the
     /// caller's, at most `MAX_TERMINAL_MEMO` bytes, never interpreted.
     Terminal { last: Option<Box<SegmentGenesis>>, memo: Bytes },
-    Split { successors: Vec<(DbRef, Bytes)> },
+    Split { successors: Vec<(DbRef, Digest32)> },
 }
 
 pub enum Next {
@@ -232,7 +231,7 @@ pub enum Ending {
     Lost { evidence: LossEvidence, durable: Option<Checkpoint>, successor: Option<(PoolId, DbId)> },
     /// TERM-v1.
     Terminal { expected_end: Lsn, memo: Bytes },
-    Split { successors: Vec<(DbRef, Bytes)>, expected_end: Lsn },
+    Split { successors: Vec<(DbRef, Digest32)>, expected_end: Lsn },
 }
 ```
 
@@ -243,14 +242,15 @@ The cause encoding is:
 - `1 ‖ pool str ‖ db u128` for `Moved`;
 - `2 ‖ opt(pool str ‖ db u128)` for `Lost`;
 - `3 ‖ opt(u32 len ‖ genesis) ‖ u16 len ‖ memo` for `Terminal`;
-- `4 ‖ u8 count ‖ (db_ref ‖ u32 length ‖ filter_bytes)[count]` for `Split`. A `db_ref` is the canonical
+- `4 ‖ u8 count ‖ (db_ref ‖ filter_digest 32)[count]` for `Split`. A `db_ref` is the canonical
   cell and pool strings (each `u8 length ‖ UTF-8 bytes`) followed by the `u128` database id.
+  The host supplies each `Digest32` and owns its derivation. The codec writes each digest verbatim.
 
 `decode` refuses (returns `None`) for:
 - a memo longer than `MAX_TERMINAL_MEMO`;
 - a `last` whose `db` differs from the record's;
 - a `last` whose `base > end + 1`;
-- a split count or filter over its bound, a duplicate or parent identity, or a truncated split;
+- a split count over `MAX_SPLIT_SUCCESSORS`, a duplicate or parent identity, or a truncated split;
 - any other cause byte. Old head tags and log formats are refused as well.
 
 `Head::End`'s `lost: bool` is gone. The invariant it carried becomes `Head::check_basis`:
@@ -505,10 +505,10 @@ The role traits group the methods by operation:
 | `fence`, `trim`, `drop_segment` | `Maintenance` |
 | `witness` | `Clock` |
 
-In contract 0.4.0 and `LOG_FORMAT = 19`, `SegmentGenesis`, `SegmentHeader` and `HeadRecord`
+In contract 0.5.0 and `LOG_FORMAT = 20`, `SegmentGenesis`, `SegmentHeader` and `HeadRecord`
 encode the feed key immediately after the database reference as a u8 length followed by the bytes.
-Older formats are refused. Segment IDs use `logkeeper/segment/v20\0`, head records use
-`logkeeper/head/v19\0`, and inclusion proofs use `logkeeper/proof/v18\0`.
+Older formats are refused. Segment IDs use `logkeeper/segment/v21\0`, head records use
+`logkeeper/head/v20\0`, and inclusion proofs use `logkeeper/proof/v19\0`.
 
 | Boundary | Plaintext commitment contract |
 |---|---|
@@ -599,7 +599,7 @@ pub trait LogHarness {
 }
 ```
 
-`log_history::VERSION` is 17. Exported next kinds include `"split"`.
+`log_history::VERSION` is 20. Exported next kinds include `"split"`.
 
 ### 2.5 `logkeeper-contract::sign`: zeroizing `Signer` (§9, OQ-5)
 
@@ -631,8 +631,8 @@ signatures are standard, so this changes no bytes on the wire or at rest. `Signe
   predecessor links. `verify_with` allows `2 + 2 * walk.len() + steps.len()` root fetches, using the
   proof's encoded item counts, and returns `ProofError::RootFetchBudget` before issuing any excess fetch.
   `ProofError::ForkParent` covers a parent checkpoint mismatch.
-- Keeper fence and repair requests follow §4.5. Segment wire version `0xEA` and proof tag v18 require
-  log format 19. Keeper WAL generations use `LKSEGW24` and checkpoint files use `LKCUT005` and `LKSLOT05`.
+- Keeper fence and repair requests follow §4.5. Segment wire version `0xE9` and proof tag v19 require
+  log format 20. Keeper WAL generations use `LKSEGW25` and checkpoint files use `LKCUT006` and `LKSLOT06`.
 
 ---
 
@@ -754,7 +754,7 @@ The Lean head model (`verification/lean/Logkeeper/Ideal/System.lean`, `Step`) ha
    Otherwise `current.version != expected` gives `Definite(HeadMoved { current })`.
 4. **Validate the inputs** (contract checks, before any fence):
    - A terminal memo longer than `MAX_TERMINAL_MEMO` → `MemoTooLarge { len }`.
-   - A split list or filter over its respective limit → `TooLarge { max }`. A repeated or parent
+   - A split list over `MAX_SPLIT_SUCCESSORS` → `TooLarge { max }`. A repeated or parent
      database identity → `InvalidBasis`.
    - The handover, moved and durable checkpoints must verify: `same_database`, then `Checkpoint::verify`
      (giving `InvalidBasis`, `InvalidFence`, `RootUnavailable` or `ForkParent`). `verify`'s `FetchedRoot.bytes`
@@ -953,7 +953,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | | `Writer::checkpoint` (a failover predecessor below `E`) | C | `tests/log/checkpoint.rs::after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end` | — |
 | `Expired` → same | `Writer::append` (roll due before sending, or every member definitely refused with an expiry among them) | D | `tests/log/append_and_outcome.rs::a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch`; `tests/log/append_and_outcome.rs::every_member_expiring_is_expired` | — |
 | `TooLarge{max}` → same | `Writer::append` (more than `MAX_APPEND_RECORDS`, before sending) | C | *`tests/log/append_and_outcome.rs::an_oversized_batch_is_too_large_and_sends_nothing`* (c5) | — |
-| `TooLarge { max }` (split) | `Heads::seal` (list or filter over its bound) | D | `testkit/src/conformance/log/split.rs::invalid_split_successors_are_refused_before_any_fence` | — |
+| `TooLarge { max }` (split) | `Heads::seal` (list over `MAX_SPLIT_SUCCESSORS`) | D | `testkit/src/conformance/log/split.rs::invalid_split_successors_are_refused_before_any_fence` | — |
 | `TooLarge { max: MAX_HEAD_ANNEX }` | `Heads::set_annex` (annex over its bound) | D | `testkit/src/conformance/log/annex.rs::annex_survives_seals_and_keeps_the_writer` | — |
 | `HeadMoved { current }`, `Ended { current }` | `Heads::set_annex` (stale version or observed End) | D | `testkit/src/conformance/log/annex.rs::an_annex_write_retries_after_a_seal` and the bound case above | Use the returned open head to reconsider the write. |
 | `Unknown(Register)` (annex) | `Heads::set_annex` (an ambiguous CAS whose re-read did not settle it) | U | `tests/log/annex.rs::ambiguous_annex_writes_settle_only_when_the_requested_bytes_are_observed` | Re-read and compare the annex bytes. |
@@ -1220,7 +1220,7 @@ RTDB mirrors the contract in `rust/crates/logkeeper/src/log.rs` (`rtdb-logkeeper
 | roll logic (`needs_reseal`, `reseal`) | `writer.needs_reseal()`, `writer.reseal(checkpoint)` (consumes; on `ResealFailed { writer: Some(w) }` keep `w`) |
 | `logkeeper/src/db_log.rs` `log_error` | Map `Refusal` and `WriteError`: `Definite(Fenced)` → `DbLogError::Fenced`; `Unknown(_)` → `DbLogError::Unavailable` (an outcome-unknown class); `Definite(Unreachable)` → `DbLogError::Unavailable` with "nothing applied"; `HeadMoved` → `DbLogError::Unavailable` as `Moved` is today; `EndMismatch`, `Exhausted`, `Uncommitted` → `DbLogError::Unavailable` |
 
-The RTDB split-terminal integration is listed under [Split ending](HEADS-v1.md#split-ending) and
+The RTDB split filter digest integration is listed under [Split ending](HEADS-v1.md#split-ending) and
 [the crate graph delta](../CRATE-GRAPH.md#split-ending-delta).
 
 ### 8.5 What `rtdb.adapter.v1.seal_terminal` maps to

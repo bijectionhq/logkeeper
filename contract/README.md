@@ -13,7 +13,7 @@ contract specified in [docs/endgame/CONTRACT.md](../docs/endgame/CONTRACT.md).
   `Writer` capability.
 - **Head register & segments:** `Head::{Hot, Cold, End}`, `EndCause`, `HeadRecord`, `Next`, `Ending`,
   `SegmentGenesis`, `SegmentHeader`, `SegmentRef`, `Predecessor`, `Appended`,
-  `Page`, `Query`, `Answer`, `Fresh`, `Feed`, `LOG_FORMAT = 14`.
+  `Page`, `Query`, `Answer`, `Fresh`, `Feed`, `LOG_FORMAT = 20`.
 - **One `Checkpoint` & five `RootBasis` variants:** `Checkpoint`,
   `CheckpointEvidence::{Committed, Sealed}`, `CheckpointError`,
   `Checkpoint::verify(verifier, fetch)`, `Checkpoint::verify_evidence`,

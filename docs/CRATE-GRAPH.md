@@ -1101,15 +1101,15 @@ replaces the full name sweep cited by audit-2 finding 2 (C11). See
 
 #### Split ending delta
 
-The RTDB `split-terminal` lane can use these names directly from `logkeeper_contract`.
+The RTDB `header-privacy` lane can use these names directly from `logkeeper_contract`.
 
 | Boundary | RTDB integration |
 |---|---|
-| Seal request | `Next::End(Ending::Split { successors: Vec<(DbRef, Bytes)>, expected_end: Lsn })` through `Heads::seal`. The expected cut serves the same role as on `Terminal`. |
-| Settled head | `Head::End { cause: EndCause::Split { successors }, end, .. }`. Match `root: Some(_)` to identify a parked split. For a hot split, `Head::split_segment()` exposes the final segment header in the sealed basis. |
-| Refusals | `MAX_SPLIT_SUCCESSORS = 16`, `MAX_SPLIT_FILTER_BYTES = 256`. Excess gives `Definite(TooLarge { max })`. Duplicate or parent identity gives `Definite(InvalidBasis)`. Every subsequent append, fence or seal observes `Definite(Ended { current })` when the split is visible. |
-| Replay | Re-read the head after `Unknown` and use `Ending::settled_by` with the same cut, list order and bytes. `Writer::reseal` returns `Ended` without a writer. |
-| Formats | Contract package `0.2.0`, `LOG_FORMAT = 17`, head v17, inclusion proof v16, segment wire `0xEC`, keeper WAL `LKSEGW22`, keeper checkpoints `LKCUT003` and `LKSLOT03`. Earlier formats are refused. |
+| Seal request | `Next::End(Ending::Split { successors: Vec<(DbRef, Digest32)>, expected_end: Lsn })` through `Heads::seal`. Each tuple is `(child, filter_digest)`, where `Digest32 = [u8; 32]`. RTDB supplies the digest and owns salting and filter storage. |
+| Settled head | `Head::End { cause: EndCause::Split { successors }, end, .. }` carries the same `Vec<(DbRef, Digest32)>`. Match `root: Some(_)` to identify a parked split. For a hot split, `Head::split_segment()` exposes the final segment header in the sealed basis. |
+| Refusals | `MAX_SPLIT_SUCCESSORS = 16`. Excess gives `Definite(TooLarge { max })`. Duplicate or parent identity gives `Definite(InvalidBasis)`. Every subsequent append, fence or seal observes `Definite(Ended { current })` when the split is visible. |
+| Replay | Re-read the head after `Unknown` and use `Ending::settled_by` with the same cut and ordered refs and digests. `Writer::reseal` returns `Ended` without a writer. |
+| Formats | Contract package `0.5.0`, `LOG_FORMAT = 20`, `HEAD_TAG = b"logkeeper/head/v20\0"`, segment ID v21, inclusion proof v19, segment wire `0xE9`, keeper WAL `LKSEGW25`, manifest `LKCUT006`, slot `LKSLOT06`, conformance history v20. Earlier formats are refused. |
 | Testkit | `MemoryLog` and `FaultLog` exercise split through the existing role traits. Fault injection uses `LogCall::Seal`, with no new harness method. |
 
 See [Split ending](endgame/HEADS-v1.md#split-ending) for the persistence and final-cut rules.

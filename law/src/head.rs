@@ -63,6 +63,8 @@ pub enum EndingShape {
     /// `evidence_covers`: `LossEvidence::covers` over the hot segment's members.
     Lost { evidence_covers: bool },
     Terminal { expected_end: u64 },
+    /// Only the cut enters the transition table. The contract checks successor
+    /// identities and carries the host's opaque filter digests into the head.
     Split { expected_end: u64 },
 }
 
@@ -264,6 +266,15 @@ fn reroot(cold: u64, checkpointed: bool, through: u64, leaves: u64, fold_matches
                     Recovered::Fenced(_) => out == Err::<Transition, Refusal>(Refusal::NotLost),
                 }
             },
+            NextShape::End(EndingShape::Split { expected_end }) => match recovered {
+                Recovered::NotRun => out == Ok::<Transition, Refusal>(Transition::Fence),
+                Recovered::NoQuorum => out == Err::<Transition, Refusal>(Refusal::Unreachable),
+                Recovered::Fenced(e) => if expected_end != e.through {
+                    out == Err::<Transition, Refusal>(Refusal::EndMismatch { actual: e.through })
+                } else {
+                    out == Ok::<Transition, Refusal>(Transition::End { kind: EndKind::Split, end: e.through })
+                },
+            },
             _ => match recovered {
                 Recovered::NotRun => out == Ok::<Transition, Refusal>(Transition::Fence),
                 Recovered::NoQuorum => out == Err::<Transition, Refusal>(Refusal::Unreachable),
@@ -301,12 +312,7 @@ fn reroot(cold: u64, checkpointed: bool, through: u64, leaves: u64, fold_matches
                     } else {
                         out == Ok::<Transition, Refusal>(Transition::End { kind: EndKind::Terminal, end: e.through })
                     },
-                    NextShape::End(EndingShape::Split { expected_end }) => if expected_end != e.through {
-                        out == Err::<Transition, Refusal>(Refusal::EndMismatch { actual: e.through })
-                    } else {
-                        out == Ok::<Transition, Refusal>(Transition::End { kind: EndKind::Split, end: e.through })
-                    },
-                    // `Reroot` and `Moved` without a checkpoint were refused above.
+                    // The preceding rows handle the remaining shapes.
                     _ => out == Err::<Transition, Refusal>(Refusal::InvalidBasis),
                 },
             },
@@ -384,6 +390,11 @@ pub fn transition(head: HeadShape, next: NextShape, recovered: Recovered) -> Res
                     }
                 }
             }
+            NextShape::End(EndingShape::Split { expected_end }) => match recovered {
+                Recovered::NotRun => Ok(Transition::Fence),
+                Recovered::NoQuorum => Err(Refusal::Unreachable),
+                Recovered::Fenced(e) => split_end(expected_end, e.through),
+            },
             _ => match recovered {
                 Recovered::NotRun => Ok(Transition::Fence),
                 Recovered::NoQuorum => Err(Refusal::Unreachable),
@@ -405,7 +416,6 @@ pub fn transition(head: HeadShape, next: NextShape, recovered: Recovered) -> Res
                         Err(refusal) => Err(refusal),
                     },
                     NextShape::End(EndingShape::Terminal { expected_end }) => terminal_end(expected_end, e.through),
-                    NextShape::End(EndingShape::Split { expected_end }) => split_end(expected_end, e.through),
                     _ => Err(Refusal::InvalidBasis),
                 },
             },
@@ -527,7 +537,7 @@ mod tests {
     fn split_matches_terminal_admission_and_is_irrevocable() {
         for head in [HeadShape::Hot, cold(true), cold(false)] {
             for recovered in all_recovered() {
-                for expected in [T - 1, T, E, E + 1] {
+                for expected in [0, T - 1, T, E, E + 1, u64::MAX] {
                     let expected_transition = transition(head, terminal(expected), recovered)
                         .map(|effect| match effect {
                             Transition::End { kind: EndKind::Terminal, end } => {

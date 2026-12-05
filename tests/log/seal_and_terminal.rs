@@ -80,9 +80,9 @@ async fn a_head_of_another_format_is_refused_before_any_fence() {
     // Rewrite the register under the previous head format's tag.
     let key = head_key(&db);
     let (bytes, tag) = world.registers.get(&key).await.unwrap().unwrap();
-    let mut old = b"logkeeper/head/v18\0".to_vec();
-    old.extend_from_slice(&18u16.to_be_bytes());
-    old.extend_from_slice(&bytes[logkeeper_contract::HEAD_TAG.len() + 2..bytes.len() - 4]);
+    let mut old = b"logkeeper/head/v19\0".to_vec();
+    old.extend_from_slice(&19u16.to_be_bytes());
+    old.extend_from_slice(&bytes[logkeeper_contract::HEAD_TAG.len() + 2..]);
     world
         .registers
         .put(&key, Bytes::from(old.clone()), Condition::Matches(tag))
@@ -90,6 +90,7 @@ async fn a_head_of_another_format_is_refused_before_any_fence() {
         .unwrap();
     tokio::time::sleep(Q * 2).await;
     let other = world.log(2);
+    assert_eq!(other.head(&db).await, Err(Refusal::FormatUnsupported));
     assert_eq!(
         other
             .seal(&db, head.version, Next::Hot { checkpoint: None })

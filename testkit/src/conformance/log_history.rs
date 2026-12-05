@@ -28,7 +28,7 @@ use logkeeper_contract::{
 };
 
 /// The export format's version.
-pub const VERSION: u8 = 19;
+pub const VERSION: u8 = 20;
 
 /// One operation on one database.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

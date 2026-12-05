@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use logkeeper_contract::{
-    EndCause, Ending, Feed, Head, Heads, Lsn, MAX_SPLIT_FILTER_BYTES, MAX_SPLIT_SUCCESSORS,
-    Maintenance, Next, Reads, Refusal, ResealFailed, UnknownCause, WriteError,
+    EndCause, Ending, Feed, Head, Heads, Lsn, MAX_SPLIT_SUCCESSORS, Maintenance, Next, Reads,
+    Refusal, ResealFailed, UnknownCause, WriteError,
 };
 
 use crate::{FaultLog, LogCall};
@@ -13,10 +13,7 @@ pub(super) async fn a_hot_split_settles_and_closes_the_source<H: LogHarness>(har
     let sealer = FaultLog::new(harness.node(1));
     let db = harness.db(440);
     let (woke, writer, segment, app) = hot_with(&owner, &db, vec![record(b"a")]).await;
-    let successors = vec![
-        (harness.db(441), Bytes::from_static(b"\0left")),
-        (harness.db(442), Bytes::from_static(b"\xffright")),
-    ];
+    let successors = vec![(harness.db(441), [0x12; 32]), (harness.db(442), [0xff; 32])];
     let ending = Ending::Split {
         expected_end: Lsn(1),
         successors: successors.clone(),
@@ -48,12 +45,21 @@ pub(super) async fn a_hot_split_settles_and_closes_the_source<H: LogHarness>(har
     let observed = owner.head(&db).await.unwrap().unwrap();
     assert_eq!(observed, settled);
     assert!(ending.settled_by(&observed.value));
-    let mut reordered = successors;
+    let mut reordered = successors.clone();
     reordered.reverse();
     assert!(
         !Ending::Split {
             expected_end: Lsn(1),
             successors: reordered
+        }
+        .settled_by(&observed.value)
+    );
+    let mut different_digest = successors;
+    different_digest[0].1[31] ^= 1;
+    assert!(
+        !Ending::Split {
+            expected_end: Lsn(1),
+            successors: different_digest,
         }
         .settled_by(&observed.value)
     );
@@ -95,7 +101,7 @@ pub(super) async fn a_parked_split_carries_the_exact_cut<H: LogHarness>(harness:
     let db = harness.db(443);
     let root = Bytes::from_static(b"birth");
     let parked = log.create(&db, root.clone()).await.unwrap();
-    let successors = vec![(harness.db(444), Bytes::new())];
+    let successors = vec![(harness.db(444), [0; 32])];
     let split = |expected_end| {
         Next::End(Ending::Split {
             expected_end,
@@ -116,8 +122,8 @@ pub(super) async fn a_parked_split_carries_the_exact_cut<H: LogHarness>(harness:
         .into_head();
     assert!(matches!(
         &head.value,
-        Head::End { end: Lsn(0), root: Some(saved), cause: EndCause::Split { .. }, .. }
-            if saved == &root
+        Head::End { end: Lsn(0), root: Some(saved), cause: EndCause::Split { successors: recorded }, .. }
+            if saved == &root && recorded == &successors
     ));
     assert!(head.value.split_segment().is_none());
 }
@@ -141,29 +147,14 @@ pub(super) async fn invalid_split_successors_are_refused_before_any_fence<H: Log
     for (successors, refusal) in [
         (
             (0..=MAX_SPLIT_SUCCESSORS)
-                .map(|i| (harness.db(450 + i as u128), Bytes::new()))
+                .map(|i| (harness.db(450 + i as u128), [0; 32]))
                 .collect(),
             Refusal::TooLarge {
                 max: MAX_SPLIT_SUCCESSORS,
             },
         ),
-        (
-            vec![(
-                child.clone(),
-                Bytes::from(vec![0; MAX_SPLIT_FILTER_BYTES + 1]),
-            )],
-            Refusal::TooLarge {
-                max: MAX_SPLIT_FILTER_BYTES,
-            },
-        ),
-        (
-            vec![
-                (child, Bytes::new()),
-                (duplicate, Bytes::from_static(b"different")),
-            ],
-            Refusal::InvalidBasis,
-        ),
-        (vec![(parent, Bytes::new())], Refusal::InvalidBasis),
+        (vec![(child, [0; 32]), (duplicate, [1; 32])], Refusal::InvalidBasis),
+        (vec![(parent, [0; 32])], Refusal::InvalidBasis),
     ] {
         assert_eq!(
             log.seal(

@@ -164,6 +164,9 @@ fn wal_round_trips_and_refuses_old_magic() {
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
+        (wal_name(1), [b"LKSEGW24".as_slice(), &[0xEA], &1u64.to_be_bytes()].concat()),
+        ("checkpoint".into(), [b"LKCUT005".as_slice(), &[0xEA]].concat()),
+        ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT05".as_slice(), &[0xEA]].concat()),
         (wal_name(1), [b"LKSEGW23".as_slice(), &[0xEB], &1u64.to_be_bytes()].concat()),
         ("checkpoint".into(), [b"LKCUT004".as_slice(), &[0xEB]].concat()),
         ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT04".as_slice(), &[0xEB]].concat()),

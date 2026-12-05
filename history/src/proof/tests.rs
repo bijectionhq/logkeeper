@@ -765,7 +765,7 @@ fn proofs_round_trip_and_refuse_old_version_tag() {
         InclusionProof::decode(&bytes[..bytes.len() - 1]),
         Err(ProofError::Encoding)
     );
-    let mut old = b"logkeeper/proof/v17\0".to_vec();
+    let mut old = b"logkeeper/proof/v18\0".to_vec();
     old.extend_from_slice(&bytes[PROOF_TAG.len()..]);
     assert_eq!(InclusionProof::decode(&old), Err(ProofError::Encoding));
     // The record is encoded as its sealed bytes alone; a leading byte that
