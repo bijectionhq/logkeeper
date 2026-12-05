@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    BatchSeal, BoxFuture, DbRef, Fresh, Head, HeadVersion, Lsn, Member, Page, PlainBatch, Predecessor, Query, ReadResult, Reads,
+    BatchSeal, BoxFuture, DbRef, Fresh, Head, Lsn, Member, Page, PlainBatch, Predecessor, Query, ReadResult, Reads,
     Record, RecoveryBound, Refusal, SegmentId, SegmentKeyError, SegmentKeys, SegmentRef, Versioned,
     open_record_payload,
 };
@@ -12,10 +12,7 @@ impl MemoryLog {
     pub(super) fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>> {
         Box::pin(async move {
             self.scoped(db)?;
-            Ok(self.lock().heads.get(db).map(|(value, version, _)| Versioned {
-                value: value.clone(),
-                version: HeadVersion(*version),
-            }))
+            Ok(self.lock().heads.get(db).map(|(head, _)| head.clone()))
         })
     }
 

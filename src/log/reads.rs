@@ -17,10 +17,7 @@ impl Log {
     /// The head, by a strongly consistent read. Never caches.
     pub async fn head(&self, db: &DbRef) -> ReadResult<Option<Versioned<Head>>> {
         self.scoped(db)?;
-        Ok(self.read_head(db).await?.map(|(record, _)| Versioned {
-            value: record.head,
-            version: record.version,
-        }))
+        Ok(self.read_head(db).await?.map(|(record, _)| record.into()))
     }
 
     /// One fresh-read query (`IDEAL.md` §0.3 item 1, single reader rule):

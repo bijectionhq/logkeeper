@@ -1137,6 +1137,22 @@ verify these openings against the following contract without obtaining the data 
 
 See [HEADS-v1 plaintext commitments](endgame/HEADS-v1.md#plaintext-commitments).
 
+#### Head annex delta
+
+The RTDB restorable-floor lane can store its value in the same register observation as the head.
+
+| Boundary | RTDB integration |
+|---|---|
+| Read | `logkeeper_contract::Versioned<Head>::annex: Bytes` is returned by `Reads::head`, `Reads::heads` and head writes alongside `value` and `version`. New registers start empty. |
+| Write | Forward required `logkeeper_contract::Heads::set_annex(&DbRef, HeadVersion, Bytes) -> BoxFuture<'_, WriteResult<Versioned<Head>>>` in wrappers. `logkeeper::Log::set_annex` is also an inherent async method. `logkeeper_contract::MAX_HEAD_ANNEX = 256`. |
+| Conflicts | On `HeadMoved { current }`, reconsider the annex write at the returned head. An ended head refuses an annex CAS as `Ended { current }`. Re-read `Unknown(Register)` and compare the requested and observed bytes. |
+| Seal retry | `Versioned<Head>::differs_only_by_annex(&self, other: &Self) -> bool` compares same-register observations. Retry a stale seal at the newer version when this comparison succeeds. Logkeeper retries an in-flight seal after an annex-only CAS loss. Seals carry the winning observation's annex. |
+| Feed and epoch | Annex writes produce no lifecycle events. Hosts must publish no feed entry for them and keep the writer epoch from the Hot seal that installed the writer. |
+| Format | Contract `0.4.0`, `LOG_FORMAT = 19`, head tag `logkeeper/head/v19\0`, segment ID v20, inclusion proof v18, wire `0xEA`, keeper WAL `LKSEGW24`, manifest `LKCUT005`, slot `LKSLOT05`, conformance history v19. Older encodings are refused. |
+| Testkit | `MemoryLog` and `FaultLog` support the same method. `LogCall::SetAnnex` injects the annex write outcome. |
+
+See [Head annex](endgame/HEADS-v1.md#head-annex) for ordering and error semantics.
+
 #### Historical RTDB import snapshot
 
 What RTDB named before migration (a grep of `rtdb/rust` at `origin/main`, 2026-12-04):

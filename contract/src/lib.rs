@@ -7,11 +7,12 @@
 //! one per-segment data key `K_S` in the key home (`keys/<domain>/db/<db>/seg/<segment>`),
 //! and three fixed members, one per zone. One register per database,
 //! `head/<pool>/<hh>/<db>`, decides who writes; its compare-and-set inside
-//! [`Heads::seal`] is the only authority act, and no clock takes part in it.
+//! [`Heads::seal`] decides lifecycle state, and no clock takes part in it.
 //! The role traits split the interface (API-v1 conditions 3 and 4):
 //!
 //! - [`Heads::seal`]: `logkeeper_law::transition` decides; fence and recover,
 //!   prepare `next`, CAS the head. `Next::Hot` returns the only [`Writer`].
+//! - [`Heads::set_annex`]: replace the host-owned bytes without changing lifecycle state.
 //! - [`Writer::append`]: seals record payloads under `K_S` (random nonce) and
 //!   appends ciphertext in one keeper round trip. Returns [`Appended`] with the
 //!   ciphertext chain digest at `end`. Each record supplies its opaque plaintext commitment.
@@ -96,7 +97,7 @@ pub use error::{ReadResult, Refusal, Unknown, UnknownCause, WriteError, WriteRes
 pub use feed_key::{FeedKey, MAX_FEED_KEY_BYTES};
 pub use genesis::{SegmentGenesis, SegmentRef};
 pub use head::{
-    EndCause, Ending, HEAD_TAG, Head, HeadRecord, HeadVersion, MAX_SPLIT_FILTER_BYTES,
+    EndCause, Ending, HEAD_TAG, Head, HeadRecord, HeadVersion, MAX_HEAD_ANNEX, MAX_SPLIT_FILTER_BYTES,
     MAX_SPLIT_SUCCESSORS, MAX_TERMINAL_MEMO, Next, Versioned,
 };
 pub use identity::{

@@ -447,6 +447,58 @@ format preceded the [plaintext commitment cutover](#plaintext-commitments).
 See [API-v1](API-v1.md#3-the-transition-table-lawtransition) for transition and outcome rows and
 [the RTDB delta](../CRATE-GRAPH.md#split-ending-delta) for integration names.
 
+## Head annex
+
+`Reads::head` and `Reads::heads` return `Versioned<Head> { value, version, annex }`.
+The annex is an opaque `Bytes` value owned by the host. Logkeeper stores and compares the
+bytes without interpreting them. Create and adopt start a new register with an empty annex.
+Every seal carries forward the annex of the exact register version it replaces, including
+roll, park, wake, re-root and every ending.
+
+`Heads::set_annex(db, expected, annex) -> WriteResult<Versioned<Head>>` is a register CAS
+on a Hot or Cold head. It preserves the entire `Head`, including the segment, checkpoint
+and cut, and advances the register version by one even when the bytes are unchanged. Pass
+an empty value to clear it. A value larger than `MAX_HEAD_ANNEX = 256` bytes is refused as
+`Definite(TooLarge { max: MAX_HEAD_ANNEX })`. A stale version gives `Definite(HeadMoved { current })`.
+An observed End always gives `Definite(Ended { current })`, including with a stale version.
+The operation takes no keeper action and is **never a lifecycle event**. Hosts must never
+publish a feed entry for an annex-only CAS.
+
+The two writes share one ordering. If the annex CAS wins before an in-flight seal's CAS,
+the seal re-reads and retries from the newer version when only the annex changed. The retry
+carries the newer bytes. A Hot installation prepared on the losing attempt follows the
+usual lost-CAS cleanup. The retry prepares its key against the new expected version.
+If the seal wins first, the annex write sees `HeadMoved` or `Ended`. On `HeadMoved`, the
+host can check the returned state and retry the annex CAS at that version if the update
+is still valid. Each retry uses the whole new observation as its basis.
+
+If a seal first reads the register after an annex CAS has already made its supplied
+`expected` stale, the caller can compare the observation that supplied `expected` with
+the returned `HeadMoved.current` using `Versioned<Head>::differs_only_by_annex(&self, other)`.
+True means they have different versions and the same open `Head`. This includes writes of
+identical bytes and changes that were later reversed. Compare observations from the same
+register and retry the same seal at the newer version. A different head requires the
+normal lifecycle conflict handling.
+
+On `Unknown(Register)`, re-read with `Reads::head`. An annex update is settled when the
+head carries the requested bytes. The client can resolve its own ambiguous put when it
+observes those bytes at a version newer than the expected one. If another operation has
+superseded the bytes, use the new observation to decide whether to attempt a new CAS.
+For a seal, if the original head is still present and only the annex version advanced,
+retry the seal at that version. The stored seal nonce survives annex writes, so a seal that
+won before its reply was lost can still settle from its nonce if the lifecycle state has
+since only seen annex writes.
+
+A host deriving its writer epoch from the version at which a Hot seal installed the
+writer keeps that installation version for the life of that writer. An annex CAS leaves
+the writer, segment and epoch unchanged. Even when a later annex write is visible while
+recovering an ambiguous Hot seal, `Sealed::Hot.head.version` is the installation version.
+
+Contract 0.4.0 uses `LOG_FORMAT = 19` and head tag `logkeeper/head/v19\0`. The annex is
+a mandatory `u32` big-endian byte length followed by that many bytes after the encoded
+head state. Older head values and out-of-bounds annex fields are refused as
+`FormatUnsupported`. See [the RTDB delta](../CRATE-GRAPH.md#head-annex-delta).
+
 ## H10. Equivocation of `previous_last`
 
 `previous_last` is signed, so two seals at one `last` with different `previous_last` equivocate (H7).
@@ -464,9 +516,10 @@ See [API-v1](API-v1.md#3-the-transition-table-lawtransition) for transition and 
 | H8, H9 holding | `seal_holds(previous_last, last, at)` |
 | Equivocation reaches the writer | `append_equivocation(sent, any_held, any_equivocated) -> EquivocationReport { NotSeen, Definite, Unknown }` |
 | Recovery bound after equivocation | `recovery_bound(verified_through, held: SealSpan, linked) -> Option<u64>` |
+| Annex self-transition | `transition(head, NextShape::SetAnnex, Recovered::NotRun)` gives `Transition::KeepHead` for Hot or Cold and `Ended` for End |
 
 Proof tasks: `HEADS-H2-previous-admission`, `HEADS-H4-seal-link`, `HEADS-H7-equivocation`, `HEADS-lean-batch-payload`,
-`HEADS-reverify-seal-areas`, `HEADS-H8-reseal-keeps-previous` and `HEADS-recovery-bound`
+`HEADS-reverify-seal-areas`, `HEADS-H8-reseal-keeps-previous`, `HEADS-recovery-bound` and `HEAD-ANNEX-transition`
 (`docs/endgame/PROOF-TASKS.md`).
 
 ## RTDB delta

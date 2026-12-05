@@ -1,4 +1,4 @@
-//! The seal table (API-v1 §3, SPEC §9): which transition a `seal` carries out,
+//! The head transition table (API-v1 §3, SPEC §9),
 //! as one pure function over the shapes of the head, the requested next state
 //! and what fencing the hot segment recovered. `logkeeper::Log::seal` and the
 //! test kit's `MemoryLog::seal` decide through [`transition`] and only carry
@@ -65,7 +65,7 @@ pub enum EndingShape {
     Split { expected_end: u64 },
 }
 
-/// The shape of the requested next head.
+/// The shape of the requested head operation.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub enum NextShape {
@@ -75,6 +75,7 @@ pub enum NextShape {
     /// `fold_matches`: `chain_fold_leaves(prev.chain, leaves) == chain`.
     Reroot { through: u64, leaves: u64, fold_matches: bool },
     End(EndingShape),
+    SetAnnex,
 }
 
 /// What fencing the hot segment produced.
@@ -89,7 +90,7 @@ pub enum Recovered {
     NoQuorum,
 }
 
-/// The one effect a seal carries out. Effects decide nothing.
+/// The one effect a head operation carries out. Effects decide nothing.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub enum Transition {
@@ -106,6 +107,8 @@ pub enum Transition {
     /// Resolve the durable point (`durable`, else the birth basis), then CAS
     /// `End { cause: Lost }` without a fence quorum.
     DeclareLoss,
+    /// CAS the annex, preserving all head state without fencing.
+    KeepHead,
 }
 
 /// Why a seal changes nothing.
@@ -232,7 +235,7 @@ fn reroot(cold: u64, checkpointed: bool, through: u64, leaves: u64, fold_matches
     }
 }
 
-/// The seal table (API-v1 §3). Total: every input is a transition or a
+/// The head transition table (API-v1 §3). Total: every input is a transition or a
 /// refusal, with no panic and no overflow. Each `ensures` clause is one
 /// section of the table, its rows in order (the first matching row wins).
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
@@ -244,6 +247,10 @@ fn reroot(cold: u64, checkpointed: bool, through: u64, leaves: u64, fold_matches
     // §3.2: a `Hot` head.
     match head {
         HeadShape::Hot => match next {
+            NextShape::SetAnnex => match recovered {
+                Recovered::NotRun => out == Ok::<Transition, Refusal>(Transition::KeepHead),
+                _ => out == Err::<Transition, Refusal>(Refusal::Inconsistent),
+            },
             NextShape::Reroot { .. } => out == Err::<Transition, Refusal>(Refusal::InvalidBasis),
             NextShape::End(EndingShape::Moved { checkpoint: None }) =>
                 out == Err::<Transition, Refusal>(Refusal::InvalidBasis),
@@ -309,6 +316,7 @@ fn reroot(cold: u64, checkpointed: bool, through: u64, leaves: u64, fold_matches
     match head {
         HeadShape::Cold { through, checkpointed } => match recovered {
             Recovered::NotRun => match next {
+                NextShape::SetAnnex => out == Ok::<Transition, Refusal>(Transition::KeepHead),
                 NextShape::Hot { handover } => match handover {
                     Some(_) => out == Err::<Transition, Refusal>(Refusal::InvalidBasis),
                     None => if through >= u64::MAX - 1 {
@@ -357,6 +365,10 @@ pub fn transition(head: HeadShape, next: NextShape, recovered: Recovered) -> Res
     match head {
         HeadShape::End { kind, .. } => Err(Refusal::Ended { kind }),
         HeadShape::Hot => match next {
+            NextShape::SetAnnex => match recovered {
+                Recovered::NotRun => Ok(Transition::KeepHead),
+                _ => Err(Refusal::Inconsistent),
+            },
             // Refusals that need no `E` come before the fence (§3.4).
             NextShape::Reroot { .. } => Err(Refusal::InvalidBasis),
             NextShape::End(EndingShape::Moved { checkpoint: None }) => Err(Refusal::InvalidBasis),
@@ -401,6 +413,7 @@ pub fn transition(head: HeadShape, next: NextShape, recovered: Recovered) -> Res
             Recovered::NotRun => match next {
                 NextShape::Hot { handover: Some(_) } => Err(Refusal::InvalidBasis),
                 NextShape::Hot { handover: None } => install_at(through),
+                NextShape::SetAnnex => Ok(Transition::KeepHead),
                 NextShape::Park { .. } => Err(Refusal::InvalidBasis),
                 NextShape::Reroot { through: to, leaves, fold_matches } => {
                     reroot(through, checkpointed, to, leaves, fold_matches)
@@ -479,11 +492,34 @@ mod tests {
             split(E),
             split(T),
             split(0),
+            NextShape::SetAnnex,
         ]
     }
 
     fn all_recovered() -> Vec<Recovered> {
         vec![Recovered::NotRun, fenced(), Recovered::Fenced(at(T, OTHER)), Recovered::NoQuorum]
+    }
+
+    #[test]
+    fn annex_is_a_self_transition_on_open_heads_without_a_fence() {
+        for head in [HeadShape::Hot, cold(true), cold(false)] {
+            for recovered in all_recovered() {
+                let expected = match recovered {
+                    Recovered::NotRun => Ok(Transition::KeepHead),
+                    _ => Err(Refusal::Inconsistent),
+                };
+                assert_eq!(transition(head, NextShape::SetAnnex, recovered), expected);
+            }
+        }
+        for kind in [EndKind::Moved, EndKind::Lost, EndKind::Terminal, EndKind::Split] {
+            let ended = HeadShape::End { kind, end: E };
+            for recovered in all_recovered() {
+                assert_eq!(
+                    transition(ended, NextShape::SetAnnex, recovered),
+                    Err(Refusal::Ended { kind })
+                );
+            }
+        }
     }
 
     #[test]
@@ -631,16 +667,18 @@ mod tests {
         );
         assert_eq!(transition(HeadShape::Hot, moved(None), Recovered::NotRun), Err(Refusal::InvalidBasis));
         assert_eq!(transition(HeadShape::Hot, lost(false), Recovered::NotRun), Err(Refusal::UnprovenLoss));
-        // Everything else from Hot asks for the fence first.
+        // A seal that isn't refused early asks for a fence. Annex writes
+        // preserve the head and skip the fence entirely.
         for next in all_nexts() {
-            let refused_early = matches!(
+            let skips_fence = matches!(
                 next,
-                NextShape::Reroot { .. }
+                NextShape::SetAnnex
+                    | NextShape::Reroot { .. }
                     | NextShape::End(EndingShape::Moved { checkpoint: None })
                     | NextShape::End(EndingShape::Lost { evidence_covers: false })
             );
             let out = transition(HeadShape::Hot, next, Recovered::NotRun);
-            assert_eq!(out == Ok(Transition::Fence), !refused_early, "{next:?}");
+            assert_eq!(out == Ok(Transition::Fence), !skips_fence, "{next:?}");
         }
     }
 

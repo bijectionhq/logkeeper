@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use logkeeper_contract::{
     BoxFuture, Checkpoint, DbRef, Digest32, EMPTY_CHAIN, EndCause, Ending, FeedKey, Head, HeadVersion,
-    Heads, Key32, KeyedHeads, LOG_FORMAT, Lsn, NO_ROOT, Next, Predecessor, Refusal,
+    Heads, Key32, KeyedHeads, LOG_FORMAT, Lsn, MAX_HEAD_ANNEX, NO_ROOT, Next, Predecessor, Refusal,
     RootBasis, Sealed, SegmentGenesis, SegmentId, SegmentKeys, SegmentRef, UnknownCause, Versioned,
     WriteError, WriteResult, root_digest,
 };
@@ -64,11 +64,13 @@ impl KeyedHeads for MemoryLog {
             if world.heads.contains_key(db) {
                 return Err(Refusal::Exists.into());
             }
-            world.heads.insert(db.clone(), (value.clone(), version, feed_key));
-            Ok(Versioned {
+            let head = Versioned {
                 value,
                 version: HeadVersion(version),
-            })
+                annex: Bytes::new(),
+            };
+            world.heads.insert(db.clone(), (head.clone(), feed_key));
+            Ok(head)
         })
     }
 
@@ -79,6 +81,7 @@ impl MemoryLog {
         &'a self,
         db: &'a DbRef,
         expected: HeadVersion,
+        previous: Option<&'a Versioned<Head>>,
         next: Next,
     ) -> BoxFuture<'a, WriteResult<Sealed>> {
         // API-v1 §4.1, in `Log::seal`'s order; `law::transition` decides.
@@ -92,12 +95,13 @@ impl MemoryLog {
             let mut created_key: Option<(SegmentId, Key32)> = None;
             let result: WriteResult<Versioned<Head>> = {
                 let mut world = self.lock();
-                let (current, version, feed_key) = world.heads.get(db).cloned().ok_or(Refusal::NotFound)?;
-                let observed = Versioned {
-                    value: current.clone(),
-                    version: HeadVersion(version),
-                };
-                if version != expected.0 && current.end_kind() != Some(law::EndKind::Split) {
+                let (observed, feed_key) = world.heads.get(db).cloned().ok_or(Refusal::NotFound)?;
+                let current = observed.value.clone();
+                let annex_only = observed.version > expected
+                    && previous.is_some_and(|head| head.differs_only_by_annex(&observed));
+                if observed.version != expected && !annex_only
+                    && current.end_kind() != Some(law::EndKind::Split)
+                {
                     return Err(Refusal::HeadMoved {
                         current: Box::new(observed),
                     }.into());
@@ -165,6 +169,7 @@ impl MemoryLog {
                         }
                     }
                 }
+                let version = HeadVersion(observed.version.0.checked_add(1).ok_or(Refusal::Exhausted)?);
                 // Carry out the transition.
                 let value = match (transition, next) {
                     (law::Transition::Install { base }, Next::Hot { checkpoint }) => {
@@ -463,11 +468,13 @@ impl MemoryLog {
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(segment.id);
                 }
-                world.heads.insert(db.clone(), (value.clone(), version + 1, feed_key));
-                Ok(Versioned {
+                let head = Versioned {
                     value,
-                    version: HeadVersion(version + 1),
-                })
+                    version,
+                    annex: observed.annex,
+                };
+                world.heads.insert(db.clone(), (head.clone(), feed_key));
+                Ok(head)
             };
             let head = result?;
             if let Some((seg_id, key)) = created_key {
@@ -521,6 +528,33 @@ impl Heads for MemoryLog {
         expected: HeadVersion,
         next: Next,
     ) -> BoxFuture<'a, WriteResult<Sealed>> {
-        MemoryLog::seal(self, db, expected, next)
+        MemoryLog::seal(self, db, expected, None, next)
+    }
+
+    fn set_annex<'a>(
+        &'a self,
+        db: &'a DbRef,
+        expected: HeadVersion,
+        annex: Bytes,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+        Box::pin(async move {
+            self.scoped(db)?;
+            let mut world = self.lock();
+            let (current, _) = world.heads.get_mut(db).ok_or(Refusal::NotFound)?;
+            match law::transition(current.value.shape(), law::NextShape::SetAnnex, law::Recovered::NotRun) {
+                Ok(law::Transition::KeepHead) => {}
+                Err(refusal) => return Err(Refusal::from_law(refusal, current, EMPTY_CHAIN).into()),
+                _ => return Err(Refusal::Corrupted.into()),
+            }
+            if current.version != expected {
+                return Err(Refusal::HeadMoved { current: Box::new(current.clone()) }.into());
+            }
+            if annex.len() > MAX_HEAD_ANNEX {
+                return Err(Refusal::TooLarge { max: MAX_HEAD_ANNEX }.into());
+            }
+            current.version = HeadVersion(expected.0.checked_add(1).ok_or(Refusal::Exhausted)?);
+            current.annex = annex;
+            Ok(current.clone())
+        })
     }
 }

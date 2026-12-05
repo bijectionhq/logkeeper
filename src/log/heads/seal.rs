@@ -7,7 +7,7 @@ use logkeeper_contract::{
 };
 use logkeeper_law as law;
 
-use crate::register::Condition;
+use crate::register::{Condition, Tag};
 
 use super::super::{Log, random_nonce};
 
@@ -17,25 +17,54 @@ impl Log {
         &self,
         db: &DbRef,
         expected: HeadVersion,
+        previous: Option<&Head>,
         next: Next,
         sent: &mut bool,
     ) -> WriteResult<Sealed> {
-        // 1. Scope.
         self.scoped(db)?;
+        let (mut current, mut tag) = self.read_head(db).await?.ok_or(Refusal::NotFound)?;
+        // A writer's reseal already read its head. Accept an annex-only
+        // update between that observation and this one.
+        let annex_only = current.version > expected
+            && previous.is_some_and(|head| head == &current.head);
+        if current.version != expected
+            && !annex_only
+            && current.head.end_kind() != Some(law::EndKind::Split)
+        {
+            return Err(seal_conflict(current).into());
+        }
+        loop {
+            if let Some(sealed) = self.seal_attempt(db, &current, tag, next.clone(), sent).await? {
+                return Ok(sealed);
+            }
+            let Ok(Some((now, now_tag))) = self.read_head(db).await else {
+                return Err(seal_conflict(current).into());
+            };
+            if now.version <= current.version || now.nonce != current.nonce || now.head != current.head {
+                return Err(seal_conflict(now).into());
+            }
+            // Retry from the newer annex and tag. Any newly prepared key
+            // records the exact version expected by this attempt.
+            current = now;
+            tag = now_tag;
+        }
+    }
+
+    /// Returns `None` if the register CAS lost and the caller must re-read.
+    async fn seal_attempt(
+        &self,
+        db: &DbRef,
+        current: &HeadRecord,
+        tag: Tag,
+        next: Next,
+        sent: &mut bool,
+    ) -> WriteResult<Option<Sealed>> {
         let roots = self.roots();
-        // 2. Read the head, strongly consistent.
-        let (current, tag) = self.read_head(db).await?.ok_or(Refusal::NotFound)?;
         let observed = Versioned {
             value: current.head.clone(),
             version: current.version,
+            annex: current.annex.clone(),
         };
-        // 3. Version. A settled split reaches the law's Ended refusal even
-        // for an older expected version.
-        if current.version != expected && current.head.end_kind() != Some(law::EndKind::Split) {
-            return Err(Refusal::HeadMoved {
-                current: Box::new(observed),
-            }.into());
-        }
         // 4. The law over the unfenced head: an `End` head, and every refusal
         // that needs no `E`, before anything else.
         let head_shape = current.head.shape();
@@ -377,6 +406,7 @@ impl Log {
             version: HeadVersion(current.version.0.checked_add(1).ok_or(Refusal::Exhausted)?),
             nonce: random_nonce(),
             head: value,
+            annex: current.annex.clone(),
         };
         let (outcome, cas_error) = match self.put_head(&record, Condition::Matches(tag)).await {
             Ok(true) => (law::CasOutcome::Won, None),
@@ -403,20 +433,7 @@ impl Log {
         }
         let won = after.install;
         if !won {
-            let now = match self.read_head(db).await {
-                Ok(Some((record, _))) => record,
-                _ => current,
-            };
-            let current = Box::new(Versioned {
-                value: now.head,
-                version: now.version,
-            });
-            let refusal = if current.value.end_kind() == Some(law::EndKind::Split) {
-                Refusal::Ended { current }
-            } else {
-                Refusal::HeadMoved { current }
-            };
-            return Err(refusal.into());
+            return Ok(None);
         }
         // 8. After a won CAS over a hot head, its recovered end is recorded and
         // a writer this process held for it stops.
@@ -432,10 +449,7 @@ impl Log {
                 old_writer = Some(writer);
             }
         }
-        let head = Versioned {
-            value: record.head,
-            version: record.version,
-        };
+        let head = record.into();
         if let Some((segment, signer, data_key)) = prepared
             && law::installs(true, won)
         {
@@ -450,11 +464,21 @@ impl Log {
             if after.delete_orphans {
                 self.drop_orphans(db, &installed, current.version).await;
             }
-            return Ok(Sealed::Hot {
+            return Ok(Some(Sealed::Hot {
                 head,
                 writer: Box::new(writer),
-            });
+            }));
         }
-        Ok(Sealed::Settled(head))
+        Ok(Some(Sealed::Settled(head)))
+    }
+}
+
+fn seal_conflict(record: HeadRecord) -> Refusal {
+    let split = record.head.end_kind() == Some(law::EndKind::Split);
+    let current = Box::new(record.into());
+    if split {
+        Refusal::Ended { current }
+    } else {
+        Refusal::HeadMoved { current }
     }
 }

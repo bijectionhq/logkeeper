@@ -16,7 +16,10 @@ use crate::segment::{Digest32, LOG_FORMAT, Lsn, SegmentHeader, SegmentId};
 use bytes::Bytes;
 
 /// The head record's format tag, its first bytes ([`HeadRecord::bytes`]).
-pub const HEAD_TAG: &[u8] = b"logkeeper/head/v18\0";
+pub const HEAD_TAG: &[u8] = b"logkeeper/head/v19\0";
+
+/// Maximum number of opaque, host-owned bytes in a head register annex.
+pub const MAX_HEAD_ANNEX: usize = 256;
 
 /// Most bytes a terminal seal's memo may carry ([`Ending::Terminal`]).
 ///
@@ -154,8 +157,10 @@ pub struct HeadRecord {
     pub db: DbRef,
     pub feed_key: FeedKey,
     pub version: HeadVersion,
+    /// Identifies the create, adopt or seal that wrote `head`.
     pub nonce: u128,
     pub head: Head,
+    pub annex: Bytes,
 }
 
 impl HeadRecord {
@@ -249,6 +254,7 @@ impl HeadRecord {
                 out.extend_from_slice(&last_masking.0.to_be_bytes());
             }
         }
+        put_bytes(&mut out, &self.annex);
         out
     }
 
@@ -361,22 +367,50 @@ impl HeadRecord {
             }
             _ => return None,
         };
+        let len = input.u32()? as usize;
+        if len > MAX_HEAD_ANNEX {
+            return None;
+        }
+        let annex = Bytes::copy_from_slice(input.take(len)?);
         input.0.is_empty().then_some(Self {
             db,
             feed_key,
             version,
             nonce,
             head,
+            annex,
         })
     }
 }
 
-/// A value with the register version it was read or written at.
+/// A head value and its host-owned annex, observed at one register version.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Versioned<T> {
     pub value: T,
     pub version: HeadVersion,
+    pub annex: Bytes,
+}
+
+impl From<HeadRecord> for Versioned<Head> {
+    fn from(record: HeadRecord) -> Self {
+        Self {
+            value: record.head,
+            version: record.version,
+            annex: record.annex,
+        }
+    }
+}
+
+impl Versioned<Head> {
+    /// Compare observations of the same database register. A different version
+    /// with the same open head means only annex writes intervened, even if they
+    /// left identical bytes. A stale seal may retry at the newer version.
+    pub fn differs_only_by_annex(&self, other: &Self) -> bool {
+        self.version != other.version
+            && !matches!(self.value, Head::End { .. })
+            && self.value == other.value
+    }
 }
 
 /// What a seal installs (`IDEAL.md` §0.2, Rulings 3 & 5; API-v1 §3).

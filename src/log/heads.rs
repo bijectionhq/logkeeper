@@ -5,45 +5,55 @@ use std::time::Duration;
 use bytes::Bytes;
 use logkeeper_contract::{
     BoxFuture, DbRef, Digest32, DurablePoint, EMPTY_CHAIN, FeedKey, Head, HeadRecord, HeadVersion, Heads, KeyedHeads,
-    Lsn, Next, Predecessor, ReadResult, Refusal, RootBasis, Sealed, SegmentRef, UnknownCause,
+    Lsn, MAX_HEAD_ANNEX, Next, Predecessor, ReadResult, Refusal, RootBasis, Sealed, SegmentRef, UnknownCause,
     Versioned, WriteError, WriteResult, fork_chain,
 };
 
-use crate::register::{Condition, RegisterError, head_key};
+use crate::register::{Condition, RegisterError, Tag, head_key};
 
 use super::{Log, after_send, random_nonce, register_error};
 
 impl Log {
+    async fn write_head_record(
+        &self,
+        record: &HeadRecord,
+        condition: Condition,
+    ) -> Result<Tag, RegisterError> {
+        self.inner
+            .registers
+            .put(&head_key(&record.db), Bytes::from(record.bytes()), condition)
+            .await
+    }
+
+    async fn read_ambiguous_head(&self, db: &DbRef) -> WriteResult<HeadRecord> {
+        for _ in 0..4 {
+            match self.read_head(db).await {
+                Ok(Some((current, _))) => return Ok(current),
+                Err(Refusal::Busy) => tokio::time::sleep(Duration::from_millis(20)).await,
+                Ok(None) | Err(_) => break,
+            }
+        }
+        Err(WriteError::unknown(UnknownCause::Register))
+    }
+
     /// Puts `record` under `condition`: `Ok(true)` if it landed, `Ok(false)`
     /// if another write won. A throttled or failed put is definite; an
     /// ambiguous one the nonce re-read cannot settle is `Unknown(Register)`.
     async fn put_head(&self, record: &HeadRecord, condition: Condition) -> WriteResult<bool> {
-        let key = head_key(&record.db);
-        match self
-            .inner
-            .registers
-            .put(&key, Bytes::from(record.bytes()), condition)
-            .await
-        {
+        match self.write_head_record(record, condition).await {
             Ok(_) => Ok(true),
             Err(RegisterError::Lost) => Ok(false),
             Err(RegisterError::Ambiguous) => {
-                for _ in 0..4 {
-                    match self.read_head(&record.db).await {
-                        Ok(Some((current, _))) => {
-                            return if current.nonce == record.nonce {
-                                Ok(true)
-                            } else if current.version >= record.version {
-                                Ok(false)
-                            } else {
-                                Err(WriteError::unknown(UnknownCause::Register))
-                            };
-                        }
-                        Err(Refusal::Busy) => tokio::time::sleep(Duration::from_millis(20)).await,
-                        Ok(None) | Err(_) => return Err(WriteError::unknown(UnknownCause::Register)),
-                    }
+                let current = self.read_ambiguous_head(&record.db).await?;
+                if current.nonce == record.nonce {
+                    // Annex writes preserve this nonce. The seal's own
+                    // version still identifies the writer it installed.
+                    Ok(true)
+                } else if current.version >= record.version {
+                    Ok(false)
+                } else {
+                    Err(WriteError::unknown(UnknownCause::Register))
                 }
-                Err(WriteError::unknown(UnknownCause::Register))
             }
             Err(error) => Err(register_error(error).into()),
         }
@@ -97,6 +107,7 @@ impl Log {
             feed_key,
             version: HeadVersion(after.0.checked_add(1).ok_or(Refusal::Corrupted)?),
             nonce: random_nonce(),
+            annex: Bytes::new(),
             head: Head::Cold {
                 root,
                 through,
@@ -110,12 +121,52 @@ impl Log {
             .head
             .check_basis(db, self.verifier(), Some(roots.as_ref()))?;
         if self.put_head(&record, Condition::Absent).await? {
-            Ok(Versioned {
-                value: record.head,
-                version: record.version,
-            })
+            Ok(record.into())
         } else {
             Err(Refusal::Exists.into())
+        }
+    }
+
+    /// Compare-and-set the host-owned annex of an open head.
+    pub async fn set_annex(
+        &self,
+        db: &DbRef,
+        expected: HeadVersion,
+        annex: Bytes,
+    ) -> WriteResult<Versioned<Head>> {
+        use logkeeper_law as law;
+
+        self.scoped(db)?;
+        let (mut current, tag) = self.read_head(db).await?.ok_or(Refusal::NotFound)?;
+        match law::transition(current.head.shape(), law::NextShape::SetAnnex, law::Recovered::NotRun) {
+            Ok(law::Transition::KeepHead) => {}
+            Err(refusal) => return Err(Refusal::from_law(refusal, &current.into(), EMPTY_CHAIN).into()),
+            _ => return Err(Refusal::Corrupted.into()),
+        }
+        if current.version != expected {
+            return Err(annex_conflict(current).into());
+        }
+        if annex.len() > MAX_HEAD_ANNEX {
+            return Err(Refusal::TooLarge { max: MAX_HEAD_ANNEX }.into());
+        }
+
+        current.version = HeadVersion(expected.0.checked_add(1).ok_or(Refusal::Exhausted)?);
+        current.annex = annex;
+        match self.write_head_record(&current, Condition::Matches(tag)).await {
+            Ok(_) => Ok(current.into()),
+            Err(RegisterError::Lost) => {
+                let (now, _) = self.read_head(db).await?.ok_or(Refusal::NotFound)?;
+                Err(annex_conflict(now).into())
+            }
+            Err(RegisterError::Ambiguous) => {
+                let now = self.read_ambiguous_head(db).await?;
+                if now.version >= current.version && now.annex == current.annex {
+                    Ok(now.into())
+                } else {
+                    Err(WriteError::unknown(UnknownCause::Register))
+                }
+            }
+            Err(error) => Err(register_error(error).into()),
         }
     }
 
@@ -208,7 +259,7 @@ impl Log {
         Ok((DurablePoint::Empty, Lsn(0), EMPTY_CHAIN, Lsn(0)))
     }
 
-    /// The only authority act (`IDEAL.md` §0.2, Rulings 1-5; API-v1 §4.1).
+    /// Changes the head's lifecycle state (`IDEAL.md` §0.2; API-v1 §4.1).
     /// `law::transition` decides; this only carries out its effect:
     ///
     /// 1. scope; 2. read the head; 3. version (`Ended` for an observed split,
@@ -231,7 +282,7 @@ impl Log {
         // `Unreachable` is no longer definite (API-v1 §5.1, the design
         // partner's condition on `Unreachable`).
         let mut sent = false;
-        let result = self.seal_steps(db, expected, next, &mut sent).await;
+        let result = self.seal_steps(db, expected, None, next, &mut sent).await;
         if sent {
             result.map_err(|error| after_send(error, UnknownCause::Keepers))
         } else {
@@ -279,8 +330,26 @@ impl Heads for Log {
     ) -> BoxFuture<'a, WriteResult<Sealed>> {
         Box::pin(Log::seal(self, db, expected, next))
     }
+
+    fn set_annex<'a>(
+        &'a self,
+        db: &'a DbRef,
+        expected: HeadVersion,
+        annex: Bytes,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+        Box::pin(Log::set_annex(self, db, expected, annex))
+    }
 }
 
+fn annex_conflict(record: HeadRecord) -> Refusal {
+    let ended = matches!(record.head, Head::End { .. });
+    let current = Box::new(record.into());
+    if ended {
+        Refusal::Ended { current }
+    } else {
+        Refusal::HeadMoved { current }
+    }
+}
 
 impl KeyedHeads for Log {
     fn adopt_with_feed_key<'a>(

@@ -5,7 +5,7 @@ use std::{
 };
 
 use logkeeper_contract::{
-    BatchSeal, DbRef, Digest32, PlainBatch, FeedKey, Head, HeadVersion, KeeperId, Lsn, ReadResult, Record,
+    BatchSeal, DbRef, Digest32, PlainBatch, FeedKey, Head, KeeperId, Lsn, ReadResult, Record,
     Refusal, SegmentGenesis, SegmentId, Versioned,
 };
 
@@ -120,7 +120,7 @@ impl Segment {
 /// The shared state behind every handle.
 pub struct MemoryLogWorld {
     pub(super) advances: HashMap<KeeperId, AdvanceFeed>,
-    pub(super) heads: HashMap<DbRef, (Head, u64, FeedKey)>,
+    pub(super) heads: HashMap<DbRef, (Versioned<Head>, FeedKey)>,
     pub(super) segments: HashMap<SegmentId, Segment>,
     pub(super) ends: HashMap<SegmentId, Lsn>,
     pub(super) quiet: Duration,
@@ -136,11 +136,11 @@ pub struct MemoryLogWorld {
 
 impl MemoryLogWorld {
     pub(super) fn check_split_open(&self, db: &DbRef) -> ReadResult<()> {
-        if let Some((head, version, _)) = self.heads.get(db)
-            && head.end_kind() == Some(logkeeper_law::EndKind::Split)
+        if let Some((head, _)) = self.heads.get(db)
+            && head.value.end_kind() == Some(logkeeper_law::EndKind::Split)
         {
             return Err(Refusal::Ended {
-                current: Box::new(Versioned { value: head.clone(), version: HeadVersion(*version) }),
+                current: Box::new(head.clone()),
             });
         }
         Ok(())

@@ -420,7 +420,7 @@ impl Writer for MemoryWriter {
                     writer: None,
                 }),
                 Head::Hot { segment, .. } if *segment == self.segment.id => {
-                    match log.seal(&db, head.version, Next::Hot { checkpoint }).await {
+                    match log.seal(&db, head.version, Some(&head), Next::Hot { checkpoint }).await {
                         Ok(Sealed::Hot { writer, .. }) => Ok(writer),
                         Ok(Sealed::Settled(_)) => Err(ResealFailed {
                             error: Refusal::Corrupted.into(),

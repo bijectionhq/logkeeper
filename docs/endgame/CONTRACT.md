@@ -60,8 +60,9 @@ with the design partner's conditions:
   storage (`head/<pool>/<hh>/<db:032x>`), written only by compare-and-set
   (`If-None-Match: *` / `If-Match: <etag>`). Its value is `Versioned<Head>`.
   - **Version guarantee:** `create` writes `HeadVersion(1)`, `adopt(..., after)`
-    writes `after + 1`, and every winning `seal(db, expected, next)` writes
-    `expected + 1`. A refused seal writes nothing.
+    writes `after + 1`, and every winning seal or annex CAS advances the
+    version it replaces by one. Birth starts with an empty annex. All seals
+    carry forward the annex of the version they replace.
   - **Database identity (`DbRef::same_database`):** a database is its
     `(cell, db)`; `pool` is placement, not identity (database ids are unique
     per cell and never reused, and the head register's location fixes the
@@ -82,13 +83,13 @@ with the design partner's conditions:
 - **Segment** has a fixed writer key digest (`writer`), a fresh Ed25519
   `segment_key`, a fresh 256-bit data key `K_S` stored in the key home, and
   `MEMBERS = 3` keepers across three distinct zones (`QUORUM = 2`).
-  - `SegmentGenesis` carries `format = LOG_FORMAT (18)`, `db`, `feed_key`, `writer`,
+  - `SegmentGenesis` carries `format = LOG_FORMAT (19)`, `db`, `feed_key`, `writer`,
     `writer_node`, `segment_key`, `base` (`E + 1`), `predecessor`, `members`,
     `masking_base`, and `nonce`.
   - `SegmentHeader` is the fixed-size commitment to every field of
     `SegmentGenesis`, replacing `predecessor` with `predecessor_digest = SHA-256(predecessor.bytes())`.
   - `SegmentGenesis::id() == SegmentHeader::id()`: first 16 bytes of
-    `SHA-256("logkeeper/segment/v19\0" ‖ SegmentHeader::bytes())`.
+    `SHA-256("logkeeper/segment/v20\0" ‖ SegmentHeader::bytes())`.
   - `Predecessor` is one of:
     - `Empty`: first segment woken from `Cold { basis: Empty }`.
     - `Checkpoint(Box<Checkpoint>)`: woken from `Cold { basis: Checkpoint(cp) }`.
@@ -97,11 +98,14 @@ with the design partner's conditions:
     - `Segment { id, base, end, members, chain, seal, fence, checkpoint: Option<Box<Checkpoint>> }`:
       continuing a fenced segment with `base = end + 1` and optional handover
       checkpoint.
-- **Only authority act:** `seal(db, expected, next)` fences a quorum of the
+- **Lifecycle authority:** `seal(db, expected, next)` fences a quorum of the
   current Hot segment (recovering `E`), prepares `next` (creating `K_S` in the
   key home in parallel with keeper genesis for `Next::Hot`), and performs the
   head CAS from `expected`. A writer installs and appends to a segment only
   after observing its own CAS win.
+- **Annex:** `set_annex(db, expected, annex)` replaces at most `MAX_HEAD_ANNEX`
+  opaque host-owned bytes on Hot or Cold while preserving the head state.
+  An annex CAS never produces a lifecycle event. See [Head annex](HEADS-v1.md#head-annex).
 - **Identity (IDEAL L7):** a peer is exactly the `{cell, pool, node}` its
   CA-issued certificate names (`urn:logkeeper:cell`, `pool`, `node` URI
   SANs). A certificate names who is speaking, never what it may do: there is
@@ -433,14 +437,14 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 
 | Artifact | New Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 18` (plaintext commitments) | `<= 17` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 19` | `<= 18` |
 | `BatchSeal` | `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature`, `BATCH_SEAL_BYTES = 184`, signed under `"logkeeper/batch/v3\0"` (HEADS-v1) | 152-byte `batch/v2`; 112-byte `batch/v1` |
 | Sealed record / payload AAD | `masking u8 ‖ nonce ‖ ct ‖ tag`, `"logkeeper/payload/v2\0"` | `nonce ‖ ct ‖ tag`, `v1` |
-| `SegmentId` hash tag | `"logkeeper/segment/v19\0"` | `<= v18` |
-| `HeadRecord` tag | `"logkeeper/head/v18\0"` | `<= v17` |
-| `InclusionProof` tag | `"logkeeper/proof/v17\0"` | `<= v16` |
-| Segment wire / WAL version | `wire::VERSION = 0xEB` (exact match) | every other value |
-| Keeper WAL and checkpoints | `LKSEGW23`, `LKCUT004`, `LKSLOT04` | Every earlier tag |
+| `SegmentId` hash tag | `"logkeeper/segment/v20\0"` | `<= v19` |
+| `HeadRecord` tag | `"logkeeper/head/v19\0"` | `<= v18` |
+| `InclusionProof` tag | `"logkeeper/proof/v18\0"` | `<= v17` |
+| Segment wire / WAL version | `wire::VERSION = 0xEA` (exact match) | every other value |
+| Keeper WAL and checkpoints | `LKSEGW24`, `LKCUT005`, `LKSLOT05` | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
-| Conformance history export | `log_history::VERSION = 18` | `<= 17` |
+| Conformance history export | `log_history::VERSION = 19` | `<= 18` |

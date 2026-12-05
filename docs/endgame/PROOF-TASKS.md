@@ -804,3 +804,25 @@ obligation: If a slot image covers a frame above the global WAL cut, replay chec
 maps-to: `Change::apply`, `check_covered_frame`
 mutation-controls: Remove `check_covered_frame` from the covered replay path. The regression with
   a modified commitment in a covered frame must fail to refuse it.
+
+## HEAD-ANNEX-transition An annex CAS preserves the head and serializes with seals
+status: todo
+files: law/src/head.rs; contract/src/head.rs; src/log/heads.rs; src/log/heads/seal.rs;
+  testkit/src/reference/heads.rs; docs/endgame/HEADS-v1.md "Head annex"
+obligation: `SetAnnex` yields `KeepHead` only on Hot or Cold with `Recovered::NotRun`, and
+  any End refuses it. An admitted write uses the full observed tag and increments the version
+  once without changing lifecycle state, seal nonce or writer installation epoch. Only an
+  annex no larger than `MAX_HEAD_ANNEX` can enter the register. A seal copies the annex of the
+  version its successful CAS replaces. With an annex-only CAS winner, a seal retries from a
+  newer observation even when the annex bytes are identical. An ambiguous seal can recognize
+  its nonce through later annex writes without attributing their version to its writer. An
+  ambiguous annex may report settlement only after observing the requested bytes at an
+  advanced version. The annex transition generates no keeper or lifecycle event.
+maps-to: `transition`, `HeadRecord::decode`, `Versioned<Head>::differs_only_by_annex`,
+  `Log::{set_annex,put_head,seal_steps,seal_attempt}`, `MemoryLog::set_annex`
+mutation-controls: In law/src/head.rs change the Hot `SetAnnex` arm for `Recovered::NotRun`
+  from `KeepHead` to `Fence` and require the open-head self-transition assertion to fail.
+  In src/log/heads/seal.rs construct the CAS record with an empty annex or skip the retry
+  after an annex-only win and require the carryover or retry regression to fail.
+  In src/log/heads.rs change the nonce in `set_annex` or remove the byte equality from
+  ambiguous annex settlement and require the corresponding register regression to fail.

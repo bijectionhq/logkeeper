@@ -346,7 +346,7 @@ impl Log {
             Head::Hot { segment, .. } if *segment == handle.core.segment.id => {
                 let mut sent = false;
                 match self
-                    .seal_steps(&db, head.version, Next::Hot { checkpoint }, &mut sent)
+                    .seal_steps(&db, head.version, Some(&head.value), Next::Hot { checkpoint }, &mut sent)
                     .await
                 {
                     // The old handle drops here: its keys are zeroized.

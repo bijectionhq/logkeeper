@@ -82,6 +82,7 @@ SCALE-v1 bounds both, and removes the one cell-wide listing in key handling.
 |---|---|---|
 | append | 1 strongly consistent head GET and up to 3 members | constant |
 | seal (Hot) | genesis to 3 + fence 3 + head CAS + K_S create | constant |
+| set_annex | one head GET and one CAS on the same object, with a bounded re-read after a conflict or ambiguous reply | constant |
 | public fence | 1 strongly consistent head GET and up to 3 members | constant |
 | repair | 3 members | constant |
 | read / feed page | members of the segments read, head GET | that db's size |
@@ -190,10 +191,10 @@ A partially published set of images can be ahead of the cut. Replay skips the co
 such slot and still applies keeper-wide retirement-floor updates. Only an incomplete frame in the active
 tail can be truncated.
 
-Format 18 stores the opaque plaintext commitment with each ciphertext record in WAL events.
+Format 19 stores the opaque plaintext commitment with each ciphertext record in WAL events.
 A slot checkpoint retains commitments and signed batch spans for ciphertext removed by trim, so
 rebuilding a batch root never requires reopening erased records. Both replay and checkpoint
-load refuse a mismatching batch root. WAL `LKSEGW23`, manifest `LKCUT004` and slot `LKSLOT04`
+load refuse a mismatching batch root. WAL `LKSEGW24`, manifest `LKCUT005` and slot `LKSLOT05`
 refuse earlier formats. See [HEADS-v1 plaintext commitments](HEADS-v1.md#plaintext-commitments).
 
 Every write window (2 ms) shares one WAL data sync. Mutations decide in order against staged state. The

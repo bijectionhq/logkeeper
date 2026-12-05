@@ -414,11 +414,12 @@ fn head_records_and_five_root_bases_round_trip() {
             version: HeadVersion(5),
             nonce: 77,
             head,
+            annex: Bytes::from(vec![0xa7; MAX_HEAD_ANNEX]),
         };
         let encoded = record.bytes();
         assert_eq!(HeadRecord::decode(&encoded), Some(record.clone()));
         // L8: old HEAD_TAG and unknown LOG_FORMAT are refused.
-        let mut old_tag = b"logkeeper/head/v17\0".to_vec();
+        let mut old_tag = b"logkeeper/head/v18\0".to_vec();
         old_tag.extend_from_slice(&encoded[HEAD_TAG.len()..]);
         assert_eq!(HeadRecord::decode(&old_tag), None);
         for bad_fmt in [LOG_FORMAT - 1, LOG_FORMAT + 1] {
@@ -426,6 +427,13 @@ fn head_records_and_five_root_bases_round_trip() {
             bad[HEAD_TAG.len()..HEAD_TAG.len() + 2].copy_from_slice(&bad_fmt.to_be_bytes());
             assert_eq!(HeadRecord::decode(&bad), None, "head format {bad_fmt}");
         }
+        let annex_at = encoded.len() - MAX_HEAD_ANNEX - 4;
+        assert_eq!(&encoded[annex_at..annex_at + 4], &(MAX_HEAD_ANNEX as u32).to_be_bytes());
+        assert!(HeadRecord::decode(&encoded[..annex_at]).is_none());
+        assert!(HeadRecord::decode(&encoded[..encoded.len() - 1]).is_none());
+        let mut oversize = record.clone();
+        oversize.annex = Bytes::from(vec![0; MAX_HEAD_ANNEX + 1]);
+        assert!(HeadRecord::decode(&oversize.bytes()).is_none());
     }
 }
 
@@ -465,6 +473,7 @@ fn head_records_round_trip_every_end_cause() {
         feed_key: g.feed_key.clone(),
         version: HeadVersion(9),
         nonce: 5,
+        annex: Bytes::new(),
         head: Head::End {
             end: Lsn(12),
             root,
@@ -511,9 +520,9 @@ fn head_records_round_trip_every_end_cause() {
     // A memo one byte over the limit: the u16 length before the memo, then
     // one more byte before the trailing `last_masking`.
     let mut long = records[3].bytes();
-    let at = long.len() - 8 - MAX_TERMINAL_MEMO - 2;
+    let tail = long.len() - 4 - 8;
+    let at = tail - MAX_TERMINAL_MEMO - 2;
     long[at..at + 2].copy_from_slice(&u16::try_from(MAX_TERMINAL_MEMO + 1).unwrap().to_be_bytes());
-    let tail = long.len() - 8;
     long.insert(tail, 1);
     assert_eq!(HeadRecord::decode(&long), None, "a memo over MAX_TERMINAL_MEMO");
 
@@ -538,10 +547,9 @@ fn head_records_round_trip_every_end_cause() {
     let record = end(None, EndCause::Terminal { last: Some(Box::new(at_end)), memo: Bytes::new() });
     assert_eq!(HeadRecord::decode(&record.bytes()), Some(record));
 
-    // Any other cause byte: the cause byte follows the basis, 8 bytes of
-    // `last_masking` and the `Lost` successor flag from the end.
+    // The cause byte precedes the successor flag, masking position and empty annex.
     let mut unknown = records[1].bytes();
-    let cause_at = unknown.len() - 8 - 1 - 1;
+    let cause_at = unknown.len() - 4 - 8 - 1 - 1;
     assert_eq!(unknown[cause_at], 2);
     unknown[cause_at] = 5;
     assert_eq!(HeadRecord::decode(&unknown), None, "an unknown cause byte");
@@ -561,6 +569,7 @@ fn split_head_encoding_bounds_the_ordered_successors() {
         feed_key: g.feed_key.clone(),
         version: HeadVersion(2),
         nonce: 5,
+        annex: Bytes::new(),
         head: Head::End {
             end: Lsn(0),
             root: Some(Bytes::from_static(b"r")),

@@ -8,6 +8,7 @@
 //! the `Writer` a `Next::Hot` seal returned (API-v1 §2.2).
 
 mod advances;
+mod annex;
 mod checkpoint;
 mod drop;
 mod heads;
@@ -29,6 +30,9 @@ pub async fn run<H: LogHarness>(harness: &H) {
     reads::wake_append_query_read(harness).await;
     heads::seal_from_a_stale_version_conflicts(harness).await;
     heads::concurrent_seals_one_wins(harness).await;
+    annex::annex_survives_seals_and_keeps_the_writer(harness).await;
+    annex::a_seal_retries_after_an_annex_write(harness).await;
+    annex::an_annex_write_retries_after_a_seal(harness).await;
     checkpoint::park_requires_through_equal_end(harness).await;
     writer::fence_is_seen_by_query(harness).await;
     terminal::end_is_terminal(harness).await;

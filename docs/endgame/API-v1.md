@@ -33,6 +33,7 @@ crate, `proto::` is `logkeeper_proto`, `keeper::` is `logkeeper_keeper`. All are
 | `seal`'s decisions are spread over `Log::seal` and `MemoryLog::seal` | One pure `law::transition(head, next, recovered) -> Result<Transition, law::Refusal>`, verified by Verus over the full table; both implementations only carry out its effects |
 | `seal(Hot)` installs a writer inside the `Log`; anyone with the `Log` and a `SegmentRef` may call `append` | `seal(Hot)` returns the `Writer` capability (`Box<dyn Writer>`): not `Clone` or `Copy`, zeroizes its keys on `Drop`, and is the only way to append |
 | One 20-method `LogApi` with `set_root_fetch` | Role traits `Heads`, `Reads`, `Writer`, `Maintenance` and `Clock`. `RootFetch` is a constructor argument |
+| The head register carries only lifecycle state | `Versioned<Head>::annex` is host-owned. `Heads::set_annex` CASes it without a lifecycle event. All seals carry it forward. |
 | `LogError` (30 variants), `Unavailable` meaning both "nothing happened" and "may have happened" | Reads return `Result<T, Refusal>`. Writes return `Result<T, WriteError>`, where `WriteError = Definite(Refusal) \| Unknown(Unknown)`. Every `Definite` refusal has a "nothing happened" test (§5) |
 
 TERM-v1 in five lines:
@@ -99,6 +100,7 @@ pub enum NextShape {
     /// `fold_matches`: `chain_fold_leaves(prev.chain, leaves) == chain`.
     Reroot { through: u64, leaves: u64, fold_matches: bool },
     End(EndingShape),
+    SetAnnex,
 }
 
 /// What fencing the hot segment produced.
@@ -130,6 +132,8 @@ pub enum Transition {
     /// Resolve the durable point (`durable`, else the birth basis), then CAS `End { cause: Lost }`
     /// without a fence quorum.
     DeclareLoss,
+    /// CAS the annex and preserve the entire head state.
+    KeepHead,
 }
 
 /// Why a seal changes nothing.
@@ -174,7 +178,8 @@ a `dyn Writer`.
 #### `head` (`contract/src/head.rs`)
 
 ```rust
-pub const HEAD_TAG: &[u8] = b"logkeeper/head/v17\0";
+pub const HEAD_TAG: &[u8] = b"logkeeper/head/v19\0";
+pub const MAX_HEAD_ANNEX: usize = 256;
 /// Most bytes a terminal seal's memo may carry.
 pub const MAX_TERMINAL_MEMO: usize = 64;
 pub const MAX_SPLIT_SUCCESSORS: usize = 16;
@@ -231,8 +236,10 @@ pub enum Ending {
 }
 ```
 
-`HeadRecord`, `HeadVersion` and `Versioned<T>` are unchanged. `HeadRecord::bytes`/`decode` for `End`
-(tag byte `3`) become `end u64 ‖ root opt ‖ chain 32 ‖ basis ‖ cause ‖ last_masking u64`, where `cause` is:
+`HeadRecord` and `Versioned<T>` carry `annex: Bytes`. The annex follows any encoded head state as
+`length u32 ‖ annex bytes`, bounded by `MAX_HEAD_ANNEX`. `HeadRecord::bytes`/`decode` encode the
+`End` state (tag byte `3`) as `end u64 ‖ root opt ‖ chain 32 ‖ basis ‖ cause ‖ last_masking u64`.
+The cause encoding is:
 - `1 ‖ pool str ‖ db u128` for `Moved`;
 - `2 ‖ opt(pool str ‖ db u128)` for `Lost`;
 - `3 ‖ opt(u32 len ‖ genesis) ‖ u16 len ‖ memo` for `Terminal`;
@@ -422,9 +429,10 @@ pub trait Heads: Send + Sync {
     fn adopt<'a>(&'a self, db: &'a DbRef, root: Bytes, through: Lsn, chain: Digest32,
                  basis: RootBasis, last_masking: Lsn, after: HeadVersion)
         -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
-    /// The only authority act (§3, §4).
     fn seal<'a>(&'a self, db: &'a DbRef, expected: HeadVersion, next: Next)
         -> BoxFuture<'a, WriteResult<Sealed>>;
+    fn set_annex<'a>(&'a self, db: &'a DbRef, expected: HeadVersion, annex: Bytes)
+        -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
 }
 
 /// Everything that reads the register or the keepers. Nothing here writes.
@@ -491,15 +499,16 @@ The role traits group the methods by operation:
 | `advances(keeper, scope, intervals, limit)` | `PoolFeed`. Returns verified seal evidence and one exclusive cursor per interval, or `CursorExpired { interval, floor, incarnation }`. See [SCALE-v1](SCALE-v1.md#pool-change-feed-keeper-side). |
 | `recovery_bound(segment, held)` | `Reads` (EQUIV-RECOVER). Returns the inclusive cut through the quorum-verified held seal. Invalid or conflicting chains refuse `Corrupted`. See [HEADS-v1](HEADS-v1.md#recovery-bound-after-equivocation). |
 | `create`, `adopt`, `seal` | `Heads` |
+| `set_annex(db, expected, annex)` | `Heads`. CASes up to `MAX_HEAD_ANNEX` host-owned bytes on Hot or Cold, preserving the head state. The register version advances. See [Head annex](HEADS-v1.md#head-annex). |
 | `create_with_feed_key`, `adopt_with_feed_key` | `KeyedHeads`. Persist a caller-supplied `FeedKey` at birth. All Hot transitions take the same key from the head record. |
 | `append`, `checkpoint`, `committed_seal`, `needs_reseal`, `reseal` | `Writer` (the segment argument is gone) |
 | `fence`, `trim`, `drop_segment` | `Maintenance` |
 | `witness` | `Clock` |
 
-Plaintext commitments require `LOG_FORMAT = 18` and contract package 0.3.0. `SegmentGenesis`,
-`SegmentHeader` and `HeadRecord` encode the key immediately after the database reference as a u8
-length followed by the bytes. Old formats are refused. Segment IDs use `logkeeper/segment/v19\0`,
-head records use `logkeeper/head/v18\0`, and inclusion proofs use `logkeeper/proof/v17\0`.
+In contract 0.4.0 and `LOG_FORMAT = 19`, `SegmentGenesis`, `SegmentHeader` and `HeadRecord`
+encode the feed key immediately after the database reference as a u8 length followed by the bytes.
+Older formats are refused. Segment IDs use `logkeeper/segment/v20\0`, head records use
+`logkeeper/head/v19\0`, and inclusion proofs use `logkeeper/proof/v18\0`.
 
 | Boundary | Plaintext commitment contract |
 |---|---|
@@ -622,16 +631,16 @@ signatures are standard, so this changes no bytes on the wire or at rest. `Signe
   predecessor links. `verify_with` allows `2 + 2 * walk.len() + steps.len()` root fetches, using the
   proof's encoded item counts, and returns `ProofError::RootFetchBudget` before issuing any excess fetch.
   `ProofError::ForkParent` covers a parent checkpoint mismatch.
-- Keeper fence and repair requests follow §4.5. Segment wire version `0xEB` and proof tag v17 require
-  log format 18. Keeper WAL generations use `LKSEGW23` and checkpoint files use `LKCUT004` and `LKSLOT04`.
+- Keeper fence and repair requests follow §4.5. Segment wire version `0xEA` and proof tag v18 require
+  log format 19. Keeper WAL generations use `LKSEGW24` and checkpoint files use `LKCUT005` and `LKSLOT05`.
 
 ---
 
 ## 3. The transition table (`law::transition`)
 
 Inputs are `head × next × recovered`; outputs are a `Transition` or a `law::Refusal`. "—" means any value. Rows
-are evaluated top to bottom within a head, and the first matching row wins. Verus proves the function equal to
-this table and total over all inputs, with no panics and no overflow (§6).
+are evaluated top to bottom within a head, and the first matching row wins. See §6 for the Verus
+obligations and `HEAD-ANNEX-transition` in [PROOF-TASKS](PROOF-TASKS.md) for the new rows.
 
 ### 3.1 `End { kind, end }` head
 
@@ -643,6 +652,8 @@ this table and total over all inputs, with no panics and no overflow (§6).
 
 | next | recovered | result |
 | --- | --- | --- |
+| `SetAnnex` | `NotRun` | `Ok(KeepHead)` |
+| `SetAnnex` | `Fenced(_)` or `NoQuorum` | `Err(Inconsistent)` |
 | `Reroot{..}` | — | `Err(InvalidBasis)`: re-root is Cold→Cold |
 | `End(Moved{checkpoint: None})` | — | `Err(InvalidBasis)`: a move from Hot needs a root exact at `E` |
 | `End(Lost{evidence_covers: false})` | — | `Err(UnprovenLoss)` |
@@ -674,6 +685,7 @@ this table and total over all inputs, with no panics and no overflow (§6).
 | next | recovered | result |
 | --- | --- | --- |
 | — | `Fenced(_)` or `NoQuorum` | `Err(Inconsistent)`: a cold head has no segment to fence |
+| `SetAnnex` | `NotRun` | `Ok(KeepHead)` |
 | `Hot{handover: Some(_)}` | `NotRun` | `Err(InvalidBasis)`: a handover checkpoint is from Hot only |
 | `Hot{handover: None}`, `T >= u64::MAX - 1` | `NotRun` | `Err(Exhausted)` |
 | `Hot{handover: None}` | `NotRun` | `Ok(Install { base: T + 1 })`: **wake** |
@@ -771,9 +783,10 @@ The Lean head model (`verification/lean/Logkeeper/Ideal/System.lean`, `Step`) ha
    - `End { kind, end }`: build the `End` head (§4.2) and CAS it.
    - `DeclareLoss`: resolve the durable point (`durable`, else `birth_durable_point`), then CAS
      `End { cause: Lost { successor }, basis: Lost { durable, evidence } }`.
-9. **CAS** from `expected` (`If-Match`), followed by `law::after_cas` as today:
+9. **CAS** from `expected` (`If-Match`), copying the annex from the observation used for this attempt:
    - `Won`: if `Install`, return `Sealed::Hot { head, writer }`, else `Sealed::Settled(head)`.
-   - `Lost`: re-read and return `Definite(Ended { current })` for a settled split, else `Definite(HeadMoved { current })`.
+   - `Lost`: re-read. If only the annex changed, retry from the newer version with its annex. Otherwise
+     return `Definite(Ended { current })` for a settled split or `Definite(HeadMoved { current })`.
    - `Ambiguous`, settled by the nonce re-read: as `Won` or `Lost`.
    - `Ambiguous` and still unsettled: `Unknown(Register)`, with the prepared segment recorded as an orphan, never
      installed.
@@ -941,6 +954,9 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `Expired` → same | `Writer::append` (roll due before sending, or every member definitely refused with an expiry among them) | D | `tests/log/append_and_outcome.rs::a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch`; `tests/log/append_and_outcome.rs::every_member_expiring_is_expired` | — |
 | `TooLarge{max}` → same | `Writer::append` (more than `MAX_APPEND_RECORDS`, before sending) | C | *`tests/log/append_and_outcome.rs::an_oversized_batch_is_too_large_and_sends_nothing`* (c5) | — |
 | `TooLarge { max }` (split) | `Heads::seal` (list or filter over its bound) | D | `testkit/src/conformance/log/split.rs::invalid_split_successors_are_refused_before_any_fence` | — |
+| `TooLarge { max: MAX_HEAD_ANNEX }` | `Heads::set_annex` (annex over its bound) | D | `testkit/src/conformance/log/annex.rs::annex_survives_seals_and_keeps_the_writer` | — |
+| `HeadMoved { current }`, `Ended { current }` | `Heads::set_annex` (stale version or observed End) | D | `testkit/src/conformance/log/annex.rs::an_annex_write_retries_after_a_seal` and the bound case above | Use the returned open head to reconsider the write. |
+| `Unknown(Register)` (annex) | `Heads::set_annex` (an ambiguous CAS whose re-read did not settle it) | U | `tests/log/annex.rs::ambiguous_annex_writes_settle_only_when_the_requested_bytes_are_observed` | Re-read and compare the annex bytes. |
 | `InvalidBasis` (split) | `Heads::seal` (duplicate or parent identity) | D | Same split conformance case | — |
 | `CursorExpired { interval, floor, incarnation }` | `PoolFeed::advances` | R | `conformance::run_advances` | Reconcile the interval from per-database cuts and resume at the returned floor. |
 | `Punctured` → same | `Reads::read` (`Reads::feed` turns it into `History`) | R | `tests/log/drop_and_keys.rs::reading_dropped_segment_after_successor_drop_returns_punctured` | — |
@@ -1010,10 +1026,15 @@ head chain as described in [HEADS-v1](HEADS-v1.md#keeper-tombstone-retirement).
   3. Append at `E + 1` on the new writer only what did not land.
 - **Seal, create and adopt.**
   1. Call `Reads::head(db)`. If the version is still `expected`, nothing landed: retry the same call.
+     For a seal, also retry at the newer version if `Versioned<Head>::differs_only_by_annex` is true
+     against the original same-register observation.
   2. If the head moved and `next` was an `Ending`, `ending.settled_by(&head)` tells whether it was ours.
   3. If `next` was `Hot` and the head is `Hot` with a segment this process did not install, seal `Hot` again
      from the observed version. That fences the orphan, and `K_S` is swept later (W3).
   4. RTDB's `retry_key` maps onto this: a `REPLAY_ONLY` lookup is step 1, then step 2.
+- **Annex.** Re-read with `Reads::head`. The requested value is settled when the observed head
+  carries the requested annex bytes. If the bytes differ, reconsider the write from the new
+  observation before retrying. An observed End refuses further annex writes.
 
 ---
 

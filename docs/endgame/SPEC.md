@@ -140,10 +140,10 @@ segment compare the full `DbRef`. Its guarantees:
 ### 2.1 Segment Genesis & Fixed-Size `SegmentHeader`
 
 Each segment is named by `SegmentId` = first 16 bytes of
-`SHA-256("logkeeper/segment/v19\0" ‖ header.bytes())`, where `SegmentHeader`
+`SHA-256("logkeeper/segment/v20\0" ‖ header.bytes())`, where `SegmentHeader`
 carries:
 
-- `format: u16` (`LOG_FORMAT = 18`; older formats are refused)
+- `format: u16` (`LOG_FORMAT = 19`; older formats are refused)
 - `db: DbRef` (`cell`, `pool`, `db`)
 - `feed_key: FeedKey`, the immutable birth key bound to the segment id
 - `writer: KeyDigest` (writer mTLS SPKI SHA-256)
@@ -379,13 +379,18 @@ Every `Cold` or `End` head carries a non-optional `RootBasis`:
 ## 4. Head Register & Lifecycle (`seal`)
 
 One register object per database at `head/<pool>/<hh>/<db>` holds a
-`HeadRecord` (`"logkeeper/head/v18\0"`):
+`HeadRecord` (`"logkeeper/head/v19\0"`). Its lifecycle state is one of:
 
 - `Head::Hot { segment, writer, genesis }`
 - `Head::Cold { root, through, chain, basis, last_masking }`
 - `Head::End { end, root, chain, basis, cause, last_masking }`, where
   `cause: EndCause = Moved { to } | Lost { successor } | Terminal { last, memo } | Split { successors }`
   (§9.2)
+
+The state's encoding is followed by a big-endian `u32` length and the opaque
+host-owned annex bytes. The annex may carry at most `MAX_HEAD_ANNEX = 256`
+bytes. Create and adopt start it empty. See [Head annex](HEADS-v1.md#head-annex)
+for the CAS, retry and writer epoch rules.
 
 Transitions (§9 states the rules; API-v1.md §3 the full table):
 
@@ -421,6 +426,8 @@ Transitions (§9 states the rules; API-v1.md §3 the full table):
 - **`Writer::reseal(checkpoint: Option<Checkpoint>)`:** Writer self-seal onto
   fresh members and a fresh `K_S` (for `D_seg` / `2^30` rolls or member
   degradation), consuming the writer. Hygiene only — never a second reader rule.
+- **`set_annex(db, expected, annex)`:** Versioned CAS of the annex on Hot or
+  Cold. It preserves the entire lifecycle state and produces no lifecycle event.
 
 ---
 
@@ -450,7 +457,7 @@ backing off exponentially on unchanged fenced heads up to `fresh_deadline`.
 
 ## 6. History Proofs (`logkeeper-history`)
 
-`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v17\0"`):
+`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v18\0"`):
 - **Masking:** `proof.record.masking` must equal the sealed record's byte 0
   (`ProofError::Masking`); the leaf then binds it.
 - **Anchor:** `Anchor::Segment` (walk from `Head::Hot` to the record's segment)
@@ -511,19 +518,19 @@ forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#
 
 | Artifact | Current Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 18` | `<= 17` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 19` | `<= 18` |
 | `BatchSeal` | 184 bytes, `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature` (HEADS-v1) | 152-byte and 112-byte seals |
 | Payload AAD tag | `"logkeeper/payload/v2\0"` (`masking u8 ‖ nonce ‖ ct ‖ tag`) | `v1` (`nonce ‖ ct ‖ tag`) |
-| `SegmentId` hash tag | `"logkeeper/segment/v19\0"` | `<= v18` |
-| `HeadRecord` tag | `"logkeeper/head/v18\0"` | `<= v17` |
-| `InclusionProof` tag | `"logkeeper/proof/v17\0"` | `<= v16` |
+| `SegmentId` hash tag | `"logkeeper/segment/v20\0"` | `<= v19` |
+| `HeadRecord` tag | `"logkeeper/head/v19\0"` | `<= v18` |
+| `InclusionProof` tag | `"logkeeper/proof/v18\0"` | `<= v17` |
 | `kwire` frame version | `VERSION = 2` | `!= 2` |
-| Segment wire / WAL version | `logkeeper_proto::wire::VERSION = 0xEB` (exact match) | every other value |
-| Keeper WAL magic | `LKSEGW23` | Legacy file and older generations |
-| Keeper manifest and slot images | `LKCUT004`, `LKSLOT04` | Every earlier tag |
+| Segment wire / WAL version | `logkeeper_proto::wire::VERSION = 0xEA` (exact match) | every other value |
+| Keeper WAL magic | `LKSEGW24` | Legacy file and older generations |
+| Keeper manifest and slot images | `LKCUT005`, `LKSLOT05` | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
-| Conformance history export | `logkeeper_testkit::conformance::VERSION = 18` (v3 seals) | `<= 17` |
+| Conformance history export | `logkeeper_testkit::conformance::VERSION = 19` | `<= 18` |
 
 **Vocabulary (§0.3 item 3 & §12):** `log`, `writer`, `database id`, `segment`,
 `Publish`, `witness`, and custody-group names replace all banned legacy terms.

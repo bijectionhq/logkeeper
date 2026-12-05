@@ -28,6 +28,7 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
             version: HeadVersion(1),
             nonce: 7,
             head,
+            annex: Bytes::new(),
         };
         let registers = world.registers.clone();
         async move {

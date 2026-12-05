@@ -4,6 +4,7 @@
 //! from the dev-only `logkeeper-testkit`, which depends on this crate.
 
 mod advances;
+mod annex;
 mod append_and_outcome;
 mod checkpoint;
 mod declared_loss;

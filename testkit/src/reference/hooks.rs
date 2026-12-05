@@ -13,8 +13,8 @@ use std::{
 };
 
 use logkeeper_contract::{
-    Appended, BatchSeal, BoxFuture, Checkpoint, DbRef, Digest32, Head, HeadVersion, Lsn,
-    ReadResult, Record, Refusal, ResealFailed, SegmentId, SegmentRef, Versioned, WriteResult,
+    Appended, BatchSeal, BoxFuture, Checkpoint, DbRef, Digest32, Head, Lsn,
+    ReadResult, Record, Refusal, ResealFailed, SegmentId, SegmentRef, WriteResult,
     Writer,
 };
 
@@ -42,13 +42,10 @@ impl MemoryLog {
     /// surfaces at the first append as `Definite(Expired)`.
     pub fn writer_of(&self, db: &DbRef) -> ReadResult<Box<dyn Writer>> {
         self.scoped(db)?;
-        let (head, version, _) = self.lock().heads.get(db).cloned().ok_or(Refusal::NotFound)?;
-        match &head {
+        let (head, _) = self.lock().heads.get(db).cloned().ok_or(Refusal::NotFound)?;
+        match &head.value {
             Head::End { .. } => Err(Refusal::Ended {
-                current: Box::new(Versioned {
-                    value: head.clone(),
-                    version: HeadVersion(version),
-                }),
+                current: Box::new(head),
             }),
             Head::Hot { genesis, .. } if genesis.writer == self.key => {
                 let segment = SegmentRef::new(genesis.clone());

@@ -28,7 +28,7 @@ use logkeeper_contract::{
 };
 
 /// The export format's version.
-pub const VERSION: u8 = 18;
+pub const VERSION: u8 = 19;
 
 /// One operation on one database.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -105,16 +105,16 @@ pub fn check(calls: &[Call]) -> Result<(), Vec<String>> {
 
 fn check_db(db: &DbRef, calls: &[&Call], violations: &mut Vec<String>) {
     // One winner per version.
-    let mut heads: HashMap<HeadVersion, &Head> = HashMap::new();
+    let mut heads: HashMap<HeadVersion, &Versioned<Head>> = HashMap::new();
     for call in calls {
         if let Outcome::Head(written) = &call.outcome {
             match heads.get(&written.version) {
-                Some(other) if *other != &written.value => violations.push(format!(
+                Some(other) if *other != written => violations.push(format!(
                     "{db:?}: two head values at version {:?}",
                     written.version
                 )),
                 _ => {
-                    heads.insert(written.version, &written.value);
+                    heads.insert(written.version, written);
                 }
             }
         }
@@ -123,7 +123,7 @@ fn check_db(db: &DbRef, calls: &[&Call], violations: &mut Vec<String>) {
     let mut ends: HashMap<SegmentId, Lsn> = HashMap::new();
     for call in calls {
         if let (Op::Seal { expected, .. }, Outcome::Head(written)) = (&call.op, &call.outcome)
-            && let Some(Head::Hot { segment, .. }) = heads.get(expected)
+            && let Some(Head::Hot { segment, .. }) = heads.get(expected).map(|head| &head.value)
             && !matches!(
                 written.value,
                 Head::End {

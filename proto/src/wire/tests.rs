@@ -102,7 +102,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_request(&req);
         assert_eq!(bytes[0], VERSION);
         assert_eq!(decode_request(&bytes), Some(req));
-        for older in [0xEC, 0xED, 0xEE, 0xFE, 0xFF] {
+        for older in [0xEB, 0xEC, 0xED, 0xEE, 0xFE, 0xFF] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_request(&old), None, "old {older:#x} version refused");
@@ -192,8 +192,8 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
     for rep in replies {
         let bytes = encode_reply(&rep);
         assert_eq!(decode_reply(&bytes), Some(rep));
-        // The version before HEADS-v1 (0xEF, 112-byte seals) and older are refused.
-        for older in [0xEC, 0xED, 0xEE, 0xEF, 0xFE] {
+        // Every retired segment wire version is refused.
+        for older in [0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xFE] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_reply(&old), None);

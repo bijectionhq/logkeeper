@@ -62,6 +62,8 @@ pub enum LogCall {
     Adopt,
     /// [`Heads::seal`].
     Seal,
+    /// [`Heads::set_annex`].
+    SetAnnex,
     /// [`Writer::append`] of a wrapped writer.
     Append,
     /// [`Reads::query`].
@@ -202,6 +204,21 @@ impl<L: Heads> Heads for FaultLog<L> {
             }
             let sealed = self.inner.seal(db, expected, next).await?;
             Ok(wrap_sealed(sealed, &self.faults))
+        })
+    }
+
+    fn set_annex<'a>(
+        &'a self,
+        db: &'a DbRef,
+        expected: HeadVersion,
+        annex: Bytes,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+        let fault = self.faults.take(LogCall::SetAnnex);
+        Box::pin(async move {
+            if let Some(error) = fault {
+                return Err(error);
+            }
+            self.inner.set_annex(db, expected, annex).await
         })
     }
 }
@@ -619,6 +636,22 @@ mod tests {
             assert_eq!(log.head(&db).await, Ok(None));
             assert_eq!(log.pending(LogCall::Create), 0);
             assert!(log.create(&db, Bytes::from_static(b"r")).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn an_annex_fault_is_consumed_without_writing() {
+        block_on(async {
+            let log = log();
+            let db = db();
+            let cold = log.create(&db, Bytes::from_static(b"r")).await.unwrap();
+            let annex = Bytes::from_static(b"host");
+            let unknown = WriteError::unknown(UnknownCause::Register);
+            log.inject(LogCall::SetAnnex, unknown.clone());
+            assert_eq!(log.set_annex(&db, cold.version, annex.clone()).await, Err(unknown));
+            assert_eq!(log.head(&db).await, Ok(Some(cold.clone())));
+            let updated = log.set_annex(&db, cold.version, annex.clone()).await.unwrap();
+            assert_eq!(updated.annex, annex);
         });
     }
 

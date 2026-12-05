@@ -122,11 +122,11 @@ impl fmt::Debug for dyn Writer {
 
 /// Authority acts on the head register. Each is a write.
 pub trait Heads: Send + Sync {
-    /// Creates `head = Cold { root, through: 0, basis: Empty }`, create-only.
+    /// Creates `head = Cold { root, through: 0, basis: Empty }` with an empty annex, create-only.
     fn create<'a>(&'a self, db: &'a DbRef, root: Bytes) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
 
     /// Creates `head = Cold { root, through, chain, basis, last_masking }`
-    /// create-only (a pool-move successor or a fork child).
+    /// with an empty annex, create-only (a pool-move successor or a fork child).
     #[allow(clippy::too_many_arguments)]
     fn adopt<'a>(
         &'a self,
@@ -139,14 +139,29 @@ pub trait Heads: Send + Sync {
         after: HeadVersion,
     ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
 
-    /// The only authority act (API-v1 §3, §4): `logkeeper_law::transition`
-    /// decides; `Next::Hot` returns the only [`Writer`] of the new segment.
+    /// Changes the head's lifecycle state and carries its annex forward.
+    /// `Next::Hot` returns the only [`Writer`] of the new segment.
+    /// On `HeadMoved`, compare the original head observation with the
+    /// returned one using [`Versioned::differs_only_by_annex`] to decide
+    /// whether to retry at its version.
     fn seal<'a>(
         &'a self,
         db: &'a DbRef,
         expected: HeadVersion,
         next: Next,
     ) -> BoxFuture<'a, WriteResult<Sealed>>;
+
+    /// Replaces the opaque annex on a Hot or Cold head by versioned CAS.
+    /// Success advances the register version and preserves the entire head
+    /// state. End is final. The annex may carry at most [`crate::MAX_HEAD_ANNEX`]
+    /// bytes. An ambiguous put is settled by re-reading the annex. This
+    /// write is not a lifecycle event.
+    fn set_annex<'a>(
+        &'a self,
+        db: &'a DbRef,
+        expected: HeadVersion,
+        annex: Bytes,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
 }
 
 /// Birth operations for a caller-owned feed key. Later seals copy the key

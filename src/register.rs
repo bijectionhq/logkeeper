@@ -39,7 +39,7 @@ pub enum RegisterError {
     /// Throttled (`SlowDown`, `503`): nothing happened; retry later.
     Busy,
     /// The outcome is unknown (a timeout or a dropped connection): the put
-    /// may have taken effect. Re-read and compare the seal nonce.
+    /// may have taken effect. Re-read the register to resolve the outcome.
     Ambiguous,
     /// Anything else, definite.
     Failed(String),

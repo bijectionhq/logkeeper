@@ -98,8 +98,8 @@ pub enum Refusal {
     EndMismatch {
         actual: Lsn,
     },
-    /// The position space is exhausted: a new segment's `base` would reach
-    /// `u64::MAX`. The head is unchanged.
+    /// A new segment's `base` would reach `u64::MAX` or the head version
+    /// cannot advance. The head is unchanged.
     Exhausted,
     /// TERM-v1: a terminal seal's memo is `len` bytes, more than
     /// `MAX_TERMINAL_MEMO`. Refused before any fence; the head is unchanged.
