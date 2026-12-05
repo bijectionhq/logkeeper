@@ -1116,7 +1116,9 @@ obligation: (a) Ingest completeness: every advance a live segment keeper accepts
   every advance accepted before T is present at that owner. (b) Monotonicity: the owner `seq` is
   strictly increasing per (owner, stream, generation) and `src_seq` per (source incarnation,
   stream), both durable and never reused (including after an empty shard is removed); a
-  state-losing restart takes a new incarnation id. (c) Exactness: a page from the issuing owner
+  state-losing restart takes a new incarnation id; reclaiming an empty stream folds each
+  source's last discarded `src_seq` into the scope watermark and never resets
+  a source's sequence. (c) Exactness: a page from the issuing owner
   returns exactly the entries after the cursor's seq, and no page or resume advances a source past
   a gap in that owner's per-source sub-stream. (d) Per-source readiness: an owner serves no
   resume point below a source's backfill floor before that source's backfill completes. (e) Split
@@ -1151,8 +1153,21 @@ obligation: A shard leaves the live index only after it is empty and its last
   the ordered prefix of eligible live evidence. After any checkpoint crash,
   a removed key's advances are covered only by its own image or marker, and
   the durable scope watermark precedes unlinking the covered marker.
+  Restated AUDIT3-S1 under reclamation (design partner, 2026-12-05):
+  (1) live shards: the floor is exact per interval and an entry outside the
+  interval never raises it; (2) reclaimed shards: the floor is the scope
+  watermark, an upper bound on the exact floor, and expiry never loses data
+  (every `CursorExpired` is followed by an interval reconcile); (3) staleness
+  bound: a cursor falls below the watermark only if its interval went
+  unpolled for longer than retention, because a positive-limit empty page
+  advances the cursor to the scope high-water mark; (4) no reset: removing a
+  reclaimed shard never restarts a sequence, and the watermark is durable and
+  monotone.
 maps-to: `AdvanceFeed::{evict_shard,page,record_at,restore_removed}`,
   `RangeIndex::{floor,first}`, `Checkpoint::{load,save}`, `Wal::open_with_sync`
 mutation-controls: Drop the scope watermark, unlink before publishing the
   cut, apply a removal marker to the whole scope, include the exclusive
-  end in a range, or load a checkpoint payload for a zero-limit poll.
+  end in a range, or load a checkpoint payload for a zero-limit poll; return
+  an empty positive-limit page that does not advance to the high-water mark
+  (an idle but polled interval then expires spuriously); let the watermark
+  decrease after reopen; restart a removed shard's sequence at zero.
