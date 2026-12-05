@@ -1189,6 +1189,18 @@ configuration use the same type. Hint key and lookup functions take `&Zone`.
 Valid values retain their string representation in JSON, signed payloads,
 genesis bytes and hint keys.
 
+#### W4d discovery cutover
+
+For hint placement construct one `KeeperDirectory::new(hints, cell, zones, buckets, seed)?`
+per cell. Here `cell: CellId`, `zones: Vec<Zone>` and `buckets: NonZeroUsize`. Pass
+`directory.discovery().clone()` to each pool transport and use `directory.refresh(&log)`.
+Standalone resolution uses `MemberLookup::new(store, cell, zones)` and
+`HintDiscovery::new(seed, lookup)`. Zone lists are fixed at construction, and
+`LogConfig` has no discovery budget. The node JSON `discovery` object accepts
+`{"mode":"static"}` or `{"mode":"hints","zones":["a","b","c"],"buckets":3}`.
+`NodeConfig::connect` returns `ConnectedLog`. `connect_with` takes an explicit
+address resolver for hosts that wire storage and discovery themselves.
+
 #### Historical RTDB import snapshot
 
 What RTDB named before migration (a grep of `rtdb/rust` at `origin/main`, 2026-12-04):

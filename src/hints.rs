@@ -29,17 +29,19 @@
 //! The record's format is `logkeeper-proto`'s (`KeeperHint`, `HintState`,
 //! `BucketSummary`); the keeper's publishing round is `logkeeper-server`'s.
 
-use logkeeper_contract::Zone;
 use std::collections::HashMap;
 
 use bytes::Bytes;
-use logkeeper_contract::{BoxFuture, KeeperId, Member, NodeId};
+use logkeeper_contract::{BoxFuture, CellId, KeeperId, Member, NodeId, Zone};
 use logkeeper_law as law;
 use logkeeper_proto::{BucketMembers, HintBucket, KeeperHint, hint_hash, hint_object_key, walk_leaf};
 use parking_lot::Mutex;
 
 use crate::log::{Candidate, KeeperSet, rank_score};
 use crate::register::RegisterError;
+
+/// Default hash points per zone for each node's hint refresh.
+pub const NODE_BUCKETS: usize = 3;
 
 /// The client can read hint objects. Advertising belongs to keepers.
 pub trait HintStore: Send + Sync {
@@ -187,26 +189,57 @@ pub async fn resolve_member(
 /// once, one GET in steady state, then none until its hint's TTL.
 pub struct MemberLookup {
     store: std::sync::Arc<dyn HintStore>,
-    cell: String,
-    zones: Mutex<Vec<Zone>>,
+    cell: CellId,
+    zones: Vec<Zone>,
     depths: Mutex<HashMap<Zone, u32>>,
     found: Mutex<HashMap<KeeperId, KeeperHint>>,
 }
 
 impl MemberLookup {
-    pub fn new(store: std::sync::Arc<dyn HintStore>, cell: impl Into<String>) -> Self {
+    pub fn new(store: std::sync::Arc<dyn HintStore>, cell: CellId, mut zones: Vec<Zone>) -> Self {
+        zones.sort_unstable();
+        zones.dedup();
         Self {
             store,
-            cell: cell.into(),
-            zones: Mutex::default(),
+            cell,
+            zones,
             depths: Mutex::default(),
             found: Mutex::default(),
         }
     }
 
-    /// The cell's zones, where a lookup searches.
-    pub fn set_zones(&self, zones: Vec<Zone>) {
-        *self.zones.lock() = zones;
+    #[cfg(feature = "stream")]
+    pub(crate) fn cached(&self, keeper: KeeperId, now_ms: u64) -> Option<KeeperHint> {
+        self.found.lock().get(&keeper).filter(|hint| hint.live(now_ms)).cloned()
+    }
+
+    fn keep_hint(&self, hint: KeeperHint) -> KeeperHint {
+        let mut found = self.found.lock();
+        if let Some(known) = found.get(&hint.keeper)
+            && known.expires_at_ms > hint.expires_at_ms
+        {
+            return known.clone();
+        }
+        found.insert(hint.keeper, hint.clone());
+        hint
+    }
+
+    #[cfg(feature = "stream")]
+    pub(crate) fn learn(&self, hints: impl IntoIterator<Item = KeeperHint>) {
+        for hint in hints {
+            self.keep_hint(hint);
+        }
+    }
+
+    #[cfg(feature = "stream")]
+    pub(crate) async fn refresh(
+        &self,
+        node: NodeId,
+        buckets: usize,
+        depths: &mut BucketDepths,
+        now_ms: u64,
+    ) -> Result<Vec<RankedHint>, RegisterError> {
+        node_hints(self.store.as_ref(), self.cell.as_str(), &self.zones, node, buckets, depths, now_ms).await
     }
 
     /// `keeper`'s live hint at `now_ms`, from the cache or the hint store;
@@ -221,7 +254,7 @@ impl MemberLookup {
             Some(hint) => Some(hint.zone.clone()),
             None => None,
         };
-        let mut zones = self.zones.lock().clone();
+        let mut zones = self.zones.clone();
         if let Some(zone) = last_zone {
             zones.retain(|z| *z != zone);
             zones.insert(0, zone);
@@ -229,11 +262,10 @@ impl MemberLookup {
         for zone in zones {
             let start = self.depths.lock().get(&zone).copied().unwrap_or(0);
             let (hint, depth) =
-                resolve_member(self.store.as_ref(), &self.cell, &zone, keeper, start, now_ms).await?;
+                resolve_member(self.store.as_ref(), self.cell.as_str(), &zone, keeper, start, now_ms).await?;
             self.depths.lock().insert(zone, depth);
             if let Some(hint) = hint {
-                self.found.lock().insert(keeper, hint.clone());
-                return Ok(Some(hint));
+                return Ok(Some(self.keep_hint(hint)));
             }
         }
         Ok(None)
@@ -429,8 +461,7 @@ mod tests {
     #[tokio::test]
     async fn a_member_outside_the_nodes_leaves_is_found_in_bounded_gets() {
         let store = std::sync::Arc::new(cell(3_000, 3).await);
-        let lookup = MemberLookup::new(store.clone(), "c");
-        lookup.set_zones(zones(3));
+        let lookup = MemberLookup::new(store.clone(), CellId::new("c").unwrap(), zones(3));
         let first = lookup.hint(KeeperId(1_234), 1).await.unwrap().unwrap();
         assert_eq!(first.address, "h:1234");
         let cold = store.reset().0;

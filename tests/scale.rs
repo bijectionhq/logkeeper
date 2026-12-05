@@ -204,7 +204,7 @@ async fn workload(keepers: u128, other_dbs: u128) -> BTreeMap<&'static str, Cost
         "cell",
         &cell.zones(),
         cell.log.node(),
-        cell.log.config().node_buckets,
+        NODE_BUCKETS,
         &mut BucketDepths::default(),
         NOW_MS,
     )
@@ -404,7 +404,7 @@ async fn a_large_cells_node_holds_only_its_buckets() {
 #[cfg(feature = "stream")]
 struct DiscoveringPort {
     inner: Arc<dyn logkeeper::KeeperPort>,
-    discovery: Arc<logkeeper::HintDiscovery>,
+    discovery: Arc<dyn logkeeper_net::Discovery>,
 }
 
 #[cfg(feature = "stream")]
@@ -485,15 +485,11 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
         .collect();
     let (memory, hints, registers, keys) =
         (a.memory.clone(), a.hints.clone(), a.registers.clone(), a.keys.clone());
-    let node_b = |lookup: bool| {
-        let mut discovery = HintDiscovery::new(read_b.iter().map(|r| (r.hint.keeper, r.hint.address.clone())));
-        if lookup {
-            discovery = discovery.with_lookup(Arc::new(MemberLookup::new(hints.clone(), "cell")));
-        }
-        discovery.set_zones(zones.clone());
+    let seed = || read_b.iter().map(|ranked| (ranked.hint.keeper, ranked.hint.address.clone()));
+    let node_b = |discovery: Arc<dyn logkeeper_net::Discovery>| {
         let port = DiscoveringPort {
             inner: memory.port([2; 32], NodeId(b), cell_id(), pool()),
-            discovery: Arc::new(discovery),
+            discovery,
         };
         let mut config = LogConfig::new(Q);
         config.call_timeout = Duration::from_millis(200);
@@ -513,14 +509,16 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
     };
 
     // Without the lookup, B reaches at most the members it knows.
-    let blind = node_b(false);
+    let blind = node_b(Arc::new(logkeeper_net::StaticDiscovery::new(seed())));
     let known: HashSet<KeeperId> = read_b.iter().map(|r| r.hint.keeper).collect();
     if members.intersection(&known).count() < 2 {
         assert!(blind.read(&segment, Lsn(1), 16).await.is_err() || blind.fence(&segment).await.is_err());
     }
 
     a.take();
-    let b_log = node_b(true);
+    let b_log = node_b(Arc::new(HintDiscovery::new(
+        seed(), MemberLookup::new(hints, cell_id(), zones.clone()),
+    )));
     b_log.read(&segment, Lsn(1), 16).await.expect("B reads A's segment");
     let lookup_gets = n(&a.take(), "hints.get");
     let unknown = members.difference(&known).count();
@@ -710,16 +708,16 @@ async fn a_split_seen_mid_refresh_is_followed() {
 #[cfg(feature = "stream")]
 #[tokio::test(start_paused = true)]
 async fn a_directory_built_with_its_constructor_refreshes_and_places() {
-    use logkeeper::{HintDiscovery, KeeperDirectory, MemberLookup};
+    use logkeeper::KeeperDirectory;
+    use std::num::NonZeroUsize;
 
     let a = Cell::new(1_000, 0).await;
     let zones = a.zones();
     let hints: Arc<dyn HintStore> = a.hints.clone();
-    let lookup = MemberLookup::new(hints.clone(), "cell");
-    lookup.set_zones(zones.clone());
-    let discovery = Arc::new(HintDiscovery::new(Vec::new()).with_lookup(Arc::new(lookup)));
-    let directory = KeeperDirectory::new(hints, "cell", zones.clone(), discovery.clone());
-    assert!(Arc::ptr_eq(directory.discovery(), &discovery));
+    let directory = KeeperDirectory::new(
+        hints, cell_id(), zones.clone(), NonZeroUsize::new(1).unwrap(), [],
+    ).unwrap();
+    let discovery = directory.discovery().clone();
 
     let pool_log = |node: u128, pool: PoolId| {
         let port = DiscoveringPort {
@@ -748,6 +746,9 @@ async fn a_directory_built_with_its_constructor_refreshes_and_places() {
         let log = pool_log(11 + n, pool.clone());
         let eligible = directory.refresh(&log).await.expect("the directory refreshes");
         assert!(eligible >= QUORUM, "log {i}: {eligible} eligible keepers");
+        a.hints.counts.take();
+        assert_eq!(directory.refresh(&log).await.unwrap(), eligible);
+        assert_eq!(a.hints.counts.get("get"), zones.len());
 
         let db = DbRef {
             cell: cell_id(),

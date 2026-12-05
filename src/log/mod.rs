@@ -42,10 +42,6 @@ use tokio::time::Instant;
 /// Default maximum lifetime of one segment key (`D_seg = 24 h`, `IDEAL.md` §0.1).
 pub(crate) const DEFAULT_SEGMENT_LIFETIME: Duration = D_SEG;
 
-/// `NODE_BUCKETS`: hash points a node targets per zone, one leaf read each
-/// (SCALE-v1 S1, v1.1 S6).
-pub const NODE_BUCKETS: usize = 3;
-
 /// Timing of one [`Log`]. None of it decides safety.
 #[derive(Clone, Debug)]
 pub struct LogConfig {
@@ -70,10 +66,6 @@ pub struct LogConfig {
     /// rolls onto a fresh segment (default `2^30`, AES-256-GCM random-nonce
     /// safety bound).
     pub max_segment_records: u64,
-    /// `b`: hash points this node targets per zone (default
-    /// [`NODE_BUCKETS`], SCALE-v1 S1, v1.1 S6); a steady-state refresh reads
-    /// `b` leaf summaries per zone.
-    pub node_buckets: usize,
     /// How long [`Log::bounded_time`] reuses a witnessed interval (default
     /// `WITNESS_REUSE`, 1 s; zero: never, SCALE-v1 S3).
     pub witness_reuse: Duration,
@@ -93,7 +85,6 @@ impl LogConfig {
             fresh_deadline: Duration::from_secs(5),
             segment_lifetime: DEFAULT_SEGMENT_LIFETIME,
             max_segment_records: MAX_SEGMENT_RECORDS,
-            node_buckets: NODE_BUCKETS,
             witness_reuse: WITNESS_REUSE,
         }
     }
@@ -109,9 +100,6 @@ impl LogConfig {
         }
         if self.max_segment_records == 0 {
             return Err("max_segment_records must be positive".into());
-        }
-        if self.node_buckets == 0 {
-            return Err("node_buckets must be positive".into());
         }
         if self.beacon_interval * 2 + self.delay_bound > self.quiet {
             return Err(format!(

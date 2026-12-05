@@ -113,7 +113,7 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
     }
     let mut depths = BucketDepths::default();
     let zones: Vec<Zone> = seen_zones.iter().cloned().collect();
-    let read = node_hints(&store, "cell", &zones, log.node(), log.config().node_buckets, &mut depths, 1_000)
+    let read = node_hints(&store, "cell", &zones, log.node(), logkeeper::NODE_BUCKETS, &mut depths, 1_000)
         .await
         .unwrap();
     let hints: Vec<KeeperHint> = read.into_iter().map(|ranked| ranked.hint).collect();

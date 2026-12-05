@@ -551,13 +551,20 @@ impl Log {
 impl Heads for Log { .. }  impl HeadReads for Log { .. }  impl SegmentReads for Log { .. }  impl Maintenance for Log { .. }  impl Clock for Log { .. }
 
 // src/node.rs (feature `stream`)
+enum Discovery {
+    Static,
+    Hints { zones: Vec<Zone>, buckets: NonZeroUsize },
+}
+enum ConnectedLog {
+    Static(Log),
+    Hints { log: Log, directory: KeeperDirectory },
+}
 impl NodeConfig {
     pub fn connect_with(&self, identity: NodeIdentity, registers: Arc<dyn RegisterStore>,
-                        segment_keys: Arc<dyn SegmentKeys>, roots: Arc<dyn RootFetch>) -> io::Result<Log>;
-    pub fn connect_with_hints(&self, identity: NodeIdentity, registers: Arc<dyn RegisterStore>,
-                              segment_keys: Arc<dyn SegmentKeys>, hints: Arc<dyn HintStore>,
-                              roots: Arc<dyn RootFetch>) -> io::Result<(Log, KeeperDirectory)>;
-    pub async fn connect(&self, roots: Arc<dyn RootFetch>) -> io::Result<(Log, Option<KeeperDirectory>)>;
+                        segment_keys: Arc<dyn SegmentKeys>,
+                        addresses: Arc<dyn logkeeper_net::Discovery>, roots: Arc<dyn RootFetch>)
+        -> io::Result<Log>;
+    pub async fn connect(&self, roots: Arc<dyn RootFetch>) -> io::Result<ConnectedLog>;
 }
 
 // src/writer.rs (private)

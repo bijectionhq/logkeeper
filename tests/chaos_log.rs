@@ -1876,7 +1876,7 @@ async fn scale_churn(seed: u64, counts: &mut LocalCounts) {
     let mut cfg = LogConfig::new(Q);
     cfg.call_timeout = Duration::from_millis(40);
     cfg.retries = 2;
-    let node_buckets = cfg.node_buckets;
+    let node_buckets = logkeeper::NODE_BUCKETS;
     let log = Log::new(
         port.clone(),
         Arc::new(MemoryRegisters::new()),
@@ -1999,8 +1999,7 @@ async fn scale_churn(seed: u64, counts: &mut LocalCounts) {
 /// zone each, none from the cache, and nothing but GETs.
 async fn check_member_lookup(seed: u64, cell_state: &ScaleCell, segment: &SegmentRef, counts: &mut LocalCounts) {
     let hints = CountingHints::new(cell_state.store.clone());
-    let lookup = MemberLookup::new(hints.clone(), HINT_CELL);
-    lookup.set_zones(cell_state.zones.clone());
+    let lookup = MemberLookup::new(hints.clone(), CellId::new(HINT_CELL).unwrap(), cell_state.zones.clone());
     let bound = cell_state.zones.len() * logkeeper_law::MEMBER_LOOKUP_READS as usize;
     for member in &segment.genesis.members {
         let before = hints.counts.get("get");

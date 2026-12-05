@@ -970,3 +970,16 @@ maps-to: `Zone::new`, `SegmentHeader::well_formed`, `KeeperHint::decode`,
   `SignedWitness::message`
 mutation-controls: Admit the empty name or a name of 256 bytes. The zone
   constructor regression must fail.
+
+## W4d-keeper-directory One zone list and hint cache per directory
+status: todo
+files: src/node.rs; src/hints.rs; tests/scale.rs
+obligation: Static discovery asks only its configured addresses. Hint
+  discovery uses one configured zone set and a positive per-zone refresh
+  budget. Refresh and fallback lookup share address observations, retaining
+  the later expiration. An expired observation cannot answer a lookup, and
+  each warm refresh reads one leaf per configured hash point and zone.
+maps-to: `Discovery`, `KeeperDirectory::{new,refresh}`, `MemberLookup::{new,hint,keep_hint}`
+mutation-controls: Let an earlier-expiring observation replace a later one
+  or read the default budget instead of the directory budget. The address
+  freshness or one-bucket directory regression must fail.

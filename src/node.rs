@@ -7,21 +7,22 @@
 use logkeeper_contract::Zone;
 use std::collections::HashMap;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{CellId, KeeperId, Member, NodeId, PoolId};
-use logkeeper_contract::{RootFetch, SegmentKeys};
+use logkeeper_contract::{IdentityVerifier, RootFetch, SegmentKeys};
 use parking_lot::Mutex;
 
-use crate::hints::{BucketDepths, HintStore, MemberLookup, keeper_set_ranked, node_hints};
+use crate::hints::{BucketDepths, HintStore, MemberLookup, NODE_BUCKETS, keeper_set_ranked};
 use logkeeper_proto::KeeperHint;
 use crate::net::{S3Registers, TransportPort};
 use crate::register::RegisterStore;
 use crate::log::{KeeperSet, Log, LogConfig};
-use logkeeper_net::{Discovery, NodeIdentity, ReloadingIdentity, connect};
+use logkeeper_net::{NodeIdentity, ReloadingIdentity, StaticDiscovery, Transport, connect};
 
 /// One keeper a node may place segments on, from its configuration.
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -151,6 +152,32 @@ impl KeyHomeConfig {
     }
 }
 
+/// How this node obtains its placement candidates and keeper addresses.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Discovery {
+    /// Use the configured keepers.
+    #[default]
+    Static,
+    /// Walk the configured zones' hint tries, with this many hash points per zone.
+    Hints {
+        zones: Vec<Zone>,
+        #[serde(default = "default_buckets")]
+        buckets: NonZeroUsize,
+    },
+}
+
+fn default_buckets() -> NonZeroUsize {
+    NonZeroUsize::new(NODE_BUCKETS).expect("positive default bucket count")
+}
+
+/// A connected node, with a refreshable directory in hint mode.
+#[allow(clippy::large_enum_variant)]
+pub enum ConnectedLog {
+    Static(Log),
+    Hints { log: Log, directory: KeeperDirectory },
+}
+
 /// A node's log configuration.
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -176,16 +203,7 @@ pub struct NodeConfig {
     #[serde(default)]
     pub keepers: Vec<ConfiguredKeeper>,
     #[serde(default)]
-    pub keeper_hints: bool,
-    /// The cell's zones, where the node reads keeper hints (SCALE-v1.1 S8:
-    /// nothing is listed, so the node is told its zones). Default: the
-    /// distinct zones of `keepers`. Required with `keeper_hints`.
-    #[serde(default)]
-    pub zones: Vec<Zone>,
-    /// `b`: hash points targeted per zone, one leaf read each (default
-    /// `NODE_BUCKETS` = 3, SCALE-v1 S1, v1.1 S6).
-    #[serde(default)]
-    pub node_buckets: Option<usize>,
+    pub discovery: Discovery,
     /// How long `Log::bounded_time` reuses a witnessed interval, in ms
     /// (default `WITNESS_REUSE` = 1000; 0: never, SCALE-v1 S3).
     #[serde(default)]
@@ -224,35 +242,11 @@ impl NodeConfig {
         if let Some(max) = self.max_segment_records {
             config.max_segment_records = max;
         }
-        if let Some(buckets) = self.node_buckets {
-            config.node_buckets = buckets;
-        }
         if let Some(ms) = self.witness_reuse_ms {
             config.witness_reuse = Duration::from_millis(ms);
         }
         config.validate().map_err(invalid)?;
         Ok(config)
-    }
-
-    /// The cell's zones: `zones`, or else the distinct zones of `keepers`;
-    /// sorted, without duplicates.
-    pub fn zones(&self) -> Vec<Zone> {
-        let mut zones: Vec<Zone> = if self.zones.is_empty() {
-            self.keepers.iter().map(|keeper| keeper.zone.clone()).collect()
-        } else {
-            self.zones.clone()
-        };
-        zones.sort();
-        zones.dedup();
-        zones
-    }
-
-    fn hint_zones(&self) -> io::Result<Vec<Zone>> {
-        let zones = self.zones();
-        if zones.is_empty() {
-            return Err(invalid("keeper hints need the cell's zones (`zones`, or `keepers`)"));
-        }
-        Ok(zones)
     }
 
     pub fn bucket(&self) -> io::Result<&str> {
@@ -263,319 +257,161 @@ impl NodeConfig {
             .ok_or_else(|| invalid("registers must be s3://<bucket>"))
     }
 
-    fn scope(&self) -> io::Result<(CellId, PoolId)> {
-        Ok((
-            CellId::new(self.cell.clone()).ok_or_else(|| invalid("cell name"))?,
-            PoolId::new(self.pool.clone()).ok_or_else(|| invalid("pool name"))?,
-        ))
+    fn scope_for(&self, identity: &NodeIdentity) -> io::Result<(CellId, PoolId)> {
+        let cell = CellId::new(self.cell.clone()).ok_or_else(|| invalid("cell name"))?;
+        let pool = PoolId::new(self.pool.clone()).ok_or_else(|| invalid("pool name"))?;
+        let scope = &identity.caller().scope;
+        if scope.cell != cell || scope.pool != pool {
+            return Err(invalid("the certificate names another cell or pool"));
+        }
+        Ok((cell, pool))
     }
 
-    fn keeper_set(&self) -> io::Result<KeeperSet> {
-        Ok(KeeperSet::new(
-            self.keepers
-                .iter()
-                .map(|hint| {
-                    Ok(Member {
-                        keeper: KeeperId(hint.keeper.as_u128()),
-                        zone: hint.zone.clone(),
-                    })
-                })
-                .collect::<io::Result<_>>()?,
-        ))
+    fn keeper_set(&self) -> KeeperSet {
+        KeeperSet::new(self.keepers.iter().map(|keeper| Member {
+            keeper: KeeperId(keeper.keeper.as_u128()),
+            zone: keeper.zone.clone(),
+        }).collect())
     }
 
-    /// The node's log over mTLS, with heads in `registers`, per-segment
-    /// keys in `segment_keys` and root objects fetched through `roots`.
+    fn seed(&self) -> impl Iterator<Item = (KeeperId, String)> + '_ {
+        self.keepers.iter().map(|keeper| (KeeperId(keeper.keeper.as_u128()), keeper.address.clone()))
+    }
+
+    /// Builds a log over caller-supplied storage and keeper address resolution.
     pub fn connect_with(
         &self,
         identity: NodeIdentity,
         registers: Arc<dyn RegisterStore>,
         segment_keys: Arc<dyn SegmentKeys>,
+        addresses: Arc<dyn logkeeper_net::Discovery>,
         roots: Arc<dyn RootFetch>,
     ) -> io::Result<Log> {
-        let (cell, pool) = self.scope()?;
-        let scope = &identity.caller().scope;
-        if scope.cell != cell || scope.pool != pool {
-            return Err(invalid("the certificate names another cell or pool"));
-        }
-        let discovery = HintDiscovery::new(self.keepers.iter().map(|hint| {
-            (
-                KeeperId(hint.keeper.as_u128()),
-                hint.address.clone(),
-            )
-        }));
-        self.connect_over(identity, registers, segment_keys, Arc::new(discovery), roots)
+        let scope = self.scope_for(&identity)?;
+        let verifier = Arc::new(identity.identity_verifier());
+        self.log_over(connect(identity, addresses), registers, segment_keys, roots, scope, verifier)
     }
 
-    fn connect_over(
+    fn log_over(
         &self,
-        identity: NodeIdentity,
+        transport: Arc<dyn Transport>,
         registers: Arc<dyn RegisterStore>,
         segment_keys: Arc<dyn SegmentKeys>,
-        discovery: Arc<dyn Discovery>,
         roots: Arc<dyn RootFetch>,
+        (cell, pool): (CellId, PoolId),
+        verifier: Arc<dyn IdentityVerifier>,
     ) -> io::Result<Log> {
-        let (cell, pool) = self.scope()?;
-        let config = self.log_config()?;
-        let verifier = Arc::new(identity.identity_verifier());
-        let transport = connect(identity, discovery);
         Log::new(
-            Arc::new(TransportPort::new(transport)),
-            registers,
-            segment_keys,
-            self.keeper_set()?,
-            cell,
-            pool,
-            config,
-            verifier,
-            roots,
+            Arc::new(TransportPort::new(transport)), registers, segment_keys,
+            self.keeper_set(), cell, pool, self.log_config()?, verifier, roots,
         )
         .map_err(invalid)
     }
 
-    /// The node's log over mTLS, with heads in S3, per-segment keys from
-    /// the configured `segment_keys` key home, and automatic identity hot
-    /// reload when the certificate/key/CA files change on disk (§0.3 item 2).
-    /// `roots` fetches root objects for `Checkpoint::verify`, fixed for the
-    /// log's life (API-v1 condition 4).
-    pub async fn connect(
-        &self,
-        roots: Arc<dyn RootFetch>,
-    ) -> io::Result<(Log, Option<KeeperDirectory>)> {
+    /// Opens the configured storage and keeper discovery and loads the node's
+    /// TLS identity. A hint-configured node refreshes before returning.
+    pub async fn connect(&self, roots: Arc<dyn RootFetch>) -> io::Result<ConnectedLog> {
         let reloading = Arc::new(ReloadingIdentity::load(
-            self.certificate.clone(),
-            self.private_key.clone(),
-            self.ca.clone(),
+            self.certificate.clone(), self.private_key.clone(), self.ca.clone(),
         )?);
         let identity = reloading.current();
-        let (cell, pool) = self.scope()?;
-        let scope = &identity.caller().scope;
-        if scope.cell != cell || scope.pool != pool {
-            return Err(invalid("the certificate names another cell or pool"));
-        }
-        let keys_cfg = self
-            .segment_keys
-            .as_ref()
-            .ok_or_else(|| invalid("node config requires segment_keys"))?;
+        let scope = self.scope_for(&identity)?;
+        let keys_cfg = self.segment_keys.as_ref().ok_or_else(|| invalid("node config requires segment_keys"))?;
         let segment_keys = keys_cfg.open().await?;
         let registers = Arc::new(S3Registers::from_env(self.bucket()?.to_owned()).await);
-        let hints: Option<Arc<dyn HintStore>> = if self.keeper_hints {
-            Some(registers.clone())
-        } else {
-            None
+        let directory = match &self.discovery {
+            Discovery::Static => None,
+            Discovery::Hints { zones, buckets } => Some(KeeperDirectory::new(
+                registers.clone(), scope.0.clone(), zones.clone(), *buckets, self.seed(),
+            )?),
         };
-        let mut discovery = HintDiscovery::new(self.keepers.iter().map(|hint| {
-            (
-                KeeperId(hint.keeper.as_u128()),
-                hint.address.clone(),
-            )
-        }));
-        if let Some(hints) = &hints {
-            let lookup = MemberLookup::new(hints.clone(), self.cell.clone());
-            lookup.set_zones(self.hint_zones()?);
-            discovery = discovery.with_lookup(Arc::new(lookup));
-        }
-        let discovery = Arc::new(discovery);
-        let transport = connect(identity, discovery.clone());
-        let weak_transport = Arc::downgrade(&transport);
-        let watcher_id = Arc::clone(&reloading);
+        let addresses: Arc<dyn logkeeper_net::Discovery> = match &directory {
+            Some(directory) => directory.discovery().clone(),
+            None => Arc::new(StaticDiscovery::new(self.seed())),
+        };
+        let transport = connect(identity, addresses);
+        let log = self.log_over(transport.clone(), registers, segment_keys, roots, scope, reloading.clone())?;
+        let weak = Arc::downgrade(&transport);
         tokio::spawn(async move {
-            let period = Duration::from_secs(1);
             loop {
-                tokio::time::sleep(period).await;
-                let Some(transport) = weak_transport.upgrade() else {
-                    return;
-                };
-                if matches!(watcher_id.reload(), Ok(true)) {
-                    let _ = transport.renew(watcher_id.current());
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(transport) = weak.upgrade() else { return };
+                if matches!(reloading.reload(), Ok(true)) {
+                    let _ = transport.renew(reloading.current());
                 }
             }
         });
-        let config = self.log_config()?;
-        let log = Log::new(
-            Arc::new(TransportPort::new(transport)),
-            registers,
-            segment_keys,
-            self.keeper_set()?,
-            cell,
-            pool,
-            config,
-            reloading,
-            roots,
-        )
-        .map_err(invalid)?;
-        let Some(hints) = hints else {
-            return Ok((log, None));
-        };
-        let directory = KeeperDirectory::new(hints, self.cell.clone(), self.hint_zones()?, discovery);
-        directory.refresh(&log).await?;
-        Ok((log, Some(directory)))
-    }
-
-    pub fn connect_with_hints(
-        &self,
-        identity: NodeIdentity,
-        registers: Arc<dyn RegisterStore>,
-        segment_keys: Arc<dyn SegmentKeys>,
-        hints: Arc<dyn HintStore>,
-        roots: Arc<dyn RootFetch>,
-    ) -> io::Result<(Log, KeeperDirectory)> {
-        let (cell, pool) = self.scope()?;
-        let scope = &identity.caller().scope;
-        if scope.cell != cell || scope.pool != pool {
-            return Err(invalid("the certificate names another cell or pool"));
+        match directory {
+            Some(directory) => {
+                directory.refresh(&log).await?;
+                Ok(ConnectedLog::Hints { log, directory })
+            }
+            None => Ok(ConnectedLog::Static(log)),
         }
-        let discovery = Arc::new(
-            HintDiscovery::new(self.keepers.iter().map(|hint| {
-                (
-                    KeeperId(hint.keeper.as_u128()),
-                    hint.address.clone(),
-                )
-            }))
-            .with_lookup(Arc::new({
-                let lookup = MemberLookup::new(hints.clone(), self.cell.clone());
-                lookup.set_zones(self.hint_zones()?);
-                lookup
-            })),
-        );
-        let log = self.connect_over(identity, registers, segment_keys, discovery.clone(), roots)?;
-        Ok((
-            log,
-            KeeperDirectory::new(hints, self.cell.clone(), self.hint_zones()?, discovery),
-        ))
     }
 }
 
-/// Keeper addresses: the configured ones (the seed, kept for the
-/// discovery's life), those learned from hints ([`HintDiscovery::learn`]:
-/// a [`KeeperDirectory`] refresh learns its leaves' live keepers, each kept
-/// until its hint expires, as the member lookup caches), and, for a member
-/// of a segment another node placed, a [`MemberLookup`] of its hint (S6
-/// member lookup: at most `MEMBER_LOOKUP_READS` GETs per zone once, cached
-/// until the hint expires). A live learned address wins over the seed's.
+/// A live hint wins over the immutable seed. An unknown address falls back
+/// to the configured zones' member lookup and shares its expiry cache.
 pub struct HintDiscovery {
-    addresses: Mutex<HashMap<KeeperId, String>>,
-    /// Learned hints, by keeper: the address is used while the hint is live.
-    learned: Mutex<HashMap<KeeperId, KeeperHint>>,
-    lookup: Option<Arc<MemberLookup>>,
+    addresses: HashMap<KeeperId, String>,
+    lookup: MemberLookup,
 }
 
 impl HintDiscovery {
-    pub fn new(seed: impl IntoIterator<Item = (KeeperId, String)>) -> Self {
-        Self {
-            addresses: Mutex::new(seed.into_iter().collect()),
-            learned: Mutex::default(),
-            lookup: None,
-        }
+    pub fn new(seed: impl IntoIterator<Item = (KeeperId, String)>, lookup: MemberLookup) -> Self {
+        Self { addresses: seed.into_iter().collect(), lookup }
     }
 
-    /// Records the addresses `hints` name (for example a refresh's, or
-    /// hints the caller read itself), each until its hint expires
-    /// (`KeeperHint::live`), as the member lookup caches. A keeper already
-    /// learned keeps the hint that expires later. Expired hints are
-    /// ignored by [`Discovery::locate`], which then falls back to the seed
-    /// and the member lookup.
+    /// Learn live address candidates. The hint that expires later wins.
     pub fn learn(&self, hints: impl IntoIterator<Item = KeeperHint>) {
-        let mut learned = self.learned.lock();
-        for hint in hints {
-            let older = matches!(
-                learned.get(&hint.keeper),
-                Some(known) if known.expires_at_ms > hint.expires_at_ms
-            );
-            if !older {
-                learned.insert(hint.keeper, hint);
-            }
-        }
-    }
-
-    /// Resolves keepers this discovery does not know through `lookup`.
-    pub fn with_lookup(mut self, lookup: Arc<MemberLookup>) -> Self {
-        self.lookup = Some(lookup);
-        self
-    }
-
-    /// The zones a member lookup searches.
-    pub fn set_zones(&self, zones: Vec<Zone>) {
-        if let Some(lookup) = &self.lookup {
-            lookup.set_zones(zones);
-        }
+        self.lookup.learn(hints);
     }
 }
 
-impl Discovery for HintDiscovery {
+impl logkeeper_net::Discovery for HintDiscovery {
     fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<String>> {
         let now = now_ms();
-        let learned = self
-            .learned
-            .lock()
-            .get(&keeper)
-            .filter(|hint| hint.live(now))
-            .map(|hint| hint.address.clone());
-        let known = learned.or_else(|| self.addresses.lock().get(&keeper).cloned());
+        let known = self.lookup.cached(keeper, now).map(|hint| hint.address)
+            .or_else(|| self.addresses.get(&keeper).cloned());
         Box::pin(async move {
             if let Some(address) = known {
                 return Ok(address);
             }
-            let not_found = || io::Error::new(io::ErrorKind::NotFound, "no hint names this keeper");
-            let Some(lookup) = &self.lookup else {
-                return Err(not_found());
-            };
-            match lookup.hint(keeper, now).await {
+            match self.lookup.hint(keeper, now).await {
                 Ok(Some(hint)) => Ok(hint.address),
-                Ok(None) => Err(not_found()),
+                Ok(None) => Err(io::Error::new(io::ErrorKind::NotFound, "no hint names this keeper")),
                 Err(error) => Err(io::Error::other(format!("keeper hint lookup: {error:?}"))),
             }
         })
     }
 }
 
-/// A cell's keeper directory: refreshes a log's placement set from the
-/// hints of its node's leaves and teaches the shared [`HintDiscovery`] their
-/// addresses.
-///
-/// One directory per cell, shared by every log of that cell (RTDB: one log
-/// per pool). Build the discovery once ([`HintDiscovery::new`] with the
-/// configured keepers, [`HintDiscovery::with_lookup`] with a
-/// [`MemberLookup`] over the same `HintStore` and cell, and the cell's
-/// zones), give it to each pool log's transport
-/// (`logkeeper_net::connect(identity, discovery.clone())`), build the
-/// directory with [`KeeperDirectory::new`] over the same discovery, and
-/// call [`KeeperDirectory::refresh`] for each log on a timer: every refresh
-/// [`HintDiscovery::learn`]s its leaves' addresses, so every log sharing
-/// the discovery reaches every keeper any of them learned. No separate
-/// per-pool discovery is needed. `NodeConfig::connect` and
-/// `NodeConfig::connect_with_hints` build the same thing for one log.
+/// One keeper directory can refresh the placement sets of all the pool logs
+/// in a cell. Give those logs the same address resolver from `discovery()`.
 pub struct KeeperDirectory {
-    cell: String,
-    hints: Arc<dyn HintStore>,
     discovery: Arc<HintDiscovery>,
-    /// Where each node's hash points last found their leaves (S6), by node:
-    /// logs sharing this directory may run as different nodes.
+    buckets: NonZeroUsize,
     depths: Mutex<HashMap<NodeId, BucketDepths>>,
-    /// The cell's zones (S8: from configuration, never listed).
-    zones: Vec<Zone>,
 }
 
 impl KeeperDirectory {
-    /// A directory for `cell`, reading hints from `hints` in `zones` (the
-    /// cell's zones, from configuration: nothing is listed, S8) and
-    /// teaching `discovery` what each refresh reads. `discovery` is the one
-    /// the logs' transports locate keepers through; give it a
-    /// [`MemberLookup`] over `hints` and `cell` (and the same zones) so
-    /// those logs also reach members of segments other nodes placed.
     pub fn new(
         hints: Arc<dyn HintStore>,
-        cell: impl Into<String>,
+        cell: CellId,
         zones: Vec<Zone>,
-        discovery: Arc<HintDiscovery>,
-    ) -> Self {
-        Self {
-            cell: cell.into(),
-            hints,
-            discovery,
-            depths: Mutex::default(),
-            zones,
+        buckets: NonZeroUsize,
+        seed: impl IntoIterator<Item = (KeeperId, String)>,
+    ) -> io::Result<Self> {
+        if zones.is_empty() {
+            return Err(invalid("hint discovery requires at least one configured zone"));
         }
+        let lookup = MemberLookup::new(hints, cell, zones);
+        Ok(Self {
+            discovery: Arc::new(HintDiscovery::new(seed, lookup)),
+            buckets,
+            depths: Mutex::default(),
+        })
     }
 
     /// The discovery this directory teaches: hand it to each log's
@@ -585,7 +421,7 @@ impl KeeperDirectory {
     }
 
     /// Reads the leaves of this node's hash points in the configured zones
-    /// (SCALE-v1.1 S6, S8: GETs only, in steady state `node_buckets × zones`,
+    /// (SCALE-v1.1 S6, S8: GETs only, in steady state `buckets × zones`,
     /// walking from the depths the last refresh found), learns their live keepers' addresses, and
     /// places new segments on their eligible keepers. Returns how many are
     /// eligible.
@@ -593,17 +429,9 @@ impl KeeperDirectory {
         let now = now_ms();
         let node = log.node();
         let mut depths = self.depths.lock().get(&node).cloned().unwrap_or_default();
-        let read = node_hints(
-            self.hints.as_ref(),
-            &self.cell,
-            &self.zones,
-            node,
-            log.config().node_buckets,
-            &mut depths,
-            now,
-        )
-        .await
-        .map_err(|error| io::Error::other(format!("keeper hints: {error:?}")))?;
+        let read = self.discovery.lookup.refresh(node, self.buckets.get(), &mut depths, now)
+            .await
+            .map_err(|error| io::Error::other(format!("keeper hints: {error:?}")))?;
         self.depths.lock().insert(node, depths);
 
         self.discovery.learn(
@@ -620,6 +448,8 @@ impl KeeperDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use logkeeper_net::Discovery as _;
+    use logkeeper_testkit::MemoryHints;
 
     fn config(json: &str) -> NodeConfig {
         serde_json::from_str(json).unwrap()
@@ -635,7 +465,7 @@ mod tests {
         let timing = node.log_config().unwrap();
         assert_eq!(timing.beacon_interval, Duration::from_millis(1000) / 3);
         assert_eq!(timing.segment_lifetime, crate::log::DEFAULT_SEGMENT_LIFETIME);
-        assert_eq!(node.keeper_set().unwrap().choose(1, &Default::default()), None);
+        assert_eq!(node.keeper_set().choose(1, &Default::default()), None);
         let late = config(&format!(r#"{base},"beacon_interval_ms":600}}"#));
         assert!(late.log_config().is_err(), "2 * 600 + 100 > 1000");
         let zero_dseg = config(&format!(r#"{base},"segment_lifetime_secs":0}}"#));
@@ -662,6 +492,25 @@ mod tests {
         assert!(flat.regions().is_err());
     }
 
+    #[test]
+    fn discovery_modes_parse_with_their_own_fields() {
+        let fields = r#"{"cell":"c","pool":"p","registers":"s3://heads","quiet_ms":1000,
+            "certificate":"c.pem","private_key":"k.pem","ca":"ca.pem""#;
+        let parse = |extra| serde_json::from_str::<NodeConfig>(&format!("{fields}{extra}}}"));
+        assert_eq!(parse("").unwrap().discovery, Discovery::Static);
+        let hints = parse(r#","discovery":{"mode":"hints","zones":["a"]}"#).unwrap();
+        assert_eq!(
+            hints.discovery,
+            Discovery::Hints { zones: vec![Zone::new("a").unwrap()], buckets: default_buckets() },
+        );
+        assert!(parse(r#","discovery":{"mode":"hints","zones":["a"],"buckets":0}"#).is_err());
+        assert!(parse(r#","discovery":{"mode":"hints","zones":[""]}"#).is_err());
+        assert!(parse(r#","keeper_hints":true"#).is_err());
+        assert!(KeeperDirectory::new(
+            Arc::new(MemoryHints::new()), CellId::new("c").unwrap(), Vec::new(), default_buckets(), [],
+        ).is_err());
+    }
+
     /// `HintDiscovery::learn`: an address learned from a hint resolves
     /// through `Discovery::locate` while the hint is live, wins over the
     /// seed's, keeps the later-expiring hint, and stops resolving once its
@@ -674,7 +523,11 @@ mod tests {
             KeeperHint::of(KeeperId(keeper), Zone::new("a").unwrap(), address, HintState::Active, expires_at_ms, 10)
         };
         let far = u64::MAX / 2;
-        let discovery = HintDiscovery::new([(KeeperId(1), "seed:1".to_owned())]);
+        let seeded = || HintDiscovery::new(
+            [(KeeperId(1), "seed:1".to_owned())],
+            MemberLookup::new(Arc::new(MemoryHints::new()), CellId::new("c").unwrap(), vec![Zone::new("a").unwrap()]),
+        );
+        let discovery = seeded();
         assert_eq!(discovery.locate(KeeperId(1)).await.unwrap(), "seed:1");
         let unknown = discovery.locate(KeeperId(2)).await.unwrap_err();
         assert_eq!(unknown.kind(), io::ErrorKind::NotFound);
@@ -689,7 +542,7 @@ mod tests {
 
         // An expired hint resolves nothing: keeper 3 is unknown, keeper 1
         // falls back to its seed.
-        let fresh = HintDiscovery::new([(KeeperId(1), "seed:1".to_owned())]);
+        let fresh = seeded();
         fresh.learn([hint(1, "gone:1", 1), hint(3, "gone:3", 1)]);
         assert_eq!(fresh.locate(KeeperId(1)).await.unwrap(), "seed:1");
         assert_eq!(fresh.locate(KeeperId(3)).await.unwrap_err().kind(), io::ErrorKind::NotFound);

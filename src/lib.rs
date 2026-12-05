@@ -45,14 +45,14 @@ mod writer;
 
 pub use admission::Pacing;
 pub use hints::{
-    BucketDepths, HintStore, MemberLookup, RankedHint, keeper_set,
+    BucketDepths, HintStore, MemberLookup, NODE_BUCKETS, RankedHint, keeper_set,
     keeper_set_ranked, node_hints, node_target, read_leaf, resolve_member,
 };
-pub use log::{Candidate, KeeperSet, Log, LogConfig, NODE_BUCKETS};
+pub use log::{Candidate, KeeperSet, Log, LogConfig};
 pub use writer::sign_seal;
 pub use net::TransportPort;
 #[cfg(feature = "stream")]
-pub use node::{ConfiguredKeeper, HintDiscovery, KeeperDirectory, KeyHomeConfig, NodeConfig};
+pub use node::{ConfiguredKeeper, ConnectedLog, Discovery, HintDiscovery, KeeperDirectory, KeyHomeConfig, NodeConfig};
 pub use port::{KeeperPort, PortError};
 pub use recovery::ResealQueue;
 #[cfg(feature = "s3")]

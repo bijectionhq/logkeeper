@@ -181,6 +181,15 @@ keepers / B, a drained-but-alive keeper can still be chosen, and an empty bucket
 - `choose` never returns a `Draining` hint; a `Draining` genesis refusal is definite.
 
 
+### W4d discovery configuration
+
+A node uses `Discovery::Static` with its configured keeper list or
+`Discovery::Hints { zones, buckets }` with an explicit zone list and a
+positive number of hash points per zone. The directory owns the refresh
+budget and the member lookup owns the zone list and shared hint cache.
+Each refresh runs for its log's node and teaches the resolver used by all
+pool logs sharing the directory.
+
 ## Keeper WAL and group commit (audit-2 S8)
 
 Closes findings 4 and 5 of Bijection's RTDB and Logkeeper cell-scale audit 2. A keeper writes versioned,
