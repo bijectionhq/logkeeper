@@ -146,7 +146,7 @@ async fn a_seal_whose_register_is_unreachable_sends_nothing() {
         Err(WriteError::Definite(Refusal::Unreachable))
     );
     for keeper in members(&segment) {
-        assert!(!world.keepers.state(keeper, segment.id).unwrap().fenced);
+        assert!(!world.keepers.state(keeper, segment.id).unwrap().is_fenced());
     }
     assert_eq!(writer.head(&db).await.unwrap(), Some(head));
 }

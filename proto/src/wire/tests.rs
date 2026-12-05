@@ -10,7 +10,7 @@ use logkeeper_contract::{
 use super::{
     VERSION, decode_event, decode_reply, decode_request, encode_event, encode_reply, encode_request,
 };
-use crate::segment::{Event, SegRefusal, SegReply, SegRequest, SegState};
+use crate::segment::{Fencing, Event, SegRefusal, SegReply, SegRequest, SegState};
 
 fn genesis() -> SegmentGenesis {
     SegmentGenesis {
@@ -102,7 +102,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_request(&req);
         assert_eq!(bytes[0], VERSION);
         assert_eq!(decode_request(&bytes), Some(req));
-        for older in [0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xFE, 0xFF] {
+        for older in [0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xFE, 0xFF] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_request(&old), None, "old {older:#x} version refused");
@@ -124,14 +124,13 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
     assert_eq!(decode_request(&encode_request(&bad)), None);
 
     let state = SegState {
-        fenced: true,
         accepted: Lsn(2),
         commit: Lsn(2),
         last_masking: Lsn(2),
         base: Lsn(1),
         tip: Some(seal(2)),
         signed: Some(seal(2)),
-        fence: Some(SignedFenced {
+        fencing: Fencing::Fenced(Some(SignedFenced {
             keeper: KeeperId(1),
             accepted: Lsn(2),
             chain: [5; 32],
@@ -141,7 +140,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
                 scheme: 0x0807,
                 signature: vec![4, 5, 6],
             },
-        }),
+        })),
     };
     let genesis = Arc::new(g.clone());
     let replies = vec![
@@ -162,7 +161,8 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
             accepted: Lsn(2),
             witnessed_us: 99,
         },
-        SegReply::Fenced(state.clone()),
+        SegReply::State(SegState { fencing: Fencing::Open, ..state.clone() }),
+        SegReply::State(SegState { fencing: Fencing::Fenced(None), ..state.clone() }),
         SegReply::State(state.clone()),
         SegReply::Records {
             state,
@@ -193,7 +193,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_reply(&rep);
         assert_eq!(decode_reply(&bytes), Some(rep));
         // Every retired segment wire version is refused.
-        for older in [0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xFE] {
+        for older in [0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xFE] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_reply(&old), None);
@@ -221,7 +221,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_event(&ev);
         assert_eq!(decode_event(&bytes), Some(ev));
         let mut old = bytes.clone();
-        old[0] = 0xEA;
+        old[0] = 0xE9;
         assert_eq!(decode_event(&old), None);
     }
 
@@ -246,4 +246,27 @@ fn witness_requests_and_replies_round_trip() {
     let mut old = bytes.clone();
     old[0] = 0xF0;
     assert_eq!(decode_reply(&old), None);
+}
+
+#[test]
+fn fencing_has_one_state_tag_and_refuses_the_retired_reply() {
+    let open = SegState {
+        fencing: Fencing::Open,
+        accepted: Lsn(0),
+        commit: Lsn(0),
+        last_masking: Lsn(0),
+        base: Lsn(1),
+        tip: None,
+        signed: None,
+    };
+    let bytes = encode_reply(&SegReply::State(open.clone()));
+    assert_eq!(bytes.last(), Some(&0));
+    let fenced = SegState { fencing: Fencing::Fenced(None), ..open };
+    let mut bytes = encode_reply(&SegReply::State(fenced));
+    assert_eq!(bytes.last(), Some(&1));
+    bytes[1] = 0x83;
+    assert_eq!(decode_reply(&bytes), None);
+    bytes[1] = 0x84;
+    *bytes.last_mut().unwrap() = 3;
+    assert_eq!(decode_reply(&bytes), None);
 }

@@ -10,7 +10,7 @@ use super::checkpoint::{Checkpoint, SlotCuts};
 use super::durability;
 use super::format::{Frame, corrupt, frame, open_append, publish, read_frame};
 
-const WAL_MAGIC: &[u8; 8] = b"LKSEGW25";
+const WAL_MAGIC: &[u8; 8] = b"LKSEGW26";
 const HEADER_BYTES: u64 = 17;
 
 pub(super) fn header(generation: u64) -> [u8; HEADER_BYTES as usize] {

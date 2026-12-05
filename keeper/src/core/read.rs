@@ -16,7 +16,7 @@ impl Segments {
             None => return SegReply::Refused(SegRefusal::NotFound),
             Some(Slot::Tombstone { accepted, commit, last_masking, .. }) => {
                 return if matches!(request, SegRequest::Query { .. }) {
-                    SegReply::Fenced(tombstone(*accepted, *commit, *last_masking))
+                    SegReply::State(tombstone(*accepted, *commit, *last_masking))
                 } else {
                     SegReply::Refused(SegRefusal::Fenced)
                 };

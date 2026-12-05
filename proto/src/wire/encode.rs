@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use logkeeper_contract::{AdvanceCursor, Advances, BatchSeal, Digest32, FeedKeyRange, Lsn, Record, Scope, SegmentId};
 
 use super::VERSION;
-use crate::segment::{Event, SegRefusal, SegReply, SegRequest, SegState};
+use crate::segment::{Fencing, Event, SegRefusal, SegReply, SegRequest, SegState};
 
 struct WireWriter(Vec<u8>);
 
@@ -106,17 +106,17 @@ impl WireWriter {
         }
     }
     fn state(&mut self, s: &SegState) {
-        self.u8(u8::from(s.fenced));
         self.lsn(s.accepted);
         self.lsn(s.commit);
         self.lsn(s.last_masking);
         self.lsn(s.base);
         self.option_seal(&s.tip);
         self.option_seal(&s.signed);
-        match &s.fence {
-            None => self.u8(0),
-            Some(fence) => {
-                self.u8(1);
+        match &s.fencing {
+            Fencing::Open => self.u8(0),
+            Fencing::Fenced(None) => self.u8(1),
+            Fencing::Fenced(Some(fence)) => {
+                self.u8(2);
                 self.0.extend_from_slice(&fence.keeper.0.to_be_bytes());
                 self.lsn(fence.accepted);
                 self.0.extend_from_slice(&fence.chain);
@@ -277,10 +277,6 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
             out.u8(0x82);
             out.lsn(*accepted);
             out.u64(*witnessed_us as u64);
-        }
-        SegReply::Fenced(state) => {
-            out.u8(0x83);
-            out.state(state);
         }
         SegReply::State(state) => {
             out.u8(0x84);

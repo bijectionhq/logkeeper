@@ -1519,7 +1519,7 @@ async fn inject_equivocation(
         let Some(before) = keepers.state(keeper, id) else {
             continue;
         };
-        if before.fenced || before.accepted < last_b {
+        if before.is_fenced() || before.accepted < last_b {
             continue;
         }
         let wal_before = keepers.wal(keeper).len();

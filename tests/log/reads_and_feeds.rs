@@ -429,7 +429,7 @@ async fn single_reader_rule_one_fenced_plus_one_unfenced_is_fenced_at_once() {
         .call(m[0], SegRequest::Fence { segment: s1.id })
         .await
         .unwrap();
-    assert!(matches!(reply, SegReply::Fenced(_)));
+    assert!(matches!(reply, SegReply::State(state) if state.is_fenced()));
     world.keepers.cut(key(1), m[0], false);
     world.keepers.delay(m[2], Duration::from_secs(10));
 

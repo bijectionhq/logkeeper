@@ -49,7 +49,7 @@ use crate::identity::KeeperIdentity;
 // `{cell, pool}` its certificate names. The transport derives it.
 pub(crate) use logkeeper_contract::Caller;
 
-use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
+use logkeeper_proto::{Event, Fencing, SegRefusal, SegReply, SegRequest, SegState};
 
 pub(crate) use live::Live;
 
@@ -156,14 +156,13 @@ fn refused(refusal: SegRefusal) -> Decision {
 
 fn tombstone(accepted: Lsn, commit: Lsn, last_masking: Lsn) -> SegState {
     SegState {
-        fenced: true,
+        fencing: Fencing::Fenced(None),
         accepted,
         commit,
         last_masking,
         base: Lsn(accepted.0.saturating_add(1)),
         tip: None,
         signed: None,
-        fence: None,
     }
 }
 
@@ -310,7 +309,7 @@ impl Segments {
                         Vec::new(),
                     ),
                     SegRequest::Query { .. } | SegRequest::Drop { .. } => {
-                        (SegReply::Fenced(state), Vec::new())
+                        (SegReply::State(state), Vec::new())
                     }
                     SegRequest::Append { .. } | SegRequest::Beacon { .. } => {
                         refused(SegRefusal::Expired)

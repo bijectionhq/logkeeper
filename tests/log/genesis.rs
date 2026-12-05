@@ -451,7 +451,7 @@ async fn failed_k_s_create_never_installs_segment_as_head() {
     let created = world.keepers.all();
     assert!(!created.is_empty(), "parallel keeper genesis ran");
     for (_, _, state) in created {
-        assert!(state.fenced, "unused genesis without K_S must be fenced");
+        assert!(state.is_fenced(), "unused genesis without K_S must be fenced");
     }
 }
 

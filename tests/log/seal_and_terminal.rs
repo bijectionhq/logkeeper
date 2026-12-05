@@ -49,7 +49,7 @@ async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
                 "round {round}: loser {loser}'s segment {id} holds records at {keeper:?}"
             );
             assert!(
-                state.fenced,
+                state.is_fenced(),
                 "round {round}: the loser fenced its own segment"
             );
         }
@@ -100,7 +100,7 @@ async fn a_head_of_another_format_is_refused_before_any_fence() {
     );
     for keeper in members(&segment) {
         assert!(
-            !world.keepers.state(keeper, segment.id).unwrap().fenced,
+            !world.keepers.state(keeper, segment.id).unwrap().is_fenced(),
             "{keeper:?} was fenced"
         );
     }
@@ -413,7 +413,7 @@ async fn a_dropped_writer_zeroizes_its_keys_and_stops_beaconing() {
         "dropping a writer does not fence its segment"
     );
     for keeper in members(&segment) {
-        assert!(!world.keepers.state(keeper, segment.id).unwrap().fenced);
+        assert!(!world.keepers.state(keeper, segment.id).unwrap().is_fenced());
     }
     tokio::time::sleep(Q * 2).await;
     let other = world.log(2);
@@ -454,7 +454,7 @@ async fn a_refused_reseal_before_the_fence_returns_the_writer() {
     assert_eq!(writer.segment(), &segment);
     assert!(!writer.needs_reseal());
     for keeper in members(&segment) {
-        assert!(!world.keepers.state(keeper, segment.id).unwrap().fenced);
+        assert!(!world.keepers.state(keeper, segment.id).unwrap().is_fenced());
     }
     assert_eq!(log.head(&db).await.unwrap(), Some(head));
     assert_eq!(

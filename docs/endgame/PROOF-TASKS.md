@@ -945,3 +945,17 @@ question: Does the sync prerequisite apply to startup replay of a complete activ
   surviving unacknowledged tail. Should recovery explicitly sync that tail
   before exposing it, or does the proof use the surviving validated prefix
   for replay and require a successful group sync only for live publication?
+
+## W4d-fencing-format Only a fenced state carries fence evidence
+status: todo
+files: proto/src/segment.rs; proto/src/wire/{encode,decode}.rs; keeper/src/store/{checkpoint,wal}.rs
+obligation: A state has one fencing tag. Open carries no evidence. A fenced
+  state may carry the signing keeper's certificate for its accepted position.
+  Recovering an end requires a quorum of valid signatures. The durable slot
+  image records the fence bit without a reply certificate. Readers reject
+  retired wire, WAL, manifest and slot versions before interpreting the body.
+maps-to: `Fencing`, `SegState::signed_fenced`, `SegmentReader::fence_recover`,
+  `WireReader::state`, `Wal::open`
+mutation-controls: Accept the retired fenced-reply tag or return a signed
+  fence from an Open state. The respective canonical-wire or recovery test
+  must fail.

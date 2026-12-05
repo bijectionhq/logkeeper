@@ -66,7 +66,7 @@ impl Log {
             .await;
             let mut answered = Vec::with_capacity(segment.genesis.members.len());
             for reply in states {
-                if let Ok(SegReply::State(state)) | Ok(SegReply::Fenced(state)) = reply {
+                if let Ok(SegReply::State(state)) = reply {
                     answered.push(state.accepted);
                 }
             }

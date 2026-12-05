@@ -195,12 +195,12 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
         port.call(ContractKeeperId(10), SegRequest::Genesis { genesis: g1 }).await,
         Ok(SegReply::Created)
     ));
-    let Ok(SegReply::Fenced(state1)) =
+    let Ok(SegReply::State(state1)) =
         port.call(ContractKeeperId(10), SegRequest::Fence { segment: s1 }).await
     else {
         panic!("expected fenced reply before rotation");
     };
-    let first_sig = state1.fence.expect("signed fence reply before rotation");
+    let first_sig = state1.signed_fenced(ContractKeeperId(10)).expect("signed fence reply before rotation");
     assert!(first_sig.verifies(s1, &verifier));
 
     // 2. Rotate keeper cert & key on disk (brand-new keypair for the same keeper UUID).
@@ -218,12 +218,12 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
     let mut second_sig = None;
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(25)).await;
-        let Ok(SegReply::Fenced(state2)) =
+        let Ok(SegReply::State(state2)) =
             port.call(ContractKeeperId(10), SegRequest::Fence { segment: s2 }).await
         else {
             continue;
         };
-        if let Some(signed) = state2.fence
+        if let Some(signed) = state2.signed_fenced(ContractKeeperId(10))
             && signed.signature.chain != first_sig.signature.chain
         {
             second_sig = Some(signed);
@@ -245,7 +245,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
         fresh_port
             .call(ContractKeeperId(10), SegRequest::Query { segment: s2 })
             .await,
-        Ok(SegReply::State(s)) if s.fenced
+        Ok(SegReply::State(s)) if s.is_fenced()
     ));
     // Also verify the reloaded TLS acceptor actually serves `cert2` on a fresh handshake.
     let connector = client_id.connector().unwrap();

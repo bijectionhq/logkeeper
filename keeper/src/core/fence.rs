@@ -1,6 +1,6 @@
 use logkeeper_contract::{BatchSeal, Digest32, IdentitySigner, Lsn, Record, SegmentId, SignedFenced};
 use logkeeper_law as law;
-use logkeeper_proto::{Event, SegRefusal, SegReply, SegState};
+use logkeeper_proto::{Event, Fencing, SegRefusal, SegReply, SegState};
 
 use super::{Segments, live::Live, refused};
 
@@ -12,11 +12,10 @@ impl Segments {
         chain: Digest32,
         wall_us: i64,
     ) -> SegReply {
-        if let Some(identity) = identity {
-            let at_ms = u64::try_from(wall_us / 1000).unwrap_or(0);
-            state.fence = SignedFenced::sign(identity, id, state.accepted, chain, at_ms).ok();
-        }
-        SegReply::Fenced(state)
+        let at_ms = u64::try_from(wall_us / 1000).unwrap_or(0);
+        let signed = identity.and_then(|signer| SignedFenced::sign(signer, id, state.accepted, chain, at_ms).ok());
+        state.fencing = Fencing::Fenced(signed);
+        SegReply::State(state)
     }
 
     pub(super) fn fence(

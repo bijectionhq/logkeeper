@@ -1172,6 +1172,15 @@ Route witness requests to `WitnessSigner` and advances to `AdvanceFeed`.
 `SegmentStore::step` dispatches all three and publishes durable segment changes
 and advances under the same lock.
 
+#### W4d fence state and formats
+
+`SegReply::State` carries a `SegState::fencing` of `Fencing::Open` or
+`Fencing::Fenced(Option<SignedFenced>)`. `SegState::is_fenced()` tests the state.
+`signed_fenced(keeper)` extracts evidence bound to that keeper and accepted position.
+Update exhaustive reply matches and code that reads the old fence fields.
+Segment wire `0xE8`, keeper WAL `LKSEGW26`, manifest `LKCUT007`, and slot
+`LKSLOT07` refuse older formats.
+
 #### Historical RTDB import snapshot
 
 What RTDB named before migration (a grep of `rtdb/rust` at `origin/main`, 2026-12-04):

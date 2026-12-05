@@ -43,7 +43,7 @@ impl SegmentReader {
         let (mut not_found, mut out_of_scope) = (0, 0);
         while let Some(reply) = pending.next().await {
             match reply {
-                Ok(SegReply::State(state)) | Ok(SegReply::Fenced(state)) => states.push(state),
+                Ok(SegReply::State(state)) => states.push(state),
                 Ok(SegReply::Refused(SegRefusal::NotFound)) => not_found += 1,
                 Ok(SegReply::Refused(SegRefusal::PlainRootMismatch { seal })) => return Err(plain_fault(segment, seal)),
                 Ok(SegReply::Refused(SegRefusal::NotInScope)) => out_of_scope += 1,
@@ -602,7 +602,7 @@ pub(super) fn plain_fault(segment: &SegmentRef, seal: BatchSeal) -> Refusal {
 
 fn combine(states: &[SegState]) -> Query {
     let answer = |s: &SegState| law::Answer {
-        fenced: s.fenced,
+        fenced: s.is_fenced(),
         accepted: s.accepted.0,
         commit_seen: s.commit.0,
         last_masking: s.last_masking.0,

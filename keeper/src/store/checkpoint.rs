@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use logkeeper_contract::{BatchSeal, Digest32, Lsn, MAX_APPEND_RECORDS, SealAdvance, SegmentId, chain_step};
-use logkeeper_proto::{SegReply, wire};
+use logkeeper_proto::{Fencing, SegReply, wire};
 
 use crate::AdvanceFeed;
 use crate::core::{Live, Slot};
@@ -14,8 +14,8 @@ use super::{advance_checkpoint, durability};
 use super::change::Published;
 use super::format::{Frame, corrupt, frame, publish, read_frame, required_frame};
 
-const CUT_MAGIC: &[u8; 8] = b"LKCUT006";
-const SLOT_MAGIC: &[u8; 8] = b"LKSLOT06";
+const CUT_MAGIC: &[u8; 8] = b"LKCUT007";
+const SLOT_MAGIC: &[u8; 8] = b"LKSLOT07";
 const PAGE_BYTES: usize = 1 << 20;
 
 pub(super) type SlotCuts = HashMap<SegmentId, u64>;
@@ -197,7 +197,7 @@ fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::
     let Some(SegReply::State(state)) = wire::decode_reply(&required_frame(input)?) else {
         return Err(corrupt("invalid checkpoint segment state"));
     };
-    if state.base < genesis.base || state.base.0 - 1 > state.accepted.0 || state.fence.is_some() {
+    if state.base < genesis.base || state.base.0 - 1 > state.accepted.0 || matches!(state.fencing, Fencing::Fenced(Some(_))) {
         return Err(corrupt("invalid checkpoint range"));
     }
     let mut chain = base_chain;
@@ -275,7 +275,7 @@ fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::
         base: state.base,
         accepted: state.accepted,
         commit: state.commit,
-        fenced: state.fenced,
+        fenced: state.is_fenced(),
         last_masking: state.last_masking,
         last_heard: 0,
         created: 0,

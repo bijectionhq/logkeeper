@@ -89,7 +89,7 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
         )
         .await
         .unwrap();
-    assert!(matches!(reply, SegReply::Fenced(_)));
+    assert!(matches!(reply, SegReply::State(state) if state.is_fenced()));
     drop(fencer);
     world.keepers.cut(key(1), m[0], false);
 
@@ -172,7 +172,7 @@ async fn a_malicious_repairer_cannot_inject_records() {
                 }
             )
             .await,
-        Ok(SegReply::Fenced(_))
+        Ok(SegReply::State(state)) if state.is_fenced()
     ));
     let repair = |record: Record| SegRequest::Repair {
         segment: segment.id,

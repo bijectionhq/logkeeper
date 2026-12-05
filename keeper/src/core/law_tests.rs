@@ -165,10 +165,11 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
         // K6(c): a tombstone is permanent, and reports what it kept.
         if dropped {
             assert!(
-                after.fenced && scalars(&after) == scalars(&before),
+                after.is_fenced() && scalars(&after) == scalars(&before),
                 "tombstone moved"
             );
-            if let SegReply::Fenced(answer) = &reply {
+            if let SegReply::State(answer) = &reply {
+                assert!(answer.is_fenced());
                 assert_eq!(scalars(answer), scalars(&before));
             }
             if kind
@@ -184,8 +185,8 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
             // Dropped now (by `Drop` after a fence, or by expiry).
             dropped = true;
             // K6(b): expiry only takes an empty segment; drop only a fenced one.
-            assert!(before.accepted.0 == base - 1 || before.fenced);
-            if before.fenced {
+            assert!(before.accepted.0 == base - 1 || before.is_fenced());
+            if before.is_fenced() {
                 drops.asked += 1;
             } else {
                 drops.expired += 1;
@@ -196,9 +197,10 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
             let answer = keeper
                 .step(&caller(2), now, 0, SegRequest::Query { segment: id })
                 .0;
-            let SegReply::Fenced(answer) = answer else {
+            let SegReply::State(answer) = answer else {
                 panic!("a tombstone answers Fenced, got {answer:?}");
             };
+            assert!(answer.is_fenced());
             assert_eq!(answer, after);
             for (b, a) in scalars(&before).iter().zip(scalars(&after)) {
                 assert!(a >= *b, "dropping lowered {before:?} to {after:?}");
@@ -208,11 +210,11 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
         }
 
         // K2: fenced is monotone; once fenced, only repair moves accepted.
-        assert!(!before.fenced || after.fenced, "unfenced");
-        if before.fenced && after.accepted != before.accepted {
+        assert!(!before.is_fenced() || after.is_fenced(), "unfenced");
+        if before.is_fenced() && after.accepted != before.accepted {
             assert!(is_repair, "accepted moved on a fenced segment by {reply:?}");
         }
-        if !before.fenced && after.accepted != before.accepted {
+        if !before.is_fenced() && after.accepted != before.accepted {
             assert!(
                 !is_repair && who == 1,
                 "only the writer's append moves an unfenced segment"
@@ -285,7 +287,7 @@ fn run(seed: u64, drops: &mut Drops) -> usize {
         restarted.replay(event, 0).expect("valid replay event");
     }
     let (a, b) = (restarted.state(id).unwrap(), keeper.state(id).unwrap());
-    let shape = |s: &SegState| (s.fenced, s.accepted, s.last_masking, s.base);
+    let shape = |s: &SegState| (s.is_fenced(), s.accepted, s.last_masking, s.base);
     assert_eq!(shape(&a), shape(&b));
     if let Some(commit) = replayed_commit {
         assert!(a.commit >= commit, "restarted below a replayed seal");

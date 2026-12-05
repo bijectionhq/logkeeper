@@ -640,8 +640,8 @@ signatures are standard, so this changes no bytes on the wire or at rest. `Signe
   predecessor links. `verify_with` allows `2 + 2 * walk.len() + steps.len()` root fetches, using the
   proof's encoded item counts, and returns `ProofError::RootFetchBudget` before issuing any excess fetch.
   `ProofError::ForkParent` covers a parent checkpoint mismatch.
-- Keeper fence and repair requests follow §4.5. Segment wire version `0xE9` and proof tag v19 require
-  log format 20. Keeper WAL generations use `LKSEGW25` and checkpoint files use `LKCUT006` and `LKSLOT06`.
+- Keeper fence and repair requests follow §4.5. Segment wire version `0xE8` and proof tag v19 require
+  log format 20. Keeper WAL generations use `LKSEGW26` and checkpoint files use `LKCUT007` and `LKSLOT07`.
 
 ---
 
@@ -882,7 +882,7 @@ The other ends, for completeness (behaviour as today unless marked):
 
 - **Fence.** The terminal fence is the ordinary `SegRequest::Fence { segment }`, with the writer's key or an
   in-scope caller after quiet `q` (K2). Each keeper persists `Event::Fenced { segment }` to the WAL before it
-  replies `SegReply::Fenced(SegState { fence: Some(SignedFenced) .. })`. The quorum's signed replies are the
+  replies `SegReply::State` with `Fencing::Fenced(Some(SignedFenced))`. The quorum's signed replies are the
   `FenceCertificate` in the `End` basis.
 - **Re-replication.** This is the ordinary `SegRequest::Repair` (K5), which persists `Event::Accepted`.
 - **Seal.** There is no keeper-side seal. Terminality is a fact of the head register, the only authority

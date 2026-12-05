@@ -123,7 +123,7 @@ fn keeper() -> (Segments, Vec<Event>, [SegmentId; 2]) {
 
 fn shape(state: &SegState) -> (bool, Lsn, Lsn, Lsn) {
     (
-        state.fenced,
+        state.is_fenced(),
         state.accepted,
         state.last_masking,
         state.base,

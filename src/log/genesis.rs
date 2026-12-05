@@ -268,7 +268,7 @@ impl Log {
         let mut answered = 0;
         let mut signed = Lsn(0);
         for reply in replies {
-            if let Ok(SegReply::State(state) | SegReply::Fenced(state)) = reply {
+            if let Ok(SegReply::State(state)) = reply {
                 answered += 1;
                 if let Some(seal) = state.signed
                     && seal_verifies(&old.genesis, old.id, &seal)

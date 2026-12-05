@@ -518,12 +518,12 @@ async fn drop_segment_succeeds_and_fences_lagging_minority_keeper() {
 
     // Lagging keeper returns (still `fenced == false` for s1!).
     world.keepers.restart(lagging);
-    assert!(!world.keepers.state(lagging, s1.id).unwrap().fenced);
+    assert!(!world.keepers.state(lagging, s1.id).unwrap().is_fenced());
 
     // Drop s1: admit_drop sees quorum fenced, K_S is deleted, lagging keeper
     // is fenced & dropped as hygiene, and `drop_segment` returns Ok(()).
     writer.drop_segment(&s1, &cp1).await.unwrap();
     assert!(world.segment_keys.is_deleted(s1.id));
-    assert!(world.keepers.state(lagging, s1.id).unwrap().fenced);
+    assert!(world.keepers.state(lagging, s1.id).unwrap().is_fenced());
     assert_eq!(reader.read(&s1, Lsn(1), 16).await, Err(Refusal::Punctured));
 }

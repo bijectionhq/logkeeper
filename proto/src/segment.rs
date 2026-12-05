@@ -112,10 +112,17 @@ impl SegRequest {
     }
 }
 
+/// A segment is open or fenced. Ordinary fenced reads carry no signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fencing {
+    Open,
+    Fenced(Option<SignedFenced>),
+}
+
 /// A keeper's view of one segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegState {
-    pub fenced: bool,
+    pub fencing: Fencing,
     pub accepted: Lsn,
     pub commit: Lsn,
     pub last_masking: Lsn,
@@ -125,17 +132,21 @@ pub struct SegState {
     pub tip: Option<BatchSeal>,
     /// The writer-signed seal with the highest commit index seen here.
     pub signed: Option<BatchSeal>,
-    /// On a `Fenced` reply: this keeper's signed fence reply (`SignKind::Fenced`)
-    /// over `accepted` and the chain digest there.
-    pub fence: Option<SignedFenced>,
 }
 
 impl SegState {
+    pub fn is_fenced(&self) -> bool {
+        matches!(self.fencing, Fencing::Fenced(_))
+    }
+
     /// The signed fence reply of `keeper`, if this state carries one for its own `accepted`.
     pub fn signed_fenced(&self, keeper: KeeperId) -> Option<SignedFenced> {
-        self.fence
-            .clone()
-            .filter(|f| f.keeper == keeper && f.accepted == self.accepted)
+        match &self.fencing {
+            Fencing::Fenced(Some(fence)) if fence.keeper == keeper && fence.accepted == self.accepted => {
+                Some(fence.clone())
+            }
+            _ => None,
+        }
     }
 }
 
@@ -148,8 +159,6 @@ pub enum SegReply {
         /// Witness only: it decides nothing.
         witnessed_us: i64,
     },
-    /// The fence took (or had taken) effect here.
-    Fenced(SegState),
     State(SegState),
     Records {
         state: SegState,

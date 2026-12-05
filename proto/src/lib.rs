@@ -5,7 +5,7 @@
 //! body in [`wire`] and a keeper frame in [`kwire`]):
 //!
 //! - the segment-wire vocabulary: [`SegRequest`], [`SegReply`],
-//!   [`SegRefusal`], [`SegState`], [`Event`], [`seal_verifies`];
+//!   [`SegRefusal`], [`SegState`], [`Fencing`], [`Event`], [`seal_verifies`];
 //! - the keeper hint record keepers publish and clients read: [`KeeperHint`],
 //!   [`HintState`], the per-bucket summary [`BucketSummary`] over the
 //!   extendible-hash bucket trie ([`HintBucket`], [`walk_leaf`],
@@ -34,5 +34,5 @@ pub use hint::{
 pub use hint_trie::{join_leaf, publish_hint, put_hint, walk_leaf};
 pub use objects::{Condition, Objects, RegisterError, Tag};
 pub use segment::{
-    Event, MAX_RECORDS, SegRefusal, SegReply, SegRequest, SegState, seal_verifies,
+    Event, Fencing, MAX_RECORDS, SegRefusal, SegReply, SegRequest, SegState, seal_verifies,
 };

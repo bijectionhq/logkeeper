@@ -28,7 +28,7 @@ impl SegmentReader {
         for (member, reply) in members.iter().zip(replies) {
             reached += usize::from(reply.is_ok());
             match reply {
-                Ok(SegReply::Fenced(state)) => fenced.push((member.keeper, state)),
+                Ok(SegReply::State(state)) if state.is_fenced() => fenced.push((member.keeper, state)),
                 Ok(SegReply::Refused(SegRefusal::NotSilent { remaining_ms })) => {
                     silent = Some(silent.unwrap_or(0).max(remaining_ms));
                 }
@@ -101,7 +101,7 @@ impl SegmentReader {
             && let Some(third) = members
                 .iter()
                 .find(|m| !fenced.iter().any(|(k, _)| *k == m.keeper))
-            && let Ok(SegReply::Fenced(state)) = self
+            && let Ok(SegReply::State(state)) = self
                 .io.call(
                     third.keeper,
                     SegRequest::Fence {
@@ -109,6 +109,7 @@ impl SegmentReader {
                     },
                 )
                 .await
+            && state.is_fenced()
             && (state.accepted >= end
                 || self
                     .repair(segment, source, third.keeper, state.accepted, end)

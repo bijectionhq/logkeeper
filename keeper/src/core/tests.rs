@@ -187,7 +187,7 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
         }
     }
     assert_eq!(k2.state(g1.id()).unwrap().accepted, Lsn(0));
-    assert!(!k2.state(g1.id()).unwrap().fenced);
+    assert!(!k2.state(g1.id()).unwrap().is_fenced());
     // The same key in the segment's cell and pool is the writer.
     assert!(matches!(k1.step(&w, 10, 0, req.clone()).0, SegReply::Accepted { accepted: Lsn(1), .. }));
     // Trim at u64::MAX refuses Malformed (no saturation) and leaves base unchanged.
@@ -219,10 +219,10 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
         k1.step(&other, 500, 0, SegRequest::Fence { segment: g1.id() }).0,
         SegReply::Refused(SegRefusal::NotSilent { .. })
     ));
-    let SegReply::Fenced(s1) = k1.step(&other, 2_000, 10_000, SegRequest::Fence { segment: g1.id() }).0 else {
+    let SegReply::State(s1) = k1.step(&other, 2_000, 10_000, SegRequest::Fence { segment: g1.id() }).0 else {
         panic!("expected fenced");
     };
-    let SegReply::Fenced(s2) = k2.step(&other, 2_000, 10_000, SegRequest::Fence { segment: g1.id() }).0 else {
+    let SegReply::State(s2) = k2.step(&other, 2_000, 10_000, SegRequest::Fence { segment: g1.id() }).0 else {
         panic!("expected fenced");
     };
     // A repair of k2 (which never got ct1) with ct1's masking bit
@@ -249,7 +249,7 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
     assert_eq!((repaired.accepted, repaired.last_masking), (Lsn(1), Lsn(0)));
 
     let fence = FenceCertificate {
-        replies: vec![s1.fence.unwrap(), s2.fence.unwrap()],
+        replies: vec![s1.signed_fenced(KeeperId(1)).unwrap(), s2.signed_fenced(KeeperId(2)).unwrap()],
     };
     let cp = Checkpoint::sealed(
         &SegmentRef::new(g1.clone()),
@@ -270,7 +270,7 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
     assert_eq!(k1.step(&other, 2_000, 0, SegRequest::Genesis { genesis: g_bad }).0, SegReply::Refused(SegRefusal::Forged));
 
     // Drop fenced segment
-    assert!(matches!(k1.step(&other, 2_000, 0, SegRequest::Drop { segment: g1.id() }).0, SegReply::Fenced(_)));
+    assert!(matches!(k1.step(&other, 2_000, 0, SegRequest::Drop { segment: g1.id() }).0, SegReply::State(state) if state.is_fenced()));
     // Late append refuses Expired
     assert_eq!(k1.step(&w, 2_000, 0, req).0, SegReply::Refused(SegRefusal::Expired));
 }
@@ -370,7 +370,7 @@ fn a_keeper_refuses_a_wrong_previous_definitely() {
     // Repair: k2, fenced, offered both records with the forged seal 2.
     assert!(matches!(
         k2.step(&other, 5_000, 0, SegRequest::Fence { segment: id }).0,
-        SegReply::Fenced(_)
+        SegReply::State(state) if state.is_fenced()
     ));
     let repair = |seals: Vec<BatchSeal>| SegRequest::Repair {
         segment: id,

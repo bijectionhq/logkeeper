@@ -9,7 +9,7 @@ use logkeeper_contract::{
 };
 
 use super::VERSION;
-use crate::segment::{MAX_RECORDS, Event, SegRefusal, SegReply, SegRequest, SegState};
+use crate::segment::{Fencing, MAX_RECORDS, Event, SegRefusal, SegReply, SegRequest, SegState};
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
@@ -171,16 +171,16 @@ impl<'a> WireReader<'a> {
     }
     fn state(&mut self) -> Option<SegState> {
         Some(SegState {
-            fenced: self.flag()?,
             accepted: self.lsn()?,
             commit: self.lsn()?,
             last_masking: self.lsn()?,
             base: self.lsn()?,
             tip: self.option_seal()?,
             signed: self.option_seal()?,
-            fence: match self.u8()? {
-                0 => None,
-                1 => Some(SignedFenced {
+            fencing: match self.u8()? {
+                0 => Fencing::Open,
+                1 => Fencing::Fenced(None),
+                2 => Fencing::Fenced(Some(SignedFenced {
                     keeper: KeeperId(u128::from_be_bytes(self.take(16)?.try_into().ok()?)),
                     accepted: self.lsn()?,
                     chain: self.take(32)?.try_into().ok()?,
@@ -190,7 +190,7 @@ impl<'a> WireReader<'a> {
                         self.0 = rest;
                         signature
                     },
-                }),
+                })),
                 _ => return None,
             },
         })
@@ -314,7 +314,6 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
             accepted: input.lsn()?,
             witnessed_us: input.u64()? as i64,
         },
-        0x83 => SegReply::Fenced(input.state()?),
         0x84 => SegReply::State(input.state()?),
         0x85 => {
             let state = input.state()?;

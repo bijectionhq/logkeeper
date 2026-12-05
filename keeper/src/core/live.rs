@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use logkeeper_contract::{BatchSeal, Digest32, Lsn, Record, SegmentGenesis, SegmentId, chain_step};
 use logkeeper_law as law;
-use logkeeper_proto::{SegRefusal, SegState, seal_verifies};
+use logkeeper_proto::{Fencing, SegRefusal, SegState, seal_verifies};
 
 #[derive(Clone)]
 pub(crate) struct Live {
@@ -34,14 +34,13 @@ pub(crate) struct Live {
 impl Live {
     pub(crate) fn state(&self) -> SegState {
         SegState {
-            fenced: self.fenced,
+            fencing: if self.fenced { Fencing::Fenced(None) } else { Fencing::Open },
             accepted: self.accepted,
             commit: self.commit,
             last_masking: self.last_masking,
             base: self.base,
             tip: self.tip,
             signed: self.signed,
-            fence: None,
         }
     }
 

@@ -22,7 +22,7 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
     tokio::time::sleep(EXPIRY + Q).await;
     for keeper in members(&segment) {
         let state = world.keepers.state(keeper, segment.id).unwrap();
-        assert!(state.fenced && state.accepted == segment.genesis.predecessor_end());
+        assert!(state.is_fenced() && state.accepted == segment.genesis.predecessor_end());
     }
     assert_eq!(
         w.append(Lsn(1), vec![rec(b"a")]).await,
@@ -69,7 +69,7 @@ async fn a_segment_with_a_record_is_never_expired() {
     tokio::time::sleep(EXPIRY * 3).await;
     for keeper in members(&segment) {
         let state = world.keepers.state(keeper, segment.id).unwrap();
-        assert!(!state.fenced && state.accepted == Lsn(1));
+        assert!(!state.is_fenced() && state.accepted == Lsn(1));
     }
     assert_eq!(
         w
@@ -90,7 +90,7 @@ async fn a_segment_younger_than_the_expiry_is_kept() {
     let segment = hot(&woke);
     tokio::time::sleep(EXPIRY / 2).await;
     for keeper in members(&segment) {
-        assert!(!world.keepers.state(keeper, segment.id).unwrap().fenced);
+        assert!(!world.keepers.state(keeper, segment.id).unwrap().is_fenced());
     }
     assert_eq!(
         w
@@ -109,7 +109,7 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
     use logkeeper_proto::SegState;
     let scalars = |s: &SegState| [s.accepted, s.commit, s.last_masking, s.base];
     let no_decrease = |before: &SegState, after: &SegState| {
-        assert!(after.fenced);
+        assert!(after.is_fenced());
         for (b, a) in scalars(before).iter().zip(scalars(after)) {
             assert!(a >= *b, "{before:?} -> {after:?}");
         }
@@ -178,9 +178,10 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
     assert!(before.iter().any(|(_, s)| s.last_masking == Lsn(2) && s.commit >= Lsn(3)));
     writer.drop_segment(&s1, &cp).await.unwrap();
     for (keeper, live) in &before {
-        let Ok(SegReply::Fenced(tomb)) = port.call(*keeper, query(s1.id)).await else {
+        let Ok(SegReply::State(tomb)) = port.call(*keeper, query(s1.id)).await else {
             panic!("expected a tombstone");
         };
+        assert!(tomb.is_fenced());
         assert_eq!(tomb.accepted, live.accepted);
         no_decrease(live, &tomb);
     }
@@ -195,7 +196,7 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
         .collect();
     tokio::time::sleep(EXPIRY + Q).await;
     for (keeper, live) in &before {
-        let Ok(SegReply::Fenced(tomb)) = port.call(*keeper, query(segment.id)).await else {
+        let Ok(SegReply::State(tomb)) = port.call(*keeper, query(segment.id)).await else {
             panic!("expected a tombstone");
         };
         no_decrease(live, &tomb);

@@ -25,4 +25,5 @@ mod tests;
 /// [`SegRefusal::Equivocated`](crate::SegRefusal::Equivocated).
 /// `0xED` adds pool advances, cursor retirement and the durable seal note.
 /// `0xE9` admits log format 20.
-pub const VERSION: u8 = 0xE9;
+/// `0xE8` encodes open and fenced state using one tag.
+pub const VERSION: u8 = 0xE8;
