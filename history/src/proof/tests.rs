@@ -2,6 +2,8 @@
 //! Rulings 1, 2, 4, 5): geneses, writer seals, checkpoints and heads laid out
 //! as `Log::seal` and the writer lay them out.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use bytes::Bytes;
 use logkeeper_contract::{
     BatchSeal, CellId, Checkpoint, DbId, DbRef, Digest32, DurablePoint, EndCause,
@@ -310,6 +312,19 @@ impl DbRoots {
 impl RootFetch for DbRoots {
     fn fetch_root(&self, parent: &DbRef, digest: &[u8; 32]) -> Option<FetchedRoot> {
         self.0.get(&(parent.clone(), *digest)).cloned()
+    }
+}
+
+struct CountingRoots {
+    roots: DbRoots,
+    fetches: AtomicUsize,
+    max_fetches: usize,
+}
+
+impl RootFetch for CountingRoots {
+    fn fetch_root(&self, db: &DbRef, digest: &Digest32) -> Option<FetchedRoot> {
+        assert!(self.fetches.fetch_add(1, Ordering::Relaxed) < self.max_fetches);
+        self.roots.fetch_root(db, digest)
     }
 }
 
@@ -1061,9 +1076,10 @@ fn inherited_records_verify_directly_through_parent_checkpoint() {
     );
 }
 
-/// Nineteen intermediate children woke and parked, and the twentieth is cold
-/// at birth. Every edge still inherits the record of the original database.
-fn unmaterialized_forks() -> (DbRef, Head, DbRoots, InclusionProof) {
+/// Nineteen intermediate children woke and parked, and the twentieth is cold.
+/// After declared loss, each child can adopt its surviving fork basis in a
+/// new pool. Every edge still inherits the original database's record.
+fn unmaterialized_forks(loss: Option<&LossEvidence>) -> (DbRef, Head, DbRoots, InclusionProof) {
     let (_, ancestor) = failover();
     let mut previous = ancestor.sealed_checkpoint(5, b"ancestor-root", 2);
     let mut roots = DbRoots::new();
@@ -1073,6 +1089,16 @@ fn unmaterialized_forks() -> (DbRef, Head, DbRoots, InclusionProof) {
         RootBasis::Checkpoint(Box::new(previous.clone())),
     );
     let cap = Lsn(5);
+    let fork_basis = |parent| {
+        let parent = Box::new(parent);
+        match loss {
+            Some(evidence) => RootBasis::Lost {
+                durable: DurablePoint::Fork { parent, cap },
+                evidence: evidence.clone(),
+            },
+            None => RootBasis::Fork { parent, cap },
+        }
+    };
     let mut walk = Vec::new();
     for level in 1..20 {
         let mut segment = Seg::new(
@@ -1082,10 +1108,7 @@ fn unmaterialized_forks() -> (DbRef, Head, DbRoots, InclusionProof) {
                 digest: root_digest(format!("fork-root-{level}").as_bytes()),
                 through: cap,
                 chain: fork_chain(&previous, cap),
-                basis: RootBasis::Fork {
-                    parent: Box::new(previous.clone()),
-                    cap,
-                },
+                basis: fork_basis(previous.clone()),
             },
         );
         segment.genesis.db.db = DbId(100 + level);
@@ -1111,10 +1134,7 @@ fn unmaterialized_forks() -> (DbRef, Head, DbRoots, InclusionProof) {
         through: cap,
         chain: fork_chain(&previous, cap),
         last_masking: previous.last_masking.min(cap),
-        basis: RootBasis::Fork {
-            parent: Box::new(previous),
-            cap,
-        },
+        basis: fork_basis(previous),
     };
     let mut proof = ancestor.proof(4, 4, walk, Anchor::Root);
     proof.steps.extend(ancestor.rest(4));
@@ -1123,7 +1143,7 @@ fn unmaterialized_forks() -> (DbRef, Head, DbRoots, InclusionProof) {
 
 #[test]
 fn an_inherited_record_verifies_through_twenty_forks() {
-    let (leaf, head, roots, proof) = unmaterialized_forks();
+    let (leaf, head, roots, proof) = unmaterialized_forks(None);
     let proof = InclusionProof::decode(&proof.bytes()).unwrap();
     let verified = Verified {
         position: Lsn(4),
@@ -1166,8 +1186,36 @@ fn an_inherited_record_verifies_through_twenty_forks() {
 }
 
 #[test]
+fn an_honest_declared_loss_descent_reaches_the_fetch_bound() {
+    let loss = LossEvidence {
+        keepers: vec![KeeperId(1), KeeperId(2)],
+        statement: Bytes::from_static(b"lost"),
+    };
+    let (child, head, roots, proof) = unmaterialized_forks(Some(&loss));
+    let proof = InclusionProof::decode(&proof.bytes()).unwrap();
+    assert_eq!(proof.walk.len(), 19);
+    // The head and descent each fetch the first parent. Every walk entry
+    // supplies one more loss fork, and the leaf steps fetch nothing.
+    let expected_fetches = 2 + proof.walk.len();
+    let roots = CountingRoots {
+        roots,
+        fetches: AtomicUsize::new(0),
+        max_fetches: expected_fetches,
+    };
+    assert_eq!(
+        proof.verify_with(&child, &head, ids(), &roots, Lsn(0)),
+        Ok(Verified {
+            position: proof.position,
+            segment: proof.segment.id(),
+            anchor: Anchor::Root,
+        }),
+    );
+    assert_eq!(roots.fetches.load(Ordering::Relaxed), expected_fetches);
+}
+
+#[test]
 fn a_truncated_or_reordered_fork_walk_is_refused() {
-    let (leaf, head, mut roots, mut proof) = unmaterialized_forks();
+    let (leaf, head, mut roots, mut proof) = unmaterialized_forks(None);
     // The root source's advertised fork still needs the checkpoint's genesis.
     let oldest = proof.walk.last().unwrap();
     let Predecessor::Root { basis, .. } = &oldest.predecessor else {
@@ -1191,20 +1239,6 @@ fn a_truncated_or_reordered_fork_walk_is_refused() {
 
 #[test]
 fn a_fetched_root_cycle_exhausts_the_proof_budget() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct CountingRoots {
-        roots: DbRoots,
-        fetches: AtomicUsize,
-    }
-
-    impl RootFetch for CountingRoots {
-        fn fetch_root(&self, db: &DbRef, digest: &Digest32) -> Option<FetchedRoot> {
-            assert!(self.fetches.fetch_add(1, Ordering::Relaxed) < 2);
-            self.roots.fetch_root(db, digest)
-        }
-    }
-
     // The fetched root refers back to the same checkpoint through a reroot.
     // The proof supplies no walk or chain steps, so only two fetches are allowed.
     let mut parent = Seg::new(1, 1, Predecessor::Empty);
@@ -1223,6 +1257,7 @@ fn a_fetched_root_cycle_exhausts_the_proof_budget() {
     let roots = CountingRoots {
         roots,
         fetches: AtomicUsize::new(0),
+        max_fetches: 2,
     };
     let cap = cp.through;
     let head = Head::Cold {

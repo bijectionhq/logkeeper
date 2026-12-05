@@ -683,8 +683,9 @@ mutation-controls: Ignore the genesis id at the proof's first walk entry or the 
 
 ## FORK-DESCENT proof-sized termination and cost
 
-status: written 1bcfacd1a977c919ad3aa7934c025b83611f7752
-files: history/src/proof/{anchor,verify,codec}.rs; docs/endgame/CONTRACT.md §7
+status: todo
+termination and cost proof: written 1bcfacd1a977c919ad3aa7934c025b83611f7752
+files: history/src/proof.rs; history/src/proof/{anchor,verify,codec,tests}.rs; docs/endgame/CONTRACT.md §7
 obligation: Given a proof with `W` walk entries and `S` chain steps, each at most
   `MAX_PROOF_ITEMS`, verification terminates for returning root fetches. The initial
   verified anchor can supply a fork. Every further ordinary or declared-loss fork
@@ -693,10 +694,26 @@ obligation: Given a proof with `W` walk entries and `S` chain steps, each at mos
   a root fetch. Verification issues at most `2 + 2W + S` fetches and refuses an excess
   attempt. Work on the supplied proof and the number of root fetches are linear in
   its encoded size. Account separately for fetch latency and hashing fetched bytes.
+completeness: For every proof produced by the honest prover (`leaf_steps` plus the
+  walk builder) against a head whose anchor reaches the leaf, with authentic roots
+  available and the leaf within the history window, verification succeeds within
+  `M = 2 + W` fetches and never returns `RootFetchBudget`. An initial fork basis
+  check fetches the parent, and `descend_forks` fetches that same checkpoint again.
+  An initial reroot can likewise fetch its previous checkpoint twice. After that,
+  `verify_checkpoint_anchor` turns fetched fork bases into checkpoint anchors that
+  require a walk. Genuine checkpoint roots are at certified cuts, while a cold
+  reroot has no checkpoint at its folded cut. From a checkpoint anchor, each walk
+  consumes at least one genesis and leads to at most one fetch of an older
+  checkpoint, a fork parent or a reroot's previous checkpoint. `leaf_steps`
+  produces only leaves, which use no fetches. This gives at most `W + 1` fork
+  boundaries. An initial `Lost { durable: Fork }` basis and one further such fork
+  per walk entry attain the fetch bound.
 maps-to: `InclusionProof::verify_with`, `BudgetedRoots::fetch_root`, `descend_forks`,
-  `walk_checkpoint_predecessors`, `verify_checkpoint_anchor`
+  `walk_checkpoint_predecessors`, `verify_checkpoint_anchor`, `leaf_steps`
 mutation-controls: Let a fetched fork basis supply a fork without advancing the walk,
   or forward a fetch after the budget runs out. The corresponding bounds must fail.
+  Tighten the verifier budget to `1 + W` and the Rust test
+  `an_honest_declared_loss_descent_reaches_the_fetch_bound` must fail.
 
 ## PLAIN-H1 Honest append signs the ciphertext chain and the plaintext root of one batch
 status: todo

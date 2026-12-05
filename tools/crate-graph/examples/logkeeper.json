@@ -800,7 +800,6 @@
       {
        "items": [
         "Anchor",
-        "D_FORK",
         "InclusionProof",
         "MAX_PROOF_ITEMS",
         "PROOF_TAG",
