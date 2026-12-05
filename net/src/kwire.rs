@@ -1,161 +1,85 @@
-//! The keeper wire on a socket: reading and writing whole messages as
-//! `logkeeper_proto::kwire` frames. The client side of the wire, the
-//! [`crate::Transport`] trait, is `client`'s: it names the certificate type,
-//! and the frame layer sits under the TLS transport (module rule
-//! `kwire-not-transport`).
-//!
-//! A message is returned only after every frame of it has passed the
-//! length, magic and checksum checks; a large one goes out as continuation
-//! frames without re-encoding its body.
+//! Segment bodies on HTTP/2 streams. TLS authenticates the connection and
+//! checks integrity. Each stream carries exactly one request and response.
 
-use std::io;
+use std::{future::poll_fn, io};
 
-use logkeeper_proto::kwire::{
-    Assembly, Decoder, Reply, Request, assemble, frame_len, physical_frames, read_reply_body,
-    read_request_body, reply_body, request_body,
-};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use bytes::Bytes;
+use h2::{RecvStream, SendStream};
+use http::{HeaderMap, header::CONTENT_LENGTH};
 
-/// Write a complete request, using continuation frames for a large message.
-pub(crate) async fn write_request(
-    stream: &mut (impl AsyncWrite + Unpin),
-    request: &Request,
-) -> io::Result<()> {
-    write_message(stream, &request_body(request)?).await
+pub(crate) const SEGMENT_PATH: &str = "/segment";
+pub(crate) const SEGMENT_URI: &str = "https://logkeeper/segment";
+pub(crate) const HEADER_LIMIT: u32 = 4096;
+const CHUNK_BYTES: usize = 16 * 1024;
+
+pub(crate) fn body_len(headers: &HeaderMap) -> io::Result<usize> {
+    let mut lengths = headers.get_all(CONTENT_LENGTH).iter();
+    let len = lengths
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|_| lengths.next().is_none())
+        .ok_or_else(|| invalid("a keeper stream needs one content-length"))?;
+    Ok(len as usize)
 }
 
-/// Read one logical request before allowing the caller to dispatch it.
-pub(crate) async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Request> {
-    read_request_body(read_message(stream).await?)
-}
-
-/// Write a complete reply, using continuation frames for a large message.
-pub(crate) async fn write_reply(stream: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> io::Result<()> {
-    write_message(stream, &reply_body(reply)?).await
-}
-
-/// Read one logical reply, including any continuation frames.
-pub(crate) async fn read_reply(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Reply> {
-    read_reply_body(read_message(stream).await?)
-}
-
-/// Write one logical message without changing its canonical body encoding.
-async fn write_message(stream: &mut (impl AsyncWrite + Unpin), body: &[u8]) -> io::Result<()> {
-    for frame in physical_frames(body) {
-        for part in frame.parts() {
-            stream.write_all(part).await?;
+pub(crate) async fn receive_body(mut stream: RecvStream, len: usize) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.data().await {
+        let chunk = chunk.map_err(io::Error::other)?;
+        if chunk.len() > len - body.len() {
+            return Err(invalid("keeper stream exceeded its content-length"));
         }
-    }
-    stream.flush().await
-}
-
-/// Return only after a complete logical message has passed all integrity checks.
-async fn read_message(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Decoder> {
-    let mut assembly = assemble(read_physical_frame(stream).await?)?;
-    loop {
-        match assembly {
-            Assembly::Message(message) => return Ok(message),
-            Assembly::Partial(partial) => {
-                assembly = partial.push(read_physical_frame(stream).await?)?;
-            }
+        if body.capacity() == 0 && !chunk.is_empty() {
+            body.try_reserve_exact(len).map_err(io::Error::other)?;
         }
+        body.extend_from_slice(&chunk);
+        stream.flow_control().release_capacity(chunk.len()).map_err(io::Error::other)?;
     }
+    if body.len() != len || stream.trailers().await.map_err(io::Error::other)?.is_some() {
+        return Err(invalid("incomplete keeper body or unexpected trailers"));
+    }
+    Ok(body)
 }
 
-async fn read_physical_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Decoder> {
-    let len = stream.read_u32().await?;
-    let mut frame = vec![0; frame_len(len)?];
-    frame[..4].copy_from_slice(&len.to_be_bytes());
-    stream.read_exact(&mut frame[4..]).await?;
-    Decoder::frame(frame.into())
+/// Queue only flow-controlled DATA. Slices retain the original Bytes owner
+/// through the last queued chunk, including any reservation it carries.
+pub(crate) async fn send_body(stream: &mut SendStream<Bytes>, mut body: Bytes) -> Result<(), h2::Error> {
+    while !body.is_empty() {
+        stream.reserve_capacity(body.len().min(CHUNK_BYTES));
+        let capacity = match poll_fn(|cx| stream.poll_capacity(cx)).await {
+            Some(result) => result?,
+            None => return Err(h2::Reason::CANCEL.into()),
+        };
+        let chunk = body.split_to(capacity.min(CHUNK_BYTES).min(body.len()));
+        stream.send_data(chunk, body.is_empty())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-    use logkeeper_proto::kwire::encode_request;
-    use logkeeper_proto::kwire::MAX_FRAME_BYTES;
+    use http::HeaderValue;
 
     use super::*;
 
-    fn request() -> Request {
-        Request::Segment {
-            body: Bytes::from_static(b"\xf2segment request"),
+    #[test]
+    fn exact_length_is_required_before_body_allocation() {
+        for value in ["bogus", "4294967296"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_LENGTH, HeaderValue::from_static(value));
+            assert!(body_len(&headers).is_err());
         }
-    }
 
-    fn frame_with_valid_checksum(body: &[u8]) -> Bytes {
-        let mut frame = ((body.len() + 8) as u32).to_be_bytes().to_vec();
-        frame.extend_from_slice(b"LKW1");
-        frame.extend_from_slice(body);
-        let crc = crc32fast::hash(&frame[4..]);
-        frame.extend_from_slice(&crc.to_be_bytes());
-        frame.into()
-    }
-
-    #[tokio::test]
-    async fn continued_frames_deliver_one_complete_message() {
-        let request = Request::Segment {
-            body: Bytes::from(vec![0xa7; MAX_FRAME_BYTES + 1024]),
-        };
-        let mut frames = Vec::new();
-        write_request(&mut frames, &request).await.unwrap();
-        let first_end = 4 + u32::from_be_bytes(frames[..4].try_into().unwrap()) as usize;
-        assert_eq!(first_end, MAX_FRAME_BYTES);
-        assert!(first_end < frames.len());
-
-        assert!(read_request(&mut &frames[..first_end]).await.is_err());
-        assert!(read_request(&mut &frames[first_end..]).await.is_err());
-
-        // A changed continuation with a valid physical CRC fails the message CRC.
-        let mut changed_tail = frames[first_end + 8..frames.len() - 4].to_vec();
-        *changed_tail.last_mut().unwrap() ^= 1;
-        let changed_frame = frame_with_valid_checksum(&changed_tail);
-        let mut corrupted = (&frames[..first_end]).chain(changed_frame.as_ref());
-        let error = read_request(&mut corrupted).await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "kwire fragmented message checksum mismatch"
-        );
-
-        let next = self::request();
-        let next_start = frames.len();
-        write_request(&mut frames, &next).await.unwrap();
-        assert_eq!(
-            &frames[next_start..],
-            encode_request(&next).unwrap().as_ref()
-        );
-        let mut stream = frames.as_slice();
-        assert!(read_request(&mut stream).await.unwrap() == request);
-        assert_eq!(read_request(&mut stream).await.unwrap(), next);
-        assert!(stream.is_empty());
-        drop(frames);
-
-        let reply = Reply::Segment {
-            body: Bytes::from(vec![0x5a; MAX_FRAME_BYTES + 1024]),
-        };
-        let mut frames = Vec::new();
-        write_reply(&mut frames, &reply).await.unwrap();
-        assert!(frames.len() > MAX_FRAME_BYTES);
-        assert!(read_reply(&mut frames.as_slice()).await.unwrap() == reply);
-    }
-
-    #[tokio::test]
-    async fn continuations_reject_noncanonical_lengths_and_offsets() {
-        const HEADER_BYTES: usize = 1 + 8 + 8 + 4;
-        let mut fragment = vec![0; HEADER_BYTES + 1];
-        fragment[0] = 0xff;
-
-        for (total, offset) in [
-            (1, 0), // Fits in a single frame.
-            (MAX_FRAME_BYTES as u64, 1),
-            (MAX_FRAME_BYTES as u64, 0), // The first fragment must fill its frame.
-            (u64::MAX, 0),
-        ] {
-            fragment[1..9].copy_from_slice(&total.to_be_bytes());
-            fragment[9..17].copy_from_slice(&u64::to_be_bytes(offset));
-            let frame = frame_with_valid_checksum(&fragment);
-            assert!(read_request(&mut frame.as_ref()).await.is_err());
-        }
+        let mut headers = HeaderMap::new();
+        assert!(body_len(&headers).is_err());
+        headers.append(CONTENT_LENGTH, HeaderValue::from_static("32768"));
+        assert_eq!(body_len(&headers).unwrap(), 32768);
+        headers.append(CONTENT_LENGTH, HeaderValue::from_static("32768"));
+        assert!(body_len(&headers).is_err());
     }
 }

@@ -11,48 +11,13 @@ use std::{io, sync::Arc, time::Duration};
 
 use logkeeper_contract::{CellId, IdentitySigner, IdentityVerifier, KeeperId};
 use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
-use logkeeper_net::{NodeIdentity, ReloadingIdentity, SegmentService, serve_connection};
+use logkeeper_net::{
+    NodeIdentity, ReloadingIdentity, SegmentService, serve_connection, validate_transport_budget,
+};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{config::Config, hints, metrics, service::KeeperService};
-
-const MIB: u64 = 1 << 20;
-// Allow for TLS, the connection task and the normal in-flight request/reply
-// buffers. Large requests and the segment store also use process memory.
-const CONNECTION_RESERVATION: u64 = 16 * MIB;
-const DEFAULT_CONNECTION_MEMORY: u64 = 256 * MIB;
-
-fn connection_limit() -> io::Result<usize> {
-    let budget = match std::env::var("LOGKEEPER_CONNECTION_MEMORY_MIB") {
-        Ok(value) => value.parse::<u64>().ok().and_then(|mib| mib.checked_mul(MIB))
-            .filter(|bytes| *bytes >= CONNECTION_RESERVATION)
-            .ok_or_else(|| invalid("LOGKEEPER_CONNECTION_MEMORY_MIB must be at least 16 MiB"))?,
-        Err(std::env::VarError::NotPresent) => memory_limit()
-            .map_or(DEFAULT_CONNECTION_MEMORY, |bytes| bytes / 4),
-        Err(error) => return Err(invalid(error.to_string())),
-    };
-    Ok(connections_for(budget))
-}
-
-fn connections_for(budget: u64) -> usize {
-    usize::try_from((budget / CONNECTION_RESERVATION).max(1)).unwrap_or(usize::MAX)
-}
-
-fn memory_limit() -> Option<u64> {
-    let host = std::fs::read_to_string("/proc/meminfo").ok().and_then(|info| {
-        let total = info.lines().find_map(|line| line.strip_prefix("MemTotal:"))?;
-        total.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024)
-    });
-    [
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-    ]
-    .into_iter()
-    .filter_map(|path| std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok())
-    .chain(host)
-    .min()
-}
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -63,7 +28,7 @@ impl Config {
     /// segment wire on `listener` until `stop`, hot-reloading the identity
     /// whenever its certificate, private key, or CA files change on disk.
     pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
-        let connection_limit = connection_limit()?;
+        validate_transport_budget()?;
         self.sync_mode.install();
         let reloading = Arc::new(ReloadingIdentity::load(
             self.certificate.clone(),
@@ -84,7 +49,7 @@ impl Config {
         metrics::start_metrics(self.metrics_listen, &segments, &stop, &mut background).await?;
 
         let service = Arc::new(KeeperService(segments)) as Arc<dyn SegmentService>;
-        accept_connections(&listener, &reloading, &service, &cell, &stop, &mut background, connection_limit).await
+        accept_connections(&listener, &reloading, &service, &cell, &stop, &mut background).await
     }
 }
 
@@ -260,7 +225,6 @@ async fn accept_connections(
     cell: &CellId,
     stop: &CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
-    connection_limit: usize,
 ) -> io::Result<()> {
     let mut connections = JoinSet::new();
     let result = loop {
@@ -274,7 +238,7 @@ async fn accept_connections(
                 }
             }
             _ = connections.join_next(), if !connections.is_empty() => {}
-            accepted = listener.accept(), if connections.len() < connection_limit => {
+            accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;

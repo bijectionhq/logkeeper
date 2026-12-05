@@ -309,3 +309,132 @@ fn a_client_refuses_a_node_pool_server_certificate() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn the_node_reuses_one_tls_connection_and_opens_at_most_two_under_load() {
+    use std::{
+        io,
+        sync::{Condvar, Mutex, atomic::{AtomicUsize, Ordering}},
+        time::Duration,
+    };
+    use logkeeper_contract::Caller;
+    use logkeeper_proto::{SegReply, SegRequest};
+    use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
+
+    use super::{StaticDiscovery, connect, serve_connection};
+    use crate::SegmentService;
+
+    struct Service {
+        entered: Semaphore,
+        released: Mutex<bool>,
+        wake: Condvar,
+    }
+
+    impl SegmentService for Service {
+        fn step(&self, _: &Caller, request: SegRequest) -> io::Result<SegReply> {
+            if let SegRequest::Witness { nonce, .. } = request
+                && nonce == [0; 32]
+            {
+                self.entered.add_permits(1);
+                let (_guard, expired) = self.wake.wait_timeout_while(
+                    self.released.lock().unwrap(), Duration::from_secs(10), |released| !*released,
+                ).unwrap();
+                assert!(!expired.timed_out());
+            }
+            Ok(SegReply::Created)
+        }
+    }
+
+    let (issuer, roots) = ca();
+    let id = logkeeper_contract::KeeperId(1);
+    let acceptor = keeper(&issuer, &roots, 1, PoolId::KEEPERS).acceptor().unwrap();
+    let node = keeper(&issuer, &roots, 7, "p");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let transport = connect(node, Arc::new(StaticDiscovery::new([(id, address)])));
+    let sockets = Arc::new(AtomicUsize::new(0));
+    let service = Arc::new(Service {
+        entered: Semaphore::new(0),
+        released: Mutex::new(false),
+        wake: Condvar::new(),
+    });
+    let server = tokio::spawn({
+        let sockets = sockets.clone();
+        let service = service.clone();
+        async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (socket, _) = accepted.unwrap();
+                        sockets.fetch_add(1, Ordering::Relaxed);
+                        let acceptor = acceptor.clone();
+                        let service = service.clone();
+                        connections.spawn(async move {
+                            serve_connection(socket, acceptor, &CellId::new("c").unwrap(), service).await
+                        });
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                }
+            }
+        }
+    });
+    let witness = |value| SegRequest::Witness {
+        cell: CellId::new("c").unwrap(),
+        nonce: [value; 32],
+    };
+    let mut calls = JoinSet::new();
+    let mut block_call = || {
+        let transport = transport.clone();
+        let request = witness(0);
+        calls.spawn(async move { crate::call(transport.as_ref(), id, &request).await });
+    };
+    let deadline = Duration::from_secs(4);
+    block_call();
+    timeout(deadline, service.entered.acquire()).await.unwrap().unwrap().forget();
+    let reply = timeout(deadline, crate::call(transport.as_ref(), id, &witness(1))).await.unwrap();
+    assert_eq!(reply, Ok(SegReply::Created));
+    assert_eq!(sockets.load(Ordering::Relaxed), 1);
+
+    for _ in 0..24 {
+        block_call();
+    }
+    timeout(deadline, service.entered.acquire_many(24)).await.unwrap().unwrap().forget();
+    assert_eq!(sockets.load(Ordering::Relaxed), 2);
+
+    *service.released.lock().unwrap() = true;
+    service.wake.notify_all();
+    while let Some(call) = calls.join_next().await {
+        assert_eq!(call.unwrap(), Ok(SegReply::Created));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn the_keeper_refuses_the_previous_transport_format() {
+    use std::io;
+    use logkeeper_contract::Caller;
+    use logkeeper_proto::{SegReply, SegRequest};
+    use tokio::net::{TcpListener, TcpStream};
+
+    struct Unused;
+    impl crate::SegmentService for Unused {
+        fn step(&self, _: &Caller, _: SegRequest) -> io::Result<SegReply> {
+            panic!("a retired ALPN cannot dispatch a segment request");
+        }
+    }
+
+    let (issuer, roots) = ca();
+    let acceptor = keeper(&issuer, &roots, 1, PoolId::KEEPERS).acceptor().unwrap();
+    let connector = keeper(&issuer, &roots, 7, "p").connector().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        super::serve_connection(socket, acceptor, &CellId::new("c").unwrap(), Arc::new(Unused)).await
+    });
+    let socket = TcpStream::connect(address).await.unwrap();
+    let legacy = connector.with_alpn(vec![b"logkeeper/kernel/2".to_vec()]);
+    assert!(legacy.connect(ServerName::try_from("logkeeper").unwrap(), socket).await.is_err());
+    assert!(server.await.unwrap().is_err());
+}

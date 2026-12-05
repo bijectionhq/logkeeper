@@ -1069,3 +1069,40 @@ question: Should retirement take precedence over birth preflight? For an in-scop
   the create-only put. The reference log has the same preflight order.
   Please specify whether the `RetiredUnborn` refusal is required before
   these checks or applies to births that pass them.
+
+## AUDIT4-B2-streams Keeper replies stay on the authenticated request stream
+status: todo
+files: net/src/kwire.rs; net/src/transport/{client,serve}.rs
+obligation: Each complete request executes at most once per admitted stream.
+  Every reply delivered on that stream comes from its decision under the TLS
+  caller. A blocked decision and a stream reset leave other streams free to
+  complete. The retired ALPN cannot dispatch a request.
+maps-to: `exchange`, `admit_stream`, `serve_stream`, `receive_body`
+mutation-controls: Serialize decisions or omit the required protocol check.
+  The out-of-order and retired-ALPN regressions must fail.
+
+## AUDIT4-B2-bytes Keeper byte admission covers all connections
+status: todo
+files: net/src/transport/{budget,serve}.rs; proto/src/wire/encode.rs
+obligation: Admitted request bytes and retained encoded reply bytes each
+  fit the keeper's corresponding shared budget. A request reserves before
+  assembling its body and holds its charge through any detached decision.
+  The counted reply size equals the encoded size. The reply's reservation
+  outlives every queued DATA slice backed by it.
+maps-to: `Budget::{request,reply}`, `serve_stream`, `encode_reply_reserved`
+mutation-controls: Charge per socket, release the request at disconnect, or
+  omit an encoded field from the count. The cross-connection and wire
+  regressions must fail.
+
+## AUDIT4-B2-lifetime Node pools follow load and keeper idle expiry
+status: todo
+files: net/src/transport/{client,pool,serve}.rs
+obligation: For each keeper and current certificate, the node selects from
+  at most two connections. A second dial starts under load. A renewed
+  certificate replaces the selection generation while existing streams
+  drain. The keeper terminates an idle connection within the idle and
+  shutdown deadlines. The node removes the retired connection from selection
+  and releases a keeper entry after its drivers and calls leave.
+maps-to: `Client::{channel,renew_identity}`, `KeeperPool::{select,install,remove}`, `serve_streams`
+mutation-controls: Dial for each call or disable idle expiry. The TLS pool
+  and keeper idle regressions must fail.

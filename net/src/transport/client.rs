@@ -1,21 +1,23 @@
 //! The mutual-TLS implementation of the keeper transport.
 
-use std::{collections::HashMap, io, sync::Arc, time::Duration};
+use std::{io, pin::pin, sync::Arc, time::Duration};
 
+use bytes::Bytes;
 use logkeeper_contract::{BoxFuture, Caller, IdentityId, KeeperId, NodeId};
 use logkeeper_proto::kwire::{ALPN, Reply, Request};
-use parking_lot::{Mutex, RwLock};
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{net::TcpStream, sync::watch, time::timeout};
 use tokio_rustls::{TlsConnector, client::TlsStream, rustls::pki_types::ServerName};
 
-use super::discovery::Discovery;
+use super::{
+    discovery::Discovery,
+    pool::{Lease, PoolRef, Pools},
+};
 use crate::certificate::{NodeIdentity, named};
 use crate::client::{Transport, TransportError};
-use crate::kwire::{read_reply, write_request};
+use crate::kwire::{HEADER_LIMIT, SEGMENT_URI, body_len, receive_body, send_body};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-const IDLE_PER_KEEPER: usize = 8;
 
 type Channel = TlsStream<TcpStream>;
 
@@ -23,51 +25,38 @@ type Channel = TlsStream<TcpStream>;
 /// is swappable in place (`Transport::renew`, SPEC P6).
 pub fn connect(identity: NodeIdentity, discovery: Arc<dyn Discovery>) -> Arc<dyn Transport> {
     Arc::new(Client {
-        tls: RwLock::new(ClientTls {
+        tls: watch::Sender::new(ClientTls {
             connector: identity.connector().map_err(|error| error.to_string()),
             generation: 0,
         }),
         caller: identity.caller().clone(),
         discovery,
-        idle: Mutex::new(HashMap::new()),
+        pools: Arc::default(),
     })
 }
 
-/// The chain new connections present, and which renewal it came from.
+#[derive(Clone)]
 struct ClientTls {
-    /// A broken local certificate fails every call, not construction.
     connector: Result<TlsConnector, String>,
-    /// Bumped by every renewal. A channel opened under an older
-    /// generation finishes its call and is then closed, never pooled.
     generation: u64,
 }
 
 struct Client {
-    tls: RwLock<ClientTls>,
-    /// What every keeper derives from this node's certificate. Fixed for
-    /// the process: `key` is every ballot's identity and `node` every
-    /// ballot's node, so a renewal must name the same caller.
+    tls: watch::Sender<ClientTls>,
     caller: Caller,
     discovery: Arc<dyn Discovery>,
-    idle: Mutex<HashMap<KeeperId, Vec<(u64, Channel)>>>,
+    pools: Arc<Pools>,
 }
 
 impl Client {
-    async fn open(&self, keeper: KeeperId) -> Result<(u64, Channel), TransportError> {
-        let (connector, generation) = {
-            let tls = self.tls.read();
-            let connector = tls
-                .connector
-                .clone()
-                .map_err(TransportError::Protocol)?;
-            (connector, tls.generation)
-        };
-        let address = self
-            .discovery
-            .locate(keeper)
-            .await
-            .map_err(|_| TransportError::Unreachable)?;
+    async fn open(
+        &self,
+        keeper: KeeperId,
+        tls: ClientTls,
+    ) -> Result<(h2::client::SendRequest<Bytes>, h2::client::Connection<Channel>), TransportError> {
+        let connector = tls.connector.map_err(TransportError::Protocol)?;
         let channel = timeout(CONNECT_TIMEOUT, async {
+            let address = self.discovery.locate(keeper).await?;
             let socket = TcpStream::connect(address).await?;
             socket.set_nodelay(true)?;
             // The verifier checks the keeper's URI identity; SNI is unused.
@@ -85,82 +74,142 @@ impl Client {
             .peer_certificates()
             .and_then(|chain| chain.first())
             .and_then(|leaf| named(leaf).ok());
-        match answered {
-            Some(named) if named.node == keeper && named.is_keeper() => {
-                Ok((generation, channel))
-            }
-            _ => Err(TransportError::Protocol(
+        if !answered.is_some_and(|named| named.node == keeper && named.is_keeper()) {
+            return Err(TransportError::Protocol(
                 "the answering certificate names another keeper".into(),
-            )),
+            ));
         }
+        timeout(
+            CONNECT_TIMEOUT,
+            h2::client::Builder::new()
+                .enable_push(false)
+                .max_header_list_size(HEADER_LIMIT)
+                .handshake(channel),
+        )
+        .await
+        .map_err(|_| TransportError::TimedOut)?
+        .map_err(|error| StreamError::H2(error).transport())
     }
 
-    fn generation(&self) -> u64 {
-        self.tls.read().generation
-    }
+    async fn channel(&self, keeper: KeeperId, len: usize) -> Result<Lease, TransportError> {
+        let pool = self.pools.get(keeper);
+        let generation = self.tls.borrow().generation;
+        let opening = match pool.select(generation, len) {
+            Some((lease, false)) => return Ok(lease),
+            Some((lease, true)) => match pool.opening.try_lock() {
+                Ok(opening) => opening,
+                Err(_) => return Ok(lease),
+            },
+            None => pool.opening.lock().await,
+        };
 
-    /// A pooled channel opened under the current chain. Channels of an
-    /// older chain are dropped here, which closes them.
-    fn take_idle(&self, keeper: KeeperId) -> Option<(u64, Channel)> {
-        let current = self.generation();
-        let mut idle = self.idle.lock();
-        let channels = idle.get_mut(&keeper)?;
-        while let Some((generation, channel)) = channels.pop() {
-            if generation == current {
-                return Some((generation, channel));
+        // Take the certificate snapshot after acquiring the dial gate.
+        let mut renewals = self.tls.subscribe();
+        let tls = renewals.borrow_and_update().clone();
+        let generation = tls.generation;
+        let fallback = match pool.select(generation, len) {
+            Some((lease, false)) => return Ok(lease),
+            Some((lease, true)) => Some(lease),
+            None => None,
+        };
+        let (sender, connection) = match (self.open(keeper, tls).await, fallback) {
+            (Ok(channel), _) => channel,
+            (Err(_), Some(lease)) => return Ok(lease),
+            (Err(error), None) => return Err(error),
+        };
+        let lease = pool.install(generation, sender, len);
+        let weak = Arc::downgrade(&lease.session);
+        let driver_pool = self.pools.get(keeper);
+        drop(opening);
+        tokio::spawn(async move {
+            let mut connection = pin!(connection);
+            tokio::select! {
+                _ = &mut connection => {}
+                _ = renewals.changed() => {
+                    // A lease keeps the old sender alive until its call drains.
+                    driver_pool.remove(&weak);
+                    let _ = connection.await;
+                }
             }
-        }
-        None
+            driver_pool.remove(&weak);
+        });
+        Ok(lease)
     }
 
-    /// Pools a channel after its call, unless a renewal superseded the
-    /// chain it was opened with: that channel has drained and closes.
-    fn put_idle(&self, keeper: KeeperId, generation: u64, channel: Channel) {
-        if generation != self.generation() {
-            return;
-        }
-        let mut idle = self.idle.lock();
-        let channels = idle.entry(keeper).or_default();
-        if channels.len() < IDLE_PER_KEEPER {
-            channels.push((generation, channel));
-        }
-    }
-
-    /// SPEC P6: install a renewed chain over the same key. Calls in flight
-    /// finish on their connections, which then close; every connection
-    /// opened afterwards presents the new chain. Active segments and
-    /// sessions are untouched, because the caller keepers derive (key
-    /// digest, node, scope) is the same.
     fn renew_identity(&self, identity: NodeIdentity) -> io::Result<()> {
-        let renewed = identity.caller();
-        if renewed.key != self.caller.key {
+        if *identity.caller() != self.caller {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a renewal keeps the key: the key digest is every ballot's identity",
+                "a renewal keeps the key and names the same node, cell and pool",
             ));
         }
-        if *renewed != self.caller {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a renewal names the same node, cell and pool",
-            ));
-        }
-        // Build before swapping: a bad chain leaves the current one in use.
         let connector = identity.connector()?;
-        {
-            let mut tls = self.tls.write();
+        self.tls.send_modify(|tls| {
             tls.connector = Ok(connector);
             tls.generation = tls.generation.wrapping_add(1);
-        }
-        // Idle channels of the old chain close now.
-        self.idle.lock().clear();
+        });
         Ok(())
     }
 
-    async fn exchange(channel: &mut Channel, request: &Request) -> io::Result<Reply> {
-        write_request(channel, request).await?;
-        read_reply(channel).await
+    async fn call_segment(&self, keeper: KeeperId, body: Bytes) -> Result<Reply, TransportError> {
+        let lease = self.channel(keeper, body.len()).await?;
+        match exchange(&lease, body.clone()).await {
+            Err(error) if error.connection_lost() => {
+                self.pools.get(keeper).remove(&Arc::downgrade(&lease.session));
+                drop(lease);
+                let lease = self.channel(keeper, body.len()).await?;
+                exchange(&lease, body).await.map_err(StreamError::transport)
+            }
+            result => result.map_err(StreamError::transport),
+        }
     }
+}
+
+enum StreamError {
+    H2(h2::Error),
+    Protocol(io::Error),
+}
+
+impl StreamError {
+    fn h2(&self) -> Option<&h2::Error> {
+        match self {
+            Self::H2(error) => Some(error),
+            Self::Protocol(error) => error.get_ref()?.downcast_ref(),
+        }
+    }
+
+    fn connection_lost(&self) -> bool {
+        self.h2().is_some_and(|error| error.is_io() || error.is_go_away())
+    }
+
+    fn transport(self) -> TransportError {
+        if self.h2().is_some() {
+            return TransportError::Unreachable;
+        }
+        match self {
+            Self::Protocol(error) => TransportError::Protocol(error.to_string()),
+            Self::H2(_) => unreachable!("HTTP/2 errors were handled above"),
+        }
+    }
+}
+
+async fn exchange(lease: &Lease, body: Bytes) -> Result<Reply, StreamError> {
+    let len = u32::try_from(body.len())
+        .map_err(|_| StreamError::Protocol(crate::kwire::invalid("invalid keeper request size")))?;
+    let request = http::Request::post(SEGMENT_URI)
+        .header(http::header::CONTENT_LENGTH, len)
+        .body(())
+        .expect("static keeper request headers");
+    let mut sender = lease.session.sender.clone().ready().await.map_err(StreamError::H2)?;
+    let (response, mut send) = sender.send_request(request, body.is_empty()).map_err(StreamError::H2)?;
+    send_body(&mut send, body).await.map_err(StreamError::H2)?;
+    let response = response.await.map_err(StreamError::H2)?;
+    if response.status() != http::StatusCode::OK {
+        return Err(StreamError::Protocol(crate::kwire::invalid("invalid keeper response status")));
+    }
+    let len = body_len(response.headers()).map_err(StreamError::Protocol)?;
+    let body = receive_body(response.into_body(), len).await.map_err(StreamError::Protocol)?;
+    Ok(Reply::Segment { body: body.into() })
 }
 
 impl Transport for Client {
@@ -181,28 +230,11 @@ impl Transport for Client {
         keeper: KeeperId,
         request: Request,
     ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+        let Request::Segment { body } = request;
         Box::pin(async move {
-            // A pooled connection may have been closed by the keeper; retry
-            // once on a fresh one. Kernel requests are safe to repeat.
-            if let Some((generation, mut channel)) = self.take_idle(keeper)
-                && let Ok(Ok(reply)) =
-                    timeout(CALL_TIMEOUT, Self::exchange(&mut channel, &request)).await
-                {
-                    self.put_idle(keeper, generation, channel);
-                    return Ok(reply);
-                }
-            let (generation, mut channel) = self.open(keeper).await?;
-            match timeout(CALL_TIMEOUT, Self::exchange(&mut channel, &request)).await {
-                Err(_) => Err(TransportError::TimedOut),
-                Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                    Err(TransportError::Protocol(error.to_string()))
-                }
-                Ok(Err(_)) => Err(TransportError::Unreachable),
-                Ok(Ok(reply)) => {
-                    self.put_idle(keeper, generation, channel);
-                    Ok(reply)
-                }
-            }
+            timeout(CALL_TIMEOUT, self.call_segment(keeper, body))
+                .await
+                .map_err(|_| TransportError::TimedOut)?
         })
     }
 }

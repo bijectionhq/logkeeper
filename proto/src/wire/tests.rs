@@ -9,7 +9,8 @@ use logkeeper_contract::{
 };
 
 use super::{
-    VERSION, decode_event, decode_reply, decode_request, encode_event, encode_reply, encode_request,
+    VERSION, decode_event, decode_reply, decode_request, encode_event, encode_reply,
+    encode_reply_reserved, encode_request,
 };
 use crate::segment::{Fencing, Event, SegRefusal, SegReply, SegRequest, SegState};
 
@@ -192,6 +193,10 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
     ];
     for rep in replies {
         let bytes = encode_reply(&rep);
+        assert!(encode_reply_reserved(&rep, |_| None::<()>).is_none());
+        let (reserved, len) = encode_reply_reserved(&rep, Some).unwrap();
+        assert_eq!(len, bytes.len());
+        assert_eq!(reserved, bytes);
         assert_eq!(decode_reply(&bytes), Some(rep));
         // Every retired segment wire version is refused.
         for older in [0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xFE] {

@@ -286,3 +286,31 @@ with a higher commit. Dedupe evidence across keeper streams and reconcile missin
 transitions or conflicting seals against the database's authoritative history. A lagging keeper can
 report an advancing commit before it holds the corresponding batch. Existing HEADS-v1 quorum rules
 establish commitment.
+
+## S14. Multiplexed keeper transport
+
+A node opens one TLS connection on demand for each keeper it calls. It adds
+a second when concurrent bytes on the first fill a connection window and
+then sends new calls to the less loaded connection while the first is busy.
+Connections carry independent HTTP/2 streams. A read or durable decision on
+one stream can finish after a later stream's reply. The authenticated TLS
+caller is the caller on every stream.
+
+Each keeper process shares inbound and outbound byte budgets across its
+connections. It charges the declared request length, with a floor for
+per-stream work, before accepting a body for execution. The charge follows
+the blocking decision even if the caller disconnects. The reply encoder
+counts its canonical bytes before obtaining a separate outbound reservation.
+Queued DATA retains that reservation until the buffer is released. Admission
+exhaustion resets the affected stream. The keeper's idle deadline closes
+connections with no active streams, and the node retires their pool entries
+on connection completion. Certificate renewal drains in-flight calls on
+the old connections.
+
+Connection selection checks at most two sockets for the requested keeper.
+Byte admission uses two shared counters and idle expiry is per connection.
+Each remains independent of the total nodes, keepers and tenants.
+
+Transport format 3 negotiates `logkeeper/kernel/3`. Deploy the node and keeper
+revisions together. The canonical segment and keeper persistence encodings
+continue at their existing versions.

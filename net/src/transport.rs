@@ -1,4 +1,4 @@
-//! The keeper wire over mutually authenticated TLS (ALPN `logkeeper/kernel/2`).
+//! The keeper wire over mutually authenticated TLS (ALPN `logkeeper/kernel/3`).
 //!
 //! Every node (database node, repairer, keeper) holds one certificate whose
 //! URI SANs name it:
@@ -28,14 +28,17 @@ use std::sync::Arc;
 
 use tokio_rustls::rustls::crypto::{CryptoProvider, ring};
 
+mod budget;
 mod client;
 mod discovery;
 mod identity;
 #[cfg(test)]
 mod identity_tests;
+mod pool;
 mod serve;
 mod verify;
 
+pub use budget::validate_transport_budget;
 pub use client::connect;
 pub use discovery::{
     DISCOVERY_ENV, Discovery, DnsDiscovery, KEEPER_PORT, KEEPERS_ENV, StaticDiscovery,

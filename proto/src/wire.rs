@@ -8,7 +8,7 @@ mod decode;
 mod encode;
 
 pub use decode::{decode_event, decode_reply, decode_request};
-pub use encode::{encode_event, encode_reply, encode_request};
+pub use encode::{encode_event, encode_reply, encode_reply_reserved, encode_request};
 
 #[cfg(test)]
 mod tests;

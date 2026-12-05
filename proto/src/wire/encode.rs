@@ -1,21 +1,52 @@
 use std::collections::HashSet;
 
-use logkeeper_contract::{AdvanceCursor, Advances, BatchSeal, Digest32, FeedKeyRange, Lsn, Record, Scope, SegmentId};
+use logkeeper_contract::{AdvanceCursor, Advances, BATCH_SEAL_BYTES, BatchSeal, Digest32, FeedKeyRange, Lsn, Record, Scope, SegmentId};
 
 use super::VERSION;
 use crate::segment::{Fencing, Event, SegRefusal, SegReply, SegRequest, SegState};
 
-struct WireWriter(Vec<u8>);
+enum WireWriter {
+    Bytes(Vec<u8>),
+    Count(usize),
+}
 
 impl Default for WireWriter {
     fn default() -> Self {
-        Self(vec![VERSION])
+        Self::Bytes(vec![VERSION])
     }
 }
 
 impl WireWriter {
+    fn finish(self) -> Vec<u8> {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Count(_) => unreachable!("a counting writer has no bytes"),
+        }
+    }
+
+    fn put(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Bytes(out) => out.extend_from_slice(bytes),
+            Self::Count(len) => *len += bytes.len(),
+        }
+    }
+
+    fn put_encoded(&mut self, encode: impl FnOnce(&mut Vec<u8>)) {
+        match self {
+            Self::Bytes(out) => encode(out),
+            Self::Count(len) => {
+                let mut field = Vec::new();
+                encode(&mut field);
+                *len += field.len();
+            }
+        }
+    }
+
     fn seal(&mut self, seal: &BatchSeal) {
-        seal.put(&mut self.0);
+        match self {
+            Self::Bytes(out) => seal.put(out),
+            Self::Count(len) => *len += BATCH_SEAL_BYTES,
+        }
     }
     fn seals(&mut self, seals: &[BatchSeal]) {
         self.u32(u32::try_from(seals.len()).expect("seal count"));
@@ -33,16 +64,16 @@ impl WireWriter {
         }
     }
     fn u8(&mut self, v: u8) {
-        self.0.push(v);
+        self.put(&[v]);
     }
     fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_be_bytes());
+        self.put(&v.to_be_bytes());
     }
     fn u64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_be_bytes());
+        self.put(&v.to_be_bytes());
     }
     fn u128(&mut self, v: u128) {
-        self.0.extend_from_slice(&v.to_be_bytes());
+        self.put(&v.to_be_bytes());
     }
     fn scope(&mut self, scope: &Scope) {
         self.blob(scope.cell.as_str().as_bytes());
@@ -87,16 +118,16 @@ impl WireWriter {
     }
     fn blob(&mut self, bytes: &[u8]) {
         self.u32(u32::try_from(bytes.len()).expect("blob below 4 GiB"));
-        self.0.extend_from_slice(bytes);
+        self.put(bytes);
     }
     fn commits(&mut self, commits: &[Digest32]) {
         self.u32(u32::try_from(commits.len()).expect("commitment count"));
         for commit in commits {
-            self.0.extend_from_slice(commit);
+            self.put(commit);
         }
     }
     fn record(&mut self, record: &Record) {
-        self.0.extend_from_slice(&record.plain_commit);
+        self.put(&record.plain_commit);
         self.blob(&record.bytes);
     }
     fn records<'a>(&mut self, records: impl ExactSizeIterator<Item = &'a Record>) {
@@ -117,11 +148,11 @@ impl WireWriter {
             Fencing::Fenced(None) => self.u8(1),
             Fencing::Fenced(Some(fence)) => {
                 self.u8(2);
-                self.0.extend_from_slice(&fence.keeper.0.to_be_bytes());
+                self.put(&fence.keeper.0.to_be_bytes());
                 self.lsn(fence.accepted);
-                self.0.extend_from_slice(&fence.chain);
-                self.0.extend_from_slice(&fence.at_ms.to_be_bytes());
-                fence.signature.put(&mut self.0);
+                self.put(&fence.chain);
+                self.put(&fence.at_ms.to_be_bytes());
+                self.put_encoded(|out| fence.signature.put(out));
             }
         }
     }
@@ -198,7 +229,7 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
         SegRequest::Witness { cell, nonce } => {
             out.u8(11);
             out.blob(cell.as_str().as_bytes());
-            out.0.extend_from_slice(nonce);
+            out.put(nonce);
         }
         SegRequest::Advances { scope, intervals, limit } => {
             out.u8(12);
@@ -215,7 +246,7 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.blob(&[]); // Reserved request extension.
         }
     }
-    out.0
+    out.finish()
 }
 
 fn encode_refusal(out: &mut WireWriter, refusal: &SegRefusal) {
@@ -267,6 +298,28 @@ fn encode_refusal(out: &mut WireWriter, refusal: &SegRefusal) {
 
 pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
     let mut out = WireWriter::default();
+    write_reply(&mut out, reply);
+    out.finish()
+}
+
+/// Encode only once the caller reserves the exact wire length.
+pub fn encode_reply_reserved<T>(
+    reply: &SegReply,
+    reserve: impl FnOnce(usize) -> Option<T>,
+) -> Option<(Vec<u8>, T)> {
+    let mut counter = WireWriter::Count(1);
+    write_reply(&mut counter, reply);
+    let WireWriter::Count(len) = counter else {
+        unreachable!("reply size uses the counting writer");
+    };
+    let reservation = reserve(len)?;
+    let mut out = WireWriter::Bytes(Vec::with_capacity(len));
+    out.u8(VERSION);
+    write_reply(&mut out, reply);
+    Some((out.finish(), reservation))
+}
+
+fn write_reply(out: &mut WireWriter, reply: &SegReply) {
     match reply {
         SegReply::Created => out.u8(0x81),
         SegReply::Accepted {
@@ -290,7 +343,7 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
         } => {
             out.u8(0x85);
             out.state(state);
-            out.0.extend_from_slice(chain);
+            out.put(chain);
             out.u32(u32::try_from(records.len()).expect("record count"));
             for (at, record) in records {
                 out.lsn(*at);
@@ -310,21 +363,20 @@ pub fn encode_reply(reply: &SegReply) -> Vec<u8> {
         }
         SegReply::Refused(refusal) => {
             out.u8(0x87);
-            encode_refusal(&mut out, refusal);
+            encode_refusal(out, refusal);
         }
         SegReply::Witnessed(witness) => {
             out.u8(0x88);
             out.u128(witness.keeper.0);
             out.blob(witness.zone.as_str().as_bytes());
             out.u64(witness.at_us as u64);
-            witness.signature.put(&mut out.0);
+            out.put_encoded(|out| witness.signature.put(out));
         }
         SegReply::Advances(page) => {
             out.u8(0x89);
             out.advances(page);
         }
     }
-    out.0
 }
 
 pub fn encode_event(event: &Event) -> Vec<u8> {
@@ -367,5 +419,5 @@ pub fn encode_event(event: &Event) -> Vec<u8> {
             out.seal(seal);
         }
     }
-    out.0
+    out.finish()
 }

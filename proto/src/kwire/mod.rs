@@ -1,7 +1,6 @@
-//! The keeper wire's frames: framed messages that `logkeeper-net` carries over
-//! mutually authenticated TLS (`docs/endgame/IMPLEMENTATION.md` §3). Every
-//! request and reply carries one segment-wire body ([`crate::wire`], SPEC r4
-//! §2).
+//! The keeper transport's message types and standalone frame codec. Over
+//! mutually authenticated TLS, HTTP/2 carries the segment-wire bodies
+//! ([`crate::wire`], SPEC r4 §2).
 //!
 //! No message carries the caller's identity as proof. The keeper takes the
 //! caller (key digest, cell, pool, node) from the authenticated mTLS peer.
@@ -30,7 +29,7 @@ pub use frame::{
 mod tests;
 
 /// TLS protocol for the keeper wire: the wire's version.
-pub const ALPN: &[u8] = b"logkeeper/kernel/2";
+pub const ALPN: &[u8] = b"logkeeper/kernel/3";
 
 /// Maximum size of a physical frame, including its envelope.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;

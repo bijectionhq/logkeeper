@@ -18,7 +18,7 @@ fields the AWS module supplies.
 - `keeper` must match the certificate's `urn:logkeeper:node` UUID. The
   certificate must name the reserved `keepers` pool and the cell this process
   serves. Callers present mutual TLS 1.3 identities over ALPN
-  `logkeeper/kernel/2`. The connection is restricted to that cell, and the
+  `logkeeper/kernel/3`. The connection is restricted to that cell, and the
   segment's genesis and writer key govern request authorization.
 - `data` holds the segment WAL under `segments/`. Use `sync_mode: "full"`
   and [qualify file sync](../deploy/README.md#qualify-fsync) for the storage stack.
@@ -38,11 +38,15 @@ fields the AWS module supplies.
 - `metrics_listen` enables Prometheus text at `/metrics` over plain HTTP.
   Use loopback for a node-local scraper or restrict access to the metrics
   security group on AWS.
-- The connection cap reserves an estimated 16 MiB per live connection. The
-  budget defaults to a quarter of the smaller available Linux host or
-  container memory limit, or 256 MiB when neither is available. Set
-  `LOGKEEPER_CONNECTION_MEMORY_MIB` to reserve a different budget, measured
-  in MiB. Leave process memory for large requests and the segment store.
+- The keeper shares an in-flight wire-byte budget across its connections.
+  It defaults to a quarter of the smaller available Linux host or container
+  memory limit, with a 16 MiB floor and a 256 MiB fallback when neither limit
+  is available. Set `LOGKEEPER_IN_FLIGHT_MEMORY_MIB` to override the budget.
+  Requests and replies each have half of it. An idle socket closes after 30 seconds.
+
+Upgrade nodes and keepers together for transport format 3. Remove
+`LOGKEEPER_CONNECTION_MEMORY_MIB` from the keeper environment before starting
+the new binary. The keeper refuses that retired setting.
 
 ## Run and restart
 

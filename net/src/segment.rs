@@ -53,8 +53,9 @@ pub async fn answer_segment(
     let Some(service) = service else {
         return Ok(refused(SegRefusal::NotFound));
     };
-    let Some(request) = wire::decode_request(&body) else {
-        return Ok(refused(SegRefusal::Malformed));
+    let request = match decode_segment(&body) {
+        Ok(request) => request,
+        Err(refusal) => return Ok(refused(refusal)),
     };
     let caller = caller.clone();
     match tokio::task::spawn_blocking(move || service.step(&caller, request)).await {
@@ -64,4 +65,8 @@ pub async fn answer_segment(
         Ok(Err(error)) => Err(TransportError::Protocol(error.to_string())),
         Err(error) => Err(TransportError::Protocol(error.to_string())),
     }
+}
+
+pub(crate) fn decode_segment(body: &[u8]) -> Result<SegRequest, SegRefusal> {
+    wire::decode_request(body).ok_or(SegRefusal::Malformed)
 }

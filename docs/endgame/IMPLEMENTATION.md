@@ -94,7 +94,7 @@ Private modules; the root (`lib.rs`) re-exports the vocabulary, so every item is
 
 ### `logkeeper` (`src/`)
 Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::KeeperPort`, ...).
-- `net/src/transport/` (`logkeeper-net`) and `server/src/serve.rs` (`Config::serve`) — mTLS 1.3 (`ALPN = logkeeper/kernel/2`), `NodeIdentity`,
+- `net/src/transport/` (`logkeeper-net`) and `server/src/serve.rs` (`Config::serve`) — mTLS 1.3 (`ALPN = logkeeper/kernel/3`), `NodeIdentity`,
   `ReloadingIdentity` (content-fingerprinted hot reload of `cert`/`key`/`ca` for
   both `TlsAcceptor` and `IdentitySigner`/`IdentityVerifier`), `CaIdentityVerifier`,
   `Config::serve`, `connect`, `Transport::renew`, Prometheus `/metrics`.
@@ -109,8 +109,9 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   nothing more. `CaIdentityVerifier::verify_identity` (fence replies, manifests)
   accepts only a `keepers`-pool leaf naming the keeper; `verify_node`
   (attestations) only a leaf of the database's `{cell, pool}` naming the node.
-- `proto/src/kwire/` (`logkeeper-proto`) — frame codec (`VERSION = 2`), continuations (`0xff`),
-  segment tags (`0x20`, `0xa0`), refusal of retired rev-3 tags.
+- Each TLS connection carries HTTP/2 streams. `net/src/kwire.rs` transfers canonical segment bodies with
+  stream flow control. `net/src/transport/serve.rs` reserves wire bytes across connections and closes
+  idle sockets. `proto/src/kwire/` owns the transport message types and standalone frame codec.
 - `src/log/` — `Log` implementing `Heads`, `Reads`, `Maintenance` and `Clock`
   (`RootFetch` fixed at `Log::new`): `seal` through `logkeeper_law::transition`
   (API-v1 §4.1; TERM-v1), parallel `K_S` creation in `prepare`, AES-256-GCM

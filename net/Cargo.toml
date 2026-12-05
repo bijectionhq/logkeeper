@@ -14,7 +14,7 @@ description = "Logkeeper's transport: keeper frames on sockets, certificate iden
 [features]
 # Certificate identity, mutual TLS, discovery and the keeper connection.
 # Without it: the `Transport` trait, frame I/O and the segment-call glue.
-tls = ["dep:tokio-rustls", "dep:x509-parser", "dep:webpki"]
+tls = ["dep:h2", "dep:http", "dep:tokio-rustls", "dep:x509-parser", "dep:webpki"]
 s3 = ["dep:aws-config", "dep:aws-sdk-s3"]
 
 [dependencies]
@@ -22,6 +22,8 @@ aws-config = { version = "1", optional = true, features = ["behavior-version-lat
 aws-sdk-s3 = { version = "1", optional = true }
 bytes = "1"
 futures = "0.3"
+h2 = { version = "0.4", optional = true }
+http = { version = "1", optional = true }
 logkeeper-contract = { path = "../contract" }
 logkeeper-proto = { path = "../proto" }
 parking_lot = "0.12"
@@ -33,7 +35,6 @@ x509-parser = { version = "0.18", optional = true }
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
-crc32fast = "1.5"
 rcgen = "0.14"
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

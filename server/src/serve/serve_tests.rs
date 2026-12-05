@@ -19,16 +19,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Config;
 
-#[test]
-fn connection_budget_reserves_memory_for_each_connection() {
-    use super::{MIB, connections_for};
-
-    assert_eq!(connections_for(8 * MIB), 1);
-    assert_eq!(connections_for(63 * MIB), 3);
-    assert_eq!(connections_for(64 * MIB), 4);
-    assert_eq!(connections_for(256 * MIB), 16);
-}
-
 /// A client's segment calls over a transport: `logkeeper_net::call`,
 /// which the client's `TransportPort` wraps. This crate never links the client.
 struct TransportPort(Arc<dyn Transport>);

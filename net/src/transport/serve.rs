@@ -1,26 +1,32 @@
 //! Serving the keeper wire on authenticated connections.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{future::poll_fn, io, pin::pin, sync::Arc, time::Duration};
 
-use futures::{StreamExt, stream::FuturesOrdered};
+use bytes::Bytes;
+use futures::{StreamExt, stream::FuturesUnordered};
+use h2::{Reason, RecvStream, server::SendResponse};
+use http::{Method, Request, Response, header::CONTENT_LENGTH};
 use logkeeper_contract::{Caller, CellId};
-use logkeeper_proto::kwire::{ALPN, Request};
-use tokio::{net::TcpStream, sync::mpsc, time::timeout};
+use logkeeper_proto::{SegReply, kwire::ALPN, wire};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    sync::OwnedSemaphorePermit,
+    time::{Instant, sleep, timeout},
+};
 use tokio_rustls::TlsAcceptor;
 
+use super::budget::{Budget, transport_budget};
 use crate::certificate::caller;
-use crate::kwire::{read_request, write_reply};
-use crate::segment::{SegmentService, answer_segment};
+use crate::kwire::{HEADER_LIMIT, SEGMENT_PATH, body_len, receive_body, send_body};
+use crate::segment::{SegmentService, decode_segment};
 
-const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
-/// Requests one connection decides concurrently, answered in order.
-const SERVER_PIPELINE: usize = 64;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_TIMEOUT: Duration = Duration::from_secs(60);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The connection-level gate (IDEAL L7): every segment-wire request is a
-/// writer's or reader's, allowed to a caller of the keeper's own cell; the
-/// segment's pool then decides each request (`keeper::in_scope`). The keeper
-/// has no keeper-only and no admin requests, so no pool (not `keepers`, not
-/// `control`) is granted anything more.
+/// The connection-level gate (IDEAL L7). Segment authorization still
+/// follows from the segment's pool and the authenticated caller.
 fn admit(cell: &CellId, caller: &Caller) -> io::Result<()> {
     if caller.scope.cell != *cell {
         return Err(io::Error::new(
@@ -31,27 +37,23 @@ fn admit(cell: &CellId, caller: &Caller) -> io::Result<()> {
     Ok(())
 }
 
-/// One authenticated connection: derive the caller once, refuse it unless
-/// it is of this keeper's `cell`, then decide its segment requests
-/// concurrently and answer them in order. Any other request closes the
-/// connection.
-///
-/// The keeper's accept loop calls it once per accepted socket, with the
-/// acceptor of its current identity (`ReloadingIdentity::acceptor`) and its
-/// segment store as the `service`.
+/// Serve segment calls on independent streams of an authenticated
+/// connection. Every stream uses the caller derived from the same
+/// certificate and competes for the keeper process's shared byte budget.
 pub async fn serve_connection(
     socket: TcpStream,
     acceptor: TlsAcceptor,
     cell: &CellId,
     service: Arc<dyn SegmentService>,
 ) -> io::Result<()> {
+    let budget = transport_budget()?;
     socket.set_nodelay(true)?;
-    let channel = timeout(FRAME_TIMEOUT, acceptor.accept(socket)).await??;
+    let channel = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(socket)).await??;
     let (_, session) = channel.get_ref();
     if session.alpn_protocol() != Some(ALPN) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "kernel wire requires ALPN logkeeper/kernel/2",
+            "kernel wire requires ALPN logkeeper/kernel/3",
         ));
     }
     let leaf = session
@@ -60,40 +62,114 @@ pub async fn serve_connection(
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no peer certificate"))?;
     let caller = caller(leaf)?;
     admit(cell, &caller)?;
-    let (mut read, mut write) = tokio::io::split(channel);
-    let (queue, mut requests) = mpsc::channel(SERVER_PIPELINE);
-    let receive = async {
-        loop {
-            // An idle connection may stay open; a stalled frame may not.
-            let request = read_request(&mut read).await?;
-            if queue.send(request).await.is_err() {
-                return Ok::<_, io::Error>(());
-            }
-        }
-    };
-    let send = async {
-        let mut running = FuturesOrdered::new();
-        let mut open = true;
-        loop {
-            tokio::select! {
-                request = requests.recv(), if open && running.len() < SERVER_PIPELINE => match request {
-                    Some(Request::Segment { body }) => {
-                        let caller = caller.clone();
-                        let service = Arc::clone(&service);
-                        running.push_back(async move {
-                            answer_segment(Some(service), &caller, body).await
-                        });
-                    }
-                    None => open = false,
-                },
-                Some(reply) = running.next(), if !running.is_empty() => {
-                    let reply = reply.map_err(|error| io::Error::other(format!("{error:?}")))?;
-                    timeout(FRAME_TIMEOUT, write_reply(&mut write, &reply)).await??;
-                }
-                else => return Ok::<_, io::Error>(()),
-            }
-        }
-    };
-    tokio::try_join!(receive, send)?;
-    Ok(())
+    serve_streams(channel, caller, service, budget, IDLE_TIMEOUT).await
 }
+
+async fn serve_streams<T: AsyncRead + AsyncWrite + Unpin>(
+    channel: T,
+    caller: Caller,
+    service: Arc<dyn SegmentService>,
+    budget: &Budget,
+    idle_timeout: Duration,
+) -> io::Result<()> {
+    let mut connection = timeout(
+        HANDSHAKE_TIMEOUT,
+        h2::server::Builder::new()
+            .max_header_list_size(HEADER_LIMIT)
+            .handshake::<_, Bytes>(channel),
+    )
+    .await?
+    .map_err(io::Error::other)?;
+    let mut active = FuturesUnordered::new();
+    let mut idle = pin!(sleep(idle_timeout));
+    loop {
+        tokio::select! {
+            incoming = connection.accept() => {
+                let Some(incoming) = incoming else { return Ok(()) };
+                let (request, mut response) = incoming.map_err(io::Error::other)?;
+                match admit_stream(&request, budget) {
+                    Ok((len, permit)) => active.push(serve_stream(
+                        request.into_body(), response, len, permit,
+                        caller.clone(), Arc::clone(&service), budget.clone(),
+                    )),
+                    Err(reason) => response.send_reset(reason),
+                }
+                idle.as_mut().reset(Instant::now() + idle_timeout);
+            }
+            Some(()) = active.next(), if !active.is_empty() => {
+                idle.as_mut().reset(Instant::now() + idle_timeout);
+            }
+            () = &mut idle, if active.is_empty() => {
+                connection.graceful_shutdown();
+                let _ = timeout(HANDSHAKE_TIMEOUT, poll_fn(|cx| connection.poll_closed(cx))).await;
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn admit_stream(request: &Request<RecvStream>, budget: &Budget) -> Result<(usize, OwnedSemaphorePermit), Reason> {
+    if request.method() != Method::POST
+        || request.uri().path() != SEGMENT_PATH
+        || request.uri().query().is_some()
+    {
+        return Err(Reason::PROTOCOL_ERROR);
+    }
+    let len = body_len(request.headers()).map_err(|_| Reason::PROTOCOL_ERROR)?;
+    let permit = budget.request(len).ok_or(Reason::REFUSED_STREAM)?;
+    Ok((len, permit))
+}
+
+struct ChargedReply {
+    bytes: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for ChargedReply {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+async fn serve_stream(
+    request: RecvStream,
+    mut response: SendResponse<Bytes>,
+    len: usize,
+    permit: OwnedSemaphorePermit,
+    caller: Caller,
+    service: Arc<dyn SegmentService>,
+    budget: Budget,
+) {
+    let exchange = async {
+        let body = receive_body(request, len).await.map_err(|_| Reason::PROTOCOL_ERROR)?;
+        let reply = tokio::task::spawn_blocking(move || {
+            // Blocking decisions can outlive a disconnected or timed-out stream.
+            let _permit = permit;
+            let reply = match decode_segment(&body) {
+                Ok(request) => service.step(&caller, request).map_err(|_| Reason::INTERNAL_ERROR)?,
+                Err(refusal) => SegReply::Refused(refusal),
+            };
+            let (bytes, permit) = wire::encode_reply_reserved(&reply, |len| {
+                u32::try_from(len).ok()?;
+                budget.reply(len)
+            }).ok_or(Reason::ENHANCE_YOUR_CALM)?;
+            Ok::<_, Reason>(Bytes::from_owner(ChargedReply { bytes, _permit: permit }))
+        })
+        .await
+        .map_err(|_| Reason::INTERNAL_ERROR)??;
+        let head = Response::builder()
+            .header(CONTENT_LENGTH, reply.len() as u32)
+            .body(())
+            .expect("static keeper response headers");
+        let mut send = response.send_response(head, false).map_err(|_| Reason::CANCEL)?;
+        send_body(&mut send, reply).await.map_err(|_| Reason::CANCEL)
+    };
+    match timeout(STREAM_TIMEOUT, exchange).await {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => response.send_reset(reason),
+        Err(_) => response.send_reset(Reason::CANCEL),
+    }
+}
+
+#[cfg(test)]
+mod tests;
