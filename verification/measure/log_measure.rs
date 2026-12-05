@@ -31,13 +31,17 @@ use logkeeper_keeper::SyncMode;
 use logkeeper_server::Config;
 use logkeeper_net::{NodeIdentity, StaticDiscovery, connect};
 use logkeeper_contract::{
-    CellId, DbId, DbRef, Digest32, FetchedRoot, Head, KeeperId as ContractKeeperId, Lsn, Member,
-    Next, PoolId, Record, RootBasis, RootFetch, SegmentRef, Writer, root_digest,
+    Birth, CellId, ColdImage, DbId, DbRef, Digest32, FeedKey, FetchedRoot, Head, HeadVersion,
+    KeeperId as ContractKeeperId, Lsn, Member, Next, PoolId, Record, RootBasis, RootFetch,
+    SegmentRef, Writer, Zone, root_digest,
 };
 use parking_lot::Mutex;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+
+// The benchmark uses opaque commitments without opening them.
+const PLAIN_COMMIT: Digest32 = [0; 32];
 
 struct MapRoots(Mutex<HashMap<(DbRef, Digest32), FetchedRoot>>);
 
@@ -148,7 +152,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
     let mut members = Vec::new();
 
     for k in 1u128..=3 {
-        let zone = format!("z{k}");
+        let zone = Zone::new(format!("z{k}")).expect("keeper zone");
         let (cert, key) = cert_pem(&issuer, k, "c", PoolId::KEEPERS);
         let cert_path = dir.path().join(format!("k{k}.pem"));
         let key_path = dir.path().join(format!("k{k}.key"));
@@ -246,9 +250,16 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         db: DbId(1),
     };
     let cold = writer
-        .create(&db, Bytes::from_static(b"empty"))
+        .birth(
+            &db,
+            Birth {
+                image: ColdImage::empty(Bytes::from_static(b"empty")),
+                feed_key: FeedKey::for_database(db.db),
+                after: HeadVersion(0),
+            },
+        )
         .await
-        .expect("create");
+        .expect("birth");
     let (head, seg_writer) = writer
         .seal(
             &db,
@@ -268,7 +279,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
     // Warmup connections and pool KEK cache.
     for _ in 0..20 {
         seg_writer
-            .append(next_lsn, vec![Record::plain(vec![0xAA; 256])])
+            .append(next_lsn, vec![Record::plain(vec![0xAA; 256], PLAIN_COMMIT)])
             .await
             .expect("warmup append");
         next_lsn.0 += 1;
@@ -286,7 +297,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         for _ in 0..iters {
             let s = Instant::now();
             seg_writer
-                .append(next_lsn, vec![Record::plain(payload.clone())])
+                .append(next_lsn, vec![Record::plain(payload.clone(), PLAIN_COMMIT)])
                 .await
                 .expect("append 1x256B");
             samples.push(s.elapsed());
@@ -304,7 +315,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         for _ in 0..iters {
             let s = Instant::now();
             seg_writer
-                .append(next_lsn, vec![Record::plain(payload.clone())])
+                .append(next_lsn, vec![Record::plain(payload.clone(), PLAIN_COMMIT)])
                 .await
                 .expect("append 1x4KiB");
             samples.push(s.elapsed());
@@ -320,7 +331,9 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         let mut samples = Vec::with_capacity(iters);
         let t0 = Instant::now();
         for _ in 0..iters {
-            let batch: Vec<Record> = (0..32).map(|_| Record::plain(payload.clone())).collect();
+            let batch: Vec<Record> = (0..32)
+                .map(|_| Record::plain(payload.clone(), PLAIN_COMMIT))
+                .collect();
             let s = Instant::now();
             seg_writer
                 .append(next_lsn, batch)
@@ -356,7 +369,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         for i in 0..iters {
             // Write one record on the current segment so checkpoint covers E(S).
             let app = seg_writer
-                .append(next_lsn, vec![Record::plain(vec![0x44; 256])])
+                .append(next_lsn, vec![Record::plain(vec![0x44; 256], PLAIN_COMMIT)])
                 .await
                 .expect("pre-roll append");
             let end_lsn = next_lsn;
