@@ -989,7 +989,7 @@ mutation-controls: Swap the cut position and masking position in the head
   encoder. The cold-image byte-order regression must fail.
 
 ## W4d-delayed-install A delayed writer install preserves retirement
-status: claimed: codex-logkeeper 2026-12-05T10:15:10+0100
+status: written 18513ee28d5707372ee28dd3ff00647057971ea6
 files: src/log/local.rs; src/log/genesis.rs; testkit/src/reference/writer.rs
 obligation: Registering a writer after its head CAS cannot displace an
   observed fence end. A losing delayed install returns a fenced capability.
