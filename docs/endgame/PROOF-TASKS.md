@@ -1112,20 +1112,23 @@ status: todo (blocked: not implemented; design in SCALE-v1 "Owner-addressed adva
 files: (to be written) keeper advances, PoolFeed client, RTDB pool watch and feed_position
 obligation: (a) Ingest completeness: every advance a live segment keeper accepts eventually appears
   in every live owner's sub-stream for its source and shard, and `complete_through >= T` implies
-  every advance accepted before T is present at that owner. (b) Per-source monotonicity: `src_seq`
-  is strictly increasing per (source incarnation, stream), durable across restart, never reused
-  within an incarnation (including after an empty shard is removed); a state-losing restart takes a
-  new incarnation id. (c) Per-source contiguity and exactness: a page returns, per source, exactly
-  the contiguous entries after `V[src]`, never advances a source past a gap in the owner's copy, and
-  repeats nothing. (d) Per-source readiness: an owner serves no cursor below a source's backfill
-  floor before that source's backfill completes. (e) Split resumption never skips an entry.
-  (f) Owner determinism and bound: `O_E(S)` is a pure function with at most r owners. (g) Cost: a
-  selection over shards calls only those shards' owners. (h) Cursor stability: no membership change,
-  hand-off or owner crash expires a cursor; `CursorExpired` arises only when every live owner lacks
-  entries below a source's own retention floor, and names only the affected (shard range, interval).
+  every advance accepted before T is present at that owner. (b) Monotonicity: the owner `seq` is
+  strictly increasing per (owner, stream, generation) and `src_seq` per (source incarnation,
+  stream), both durable and never reused (including after an empty shard is removed); a
+  state-losing restart takes a new incarnation id. (c) Exactness: a page from the issuing owner
+  returns exactly the entries after the cursor's seq. (d) Per-source readiness: an owner serves no
+  resume point below a source's backfill floor before that source's backfill completes. (e) Split
+  resumption never skips an entry. (f) Owner determinism and bound: `O_E(S)` is a pure function
+  with at most r owners. (g) Cost: a selection over shards calls only those shards' owners.
+  (h) Cursor stability: no membership change, hand-off or owner crash expires a cursor;
+  `CursorExpired` arises only when no live owner holds a checkpoint of the issuing owner at or
+  below the cursor, and names only the affected (shard range, interval). (i) Translation never
+  skips: the chosen checkpoint's V lies within the delivered prefix and the resume covers every
+  entry after it. (j) Duplicates after translation are bounded by one checkpoint interval.
 maps-to: (to be written)
-mutation-controls: Expire every cursor on an epoch change; advance V past a per-source gap;
-  renumber entries at the owner; reconcile when another live owner can serve the cursor; reuse an
-  incarnation id after a state-losing restart; serve before backfill completes; compute
+mutation-controls: Expire every cursor on an epoch change; translate from the least checkpoint
+  above the cursor; compute a checkpoint's V as a max beyond its prefix; expire when another live
+  owner holds a checkpoint at or below the cursor; reuse an incarnation id after a state-losing
+  restart; serve before backfill completes; compute
   `complete_through` with max instead of min; block Append on forwarding (a latency or
   acknowledgement-order test must fail).

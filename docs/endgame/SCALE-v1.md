@@ -308,40 +308,43 @@ consensus among owners is needed.
 O(owners of its shards), independent of the keeper count. Each page returns `complete_through`: the
 minimum, over sources, of each source's forwarded-watermark time at that owner.
 
-**Sequences are assigned at the source.** Each source keeper numbers its own advances for S with
-`src_seq`, strictly increasing per (source keeper incarnation, S) and durable in the source's WAL; this
-is the existing per-shard sequence, assigned where the advance is accepted. Owners store each source's
-entries as an ordered sub-stream and never renumber them. A keeper that restarts with lost state, or
-rejoins, gets a new incarnation id, which is a new key.
+**Sequences.** Each source keeper numbers its own advances for S with `src_seq`, strictly increasing
+per (source keeper incarnation, S) and durable in the source's WAL. A keeper that restarts with lost
+state, or rejoins, gets a new incarnation id. Every entry carries its source identity
+`(source incarnation, src_seq)`. Each owner also numbers its stream with an owner sequence `seq`,
+strictly increasing per (owner, S, g), durable in the owner's WAL and checkpoint, never reused.
 
-**Cursor.** `{ S, g, V }`, where V maps each source incarnation to the last `src_seq` delivered. It
-names no owner and no epoch, so any owner can serve any cursor: hand-off, owner crash and membership
-changes need no translation. V holds only sources with retained entries or a nonzero floor for S; a
-source leaves V once the cursor is past its last entry and that entry has aged out of retention (a
-departed incarnation never sends again). V is capped at 64 entries for size; above that the cursor
-still works but is large, a scale note, not a correctness issue.
+**Cursor.** `{ S, g, owner, seq }`: small and constant in size. In steady state a client reads from the
+same owner, and a page from the issuing owner returns exactly the entries in (seq, last].
 
-**Page exactness.** An owner returns, per source, the contiguous entries with `src_seq > V[src]`,
-merged in any order up to the limit, and the advanced V. A cursor never advances a source past a gap in
-that owner's copy: a lagging forward stops that source at the gap. Nothing is skipped, and because V is
-per source, nothing repeats.
+**Replicated checkpoints.** Each owner records, every second or every 256 entries, a checkpoint
+`seq <-> V_seq`, where V maps each source incarnation to the highest `src_seq` inside its prefix through
+seq, and replicates each checkpoint to the other owners of S. This costs O(sources) per interval, paid
+once per owner, never per cursor or per poll.
+
+**Translation.** Owner B given a cursor `{A, g, p}` takes A's greatest checkpoint s <= p and resumes
+from `V_s` in its own per-source sub-streams. Entries between s and p are delivered again: duplicates
+are bounded by one checkpoint interval and harmless (dedupe by (segment, end, commit) and
+`SealAdvance::links_onto`). Nothing is skipped, because `V_s` lies inside the prefix the client already
+received. This works after A crashes, because A's checkpoints already live at B. If B holds no
+checkpoint of A at or below p, the cursor is older than A's oldest retained checkpoint: a real
+retention gap, so `CursorExpired { interval, floor }` for that (S, interval) only.
 
 **Hand-off and readiness.** A new owner backfills each source's retained sub-stream and records a
-per-source backfill floor. A cursor whose `V[src]` is below that floor gets `Busy` while backfill runs.
-After backfill it gets `CursorExpired { interval, floor }` for that (S, interval) only when the entries
-are truly gone, below the source's own retention floor.
+per-source backfill floor; while `V_s` is below it, the owner refuses with `Busy`.
 
-**Client rule.** On `Busy` or `CursorExpired` from one owner, retry the next live owner in `O_E(S)` with
-the same cursor. Reconcile the interval from RTDB's head feed only when every live owner reports a real
-retention gap; that is the only expiry. A membership change therefore expires nothing (RTDB owner's
+**Client rule.** Read from the same owner. On owner loss or `Busy`, send the same cursor to the next live
+owner in `O_E(S)`. Reconcile the interval from RTDB's head feed only on a `CursorExpired` that every
+live owner agrees on. A membership change or an owner crash therefore expires nothing (RTDB owner's
 scale condition).
 
-**Interactions.** Removing an empty shard (audit-4 B6) keeps each source's last discarded `src_seq` as a
-floor, or bumps g; a source sequence never restarts within an incarnation. The retention and
+**Interactions.** Removing an empty shard (audit-4 B6) keeps the last discarded owner `seq` and each
+source's last discarded `src_seq` as floors, or bumps g; no sequence restarts within its generation or
+incarnation. The retention and
 per-interval discard floors above (AUDIT3-S1) apply per source sub-stream. After a shard split a child
 resumes from its parent's cursor at any owner.
 
-**Adapter surface.** The source-vector cursor changes RTDB's `KeeperFeedCursor` on the adapter surface;
+**Adapter surface.** The owner cursor changes RTDB's `KeeperFeedCursor` on the adapter surface;
 Bijection gets a proto relay when it lands.
 
 **Interactions.** Removing an empty shard (audit-4 B6) keeps its last discarded sequence as a floor
