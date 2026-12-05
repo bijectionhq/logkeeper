@@ -15,8 +15,11 @@ description = "Logkeeper's transport: keeper frames on sockets, certificate iden
 # Certificate identity, mutual TLS, discovery and the keeper connection.
 # Without it: the `Transport` trait, frame I/O and the segment-call glue.
 tls = ["dep:tokio-rustls", "dep:x509-parser", "dep:webpki"]
+s3 = ["dep:aws-config", "dep:aws-sdk-s3"]
 
 [dependencies]
+aws-config = { version = "1", optional = true, features = ["behavior-version-latest"] }
+aws-sdk-s3 = { version = "1", optional = true }
 bytes = "1"
 futures = "0.3"
 logkeeper-contract = { path = "../contract" }

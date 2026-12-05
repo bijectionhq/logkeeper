@@ -103,7 +103,7 @@ use logkeeper::{
 use logkeeper::{KeeperSet, Log, LogConfig};
 use logkeeper_contract::BoxFuture;
 use logkeeper::{
-    BucketDepths, HintStore, KeeperPort, MemberLookup, MemoryHints, RankedHint, keeper_set_ranked,
+    BucketDepths, HintStore, KeeperPort, MemberLookup, RankedHint, keeper_set_ranked,
     node_hints,
 };
 use logkeeper_contract::{
@@ -119,7 +119,7 @@ use logkeeper_contract::{
 use logkeeper_proto::{
     HintState, KeeperHint, MAX_BUCKET_MEMBERS, MAX_BUCKET_READS, SegRefusal, SegReply, SegRequest,
 };
-use logkeeper_testkit::{CountingHints, CountingPort, MemoryKeepers};
+use logkeeper_testkit::{CountingHints, CountingPort, MemoryHints, MemoryKeepers};
 #[cfg(not(feature = "key-home"))]
 use logkeeper_testkit::MemorySegmentKeys;
 use logkeeper_testkit::conformance::{self, Call, Op, Outcome};
@@ -1723,7 +1723,7 @@ impl ScaleCell {
         )
         .with_load(rng.next_u64() % 5, 100);
         self.store
-            .publish_at(HINT_CELL, &hint, HINT_NOW)
+            .join(HINT_CELL, &hint, HINT_NOW)
             .await
             .expect("memory hints publish");
         self.adverts.insert(keeper, advert);

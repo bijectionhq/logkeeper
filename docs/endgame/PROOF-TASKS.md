@@ -263,7 +263,7 @@ obligation: Verify, as shipped, the written `ensures` of `bucket_prefix` (`out =
   `prefix_of(h, d + 1)`. Add the S6 functions to the `log_rules` area and raise `min_verified_functions`.
 maps-to: logkeeper_law::{bucket_prefix, split_side, child_prefix, split_child, leaf_splits}; callers
   `BucketMembers::partition`, `leaf_write`, `HintBucket::{of, child, holds}` (proto/src/hint.rs),
-  `update_leaf` (server/src/hints.rs)
+  `join_leaf` (proto/src/hint_trie.rs)
 mutation-controls: split-wrong-bit: file law/src/scale.rs, find `(hash >> ((63 - depth) as u64)) & 1 == 1` replace
   `63` with `62`, expect `{file: law/src/scale.rs, function: split_child, category: postcondition not
   satisfied}`; split-at-bound: find `members > max && depth < HINT_HASH_BITS` replace `>` with `>=`, expect
@@ -279,7 +279,7 @@ answer: (c7, 2026-12-04) Accepted: the control flips the adjacent bit at the `sp
 status: written b5a3f9977e616479a8ed475a8aa74ca8edb37296
 files: law/src/scale.rs (`bucket_walk`, `BucketSeen`, `BucketWalk`, `MAX_BUCKET_READS`, `member_lookup`,
   `MEMBER_LOOKUP_READS`, spec fn `walk_measure`); proto/src/hint.rs (`bucket_step`); src/hints.rs (`walk`,
-  `read_leaf`, `resolve_member`); server/src/hints.rs (`find_leaf`); verification/verus/log_rules/{proof.rs,
+  `read_leaf`, `resolve_member`); proto/src/hint_trie.rs (`walk_leaf`); verification/verus/log_rules/{proof.rs,
   area.json}; docs/endgame/SCALE-v1.md S6
 obligation: (1) Verify, as shipped, `bucket_walk`'s `ensures`: a `Leaf` is `Found`; a `Split` at `depth < 64`
   reads `depth + 1` descending, at 64 is `Empty`; a `Missing` while ascending at `depth > 0` reads `depth - 1`
@@ -293,7 +293,7 @@ obligation: (1) Verify, as shipped, `bucket_walk`'s `ensures`: a `Leaf` is `Foun
   `min(cached, 64)`, a walk follows iff the direct GET missed), so a lookup is at most `MEMBER_LOOKUP_READS` GETs
   per zone.
 maps-to: logkeeper_law::{bucket_walk, member_lookup}; callers `bucket_step` (proto/src/hint.rs), `walk`,
-  `resolve_member` (src/hints.rs), `find_leaf` (server/src/hints.rs)
+  `resolve_member` (src/hints.rs), `walk_leaf` (proto/src/hint_trie.rs)
 mutation-controls: walk-reascends: file law/src/scale.rs, find `if descending || depth == 0 {` replace with `if depth
   == 0 {`, expect `{file: law/src/scale.rs, function: bucket_walk, category: postcondition not satisfied}`;
   walk-past-width: find `if depth < HINT_HASH_BITS {` replace `<` with `<=`, expect the same diagnostic.

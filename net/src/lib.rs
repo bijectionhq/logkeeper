@@ -22,6 +22,8 @@ mod client;
 // Frame I/O; its one user is the TLS transport.
 #[cfg_attr(not(feature = "tls"), allow(dead_code))]
 mod kwire;
+#[cfg(feature = "s3")]
+mod s3_objects;
 mod segment;
 #[cfg(feature = "tls")]
 mod transport;
@@ -36,3 +38,6 @@ pub use transport::{
     CaIdentityVerifier, DISCOVERY_ENV, Discovery, DnsDiscovery, KEEPER_PORT, KEEPERS_ENV,
     ReloadingIdentity, StaticDiscovery, connect, environment_discovery, serve_connection,
 };
+
+#[cfg(feature = "s3")]
+pub use s3_objects::S3Objects;

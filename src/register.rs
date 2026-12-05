@@ -19,33 +19,10 @@ use logkeeper_contract::DbRef;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
-/// The opaque version tag of a stored object (an S3 ETag).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Tag(pub String);
+pub use logkeeper_proto::{Condition, RegisterError, Tag};
 
-/// The condition of a put.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Condition {
-    /// `If-None-Match: *`.
-    Absent,
-    /// `If-Match: <tag>`.
-    Matches(Tag),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RegisterError {
-    /// The condition failed (`412`): another write won.
-    Lost,
-    /// Throttled (`SlowDown`, `503`): nothing happened; retry later.
-    Busy,
-    /// The outcome is unknown (a timeout or a dropped connection): the put
-    /// may have taken effect. Re-read the register to resolve the outcome.
-    Ambiguous,
-    /// Anything else, definite.
-    Failed(String),
-}
-
-/// A store of CAS registers.
+/// A store of CAS head registers. Its operations have the same semantics
+/// as proto's `Objects`; the head port keeps its own host implementations.
 pub trait RegisterStore: Send + Sync {
     /// The object's bytes and tag, by a strongly consistent read.
     fn get<'a>(
@@ -145,126 +122,6 @@ impl RegisterStore for MemoryRegisters {
             }
             Ok(tag)
         })
-    }
-}
-
-#[cfg(feature = "s3")]
-pub use s3::S3Registers;
-
-#[cfg(feature = "s3")]
-mod s3 {
-    //! S3 registers. The bucket policy should require a conditional header
-    //! on every `PutObject` under `head/` (SPEC r4 §3.1, Q18).
-
-    use aws_sdk_s3::Client;
-    use aws_sdk_s3::error::SdkError;
-    use aws_sdk_s3::primitives::ByteStream;
-    use bytes::Bytes;
-    use logkeeper_contract::BoxFuture;
-
-    use super::{Condition, RegisterError, RegisterStore, Tag};
-
-    #[derive(Clone, Debug)]
-    pub struct S3Registers {
-        client: Client,
-        bucket: String,
-    }
-
-    impl S3Registers {
-        pub fn new(client: Client, bucket: impl Into<String>) -> Self {
-            Self {
-                client,
-                bucket: bucket.into(),
-            }
-        }
-
-        /// Registers using the ambient AWS configuration.
-        pub async fn from_env(bucket: impl Into<String>) -> Self {
-            let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-            Self::new(Client::new(&config), bucket)
-        }
-    }
-
-    fn classify<E: std::error::Error + Send + Sync + 'static>(
-        error: SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
-    ) -> RegisterError {
-        let status = error.raw_response().map(|r| r.status().as_u16());
-        match (&error, status) {
-            (_, Some(412)) => RegisterError::Lost,
-            // 409 ConditionalRequestConflict: a concurrent conditional write
-            // is in flight; nothing happened here.
-            (_, Some(409)) | (_, Some(503)) | (_, Some(429)) => RegisterError::Busy,
-            (SdkError::TimeoutError(_), _)
-            | (SdkError::DispatchFailure(_), _)
-            | (SdkError::ResponseError(_), _) => RegisterError::Ambiguous,
-            (_, Some(code)) if code >= 500 => RegisterError::Ambiguous,
-            _ => RegisterError::Failed(error.to_string()),
-        }
-    }
-
-    impl RegisterStore for S3Registers {
-        fn get<'a>(
-            &'a self,
-            key: &'a str,
-        ) -> BoxFuture<'a, Result<Option<(Bytes, Tag)>, RegisterError>> {
-            Box::pin(async move {
-                match self
-                    .client
-                    .get_object()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .send()
-                    .await
-                {
-                    Ok(output) => {
-                        let tag = Tag(output.e_tag().unwrap_or_default().to_owned());
-                        let body = output
-                            .body
-                            .collect()
-                            .await
-                            .map_err(|e| RegisterError::Failed(e.to_string()))?;
-                        Ok(Some((body.into_bytes(), tag)))
-                    }
-                    Err(SdkError::ServiceError(service)) if service.err().is_no_such_key() => {
-                        Ok(None)
-                    }
-                    Err(error)
-                        if error.raw_response().map(|r| r.status().as_u16()) == Some(404) =>
-                    {
-                        Ok(None)
-                    }
-                    Err(error) => Err(match classify(error) {
-                        // A read changes nothing: an unknown outcome is a retry.
-                        RegisterError::Ambiguous => RegisterError::Busy,
-                        other => other,
-                    }),
-                }
-            })
-        }
-
-        fn put<'a>(
-            &'a self,
-            key: &'a str,
-            bytes: Bytes,
-            condition: Condition,
-        ) -> BoxFuture<'a, Result<Tag, RegisterError>> {
-            Box::pin(async move {
-                let request = self
-                    .client
-                    .put_object()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .body(ByteStream::from(bytes));
-                let request = match condition {
-                    Condition::Absent => request.if_none_match("*"),
-                    Condition::Matches(tag) => request.if_match(tag.0),
-                };
-                match request.send().await {
-                    Ok(output) => Ok(Tag(output.e_tag().unwrap_or_default().to_owned())),
-                    Err(error) => Err(classify(error)),
-                }
-            })
-        }
     }
 }
 

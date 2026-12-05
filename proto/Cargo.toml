@@ -7,9 +7,8 @@ license = "MPL-2.0"
 publish = false
 description = "Logkeeper's wire: segment requests, replies and events, their canonical bytes, and the keeper frame"
 
-# Pure encode and decode (CRATE-GRAPH §10): the contract's vocabulary and
-# byte crates only. No tokio, no async and no I/O, so the codecs fuzz on
-# their own. Reading and writing frames on a socket is `logkeeper-net`'s.
+# Codecs and the hint object protocol (CRATE-GRAPH §10). The codecs fuzz
+# on their own. This crate has no runtime or storage backend.
 
 [dependencies]
 bytes = "1"

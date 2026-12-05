@@ -6,6 +6,11 @@
 //! Only the adapter stays here: it implements the Log's own port and maps
 //! `TransportError` to `PortError`. The wire glue is `logkeeper-net`'s.
 
+#[cfg(feature = "s3")]
+mod s3;
+#[cfg(feature = "s3")]
+pub use s3::S3Registers;
+
 use std::sync::Arc;
 
 use logkeeper_contract::BoxFuture;

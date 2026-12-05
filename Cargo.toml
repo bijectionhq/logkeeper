@@ -18,7 +18,7 @@ description = "Per-segment-keyed durable logs: the client (Log, head register, h
 
 [features]
 stream = ["s3", "dep:serde", "dep:serde_json", "logkeeper-net/tls", "uuid/serde", "logkeeper-contract/serde"]
-s3 = ["dep:aws-config", "dep:aws-sdk-s3"]
+s3 = ["dep:aws-config", "dep:aws-sdk-s3", "logkeeper-net/s3"]
 # Node segment keys stored in the storage domain's key home (`keyhome`:
 # S3 key buckets + AWS KMS for the cached pool KEK). Keepers never hold keys.
 key-home = ["stream", "dep:keyhome", "dep:object_store", "dep:aws-sdk-kms", "keyhome/aws", "keyhome/object-store", "keyhome/logkeeper"]

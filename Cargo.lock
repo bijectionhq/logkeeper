@@ -1829,6 +1829,8 @@ version = "0.1.0"
 name = "logkeeper-net"
 version = "0.1.0"
 dependencies = [
+ "aws-config",
+ "aws-sdk-s3",
  "bytes",
  "crc32fast",
  "futures",
@@ -1861,14 +1863,12 @@ dependencies = [
 name = "logkeeper-server"
 version = "0.2.0"
 dependencies = [
- "aws-config",
- "aws-sdk-s3",
+ "bytes",
  "logkeeper-contract",
  "logkeeper-keeper",
  "logkeeper-net",
  "logkeeper-proto",
  "logkeeper-testkit",
- "parking_lot",
  "rcgen",
  "serde",
  "serde_json",

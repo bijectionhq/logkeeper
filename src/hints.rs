@@ -9,7 +9,7 @@
 //! to `t`'s leaf from the depth that point last found its leaf at
 //! ([`BucketDepths`], the root at first): `Split` descends along `t`'s next
 //! bit, a missing bucket ascends one level ([`read_leaf`],
-//! `logkeeper_proto::bucket_step`). In steady state that is one GET per
+//! `logkeeper_proto::walk_leaf`). In steady state that is one GET per
 //! target, `NODE_BUCKETS × zones` per refresh, and a leaf holds at most
 //! `MAX_BUCKET_MEMBERS` (64) hints, whatever the number of keepers and
 //! databases ([`node_hints`]); after the cell grows, a walk costs
@@ -29,208 +29,37 @@
 //! The record's format is `logkeeper-proto`'s (`KeeperHint`, `HintState`,
 //! `BucketSummary`); the keeper's publishing round is `logkeeper-server`'s.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-use logkeeper_contract::BoxFuture;
-use logkeeper_contract::{KeeperId, Member, NodeId};
+use bytes::Bytes;
+use logkeeper_contract::{BoxFuture, KeeperId, Member, NodeId};
 use logkeeper_law as law;
+use logkeeper_proto::{BucketMembers, HintBucket, KeeperHint, hint_hash, hint_object_key, walk_leaf};
 use parking_lot::Mutex;
-
-use logkeeper_proto::{
-    BucketMembers, BucketStep, BucketSummary, HINT_HASH_BITS, HintBucket, KeeperHint, LeafWrite,
-    MAX_BUCKET_READS, bucket_step, hint_hash, hint_key, hint_members_key, hint_object_key,
-    leaf_write,
-};
 
 use crate::log::{Candidate, KeeperSet, rank_score};
 use crate::register::RegisterError;
 
-/// Where keepers publish hints and nodes read them.
+/// The client can read hint objects. Advertising belongs to keepers.
 pub trait HintStore: Send + Sync {
-    fn put<'a>(&'a self, key: String, bytes: Vec<u8>) -> BoxFuture<'a, Result<(), RegisterError>>;
-
-    /// One object's bytes (one GET), `None` if it does not exist. The
-    /// only read: hints are never listed (S8).
-    fn get<'a>(&'a self, key: String) -> BoxFuture<'a, Result<Option<Vec<u8>>, RegisterError>>;
-
-    /// Joins `hint` to its leaf at `now_ms` (walking from the root, splitting
-    /// a leaf it would overfill: children first, then the parent's `Split`,
-    /// S6) and writes the hint beside it (read, merge, write: no
-    /// compare-and-set here, so a concurrent publisher may lose its entry
-    /// until its next round). For tools and tests: a keeper's own round is
-    /// `logkeeper-server`'s `Advertiser`, which writes by compare-and-set.
-    fn publish_at<'a>(
-        &'a self,
-        cell: &'a str,
-        hint: &'a KeeperHint,
-        now_ms: u64,
-    ) -> BoxFuture<'a, Result<(), RegisterError>> {
-        Box::pin(async move {
-            let hash = hint_hash(hint.keeper);
-            for _ in 0..=HINT_HASH_BITS {
-                let (bucket, members) = walk(self, cell, &hint.zone, hash, 0).await?;
-                match leaf_write(bucket, members.unwrap_or_default().join(hint, now_ms)) {
-                    LeafWrite::Leaf(members) => {
-                        let summary = BucketSummary::Leaf(members).bytes();
-                        self.put(hint_members_key(cell, &hint.zone, bucket), summary).await?;
-                        return self.put(hint_key(cell, bucket, hint), hint.bytes()).await;
-                    }
-                    LeafWrite::Split { depth, children } => {
-                        for (child, members) in children {
-                            let summary = BucketSummary::Leaf(members).bytes();
-                            self.put(hint_members_key(cell, &hint.zone, child), summary).await?;
-                        }
-                        let parent = BucketSummary::Split { depth }.bytes();
-                        self.put(hint_members_key(cell, &hint.zone, bucket), parent).await?;
-                    }
-                }
-            }
-            Ok(())
-        })
-    }
-
-    /// [`HintStore::publish_at`] at the hint's own clock (`now_ms = 0`:
-    /// nothing is pruned).
-    fn publish<'a>(
-        &'a self,
-        cell: &'a str,
-        hint: &'a KeeperHint,
-    ) -> BoxFuture<'a, Result<(), RegisterError>> {
-        self.publish_at(cell, hint, 0)
-    }
+    fn get(&self, key: String) -> BoxFuture<'_, Result<Option<Vec<u8>>, RegisterError>>;
 }
 
-/// S6: the walk toward `target` in `zone` from depth `start`
-/// ([`bucket_step`]): one GET per bucket read, at most
-/// `MAX_BUCKET_READS`. The bucket it ended at and, if that is a leaf, its
-/// members (all of them, past TTL too). A walk that ends empty (no root,
-/// or a split's child not readable yet) has no members.
-async fn walk<S: HintStore + ?Sized>(
-    store: &S,
+/// Read the shared trie over the client port, which requires no object tag.
+async fn walk(
+    store: &dyn HintStore,
     cell: &str,
     zone: &str,
-    target: u64,
+    hash: u64,
     start: u32,
-) -> Result<(HintBucket, Option<BucketMembers>), RegisterError> {
-    let mut bucket = HintBucket::of(target, start);
-    let mut descending = false;
-    for _ in 0..MAX_BUCKET_READS {
-        let summary = store
-            .get(hint_members_key(cell, zone, bucket))
-            .await?
-            .and_then(|bytes| BucketSummary::decode(&bytes));
-        match bucket_step(target, bucket, descending, summary.as_ref()) {
-            BucketStep::Found => {
-                return Ok(match summary {
-                    Some(BucketSummary::Leaf(members)) => (bucket, Some(members)),
-                    _ => (bucket, None),
-                });
-            }
-            BucketStep::Read {
-                bucket: next,
-                descending: down,
-            } => {
-                bucket = next;
-                descending = down;
-            }
-            BucketStep::Empty => return Ok((bucket, None)),
-        }
-    }
-    Ok((bucket, None))
-}
-
-/// In-memory hints, for tests.
-#[derive(Default)]
-pub struct MemoryHints {
-    hints: Mutex<BTreeMap<String, Vec<u8>>>,
-}
-
-impl MemoryHints {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn delete(&self, key: &str) {
-        self.hints.lock().remove(key);
-    }
-}
-
-/// [`HintStore::publish_at`] on one map, under its lock.
-fn publish_map(hints: &mut BTreeMap<String, Vec<u8>>, cell: &str, hint: &KeeperHint, now_ms: u64) {
-    let hash = hint_hash(hint.keeper);
-    let zone = hint.zone.as_str();
-    for _ in 0..=HINT_HASH_BITS {
-        let (mut bucket, mut descending, mut found) = (HintBucket::ROOT, false, None);
-        for _ in 0..MAX_BUCKET_READS {
-            let summary = hints
-                .get(&hint_members_key(cell, zone, bucket))
-                .and_then(|bytes| BucketSummary::decode(bytes));
-            match bucket_step(hash, bucket, descending, summary.as_ref()) {
-                BucketStep::Found => {
-                    if let Some(BucketSummary::Leaf(members)) = summary {
-                        found = Some(members);
-                    }
-                    break;
-                }
-                BucketStep::Read {
-                    bucket: next,
-                    descending: down,
-                } => {
-                    bucket = next;
-                    descending = down;
-                }
-                BucketStep::Empty => break,
-            }
-        }
-        match leaf_write(bucket, found.unwrap_or_default().join(hint, now_ms)) {
-            LeafWrite::Leaf(members) => {
-                hints.insert(
-                    hint_members_key(cell, zone, bucket),
-                    BucketSummary::Leaf(members).bytes(),
-                );
-                hints.insert(hint_key(cell, bucket, hint), hint.bytes());
-                return;
-            }
-            LeafWrite::Split { depth, children } => {
-                for (child, members) in children {
-                    hints.insert(
-                        hint_members_key(cell, zone, child),
-                        BucketSummary::Leaf(members).bytes(),
-                    );
-                }
-                hints.insert(
-                    hint_members_key(cell, zone, bucket),
-                    BucketSummary::Split { depth }.bytes(),
-                );
-            }
-        }
-    }
-}
-
-impl HintStore for MemoryHints {
-    fn put<'a>(&'a self, key: String, bytes: Vec<u8>) -> BoxFuture<'a, Result<(), RegisterError>> {
-        Box::pin(async move {
-            self.hints.lock().insert(key, bytes);
-            Ok(())
-        })
-    }
-
-    fn get<'a>(&'a self, key: String) -> BoxFuture<'a, Result<Option<Vec<u8>>, RegisterError>> {
-        Box::pin(async move { Ok(self.hints.lock().get(&key).cloned()) })
-    }
-
-    fn publish_at<'a>(
-        &'a self,
-        cell: &'a str,
-        hint: &'a KeeperHint,
-        now_ms: u64,
-    ) -> BoxFuture<'a, Result<(), RegisterError>> {
-        // Atomic under the lock: concurrent test publishers never lose an entry.
-        Box::pin(async move {
-            publish_map(&mut self.hints.lock(), cell, hint, now_ms);
-            Ok(())
-        })
-    }
+) -> Result<(HintBucket, BucketMembers), RegisterError> {
+    let (bucket, members, _) = walk_leaf(
+        |key| Box::pin(async move {
+            Ok(store.get(key).await?.map(|bytes| (Bytes::from(bytes), ())))
+        }),
+        cell, zone, hash, start,
+    ).await?;
+    Ok((bucket, members))
 }
 
 /// `t = h(node, zone, i)`: `node`'s `i`-th hash point in `zone` (S6), a
@@ -270,14 +99,10 @@ pub async fn read_leaf(
 ) -> Result<(HintBucket, Vec<KeeperHint>), RegisterError> {
     let (bucket, members) = walk(store, cell, zone, target, start).await?;
     let live = members
-        .map(|members| {
-            members
-                .live(now_ms)
-                .filter(|hint| hint.zone == zone)
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+        .live(now_ms)
+        .filter(|hint| hint.zone == zone)
+        .cloned()
+        .collect();
     Ok((bucket, live))
 }
 
@@ -350,7 +175,7 @@ pub async fn resolve_member(
         return Ok((direct, depth));
     }
     let (leaf, members) = walk(store, cell, zone, hash, depth).await?;
-    let found = members.and_then(|members| members.hints.into_iter().find(|hint| usable(hint)));
+    let found = members.hints.into_iter().find(usable);
     Ok((found, leaf.depth()))
 }
 
@@ -457,102 +282,13 @@ pub fn keeper_set(hints: &[KeeperHint], now_ms: u64) -> KeeperSet {
     )
 }
 
-#[cfg(feature = "s3")]
-pub use s3::S3Hints;
-
-#[cfg(feature = "s3")]
-mod s3 {
-    use aws_sdk_s3::Client;
-    use aws_sdk_s3::primitives::ByteStream;
-    use logkeeper_contract::BoxFuture;
-
-    use super::HintStore;
-    use crate::register::RegisterError;
-
-    #[derive(Clone, Debug)]
-    pub struct S3Hints {
-        client: Client,
-        bucket: String,
-    }
-
-    impl S3Hints {
-        pub fn new(client: Client, bucket: impl Into<String>) -> Self {
-            Self {
-                client,
-                bucket: bucket.into(),
-            }
-        }
-
-        pub async fn from_env(bucket: impl Into<String>) -> Self {
-            let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-            Self::new(Client::new(&config), bucket)
-        }
-    }
-
-    fn failed(error: impl std::fmt::Display) -> RegisterError {
-        let text = error.to_string();
-        if text.contains("SlowDown") || text.contains("503") {
-            RegisterError::Busy
-        } else {
-            RegisterError::Failed(text)
-        }
-    }
-
-    impl S3Hints {
-        async fn object(&self, key: &str) -> Result<Option<Vec<u8>>, RegisterError> {
-            let output = match self.client.get_object().bucket(&self.bucket).key(key).send().await {
-                Ok(output) => output,
-                Err(error) if error.raw_response().map(|r| r.status().as_u16()) == Some(404) => {
-                    return Ok(None);
-                }
-                Err(error) => return Err(failed(error)),
-            };
-            Ok(Some(
-                output
-                    .body
-                    .collect()
-                    .await
-                    .map_err(failed)?
-                    .into_bytes()
-                    .to_vec(),
-            ))
-        }
-    }
-
-    impl HintStore for S3Hints {
-        fn put<'a>(
-            &'a self,
-            key: String,
-            bytes: Vec<u8>,
-        ) -> BoxFuture<'a, Result<(), RegisterError>> {
-            Box::pin(async move {
-                self.client
-                    .put_object()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .body(ByteStream::from(bytes))
-                    .send()
-                    .await
-                    .map(|_| ())
-                    .map_err(failed)
-            })
-        }
-
-        fn get<'a>(
-            &'a self,
-            key: String,
-        ) -> BoxFuture<'a, Result<Option<Vec<u8>>, RegisterError>> {
-            Box::pin(async move { self.object(&key).await })
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeSet, HashMap};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use logkeeper_proto::{HintState, MAX_BUCKET_MEMBERS, MEMBERS_OBJECT};
+    use logkeeper_proto::{BucketSummary, HintState, MAX_BUCKET_MEMBERS, MEMBERS_OBJECT, Objects};
+    use logkeeper_testkit::MemoryHints;
 
     use super::*;
 
@@ -564,20 +300,9 @@ mod tests {
     }
 
     impl HintStore for Counting {
-        fn put<'a>(&'a self, key: String, bytes: Vec<u8>) -> BoxFuture<'a, Result<(), RegisterError>> {
-            self.inner.put(key, bytes)
-        }
         fn get<'a>(&'a self, key: String) -> BoxFuture<'a, Result<Option<Vec<u8>>, RegisterError>> {
             self.gets.fetch_add(1, Ordering::Relaxed);
-            self.inner.get(key)
-        }
-        fn publish_at<'a>(
-            &'a self,
-            cell: &'a str,
-            hint: &'a KeeperHint,
-            now_ms: u64,
-        ) -> BoxFuture<'a, Result<(), RegisterError>> {
-            self.inner.publish_at(cell, hint, now_ms)
+            Box::pin(async move { Ok(Objects::get(&self.inner, &key).await?.map(|(bytes, _)| bytes.to_vec())) })
         }
     }
 
@@ -606,26 +331,25 @@ mod tests {
     async fn cell(keepers: u128, zones: u128) -> Counting {
         let store = Counting::default();
         for k in 1..=keepers {
-            store.publish_at("c", &hint(k, zones), 0).await.unwrap();
+            store.inner.join("c", &hint(k, zones), 0).await.unwrap();
         }
         store.reset();
         store
     }
 
     /// Every summary of `zone` that is a leaf, with its member count.
-    fn leaves(store: &Counting, zone: &str) -> Vec<(String, usize)> {
+    async fn leaves(store: &Counting, zone: &str) -> Vec<(String, usize)> {
         let prefix = format!("hint/c/{zone}/");
-        store
-            .inner
-            .hints
-            .lock()
-            .iter()
-            .filter(|(key, _)| key.starts_with(&prefix) && key.ends_with(MEMBERS_OBJECT))
-            .filter_map(|(key, bytes)| match BucketSummary::decode(bytes)? {
-                BucketSummary::Leaf(members) => Some((key.clone(), members.hints.len())),
-                BucketSummary::Split { .. } => None,
-            })
-            .collect()
+        let mut leaves = Vec::new();
+        for key in store.inner.keys() {
+            if key.starts_with(&prefix) && key.ends_with(MEMBERS_OBJECT)
+                && let Some((bytes, _)) = Objects::get(&store.inner, &key).await.unwrap()
+                && let Some(BucketSummary::Leaf(members)) = BucketSummary::decode(&bytes)
+            {
+                leaves.push((key, members.hints.len()));
+            }
+        }
+        leaves
     }
 
     /// S6: whatever the number of keepers, no leaf holds more than 64; a
@@ -637,7 +361,7 @@ mod tests {
         for keepers in [30u128, 600, 3_000] {
             let store = cell(keepers, 3).await;
             for zone in ["z0", "z1", "z2"] {
-                let leaves = leaves(&store, zone);
+                let leaves = leaves(&store, zone).await;
                 assert!(!leaves.is_empty());
                 assert!(leaves.iter().all(|(_, n)| *n <= MAX_BUCKET_MEMBERS), "{keepers}: {leaves:?}");
             }
@@ -690,7 +414,7 @@ mod tests {
         assert_eq!(before.len(), 60);
         assert_eq!(depths.zone("z0", 1)[0], 0);
         for k in 61..=80 {
-            store.publish_at("c", &hint(k, 1), 0).await.unwrap();
+            store.inner.join("c", &hint(k, 1), 0).await.unwrap();
         }
         store.reset();
         let after = node_hints(&store, "c", &zones(1), NodeId(5), 1, &mut depths, 1).await.unwrap();
@@ -715,7 +439,7 @@ mod tests {
         assert_eq!(store.reset().0, 0, "cached until the hint's TTL");
         // Steady state: from the depth of its leaf, where its last renew
         // wrote its hint object, one GET.
-        store.publish_at("c", &hint(1_234, 3), 0).await.unwrap();
+        store.inner.join("c", &hint(1_234, 3), 0).await.unwrap();
         let (_, depth) = resolve_member(store.as_ref(), "c", "z1", KeeperId(1_234), 0, 1).await.unwrap();
         store.reset();
         let (found, again) = resolve_member(store.as_ref(), "c", "z1", KeeperId(1_234), depth, 1).await.unwrap();

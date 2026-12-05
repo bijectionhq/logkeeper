@@ -145,8 +145,8 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   (`wire::VERSION = 0xE9`; request `11` = `Witness`, reply `0x88` = `Witnessed`,
   refusal `16` = `SegRefusal::Unavailable`, refusal `18` = `SegRefusal::Equivocated`.
   Pool advances use request `12`, reply `0x89` and refusal `19` for `CursorExpired`).
-- `hints.rs` — `HintStore`, `S3Hints` (listing), `keeper_set`; the
-  `KeeperHint` record (`v5`) is `proto/src/hint.rs`'s, the `Advertiser` `server/src/hints.rs`'s.
+- `hints.rs` — read-only `HintStore` and `keeper_set`. The hint records and shared
+  trie operations live in `logkeeper-proto`.
 - `node.rs` — `NodeConfig`, `KeyHomeConfig` (`keys/<domain>/seg/`),
   `KeeperDirectory`, automatic client identity hot-reload task.
 - `register.rs` — S3 conditional-PUT head register store (`If-None-Match`
@@ -193,7 +193,8 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
 - `config.rs` — `Config`, `HintConfig`, serde defaults and `Config::read`.
 - `serve.rs` — `Config::serve` (store, identity reload, hint and metrics tasks, accept loop over `logkeeper_net::serve_connection`).
 - `service.rs` — `KeeperService` (the store as `logkeeper_net::SegmentService`).
-- `hints.rs` — `Advertiser`, `S3Hints` (publishing), `publish_local`.
+- `hints.rs` — `Advertiser` publishes over proto's `Objects`. The S3 adapter is
+  `logkeeper_net::S3Objects`. The loopback file adapter is in `hints/local.rs`.
 - `metrics.rs` — the `/metrics` HTTP exporter and `render_metrics`.
 
 ---

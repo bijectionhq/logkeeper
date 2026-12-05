@@ -98,8 +98,8 @@ resource "aws_iam_role_policy" "keeper" {
 }
 
 # The keeper's registers (SPEC r4 §5.1, §5.2): it lists, reads, writes and
-# deletes its own hint under `hint/<cell>/` (plain puts: hints are inert,
-# T9), and nothing else in the bucket. RTDB's keeper role
+# deletes its own hint under `hint/<cell>/` and writes leaf summaries with
+# conditional puts. RTDB's keeper role
 # (rtdb-cluster `multi_keeper.tf`) grants the same on `hint/<cell>/`.
 resource "aws_iam_role_policy" "keeper_registers" {
   name = "logkeeper-registers"

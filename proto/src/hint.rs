@@ -198,7 +198,7 @@ pub use law::{HINT_HASH_BITS, MAX_BUCKET_READS};
 pub const MEMBERS_OBJECT: &str = "_members";
 
 /// S6: the most members a leaf summary holds. A keeper that would write a
-/// larger leaf splits it instead ([`leaf_write`]), so a summary, and the
+/// larger leaf splits it instead ([`crate::join_leaf`]), so a summary, and the
 /// read that fetches it, stays bounded whatever the number of keepers.
 pub const MAX_BUCKET_MEMBERS: usize = 64;
 
@@ -424,7 +424,7 @@ impl BucketSummary {
 /// S6: a walk's next step through a zone's bucket trie toward the leaf
 /// of `target` (a keeper's own hash, or a node's hash point).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BucketStep {
+pub(crate) enum BucketStep {
     /// The bucket just read is the target's leaf.
     Found,
     /// Read `bucket` next.
@@ -439,7 +439,7 @@ pub enum BucketStep {
 /// undecodable or other-depth summary ascends one level while the walk is
 /// still ascending, and otherwise ends empty. Starting at a cached depth, a
 /// walk reads at most [`law::MAX_BUCKET_READS`] buckets.
-pub fn bucket_step(
+pub(crate) fn bucket_step(
     target: u64,
     bucket: HintBucket,
     descending: bool,
@@ -462,7 +462,7 @@ pub fn bucket_step(
 
 /// S6: what a keeper writes for its leaf `bucket` holding `members`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LeafWrite {
+pub(crate) enum LeafWrite {
     /// Rewrite the leaf (compare-and-set on its version).
     Leaf(BucketMembers),
     /// Write both children (each a leaf, possibly empty), then
@@ -476,7 +476,7 @@ pub enum LeafWrite {
 /// S6: the write for leaf `bucket` about to hold `members`: the leaf
 /// itself, or, past [`MAX_BUCKET_MEMBERS`] ([`law::leaf_splits`]), a split
 /// into its two children by each member's next hash bit.
-pub fn leaf_write(bucket: HintBucket, members: BucketMembers) -> LeafWrite {
+pub(crate) fn leaf_write(bucket: HintBucket, members: BucketMembers) -> LeafWrite {
     let count = u64::try_from(members.hints.len()).unwrap_or(u64::MAX);
     let children = (bucket.child(false), bucket.child(true));
     match children {

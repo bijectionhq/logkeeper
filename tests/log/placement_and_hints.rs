@@ -79,8 +79,9 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
 /// head is installed only on three live members.
 #[tokio::test]
 async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
-    use logkeeper::{BucketDepths, HintStore, MemoryHints, keeper_set, node_hints};
+    use logkeeper::{BucketDepths, HintStore, keeper_set, node_hints};
     use logkeeper_proto::{BucketSummary, HintBucket, HintState, KeeperHint, hint_members_key};
+    use logkeeper_testkit::MemoryHints;
     use std::collections::HashSet;
 
     let world = World::new(Q);
@@ -89,7 +90,7 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
     // A few keepers per zone: every keeper of a zone shares the root leaf.
     for member in world.keepers.members() {
         let hint = KeeperHint::of(member.keeper, member.zone.clone(), "", HintState::Active, 2_000, 100);
-        store.publish_at("cell", &hint, 0).await.unwrap();
+        store.join("cell", &hint, 0).await.unwrap();
     }
     // Withdraw one keeper per zone: it stops answering, and its summary
     // entry stays until its TTL.

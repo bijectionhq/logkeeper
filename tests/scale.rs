@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper::{
-    BucketDepths, HintStore, KeeperSet, Log, LogConfig, MemoryHints, MemoryRegisters,
+    BucketDepths, HintStore, KeeperSet, Log, LogConfig, MemoryRegisters,
     NODE_BUCKETS, keeper_set_ranked, node_hints,
 };
 use logkeeper_contract::{
@@ -39,7 +39,7 @@ use logkeeper_proto::{
     BucketSummary, HintBucket, HintState, KeeperHint, MAX_BUCKET_MEMBERS, hint_members_key,
 };
 use logkeeper_testkit::{
-    CountingHints, CountingPort, CountingRegisters, CountingSegmentKeys, MemoryKeepers,
+    CountingHints, CountingPort, CountingRegisters, CountingSegmentKeys, MemoryHints, MemoryKeepers,
     MemorySegmentKeys,
 };
 
@@ -99,7 +99,7 @@ impl Cell {
                 1_000,
             )
             .with_load(u64::try_from(member.keeper.0 % 5).unwrap(), 100);
-            store.publish_at("cell", &hint, 0).await.unwrap();
+            store.join("cell", &hint, 0).await.unwrap();
         }
         let memory_keys = Arc::new(MemorySegmentKeys::new());
         // Other databases' keys: one leftover each, never this node's.
@@ -567,7 +567,7 @@ async fn hint_cell(keepers: u128) -> Arc<CountingHints> {
             1_000,
         )
         .with_load(u64::try_from(k % 5).unwrap(), 100);
-        store.publish_at("cell", &hint, 0).await.unwrap();
+        store.join("cell", &hint, 0).await.unwrap();
     }
     CountingHints::new(store)
 }
@@ -628,16 +628,12 @@ struct SplitMidRefresh {
 }
 
 impl HintStore for SplitMidRefresh {
-    fn put<'a>(&'a self, key: String, bytes: Vec<u8>) -> logkeeper_contract::BoxFuture<'a, Result<(), logkeeper::RegisterError>> {
-        self.inner.put(key, bytes)
-    }
-
     fn get<'a>(&'a self, key: String) -> logkeeper_contract::BoxFuture<'a, Result<Option<Vec<u8>>, logkeeper::RegisterError>> {
         Box::pin(async move {
             if self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.after {
                 let joining = std::mem::take(&mut *self.joining.lock());
                 for hint in &joining {
-                    self.inner.publish_at("cell", hint, 0).await?;
+                    self.inner.join("cell", hint, 0).await?;
                 }
             }
             self.inner.get(key).await
@@ -659,7 +655,7 @@ async fn a_split_seen_mid_refresh_is_followed() {
     let inner = Arc::new(MemoryHints::new());
     // 50 keepers per zone: each zone is one root leaf.
     for k in 1..=150u128 {
-        inner.publish_at("cell", &hint(k), 0).await.unwrap();
+        inner.join("cell", &hint(k), 0).await.unwrap();
     }
     let mut depths = BucketDepths::default();
     let before = node_hints(inner.as_ref(), "cell", &zones, NodeId(1), NODE_BUCKETS, &mut depths, NOW_MS)

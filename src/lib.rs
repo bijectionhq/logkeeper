@@ -22,7 +22,7 @@
 //!   `logkeeper-net` ([`TransportPort`]); `logkeeper_testkit::MemoryKeepers`
 //!   provides in-process keepers with scripted faults;
 //! - keeper hints, the client's side: walking a zone's bucket trie to the
-//!   leaves of a node's hash points and choosing members ([`HintStore`], [`MemoryHints`], `S3Hints`,
+//!   leaves of a node's hash points and choosing members ([`HintStore`],
 //!   [`node_hints`], [`keeper_set`]);
 //! - recovery pacing after a zone loss ([`ResealQueue`], paced by
 //!   [`Pacing`]);
@@ -44,10 +44,8 @@ mod register;
 mod writer;
 
 pub use admission::Pacing;
-#[cfg(feature = "s3")]
-pub use hints::S3Hints;
 pub use hints::{
-    BucketDepths, HintStore, MemberLookup, MemoryHints, RankedHint, keeper_set,
+    BucketDepths, HintStore, MemberLookup, RankedHint, keeper_set,
     keeper_set_ranked, node_hints, node_target, read_leaf, resolve_member,
 };
 pub use log::{Candidate, KeeperSet, Log, LogConfig, NODE_BUCKETS};
@@ -58,7 +56,7 @@ pub use node::{ConfiguredKeeper, HintDiscovery, KeeperDirectory, KeyHomeConfig, 
 pub use port::{KeeperPort, PortError};
 pub use recovery::ResealQueue;
 #[cfg(feature = "s3")]
-pub use register::S3Registers;
+pub use net::S3Registers;
 pub use register::{
     Condition, MemoryRegisters, RegisterError, RegisterFaults, RegisterStore, Tag, head_key,
 };

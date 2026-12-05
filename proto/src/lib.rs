@@ -8,27 +8,31 @@
 //!   [`SegRefusal`], [`SegState`], [`Event`], [`seal_verifies`];
 //! - the keeper hint record keepers publish and clients read: [`KeeperHint`],
 //!   [`HintState`], the per-bucket summary [`BucketSummary`] over the
-//!   extendible-hash bucket trie ([`HintBucket`], [`bucket_step`],
-//!   [`leaf_write`], [`MAX_BUCKET_MEMBERS`]), and their keys ([`hint_key`],
+//!   extendible-hash bucket trie ([`HintBucket`], [`walk_leaf`],
+//!   [`join_leaf`], [`MAX_BUCKET_MEMBERS`]), and their keys ([`hint_key`],
 //!   [`hint_members_key`]);
 //! - [`wire`]: the segment wire's canonical bytes, also the keeper WAL's
 //!   event bytes;
 //! - [`kwire`]: the keeper frame that carries one segment-wire body, its
 //!   codec and frame layer, and its version (`ALPN`, the frame magic).
 //!
-//! Pure encode and decode over the contract's vocabulary: no tokio, no async
-//! and no I/O. `logkeeper-net` reads and writes these frames on sockets.
+//! Codecs are pure. Hint traversal and publication run over the caller's
+//! [`Objects`] port. The crate supplies no runtime or storage backend.
 
 mod hint;
+mod hint_trie;
 pub mod kwire;
+mod objects;
 mod segment;
 pub mod wire;
 
 pub use hint::{
-    BucketMembers, BucketStep, BucketSummary, HINT_HASH_BITS, HintBucket, HintState, KeeperHint,
-    LeafWrite, MAX_BUCKET_MEMBERS, MAX_BUCKET_READS, MEMBERS_OBJECT, bucket_step, hint_bucket_prefix, hint_hash, hint_key, hint_object_key,
-    hint_members_key, hint_prefix, hint_zone_prefix, leaf_write,
+    BucketMembers, BucketSummary, HINT_HASH_BITS, HintBucket, HintState, KeeperHint,
+    MAX_BUCKET_MEMBERS, MAX_BUCKET_READS, MEMBERS_OBJECT, hint_bucket_prefix, hint_hash, hint_key,
+    hint_members_key, hint_object_key, hint_prefix, hint_zone_prefix,
 };
+pub use hint_trie::{join_leaf, publish_hint, put_hint, walk_leaf};
+pub use objects::{Condition, Objects, RegisterError, Tag};
 pub use segment::{
     Event, MAX_RECORDS, SegRefusal, SegReply, SegRequest, SegState, seal_verifies,
 };

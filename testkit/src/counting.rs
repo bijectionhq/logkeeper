@@ -4,7 +4,7 @@
 //! different sizes and compares the counts per operation.
 //!
 //! - [`CountingPort`]: keeper requests by `SegRequest` kind;
-//! - [`CountingHints`]: hint-store GETs, prefix reads, zone listings, puts;
+//! - [`CountingHints`]: hint-store GETs;
 //! - [`CountingRegisters`]: head-register GETs and conditional puts;
 //! - [`CountingSegmentKeys`]: key-home creates, gets, deletes, listings.
 
@@ -20,7 +20,7 @@ use logkeeper_contract::{
     DbRef, HeadVersion, Key32, KeeperId, KeyDigest, ListedSegmentKey, NodeId, SegmentId,
     SegmentKey, SegmentKeyError, SegmentKeys,
 };
-use logkeeper_proto::{KeeperHint, SegReply, SegRequest};
+use logkeeper_proto::{SegReply, SegRequest};
 use parking_lot::Mutex;
 
 /// Counts by kind; [`Counts::take`] returns them and starts again.
@@ -109,8 +109,7 @@ impl KeeperPort for CountingPort {
     }
 }
 
-/// A [`HintStore`] counting `get`, `put` and `publish` (a hint store has no
-/// listing, SCALE-v1.1 S8).
+/// A [`HintStore`] counting GETs (SCALE-v1.1 S8).
 pub struct CountingHints {
     inner: Arc<dyn HintStore>,
     pub counts: Counts,
@@ -126,24 +125,9 @@ impl CountingHints {
 }
 
 impl HintStore for CountingHints {
-    fn put<'a>(&'a self, key: String, bytes: Vec<u8>) -> BoxFuture<'a, Result<(), RegisterError>> {
-        self.counts.add("put");
-        self.inner.put(key, bytes)
-    }
-
     fn get<'a>(&'a self, key: String) -> BoxFuture<'a, Result<Option<Vec<u8>>, RegisterError>> {
         self.counts.add("get");
         self.inner.get(key)
-    }
-
-    fn publish_at<'a>(
-        &'a self,
-        cell: &'a str,
-        hint: &'a KeeperHint,
-        now_ms: u64,
-    ) -> BoxFuture<'a, Result<(), RegisterError>> {
-        self.counts.add("publish");
-        self.inner.publish_at(cell, hint, now_ms)
     }
 }
 

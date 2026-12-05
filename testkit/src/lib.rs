@@ -25,6 +25,7 @@ mod fault;
 pub mod fuzzing;
 mod identity;
 mod memory;
+mod memory_hints;
 mod reference;
 mod segment_keys;
 #[cfg(test)]
@@ -56,3 +57,5 @@ pub fn fixture_plain_root(last: logkeeper_contract::Lsn, previous_last: logkeepe
     )
     .expect("bounded fixture batch")
 }
+
+pub use memory_hints::MemoryHints;

@@ -162,26 +162,30 @@ async fn start_hints(
     background: &mut JoinSet<io::Result<()>>,
 ) -> io::Result<()> {
     if let Some(hints) = config.hints.clone() {
-        use hints::{Advertiser, S3Hints};
+        use hints::Advertiser;
+        use logkeeper_net::S3Objects;
         use logkeeper_proto::HintState;
-        let (store, address) = match (&hints.bucket, &hints.directory, hints.advertise) {
+        enum Destination {
+            S3(S3Objects),
+            Directory(std::path::PathBuf),
+        }
+        let (destination, address) = match (&hints.bucket, &hints.directory, hints.advertise) {
             (Some(bucket), None, Some(address)) => {
                 let bucket = bucket.strip_prefix("s3://")
                     .filter(|bucket| !bucket.is_empty() && !bucket.contains('/'))
                     .ok_or_else(|| invalid("hints.bucket must be s3://<bucket>"))?;
-                (Some(S3Hints::from_env(bucket.to_owned()).await), address)
+                (Destination::S3(S3Objects::from_env(bucket.to_owned()).await), address)
             }
             (None, Some(directory), None) => {
                 let address = listener.local_addr()?;
                 if !directory.is_absolute() || !address.ip().is_loopback() {
                     return Err(invalid("hints.directory requires an absolute path and a loopback listener"));
                 }
-                (None, address.to_string())
+                (Destination::Directory(directory.clone()), address.to_string())
             }
             _ => return Err(invalid("a keeper hint requires either a bucket and advertise address or a file directory")),
         };
-        let directory = hints.directory;
-        let advertiser = Advertiser {
+        let mut advertiser = Advertiser {
             cell: hints.cell,
             keeper,
             zone: config.zone.clone(),
@@ -189,7 +193,7 @@ async fn start_hints(
             state: HintState::Active,
             ttl_ms: hints.ttl_secs.max(3).saturating_mul(1000),
             capacity: config.capacity,
-            depth: Arc::default(),
+            depth: 0,
         };
         let segments = Arc::clone(segments);
         let stop = stop.clone();
@@ -197,15 +201,14 @@ async fn start_hints(
             let period = Duration::from_millis(advertiser.ttl_ms / 3);
             loop {
                 let now_ms = u64::try_from(logkeeper_keeper::wall_us() / 1000).unwrap_or(0);
-                if let Some(directory) = &directory {
-                    let hint = advertiser.hint(&segments, now_ms);
-                    let directory = directory.clone();
-                    let cell = advertiser.cell.clone();
-                    tokio::task::spawn_blocking(move || {
-                        hints::publish_local(&directory, &cell, &hint, now_ms)
-                    }).await.map_err(io::Error::other)??;
-                } else if let Some(store) = &store {
-                    let _ = advertiser.round(store, &segments, now_ms).await;
+                match &destination {
+                    Destination::Directory(directory) => {
+                        let hint = advertiser.hint(&segments, now_ms);
+                        hints::publish_local(directory, &advertiser.cell, &hint, now_ms).await?;
+                    }
+                    Destination::S3(store) => {
+                        let _ = advertiser.round(store, &segments, now_ms).await;
+                    }
                 }
                 tokio::select! {
                     () = stop.cancelled() => return Ok::<_, io::Error>(()),

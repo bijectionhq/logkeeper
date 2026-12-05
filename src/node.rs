@@ -15,10 +15,10 @@ use logkeeper_contract::{CellId, KeeperId, Member, NodeId, PoolId};
 use logkeeper_contract::{RootFetch, SegmentKeys};
 use parking_lot::Mutex;
 
-use crate::hints::{BucketDepths, HintStore, MemberLookup, S3Hints, keeper_set_ranked, node_hints};
+use crate::hints::{BucketDepths, HintStore, MemberLookup, keeper_set_ranked, node_hints};
 use logkeeper_proto::KeeperHint;
-use crate::net::TransportPort;
-use crate::register::{RegisterStore, S3Registers};
+use crate::net::{S3Registers, TransportPort};
+use crate::register::RegisterStore;
 use crate::log::{KeeperSet, Log, LogConfig};
 use logkeeper_net::{Discovery, NodeIdentity, ReloadingIdentity, connect};
 
@@ -359,7 +359,7 @@ impl NodeConfig {
         let segment_keys = keys_cfg.open().await?;
         let registers = Arc::new(S3Registers::from_env(self.bucket()?.to_owned()).await);
         let hints: Option<Arc<dyn HintStore>> = if self.keeper_hints {
-            Some(Arc::new(S3Hints::from_env(self.bucket()?.to_owned()).await))
+            Some(registers.clone())
         } else {
             None
         };
