@@ -10,6 +10,14 @@ use logkeeper_contract::{
 
 use super::{MemoryLog, MemoryLogWorld, MemoryWriter};
 
+fn check_writer_epoch(world: &MemoryLogWorld, segment: &SegmentRef) -> ReadResult<()> {
+    world.check_split_open(segment.db())?;
+    match world.heads.get(segment.db()).map(|(head, _)| &head.value) {
+        Some(Head::Hot { segment: current, .. }) if *current == segment.id => Ok(()),
+        _ => Err(Refusal::Fenced),
+    }
+}
+
 impl MemoryLog {
     /// `checkpoint` for a `through` in a sealed predecessor of `segment`'s
     /// chain (at most 64 links): `Sealed` with the link's fence certificate
@@ -87,7 +95,7 @@ impl MemoryLog {
         records: Vec<Record>,
     ) -> BoxFuture<'a, WriteResult<Appended>> {
         Box::pin(async move {
-            self.lock().check_split_open(segment.db())?;
+            check_writer_epoch(&self.lock(), segment)?;
             // A keeper expired the segment (the `expire` test hook): the
             // tombstone answers `Expired` before `Fenced`.
             if segment.genesis.writer == self.key && self.lock().hooks.expired(segment.id) {
@@ -123,7 +131,7 @@ impl MemoryLog {
                     _ => Refusal::Unreachable,
                 })?;
             let mut world = self.lock();
-            world.check_split_open(segment.db())?;
+            check_writer_epoch(&world, segment)?;
             let lifetime = world.segment_lifetime;
             let max_records = world.max_segment_records;
             // The fault hooks: an age on the set keeper clock, and a send no

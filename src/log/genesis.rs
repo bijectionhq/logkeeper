@@ -140,7 +140,10 @@ impl Log {
         let writer = WriterCore::start(
             segment, signer, data_key, predecessors, self.segments.io.port.clone(), tuning,
         );
-        self.segments.local.lock().install(id, &writer);
+        if !self.segments.local.lock().install(id, &writer) {
+            writer.mark(Refusal::Fenced);
+            writer.halt();
+        }
         WriterHandle::new(writer, Arc::new(self.clone()))
     }
 

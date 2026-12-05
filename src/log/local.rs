@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::sync::{Arc, Weak};
 
 use logkeeper_contract::Zone;
@@ -37,9 +37,13 @@ impl LocalSegments {
         }
     }
 
-    pub(super) fn install(&mut self, id: SegmentId, writer: &Arc<WriterCore>) {
-        self.forget_end(id);
-        self.entries.insert(id, LocalSegment::Writing(Arc::downgrade(writer)));
+    /// A delayed installer cannot replace locally observed retirement.
+    pub(super) fn install(&mut self, id: SegmentId, writer: &Arc<WriterCore>) -> bool {
+        let Entry::Vacant(slot) = self.entries.entry(id) else {
+            return false;
+        };
+        slot.insert(LocalSegment::Writing(Arc::downgrade(writer)));
+        true
     }
 
     pub(super) fn release(&mut self, id: SegmentId) {
@@ -245,10 +249,16 @@ mod tests {
             cut: Cut { through: Lsn(0), chain: EMPTY_CHAIN, last_masking: Lsn(0) },
         });
         registers.put(&key, record.bytes().into(), Condition::Matches(tag)).await.unwrap();
+        let epoch = writer_epoch(&record.head);
+        log.segments.local.lock().settle(epoch, segment.id, Some(Lsn(0)));
+        use logkeeper_contract::Writer;
+        let delayed = log.install(
+            segment.clone(), Signer::from_seed(&[7; 32]), Key32::new([2; 32]), Vec::new(),
+        );
+        assert!(delayed.needs_reseal());
+        drop(delayed);
         {
-            let epoch = writer_epoch(&record.head);
             let mut local = log.segments.local.lock();
-            local.settle(epoch, segment.id, Some(Lsn(0)));
             assert_eq!(local.end(segment.id), Some(Lsn(0)));
             for n in MAX_FENCED_ENDS + 1..=2 * MAX_FENCED_ENDS {
                 local.remember_retired_end(epoch, older(n), Lsn(0));
@@ -256,7 +266,6 @@ mod tests {
             assert_eq!(local.end(segment.id), None);
         }
 
-        use logkeeper_contract::Writer;
         assert!(!writer.needs_reseal());
         assert_eq!(
             writer.append(Lsn(1), vec![Record::plain(Bytes::new(), [0; 32])]).await,

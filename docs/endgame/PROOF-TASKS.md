@@ -994,3 +994,14 @@ obligation: Birth, a parked head and a recovered fence share the Cut value
 maps-to: `Birth::initial_head`, `HeadRecord::{bytes,decode}`, `fenced_successor`
 mutation-controls: Swap the cut position and masking position in the head
   encoder. The cold-image byte-order regression must fail.
+
+## W4d-delayed-install A delayed writer install preserves retirement
+status: todo
+files: src/log/local.rs; src/log/genesis.rs; testkit/src/reference/writer.rs
+obligation: Registering a writer after its head CAS cannot displace an
+  observed fence end. A losing delayed install returns a fenced capability.
+  Once a head moves, both the client and the reference log refuse every new
+  append from the old epoch before touching its records.
+maps-to: `LocalSegments::install`, `Log::install`, `HeadAuthority::check_writer_epoch`
+mutation-controls: Let writer registration replace Fenced. The delayed
+  installation assertions in the fence-eviction regression must fail.

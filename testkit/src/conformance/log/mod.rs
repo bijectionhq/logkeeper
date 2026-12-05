@@ -35,6 +35,7 @@ pub async fn run<H: LogHarness>(harness: &H) {
     annex::an_annex_write_retries_after_a_seal(harness).await;
     checkpoint::park_requires_through_equal_end(harness).await;
     writer::fence_is_seen_by_query(harness).await;
+    writer::a_separate_handles_roll_retires_the_writer_epoch(harness).await;
     terminal::end_is_terminal(harness).await;
     writer::non_writer_fence_waits_for_silence(harness).await;
     heads::outsiders_are_refused(harness).await;

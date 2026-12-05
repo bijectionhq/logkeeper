@@ -12,6 +12,21 @@ use logkeeper_contract::{
 
 use super::support::{LogHarness, Roots, hot, hot_seal, hot_with, kept, record, resealed};
 
+pub async fn a_separate_handles_roll_retires_the_writer_epoch<H: LogHarness>(harness: &H) {
+    let owner = harness.node(1);
+    let coordinator = harness.node(1);
+    let db = harness.db(127);
+    let cold = owner.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let (installed, old) = hot_seal(&owner, &db, cold.version).await;
+    let (current, _writer) = hot_seal(&coordinator, &db, installed.version).await;
+    assert_ne!(hot(&installed).id, hot(&current).id);
+    assert_eq!(
+        old.append(Lsn(1), vec![record(b"late")]).await,
+        Err(WriteError::Definite(Refusal::Fenced)),
+    );
+}
+
+
 pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
     let log = harness.node(1);
     let db = harness.db(150);
