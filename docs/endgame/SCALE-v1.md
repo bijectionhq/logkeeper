@@ -386,12 +386,6 @@ resumes from its parent's cursor at any owner.
 **Adapter surface.** The owner cursor changes RTDB's `KeeperFeedCursor` on the adapter surface;
 Bijection gets a proto relay when it lands.
 
-**Interactions.** Removing an empty shard (audit-4 B6) keeps its last discarded sequence as a floor
-tombstone or bumps g; a sequence never restarts from zero within a generation, because an old cursor
-would then skip new entries. The retention and per-interval discard floors above (AUDIT3-S1) apply per
-owner stream unchanged. After a shard split a child resumes from its parent's cursor at the same owner
-and generation when the owner is unchanged, and otherwise through `CursorExpired`.
-
 **RTDB side.** Delete the pool feed's 5 s idle recheck that asks every keeper (audit-5): owner-addressed streams make it redundant. Polling and `feed_position` address `O_E(shard)` and persist the per-owner cursor. The
 audit-4 B5 summary cache stays the wake filter. Obligations: PROOF-TASKS `POOLFEED-OWNER-*`.
 
