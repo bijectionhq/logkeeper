@@ -1224,3 +1224,16 @@ mutation-controls: Accept a gap, combine source incarnations, assign a new posit
   retry, serve during backfill, take the maximum completeness time, seek from the greatest
   first-undelivered position, return a position from an unfiltered page, use a checkpoint
   above the cursor, or drop a source from a delta or reconstructed full vector.
+
+## POOLFEED-OWNER-WAL Durable owner positions and checkpoint deltas
+status: todo
+files: keeper/src/store/{owner,tests}.rs; keeper/src/store/owner/codec.rs
+obligation: An acknowledgement or read reflects only the synced owner prefix. A synced
+  replay restores the same owner generation, source positions and times, and local and
+  replicated checkpoint chains. A replayed local checkpoint must equal the vector
+  computed from its recorded prefix. An unsupported journal version or a journal for a
+  different stream or owner is refused. Owner I/O never takes the segment WAL lock.
+maps-to: OwnerJournal::{open,ingest,watermark,checkpoint,replicate_checkpoint,page}; store/owner.rs::replay
+mutation-controls: Expose the unsynced prefix after a write or replay sync failure, renew the
+  generation on ordinary reopen, omit the recorded owner sequence or checkpoint delta,
+  or accept the header for a different stream or owner.

@@ -86,6 +86,22 @@ impl OwnerStream {
         }
     }
 
+    pub(crate) fn high(&self) -> u64 {
+        self.entries.len() as u64
+    }
+
+    pub(crate) fn registered(&self, source: SourceIncarnation) -> bool {
+        self.sources.contains_key(&source)
+    }
+
+    pub(crate) fn watermark_time(&self, source: SourceIncarnation) -> Option<i64> {
+        self.sources.get(&source).and_then(|state| state.watermark)
+    }
+
+    pub(crate) fn has_checkpoint(&self, cursor: &OwnerCursor) -> bool {
+        self.checkpoints.contains(cursor)
+    }
+
     /// Register the source's retained prefix and the high water read at
     /// the beginning of backfill. Repeating the same registration is safe.
     pub fn begin_backfill(&mut self, source: SourceIncarnation, floor: u64, through: u64) -> bool {
@@ -156,7 +172,7 @@ impl OwnerStream {
     }
 
     pub fn checkpoint_due(&self, now_us: i64) -> bool {
-        self.checkpoints.due(self.entries.len() as u64, now_us)
+        self.checkpoints.due(self.high(), now_us)
     }
 
     pub fn checkpoint(&mut self, now_us: i64) -> OwnerCheckpoint {

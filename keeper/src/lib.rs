@@ -30,4 +30,4 @@ pub use crate::core::{DEFAULT_EXPIRY_MS, Segments};
 pub use identity::KeeperIdentity;
 pub use witness::WitnessSigner;
 pub use store::durability::SyncMode;
-pub use store::{SegmentStore, StoreSettings, WallClock, wall_us};
+pub use store::{OwnerJournal, SegmentStore, StoreSettings, WallClock, wall_us};

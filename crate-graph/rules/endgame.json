@@ -122,7 +122,7 @@
     "logkeeper-keeper": [
      {"items": ["OutboxAdvance", "OutboxPosition", "OutboxRead"],
       "why": "deliberate: the durable source replay boundary for a keeper's forwarding worker"},
-     {"items": ["OwnerAdvance", "OwnerCheckpoint", "OwnerCursor", "OwnerPage", "OwnerReadError", "OwnerStream", "SourceAdvance", "SourceIncarnation"],
+     {"items": ["OwnerAdvance", "OwnerCheckpoint", "OwnerCursor", "OwnerJournal", "OwnerPage", "OwnerReadError", "OwnerStream", "SourceAdvance", "SourceIncarnation"],
       "why": "deliberate: the owner state and its replay, replication and paging vocabulary for the keeper's owner-stream store"}],
     "logkeeper": [
      {"items": ["HintStore", "S3Registers"],

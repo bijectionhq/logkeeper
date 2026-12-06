@@ -17,6 +17,7 @@ use super::checkpoint::Checkpoint;
 use super::wal::{header, remove_covered, wal_name};
 use super::*;
 use crate::core::TestWriter;
+use crate::{SourceAdvance, SourceIncarnation};
 
 const WALL_US: i64 = 1_800_000_000_000_000;
 const WAIT: Duration = Duration::from_secs(8);
@@ -393,7 +394,7 @@ fn source_outbox_recovers_offsets_and_acceptance_times_from_checkpoint_and_wal()
         let request = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"source")], Lsn(0));
         assert!(matches!(step(store, request), SegReply::Accepted { .. }));
     };
-    append(&store, &writer);
+    append(&store, &mut writer);
     append(&store, &mut other_writer);
     time.store(WALL_US - 100, Ordering::SeqCst);
     append(&store, &mut writer);
@@ -1139,4 +1140,63 @@ fn checkpoint_advance_payloads_are_loaded_only_when_selected() {
     let SegRequest::Advances { scope, intervals, .. } = advance_request(None) else { unreachable!() };
     assert!(matches!(step(&store, SegRequest::Advances { scope, intervals, limit: 0 }), SegReply::Advances(_)));
     assert_eq!(step(&store, advance_request(None)), SegReply::Refused(SegRefusal::Unavailable));
+}
+
+#[test]
+fn owner_wal_replays_positions_watermarks_and_replicated_checkpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let segment_dir = dir.path().join("segments");
+    let store = open(&segment_dir);
+    let g = genesis();
+    create(&store, &g);
+    let mut writer = TestWriter::new(1, &g);
+    for _ in 0..2 {
+        let request = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"owner")], Lsn(0));
+        assert!(matches!(step(&store, request), SegReply::Accepted { .. }));
+    }
+    let stream = outbox_stream();
+    let OutboxRead::Page { entries, next } = store.advance_outbox(&stream, None, 2).unwrap() else {
+        panic!("source WAL has two synced advances");
+    };
+    let source = SourceIncarnation { keeper: next.source, incarnation: next.incarnation };
+    let mut entries = entries.into_iter().zip(1..).map(|(entry, src_seq)| SourceAdvance {
+        source, src_seq, accepted_at_us: entry.accepted_at_us, evidence: entry.evidence,
+    });
+    let first = entries.next().unwrap();
+    let last = entries.next().unwrap();
+
+    let a_path = dir.path().join("owner-a");
+    let b_path = dir.path().join("owner-b");
+    let mut a = OwnerJournal::open(&a_path, stream.clone(), KeeperId(1)).unwrap();
+    let mut b = OwnerJournal::open(&b_path, stream.clone(), KeeperId(2)).unwrap();
+    assert!(a.begin_backfill(source, 0, 0).unwrap());
+    assert!(b.begin_backfill(source, 0, 2).unwrap());
+    assert!(b.replicate_checkpoint(a.checkpoint(WALL_US).unwrap()).unwrap());
+    assert_eq!(a.ingest(first.clone()).unwrap(), Ok(1));
+    let checkpoint = a.checkpoint(WALL_US).unwrap();
+    assert!(b.replicate_checkpoint(checkpoint.clone()).unwrap());
+    assert_eq!(a.ingest(last.clone()).unwrap(), Ok(2));
+    assert_eq!(b.ingest(first).unwrap(), Ok(1));
+    assert_eq!(b.ingest(last.clone()).unwrap(), Ok(2));
+    assert!(b.watermark(source, 2, WALL_US + 1).unwrap());
+    drop((a, b));
+
+    let mut a = OwnerJournal::open(&a_path, stream.clone(), KeeperId(1)).unwrap();
+    let mut b = OwnerJournal::open(&b_path, stream.clone(), KeeperId(2)).unwrap();
+    let resumed = a.page(Some(&checkpoint.position), &stream.range, 1).unwrap();
+    assert_eq!(resumed.entries[0].seq, 2);
+    assert_eq!(resumed.entries[0].advance, last);
+    assert_eq!(b.ingest(last.clone()).unwrap(), Ok(2));
+    let translated = b.page(Some(&checkpoint.position), &stream.range, 1).unwrap();
+    assert_eq!(translated.entries[0].advance, last);
+    assert_eq!(translated.next.owner, KeeperId(2));
+    assert_eq!(translated.next.seq, 2);
+    assert_eq!(translated.complete_through, Some(WALL_US + 1));
+
+    let second = a.checkpoint(WALL_US + 1_000_000).unwrap();
+    assert_eq!(second.previous, Some(1));
+    assert!(b.replicate_checkpoint(second.clone()).unwrap());
+    let tail = b.page(Some(&second.position), &stream.range, 1).unwrap();
+    assert!(tail.entries.is_empty());
+    assert_eq!(tail.next, translated.next);
 }

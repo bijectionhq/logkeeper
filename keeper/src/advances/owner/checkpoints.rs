@@ -79,6 +79,11 @@ impl Checkpoints {
         (seq, checkpoint)
     }
 
+    pub(super) fn contains(&self, cursor: &OwnerCursor) -> bool {
+        self.histories.get(&(cursor.owner, cursor.generation))
+            .is_some_and(|history| history.contains_key(&cursor.seq))
+    }
+
     pub(super) fn replicate(&mut self, checkpoint: OwnerCheckpoint) -> bool {
         let position = &checkpoint.position;
         if position.stream != self.local.stream || checkpoint.changes.values().any(|&seq| seq == 0)

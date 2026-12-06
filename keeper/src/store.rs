@@ -8,6 +8,7 @@ mod checkpoint;
 mod commit;
 pub mod durability;
 mod format;
+mod owner;
 mod wal;
 mod witness;
 
@@ -34,6 +35,7 @@ use self::wal::Wal;
 use self::witness::{read_witness, write_witness};
 
 pub use self::commit::WallClock;
+pub use self::owner::OwnerJournal;
 
 /// What a keeper's store is configured with.
 #[derive(Clone, Debug)]
