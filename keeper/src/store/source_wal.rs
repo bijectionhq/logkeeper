@@ -44,6 +44,13 @@ pub struct SourceWatermark {
     pub at_us: i64,
 }
 
+/// A durable floor and a numbered prefix covering one sampled source cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceBackfill {
+    pub floor: SourcePosition,
+    pub watermark: SourceWatermark,
+}
+
 /// One decided scope position and time, reusable across its stream drains.
 #[derive(Clone, Debug)]
 pub struct SourceCut {
@@ -110,6 +117,12 @@ impl SourceWals {
         self.with_stream(&through.stream, Some(through), read_outbox, |wal| wal.watermark(through, offset, at_us))
     }
 
+    pub(super) fn prepare_backfill(
+        &self, stream: &AdvanceStream, cut: &SourceCut, read_outbox: &ReadOutbox<'_>,
+    ) -> io::Result<Option<SourceBackfill>> {
+        self.with_stream(stream, None, read_outbox, |wal| wal.prepare_backfill(cut))
+    }
+
     fn with_stream<T>(
         &self, stream: &AdvanceStream, after: Option<&SourcePosition>, read_outbox: &ReadOutbox<'_>,
         operation: impl FnOnce(&mut StreamWal<'_>) -> io::Result<T>,
@@ -145,6 +158,26 @@ struct StreamWal<'a> {
 }
 
 impl StreamWal<'_> {
+    fn prepare_backfill(&mut self, cut: &SourceCut) -> io::Result<Option<SourceBackfill>> {
+        if cut.source.keeper != self.origin.source || cut.source.incarnation != self.origin.incarnation {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "source cut belongs to another incarnation"));
+        }
+        let mut head = self.head()?;
+        self.advance_floor(&mut head)?;
+        self.reclaim(&mut head)?;
+        if head.offset < cut.offset {
+            self.stage(&mut head, MAX_ADVANCES as usize)?;
+        }
+        if head.offset < cut.offset {
+            return Ok(None);
+        }
+        let at_us = self.close_time(&mut head, cut.at_us)?;
+        Ok(Some(SourceBackfill {
+            floor: self.position(head.floor),
+            watermark: SourceWatermark { through: self.position(head.high), at_us },
+        }))
+    }
+
     fn read(&mut self, after: Option<&SourcePosition>, limit: usize) -> io::Result<SourcePage> {
         let mut head = self.head()?;
         self.advance_floor(&mut head)?;
@@ -174,11 +207,16 @@ impl StreamWal<'_> {
         {
             return Ok(None);
         }
+        let at_us = self.close_time(&mut head, at_us)?;
+        Ok(Some(SourceWatermark { through: through.clone(), at_us }))
+    }
+
+    fn close_time(&mut self, head: &mut Head, at_us: i64) -> io::Result<i64> {
         if at_us > head.time_floor {
             head.time_floor = at_us;
-            self.save_head(&head)?;
+            self.save_head(head)?;
         }
-        Ok(Some(SourceWatermark { through: through.clone(), at_us: head.time_floor }))
+        Ok(head.time_floor)
     }
 
     fn replay(&self, head: &Head, after: u64, limit: usize) -> io::Result<SourcePage> {

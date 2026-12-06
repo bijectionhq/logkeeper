@@ -74,9 +74,11 @@ impl Client {
             .peer_certificates()
             .and_then(|chain| chain.first())
             .and_then(|leaf| named(leaf).ok());
-        if !answered.is_some_and(|named| named.node == keeper && named.is_keeper()) {
+        if !answered.is_some_and(|named| named.node == keeper && named.is_keeper()
+            && named.caller.scope.cell == self.caller.scope.cell)
+        {
             return Err(TransportError::Protocol(
-                "the answering certificate names another keeper".into(),
+                "the answering certificate names another keeper or cell".into(),
             ));
         }
         timeout(

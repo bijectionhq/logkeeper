@@ -1,13 +1,13 @@
 //! The keeper's serving loop end to end: TLS, the connection gate and
 //! the segment store, through `logkeeper_net`'s client.
 
-use std::{sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 use logkeeper_contract::Zone;
-use logkeeper_contract::{CellId, KeeperId, PoolId};
+use logkeeper_contract::{BoxFuture, CellId, IdentityId, KeeperId, NodeId, PoolId};
 use logkeeper_keeper::SyncMode;
 use logkeeper_net::{NodeIdentity, StaticDiscovery, Transport, TransportError, connect};
-use logkeeper_proto::{SegReply, SegRequest};
+use logkeeper_proto::{OwnerMutation, SegReply, SegRequest, kwire::{Reply, Request}, wire};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     SanType,
@@ -18,6 +18,38 @@ use tokio_rustls::rustls::pki_types::{PrivateKeyDer, ServerName};
 use tokio_util::sync::CancellationToken;
 
 use crate::Config;
+
+struct LoseForwardReply {
+    transport: Arc<dyn Transport>,
+    owner: KeeperId,
+    first: AtomicBool,
+    acknowledged: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Transport for LoseForwardReply {
+    fn identity_id(&self) -> IdentityId { self.transport.identity_id() }
+
+    fn node_id(&self) -> NodeId { self.transport.node_id() }
+
+    fn call(&self, keeper: KeeperId, request: Request) -> BoxFuture<'_, Result<Reply, TransportError>> {
+        Box::pin(async move {
+            let Request::Segment { body } = &request;
+            let forward = matches!(wire::decode_request(body), Some(SegRequest::OwnerAdvance {
+                mutation: OwnerMutation::Forward(_), ..
+            }));
+            let answer = self.transport.call(keeper, request).await?;
+            if keeper == self.owner && forward && self.first.swap(false, Ordering::SeqCst) {
+                let Reply::Segment { body } = &answer;
+                assert!(matches!(wire::decode_reply(body), Some(SegReply::OwnerAdvanced { seq: 1 })));
+                self.acknowledged.notify_one();
+                self.release.notified().await;
+                return Err(TransportError::Unreachable);
+            }
+            Ok(answer)
+        })
+    }
+}
 
 /// A client's segment calls over a transport: `logkeeper_net::call`,
 /// which the client's `TransportPort` wraps. This crate never links the client.
@@ -114,6 +146,101 @@ fn cert_pem(
     ];
     let certificate = params.signed_by(&key, issuer).unwrap();
     (certificate.pem(), key.serialize_pem())
+}
+
+#[tokio::test]
+async fn authenticated_source_forwarding_is_independent_of_append_and_other_owners() {
+    use logkeeper_contract::{
+        AdvanceStream, BatchSeal, DbId, DbRef, Lsn, Member, OwnerReadError, Predecessor, Scope,
+        SegmentGenesis, Signer, chain_base, chain_step, plain_root,
+    };
+    use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
+    use crate::{AdvanceDelivery, AdvanceForwarder, service::KeeperService};
+
+    const SOURCE: KeeperId = KeeperId(10);
+    const SLOW: KeeperId = KeeperId(11);
+    const OTHER: KeeperId = KeeperId(12);
+    const FOREIGN: KeeperId = KeeperId(13);
+    const WAIT: Duration = Duration::from_secs(8);
+    let dir = tempfile::tempdir().unwrap();
+    let (issuer, _, roots) = ca_pem();
+    let cell = CellId::new("c").unwrap();
+    let settings = |id, zone: &str| StoreSettings::new(KeeperIdentity::unsigned(
+        id, Zone::new(zone).unwrap(), Some(cell.clone()),
+    ), 100);
+    let store = Arc::new(SegmentStore::open(&dir.path().join("source"), settings(SOURCE, "a")).unwrap());
+    let mut discovery = Vec::new();
+    let mut listeners = Vec::new();
+    for (id, name, cell_name) in [(SLOW, "b", "c"), (OTHER, "c", "c"), (FOREIGN, "d", "foreign")] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        discovery.push((id, listener.local_addr().unwrap().to_string()));
+        let identity = issue(&issuer, &roots, id.0, cell_name, PoolId::KEEPERS, &[]);
+        let acceptor = identity.acceptor().unwrap();
+        let service = Arc::new(KeeperService(Arc::new(SegmentStore::open(&dir.path().join(name), settings(id, name)).unwrap())));
+        let served_cell = identity.caller().scope.cell.clone();
+        listeners.push(tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = logkeeper_net::serve_connection(socket, acceptor, &served_cell, service).await;
+        }));
+    }
+    let transport = connect(keeper(&issuer, &roots, SOURCE.0, PoolId::KEEPERS), Arc::new(StaticDiscovery::new(discovery)));
+    let gate = Arc::new(LoseForwardReply {
+        transport, owner: SLOW, first: AtomicBool::new(true),
+        acknowledged: Default::default(), release: Default::default(),
+    });
+    let writer = keeper(&issuer, &roots, 99, "p");
+    let signer = Signer::generate();
+    let db = DbRef { cell, pool: PoolId::new("p").unwrap(), db: DbId(1) };
+    let genesis = SegmentGenesis {
+        format: logkeeper_contract::LOG_FORMAT, feed_key: Default::default(), db: db.clone(),
+        writer: writer.key_digest(), writer_node: NodeId(99), segment_key: signer.public_key(),
+        base: Lsn(1), predecessor: Predecessor::Empty, masking_base: Lsn(0), nonce: segment_nonce(1),
+        members: [(SOURCE, "a"), (SLOW, "b"), (OTHER, "c")].into_iter()
+            .map(|(keeper, zone)| Member { keeper, zone: Zone::new(zone).unwrap() }).collect(),
+    };
+    let segment = genesis.id();
+    assert_eq!(store.step(writer.caller(), SegRequest::Genesis { genesis }).unwrap(), SegReply::Created);
+    let append_store = store.clone();
+    let append = move |at: u64, previous| {
+        let record = logkeeper_testkit::sealed_fixture(false, b"forward");
+        let chain = chain_step(&previous, &record);
+        let plain = plain_root(Lsn(at), [record.plain_commit]).unwrap();
+        let seal = BatchSeal::sign_batch(&signer, segment, Lsn(at), Lsn(at - 1), previous, chain, plain, Lsn(at - 1));
+        assert!(matches!(append_store.step(writer.caller(), SegRequest::Append {
+            segment, at: Lsn(at), records: vec![record], seal,
+        }).unwrap(), SegReply::Accepted { accepted, .. } if accepted == Lsn(at)));
+        chain
+    };
+    let chain = append(1, chain_base(segment));
+    let stream = AdvanceStream { scope: Scope { cell: db.cell, pool: db.pool }, range: Default::default() };
+    let cut = store.sample_source_cut(&stream.scope).unwrap();
+    let membership = [SLOW, OTHER, FOREIGN, OTHER];
+    let forwarder = Arc::new(AdvanceForwarder::new(store.clone(), gate.clone(), stream.clone(), &membership));
+    assert_eq!(forwarder.owners(), stream.owners(&membership).as_slice());
+    assert_eq!(forwarder.forward(SOURCE, &cut).await, Err(OwnerReadError::Invalid));
+    let waiting = tokio::spawn({
+        let forwarder = forwarder.clone();
+        let cut = cut.clone();
+        async move { forwarder.forward(SLOW, &cut).await }
+    });
+    tokio::time::timeout(WAIT, gate.acknowledged.notified()).await.unwrap();
+    assert!(!waiting.is_finished());
+    let appended = tokio::time::timeout(WAIT, tokio::task::spawn_blocking(move || append(2, chain))).await;
+    if appended.is_err() {
+        gate.release.notify_one();
+    }
+    appended.unwrap().unwrap();
+    assert_eq!(tokio::time::timeout(WAIT, forwarder.forward(OTHER, &cut)).await.unwrap(),
+        Ok(AdvanceDelivery::WatermarkDelivered));
+    gate.release.notify_one();
+    assert_eq!(waiting.await.unwrap(), Err(OwnerReadError::Unavailable));
+    assert_eq!(forwarder.forward(SLOW, &cut).await, Ok(AdvanceDelivery::WatermarkDelivered));
+    assert_eq!(forwarder.forward(FOREIGN, &cut).await, Err(OwnerReadError::Invalid));
+    let later = store.sample_source_cut(&stream.scope).unwrap();
+    assert_eq!(forwarder.forward(SLOW, &later).await, Ok(AdvanceDelivery::WatermarkDelivered));
+    for listener in listeners {
+        listener.abort();
+    }
 }
 
 #[tokio::test]

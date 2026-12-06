@@ -929,6 +929,7 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     };
     let cut = store.sample_source_cut(&stream.scope).unwrap();
     assert_eq!(store.source_watermark(&source_origin, &cut).unwrap(), None);
+    assert_eq!(store.prepare_source_backfill(&stream, &cut).unwrap(), None);
     let witness = step(&store, SegRequest::Witness { cell: caller().scope.cell, nonce: [4; 32] });
     assert!(matches!(witness, SegReply::Witnessed(signed) if signed.at_us == WALL_US));
     assert!(first.try_recv().is_err(), "witness publication does not release the WAL group");
@@ -954,6 +955,10 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     let later_cut = store.sample_source_cut(&stream.scope).unwrap();
     assert_eq!(store.source_watermark(&source_tail, &later_cut).unwrap(), None);
     assert_eq!(store.source_watermark(&source_tail, &cut).unwrap().unwrap().at_us, WALL_US);
+    let backfill = store.prepare_source_backfill(&stream, &cut).unwrap().unwrap();
+    assert_eq!(backfill.floor, source_origin);
+    assert_eq!(backfill.watermark.through, source_tail);
+    assert_eq!(backfill.watermark.at_us, WALL_US);
     finish_group.send(()).unwrap();
     started.recv_timeout(WAIT).unwrap();
     assert!(fourth.try_recv().is_err());

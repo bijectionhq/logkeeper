@@ -1,0 +1,97 @@
+use std::sync::Arc;
+
+use logkeeper_contract::{AdvanceStream, KeeperId, MAX_ADVANCES, OwnerReadError};
+use logkeeper_keeper::{SegmentStore, SourceCut, SourcePage};
+use logkeeper_net::{Transport, call};
+use logkeeper_proto::{OwnerMutation, SegRefusal, SegReply, SegRequest};
+
+/// Progress after a bounded source-forwarding turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdvanceDelivery {
+    Numbering,
+    Backfilling,
+    WatermarkDelivered,
+}
+
+/// One source's forwarding path for a shard at a fixed membership snapshot.
+/// The transport uses the source keeper certificate. Each owner has an
+/// independent turn, so one unavailable replica cannot hold the others.
+pub struct AdvanceForwarder {
+    store: Arc<SegmentStore>,
+    transport: Arc<dyn Transport>,
+    stream: AdvanceStream,
+    owners: Vec<KeeperId>,
+}
+
+impl AdvanceForwarder {
+    pub fn new(store: Arc<SegmentStore>, transport: Arc<dyn Transport>, stream: AdvanceStream, membership: &[KeeperId]) -> Self {
+        let owners = stream.owners(membership);
+        Self { store, transport, stream, owners }
+    }
+
+    pub fn owners(&self) -> &[KeeperId] {
+        &self.owners
+    }
+
+    /// Drive one owner toward a fixed cut. Retrying starts from the owner's
+    /// durable source high water, including after a lost acknowledgement.
+    /// The caller can drive the three owners concurrently, one turn per owner.
+    pub async fn forward(&self, owner: KeeperId, cut: &SourceCut) -> Result<AdvanceDelivery, OwnerReadError> {
+        if !self.owners.contains(&owner) {
+            return Err(OwnerReadError::Invalid);
+        }
+        let store = Arc::clone(&self.store);
+        let stream = self.stream.clone();
+        let cut = cut.clone();
+        let window = tokio::task::spawn_blocking(move || store.prepare_source_backfill(&stream, &cut))
+            .await.map_err(|_| OwnerReadError::Unavailable)?
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::InvalidInput => OwnerReadError::Invalid,
+                _ => OwnerReadError::Unavailable,
+            })?;
+        let Some(window) = window else { return Ok(AdvanceDelivery::Numbering) };
+        let mut position = window.floor;
+        let through = window.watermark.through.sequence;
+        let floor = position.sequence;
+        let source = position.source;
+        position.sequence = self.send(owner, OwnerMutation::Backfill { source, floor, through }).await?;
+        if position.sequence < floor {
+            return Err(OwnerReadError::Invalid);
+        }
+        if position.sequence > through {
+            // A newer cut reached this owner during the turn.
+            return Err(OwnerReadError::Busy);
+        }
+        if position.sequence < through {
+            let limit = (through - position.sequence).min(u64::from(MAX_ADVANCES)) as usize;
+            let store = Arc::clone(&self.store);
+            let page = tokio::task::spawn_blocking(move || store.source_advances(&position.stream, Some(&position), limit))
+                .await.map_err(|_| OwnerReadError::Unavailable)?
+                .map_err(|_| OwnerReadError::Unavailable)?;
+            let SourcePage::Entries { entries, next } = page else { return Err(OwnerReadError::Busy) };
+            for entry in entries {
+                if self.send(owner, OwnerMutation::Forward(entry)).await? == 0 {
+                    return Err(OwnerReadError::Invalid);
+                }
+            }
+            if next.sequence < through {
+                return Ok(AdvanceDelivery::Backfilling);
+            }
+        }
+        let at_us = window.watermark.at_us;
+        if self.send(owner, OwnerMutation::Watermark { source, through, at_us }).await? != through {
+            return Err(OwnerReadError::Invalid);
+        }
+        Ok(AdvanceDelivery::WatermarkDelivered)
+    }
+
+    async fn send(&self, owner: KeeperId, mutation: OwnerMutation) -> Result<u64, OwnerReadError> {
+        let request = SegRequest::OwnerAdvance { stream: self.stream.clone(), mutation };
+        match call(self.transport.as_ref(), owner, &request).await {
+            Ok(SegReply::OwnerAdvanced { seq }) => Ok(seq),
+            Ok(SegReply::Refused(SegRefusal::Unavailable)) => Err(OwnerReadError::Busy),
+            Ok(_) | Err(logkeeper_net::TransportError::Protocol(_)) => Err(OwnerReadError::Invalid),
+            Err(_) => Err(OwnerReadError::Unavailable),
+        }
+    }
+}

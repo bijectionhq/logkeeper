@@ -1331,3 +1331,16 @@ maps-to: OwnerJournal::{open_with_sync,compact,prune}; OwnerStream::{write_image
 mutation-controls: Renumber retained positions, drop a live floor, reset a retired floor or source
   high water, lose a replicated checkpoint, replay a truncated snapshot, or append through the
   old descriptor after a failed rename or directory sync.
+
+## POOLFEED-OWNER-SEND Bound one source's authenticated forward turn
+status: todo
+files: server/src/advance_forwarder.rs; server/src/serve/serve_tests.rs; keeper/src/store/source_wal.rs; net/src/transport/client.rs
+obligation: A turn addresses only a ranked keeper in the source's cell. Numbering advances by a
+  bounded page and waits for the sampled cut to sync. Each owner resumes from its own durable
+  source high water and receives a watermark only after accepting the whole covered prefix.
+  A stalled owner delays neither another owner's turn nor the segment Append acknowledgement.
+  A retry after a lost reply uses the same durable source sequences and time.
+maps-to: AdvanceForwarder::{new,forward,send}; StreamWal::prepare_backfill; Client::open
+mutation-controls: Forward to a nonowner, authenticate a different cell, close a partially
+  synced cut, wait for a stalled owner before another owner advances or Append acknowledges,
+  or invent a new source position when the acknowledgement is lost.

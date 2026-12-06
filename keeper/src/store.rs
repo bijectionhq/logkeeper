@@ -39,7 +39,7 @@ use self::witness::{read_witness, write_witness};
 
 pub use self::commit::WallClock;
 pub use self::owner::OwnerJournal;
-pub use self::source_wal::{SourceCut, SourcePage, SourcePosition, SourceWatermark};
+pub use self::source_wal::{SourceBackfill, SourceCut, SourcePage, SourcePosition, SourceWatermark};
 
 /// What a keeper's store is configured with.
 #[derive(Clone, Debug)]
@@ -186,6 +186,15 @@ impl SegmentStore {
         self.source_wals.watermark(
             through, cut.offset, cut.at_us, &|position, count| self.advance_outbox(stream, position, count),
         )
+    }
+
+    /// Number at most one page toward a fixed cut. When it is covered, read
+    /// the durable retained floor and watermark for the owner's backfill.
+    pub fn prepare_source_backfill(&self, stream: &AdvanceStream, cut: &SourceCut) -> io::Result<Option<SourceBackfill>> {
+        if cut.scope != stream.scope {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "source cut belongs to another scope"));
+        }
+        self.source_wals.prepare_backfill(stream, cut, &|position, count| self.advance_outbox(stream, position, count))
     }
 
     fn witness(&self, caller: &Caller, cell: &CellId, nonce: &[u8; 32]) -> io::Result<SegReply> {

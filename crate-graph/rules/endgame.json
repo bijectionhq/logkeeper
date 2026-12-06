@@ -120,7 +120,7 @@
      {"items": ["Anchor", "InclusionProof", "MAX_PROOF_ITEMS", "PROOF_TAG", "ProofError", "Step", "Verified", "leaf_steps"],
       "why": "deliberate: the offline verifier's API for auditors; inside the workspace only tests name record_digest"}],
     "logkeeper-keeper": [
-     {"items": ["SourceCut", "SourcePage", "SourcePosition", "SourceWatermark"],
+     {"items": ["SourceBackfill", "SourceCut", "SourcePage", "SourcePosition", "SourceWatermark"],
       "why": "deliberate: the source stream WAL boundary for a keeper's forwarding worker"},
      {"items": ["OutboxAdvance", "OutboxPosition", "OutboxRead"],
       "why": "deliberate: the durable source replay boundary for a keeper's forwarding worker"},
@@ -144,6 +144,7 @@
      {"items": ["MAX_FRAME_BYTES"], "why": "named by RTDB: its adapter sizes frame input against the keeper frame limit"},
      {"items": ["hint_bucket_prefix", "hint_zone_prefix"], "why": "deliberate: hint object paths for external publishers and readers"}],
     "logkeeper-server": [
+     {"items": ["AdvanceDelivery", "AdvanceForwarder"], "why": "deliberate: dispatch one source turn to an owner ranked from a supplied shard membership snapshot"},
      {"items": ["HintConfig"], "why": "deliberate: the type of Config's hints field, read from the keeper's JSON"}]}}
  ]
 }

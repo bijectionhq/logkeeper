@@ -344,7 +344,11 @@ Maintenance rewrites the snapshot when the tail has grown enough to pay for rewr
 The keeper accepts backfill registrations, source forwards, watermarks and checkpoint replicas
 over its authenticated segment transport. The same-cell keeper certificate binds each mutation
 to the source or checkpoint issuer, and the reply acknowledges the durable position.
-Checkpoint expiry, source dispatch and pool feed routing are pending.
+`AdvanceForwarder` drives a bounded source turn for each ranked owner independently. It numbers
+the retained prefix through a sampled cut, resumes from the owner's durable source position, and
+delivers the time promise after that owner acknowledges all covered entries.
+The serving process still needs to schedule these turns from shard and membership changes.
+Checkpoint expiry and pool feed routing are pending.
 
 **Stream and owners.** A stream is `S = (cell, pool, shard range)`, where the range is one of RTDB's
 splitting feed-key shards. Its owners at membership epoch E are `O_E(S)`: the first r = 3 keepers by

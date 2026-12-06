@@ -15,6 +15,7 @@
 //! Server side only: it never links `keyhome` or the `logkeeper` client
 //! (CRATE-GRAPH R1, R2).
 
+mod advance_forwarder;
 mod config;
 mod hints;
 mod metrics;
@@ -22,3 +23,4 @@ mod serve;
 mod service;
 
 pub use config::{Config, HintConfig};
+pub use advance_forwarder::{AdvanceDelivery, AdvanceForwarder};
