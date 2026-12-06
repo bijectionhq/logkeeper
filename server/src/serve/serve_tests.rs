@@ -182,11 +182,26 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
         let service = Arc::new(KeeperService(segments));
         let served_cell = identity.caller().scope.cell.clone();
         listeners.push(tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let _ = logkeeper_net::serve_connection(socket, acceptor, &served_cell, service).await;
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (socket, _) = accepted.unwrap();
+                        let acceptor = acceptor.clone();
+                        let cell = served_cell.clone();
+                        let service = service.clone();
+                        connections.spawn(async move {
+                            let _ = logkeeper_net::serve_connection(socket, acceptor, &cell, service).await;
+                        });
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                }
+            }
         }));
     }
-    let transport = connect(keeper(&issuer, &roots, SOURCE.0, PoolId::KEEPERS), Arc::new(StaticDiscovery::new(discovery)));
+    let discovery = Arc::new(StaticDiscovery::new(discovery));
+    let transport = connect(keeper(&issuer, &roots, SOURCE.0, PoolId::KEEPERS), discovery.clone());
+    let reader = TransportPort::new(connect(keeper(&issuer, &roots, 100, "p"), discovery));
     let gate = Arc::new(LoseForwardReply {
         transport, owner: SLOW, first: AtomicBool::new(true),
         acknowledged: Default::default(), release: Default::default(),
@@ -251,6 +266,28 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     let origin_elsewhere = active.replicate_checkpoint(OTHER, None).await.unwrap().unwrap();
     assert_eq!(origin_elsewhere, origin);
     assert_eq!(active.replicate_checkpoint(OTHER, Some(&origin_elsewhere)).await, Ok(Some(checkpoint)));
+    let request = |cursor| SegRequest::ReadAdvances {
+        stream: stream.clone(), interval: stream.range.clone(), cursor, limit: 1,
+    };
+    let SegReply::OwnerPage(first) = reader.call(SOURCE, request(None)).await.unwrap() else {
+        panic!("source owner must return the first seal");
+    };
+    assert_eq!(first.next.owner, SOURCE);
+    assert_eq!(first.entries[0].advance.src_seq, 1);
+    let SegReply::OwnerPage(translated) = reader.call(SLOW, request(Some(first.next))).await.unwrap() else {
+        panic!("replica must translate the issuing owner's cursor");
+    };
+    assert_eq!(translated.next.owner, SLOW);
+    assert_eq!(translated.entries[0], first.entries[0]);
+    let SegReply::OwnerPage(second) = reader.call(SLOW, request(Some(translated.next))).await.unwrap() else {
+        panic!("translated cursor must resume in replica order");
+    };
+    assert_eq!(second.entries[0].advance.src_seq, 2);
+    assert_eq!(second.entries[0].advance.evidence.seal.last, Lsn(2));
+    assert_eq!(
+        reader.call(SLOW, SegRequest::AdvancePosition { stream }).await.unwrap(),
+        SegReply::AdvancePosition(second.next),
+    );
     for listener in listeners {
         listener.abort();
     }
