@@ -15,10 +15,11 @@ use crate::advances::{AdvanceFeed, AdvanceMeta, AdvanceShard, SHARD_BYTES, Shard
 use super::durability::sync_directory;
 use super::format::{Frame, corrupt, frame, publish, read_frame, required_frame};
 
-const MAGIC: &[u8; 8] = b"LKADV002";
+const MAGIC: &[u8; 8] = b"LKADV003";
 const FLOOR_MAGIC: &[u8; 8] = b"LKAFLO01";
 const LIVE: u8 = 0;
 const REMOVED: u8 = 1;
+const INDEX_RECORD_BYTES: usize = 28;
 
 struct Header {
     generation: u64,
@@ -65,10 +66,11 @@ pub(super) fn remove(dir: &Path, key: &ShardKey) -> io::Result<()> {
 }
 
 fn write_entries(out: &mut impl Write, shard: &AdvanceShard) -> io::Result<()> {
-    let mut index = Vec::with_capacity(shard.index.len() * 20);
+    let mut index = Vec::with_capacity(shard.index.len() * INDEX_RECORD_BYTES);
     for meta in &shard.index {
         index.extend_from_slice(&meta.sequence.to_be_bytes());
-        index.extend_from_slice(&meta.at_us.to_be_bytes());
+        index.extend_from_slice(&meta.accepted_at_us.to_be_bytes());
+        index.extend_from_slice(&meta.retained_at_us.to_be_bytes());
         index.extend_from_slice(&(meta.charge as u32).to_be_bytes());
     }
     frame(out, &index)?;
@@ -78,7 +80,8 @@ fn write_entries(out: &mut impl Write, shard: &AdvanceShard) -> io::Result<()> {
         // publish replaces the file backing any of its surviving entries.
         let entry = shard.entry(meta.sequence)?;
         let mut bytes = meta.sequence.to_be_bytes().to_vec();
-        bytes.extend_from_slice(&meta.at_us.to_be_bytes());
+        bytes.extend_from_slice(&meta.accepted_at_us.to_be_bytes());
+        bytes.extend_from_slice(&meta.retained_at_us.to_be_bytes());
         bytes.extend_from_slice(&entry.segment.0.to_be_bytes());
         entry.seal.put(&mut bytes);
         if seen.insert(entry.segment) {
@@ -195,27 +198,32 @@ fn read_magic(input: &mut impl Read, magic: &[u8; 8], error: &str) -> io::Result
 
 fn read_index(input: &mut impl Read, floor: u64, last_at: i64) -> io::Result<VecDeque<AdvanceMeta>> {
     let bytes = required_frame(input)?;
-    let (records, rest) = bytes.as_chunks::<20>();
+    let (records, rest) = bytes.as_chunks::<INDEX_RECORD_BYTES>();
     if !rest.is_empty() || records.len() > SHARD_BYTES / 512 || (records.is_empty() && floor == 0) {
         return Err(corrupt("invalid advance checkpoint index length"));
     }
     let mut index = VecDeque::with_capacity(records.len());
     let mut previous = floor;
-    let mut at = i64::MIN;
+    let mut previous_retention_time: Option<i64> = None;
     let mut charge_total = 0;
     for record in records {
         let sequence = word(&record[..8]);
-        let at_us = i64::from_be_bytes(record[8..16].try_into().expect("fixed width"));
-        let charge = u32::from_be_bytes(record[16..].try_into().expect("fixed width")) as usize;
-        if sequence <= previous || at_us < at || !(512..=SHARD_BYTES - charge_total).contains(&charge) {
+        let accepted_at_us = i64::from_be_bytes(record[8..16].try_into().expect("fixed width"));
+        let retained_at_us = i64::from_be_bytes(record[16..24].try_into().expect("fixed width"));
+        let charge = u32::from_be_bytes(record[24..].try_into().expect("fixed width")) as usize;
+        if sequence <= previous
+            || accepted_at_us > retained_at_us
+            || previous_retention_time.is_some_and(|at| retained_at_us != at.max(accepted_at_us))
+            || !(512..=SHARD_BYTES - charge_total).contains(&charge)
+        {
             return Err(corrupt("invalid advance checkpoint index order or size"));
         }
-        index.push_back(AdvanceMeta { sequence, at_us, charge });
+        index.push_back(AdvanceMeta { sequence, accepted_at_us, retained_at_us, charge });
         previous = sequence;
-        at = at_us;
+        previous_retention_time = Some(retained_at_us);
         charge_total += charge;
     }
-    if !index.is_empty() && at != last_at {
+    if previous_retention_time.is_some_and(|at| at != last_at) {
         return Err(corrupt("invalid advance checkpoint last observation"));
     }
     if index.is_empty() {
@@ -229,11 +237,14 @@ fn read_entries(input: &mut impl Read, key: &ShardKey, index: &VecDeque<AdvanceM
     let mut segments: HashMap<SegmentId, Arc<SegmentGenesis>> = HashMap::new();
     for meta in index {
         let bytes = required_frame(input)?;
-        let (fixed, rest) = bytes.split_at_checked(32).ok_or_else(|| corrupt("invalid advance shard entry"))?;
-        if word(&fixed[..8]) != meta.sequence || fixed[8..16] != meta.at_us.to_be_bytes() {
+        let (fixed, rest) = bytes.split_at_checked(40).ok_or_else(|| corrupt("invalid advance shard entry"))?;
+        if word(&fixed[..8]) != meta.sequence
+            || fixed[8..16] != meta.accepted_at_us.to_be_bytes()
+            || fixed[16..24] != meta.retained_at_us.to_be_bytes()
+        {
             return Err(corrupt("advance checkpoint entry does not match its index"));
         }
-        let segment = SegmentId(u128::from_be_bytes(fixed[16..].try_into().expect("fixed width")));
+        let segment = SegmentId(u128::from_be_bytes(fixed[24..].try_into().expect("fixed width")));
         let (seal, genesis) = rest.split_at_checked(BATCH_SEAL_BYTES).ok_or_else(|| corrupt("missing advance seal"))?;
         let seal = BatchSeal::decode(seal).ok_or_else(|| corrupt("invalid advance seal"))?;
         let genesis = match segments.entry(segment) {
@@ -253,7 +264,7 @@ fn read_entries(input: &mut impl Read, key: &ShardKey, index: &VecDeque<AdvanceM
         let entry = SealAdvance {
             sequence: meta.sequence, segment, db: genesis.db.clone(), feed_key: key.1.clone(), seal, genesis,
         };
-        if AdvanceMeta::new(&entry, meta.at_us) != *meta {
+        if AdvanceMeta::new(&entry, meta.accepted_at_us, meta.retained_at_us) != *meta {
             return Err(corrupt("invalid advance checkpoint entry charge"));
         }
         entries.push(entry);

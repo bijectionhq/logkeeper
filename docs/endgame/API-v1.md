@@ -662,7 +662,7 @@ signatures are standard, so this changes no bytes on the wire or at rest. `Signe
   proof's encoded item counts, and returns `ProofError::RootFetchBudget` before issuing any excess fetch.
   `ProofError::ForkParent` covers a parent checkpoint mismatch.
 - Keeper fence and repair requests follow §4.5. Segment wire version `0xE7` and proof tag v19 require
-  log format 20. Keeper WAL generations use `LKSEGW27` and checkpoint files use `LKCUT009`, `LKSLOT08`, `LKADV002` and `LKAFLO01`.
+  log format 20. Keeper WAL generations use `LKSEGW27` and checkpoint files use `LKCUT010`, `LKSLOT08`, `LKADV003` and `LKAFLO01`.
 
 ---
 

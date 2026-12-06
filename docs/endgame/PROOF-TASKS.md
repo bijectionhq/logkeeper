@@ -1181,3 +1181,20 @@ mutation-controls: Drop the scope watermark, unlink before publishing the
   an empty positive-limit page that does not advance to the high-water mark
   (an idle but polled interval then expires spuriously); let the watermark
   decrease after reopen; restart a removed shard's sequence at zero.
+
+## POOLFEED-OWNER-OUTBOX Durable source replay and exact acceptance times
+status: todo
+files: keeper/src/advances/{outbox,shard}.rs; keeper/src/store/{advance_checkpoint,change,commit,tests,wal}.rs
+obligation: An outbox observation is replayable in the same source incarnation and scope-wide
+  offset after WAL sync, WAL replay and advance checkpoint publication. Preserve the original
+  acceptance time through compaction even if the wall clock rolls back. Retention uses its
+  monotone per-key timestamp. A page binds its position to the source and stream range. A
+  position outside the retained prefix returns the indexed live-interval floor or scope
+  retirement watermark, as applicable. A positive-limit empty page advances to the published
+  scope high-water mark, and a zero-limit page preserves its position. Lazy payload loads
+  occur outside the WAL publication lock. An I/O error publishes no resume position.
+maps-to: `SegmentStore::advance_outbox`, `AdvanceFeed::select_outbox`, `RetainedAdvance::load`,
+  `AdvanceShard::push`, `advance_checkpoint::{read_index,read_entries}`
+mutation-controls: Publish staged advances before WAL sync, substitute the retention time for
+  the acceptance time, reuse the cursor after switching source or range, apply a live floor
+  outside its interval, or reset the high-water mark when reclaiming a shard.

@@ -4,10 +4,11 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use logkeeper_contract::{Caller, Scope, SegmentId};
+use logkeeper_contract::{AdvanceStream, Caller, Scope, SegmentId};
 use logkeeper_proto::{SegReply, SegRequest};
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
+use crate::advances::{OutboxPosition, OutboxRead};
 use crate::core::Segments;
 
 use super::change::{Change, Published, Replay};
@@ -136,6 +137,19 @@ impl Committer {
             }
             request => state.segments.read_durable(caller, request),
         }
+    }
+
+    pub(super) fn advance_outbox(
+        &self, stream: &AdvanceStream, after: Option<&OutboxPosition>, limit: usize,
+    ) -> io::Result<OutboxRead> {
+        let selected = {
+            let state = self.shared.published.read();
+            if state.segments.cell().is_some_and(|cell| *cell != stream.scope.cell) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "advance outbox belongs to another cell"));
+            }
+            state.advances.select_outbox(state.segments.keeper(), stream, after, limit)?
+        };
+        selected.load()
     }
 
     pub(super) fn decide(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {

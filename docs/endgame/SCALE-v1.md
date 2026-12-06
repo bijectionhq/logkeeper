@@ -203,7 +203,7 @@ tail can be truncated.
 Format 20 stores the opaque plaintext commitment with each ciphertext record in WAL events.
 A slot checkpoint retains commitments and signed batch spans for ciphertext removed by trim, so
 rebuilding a batch root never requires reopening erased records. Both replay and checkpoint
-load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT009` and slot `LKSLOT08`
+load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT010` and slot `LKSLOT08`
 refuse earlier formats. See [HEADS-v1 plaintext commitments](HEADS-v1.md#plaintext-commitments).
 
 Every write window (2 ms) shares one WAL data sync. Mutations decide in order against staged state. The
@@ -263,8 +263,8 @@ The watermark also bounds the next assigned sequence, including after the scope 
 The segmented WAL stores the advance's sequence and time alongside the signed seal, genesis and
 segment change. The checkpoint manifest durably names the feed generation before the first WAL
 request, and keeps that generation across ordinary opens. Only changed shards and scope watermarks
-are checkpointed. A checkpoint publishes the affected `LKAFLO01` scope watermarks before `LKADV002`
-shard images or removal markers, then publishes the `LKCUT009` manifest. The covered removal files
+are checkpointed. A checkpoint publishes the affected `LKAFLO01` scope watermarks before `LKADV003`
+shard images or removal markers, then publishes the `LKCUT010` manifest. The covered removal files
 are unlinked after the manifest, including during idle maintenance. Ahead-of-cut markers cover WAL
 advances for their own keys only. Slot replay has its own cut.
 
@@ -299,6 +299,22 @@ with a higher commit. Dedupe evidence across keeper streams and reconcile missin
 transitions or conflicting seals against the database's authoritative history. A lagging keeper can
 report an advancing commit before it holds the corresponding batch. Existing HEADS-v1 quorum rules
 establish commitment.
+
+### Source WAL outbox
+
+`SegmentStore::advance_outbox` reads retained observations for a stream range from the published
+WAL index. It returns the original acceptance timestamp, the writer seal and genesis, and an
+exclusive position bound to the source keeper, its durable incarnation and the stream range.
+The offset is the scope-wide WAL sequence and can be sparse in the selected range. A
+positive-limit empty page advances to the published scope high-water mark. A gap carries the
+same indexed interval or reclaimed scope floor as the local feed. The reader selects a bounded
+page under the publication lock and loads any checkpoint payloads after releasing the lock.
+Retry a load error from the same position.
+
+`LKADV003` retains both the original acceptance time and the monotone per-key time used for
+retention, including through wall-clock rollback and checkpoint compaction. `LKCUT010` and
+`LKADV003` refuse older manifests and shard images. Transport, per-stream source numbering
+and owner ingestion are still required for the owner-addressed feed.
 
 ### Owner-addressed advance streams (audit-4 B4; design, not built)
 

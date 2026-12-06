@@ -18,13 +18,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use logkeeper_contract::{Caller, CellId};
+use logkeeper_contract::{AdvanceStream, Caller, CellId};
 #[cfg(test)]
 use logkeeper_contract::KeeperId;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
 use parking_lot::Mutex;
 
 use crate::core::Segments;
+use crate::advances::{OutboxPosition, OutboxRead};
 use crate::{AdvanceFeed, KeeperIdentity, WitnessSigner};
 
 use self::change::Published;
@@ -126,6 +127,16 @@ impl SegmentStore {
             }
             _ => self.commit.decide(caller, request),
         }
+    }
+
+    /// Read a bounded range of durable source observations for forwarding.
+    /// Retry an I/O error with the same position, including when a checkpoint
+    /// is reclaimed between selection and loading. A gap carries the floor
+    /// separately so the forwarder can report the missing prefix.
+    pub fn advance_outbox(
+        &self, stream: &AdvanceStream, after: Option<&OutboxPosition>, limit: usize,
+    ) -> io::Result<OutboxRead> {
+        self.commit.advance_outbox(stream, after, limit)
     }
 
     fn witness(&self, caller: &Caller, cell: &CellId, nonce: &[u8; 32]) -> io::Result<SegReply> {

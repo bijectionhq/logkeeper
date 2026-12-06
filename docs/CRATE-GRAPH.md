@@ -1107,10 +1107,14 @@ replaces the full name sweep cited by audit-2 finding 2 (C11). See
 
 #### Advance shard reclamation (audit-4 B6)
 
-The keeper opens `LKCUT009` manifests and `LKADV002` advance shard images. It persists one
-`LKAFLO01` retirement watermark per scope that has reclaimed a shard. Earlier manifest and
-advance shard formats are refused. `CursorExpired` keeps its existing wire layout and
-interval reconciliation procedure. Old cursors can reach the scope retirement watermark.
+The keeper persists one `LKAFLO01` retirement watermark per scope that has reclaimed a
+shard. `CursorExpired` names the interval and can carry the scope retirement watermark.
+
+#### Source WAL outbox (audit-4 B4)
+
+`logkeeper_keeper::SegmentStore::advance_outbox` reads a bounded, range-indexed page of
+durable source observations for forwarding. The keeper opens `LKCUT010` manifests and
+`LKADV003` shard images with original acceptance times and refuses older formats.
 
 #### Split ending delta
 

@@ -6,8 +6,8 @@ use std::thread;
 use std::time::Duration;
 
 use logkeeper_contract::{
-    AdvanceCursor, AdvanceInterval, AdvancePage, CellId, D_SEG, FeedKey, DbId, DbRef, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Scope,
-    SegmentGenesis,
+    AdvanceCursor, AdvanceInterval, AdvancePage, CellId, D_SEG, DbId, DbRef, FeedKey, FeedKeyRange,
+    LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Scope, SegmentGenesis,
 };
 
 use logkeeper_proto::Event;
@@ -95,6 +95,10 @@ fn advances(store: &SegmentStore, cursor: Option<AdvanceCursor>) -> AdvancePage 
     }
 }
 
+fn outbox_stream() -> AdvanceStream {
+    AdvanceStream { scope: caller().scope, range: FeedKeyRange::default() }
+}
+
 fn wait_until(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !condition() {
@@ -165,6 +169,8 @@ fn wal_round_trips_and_refuses_old_magic() {
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
+        ("checkpoint".into(), [b"LKCUT009".as_slice(), &[logkeeper_proto::wire::VERSION]].concat()),
+        ("advances/obsolete.snap".into(), b"LKADV002".to_vec()),
         (wal_name(1), [b"LKSEGW26".as_slice(), &[0xE8], &1u64.to_be_bytes()].concat()),
         ("checkpoint".into(), [b"LKCUT008".as_slice(), &[logkeeper_proto::wire::VERSION]].concat()),
         ("advances/obsolete.snap".into(), b"LKADV001".to_vec()),
@@ -365,6 +371,95 @@ fn startup_syncs_a_complete_active_tail_before_publishing_its_advances() {
 }
 
 #[test]
+fn source_outbox_recovers_offsets_and_acceptance_times_from_checkpoint_and_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let time = Arc::new(AtomicI64::new(WALL_US));
+    let clock_time = Arc::clone(&time);
+    let clock: WallClock = Arc::new(move || clock_time.load(Ordering::SeqCst));
+    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
+    let g = genesis();
+    let mut other = g.clone();
+    other.db.db = DbId(2);
+    other.feed_key = FeedKey::new(b"keys".to_vec()).unwrap();
+    let stream = AdvanceStream {
+        range: FeedKeyRange { start: g.feed_key.clone(), end: Some(other.feed_key.clone()) },
+        ..outbox_stream()
+    };
+    create(&store, &g);
+    create(&store, &other);
+    let mut writer = TestWriter::new(1, &g);
+    let mut other_writer = TestWriter::new(1, &other);
+    let append = |store: &SegmentStore, writer: &mut TestWriter| {
+        let request = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"source")], Lsn(0));
+        assert!(matches!(step(store, request), SegReply::Accepted { .. }));
+    };
+    append(&store, &writer);
+    append(&store, &mut other_writer);
+    time.store(WALL_US - 100, Ordering::SeqCst);
+    append(&store, &mut writer);
+
+    let OutboxRead::Page { entries, next: first } = store.advance_outbox(&stream, None, 1).unwrap() else {
+        panic!("source has its first observation");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].accepted_at_us, WALL_US);
+    assert_eq!(first.offset, 1);
+    assert_eq!(first.source, KeeperId(1));
+    assert_eq!(first.stream, stream);
+    drop(store);
+
+    let mut published = Published {
+        segments: Segments::new(settings().identity, 1_000, 16),
+        advances: AdvanceFeed::memory(),
+    };
+    let mut wal = Wal::open(dir.path(), &mut published).unwrap();
+    wal.rotate().unwrap();
+    Checkpoint {
+        cut: 1,
+        floor: published.segments.genesis_floor(),
+        slots: [g.id(), other.id()].into_iter()
+            .map(|id| (id, published.segments.slot(id).cloned())).collect(),
+        advance_generation: published.advances.generation(),
+        advances: published.advances.snapshot_dirty(),
+    }.save(dir.path()).unwrap();
+    remove_covered(dir.path(), 0, 1).unwrap();
+    drop(wal);
+
+    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
+    time.store(WALL_US - 200, Ordering::SeqCst);
+    append(&store, &mut writer);
+    drop(store);
+    let store = SegmentStore::open_with_clock(dir.path(), settings(), clock).unwrap();
+    let OutboxRead::Page { entries, next } = store.advance_outbox(&stream, Some(&first), 2).unwrap() else {
+        panic!("resume after the original offset");
+    };
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].evidence.sequence, 3);
+    assert_eq!(entries[0].accepted_at_us, WALL_US - 100);
+    assert_eq!(entries[1].evidence.sequence, 4);
+    assert_eq!(entries[1].accepted_at_us, WALL_US - 200);
+    assert!(entries.iter().all(|entry| entry.evidence.segment == g.id()));
+    assert_eq!(next, OutboxPosition { offset: 4, ..first });
+    assert_eq!(store.advance_outbox(&stream, Some(&next), 10).unwrap(),
+        OutboxRead::Page { entries: Vec::new(), next: next.clone() });
+    assert_eq!(store.advance_outbox(&outbox_stream(), Some(&next), 1).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput);
+    let another_source = OutboxPosition { source: KeeperId(2), ..next.clone() };
+    assert_eq!(store.advance_outbox(&stream, Some(&another_source), 1).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput);
+
+    let lost = tempfile::tempdir().unwrap();
+    let replacement = open(lost.path());
+    let origin = OutboxPosition { offset: 0, ..next.clone() };
+    let OutboxRead::Gap { floor } = replacement.advance_outbox(&stream, Some(&origin), 1).unwrap() else {
+        panic!("the old position must be refused after losing source state");
+    };
+    assert_ne!(floor.incarnation, next.incarnation);
+    assert_eq!(floor.offset, 0);
+    assert_eq!(floor.source, next.source);
+}
+
+#[test]
 fn partial_checkpoint_publication_skips_covered_slots_and_feed_shards_independently() {
     let dir = tempfile::tempdir().unwrap();
     let g = genesis();
@@ -538,6 +633,12 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     assert!(third.try_recv().is_err());
     assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty()));
     assert!(advances(&store, None).entries.is_empty());
+    let stream = outbox_stream();
+    let OutboxRead::Page { entries, next: origin } = store.advance_outbox(&stream, None, 1).unwrap() else {
+        panic!("source has no durable observations yet");
+    };
+    assert!(entries.is_empty());
+    assert_eq!(origin.offset, 0);
     let witness = step(&store, SegRequest::Witness { cell: caller().scope.cell, nonce: [4; 32] });
     assert!(matches!(witness, SegReply::Witnessed(signed) if signed.at_us == WALL_US));
     assert!(first.try_recv().is_err(), "witness publication does not release the WAL group");
@@ -551,6 +652,11 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     assert!(matches!(second.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(2), .. }));
     assert!(matches!(third.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(3), .. }));
     assert_eq!(advances(&store, None).entries.len(), 3);
+    let OutboxRead::Page { entries, next } = store.advance_outbox(&stream, Some(&origin), 10).unwrap() else {
+        panic!("synced observations must be in the outbox");
+    };
+    assert_eq!(entries.len(), 3);
+    assert_eq!(next.offset, 3);
     finish_group.send(()).unwrap();
     started.recv_timeout(WAIT).unwrap();
     assert!(fourth.try_recv().is_err());
@@ -810,8 +916,6 @@ fn wal_frame_covered_by_a_slot_image_cannot_publish_mismatching_commitments() {
 
 #[test]
 fn the_advance_window_is_timed_and_gaps_are_local_to_the_requested_keys() {
-    use logkeeper_contract::FeedKeyRange;
-
     let g = Arc::new(genesis());
     let mut other = (*g).clone();
     other.db.pool = PoolId::new("other").unwrap();
@@ -840,6 +944,11 @@ fn the_advance_window_is_timed_and_gaps_are_local_to_the_requested_keys() {
         cursor: Some(origin),
     };
     let split = [left.clone(), right.clone()];
+    let left_stream = AdvanceStream { scope: scope.clone(), range: left.range.clone() };
+    let right_stream = AdvanceStream { scope: scope.clone(), range: right.range.clone() };
+    let select = |feed: &AdvanceFeed, stream, limit| {
+        feed.select_outbox(KeeperId(1), stream, None, limit).unwrap().load().unwrap()
+    };
     feed.prune(WALL_US + 59_999_999, usize::MAX);
     let before = feed.page(&scope, &split, 1).unwrap();
     assert!(before.pages[0].entries.is_empty());
@@ -854,6 +963,12 @@ fn the_advance_window_is_timed_and_gaps_are_local_to_the_requested_keys() {
     };
     assert_eq!(floor.sequence, 4_097);
     assert_eq!(floor.range, right.range);
+    assert!(matches!(select(&feed, &right_stream, 1),
+        OutboxRead::Gap { floor } if floor.offset == 4_097));
+    assert!(matches!(select(&feed, &left_stream, 1),
+        OutboxRead::Page { entries, next } if entries.is_empty() && next.offset == 4_097));
+    assert!(matches!(select(&feed, &left_stream, 0),
+        OutboxRead::Page { entries, next } if entries.is_empty() && next.offset == 0));
     let left_current = AdvanceInterval { cursor: Some(before.pages[0].next.clone()), ..left };
     assert_eq!(feed.page(&scope, &[left_current.clone(), AdvanceInterval {
         cursor: Some(floor.clone()), ..right.clone()
@@ -869,6 +984,8 @@ fn the_advance_window_is_timed_and_gaps_are_local_to_the_requested_keys() {
     };
     assert_eq!(floor.sequence, 4_097);
     assert_eq!(floor.range, split[0].range);
+    assert!(matches!(select(&feed, &left_stream, 1),
+        OutboxRead::Gap { floor } if floor.offset == 4_097));
     assert!(matches!(feed.page(&other_scope, &[all], 1), Err(SegRefusal::CursorExpired {
         floor: AdvanceCursor { sequence: 1, .. }, ..
     })));
@@ -881,6 +998,11 @@ fn idle_maintenance_removes_the_checkpoint_and_reopen_preserves_floor_and_sequen
     let store = open(dir.path());
     create(&store, &g);
     let origin = advances(&store, None).next;
+    let stream = outbox_stream();
+    let OutboxRead::Page { entries, next: source_origin } = store.advance_outbox(&stream, None, 1).unwrap() else {
+        panic!("source has no observations yet");
+    };
+    assert!(entries.is_empty());
     let mut writer = TestWriter::new(1, &g);
     let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"expired")], Lsn(0));
     assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
@@ -919,6 +1041,10 @@ fn idle_maintenance_removes_the_checkpoint_and_reopen_preserves_floor_and_sequen
         step(&store, advance_request(Some(origin))),
         SegReply::Refused(SegRefusal::CursorExpired { interval: 0, floor: tail.clone() }),
     );
+    let OutboxRead::Gap { floor } = store.advance_outbox(&stream, Some(&source_origin), 1).unwrap() else {
+        panic!("source must report its reclaimed floor after reopening");
+    };
+    assert_eq!(floor, OutboxPosition { offset: tail.sequence, ..source_origin });
     let page = advances(&store, Some(tail.clone()));
     assert!(page.entries.is_empty());
     assert_eq!(page.next, tail);
@@ -927,6 +1053,9 @@ fn idle_maintenance_removes_the_checkpoint_and_reopen_preserves_floor_and_sequen
     let page = advances(&store, Some(tail.clone()));
     assert_eq!(page.entries[0].sequence, tail.sequence + 1);
     assert_eq!(page.next.generation, tail.generation);
+    assert!(matches!(store.advance_outbox(&stream, Some(&floor), 1).unwrap(),
+        OutboxRead::Page { entries, next } if entries.len() == 1
+            && next.incarnation == floor.incarnation && next.offset == floor.offset + 1));
 }
 
 #[test]

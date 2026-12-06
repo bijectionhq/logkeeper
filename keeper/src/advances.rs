@@ -1,4 +1,5 @@
 mod index;
+mod outbox;
 mod shard;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -8,12 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use logkeeper_contract::{
     AdvanceCursor, AdvanceInterval, AdvancePage, Advances, BatchSeal, Caller, CellId, FeedKey,
-    MAX_ADVANCE_INTERVALS, MAX_ADVANCES, Scope, SealAdvance, SegmentGenesis, SegmentId,
+    FeedKeyRange, MAX_ADVANCE_INTERVALS, MAX_ADVANCES, Scope, SealAdvance, SegmentGenesis, SegmentId,
 };
 use logkeeper_proto::{Event, SegRefusal, SegReply};
 
 use index::RangeIndex;
+pub use outbox::{OutboxAdvance, OutboxPosition, OutboxRead};
 pub(crate) use shard::{AdvanceMeta, AdvanceShard, SHARD_BYTES};
+use shard::RetainedAdvance;
 
 pub(crate) type ShardKey = (Scope, FeedKey);
 
@@ -37,12 +40,20 @@ struct ScopeFeed {
 }
 
 impl ScopeFeed {
-    fn entries(&self, interval: &AdvanceInterval, after: u64, limit: usize) -> io::Result<Vec<SealAdvance>> {
+    fn select(
+        &self, range: &FeedKeyRange, after: u64, limit: usize,
+    ) -> io::Result<Vec<RetainedAdvance>> {
         if limit == 0 || after == self.high {
             return Ok(Vec::new());
         }
-        self.index.first(&interval.range, after, limit).into_iter()
-            .map(|seq| self.shards[self.index.key(seq)].entry(seq)).collect()
+        self.index.first(range, after, limit).into_iter()
+            .map(|seq| self.shards[self.index.key(seq)].select(seq)).collect()
+    }
+
+    fn floor(&self, range: &FeedKeyRange) -> u64 {
+        // A removed key leaves only the scope watermark. Remaining keys
+        // contribute their exact floors.
+        self.retired_floor.max(self.index.floor(range))
     }
 }
 
@@ -263,18 +274,16 @@ impl AdvanceFeed {
                 cursor.generation == self.generation && cursor.scope == *scope
                     && cursor.range.valid() && cursor.range.covers(&interval.range)
             });
-            let floor = state.map_or(0, |state| {
-                // Removed keys leave only a scope watermark. Floors of
-                // remaining shards still apply to their exact key ranges.
-                state.retired_floor.max(state.index.floor(&interval.range))
-            });
+            let floor = state.map_or(0, |state| state.floor(&interval.range));
             if !valid || after < floor {
                 return Err(SegRefusal::CursorExpired { interval: index as u32, floor: cursor(interval, floor) });
             }
             positions.push(after);
         }
         let pages = intervals.iter().zip(positions).map(|(interval, after)| {
-            let entries = state.map_or_else(|| Ok(Vec::new()), |state| state.entries(interval, after, limit))
+            let selected = state.map_or_else(|| Ok(Vec::new()), |state| state.select(&interval.range, after, limit))
+                .map_err(|_| SegRefusal::Unavailable)?;
+            let entries = selected.into_iter().map(RetainedAdvance::load).collect::<io::Result<Vec<_>>>()
                 .map_err(|_| SegRefusal::Unavailable)?;
             let sequence = entries.last().map_or(if limit == 0 { after } else { high }, |entry| entry.sequence);
             Ok(AdvancePage { entries, next: cursor(interval, sequence) })
