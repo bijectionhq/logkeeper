@@ -69,6 +69,32 @@ impl Checkpoints {
         (seq, checkpoint)
     }
 
+    pub(super) fn local_seq(&self) -> u64 {
+        self.latest().0
+    }
+
+    pub(super) fn saved_at(&self) -> Option<i64> {
+        self.last_at_us
+    }
+
+    pub(super) fn records(&self) -> impl Iterator<Item = &OwnerCheckpoint> {
+        self.histories.values().flat_map(|history| history.values()).map(|record| &record.checkpoint)
+    }
+
+    pub(super) fn restore_clock_and_changes(&mut self, at_us: Option<i64>, marks: Vector) -> bool {
+        let (seq, latest) = self.latest();
+        if (seq == 0) != at_us.is_none() {
+            return false;
+        }
+        let Some(vector) = self.at(&latest.checkpoint.position) else { return false };
+        if vector.iter().any(|(source, seq)| marks.get(source).is_none_or(|high| high < seq)) {
+            return false;
+        }
+        self.changed = marks.into_iter().filter(|(source, high)| vector.get(source) != Some(high)).collect();
+        self.last_at_us = at_us;
+        true
+    }
+
     pub(super) fn contains(&self, cursor: &OwnerCursor) -> bool {
         self.histories.get(&(cursor.owner, cursor.generation))
             .is_some_and(|history| history.contains_key(&cursor.seq))

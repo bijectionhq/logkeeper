@@ -4,8 +4,8 @@ mod incoming;
 pub(super) use incoming::OwnerJournals;
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, Write};
-use std::path::Path;
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::path::{Path, PathBuf};
 
 use logkeeper_contract::{
     AdvanceStream, FeedKeyRange, KeeperId, OwnerCheckpoint, OwnerCursor, OwnerPage, OwnerReadError, SourceAdvance,
@@ -17,15 +17,18 @@ use super::durability;
 use super::format::{Frame, corrupt, ensure_dir, frame, open_append, publish, read_frame, required_frame};
 use codec::Record;
 
-const MAGIC: &[u8; 8] = b"LKAOWN02";
+const MAGIC: &[u8; 8] = b"LKAOWN03";
 const WAL_NAME: &str = "owner.wal";
 const PRUNE_KEYS: u32 = 128;
+const MIN_COMPACTION_TAIL: u64 = 1 << 20;
 
 /// A single stream's owner WAL. Opening it does not enumerate other streams.
 /// The owner's data sync is independent of the segment group's WAL.
 pub struct OwnerJournal {
     state: OwnerStream,
-    last_checkpoint: u64,
+    dir: PathBuf,
+    binding: Vec<u8>,
+    image_bytes: u64,
     wal: File,
     _lock: File,
     failed: bool,
@@ -53,12 +56,10 @@ impl OwnerJournal {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let mut generation = [0; 16];
                 getrandom::fill(&mut generation).map_err(|error| io::Error::other(error.to_string()))?;
-                publish(dir, WAL_NAME, |file| {
-                    file.write_all(MAGIC)?;
-                    let mut body = generation.to_vec();
-                    body.extend_from_slice(&header);
-                    frame(file, &body)
-                })?;
+                let mut binding = generation.to_vec();
+                binding.extend_from_slice(&header);
+                let state = OwnerStream::new(stream.clone(), owner, u128::from_be_bytes(generation));
+                publish(dir, WAL_NAME, |file| write_image(file, &binding, &state))?;
                 OpenOptions::new().read(true).write(true).open(&path)?
             }
             Err(error) => return Err(error),
@@ -80,7 +81,8 @@ impl OwnerJournal {
         }
         let generation = u128::from_be_bytes(generation.try_into().expect("fixed generation width"));
         let mut state = OwnerStream::new(stream.clone(), owner, generation);
-        let mut last_checkpoint = 0;
+        read_image(&mut input, &mut state, &stream)?;
+        let image_bytes = input.stream_position()?;
         let mut has_tail = false;
         loop {
             let start = input.stream_position()?;
@@ -93,7 +95,7 @@ impl OwnerJournal {
                 }
                 Frame::Complete(body) => {
                     let record = Record::decode(&body, &stream).ok_or_else(|| corrupt("invalid owner WAL record"))?;
-                    if !replay(&mut state, &mut last_checkpoint, record) {
+                    if !replay(&mut state, record) {
                         return Err(corrupt("owner WAL record refused during replay"));
                     }
                     has_tail = true;
@@ -103,8 +105,9 @@ impl OwnerJournal {
         if has_tail {
             sync(&file)?;
         }
+        durability::sync_directory(dir)?;
         Ok(Self {
-            state, last_checkpoint, wal: open_append(&path)?, _lock: lock, failed: false,
+            state, dir: dir.to_owned(), binding: body, image_bytes, wal: open_append(&path)?, _lock: lock, failed: false,
         })
     }
 
@@ -146,10 +149,10 @@ impl OwnerJournal {
 
     pub fn checkpoint(&mut self, now_us: i64) -> io::Result<OwnerCheckpoint> {
         self.writable()?;
+        let before = self.state.last_checkpoint();
         let checkpoint = self.state.checkpoint(now_us);
-        if checkpoint.position.seq > self.last_checkpoint {
+        if checkpoint.position.seq > before {
             self.persist(Record::Checkpoint { at_us: now_us, checkpoint: checkpoint.clone() })?;
-            self.last_checkpoint = checkpoint.position.seq;
         }
         Ok(checkpoint)
     }
@@ -180,7 +183,31 @@ impl OwnerJournal {
         if changed {
             self.persist(Record::Prune { now_us, keys: PRUNE_KEYS })?;
         }
+        let tail = self.wal.metadata()?.len().saturating_sub(self.image_bytes);
+        if tail >= self.image_bytes.max(MIN_COMPACTION_TAIL) {
+            self.compact()?;
+        }
         Ok(changed)
+    }
+
+    fn compact(&mut self) -> io::Result<()> {
+        self.writable()?;
+        let replacement = publish(&self.dir, WAL_NAME, |file| write_image(file, &self.binding, &self.state))
+            .and_then(|()| open_append(&self.dir.join(WAL_NAME)))
+            .and_then(|file| Ok((file.metadata()?.len(), file)));
+        match replacement {
+            Ok((length, replacement)) => {
+                self.wal = replacement;
+                self.image_bytes = length;
+                Ok(())
+            }
+            Err(error) => {
+                // A failed directory sync can leave the replacement installed.
+                // Fence off every later write through the old descriptor.
+                self.failed = true;
+                Err(error)
+            }
+        }
     }
 
     fn writable(&self) -> io::Result<()> {
@@ -203,7 +230,38 @@ impl OwnerJournal {
     }
 }
 
-fn replay(state: &mut OwnerStream, last_checkpoint: &mut u64, record: Record) -> bool {
+fn write_image(file: &mut File, binding: &[u8], state: &OwnerStream) -> io::Result<()> {
+    let mut out = BufWriter::new(file);
+    out.write_all(MAGIC)?;
+    frame(&mut out, binding)?;
+    frame(&mut out, &codec::encode_image_head(&state.image_head()))?;
+    state.write_image(|record| frame(&mut out, &codec::encode_image(&record)))?;
+    frame(&mut out, &[0])?;
+    out.flush()
+}
+
+fn read_image(input: &mut impl Read, state: &mut OwnerStream, stream: &AdvanceStream) -> io::Result<()> {
+    let head = codec::decode_image_head(&required_frame(input)?).ok_or_else(|| corrupt("invalid owner snapshot head"))?;
+    if !state.read_image_head(&head) {
+        return Err(corrupt("invalid owner snapshot floor"));
+    }
+    loop {
+        let body = required_frame(input)?;
+        if body == [0] {
+            break;
+        }
+        let record = codec::decode_image(&body, stream).ok_or_else(|| corrupt("invalid owner snapshot record"))?;
+        if !state.read_image(record) {
+            return Err(corrupt("owner snapshot record refused"));
+        }
+    }
+    if !state.finish_image(head) {
+        return Err(corrupt("invalid owner snapshot checkpoint"));
+    }
+    Ok(())
+}
+
+fn replay(state: &mut OwnerStream, record: Record) -> bool {
     match record {
         Record::Backfill { source, floor, through } => state.begin_backfill(source, floor, through),
         Record::Accepted { seq, advance } => {
@@ -211,11 +269,7 @@ fn replay(state: &mut OwnerStream, last_checkpoint: &mut u64, record: Record) ->
         }
         Record::Watermark { source, through, at_us } => state.watermark(source, through, at_us),
         Record::Checkpoint { at_us, checkpoint } => {
-            if checkpoint.position.seq <= *last_checkpoint || state.checkpoint(at_us) != checkpoint {
-                return false;
-            }
-            *last_checkpoint = checkpoint.position.seq;
-            true
+            checkpoint.position.seq > state.last_checkpoint() && state.checkpoint(at_us) == checkpoint
         }
         Record::Replica(checkpoint) => state.replicate_checkpoint(checkpoint),
         Record::Prune { now_us, keys } => state.prune(now_us, keys as usize),
@@ -225,7 +279,14 @@ fn replay(state: &mut OwnerStream, last_checkpoint: &mut u64, record: Record) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logkeeper_contract::{CellId, PoolId, Scope};
+    use std::sync::Arc;
+
+    use logkeeper_contract::{
+        CellId, DbId, DbRef, FeedKey, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Scope,
+        SealAdvance, SegmentGenesis, Zone, chain_base,
+    };
+
+    use crate::core::TestWriter;
 
     fn stream() -> AdvanceStream {
         AdvanceStream {
@@ -238,8 +299,12 @@ mod tests {
     fn old_format_and_wrong_stream_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
-        std::fs::write(path.join(WAL_NAME), b"LKAOWN01").unwrap();
-        assert_eq!(OwnerJournal::open(path, stream(), KeeperId(1)).err().unwrap().kind(), io::ErrorKind::InvalidData);
+        for old in [b"LKAOWN01", b"LKAOWN02"] {
+            std::fs::write(path.join(WAL_NAME), old).unwrap();
+            let error = OwnerJournal::open(path, stream(), KeeperId(1)).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("unsupported owner advance WAL format"));
+        }
         std::fs::remove_file(path.join(WAL_NAME)).unwrap();
         drop(OwnerJournal::open(path, stream(), KeeperId(1)).unwrap());
         assert_eq!(OwnerJournal::open(path, stream(), KeeperId(2)).err().unwrap().kind(), io::ErrorKind::InvalidData);
@@ -268,5 +333,112 @@ mod tests {
         let page = journal.page(Some(&origin), &stream().range, 1).unwrap();
         assert_eq!(page.next, origin);
         assert_eq!(page.complete_through, Some(1));
+    }
+
+    fn observation(source: SourceIncarnation, src_seq: u64, key: &[u8], at: i64) -> SourceAdvance {
+        let scope = stream().scope;
+        let genesis = Arc::new(SegmentGenesis {
+            format: LOG_FORMAT, feed_key: FeedKey::new(key.to_vec()).unwrap(),
+            db: DbRef { cell: scope.cell, pool: scope.pool, db: DbId(1) },
+            writer: [1; 32], writer_node: NodeId(1), segment_key: TestWriter::key(2), base: Lsn(1),
+            predecessor: Predecessor::Empty, masking_base: Lsn(0), nonce: 1,
+            members: ["a", "b", "c"].into_iter().zip(1..=3).map(|(zone, keeper)| Member {
+                keeper: KeeperId(keeper), zone: Zone::new(zone).unwrap(),
+            }).collect(),
+        });
+        let segment = genesis.id();
+        let end = Lsn(src_seq);
+        let seal = TestWriter::new(2, &genesis).seal(Lsn(0), chain_base(segment), end, [3; 32], end);
+        SourceAdvance {
+            source, src_seq, accepted_at_us: at,
+            evidence: SealAdvance {
+                sequence: src_seq, segment, db: genesis.db.clone(), feed_key: genesis.feed_key.clone(),
+                seal, genesis,
+            },
+        }
+    }
+
+    #[test]
+    fn compact_owner_journal_preserves_sparse_entries_and_checkpoint_deltas() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let stream = stream();
+        let owner = KeeperId(2);
+        let x = SourceIncarnation { keeper: KeeperId(1), incarnation: 47 };
+        let y = SourceIncarnation { keeper: owner, incarnation: 51 };
+        let mut journal = OwnerJournal::open(path, stream.clone(), owner).unwrap();
+        let origin = journal.page(None, &stream.range, 0).unwrap().next;
+        assert!(journal.begin_backfill(x, 0, 0).unwrap());
+        assert!(journal.begin_backfill(y, 0, 0).unwrap());
+        for seq in 1..=16 {
+            assert_eq!(journal.ingest(observation(x, seq, b"a", 1)).unwrap(), Ok(seq));
+        }
+        assert_eq!(journal.ingest(observation(y, 1, b"b", 3)).unwrap(), Ok(17));
+        let local = journal.checkpoint(3).unwrap();
+        let next_x = observation(x, 17, b"a", 200);
+        assert_eq!(journal.ingest(next_x.clone()).unwrap(), Ok(18));
+        assert!(journal.watermark(x, 17, 200).unwrap());
+        assert!(journal.watermark(y, 1, 150).unwrap());
+
+        let foreign = OwnerCursor { owner: KeeperId(1), generation: 1, seq: 25, ..origin.clone() };
+        assert!(journal.replicate_checkpoint(OwnerCheckpoint {
+            position: foreign.clone(), previous: None, changes: [(x, 16), (y, 1)].into(),
+        }).unwrap());
+        assert!(journal.prune(60_000_001).unwrap());
+        let before = journal.wal.metadata().unwrap().len();
+        journal.compact().unwrap();
+        assert!(journal.wal.metadata().unwrap().len() < before);
+        drop(journal);
+
+        let mut journal = OwnerJournal::open(path, stream.clone(), owner).unwrap();
+        let key = |bytes: &'static [u8]| FeedKey::new(bytes::Bytes::from_static(bytes)).unwrap();
+        let left = FeedKeyRange { start: key(b"a"), end: Some(key(b"b")) };
+        let right = FeedKeyRange { start: key(b"b"), end: None };
+        let Err(OwnerReadError::CursorExpired { floor }) = journal.page(Some(&origin), &left, 1) else {
+            panic!("expected a persisted live interval floor");
+        };
+        assert_eq!(floor.seq, 16);
+        let switched = journal.page(Some(&foreign), &stream.range, 1).unwrap();
+        assert_eq!(switched.entries[0].advance, next_x);
+        assert_eq!(switched.next, OwnerCursor { seq: 18, ..origin.clone() });
+        assert_eq!(switched.complete_through, Some(150));
+        assert_eq!(journal.page(Some(&origin), &right, 1).unwrap().entries[0].seq, 17);
+        assert_eq!(journal.ingest(next_x).unwrap(), Ok(18));
+        assert!(!journal.checkpoint_due(1_000_002));
+        assert!(journal.checkpoint_due(1_000_003));
+        let after = journal.checkpoint(1_000_003).unwrap();
+        assert_eq!(after.previous, Some(local.position.seq));
+        assert_eq!(after.changes, std::collections::BTreeMap::from([(x, 17)]));
+        assert!(journal.prune(60_000_200).unwrap());
+        journal.compact().unwrap();
+        drop(journal);
+
+        let mut journal = OwnerJournal::open(path, stream.clone(), owner).unwrap();
+        assert_eq!(journal.page(Some(&origin), &right, 1), Err(OwnerReadError::CursorExpired { floor: switched.next }));
+        assert_eq!(journal.ingest(observation(x, 18, b"a", 60_000_201)).unwrap(), Ok(19));
+    }
+
+    #[test]
+    fn failed_owner_image_publication_fences_the_handle_and_keeps_the_old_tail() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let stream = stream();
+        let owner = KeeperId(1);
+        let source = SourceIncarnation { keeper: owner, incarnation: 47 };
+        let mut journal = OwnerJournal::open(path, stream.clone(), owner).unwrap();
+        assert!(journal.begin_backfill(source, 0, 0).unwrap());
+        assert!(journal.watermark(source, 0, 19).unwrap());
+        std::fs::create_dir(path.join("owner.wal.tmp")).unwrap();
+        assert!(journal.compact().is_err());
+        assert_eq!(journal.page(None, &stream.range, 0), Err(OwnerReadError::Busy));
+        assert!(journal.watermark(source, 0, 20).is_err());
+        drop(journal);
+
+        let journal = OwnerJournal::open(path, stream.clone(), owner).unwrap();
+        assert_eq!(journal.page(None, &stream.range, 0).unwrap().complete_through, Some(19));
+        let cut = journal.image_bytes;
+        drop(journal);
+        OpenOptions::new().write(true).open(path.join(WAL_NAME)).unwrap().set_len(cut - 1).unwrap();
+        assert_eq!(OwnerJournal::open(path, stream, owner).err().unwrap().kind(), io::ErrorKind::InvalidData);
     }
 }

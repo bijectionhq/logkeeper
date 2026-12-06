@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use logkeeper_contract::{
-    AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, KeeperId, OwnerCheckpoint, OwnerCursor, SealAdvance,
+    AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, FeedKey, KeeperId, OwnerAdvance, OwnerCheckpoint, OwnerCursor, SealAdvance,
     SegmentGenesis, SourceAdvance, SourceIncarnation,
 };
+
+use crate::advances::{OwnerImage, OwnerImageHead};
 
 pub(super) enum Record {
     Backfill { source: SourceIncarnation, floor: u64, through: u64 },
@@ -45,10 +47,98 @@ fn put_checkpoint(out: &mut Vec<u8>, checkpoint: &OwnerCheckpoint) {
     if let Some(previous) = checkpoint.previous {
         out.extend_from_slice(&previous.to_be_bytes());
     }
-    for (&source, &seq) in &checkpoint.changes {
+    put_marks(out, &checkpoint.changes);
+}
+
+fn put_marks(out: &mut Vec<u8>, marks: &BTreeMap<SourceIncarnation, u64>) {
+    for (&source, &seq) in marks {
         put_source(out, source);
         out.extend_from_slice(&seq.to_be_bytes());
     }
+}
+
+fn put_advance(out: &mut Vec<u8>, advance: &SourceAdvance) {
+    put_source(out, advance.source);
+    out.extend_from_slice(&advance.src_seq.to_be_bytes());
+    out.extend_from_slice(&advance.accepted_at_us.to_be_bytes());
+    out.extend_from_slice(&advance.evidence.sequence.to_be_bytes());
+    advance.evidence.seal.put(out);
+    out.extend_from_slice(&advance.evidence.genesis.bytes());
+}
+
+fn put_time(out: &mut Vec<u8>, time: Option<i64>) {
+    out.push(u8::from(time.is_some()));
+    if let Some(time) = time {
+        out.extend_from_slice(&time.to_be_bytes());
+    }
+}
+
+pub(super) fn encode_image_head(head: &OwnerImageHead) -> Vec<u8> {
+    let mut out = head.high.to_be_bytes().to_vec();
+    out.extend_from_slice(&head.retired_floor.to_be_bytes());
+    put_time(&mut out, head.checkpoint_at_us);
+    out
+}
+
+pub(super) fn decode_image_head(bytes: &[u8]) -> Option<OwnerImageHead> {
+    let mut input = Reader(bytes);
+    let head = OwnerImageHead {
+        high: input.seq()?, retired_floor: input.seq()?, checkpoint_at_us: input.optional_time()?,
+    };
+    input.0.is_empty().then_some(head)
+}
+
+pub(super) fn encode_image(image: &OwnerImage) -> Vec<u8> {
+    let mut out = Vec::new();
+    match image {
+        OwnerImage::Source { id, backfill_floor, backfill_through, high, retired_floor, watermark } => {
+            out.push(1);
+            put_source(&mut out, *id);
+            for seq in [backfill_floor, backfill_through, high, retired_floor] {
+                out.extend_from_slice(&seq.to_be_bytes());
+            }
+            put_time(&mut out, *watermark);
+        }
+        OwnerImage::Shard { key, last_at, owner_floor, source_floors } => {
+            out.push(2);
+            put_short(&mut out, key.as_bytes());
+            out.extend_from_slice(&last_at.to_be_bytes());
+            out.extend_from_slice(&owner_floor.to_be_bytes());
+            put_marks(&mut out, source_floors);
+        }
+        OwnerImage::Entry { retained_at, entry } => {
+            out.push(3);
+            out.extend_from_slice(&retained_at.to_be_bytes());
+            out.extend_from_slice(&entry.seq.to_be_bytes());
+            put_advance(&mut out, &entry.advance);
+        }
+        OwnerImage::Checkpoint(checkpoint) => {
+            out.push(4);
+            put_checkpoint(&mut out, checkpoint);
+        }
+    }
+    out
+}
+
+pub(super) fn decode_image(bytes: &[u8], stream: &AdvanceStream) -> Option<OwnerImage> {
+    let mut input = Reader(bytes);
+    let image = match input.take::<1>()?[0] {
+        1 => OwnerImage::Source {
+            id: input.source()?, backfill_floor: input.seq()?, backfill_through: input.seq()?,
+            high: input.seq()?, retired_floor: input.seq()?, watermark: input.optional_time()?,
+        },
+        2 => OwnerImage::Shard {
+            key: input.key()?, last_at: i64::from_be_bytes(input.take()?), owner_floor: input.seq()?,
+            source_floors: input.marks()?,
+        },
+        3 => OwnerImage::Entry {
+            retained_at: i64::from_be_bytes(input.take()?),
+            entry: OwnerAdvance { seq: input.seq()?, advance: input.advance()? },
+        },
+        4 => OwnerImage::Checkpoint(input.checkpoint(stream)?),
+        _ => return None,
+    };
+    input.0.is_empty().then_some(image)
 }
 
 impl Record {
@@ -64,12 +154,7 @@ impl Record {
             Self::Accepted { seq, advance } => {
                 out.push(2);
                 out.extend_from_slice(&seq.to_be_bytes());
-                put_source(&mut out, advance.source);
-                out.extend_from_slice(&advance.src_seq.to_be_bytes());
-                out.extend_from_slice(&advance.accepted_at_us.to_be_bytes());
-                out.extend_from_slice(&advance.evidence.sequence.to_be_bytes());
-                advance.evidence.seal.put(&mut out);
-                out.extend_from_slice(&advance.evidence.genesis.bytes());
+                put_advance(&mut out, advance);
             }
             Self::Watermark { source, through, at_us } => {
                 out.push(3);
@@ -137,6 +222,33 @@ impl Reader<'_> {
         Some(u64::from_be_bytes(self.take()?))
     }
 
+    fn optional_time(&mut self) -> Option<Option<i64>> {
+        match self.take::<1>()?[0] {
+            0 => Some(None),
+            1 => Some(Some(i64::from_be_bytes(self.take()?))),
+            _ => None,
+        }
+    }
+
+    fn key(&mut self) -> Option<FeedKey> {
+        let len = usize::from(self.take::<1>()?[0]);
+        let (bytes, rest) = self.0.split_at_checked(len)?;
+        self.0 = rest;
+        FeedKey::new(bytes.to_vec())
+    }
+
+    fn marks(&mut self) -> Option<BTreeMap<SourceIncarnation, u64>> {
+        let mut marks = BTreeMap::new();
+        while !self.0.is_empty() {
+            let source = self.source()?;
+            if marks.last_key_value().is_some_and(|(&last, _)| last >= source) {
+                return None;
+            }
+            marks.insert(source, self.seq()?);
+        }
+        Some(marks)
+    }
+
     fn source(&mut self) -> Option<SourceIncarnation> {
         Some(SourceIncarnation {
             keeper: KeeperId(u128::from_be_bytes(self.take()?)),
@@ -169,14 +281,7 @@ impl Reader<'_> {
             1 => Some(self.seq()?),
             _ => return None,
         };
-        let mut changes = BTreeMap::new();
-        while !self.0.is_empty() {
-            let source = self.source()?;
-            if changes.last_key_value().is_some_and(|(&last, _)| last >= source) {
-                return None;
-            }
-            changes.insert(source, self.seq()?);
-        }
+        let changes = self.marks()?;
         Some(OwnerCheckpoint {
             position: OwnerCursor { owner, generation, seq, stream: stream.clone() },
             previous, changes,

@@ -1317,3 +1317,17 @@ maps-to: OwnerJournals::receive; store/owner/incoming.rs::apply; wire::{encode_r
 mutation-controls: Accept a pool-node or different keeper as the source, accept a different cell,
   register a fresh source when an acknowledged prefix already exists, advance past a gap,
   acknowledge a watermark before backfill completes, or accept a delta without its base.
+
+## POOLFEED-OWNER-COMPACT Atomically replace one owner journal prefix
+status: todo
+files: keeper/src/advances/owner/{snapshot,checkpoints,retention}.rs; keeper/src/store/owner.rs
+obligation: A published image and its replayed tail restore the same owner generation, high water,
+  per-source readiness, watermarks, retained entries, exact live floors and retirement watermarks.
+  Local and replicated checkpoint chains survive compaction. The next local delta uses the same
+  changed source marks and cadence as before reopen. An interrupted replacement leaves a complete
+  old or new image. A failed publication fences the old append descriptor, and a torn image is
+  refused even though the active tail can be truncated at an incomplete record.
+maps-to: OwnerJournal::{open_with_sync,compact,prune}; OwnerStream::{write_image,read_image,finish_image}
+mutation-controls: Renumber retained positions, drop a live floor, reset a retired floor or source
+  high water, lose a replicated checkpoint, replay a truncated snapshot, or append through the
+  old descriptor after a failed rename or directory sync.

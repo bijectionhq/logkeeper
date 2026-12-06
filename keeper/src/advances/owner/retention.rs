@@ -10,11 +10,11 @@ pub(super) struct OwnerRetention {
     deadlines: BTreeSet<(i64, FeedKey)>,
 }
 
-struct Shard {
-    last_at: i64,
+pub(super) struct Shard {
+    pub(super) last_at: i64,
     bytes: usize,
-    entries: VecDeque<(u64, i64, usize)>,
-    floor: ShardFloor,
+    pub(super) entries: VecDeque<(u64, i64, usize)>,
+    pub(super) floor: ShardFloor,
 }
 
 #[derive(Default)]
@@ -46,6 +46,42 @@ impl Shard {
 }
 
 impl OwnerRetention {
+    pub(super) fn shards(&self) -> impl Iterator<Item = (&FeedKey, &Shard)> {
+        self.shards.iter()
+    }
+
+    pub(super) fn restore_shard(&mut self, key: FeedKey, last_at: i64, floor: ShardFloor) -> bool {
+        let std::collections::btree_map::Entry::Vacant(slot) = self.shards.entry(key.clone()) else {
+            return false;
+        };
+        let shard = slot.insert(Shard { floor, ..Shard::new(last_at) });
+        if let Some(deadline) = shard.deadline() {
+            self.deadlines.insert((deadline, key));
+        }
+        true
+    }
+
+    pub(super) fn restore_entry(&mut self, key: &FeedKey, seq: u64, at: i64, charge: usize, byte_limit: usize) -> bool {
+        let Some(shard) = self.shards.get_mut(key) else { return false };
+        if at > shard.last_at || seq <= shard.floor.owner
+            || shard.entries.back().is_some_and(|&(last, retained_at, _)| seq <= last || at < retained_at)
+            || shard.bytes.saturating_add(charge) > byte_limit
+        {
+            return false;
+        }
+        if shard.entries.is_empty() {
+            if let Some(deadline) = shard.deadline() {
+                self.deadlines.remove(&(deadline, key.clone()));
+            }
+            if let Some(deadline) = at.checked_add(RETENTION_US) {
+                self.deadlines.insert((deadline, key.clone()));
+            }
+        }
+        shard.entries.push_back((seq, at, charge));
+        shard.bytes += charge;
+        true
+    }
+
     pub(super) fn record(
         &mut self, key: FeedKey, seq: u64, now_us: i64, charge: usize, byte_limit: usize,
     ) -> Removed {

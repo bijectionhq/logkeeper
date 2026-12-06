@@ -2,6 +2,9 @@
 
 mod checkpoints;
 mod retention;
+mod snapshot;
+
+pub(crate) use snapshot::{OwnerImage, OwnerImageHead};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
@@ -126,21 +129,27 @@ impl OwnerStream {
         let seq = self.high.checked_add(1).ok_or(OwnerReadError::Invalid)?;
         let was_ready = source.ready();
         source.high = advance.src_seq;
-        source.positions.insert(advance.src_seq, seq);
-        source.index.insert(&advance.evidence.feed_key, seq);
         if !was_ready && source.ready() {
             self.pending_backfills -= 1;
         }
-        self.index.insert(&advance.evidence.feed_key, seq);
         self.checkpoints.note(advance.source, advance.src_seq);
         let key = advance.evidence.feed_key.clone();
         let at = advance.accepted_at_us;
         let meta = AdvanceMeta::new(&advance.evidence, at, at);
-        self.entries.insert(seq, OwnerAdvance { seq, advance });
+        self.index_entry(seq, advance);
         self.high = seq;
         let removed = self.retention.record(key, seq, at, meta.charge, SHARD_BYTES);
         self.discard(removed);
         Ok(seq)
+    }
+
+    fn index_entry(&mut self, seq: u64, advance: SourceAdvance) {
+        let source = self.sources.get_mut(&advance.source).expect("registered source");
+        let key = &advance.evidence.feed_key;
+        source.positions.insert(advance.src_seq, seq);
+        source.index.insert(key, seq);
+        self.index.insert(key, seq);
+        self.entries.insert(seq, OwnerAdvance { seq, advance });
     }
 
     /// Advance the source's promise that all observations accepted before

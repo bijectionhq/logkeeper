@@ -17,6 +17,7 @@ use logkeeper_proto::{Event, SegRefusal, SegReply};
 use index::RangeIndex;
 pub use outbox::{OutboxAdvance, OutboxPosition, OutboxRead};
 pub use owner::OwnerStream;
+pub(crate) use owner::{OwnerImage, OwnerImageHead};
 pub(crate) use shard::{AdvanceMeta, AdvanceShard, SHARD_BYTES};
 use shard::RetainedAdvance;
 
