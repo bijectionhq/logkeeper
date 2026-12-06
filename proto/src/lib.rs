@@ -24,6 +24,8 @@ mod hint_trie;
 pub mod kwire;
 mod objects;
 mod segment;
+mod view;
+mod view_chain;
 pub mod wire;
 
 pub use hint::{
@@ -32,7 +34,10 @@ pub use hint::{
     hint_members_key, hint_object_key, hint_prefix, hint_zone_prefix,
 };
 pub use hint_trie::{join_leaf, publish_hint, put_hint, walk_leaf};
-pub use objects::{Condition, Objects, RegisterError, Tag};
+pub use objects::{Condition, ConditionalObjects, Objects, RegisterError, Tag, TaggedObject};
 pub use segment::{
     Event, Fencing, MAX_RECORDS, OwnerMutation, SegRefusal, SegReply, SegRequest, SegState, seal_verifies,
 };
+
+pub use view::{RangeId, SignedView, ViewChanges, ViewDelta, ViewLink, ViewSnapshot};
+pub use view_chain::{ViewFollower, ViewUpdate};

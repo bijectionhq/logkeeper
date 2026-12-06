@@ -4,7 +4,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use logkeeper_contract::BoxFuture;
 
-use logkeeper_proto::{Condition, Objects, RegisterError, Tag};
+use logkeeper_proto::{Condition, ConditionalObjects, Objects, RegisterError, Tag, TaggedObject};
 
 #[derive(Clone, Debug)]
 pub struct S3Objects {
@@ -50,32 +50,10 @@ impl Objects for S3Objects {
         key: &'a str,
     ) -> BoxFuture<'a, Result<Option<(Bytes, Tag)>, RegisterError>> {
         Box::pin(async move {
-            match self
-                .client
-                .get_object()
-                .bucket(&self.bucket)
-                .key(key)
-                .send()
-                .await
-            {
-                Ok(output) => {
-                    let tag = Tag(output.e_tag().unwrap_or_default().to_owned());
-                    let body = output
-                        .body
-                        .collect()
-                        .await
-                        .map_err(|e| RegisterError::Failed(e.to_string()))?;
-                    Ok(Some((body.into_bytes(), tag)))
-                }
-                Err(SdkError::ServiceError(service)) if service.err().is_no_such_key() => Ok(None),
-                Err(error) if error.raw_response().map(|r| r.status().as_u16()) == Some(404) => {
-                    Ok(None)
-                }
-                Err(error) => Err(match classify(error) {
-                    // A read changes nothing: an unknown outcome is a retry.
-                    RegisterError::Ambiguous => RegisterError::Busy,
-                    other => other,
-                }),
+            match self.get_if_changed(key, None).await? {
+                TaggedObject::Changed(bytes, tag) => Ok(Some((bytes, tag))),
+                TaggedObject::Missing => Ok(None),
+                TaggedObject::Unchanged => Err(RegisterError::Failed("unconditional GET returned 304".into())),
             }
         })
     }
@@ -100,6 +78,43 @@ impl Objects for S3Objects {
             match request.send().await {
                 Ok(output) => Ok(Tag(output.e_tag().unwrap_or_default().to_owned())),
                 Err(error) => Err(classify(error)),
+            }
+        })
+    }
+}
+
+impl ConditionalObjects for S3Objects {
+    fn get_if_changed<'a>(
+        &'a self, key: &'a str, known: Option<&'a Tag>,
+    ) -> BoxFuture<'a, Result<TaggedObject, RegisterError>> {
+        Box::pin(async move {
+            let request = self.client.get_object().bucket(&self.bucket).key(key);
+            let request = match known {
+                Some(tag) => request.if_none_match(tag.0.as_str()),
+                None => request,
+            };
+            match request.send().await {
+                Ok(output) => {
+                    let tag = Tag(output.e_tag().unwrap_or_default().to_owned());
+                    let body = output
+                        .body
+                        .collect()
+                        .await
+                        .map_err(|e| RegisterError::Failed(e.to_string()))?;
+                    Ok(TaggedObject::Changed(body.into_bytes(), tag))
+                }
+                Err(SdkError::ServiceError(service)) if service.err().is_no_such_key() => Ok(TaggedObject::Missing),
+                Err(error) if error.raw_response().map(|r| r.status().as_u16()) == Some(404) => {
+                    Ok(TaggedObject::Missing)
+                }
+                Err(error) if error.raw_response().map(|r| r.status().as_u16()) == Some(304) => {
+                    Ok(TaggedObject::Unchanged)
+                }
+                Err(error) => Err(match classify(error) {
+                    // A read changes nothing: an unknown outcome is a retry.
+                    RegisterError::Ambiguous => RegisterError::Busy,
+                    other => other,
+                }),
             }
         })
     }

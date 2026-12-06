@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use logkeeper_contract::{BoxFuture, root_digest};
-use logkeeper_proto::{Condition, KeeperHint, Objects, RegisterError, Tag, publish_hint};
+use logkeeper_proto::{Condition, ConditionalObjects, KeeperHint, Objects, RegisterError, Tag, TaggedObject, publish_hint};
 
 /// The loopback keeper writes the same object paths the node's file
 /// registers read. Run the file-backed round on a blocking worker.
@@ -108,6 +108,20 @@ impl Objects for FileObjects {
             }
             published.map_err(failed)?;
             Ok(Self::tag(&bytes))
+        })
+    }
+}
+
+impl ConditionalObjects for FileObjects {
+    fn get_if_changed<'a>(
+        &'a self, key: &'a str, known: Option<&'a Tag>,
+    ) -> BoxFuture<'a, Result<TaggedObject, RegisterError>> {
+        Box::pin(async move {
+            Ok(match Self::read(&self.0.join(key))? {
+                None => TaggedObject::Missing,
+                Some((_, tag)) if known == Some(&tag) => TaggedObject::Unchanged,
+                Some((bytes, tag)) => TaggedObject::Changed(bytes, tag),
+            })
         })
     }
 }

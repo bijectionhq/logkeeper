@@ -43,3 +43,18 @@ pub trait Objects: Send + Sync {
         condition: Condition,
     ) -> BoxFuture<'a, Result<Tag, RegisterError>>;
 }
+
+/// The result of a conditional object read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaggedObject {
+    Missing,
+    Unchanged,
+    Changed(Bytes, Tag),
+}
+
+/// Objects with conditional reads, used by the pool directory follower.
+pub trait ConditionalObjects: Objects {
+    fn get_if_changed<'a>(
+        &'a self, key: &'a str, known: Option<&'a Tag>,
+    ) -> BoxFuture<'a, Result<TaggedObject, RegisterError>>;
+}

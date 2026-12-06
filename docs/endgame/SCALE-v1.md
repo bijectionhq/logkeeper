@@ -363,6 +363,12 @@ certificate key and verified on read. Any member may propose; V is strictly +1 a
 delta per V. Keepers follow the head with conditional GETs. There is no RTDB publisher, no keeper-role
 grant on RTDB storage and no Terraform change.
 
+The `LKVIEW01` delta covers the scope, predecessor digest, epoch and proposer. Every 64th signed
+record includes the resulting full view. The `LKVHEAD1` CAS record names the tip and latest
+snapshot by digest. Readers reject unsupported record tags. The first delta opens one range
+covering all feed keys. A winning create can be published by a different keeper after a lost CAS
+reply or a proposer crash. An established follower applies intervening epochs in order.
+
 **Membership, fencing and flap damping.** A member is (keeper id, incarnation). A keeper joins by
 proposing its own add. Its last successful hint renewal t gives a lease deadline t + TTL; a source
 assigns `src_seq` under incarnation I only while now + drift < deadline (already-assigned entries may

@@ -1417,3 +1417,11 @@ maps-to: (to be written)
 mutation-controls: Become ready with one member's watermark missing; remove a member without the
   drift margin; serve a successor before its marker; close a predecessor without a removed-but-live
   member's marker; resume an incarnation after its removal.
+
+## LKVIEW-CHAIN Signed directory publication and following
+
+status: todo
+files: proto/src/{view,view_chain}.rs; proto/src/view/codec.rs; net/src/s3_objects.rs
+obligation: A view delta binds one scope, a strictly succeeding epoch and the digest of its immediate predecessor. A conditional create fixes the only candidate for that epoch. A CAS publishes it, and any proposer can complete publication of a verified winning candidate after a crash. A new follower opens the published signed snapshot and ordered deltas. A live follower applies each intervening epoch in order in bounded turns. A failed verification publishes no state. An unchanged head requires only a conditional read.
+maps-to: `ViewFollower::{propose,refresh}`; `SignedView::{sign,verify,decode}`.
+mutation-controls: overwrite a staged delta after losing a create, publish before creating the signed delta, accept another scope's keeper certificate, accept a delta naming the wrong predecessor, follow a live view by skipping to a snapshot, or fetch a delta on an unchanged head.

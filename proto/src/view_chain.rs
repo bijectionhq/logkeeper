@@ -1,0 +1,175 @@
+//! The pool directory's create-only change records and compare-and-set head.
+
+use std::fmt::Write;
+
+use bytes::Bytes;
+use logkeeper_contract::{IdentitySigner, IdentityVerifier, Scope};
+
+use crate::objects::{Condition, ConditionalObjects, Objects, RegisterError, Tag, TaggedObject};
+use crate::view::{SignedView, SNAPSHOT_INTERVAL, ViewChanges, ViewDelta, ViewLink, ViewSnapshot};
+use crate::view::codec::{decode_head, encode_head};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewUpdate {
+    Unchanged,
+    Advanced,
+    CatchingUp,
+}
+
+/// A connected reader of one scope's directory. An unchanged head costs one
+/// conditional read. Each turn applies at most one snapshot interval's deltas.
+/// A live follower applies changes in order, even when a newer snapshot exists.
+pub struct ViewFollower {
+    scope: Scope,
+    prefix: String,
+    tip: ViewLink,
+    snapshot: ViewLink,
+    view: ViewSnapshot,
+    tag: Option<Tag>,
+}
+
+impl ViewFollower {
+    pub fn new(scope: Scope) -> Self {
+        let prefix = format!("dir/{}/{}", component(scope.cell.as_str()), component(scope.pool.as_str()));
+        Self { scope, prefix, tip: ViewLink::default(), snapshot: ViewLink::default(),
+            view: ViewSnapshot::default(), tag: None }
+    }
+
+    pub fn position(&self) -> ViewLink { self.tip }
+    pub fn current(&self) -> &ViewSnapshot { &self.view }
+
+    pub async fn refresh(
+        &mut self, objects: &dyn ConditionalObjects, verifier: &dyn IdentityVerifier,
+    ) -> Result<ViewUpdate, RegisterError> {
+        let (bytes, tag) = match objects.get_if_changed(&self.head_key(), self.tag.as_ref()).await? {
+            TaggedObject::Unchanged if self.tag.is_some() => return Ok(ViewUpdate::Unchanged),
+            TaggedObject::Missing if self.tip.epoch == 0 => return Ok(ViewUpdate::Unchanged),
+            TaggedObject::Changed(bytes, tag) => (bytes, tag),
+            _ => return Err(invalid("view head disappeared")),
+        };
+        let (target, anchor) = decode_head(&bytes).ok_or_else(|| invalid("unsupported or invalid view head format"))?;
+        if target.epoch < self.tip.epoch || (target.epoch == self.tip.epoch && target != self.tip) {
+            return Err(invalid("view head regressed or changed at a fixed epoch"));
+        }
+        if target == self.tip {
+            if anchor != self.snapshot { return Err(invalid("view snapshot pointer changed")); }
+            self.tag = Some(tag);
+            return Ok(ViewUpdate::Unchanged);
+        }
+
+        let mut tip = self.tip;
+        let mut snapshot = self.snapshot;
+        let mut view = self.view.clone();
+        if tip.epoch == 0 && anchor.epoch != 0 {
+            let base = self.read(objects, verifier, anchor.epoch).await?;
+            if base.link() != anchor { return Err(invalid("invalid view snapshot digest")); }
+            view = base.delta().snapshot.clone().ok_or_else(|| invalid("view snapshot is absent"))?;
+            tip = anchor;
+            snapshot = anchor;
+        }
+        let until = target.epoch.min(tip.epoch.saturating_add(SNAPSHOT_INTERVAL));
+        while tip.epoch < until {
+            let signed = self.read(objects, verifier, tip.epoch + 1).await?;
+            view = apply(&view, tip, &signed)?;
+            tip = signed.link();
+            if signed.delta().snapshot.is_some() { snapshot = tip; }
+        }
+        let caught_up = tip.epoch == target.epoch;
+        if caught_up && (tip != target || snapshot != anchor) {
+            return Err(invalid("view head does not match the immutable chain"));
+        }
+        self.install(tip, snapshot, view, caught_up.then_some(tag));
+        Ok(if caught_up { ViewUpdate::Advanced } else { ViewUpdate::CatchingUp })
+    }
+
+    /// Propose the successor of the current committed view. If another
+    /// proposer wrote that immutable object, validate and help publish it.
+    /// A retry never overwrites a winning delta or skips a predecessor.
+    pub async fn propose(
+        &mut self, objects: &dyn ConditionalObjects, signer: &dyn IdentitySigner,
+        verifier: &dyn IdentityVerifier, signed_ms: u64, changes: ViewChanges,
+    ) -> Result<bool, RegisterError> {
+        if self.refresh(objects, verifier).await? == ViewUpdate::CatchingUp {
+            return Err(RegisterError::Busy);
+        }
+        let epoch = self.tip.epoch.checked_add(1).ok_or_else(|| invalid("view epoch exhausted"))?;
+        let proposer = signer.keeper();
+        let image = self.view.apply(proposer, &changes, epoch).ok_or_else(|| invalid("invalid view change"))?;
+        let candidate = SignedView::sign(ViewDelta {
+            scope: self.scope.clone(), epoch, previous: self.tip, proposer, signed_ms, changes,
+            snapshot: epoch.is_multiple_of(SNAPSHOT_INTERVAL).then_some(image),
+        }, signer).map_err(|error| invalid(&error.to_string()))?;
+        if !candidate.verify(&self.scope, verifier) { return Err(invalid("untrusted view proposer")); }
+        let candidate_link = candidate.link();
+        let winner = match objects.put_if(&self.delta_key(epoch), candidate.bytes().into(), Condition::Absent).await {
+            Ok(_) => candidate,
+            Err(RegisterError::Lost | RegisterError::Ambiguous) => self.read(objects, verifier, epoch).await?,
+            Err(error) => return Err(error),
+        };
+        let view = apply(&self.view, self.tip, &winner)?;
+        let tip = winner.link();
+        let snapshot = if winner.delta().snapshot.is_some() { tip } else { self.snapshot };
+        let bytes = Bytes::from(encode_head(tip, snapshot));
+        let condition = self.tag.clone().map_or(Condition::Absent, Condition::Matches);
+        let tag = match objects.put_if(&self.head_key(), bytes.clone(), condition).await {
+            Ok(tag) => tag,
+            Err(RegisterError::Ambiguous) => match objects.get(&self.head_key()).await? {
+                Some((found, tag)) if found == bytes => tag,
+                _ => return Err(RegisterError::Ambiguous),
+            },
+            Err(error) => return Err(error),
+        };
+        self.install(tip, snapshot, view, Some(tag));
+        Ok(tip == candidate_link)
+    }
+
+    async fn read(
+        &self, objects: &dyn Objects, verifier: &dyn IdentityVerifier, epoch: u64,
+    ) -> Result<SignedView, RegisterError> {
+        let (bytes, _) = objects.get(&self.delta_key(epoch)).await?.ok_or(RegisterError::Busy)?;
+        let signed = SignedView::decode(&bytes).ok_or_else(|| invalid("unsupported or invalid view delta format"))?;
+        if signed.delta().epoch != epoch || !signed.verify(&self.scope, verifier) {
+            return Err(invalid("view delta signature, scope or epoch mismatch"));
+        }
+        Ok(signed)
+    }
+
+    fn install(&mut self, tip: ViewLink, snapshot: ViewLink, view: ViewSnapshot, tag: Option<Tag>) {
+        self.tip = tip;
+        self.snapshot = snapshot;
+        self.view = view;
+        self.tag = tag;
+    }
+
+    fn head_key(&self) -> String { format!("{}/head", self.prefix) }
+    fn delta_key(&self, epoch: u64) -> String { format!("{}/v/{epoch}", self.prefix) }
+}
+
+fn apply(view: &ViewSnapshot, tip: ViewLink, signed: &SignedView) -> Result<ViewSnapshot, RegisterError> {
+    let delta = signed.delta();
+    if delta.previous != tip { return Err(invalid("view delta names a different predecessor")); }
+    let next = view.apply(delta.proposer, &delta.changes, delta.epoch).ok_or_else(|| invalid("invalid view transition"))?;
+    if delta.snapshot.as_ref().is_some_and(|snapshot| snapshot != &next) {
+        return Err(invalid("view snapshot does not match its delta"));
+    }
+    Ok(next)
+}
+
+fn component(name: &str) -> String {
+    let mut key = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+            || (byte == b'.' && !matches!(name, "." | ".."))
+        {
+            key.push(char::from(byte));
+        } else {
+            write!(key, "%{byte:02X}").expect("writing to a String");
+        }
+    }
+    key
+}
+
+fn invalid(message: &str) -> RegisterError { RegisterError::Failed(message.to_owned()) }
+
+#[cfg(test)]
+mod tests;

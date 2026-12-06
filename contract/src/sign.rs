@@ -6,7 +6,7 @@
 //! - the segment writer key ([`Signer`], Ed25519), for [`SignKind::Batch`] and
 //!   [`SignKind::Checkpoint`];
 //! - the node/keeper CA identity key ([`crate::IdentitySigner`]),
-//!   for [`SignKind::Fenced`], [`SignKind::Attestation`] and
+//!   for [`SignKind::Fenced`], [`SignKind::Attestation`], [`SignKind::View`] and
 //!   [`SignKind::Witness`].
 
 use std::fmt;
@@ -32,6 +32,8 @@ pub enum SignKind {
     Attestation,
     /// Keeper's CA-identity clock reading (`SignedWitness`).
     Witness,
+    /// A keeper’s signed pool directory delta and optional snapshot.
+    View,
 }
 
 impl SignKind {
@@ -44,6 +46,7 @@ impl SignKind {
             Self::Fenced => b"logkeeper/fenced/v1\0",
             Self::Attestation => b"logkeeper/attestation/v1\0",
             Self::Witness => b"logkeeper/witness/v1\0",
+            Self::View => b"logkeeper/view/v1\0",
         }
     }
 }
@@ -156,12 +159,13 @@ impl<'de> serde::Deserialize<'de> for Signature {
 mod tests {
     use super::*;
 
-    const KINDS: [SignKind; 5] = [
+    const KINDS: [SignKind; 6] = [
         SignKind::Batch,
         SignKind::Checkpoint,
         SignKind::Fenced,
         SignKind::Attestation,
         SignKind::Witness,
+        SignKind::View,
     ];
 
     /// The design partner's condition: the wire bytes are unchanged. For a
@@ -218,6 +222,7 @@ mod tests {
             SignKind::Fenced,
             SignKind::Attestation,
             SignKind::Witness,
+            SignKind::View,
         ];
         for (i, &a) in kinds.iter().enumerate() {
             assert!(a.context().starts_with(b"logkeeper/"));

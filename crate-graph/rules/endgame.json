@@ -116,6 +116,9 @@
      {"items": ["HEADS_CONCURRENCY", "join_bounded"], "why": "deliberate: the Reads::heads bound and ordered join for external Reads implementations"},
      {"items": ["ForkBasis", "HEAD_TAG", "MAX_SCOPE_NAME", "MASKING_LEN", "PAYLOAD_TAG", "payload_aad", "seal_record_payload_with_nonce", "sealed_masking", "signed_bytes"],
       "why": "deliberate: the vocabulary's formats (sealed record, payload AAD, signed bytes, head tag, name bound) that an independent implementation or verifier of the contract needs; ForkBasis is what RTDB carries in its fork root"}],
+    "logkeeper-proto": [
+     {"items": ["RangeId", "SignedView", "ViewChanges", "ViewDelta", "ViewLink", "ViewSnapshot", "ViewFollower", "ViewUpdate"],
+      "why": "deliberate: the signed keeper directory format, publication and following API for keepers and pool feed clients"}],
     "logkeeper-history": [
      {"items": ["Anchor", "InclusionProof", "MAX_PROOF_ITEMS", "PROOF_TAG", "ProofError", "Step", "Verified", "leaf_steps"],
       "why": "deliberate: the offline verifier's API for auditors; inside the workspace only tests name record_digest"}],
