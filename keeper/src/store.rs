@@ -9,6 +9,7 @@ mod commit;
 pub mod durability;
 mod format;
 mod owner;
+mod source_wal;
 mod wal;
 mod witness;
 
@@ -31,11 +32,13 @@ use crate::{AdvanceFeed, KeeperIdentity, WitnessSigner};
 
 use self::change::Published;
 use self::commit::{CommitHooks, Committer, elapsed_ms};
+use self::source_wal::SourceWals;
 use self::wal::Wal;
 use self::witness::{read_witness, write_witness};
 
 pub use self::commit::WallClock;
 pub use self::owner::OwnerJournal;
+pub use self::source_wal::{SourcePage, SourcePosition};
 
 /// What a keeper's store is configured with.
 #[derive(Clone, Debug)]
@@ -61,6 +64,7 @@ struct WitnessState {
 pub struct SegmentStore {
     dir: std::path::PathBuf,
     commit: Committer,
+    source_wals: SourceWals,
     // Retain the directory lock until the commit worker has stopped.
     _lock: File,
     witness: Mutex<WitnessState>,
@@ -105,10 +109,12 @@ impl SegmentStore {
         let mut published = Published { segments, advances: AdvanceFeed::unloaded() };
         let wal = Wal::open(dir, &mut published)?;
         published.advances.prune(clock(), usize::MAX);
+        let source_wals = SourceWals::open(dir)?;
         let commit = Committer::start(published, wal, Arc::clone(&clock), hooks)?;
         let store = Self {
             dir: dir.to_path_buf(),
             commit,
+            source_wals,
             _lock: lock,
             witness,
             started_at: Instant::now(),
@@ -139,6 +145,15 @@ impl SegmentStore {
         &self, stream: &AdvanceStream, after: Option<&OutboxPosition>, limit: usize,
     ) -> io::Result<OutboxRead> {
         self.commit.advance_outbox(stream, after, limit)
+    }
+
+    /// Read source-numbered observations, assigning the next batch from the
+    /// synced segment WAL when the cursor reaches this stream's durable tail.
+    /// The assignment and its replay position are durable before this returns.
+    pub fn source_advances(
+        &self, stream: &AdvanceStream, after: Option<&SourcePosition>, limit: usize,
+    ) -> io::Result<SourcePage> {
+        self.source_wals.read(stream, after, limit, &|position, count| self.advance_outbox(stream, position, count))
     }
 
     fn witness(&self, caller: &Caller, cell: &CellId, nonce: &[u8; 32]) -> io::Result<SegReply> {

@@ -1237,3 +1237,18 @@ maps-to: OwnerJournal::{open,ingest,watermark,checkpoint,replicate_checkpoint,pa
 mutation-controls: Expose the unsynced prefix after a write or replay sync failure, renew the
   generation on ordinary reopen, omit the recorded owner sequence or checkpoint delta,
   or accept the header for a different stream or owner.
+
+## POOLFEED-OWNER-SOURCE Source sequence assignment survives retries and retention
+status: todo
+files: keeper/src/store/{source_wal,wal,tests}.rs
+obligation: A source WAL assigns each selected observation one sequence in its stream and keeper
+  incarnation, in indexed segment WAL order. The returned assignment is covered by the saved source
+  head and its durable pages. Replay returns the same numbering and evidence, including when a page
+  was written ahead of the head. Retention advances a monotone source floor, and an unassigned
+  prefix loss reserves a floor position that a retry of the old tail cannot pass silently. A floor
+  is durable before unlinking covered pages. Publishing the source head and pages waits for the
+  segment WAL it references. Append acknowledgement is independent of source WAL reads and writes.
+maps-to: `SegmentStore::source_advances`, `StreamWal::{stage,replay,advance_floor,reclaim}`
+mutation-controls: Use the scope-wide offset as the stream sequence, reuse the sequence after reopen,
+  publish a head before its pages, unlink a page before persisting its floor, advance past unassigned
+  retention without reserving a gap position, or make Append acquire the source WAL stripe.

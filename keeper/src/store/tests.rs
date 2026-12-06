@@ -170,6 +170,7 @@ fn wal_round_trips_and_refuses_old_magic() {
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
+        ("checkpoint".into(), [b"LKCUT010".as_slice(), &[logkeeper_proto::wire::VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT009".as_slice(), &[logkeeper_proto::wire::VERSION]].concat()),
         ("advances/obsolete.snap".into(), b"LKADV002".to_vec()),
         (wal_name(1), [b"LKSEGW26".as_slice(), &[0xE8], &1u64.to_be_bytes()].concat()),
@@ -458,6 +459,155 @@ fn source_outbox_recovers_offsets_and_acceptance_times_from_checkpoint_and_wal()
     assert_ne!(floor.incarnation, next.incarnation);
     assert_eq!(floor.offset, 0);
     assert_eq!(floor.source, next.source);
+}
+
+#[test]
+fn source_sequences_are_contiguous_per_stream_and_replayed_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let left = genesis();
+    let mut right = left.clone();
+    right.db.db = DbId(2);
+    right.feed_key = FeedKey::new(b"right".to_vec()).unwrap();
+    let split = right.feed_key.clone();
+    let left_stream = AdvanceStream {
+        range: FeedKeyRange { start: FeedKey::default(), end: Some(split.clone()) },
+        ..outbox_stream()
+    };
+    let right_stream = AdvanceStream {
+        range: FeedKeyRange { start: split, end: None },
+        ..outbox_stream()
+    };
+    create(&store, &left);
+    create(&store, &right);
+    let mut left_writer = TestWriter::new(1, &left);
+    let mut right_writer = TestWriter::new(1, &right);
+    for writer in [&mut left_writer, &mut right_writer] {
+        let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"first")], Lsn(0));
+        assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
+    }
+    let append = left_writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"second")], Lsn(0));
+    assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
+    let SourcePage::Entries { entries, next: first } = store.source_advances(&left_stream, None, 1).unwrap() else {
+        panic!("source has its first observation");
+    };
+    assert_eq!(entries[0].src_seq, 1);
+    assert_eq!(entries[0].evidence.sequence, 1);
+    let mut owner = crate::OwnerStream::new(left_stream.clone(), KeeperId(2), 1);
+    assert!(owner.begin_backfill(first.source, 0, 2));
+    assert_eq!(owner.ingest(entries.into_iter().next().unwrap()), Ok(1));
+    let second = store.source_advances(&left_stream, Some(&first), 1).unwrap();
+    let SourcePage::Entries { entries, next: second_position } = &second else {
+        panic!("source has a second observation");
+    };
+    assert_eq!(entries[0].src_seq, 2);
+    assert_eq!(entries[0].evidence.sequence, 3);
+    assert_eq!(second_position.source, first.source);
+    assert_eq!(entries[0].source, second_position.source);
+    assert_eq!(owner.ingest(entries[0].clone()), Ok(2));
+    assert!(matches!(store.source_advances(&right_stream, None, 1).unwrap(),
+        SourcePage::Entries { entries, next } if next.sequence == 1
+            && entries[0].evidence.sequence == 2));
+    drop(store);
+
+    let store = open(dir.path());
+    assert_eq!(store.source_advances(&left_stream, Some(&first), 1).unwrap(), second);
+    assert_eq!(store.source_advances(&left_stream, Some(second_position), 1).unwrap(),
+        SourcePage::Entries { entries: Vec::new(), next: second_position.clone() });
+    let blank = tempfile::tempdir().unwrap();
+    let replacement = open(blank.path());
+    let origin = SourcePosition { sequence: 0, ..first };
+    assert!(matches!(replacement.source_advances(&left_stream, Some(&origin), 0).unwrap(),
+        SourcePage::Gap { floor } if floor.sequence == 0 && floor.source.incarnation != origin.source.incarnation));
+}
+
+#[test]
+fn source_replay_retains_exact_numbered_floor_and_recognizes_unassigned_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let time = Arc::new(AtomicI64::new(WALL_US));
+    let clock_time = Arc::clone(&time);
+    let clock: WallClock = Arc::new(move || clock_time.load(Ordering::SeqCst));
+    let stream = outbox_stream();
+    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
+    let g = genesis();
+    let mut writer = TestWriter::new(1, &g);
+    create(&store, &g);
+    let append = |store: &SegmentStore, writer: &mut TestWriter| {
+        let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"source")], Lsn(0));
+        assert!(matches!(step(store, append), SegReply::Accepted { .. }));
+    };
+    append(&store, &mut writer);
+    let SourcePage::Entries { next: first, .. } = store.source_advances(&stream, None, 1).unwrap() else {
+        panic!("first observation exists");
+    };
+    time.store(WALL_US + 30_000_000, Ordering::SeqCst);
+    append(&store, &mut writer);
+    let SourcePage::Entries { next: second, .. } = store.source_advances(&stream, Some(&first), 1).unwrap() else {
+        panic!("second observation exists");
+    };
+    drop(store);
+
+    time.store(WALL_US + 60_000_000, Ordering::SeqCst);
+    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
+    assert_eq!(store.source_advances(&stream, None, 1).unwrap(), SourcePage::Gap { floor: first.clone() });
+    assert!(matches!(store.source_advances(&stream, Some(&first), 1).unwrap(),
+        SourcePage::Entries { entries, next } if next == second && entries[0].src_seq == 2));
+    append(&store, &mut writer);
+    drop(store);
+
+    time.store(WALL_US + 120_000_000, Ordering::SeqCst);
+    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
+    let SourcePage::Gap { floor } = store.source_advances(&stream, Some(&second), 1).unwrap() else {
+        panic!("the unassigned observation expired");
+    };
+    assert_eq!(floor.sequence, 3);
+    assert_eq!(store.source_advances(&stream, Some(&second), 1).unwrap(), SourcePage::Gap { floor: floor.clone() });
+    append(&store, &mut writer);
+    assert!(matches!(store.source_advances(&stream, Some(&floor), 1).unwrap(),
+        SourcePage::Entries { entries, next } if next.sequence == 4 && entries[0].src_seq == 4));
+}
+
+#[test]
+fn append_acknowledges_while_source_assignment_is_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(open(dir.path()));
+    let stream = outbox_stream();
+    let g = genesis();
+    create(&store, &g);
+    let blocked = store.source_wals.hold(&stream);
+    let (started, ready) = mpsc::channel();
+    let reader = {
+        let store = Arc::clone(&store);
+        thread::spawn(move || {
+            started.send(()).unwrap();
+            store.source_advances(&stream, None, 1).unwrap()
+        })
+    };
+    ready.recv_timeout(WAIT).unwrap();
+    let (reply, result) = mpsc::channel();
+    let writer = {
+        let store = Arc::clone(&store);
+        thread::spawn(move || {
+            let request = TestWriter::new(1, &g)
+                .append(vec![logkeeper_testkit::sealed_fixture(false, b"independent")], Lsn(0));
+            reply.send(step(&store, request)).unwrap();
+        })
+    };
+    assert!(matches!(result.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(1), .. }));
+    drop(blocked);
+    writer.join().unwrap();
+    assert!(matches!(reader.join().unwrap(), SourcePage::Entries { entries, next }
+        if next.sequence == 1 && entries[0].src_seq == 1));
+}
+
+#[test]
+fn keeper_refuses_a_lost_source_wal_directory_with_a_live_incarnation() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open(dir.path()));
+    std::fs::remove_dir(dir.path().join("advance-source")).unwrap();
+    let error = SegmentStore::open(dir.path(), settings()).err().expect("cannot recover source assignments");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("missing source WAL directory"));
 }
 
 #[test]
