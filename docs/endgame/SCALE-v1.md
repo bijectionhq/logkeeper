@@ -372,10 +372,13 @@ at or below q is either below q0 (so at or below `V_s`, delivered by A), served 
 or filtered there as at or below `V_s`: q is a clean position, and nothing is skipped. Entries can be
 delivered twice: A's prefix (s, p], at most one A checkpoint interval, and B entries after q at or below
 `V_s`, bounded per source by the forwarding skew between A and B (the forwarding retry deadline times
-the source's advance rate). Duplicates are harmless: dedupe by `(source incarnation, src_seq)`, or by
-(segment, end, commit) and `SealAdvance::links_onto`. If B holds no checkpoint of A at or below p, the
+the source's advance rate). This duplicate bound is a cost with a measurement, not a safety property.
+The client treats a repeated entry as a no-op by the existing (segment, end, commit) identity and
+`SealAdvance::links_onto`; it keeps no per-source high-water state. Aligned checkpoints are an
+optional optimization. If B holds no checkpoint of A at or below p, the
 cursor is older than A's oldest retained checkpoint: a real retention gap, so
-`CursorExpired { interval, floor }` for that (S, interval) only.
+`CursorExpired { interval, floor }` for that (S, interval) only. A cursor below B's backfill floor
+expires only when it is a real retention gap on every live owner.
 
 **Hand-off and readiness.** A new owner backfills each source's retained sub-stream and records a
 per-source backfill floor; while `V_s` is below it, the owner refuses with `Busy`.

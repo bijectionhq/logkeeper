@@ -1132,8 +1132,10 @@ obligation: (a) Ingest completeness: every advance a live segment keeper accepts
   order; after it returns `{B, g, q}`, every entry at or below q was served or has `src_seq` at or
   below `V_s` for its source. A delta chain from the nearest full checkpoint reconstructs exactly the
   full V. (j) Duplicates across a switch are only A's prefix (s, p] (at most one A checkpoint interval)
-  and B entries after q at or below `V_s` (per source at most the forwarding skew between A and B);
-  they are harmless by dedupe.
+  and B entries after q at or below `V_s` (per source at most the forwarding skew between A and B).
+  (j) is a cost bound with a measurement, not a safety property; safety is (i) together with the
+  client obligation that a repeated entry is a no-op by its (segment, end, commit) identity and
+  `SealAdvance::links_onto`.
 maps-to: (to be written)
 mutation-controls: Start the translated page at the max instead of the min over sources (a test
   must observe a skip); return q from an unfiltered page started at B's checkpoint; compute q0 from
