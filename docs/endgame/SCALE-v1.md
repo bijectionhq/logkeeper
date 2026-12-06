@@ -340,7 +340,8 @@ The keeper's owner state implements indexed pages, checkpoint reconstruction and
 translation. Its `LKAOWN03` journal binds the stream, owner and generation. An atomically replaced
 snapshot keeps the retained entries, exact floors, durable checkpoints and source progress.
 Opening a journal reads its snapshot and tail. The journal refuses earlier versions.
-Maintenance rewrites the snapshot when the tail has grown enough to pay for rewriting it.
+The serving process uses an index of due journals to reclaim expired keys and rewrite each
+snapshot when the tail has grown enough to pay for rewriting it.
 The keeper accepts backfill registrations, source forwards, watermarks and checkpoint replicas
 over its authenticated segment transport. The same-cell keeper certificate binds each mutation
 to the source or checkpoint issuer, and the reply acknowledges the durable position.

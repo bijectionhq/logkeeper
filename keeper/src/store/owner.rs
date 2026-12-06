@@ -29,6 +29,7 @@ pub struct OwnerJournal {
     dir: PathBuf,
     binding: Vec<u8>,
     image_bytes: u64,
+    tail_bytes: u64,
     wal: File,
     _lock: File,
     failed: bool,
@@ -105,9 +106,11 @@ impl OwnerJournal {
         if has_tail {
             sync(&file)?;
         }
+        let tail_bytes = file.metadata()?.len().saturating_sub(image_bytes);
         durability::sync_directory(dir)?;
         Ok(Self {
-            state, dir: dir.to_owned(), binding: body, image_bytes, wal: open_append(&path)?, _lock: lock, failed: false,
+            state, dir: dir.to_owned(), binding: body, image_bytes, tail_bytes,
+            wal: open_append(&path)?, _lock: lock, failed: false,
         })
     }
 
@@ -191,11 +194,21 @@ impl OwnerJournal {
         if changed {
             self.persist(Record::Prune { now_us, keys: PRUNE_KEYS })?;
         }
-        let tail = self.wal.metadata()?.len().saturating_sub(self.image_bytes);
-        if tail >= self.image_bytes.max(MIN_COMPACTION_TAIL) {
+        if self.compaction_due() {
             self.compact()?;
         }
         Ok(changed)
+    }
+
+    fn compaction_due(&self) -> bool {
+        self.tail_bytes >= self.image_bytes.max(MIN_COMPACTION_TAIL)
+    }
+
+    fn maintenance_due(&self) -> Option<i64> {
+        if self.failed {
+            return None;
+        }
+        if self.compaction_due() { Some(i64::MIN) } else { self.state.next_prune() }
     }
 
     fn compact(&mut self) -> io::Result<()> {
@@ -207,6 +220,7 @@ impl OwnerJournal {
             Ok((length, replacement)) => {
                 self.wal = replacement;
                 self.image_bytes = length;
+                self.tail_bytes = 0;
                 Ok(())
             }
             Err(error) => {
@@ -230,9 +244,12 @@ impl OwnerJournal {
     }
 
     fn persist_with(&mut self, record: Record, sync: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
-        let result = frame(&mut self.wal, &record.encode()).and_then(|()| sync(&self.wal));
+        let body = record.encode();
+        let result = frame(&mut self.wal, &body).and_then(|()| sync(&self.wal));
         if result.is_err() {
             self.failed = true;
+        } else {
+            self.tail_bytes = self.tail_bytes.saturating_add(body.len() as u64 + 8);
         }
         result
     }

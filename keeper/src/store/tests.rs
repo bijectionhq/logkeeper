@@ -622,12 +622,16 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     let source = next.source;
     let watermark = source_store.source_watermark(&next, &cut).unwrap().unwrap();
     let owner_path = root.path().join("owner");
-    let open_owner = || SegmentStore::open_with_clock(
-        &owner_path,
-        StoreSettings::new(KeeperIdentity::unsigned(KeeperId(2), Zone::new("b").unwrap(),
-            Some(stream.scope.cell.clone())), 1_000),
-        Arc::new(|| WALL_US),
-    ).unwrap();
+    let owner_clock = Arc::new(AtomicI64::new(WALL_US));
+    let open_owner = || {
+        let clock = Arc::clone(&owner_clock);
+        SegmentStore::open_with_clock(
+            &owner_path,
+            StoreSettings::new(KeeperIdentity::unsigned(KeeperId(2), Zone::new("b").unwrap(),
+                Some(stream.scope.cell.clone())), 1_000),
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+        ).unwrap()
+    };
     let owner = open_owner();
     let mut peer = caller();
     peer.scope.pool = PoolId::new(PoolId::KEEPERS).unwrap();
@@ -675,7 +679,16 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     assert_eq!(send(&owner, origin), ack(0));
     assert_eq!(send(&owner, delta.clone()), ack(2));
     drop(owner);
-    assert_eq!(send(&open_owner(), delta), ack(2));
+    let owner = open_owner();
+    assert_eq!(send(&owner, delta), ack(2));
+    owner_clock.store(WALL_US + 59_999_999, Ordering::SeqCst);
+    owner.maintain_owner_advances().unwrap();
+    assert_eq!(send(&owner, OwnerMutation::Forward(entries[0].clone())), ack(1));
+    owner_clock.store(WALL_US + 60_000_000, Ordering::SeqCst);
+    owner.maintain_owner_advances().unwrap();
+    assert_eq!(send(&owner, OwnerMutation::Forward(entries[0].clone())), busy);
+    drop(owner);
+    assert_eq!(send(&open_owner(), OwnerMutation::Backfill { source, floor: 2, through: 2 }), ack(2));
 }
 
 #[test]

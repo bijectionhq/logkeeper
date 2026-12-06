@@ -44,6 +44,7 @@ impl Config {
 
         let mut background = JoinSet::new();
         start_reload(self.identity_reload_ms, &reloading, &stop, &mut background);
+        start_owner_maintenance(&segments, &stop, &mut background);
         start_drain_signal(&segments, &stop, &mut background)?;
         start_hints(&self, keeper, &listener, &segments, &stop, &mut background).await?;
         metrics::start_metrics(self.metrics_listen, &segments, &stop, &mut background).await?;
@@ -51,6 +52,25 @@ impl Config {
         let service = Arc::new(KeeperService(segments)) as Arc<dyn SegmentService>;
         accept_connections(&listener, &reloading, &service, &cell, &stop, &mut background).await
     }
+}
+
+fn start_owner_maintenance(
+    segments: &Arc<SegmentStore>, stop: &CancellationToken, background: &mut JoinSet<io::Result<()>>,
+) {
+    let segments = Arc::clone(segments);
+    let stop = stop.clone();
+    background.spawn(async move {
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return Ok(()),
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            let segments = Arc::clone(&segments);
+            if let Err(error) = tokio::task::spawn_blocking(move || segments.maintain_owner_advances()).await.map_err(io::Error::other)? {
+                eprintln!("logkeeper keeper: owner advance maintenance failed: {error}");
+            }
+        }
+    });
 }
 
 fn validate_identity(config: &Config, identity: &NodeIdentity) -> io::Result<(KeeperId, CellId)> {

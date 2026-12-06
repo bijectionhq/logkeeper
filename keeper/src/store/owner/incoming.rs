@@ -1,16 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use logkeeper_contract::{AdvanceStream, Caller, CellId, KeeperId, OwnerCheckpoint, OwnerCursor, OwnerReadError, root_digest};
+use logkeeper_contract::{AdvanceStream, Caller, CellId, Digest32, KeeperId, OwnerCheckpoint, OwnerCursor, OwnerReadError, root_digest};
 use logkeeper_proto::{OwnerMutation, SegRefusal, SegReply};
 use parking_lot::Mutex;
 
 use super::{OwnerJournal, codec};
 use crate::store::{durability::sync_directory, format::ensure_dir};
 
-type JournalSlot = Arc<Mutex<Option<OwnerJournal>>>;
+const MAINTENANCE_BATCH: usize = 16;
+
+#[derive(Default)]
+struct Slot {
+    journal: Option<OwnerJournal>,
+    deadline: Option<i64>,
+}
 
 /// Open each journal on its first mutation. A cold open or sync in one
 /// stream never holds the segment WAL lock or a different stream's lock.
@@ -18,7 +24,8 @@ pub(in crate::store) struct OwnerJournals {
     dir: PathBuf,
     cell: Option<CellId>,
     owner: KeeperId,
-    journals: Mutex<HashMap<AdvanceStream, JournalSlot>>,
+    journals: Mutex<HashMap<AdvanceStream, Arc<Mutex<Slot>>>>,
+    deadlines: Mutex<BTreeMap<(i64, Digest32), AdvanceStream>>,
 }
 
 impl OwnerJournals {
@@ -26,7 +33,7 @@ impl OwnerJournals {
         let dir = store.join("advance-owner");
         ensure_dir(&dir)?;
         sync_directory(store)?;
-        Ok(Self { dir, cell, owner, journals: Mutex::default() })
+        Ok(Self { dir, cell, owner, journals: Mutex::default(), deadlines: Mutex::default() })
     }
 
     pub(in crate::store) fn receive(
@@ -69,12 +76,57 @@ impl OwnerJournals {
     ) -> io::Result<T> {
         let slot = Arc::clone(self.journals.lock().entry(stream.clone()).or_default());
         let mut slot = slot.lock();
-        if slot.is_none() {
-            let digest = root_digest(&codec::header(&stream, self.owner));
-            let name = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-            *slot = Some(OwnerJournal::open(&self.dir.join(name), stream, self.owner)?);
+        let digest = root_digest(&codec::header(&stream, self.owner));
+        if slot.journal.as_ref().is_some_and(|journal| journal.failed) {
+            slot.journal = None;
         }
-        operation(slot.as_mut().expect("opened journal"))
+        if slot.journal.is_none() {
+            let name = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            slot.journal = Some(OwnerJournal::open(&self.dir.join(name), stream.clone(), self.owner)?);
+        }
+        let outcome = operation(slot.journal.as_mut().expect("opened journal"));
+        self.reschedule(&mut slot, &stream, digest);
+        outcome
+    }
+
+    pub(in crate::store) fn maintain(&self, now_us: i64) -> io::Result<()> {
+        let mut outcome = Ok(());
+        for _ in 0..MAINTENANCE_BATCH {
+            let next = {
+                let mut deadlines = self.deadlines.lock();
+                deadlines.first_key_value().is_some_and(|((at, _), _)| *at <= now_us)
+                    .then(|| deadlines.pop_first().expect("due journal"))
+            };
+            let Some(((at, digest), stream)) = next else { break };
+            let slot = Arc::clone(&self.journals.lock()[&stream]);
+            let mut slot = slot.lock();
+            if slot.deadline != Some(at) {
+                continue;
+            }
+            self.deadlines.lock().remove(&(at, digest));
+            slot.deadline = None;
+            let result = slot.journal.as_mut().expect("scheduled journal").prune(now_us);
+            self.reschedule(&mut slot, &stream, digest);
+            if let Err(error) = result && outcome.is_ok() {
+                outcome = Err(error);
+            }
+        }
+        outcome
+    }
+
+    fn reschedule(&self, slot: &mut Slot, stream: &AdvanceStream, digest: Digest32) {
+        let next = slot.journal.as_ref().and_then(OwnerJournal::maintenance_due);
+        if slot.deadline == next {
+            return;
+        }
+        let mut deadlines = self.deadlines.lock();
+        if let Some(before) = slot.deadline {
+            deadlines.remove(&(before, digest));
+        }
+        if let Some(at) = next {
+            deadlines.insert((at, digest), stream.clone());
+        }
+        slot.deadline = next;
     }
 }
 

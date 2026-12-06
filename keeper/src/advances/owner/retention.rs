@@ -46,6 +46,10 @@ impl Shard {
 }
 
 impl OwnerRetention {
+    pub(super) fn next_deadline(&self) -> Option<i64> {
+        self.deadlines.first().map(|(at, _)| *at)
+    }
+
     pub(super) fn shards(&self) -> impl Iterator<Item = (&FeedKey, &Shard)> {
         self.shards.iter()
     }

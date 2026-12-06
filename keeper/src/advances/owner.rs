@@ -285,6 +285,10 @@ impl OwnerStream {
         changed
     }
 
+    pub(crate) fn next_prune(&self) -> Option<i64> {
+        self.retention.next_deadline()
+    }
+
     fn discard(&mut self, removed: Removed) {
         let Removed { key, positions, retired } = removed;
         for seq in positions {

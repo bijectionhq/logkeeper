@@ -1357,3 +1357,15 @@ maps-to: AdvanceForwarder::replicate_checkpoint; OwnerJournal::next_checkpoint; 
 mutation-controls: Use the latest delta for a fresh replica, omit the sync, use one replica's
   acknowledgement for another replica, send a replica's checkpoint as the issuer's, or treat
   an acknowledgement of a different position as progress.
+
+## POOLFEED-OWNER-MAINTENANCE Schedule journal work by deadline
+status: todo
+files: keeper/src/store/{owner,tests}.rs; keeper/src/store/owner/incoming.rs; server/src/serve.rs
+obligation: An open journal contributes one deadline for its next due key or compaction.
+  Maintenance seeks only due journals and bounds its work per turn. The journal's lock
+  serializes schedule changes with source mutations. Maintenance keeps sequences and retirement
+  watermarks durable and runs independently of the segment WAL worker. After an owner journal
+  write failure, a later mutation can reopen and sync the valid prefix before it acknowledges.
+maps-to: OwnerJournals::{maintain,reschedule,with_journal}; OwnerJournal::maintenance_due
+mutation-controls: Remove the deadline when a live key remains, reclaim before retention,
+  run compaction on the segment WAL worker, or acknowledge through a failed journal descriptor.

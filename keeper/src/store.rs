@@ -205,6 +205,12 @@ impl SegmentStore {
         self.owner_journals.checkpoint(stream, after, (self.clock)())
     }
 
+    /// Prune and compact a bounded number of due owner journals. This work
+    /// runs outside the segment WAL worker and skips journals without work.
+    pub fn maintain_owner_advances(&self) -> io::Result<()> {
+        self.owner_journals.maintain((self.clock)())
+    }
+
     fn witness(&self, caller: &Caller, cell: &CellId, nonce: &[u8; 32]) -> io::Result<SegReply> {
         let wall = (self.clock)();
         // Witness files serialize only with other witnesses, independently of
