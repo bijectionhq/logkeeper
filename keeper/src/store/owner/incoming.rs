@@ -37,7 +37,7 @@ impl OwnerJournals {
     }
 
     pub(in crate::store) fn receive(
-        &self, caller: &Caller, stream: AdvanceStream, mutation: OwnerMutation,
+        &self, caller: &Caller, stream: AdvanceStream, mutation: OwnerMutation, now_us: i64,
     ) -> io::Result<SegReply> {
         let peer = KeeperId(caller.node.0);
         let issuer = match &mutation {
@@ -57,7 +57,7 @@ impl OwnerJournals {
             return Ok(SegReply::Refused(SegRefusal::Malformed));
         }
 
-        self.with_journal(stream, |journal| apply(journal, mutation))
+        self.with_journal(stream, |journal| apply(journal, mutation, now_us))
     }
 
     pub(in crate::store) fn page(
@@ -143,7 +143,7 @@ impl OwnerJournals {
             }
             self.deadlines.lock().remove(&(at, digest));
             slot.deadline = None;
-            let result = slot.journal.as_mut().expect("scheduled journal").prune(now_us);
+            let result = slot.journal.as_mut().expect("scheduled journal").maintain(now_us);
             self.reschedule(&mut slot, &stream, digest);
             if let Err(error) = result && outcome.is_ok() {
                 outcome = Err(error);
@@ -168,7 +168,7 @@ impl OwnerJournals {
     }
 }
 
-fn apply(journal: &mut OwnerJournal, mutation: OwnerMutation) -> io::Result<SegReply> {
+fn apply(journal: &mut OwnerJournal, mutation: OwnerMutation, now_us: i64) -> io::Result<SegReply> {
     let ack = |seq| SegReply::OwnerAdvanced { seq };
     let busy = SegReply::Refused(SegRefusal::Unavailable);
     Ok(match mutation {
@@ -192,7 +192,7 @@ fn apply(journal: &mut OwnerJournal, mutation: OwnerMutation) -> io::Result<SegR
         }
         OwnerMutation::Replicate(checkpoint) => {
             let seq = checkpoint.position.seq;
-            if journal.replicate_checkpoint(checkpoint)? { ack(seq) } else { busy }
+            if journal.replicate_checkpoint(checkpoint, now_us)? { ack(seq) } else { busy }
         }
     })
 }

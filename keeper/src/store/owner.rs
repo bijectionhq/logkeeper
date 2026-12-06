@@ -17,7 +17,7 @@ use super::durability;
 use super::format::{Frame, corrupt, ensure_dir, frame, open_append, publish, read_frame, required_frame};
 use codec::Record;
 
-const MAGIC: &[u8; 8] = b"LKAOWN03";
+const MAGIC: &[u8; 8] = b"LKAOWN04";
 const WAL_NAME: &str = "owner.wal";
 const PRUNE_KEYS: u32 = 128;
 const MIN_COMPACTION_TAIL: u64 = 1 << 20;
@@ -168,12 +168,12 @@ impl OwnerJournal {
         Ok(self.state.next_checkpoint(after))
     }
 
-    pub fn replicate_checkpoint(&mut self, checkpoint: OwnerCheckpoint) -> io::Result<bool> {
+    pub fn replicate_checkpoint(&mut self, checkpoint: OwnerCheckpoint, now_us: i64) -> io::Result<bool> {
         self.writable()?;
         let known = self.state.has_checkpoint(&checkpoint.position);
-        let admitted = self.state.replicate_checkpoint(checkpoint.clone());
+        let admitted = self.state.replicate_checkpoint(checkpoint.clone(), now_us);
         if admitted && !known {
-            self.persist(Record::Replica(checkpoint))?;
+            self.persist(Record::Replica { at_us: now_us, checkpoint })?;
         }
         Ok(admitted)
     }
@@ -200,6 +200,14 @@ impl OwnerJournal {
         Ok(changed)
     }
 
+    fn maintain(&mut self, now_us: i64) -> io::Result<()> {
+        if self.checkpoint_due(now_us) {
+            self.checkpoint(now_us)?;
+        }
+        self.prune(now_us)?;
+        Ok(())
+    }
+
     fn compaction_due(&self) -> bool {
         self.tail_bytes >= self.image_bytes.max(MIN_COMPACTION_TAIL)
     }
@@ -208,7 +216,7 @@ impl OwnerJournal {
         if self.failed {
             return None;
         }
-        if self.compaction_due() { Some(i64::MIN) } else { self.state.next_prune() }
+        if self.compaction_due() { Some(i64::MIN) } else { self.state.next_maintenance() }
     }
 
     fn compact(&mut self) -> io::Result<()> {
@@ -296,7 +304,7 @@ fn replay(state: &mut OwnerStream, record: Record) -> bool {
         Record::Checkpoint { at_us, checkpoint } => {
             checkpoint.position.seq > state.last_checkpoint() && state.checkpoint(at_us) == checkpoint
         }
-        Record::Replica(checkpoint) => state.replicate_checkpoint(checkpoint),
+        Record::Replica { at_us, checkpoint } => state.replicate_checkpoint(checkpoint, at_us),
         Record::Prune { now_us, keys } => state.prune(now_us, keys as usize),
     }
 }
@@ -324,7 +332,7 @@ mod tests {
     fn old_format_and_wrong_stream_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
-        for old in [b"LKAOWN01", b"LKAOWN02"] {
+        for old in [b"LKAOWN01", b"LKAOWN02", b"LKAOWN03"] {
             std::fs::write(path.join(WAL_NAME), old).unwrap();
             let error = OwnerJournal::open(path, stream(), KeeperId(1)).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -384,6 +392,45 @@ mod tests {
     }
 
     #[test]
+    fn expired_checkpoint_runs_stay_retired_through_replay_and_compaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let stream = stream();
+        let owner = KeeperId(2);
+        let source = SourceIncarnation { keeper: KeeperId(1), incarnation: 47 };
+        let open = || OwnerJournal::open(directory.path(), stream.clone(), owner).unwrap();
+        let mut journal = open();
+        assert!(journal.begin_backfill(source, 0, 0).unwrap());
+        assert_eq!(journal.ingest(observation(source, 1, b"a", 1)).unwrap(), Ok(1));
+
+        let old = OwnerCursor { stream: stream.clone(), owner: KeeperId(1), generation: 7, seq: 0 };
+        let first = OwnerCheckpoint { position: old.clone(), previous: None, changes: Default::default() };
+        let newer = OwnerCursor { seq: 5, ..old.clone() };
+        let full = OwnerCheckpoint { position: newer.clone(), previous: None, changes: [(source, 1)].into() };
+        assert_eq!(journal.page(Some(&old), &stream.range, 1), Err(OwnerReadError::Busy));
+        assert!(journal.replicate_checkpoint(first.clone(), 0).unwrap());
+        assert!(journal.replicate_checkpoint(full, 20_000_000).unwrap());
+
+        journal.maintain(10).unwrap();
+        assert_eq!(journal.state.last_checkpoint(), 1);
+        assert!(journal.page(Some(&old), &stream.range, 1).is_ok());
+        journal.maintain(79_999_999).unwrap();
+        assert!(journal.state.has_checkpoint(&old));
+        journal.maintain(80_000_000).unwrap();
+        drop(journal);
+
+        let mut journal = open();
+        assert!(matches!(journal.page(Some(&old), &stream.range, 1), Err(OwnerReadError::CursorExpired { .. })));
+        assert!(journal.page(Some(&newer), &stream.range, 1).unwrap().entries.is_empty());
+        assert!(!journal.replicate_checkpoint(first, 80_000_001).unwrap());
+        journal.compact().unwrap();
+        drop(journal);
+        let journal = open();
+        assert!(!journal.state.has_checkpoint(&old));
+        assert!(journal.state.has_checkpoint(&newer));
+        assert_eq!(journal.state.last_checkpoint(), 1);
+    }
+
+    #[test]
     fn compact_owner_journal_preserves_sparse_entries_and_checkpoint_deltas() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
@@ -408,7 +455,7 @@ mod tests {
         let foreign = OwnerCursor { owner: KeeperId(1), generation: 1, seq: 25, ..origin.clone() };
         assert!(journal.replicate_checkpoint(OwnerCheckpoint {
             position: foreign.clone(), previous: None, changes: [(x, 16), (y, 1)].into(),
-        }).unwrap());
+        }, 12).unwrap());
         assert!(journal.prune(60_000_001).unwrap());
         let before = journal.wal.metadata().unwrap().len();
         journal.compact().unwrap();

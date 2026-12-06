@@ -134,7 +134,7 @@ impl SegmentStore {
     pub fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
         match request {
             SegRequest::Witness { cell, nonce } => self.witness(caller, &cell, &nonce),
-            SegRequest::OwnerAdvance { stream, mutation } => self.owner_journals.receive(caller, stream, mutation),
+            SegRequest::OwnerAdvance { stream, mutation } => self.owner_journals.receive(caller, stream, mutation, (self.clock)()),
             SegRequest::ReadAdvances { stream, cursor, interval, limit } => {
                 self.owner_journals.page(caller, stream, cursor.as_ref(), &interval, limit as usize)
             }

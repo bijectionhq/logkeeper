@@ -76,16 +76,16 @@ fn delivered(page: &OwnerPage) -> Vec<(u64, SourceIncarnation, u64)> {
 fn handoff_uses_greatest_checkpoint_and_minimum_position_in_receiving_order() {
     let mut a = owner(A, 7);
     let mut b = owner(B, 8);
-    assert!(b.replicate_checkpoint(a.checkpoint(0)));
+    assert!(b.replicate_checkpoint(a.checkpoint(0), 0));
     ingest(&mut a, X, 1);
     ingest(&mut a, X, 2);
     let checkpoint = a.checkpoint(1);
     assert_eq!(checkpoint.changes, BTreeMap::from([(X, 2)]));
-    assert!(b.replicate_checkpoint(checkpoint));
+    assert!(b.replicate_checkpoint(checkpoint, 0));
     ingest(&mut a, Y, 1);
     let saved = page(&a, None, 3).next;
     ingest(&mut a, Y, 2);
-    assert!(b.replicate_checkpoint(a.checkpoint(2)));
+    assert!(b.replicate_checkpoint(a.checkpoint(2), 0));
 
     ingest(&mut b, Y, 1);
     ingest(&mut b, X, 1);
@@ -104,12 +104,12 @@ fn handoff_uses_greatest_checkpoint_and_minimum_position_in_receiving_order() {
 fn handoff_returns_a_plain_cursor_even_when_a_delivered_entry_is_later_in_b() {
     let mut a = owner(A, 7);
     let mut b = owner(B, 8);
-    assert!(b.replicate_checkpoint(a.checkpoint(0)));
+    assert!(b.replicate_checkpoint(a.checkpoint(0), 0));
     ingest(&mut a, X, 1);
     ingest(&mut a, Y, 1);
     let checkpoint = a.checkpoint(1);
     let saved = checkpoint.position.clone();
-    assert!(b.replicate_checkpoint(checkpoint));
+    assert!(b.replicate_checkpoint(checkpoint, 0));
     ingest(&mut b, X, 1);
     ingest(&mut b, X, 2);
     ingest(&mut b, Y, 1);
@@ -140,7 +140,7 @@ fn gaps_hold_back_backfill_and_watermarks_and_retries_keep_the_owner_position() 
     let mut a = owner(A, 7);
     let origin = a.checkpoint(0);
     let cursor = origin.position.clone();
-    assert!(b.replicate_checkpoint(origin));
+    assert!(b.replicate_checkpoint(origin, 0));
     assert_eq!(b.page(Some(&cursor), &stream().range, 2), Err(OwnerReadError::Busy));
 }
 
@@ -149,7 +149,7 @@ fn unchanged_sources_are_omitted_from_deltas_and_full_vectors_restart_the_chain(
     let mut a = owner(A, 7);
     let mut b = owner(B, 8);
     let origin = a.checkpoint(0);
-    assert!(b.replicate_checkpoint(origin));
+    assert!(b.replicate_checkpoint(origin, 0));
     ingest(&mut a, Y, 1);
     for seq in 1..=65 {
         ingest(&mut a, X, seq);
@@ -161,22 +161,22 @@ fn unchanged_sources_are_omitted_from_deltas_and_full_vectors_restart_the_chain(
             BTreeMap::from([(X, seq)])
         });
         assert_eq!(checkpoint.previous.is_none(), seq == 65);
-        assert!(b.replicate_checkpoint(checkpoint.clone()));
-        assert!(b.replicate_checkpoint(checkpoint.clone()));
-        assert_eq!(b.checkpoints.at(&checkpoint.position), Some(want));
+        assert!(b.replicate_checkpoint(checkpoint.clone(), 0));
+        assert!(b.replicate_checkpoint(checkpoint.clone(), 0));
+        assert_eq!(b.checkpoints.at(&checkpoint.position), Ok(Some(want)));
         assert!(!a.checkpoint_due(at));
     }
 }
 
 #[test]
-fn missing_checkpoint_is_local_expiry_and_another_owner_can_translate() {
+fn missing_history_is_busy_and_another_owner_can_translate() {
     let mut a = owner(A, 7);
     let mut b = owner(B, 8);
     let c = owner(KeeperId(3), 9);
     let origin = a.checkpoint(0);
     let cursor = origin.position.clone();
-    assert!(b.replicate_checkpoint(origin));
-    assert!(matches!(c.page(Some(&cursor), &stream().range, 1), Err(OwnerReadError::CursorExpired { .. })));
+    assert!(b.replicate_checkpoint(origin, 0));
+    assert_eq!(c.page(Some(&cursor), &stream().range, 1), Err(OwnerReadError::Busy));
     assert_eq!(page(&b, Some(&cursor), 1).next.owner, B);
 }
 
@@ -217,7 +217,7 @@ fn translated_floor_checks_the_affected_interval_and_each_source() {
     let mut b = owner(B, 8);
     let checkpoint = a.checkpoint(0);
     let origin = checkpoint.position.clone();
-    assert!(b.replicate_checkpoint(checkpoint));
+    assert!(b.replicate_checkpoint(checkpoint, 0));
     assert_eq!(b.ingest(observation_at(X, 1, b"a", 1)), Ok(1));
     assert_eq!(b.ingest(observation_at(X, 2, b"a", 200)), Ok(2));
     assert_eq!(b.ingest(observation_at(Y, 1, b"b", 200)), Ok(3));

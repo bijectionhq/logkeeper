@@ -1383,3 +1383,19 @@ maps-to: PoolFeed::{advances,advance_position}; OwnerJournals::{page,position}; 
 mutation-controls: Serve a foreign pool, expose an empty tail during backfill,
   omit the issuing owner from the cursor, advance a same-owner zero-limit probe,
   use a cursor from another shard, or accept a retired keeper-local request.
+
+## POOLFEED-OWNER-RETAIN Expire superseded checkpoint runs by deadline
+
+status: todo
+files: keeper/src/advances/owner/{checkpoints,snapshot}.rs; keeper/src/store/owner/{codec,incoming}.rs; keeper/src/store/owner.rs
+obligation: A full checkpoint and its deltas retire only after the next full
+  checkpoint has survived the retention interval at this owner. The surviving
+  runs decode independently. Snapshot and tail replay preserve their receipt
+  times and refuse a retransmission below the surviving base. A known history
+  can establish that a cursor precedes its oldest surviving base. An owner
+  without that history answers Busy. Local checkpoints schedule maintenance
+  after the entry threshold or elapsed deadline.
+maps-to: Checkpoints::{replicate,at,prune,next_record_at}; OwnerJournal::{maintain,open_with_sync}
+mutation-controls: Drop a base before its deltas, expire the newest run, extend
+  a run on duplicate receipt, resurrect an expired full base after reopen, or
+  treat an unknown issuer history as a certified retirement.

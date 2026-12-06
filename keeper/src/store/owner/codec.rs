@@ -13,7 +13,7 @@ pub(super) enum Record {
     Accepted { seq: u64, advance: SourceAdvance },
     Watermark { source: SourceIncarnation, through: u64, at_us: i64 },
     Checkpoint { at_us: i64, checkpoint: OwnerCheckpoint },
-    Replica(OwnerCheckpoint),
+    Replica { at_us: i64, checkpoint: OwnerCheckpoint },
     Prune { now_us: i64, keys: u32 },
 }
 
@@ -112,8 +112,9 @@ pub(super) fn encode_image(image: &OwnerImage) -> Vec<u8> {
             out.extend_from_slice(&entry.seq.to_be_bytes());
             put_advance(&mut out, &entry.advance);
         }
-        OwnerImage::Checkpoint(checkpoint) => {
+        OwnerImage::Checkpoint { retained_at, checkpoint } => {
             out.push(4);
+            out.extend_from_slice(&retained_at.to_be_bytes());
             put_checkpoint(&mut out, checkpoint);
         }
     }
@@ -135,7 +136,7 @@ pub(super) fn decode_image(bytes: &[u8], stream: &AdvanceStream) -> Option<Owner
             retained_at: i64::from_be_bytes(input.take()?),
             entry: OwnerAdvance { seq: input.seq()?, advance: input.advance()? },
         },
-        4 => OwnerImage::Checkpoint(input.checkpoint(stream)?),
+        4 => OwnerImage::Checkpoint { retained_at: i64::from_be_bytes(input.take()?), checkpoint: input.checkpoint(stream)? },
         _ => return None,
     };
     input.0.is_empty().then_some(image)
@@ -167,8 +168,9 @@ impl Record {
                 out.extend_from_slice(&at_us.to_be_bytes());
                 put_checkpoint(&mut out, checkpoint);
             }
-            Self::Replica(checkpoint) => {
+            Self::Replica { at_us, checkpoint } => {
                 out.push(5);
+                out.extend_from_slice(&at_us.to_be_bytes());
                 put_checkpoint(&mut out, checkpoint);
             }
             Self::Prune { now_us, keys } => {
@@ -198,7 +200,7 @@ impl Record {
                 at_us: i64::from_be_bytes(input.take()?),
                 checkpoint: input.checkpoint(stream)?,
             },
-            5 => Self::Replica(input.checkpoint(stream)?),
+            5 => Self::Replica { at_us: i64::from_be_bytes(input.take()?), checkpoint: input.checkpoint(stream)? },
             6 => Self::Prune {
                 now_us: i64::from_be_bytes(input.take()?),
                 keys: u32::from_be_bytes(input.take()?),

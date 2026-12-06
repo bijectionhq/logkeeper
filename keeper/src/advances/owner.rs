@@ -169,7 +169,7 @@ impl OwnerStream {
     }
 
     pub fn checkpoint_due(&self, now_us: i64) -> bool {
-        self.checkpoints.due(self.high(), now_us)
+        self.checkpoints.next_record_at(self.high()).is_some_and(|at| at <= now_us)
     }
 
     pub fn checkpoint(&mut self, now_us: i64) -> OwnerCheckpoint {
@@ -183,10 +183,10 @@ impl OwnerStream {
         self.checkpoints.next_local(after)
     }
 
-    pub fn replicate_checkpoint(&mut self, checkpoint: OwnerCheckpoint) -> bool {
+    pub fn replicate_checkpoint(&mut self, checkpoint: OwnerCheckpoint, now_us: i64) -> bool {
         let from = &checkpoint.position;
         (from.owner, from.generation) != (self.origin.owner, self.origin.generation)
-            && self.checkpoints.replicate(checkpoint)
+            && self.checkpoints.replicate(checkpoint, now_us)
     }
 
     pub(crate) fn ready_for_reads(&self) -> Result<(), OwnerReadError> {
@@ -240,7 +240,7 @@ impl OwnerStream {
     fn translate(
         &self, from: &OwnerCursor, interval: &FeedKeyRange, limit: usize,
     ) -> Result<(Vec<OwnerAdvance>, u64), OwnerReadError> {
-        let vector = self.checkpoints.at(from).ok_or_else(|| self.expired(interval))?;
+        let vector = self.checkpoints.at(from)?.ok_or_else(|| self.expired(interval))?;
         let mut starts = Vec::new();
         let mut expired = false;
         for (&source, state) in &self.sources {
@@ -295,11 +295,15 @@ impl OwnerStream {
             self.discard(removed);
             changed = true;
         }
-        changed
+        self.checkpoints.prune(now_us, keys) || changed
     }
 
-    pub(crate) fn next_prune(&self) -> Option<i64> {
-        self.retention.next_deadline()
+    pub(crate) fn next_maintenance(&self) -> Option<i64> {
+        [
+            self.retention.next_deadline(),
+            self.checkpoints.next_expiry(),
+            self.checkpoints.next_record_at(self.high()),
+        ].into_iter().flatten().min()
     }
 
     fn discard(&mut self, removed: Removed) {

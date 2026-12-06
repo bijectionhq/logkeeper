@@ -26,7 +26,7 @@ pub(crate) enum OwnerImage {
         source_floors: BTreeMap<SourceIncarnation, u64>,
     },
     Entry { retained_at: i64, entry: OwnerAdvance },
-    Checkpoint(OwnerCheckpoint),
+    Checkpoint { retained_at: i64, checkpoint: OwnerCheckpoint },
 }
 
 impl OwnerStream {
@@ -58,8 +58,8 @@ impl OwnerStream {
                 write(OwnerImage::Entry { retained_at, entry: self.entries[&seq].clone() })?;
             }
         }
-        for checkpoint in self.checkpoints.records() {
-            write(OwnerImage::Checkpoint(checkpoint.clone()))?;
+        for (retained_at, checkpoint) in self.checkpoints.records() {
+            write(OwnerImage::Checkpoint { retained_at, checkpoint: checkpoint.clone() })?;
         }
         Ok(())
     }
@@ -68,6 +68,7 @@ impl OwnerStream {
         if head.retired_floor > head.high {
             return false;
         }
+        self.checkpoints.start_image();
         self.high = head.high;
         self.retired_floor = head.retired_floor;
         true
@@ -123,10 +124,10 @@ impl OwnerStream {
                 self.index_entry(seq, advance);
                 true
             }
-            OwnerImage::Checkpoint(checkpoint) => {
+            OwnerImage::Checkpoint { retained_at, checkpoint } => {
                 let p = &checkpoint.position;
                 let local = (p.owner, p.generation) == (self.origin.owner, self.origin.generation);
-                (!local || p.seq <= self.high) && self.checkpoints.replicate(checkpoint)
+                (!local || p.seq <= self.high) && self.checkpoints.replicate(checkpoint, retained_at)
             }
         }
     }

@@ -1511,10 +1511,10 @@ fn owner_wal_replays_positions_watermarks_and_replicated_checkpoints() {
     let mut b = OwnerJournal::open(&b_path, stream.clone(), KeeperId(2)).unwrap();
     assert!(a.begin_backfill(source, 0, 0).unwrap());
     assert!(b.begin_backfill(source, 0, 2).unwrap());
-    assert!(b.replicate_checkpoint(a.checkpoint(WALL_US).unwrap()).unwrap());
+    assert!(b.replicate_checkpoint(a.checkpoint(WALL_US).unwrap(), WALL_US).unwrap());
     assert_eq!(a.ingest(first.clone()).unwrap(), Ok(1));
     let checkpoint = a.checkpoint(WALL_US).unwrap();
-    assert!(b.replicate_checkpoint(checkpoint.clone()).unwrap());
+    assert!(b.replicate_checkpoint(checkpoint.clone(), WALL_US).unwrap());
     assert_eq!(a.ingest(last.clone()).unwrap(), Ok(2));
     assert_eq!(b.ingest(first).unwrap(), Ok(1));
     assert_eq!(b.ingest(last.clone()).unwrap(), Ok(2));
@@ -1535,7 +1535,7 @@ fn owner_wal_replays_positions_watermarks_and_replicated_checkpoints() {
 
     let second = a.checkpoint(WALL_US + 1_000_000).unwrap();
     assert_eq!(second.previous, Some(1));
-    assert!(b.replicate_checkpoint(second.clone()).unwrap());
+    assert!(b.replicate_checkpoint(second.clone(), WALL_US).unwrap());
     let tail = b.page(Some(&second.position), &stream.range, 1).unwrap();
     assert!(tail.entries.is_empty());
     assert_eq!(tail.next, translated.next);

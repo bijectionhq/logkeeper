@@ -329,7 +329,7 @@ tail use the owner-addressed wire. A selection over feed-key shards calls only t
 owners. The RTDB routing and serving schedule remain separate integration work.
 
 The keeper's owner state implements indexed pages, checkpoint reconstruction and the one-page
-translation. Its `LKAOWN03` journal binds the stream, owner and generation. An atomically replaced
+translation. Its `LKAOWN04` journal binds the stream, owner and generation. An atomically replaced
 snapshot keeps the retained entries, exact floors, durable checkpoints and source progress.
 Opening a journal reads its snapshot and tail. The journal refuses earlier versions.
 The serving process uses an index of due journals to reclaim expired keys and rewrite each
@@ -342,7 +342,9 @@ the retained prefix through a sampled cut, resumes from the owner's durable sour
 delivers the time promise after that owner acknowledges all covered entries.
 Checkpoint turns seek the next synced link in the issuer's chain independently for each replica.
 The serving process still needs to schedule these turns from shard and membership changes.
-Checkpoint expiry and shard hand-off are pending.
+The journal schedules local checkpoints and expires superseded runs only after
+the successor full base has been retained for the observation window. A replica
+without the issuer's history returns Busy. Shard hand-off is pending.
 
 **Stream and owners.** A stream is `S = (cell, pool, shard range)`, where the range is one of RTDB's
 splitting feed-key shards. Its owners at membership epoch E are `O_E(S)`: the first r = 3 keepers by
