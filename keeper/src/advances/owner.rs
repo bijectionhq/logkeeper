@@ -189,15 +189,28 @@ impl OwnerStream {
             && self.checkpoints.replicate(checkpoint)
     }
 
+    pub(crate) fn ready_for_reads(&self) -> Result<(), OwnerReadError> {
+        if self.sources.is_empty() || self.pending_backfills != 0 {
+            return Err(OwnerReadError::Busy);
+        }
+        Ok(())
+    }
+
+    pub fn position(&self) -> Result<OwnerCursor, OwnerReadError> {
+        self.ready_for_reads()?;
+        Ok(OwnerCursor { seq: self.high, ..self.origin.clone() })
+    }
+
     pub fn page(
         &self, cursor: Option<&OwnerCursor>, interval: &FeedKeyRange, limit: usize,
     ) -> Result<OwnerPage, OwnerReadError> {
         if !interval.valid() || !self.origin.stream.range.covers(interval)
-            || cursor.is_some_and(|cursor| cursor.stream != self.origin.stream)
+            || cursor.is_some_and(|cursor| cursor.stream.scope != self.origin.stream.scope
+                || !cursor.stream.range.covers(&self.origin.stream.range))
         {
             return Err(OwnerReadError::Invalid);
         }
-        if self.pending_backfills != 0 {
+        if self.pending_backfills != 0 || cursor.is_some_and(|cursor| cursor.stream != self.origin.stream) {
             return Err(OwnerReadError::Busy);
         }
 

@@ -23,7 +23,7 @@ mod store;
 mod witness;
 
 pub use advances::{
-    AdvanceFeed, OutboxAdvance, OutboxPosition, OutboxRead, OwnerStream,
+    OutboxAdvance, OutboxPosition, OutboxRead, OwnerStream,
 };
 pub use crate::core::{DEFAULT_EXPIRY_MS, Segments};
 pub use identity::KeeperIdentity;

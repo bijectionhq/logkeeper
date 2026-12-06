@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use logkeeper_contract::{
-    AdvanceCursor, AdvanceInterval, AdvancePage, CellId, D_SEG, DbId, DbRef, FeedKey, FeedKeyRange,
+    CellId, D_SEG, DbId, DbRef, FeedKey, FeedKeyRange,
     LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Scope, SegmentGenesis,
 };
 
@@ -81,19 +81,17 @@ fn records(store: &SegmentStore, genesis: &SegmentGenesis, from: u64) -> SegRepl
     step(store, SegRequest::Read { segment: genesis.id(), from: Lsn(from), max: 10 })
 }
 
-fn advance_request(cursor: Option<AdvanceCursor>) -> SegRequest {
-    SegRequest::Advances {
-        scope: caller().scope,
-        intervals: vec![AdvanceInterval { range: Default::default(), cursor }],
-        limit: 32,
-    }
+use crate::advances::local_tests::{AdvanceCursor, AdvanceInterval, AdvancePage, Advances, LocalReadError};
+
+fn local_advances(
+    store: &SegmentStore, cursor: Option<AdvanceCursor>, limit: u32,
+) -> Result<Advances, LocalReadError> {
+    let interval = AdvanceInterval { range: Default::default(), cursor };
+    store.commit.local_advances(&caller().scope, &[interval], limit)
 }
 
 fn advances(store: &SegmentStore, cursor: Option<AdvanceCursor>) -> AdvancePage {
-    match step(store, advance_request(cursor)) {
-        SegReply::Advances(mut result) => result.pages.remove(0),
-        reply => panic!("expected an advance page, got {reply:?}"),
-    }
+    local_advances(store, cursor, 32).unwrap().pages.remove(0)
 }
 
 fn outbox_stream() -> AdvanceStream {
@@ -644,6 +642,17 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     let refused = SegReply::Refused(SegRefusal::NotInScope);
     let busy = SegReply::Refused(SegRefusal::Unavailable);
     let ack = |seq| SegReply::OwnerAdvanced { seq };
+    let read = |store: &SegmentStore, reader: &Caller, cursor| {
+        let request = SegRequest::ReadAdvances {
+            stream: stream.clone(), interval: stream.range.clone(), cursor, limit: 1,
+        };
+        let request = wire::decode_request(&wire::encode_request(&request)).unwrap();
+        let reply = store.step(reader, request).unwrap();
+        wire::decode_reply(&wire::encode_reply(&reply)).unwrap()
+    };
+    let tail = |store: &SegmentStore| {
+        store.step(&caller(), SegRequest::AdvancePosition { stream: stream.clone() }).unwrap()
+    };
     let start = OwnerMutation::Backfill { source, floor: 0, through: 2 };
     for outsider in [
         caller(),
@@ -653,7 +662,11 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
         assert_eq!(receive(&owner, &outsider, start.clone()), refused);
     }
     assert_eq!(std::fs::read_dir(owner_path.join("advance-owner")).unwrap().count(), 0);
+    assert_eq!(read(&owner, &peer, None), refused);
+    assert_eq!(tail(&owner), busy);
     assert_eq!(send(&owner, start.clone()), ack(0));
+    assert_eq!(read(&owner, &caller(), None), busy);
+    assert_eq!(tail(&owner), busy);
     let close = OwnerMutation::Watermark { source, through: watermark.through.sequence, at_us: watermark.at_us };
     assert_eq!(send(&owner, close.clone()), busy);
     assert_eq!(send(&owner, OwnerMutation::Forward(entries[1].clone())), busy);
@@ -669,6 +682,17 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     assert_eq!(send(&owner, OwnerMutation::Backfill { source, floor: 2, through: 2 }), busy);
     assert_eq!(send(&owner, OwnerMutation::Forward(entries[1].clone())), ack(2));
     assert_eq!(send(&owner, close), ack(2));
+    let SegReply::OwnerPage(first) = read(&owner, &caller(), None) else {
+        panic!("ready owner must expose the forwarded prefix");
+    };
+    assert_eq!(first.entries[0].advance, entries[0]);
+    assert_eq!(first.next.owner, KeeperId(2));
+    assert_eq!(first.complete_through, Some(watermark.at_us));
+    let SegReply::OwnerPage(second) = read(&owner, &caller(), Some(first.next)) else {
+        panic!("owner cursor must resume the same generation");
+    };
+    assert_eq!(second.entries[0].advance, entries[1]);
+    assert_eq!(tail(&owner), SegReply::AdvancePosition(second.next.clone()));
     let position = OwnerCursor { stream: stream.clone(), generation: 4, owner: KeeperId(1), seq: 0 };
     let origin = OwnerMutation::Replicate(OwnerCheckpoint { position: position.clone(), previous: None, changes: Default::default() });
     let delta = OwnerMutation::Replicate(OwnerCheckpoint {
@@ -681,6 +705,7 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     drop(owner);
     let owner = open_owner();
     assert_eq!(send(&owner, delta), ack(2));
+    assert_eq!(tail(&owner), SegReply::AdvancePosition(second.next));
     owner_clock.store(WALL_US + 59_999_999, Ordering::SeqCst);
     owner.maintain_owner_advances().unwrap();
     assert_eq!(send(&owner, OwnerMutation::Forward(entries[0].clone())), ack(1));
@@ -1277,7 +1302,7 @@ fn the_advance_window_is_timed_and_gaps_are_local_to_the_requested_keys() {
     let isolated = feed.page(&other_scope, std::slice::from_ref(&all), 1).unwrap();
     assert_eq!(isolated.pages[0].next.sequence, 1);
     feed.set_byte_limit(0);
-    let Err(SegRefusal::CursorExpired { interval: 1, floor }) = feed.page(&scope, &split, 1) else {
+    let Err(LocalReadError::CursorExpired { interval: 1, floor }) = feed.page(&scope, &split, 1) else {
         panic!("only the right interval has a gap");
     };
     assert_eq!(floor.sequence, 4_097);
@@ -1294,18 +1319,18 @@ fn the_advance_window_is_timed_and_gaps_are_local_to_the_requested_keys() {
     }], 1).unwrap().pages[1].next, floor);
 
     feed.prune(WALL_US + 60_000_000, usize::MAX);
-    assert_eq!(feed.page(&scope, &[left_current, right], 0), Err(SegRefusal::CursorExpired {
+    assert_eq!(feed.page(&scope, &[left_current, right], 0), Err(LocalReadError::CursorExpired {
         interval: 1, floor,
     }));
     // Once the key is reclaimed, an older cursor uses the scope watermark.
-    let Err(SegRefusal::CursorExpired { interval: 0, floor }) = feed.page(&scope, &split, 1) else {
+    let Err(LocalReadError::CursorExpired { interval: 0, floor }) = feed.page(&scope, &split, 1) else {
         panic!("a cursor below the reclaimed floor must reconcile");
     };
     assert_eq!(floor.sequence, 4_097);
     assert_eq!(floor.range, split[0].range);
     assert!(matches!(select(&feed, &left_stream, 1),
         OutboxRead::Gap { floor } if floor.offset == 4_097));
-    assert!(matches!(feed.page(&other_scope, &[all], 1), Err(SegRefusal::CursorExpired {
+    assert!(matches!(feed.page(&other_scope, &[all], 1), Err(LocalReadError::CursorExpired {
         floor: AdvanceCursor { sequence: 1, .. }, ..
     })));
 }
@@ -1357,8 +1382,8 @@ fn idle_maintenance_removes_the_checkpoint_and_reopen_preserves_floor_and_sequen
 
     let store = open(dir.path());
     assert_eq!(
-        step(&store, advance_request(Some(origin))),
-        SegReply::Refused(SegRefusal::CursorExpired { interval: 0, floor: tail.clone() }),
+        local_advances(&store, Some(origin), 32),
+        Err(LocalReadError::CursorExpired { interval: 0, floor: tail.clone() }),
     );
     let OutboxRead::Gap { floor } = store.advance_outbox(&stream, Some(&source_origin), 1).unwrap() else {
         panic!("source must report its reclaimed floor after reopening");
@@ -1410,8 +1435,8 @@ fn a_removal_marker_ahead_of_the_cut_covers_only_its_shard() {
     // both keys' advances, but only the first is covered by the marker.
     drop(wal);
     let store = open(dir.path());
-    let SegReply::Refused(SegRefusal::CursorExpired { interval: 0, floor }) =
-        step(&store, advance_request(Some(origin))) else {
+    let Err(LocalReadError::CursorExpired { interval: 0, floor }) =
+        local_advances(&store, Some(origin), 32) else {
             panic!("expected a durable retirement floor");
         };
     assert_eq!(floor.sequence, 1);
@@ -1455,9 +1480,8 @@ fn checkpoint_advance_payloads_are_loaded_only_when_selected() {
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(path, bytes).unwrap();
     let store = open(dir.path());
-    let SegRequest::Advances { scope, intervals, .. } = advance_request(None) else { unreachable!() };
-    assert!(matches!(step(&store, SegRequest::Advances { scope, intervals, limit: 0 }), SegReply::Advances(_)));
-    assert_eq!(step(&store, advance_request(None)), SegReply::Refused(SegRefusal::Unavailable));
+    assert!(local_advances(&store, None, 0).is_ok());
+    assert_eq!(local_advances(&store, None, 32), Err(LocalReadError::Unavailable));
 }
 
 #[test]

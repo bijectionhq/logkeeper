@@ -275,19 +275,11 @@ maxima give the live floor, and each covered prefix seeks past the cursor in seq
 merges the first entries from those seeks up to the requested limit. Work depends on key width,
 ordered index seeks and page size.
 
-`AdvanceCursor { generation, sequence, scope, range }` binds the exclusive position in a keeper's
-scope and interval. `None` starts at zero in the current generation. A child interval may resume from
-a containing parent's cursor. The page returns the sequence of its last entry, or the scope's
-high-water mark when a positive-limit page is empty. A zero limit checks cursors without advancing.
-
-`CursorExpired { interval, floor }` returns the first invalid interval's request index and its
-exclusive resume cursor. The floor sequence is the greater of the scope retirement watermark and
-the greatest discarded sequence among the remaining keys inside that interval, with zero as the
-initial value. Since reclamation removes the retired key identities, a cursor below the scope
-watermark may need reconciliation even for an interval with no previously discarded entry.
-A cursor can also fail validation when its generation, scope, coverage or upper sequence has changed. Reread the head feed for the named
-interval and resume that interval from `Some(floor)`. Other interval cursors remain usable.
-Reconcile again if the floor expires during catch-up. Persist each cursor after processing its entries.
+The source index uses its durable generation and an exclusive scope-wide offset. A range
+gap carries its discard floor, bounded below by the scope retirement watermark. Since
+reclamation removes the retired key identities, an offset below that watermark may need
+reconciliation even for an interval with no previously discarded entry. A positive-limit
+empty read advances to the scope high water. A zero-limit probe leaves its offset unchanged.
 
 Every returned entry carries its genesis. The wire encodes the full genesis at the first occurrence of
 each segment in each reply, including resumed replies. Request, page and entry envelopes have reserved
@@ -332,9 +324,9 @@ acceptance timestamp.
 
 ### Owner-addressed advance streams (audit-4 B4; design, not built)
 
-Status: design ruled 2026-12-05 by the design partner; not implemented. Today a pool watch must name a
-keeper for each `PoolFeed::advances` call, so RTDB polling and `feed_position` ask every keeper. This
-section removes that: a selection over feed-key shards calls only those shards' owners.
+Status: design ruled 2026-12-05 by the design partner. Logkeeper's PoolFeed read and stream
+tail use the owner-addressed wire. A selection over feed-key shards calls only those shards'
+owners. The RTDB routing and serving schedule remain separate integration work.
 
 The keeper's owner state implements indexed pages, checkpoint reconstruction and the one-page
 translation. Its `LKAOWN03` journal binds the stream, owner and generation. An atomically replaced
@@ -350,7 +342,7 @@ the retained prefix through a sampled cut, resumes from the owner's durable sour
 delivers the time promise after that owner acknowledges all covered entries.
 Checkpoint turns seek the next synced link in the issuer's chain independently for each replica.
 The serving process still needs to schedule these turns from shard and membership changes.
-Checkpoint expiry and pool feed routing are pending.
+Checkpoint expiry and shard hand-off are pending.
 
 **Stream and owners.** A stream is `S = (cell, pool, shard range)`, where the range is one of RTDB's
 splitting feed-key shards. Its owners at membership epoch E are `O_E(S)`: the first r = 3 keepers by
@@ -407,7 +399,7 @@ The client treats a repeated entry as a no-op by the existing (segment, end, com
 `SealAdvance::links_onto`; it keeps no per-source high-water state. Aligned checkpoints are an
 optional optimization. If B holds no checkpoint of A at or below p, the
 cursor is older than A's oldest retained checkpoint: a real retention gap, so
-`CursorExpired { interval, floor }` for that (S, interval) only. A cursor below B's backfill floor
+`CursorExpired { floor }` for the queried (S, interval) only. A cursor below B's backfill floor
 expires only when it is a real retention gap on every live owner.
 
 **Hand-off and readiness.** A new owner backfills each source's retained sub-stream and records a

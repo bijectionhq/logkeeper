@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use logkeeper_contract::{
-    AdvanceCursor, AdvanceStream, Advances, BATCH_SEAL_BYTES, BatchSeal, Digest32, FeedKeyRange,
-    Lsn, OwnerCheckpoint, Record, Scope, SegmentId, SourceIncarnation,
+    AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, Digest32, FeedKeyRange,
+    Lsn, OwnerCheckpoint, OwnerCursor, OwnerPage, Record, Scope, SegmentId, SourceIncarnation,
 };
 
 use super::{EVENT_VERSION, VERSION};
@@ -89,11 +89,11 @@ impl WireWriter {
             self.blob(end.as_bytes());
         }
     }
-    fn cursor(&mut self, cursor: &AdvanceCursor) {
+    fn cursor(&mut self, cursor: &OwnerCursor) {
+        self.stream(&cursor.stream);
+        self.u128(cursor.owner.0);
         self.u128(cursor.generation);
-        self.u64(cursor.sequence);
-        self.scope(&cursor.scope);
-        self.range(&cursor.range);
+        self.u64(cursor.seq);
     }
     fn stream(&mut self, stream: &AdvanceStream) {
         self.scope(&stream.scope);
@@ -104,11 +104,7 @@ impl WireWriter {
         self.u128(source.incarnation);
     }
     fn owner_checkpoint(&mut self, checkpoint: &OwnerCheckpoint) {
-        let position = &checkpoint.position;
-        self.stream(&position.stream);
-        self.u128(position.owner.0);
-        self.u128(position.generation);
-        self.u64(position.seq);
+        self.cursor(&checkpoint.position);
         self.u8(u8::from(checkpoint.previous.is_some()));
         if let Some(previous) = checkpoint.previous {
             self.u64(previous);
@@ -119,23 +115,29 @@ impl WireWriter {
             self.u64(seq);
         }
     }
-    fn advances(&mut self, reply: &Advances) {
-        self.u32(u32::try_from(reply.pages.len()).expect("interval count"));
-        let mut segments = HashSet::new();
-        for page in &reply.pages {
-            self.cursor(&page.next);
-            self.u32(u32::try_from(page.entries.len()).expect("advance count"));
-            for entry in &page.entries {
-                self.u64(entry.sequence);
-                self.segment(entry.segment);
-                self.seal(&entry.seal);
-                if segments.insert(entry.segment) {
-                    self.blob(&entry.genesis.bytes());
-                }
-                self.blob(&[]); // Reserved entry extension.
-            }
-            self.blob(&[]); // Reserved page extension.
+    fn owner_page(&mut self, page: &OwnerPage) {
+        self.cursor(&page.next);
+        self.u8(u8::from(page.complete_through.is_some()));
+        if let Some(at_us) = page.complete_through {
+            self.put(&at_us.to_be_bytes());
         }
+        self.u32(u32::try_from(page.entries.len()).expect("advance count"));
+        let mut segments = HashSet::new();
+        for entry in &page.entries {
+            let advance = &entry.advance;
+            self.u64(entry.seq);
+            self.incarnation(advance.source);
+            self.u64(advance.src_seq);
+            self.put(&advance.accepted_at_us.to_be_bytes());
+            self.u64(advance.evidence.sequence);
+            self.segment(advance.evidence.segment);
+            self.seal(&advance.evidence.seal);
+            if segments.insert(advance.evidence.segment) {
+                self.blob(&advance.evidence.genesis.bytes());
+            }
+            self.blob(&[]); // Reserved entry extension.
+        }
+        self.blob(&[]); // Reserved page extension.
     }
     fn lsn(&mut self, v: Lsn) {
         self.u64(v.0);
@@ -258,19 +260,20 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.blob(cell.as_str().as_bytes());
             out.put(nonce);
         }
-        SegRequest::Advances { scope, intervals, limit } => {
-            out.u8(12);
-            out.scope(scope);
-            out.u32(*limit);
-            out.u32(u32::try_from(intervals.len()).expect("interval count"));
-            for interval in intervals {
-                out.range(&interval.range);
-                out.u8(u8::from(interval.cursor.is_some()));
-                if let Some(cursor) = &interval.cursor {
-                    out.cursor(cursor);
-                }
+        SegRequest::ReadAdvances { stream, cursor, interval, limit } => {
+            out.u8(15);
+            out.stream(stream);
+            out.u8(u8::from(cursor.is_some()));
+            if let Some(cursor) = cursor {
+                out.cursor(cursor);
             }
+            out.range(interval);
+            out.u32(*limit);
             out.blob(&[]); // Reserved request extension.
+        }
+        SegRequest::AdvancePosition { stream } => {
+            out.u8(16);
+            out.stream(stream);
         }
         SegRequest::OwnerAdvance { stream, mutation } => {
             out.u8(14);
@@ -347,9 +350,8 @@ fn encode_refusal(out: &mut WireWriter, refusal: &SegRefusal) {
             out.u8(20);
             out.seal(seal);
         }
-        SegRefusal::CursorExpired { interval, floor } => {
-            out.u8(19);
-            out.u32(*interval);
+        SegRefusal::CursorExpired { floor } => {
+            out.u8(21);
             out.cursor(floor);
         }
     }
@@ -431,9 +433,13 @@ fn write_reply(out: &mut WireWriter, reply: &SegReply) {
             out.u64(witness.at_us as u64);
             out.put_encoded(|out| witness.signature.put(out));
         }
-        SegReply::Advances(page) => {
-            out.u8(0x89);
-            out.advances(page);
+        SegReply::OwnerPage(page) => {
+            out.u8(0x8C);
+            out.owner_page(page);
+        }
+        SegReply::AdvancePosition(cursor) => {
+            out.u8(0x8D);
+            out.cursor(cursor);
         }
         SegReply::OwnerAdvanced { seq } => {
             out.u8(0x8B);

@@ -1,36 +1,18 @@
 use std::sync::Arc;
 
 use logkeeper_contract::{
-    AdvanceInterval, Advances, BatchSeal, BoxFuture, KeeperId, MAX_ADVANCE_INTERVALS, MAX_ADVANCES, PoolFeed, ReadResult,
-    Refusal, Scope, SegmentRef,
+    AdvanceStream, BatchSeal, BoxFuture, FeedKeyRange, KeeperId, OwnerCursor, OwnerPage, OwnerReadError,
+    PoolFeed, ReadResult, Refusal, SegmentRef,
 };
-use logkeeper_keeper::AdvanceFeed;
-use logkeeper_proto::SegRefusal;
 
 use super::{MemoryLog, MemoryLogWorld};
 
 impl MemoryLogWorld {
-    /// Simulate losing the keeper advance history.
-    pub fn reset_advance_feed(&mut self, keeper: KeeperId) {
-        if let Some(feed) = self.advances.get_mut(&keeper) {
-            *feed = AdvanceFeed::memory();
-        }
-    }
-
-    /// Test retention without generating the default window of entries.
-    pub fn set_advance_byte_limit(&mut self, keeper: KeeperId, limit: usize) {
-        if let Some(feed) = self.advances.get_mut(&keeper) {
-            feed.set_byte_limit(limit);
-        }
-    }
-
     pub(super) fn record_advances(&mut self, segment: &SegmentRef, seals: &[BatchSeal]) {
         let genesis = Arc::new(segment.genesis.clone());
         for member in segment.members() {
-            if let Some(feed) = self.advances.get_mut(&member.keeper) {
-                for seal in seals {
-                    feed.record(segment.id, Arc::clone(&genesis), *seal, logkeeper_keeper::wall_us());
-                }
+            for seal in seals {
+                self.advances.record(member.keeper, segment.id, Arc::clone(&genesis), *seal, logkeeper_keeper::wall_us());
             }
         }
     }
@@ -38,30 +20,42 @@ impl MemoryLogWorld {
 
 impl PoolFeed for MemoryLog {
     fn advances<'a>(
-        &'a self,
-        keeper: KeeperId,
-        scope: &'a Scope,
-        intervals: &'a [AdvanceInterval],
-        limit: usize,
-    ) -> BoxFuture<'a, ReadResult<Advances>> {
+        &'a self, stream: &'a AdvanceStream, owners: &'a [KeeperId], cursor: Option<&'a OwnerCursor>,
+        interval: &'a FeedKeyRange, limit: usize,
+    ) -> BoxFuture<'a, ReadResult<OwnerPage>> {
         Box::pin(async move {
-            if self.cell != scope.cell || self.pool != scope.pool || scope.pool.is_reserved() {
-                return Err(Refusal::NotInScope);
-            }
-            if intervals.is_empty() || intervals.len() > MAX_ADVANCE_INTERVALS as usize
-                || intervals.iter().any(|interval| !interval.range.valid())
-            {
-                return Err(Refusal::InvalidBasis);
-            }
-            let limit = limit.min(MAX_ADVANCES as usize) as u32;
-            let mut world = self.lock();
-            let feed = world.advances.get_mut(&keeper).ok_or(Refusal::Unreachable)?;
-            feed.prune(logkeeper_keeper::wall_us(), usize::MAX);
-            feed.page(scope, intervals, limit)
-                .map_err(|refusal| match refusal {
-                    SegRefusal::CursorExpired { interval, floor } => Refusal::CursorExpired { interval, floor },
-                    _ => Refusal::Corrupted,
-                })
+            self.check_stream(stream)?;
+            logkeeper::poll_advance_owners(stream, owners, interval, cursor, limit, |owner, cursor, limit| {
+                Box::pin(async move { self.lock().advances.page(stream, owner, cursor, interval, limit) })
+            }).await.map_err(read_error)
         })
+    }
+
+    fn advance_position<'a>(
+        &'a self, stream: &'a AdvanceStream, owners: &'a [KeeperId],
+    ) -> BoxFuture<'a, ReadResult<OwnerCursor>> {
+        Box::pin(async move {
+            self.check_stream(stream)?;
+            let owner = *owners.first().ok_or(Refusal::Unreachable)?;
+            self.lock().advances.position(stream, owner).map_err(read_error)
+        })
+    }
+}
+
+impl MemoryLog {
+    fn check_stream(&self, stream: &AdvanceStream) -> ReadResult<()> {
+        if self.cell != stream.scope.cell || self.pool != stream.scope.pool || stream.scope.pool.is_reserved() {
+            return Err(Refusal::NotInScope);
+        }
+        Ok(())
+    }
+}
+
+fn read_error(error: OwnerReadError) -> Refusal {
+    match error {
+        OwnerReadError::Invalid => Refusal::Corrupted,
+        OwnerReadError::Busy => Refusal::Busy,
+        OwnerReadError::Unavailable => Refusal::Unreachable,
+        OwnerReadError::CursorExpired { floor } => Refusal::CursorExpired { floor },
     }
 }

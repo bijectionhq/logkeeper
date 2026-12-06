@@ -19,6 +19,7 @@
 
 use logkeeper_contract::Record;
 
+mod advance_feeds;
 pub mod conformance;
 mod counting;
 mod fault;

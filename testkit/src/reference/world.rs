@@ -9,8 +9,6 @@ use logkeeper_contract::{
     Refusal, SegmentGenesis, SegmentId,
 };
 
-use logkeeper_keeper::AdvanceFeed;
-
 use super::fault_state::Hooks;
 use crate::{MemorySegmentKeys, TestIdentities, TestIdentity};
 
@@ -119,7 +117,7 @@ impl Segment {
 
 /// The shared state behind every handle.
 pub struct MemoryLogWorld {
-    pub(super) advances: HashMap<KeeperId, AdvanceFeed>,
+    pub(super) advances: crate::advance_feeds::AdvanceFeeds,
     pub(super) heads: HashMap<DbRef, HeadSlot>,
     pub(super) segments: HashMap<SegmentId, Segment>,
     pub(super) ends: HashMap<SegmentId, Lsn>,

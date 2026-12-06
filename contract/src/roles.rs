@@ -15,7 +15,7 @@ use std::fmt;
 use bytes::Bytes;
 use logkeeper_law as law;
 
-use crate::advances::{AdvanceInterval, Advances};
+use crate::advances::{AdvanceStream, FeedKeyRange, OwnerCursor, OwnerPage};
 use crate::api::{Appended, BoxFuture, Feed, Fresh, Page, Query, RecoveryBound, Witnessed};
 use crate::basis::{Predecessor, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointEvidence, drop_admitted};
@@ -154,18 +154,26 @@ pub trait Heads: Send + Sync {
     ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
 }
 
-/// The pool change feed, read from one authenticated keeper at a time.
+/// Pool seal advances routed to the owners of a feed-key shard.
 pub trait PoolFeed: Send + Sync {
-    /// Read entries strictly after `cursor` (or from sequence zero for `None`).
-    /// The limit is capped at `MAX_ADVANCES`; zero probes without consuming.
-    /// A retired cursor requires per-database fallback before resuming.
+    /// Use the ranked owners from the current membership snapshot. Resume on
+    /// the issuing owner when possible. The interval stays fixed until a
+    /// caller narrows it or reconciles it from authoritative heads.
     fn advances<'a>(
         &'a self,
-        keeper: KeeperId,
-        scope: &'a Scope,
-        intervals: &'a [AdvanceInterval],
+        stream: &'a AdvanceStream,
+        owners: &'a [KeeperId],
+        cursor: Option<&'a OwnerCursor>,
+        interval: &'a FeedKeyRange,
         limit: usize,
-    ) -> BoxFuture<'a, ReadResult<Advances>>;
+    ) -> BoxFuture<'a, ReadResult<OwnerPage>>;
+
+    /// Read the exclusive tail of a ready stream without fetching evidence.
+    fn advance_position<'a>(
+        &'a self,
+        stream: &'a AdvanceStream,
+        owners: &'a [KeeperId],
+    ) -> BoxFuture<'a, ReadResult<OwnerCursor>>;
 }
 
 /// Database reads that begin at the head register.

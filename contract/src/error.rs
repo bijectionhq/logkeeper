@@ -5,7 +5,7 @@
 //!   [`Refusal`]) or [`WriteError::Unknown`] (it may have taken effect).
 //!   Writes return [`WriteResult`].
 
-use crate::advances::AdvanceCursor;
+use crate::advances::OwnerCursor;
 use crate::checkpoint::CheckpointError;
 use crate::head::{Head, UnbornFenceReceipt, Versioned};
 use crate::segment::{BatchSeal, Digest32, Lsn};
@@ -88,10 +88,7 @@ pub enum Refusal {
         max: usize,
     },
     /// Reconcile the named interval through the head feed, then resume at its exclusive floor.
-    CursorExpired {
-        interval: u32,
-        floor: AdvanceCursor,
-    },
+    CursorExpired { floor: OwnerCursor },
     /// The segment's data key `K_S` was deleted from the key home.
     Punctured,
     Busy,

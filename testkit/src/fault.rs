@@ -45,7 +45,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 
 use logkeeper_contract::{
-    AdvanceInterval, Advances, Appended, BatchSeal, Birth, BoxFuture, Checkpoint, Clock, DbRef, Digest32, FenceCertificate, Feed, Fresh,
+    AdvanceStream, FeedKeyRange, OwnerCursor, OwnerPage, Appended, BatchSeal, Birth, BoxFuture, Checkpoint, Clock, DbRef, Digest32, FenceCertificate, Feed, Fresh,
     Head, HeadReads, HeadVersion, Heads, KeeperId, Lsn, Maintenance, Member, Next, Page, PlainBatch, PoolFeed, Query, ReadResult, SegmentReads,
     Record, RecoveryBound, Refusal, ResealFailed, Scope, Sealed, SegmentId, SegmentRef, UnknownCause,
     Versioned, Witnessed, WriteError, WriteResult, Writer, feed_via,
@@ -343,19 +343,22 @@ impl<L: SegmentReads> SegmentReads for FaultLog<L> {
 
 impl<L: PoolFeed> PoolFeed for FaultLog<L> {
     fn advances<'a>(
-        &'a self,
-        keeper: KeeperId,
-        scope: &'a Scope,
-        intervals: &'a [AdvanceInterval],
-        limit: usize,
-    ) -> BoxFuture<'a, ReadResult<Advances>> {
+        &'a self, stream: &'a AdvanceStream, owners: &'a [KeeperId], cursor: Option<&'a OwnerCursor>,
+        interval: &'a FeedKeyRange, limit: usize,
+    ) -> BoxFuture<'a, ReadResult<OwnerPage>> {
         let fault = self.faults.take_refusal(LogCall::Advances);
         Box::pin(async move {
             if let Some(refusal) = fault {
                 return Err(refusal);
             }
-            self.inner.advances(keeper, scope, intervals, limit).await
+            self.inner.advances(stream, owners, cursor, interval, limit).await
         })
+    }
+
+    fn advance_position<'a>(
+        &'a self, stream: &'a AdvanceStream, owners: &'a [KeeperId],
+    ) -> BoxFuture<'a, ReadResult<OwnerCursor>> {
+        self.inner.advance_position(stream, owners)
     }
 }
 
@@ -603,22 +606,18 @@ mod tests {
 
     #[test]
     fn pool_feed_faults_are_consumed_once() {
-        use logkeeper_contract::{AdvanceCursor, AdvanceInterval, FeedKeyRange, KeeperId, PoolFeed};
-
         block_on(async {
             let log = log();
             let db = db();
             let scope = Scope { cell: db.cell, pool: db.pool };
-            let request = [AdvanceInterval { range: FeedKeyRange::default(), cursor: None }];
+            let stream = AdvanceStream { scope, range: FeedKeyRange::default() };
+            let owner = KeeperId(1);
             let retired = Refusal::CursorExpired {
-                interval: 0,
-                floor: AdvanceCursor {
-                    generation: 3, sequence: 12, scope: scope.clone(), range: FeedKeyRange::default(),
-                },
+                floor: OwnerCursor { generation: 3, seq: 12, stream: stream.clone(), owner },
             };
             log.inject(LogCall::Advances, retired.clone().into());
-            assert_eq!(log.advances(KeeperId(1), &scope, &request, 1).await, Err(retired));
-            assert!(log.advances(KeeperId(1), &scope, &request, 1).await.unwrap().pages[0].entries.is_empty());
+            assert_eq!(log.advances(&stream, &[owner], None, &stream.range, 1).await, Err(retired));
+            assert!(log.advances(&stream, &[owner], None, &stream.range, 1).await.unwrap().entries.is_empty());
         });
     }
 

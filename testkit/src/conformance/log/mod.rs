@@ -135,11 +135,7 @@ mod tests {
     fn the_reference_pool_feed_conforms() {
         let world = MemoryLog::world(Duration::from_secs(60));
         let reference = Reference { world: Arc::clone(&world) };
-        crate::test_support::block_on(run_advances(
-            &reference,
-            |keeper, limit| world.lock().unwrap().set_advance_byte_limit(keeper, limit),
-            |keeper| world.lock().unwrap().reset_advance_feed(keeper),
-        ));
+        crate::test_support::block_on(run_advances(&reference));
     }
 
     #[test]

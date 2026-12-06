@@ -1094,11 +1094,11 @@ is crate-private. The request and reply codecs still use the same frame bytes.
 
 | Boundary | RTDB integration |
 |---|---|
-| `logkeeper_contract` | Import `FeedKey`, `Birth`, `ColdImage`, `Cut`, `PoolFeed`, `FeedKeyRange`, `AdvanceInterval`, `AdvanceCursor`, `AdvancePage`, `Advances`, `SealAdvance`, `MAX_ADVANCE_INTERVALS`, and `MAX_ADVANCES` from the crate root. |
+| `logkeeper_contract` | Import `FeedKey`, `Birth`, `ColdImage`, `Cut`, `PoolFeed`, `FeedKeyRange`, `AdvanceStream`, `OwnerCursor`, `OwnerPage`, `SealAdvance` and `MAX_ADVANCES` from the crate root. |
 | Database birth | Call `Heads::birth(db, Birth { feed_key, image, after })` with a `ColdImage { root, cut: Cut { through, chain, last_masking }, basis }`. Keep it in the RTDB birth record and supply it unchanged on a pool move. |
-| `logkeeper::Log` | Implements `PoolFeed::advances(keeper: KeeperId, scope: &Scope, intervals: &[AdvanceInterval], limit: usize) -> BoxFuture<'_, ReadResult<Advances>>` over the authenticated `KeeperPort`. Pages follow interval order. On `Refusal::CursorExpired { interval, floor }`, reread the head feed only for `interval` (the request index) and pass `Some(floor)` for that interval. Both `AdvancePage::next` and `floor` are `AdvanceCursor { generation, sequence, scope, range }`. `SealAdvance::sequence` orders entries within a keeper and scope. Check per-database continuity with `SealAdvance::links_onto` and the authorized segment history. |
+| `logkeeper::Log` | Routes `PoolFeed::advances` and `advance_position` through the ranked owners from a cached membership snapshot. On agreed `CursorExpired { floor }`, reconcile the queried interval and resume at the owner floor. Check per-database continuity with `SealAdvance::links_onto` and the authorized segment history. |
 | Format cutover | `SegmentGenesis.feed_key`, `SegmentHeader.feed_key` and `HeadRecord.feed_key` are mandatory. The scoped feed originally used wire `0xE7`, WAL `LKSEGW27`, manifest `LKCUT008`, segment slots `LKSLOT08`, and feed shards `LKADV001`. Decoders refuse old versions. |
-| Wire | `SegRequest::Advances`, `SegReply::Advances`, `SegRefusal::CursorExpired`. Consumers call `PoolFeed` without importing the wire or keeper crate. |
+| Wire | Version `0xE5` carries owner-addressed pages and stream tails. The keeper-local feed request is retired. |
 | `logkeeper-testkit` | `MemoryLog` and `FaultLog` implement `PoolFeed` and `Heads::birth`. `LogCall::Advances` faults the call. `MemoryKeepers` serves it over the port. `conformance::run_advances` exercises both logs. |
 
 The RTDB pool-feed lane handles discovery, authorization, fallback and serving pool watches. This path

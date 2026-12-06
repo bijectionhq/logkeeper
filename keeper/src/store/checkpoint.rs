@@ -7,7 +7,7 @@ use std::sync::Arc;
 use logkeeper_contract::{BatchSeal, Digest32, Lsn, MAX_APPEND_RECORDS, SegmentId, chain_step};
 use logkeeper_proto::{Fencing, SegReply, wire};
 
-use crate::AdvanceFeed;
+use crate::advances::AdvanceFeed;
 use crate::advances::{AdvanceSnapshot, ShardImage, ShardKey};
 use crate::core::{Live, Slot};
 

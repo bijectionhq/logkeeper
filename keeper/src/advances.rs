@@ -1,3 +1,5 @@
+#[cfg(test)]
+pub(crate) mod local_tests;
 mod index;
 mod outbox;
 mod owner;
@@ -6,13 +8,14 @@ mod shard;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use logkeeper_contract::{
-    AdvanceCursor, AdvanceInterval, AdvancePage, Advances, BatchSeal, Caller, CellId, FeedKey,
-    FeedKeyRange, MAX_ADVANCE_INTERVALS, MAX_ADVANCES, Scope, SealAdvance, SegmentGenesis, SegmentId,
-};
-use logkeeper_proto::{Event, SegRefusal, SegReply};
+use logkeeper_contract::{BatchSeal, FeedKey, FeedKeyRange, Scope, SealAdvance, SegmentGenesis, SegmentId};
+use logkeeper_proto::Event;
+
+#[cfg(test)]
+use self::local_tests::{AdvanceCursor, AdvanceInterval, AdvancePage, Advances, LocalReadError, MAX_ADVANCE_INTERVALS};
 
 use index::RangeIndex;
 pub use outbox::{OutboxAdvance, OutboxPosition, OutboxRead};
@@ -62,7 +65,7 @@ impl ScopeFeed {
 
 /// Keeper-local feed with a sequence per scope and a retention shard per feed key.
 #[derive(Clone)]
-pub struct AdvanceFeed {
+pub(crate) struct AdvanceFeed {
     generation: u128,
     byte_limit: usize,
     scopes: HashMap<Scope, ScopeFeed>,
@@ -86,7 +89,8 @@ impl AdvanceFeed {
     }
 
     /// A process-local generation for an in-process state machine.
-    pub fn memory() -> Self {
+    #[cfg(test)]
+    pub(crate) fn memory() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self::new(u128::from(NEXT.fetch_add(1, Ordering::Relaxed)))
     }
@@ -114,7 +118,8 @@ impl AdvanceFeed {
     }
 
     /// Change the per-key byte budget. In-process harnesses use this to exercise overflow.
-    pub fn set_byte_limit(&mut self, bytes: usize) {
+    #[cfg(test)]
+    pub(crate) fn set_byte_limit(&mut self, bytes: usize) {
         self.byte_limit = bytes.min(SHARD_BYTES);
         let keys: Vec<_> = self.scopes.iter().flat_map(|(scope, state)| {
             state.shards.keys().map(move |key| (scope.clone(), key.clone()))
@@ -125,7 +130,8 @@ impl AdvanceFeed {
     }
 
     /// Record a durable observation in an in-process feed.
-    pub fn record(&mut self, segment: SegmentId, genesis: Arc<SegmentGenesis>, seal: BatchSeal, at_us: i64) {
+    #[cfg(test)]
+    pub(crate) fn record(&mut self, segment: SegmentId, genesis: Arc<SegmentGenesis>, seal: BatchSeal, at_us: i64) {
         let scope = scope_of(&genesis);
         let sequence = self.scopes.get(&scope).map_or(0, |state| state.high)
             .checked_add(1).expect("advance sequence exhausted");
@@ -198,7 +204,7 @@ impl AdvanceFeed {
     }
 
     /// Retire due shards without visiting inactive keys.
-    pub fn prune(&mut self, now_us: i64, limit: usize) -> bool {
+    pub(crate) fn prune(&mut self, now_us: i64, limit: usize) -> bool {
         for _ in 0..limit {
             let Some((_, scope, key)) = self.deadlines.first().filter(|(at, _, _)| *at <= now_us).cloned() else {
                 return false;
@@ -257,14 +263,14 @@ impl AdvanceFeed {
         state.shards.insert(key, shard).is_none()
     }
 
-    /// Read requested intervals in one scope. The caller must authorize the scope.
-    pub fn page(&self, scope: &Scope, intervals: &[AdvanceInterval], limit: u32) -> Result<Advances, SegRefusal> {
+    #[cfg(test)]
+    pub(crate) fn page(&self, scope: &Scope, intervals: &[AdvanceInterval], limit: u32) -> Result<Advances, LocalReadError> {
         if intervals.len() > MAX_ADVANCE_INTERVALS as usize || intervals.is_empty()
             || intervals.iter().any(|interval| !interval.range.valid())
         {
-            return Err(SegRefusal::Malformed);
+            return Err(LocalReadError::Malformed);
         }
-        let limit = limit.min(MAX_ADVANCES) as usize;
+        let limit = limit.min(logkeeper_contract::MAX_ADVANCES) as usize;
         let state = self.scopes.get(scope);
         let high = state.map_or(0, |state| state.high);
         let cursor = |interval: &AdvanceInterval, sequence| AdvanceCursor {
@@ -279,40 +285,22 @@ impl AdvanceFeed {
             });
             let floor = state.map_or(0, |state| state.floor(&interval.range));
             if !valid || after < floor {
-                return Err(SegRefusal::CursorExpired { interval: index as u32, floor: cursor(interval, floor) });
+                return Err(LocalReadError::CursorExpired { interval: index as u32, floor: cursor(interval, floor) });
             }
             positions.push(after);
         }
         let pages = intervals.iter().zip(positions).map(|(interval, after)| {
             let selected = state.map_or_else(|| Ok(Vec::new()), |state| state.select(&interval.range, after, limit))
-                .map_err(|_| SegRefusal::Unavailable)?;
+                .map_err(|_| LocalReadError::Unavailable)?;
             let entries = selected.into_iter().map(RetainedAdvance::load).collect::<io::Result<Vec<_>>>()
-                .map_err(|_| SegRefusal::Unavailable)?;
+                .map_err(|_| LocalReadError::Unavailable)?;
             let sequence = entries.last().map_or(if limit == 0 { after } else { high }, |entry| entry.sequence);
             Ok(AdvancePage { entries, next: cursor(interval, sequence) })
         }).collect::<Result<_, _>>()?;
         Ok(Advances { pages })
     }
 
-    pub fn read(
-        &self,
-        caller: &Caller,
-        keeper_cell: Option<&CellId>,
-        scope: &Scope,
-        intervals: &[AdvanceInterval],
-        limit: u32,
-    ) -> SegReply {
-        let scoped = logkeeper_law::in_scope(
-            caller.scope.cell == scope.cell,
-            caller.scope.pool == scope.pool,
-            scope.pool.is_reserved(),
-        );
-        if !scoped || keeper_cell.is_some_and(|cell| *cell != scope.cell) {
-            return SegReply::Refused(SegRefusal::NotInScope);
-        }
-        self.page(scope, intervals, limit)
-            .map_or_else(SegReply::Refused, SegReply::Advances)
-    }
+
 }
 
 pub(crate) fn scope_of(genesis: &SegmentGenesis) -> Scope {

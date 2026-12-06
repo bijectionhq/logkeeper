@@ -62,9 +62,13 @@ fn page_verifies(
     if page.next.owner != owner || page.next.stream != *stream || page.entries.len() > limit {
         return false;
     }
-    let mut last = cursor.filter(|cursor| {
+    let before = cursor.filter(|cursor| {
         cursor.owner == owner && cursor.stream == *stream && cursor.generation == page.next.generation
-    }).map_or(0, |cursor| cursor.seq);
+    });
+    let mut last = before.map_or(0, |cursor| cursor.seq);
+    if limit == 0 && before.is_some_and(|cursor| page.next.seq != cursor.seq) {
+        return false;
+    }
     for entry in &page.entries {
         let advance = &entry.advance;
         if entry.seq <= last || advance.src_seq == 0 || !interval.contains(&advance.evidence.feed_key)

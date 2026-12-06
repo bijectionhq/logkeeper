@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    AdvanceCursor, AdvanceInterval, AdvancePage, Advances, FeedKeyRange, BatchSeal, CellId, DbId, DbRef, FenceCertificate, IdentitySignature, KeeperId, LOG_FORMAT,
+    AdvanceStream, FeedKeyRange, OwnerAdvance, OwnerCursor, OwnerPage, SourceAdvance, SourceIncarnation, BatchSeal, CellId, DbId, DbRef, FenceCertificate, IdentitySignature, KeeperId, LOG_FORMAT,
     Lsn, Member, NodeId, PoolId, Predecessor, Record, Scope, SealAdvance, SegmentGenesis, Signature, SignedFenced,
     SignedWitness,
 };
@@ -61,13 +61,12 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
     rec.plain_commit = [6; 32];
     let scope = Scope { cell: g.db.cell.clone(), pool: g.db.pool.clone() };
     let range = FeedKeyRange::default();
-    let cursor = AdvanceCursor { generation: 7, sequence: 2, scope: scope.clone(), range: range.clone() };
+    let stream = AdvanceStream { scope, range: range.clone() };
+    let cursor = OwnerCursor { generation: 7, seq: 2, stream: stream.clone(), owner: KeeperId(2) };
+    let source = SourceIncarnation { keeper: KeeperId(1), incarnation: 42 };
     let requests = vec![
-        SegRequest::Advances {
-            scope,
-            intervals: vec![AdvanceInterval { range, cursor: Some(cursor.clone()) }],
-            limit: 1,
-        },
+        SegRequest::ReadAdvances { stream: stream.clone(), cursor: Some(cursor.clone()), interval: range, limit: 1 },
+        SegRequest::AdvancePosition { stream },
         SegRequest::Genesis { genesis: g.clone() },
         SegRequest::Append {
             segment: id,
@@ -104,7 +103,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_request(&req);
         assert_eq!(bytes[0], VERSION);
         assert_eq!(decode_request(&bytes), Some(req));
-        for older in [0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xFE, 0xFF] {
+        for older in [0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xFE, 0xFF] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_request(&old), None, "old {older:#x} version refused");
@@ -146,18 +145,22 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
     };
     let genesis = Arc::new(g.clone());
     let replies = vec![
-        SegReply::Advances(Advances { pages: vec![AdvancePage {
-            entries: (1..=2).map(|sequence| SealAdvance {
-                sequence,
-                segment: id,
-                db: g.db.clone(),
-                feed_key: g.feed_key.clone(),
-                seal: seal(sequence),
-                genesis: Arc::clone(&genesis),
+        SegReply::OwnerPage(OwnerPage {
+            entries: (1..=2).map(|seq| OwnerAdvance {
+                seq,
+                advance: SourceAdvance {
+                    source, src_seq: seq, accepted_at_us: -1,
+                    evidence: SealAdvance {
+                        sequence: seq + 5, segment: id, db: g.db.clone(), feed_key: g.feed_key.clone(),
+                        seal: seal(seq), genesis: Arc::clone(&genesis),
+                    },
+                },
             }).collect(),
             next: cursor.clone(),
-        }] }),
-        SegReply::Refused(SegRefusal::CursorExpired { interval: 0, floor: cursor }),
+            complete_through: Some(-1),
+        }),
+        SegReply::AdvancePosition(cursor.clone()),
+        SegReply::Refused(SegRefusal::CursorExpired { floor: cursor }),
         SegReply::Created,
         SegReply::Accepted {
             accepted: Lsn(2),
@@ -199,7 +202,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         assert_eq!(reserved, bytes);
         assert_eq!(decode_reply(&bytes), Some(rep));
         // Every retired segment wire version is refused.
-        for older in [0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xFE] {
+        for older in [0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xFE] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_reply(&old), None);
@@ -240,7 +243,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
 
 #[test]
 fn authenticated_owner_mutations_and_ack_preserve_positions() {
-    use logkeeper_contract::{AdvanceStream, OwnerCheckpoint, OwnerCursor, SourceAdvance, SourceIncarnation};
+    use logkeeper_contract::OwnerCheckpoint;
     use crate::OwnerMutation;
 
     let genesis = Arc::new(genesis());

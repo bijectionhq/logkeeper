@@ -8,22 +8,21 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use logkeeper_contract::Caller;
-use logkeeper_keeper::{AdvanceFeed, KeeperIdentity, Segments, WitnessSigner};
+use logkeeper_keeper::{ KeeperIdentity, Segments, WitnessSigner};
 use logkeeper::{KeeperPort, PortError};
-use logkeeper_proto::{Event, SegReply, SegRequest, SegState};
+use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
-    BatchSeal, CellId, DbId, IdentitySigner, KeeperId, KeyDigest, Lsn, Member, NodeId, PoolId,
+    AdvanceStream, BatchSeal, CellId, DbId, IdentitySigner, KeeperId, KeyDigest, Lsn, Member, NodeId, OwnerReadError, PoolId,
     SegmentId, Signer, chain_step,
 };
 use parking_lot::Mutex;
 
-use crate::TestIdentities;
+use crate::{TestIdentities, advance_feeds::AdvanceFeeds};
 
 struct Keeper {
     segments: Segments,
     witness: WitnessSigner,
-    advances: AdvanceFeed,
     /// Every persisted event, replayed by [`MemoryKeepers::restart`].
     wal: Vec<Event>,
 }
@@ -37,29 +36,24 @@ impl Keeper {
         Ok(Self {
             segments,
             witness: WitnessSigner::new(identity, last),
-            advances: AdvanceFeed::memory(),
             wal: Vec::new(),
         })
     }
 
-    fn step(&mut self, caller: &Caller, cell: Option<&CellId>, now_ms: u64, wall_us: i64, request: SegRequest) -> SegReply {
-        match request {
-            SegRequest::Witness { cell, nonce } => self.witness.witness(caller, &cell, &nonce, now_ms, wall_us),
-            SegRequest::Advances { scope, intervals, limit } => {
-                self.advances.prune(wall_us, usize::MAX);
-                self.advances.read(caller, cell, &scope, &intervals, limit)
-            }
-            request => {
-                let (reply, events) = self.segments.step(caller, now_ms, wall_us, request);
-                for event in &events {
-                    if let Some((segment, genesis, seal)) = self.segments.event_advance(event) {
-                        self.advances.record(segment, genesis, seal, wall_us);
-                    }
-                }
-                self.wal.extend(events);
-                reply
+    fn step(
+        &mut self, caller: &Caller, now_ms: u64, wall_us: i64, request: SegRequest, feeds: &Mutex<AdvanceFeeds>,
+    ) -> SegReply {
+        if let SegRequest::Witness { cell, nonce } = request {
+            return self.witness.witness(caller, &cell, &nonce, now_ms, wall_us);
+        }
+        let (reply, events) = self.segments.step(caller, now_ms, wall_us, request);
+        for event in &events {
+            if let Some((segment, genesis, seal)) = self.segments.event_advance(event) {
+                feeds.lock().record(self.segments.keeper(), segment, genesis, seal, wall_us);
             }
         }
+        self.wal.extend(events);
+        reply
     }
 
 }
@@ -83,6 +77,7 @@ const WALL_BASE_US: i64 = 1_800_000_000_000_000;
 
 struct Inner {
     keepers: HashMap<KeeperId, Mutex<Keeper>>,
+    advances: Mutex<AdvanceFeeds>,
     members: Vec<Member>,
     faults: Mutex<Faults>,
     started_at: tokio::time::Instant,
@@ -156,6 +151,7 @@ impl MemoryKeepers {
             .collect();
         Self(Arc::new(Inner {
             keepers,
+            advances: Mutex::default(),
             members,
             faults: Mutex::default(),
             started_at: tokio::time::Instant::now(),
@@ -234,7 +230,6 @@ impl MemoryKeepers {
             for event in &k.wal {
                 fresh.segments.replay(event.clone(), now).expect("valid replay event");
             }
-            std::mem::swap(&mut fresh.advances, &mut k.advances);
             fresh.wal = std::mem::take(&mut k.wal);
             *k = fresh;
         }
@@ -247,13 +242,6 @@ impl MemoryKeepers {
         if let Some(cell) = self.0.keepers.get(&keeper) {
             let mut k = cell.lock();
             *k = self.0.keeper(keeper, k.witness.last()).expect("checked by with_expiry");
-        }
-    }
-
-    /// Test retention without generating the default window of entries.
-    pub fn set_advance_byte_limit(&self, keeper: KeeperId, limit: usize) {
-        if let Some(cell) = self.0.keepers.get(&keeper) {
-            cell.lock().advances.set_byte_limit(limit);
         }
     }
 
@@ -368,6 +356,23 @@ impl MemoryKeepers {
             }
         }
         let cell = self.0.keepers.get(&keeper).ok_or(PortError::Unreachable)?;
+        let request = match request {
+            SegRequest::ReadAdvances { stream, cursor, interval, limit } => {
+                if !self.admits_advance(caller, &stream) {
+                    return Ok(SegReply::Refused(SegRefusal::NotInScope));
+                }
+                let page = self.0.advances.lock().page(&stream, keeper, cursor.as_ref(), &interval, limit as usize);
+                return Ok(page.map_or_else(feed_refusal, SegReply::OwnerPage));
+            }
+            SegRequest::AdvancePosition { stream } => {
+                if !self.admits_advance(caller, &stream) {
+                    return Ok(SegReply::Refused(SegRefusal::NotInScope));
+                }
+                let position = self.0.advances.lock().position(&stream, keeper);
+                return Ok(position.map_or_else(feed_refusal, SegReply::AdvancePosition));
+            }
+            request => request,
+        };
         let now = self.now_ms();
         let mut k = cell.lock();
         let skew = self.0.faults.lock().skew.get(&keeper).copied().unwrap_or(0);
@@ -382,11 +387,24 @@ impl MemoryKeepers {
         };
         if let Some(signer) = forger {
             for forged in forged_split(&signer, &request) {
-                k.step(caller, self.0.cell.as_ref(), now, wall, forged);
+                k.step(caller, now, wall, forged, &self.0.advances);
             }
         }
-        Ok(k.step(caller, self.0.cell.as_ref(), now, wall, request))
+        Ok(k.step(caller, now, wall, request, &self.0.advances))
     }
+
+    fn admits_advance(&self, caller: &Caller, stream: &AdvanceStream) -> bool {
+        caller.scope == stream.scope && !stream.scope.pool.is_reserved()
+            && self.0.cell.as_ref().is_none_or(|cell| *cell == stream.scope.cell)
+    }
+}
+
+fn feed_refusal(error: OwnerReadError) -> SegReply {
+    SegReply::Refused(match error {
+        OwnerReadError::CursorExpired { floor } => SegRefusal::CursorExpired { floor },
+        OwnerReadError::Invalid => SegRefusal::Malformed,
+        _ => SegRefusal::Unavailable,
+    })
 }
 
 /// `forge_appends`: `request`'s records under a second key holder's seals,

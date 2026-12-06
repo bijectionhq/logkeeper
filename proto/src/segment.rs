@@ -6,8 +6,8 @@
 //! contract only.
 
 use logkeeper_contract::{
-    AdvanceStream, OwnerCheckpoint, SourceAdvance, SourceIncarnation,
-    AdvanceCursor, AdvanceInterval, Advances, BatchSeal, CellId, Digest32, KeeperId, Lsn, PlainBatch, Record, Scope, SegmentGenesis, SegmentId, SignKind,
+    AdvanceStream, FeedKeyRange, OwnerCheckpoint, OwnerCursor, OwnerPage, SourceAdvance, SourceIncarnation,
+    BatchSeal, CellId, Digest32, KeeperId, Lsn, PlainBatch, Record, SegmentGenesis, SegmentId, SignKind,
     SignedFenced, SignedWitness, verify_signature,
 };
 
@@ -95,19 +95,22 @@ pub enum SegRequest {
         cell: CellId,
         nonce: [u8; 32],
     },
-    Advances {
-        scope: Scope,
-        intervals: Vec<AdvanceInterval>,
+    ReadAdvances {
+        stream: AdvanceStream,
+        cursor: Option<OwnerCursor>,
+        interval: FeedKeyRange,
         limit: u32,
     },
+    AdvancePosition { stream: AdvanceStream },
 }
 
 impl SegRequest {
     /// The segment a request names (its genesis's id for `Genesis`); `None`
-    /// for `Witness` and `Advances`, which name none.
+    /// for clock and pool advance requests.
     pub fn segment(&self) -> Option<SegmentId> {
         Some(match self {
-            SegRequest::Witness { .. } | SegRequest::Advances { .. } | SegRequest::OwnerAdvance { .. } => return None,
+            SegRequest::Witness { .. } | SegRequest::ReadAdvances { .. }
+            | SegRequest::AdvancePosition { .. } | SegRequest::OwnerAdvance { .. } => return None,
             SegRequest::Genesis { genesis } => genesis.id(),
             SegRequest::Append { segment, .. }
             | SegRequest::Beacon { segment, .. }
@@ -188,7 +191,8 @@ pub enum SegReply {
     /// This keeper's signed clock reading (`SignKind::Witness`).
     Witnessed(SignedWitness),
     Refused(SegRefusal),
-    Advances(Advances),
+    OwnerPage(OwnerPage),
+    AdvancePosition(OwnerCursor),
     /// Durable source high water for backfill, owner sequence for a forward,
     /// or the acknowledged prefix for a watermark or checkpoint.
     OwnerAdvanced { seq: u64 },
@@ -228,7 +232,7 @@ pub enum SegRefusal {
     Equivocated { held: Option<BatchSeal> },
     /// Stored commitments disagree with this writer seal.
     PlainRootMismatch { seal: BatchSeal },
-    CursorExpired { interval: u32, floor: AdvanceCursor },
+    CursorExpired { floor: OwnerCursor },
 }
 
 /// A durable change. The shell persists it before replying.

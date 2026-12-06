@@ -131,12 +131,14 @@ impl Committer {
 
     pub(super) fn read(&self, caller: &Caller, request: SegRequest) -> SegReply {
         let state = self.shared.published.read();
-        match request {
-            SegRequest::Advances { scope, intervals, limit } => {
-                state.advances.read(caller, state.segments.cell(), &scope, &intervals, limit)
-            }
-            request => state.segments.read_durable(caller, request),
-        }
+        state.segments.read_durable(caller, request)
+    }
+
+    #[cfg(test)]
+    pub(super) fn local_advances(
+        &self, scope: &Scope, intervals: &[crate::advances::local_tests::AdvanceInterval], limit: u32,
+    ) -> Result<crate::advances::local_tests::Advances, crate::advances::local_tests::LocalReadError> {
+        self.shared.published.read().advances.page(scope, intervals, limit)
     }
 
     pub(super) fn advance_outbox(

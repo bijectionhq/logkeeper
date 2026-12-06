@@ -2,9 +2,9 @@ use std::{collections::{BTreeMap, HashMap, hash_map::Entry}, sync::Arc};
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    AdvanceCursor, AdvanceInterval, AdvancePage, AdvanceStream, Advances, BATCH_SEAL_BYTES, BatchSeal, CellId,
-    FeedKey, FeedKeyRange, IdentitySignature, KeeperId, Lsn, MAX_ADVANCE_INTERVALS, MAX_ADVANCES, MAX_FEED_KEY_BYTES,
-    OwnerCheckpoint, OwnerCursor, PlainBatch, PoolId, Record, Scope, SealAdvance,
+    AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, CellId,
+    FeedKey, FeedKeyRange, IdentitySignature, KeeperId, Lsn, MAX_ADVANCES, MAX_FEED_KEY_BYTES,
+    OwnerAdvance, OwnerCheckpoint, OwnerCursor, OwnerPage, PlainBatch, PoolId, Record, Scope, SealAdvance,
     SegmentGenesis, SegmentId, SignedFenced, SignedWitness, SourceAdvance, SourceIncarnation, Zone,
 };
 
@@ -81,12 +81,12 @@ impl<'a> WireReader<'a> {
             end: if self.flag()? { Some(self.feed_key()?) } else { None },
         })
     }
-    fn cursor(&mut self) -> Option<AdvanceCursor> {
-        Some(AdvanceCursor {
+    fn cursor(&mut self) -> Option<OwnerCursor> {
+        Some(OwnerCursor {
+            stream: self.stream()?,
+            owner: KeeperId(self.u128()?),
             generation: self.u128()?,
-            sequence: self.u64()?,
-            scope: self.scope()?,
-            range: self.range()?,
+            seq: self.u64()?,
         })
     }
     fn stream(&mut self) -> Option<AdvanceStream> {
@@ -96,10 +96,7 @@ impl<'a> WireReader<'a> {
         Some(SourceIncarnation { keeper: KeeperId(self.u128()?), incarnation: self.u128()? })
     }
     fn owner_checkpoint(&mut self) -> Option<OwnerCheckpoint> {
-        let position = OwnerCursor {
-            stream: self.stream()?, owner: KeeperId(self.u128()?),
-            generation: self.u128()?, seq: self.u64()?,
-        };
+        let position = self.cursor()?;
         let previous = if self.flag()? { Some(self.u64()?) } else { None };
         let mut changes = BTreeMap::new();
         for _ in 0..self.u32()? {
@@ -128,26 +125,20 @@ impl<'a> WireReader<'a> {
         // Reserved in v1. A future version can interpret this length-delimited field.
         (self.u32()? == 0).then_some(())
     }
-    fn advances(&mut self) -> Option<Advances> {
-        let count = self.u32()?;
-        if count > MAX_ADVANCE_INTERVALS {
-            return None;
-        }
-        let mut segments = HashMap::<SegmentId, Arc<SegmentGenesis>>::new();
-        let pages = (0..count).map(|_| self.advance_page(&mut segments)).collect::<Option<_>>()?;
-        Some(Advances { pages })
-    }
-    fn advance_page(
-        &mut self,
-        segments: &mut HashMap<SegmentId, Arc<SegmentGenesis>>,
-    ) -> Option<AdvancePage> {
+    fn owner_page(&mut self) -> Option<OwnerPage> {
         let next = self.cursor()?;
+        let complete_through = if self.flag()? { Some(self.u64()? as i64) } else { None };
         let count = self.u32()?;
         if count > MAX_ADVANCES {
             return None;
         }
+        let mut segments = HashMap::<SegmentId, Arc<SegmentGenesis>>::new();
         let mut entries = Vec::with_capacity(count as usize);
         for _ in 0..count {
+            let seq = self.u64()?;
+            let source = self.incarnation()?;
+            let src_seq = self.u64()?;
+            let accepted_at_us = self.u64()? as i64;
             let sequence = self.u64()?;
             let segment = self.segment()?;
             let seal = self.seal()?;
@@ -156,12 +147,14 @@ impl<'a> WireReader<'a> {
                 Entry::Vacant(entry) => Arc::clone(entry.insert(Arc::new(self.genesis()?))),
             };
             self.extension()?;
-            entries.push(SealAdvance {
+            let evidence = SealAdvance {
                 sequence, segment, db: genesis.db.clone(), feed_key: genesis.feed_key.clone(), seal, genesis,
-            });
+            };
+            let advance = SourceAdvance { source, src_seq, accepted_at_us, evidence };
+            entries.push(OwnerAdvance { seq, advance });
         }
         self.extension()?;
-        Some(AdvancePage { entries, next })
+        Some(OwnerPage { entries, next, complete_through })
     }
     fn lsn(&mut self) -> Option<Lsn> {
         Some(Lsn(self.u64()?))
@@ -281,21 +274,15 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
             cell: CellId::new(input.text()?)?,
             nonce: input.digest()?,
         },
-        12 => {
-            let scope = input.scope()?;
+        15 => {
+            let stream = input.stream()?;
+            let cursor = if input.flag()? { Some(input.cursor()?) } else { None };
+            let interval = input.range()?;
             let limit = input.u32()?;
-            let count = input.u32()?;
-            if count > MAX_ADVANCE_INTERVALS {
-                return None;
-            }
-            let intervals = (0..count).map(|_| {
-                let range = input.range()?;
-                let cursor = if input.flag()? { Some(input.cursor()?) } else { None };
-                Some(AdvanceInterval { range, cursor })
-            }).collect::<Option<_>>()?;
             input.extension()?;
-            SegRequest::Advances { scope, intervals, limit }
+            SegRequest::ReadAdvances { stream, cursor, interval, limit }
         }
+        16 => SegRequest::AdvancePosition { stream: input.stream()? },
         14 => SegRequest::OwnerAdvance {
             stream: input.stream()?,
             mutation: match input.u8()? {
@@ -342,10 +329,7 @@ fn decode_refusal(input: &mut WireReader<'_>) -> Option<SegRefusal> {
             held: input.option_seal()?,
         },
         20 => SegRefusal::PlainRootMismatch { seal: input.seal()? },
-        19 => SegRefusal::CursorExpired {
-            interval: input.u32()?,
-            floor: input.cursor()?,
-        },
+        21 => SegRefusal::CursorExpired { floor: input.cursor()? },
         _ => return None,
     })
 }
@@ -390,7 +374,8 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
             at_us: input.u64()? as i64,
             signature: input.signature()?,
         }),
-        0x89 => SegReply::Advances(input.advances()?),
+        0x8C => SegReply::OwnerPage(input.owner_page()?),
+        0x8D => SegReply::AdvancePosition(input.cursor()?),
         0x8A => SegReply::PlainBatch(PlainBatch { seal: input.seal()?, commits: input.commits()? }),
         0x8B => SegReply::OwnerAdvanced { seq: input.u64()? },
         _ => return None,

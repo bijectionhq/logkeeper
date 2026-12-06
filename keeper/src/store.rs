@@ -28,7 +28,8 @@ use parking_lot::Mutex;
 
 use crate::core::Segments;
 use crate::advances::{OutboxPosition, OutboxRead};
-use crate::{AdvanceFeed, KeeperIdentity, WitnessSigner};
+use crate::advances::AdvanceFeed;
+use crate::{KeeperIdentity, WitnessSigner};
 
 use self::change::Published;
 use self::commit::{CommitHooks, Committer, elapsed_ms};
@@ -134,8 +135,12 @@ impl SegmentStore {
         match request {
             SegRequest::Witness { cell, nonce } => self.witness(caller, &cell, &nonce),
             SegRequest::OwnerAdvance { stream, mutation } => self.owner_journals.receive(caller, stream, mutation),
+            SegRequest::ReadAdvances { stream, cursor, interval, limit } => {
+                self.owner_journals.page(caller, stream, cursor.as_ref(), &interval, limit as usize)
+            }
+            SegRequest::AdvancePosition { stream } => self.owner_journals.position(caller, stream),
             SegRequest::Query { .. } | SegRequest::Read { .. } | SegRequest::Describe { .. } | SegRequest::PlainBatch { .. }
-            | SegRequest::Advances { .. } => {
+            => {
                 Ok(self.commit.read(caller, request))
             }
             _ => self.commit.decide(caller, request),

@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use logkeeper_contract::{AdvanceStream, Caller, CellId, Digest32, KeeperId, OwnerCheckpoint, OwnerCursor, OwnerReadError, root_digest};
+use logkeeper_contract::{AdvanceStream, Caller, CellId, Digest32, FeedKeyRange, KeeperId, OwnerCheckpoint, OwnerCursor, OwnerReadError, root_digest};
 use logkeeper_proto::{OwnerMutation, SegRefusal, SegReply};
 use parking_lot::Mutex;
 
@@ -58,6 +58,44 @@ impl OwnerJournals {
         }
 
         self.with_journal(stream, |journal| apply(journal, mutation))
+    }
+
+    pub(in crate::store) fn page(
+        &self, caller: &Caller, stream: AdvanceStream, cursor: Option<&OwnerCursor>,
+        interval: &FeedKeyRange, limit: usize,
+    ) -> io::Result<SegReply> {
+        if let Some(refusal) = self.authorize_read(caller, &stream) {
+            return Ok(SegReply::Refused(refusal));
+        }
+        self.with_journal(stream, |journal| {
+            let page = journal.state.ready_for_reads().and_then(|()| journal.page(cursor, interval, limit));
+            Ok(match page {
+                Ok(page) => SegReply::OwnerPage(page),
+                Err(OwnerReadError::CursorExpired { floor }) => SegReply::Refused(SegRefusal::CursorExpired { floor }),
+                Err(OwnerReadError::Invalid) => SegReply::Refused(SegRefusal::Malformed),
+                Err(_) => SegReply::Refused(SegRefusal::Unavailable),
+            })
+        })
+    }
+
+    pub(in crate::store) fn position(&self, caller: &Caller, stream: AdvanceStream) -> io::Result<SegReply> {
+        if let Some(refusal) = self.authorize_read(caller, &stream) {
+            return Ok(SegReply::Refused(refusal));
+        }
+        self.with_journal(stream, |journal| Ok(match journal.writable().map_err(|_| OwnerReadError::Busy)
+            .and_then(|()| journal.state.position()) {
+            Ok(cursor) => SegReply::AdvancePosition(cursor),
+            Err(_) => SegReply::Refused(SegRefusal::Unavailable),
+        }))
+    }
+
+    fn authorize_read(&self, caller: &Caller, stream: &AdvanceStream) -> Option<SegRefusal> {
+        if self.cell.as_ref() != Some(&stream.scope.cell) || caller.scope != stream.scope
+            || stream.scope.pool.is_reserved()
+        {
+            return Some(SegRefusal::NotInScope);
+        }
+        (!stream.range.valid()).then_some(SegRefusal::Malformed)
     }
 
     pub(in crate::store) fn checkpoint(

@@ -27,7 +27,8 @@ mod tests;
 /// `0xE9` admits log format 20.
 /// `0xE7` carries a scoped resume cursor in an advance refusal.
 /// `0xE6` adds authenticated owner advance mutations and acknowledgement.
-pub const VERSION: u8 = 0xE6;
+/// `0xE5` replaces keeper-local polling with owner pages and a stream tail.
+pub const VERSION: u8 = 0xE5;
 
 /// The persisted event version, also recorded in segment WAL and checkpoint headers.
 pub const EVENT_VERSION: u8 = 0xE7;

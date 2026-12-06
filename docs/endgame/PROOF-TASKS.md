@@ -1369,3 +1369,17 @@ obligation: An open journal contributes one deadline for its next due key or com
 maps-to: OwnerJournals::{maintain,reschedule,with_journal}; OwnerJournal::maintenance_due
 mutation-controls: Remove the deadline when a live key remains, reclaim before retention,
   run compaction on the segment WAL worker, or acknowledge through a failed journal descriptor.
+
+## POOLFEED-OWNER-READ Owner-only pool feed wire
+
+status: todo
+files: src/log/advances.rs; src/owner_feed.rs; keeper/src/store/owner/incoming.rs; proto/src/wire/{decode,encode,tests}.rs; keeper/src/store/tests.rs
+obligation: Authenticated reads bind the caller to the requested stream scope.
+  A cold or backfilling journal refuses both pages and tail reads until it can
+  serve. Each successful page binds the issuing keeper, shard, position and
+  source evidence. A tail read returns the same exclusive high water without
+  fetching retained evidence. Version 0xE5 refuses the retired keeper-local wire.
+maps-to: PoolFeed::{advances,advance_position}; OwnerJournals::{page,position}; OwnerStream::position
+mutation-controls: Serve a foreign pool, expose an empty tail during backfill,
+  omit the issuing owner from the cursor, advance a same-owner zero-limit probe,
+  use a cursor from another shard, or accept a retired keeper-local request.
