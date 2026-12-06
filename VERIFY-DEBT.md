@@ -1,5 +1,7 @@
 # Verification debt
 
+**DEPLOY BLOCKER (2026-12-07, audit-4 B4):** 33e0e6f1 addresses pool feed reads to shard owners before production forwarding, checkpoint replication and split/membership hand-off are wired. Do not roll it out (nor RTDB FORMAT 192) until those are on main and verified; until then a cold owner stream can answer `Busy` and stall pool feeds.
+
 The owner deferred building, testing and proving to one final pass (2026-12-04). Until that pass, a commit
 may land with only the static gates run:
 
