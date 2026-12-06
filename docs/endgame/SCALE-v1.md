@@ -346,13 +346,52 @@ The journal schedules local checkpoints and expires superseded runs only after
 the successor full base has been retained for the observation window. A replica
 without the issuer's history returns Busy. Shard hand-off is pending.
 
-**Stream and owners.** A stream is `S = (cell, pool, shard range)`, where the range is one of RTDB's
-splitting feed-key shards. Its owners at membership epoch E are `O_E(S)`: the first r = 3 keepers by
-rendezvous hash of S over the pool's membership at E. It is a pure function; no directory names owners.
-Rank the SHA-256 digest of `logkeeper/advance-owner/v1\0`, the length-prefixed cell, pool and start key,
-the end-presence byte, the length-prefixed end key if present, and the 16-byte big-endian keeper id.
-Length prefixes are one byte. Higher digests rank first, with lower keeper ids first on ties.
-Compute the ranking for a changed membership or shard and reuse it for polling and forwarding.
+**Stream and owners (LKVIEW-v1).** Logkeeper owns both the stream ranges and the membership, in one
+view epoch V per (cell, pool); RTDB never tells Logkeeper about its own shards and only asks by
+feed-key interval. A stream is `S = (cell, pool, range_id)` with `range_id = (start key, end key or
+none, birth V)`. Its owners at view V are `O_V(S)`: the first r = 3 members of V by rendezvous hash of
+`range_id`. A reply whose interval spans several ranges returns one cursor per range (the shard field of
+`KeeperFeedCursor`). g stays the audit-4 B6 generation. Advisory RTDB split points are declined for now;
+if added later they are a contract call, never a storage dependency.
+
+**View chain.** Per (cell, pool) the keeper directory is an object-store chain: deltas
+`dir/<cell>/<pool>/v/<V>` written put-if-absent (create-only exclusivity, as UNBORN-FENCE), a head
+pointer advanced by CAS, and a full snapshot every 64 deltas. Each delta names V-1 and carries
+membership changes, stream-map changes, or both, so a split and a membership change never live on two
+counters. The format lives in logkeeper-proto; each delta is signed by the proposing keeper's
+certificate key and verified on read. Any member may propose; V is strictly +1 and there is exactly one
+delta per V. Keepers follow the head with conditional GETs. There is no RTDB publisher, no keeper-role
+grant on RTDB storage and no Terraform change.
+
+**Membership, fencing and flap damping.** A member is (keeper id, incarnation). A keeper joins by
+proposing its own add. Its last successful hint renewal t gives a lease deadline t + TTL; a source
+assigns `src_seq` under incarnation I only while now + drift < deadline (already-assigned entries may
+still be forwarded later). Removal is proposed only after hint absence exceeds deadline + drift + G_rm,
+with G_rm = 3 x TTL (30 s at today's 10 s TTL); a completed drain removes immediately; proposers coalesce
+every expired member into one delta. A removed keeper never resumes I: it rejoins with a fresh
+incarnation and fresh `src_seq`. A flap shorter than G_rm changes nothing; a longer one costs exactly two
+deltas. Hints remain load and liveness input only.
+
+**Owner readiness.** An owner serves a non-`Busy` page for S at V only when it holds a forwarded
+watermark from every incarnation in members(V); `complete_through` is the minimum over members(V). Stale
+views (a source forwarding at an older V, a client reading at a newer V) cost `Busy`, never a skip. A
+removed incarnation leaves the minimum at its removal V. This is safe because every replica that
+durably accepted an advance forwards it from its own WAL outbox, and an acknowledgement needs a write
+quorum, so a live member forwards each of a dead keeper's acknowledged advances (MEM-COVER).
+
+**Split and merge.** An owner proposes them from the advance rate it observes: split above high water
+sustained for W; merge when both siblings stay below low water for 4W; a range lives at least 4W. On
+applying V+1 each source writes a durable boundary marker into its sub-stream for each predecessor
+range (an ordinary `src_seq` entry forwarded to predecessor and successor owners) and then numbers each
+successor sub-stream from 1 under (incarnation, successor). Per source, every entry is at or before its
+marker (predecessor) or after it (successor): no skip, no duplicate across the split. A predecessor
+closes once it holds markers from every member of V+1 (removed incarnations are final as above); its
+pages then end with a terminal `Successors { ranges, start cursors }`. A successor owner is `Busy` for a
+source until it holds that source's predecessor markers. For a merge, a client holding several
+predecessor cursors starts the successor only after every one has returned its terminal page; a client
+whose interval touches one predecessor reads the successor filtered by interval. q0 translation is
+unchanged: it is per range, and markers are ordinary entries under `V_s`. Predecessors are retained for
+the normal window after closure, then `CursorExpired` as today.
 
 **Ingest.** A segment keeper that durably accepts an advance treats its existing WAL record as an
 outbox and forwards the advance to every owner of the stream holding its feed key. Forwarding is
@@ -404,19 +443,20 @@ cursor is older than A's oldest retained checkpoint: a real retention gap, so
 `CursorExpired { floor }` for the queried (S, interval) only. A cursor below B's backfill floor
 expires only when it is a real retention gap on every live owner.
 
-**Hand-off and readiness.** A new owner backfills each source's retained sub-stream and records a
-per-source backfill floor; while `V_s` is below it, the owner refuses with `Busy`.
+**Hand-off.** A new owner of S at view V backfills each source's retained sub-stream and records a
+per-source backfill floor; it answers `Busy` until it holds a forwarded watermark from every member of V
+and, for a cursor below a source's backfill floor, until that source's backfill completes. The old
+owner keeps serving until V plus a grace period.
 
 **Client rule.** Read from the same owner. On owner loss or `Busy`, send the same cursor to the next live
 owner in `O_E(S)`. Reconcile the interval from RTDB's head feed only on a `CursorExpired` that every
 live owner agrees on. A membership change or an owner crash therefore expires nothing (RTDB owner's
 scale condition).
 
-**Interactions.** Removing an empty shard (audit-4 B6) keeps the last discarded owner `seq` and each
+**Interactions.** Removing an empty range (audit-4 B6) keeps the last discarded owner `seq` and each
 source's last discarded `src_seq` as floors, or bumps g; no sequence restarts within its generation or
-incarnation. The retention and
-per-interval discard floors above (AUDIT3-S1) apply per source sub-stream. After a shard split a child
-resumes from its parent's cursor at any owner.
+incarnation. The retention and per-interval discard floors above (AUDIT3-S1) apply per source sub-stream.
+Range splits and merges follow the view chain above, never RTDB's head-feed shards.
 
 **Adapter surface.** The owner cursor changes RTDB's `KeeperFeedCursor` on the adapter surface;
 Bijection gets a proto relay when it lands.

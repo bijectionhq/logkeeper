@@ -1122,8 +1122,7 @@ obligation: (a) Ingest completeness: every advance a live segment keeper accepts
   returns exactly the entries after the cursor's seq, and no page or resume advances a source past
   a gap in that owner's per-source sub-stream. (d) Per-source readiness: an owner serves no
   resume point below a source's backfill floor before that source's backfill completes. (e) Split
-  resumption never skips an entry. (f) Owner determinism and bound: `O_E(S)` is a pure function
-  with at most r owners. (g) Cost: a selection over shards calls only those shards' owners.
+  resumption never skips an entry. (f) superseded by LKVIEW-v1 below (S = (cell, pool, range_id); owners O_V(S)). (g) Cost: a selection over shards calls only those shards' owners.
   (h) Cursor stability: no membership change, hand-off or owner crash expires a cursor;
   `CursorExpired` arises only when no live owner holds a checkpoint of the issuing owner at or
   below the cursor, and names only the affected (shard range, interval). (i) Translation never skips: for a switch from `{A, g, p}` at owner B, with s the greatest checkpoint of
@@ -1399,3 +1398,22 @@ maps-to: Checkpoints::{replicate,at,prune,next_record_at}; OwnerJournal::{mainta
 mutation-controls: Drop a base before its deltas, expire the newest run, extend
   a run on duplicate receipt, resurrect an expired full base after reopen, or
   treat an unknown issuer history as a certified retirement.
+
+## LKVIEW-v1 Logkeeper view chain, membership fencing, owner readiness and range splits
+status: todo (blocked: not implemented; design in SCALE-v1 "Owner-addressed advance streams")
+files: (to be written) keeper directory chain, logkeeper-proto view delta, keeper advances, PoolFeed
+obligation: VIEW-CHAIN: per (cell, pool) the deltas form a total order with exactly one delta per V,
+  V strictly +1, each naming V-1 and bound to its proposer's signature. MEM-FENCE: no `src_seq` is
+  assigned under incarnation I once now + drift >= its lease deadline, and removal waits for
+  deadline + drift + G_rm; a removed incarnation never resumes. OWNER-READY: no non-`Busy` page for S
+  at V without a forwarded watermark from every member of V, and `complete_through` is the minimum
+  over members(V). MEM-COVER: every acknowledged advance is forwarded by each acceptor from its WAL
+  outbox, and some live member covers each removed incarnation's acknowledged advances. RANGE-SPLIT:
+  each source entry lies in exactly one of predecessor or successor; a predecessor closes only with
+  every member's marker; a successor is ready for a source only with that source's markers; merge is
+  symmetric. NO-SKIP-ACROSS-VIEWS: POOLFEED-OWNER law (i) holds for any client cursor sequence across
+  view changes, splits, merges and owner switches.
+maps-to: (to be written)
+mutation-controls: Become ready with one member's watermark missing; remove a member without the
+  drift margin; serve a successor before its marker; close a predecessor without a removed-but-live
+  member's marker; resume an incarnation after its removal.
