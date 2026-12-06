@@ -1,15 +1,15 @@
-use std::{collections::{HashMap, hash_map::Entry}, sync::Arc};
+use std::{collections::{BTreeMap, HashMap, hash_map::Entry}, sync::Arc};
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    AdvanceCursor, AdvanceInterval, AdvancePage, Advances, BATCH_SEAL_BYTES, BatchSeal, CellId,
+    AdvanceCursor, AdvanceInterval, AdvancePage, AdvanceStream, Advances, BATCH_SEAL_BYTES, BatchSeal, CellId,
     FeedKey, FeedKeyRange, IdentitySignature, KeeperId, Lsn, MAX_ADVANCE_INTERVALS, MAX_ADVANCES, MAX_FEED_KEY_BYTES,
-    PlainBatch, PoolId, Record, Scope, SealAdvance,
-    SegmentGenesis, SegmentId, SignedFenced, SignedWitness, Zone,
+    OwnerCheckpoint, OwnerCursor, PlainBatch, PoolId, Record, Scope, SealAdvance,
+    SegmentGenesis, SegmentId, SignedFenced, SignedWitness, SourceAdvance, SourceIncarnation, Zone,
 };
 
-use super::VERSION;
-use crate::segment::{Fencing, MAX_RECORDS, Event, SegRefusal, SegReply, SegRequest, SegState};
+use super::{EVENT_VERSION, VERSION};
+use crate::segment::{Event, Fencing, MAX_RECORDS, OwnerMutation, SegRefusal, SegReply, SegRequest, SegState};
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
@@ -17,11 +17,9 @@ const MAX_SEALS: u32 = MAX_RECORDS;
 struct WireReader<'a>(&'a [u8]);
 
 impl<'a> WireReader<'a> {
-    fn open(bytes: &'a [u8]) -> Option<Self> {
-        match bytes.split_first()? {
-            (&VERSION, rest) => Some(Self(rest)),
-            _ => None,
-        }
+    fn open(bytes: &'a [u8], version: u8) -> Option<Self> {
+        let (&found, rest) = bytes.split_first()?;
+        (found == version).then_some(Self(rest))
     }
     fn seal(&mut self) -> Option<BatchSeal> {
         BatchSeal::decode(self.take(BATCH_SEAL_BYTES)?)
@@ -90,6 +88,41 @@ impl<'a> WireReader<'a> {
             scope: self.scope()?,
             range: self.range()?,
         })
+    }
+    fn stream(&mut self) -> Option<AdvanceStream> {
+        Some(AdvanceStream { scope: self.scope()?, range: self.range()? })
+    }
+    fn incarnation(&mut self) -> Option<SourceIncarnation> {
+        Some(SourceIncarnation { keeper: KeeperId(self.u128()?), incarnation: self.u128()? })
+    }
+    fn owner_checkpoint(&mut self) -> Option<OwnerCheckpoint> {
+        let position = OwnerCursor {
+            stream: self.stream()?, owner: KeeperId(self.u128()?),
+            generation: self.u128()?, seq: self.u64()?,
+        };
+        let previous = if self.flag()? { Some(self.u64()?) } else { None };
+        let mut changes = BTreeMap::new();
+        for _ in 0..self.u32()? {
+            let source = self.incarnation()?;
+            if changes.last_key_value().is_some_and(|(&last, _)| last >= source) {
+                return None;
+            }
+            changes.insert(source, self.u64()?);
+        }
+        Some(OwnerCheckpoint { position, previous, changes })
+    }
+    fn source_advance(&mut self) -> Option<SourceAdvance> {
+        let source = self.incarnation()?;
+        let src_seq = self.u64()?;
+        let accepted_at_us = self.u64()? as i64;
+        let sequence = self.u64()?;
+        let segment = self.segment()?;
+        let seal = self.seal()?;
+        let genesis = Arc::new(self.genesis()?);
+        let evidence = SealAdvance {
+            sequence, segment, db: genesis.db.clone(), feed_key: genesis.feed_key.clone(), seal, genesis,
+        };
+        Some(SourceAdvance { source, src_seq, accepted_at_us, evidence })
     }
     fn extension(&mut self) -> Option<()> {
         // Reserved in v1. A future version can interpret this length-delimited field.
@@ -201,7 +234,7 @@ impl<'a> WireReader<'a> {
 }
 
 pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
-    let mut input = WireReader::open(bytes)?;
+    let mut input = WireReader::open(bytes, VERSION)?;
     let request = match input.u8()? {
         1 => SegRequest::Genesis {
             genesis: input.genesis()?,
@@ -263,6 +296,18 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
             input.extension()?;
             SegRequest::Advances { scope, intervals, limit }
         }
+        14 => SegRequest::OwnerAdvance {
+            stream: input.stream()?,
+            mutation: match input.u8()? {
+                1 => OwnerMutation::Backfill { source: input.incarnation()?, floor: input.u64()?, through: input.u64()? },
+                2 => OwnerMutation::Forward(input.source_advance()?),
+                3 => OwnerMutation::Watermark {
+                    source: input.incarnation()?, through: input.u64()?, at_us: input.u64()? as i64,
+                },
+                4 => OwnerMutation::Replicate(input.owner_checkpoint()?),
+                _ => return None,
+            },
+        },
         _ => return None,
     };
     input.done(request)
@@ -306,7 +351,7 @@ fn decode_refusal(input: &mut WireReader<'_>) -> Option<SegRefusal> {
 }
 
 pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
-    let mut input = WireReader::open(bytes)?;
+    let mut input = WireReader::open(bytes, VERSION)?;
     let reply = match input.u8()? {
         0x81 => SegReply::Created,
         0x82 => SegReply::Accepted {
@@ -347,13 +392,14 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
         }),
         0x89 => SegReply::Advances(input.advances()?),
         0x8A => SegReply::PlainBatch(PlainBatch { seal: input.seal()?, commits: input.commits()? }),
+        0x8B => SegReply::OwnerAdvanced { seq: input.u64()? },
         _ => return None,
     };
     input.done(reply)
 }
 
 pub fn decode_event(bytes: &[u8]) -> Option<Event> {
-    let mut input = WireReader::open(bytes)?;
+    let mut input = WireReader::open(bytes, EVENT_VERSION)?;
     let event = match input.u8()? {
         1 => Event::Created {
             genesis: input.genesis()?,

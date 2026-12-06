@@ -10,7 +10,7 @@ use logkeeper_contract::{
     LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Scope, SegmentGenesis,
 };
 
-use logkeeper_proto::Event;
+use logkeeper_proto::{Event, OwnerMutation, wire};
 
 use super::change::{Change, Replay};
 use super::checkpoint::Checkpoint;
@@ -170,12 +170,12 @@ fn wal_round_trips_and_refuses_old_magic() {
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
-        ("checkpoint".into(), [b"LKCUT011".as_slice(), &[logkeeper_proto::wire::VERSION]].concat()),
-        ("checkpoint".into(), [b"LKCUT010".as_slice(), &[logkeeper_proto::wire::VERSION]].concat()),
-        ("checkpoint".into(), [b"LKCUT009".as_slice(), &[logkeeper_proto::wire::VERSION]].concat()),
+        ("checkpoint".into(), [b"LKCUT011".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
+        ("checkpoint".into(), [b"LKCUT010".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
+        ("checkpoint".into(), [b"LKCUT009".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("advances/obsolete.snap".into(), b"LKADV002".to_vec()),
         (wal_name(1), [b"LKSEGW26".as_slice(), &[0xE8], &1u64.to_be_bytes()].concat()),
-        ("checkpoint".into(), [b"LKCUT008".as_slice(), &[logkeeper_proto::wire::VERSION]].concat()),
+        ("checkpoint".into(), [b"LKCUT008".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("advances/obsolete.snap".into(), b"LKADV001".to_vec()),
         ("advances/obsolete.floor".into(), b"LKAFLO00".to_vec()),
         ("checkpoint".into(), [b"LKCUT007".as_slice(), &[0xE8]].concat()),
@@ -599,6 +599,83 @@ fn append_acknowledges_while_source_assignment_is_blocked() {
     writer.join().unwrap();
     assert!(matches!(reader.join().unwrap(), SourcePage::Entries { entries, next }
         if next.sequence == 1 && entries[0].src_seq == 1));
+}
+
+#[test]
+fn authenticated_owner_forwarding_resumes_after_a_reopen() {
+    use logkeeper_contract::{OwnerCheckpoint, OwnerCursor};
+
+    let root = tempfile::tempdir().unwrap();
+    let source_store = open(&root.path().join("source"));
+    let g = genesis();
+    create(&source_store, &g);
+    let mut writer = TestWriter::new(1, &g);
+    for _ in 0..2 {
+        let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"forward")], Lsn(0));
+        assert!(matches!(step(&source_store, append), SegReply::Accepted { .. }));
+    }
+    let stream = outbox_stream();
+    let cut = source_store.sample_source_cut(&stream.scope).unwrap();
+    let SourcePage::Entries { entries, next } = source_store.source_advances(&stream, None, 2).unwrap() else {
+        panic!("expected a numbered source page");
+    };
+    let source = next.source;
+    let watermark = source_store.source_watermark(&next, &cut).unwrap().unwrap();
+    let owner_path = root.path().join("owner");
+    let open_owner = || SegmentStore::open_with_clock(
+        &owner_path,
+        StoreSettings::new(KeeperIdentity::unsigned(KeeperId(2), Zone::new("b").unwrap(),
+            Some(stream.scope.cell.clone())), 1_000),
+        Arc::new(|| WALL_US),
+    ).unwrap();
+    let owner = open_owner();
+    let mut peer = caller();
+    peer.scope.pool = PoolId::new(PoolId::KEEPERS).unwrap();
+    let receive = |store: &SegmentStore, peer: &Caller, mutation| {
+        let request = SegRequest::OwnerAdvance { stream: stream.clone(), mutation };
+        let request = wire::decode_request(&wire::encode_request(&request)).unwrap();
+        store.step(peer, request).unwrap()
+    };
+    let send = |store: &SegmentStore, mutation| receive(store, &peer, mutation);
+    let refused = SegReply::Refused(SegRefusal::NotInScope);
+    let busy = SegReply::Refused(SegRefusal::Unavailable);
+    let ack = |seq| SegReply::OwnerAdvanced { seq };
+    let start = OwnerMutation::Backfill { source, floor: 0, through: 2 };
+    for outsider in [
+        caller(),
+        Caller { node: NodeId(3), ..peer.clone() },
+        Caller { scope: Scope { cell: CellId::new("foreign").unwrap(), ..peer.scope.clone() }, ..peer.clone() },
+    ] {
+        assert_eq!(receive(&owner, &outsider, start.clone()), refused);
+    }
+    assert_eq!(std::fs::read_dir(owner_path.join("advance-owner")).unwrap().count(), 0);
+    assert_eq!(send(&owner, start.clone()), ack(0));
+    let close = OwnerMutation::Watermark { source, through: watermark.through.sequence, at_us: watermark.at_us };
+    assert_eq!(send(&owner, close.clone()), busy);
+    assert_eq!(send(&owner, OwnerMutation::Forward(entries[1].clone())), busy);
+    let mut forged = entries[0].clone();
+    forged.evidence.seal.signature.0[0] ^= 1;
+    assert_eq!(send(&owner, OwnerMutation::Forward(forged)), SegReply::Refused(SegRefusal::Malformed));
+    assert_eq!(send(&owner, OwnerMutation::Forward(entries[0].clone())), ack(1));
+    drop(owner);
+
+    let owner = open_owner();
+    assert_eq!(send(&owner, start), ack(1));
+    assert_eq!(send(&owner, OwnerMutation::Forward(entries[0].clone())), ack(1));
+    assert_eq!(send(&owner, OwnerMutation::Backfill { source, floor: 2, through: 2 }), busy);
+    assert_eq!(send(&owner, OwnerMutation::Forward(entries[1].clone())), ack(2));
+    assert_eq!(send(&owner, close), ack(2));
+    let position = OwnerCursor { stream: stream.clone(), generation: 4, owner: KeeperId(1), seq: 0 };
+    let origin = OwnerMutation::Replicate(OwnerCheckpoint { position: position.clone(), previous: None, changes: Default::default() });
+    let delta = OwnerMutation::Replicate(OwnerCheckpoint {
+        position: OwnerCursor { seq: 2, ..position }, previous: Some(0), changes: [(source, 2)].into(),
+    });
+    assert_eq!(receive(&owner, &Caller { node: NodeId(3), ..peer.clone() }, origin.clone()), refused);
+    assert_eq!(send(&owner, delta.clone()), busy);
+    assert_eq!(send(&owner, origin), ack(0));
+    assert_eq!(send(&owner, delta.clone()), ack(2));
+    drop(owner);
+    assert_eq!(send(&open_owner(), delta), ack(2));
 }
 
 #[test]

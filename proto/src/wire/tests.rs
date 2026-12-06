@@ -9,7 +9,7 @@ use logkeeper_contract::{
 };
 
 use super::{
-    VERSION, decode_event, decode_reply, decode_request, encode_event, encode_reply,
+    EVENT_VERSION, VERSION, decode_event, decode_reply, decode_request, encode_event, encode_reply,
     encode_reply_reserved, encode_request,
 };
 use crate::segment::{Fencing, Event, SegRefusal, SegReply, SegRequest, SegState};
@@ -104,7 +104,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_request(&req);
         assert_eq!(bytes[0], VERSION);
         assert_eq!(decode_request(&bytes), Some(req));
-        for older in [0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xFE, 0xFF] {
+        for older in [0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xFE, 0xFF] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_request(&old), None, "old {older:#x} version refused");
@@ -199,7 +199,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         assert_eq!(reserved, bytes);
         assert_eq!(decode_reply(&bytes), Some(rep));
         // Every retired segment wire version is refused.
-        for older in [0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xFE] {
+        for older in [0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xFE] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_reply(&old), None);
@@ -225,14 +225,56 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
     ];
     for ev in events {
         let bytes = encode_event(&ev);
+        assert_eq!(bytes[0], EVENT_VERSION);
         assert_eq!(decode_event(&bytes), Some(ev));
         let mut old = bytes.clone();
+        old[0] = VERSION;
+        assert_eq!(decode_event(&old), None);
         old[0] = 0xE8;
         assert_eq!(decode_event(&old), None);
     }
 
     // FenceCertificate smoke check for import usage
     let _ = FenceCertificate { replies: vec![] };
+}
+
+#[test]
+fn authenticated_owner_mutations_and_ack_preserve_positions() {
+    use logkeeper_contract::{AdvanceStream, OwnerCheckpoint, OwnerCursor, SourceAdvance, SourceIncarnation};
+    use crate::OwnerMutation;
+
+    let genesis = Arc::new(genesis());
+    let stream = AdvanceStream {
+        scope: Scope { cell: genesis.db.cell.clone(), pool: genesis.db.pool.clone() },
+        range: FeedKeyRange::default(),
+    };
+    let source = SourceIncarnation { keeper: KeeperId(1), incarnation: 42 };
+    let evidence = SealAdvance {
+        sequence: 21, segment: genesis.id(), db: genesis.db.clone(),
+        feed_key: genesis.feed_key.clone(), seal: seal(1), genesis,
+    };
+    let checkpoint = OwnerCheckpoint {
+        position: OwnerCursor { stream: stream.clone(), owner: KeeperId(2), generation: 7, seq: 10 },
+        previous: Some(5),
+        changes: [(source, 3)].into(),
+    };
+    for mutation in [
+        OwnerMutation::Backfill { source, floor: 2, through: 3 },
+        OwnerMutation::Forward(SourceAdvance { source, src_seq: 3, accepted_at_us: -7, evidence }),
+        OwnerMutation::Watermark { source, through: 3, at_us: -6 },
+        OwnerMutation::Replicate(checkpoint),
+    ] {
+        let request = SegRequest::OwnerAdvance { stream: stream.clone(), mutation };
+        let bytes = encode_request(&request);
+        assert_eq!(decode_request(&bytes), Some(request));
+        for end in 0..bytes.len() {
+            assert_eq!(decode_request(&bytes[..end]), None);
+        }
+    }
+    let reply = SegReply::OwnerAdvanced { seq: 10 };
+    let (bytes, len) = encode_reply_reserved(&reply, Some).unwrap();
+    assert_eq!(bytes.len(), len);
+    assert_eq!(decode_reply(&bytes), Some(reply));
 }
 
 #[test]

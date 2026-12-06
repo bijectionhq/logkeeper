@@ -92,7 +92,7 @@ impl Checkpoint {
             body.extend_from_slice(&self.floor.to_be_bytes());
             body.extend_from_slice(&self.advance_generation.to_be_bytes());
             file.write_all(CUT_MAGIC)?;
-            file.write_all(&[wire::VERSION])?;
+            file.write_all(&[wire::EVENT_VERSION])?;
             frame(file, &body)
         })?;
         for (id, slot) in self.slots {
@@ -130,7 +130,7 @@ fn read_cut(dir: &Path, advances: &mut AdvanceFeed) -> io::Result<Option<(u64, u
 
 fn write_slot(out: &mut impl Write, cut: u64, slot: Option<&Slot>) -> io::Result<()> {
     out.write_all(SLOT_MAGIC)?;
-    out.write_all(&[wire::VERSION])?;
+    out.write_all(&[wire::EVENT_VERSION])?;
     let mut header = cut.to_be_bytes().to_vec();
     match slot {
         None => {
@@ -328,7 +328,7 @@ fn read_magic(input: &mut impl Read, magic: &[u8; 8], error: &str) -> io::Result
     input.read_exact(&mut bytes).map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof { corrupt(error) } else { e }
     })?;
-    if &bytes[..8] != magic || bytes[8] != wire::VERSION {
+    if &bytes[..8] != magic || bytes[8] != wire::EVENT_VERSION {
         return Err(corrupt(error));
     }
     Ok(())

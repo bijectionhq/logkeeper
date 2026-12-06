@@ -16,7 +16,7 @@ const HEADER_BYTES: u64 = 17;
 pub(super) fn header(generation: u64) -> [u8; HEADER_BYTES as usize] {
     let mut bytes = [0; HEADER_BYTES as usize];
     bytes[..8].copy_from_slice(WAL_MAGIC);
-    bytes[8] = logkeeper_proto::wire::VERSION;
+    bytes[8] = logkeeper_proto::wire::EVENT_VERSION;
     bytes[9..].copy_from_slice(&generation.to_be_bytes());
     bytes
 }

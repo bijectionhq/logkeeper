@@ -69,8 +69,8 @@ impl OwnerStream {
         self.high
     }
 
-    pub(crate) fn registered(&self, source: SourceIncarnation) -> bool {
-        self.sources.contains_key(&source)
+    pub(crate) fn source_high(&self, source: SourceIncarnation) -> Option<u64> {
+        self.sources.get(&source).map(|state| state.high)
     }
 
     pub(crate) fn watermark_time(&self, source: SourceIncarnation) -> Option<i64> {

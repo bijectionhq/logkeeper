@@ -1,4 +1,7 @@
 mod codec;
+mod incoming;
+
+pub(super) use incoming::OwnerJournals;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
@@ -107,7 +110,7 @@ impl OwnerJournal {
 
     pub fn begin_backfill(&mut self, source: SourceIncarnation, floor: u64, through: u64) -> io::Result<bool> {
         self.writable()?;
-        let known = self.state.registered(source);
+        let known = self.state.source_high(source).is_some();
         let admitted = self.state.begin_backfill(source, floor, through);
         if admitted && !known {
             self.persist(Record::Backfill { source, floor, through })?;

@@ -34,5 +34,5 @@ pub use hint::{
 pub use hint_trie::{join_leaf, publish_hint, put_hint, walk_leaf};
 pub use objects::{Condition, Objects, RegisterError, Tag};
 pub use segment::{
-    Event, Fencing, MAX_RECORDS, SegRefusal, SegReply, SegRequest, SegState, seal_verifies,
+    Event, Fencing, MAX_RECORDS, OwnerMutation, SegRefusal, SegReply, SegRequest, SegState, seal_verifies,
 };

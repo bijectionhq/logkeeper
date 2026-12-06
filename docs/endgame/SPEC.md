@@ -522,7 +522,7 @@ forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#
 | `HeadRecord` tag | `"logkeeper/head/v20\0"` | `<= v19` |
 | `InclusionProof` tag | `"logkeeper/proof/v19\0"` | `<= v18` |
 | `kwire` frame version | `VERSION = 2` | `!= 2` |
-| Segment wire / WAL version | `logkeeper_proto::wire::VERSION = 0xE7` (exact match) | every other value |
+| Segment wire / WAL event version | `wire::VERSION = 0xE6` and `wire::EVENT_VERSION = 0xE7` | every other value for each format |
 | Keeper WAL magic | `LKSEGW27` | Legacy file and older generations |
 | Keeper manifest and slot images | `LKCUT012`, `LKSLOT08`, `LKADV003`, `LKAFLO01`, `LKSRC002`, `LKSRP002` | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |

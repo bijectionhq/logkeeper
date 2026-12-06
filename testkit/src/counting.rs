@@ -63,6 +63,7 @@ pub fn request_kind(request: &SegRequest) -> &'static str {
         SegRequest::Drop { .. } => "drop",
         SegRequest::Witness { .. } => "witness",
         SegRequest::Advances { .. } => "advances",
+        SegRequest::OwnerAdvance { .. } => "owner_advance",
     }
 }
 

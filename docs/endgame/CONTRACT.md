@@ -442,7 +442,7 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 | `SegmentId` hash tag | `"logkeeper/segment/v21\0"` | `<= v20` |
 | `HeadRecord` tag | `"logkeeper/head/v20\0"` | `<= v19` |
 | `InclusionProof` tag | `"logkeeper/proof/v19\0"` | `<= v18` |
-| Segment wire / WAL version | `wire::VERSION = 0xE7` (exact match) | every other value |
+| Segment wire / WAL event version | `wire::VERSION = 0xE6` and `wire::EVENT_VERSION = 0xE7` | every other value for each format |
 | Keeper WAL and checkpoints | `LKSEGW27`, `LKCUT012`, `LKSLOT08`, `LKADV003`, `LKAFLO01`, `LKSRC002`, `LKSRP002` | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |

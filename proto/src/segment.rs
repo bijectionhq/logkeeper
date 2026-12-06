@@ -6,12 +6,22 @@
 //! contract only.
 
 use logkeeper_contract::{
+    AdvanceStream, OwnerCheckpoint, SourceAdvance, SourceIncarnation,
     AdvanceCursor, AdvanceInterval, Advances, BatchSeal, CellId, Digest32, KeeperId, Lsn, PlainBatch, Record, Scope, SegmentGenesis, SegmentId, SignKind,
     SignedFenced, SignedWitness, verify_signature,
 };
 
 /// Most records one message may carry.
 pub const MAX_RECORDS: u32 = 65_536;
+
+/// A keeper's authenticated contribution to another keeper's owner journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerMutation {
+    Backfill { source: SourceIncarnation, floor: u64, through: u64 },
+    Forward(SourceAdvance),
+    Watermark { source: SourceIncarnation, through: u64, at_us: i64 },
+    Replicate(OwnerCheckpoint),
+}
 
 /// Whether `seal` is the segment writer's batch signature (`SignKind::Batch`)
 /// for `segment`.
@@ -29,6 +39,7 @@ pub fn seal_verifies(genesis: &SegmentGenesis, segment: SegmentId, seal: &BatchS
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SegRequest {
+    OwnerAdvance { stream: AdvanceStream, mutation: OwnerMutation },
     Genesis {
         genesis: SegmentGenesis,
     },
@@ -96,7 +107,7 @@ impl SegRequest {
     /// for `Witness` and `Advances`, which name none.
     pub fn segment(&self) -> Option<SegmentId> {
         Some(match self {
-            SegRequest::Witness { .. } | SegRequest::Advances { .. } => return None,
+            SegRequest::Witness { .. } | SegRequest::Advances { .. } | SegRequest::OwnerAdvance { .. } => return None,
             SegRequest::Genesis { genesis } => genesis.id(),
             SegRequest::Append { segment, .. }
             | SegRequest::Beacon { segment, .. }
@@ -178,6 +189,9 @@ pub enum SegReply {
     Witnessed(SignedWitness),
     Refused(SegRefusal),
     Advances(Advances),
+    /// Durable source high water for backfill, owner sequence for a forward,
+    /// or the acknowledged prefix for a watermark or checkpoint.
+    OwnerAdvanced { seq: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

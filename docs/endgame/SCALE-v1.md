@@ -340,7 +340,10 @@ The keeper's owner state implements indexed pages, checkpoint reconstruction and
 translation. Its separate `LKAOWN02` WAL pins the stream, owner and generation and replays
 positions, backfill, watermarks, checkpoint deltas and interval floor updates. The journal refuses
 `LKAOWN01`. Opening one journal does not list other streams. It replays that journal's history.
-Journal compaction, checkpoint expiry and wiring to the source forwarder and pool feed are pending.
+The keeper accepts backfill registrations, source forwards, watermarks and checkpoint replicas
+over its authenticated segment transport. The same-cell keeper certificate binds each mutation
+to the source or checkpoint issuer, and the reply acknowledges the durable position.
+Journal compaction, checkpoint expiry, source dispatch and pool feed routing are pending.
 
 **Stream and owners.** A stream is `S = (cell, pool, shard range)`, where the range is one of RTDB's
 splitting feed-key shards. Its owners at membership epoch E are `O_E(S)`: the first r = 3 keepers by

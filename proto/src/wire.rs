@@ -1,8 +1,8 @@
 //! Canonical bytes of the segment wire and the segment WAL: requests,
 //! replies and events (`IDEAL.md` §0). Big-endian; a genesis is its canonical
-//! bytes (`SegmentGenesis::bytes`), a seal its `BatchSeal::put` bytes. Every
-//! body starts with [`VERSION`]. Decoding accepts exactly what encoding
-//! produces and refuses every older format version.
+//! bytes (`SegmentGenesis::bytes`), a seal its `BatchSeal::put` bytes. Requests
+//! and replies start with [`VERSION`]. Persisted events start with
+//! [`EVENT_VERSION`]. Each decoder refuses every other version.
 
 mod decode;
 mod encode;
@@ -13,7 +13,7 @@ pub use encode::{encode_event, encode_reply, encode_reply_reserved, encode_reque
 #[cfg(test)]
 mod tests;
 
-/// The first byte of every segment wire body and WAL event. Matched exactly:
+/// The first byte of every segment wire body. Matched exactly:
 /// every other value is refused. Versions `0xF2..=0xFF` were used in turn up
 /// to IDEAL §0 (`0xFF`); the byte now counts down. `0xF1` carried a record as
 /// its sealed bytes alone (`masking u8 ‖ nonce ‖ ct ‖ tag`, the masking bit
@@ -26,4 +26,8 @@ mod tests;
 /// `0xED` adds pool advances, cursor retirement and the durable seal note.
 /// `0xE9` admits log format 20.
 /// `0xE7` carries a scoped resume cursor in an advance refusal.
-pub const VERSION: u8 = 0xE7;
+/// `0xE6` adds authenticated owner advance mutations and acknowledgement.
+pub const VERSION: u8 = 0xE6;
+
+/// The persisted event version, also recorded in segment WAL and checkpoint headers.
+pub const EVENT_VERSION: u8 = 0xE7;

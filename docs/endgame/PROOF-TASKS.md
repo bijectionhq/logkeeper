@@ -1303,3 +1303,17 @@ maps-to: poll_advance_owners; owner_feed.rs::page_verifies
 mutation-controls: Reconcile on the first CursorExpired, count Busy or an unavailable
   owner as an expiry, compare the new owner's sequence to the old owner's sequence, or use
   the first owner's expiry floor as the cursor handed to the next owner.
+
+## POOLFEED-OWNER-RECEIVE Authenticated and durable owner mutations
+status: todo
+files: keeper/src/store/owner/incoming.rs; keeper/src/store/tests.rs; proto/src/wire/{encode,decode,tests}.rs
+obligation: A same-cell keeper certificate authorizes mutations for its own source or checkpoint
+  issuer only. An owner reopens the named stream lazily and acknowledges its durable position.
+  A retransmitted registration returns the existing source high water without rebasing it to a
+  later floor. A missing predecessor blocks the forward or watermark. A checkpoint delta cannot
+  be acknowledged before its base. Owner journal opening and syncing use locks independent of
+  the segment WAL. Request and reply decoders refuse the retired wire version.
+maps-to: OwnerJournals::receive; store/owner/incoming.rs::apply; wire::{encode_request,decode_request}
+mutation-controls: Accept a pool-node or different keeper as the source, accept a different cell,
+  register a fresh source when an acknowledged prefix already exists, advance past a gap,
+  acknowledge a watermark before backfill completes, or accept a delta without its base.

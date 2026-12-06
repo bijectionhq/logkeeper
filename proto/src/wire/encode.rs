@@ -1,9 +1,12 @@
 use std::collections::HashSet;
 
-use logkeeper_contract::{AdvanceCursor, Advances, BATCH_SEAL_BYTES, BatchSeal, Digest32, FeedKeyRange, Lsn, Record, Scope, SegmentId};
+use logkeeper_contract::{
+    AdvanceCursor, AdvanceStream, Advances, BATCH_SEAL_BYTES, BatchSeal, Digest32, FeedKeyRange,
+    Lsn, OwnerCheckpoint, Record, Scope, SegmentId, SourceIncarnation,
+};
 
-use super::VERSION;
-use crate::segment::{Fencing, Event, SegRefusal, SegReply, SegRequest, SegState};
+use super::{EVENT_VERSION, VERSION};
+use crate::segment::{Event, Fencing, OwnerMutation, SegRefusal, SegReply, SegRequest, SegState};
 
 enum WireWriter {
     Bytes(Vec<u8>),
@@ -91,6 +94,30 @@ impl WireWriter {
         self.u64(cursor.sequence);
         self.scope(&cursor.scope);
         self.range(&cursor.range);
+    }
+    fn stream(&mut self, stream: &AdvanceStream) {
+        self.scope(&stream.scope);
+        self.range(&stream.range);
+    }
+    fn incarnation(&mut self, source: SourceIncarnation) {
+        self.u128(source.keeper.0);
+        self.u128(source.incarnation);
+    }
+    fn owner_checkpoint(&mut self, checkpoint: &OwnerCheckpoint) {
+        let position = &checkpoint.position;
+        self.stream(&position.stream);
+        self.u128(position.owner.0);
+        self.u128(position.generation);
+        self.u64(position.seq);
+        self.u8(u8::from(checkpoint.previous.is_some()));
+        if let Some(previous) = checkpoint.previous {
+            self.u64(previous);
+        }
+        self.u32(u32::try_from(checkpoint.changes.len()).expect("source count"));
+        for (&source, &seq) in &checkpoint.changes {
+            self.incarnation(source);
+            self.u64(seq);
+        }
     }
     fn advances(&mut self, reply: &Advances) {
         self.u32(u32::try_from(reply.pages.len()).expect("interval count"));
@@ -245,6 +272,38 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             }
             out.blob(&[]); // Reserved request extension.
         }
+        SegRequest::OwnerAdvance { stream, mutation } => {
+            out.u8(14);
+            out.stream(stream);
+            match mutation {
+                OwnerMutation::Backfill { source, floor, through } => {
+                    out.u8(1);
+                    out.incarnation(*source);
+                    out.u64(*floor);
+                    out.u64(*through);
+                }
+                OwnerMutation::Forward(advance) => {
+                    out.u8(2);
+                    out.incarnation(advance.source);
+                    out.u64(advance.src_seq);
+                    out.put(&advance.accepted_at_us.to_be_bytes());
+                    out.u64(advance.evidence.sequence);
+                    out.segment(advance.evidence.segment);
+                    out.seal(&advance.evidence.seal);
+                    out.blob(&advance.evidence.genesis.bytes());
+                }
+                OwnerMutation::Watermark { source, through, at_us } => {
+                    out.u8(3);
+                    out.incarnation(*source);
+                    out.u64(*through);
+                    out.put(&at_us.to_be_bytes());
+                }
+                OwnerMutation::Replicate(checkpoint) => {
+                    out.u8(4);
+                    out.owner_checkpoint(checkpoint);
+                }
+            }
+        }
     }
     out.finish()
 }
@@ -376,11 +435,15 @@ fn write_reply(out: &mut WireWriter, reply: &SegReply) {
             out.u8(0x89);
             out.advances(page);
         }
+        SegReply::OwnerAdvanced { seq } => {
+            out.u8(0x8B);
+            out.u64(*seq);
+        }
     }
 }
 
 pub fn encode_event(event: &Event) -> Vec<u8> {
-    let mut out = WireWriter::default();
+    let mut out = WireWriter::Bytes(vec![EVENT_VERSION]);
     match event {
         Event::Created { genesis } => {
             out.u8(1);

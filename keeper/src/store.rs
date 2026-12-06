@@ -32,6 +32,7 @@ use crate::{AdvanceFeed, KeeperIdentity, WitnessSigner};
 
 use self::change::Published;
 use self::commit::{CommitHooks, Committer, elapsed_ms};
+use self::owner::OwnerJournals;
 use self::source_wal::SourceWals;
 use self::wal::Wal;
 use self::witness::{read_witness, write_witness};
@@ -65,6 +66,7 @@ pub struct SegmentStore {
     dir: std::path::PathBuf,
     commit: Committer,
     source_wals: SourceWals,
+    owner_journals: OwnerJournals,
     // Retain the directory lock until the commit worker has stopped.
     _lock: File,
     witness: Mutex<WitnessState>,
@@ -102,6 +104,7 @@ impl SegmentStore {
             .with_expiry(settings.expiry_ms)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let durable_at = read_witness(dir)?;
+        let owner_journals = OwnerJournals::open(dir, settings.identity.keeper(), settings.identity.cell().cloned())?;
         let witness = Mutex::new(WitnessState {
             signer: WitnessSigner::new(settings.identity, durable_at),
             durable_at,
@@ -115,6 +118,7 @@ impl SegmentStore {
             dir: dir.to_path_buf(),
             commit,
             source_wals,
+            owner_journals,
             _lock: lock,
             witness,
             started_at: Instant::now(),
@@ -129,6 +133,7 @@ impl SegmentStore {
     pub fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
         match request {
             SegRequest::Witness { cell, nonce } => self.witness(caller, &cell, &nonce),
+            SegRequest::OwnerAdvance { stream, mutation } => self.owner_journals.receive(caller, stream, mutation),
             SegRequest::Query { .. } | SegRequest::Read { .. } | SegRequest::Describe { .. } | SegRequest::PlainBatch { .. }
             | SegRequest::Advances { .. } => {
                 Ok(self.commit.read(caller, request))
