@@ -634,16 +634,22 @@ fn source_watermark_survives_reopen_and_bounds_later_assignments_after_clock_rol
     assert!(owner.begin_backfill(first.source, 0, 1));
     assert_eq!(owner.ingest(entries.pop().unwrap()), Ok(1));
     time.store(WALL_US + 5_000, Ordering::SeqCst);
-    let watermark = store.source_watermark(&first).unwrap().expect("forwarded tail covers the cut");
+    let cut = store.sample_source_cut(&stream.scope).unwrap();
+    let watermark = store.source_watermark(&first, &cut).unwrap().expect("forwarded tail covers the cut");
     assert_eq!(watermark.at_us, WALL_US + 5_000);
+    let other_scope = Scope { pool: PoolId::new("other").unwrap(), ..stream.scope.clone() };
+    let other_cut = store.sample_source_cut(&other_scope).unwrap();
+    assert_eq!(store.source_watermark(&first, &other_cut).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     assert!(owner.watermark(watermark.through.source, watermark.through.sequence, watermark.at_us));
     drop(store);
 
     time.store(WALL_US - 1_000, Ordering::SeqCst);
     let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
-    assert_eq!(store.source_watermark(&first).unwrap(), Some(watermark.clone()));
+    let rolled_back = store.sample_source_cut(&stream.scope).unwrap();
+    assert_eq!(store.source_watermark(&first, &rolled_back).unwrap(), Some(watermark.clone()));
     append(&store, &mut writer);
-    assert_eq!(store.source_watermark(&first).unwrap(), None);
+    let uncovered = store.sample_source_cut(&stream.scope).unwrap();
+    assert_eq!(store.source_watermark(&first, &uncovered).unwrap(), None);
     let second = store.source_advances(&stream, Some(&first), 1).unwrap();
     let SourcePage::Entries { entries, next } = &second else { panic!("source has its second observation"); };
     assert_eq!(entries[0].accepted_at_us, watermark.at_us);
@@ -654,7 +660,8 @@ fn source_watermark_survives_reopen_and_bounds_later_assignments_after_clock_rol
     assert_eq!(entries[1].accepted_at_us, WALL_US - 1_000);
 
     time.store(WALL_US + 9_000, Ordering::SeqCst);
-    assert!(store.source_watermark(next).unwrap().is_some());
+    let later = store.sample_source_cut(&stream.scope).unwrap();
+    assert!(store.source_watermark(next, &later).unwrap().is_some());
     drop(store);
     let store = SegmentStore::open_with_clock(dir.path(), settings(), clock).unwrap();
     assert_eq!(store.source_advances(&stream, Some(&first), 1).unwrap(), second);
@@ -843,7 +850,8 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     let SourcePage::Entries { next: source_origin, .. } = store.source_advances(&stream, None, 1).unwrap() else {
         panic!("source has no numbered observations yet");
     };
-    assert_eq!(store.source_watermark(&source_origin).unwrap(), None);
+    let cut = store.sample_source_cut(&stream.scope).unwrap();
+    assert_eq!(store.source_watermark(&source_origin, &cut).unwrap(), None);
     let witness = step(&store, SegRequest::Witness { cell: caller().scope.cell, nonce: [4; 32] });
     assert!(matches!(witness, SegReply::Witnessed(signed) if signed.at_us == WALL_US));
     assert!(first.try_recv().is_err(), "witness publication does not release the WAL group");
@@ -866,7 +874,9 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
         panic!("source numbers the synced group");
     };
     assert_eq!(source_tail.sequence, 3);
-    assert_eq!(store.source_watermark(&source_tail).unwrap(), None);
+    let later_cut = store.sample_source_cut(&stream.scope).unwrap();
+    assert_eq!(store.source_watermark(&source_tail, &later_cut).unwrap(), None);
+    assert_eq!(store.source_watermark(&source_tail, &cut).unwrap().unwrap().at_us, WALL_US);
     finish_group.send(()).unwrap();
     started.recv_timeout(WAIT).unwrap();
     assert!(fourth.try_recv().is_err());
@@ -876,7 +886,7 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     let SourcePage::Entries { next: source_tail, .. } = store.source_advances(&stream, Some(&source_tail), 1).unwrap() else {
         panic!("source numbers the final observation");
     };
-    assert_eq!(store.source_watermark(&source_tail).unwrap().unwrap().at_us, WALL_US);
+    assert_eq!(store.source_watermark(&source_tail, &later_cut).unwrap().unwrap().at_us, WALL_US);
     for task in [t1, t2, t3, t4] {
         task.join().unwrap();
     }

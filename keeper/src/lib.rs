@@ -30,5 +30,5 @@ pub use identity::KeeperIdentity;
 pub use witness::WitnessSigner;
 pub use store::durability::SyncMode;
 pub use store::{
-    OwnerJournal, SegmentStore, SourcePage, SourcePosition, SourceWatermark, StoreSettings, WallClock, wall_us,
+    OwnerJournal, SegmentStore, SourceCut, SourcePage, SourcePosition, SourceWatermark, StoreSettings, WallClock, wall_us,
 };

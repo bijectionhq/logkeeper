@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use logkeeper_contract::{AdvanceStream, Digest32, MAX_ADVANCES, SourceAdvance, SourceIncarnation, root_digest};
+use logkeeper_contract::{AdvanceStream, Digest32, MAX_ADVANCES, Scope, SourceAdvance, SourceIncarnation, root_digest};
 use parking_lot::Mutex;
 
 use crate::advances::{OutboxAdvance, OutboxPosition, OutboxRead};
@@ -42,6 +42,15 @@ pub enum SourcePage {
 pub struct SourceWatermark {
     pub through: SourcePosition,
     pub at_us: i64,
+}
+
+/// One decided scope position and time, reusable across its stream drains.
+#[derive(Clone, Debug)]
+pub struct SourceCut {
+    pub(super) source: SourceIncarnation,
+    pub(super) scope: Scope,
+    pub(super) offset: u64,
+    pub(super) at_us: i64,
 }
 
 /// The per-stream commit point. A page may be ahead of this record after

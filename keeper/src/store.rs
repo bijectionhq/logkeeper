@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use logkeeper_contract::{AdvanceStream, Caller, CellId};
+use logkeeper_contract::{AdvanceStream, Caller, CellId, Scope, SourceIncarnation};
 #[cfg(test)]
 use logkeeper_contract::KeeperId;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
@@ -38,7 +38,7 @@ use self::witness::{read_witness, write_witness};
 
 pub use self::commit::WallClock;
 pub use self::owner::OwnerJournal;
-pub use self::source_wal::{SourcePage, SourcePosition, SourceWatermark};
+pub use self::source_wal::{SourceCut, SourcePage, SourcePosition, SourceWatermark};
 
 /// What a keeper's store is configured with.
 #[derive(Clone, Debug)]
@@ -156,14 +156,30 @@ impl SegmentStore {
         self.source_wals.read(stream, after, limit, &|position, count| self.advance_outbox(stream, position, count))
     }
 
-    /// Certify the exclusive source time through a forwarded stream tail.
-    /// A pending segment WAL batch or additional source work can leave that
-    /// position behind the sampled cut. In that case the caller can drain and retry.
-    pub fn source_watermark(&self, through: &SourcePosition) -> io::Result<Option<SourceWatermark>> {
+    /// Sample a fixed WAL target before draining a stream. The same cut
+    /// can cover several streams within this scope.
+    pub fn sample_source_cut(&self, scope: &Scope) -> io::Result<SourceCut> {
+        let stream = AdvanceStream { scope: scope.clone(), range: Default::default() };
+        let position = match self.advance_outbox(&stream, None, 0)? {
+            OutboxRead::Page { next, .. } => next,
+            OutboxRead::Gap { floor } => floor,
+        };
+        let (offset, at_us) = self.commit.source_cut(scope)?;
+        Ok(SourceCut {
+            source: SourceIncarnation { keeper: position.source, incarnation: position.incarnation },
+            scope: scope.clone(), offset, at_us,
+        })
+    }
+
+    /// Certify the sampled time through a forwarded stream tail. While the
+    /// tail is behind, drain and retry against the same cut.
+    pub fn source_watermark(&self, through: &SourcePosition, cut: &SourceCut) -> io::Result<Option<SourceWatermark>> {
         let stream = &through.stream;
-        let (offset, at_us) = self.commit.source_cut(&stream.scope)?;
+        if cut.scope != stream.scope || cut.source != through.source {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "source cut belongs to another scope or incarnation"));
+        }
         self.source_wals.watermark(
-            through, offset, at_us, &|position, count| self.advance_outbox(stream, position, count),
+            through, cut.offset, cut.at_us, &|position, count| self.advance_outbox(stream, position, count),
         )
     }
 

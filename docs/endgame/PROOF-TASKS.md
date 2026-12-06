@@ -1282,6 +1282,16 @@ mutation-controls: Sample only the published offset while a batch is syncing, cl
   numbered prefix, skip the time-floor sync, stamp a new entry below the published source time,
   or recalculate an old entry's time on retry.
 
+## POOLFEED-OWNER-SAMPLED-CUT Keep the source cut fixed during drain
+status: todo
+files: keeper/src/store/{commit,source_wal,tests}.rs; keeper/src/store.rs
+obligation: A source cut binds a decided offset and time to its keeper, incarnation and
+  scope. Any stream in the same scope can certify that time when its forwarded tail
+  covers the offset. A staged newer batch cannot postpone an already-covered cut.
+maps-to: `SegmentStore::{sample_source_cut,source_watermark}`, `Committer::source_cut`
+mutation-controls: Resample the cut when closing it, compare against the latest decided
+  scope offset, or accept a cut across source incarnations or scopes.
+
 ## POOLFEED-OWNER-POLL Owner preference and expiry agreement
 status: todo
 files: src/owner_feed.rs

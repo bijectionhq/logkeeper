@@ -321,8 +321,10 @@ and persists the numbered retention floor before old pages are removed. A prefix
 numbering reserves a gap position. Source WAL work takes place outside Append admission and
 publication. The keeper opens `LKCUT012` manifests and requires their source WAL directory.
 
-`SegmentStore::source_watermark` samples the scope's decided WAL high-water mark with its
-clock time. It returns a promise only when the caller's numbered tail covers that cut.
+`SegmentStore::sample_source_cut` samples the scope's decided WAL high-water mark and clock
+time. The forwarder can keep that cut while it drains streams in the scope, even as newer
+batches arrive. `SegmentStore::source_watermark` accepts a cut from the same scope and source
+incarnation and returns a promise only when the caller's numbered tail covers it.
 The source head publishes the promise durably, and assignments made after it take at
 least that timestamp. Every assignment records its timestamp so that a later retry
 keeps it, including after clock rollback. The segment WAL outbox retains the original
