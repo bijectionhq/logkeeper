@@ -1126,11 +1126,18 @@ obligation: (a) Ingest completeness: every advance a live segment keeper accepts
   with at most r owners. (g) Cost: a selection over shards calls only those shards' owners.
   (h) Cursor stability: no membership change, hand-off or owner crash expires a cursor;
   `CursorExpired` arises only when no live owner holds a checkpoint of the issuing owner at or
-  below the cursor, and names only the affected (shard range, interval). (i) Translation never
-  skips: the chosen checkpoint's V lies within the delivered prefix and the resume covers every
-  entry after it; a delta chain from the nearest full checkpoint reconstructs exactly the full V. (j) Duplicates after translation are bounded by one checkpoint interval.
+  below the cursor, and names only the affected (shard range, interval). (i) Translation never skips: for a switch from `{A, g, p}` at owner B, with s the greatest checkpoint of
+  A at or below p and `q0 = min over sources of Bseq(src, V_s[src] + 1)`, the translated page serves
+  exactly the entries with B position at or above q0 and `src_seq > V_s[src]`, up to the limit, in B
+  order; after it returns `{B, g, q}`, every entry at or below q was served or has `src_seq` at or
+  below `V_s` for its source. A delta chain from the nearest full checkpoint reconstructs exactly the
+  full V. (j) Duplicates across a switch are only A's prefix (s, p] (at most one A checkpoint interval)
+  and B entries after q at or below `V_s` (per source at most the forwarding skew between A and B);
+  they are harmless by dedupe.
 maps-to: (to be written)
-mutation-controls: Expire every cursor on an epoch change; advance past a per-source gap;
+mutation-controls: Start the translated page at the max instead of the min over sources (a test
+  must observe a skip); return q from an unfiltered page started at B's checkpoint; compute q0 from
+  A's sequence instead of B's; expire every cursor on an epoch change; advance past a per-source gap;
   renumber a source's entries at the owner; reconcile while another live owner can serve the
   cursor; translate from the least checkpoint
   above the cursor; compute a checkpoint's V as a max beyond its prefix; omit a changed source from a delta checkpoint; expire when another live

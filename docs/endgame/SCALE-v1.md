@@ -360,14 +360,22 @@ checkpoint every 64 deltas. The cost is O(sources active in the interval), paid 
 per cursor or per poll. (A split trigger on retained source count was considered and declined: a range
 cannot split below one feed key, and it would couple RTDB's shard topology to keeper placement.)
 
-**Translation.** Owner B given a cursor `{A, g, p}` takes A's greatest checkpoint s <= p and resumes
-from `V_s`, reconstructed by replaying from the nearest full checkpoint through the deltas, in its own
-per-source sub-streams. Entries between s and p are delivered again: duplicates
-are bounded by one checkpoint interval and harmless (dedupe by (segment, end, commit) and
-`SealAdvance::links_onto`). Nothing is skipped, because `V_s` lies inside the prefix the client already
-received. This works after A crashes, because A's checkpoints already live at B. If B holds no
-checkpoint of A at or below p, the cursor is older than A's oldest retained checkpoint: a real
-retention gap, so `CursorExpired { interval, floor }` for that (S, interval) only.
+**Translation.** Owner B given a cursor `{A, g, p}` translates once, at its own minimum
+first-undelivered position. (1) Take A's greatest checkpoint s <= p, giving `V_s` (reconstructed by
+replaying from the nearest full checkpoint through the deltas). (2) Compute
+`q0 = min over sources of Bseq(src, V_s[src] + 1)`, B's own position of each source's first entry
+above `V_s`: O(sources) index lookups, once per switch. If B lacks such an entry below its backfill
+floor, refuse with `Busy`. (3) The translated page serves, in B order from q0, exactly the entries with
+`src_seq > V_s[src]` (those at or below `V_s` were delivered by A) and returns the plain cursor
+`{B, g, q}`. (4) Later pages are ordinary B pages after q; no transitional cursor exists. Every B entry
+at or below q is either below q0 (so at or below `V_s`, delivered by A), served on the translated page,
+or filtered there as at or below `V_s`: q is a clean position, and nothing is skipped. Entries can be
+delivered twice: A's prefix (s, p], at most one A checkpoint interval, and B entries after q at or below
+`V_s`, bounded per source by the forwarding skew between A and B (the forwarding retry deadline times
+the source's advance rate). Duplicates are harmless: dedupe by `(source incarnation, src_seq)`, or by
+(segment, end, commit) and `SealAdvance::links_onto`. If B holds no checkpoint of A at or below p, the
+cursor is older than A's oldest retained checkpoint: a real retention gap, so
+`CursorExpired { interval, floor }` for that (S, interval) only.
 
 **Hand-off and readiness.** A new owner backfills each source's retained sub-stream and records a
 per-source backfill floor; while `V_s` is below it, the owner refuses with `Busy`.
