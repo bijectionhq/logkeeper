@@ -120,7 +120,7 @@
      {"items": ["Anchor", "InclusionProof", "MAX_PROOF_ITEMS", "PROOF_TAG", "ProofError", "Step", "Verified", "leaf_steps"],
       "why": "deliberate: the offline verifier's API for auditors; inside the workspace only tests name record_digest"}],
     "logkeeper-keeper": [
-     {"items": ["SourcePage", "SourcePosition"],
+     {"items": ["SourcePage", "SourcePosition", "SourceWatermark"],
       "why": "deliberate: the source stream WAL boundary for a keeper's forwarding worker"},
      {"items": ["OutboxAdvance", "OutboxPosition", "OutboxRead"],
       "why": "deliberate: the durable source replay boundary for a keeper's forwarding worker"},

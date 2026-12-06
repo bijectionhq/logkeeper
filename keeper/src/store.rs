@@ -38,7 +38,7 @@ use self::witness::{read_witness, write_witness};
 
 pub use self::commit::WallClock;
 pub use self::owner::OwnerJournal;
-pub use self::source_wal::{SourcePage, SourcePosition};
+pub use self::source_wal::{SourcePage, SourcePosition, SourceWatermark};
 
 /// What a keeper's store is configured with.
 #[derive(Clone, Debug)]
@@ -154,6 +154,17 @@ impl SegmentStore {
         &self, stream: &AdvanceStream, after: Option<&SourcePosition>, limit: usize,
     ) -> io::Result<SourcePage> {
         self.source_wals.read(stream, after, limit, &|position, count| self.advance_outbox(stream, position, count))
+    }
+
+    /// Certify the exclusive source time through a forwarded stream tail.
+    /// A pending segment WAL batch or additional source work can leave that
+    /// position behind the sampled cut. In that case the caller can drain and retry.
+    pub fn source_watermark(&self, through: &SourcePosition) -> io::Result<Option<SourceWatermark>> {
+        let stream = &through.stream;
+        let (offset, at_us) = self.commit.source_cut(&stream.scope)?;
+        self.source_wals.watermark(
+            through, offset, at_us, &|position, count| self.advance_outbox(stream, position, count),
+        )
     }
 
     fn witness(&self, caller: &Caller, cell: &CellId, nonce: &[u8; 32]) -> io::Result<SegReply> {

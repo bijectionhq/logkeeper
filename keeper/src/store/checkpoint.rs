@@ -15,7 +15,7 @@ use super::{advance_checkpoint, durability};
 use super::change::Published;
 use super::format::{Frame, corrupt, frame, publish, read_frame, required_frame};
 
-const CUT_MAGIC: &[u8; 8] = b"LKCUT011";
+const CUT_MAGIC: &[u8; 8] = b"LKCUT012";
 const SLOT_MAGIC: &[u8; 8] = b"LKSLOT08";
 const PAGE_BYTES: usize = 1 << 20;
 

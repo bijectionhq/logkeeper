@@ -152,6 +152,15 @@ impl Committer {
         selected.load()
     }
 
+    pub(super) fn source_cut(&self, scope: &Scope) -> io::Result<(u64, i64)> {
+        let queue = self.shared.queue.lock();
+        queue.result()?;
+        // Include decided observations in both WAL buffers. A numbered
+        // prefix cannot cover this offset until those observations sync.
+        let offset = queue.advance_high.get(scope).copied().unwrap_or_default();
+        Ok((offset, (self.shared.clock)()))
+    }
+
     pub(super) fn decide(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
         let id = request.segment().expect("a mutation names a segment");
         let shared = &self.shared;

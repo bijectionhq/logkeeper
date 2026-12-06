@@ -170,6 +170,7 @@ fn wal_round_trips_and_refuses_old_magic() {
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
+        ("checkpoint".into(), [b"LKCUT011".as_slice(), &[logkeeper_proto::wire::VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT010".as_slice(), &[logkeeper_proto::wire::VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT009".as_slice(), &[logkeeper_proto::wire::VERSION]].concat()),
         ("advances/obsolete.snap".into(), b"LKADV002".to_vec()),
@@ -611,6 +612,55 @@ fn keeper_refuses_a_lost_source_wal_directory_with_a_live_incarnation() {
 }
 
 #[test]
+fn source_watermark_survives_reopen_and_bounds_later_assignments_after_clock_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let time = Arc::new(AtomicI64::new(WALL_US));
+    let clock_time = Arc::clone(&time);
+    let clock: WallClock = Arc::new(move || clock_time.load(Ordering::SeqCst));
+    let stream = outbox_stream();
+    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
+    let g = genesis();
+    create(&store, &g);
+    let mut writer = TestWriter::new(1, &g);
+    let append = |store: &SegmentStore, writer: &mut TestWriter| {
+        let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"source")], Lsn(0));
+        assert!(matches!(step(store, append), SegReply::Accepted { .. }));
+    };
+    append(&store, &mut writer);
+    let SourcePage::Entries { mut entries, next: first } = store.source_advances(&stream, None, 1).unwrap() else {
+        panic!("source has its first observation");
+    };
+    let mut owner = crate::OwnerStream::new(stream.clone(), KeeperId(2), 1);
+    assert!(owner.begin_backfill(first.source, 0, 1));
+    assert_eq!(owner.ingest(entries.pop().unwrap()), Ok(1));
+    time.store(WALL_US + 5_000, Ordering::SeqCst);
+    let watermark = store.source_watermark(&first).unwrap().expect("forwarded tail covers the cut");
+    assert_eq!(watermark.at_us, WALL_US + 5_000);
+    assert!(owner.watermark(watermark.through.source, watermark.through.sequence, watermark.at_us));
+    drop(store);
+
+    time.store(WALL_US - 1_000, Ordering::SeqCst);
+    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
+    assert_eq!(store.source_watermark(&first).unwrap(), Some(watermark.clone()));
+    append(&store, &mut writer);
+    assert_eq!(store.source_watermark(&first).unwrap(), None);
+    let second = store.source_advances(&stream, Some(&first), 1).unwrap();
+    let SourcePage::Entries { entries, next } = &second else { panic!("source has its second observation"); };
+    assert_eq!(entries[0].accepted_at_us, watermark.at_us);
+    assert_eq!(owner.ingest(entries[0].clone()), Ok(2));
+    let OutboxRead::Page { entries, .. } = store.advance_outbox(&stream, None, 2).unwrap() else {
+        panic!("the segment WAL still holds its original acceptance times");
+    };
+    assert_eq!(entries[1].accepted_at_us, WALL_US - 1_000);
+
+    time.store(WALL_US + 9_000, Ordering::SeqCst);
+    assert!(store.source_watermark(next).unwrap().is_some());
+    drop(store);
+    let store = SegmentStore::open_with_clock(dir.path(), settings(), clock).unwrap();
+    assert_eq!(store.source_advances(&stream, Some(&first), 1).unwrap(), second);
+}
+
+#[test]
 fn partial_checkpoint_publication_skips_covered_slots_and_feed_shards_independently() {
     let dir = tempfile::tempdir().unwrap();
     let g = genesis();
@@ -790,6 +840,10 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     };
     assert!(entries.is_empty());
     assert_eq!(origin.offset, 0);
+    let SourcePage::Entries { next: source_origin, .. } = store.source_advances(&stream, None, 1).unwrap() else {
+        panic!("source has no numbered observations yet");
+    };
+    assert_eq!(store.source_watermark(&source_origin).unwrap(), None);
     let witness = step(&store, SegRequest::Witness { cell: caller().scope.cell, nonce: [4; 32] });
     assert!(matches!(witness, SegReply::Witnessed(signed) if signed.at_us == WALL_US));
     assert!(first.try_recv().is_err(), "witness publication does not release the WAL group");
@@ -808,12 +862,21 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     };
     assert_eq!(entries.len(), 3);
     assert_eq!(next.offset, 3);
+    let SourcePage::Entries { next: source_tail, .. } = store.source_advances(&stream, Some(&source_origin), 10).unwrap() else {
+        panic!("source numbers the synced group");
+    };
+    assert_eq!(source_tail.sequence, 3);
+    assert_eq!(store.source_watermark(&source_tail).unwrap(), None);
     finish_group.send(()).unwrap();
     started.recv_timeout(WAIT).unwrap();
     assert!(fourth.try_recv().is_err());
     assert_eq!(advances(&store, None).entries.len(), 3);
     release.send(()).unwrap();
     assert!(matches!(fourth.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(4), .. }));
+    let SourcePage::Entries { next: source_tail, .. } = store.source_advances(&stream, Some(&source_tail), 1).unwrap() else {
+        panic!("source numbers the final observation");
+    };
+    assert_eq!(store.source_watermark(&source_tail).unwrap().unwrap().at_us, WALL_US);
     for task in [t1, t2, t3, t4] {
         task.join().unwrap();
     }

@@ -13,10 +13,11 @@ use crate::advances::{OutboxAdvance, OutboxPosition, OutboxRead, SourceAdvance, 
 use super::durability::sync_directory;
 use super::format::{Frame, corrupt, ensure_dir, frame, publish, read_frame, required_frame};
 
-const HEAD_TAG: &[u8; 8] = b"LKSRC001";
-const PAGE_TAG: &[u8; 8] = b"LKSRP001";
+const HEAD_TAG: &[u8; 8] = b"LKSRC002";
+const PAGE_TAG: &[u8; 8] = b"LKSRP002";
 const STRIPES: usize = 64;
 const PAGE: u64 = 128;
+const ASSIGNMENT_BYTES: usize = 16;
 const UNLINK_BATCH: u64 = 16;
 
 type ReadOutbox<'a> = dyn Fn(Option<&OutboxPosition>, usize) -> io::Result<OutboxRead> + 'a;
@@ -35,15 +36,35 @@ pub enum SourcePage {
     Gap { floor: SourcePosition },
 }
 
+/// All observations before this source time are covered by the numbered
+/// prefix, including any earlier observations named by its discard floor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceWatermark {
+    pub through: SourcePosition,
+    pub at_us: i64,
+}
+
 /// The per-stream commit point. A page may be ahead of this record after
 /// a crash. Only assignments through `high` can have been returned.
-#[derive(Default)]
 struct Head {
     high: u64,
     floor: u64,
     floor_offset: u64,
     offset: u64,
     next_unlink: u64,
+    time_floor: i64,
+}
+
+impl Default for Head {
+    fn default() -> Self {
+        Self { high: 0, floor: 0, floor_offset: 0, offset: 0, next_unlink: 0, time_floor: i64::MIN }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Assignment {
+    offset: u64,
+    at_us: i64,
 }
 
 pub(super) struct SourceWals {
@@ -71,6 +92,19 @@ impl SourceWals {
         &self, stream: &AdvanceStream, after: Option<&SourcePosition>, limit: usize,
         read_outbox: &ReadOutbox<'_>,
     ) -> io::Result<SourcePage> {
+        self.with_stream(stream, after, read_outbox, |wal| wal.read(after, limit.min(MAX_ADVANCES as usize)))
+    }
+
+    pub(super) fn watermark(
+        &self, through: &SourcePosition, offset: u64, at_us: i64, read_outbox: &ReadOutbox<'_>,
+    ) -> io::Result<Option<SourceWatermark>> {
+        self.with_stream(&through.stream, Some(through), read_outbox, |wal| wal.watermark(through, offset, at_us))
+    }
+
+    fn with_stream<T>(
+        &self, stream: &AdvanceStream, after: Option<&SourcePosition>, read_outbox: &ReadOutbox<'_>,
+        operation: impl FnOnce(&mut StreamWal<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
         let digest = stream_digest(stream);
         let mut failed = self.failed[usize::from(digest[0]) % STRIPES].lock();
         if *failed {
@@ -84,7 +118,7 @@ impl SourceWals {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "source position belongs to another stream"));
         }
         let mut wal = StreamWal { dir: &self.dir, digest, origin, failed: &mut failed, read_outbox };
-        wal.read(after, limit.min(MAX_ADVANCES as usize))
+        operation(&mut wal)
     }
 
     #[cfg(test)]
@@ -122,17 +156,36 @@ impl StreamWal<'_> {
         self.stage(&mut head, limit)
     }
 
+    fn watermark(&mut self, through: &SourcePosition, offset: u64, at_us: i64) -> io::Result<Option<SourceWatermark>> {
+        let mut head = self.head()?;
+        self.advance_floor(&mut head)?;
+        if through.source.incarnation != self.origin.incarnation
+            || through.sequence != head.high
+            || offset > head.offset
+        {
+            return Ok(None);
+        }
+        if at_us > head.time_floor {
+            head.time_floor = at_us;
+            self.save_head(&head)?;
+        }
+        Ok(Some(SourceWatermark { through: through.clone(), at_us: head.time_floor }))
+    }
+
     fn replay(&self, head: &Head, after: u64, limit: usize) -> io::Result<SourcePage> {
         let last = head.high.min(after.saturating_add(limit as u64));
-        let offset = if after == head.floor { head.floor_offset } else { self.offset(after)? };
+        let offset = if after == head.floor { head.floor_offset } else { self.assignment(after)?.offset };
         let (observations, _) = self.observations(offset, (last - after) as usize)?;
-        let expected = self.offsets(after + 1, last)?;
-        if observations.len() != expected.len() || observations.iter().zip(expected).any(|(entry, offset)| {
-            entry.evidence.sequence != offset
+        let expected = self.assignments(after + 1, last)?;
+        if observations.len() != expected.len() || observations.iter().zip(&expected).any(|(entry, assignment)| {
+            entry.evidence.sequence != assignment.offset
         }) {
             return Err(outbox_moved());
         }
-        Ok(self.page(after, observations))
+        if observations.iter().zip(&expected).any(|(entry, assignment)| assignment.at_us < entry.accepted_at_us) {
+            return Err(corrupt("source assignment precedes segment WAL acceptance"));
+        }
+        Ok(self.page(after, observations, expected))
     }
 
     fn stage(&mut self, head: &mut Head, limit: usize) -> io::Result<SourcePage> {
@@ -142,17 +195,20 @@ impl StreamWal<'_> {
                 head.offset = through;
                 self.save_head(head)?;
             }
-            return Ok(self.page(head.high, observations));
+            return Ok(self.page(head.high, observations, Vec::new()));
         }
         let after = head.high;
         let last = after.checked_add(observations.len() as u64)
             .ok_or_else(|| corrupt("source advance sequence exhausted"))?;
-        let offsets: Vec<_> = observations.iter().map(|entry| entry.evidence.sequence).collect();
-        self.write_offsets(after, head.floor, &offsets)?;
+        let assignments: Vec<_> = observations.iter().map(|entry| Assignment {
+            offset: entry.evidence.sequence,
+            at_us: entry.accepted_at_us.max(head.time_floor),
+        }).collect();
+        self.write_assignments(after, head.floor, &assignments)?;
         head.high = last;
         head.offset = through;
         self.save_head(head)?;
-        Ok(self.page(after, observations))
+        Ok(self.page(after, observations, assignments))
     }
 
     fn advance_floor(&mut self, head: &mut Head) -> io::Result<()> {
@@ -173,7 +229,7 @@ impl StreamWal<'_> {
             let mut last = head.high;
             while first < last {
                 let middle = first + (last - first).div_ceil(2);
-                if self.offset(middle)? <= raw_floor {
+                if self.assignment(middle)?.offset <= raw_floor {
                     first = middle;
                 } else {
                     last = middle - 1;
@@ -210,15 +266,15 @@ impl StreamWal<'_> {
         }
     }
 
-    fn page(&self, after: u64, observations: Vec<OutboxAdvance>) -> SourcePage {
+    fn page(&self, after: u64, observations: Vec<OutboxAdvance>, assignments: Vec<Assignment>) -> SourcePage {
         let next = self.position(after + observations.len() as u64);
         let mut sequence = after;
-        let entries = observations.into_iter().map(|observation| {
+        let entries = observations.into_iter().zip(assignments).map(|(observation, assignment)| {
             sequence += 1;
             SourceAdvance {
                 source: next.source,
                 src_seq: sequence,
-                accepted_at_us: observation.accepted_at_us,
+                accepted_at_us: assignment.at_us,
                 evidence: observation.evidence,
             }
         }).collect();
@@ -236,36 +292,36 @@ impl StreamWal<'_> {
     fn head(&self) -> io::Result<Head> {
         let Some(bytes) = self.load(&self.head_name(), HEAD_TAG)? else { return Ok(Head::default()); };
         let (words, tail) = bytes.as_chunks::<8>();
-        let words: [[u8; 8]; 5] = words.try_into().map_err(|_| corrupt("invalid source WAL head"))?;
-        let [high, floor, floor_offset, offset, next_unlink] = words.map(u64::from_be_bytes);
+        let words: [[u8; 8]; 6] = words.try_into().map_err(|_| corrupt("invalid source WAL head"))?;
+        let [high, floor, floor_offset, offset, next_unlink, time_floor] = words.map(u64::from_be_bytes);
         if !tail.is_empty() || floor > high || floor_offset > offset || next_unlink > floor / PAGE {
             return Err(corrupt("invalid source WAL head bounds"));
         }
-        Ok(Head { high, floor, floor_offset, offset, next_unlink })
+        Ok(Head { high, floor, floor_offset, offset, next_unlink, time_floor: time_floor as i64 })
     }
 
     fn save_head(&mut self, head: &Head) -> io::Result<()> {
-        let bytes: Vec<_> = [head.high, head.floor, head.floor_offset, head.offset, head.next_unlink]
+        let bytes: Vec<_> = [head.high, head.floor, head.floor_offset, head.offset, head.next_unlink, head.time_floor as u64]
             .into_iter().flat_map(u64::to_be_bytes).collect();
         self.save(&self.head_name(), HEAD_TAG, &bytes)
     }
 
-    fn offset(&self, sequence: u64) -> io::Result<u64> {
+    fn assignment(&self, sequence: u64) -> io::Result<Assignment> {
         let bytes = self.read_page((sequence - 1) / PAGE)?;
-        offset(&bytes, (sequence - 1) % PAGE)
+        assignment(&bytes, (sequence - 1) % PAGE)
     }
 
-    fn offsets(&self, mut first: u64, last: u64) -> io::Result<Vec<u64>> {
-        let mut offsets = Vec::with_capacity((last - first + 1) as usize);
+    fn assignments(&self, mut first: u64, last: u64) -> io::Result<Vec<Assignment>> {
+        let mut assignments = Vec::with_capacity((last - first + 1) as usize);
         loop {
             let page = (first - 1) / PAGE;
             let bytes = self.read_page(page)?;
             let end = last.min(page.saturating_add(1).saturating_mul(PAGE));
             for sequence in first..=end {
-                offsets.push(offset(&bytes, (sequence - 1) % PAGE)?);
+                assignments.push(assignment(&bytes, (sequence - 1) % PAGE)?);
             }
             if end == last {
-                return Ok(offsets);
+                return Ok(assignments);
             }
             first = end + 1;
         }
@@ -273,28 +329,29 @@ impl StreamWal<'_> {
 
     fn read_page(&self, page: u64) -> io::Result<Vec<u8>> {
         self.load(&self.page_name(page), PAGE_TAG)?
-            .filter(|bytes| bytes.len() == PAGE as usize * 8 + 8 && word(&bytes[..8]) == page)
+            .filter(|bytes| bytes.len() == PAGE as usize * ASSIGNMENT_BYTES + 8 && word(&bytes[..8]) == page)
             .ok_or_else(|| corrupt("missing or invalid source WAL page"))
     }
 
-    fn write_offsets(&mut self, mut high: u64, floor: u64, mut offsets: &[u64]) -> io::Result<()> {
-        while !offsets.is_empty() {
+    fn write_assignments(&mut self, mut high: u64, floor: u64, mut assignments: &[Assignment]) -> io::Result<()> {
+        while !assignments.is_empty() {
             let page = high / PAGE;
             let index = (high % PAGE) as usize;
             let mut bytes = if high > floor && index != 0 {
                 self.read_page(page)?
             } else {
-                let mut bytes = vec![0; PAGE as usize * 8 + 8];
+                let mut bytes = vec![0; PAGE as usize * ASSIGNMENT_BYTES + 8];
                 bytes[..8].copy_from_slice(&page.to_be_bytes());
                 bytes
             };
-            let (batch, remaining) = offsets.split_at(offsets.len().min(PAGE as usize - index));
-            for (slot, &offset) in bytes[8 + 8 * index..].chunks_exact_mut(8).zip(batch) {
-                slot.copy_from_slice(&offset.to_be_bytes());
+            let (batch, remaining) = assignments.split_at(assignments.len().min(PAGE as usize - index));
+            for (slot, assignment) in bytes[8 + ASSIGNMENT_BYTES * index..].chunks_exact_mut(ASSIGNMENT_BYTES).zip(batch) {
+                slot[..8].copy_from_slice(&assignment.offset.to_be_bytes());
+                slot[8..].copy_from_slice(&assignment.at_us.to_be_bytes());
             }
             self.save(&self.page_name(page), PAGE_TAG, &bytes)?;
             high += batch.len() as u64;
-            offsets = remaining;
+            assignments = remaining;
         }
         Ok(())
     }
@@ -378,13 +435,14 @@ fn word(bytes: &[u8]) -> u64 {
     u64::from_be_bytes(bytes.try_into().expect("fixed width"))
 }
 
-fn offset(bytes: &[u8], index: u64) -> io::Result<u64> {
-    let first = 8 + index as usize * 8;
+fn assignment(bytes: &[u8], index: u64) -> io::Result<Assignment> {
+    let first = 8 + index as usize * ASSIGNMENT_BYTES;
     let offset = word(&bytes[first..first + 8]);
     if offset == 0 {
         return Err(corrupt("missing source WAL offset"));
     }
-    Ok(offset)
+    let at_us = word(&bytes[first + 8..first + ASSIGNMENT_BYTES]) as i64;
+    Ok(Assignment { offset, at_us })
 }
 
 fn outbox_moved() -> io::Error {

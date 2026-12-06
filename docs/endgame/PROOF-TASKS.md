@@ -1267,3 +1267,17 @@ maps-to: OwnerStream::{page,translate,prune,discard}; OwnerRetention::{record,ex
 mutation-controls: Apply a live key's floor across the stream, drop a reclaimed floor,
   reset a source high water on deleting its final observation, or leave the empty page's
   cursor at its input position.
+
+## POOLFEED-OWNER-SOURCE-TIME A source watermark closes a numbered WAL prefix
+status: todo
+files: keeper/src/store/{commit,source_wal,tests}.rs; keeper/src/store/source_wal/tests.rs
+obligation: Sampling a scope cut includes staged observations in both WAL buffers. A source
+  returns a watermark only when the forwarded source tail covers the sampled scope offset.
+  The published time is durable and monotone across opens. A later source assignment uses
+  at least that time, even when the wall clock rolls back. Earlier assigned times remain
+  stable on replay. The cut requires no source I/O in Append admission or publication.
+maps-to: `Committer::source_cut`, `SegmentStore::source_watermark`,
+  `StreamWal::{watermark,stage,replay}`
+mutation-controls: Sample only the published offset while a batch is syncing, close a partially
+  numbered prefix, skip the time-floor sync, stamp a new entry below the published source time,
+  or recalculate an old entry's time on retry.
