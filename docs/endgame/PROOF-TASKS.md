@@ -1210,7 +1210,7 @@ mutation-controls: Publish staged advances before WAL sync, substitute the reten
 
 ## POOLFEED-OWNER-INDEX Owner order and checkpoint reconstruction
 status: todo
-files: keeper/src/advances/owner.rs; keeper/src/advances/owner/{checkpoints,position,tests}.rs
+files: contract/src/advances.rs; keeper/src/advances/owner.rs; keeper/src/advances/owner/{checkpoints,tests}.rs
 obligation: A source entry acquires one owner position only after its predecessor for
   that incarnation. Replaying a known observation returns the same position. An indexed
   owner page never crosses an unfinished backfill, and a completeness time is the
@@ -1281,3 +1281,15 @@ maps-to: `Committer::source_cut`, `SegmentStore::source_watermark`,
 mutation-controls: Sample only the published offset while a batch is syncing, close a partially
   numbered prefix, skip the time-floor sync, stamp a new entry below the published source time,
   or recalculate an old entry's time on retry.
+
+## POOLFEED-OWNER-POLL Owner preference and expiry agreement
+status: todo
+files: src/owner_feed.rs
+obligation: Poll only the ranked live owners supplied by the membership snapshot, beginning
+  with the issuing owner if present. Send the original cursor unchanged to each fallback.
+  Return an expiry only when every candidate confirms one for the queried stream, and verify
+  the returned page's owner, position, interval and writer evidence before exposing it.
+maps-to: poll_advance_owners; owner_feed.rs::page_verifies
+mutation-controls: Reconcile on the first CursorExpired, count Busy or an unavailable
+  owner as an expiry, compare the new owner's sequence to the old owner's sequence, or use
+  the first owner's expiry floor as the cursor handed to the next owner.

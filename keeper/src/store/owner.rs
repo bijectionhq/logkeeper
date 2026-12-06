@@ -4,12 +4,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::Path;
 
-use logkeeper_contract::{AdvanceStream, FeedKeyRange, KeeperId};
-
-use crate::{
-    OwnerCheckpoint, OwnerCursor, OwnerPage, OwnerReadError, OwnerStream, SourceAdvance,
+use logkeeper_contract::{
+    AdvanceStream, FeedKeyRange, KeeperId, OwnerCheckpoint, OwnerCursor, OwnerPage, OwnerReadError, SourceAdvance,
     SourceIncarnation,
 };
+use crate::OwnerStream;
 
 use super::durability;
 use super::format::{Frame, corrupt, ensure_dir, frame, open_append, publish, read_frame, required_frame};

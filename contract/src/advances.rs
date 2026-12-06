@@ -1,6 +1,6 @@
 //! Cursor and evidence for a keeper's pool change feed.
 
-use std::{cmp::Reverse, sync::Arc};
+use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 
 use sha2::{Digest, Sha256};
 
@@ -36,6 +36,7 @@ impl FeedKeyRange {
 }
 
 /// One leaf of a pool's feed-key shard tree.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AdvanceStream {
     pub scope: Scope,
@@ -152,4 +153,58 @@ pub struct AdvancePage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Advances {
     pub pages: Vec<AdvancePage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceIncarnation {
+    pub keeper: KeeperId,
+    pub incarnation: u128,
+}
+
+/// An exclusive position in an issuing owner's stream generation.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerCursor {
+    pub stream: AdvanceStream,
+    pub generation: u128,
+    pub owner: KeeperId,
+    pub seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceAdvance {
+    pub source: SourceIncarnation,
+    pub src_seq: u64,
+    pub accepted_at_us: i64,
+    pub evidence: SealAdvance,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerAdvance {
+    pub seq: u64,
+    pub advance: SourceAdvance,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerPage {
+    pub entries: Vec<OwnerAdvance>,
+    pub next: OwnerCursor,
+    pub complete_through: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerReadError {
+    Invalid,
+    Busy,
+    Unavailable,
+    /// Local expiry evidence. The client must confirm it with every live owner.
+    CursorExpired { floor: OwnerCursor },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerCheckpoint {
+    pub position: OwnerCursor,
+    /// Delta base in the same owner generation. None denotes a full vector.
+    pub previous: Option<u64>,
+    pub changes: BTreeMap<SourceIncarnation, u64>,
 }

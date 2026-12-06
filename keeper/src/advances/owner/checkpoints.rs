@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use logkeeper_contract::KeeperId;
-
-use super::position::{OwnerCursor, SourceIncarnation};
+use logkeeper_contract::{KeeperId, OwnerCheckpoint, OwnerCursor, SourceIncarnation};
 
 const ENTRIES_PER_CHECKPOINT: u64 = 256;
 const CHECKPOINT_INTERVAL_US: i64 = 1_000_000;
@@ -10,14 +8,6 @@ const DELTAS_PER_FULL: usize = 64;
 
 type Vector = BTreeMap<SourceIncarnation, u64>;
 type History = BTreeMap<u64, StoredCheckpoint>;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OwnerCheckpoint {
-    pub position: OwnerCursor,
-    /// Delta base in the same owner generation. None denotes a full vector.
-    pub previous: Option<u64>,
-    pub changes: BTreeMap<SourceIncarnation, u64>,
-}
 
 struct StoredCheckpoint {
     checkpoint: OwnerCheckpoint,

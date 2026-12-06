@@ -81,7 +81,8 @@ mod verify;
 
 pub use advances::{
     AdvanceCursor, AdvanceInterval, AdvancePage, AdvanceStream, Advances, FeedKeyRange,
-    MAX_ADVANCE_INTERVALS, MAX_ADVANCES, SealAdvance,
+    MAX_ADVANCE_INTERVALS, MAX_ADVANCES, OwnerAdvance, OwnerCheckpoint, OwnerCursor, OwnerPage,
+    OwnerReadError, SealAdvance, SourceAdvance, SourceIncarnation,
 };
 pub use api::{
     Answer, Appended, BoxFuture, Feed, Fresh, MAX_WITNESS_STEP, Page, Query, RecoveryBound, SignedWitness,

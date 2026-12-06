@@ -1,49 +1,20 @@
 //! Owner ordering and hand-off for one routed advance stream.
 
 mod checkpoints;
-mod position;
 mod retention;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 
-use logkeeper_contract::{AdvanceStream, FeedKeyRange, KeeperId, MAX_ADVANCES, SealAdvance};
+use logkeeper_contract::{
+    AdvanceStream, FeedKeyRange, KeeperId, MAX_ADVANCES, OwnerAdvance, OwnerCheckpoint, OwnerCursor,
+    OwnerPage, OwnerReadError, SourceAdvance, SourceIncarnation,
+};
 
 use super::index::RangeIndex;
 use super::shard::{AdvanceMeta, SHARD_BYTES};
 use checkpoints::Checkpoints;
-pub use checkpoints::OwnerCheckpoint;
-pub use position::{OwnerCursor, SourceIncarnation};
 use retention::{OwnerRetention, Removed};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceAdvance {
-    pub source: SourceIncarnation,
-    pub src_seq: u64,
-    pub accepted_at_us: i64,
-    pub evidence: SealAdvance,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OwnerAdvance {
-    pub seq: u64,
-    pub advance: SourceAdvance,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OwnerPage {
-    pub entries: Vec<OwnerAdvance>,
-    pub next: OwnerCursor,
-    pub complete_through: Option<i64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OwnerReadError {
-    Invalid,
-    Busy,
-    /// Local expiry evidence. The client must confirm it with every live owner.
-    CursorExpired { floor: OwnerCursor },
-}
 
 #[derive(Default)]
 struct Source {

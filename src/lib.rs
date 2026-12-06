@@ -38,6 +38,7 @@ mod log;
 mod net;
 #[cfg(feature = "stream")]
 mod node;
+mod owner_feed;
 mod port;
 mod recovery;
 mod register;
@@ -51,6 +52,7 @@ pub use hints::{
 pub use log::{Candidate, KeeperSet, Log, LogConfig};
 pub use writer::sign_seal;
 pub use net::TransportPort;
+pub use owner_feed::poll_advance_owners;
 #[cfg(feature = "stream")]
 pub use node::{ConfiguredKeeper, ConnectedLog, Discovery, HintDiscovery, KeeperDirectory, KeyHomeConfig, NodeConfig};
 pub use port::{KeeperPort, PortError};

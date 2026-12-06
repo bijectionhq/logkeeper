@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use logkeeper_contract::{
     CellId, DbId, DbRef, FeedKey, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Scope,
-    SegmentGenesis, Zone, chain_base,
+    SealAdvance, SegmentGenesis, Zone, chain_base,
 };
 
 use super::*;

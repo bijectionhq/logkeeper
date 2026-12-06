@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use logkeeper_contract::{AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, KeeperId, SealAdvance, SegmentGenesis};
-
-use crate::{OwnerCheckpoint, OwnerCursor, SourceAdvance, SourceIncarnation};
+use logkeeper_contract::{
+    AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, KeeperId, OwnerCheckpoint, OwnerCursor, SealAdvance,
+    SegmentGenesis, SourceAdvance, SourceIncarnation,
+};
 
 pub(super) enum Record {
     Backfill { source: SourceIncarnation, floor: u64, through: u64 },

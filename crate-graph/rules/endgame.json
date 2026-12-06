@@ -124,9 +124,10 @@
       "why": "deliberate: the source stream WAL boundary for a keeper's forwarding worker"},
      {"items": ["OutboxAdvance", "OutboxPosition", "OutboxRead"],
       "why": "deliberate: the durable source replay boundary for a keeper's forwarding worker"},
-     {"items": ["OwnerAdvance", "OwnerCheckpoint", "OwnerCursor", "OwnerJournal", "OwnerPage", "OwnerReadError", "OwnerStream", "SourceAdvance", "SourceIncarnation"],
+     {"items": ["OwnerJournal", "OwnerStream"],
       "why": "deliberate: the owner state and its replay, replication and paging vocabulary for the keeper's owner-stream store"}],
     "logkeeper": [
+     {"items": ["poll_advance_owners"], "why": "deliberate: bounded owner polling and unanimous expiry for a host that supplies the pool membership snapshot"},
      {"items": ["HintStore", "S3Registers"],
       "why": "deliberate: the read-only hint port and S3 head registers a host wires a Log to (RTDB brings its own register store)"},
      {"items": ["Candidate", "node_target", "read_leaf", "resolve_member"],

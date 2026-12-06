@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use logkeeper_contract::FeedKey;
+use logkeeper_contract::{FeedKey, SourceIncarnation};
 
-use super::position::SourceIncarnation;
 use crate::advances::shard::RETENTION_US;
 
 #[derive(Default)]

@@ -5,10 +5,10 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use logkeeper_contract::{AdvanceStream, Digest32, MAX_ADVANCES, root_digest};
+use logkeeper_contract::{AdvanceStream, Digest32, MAX_ADVANCES, SourceAdvance, SourceIncarnation, root_digest};
 use parking_lot::Mutex;
 
-use crate::advances::{OutboxAdvance, OutboxPosition, OutboxRead, SourceAdvance, SourceIncarnation};
+use crate::advances::{OutboxAdvance, OutboxPosition, OutboxRead};
 
 use super::durability::sync_directory;
 use super::format::{Frame, corrupt, ensure_dir, frame, publish, read_frame, required_frame};

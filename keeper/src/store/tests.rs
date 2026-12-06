@@ -17,7 +17,7 @@ use super::checkpoint::Checkpoint;
 use super::wal::{header, remove_covered, wal_name};
 use super::*;
 use crate::core::TestWriter;
-use crate::{SourceAdvance, SourceIncarnation};
+use logkeeper_contract::OwnerReadError;
 
 const WALL_US: i64 = 1_800_000_000_000_000;
 const WAIT: Duration = Duration::from_secs(8);
@@ -1368,13 +1368,11 @@ fn owner_wal_replays_positions_watermarks_and_replicated_checkpoints() {
         assert!(matches!(step(&store, request), SegReply::Accepted { .. }));
     }
     let stream = outbox_stream();
-    let OutboxRead::Page { entries, next } = store.advance_outbox(&stream, None, 2).unwrap() else {
-        panic!("source WAL has two synced advances");
+    let SourcePage::Entries { entries, next } = store.source_advances(&stream, None, 2).unwrap() else {
+        panic!("source WAL has two durable assignments");
     };
-    let source = SourceIncarnation { keeper: next.source, incarnation: next.incarnation };
-    let mut entries = entries.into_iter().zip(1..).map(|(entry, src_seq)| SourceAdvance {
-        source, src_seq, accepted_at_us: entry.accepted_at_us, evidence: entry.evidence,
-    });
+    let source = next.source;
+    let mut entries = entries.into_iter();
     let first = entries.next().unwrap();
     let last = entries.next().unwrap();
 
@@ -1416,19 +1414,17 @@ fn owner_wal_replays_positions_watermarks_and_replicated_checkpoints() {
     assert!(a.prune(WALL_US + 60_000_000).unwrap());
     drop(a);
     let mut a = OwnerJournal::open(&a_path, stream.clone(), KeeperId(1)).unwrap();
-    let Err(crate::OwnerReadError::CursorExpired { floor }) = a.page(Some(&checkpoint.position), &stream.range, 1) else {
+    let Err(OwnerReadError::CursorExpired { floor }) = a.page(Some(&checkpoint.position), &stream.range, 1) else {
         panic!("reopen preserves the reclaimed owner's floor");
     };
     assert_eq!(floor, second.position);
     assert!(!a.prune(WALL_US + 60_000_001).unwrap());
     let request = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"owner")], Lsn(0));
     assert!(matches!(step(&store, request), SegReply::Accepted { .. }));
-    let OutboxRead::Page { mut entries, .. } = store.advance_outbox(&stream, Some(&next), 1).unwrap() else {
-        panic!("source WAL has another synced advance");
+    let SourcePage::Entries { mut entries, .. } = store.source_advances(&stream, Some(&next), 1).unwrap() else {
+        panic!("source WAL has another durable assignment");
     };
     let entry = entries.remove(0);
-    assert_eq!(a.ingest(SourceAdvance {
-        source, src_seq: 3, accepted_at_us: entry.accepted_at_us, evidence: entry.evidence,
-    }).unwrap(), Ok(3));
+    assert_eq!(a.ingest(entry).unwrap(), Ok(3));
     assert_eq!(a.page(Some(&floor), &stream.range, 1).unwrap().entries[0].seq, 3);
 }
