@@ -121,7 +121,9 @@
       "why": "deliberate: the offline verifier's API for auditors; inside the workspace only tests name record_digest"}],
     "logkeeper-keeper": [
      {"items": ["OutboxAdvance", "OutboxPosition", "OutboxRead"],
-      "why": "deliberate: the durable source replay boundary for a keeper's forwarding worker"}],
+      "why": "deliberate: the durable source replay boundary for a keeper's forwarding worker"},
+     {"items": ["OwnerAdvance", "OwnerCheckpoint", "OwnerCursor", "OwnerPage", "OwnerReadError", "OwnerStream", "SourceAdvance", "SourceIncarnation"],
+      "why": "deliberate: the owner state and its replay, replication and paging vocabulary for the keeper's owner-stream store"}],
     "logkeeper": [
      {"items": ["HintStore", "S3Registers"],
       "why": "deliberate: the read-only hint port and S3 head registers a host wires a Log to (RTDB brings its own register store)"},

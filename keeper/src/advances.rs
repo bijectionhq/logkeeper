@@ -1,5 +1,6 @@
 mod index;
 mod outbox;
+mod owner;
 mod shard;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -15,6 +16,10 @@ use logkeeper_proto::{Event, SegRefusal, SegReply};
 
 use index::RangeIndex;
 pub use outbox::{OutboxAdvance, OutboxPosition, OutboxRead};
+pub use owner::{
+    OwnerAdvance, OwnerCheckpoint, OwnerCursor, OwnerPage, OwnerReadError, OwnerStream,
+    SourceAdvance, SourceIncarnation,
+};
 pub(crate) use shard::{AdvanceMeta, AdvanceShard, SHARD_BYTES};
 use shard::RetainedAdvance;
 

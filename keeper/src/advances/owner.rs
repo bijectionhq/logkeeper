@@ -1,0 +1,250 @@
+//! Owner ordering and hand-off for one routed advance stream.
+
+mod checkpoints;
+mod position;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use logkeeper_contract::{AdvanceStream, FeedKeyRange, KeeperId, MAX_ADVANCES, SealAdvance};
+
+use super::index::RangeIndex;
+use checkpoints::Checkpoints;
+pub use checkpoints::OwnerCheckpoint;
+pub use position::{OwnerCursor, SourceIncarnation};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceAdvance {
+    pub source: SourceIncarnation,
+    pub src_seq: u64,
+    pub accepted_at_us: i64,
+    pub evidence: SealAdvance,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerAdvance {
+    pub seq: u64,
+    pub advance: SourceAdvance,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerPage {
+    pub entries: Vec<OwnerAdvance>,
+    pub next: OwnerCursor,
+    pub complete_through: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerReadError {
+    Invalid,
+    Busy,
+    /// Local expiry evidence. The client must confirm it with every live owner.
+    CursorExpired { floor: OwnerCursor },
+}
+
+#[derive(Default)]
+struct Source {
+    backfill_floor: u64,
+    backfill_through: u64,
+    watermark: Option<i64>,
+    positions: BTreeMap<u64, u64>,
+    index: RangeIndex,
+}
+
+impl Source {
+    fn high(&self) -> u64 {
+        self.positions.last_key_value().map_or(self.backfill_floor, |(&seq, _)| seq)
+    }
+
+    fn ready(&self) -> bool {
+        self.high() >= self.backfill_through
+    }
+}
+
+/// Replayable state of a single owner and generation. Store callers must make
+/// each mutation durable before publishing this state or acknowledging it.
+pub struct OwnerStream {
+    origin: OwnerCursor,
+    entries: Vec<OwnerAdvance>,
+    index: RangeIndex,
+    sources: BTreeMap<SourceIncarnation, Source>,
+    pending_backfills: usize,
+    watermarks: BTreeSet<(Option<i64>, SourceIncarnation)>,
+    checkpoints: Checkpoints,
+}
+
+impl OwnerStream {
+    pub fn new(stream: AdvanceStream, owner: KeeperId, generation: u128) -> Self {
+        let origin = OwnerCursor { stream, generation, owner, seq: 0 };
+        Self {
+            checkpoints: Checkpoints::new(origin.clone()),
+            origin,
+            entries: Vec::new(),
+            index: RangeIndex::default(),
+            sources: BTreeMap::new(),
+            pending_backfills: 0,
+            watermarks: BTreeSet::new(),
+        }
+    }
+
+    /// Register the source's retained prefix and the high water read at
+    /// the beginning of backfill. Repeating the same registration is safe.
+    pub fn begin_backfill(&mut self, source: SourceIncarnation, floor: u64, through: u64) -> bool {
+        if floor > through {
+            return false;
+        }
+        match self.sources.entry(source) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let state = entry.get();
+                (state.backfill_floor, state.backfill_through) == (floor, through)
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(Source { backfill_floor: floor, backfill_through: through, ..Source::default() });
+                if floor < through {
+                    self.pending_backfills += 1;
+                }
+                self.watermarks.insert((None, source));
+                true
+            }
+        }
+    }
+
+    /// Preserve source numbering. A retry of the same forwarded evidence
+    /// returns its original owner position. A missing predecessor is Busy.
+    pub fn ingest(&mut self, advance: SourceAdvance) -> Result<u64, OwnerReadError> {
+        let source = self.sources.get_mut(&advance.source).ok_or(OwnerReadError::Busy)?;
+        if let Some(&seq) = source.positions.get(&advance.src_seq) {
+            let before = &self.entries[(seq - 1) as usize].advance;
+            return if before == &advance { Ok(seq) } else { Err(OwnerReadError::Invalid) };
+        }
+        if source.high().checked_add(1) != Some(advance.src_seq) {
+            return Err(OwnerReadError::Busy);
+        }
+        if source.watermark.is_some_and(|time| advance.accepted_at_us < time)
+            || !self.origin.stream.range.contains(&advance.evidence.feed_key)
+            || !advance.evidence.verifies(advance.source.keeper, &self.origin.stream.scope)
+        {
+            return Err(OwnerReadError::Invalid);
+        }
+
+        let seq = self.entries.len() as u64 + 1;
+        let was_ready = source.ready();
+        source.positions.insert(advance.src_seq, seq);
+        source.index.insert(&advance.evidence.feed_key, seq);
+        if !was_ready && source.ready() {
+            self.pending_backfills -= 1;
+        }
+        self.index.insert(&advance.evidence.feed_key, seq);
+        self.checkpoints.note(advance.source, advance.src_seq);
+        self.entries.push(OwnerAdvance { seq, advance });
+        Ok(seq)
+    }
+
+    /// Advance the source's promise that all observations accepted before
+    /// the supplied timestamp are covered by its prefix through the given sequence.
+    pub fn watermark(&mut self, source: SourceIncarnation, through: u64, at_us: i64) -> bool {
+        let Some(state) = self.sources.get_mut(&source) else { return false };
+        if !state.ready() || through != state.high() {
+            return false;
+        }
+        if state.watermark.is_some_and(|before| at_us <= before) {
+            return true;
+        }
+        self.watermarks.remove(&(state.watermark, source));
+        state.watermark = Some(at_us);
+        self.watermarks.insert((state.watermark, source));
+        true
+    }
+
+    pub fn checkpoint_due(&self, now_us: i64) -> bool {
+        self.checkpoints.due(self.entries.len() as u64, now_us)
+    }
+
+    pub fn checkpoint(&mut self, now_us: i64) -> OwnerCheckpoint {
+        let marks = self.sources.iter().filter_map(|(&source, state)| {
+            state.positions.last_key_value().map(|(&seq, _)| (source, seq))
+        });
+        self.checkpoints.record(self.entries.len() as u64, now_us, marks)
+    }
+
+    pub fn replicate_checkpoint(&mut self, checkpoint: OwnerCheckpoint) -> bool {
+        let from = &checkpoint.position;
+        (from.owner, from.generation) != (self.origin.owner, self.origin.generation)
+            && self.checkpoints.replicate(checkpoint)
+    }
+
+    pub fn page(
+        &self, cursor: Option<&OwnerCursor>, interval: &FeedKeyRange, limit: usize,
+    ) -> Result<OwnerPage, OwnerReadError> {
+        if !interval.valid() || !self.origin.stream.range.covers(interval)
+            || cursor.is_some_and(|cursor| cursor.stream != self.origin.stream)
+        {
+            return Err(OwnerReadError::Invalid);
+        }
+        if self.pending_backfills != 0 {
+            return Err(OwnerReadError::Busy);
+        }
+
+        let limit = limit.min(MAX_ADVANCES as usize);
+        let high = self.entries.len() as u64;
+        let from = cursor.unwrap_or(&self.origin);
+        let (entries, pos) = if (from.owner, from.generation) == (self.origin.owner, self.origin.generation) {
+            if from.seq > high {
+                return Err(OwnerReadError::Invalid);
+            }
+            let entries = if limit == 0 { Vec::new() } else {
+                self.index.first(interval, from.seq, limit).into_iter()
+                    .map(|seq| self.entries[(seq - 1) as usize].clone()).collect()
+            };
+            (entries, from.seq)
+        } else {
+            self.translate(from, interval, limit)?
+        };
+        let seq = entries.last().map_or(if limit == 0 { pos } else { high }, |entry| entry.seq);
+        let next = OwnerCursor { seq, ..self.origin.clone() };
+        let complete_through = self.watermarks.first().and_then(|&(time, _)| time);
+        Ok(OwnerPage { entries, next, complete_through })
+    }
+
+    fn translate(
+        &self, from: &OwnerCursor, interval: &FeedKeyRange, limit: usize,
+    ) -> Result<(Vec<OwnerAdvance>, u64), OwnerReadError> {
+        let vector = self.checkpoints.at(from).ok_or_else(|| OwnerReadError::CursorExpired {
+            floor: OwnerCursor { seq: self.entries.len() as u64, ..self.origin.clone() },
+        })?;
+        let mut starts = Vec::new();
+        for (&source, state) in &self.sources {
+            let delivered = vector.get(&source).copied().unwrap_or(0);
+            if delivered < state.backfill_floor {
+                return Err(OwnerReadError::Busy);
+            }
+            if let Some(seq) = delivered.checked_add(1)
+                .and_then(|next| state.positions.get(&next).copied())
+            {
+                starts.push((&state.index, seq));
+            }
+        }
+        let Some(first) = starts.iter().map(|&(_, seq)| seq).min() else {
+            return Ok((Vec::new(), self.entries.len() as u64));
+        };
+        if limit == 0 {
+            return Ok((Vec::new(), first - 1));
+        }
+        let mut positions = BTreeSet::new();
+        for (index, seq) in starts {
+            for position in index.first(interval, first.max(seq) - 1, limit) {
+                if positions.len() == limit {
+                    if positions.last().is_some_and(|&last| position >= last) {
+                        break;
+                    }
+                    positions.pop_last();
+                }
+                positions.insert(position);
+            }
+        }
+        let entries = positions.into_iter().map(|seq| self.entries[(seq - 1) as usize].clone()).collect();
+        Ok((entries, first - 1))
+    }
+}
+
+#[cfg(test)]
+mod tests;

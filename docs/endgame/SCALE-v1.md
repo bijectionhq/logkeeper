@@ -322,6 +322,9 @@ Status: design ruled 2026-12-05 by the design partner; not implemented. Today a 
 keeper for each `PoolFeed::advances` call, so RTDB polling and `feed_position` ask every keeper. This
 section removes that: a selection over feed-key shards calls only those shards' owners.
 
+The keeper's replayable owner state implements indexed pages, checkpoint reconstruction and the
+one-page translation. It still needs durable storage and wiring to the source forwarder and pool feed.
+
 **Stream and owners.** A stream is `S = (cell, pool, shard range)`, where the range is one of RTDB's
 splitting feed-key shards. Its owners at membership epoch E are `O_E(S)`: the first r = 3 keepers by
 rendezvous hash of S over the pool's membership at E. It is a pure function; no directory names owners.

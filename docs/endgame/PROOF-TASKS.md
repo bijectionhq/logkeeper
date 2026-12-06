@@ -1207,3 +1207,20 @@ maps-to: `SegmentStore::advance_outbox`, `AdvanceFeed::select_outbox`, `Retained
 mutation-controls: Publish staged advances before WAL sync, substitute the retention time for
   the acceptance time, reuse the cursor after switching source or range, apply a live floor
   outside its interval, or reset the high-water mark when reclaiming a shard.
+
+## POOLFEED-OWNER-INDEX Owner order and checkpoint reconstruction
+status: todo
+files: keeper/src/advances/owner.rs; keeper/src/advances/owner/{checkpoints,position,tests}.rs
+obligation: A source entry acquires one owner position only after its predecessor for
+  that incarnation. Replaying a known observation returns the same position. An indexed
+  owner page never crosses an unfinished backfill, and a completeness time is the
+  minimum of the registered sources' times. The greatest checkpoint at or below a
+  cursor decodes to the source positions in its exact prefix. Translation takes the
+  minimum first-undelivered owner position and seeks each source above its checkpoint
+  mark. Merging the first eligible positions from those seeks yields the same page
+  and plain cursor as filtering the owner's ordered stream there.
+maps-to: OwnerStream::{ingest,watermark,page,translate}; Checkpoints::{record,replicate,at}
+mutation-controls: Accept a gap, combine source incarnations, assign a new position to a
+  retry, serve during backfill, take the maximum completeness time, seek from the greatest
+  first-undelivered position, return a position from an unfiltered page, use a checkpoint
+  above the cursor, or drop a source from a delta or reconstructed full vector.

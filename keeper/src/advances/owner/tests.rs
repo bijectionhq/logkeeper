@@ -1,0 +1,177 @@
+use std::sync::Arc;
+
+use logkeeper_contract::{
+    CellId, DbId, DbRef, FeedKey, LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Scope,
+    SegmentGenesis, Zone, chain_base,
+};
+
+use super::*;
+use crate::core::TestWriter;
+
+const A: KeeperId = KeeperId(1);
+const B: KeeperId = KeeperId(2);
+const X: SourceIncarnation = SourceIncarnation { keeper: A, incarnation: 51 };
+const Y: SourceIncarnation = SourceIncarnation { keeper: B, incarnation: 52 };
+
+fn stream() -> AdvanceStream {
+    AdvanceStream {
+        scope: Scope { cell: CellId::new("c").unwrap(), pool: PoolId::new("p").unwrap() },
+        range: FeedKeyRange::default(),
+    }
+}
+
+fn observation(source: SourceIncarnation, src_seq: u64) -> SourceAdvance {
+    let stream = stream();
+    let genesis = Arc::new(SegmentGenesis {
+        format: LOG_FORMAT,
+        feed_key: FeedKey::new(b"key".to_vec()).unwrap(),
+        db: DbRef { cell: stream.scope.cell, pool: stream.scope.pool, db: DbId(1) },
+        writer: [1; 32],
+        writer_node: NodeId(1),
+        segment_key: TestWriter::key(2),
+        base: Lsn(1),
+        predecessor: Predecessor::Empty,
+        members: ["a", "b", "c"].into_iter().zip(1..=3).map(|(zone, keeper)| Member {
+            keeper: KeeperId(keeper), zone: Zone::new(zone).unwrap(),
+        }).collect(),
+        masking_base: Lsn(0),
+        nonce: 1,
+    });
+    let segment = genesis.id();
+    let end = Lsn(src_seq);
+    let seal = TestWriter::new(2, &genesis).seal(Lsn(0), chain_base(segment), end, [3; 32], end);
+    SourceAdvance {
+        source, src_seq, accepted_at_us: src_seq as i64,
+        evidence: SealAdvance {
+            sequence: 10 * src_seq,
+            segment, db: genesis.db.clone(), feed_key: genesis.feed_key.clone(), seal, genesis,
+        },
+    }
+}
+
+fn owner(id: KeeperId, generation: u128) -> OwnerStream {
+    let mut owner = OwnerStream::new(stream(), id, generation);
+    assert!(owner.begin_backfill(X, 0, 0));
+    assert!(owner.begin_backfill(Y, 0, 0));
+    owner
+}
+
+fn ingest(owner: &mut OwnerStream, source: SourceIncarnation, src_seq: u64) -> u64 {
+    owner.ingest(observation(source, src_seq)).unwrap()
+}
+
+fn page(owner: &OwnerStream, cursor: Option<&OwnerCursor>, limit: usize) -> OwnerPage {
+    owner.page(cursor, &stream().range, limit).unwrap()
+}
+
+fn delivered(page: &OwnerPage) -> Vec<(u64, SourceIncarnation, u64)> {
+    page.entries.iter().map(|entry| (entry.seq, entry.advance.source, entry.advance.src_seq)).collect()
+}
+
+#[test]
+fn handoff_uses_greatest_checkpoint_and_minimum_position_in_receiving_order() {
+    let mut a = owner(A, 7);
+    let mut b = owner(B, 8);
+    assert!(b.replicate_checkpoint(a.checkpoint(0)));
+    ingest(&mut a, X, 1);
+    ingest(&mut a, X, 2);
+    let checkpoint = a.checkpoint(1);
+    assert_eq!(checkpoint.changes, BTreeMap::from([(X, 2)]));
+    assert!(b.replicate_checkpoint(checkpoint));
+    ingest(&mut a, Y, 1);
+    let saved = page(&a, None, 3).next;
+    ingest(&mut a, Y, 2);
+    assert!(b.replicate_checkpoint(a.checkpoint(2)));
+
+    ingest(&mut b, Y, 1);
+    ingest(&mut b, X, 1);
+    ingest(&mut b, X, 2);
+    ingest(&mut b, X, 3);
+    ingest(&mut b, Y, 2);
+    let switched = page(&b, Some(&saved), 2);
+    // Y1 is from A's incomplete checkpoint interval and may be repeated.
+    // X1 and X2 must be filtered while filling the translated page.
+    assert_eq!(delivered(&switched), [(1, Y, 1), (4, X, 3)]);
+    assert_eq!(switched.next, OwnerCursor { seq: 4, generation: 8, owner: B, stream: stream() });
+    assert_eq!(delivered(&page(&b, Some(&switched.next), 2)), [(5, Y, 2)]);
+}
+
+#[test]
+fn handoff_returns_a_plain_cursor_even_when_a_delivered_entry_is_later_in_b() {
+    let mut a = owner(A, 7);
+    let mut b = owner(B, 8);
+    assert!(b.replicate_checkpoint(a.checkpoint(0)));
+    ingest(&mut a, X, 1);
+    ingest(&mut a, Y, 1);
+    let checkpoint = a.checkpoint(1);
+    let saved = checkpoint.position.clone();
+    assert!(b.replicate_checkpoint(checkpoint));
+    ingest(&mut b, X, 1);
+    ingest(&mut b, X, 2);
+    ingest(&mut b, Y, 1);
+    let switched = page(&b, Some(&saved), 1);
+    assert_eq!(delivered(&switched), [(2, X, 2)]);
+    assert_eq!(delivered(&page(&b, Some(&switched.next), 1)), [(3, Y, 1)]);
+}
+
+#[test]
+fn gaps_hold_back_backfill_and_watermarks_and_retries_keep_the_owner_position() {
+    let mut b = owner(B, 8);
+    let new_x = SourceIncarnation { incarnation: 99, ..X };
+    assert!(b.begin_backfill(new_x, 1, 3));
+    assert_eq!(b.page(None, &stream().range, 1), Err(OwnerReadError::Busy));
+    assert_eq!(b.ingest(observation(new_x, 3)), Err(OwnerReadError::Busy));
+    assert!(!b.watermark(new_x, 3, 10));
+    assert_eq!(ingest(&mut b, new_x, 2), 1);
+    assert_eq!(ingest(&mut b, new_x, 2), 1);
+    assert_eq!(ingest(&mut b, new_x, 3), 2);
+    assert_eq!(b.ingest(observation(X, 3)), Err(OwnerReadError::Busy));
+    assert!(b.watermark(new_x, 3, 10));
+    assert!(b.watermark(X, 0, 5));
+    assert_eq!(page(&b, None, 2).complete_through, None);
+    assert!(b.watermark(Y, 0, 8));
+    assert_eq!(page(&b, None, 2).complete_through, Some(5));
+    assert_eq!(b.ingest(observation(X, 1)), Err(OwnerReadError::Invalid));
+
+    let mut a = owner(A, 7);
+    let origin = a.checkpoint(0);
+    let cursor = origin.position.clone();
+    assert!(b.replicate_checkpoint(origin));
+    assert_eq!(b.page(Some(&cursor), &stream().range, 2), Err(OwnerReadError::Busy));
+}
+
+#[test]
+fn unchanged_sources_are_omitted_from_deltas_and_full_vectors_restart_the_chain() {
+    let mut a = owner(A, 7);
+    let mut b = owner(B, 8);
+    let origin = a.checkpoint(0);
+    assert!(b.replicate_checkpoint(origin));
+    ingest(&mut a, Y, 1);
+    for seq in 1..=65 {
+        ingest(&mut a, X, seq);
+        let at = seq as i64 * 1_000_000;
+        assert!(a.checkpoint_due(at));
+        let checkpoint = a.checkpoint(at);
+        let want = BTreeMap::from([(X, seq), (Y, 1)]);
+        assert_eq!(checkpoint.changes, if seq == 1 || seq == 65 { want.clone() } else {
+            BTreeMap::from([(X, seq)])
+        });
+        assert_eq!(checkpoint.previous.is_none(), seq == 65);
+        assert!(b.replicate_checkpoint(checkpoint.clone()));
+        assert!(b.replicate_checkpoint(checkpoint.clone()));
+        assert_eq!(b.checkpoints.at(&checkpoint.position), Some(want));
+        assert!(!a.checkpoint_due(at));
+    }
+}
+
+#[test]
+fn missing_checkpoint_is_local_expiry_and_another_owner_can_translate() {
+    let mut a = owner(A, 7);
+    let mut b = owner(B, 8);
+    let c = owner(KeeperId(3), 9);
+    let origin = a.checkpoint(0);
+    let cursor = origin.position.clone();
+    assert!(b.replicate_checkpoint(origin));
+    assert!(matches!(c.page(Some(&cursor), &stream().range, 1), Err(OwnerReadError::CursorExpired { .. })));
+    assert_eq!(page(&b, Some(&cursor), 1).next.owner, B);
+}
