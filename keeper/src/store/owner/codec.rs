@@ -11,6 +11,7 @@ pub(super) enum Record {
     Watermark { source: SourceIncarnation, through: u64, at_us: i64 },
     Checkpoint { at_us: i64, checkpoint: OwnerCheckpoint },
     Replica(OwnerCheckpoint),
+    Prune { now_us: i64, keys: u32 },
 }
 
 pub(super) fn header(stream: &AdvanceStream, owner: KeeperId) -> Vec<u8> {
@@ -84,6 +85,11 @@ impl Record {
                 out.push(5);
                 put_checkpoint(&mut out, checkpoint);
             }
+            Self::Prune { now_us, keys } => {
+                out.push(6);
+                out.extend_from_slice(&now_us.to_be_bytes());
+                out.extend_from_slice(&keys.to_be_bytes());
+            }
         }
         out
     }
@@ -107,6 +113,10 @@ impl Record {
                 checkpoint: input.checkpoint(stream)?,
             },
             5 => Self::Replica(input.checkpoint(stream)?),
+            6 => Self::Prune {
+                now_us: i64::from_be_bytes(input.take()?),
+                keys: u32::from_be_bytes(input.take()?),
+            },
             _ => return None,
         };
         input.0.is_empty().then_some(record)

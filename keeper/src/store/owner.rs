@@ -15,8 +15,9 @@ use super::durability;
 use super::format::{Frame, corrupt, ensure_dir, frame, open_append, publish, read_frame, required_frame};
 use codec::Record;
 
-const MAGIC: &[u8; 8] = b"LKAOWN01";
+const MAGIC: &[u8; 8] = b"LKAOWN02";
 const WAL_NAME: &str = "owner.wal";
+const PRUNE_KEYS: u32 = 128;
 
 /// A single stream's owner WAL. Opening it does not enumerate other streams.
 /// The owner's data sync is independent of the segment group's WAL.
@@ -170,6 +171,16 @@ impl OwnerJournal {
         self.state.page(cursor, interval, limit)
     }
 
+    /// Expire a bounded set of due keys and commit the resulting floor changes.
+    pub fn prune(&mut self, now_us: i64) -> io::Result<bool> {
+        self.writable()?;
+        let changed = self.state.prune(now_us, PRUNE_KEYS as usize);
+        if changed {
+            self.persist(Record::Prune { now_us, keys: PRUNE_KEYS })?;
+        }
+        Ok(changed)
+    }
+
     fn writable(&self) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::other("owner WAL failed, reopen required"));
@@ -205,6 +216,7 @@ fn replay(state: &mut OwnerStream, last_checkpoint: &mut u64, record: Record) ->
             true
         }
         Record::Replica(checkpoint) => state.replicate_checkpoint(checkpoint),
+        Record::Prune { now_us, keys } => state.prune(now_us, keys as usize),
     }
 }
 
@@ -224,7 +236,7 @@ mod tests {
     fn old_format_and_wrong_stream_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
-        std::fs::write(path.join(WAL_NAME), b"LKAOWN00").unwrap();
+        std::fs::write(path.join(WAL_NAME), b"LKAOWN01").unwrap();
         assert_eq!(OwnerJournal::open(path, stream(), KeeperId(1)).err().unwrap().kind(), io::ErrorKind::InvalidData);
         std::fs::remove_file(path.join(WAL_NAME)).unwrap();
         drop(OwnerJournal::open(path, stream(), KeeperId(1)).unwrap());

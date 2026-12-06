@@ -328,9 +328,10 @@ keeper for each `PoolFeed::advances` call, so RTDB polling and `feed_position` a
 section removes that: a selection over feed-key shards calls only those shards' owners.
 
 The keeper's owner state implements indexed pages, checkpoint reconstruction and the one-page
-translation. Its separate `LKAOWN01` WAL pins the stream, owner and generation and replays
-positions, backfill, watermarks and checkpoint deltas. Opening one journal does not list other
-streams. Retention and wiring to the source forwarder and pool feed are pending.
+translation. Its separate `LKAOWN02` WAL pins the stream, owner and generation and replays
+positions, backfill, watermarks, checkpoint deltas and interval floor updates. The journal refuses
+`LKAOWN01`. Opening one journal does not list other streams. It replays that journal's history.
+Journal compaction, checkpoint expiry and wiring to the source forwarder and pool feed are pending.
 
 **Stream and owners.** A stream is `S = (cell, pool, shard range)`, where the range is one of RTDB's
 splitting feed-key shards. Its owners at membership epoch E are `O_E(S)`: the first r = 3 keepers by

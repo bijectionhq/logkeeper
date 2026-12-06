@@ -2,15 +2,19 @@
 
 mod checkpoints;
 mod position;
+mod retention;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Excluded, Unbounded};
 
 use logkeeper_contract::{AdvanceStream, FeedKeyRange, KeeperId, MAX_ADVANCES, SealAdvance};
 
 use super::index::RangeIndex;
+use super::shard::{AdvanceMeta, SHARD_BYTES};
 use checkpoints::Checkpoints;
 pub use checkpoints::OwnerCheckpoint;
 pub use position::{OwnerCursor, SourceIncarnation};
+use retention::{OwnerRetention, Removed};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceAdvance {
@@ -45,18 +49,16 @@ pub enum OwnerReadError {
 struct Source {
     backfill_floor: u64,
     backfill_through: u64,
+    high: u64,
+    retired_floor: u64,
     watermark: Option<i64>,
     positions: BTreeMap<u64, u64>,
     index: RangeIndex,
 }
 
 impl Source {
-    fn high(&self) -> u64 {
-        self.positions.last_key_value().map_or(self.backfill_floor, |(&seq, _)| seq)
-    }
-
     fn ready(&self) -> bool {
-        self.high() >= self.backfill_through
+        self.high >= self.backfill_through
     }
 }
 
@@ -64,8 +66,11 @@ impl Source {
 /// each mutation durable before publishing this state or acknowledging it.
 pub struct OwnerStream {
     origin: OwnerCursor,
-    entries: Vec<OwnerAdvance>,
+    high: u64,
+    retired_floor: u64,
+    entries: BTreeMap<u64, OwnerAdvance>,
     index: RangeIndex,
+    retention: OwnerRetention,
     sources: BTreeMap<SourceIncarnation, Source>,
     pending_backfills: usize,
     watermarks: BTreeSet<(Option<i64>, SourceIncarnation)>,
@@ -78,8 +83,11 @@ impl OwnerStream {
         Self {
             checkpoints: Checkpoints::new(origin.clone()),
             origin,
-            entries: Vec::new(),
+            high: 0,
+            retired_floor: 0,
+            entries: BTreeMap::new(),
             index: RangeIndex::default(),
+            retention: OwnerRetention::default(),
             sources: BTreeMap::new(),
             pending_backfills: 0,
             watermarks: BTreeSet::new(),
@@ -87,7 +95,7 @@ impl OwnerStream {
     }
 
     pub(crate) fn high(&self) -> u64 {
-        self.entries.len() as u64
+        self.high
     }
 
     pub(crate) fn registered(&self, source: SourceIncarnation) -> bool {
@@ -114,7 +122,9 @@ impl OwnerStream {
                 (state.backfill_floor, state.backfill_through) == (floor, through)
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Source { backfill_floor: floor, backfill_through: through, ..Source::default() });
+                entry.insert(Source {
+                    backfill_floor: floor, backfill_through: through, high: floor, ..Source::default()
+                });
                 if floor < through {
                     self.pending_backfills += 1;
                 }
@@ -129,10 +139,10 @@ impl OwnerStream {
     pub fn ingest(&mut self, advance: SourceAdvance) -> Result<u64, OwnerReadError> {
         let source = self.sources.get_mut(&advance.source).ok_or(OwnerReadError::Busy)?;
         if let Some(&seq) = source.positions.get(&advance.src_seq) {
-            let before = &self.entries[(seq - 1) as usize].advance;
+            let before = &self.entries[&seq].advance;
             return if before == &advance { Ok(seq) } else { Err(OwnerReadError::Invalid) };
         }
-        if source.high().checked_add(1) != Some(advance.src_seq) {
+        if source.high.checked_add(1) != Some(advance.src_seq) {
             return Err(OwnerReadError::Busy);
         }
         if source.watermark.is_some_and(|time| advance.accepted_at_us < time)
@@ -142,8 +152,9 @@ impl OwnerStream {
             return Err(OwnerReadError::Invalid);
         }
 
-        let seq = self.entries.len() as u64 + 1;
+        let seq = self.high.checked_add(1).ok_or(OwnerReadError::Invalid)?;
         let was_ready = source.ready();
+        source.high = advance.src_seq;
         source.positions.insert(advance.src_seq, seq);
         source.index.insert(&advance.evidence.feed_key, seq);
         if !was_ready && source.ready() {
@@ -151,7 +162,13 @@ impl OwnerStream {
         }
         self.index.insert(&advance.evidence.feed_key, seq);
         self.checkpoints.note(advance.source, advance.src_seq);
-        self.entries.push(OwnerAdvance { seq, advance });
+        let key = advance.evidence.feed_key.clone();
+        let at = advance.accepted_at_us;
+        let meta = AdvanceMeta::new(&advance.evidence, at, at);
+        self.entries.insert(seq, OwnerAdvance { seq, advance });
+        self.high = seq;
+        let removed = self.retention.record(key, seq, at, meta.charge, SHARD_BYTES);
+        self.discard(removed);
         Ok(seq)
     }
 
@@ -159,7 +176,7 @@ impl OwnerStream {
     /// the supplied timestamp are covered by its prefix through the given sequence.
     pub fn watermark(&mut self, source: SourceIncarnation, through: u64, at_us: i64) -> bool {
         let Some(state) = self.sources.get_mut(&source) else { return false };
-        if !state.ready() || through != state.high() {
+        if !state.ready() || through != state.high {
             return false;
         }
         if state.watermark.is_some_and(|before| at_us <= before) {
@@ -177,9 +194,9 @@ impl OwnerStream {
 
     pub fn checkpoint(&mut self, now_us: i64) -> OwnerCheckpoint {
         let marks = self.sources.iter().filter_map(|(&source, state)| {
-            state.positions.last_key_value().map(|(&seq, _)| (source, seq))
+            (state.high > state.backfill_floor).then_some((source, state.high))
         });
-        self.checkpoints.record(self.entries.len() as u64, now_us, marks)
+        self.checkpoints.record(self.high, now_us, marks)
     }
 
     pub fn replicate_checkpoint(&mut self, checkpoint: OwnerCheckpoint) -> bool {
@@ -201,21 +218,23 @@ impl OwnerStream {
         }
 
         let limit = limit.min(MAX_ADVANCES as usize);
-        let high = self.entries.len() as u64;
         let from = cursor.unwrap_or(&self.origin);
         let (entries, pos) = if (from.owner, from.generation) == (self.origin.owner, self.origin.generation) {
-            if from.seq > high {
+            if from.seq > self.high {
                 return Err(OwnerReadError::Invalid);
+            }
+            if from.seq < self.floor(interval) {
+                return Err(self.expired(interval));
             }
             let entries = if limit == 0 { Vec::new() } else {
                 self.index.first(interval, from.seq, limit).into_iter()
-                    .map(|seq| self.entries[(seq - 1) as usize].clone()).collect()
+                    .map(|seq| self.entries[&seq].clone()).collect()
             };
             (entries, from.seq)
         } else {
             self.translate(from, interval, limit)?
         };
-        let seq = entries.last().map_or(if limit == 0 { pos } else { high }, |entry| entry.seq);
+        let seq = entries.last().map_or(if limit == 0 { pos } else { self.high }, |entry| entry.seq);
         let next = OwnerCursor { seq, ..self.origin.clone() };
         let complete_through = self.watermarks.first().and_then(|&(time, _)| time);
         Ok(OwnerPage { entries, next, complete_through })
@@ -224,23 +243,24 @@ impl OwnerStream {
     fn translate(
         &self, from: &OwnerCursor, interval: &FeedKeyRange, limit: usize,
     ) -> Result<(Vec<OwnerAdvance>, u64), OwnerReadError> {
-        let vector = self.checkpoints.at(from).ok_or_else(|| OwnerReadError::CursorExpired {
-            floor: OwnerCursor { seq: self.entries.len() as u64, ..self.origin.clone() },
-        })?;
+        let vector = self.checkpoints.at(from).ok_or_else(|| self.expired(interval))?;
         let mut starts = Vec::new();
+        let mut expired = false;
         for (&source, state) in &self.sources {
             let delivered = vector.get(&source).copied().unwrap_or(0);
             if delivered < state.backfill_floor {
                 return Err(OwnerReadError::Busy);
             }
-            if let Some(seq) = delivered.checked_add(1)
-                .and_then(|next| state.positions.get(&next).copied())
-            {
+            expired |= delivered < state.retired_floor.max(state.index.floor(interval));
+            if let Some((_, &seq)) = state.positions.range((Excluded(delivered), Unbounded)).next() {
                 starts.push((&state.index, seq));
             }
         }
+        if expired {
+            return Err(self.expired(interval));
+        }
         let Some(first) = starts.iter().map(|&(_, seq)| seq).min() else {
-            return Ok((Vec::new(), self.entries.len() as u64));
+            return Ok((Vec::new(), self.high));
         };
         if limit == 0 {
             return Ok((Vec::new(), first - 1));
@@ -257,8 +277,52 @@ impl OwnerStream {
                 positions.insert(position);
             }
         }
-        let entries = positions.into_iter().map(|seq| self.entries[(seq - 1) as usize].clone()).collect();
+        let entries = positions.into_iter().map(|seq| self.entries[&seq].clone()).collect();
         Ok((entries, first - 1))
+    }
+
+    fn floor(&self, interval: &FeedKeyRange) -> u64 {
+        self.retired_floor.max(self.index.floor(interval))
+    }
+
+    fn expired(&self, interval: &FeedKeyRange) -> OwnerReadError {
+        let floor = OwnerCursor { seq: self.floor(interval), ..self.origin.clone() };
+        OwnerReadError::CursorExpired { floor }
+    }
+
+    /// Limit a maintenance turn to the requested number of due keys.
+    pub(crate) fn prune(&mut self, now_us: i64, keys: usize) -> bool {
+        let mut changed = false;
+        for _ in 0..keys {
+            let Some(removed) = self.retention.expire(now_us) else { break };
+            self.discard(removed);
+            changed = true;
+        }
+        changed
+    }
+
+    fn discard(&mut self, removed: Removed) {
+        let Removed { key, positions, retired } = removed;
+        for seq in positions {
+            let advance = self.entries.remove(&seq).expect("retained owner position").advance;
+            self.index.remove(&key, seq);
+            self.index.set_floor(&key, seq);
+            let source = self.sources.get_mut(&advance.source).expect("retained source");
+            source.positions.remove(&advance.src_seq);
+            source.index.remove(&key, seq);
+            source.index.set_floor(&key, advance.src_seq);
+            self.retention.note_floor(&key, seq, advance.source, advance.src_seq);
+        }
+        if retired {
+            let floor = self.retention.reclaim(&key);
+            self.retired_floor = self.retired_floor.max(floor.owner);
+            self.index.set_floor(&key, 0);
+            for (id, seq) in floor.sources {
+                let source = self.sources.get_mut(&id).expect("retired source");
+                source.retired_floor = source.retired_floor.max(seq);
+                source.index.set_floor(&key, 0);
+            }
+        }
     }
 }
 

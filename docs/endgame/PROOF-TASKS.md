@@ -1252,3 +1252,18 @@ maps-to: `SegmentStore::source_advances`, `StreamWal::{stage,replay,advance_floo
 mutation-controls: Use the scope-wide offset as the stream sequence, reuse the sequence after reopen,
   publish a head before its pages, unlink a page before persisting its floor, advance past unassigned
   retention without reserving a gap position, or make Append acquire the source WAL stripe.
+
+## POOLFEED-OWNER-FLOORS Indexed owner and source retention
+status: todo
+files: keeper/src/advances/owner.rs; keeper/src/advances/owner/{retention,tests}.rs; keeper/src/store/{owner,tests}.rs; keeper/src/store/owner/codec.rs
+obligation: A live key raises the owner and each affected source floor only inside the
+  key's interval. An empty aged key contributes its discarded positions to monotone
+  stream retirement watermarks before losing the key. Positive-limit empty reads move
+  to the high water. Removing or reopening an empty shard never restarts either sequence.
+  A translation that lost an observation outside its requested interval can seek from
+  the first retained successor. A missing eligible observation causes local expiry,
+  and a cursor below a backfill floor still returns Busy.
+maps-to: OwnerStream::{page,translate,prune,discard}; OwnerRetention::{record,expire,reclaim}; OwnerJournal::prune
+mutation-controls: Apply a live key's floor across the stream, drop a reclaimed floor,
+  reset a source high water on deleting its final observation, or leave the empty page's
+  cursor at its input position.

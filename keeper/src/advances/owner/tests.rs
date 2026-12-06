@@ -21,10 +21,14 @@ fn stream() -> AdvanceStream {
 }
 
 fn observation(source: SourceIncarnation, src_seq: u64) -> SourceAdvance {
+    observation_at(source, src_seq, b"key", src_seq as i64)
+}
+
+fn observation_at(source: SourceIncarnation, src_seq: u64, key: &[u8], at: i64) -> SourceAdvance {
     let stream = stream();
     let genesis = Arc::new(SegmentGenesis {
         format: LOG_FORMAT,
-        feed_key: FeedKey::new(b"key".to_vec()).unwrap(),
+        feed_key: FeedKey::new(key.to_vec()).unwrap(),
         db: DbRef { cell: stream.scope.cell, pool: stream.scope.pool, db: DbId(1) },
         writer: [1; 32],
         writer_node: NodeId(1),
@@ -41,7 +45,7 @@ fn observation(source: SourceIncarnation, src_seq: u64) -> SourceAdvance {
     let end = Lsn(src_seq);
     let seal = TestWriter::new(2, &genesis).seal(Lsn(0), chain_base(segment), end, [3; 32], end);
     SourceAdvance {
-        source, src_seq, accepted_at_us: src_seq as i64,
+        source, src_seq, accepted_at_us: at,
         evidence: SealAdvance {
             sequence: 10 * src_seq,
             segment, db: genesis.db.clone(), feed_key: genesis.feed_key.clone(), seal, genesis,
@@ -174,4 +178,51 @@ fn missing_checkpoint_is_local_expiry_and_another_owner_can_translate() {
     assert!(b.replicate_checkpoint(origin));
     assert!(matches!(c.page(Some(&cursor), &stream().range, 1), Err(OwnerReadError::CursorExpired { .. })));
     assert_eq!(page(&b, Some(&cursor), 1).next.owner, B);
+}
+
+#[test]
+fn owner_floors_are_exact_for_live_keys_and_survive_reclamation() {
+    let mut b = owner(B, 8);
+    let key = |k: &[u8]| FeedKey::new(k.to_vec()).unwrap();
+    let left = FeedKeyRange { start: key(b"a"), end: Some(key(b"b")) };
+    let right = FeedKeyRange { start: key(b"b"), end: Some(key(b"c")) };
+    let empty = FeedKeyRange { start: key(b"c"), end: None };
+    let origin = b.page(None, &empty, 0).unwrap().next;
+    assert_eq!(b.ingest(observation_at(X, 1, b"a", 1)), Ok(1));
+    assert_eq!(b.ingest(observation_at(Y, 1, b"b", 2)), Ok(2));
+    assert_eq!(b.ingest(observation_at(X, 2, b"a", 200)), Ok(3));
+    assert!(b.prune(60_000_001, 128));
+    let Err(OwnerReadError::CursorExpired { floor }) = b.page(Some(&origin), &left, 1) else {
+        panic!("discarded entry in the left interval");
+    };
+    assert_eq!(floor.seq, 1);
+    assert_eq!(delivered(&b.page(Some(&floor), &left, 1).unwrap()), [(3, X, 2)]);
+    assert_eq!(delivered(&b.page(Some(&origin), &right, 1).unwrap()), [(2, Y, 1)]);
+    let caught_up = b.page(Some(&origin), &empty, 1).unwrap().next;
+    assert_eq!(caught_up.seq, 3);
+
+    assert!(b.prune(60_000_002, 128));
+    let Err(OwnerReadError::CursorExpired { floor }) = b.page(Some(&origin), &empty, 1) else {
+        panic!("a reclaimed key advances the stream retirement floor");
+    };
+    assert_eq!(floor.seq, 2);
+    assert_eq!(b.page(Some(&caught_up), &empty, 1).unwrap().next, caught_up);
+    assert_eq!(b.ingest(observation_at(Y, 2, b"b", 60_000_003)), Ok(4));
+    assert_eq!(delivered(&b.page(Some(&floor), &right, 1).unwrap()), [(4, Y, 2)]);
+}
+
+#[test]
+fn translated_floor_checks_the_affected_interval_and_each_source() {
+    let mut a = owner(A, 7);
+    let mut b = owner(B, 8);
+    let checkpoint = a.checkpoint(0);
+    let origin = checkpoint.position.clone();
+    assert!(b.replicate_checkpoint(checkpoint));
+    assert_eq!(b.ingest(observation_at(X, 1, b"a", 1)), Ok(1));
+    assert_eq!(b.ingest(observation_at(X, 2, b"a", 200)), Ok(2));
+    assert_eq!(b.ingest(observation_at(Y, 1, b"b", 200)), Ok(3));
+    assert!(b.prune(60_000_001, 128));
+    let right = FeedKeyRange { start: FeedKey::new(b"b".to_vec()).unwrap(), end: None };
+    assert!(matches!(b.page(Some(&origin), &stream().range, 1), Err(OwnerReadError::CursorExpired { .. })));
+    assert_eq!(delivered(&b.page(Some(&origin), &right, 1).unwrap()), [(3, Y, 1)]);
 }

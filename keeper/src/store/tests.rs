@@ -1349,4 +1349,23 @@ fn owner_wal_replays_positions_watermarks_and_replicated_checkpoints() {
     let tail = b.page(Some(&second.position), &stream.range, 1).unwrap();
     assert!(tail.entries.is_empty());
     assert_eq!(tail.next, translated.next);
+
+    assert!(a.prune(WALL_US + 60_000_000).unwrap());
+    drop(a);
+    let mut a = OwnerJournal::open(&a_path, stream.clone(), KeeperId(1)).unwrap();
+    let Err(crate::OwnerReadError::CursorExpired { floor }) = a.page(Some(&checkpoint.position), &stream.range, 1) else {
+        panic!("reopen preserves the reclaimed owner's floor");
+    };
+    assert_eq!(floor, second.position);
+    assert!(!a.prune(WALL_US + 60_000_001).unwrap());
+    let request = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"owner")], Lsn(0));
+    assert!(matches!(step(&store, request), SegReply::Accepted { .. }));
+    let OutboxRead::Page { mut entries, .. } = store.advance_outbox(&stream, Some(&next), 1).unwrap() else {
+        panic!("source WAL has another synced advance");
+    };
+    let entry = entries.remove(0);
+    assert_eq!(a.ingest(SourceAdvance {
+        source, src_seq: 3, accepted_at_us: entry.accepted_at_us, evidence: entry.evidence,
+    }).unwrap(), Ok(3));
+    assert_eq!(a.page(Some(&floor), &stream.range, 1).unwrap().entries[0].seq, 3);
 }
