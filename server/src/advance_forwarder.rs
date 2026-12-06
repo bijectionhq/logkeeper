@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use logkeeper_contract::{AdvanceStream, KeeperId, MAX_ADVANCES, OwnerReadError};
+use logkeeper_contract::{AdvanceStream, KeeperId, MAX_ADVANCES, OwnerCursor, OwnerReadError};
 use logkeeper_keeper::{SegmentStore, SourceCut, SourcePage};
 use logkeeper_net::{Transport, call};
 use logkeeper_proto::{OwnerMutation, SegRefusal, SegReply, SegRequest};
@@ -83,6 +83,33 @@ impl AdvanceForwarder {
             return Err(OwnerReadError::Invalid);
         }
         Ok(AdvanceDelivery::WatermarkDelivered)
+    }
+
+    /// Replicate one local checkpoint to one other owner. Keep its returned
+    /// position for that replica alone. Retry from the first checkpoint if
+    /// the replica lost its base.
+    pub async fn replicate_checkpoint(
+        &self, owner: KeeperId, after: Option<&OwnerCursor>,
+    ) -> Result<Option<OwnerCursor>, OwnerReadError> {
+        let issuer = KeeperId(self.transport.node_id().0);
+        if owner == issuer || !self.owners.contains(&issuer) || !self.owners.contains(&owner) {
+            return Err(OwnerReadError::Invalid);
+        }
+        let store = Arc::clone(&self.store);
+        let stream = self.stream.clone();
+        let after = after.cloned();
+        let checkpoint = tokio::task::spawn_blocking(move || store.next_owner_checkpoint(stream, after.as_ref()))
+            .await.map_err(|_| OwnerReadError::Unavailable)?
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::InvalidInput => OwnerReadError::Invalid,
+                _ => OwnerReadError::Unavailable,
+            })?;
+        let Some(checkpoint) = checkpoint else { return Ok(None) };
+        let position = checkpoint.position.clone();
+        if self.send(owner, OwnerMutation::Replicate(checkpoint)).await? != position.seq {
+            return Err(OwnerReadError::Invalid);
+        }
+        Ok(Some(position))
     }
 
     async fn send(&self, owner: KeeperId, mutation: OwnerMutation) -> Result<u64, OwnerReadError> {

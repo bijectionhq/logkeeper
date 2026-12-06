@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::{collections::{BTreeMap, btree_map::Entry}, ops::Bound::{Excluded, Unbounded}};
 
 use logkeeper_contract::{KeeperId, OwnerCheckpoint, OwnerCursor, SourceIncarnation};
 
@@ -79,6 +79,13 @@ impl Checkpoints {
 
     pub(super) fn records(&self) -> impl Iterator<Item = &OwnerCheckpoint> {
         self.histories.values().flat_map(|history| history.values()).map(|record| &record.checkpoint)
+    }
+
+    pub(super) fn next_local(&self, after: Option<&OwnerCursor>) -> Option<OwnerCheckpoint> {
+        let history = &self.histories[&(self.local.owner, self.local.generation)];
+        let after = after.filter(|cursor| cursor.generation == self.local.generation)
+            .map_or(Unbounded, |cursor| Excluded(cursor.seq));
+        history.range((after, Unbounded)).next().map(|(_, record)| record.checkpoint.clone())
     }
 
     pub(super) fn restore_clock_and_changes(&mut self, at_us: Option<i64>, marks: Vector) -> bool {

@@ -179,6 +179,10 @@ impl OwnerStream {
         self.checkpoints.record(self.high, now_us, marks)
     }
 
+    pub(crate) fn next_checkpoint(&self, after: Option<&OwnerCursor>) -> Option<OwnerCheckpoint> {
+        self.checkpoints.next_local(after)
+    }
+
     pub fn replicate_checkpoint(&mut self, checkpoint: OwnerCheckpoint) -> bool {
         let from = &checkpoint.position;
         (from.owner, from.generation) != (self.origin.owner, self.origin.generation)

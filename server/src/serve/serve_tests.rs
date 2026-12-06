@@ -171,12 +171,15 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     let store = Arc::new(SegmentStore::open(&dir.path().join("source"), settings(SOURCE, "a")).unwrap());
     let mut discovery = Vec::new();
     let mut listeners = Vec::new();
-    for (id, name, cell_name) in [(SLOW, "b", "c"), (OTHER, "c", "c"), (FOREIGN, "d", "foreign")] {
+    for (id, name, cell_name) in [(SOURCE, "a", "c"), (SLOW, "b", "c"), (OTHER, "c", "c"), (FOREIGN, "d", "foreign")] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         discovery.push((id, listener.local_addr().unwrap().to_string()));
         let identity = issue(&issuer, &roots, id.0, cell_name, PoolId::KEEPERS, &[]);
         let acceptor = identity.acceptor().unwrap();
-        let service = Arc::new(KeeperService(Arc::new(SegmentStore::open(&dir.path().join(name), settings(id, name)).unwrap())));
+        let segments = if id == SOURCE { store.clone() } else {
+            Arc::new(SegmentStore::open(&dir.path().join(name), settings(id, name)).unwrap())
+        };
+        let service = Arc::new(KeeperService(segments));
         let served_cell = identity.caller().scope.cell.clone();
         listeners.push(tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
@@ -238,6 +241,16 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     assert_eq!(forwarder.forward(FOREIGN, &cut).await, Err(OwnerReadError::Invalid));
     let later = store.sample_source_cut(&stream.scope).unwrap();
     assert_eq!(forwarder.forward(SLOW, &later).await, Ok(AdvanceDelivery::WatermarkDelivered));
+    let active = AdvanceForwarder::new(store.clone(), gate, stream.clone(), &[SOURCE, SLOW, OTHER]);
+    assert_eq!(active.forward(SOURCE, &later).await, Ok(AdvanceDelivery::WatermarkDelivered));
+    let origin = active.replicate_checkpoint(SLOW, None).await.unwrap().unwrap();
+    assert_eq!((origin.owner, origin.seq), (SOURCE, 0));
+    let checkpoint = active.replicate_checkpoint(SLOW, Some(&origin)).await.unwrap().unwrap();
+    assert_eq!((checkpoint.owner, checkpoint.seq), (SOURCE, 2));
+    assert_eq!(active.replicate_checkpoint(SLOW, Some(&checkpoint)).await, Ok(None));
+    let origin_elsewhere = active.replicate_checkpoint(OTHER, None).await.unwrap().unwrap();
+    assert_eq!(origin_elsewhere, origin);
+    assert_eq!(active.replicate_checkpoint(OTHER, Some(&origin_elsewhere)).await, Ok(Some(checkpoint)));
     for listener in listeners {
         listener.abort();
     }

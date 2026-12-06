@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use logkeeper_contract::{AdvanceStream, Caller, CellId, KeeperId, OwnerReadError, root_digest};
+use logkeeper_contract::{AdvanceStream, Caller, CellId, KeeperId, OwnerCheckpoint, OwnerCursor, OwnerReadError, root_digest};
 use logkeeper_proto::{OwnerMutation, SegRefusal, SegReply};
 use parking_lot::Mutex;
 
@@ -50,6 +50,23 @@ impl OwnerJournals {
             return Ok(SegReply::Refused(SegRefusal::Malformed));
         }
 
+        self.with_journal(stream, |journal| apply(journal, mutation))
+    }
+
+    pub(in crate::store) fn checkpoint(
+        &self, stream: AdvanceStream, after: Option<&OwnerCursor>, now_us: i64,
+    ) -> io::Result<Option<OwnerCheckpoint>> {
+        if self.cell.as_ref() != Some(&stream.scope.cell) || stream.scope.pool.is_reserved() || !stream.range.valid()
+            || after.is_some_and(|cursor| cursor.stream != stream || cursor.owner != self.owner)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "checkpoint cursor belongs to another stream or owner"));
+        }
+        self.with_journal(stream, |journal| journal.next_checkpoint(after, now_us))
+    }
+
+    fn with_journal<T>(
+        &self, stream: AdvanceStream, operation: impl FnOnce(&mut OwnerJournal) -> io::Result<T>,
+    ) -> io::Result<T> {
         let slot = Arc::clone(self.journals.lock().entry(stream.clone()).or_default());
         let mut slot = slot.lock();
         if slot.is_none() {
@@ -57,7 +74,7 @@ impl OwnerJournals {
             let name = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             *slot = Some(OwnerJournal::open(&self.dir.join(name), stream, self.owner)?);
         }
-        apply(slot.as_mut().expect("opened journal"), mutation)
+        operation(slot.as_mut().expect("opened journal"))
     }
 }
 

@@ -1344,3 +1344,16 @@ maps-to: AdvanceForwarder::{new,forward,send}; StreamWal::prepare_backfill; Clie
 mutation-controls: Forward to a nonowner, authenticate a different cell, close a partially
   synced cut, wait for a stalled owner before another owner advances or Append acknowledges,
   or invent a new source position when the acknowledgement is lost.
+
+## POOLFEED-OWNER-CHECKPOINT-SEND Replicate a durable checkpoint chain per peer
+status: todo
+files: server/src/advance_forwarder.rs; server/src/serve/serve_tests.rs; keeper/src/store/owner.rs
+obligation: Each checkpoint replication turn sends the next synced link for that replica.
+  A due local checkpoint is persisted before returning it to the sender. The issuer sends only
+  to another ranked owner. A fresh replica can start at the full base, and replication progress
+  in an older issuer generation restarts at the new generation's base. A reply for a different
+  checkpoint position cannot advance replication progress.
+maps-to: AdvanceForwarder::replicate_checkpoint; OwnerJournal::next_checkpoint; Checkpoints::next_local
+mutation-controls: Use the latest delta for a fresh replica, omit the sync, use one replica's
+  acknowledgement for another replica, send a replica's checkpoint as the issuer's, or treat
+  an acknowledgement of a different position as progress.

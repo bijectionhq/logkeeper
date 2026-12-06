@@ -157,6 +157,14 @@ impl OwnerJournal {
         Ok(checkpoint)
     }
 
+    fn next_checkpoint(&mut self, after: Option<&OwnerCursor>, now_us: i64) -> io::Result<Option<OwnerCheckpoint>> {
+        self.writable()?;
+        if self.checkpoint_due(now_us) {
+            self.checkpoint(now_us)?;
+        }
+        Ok(self.state.next_checkpoint(after))
+    }
+
     pub fn replicate_checkpoint(&mut self, checkpoint: OwnerCheckpoint) -> io::Result<bool> {
         self.writable()?;
         let known = self.state.has_checkpoint(&checkpoint.position);
@@ -409,6 +417,11 @@ mod tests {
         let after = journal.checkpoint(1_000_003).unwrap();
         assert_eq!(after.previous, Some(local.position.seq));
         assert_eq!(after.changes, std::collections::BTreeMap::from([(x, 17)]));
+        let latest = journal.next_checkpoint(Some(&local.position), 1_000_004).unwrap().unwrap();
+        assert_eq!(latest, after);
+        assert_eq!(journal.next_checkpoint(Some(&latest.position), 1_000_004).unwrap(), None);
+        let lost_generation = OwnerCursor { generation: latest.position.generation ^ 1, ..latest.position };
+        assert_eq!(journal.next_checkpoint(Some(&lost_generation), 1_000_004).unwrap().unwrap().position, origin);
         assert!(journal.prune(60_000_200).unwrap());
         journal.compact().unwrap();
         drop(journal);

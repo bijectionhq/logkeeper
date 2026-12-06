@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use logkeeper_contract::{AdvanceStream, Caller, CellId, Scope, SourceIncarnation};
+use logkeeper_contract::{AdvanceStream, Caller, CellId, OwnerCheckpoint, OwnerCursor, Scope, SourceIncarnation};
 #[cfg(test)]
 use logkeeper_contract::KeeperId;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
@@ -195,6 +195,14 @@ impl SegmentStore {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "source cut belongs to another scope"));
         }
         self.source_wals.prepare_backfill(stream, cut, &|position, count| self.advance_outbox(stream, position, count))
+    }
+
+    /// Sync a due local checkpoint, then seek the next link in the issuer's
+    /// chain. A new owner replica starts at the first full checkpoint.
+    pub fn next_owner_checkpoint(
+        &self, stream: AdvanceStream, after: Option<&OwnerCursor>,
+    ) -> io::Result<Option<OwnerCheckpoint>> {
+        self.owner_journals.checkpoint(stream, after, (self.clock)())
     }
 
     fn witness(&self, caller: &Caller, cell: &CellId, nonce: &[u8; 32]) -> io::Result<SegReply> {

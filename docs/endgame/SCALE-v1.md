@@ -347,6 +347,7 @@ to the source or checkpoint issuer, and the reply acknowledges the durable posit
 `AdvanceForwarder` drives a bounded source turn for each ranked owner independently. It numbers
 the retained prefix through a sampled cut, resumes from the owner's durable source position, and
 delivers the time promise after that owner acknowledges all covered entries.
+Checkpoint turns seek the next synced link in the issuer's chain independently for each replica.
 The serving process still needs to schedule these turns from shard and membership changes.
 Checkpoint expiry and pool feed routing are pending.
 
