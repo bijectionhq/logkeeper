@@ -80,8 +80,8 @@ mod seal_plan;
 mod verify;
 
 pub use advances::{
-    AdvanceCursor, AdvanceInterval, AdvancePage, Advances, FeedKeyRange, MAX_ADVANCE_INTERVALS,
-    MAX_ADVANCES, SealAdvance,
+    AdvanceCursor, AdvanceInterval, AdvancePage, AdvanceStream, Advances, FeedKeyRange,
+    MAX_ADVANCE_INTERVALS, MAX_ADVANCES, SealAdvance,
 };
 pub use api::{
     Answer, Appended, BoxFuture, Feed, Fresh, MAX_WITNESS_STEP, Page, Query, RecoveryBound, SignedWitness,

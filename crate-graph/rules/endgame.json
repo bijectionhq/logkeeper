@@ -106,6 +106,7 @@
      {"items": ["OBJECT_BITS", "KEYRING_FORMAT", "PageKey", "open", "seal"],
       "why": "deliberate: the keyring leaf layout and format beside PAGE_BITS and Leaf, and the page key's seal and open a storage engine uses with them"}],
     "logkeeper-contract": [
+     {"items": ["AdvanceStream"], "why": "deliberate: shared keeper and RTDB rendezvous ranking for owner-addressed pool feeds"},
      {"items": ["check_drop", "drop_admitted", "kek_path", "segment_key_path", "MEMBERS", "SegmentHeader", "chain_link", "ciphertext_leaf"],
       "why": "named by RTDB (its log module re-exports them)"},
      {"items": ["UnbornFenceReceipt"], "why": "named by RTDB: its fork discard and scoped head keep and check the unborn fence receipt"},

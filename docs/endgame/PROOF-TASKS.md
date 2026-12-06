@@ -1139,6 +1139,16 @@ mutation-controls: Expire every cursor on an epoch change; advance past a per-so
   `complete_through` with max instead of min; block Append on forwarding (a latency or
   acknowledgement-order test must fail).
 
+## POOLFEED-OWNER-RENDEZVOUS Ranking a stream against a membership snapshot
+status: todo
+files: contract/src/advances.rs; contract/tests/advance_owners.rs
+obligation: Return the first three distinct members in descending rendezvous rank with ties ordered
+  by ascending keeper id. A membership permutation or duplicate input member cannot change the
+  result. Both scope names and both range endpoints participate in the hash.
+maps-to: `AdvanceStream::owners`
+mutation-controls: Drop either scope name or range endpoint from the hash, truncate the membership
+  before ranking, or allow the same member to occupy more than one place.
+
 ## AUDIT4-B6 Advance shard reclamation preserves the resume floor
 status: todo
 files: keeper/src/advances.rs; keeper/src/advances/{index,shard}.rs; keeper/src/store/{advance_checkpoint,checkpoint,commit,tests,wal}.rs

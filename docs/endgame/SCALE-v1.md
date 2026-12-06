@@ -309,6 +309,10 @@ section removes that: a selection over feed-key shards calls only those shards' 
 **Stream and owners.** A stream is `S = (cell, pool, shard range)`, where the range is one of RTDB's
 splitting feed-key shards. Its owners at membership epoch E are `O_E(S)`: the first r = 3 keepers by
 rendezvous hash of S over the pool's membership at E. It is a pure function; no directory names owners.
+Rank the SHA-256 digest of `logkeeper/advance-owner/v1\0`, the length-prefixed cell, pool and start key,
+the end-presence byte, the length-prefixed end key if present, and the 16-byte big-endian keeper id.
+Length prefixes are one byte. Higher digests rank first, with lower keeper ids first on ties.
+Compute the ranking for a changed membership or shard and reuse it for polling and forwarding.
 
 **Ingest.** A segment keeper that durably accepts an advance treats its existing WAL record as an
 outbox and forwards the advance to every owner of the stream holding its feed key. Forwarding is

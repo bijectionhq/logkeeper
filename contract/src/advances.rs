@@ -1,7 +1,10 @@
 //! Cursor and evidence for a keeper's pool change feed.
 
-use std::sync::Arc;
+use std::{cmp::Reverse, sync::Arc};
 
+use sha2::{Digest, Sha256};
+
+use crate::codec::put_str;
 use crate::feed_key::FeedKey;
 use crate::genesis::SegmentGenesis;
 use crate::identity::{DbRef, KeeperId, Scope};
@@ -29,6 +32,48 @@ impl FeedKeyRange {
         child.start >= self.start && self.end.as_ref().is_none_or(|end| {
             child.end.as_ref().is_some_and(|child_end| child_end <= end)
         })
+    }
+}
+
+/// One leaf of a pool's feed-key shard tree.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AdvanceStream {
+    pub scope: Scope,
+    pub range: FeedKeyRange,
+}
+
+impl AdvanceStream {
+    /// Rank up to three distinct owners from a snapshot of the pool's membership.
+    /// Refresh the ranking on membership or shard changes and reuse it for polls.
+    pub fn owners(&self, membership: &[KeeperId]) -> Vec<KeeperId> {
+        const REPLICAS: usize = 3;
+        let mut key = Vec::new();
+        put_str(&mut key, self.scope.cell.as_str());
+        put_str(&mut key, self.scope.pool.as_str());
+        self.range.start.put(&mut key);
+        key.push(u8::from(self.range.end.is_some()));
+        if let Some(end) = &self.range.end {
+            end.put(&mut key);
+        }
+
+        let mut prefix = Sha256::new();
+        prefix.update(b"logkeeper/advance-owner/v1\0");
+        prefix.update(key);
+        let mut best = Vec::<([u8; 32], Reverse<KeeperId>)>::with_capacity(REPLICAS);
+        for &keeper in membership {
+            let mut hasher = prefix.clone();
+            hasher.update(keeper.0.to_be_bytes());
+            let ranked = (hasher.finalize().into(), Reverse(keeper));
+            if let Err(position) = best.binary_search_by(|current| ranked.cmp(current))
+                && position < REPLICAS
+            {
+                if best.len() == REPLICAS {
+                    best.pop();
+                }
+                best.insert(position, ranked);
+            }
+        }
+        best.into_iter().map(|(_, Reverse(keeper))| keeper).collect()
     }
 }
 
