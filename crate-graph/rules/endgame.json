@@ -116,9 +116,6 @@
      {"items": ["HEADS_CONCURRENCY", "join_bounded"], "why": "deliberate: the Reads::heads bound and ordered join for external Reads implementations"},
      {"items": ["ForkBasis", "HEAD_TAG", "MAX_SCOPE_NAME", "MASKING_LEN", "PAYLOAD_TAG", "payload_aad", "seal_record_payload_with_nonce", "sealed_masking", "signed_bytes"],
       "why": "deliberate: the vocabulary's formats (sealed record, payload AAD, signed bytes, head tag, name bound) that an independent implementation or verifier of the contract needs; ForkBasis is what RTDB carries in its fork root"}],
-    "logkeeper-proto": [
-     {"items": ["RangeId", "SignedView", "ViewChanges", "ViewDelta", "ViewLink", "ViewSnapshot", "ViewFollower", "ViewUpdate"],
-      "why": "deliberate: the signed keeper directory format, publication and following API for keepers and pool feed clients"}],
     "logkeeper-history": [
      {"items": ["Anchor", "InclusionProof", "MAX_PROOF_ITEMS", "PROOF_TAG", "ProofError", "Step", "Verified", "leaf_steps"],
       "why": "deliberate: the offline verifier's API for auditors; inside the workspace only tests name record_digest"}],
@@ -145,7 +142,9 @@
     "logkeeper-proto": [
      {"items": ["VERSION"], "why": "deliberate: the segment wire's version byte"},
      {"items": ["MAX_FRAME_BYTES"], "why": "named by RTDB: its adapter sizes frame input against the keeper frame limit"},
-     {"items": ["hint_bucket_prefix", "hint_zone_prefix"], "why": "deliberate: hint object paths for external publishers and readers"}],
+     {"items": ["hint_bucket_prefix", "hint_zone_prefix"], "why": "deliberate: hint object paths for external publishers and readers"},
+     {"items": ["RangeId", "SignedView", "ViewChanges", "ViewDelta", "ViewLink", "ViewSnapshot", "ViewFollower", "ViewUpdate"],
+      "why": "deliberate: the signed keeper directory format, publication and following API for keepers and pool feed clients"}],
     "logkeeper-server": [
      {"items": ["AdvanceDelivery", "AdvanceForwarder"], "why": "deliberate: dispatch one source turn to an owner ranked from a supplied shard membership snapshot"},
      {"items": ["HintConfig"], "why": "deliberate: the type of Config's hints field, read from the keeper's JSON"}]}}
