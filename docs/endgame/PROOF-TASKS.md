@@ -1327,7 +1327,7 @@ ruling (logkeeper-c7, 2026-12-07): replace the two unreal controls ("keep a mark
   `stale_never_restored`).
 
 ## POOLFEED-OWNER-OUTBOX Durable source replay and exact acceptance times
-status: todo
+status: claimed LK-A 2026-12-07T21:25
 files: keeper/src/advances/{outbox,shard}.rs; keeper/src/store/{advance_checkpoint,change,commit,tests,wal}.rs
 obligation: An outbox observation is replayable in the same source incarnation and scope-wide
   offset after WAL sync, WAL replay and advance checkpoint publication. Preserve the original
