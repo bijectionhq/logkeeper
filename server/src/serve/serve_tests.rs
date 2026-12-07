@@ -670,6 +670,13 @@ struct ViewTestTransport {
     caller: logkeeper_contract::Caller,
     endpoints: Arc<std::sync::RwLock<std::collections::HashMap<KeeperId, Arc<logkeeper_keeper::SegmentStore>>>>,
     block_markers: Arc<AtomicBool>,
+    hold_watermarks: Option<Arc<HoldViewWatermarks>>,
+}
+
+struct HoldViewWatermarks {
+    owner: KeeperId,
+    released: AtomicBool,
+    attempts: tokio::sync::mpsc::UnboundedSender<NodeId>,
 }
 
 impl Transport for ViewTestTransport {
@@ -685,6 +692,13 @@ impl Transport for ViewTestTransport {
             } if stream != &marker.predecessor) {
                 return Err(TransportError::Unreachable);
             }
+            if let Some(hold) = &self.hold_watermarks
+                && keeper == hold.owner && !hold.released.load(Ordering::Acquire)
+                && matches!(&request, SegRequest::OwnerAdvance { view: 2, mutation: OwnerMutation::Watermark { .. }, .. })
+            {
+                let _ = hold.attempts.send(self.caller.node);
+                return Err(TransportError::Unreachable);
+            }
             let store = self.endpoints.read().unwrap().get(&keeper).cloned().ok_or(TransportError::Unreachable)?;
             let caller = self.caller.clone();
             let reply = tokio::task::spawn_blocking(move || store.step(&caller, request)).await.unwrap()
@@ -692,6 +706,100 @@ impl Transport for ViewTestTransport {
             Ok(Reply::Segment { body: wire::encode_reply(&reply).into() })
         })
     }
+}
+
+#[tokio::test]
+async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
+    use std::{collections::{HashMap, HashSet}, sync::{RwLock, atomic::AtomicI64}};
+
+    use logkeeper_contract::{AdvanceStream, Caller, Scope, SourceIncarnation};
+    use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
+    use logkeeper_proto::{KeeperLease, RangeId, SegRefusal, ViewSnapshot};
+
+    const WATERMARK_INTERVAL: Duration = Duration::from_secs(1);
+    let root = tempfile::tempdir().unwrap();
+    let scope = Scope { cell: CellId::new("c").unwrap(), pool: PoolId::new("p").unwrap() };
+    let stream = AdvanceStream { scope: scope.clone(), birth: 1, range: Default::default() };
+    let member = |id: u128, epoch: u64| SourceIncarnation { keeper: KeeperId(id), incarnation: (u128::from(epoch) << 64) | id };
+    let members = [member(1, 1), member(2, 1), member(3, 2)];
+    let owner = members[0].keeper;
+    let time = logkeeper_keeper::wall_us();
+    let clock = Arc::new(AtomicI64::new(time));
+    let (attempts, mut attempted) = tokio::sync::mpsc::unbounded_channel();
+    let hold = Arc::new(HoldViewWatermarks { owner, released: AtomicBool::new(false), attempts });
+    let endpoints = Arc::new(RwLock::new(HashMap::new()));
+    let caller = |id, pool| Caller { key: [7; 32], node: NodeId(id), scope: Scope { pool, cell: scope.cell.clone() } };
+    let transport = |caller| -> Arc<dyn Transport> {
+        Arc::new(ViewTestTransport { caller, endpoints: endpoints.clone(), block_markers: Arc::default(), hold_watermarks: Some(hold.clone()) })
+    };
+    let reader = TransportPort::new(transport(caller(90, scope.pool.clone())));
+    let ready = |view| {
+        let reader = &reader;
+        let stream = &stream;
+        async move {
+            loop {
+                match reader.call(owner, SegRequest::ReadAdvances {
+                    stream: stream.clone(), view, cursor: None, interval: stream.range.clone(), limit: 1,
+                }).await.unwrap() {
+                    SegReply::OwnerPage(page) => {
+                        assert!(page.entries.is_empty());
+                        return page.complete_through.unwrap();
+                    }
+                    SegReply::Refused(SegRefusal::Unavailable) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    other => panic!("unexpected idle owner response {other:?}"),
+                }
+            }
+        }
+    };
+    let stop = CancellationToken::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut sources = Vec::new();
+    for member in members {
+        let keeper = member.keeper;
+        let settings = StoreSettings::new(KeeperIdentity::unsigned(keeper, Zone::new("z").unwrap(), Some(scope.cell.clone())), 100);
+        let clock = clock.clone();
+        let store = Arc::new(SegmentStore::open_with_clock(&root.path().join(keeper.0.to_string()), settings,
+            Arc::new(move || clock.load(Ordering::Acquire))).unwrap());
+        store.install_source_lease(scope.clone(), KeeperLease {
+            member, store_generation: store.outbox_origin(&scope).unwrap().incarnation,
+            renewed_ms: u64::try_from(time / 1_000).unwrap(), ttl_ms: 60_000, drift_ms: 1,
+            address: "127.0.0.1:5448".into(),
+        }).unwrap();
+        endpoints.write().unwrap().insert(keeper, store.clone());
+        let routes = crate::forwarding::start(store.clone(), stop.clone(), &mut tasks);
+        sources.push((store, routes, transport(caller(keeper.0, PoolId::new(PoolId::KEEPERS).unwrap()))));
+    }
+
+    let initial = ViewSnapshot { members: members[..2].to_vec(), transitions: Vec::new(),
+        ranges: vec![RangeId { birth: stream.birth, bounds: stream.range.clone() }] };
+    let publish = |epoch, view: &ViewSnapshot, predecessor: Option<(u64, ViewSnapshot)>| {
+        for (store, _, _) in &sources[..view.members.len()] {
+            store.install_owner_view(scope.clone(), epoch, view);
+        }
+        for (_, routes, transport) in &sources[..view.members.len()] {
+            routes.publish(crate::forwarding::RoutingUpdate {
+                scope: scope.clone(), epoch, transport_revision: 0, transport: transport.clone(),
+                view: view.clone(), predecessor: predecessor.clone(),
+            });
+        }
+    };
+    publish(1, &initial, None::<(u64, ViewSnapshot)>);
+    assert_eq!(tokio::time::timeout(WATERMARK_INTERVAL, ready(1)).await.unwrap(), time);
+    let after = ViewSnapshot { members: members.to_vec(), ..initial.clone() };
+    publish(2, &after, Some((1, initial)));
+    tokio::time::timeout(WATERMARK_INTERVAL, async {
+        let mut sources = HashSet::new();
+        while sources.len() < members.len() {
+            sources.insert(attempted.recv().await.unwrap());
+        }
+    }).await.expect("every idle source tried to certify the new view");
+
+    let renewed_time = time + 1_000_000;
+    clock.store(renewed_time, Ordering::Release);
+    hold.released.store(true, Ordering::Release);
+    assert_eq!(tokio::time::timeout(WATERMARK_INTERVAL, ready(2)).await.unwrap(), renewed_time);
+    stop.cancel();
+    while let Some(done) = tasks.join_next().await { done.unwrap().unwrap(); }
 }
 
 #[tokio::test]
@@ -723,7 +831,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
         key: [7; 32], node: NodeId(node), scope: Scope { pool, cell: scope.cell.clone() },
     };
     let transport = |caller| -> Arc<dyn Transport> {
-        Arc::new(ViewTestTransport { caller, endpoints: endpoints.clone(), block_markers: block_markers.clone() })
+        Arc::new(ViewTestTransport { caller, endpoints: endpoints.clone(), block_markers: block_markers.clone(), hold_watermarks: None })
     };
     let reader = TransportPort::new(transport(caller(90, scope.pool.clone())));
     let writer = caller(91, scope.pool.clone());
@@ -918,7 +1026,7 @@ async fn graceful_directory_drain_waits_for_every_owner_acknowledgement() {
         caller: Caller { key: [7; 32], node: NodeId(source.keeper.0), scope: Scope {
             cell: scope.cell.clone(), pool: PoolId::new(PoolId::KEEPERS).unwrap(),
         } },
-        endpoints: endpoints.clone(), block_markers: Arc::default(),
+        endpoints: endpoints.clone(), block_markers: Arc::default(), hold_watermarks: None,
     });
     let stop = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();

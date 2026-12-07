@@ -1535,3 +1535,11 @@ files: keeper/src/store/owner/{incoming,views}.rs; keeper/src/store/owner/tests/
 obligation: A closed predecessor serves its retained entries and then its terminal successor starts. Its ordinary indexed retention floors and checkpoint evidence govern cursor expiry. Expiring an old owner route requires a fresh route lookup and has no effect on the cursor's data retention.
 maps-to: `OwnerJournals::page`; `OwnerStream::read_page`; `Views::get`.
 mutation-controls: Synthesize a cursor floor from closure age, return successor starts before the prefix is drained, or keep serving on an expired view route.
+
+## LKVIEW-IDLE-WATERMARK Certify a new view without an advance
+
+status: todo
+files: server/src/forwarding.rs; server/src/serve/serve_tests.rs
+obligation: Installing a signed route starts source delivery for its epoch even when the source WAL is idle. After a failed delivery a live source retries with a fresh sampled cut. A drain retries its fixed final cut. A stalled lane does not interfere with other owners' independent delivery.
+maps-to: `Route::start`; `source_lane`; `try_deliver_cut`; `drain_routes`.
+mutation-controls: Wait for an Append to certify the route, retry a failed idle watermark from the original sample, send it under the previous epoch, or resample a drain cut.

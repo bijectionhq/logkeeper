@@ -294,7 +294,6 @@ impl Route {
             signals
         }).collect();
         let route = Self { stream, stop, peers, forwarder, local_owner: is_owner, forward_source };
-        route.source();
         route.checkpoint();
         route
     }
@@ -345,7 +344,12 @@ async fn drain_routes(
         for &owner in forwarder.owners() {
             let (forwarder, route, cut, capacity) = (forwarder.clone(), route.clone(), cut.clone(), capacity.clone());
             tasks.spawn(async move {
-                route.run_until_cancelled(deliver_cut(&forwarder, owner, &cut, &capacity)).await.is_some()
+                let deliver = async {
+                    while !try_deliver_cut(&forwarder, owner, &cut, &capacity).await {
+                        tokio::time::sleep(RETRY).await;
+                    }
+                };
+                route.run_until_cancelled(deliver).await.is_some()
             });
         }
     }
@@ -361,15 +365,15 @@ async fn drain_routes(
     }
 }
 
-async fn deliver_cut(forwarder: &AdvanceForwarder, owner: KeeperId, cut: &SourceCut, capacity: &Semaphore) {
+async fn try_deliver_cut(forwarder: &AdvanceForwarder, owner: KeeperId, cut: &SourceCut, capacity: &Semaphore) -> bool {
     loop {
         let permit = capacity.acquire().await.expect("forwarding capacity");
         let result = tokio::time::timeout(TURN, forwarder.forward(owner, cut)).await;
         drop(permit);
         match result {
-            Ok(Ok(AdvanceDelivery::WatermarkDelivered)) => return,
+            Ok(Ok(AdvanceDelivery::WatermarkDelivered)) => return true,
             Ok(Ok(_)) => continue,
-            _ => tokio::time::sleep(RETRY).await,
+            _ => return false,
         }
     }
 }
@@ -378,17 +382,22 @@ async fn source_lane(
     store: &Arc<SegmentStore>, forwarder: &AdvanceForwarder, scope: &Scope,
     owner: KeeperId, ready: &Notify, capacity: &Semaphore,
 ) {
+    // Every newly applied route certifies its own view, including if its local
+    // WAL is idle. After a successful cut, wait for WAL work without a sweep.
     loop {
-        ready.notified().await;
-        let cut = loop {
+        loop {
             let store = store.clone();
             let scope = scope.clone();
-            match tokio::task::spawn_blocking(move || store.sample_source_cut(&scope)).await {
-                Ok(Ok(cut)) => break cut,
-                _ => tokio::time::sleep(RETRY).await,
+            if let Ok(Ok(cut)) = tokio::task::spawn_blocking(move || store.sample_source_cut(&scope)).await
+                && try_deliver_cut(forwarder, owner, &cut, capacity).await
+            {
+                break;
             }
-        };
-        deliver_cut(forwarder, owner, &cut, capacity).await;
+            // A view change can reach this source before the owner. Refresh
+            // the promise after a failed delivery even without any new WAL.
+            tokio::time::sleep(RETRY).await;
+        }
+        ready.notified().await;
     }
 }
 

@@ -401,6 +401,8 @@ views (a source forwarding at an older V, a client reading at a newer V) cost `B
 removed incarnation leaves the minimum at its removal V. This is safe because every replica that
 durably accepted an advance forwards it from its own WAL outbox, and an acknowledgement needs a write
 quorum, so a live member forwards each of a dead keeper's acknowledged advances (MEM-COVER).
+Applying a route starts watermark delivery for that view even on an idle WAL. A failed
+delivery starts again with a fresh cut. A draining source keeps its final cut fixed.
 
 **Split and merge.** An owner proposes them from the advance rate it observes: split above high water
 sustained for W; merge when both siblings stay below low water for 4W; a range lives at least 4W. On
