@@ -1293,6 +1293,16 @@ obligation: WAL replay skips a frame only through its own key's image or marker 
 maps-to: `advance_checkpoint::load`, `wal::replay`, `Change::apply`, `AdvanceFeed::select`
 mutation-controls: Key `covered` by scope instead of shard key; let a `.floor` file enter `covered`;
   keep a marker at or below the cut in `covered`; load an entry payload when `limit = 0`.
+question: Proved in `verification/lean/Logkeeper/Feed/ReplayCover.lean`: `covered_iff_own_image`
+  (skip exactly through the key's own image or marker above the cut, given one `.snap` per key
+  name), `floor_never_covers`, `other_key_never_covers`, `stale_never_covers`,
+  `covered_matches_restart` (the skip rule `Feed/Restart.replayed` assumes) and
+  `zero_limit_loads_nothing`, with `scope_cover_control` and `missing_guard_control`. Two of the
+  controls LK-A wrote are not real: keeping a marker at or below the cut in `covered` changes no
+  skip, because replay reads only generations above the cut; and a `.floor` file has no
+  generation, so "let it enter `covered`" needs a chosen value to mean anything. Replace them
+  with "restore a marker at or below the cut" (it would lift the watermark from a stale file) or
+  drop them?
 
 ## POOLFEED-OWNER-OUTBOX Durable source replay and exact acceptance times
 status: todo
