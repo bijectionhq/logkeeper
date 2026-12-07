@@ -7,6 +7,7 @@ mod shard;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,6 +74,8 @@ pub(crate) struct AdvanceFeed {
     dirty: HashSet<ShardKey>,
     removed: HashMap<ShardKey, u64>,
     dirty_floors: HashSet<Scope>,
+    dispatch: BTreeSet<ShardKey>,
+    last_dispatch: Option<ShardKey>,
 }
 
 impl AdvanceFeed {
@@ -85,6 +88,8 @@ impl AdvanceFeed {
             dirty: HashSet::new(),
             removed: HashMap::new(),
             dirty_floors: HashSet::new(),
+            dispatch: BTreeSet::new(),
+            last_dispatch: None,
         }
     }
 
@@ -160,6 +165,7 @@ impl AdvanceFeed {
         let shard_key = (scope, key);
         self.removed.remove(&shard_key);
         self.dirty.insert(shard_key.clone());
+        self.dispatch.insert(shard_key.clone());
         self.evict_shard(&shard_key.0, &shard_key.1, at_us);
         true
     }
@@ -191,6 +197,7 @@ impl AdvanceFeed {
             }
             let removed = (scope.clone(), key.clone());
             self.dirty.remove(&removed);
+            self.dispatch.remove(&removed);
             self.removed.insert(removed, floor);
             None
         } else {
@@ -216,6 +223,22 @@ impl AdvanceFeed {
 
     pub(crate) fn has_dirty(&self) -> bool {
         !self.dirty.is_empty() || self.has_removals()
+    }
+
+    /// Take activation hints in bounded turns. A key becoming dirty again
+    /// cannot keep keys later in the index from getting a turn.
+    pub(crate) fn take_dispatch(&mut self, limit: usize) -> Vec<ShardKey> {
+        let mut keys = Vec::new();
+        for _ in 0..limit {
+            let next = self.last_dispatch.as_ref()
+                .and_then(|last| self.dispatch.range::<ShardKey, _>((Excluded(last), Unbounded)).next())
+                .or_else(|| self.dispatch.first());
+            let Some(key) = next.cloned() else { break };
+            self.dispatch.remove(&key);
+            self.last_dispatch = Some(key.clone());
+            keys.push(key);
+        }
+        keys
     }
 
     pub(crate) fn has_removals(&self) -> bool {
@@ -259,6 +282,9 @@ impl AdvanceFeed {
         }
         if !shard.index.iter().all(|meta| state.index.insert(&key, meta.sequence)) {
             return false;
+        }
+        if !shard.index.is_empty() {
+            self.dispatch.insert((scope, key.clone()));
         }
         state.shards.insert(key, shard).is_none()
     }

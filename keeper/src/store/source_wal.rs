@@ -13,8 +13,8 @@ use crate::advances::{OutboxAdvance, OutboxPosition, OutboxRead};
 use super::durability::sync_directory;
 use super::format::{Frame, corrupt, ensure_dir, frame, publish, read_frame, required_frame};
 
-const HEAD_TAG: &[u8; 8] = b"LKSRC003";
-const PAGE_TAG: &[u8; 8] = b"LKSRP003";
+const HEAD_TAG: &[u8; 8] = b"LKSRC004";
+const PAGE_TAG: &[u8; 8] = b"LKSRP004";
 type CheckAssignment<'a> = dyn Fn() -> io::Result<()> + 'a;
 
 const STRIPES: usize = 64;
@@ -488,6 +488,7 @@ fn stream_digest(stream: &AdvanceStream) -> Digest32 {
         bytes.push(end.as_bytes().len() as u8);
         bytes.extend_from_slice(end.as_bytes());
     }
+    bytes.extend_from_slice(&stream.birth.to_be_bytes());
     root_digest(&bytes)
 }
 

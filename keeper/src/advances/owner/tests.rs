@@ -16,7 +16,7 @@ const Y: SourceIncarnation = SourceIncarnation { keeper: B, incarnation: 52 };
 fn stream() -> AdvanceStream {
     AdvanceStream {
         scope: Scope { cell: CellId::new("c").unwrap(), pool: PoolId::new("p").unwrap() },
-        range: FeedKeyRange::default(),
+        birth: 1, range: FeedKeyRange::default(),
     }
 }
 

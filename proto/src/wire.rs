@@ -28,7 +28,8 @@ mod tests;
 /// `0xE7` carries a scoped resume cursor in an advance refusal.
 /// `0xE6` adds authenticated owner advance mutations and acknowledgement.
 /// `0xE5` replaces keeper-local polling with owner pages and a stream tail.
-pub const VERSION: u8 = 0xE5;
+/// `0xE4` adds the birth view to the identity of an advance range.
+pub const VERSION: u8 = 0xE4;
 
 /// The persisted event version, also recorded in segment WAL and checkpoint headers.
 pub const EVENT_VERSION: u8 = 0xE7;

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +18,26 @@ struct Slot {
     deadline: Option<i64>,
 }
 
+#[derive(Default)]
+struct CheckpointDispatch {
+    queue: VecDeque<AdvanceStream>,
+    pending: HashSet<AdvanceStream>,
+}
+
+impl CheckpointDispatch {
+    fn push(&mut self, stream: AdvanceStream) {
+        if self.pending.insert(stream.clone()) { self.queue.push_back(stream); }
+    }
+
+    fn take(&mut self, limit: usize) -> Vec<AdvanceStream> {
+        (0..limit).map_while(|_| {
+            let stream = self.queue.pop_front()?;
+            self.pending.remove(&stream);
+            Some(stream)
+        }).collect()
+    }
+}
+
 /// Open each journal on its first mutation. A cold open or sync in one
 /// stream never holds the segment WAL lock or a different stream's lock.
 pub(in crate::store) struct OwnerJournals {
@@ -26,6 +46,7 @@ pub(in crate::store) struct OwnerJournals {
     owner: KeeperId,
     journals: Mutex<HashMap<AdvanceStream, Arc<Mutex<Slot>>>>,
     deadlines: Mutex<BTreeMap<(i64, Digest32), AdvanceStream>>,
+    dispatch: Mutex<CheckpointDispatch>,
 }
 
 impl OwnerJournals {
@@ -33,7 +54,7 @@ impl OwnerJournals {
         let dir = store.join("advance-owner");
         ensure_dir(&dir)?;
         sync_directory(store)?;
-        Ok(Self { dir, cell, owner, journals: Mutex::default(), deadlines: Mutex::default() })
+        Ok(Self { dir, cell, owner, journals: Mutex::default(), deadlines: Mutex::default(), dispatch: Mutex::default() })
     }
 
     pub(in crate::store) fn receive(
@@ -50,7 +71,7 @@ impl OwnerJournals {
         {
             return Ok(SegReply::Refused(SegRefusal::NotInScope));
         }
-        if stream.scope.pool.is_reserved() || !stream.range.valid()
+        if !stream.valid()
             || matches!(&mutation, OwnerMutation::Replicate(checkpoint) if checkpoint.position.stream != stream)
             || matches!(&mutation, OwnerMutation::Backfill { floor, through, .. } if floor > through)
         {
@@ -101,7 +122,7 @@ impl OwnerJournals {
     pub(in crate::store) fn checkpoint(
         &self, stream: AdvanceStream, after: Option<&OwnerCursor>, now_us: i64,
     ) -> io::Result<Option<OwnerCheckpoint>> {
-        if self.cell.as_ref() != Some(&stream.scope.cell) || stream.scope.pool.is_reserved() || !stream.range.valid()
+        if self.cell.as_ref() != Some(&stream.scope.cell) || !stream.valid()
             || after.is_some_and(|cursor| cursor.stream != stream || cursor.owner != self.owner)
         {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "checkpoint cursor belongs to another stream or owner"));
@@ -122,7 +143,12 @@ impl OwnerJournals {
             let name = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             slot.journal = Some(OwnerJournal::open(&self.dir.join(name), stream.clone(), self.owner)?);
         }
-        let outcome = operation(slot.journal.as_mut().expect("opened journal"));
+        let journal = slot.journal.as_mut().expect("opened journal");
+        let before = journal.state.last_checkpoint();
+        let outcome = operation(journal);
+        if outcome.is_ok() && journal.state.last_checkpoint() > before {
+            self.dispatch.lock().push(stream.clone());
+        }
         self.reschedule(&mut slot, &stream, digest);
         outcome
     }
@@ -143,13 +169,22 @@ impl OwnerJournals {
             }
             self.deadlines.lock().remove(&(at, digest));
             slot.deadline = None;
-            let result = slot.journal.as_mut().expect("scheduled journal").maintain(now_us);
+            let journal = slot.journal.as_mut().expect("scheduled journal");
+            let before = journal.state.last_checkpoint();
+            let result = journal.maintain(now_us);
+            if result.is_ok() && journal.state.last_checkpoint() > before {
+                self.dispatch.lock().push(stream.clone());
+            }
             self.reschedule(&mut slot, &stream, digest);
             if let Err(error) = result && outcome.is_ok() {
                 outcome = Err(error);
             }
         }
         outcome
+    }
+
+    pub(in crate::store) fn take_dispatch(&self, limit: usize) -> Vec<AdvanceStream> {
+        self.dispatch.lock().take(limit)
     }
 
     fn reschedule(&self, slot: &mut Slot, stream: &AdvanceStream, digest: Digest32) {

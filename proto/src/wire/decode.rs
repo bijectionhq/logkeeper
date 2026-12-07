@@ -90,7 +90,8 @@ impl<'a> WireReader<'a> {
         })
     }
     fn stream(&mut self) -> Option<AdvanceStream> {
-        Some(AdvanceStream { scope: self.scope()?, range: self.range()? })
+        let stream = AdvanceStream { scope: self.scope()?, range: self.range()?, birth: self.u64()? };
+        (stream.birth != 0).then_some(stream)
     }
     fn incarnation(&mut self) -> Option<SourceIncarnation> {
         Some(SourceIncarnation { keeper: KeeperId(self.u128()?), incarnation: self.u128()? })

@@ -1445,3 +1445,11 @@ files: proto/src/view_chain.rs; server/src/membership.rs; keeper/src/store/sourc
 obligation: A proposal is identified by its base, proposing keeper and changes. Losing the head CAS to a helper succeeds when that proposal won at its target epoch. Repeating it preserves the epoch. Observing the departure of the installed incarnation revokes that local numbering lease before the follower uses the new directory view.
 maps-to: `ViewFollower::propose`; `PoolView::fence_departed`; `SourceLeases::revoke`.
 mutation-controls: rebase a retry onto the current tip, report a fixed-epoch winner as failed after a helper CAS, or keep the local lease active after its incarnation leaves the applied view.
+
+## LKVIEW-DISPATCH WAL and checkpoint delivery follow the signed view
+
+status: todo
+files: server/src/{forwarding,membership,serve}.rs; keeper/src/advances.rs; keeper/src/store/owner/incoming.rs
+obligation: Each acceptor queues its own synced WAL evidence. The queue coalesces keys and reopens from checkpoint metadata without loading evidence payloads. A serving keeper uses the active view's range birth and rendezvous owners, independently delivers to every ranked owner, and replicates a synced local checkpoint to each peer. No forwarding request can delay an Append acknowledgement. An idle scheduling turn takes only bounded local work.
+maps-to: `AdvanceFeed::take_dispatch`; `Route::start`; `source_lane`; `checkpoint_lane`; `AdvanceStream::owners`.
+mutation-controls: queue before sync, ignore a recovered key or non-owner acceptor, reuse a retired range identity, wait on a stalled owner before driving another, or require forwarding before Append acknowledges.

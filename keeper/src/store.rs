@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use logkeeper_contract::{AdvanceStream, Caller, CellId, OwnerCheckpoint, OwnerCursor, Scope, SourceIncarnation};
+use logkeeper_contract::{AdvanceStream, Caller, CellId, FeedKey, MAX_ADVANCES, OwnerCheckpoint, OwnerCursor, Scope, SourceIncarnation};
 #[cfg(test)]
 use logkeeper_contract::KeeperId;
 use logkeeper_proto::{KeeperLease, SegRefusal, SegReply, SegRequest};
@@ -161,6 +161,12 @@ impl SegmentStore {
         self.commit.advance_outbox(stream, after, limit)
     }
 
+    /// Take a bounded batch of feed keys whose retained WAL evidence may need
+    /// forwarding. The dispatcher owns retries for the keys it takes.
+    pub fn take_advance_dispatch(&self, limit: usize) -> Vec<(Scope, FeedKey)> {
+        self.commit.take_advance_dispatch(limit.min(MAX_ADVANCES as usize))
+    }
+
     /// Bind source assignments to a successful renewal of this store's
     /// current directory incarnation. Segment admission does not consult it.
     pub fn install_source_lease(&self, scope: Scope, lease: KeeperLease) -> io::Result<()> {
@@ -179,7 +185,7 @@ impl SegmentStore {
 
     /// Source WAL identity retained across a restart with the same data.
     pub fn outbox_origin(&self, scope: &Scope) -> io::Result<OutboxPosition> {
-        let stream = AdvanceStream { scope: scope.clone(), range: Default::default() };
+        let stream = AdvanceStream { scope: scope.clone(), birth: 1, range: Default::default() };
         Ok(match self.advance_outbox(&stream, None, 0)? {
             OutboxRead::Page { next, .. } => next,
             OutboxRead::Gap { floor } => floor,
@@ -247,6 +253,11 @@ impl SegmentStore {
         &self, stream: AdvanceStream, after: Option<&OwnerCursor>,
     ) -> io::Result<Option<OwnerCheckpoint>> {
         self.owner_journals.checkpoint(stream, after, (self.clock)())
+    }
+
+    /// Take streams whose synced local checkpoint chain has advanced.
+    pub fn take_checkpoint_dispatch(&self, limit: usize) -> Vec<AdvanceStream> {
+        self.owner_journals.take_dispatch(limit.min(MAX_ADVANCES as usize))
     }
 
     /// Prune and compact a bounded number of due owner journals. This work

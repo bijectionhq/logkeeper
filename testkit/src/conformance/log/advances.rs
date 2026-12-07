@@ -14,7 +14,7 @@ where
     let db = harness.db(1);
     let stream = AdvanceStream {
         scope: Scope { cell: db.cell.clone(), pool: db.pool.clone() },
-        range: FeedKeyRange::default(),
+        birth: 1, range: FeedKeyRange::default(),
     };
     let writer_node = harness.node(1);
     let reader = harness.node(2);

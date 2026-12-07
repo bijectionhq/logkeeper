@@ -242,6 +242,7 @@ struct IdentitySnapshot {
     identity: NodeIdentity,
     acceptor: Option<TlsAcceptor>,
     fingerprint: [u8; 32],
+    revision: u64,
 }
 
 fn pem_fingerprint(cert: &[u8], key: &[u8], ca: &[u8]) -> [u8; 32] {
@@ -279,6 +280,7 @@ impl ReloadingIdentity {
                 identity,
                 acceptor,
                 fingerprint,
+                revision: 0,
             }),
         })
     }
@@ -286,6 +288,12 @@ impl ReloadingIdentity {
     /// Snapshot of the currently active identity.
     pub fn current(&self) -> NodeIdentity {
         self.current.read().identity.clone()
+    }
+
+    /// Snapshot of the certificate and its in-process reload revision.
+    pub fn current_with_revision(&self) -> (NodeIdentity, u64) {
+        let current = self.current.read();
+        (current.identity.clone(), current.revision)
     }
 
     /// The currently active TLS acceptor (`keepers` pool only).
@@ -325,11 +333,9 @@ impl ReloadingIdentity {
             let _ = identity.connector()?;
             None
         };
-        *self.current.write() = IdentitySnapshot {
-            identity,
-            acceptor,
-            fingerprint,
-        };
+        let mut current = self.current.write();
+        let revision = current.revision.wrapping_add(1);
+        *current = IdentitySnapshot { identity, acceptor, fingerprint, revision };
         Ok(true)
     }
 }

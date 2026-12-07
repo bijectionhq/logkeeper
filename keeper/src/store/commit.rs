@@ -8,7 +8,7 @@ use logkeeper_contract::{AdvanceStream, Caller, Scope, SegmentId};
 use logkeeper_proto::{SegReply, SegRequest};
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
-use crate::advances::{OutboxPosition, OutboxRead};
+use crate::advances::{OutboxPosition, OutboxRead, ShardKey};
 use crate::core::Segments;
 
 use super::change::{Change, Published, Replay};
@@ -152,6 +152,10 @@ impl Committer {
             state.advances.select_outbox(state.segments.keeper(), stream, after, limit)?
         };
         selected.load()
+    }
+
+    pub(super) fn take_advance_dispatch(&self, limit: usize) -> Vec<ShardKey> {
+        self.shared.published.write().advances.take_dispatch(limit)
     }
 
     pub(super) fn source_cut(&self, scope: &Scope) -> io::Result<(u64, i64)> {

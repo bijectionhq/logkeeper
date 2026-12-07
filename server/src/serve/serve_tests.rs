@@ -219,7 +219,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     let segment = genesis.id();
     assert_eq!(store.step(writer.caller(), SegRequest::Genesis { genesis }).unwrap(), SegReply::Created);
     let append_store = store.clone();
-    let append = move |at: u64, previous| {
+    let append = Arc::new(move |at: u64, previous| {
         let record = logkeeper_testkit::sealed_fixture(false, b"forward");
         let chain = chain_step(&previous, &record);
         let plain = plain_root(Lsn(at), [record.plain_commit]).unwrap();
@@ -228,9 +228,9 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
             segment, at: Lsn(at), records: vec![record], seal,
         }).unwrap(), SegReply::Accepted { accepted, .. } if accepted == Lsn(at)));
         chain
-    };
+    });
     let chain = append(1, chain_base(segment));
-    let stream = AdvanceStream { scope: Scope { cell: db.cell, pool: db.pool }, range: Default::default() };
+    let stream = AdvanceStream { scope: Scope { cell: db.cell, pool: db.pool }, birth: 1, range: Default::default() };
     let origin = store.outbox_origin(&stream.scope).unwrap();
     store.install_source_lease(stream.scope.clone(), logkeeper_proto::KeeperLease {
         member: logkeeper_contract::SourceIncarnation { keeper: SOURCE, incarnation: 1 },
@@ -250,11 +250,12 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     });
     tokio::time::timeout(WAIT, gate.acknowledged.notified()).await.unwrap();
     assert!(!waiting.is_finished());
-    let appended = tokio::time::timeout(WAIT, tokio::task::spawn_blocking(move || append(2, chain))).await;
+    let next_append = append.clone();
+    let appended = tokio::time::timeout(WAIT, tokio::task::spawn_blocking(move || next_append(2, chain))).await;
     if appended.is_err() {
         gate.release.notify_one();
     }
-    appended.unwrap().unwrap();
+    let chain = appended.unwrap().unwrap();
     assert_eq!(tokio::time::timeout(WAIT, forwarder.forward(OTHER, &cut)).await.unwrap(),
         Ok(AdvanceDelivery::WatermarkDelivered));
     gate.release.notify_one();
@@ -263,7 +264,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     assert_eq!(forwarder.forward(FOREIGN, &cut).await, Err(OwnerReadError::Invalid));
     let later = store.sample_source_cut(&stream.scope).unwrap();
     assert_eq!(forwarder.forward(SLOW, &later).await, Ok(AdvanceDelivery::WatermarkDelivered));
-    let active = AdvanceForwarder::new(store.clone(), gate, stream.clone(), &[SOURCE, SLOW, OTHER]);
+    let active = AdvanceForwarder::new(store.clone(), gate.clone(), stream.clone(), &[SOURCE, SLOW, OTHER]);
     assert_eq!(active.forward(SOURCE, &later).await, Ok(AdvanceDelivery::WatermarkDelivered));
     let origin = active.replicate_checkpoint(SLOW, None).await.unwrap().unwrap();
     assert_eq!((origin.owner, origin.seq), (SOURCE, 0));
@@ -292,9 +293,37 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     assert_eq!(second.entries[0].advance.src_seq, 2);
     assert_eq!(second.entries[0].advance.evidence.seal.last, Lsn(2));
     assert_eq!(
-        reader.call(SLOW, SegRequest::AdvancePosition { stream }).await.unwrap(),
+        reader.call(SLOW, SegRequest::AdvancePosition { stream: stream.clone() }).await.unwrap(),
         SegReply::AdvancePosition(second.next),
     );
+    let stop = tokio_util::sync::CancellationToken::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    let routes = crate::forwarding::start(store.clone(), stop.clone(), &mut tasks);
+    routes.publish(crate::forwarding::RoutingUpdate {
+        scope: stream.scope.clone(), epoch: 1, transport_revision: 0, transport: gate,
+        view: logkeeper_proto::ViewSnapshot {
+            members: [SOURCE, SLOW, OTHER].into_iter().map(|keeper| {
+                logkeeper_contract::SourceIncarnation { keeper, incarnation: 1 }
+            }).collect(),
+            ranges: vec![logkeeper_proto::RangeId { bounds: stream.range.clone(), birth: 1 }],
+        },
+    });
+    let before = store.sample_source_cut(&stream.scope).unwrap();
+    assert!(matches!(active.forward(SLOW, &before).await, Ok(AdvanceDelivery::WatermarkDelivered)));
+    tokio::task::spawn_blocking(move || append(3, chain)).await.unwrap();
+    for owner in [SOURCE, SLOW, OTHER] {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let request = SegRequest::AdvancePosition { stream: stream.clone() };
+                if matches!(reader.call(owner, request).await.unwrap(), SegReply::AdvancePosition(cursor) if cursor.seq == 3) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+    }
+    stop.cancel();
+    tasks.join_next().await.unwrap().unwrap().unwrap();
     for listener in listeners {
         listener.abort();
     }

@@ -17,7 +17,7 @@ use super::durability;
 use super::format::{Frame, corrupt, ensure_dir, frame, open_append, publish, read_frame, required_frame};
 use codec::Record;
 
-const MAGIC: &[u8; 8] = b"LKAOWN04";
+const MAGIC: &[u8; 8] = b"LKAOWN05";
 const WAL_NAME: &str = "owner.wal";
 const PRUNE_KEYS: u32 = 128;
 const MIN_COMPACTION_TAIL: u64 = 1 << 20;
@@ -43,7 +43,7 @@ impl OwnerJournal {
     fn open_with_sync(
         dir: &Path, stream: AdvanceStream, owner: KeeperId, sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<Self> {
-        if !stream.range.valid() || stream.scope.pool.is_reserved() {
+        if !stream.valid() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid owner advance stream"));
         }
         ensure_dir(dir)?;
@@ -324,7 +324,7 @@ mod tests {
     fn stream() -> AdvanceStream {
         AdvanceStream {
             scope: Scope { cell: CellId::new("c1").unwrap(), pool: PoolId::new("p1").unwrap() },
-            range: FeedKeyRange::default(),
+            birth: 1, range: FeedKeyRange::default(),
         }
     }
 
@@ -332,7 +332,7 @@ mod tests {
     fn old_format_and_wrong_stream_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
-        for old in [b"LKAOWN01", b"LKAOWN02", b"LKAOWN03"] {
+        for old in [b"LKAOWN01", b"LKAOWN02", b"LKAOWN03", b"LKAOWN04"] {
             std::fs::write(path.join(WAL_NAME), old).unwrap();
             let error = OwnerJournal::open(path, stream(), KeeperId(1)).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);

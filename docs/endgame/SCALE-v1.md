@@ -203,7 +203,7 @@ tail can be truncated.
 Format 20 stores the opaque plaintext commitment with each ciphertext record in WAL events.
 A slot checkpoint retains commitments and signed batch spans for ciphertext removed by trim, so
 rebuilding a batch root never requires reopening erased records. Both replay and checkpoint
-load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT013` and slot `LKSLOT08`
+load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT014` and slot `LKSLOT08`
 refuse earlier formats. See [HEADS-v1 plaintext commitments](HEADS-v1.md#plaintext-commitments).
 
 Every write window (2 ms) shares one WAL data sync. Mutations decide in order against staged state. The
@@ -264,7 +264,7 @@ The segmented WAL stores the advance's sequence and time alongside the signed se
 segment change. The checkpoint manifest durably names the feed generation before the first WAL
 request, and keeps that generation across ordinary opens. Only changed shards and scope watermarks
 are checkpointed. A checkpoint publishes the affected `LKAFLO01` scope watermarks before `LKADV003`
-shard images or removal markers, then publishes the `LKCUT013` manifest. The covered removal files
+shard images or removal markers, then publishes the `LKCUT014` manifest. The covered removal files
 are unlinked after the manifest, including during idle maintenance. Ahead-of-cut markers cover WAL
 advances for their own keys only. Slot replay has its own cut.
 
@@ -307,11 +307,11 @@ Retry a load error from the same position.
 retention, including through wall-clock rollback and checkpoint compaction.
 
 `SegmentStore::source_advances` assigns contiguous source sequences within each stream range
-after the corresponding segment WAL records sync. It writes bounded `LKSRP003` assignment
-pages and then a `LKSRC003` head for that stream and incarnation. The head bounds every replay
+after the corresponding segment WAL records sync. It writes bounded `LKSRP004` assignment
+pages and then a `LKSRC004` head for that stream and incarnation. The head bounds every replay
 and persists the numbered retention floor before old pages are removed. A prefix lost before
 numbering reserves a gap position. Source WAL work takes place outside Append admission and
-publication. The keeper opens `LKCUT013` manifests and requires their source WAL directory.
+publication. The keeper opens `LKCUT014` manifests and requires their source WAL directory.
 
 `SegmentStore::sample_source_cut` samples the scope's decided WAL high-water mark and clock
 time. The forwarder can keep that cut while it drains streams in the scope, even as newer
@@ -329,7 +329,7 @@ tail use the owner-addressed wire. A selection over feed-key shards calls only t
 owners. The RTDB routing and serving schedule remain separate integration work.
 
 The keeper's owner state implements indexed pages, checkpoint reconstruction and the one-page
-translation. Its `LKAOWN04` journal binds the stream, owner and generation. An atomically replaced
+translation. Its `LKAOWN05` journal binds the stream, owner and generation. An atomically replaced
 snapshot keeps the retained entries, exact floors, durable checkpoints and source progress.
 Opening a journal reads its snapshot and tail. The journal refuses earlier versions.
 The serving process uses an index of due journals to reclaim expired keys and rewrite each
@@ -341,7 +341,9 @@ to the source or checkpoint issuer, and the reply acknowledges the durable posit
 the retained prefix through a sampled cut, resumes from the owner's durable source position, and
 delivers the time promise after that owner acknowledges all covered entries.
 Checkpoint turns seek the next synced link in the issuer's chain independently for each replica.
-The serving process still needs to schedule these turns from shard and membership changes.
+The keeper schedules source turns from its synced WAL index and checkpoint turns from its synced owner
+journal. The signed view activates its ranges, and each target owner has independent delivery and retry
+state. WAL evidence in a pool discovered at runtime starts that pool's local membership follower.
 The journal schedules local checkpoints and expires superseded runs only after
 the successor full base has been retained for the observation window. A replica
 without the issuer's history returns Busy. Shard hand-off is pending.

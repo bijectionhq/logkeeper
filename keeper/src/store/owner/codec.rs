@@ -26,6 +26,7 @@ pub(super) fn header(stream: &AdvanceStream, owner: KeeperId) -> Vec<u8> {
     if let Some(end) = &stream.range.end {
         put_short(&mut out, end.as_bytes());
     }
+    out.extend_from_slice(&stream.birth.to_be_bytes());
     out
 }
 

@@ -610,7 +610,7 @@ mod tests {
             let log = log();
             let db = db();
             let scope = Scope { cell: db.cell, pool: db.pool };
-            let stream = AdvanceStream { scope, range: FeedKeyRange::default() };
+            let stream = AdvanceStream { scope, birth: 1, range: FeedKeyRange::default() };
             let owner = KeeperId(1);
             let retired = Refusal::CursorExpired {
                 floor: OwnerCursor { generation: 3, seq: 12, stream: stream.clone(), owner },

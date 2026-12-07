@@ -17,7 +17,7 @@ use logkeeper_net::{
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::{config::Config, hints, membership::Membership, metrics, service::KeeperService};
+use crate::{config::Config, forwarding, hints, membership::Membership, metrics, service::KeeperService};
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -47,7 +47,10 @@ impl Config {
         start_owner_maintenance(&segments, &stop, &mut background);
         start_drain_signal(&segments, &stop, &mut background)?;
         let membership = match self.advance_directory.clone() {
-            Some(config) if self.hints.is_some() => Some(Membership::open(config, &cell, keeper, Arc::clone(&reloading)).await?),
+            Some(config) if self.hints.is_some() => {
+                let publisher = forwarding::start(segments.clone(), stop.clone(), &mut background);
+                Some(Membership::open(config, &cell, keeper, Arc::clone(&reloading), publisher).await?)
+            }
             Some(_) => return Err(invalid("advance_directory requires keeper hints")),
             None => None,
         };

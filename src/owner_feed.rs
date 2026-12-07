@@ -15,10 +15,10 @@ pub async fn poll_advance_owners<'a>(
     mut read: impl FnMut(KeeperId, Option<&'a OwnerCursor>, usize) -> BoxFuture<'a, Result<OwnerPage, OwnerReadError>>,
 ) -> Result<OwnerPage, OwnerReadError> {
     if owners.len() > 3 || owners.iter().enumerate().any(|(i, owner)| owners[..i].contains(owner))
-        || !stream.range.valid() || stream.scope.pool.is_reserved()
+        || !stream.valid()
         || !interval.valid() || !stream.range.covers(interval)
         || cursor.is_some_and(|cursor| cursor.stream.scope != stream.scope
-            || !cursor.stream.range.valid() || !cursor.stream.range.covers(&stream.range))
+            || !cursor.stream.valid() || !cursor.stream.range.covers(&stream.range))
     {
         return Err(OwnerReadError::Invalid);
     }
@@ -93,7 +93,7 @@ mod tests {
     fn stream() -> AdvanceStream {
         AdvanceStream {
             scope: Scope { cell: CellId::new("c").unwrap(), pool: PoolId::new("p").unwrap() },
-            range: FeedKeyRange::default(),
+            birth: 1, range: FeedKeyRange::default(),
         }
     }
 

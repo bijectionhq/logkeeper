@@ -54,7 +54,7 @@ impl AdvanceFeed {
     pub(crate) fn select_outbox(
         &self, source: KeeperId, stream: &AdvanceStream, after: Option<&OutboxPosition>, limit: usize,
     ) -> io::Result<OutboxSelection> {
-        if !stream.range.valid() || stream.scope.pool.is_reserved()
+        if !stream.valid()
             || after.is_some_and(|position| position.stream != *stream || position.source != source)
         {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid advance outbox range or source"));

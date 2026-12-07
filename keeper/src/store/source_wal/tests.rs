@@ -7,7 +7,7 @@ fn committed_head_limits_replay_across_source_pages() {
     let dir = tempfile::tempdir().unwrap();
     let stream = AdvanceStream {
         scope: Scope { cell: CellId::new("c1").unwrap(), pool: PoolId::new("p1").unwrap() },
-        range: Default::default(),
+        birth: 1, range: Default::default(),
     };
     let mut failed = false;
     let mut wal = StreamWal {
@@ -49,7 +49,7 @@ fn committed_head_limits_replay_across_source_pages() {
     assert!(!dir.path().join(wal.page_name(0)).exists());
     assert_eq!(wal.assignment(PAGE + 1).unwrap().at_us, 9);
 
-    std::fs::write(dir.path().join(wal.head_name()), b"LKSRC002").unwrap();
+    std::fs::write(dir.path().join(wal.head_name()), b"LKSRC003").unwrap();
     let error = wal.head().err().expect("old source WAL format must be refused");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("unsupported source WAL format"));

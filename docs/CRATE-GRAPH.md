@@ -1098,7 +1098,7 @@ is crate-private. The request and reply codecs still use the same frame bytes.
 | Database birth | Call `Heads::birth(db, Birth { feed_key, image, after })` with a `ColdImage { root, cut: Cut { through, chain, last_masking }, basis }`. Keep it in the RTDB birth record and supply it unchanged on a pool move. |
 | `logkeeper::Log` | Routes `PoolFeed::advances` and `advance_position` through the ranked owners from a cached membership snapshot. On agreed `CursorExpired { floor }`, reconcile the queried interval and resume at the owner floor. Check per-database continuity with `SealAdvance::links_onto` and the authorized segment history. |
 | Format cutover | `SegmentGenesis.feed_key`, `SegmentHeader.feed_key` and `HeadRecord.feed_key` are mandatory. The scoped feed originally used wire `0xE7`, WAL `LKSEGW27`, manifest `LKCUT008`, segment slots `LKSLOT08`, and feed shards `LKADV001`. Decoders refuse old versions. |
-| Wire | Version `0xE5` carries owner-addressed pages and stream tails. The keeper-local feed request is retired. |
+| Wire | Version `0xE4` carries owner-addressed pages and stream tails. The keeper-local feed request is retired. |
 | `logkeeper-testkit` | `MemoryLog` and `FaultLog` implement `PoolFeed` and `Heads::birth`. `LogCall::Advances` faults the call. `MemoryKeepers` serves it over the port. `conformance::run_advances` exercises both logs. |
 
 The RTDB pool-feed lane handles discovery, authorization, fallback and serving pool watches. This path
@@ -1113,10 +1113,10 @@ shard. `CursorExpired` names the interval and can carry the scope retirement wat
 #### Source WAL outbox (audit-4 B4)
 
 `logkeeper_keeper::SegmentStore::advance_outbox` reads a bounded, range-indexed page of
-durable source observations for forwarding. The keeper opens `LKCUT013` manifests and
+durable source observations for forwarding. The keeper opens `LKCUT014` manifests and
 `LKADV003` shard images with original acceptance times and refuses older formats.
 `SegmentStore::source_advances` materializes source sequence assignments after segment WAL
-sync and replays them from `LKSRC003` heads and `LKSRP003` pages.
+sync and replays them from `LKSRC004` heads and `LKSRP004` pages.
 
 #### Split ending delta
 

@@ -5,12 +5,14 @@ use std::{io, sync::Arc};
 
 use logkeeper_contract::{CellId, KeeperId, Scope, SourceIncarnation};
 use logkeeper_keeper::SegmentStore;
-use logkeeper_net::{ReloadingIdentity, S3Objects};
+use logkeeper_net::{ReloadingIdentity, S3Objects, Transport, connect};
 use logkeeper_proto::{
     ConditionalObjects, KeeperLease, LeaseDirectory, RangeId, RegisterError, ViewChanges, ViewFollower, ViewUpdate,
 };
 
-use crate::{config::AdvanceDirectoryConfig, hints::FileObjects};
+use crate::{
+    config::AdvanceDirectoryConfig, forwarding::{DirectoryDiscovery, RoutingPublisher, RoutingUpdate}, hints::FileObjects,
+};
 
 pub(crate) struct Membership {
     objects: Arc<dyn ConditionalObjects>,
@@ -18,6 +20,7 @@ pub(crate) struct Membership {
     identity: Arc<ReloadingIdentity>,
     keeper: KeeperId,
     drift_ms: u64,
+    routing: RoutingPublisher,
 }
 
 struct PoolView {
@@ -25,11 +28,15 @@ struct PoolView {
     chain: ViewFollower,
     leases: LeaseDirectory,
     installed: Option<SourceIncarnation>,
+    published: u64,
+    identity_revision: u64,
+    discovery: Arc<DirectoryDiscovery>,
+    transport: Arc<dyn Transport>,
 }
 
 impl Membership {
     pub(crate) async fn open(
-        config: AdvanceDirectoryConfig, cell: &CellId, keeper: KeeperId, identity: Arc<ReloadingIdentity>,
+        config: AdvanceDirectoryConfig, cell: &CellId, keeper: KeeperId, identity: Arc<ReloadingIdentity>, routing: RoutingPublisher,
     ) -> io::Result<Self> {
         let objects: Arc<dyn ConditionalObjects> = match (config.bucket, config.directory) {
             (Some(bucket), None) => {
@@ -45,15 +52,19 @@ impl Membership {
             return Err(invalid("advance_directory requires application pools"));
         }
         let views = pools.into_iter().map(|pool| {
-            let scope = Scope { cell: cell.clone(), pool };
-            PoolView { scope: scope.clone(), chain: ViewFollower::new(scope.clone()), leases: LeaseDirectory::new(scope), installed: None }
+            PoolView::new(Scope { cell: cell.clone(), pool }, &objects, &identity)
         }).collect();
-        Ok(Self { objects, views, identity, keeper, drift_ms: config.drift_ms })
+        Ok(Self { objects, views, identity, keeper, drift_ms: config.drift_ms, routing })
     }
 
     pub(crate) async fn renew(
         &mut self, store: &SegmentStore, address: &str, renewed_ms: u64, ttl_ms: u64,
     ) {
+        for scope in self.routing.discovered() {
+            if !self.views.iter().any(|view| view.scope == scope) {
+                self.views.push(PoolView::new(scope, &self.objects, &self.identity));
+            }
+        }
         let identity = self.identity.as_ref();
         for view in &mut self.views {
             let hint = KeeperLease {
@@ -64,11 +75,45 @@ impl Membership {
                 Ok(()) | Err(RegisterError::Busy | RegisterError::Lost | RegisterError::Ambiguous) => {}
                 Err(error) => eprintln!("logkeeper keeper: directory renewal failed for {}: {error:?}", view.scope.pool),
             }
+            view.publish(&self.routing, identity);
         }
     }
 }
 
 impl PoolView {
+    fn new(scope: Scope, objects: &Arc<dyn ConditionalObjects>, identity: &Arc<ReloadingIdentity>) -> Self {
+        let verifier: Arc<dyn logkeeper_contract::IdentityVerifier> = identity.clone();
+        let discovery = Arc::new(DirectoryDiscovery::new(scope.clone(), objects.clone(), verifier));
+        let (certificate, identity_revision) = identity.current_with_revision();
+        let transport = connect(certificate, discovery.clone());
+        Self { scope: scope.clone(), chain: ViewFollower::new(scope.clone()), leases: LeaseDirectory::new(scope),
+            installed: None, published: 0, identity_revision, discovery, transport }
+    }
+
+    fn publish(&mut self, routing: &RoutingPublisher, identity: &ReloadingIdentity) {
+        let (cert, revision) = identity.current_with_revision();
+        let mut replaced = false;
+        if self.identity_revision != revision {
+            if self.transport.identity_id() == cert.key_digest() {
+                if let Err(error) = self.transport.renew(cert) {
+                    eprintln!("logkeeper keeper: forwarding identity renewal failed: {error}");
+                    return;
+                }
+            } else {
+                self.transport = connect(cert, self.discovery.clone());
+                replaced = true;
+            }
+            self.identity_revision = revision;
+        }
+        let epoch = self.chain.position().epoch;
+        if epoch > self.published || (replaced && epoch != 0) {
+            let view = self.chain.current().clone();
+            self.discovery.set_members(&view.members);
+            routing.publish(RoutingUpdate { scope: self.scope.clone(), epoch, transport_revision: revision, view, transport: self.transport.clone() });
+            self.published = epoch;
+        }
+    }
+
     async fn renew(
         &mut self, objects: &dyn ConditionalObjects, identity: &ReloadingIdentity,
         store: &SegmentStore, mut lease: KeeperLease,

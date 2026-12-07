@@ -98,6 +98,7 @@ impl WireWriter {
     fn stream(&mut self, stream: &AdvanceStream) {
         self.scope(&stream.scope);
         self.range(&stream.range);
+        self.u64(stream.birth);
     }
     fn incarnation(&mut self, source: SourceIncarnation) {
         self.u128(source.keeper.0);

@@ -17,6 +17,7 @@
 
 mod advance_forwarder;
 mod config;
+mod forwarding;
 mod hints;
 mod membership;
 mod metrics;

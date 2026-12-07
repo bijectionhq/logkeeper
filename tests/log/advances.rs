@@ -38,7 +38,7 @@ async fn the_pool_feed_rejects_bad_evidence_and_cursor_progress() {
     let log = world.log_in(1, pool());
     let db = World::db(&world, 1);
     let stream = AdvanceStream {
-        scope: Scope { cell: cell(), pool: pool() }, range: FeedKeyRange::default(),
+        scope: Scope { cell: cell(), pool: pool() }, birth: 1, range: FeedKeyRange::default(),
     };
     let cold = log.birth(&db, Birth::empty(db.db, bytes::Bytes::from_static(b"root"))).await.unwrap();
     let writer = log.seal(&db, cold.version, Next::Hot { checkpoint: None })

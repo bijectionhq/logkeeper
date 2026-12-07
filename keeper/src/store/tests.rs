@@ -111,7 +111,7 @@ fn advances(store: &SegmentStore, cursor: Option<AdvanceCursor>) -> AdvancePage 
 }
 
 fn outbox_stream() -> AdvanceStream {
-    AdvanceStream { scope: caller().scope, range: FeedKeyRange::default() }
+    AdvanceStream { scope: caller().scope, birth: 1, range: FeedKeyRange::default() }
 }
 
 fn wait_until(mut condition: impl FnMut() -> bool) {
@@ -184,6 +184,7 @@ fn wal_round_trips_and_refuses_old_magic() {
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
+        ("checkpoint".into(), [b"LKCUT013".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT012".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT011".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT010".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
@@ -413,8 +414,12 @@ fn source_outbox_recovers_offsets_and_acceptance_times_from_checkpoint_and_wal()
     };
     append(&store, &mut writer);
     append(&store, &mut other_writer);
+    assert_eq!(store.take_advance_dispatch(1), vec![(caller().scope, g.feed_key.clone())]);
     time.store(WALL_US - 100, Ordering::SeqCst);
     append(&store, &mut writer);
+    assert_eq!(store.take_advance_dispatch(1), vec![(caller().scope, other.feed_key.clone())]);
+    assert_eq!(store.take_advance_dispatch(1), vec![(caller().scope, g.feed_key.clone())]);
+    assert!(store.take_advance_dispatch(1).is_empty());
 
     let OutboxRead::Page { entries, next: first } = store.advance_outbox(&stream, None, 1).unwrap() else {
         panic!("source has its first observation");
@@ -448,6 +453,10 @@ fn source_outbox_recovers_offsets_and_acceptance_times_from_checkpoint_and_wal()
     append(&store, &mut writer);
     drop(store);
     let store = SegmentStore::open_with_clock(dir.path(), settings(), clock).unwrap();
+    assert_eq!(store.take_advance_dispatch(2), vec![
+        (caller().scope, g.feed_key.clone()),
+        (caller().scope, other.feed_key.clone()),
+    ]);
     let OutboxRead::Page { entries, next } = store.advance_outbox(&stream, Some(&first), 2).unwrap() else {
         panic!("resume after the original offset");
     };
@@ -980,6 +989,7 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     assert!(third.try_recv().is_err());
     assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty()));
     assert!(advances(&store, None).entries.is_empty());
+    assert!(store.take_advance_dispatch(1).is_empty());
     let stream = outbox_stream();
     let OutboxRead::Page { entries, next: origin } = store.advance_outbox(&stream, None, 1).unwrap() else {
         panic!("source has no durable observations yet");
@@ -1312,8 +1322,8 @@ fn the_advance_window_is_timed_and_gaps_are_local_to_the_requested_keys() {
         cursor: Some(origin),
     };
     let split = [left.clone(), right.clone()];
-    let left_stream = AdvanceStream { scope: scope.clone(), range: left.range.clone() };
-    let right_stream = AdvanceStream { scope: scope.clone(), range: right.range.clone() };
+    let left_stream = AdvanceStream { scope: scope.clone(), birth: 1, range: left.range.clone() };
+    let right_stream = AdvanceStream { scope: scope.clone(), birth: 1, range: right.range.clone() };
     let select = |feed: &AdvanceFeed, stream, limit| {
         feed.select_outbox(KeeperId(1), stream, None, limit).unwrap().load().unwrap()
     };

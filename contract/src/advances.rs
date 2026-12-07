@@ -4,7 +4,6 @@ use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 
 use sha2::{Digest, Sha256};
 
-use crate::codec::put_str;
 use crate::feed_key::FeedKey;
 use crate::genesis::SegmentGenesis;
 use crate::identity::{DbRef, KeeperId, Scope};
@@ -41,24 +40,28 @@ impl FeedKeyRange {
 pub struct AdvanceStream {
     pub scope: Scope,
     pub range: FeedKeyRange,
+    pub birth: u64,
 }
 
 impl AdvanceStream {
+    pub fn valid(&self) -> bool {
+        !self.scope.pool.is_reserved() && self.birth != 0 && self.range.valid()
+    }
+
     /// Rank up to three distinct owners from a snapshot of the pool's membership.
     /// Refresh the ranking on membership or shard changes and reuse it for polls.
     pub fn owners(&self, membership: &[KeeperId]) -> Vec<KeeperId> {
         const REPLICAS: usize = 3;
         let mut key = Vec::new();
-        put_str(&mut key, self.scope.cell.as_str());
-        put_str(&mut key, self.scope.pool.as_str());
         self.range.start.put(&mut key);
         key.push(u8::from(self.range.end.is_some()));
         if let Some(end) = &self.range.end {
             end.put(&mut key);
         }
 
+        key.extend_from_slice(&self.birth.to_be_bytes());
         let mut prefix = Sha256::new();
-        prefix.update(b"logkeeper/advance-owner/v1\0");
+        prefix.update(b"logkeeper/advance-owner/v2\0");
         prefix.update(key);
         let mut best = Vec::<([u8; 32], Reverse<KeeperId>)>::with_capacity(REPLICAS);
         for &keeper in membership {
