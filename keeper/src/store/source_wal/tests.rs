@@ -18,6 +18,7 @@ fn committed_head_limits_replay_across_source_pages() {
         failed: &mut failed,
         check: &|| Ok(()),
         read_outbox: &|_, _| unreachable!("this test writes the source WAL directly"),
+        bounds: Bounds::default(),
     };
     let assignments: Vec<_> = (1..PAGE).map(|seq| Assignment { offset: seq * 2, at_us: -(seq as i64) }).collect();
     wal.write_assignments(0, 0, &assignments).unwrap();
