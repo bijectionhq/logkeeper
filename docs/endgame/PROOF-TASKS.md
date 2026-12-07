@@ -1480,7 +1480,7 @@ mutation-controls: Serve a foreign pool, expose an empty tail during backfill,
 
 ## POOLFEED-OWNER-RETAIN Expire superseded checkpoint runs by deadline
 
-status: todo
+status: claimed LK-B 2026-12-07
 files: keeper/src/advances/owner/{checkpoints,snapshot}.rs; keeper/src/store/owner/{codec,incoming}.rs; keeper/src/store/owner.rs
 obligation: A full checkpoint and its deltas retire only after the next full
   checkpoint has survived the retention interval at this owner. The surviving
