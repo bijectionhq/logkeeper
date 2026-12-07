@@ -1158,7 +1158,7 @@ mutation-controls: Start the translated page at the max instead of the min over 
   acknowledgement-order test must fail).
 
 ## POOLFEED-OWNER-RENDEZVOUS Ranking a stream against a membership snapshot
-status: claimed LK-A 2026-12-07
+status: blocked (question from LK-A, 2026-12-07)
 files: contract/src/advances.rs; contract/tests/advance_owners.rs
 obligation: Return the first three distinct members in descending rendezvous rank with ties ordered
   by ascending keeper id. A membership permutation or duplicate input member cannot change the
@@ -1166,6 +1166,15 @@ obligation: Return the first three distinct members in descending rendezvous ran
 maps-to: `AdvanceStream::owners`
 mutation-controls: Drop either scope name or range endpoint from the hash, truncate the membership
   before ranking, or allow the same member to occupy more than one place.
+question: The obligation looks false against the shipped code. Since 552d0d8d,
+  `AdvanceStream::owners` hashes `logkeeper/advance-owner/v2` with the range id only:
+  `start`, the end flag, `end` and `birth` (SCALE-v1 LKVIEW-v1: "the first r = 3 members of V
+  by rendezvous hash of `range_id`"). Neither scope name is hashed, so "both scope names
+  participate in the hash" cannot be proved, and the matching mutation control has nothing to
+  drop. Should the obligation say "both range endpoints and the birth view participate", with
+  the scope bound only by the per-(cell, pool) membership snapshot, or should the scope names
+  return to the hash? The rest (first three distinct members by descending rank, ties by
+  ascending keeper id, invariance under permutation and duplicates) is provable as stated.
 
 ## AUDIT4-B6 Advance shard reclamation preserves the resume floor
 status: todo
