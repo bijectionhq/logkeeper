@@ -22,7 +22,9 @@ file, another key's file, or a file at or below the cut never skips it
 the key's image cut `imageCut`. `select` loads a payload for each sequence
 `RangeIndex::first` returns, and nothing for `limit == 0`
 (`zero_limit_loads_nothing`); without that guard `first` would load
-(`missing_guard_control`).
+(`missing_guard_control`). A removal marker is restored, lifting its scope
+watermark, only above the cut (`restored_sound`, `stale_never_restored`); restoring
+a stale marker is `stale_marker_control`.
 -/
 
 namespace Logkeeper.Feed.ReplayCover
@@ -147,7 +149,68 @@ theorem covered_matches_restart (cut : Nat) (k : K) (fs : List (File S K)) (g : 
     show decide (g ≤ a) = true ↔ cut < a ∧ g ≤ a
     exact ⟨fun h => ⟨lt, of_decide_eq_true h⟩, fun h => decide_eq_true h.2⟩
 
+/-- The `feed.restore_removed` calls of `advance_checkpoint::load`, as (key, generation): a
+removal marker is restored, lifting its scope's retirement watermark to the marker's floor, only
+above the manifest cut; a marker at or below the cut is unlinked instead. -/
+def restoredOf (cut : Nat) : List (File S K) → List (K × Nat)
+  | [] => []
+  | .floor _ _ :: fs => restoredOf cut fs
+  | .snap key gen removed :: fs =>
+    if removed = true ∧ cut < gen then (key, gen) :: restoredOf cut fs else restoredOf cut fs
+
+theorem stale_marker_restores_nothing (cut : Nat) {gen : Nat} (stale : gen ≤ cut) (key : K)
+    (r : Bool) (fs : List (File S K)) :
+    restoredOf cut (.snap key gen r :: fs) = restoredOf cut fs :=
+  if_neg (fun h => Nat.not_lt.mpr stale h.2)
+
+/-- Every restored marker is a removal marker in the directory above the manifest cut. -/
+theorem restored_sound (cut : Nat) (k : K) (a : Nat) :
+    ∀ fs : List (File S K), (k, a) ∈ restoredOf cut fs → File.snap k a true ∈ fs ∧ cut < a
+  | [], h => by simp [restoredOf] at h
+  | .floor s v :: fs, h => by
+    obtain ⟨mem, lt⟩ := restored_sound cut k a fs h
+    exact ⟨List.mem_cons.mpr (Or.inr mem), lt⟩
+  | .snap key gen removed :: fs, h => by
+    by_cases c : removed = true ∧ cut < gen
+    · have e : restoredOf cut (.snap key gen removed :: fs) = (key, gen) :: restoredOf cut fs :=
+        if_pos c
+      rw [e] at h
+      rcases List.mem_cons.mp h with eq | inRest
+      · injection eq with hk ha
+        obtain ⟨hr, lt⟩ := c
+        subst hk
+        subst ha
+        subst hr
+        exact ⟨List.mem_cons.mpr (Or.inl rfl), lt⟩
+      · obtain ⟨mem, lt⟩ := restored_sound cut k a fs inRest
+        exact ⟨List.mem_cons.mpr (Or.inr mem), lt⟩
+    · have e : restoredOf cut (.snap key gen removed :: fs) = restoredOf cut fs := if_neg c
+      rw [e] at h
+      obtain ⟨mem, lt⟩ := restored_sound cut k a fs h
+      exact ⟨List.mem_cons.mpr (Or.inr mem), lt⟩
+
+/-- No marker at or below the cut is restored, so a stale file never lifts a watermark. -/
+theorem stale_never_restored (cut : Nat) (k : K) {a : Nat} (stale : a ≤ cut)
+    (fs : List (File S K)) : (k, a) ∉ restoredOf cut fs :=
+  fun h => Nat.not_lt.mpr stale (restored_sound cut k a fs h).2
+
 end Cover
+
+/-! ## Control for stale markers -/
+
+/-- Control: restore every removal marker, as if a marker at or below the cut were not
+unlinked. -/
+def restoreAll {S K : Type} : List (File S K) → List (K × Nat)
+  | [] => []
+  | .floor _ _ :: fs => restoreAll fs
+  | .snap key gen removed :: fs => if removed = true then (key, gen) :: restoreAll fs else restoreAll fs
+
+/-- A marker of key 7 at generation 1 below the manifest cut 2 restores nothing; restoring it
+anyway would lift the scope watermark from a stale file. -/
+theorem stale_marker_control :
+    restoredOf 2 ([.snap 7 1 true] : List (File Nat Nat)) = [] ∧
+      restoreAll ([.snap 7 1 true] : List (File Nat Nat)) = [(7, 1)] :=
+  ⟨rfl, rfl⟩
 
 /-! ## Zero-limit polls -/
 
