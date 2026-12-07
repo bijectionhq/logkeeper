@@ -1476,7 +1476,7 @@ mutation-controls: count a watermark from the wrong view, take the maximum time,
 
 ## LKVIEW-RANGE Durable boundaries and terminal pages
 
-status: todo
+status: claimed LK-B 2026-12-07
 files: proto/src/{view,view_chain}.rs; keeper/src/store/{source_routes,source_wal}.rs; keeper/src/store/owner/{incoming,views,traffic}.rs; server/src/{forwarding,range_policy}.rs
 obligation: Each signed split or merge replaces exactly the same interval. A source durably records one published WAL cut for all of that transition's predecessor and successor streams. Its predecessor marker consumes the next source sequence after its retained prefix. A successor starts numbering above the cut and each owner refuses its source mutations until the predecessor markers are durable. A predecessor returns terminal successor starts only after all unfenced participating sources have marked in its current view. An earlier cursor cannot jump to a successor before the matching predecessor is drained. Compaction and reopen preserve the marker, terminal and retention decisions.
 maps-to: `RangeChange`; `SourceRoutes::apply`; `StreamWal::prepare_backfill`; `OwnerStream::mark`; `OwnerJournals::{receive,page}`; `finish_range`.
