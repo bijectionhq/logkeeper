@@ -131,3 +131,49 @@ impl Views {
         self.0.read().get(scope)?.current.transitions.get(&epoch).cloned()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use logkeeper_contract::{CellId, OwnerRoute, PoolId};
+    use logkeeper_proto::RangeId;
+
+    use super::*;
+
+    /// POOLFEED-OWNER-RENDEZVOUS: the owner hash does not bind the scope, so a stream's
+    /// owners are scoped only by ranking over its own pool's membership. Two pools with
+    /// an identical range id and disjoint memberships must each rank only their own members.
+    #[test]
+    fn identical_range_ids_in_two_pools_rank_only_their_own_members() {
+        let scope = |pool: &str| Scope { cell: CellId::new("cell").unwrap(), pool: PoolId::new(pool).unwrap() };
+        let member = |keeper: u128| SourceIncarnation { keeper: KeeperId(keeper), incarnation: (1 << 64) | keeper };
+        let range = RangeId { bounds: FeedKeyRange::default(), birth: 1 };
+        let pools = [(scope("alpha"), 1..=8u128), (scope("beta"), 9..=16u128)];
+        let views = Views::default();
+        for (scope, keepers) in &pools {
+            let view = ViewSnapshot {
+                transitions: Vec::new(),
+                members: keepers.clone().map(member).collect(),
+                ranges: vec![range.clone()],
+            };
+            views.install(scope.clone(), 1, &view, 0);
+        }
+
+        let mut rankings = Vec::new();
+        for (scope, keepers) in &pools {
+            let members: Vec<_> = keepers.clone().map(KeeperId).collect();
+            let stream = AdvanceStream { scope: scope.clone(), range: range.bounds.clone(), birth: range.birth };
+            let expected = stream.owners(&members);
+            assert_eq!(expected.len(), 3);
+
+            let access = views.get(&stream, 1, 0, false).expect("installed stream");
+            assert_eq!(access.owners, expected);
+            assert!(access.owners.iter().all(|owner| members.contains(owner)), "{scope:?} ranked a foreign member");
+            assert!(access.members.iter().all(|source| members.contains(&source.keeper)));
+
+            let routing = views.routing(scope, &range.bounds, &[]).expect("routable scope");
+            assert_eq!(routing.routes, vec![OwnerRoute { stream, owners: expected.clone(), active: true }]);
+            rankings.push(expected);
+        }
+        assert_ne!(rankings[0], rankings[1]);
+    }
+}

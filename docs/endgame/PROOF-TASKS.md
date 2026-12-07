@@ -1252,6 +1252,11 @@ ruling (logkeeper-c7, 2026-12-07): a source regression (two pools, identical ran
   `owners_congr`, `owners_perm`, `owners_duplicate`, `ownerKey_injective`, `message_injective`); the
   caller-scope control is observed by inspection of `Views::install`, `range_owner`, the
   `forwarding.rs` view loop and `AdvanceForwarder::new` until that regression lands.
+note (2026-12-07): the two-pool regression landed for the `Views::install` call site:
+  `identical_range_ids_in_two_pools_rank_only_their_own_members` in `keeper/src/store/owner/views.rs`
+  (one range id in two pools with disjoint members; `Views::get` and `Views::routing` return each
+  pool's own ranking). No Rust `range_owner` exists in this repo; the forwarding view loop and
+  `AdvanceForwarder::new` remain covered by inspection.
 
 ## AUDIT4-B6 Advance shard reclamation preserves the resume floor
 status: written cb7082508b8ae87e134e6c7b28e7a0d22b4de2d0
