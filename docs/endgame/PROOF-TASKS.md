@@ -1407,7 +1407,8 @@ obligation: VIEW-CHAIN: per (cell, pool) the deltas form a total order with exac
   assigned under incarnation I once now + drift >= its lease deadline, and removal waits for
   deadline + drift + G_rm; a removed incarnation never resumes. A source also stops assigning under I as soon
   as its follower observes I removed in any applied V, whatever its lease says, and rejoins with a
-  fresh incarnation. VIEW-CHAIN includes idempotent proposal: a proposer whose delta won but whose head
+  fresh incarnation; this holds across a restart with persisted state (a reopened view fences
+  a removed incarnation from its persisted lease before assigning any `src_seq`). VIEW-CHAIN includes idempotent proposal: a proposer whose delta won but whose head
   CAS lost reports success, and repeating a won proposal is a no-op. OWNER-READY: no non-`Busy` page for S
   at V without a forwarded watermark from every member of V, and `complete_through` is the minimum
   over members(V). MEM-COVER: every acknowledged advance is forwarded by each acceptor from its WAL
@@ -1420,7 +1421,8 @@ maps-to: (to be written)
 mutation-controls: Become ready with one member's watermark missing; remove a member without the
   drift margin; serve a successor before its marker; close a predecessor without a removed-but-live
   member's marker; resume an incarnation after its removal; keep assigning after observing one's own
-  removal; report a won proposal as failed when a helper advanced the head first.
+  removal; report a won proposal as failed when a helper advanced the head first; reopen with a
+  removed incarnation's persisted lease and assign before fencing.
 
 ## LKVIEW-CHAIN Signed directory publication and following
 
