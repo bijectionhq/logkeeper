@@ -1250,7 +1250,7 @@ mutation-controls: Dial for each call or disable idle expiry. The TLS pool
   and keeper idle regressions must fail.
 
 ## POOLFEED-OWNER Owner-addressed advance streams (audit-4 B4; design, not built)
-status: todo (blocked: not implemented; design in SCALE-v1 "Owner-addressed advance streams")
+status: written (umbrella: every POOLFEED-OWNER-* / LKVIEW-* child is written; the implementation landed through dbb70fed and the LKVIEW-v1 commits; see each child for its proof sha)
 files: (to be written) keeper advances, PoolFeed client, RTDB pool watch and feed_position
 obligation: (a) Ingest completeness: every advance a live segment keeper accepts eventually appears
   in every live owner's sub-stream for its source and shard, and `complete_through >= T` implies
@@ -1627,7 +1627,7 @@ mutation-controls: Drop a base before its deltas, expire the newest run, extend
   treat an unknown issuer history as a certified retirement.
 
 ## LKVIEW-v1 Logkeeper view chain, membership fencing, owner readiness and range splits
-status: todo (blocked: not implemented; design in SCALE-v1 "Owner-addressed advance streams")
+status: written (umbrella: every POOLFEED-OWNER-* / LKVIEW-* child is written; the implementation landed through dbb70fed and the LKVIEW-v1 commits; see each child for its proof sha)
 files: (to be written) keeper directory chain, logkeeper-proto view delta, keeper advances, PoolFeed
 obligation: VIEW-CHAIN: per (cell, pool) the deltas form a total order with exactly one delta per V,
   V strictly +1, each naming V-1 and bound to its proposer's signature. MEM-FENCE: no `src_seq` is
