@@ -1041,16 +1041,57 @@ maps-to: `AdvanceFeed::{page,record_at,restore_shard}`, `Checkpoint::load`,
 mutation-controls: Use a scope-wide discard floor for live shards, drop the persisted
   feed generation on reopen, or replay a covered feed frame. The interval
   isolation, expired-shard, or partial-checkpoint regression must fail.
-question: LK-A proved the index part in `verification/lean/Logkeeper/Feed/RangeIndex.lean`:
-  the prefix-trie `visit` equals the interval spec (`visit_visits`, `Index.floor_spec`),
-  floors outside an interval cannot change its floor (`Index.floor_isolated`,
-  `scopeFloor_isolated`), `first` draws from exactly the in-interval sequences, a valid
-  range never panics in `BTreeMap::range`, and `insert`, `remove` and `set_floor`
-  (hence `restore_shard`) preserve the trie invariant. Not modeled here: the persisted
-  feed generation and the replay of slot and feed images at different cuts through
-  `Checkpoint::load`, `Wal::open_with_sync` and `Change::apply`, and `first`'s bounded
-  top-`limit` loop. Are those covered by S2-advance-retirement's `Feed/Retention` model,
-  or should they become a separate task?
+ruling (logkeeper-c7, 2026-12-07): index part proved in `verification/lean/Logkeeper/Feed/RangeIndex.lean`
+  (`visit_visits`, `Index.floor_spec`, `Index.floor_isolated`, `scopeFloor_isolated`,
+  `Index.candidates`, and trie-invariant preservation by `insert`, `remove`, `set_floor`).
+  Restart clause partly covered by Feed/Retention.checkpoint_and_tail_equal_full_feed,
+  Feed/Retention.early_slot_snapshot_does_not_skip_feed and Feed/Retention.load_manifest:
+  these prove, for one window, that image plus tail replay equals full replay and that the
+  slot cut never changes feed replay. Retention does not model the persisted feed generation,
+  per-key shard images at cuts different from the manifest, or per-shard floors and
+  sequences; those became AUDIT3-S1-restart. Page clause partly covered by
+  Feed/Retention.page_returns_first_entries_without_skipping, which proves the `take limit`
+  spec skips nothing; the bounded top-`limit` loop in `RangeIndex::first` that must compute
+  that spec became AUDIT3-S1-first-limit.
+
+## AUDIT3-S1-restart Reopen preserves the feed generation, shard floors and sequences at mixed cuts
+status: todo
+files: keeper/src/store/{checkpoint,advance_checkpoint,wal,change}.rs; keeper/src/advances.rs
+obligation: Let a crash leave a manifest at cut `c`, per-segment slot images at cuts `s(id) >= c`
+  (cuts above `c` kept in `Cuts::slots`), per-key advance images at cuts `a(k) >= c` (kept in
+  `Cuts::advances`) and WAL generations `c+1..=last`. (1) Generation: `Wal::open_with_sync`
+  ends with the feed generation the manifest stored (`read_cut` → `set_generation`); a new one is
+  drawn (`AdvanceFeed::fresh`) only when there is no manifest, `c = 0` and no image exists, and any
+  image without a manifest is refused. (2) Feed replay: a WAL `Change::Advance` frame for key `k`
+  at generation `g` calls `record_at` iff `g > a(k)` (with `a(k) = c` when `k` has no image
+  above the cut), independently of the slot cut `s(id)`; every other frame leaves the feed
+  unchanged. (3) Equivalence: for every crash point between the first image publish and the
+  manifest publish in `Checkpoint::save`, the reopened feed has the same per-shard floors,
+  `last_at`, sequences and high water as replaying the full WAL from the previous manifest;
+  images at or beyond `last` are refused. (4) Slot replay uses only `s(id)` (`Replay::SlotCovered`
+  verifies the seal and skips the slot update, as AUDIT3-S13 and PLAIN-covered-wal state).
+  Key-locality of the skip for removed keys is AUDIT4-B6-replay.
+maps-to: `Checkpoint::{load,save}`, `advance_checkpoint::load`, `read_cut`, `Wal::open_with_sync`,
+  `wal::replay`, `Change::apply`
+mutation-controls: Drop `set_generation` on reopen (a reopened cursor of the old generation must
+  expire); compute `advance_covered` from the slot cut or the manifest cut instead of the key's
+  own image cut; replay a covered feed frame (a sequence is recorded twice and `record_at` refuses);
+  accept an image at generation `last`. The partial-checkpoint regression in
+  `keeper/src/store/tests.rs` must fail for each.
+
+## AUDIT3-S1-first-limit `RangeIndex::first` returns the `limit` least sequences above the cursor
+status: todo
+files: keeper/src/advances/index.rs; verification/lean/Logkeeper/Feed/RangeIndex.lean
+obligation: For any visit order of the prefix nodes that `visit` yields for a valid range, and
+  any `after` and `limit`, the set `first` returns equals the `limit` least elements of the union
+  of the visited `sequences` above `after` (Retention's `matching ... |>.take limit`). The early
+  `break` drops only sequences not among those least elements, `pop_last` evicts only the
+  greatest held element, and the result never exceeds `limit` elements (empty for `limit = 0`).
+maps-to: `RangeIndex::first`
+mutation-controls: Replace `last <= seq` by `last >= seq` (a full set then keeps the greater
+  sequence), drop `pop_last` (the set exceeds `limit`), or drop the `break` guard so a full set
+  always evicts its greatest element for a greater one. The
+  `prefix_ranges_include_the_start_and_exclude_the_end` test must fail for each.
 
 ## UNBORN-FENCE An unborn fence and a birth never both succeed
 status: blocked
@@ -1168,15 +1209,6 @@ maps-to: `AdvanceStream::owners`
 mutation-controls: Drop either range endpoint or the birth view from the hash, rank over a
   membership list not taken from the stream's own scope, truncate the membership
   before ranking, or allow the same member to occupy more than one place.
-question: The obligation looks false against the shipped code. Since 552d0d8d,
-  `AdvanceStream::owners` hashes `logkeeper/advance-owner/v2` with the range id only:
-  `start`, the end flag, `end` and `birth` (SCALE-v1 LKVIEW-v1: "the first r = 3 members of V
-  by rendezvous hash of `range_id`"). Neither scope name is hashed, so "both scope names
-  participate in the hash" cannot be proved, and the matching mutation control has nothing to
-  drop. Should the obligation say "both range endpoints and the birth view participate", with
-  the scope bound only by the per-(cell, pool) membership snapshot, or should the scope names
-  return to the hash? The rest (first three distinct members by descending rank, ties by
-  ascending keeper id, invariance under permutation and duplicates) is provable as stated.
 ruling (logkeeper-c7, 2026-12-07): amend the obligation to the shipped v2 hash, per LKVIEW-v1
   (range_id = start, end, birth). Scope correctness comes from the per-scope view snapshot, and
   two pools never share a ranking input set. Cross-pool load correlation for identical range ids
@@ -1214,15 +1246,21 @@ mutation-controls: Drop the scope watermark, unlink before publishing the
   an empty positive-limit page that does not advance to the high-water mark
   (an idle but polled interval then expires spuriously); let the watermark
   decrease after reopen; restart a removed shard's sequence at zero.
-question: LK-A proved the feed part in `verification/lean/Logkeeper/Feed/Reclamation.lean`
-  (removal only when empty and due, monotone watermark covering the removed floor, new
-  sequences above the high water, interval floors that never drop, first-failing interval
-  index, greater-only resume, high-water advance on an empty positive page, the retention
-  staleness bound, the watermark durable before a marker unlink, and reopen monotonicity),
-  reusing AUDIT3-S1's `RangeIndex` for the exact floor and prefix queries. Not modeled: WAL
-  replay skipping a frame only through its own key's image or marker (`covered` in
-  `advance_checkpoint::load`), and `select` not loading a payload for a zero-limit poll. Should
-  those become their own task?
+ruling (logkeeper-c7, 2026-12-07): the feed part is proved in
+  `verification/lean/Logkeeper/Feed/Reclamation.lean`. The unmodelled replay and zero-limit
+  parts became AUDIT4-B6-replay.
+
+## AUDIT4-B6-replay WAL replay skips a frame only through its own key's image or marker
+status: todo
+files: keeper/src/store/{advance_checkpoint,checkpoint,wal,change}.rs; keeper/src/advances.rs
+obligation: WAL replay skips a frame only through its own key's image or marker (`covered` in
+  `advance_checkpoint::load`): a `Change::Advance` frame for key `k` at WAL generation `g` is
+  skipped iff `k`'s own live image or removal marker has cut `>= g`; a scope floor file, another
+  key's image or marker, or the slot cut never skips it. A marker at or below the manifest cut is
+  unlinked and covers nothing. `select` loads no payload for a zero-limit poll.
+maps-to: `advance_checkpoint::load`, `wal::replay`, `Change::apply`, `AdvanceFeed::select`
+mutation-controls: Key `covered` by scope instead of shard key; let a `.floor` file enter `covered`;
+  keep a marker at or below the cut in `covered`; load an entry payload when `limit = 0`.
 
 ## POOLFEED-OWNER-OUTBOX Durable source replay and exact acceptance times
 status: todo
