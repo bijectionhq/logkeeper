@@ -1466,7 +1466,7 @@ mutation-controls: Remove the deadline when a live key remains, reclaim before r
 
 ## POOLFEED-OWNER-READ Owner-only pool feed wire
 
-status: todo
+status: claimed LK-B 2026-12-07T21:00
 files: src/log/advances.rs; src/owner_feed.rs; keeper/src/store/owner/incoming.rs; proto/src/wire/{decode,encode,tests}.rs; keeper/src/store/tests.rs
 obligation: Authenticated reads bind the caller to the requested stream scope.
   A cold or backfilling journal refuses both pages and tail reads until it can
