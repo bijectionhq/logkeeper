@@ -1199,7 +1199,7 @@ mutation-controls: Start the translated page at the max instead of the min over 
   acknowledgement-order test must fail).
 
 ## POOLFEED-OWNER-RENDEZVOUS Ranking a stream against a membership snapshot
-status: claimed LK-A 2026-12-07
+status: written 976465602da359ba2fbcd635a2ff7fcebd57ab6e
 files: contract/src/advances.rs; contract/tests/advance_owners.rs
 obligation: Return the first three distinct members in descending rendezvous rank with ties ordered
   by ascending keeper id. A membership permutation or duplicate input member cannot change the
