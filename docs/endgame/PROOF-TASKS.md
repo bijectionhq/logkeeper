@@ -1000,7 +1000,7 @@ mutation-controls: Let writer registration replace Fenced. The delayed
   installation assertions in the fence-eviction regression must fail.
 
 ## W4d-replay-publication The validated active WAL tail is synced before publication
-status: claimed LK-A 2026-12-07
+status: written 06a9b508ddf5efb7aeedc405c1789a767bbd2364
 files: keeper/src/store/wal.rs; keeper/src/store/tests.rs
 obligation: A complete active WAL frame surviving an unacknowledged
   write is replayed only into private startup state. The file is synced
