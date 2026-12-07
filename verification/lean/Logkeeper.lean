@@ -5,6 +5,7 @@ import Logkeeper.Feed.Retention
 import Logkeeper.Feed.OwnerReplay
 import Logkeeper.History.ForkDescent
 import Logkeeper.HeadAnnex
+import Logkeeper.KeeperDirectory
 import Logkeeper.LocalSegments
 import Logkeeper.Keeper.Checkpoint
 import Logkeeper.Keeper.FencingFormat
