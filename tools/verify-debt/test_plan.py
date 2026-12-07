@@ -95,6 +95,31 @@ class PlanTests(unittest.TestCase):
             entry, = plan["superseded_trailers"]
             self.assertEqual((entry["commit"], entry["rows"]), (moved, ["ledger:3"]))
 
+    def test_a_retired_ledger_command_is_a_note_not_review_prose(self):
+        with tempfile.TemporaryDirectory() as root:
+            repo = Path(root)
+            git(repo, "init", "-q")
+            git(repo, "config", "user.name", "Fixture")
+            git(repo, "config", "user.email", "fixture@example.invalid")
+            git(repo, "config", "core.hooksPath", "/dev/null")
+            (repo / "VERIFY-DEBT.md").write_text(
+                "## Per commit\n\n"
+                "- `fix(a): one` (lane): built: no. Run `cargo test --locked -p kept one`, "
+                "retired: code deleted in 0123456789 (coordinator 2026-12-07).\n"
+                "- `fix(b): two` (lane): built: no. Run retired: code deleted in abcdef1234 (coordinator 2026-12-07).\n",
+                encoding="utf-8",
+            )
+            git(repo, "add", "VERIFY-DEBT.md")
+            git(repo, "commit", "-qm", "Ledger")
+            head = revision(repo, "HEAD")
+            plan = make_plan(repo, head, head, "rtdb")
+            argvs = [list(step["argv"]) for group in plan["groups"] for step in group["steps"]]
+            self.assertEqual(argvs, [["cargo", "test", "--locked", "-p", "kept", "one"]])
+            self.assertEqual(plan["unparsed"], [])
+            self.assertEqual(plan["no_check_owed"], [])
+            self.assertEqual([note["kind"] for note in plan["notes"]], ["retired", "retired"])
+            self.assertEqual(plan["notes"][1]["text"], "retired: code deleted in abcdef1234 (coordinator 2026-12-07)")
+
     def test_shell_quotes_required_variables_and_keeps_other_dollars_literal(self):
         command = quote_command({"env": (), "argv": ["printf", "%s", "${PROOF_OUTPUT:?}/fold", "$(ignored)"]})
         self.assertEqual(command, "printf %s \"${PROOF_OUTPUT:?}/fold\" '$(ignored)'")

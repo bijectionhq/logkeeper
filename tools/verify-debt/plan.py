@@ -19,6 +19,9 @@ from sources import (
 )
 
 
+RETIRED = re.compile(r"retired: code deleted in [0-9a-f]{7,40} \(coordinator \d{4}-\d{2}-\d{2}\)")
+
+
 @dataclass(frozen=True)
 class Source:
     label: str
@@ -110,8 +113,15 @@ def make_plan(repo: Path, since: str, head: str, layout: str | None) -> dict:
     notes = []
 
     def add(source_id: str, source: Source, cwd: str = "."):
-        commands, left = normalize(source.text, cwd, layout)
+        # A command the ledger retired in place is recorded as a note, not left for review as prose.
+        retired = RETIRED.findall(source.text)
+        commands, left = normalize(RETIRED.sub("", source.text), cwd, layout)
         sources[source_id] = asdict(source)
+        if retired:
+            notes.append({"source": source_id, "kind": "retired", "text": "; ".join(dict.fromkeys(retired))})
+            left = re.sub(r"^(?:[\s,;.:()]|\b(?:and|then|run)\b)*$", "", left, flags=re.IGNORECASE)
+        if not commands and not left and retired:
+            return
         if not commands and not left:
             no_check_owed.append(source_id)
             return
