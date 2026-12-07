@@ -40,6 +40,7 @@ import Logkeeper.Feed.Outbox
 import Logkeeper.History.ForkDescent
 import Logkeeper.ColdImage
 import Logkeeper.HeadAnnex
+import Logkeeper.UnbornFence
 import Logkeeper.KeeperDirectory
 import Logkeeper.LocalSegments
 import Logkeeper.Keeper.Checkpoint

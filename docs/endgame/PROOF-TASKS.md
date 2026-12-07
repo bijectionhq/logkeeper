@@ -1140,24 +1140,39 @@ mutation-controls: Let `insert` accept a held sequence (two visited sets then sh
 ## UNBORN-FENCE An unborn fence and a birth never both succeed
 status: claimed LK-B 2026-12-07
 files: contract/src/head.rs; src/log/heads.rs; src/log/mod.rs
-obligation: For one database, `retire_unborn` and `birth` both write the
-  head key with `Condition::Absent`, so at most one of them installs a
-  slot. Once a `RetiredUnborn` slot exists, every later birth, seal or
-  read of that head refuses with `RetiredUnborn` and never installs or
-  reports history. An ambiguous retire resolves only to the identical
-  receipt, an occupying head (`Occupied`), a `RetireUnbornConflict`, or
-  `Unknown`. The receipt is unsigned: RTDB's fork-disposition register
-  must hold only a receipt taken from this CAS reply (or its identical
-  re-read). RTDB's staging-only disposal (b04dc7db30, `LogEnded::retired_unborn`)
-  depends on this obligation.
+obligation (restated per the 2026-12-07 ruling): For one database,
+  `retire_unborn` and `birth` both write the head key with
+  `Condition::Absent`, so at most one of them installs a slot. Once a
+  `RetiredUnborn` slot exists it never changes, and no later birth, seal or
+  read installs or reports history over it. A birth that fails preflight
+  (`NotInScope`, `Corrupted`, `RootUnavailable`) refuses with its own
+  refusal and writes nothing. A birth that passes preflight refuses with
+  `RetiredUnborn` whenever the register answers its put and its re-read; a
+  register fault surfaces as `Busy`, a register refusal or
+  `Unknown(Register)`, none of which installs or reports history. Seal,
+  `set_annex` and head reads refuse at `read_head` before any CAS. An
+  ambiguous retire resolves only to the identical receipt, an occupying head
+  (`Occupied`), a `RetireUnbornConflict`, or `Unknown`. The receipt is
+  unsigned: RTDB's fork-disposition register must hold only a receipt taken
+  from this CAS reply (or its identical re-read). RTDB's staging-only disposal
+  (b04dc7db30, `LogEnded::retired_unborn`) depends on this obligation.
 maps-to: `HeadAuthority::retire_unborn`, `HeadAuthority::write_head_record`,
   `Log::read_head` (the `RetiredUnborn` refusal), `UnbornFenceReceipt::decode`
 mutation-controls: Write the retired slot with `Condition::Any`, let a
   birth overwrite a retired slot, or settle an ambiguous retire as
   `RetiredUnborn` when the re-read finds a different receipt. The
   register regressions must fail.
+proof: verification/lean/Logkeeper/UnbornFence.lean (`at_most_one`,
+  `retired_forever`, `birth_run_over_retired`, `birth_answered_is_retired_unborn`,
+  `read_head_over_retired`, `retire_reports_only_its_receipt`,
+  `ambiguous_retire_resolves`, `settle_*`, `decode_encode_receipt`,
+  `retired_tag_never_reports_history`; controls `control_retire_any`,
+  `control_birth_overwrites`, `control_settle_other_receipt`). Register
+  regressions: tests/log/register.rs
+  `an_ambiguous_retirement_replays_the_receipt_and_fences_writes` (fails under
+  all three controls) and `retirement_and_birth_compete_for_the_same_head_slot`.
 
-question: Should retirement take precedence over birth preflight? For an in-scope
+question (answered): Should retirement take precedence over birth preflight? For an in-scope
   child with a stored `RetiredUnborn` slot, pass an empty `Birth` with
   `after: HeadVersion(u64::MAX)`. `Birth::initial_head` returns `Corrupted`
   on the version overflow, before `HeadAuthority::birth` reads or writes the
