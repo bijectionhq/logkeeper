@@ -98,8 +98,34 @@ impl BirthLoss {
         })
     }
 
-    pub fn finish(self, durable: DurablePoint) -> Head {
-        self.head(durable, None)
+    /// Settles the walk's durable point into the head to commit (API-v1
+    /// §4.2; the W2d-successor-effects ruling). A discovered checkpoint of
+    /// `db` is verified and its root fetched here, before the CAS: the head
+    /// is checkpoint-backed and carries that root. Only when the walk found
+    /// no checkpoint, or the discovered one fails `Checkpoint::verify`
+    /// definitely, does the SPEC §9 birth basis apply: the `Fork` the walk
+    /// named, else `Empty`.
+    pub fn finish(
+        self,
+        db: &DbRef,
+        durable: DurablePoint,
+        verifier: &dyn IdentityVerifier,
+        roots: &dyn RootFetch,
+    ) -> Head {
+        match durable {
+            DurablePoint::Checkpoint(cp) => {
+                let fetched = if cp.db.same_database(db) {
+                    cp.verify(verifier, roots).ok()
+                } else {
+                    None
+                };
+                match fetched {
+                    Some(root) => self.head(DurablePoint::Checkpoint(cp), Some(root.bytes)),
+                    None => self.head(DurablePoint::Empty, None),
+                }
+            }
+            point => self.head(point, None),
+        }
     }
 
     fn head(self, durable: DurablePoint, root: Option<Bytes>) -> Head {
@@ -174,6 +200,15 @@ pub fn check_seal_inputs(
         current.value.check_basis(db, verifier, Some(roots))?;
     }
     Ok(fetched_root)
+}
+
+/// A seal's last check before its CAS (the W2d-successor-effects ruling):
+/// a planned head that its own [`Head::check_basis`] rejects is refused, never
+/// committed. The roots were fetched and verified while planning
+/// ([`check_seal_inputs`], [`BirthLoss::finish`]), so this checks the basis
+/// against the head's cut, root digest and evidence without fetching again.
+pub fn check_planned(db: &DbRef, planned: &Head, verifier: &dyn IdentityVerifier) -> Result<(), Refusal> {
+    planned.check_basis(db, verifier, None)
 }
 
 /// Plan a seal from checked inputs without doing I/O. The observed version

@@ -163,8 +163,10 @@ impl Log {
         self.heads.set_annex(db, expected, annex).await
     }
 
-    /// Walks predecessors of a lost segment to determine its birth basis
-    /// (`Empty` or `Fork`, Ruling 5) when no flush checkpoint was supplied.
+    /// Walks predecessors of a lost segment to its durable point when no
+    /// flush checkpoint was supplied: the first checkpoint it discovers
+    /// (verified and its root fetched by `BirthLoss::finish`), else the
+    /// birth basis (`Empty` or `Fork`, Ruling 5).
     async fn birth_durable_point(&self, segment: &SegmentRef) -> DurablePoint {
         let mut cursor = segment.genesis.clone();
         for _ in 0..BirthLoss::MAX_LOOKUPS {

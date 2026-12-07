@@ -867,6 +867,9 @@ The other ends, for completeness (behaviour as today unless marked):
   - `basis: Lost { durable, evidence }`;
   - `root` is the `fetched.bytes` of `durable` when there is one, else `None`;
   - `end`, `chain` and `last_masking` come from the durable point, as `birth_durable_point` resolves it today.
+  - A checkpoint the walk discovers (`durable: None`) is verified and its root fetched before the CAS, as a
+    given one is; only if none is discoverable, or it fails definitely, is the basis `Empty` or the walk's `Fork`.
+    Both seals run `check_planned` (`Head::check_basis`) on the planned head before the CAS.
 
 ### 4.3 Irrevocability and wake refusal
 

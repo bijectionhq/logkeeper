@@ -2,7 +2,8 @@ use bytes::Bytes;
 use logkeeper_contract::{
     Birth, ColdImage, Cut, FeedKey,
     Checkpoint, DbId, DurablePoint, EndCause, Ending, Head, HeadVersion, KeeperId, LossEvidence,
-    Lsn, Next, Refusal, RootBasis, Unknown, UnknownCause, WriteError, fork_chain, root_digest,
+    Lsn, Next, Predecessor, Refusal, RootBasis, Unknown, UnknownCause, WriteError, fork_chain,
+    root_digest, EMPTY_CHAIN,
 };
 
 use super::support::{Q, World, hot, hot_parts, members, pool, rec, wake};
@@ -321,4 +322,102 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
         ),
         Ok(())
     );
+}
+
+/// W2d-successor-effects ruling (API-v1 §4.2, SPEC §9): a covered loss with
+/// `durable: None` after waking from a parked (checkpointed `Cold`) head
+/// settles on the parked checkpoint, its root fetched before the CAS, and the
+/// committed head passes its own basis check. When that root's fetch fails
+/// definitely, the loss falls back to the birth basis (`Empty`).
+#[tokio::test(start_paused = true)]
+async fn a_loss_after_waking_from_a_parked_head_keeps_its_fetched_root_or_falls_back_to_empty() {
+    for fetchable in [true, false] {
+        let world = World::new(Q);
+        let db = world.db(5);
+        let log = world.log(1);
+        let (head, first) = wake(&log, &db, 1).await;
+        let appended = first
+            .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
+            .await
+            .unwrap();
+        let root = Bytes::from_static(b"parked@2");
+        let parked = log
+            .seal(
+                &db,
+                head.version,
+                Next::Park {
+                    root: root.clone(),
+                    through: Lsn(2),
+                    chain: appended.chain,
+                    last_masking: Lsn(0),
+                },
+            )
+            .await
+            .unwrap()
+            .into_head();
+        let Head::Cold(ColdImage {
+            basis,
+            cut: Cut { through, chain, .. },
+            ..
+        }) = parked.value.clone()
+        else {
+            panic!("expected a parked head, got {:?}", parked.value)
+        };
+        world.roots.put(root.clone(), db.clone(), through, chain, basis);
+        let (woke, writer) = hot_parts(
+            log.seal(&db, parked.version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap(),
+        );
+        let segment = hot(&woke);
+        assert!(matches!(&segment.genesis.predecessor, Predecessor::Checkpoint(_)));
+        writer.append(Lsn(3), vec![rec(b"c")]).await.unwrap();
+        if !fetchable {
+            world.roots.forget_all();
+        }
+        let m = members(&segment);
+        world.keepers.stop(m[0]);
+        world.keepers.stop(m[1]);
+        let ended = log
+            .seal(
+                &db,
+                woke.version,
+                Next::End(Ending::Lost {
+                    evidence: LossEvidence {
+                        keepers: m[..2].to_vec(),
+                        statement: Bytes::from_static(b"lost after a parked wake"),
+                    },
+                    durable: None,
+                    successor: None,
+                }),
+            )
+            .await
+            .unwrap()
+            .into_head();
+        let Head::End {
+            cause: EndCause::Lost { successor: None },
+            end,
+            root: ended_root,
+            chain: ended_chain,
+            basis: RootBasis::Lost { durable, .. },
+            ..
+        } = ended.value.clone()
+        else {
+            panic!("expected a declared loss, got {:?}", ended.value)
+        };
+        if fetchable {
+            assert!(matches!(&durable, DurablePoint::Checkpoint(cp) if cp.through == through));
+            assert_eq!((end, ended_chain, ended_root), (through, chain, Some(root)));
+        } else {
+            assert_eq!(durable, DurablePoint::Empty);
+            assert_eq!((end, ended_chain, ended_root), (Lsn(0), EMPTY_CHAIN, None));
+        }
+        assert_eq!(
+            ended
+                .value
+                .check_basis(&db, &*world.keepers.identities(), Some(world.roots.as_ref())),
+            Ok(())
+        );
+        drop((first, writer));
+    }
 }

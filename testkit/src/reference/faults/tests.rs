@@ -10,7 +10,8 @@ use logkeeper_contract::{
     Birth,
     CellId, Clock, DbId, DbRef, EndCause, Ending, Head, Heads, KeeperId, LossEvidence, Lsn,
     Maintenance, Next, NoRoots, NodeId, PoolId, HeadReads, SegmentReads, Record, Refusal, Scope, UnknownCause,
-    Versioned, WriteError, Writer,
+    Versioned, WriteError, Writer, ColdImage, Cut, DurablePoint, EMPTY_CHAIN, FetchedRoot,
+    Predecessor, RootBasis, RootFetch, root_digest,
 };
 
 use crate::test_support::block_on;
@@ -366,5 +367,123 @@ fn a_writer_opens_on_an_expired_segment_and_its_first_append_is_expired() {
             writer.append(Lsn(1), vec![record(b"a")]).await.err(),
             Some(WriteError::Definite(Refusal::Expired))
         );
+    });
+}
+
+/// Roots a test can add and forget.
+#[derive(Default)]
+struct Roots(Mutex<Vec<FetchedRoot>>);
+
+impl RootFetch for Roots {
+    fn fetch_root(&self, db: &DbRef, digest: &[u8; 32]) -> Option<FetchedRoot> {
+        let roots = self.0.lock().unwrap();
+        roots
+            .iter()
+            .find(|r| r.db == *db && root_digest(&r.bytes) == *digest)
+            .cloned()
+    }
+}
+
+/// W2d-successor-effects ruling (API-v1 §4.2, SPEC §9), on the reference:
+/// a covered loss with `durable: None` after waking from a parked head
+/// settles on the parked checkpoint with its fetched root and passes its own
+/// basis check; when the root's fetch fails definitely, it falls back to the
+/// birth basis (`Empty`).
+#[test]
+fn a_loss_after_waking_from_a_parked_head_settles_on_its_root_or_the_birth_basis() {
+    block_on(async {
+        for fetchable in [true, false] {
+            let world = MemoryLog::world(Duration::from_secs(60));
+            let roots = Arc::new(Roots::default());
+            let log = MemoryLog::handle(
+                &world,
+                [1; 32],
+                NodeId(1),
+                CellId::new("cell").unwrap(),
+                PoolId::new("pool").unwrap(),
+                roots.clone(),
+            );
+            let cold = Heads::birth(&log, &db(), Birth::empty(db().db, Bytes::from_static(b"r")))
+                .await
+                .unwrap();
+            let (head, first) = Heads::seal(&log, &db(), cold.version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap()
+                .into_parts();
+            let first = first.unwrap();
+            let appended = first.append(Lsn(1), vec![record(b"a"), record(b"b")]).await.unwrap();
+            let root = Bytes::from_static(b"parked@2");
+            let parked = Heads::seal(
+                &log,
+                &db(),
+                head.version,
+                Next::Park {
+                    root: root.clone(),
+                    through: Lsn(2),
+                    chain: appended.chain,
+                    last_masking: Lsn(0),
+                },
+            )
+            .await
+            .unwrap()
+            .into_head();
+            let Head::Cold(ColdImage { basis, cut: Cut { through, chain, .. }, .. }) = parked.value.clone() else {
+                panic!("expected a parked head, got {:?}", parked.value)
+            };
+            roots.0.lock().unwrap().push(FetchedRoot {
+                bytes: root.clone(),
+                db: db(),
+                through,
+                chain,
+                basis,
+            });
+            let (woke, writer) = Heads::seal(&log, &db(), parked.version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap()
+                .into_parts();
+            let writer = writer.unwrap();
+            let segment = writer.segment().clone();
+            assert!(matches!(&segment.genesis.predecessor, Predecessor::Checkpoint(_)));
+            if !fetchable {
+                roots.0.lock().unwrap().clear();
+            }
+            hooks(&world).lose_quorum(segment.id);
+            let covered = Ending::Lost {
+                evidence: LossEvidence {
+                    keepers: vec![KeeperId(1), KeeperId(2)],
+                    statement: Bytes::from_static(b"two gone after a parked wake"),
+                },
+                durable: None,
+                successor: None,
+            };
+            let ended = Heads::seal(&log, &db(), woke.version, Next::End(covered))
+                .await
+                .unwrap()
+                .into_head();
+            let Head::End {
+                cause: EndCause::Lost { successor: None },
+                end,
+                root: ended_root,
+                chain: ended_chain,
+                basis: RootBasis::Lost { durable, .. },
+                ..
+            } = ended.value.clone()
+            else {
+                panic!("expected a declared loss, got {:?}", ended.value)
+            };
+            if fetchable {
+                assert!(matches!(&durable, DurablePoint::Checkpoint(cp) if cp.through == through));
+                assert_eq!((end, ended_chain, ended_root), (through, chain, Some(root)));
+            } else {
+                assert_eq!(durable, DurablePoint::Empty);
+                assert_eq!((end, ended_chain, ended_root), (Lsn(0), EMPTY_CHAIN, None));
+            }
+            let identities = hooks(&world).identities();
+            assert_eq!(
+                ended.value.check_basis(&db(), &*identities, Some(&*roots)),
+                Ok(())
+            );
+            drop((first, writer));
+        }
     });
 }

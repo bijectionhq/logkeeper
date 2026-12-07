@@ -935,9 +935,181 @@ fn successor_requests_the_birth_lookup_only_after_a_covered_loss() {
     assert_eq!(lost, segment);
     assert!(matches!(BirthLoss::step(&lost.genesis.predecessor), BirthStep::Fetch { id: SegmentId(9), .. }));
     assert!(matches!(
-        loss.finish(DurablePoint::Empty),
+        loss.finish(&db(), DurablePoint::Empty, ids(), &NoRoots),
         Head::End { end: Lsn(0), chain: EMPTY_CHAIN, root: None, cause: EndCause::Lost { .. }, .. }
     ));
+}
+
+/// A committed checkpoint of `db()` at 12, its root, and a root store that
+/// serves it: the basis of a parked `Cold` head.
+fn parked_checkpoint() -> (Checkpoint, Bytes, MapRoots) {
+    let writer = Signer::from_seed(&[42; 32]);
+    let mut g = genesis();
+    g.segment_key = writer.public_key();
+    let parked = SegmentRef::new(g);
+    let chain = chain_fold_leaves(chain_base(parked.id), &[[1; 32], [2; 32]]);
+    let root = Bytes::from_static(b"root@12");
+    let seal = BatchSeal::sign_batch(
+        &writer, parked.id, Lsn(12), Lsn(10), chain_base(parked.id), chain, [0; 32], Lsn(12),
+    );
+    let cp = Checkpoint::committed(&parked, Lsn(12), chain, root_digest(&root), Lsn(11), seal);
+    let mut roots = MapRoots(Default::default());
+    roots.0.insert(
+        (db(), root_digest(&root)),
+        FetchedRoot {
+            bytes: root.clone(),
+            db: db(),
+            through: Lsn(12),
+            chain,
+            basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+        },
+    );
+    (cp, root, roots)
+}
+
+fn covering_loss() -> LossEvidence {
+    LossEvidence {
+        keepers: vec![KeeperId(4), KeeperId(5)],
+        statement: Bytes::from_static(b"destroyed"),
+    }
+}
+
+/// W2d-successor-effects ruling (API-v1 §4.2, SPEC §9): a covered loss with
+/// `durable: None` after a wake from a checkpointed `Cold` head settles on the
+/// checkpoint the walk discovers, its root fetched before the CAS, and passes
+/// its own basis check. A checkpoint whose verification or fetch fails
+/// definitely falls back to the birth basis.
+#[test]
+fn a_loss_after_a_checkpointed_wake_settles_on_the_fetched_root_or_the_birth_basis() {
+    let (cp, root, roots) = parked_checkpoint();
+    let cold = Versioned {
+        value: Head::Cold(ColdImage {
+            root: root.clone(),
+            basis: RootBasis::Checkpoint(Box::new(cp.clone())),
+            cut: Cut { through: cp.through, chain: cp.chain, last_masking: cp.last_masking },
+        }),
+        version: HeadVersion(4),
+        annex: Bytes::new(),
+    };
+    assert_eq!(cold.value.check_basis(&db(), ids(), Some(&roots)), Ok(()));
+    // The wake installs the parked checkpoint itself as the predecessor.
+    let Planned::Install { base, predecessor, masking } =
+        successor(&cold, Next::Hot { checkpoint: None }, Recovered::NotRun, None).unwrap()
+    else {
+        panic!("a cold wake installs a segment");
+    };
+    assert_eq!(*predecessor, Predecessor::Checkpoint(Box::new(cp.clone())));
+    let mut woken = genesis();
+    woken.base = base;
+    woken.predecessor = *predecessor;
+    woken.masking_base = masking;
+    let hot = Versioned {
+        value: Head::hot(woken),
+        version: HeadVersion(5),
+        annex: Bytes::new(),
+    };
+    let lost = || {
+        let next = Next::End(Ending::Lost {
+            evidence: covering_loss(),
+            durable: None,
+            successor: None,
+        });
+        let Planned::FindBirth { segment, loss } =
+            successor(&hot, next, Recovered::Ran(FenceOutcome::NoQuorum), None).unwrap()
+        else {
+            panic!("a loss without a given checkpoint walks for its durable point");
+        };
+        // The walk finds the checkpoint without any predecessor fetch.
+        let BirthStep::Found(point) = BirthLoss::step(&segment.genesis.predecessor) else {
+            panic!("the woken segment names its checkpoint");
+        };
+        assert_eq!(point, DurablePoint::Checkpoint(Box::new(cp.clone())));
+        (loss, point)
+    };
+
+    let (loss, point) = lost();
+    let settled = loss.finish(&db(), point, ids(), &roots);
+    assert_eq!(
+        settled,
+        Head::End {
+            end: cp.through,
+            root: Some(root.clone()),
+            chain: cp.chain,
+            basis: RootBasis::Lost {
+                durable: DurablePoint::Checkpoint(Box::new(cp.clone())),
+                evidence: covering_loss(),
+            },
+            cause: EndCause::Lost { successor: None },
+            last_masking: cp.last_masking,
+        },
+    );
+    assert_eq!(settled.check_basis(&db(), ids(), Some(&roots)), Ok(()));
+    assert_eq!(check_planned(&db(), &settled, ids()), Ok(()));
+
+    // An unavailable root is a definite fetch failure: the birth basis.
+    let (loss, point) = lost();
+    let unfetched = loss.finish(&db(), point, ids(), &NoRoots);
+    // So is a fetched root that does not match the checkpoint.
+    let mut mismatched = MapRoots(Default::default());
+    for ((key_db, digest), fetched) in &roots.0 {
+        let mut fetched = fetched.clone();
+        fetched.through = Lsn(11);
+        mismatched.0.insert((key_db.clone(), *digest), fetched);
+    }
+    let (loss, point) = lost();
+    let mismatch = loss.finish(&db(), point, ids(), &mismatched);
+    for fallback in [unfetched, mismatch] {
+        assert_eq!(
+            fallback,
+            Head::End {
+                end: Lsn(0),
+                root: None,
+                chain: EMPTY_CHAIN,
+                basis: RootBasis::Lost {
+                    durable: DurablePoint::Empty,
+                    evidence: covering_loss(),
+                },
+                cause: EndCause::Lost { successor: None },
+                last_masking: Lsn(0),
+            },
+        );
+        assert_eq!(fallback.check_basis(&db(), ids(), Some(&roots)), Ok(()));
+        assert_eq!(check_planned(&db(), &fallback, ids()), Ok(()));
+    }
+}
+
+/// The seal guard (W2d-successor-effects ruling): the head the defect
+/// committed, a checkpoint-backed loss without the checkpoint's root, fails
+/// its own basis check, so `check_planned` refuses it before any CAS.
+#[test]
+fn the_seal_guard_refuses_a_planned_head_that_fails_its_basis_check() {
+    let (cp, root, _) = parked_checkpoint();
+    let planned = |root: Option<Bytes>| Head::End {
+        end: cp.through,
+        root,
+        chain: cp.chain,
+        basis: RootBasis::Lost {
+            durable: DurablePoint::Checkpoint(Box::new(cp.clone())),
+            evidence: covering_loss(),
+        },
+        cause: EndCause::Lost { successor: None },
+        last_masking: cp.last_masking,
+    };
+    assert_eq!(check_planned(&db(), &planned(None), ids()), Err(Refusal::InvalidBasis));
+    assert_eq!(check_planned(&db(), &planned(Some(root)), ids()), Ok(()));
+    // A loss basis under another cause is refused as well.
+    let Head::End { end, root, chain, basis, last_masking, .. } = planned(None) else {
+        unreachable!()
+    };
+    let terminal = Head::End {
+        end,
+        root,
+        chain,
+        basis,
+        cause: EndCause::Terminal { last: None, memo: Bytes::new() },
+        last_masking,
+    };
+    assert_eq!(check_planned(&db(), &terminal, ids()), Err(Refusal::UnprovenLoss));
 }
 
 #[test]

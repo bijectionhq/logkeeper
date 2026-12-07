@@ -33,6 +33,11 @@ impl TestRoots {
             },
         );
     }
+
+    /// Forgets every root: each later fetch fails definitely.
+    pub(super) fn forget_all(&self) {
+        self.0.lock().clear();
+    }
 }
 
 impl RootFetch for TestRoots {

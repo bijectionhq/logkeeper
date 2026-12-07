@@ -1,6 +1,6 @@
 use logkeeper_contract::{
     DbRef, FenceOutcome, Head, HeadRecord, HeadVersion, Next, Planned, Recovered, Refusal,
-    Sealed, Versioned, WriteResult, check_seal_inputs, successor,
+    Sealed, Versioned, WriteResult, check_planned, check_seal_inputs, successor,
 };
 use logkeeper_law as law;
 
@@ -88,7 +88,8 @@ impl Log {
         let value = match plan {
             Planned::Commit(head) => head,
             Planned::FindBirth { segment, loss } => {
-                loss.finish(self.birth_durable_point(&segment).await)
+                let durable = self.birth_durable_point(&segment).await;
+                loss.finish(db, durable, self.verifier(), roots.as_ref())
             }
             Planned::Install { base, predecessor, masking } => {
                 *sent = true;
@@ -107,6 +108,9 @@ impl Log {
             }
             Planned::Fence(_) => return Err(Refusal::Corrupted.into()),
         };
+        // A head that fails its own basis check is refused, never committed.
+        // Only an `Install` prepared a segment, and its `Hot` head always passes.
+        check_planned(db, &value, self.verifier())?;
 
         // 7. CAS from `expected`.
         let record = HeadRecord {

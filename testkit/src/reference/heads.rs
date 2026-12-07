@@ -6,7 +6,7 @@ use logkeeper_contract::{
     Birth, BirthLoss, BirthStep, BoxFuture, DbRef, DurablePoint, EMPTY_CHAIN, FenceOutcome, Head,
     HeadRecord, HeadSlot, HeadVersion, Heads, Key32, LOG_FORMAT, MAX_HEAD_ANNEX, Next, Planned,
     Recovered, Refusal, RetireUnborn, RetireUnbornOutcome, Sealed, SegmentGenesis, SegmentId, SegmentKeys, SegmentRef,
-    UnknownCause, Versioned, WriteError, WriteResult, check_seal_inputs, successor,
+    UnknownCause, Versioned, WriteError, WriteResult, check_planned, check_seal_inputs, successor,
 };
 use logkeeper_law as law;
 
@@ -60,7 +60,12 @@ impl MemoryLog {
                 let version = HeadVersion(observed.version.0.checked_add(1).ok_or(Refusal::Exhausted)?);
                 let value = match plan {
                     Planned::Commit(head) => head,
-                    Planned::FindBirth { segment, loss } => loss.finish(birth_durable_point(&world, &segment)),
+                    Planned::FindBirth { segment, loss } => loss.finish(
+                        db,
+                        birth_durable_point(&world, &segment),
+                        verifier.as_ref(),
+                        roots.as_ref(),
+                    ),
                     Planned::Install { base, predecessor, masking } => {
                         let writer = self.key;
                         world.nonce += 1;
@@ -106,6 +111,9 @@ impl MemoryLog {
                     }
                     Planned::Fence(_) => return Err(Refusal::Corrupted.into()),
                 };
+                // A head that fails its own basis check is refused, never
+                // committed (as `Log::seal`). An `Install`'s `Hot` head passes.
+                check_planned(db, &value, verifier.as_ref())?;
                 // CAS.
                 if let Some(segment) = &hot {
                     if let Some(end) = fenced_end {
