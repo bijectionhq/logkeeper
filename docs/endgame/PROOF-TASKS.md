@@ -1327,7 +1327,7 @@ ruling (logkeeper-c7, 2026-12-07): replace the two unreal controls ("keep a mark
   `stale_never_restored`).
 
 ## POOLFEED-OWNER-OUTBOX Durable source replay and exact acceptance times
-status: claimed LK-A 2026-12-07T21:25
+status: written 4d71ef84cfc42aec2939a20bfc6cce22ef5688fd
 files: keeper/src/advances/{outbox,shard}.rs; keeper/src/store/{advance_checkpoint,change,commit,tests,wal}.rs
 obligation: An outbox observation is replayable in the same source incarnation and scope-wide
   offset after WAL sync, WAL replay and advance checkpoint publication. Preserve the original
@@ -1342,9 +1342,19 @@ maps-to: `SegmentStore::advance_outbox`, `AdvanceFeed::select_outbox`, `Retained
 mutation-controls: Publish staged advances before WAL sync, substitute the retention time for
   the acceptance time, reuse the cursor after switching source or range, apply a live floor
   outside its interval, or reset the high-water mark when reclaiming a shard.
+finding (LK-A, 2026-12-07): proved in `verification/lean/Logkeeper/Feed/Outbox.lean`
+  (`push_valid`, `evict_valid`, `push_exact`, `evict_keeps`, `chain_head_le`, `flush_published`,
+  `replay_stamps`, `refuses_foreign`, `selection_bound`, `outside_gap`, `resume_*`,
+  `load_error_no_position`, `loads_after_release`), with controls `rollback_control`,
+  `early_publish_control`, `foreign_cursor_control` and `lock_control`. Two controls are proved
+  elsewhere: a live floor outside its interval is `Feed/RangeIndex.scope_wide_floor_control`
+  (`scopeFloor_isolated`), and a high-water reset on reclamation breaks
+  `Feed/Reclamation.Step.high_monotone`. The incarnation across reopen is
+  `Feed/Restart.restart_keeps_generation`; eviction differences after reopen are
+  `Feed/Restart.window_reopen_behind_live`.
 
 ## POOLFEED-OWNER-INDEX Owner order and checkpoint reconstruction
-status: todo
+status: claimed LK-A 2026-12-07T21:45
 files: contract/src/advances.rs; keeper/src/advances/owner.rs; keeper/src/advances/owner/{checkpoints,tests}.rs
 obligation: A source entry acquires one owner position only after its predecessor for
   that incarnation. Replaying a known observation returns the same position. An indexed
