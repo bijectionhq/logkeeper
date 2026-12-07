@@ -1399,7 +1399,7 @@ mutation-controls: Use the scope-wide offset as the stream sequence, reuse the s
   retention without reserving a gap position, or make Append acquire the source WAL stripe.
 
 ## POOLFEED-OWNER-FLOORS Indexed owner and source retention
-status: claimed LK-B 2026-12-07T23:45
+status: written 9d4865d48800fe5d57af2a5e542dd382cc3964cf
 files: keeper/src/advances/owner.rs; keeper/src/advances/owner/{retention,tests}.rs; keeper/src/store/{owner,tests}.rs; keeper/src/store/owner/codec.rs
 obligation: A live key raises the owner and each affected source floor only inside the
   key's interval. An empty aged key contributes its discarded positions to monotone
