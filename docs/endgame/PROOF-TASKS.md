@@ -1432,7 +1432,7 @@ finding (LK-A, 2026-12-07): proved in `verification/lean/Logkeeper/Feed/OwnerInd
   `backfill_floor <= retired_floor`, which `begin_backfill` and `discard` maintain.
 
 ## POOLFEED-OWNER-WAL Durable owner positions and checkpoint deltas
-status: claimed LK-A 2026-12-07
+status: written aa29f61992055798644f57ac51d0c8b3884f7894
 files: keeper/src/store/{owner,tests}.rs; keeper/src/store/owner/codec.rs
 obligation: An acknowledgement or read reflects only the synced owner prefix. A synced
   replay restores the same owner generation, source positions and times, and local and
@@ -1443,6 +1443,21 @@ maps-to: OwnerJournal::{open,ingest,watermark,checkpoint,replicate_checkpoint,pa
 mutation-controls: Expose the unsynced prefix after a write or replay sync failure, renew the
   generation on ordinary reopen, omit the recorded owner sequence or checkpoint delta,
   or accept the header for a different stream or owner.
+finding (LK-A, 2026-12-07): proved in `verification/lean/Logkeeper/Feed/OwnerWal.lean`:
+  `write_keeps`, `fenced_refuses`, `read_reflects_synced`, `acked_is_synced`, `open_binds`,
+  `open_refuses_foreign`, `open_needs_sync`, `reopen_restores`, `reopen_after_fence`, and the
+  per-record replay agreement `accepted_replays`/`unrecorded_ingest_is_quiet`,
+  `backfill_replays`/`unrecorded_backfill_is_quiet`, `watermark_replays`/
+  `unrecorded_watermark_is_quiet`, `checkpoint_replays`/`unrecorded_checkpoint_is_quiet` with
+  `replayed_checkpoint_exact`. Controls: `unsynced_read_control`, `renewed_generation_control`,
+  `foreign_header_control`, `unsynced_open_control`, `omitted_position_control`,
+  `omitted_delta_control`. "Owner I/O never takes the segment WAL lock" is by inspection:
+  `SegmentStore::step` hands every owner request to `OwnerJournals` without entering `commit`,
+  and `OwnerJournals` takes only its own mutexes and the per-stream `owner.lock`. A Rust
+  regression would have to hold the segment WAL lock in a test and show an owner mutation still
+  completes. `Replica`, `Marker`, `Closed`, `CheckpointFloor` and `Prune` replay the same
+  deterministic operation from the same recorded arguments; only the generic
+  `agree`/`quiet` premise covers them.
 
 ## POOLFEED-OWNER-SOURCE Source sequence assignment survives retries and retention
 status: written a8b0f4930506665cdabc43b31a930b493e9111b0
