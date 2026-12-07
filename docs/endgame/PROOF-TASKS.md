@@ -1106,7 +1106,7 @@ mutation-controls: Charge per socket, release the request at disconnect, or
   regressions must fail.
 
 ## AUDIT4-B2-lifetime Node pools follow load and keeper idle expiry
-status: todo
+status: claimed LK-A 2026-12-07
 files: net/src/transport/{client,pool,serve}.rs
 obligation: For each keeper and current certificate, the node selects from
   at most two connections. A second dial starts under load. A renewed
