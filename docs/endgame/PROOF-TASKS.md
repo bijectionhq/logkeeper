@@ -1530,7 +1530,7 @@ mutation-controls: Count markers instead of checking identities, compare only ke
 
 ## LKVIEW-PREDECESSOR-RETENTION Route grace cannot expire a retained cursor
 
-status: todo
+status: claimed LK-B 2026-12-07T16:26Z
 files: keeper/src/store/owner/{incoming,views}.rs; keeper/src/store/owner/tests/ranges.rs
 obligation: A closed predecessor serves its retained entries and then its terminal successor starts. Its ordinary indexed retention floors and checkpoint evidence govern cursor expiry. Expiring an old owner route requires a fresh route lookup and has no effect on the cursor's data retention.
 maps-to: `OwnerJournals::page`; `OwnerStream::read_page`; `Views::get`.
