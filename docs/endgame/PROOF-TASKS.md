@@ -1012,7 +1012,7 @@ mutation-controls: Remove the active-tail sync. The startup regression
   with an injected sync failure must fail.
 
 ## AUDIT3-S13 Double-buffered WAL commit
-status: todo
+status: claimed LK-A 2026-12-07
 files: keeper/src/store/{commit,tests}.rs
 obligation: A detached group owns a fixed ticket frontier. Decisions into
   the next buffer may observe staged state while the first group syncs.
