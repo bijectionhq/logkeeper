@@ -1468,7 +1468,7 @@ mutation-controls: Renumber retained positions, drop a live floor, reset a retir
   old descriptor after a failed rename or directory sync.
 
 ## POOLFEED-OWNER-SEND Bound one source's authenticated forward turn
-status: todo
+status: claimed LK-B 2026-12-07T22:30
 files: server/src/advance_forwarder.rs; server/src/serve/serve_tests.rs; keeper/src/store/source_wal.rs; net/src/transport/client.rs
 obligation: A turn addresses only a ranked keeper in the source's cell. Numbering advances by a
   bounded page and waits for the sampled cut to sync. Each owner resumes from its own durable
