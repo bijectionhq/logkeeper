@@ -67,15 +67,23 @@ impl PoolFeed for Log {
 impl Log {
     /// Discover only the keeper ranges intersecting the selection and the
     /// held predecessor cursors the client still has to drain.
-    pub async fn advance_routes(
-        &self, keeper: KeeperId, interval: &FeedKeyRange, held: &[AdvanceStream],
-    ) -> ReadResult<AdvanceRouting> {
+    pub async fn advance_routes(&self, interval: &FeedKeyRange, held: &[AdvanceStream]) -> ReadResult<AdvanceRouting> {
         let scope = Scope { cell: self.heads.cell.clone(), pool: self.heads.pool.clone() };
         let request = SegRequest::AdvanceRoutes { scope, interval: interval.clone(), held: held.to_vec() };
-        match self.call(keeper, request).await {
-            Ok(SegReply::AdvanceRoutes(routes)) => Ok(routes),
-            reply => Err(refusal(read_error(reply))),
+        let seeds: Vec<_> = self.segments.io.keepers.lock().candidates.iter().take(3)
+            .map(|candidate| candidate.member.keeper).collect();
+        let mut failure = OwnerReadError::Unavailable;
+        for keeper in seeds {
+            match self.call(keeper, request.clone()).await {
+                Ok(SegReply::AdvanceRoutes(routes)) => return Ok(routes),
+                reply => match read_error(reply) {
+                    OwnerReadError::Busy => failure = OwnerReadError::Busy,
+                    OwnerReadError::Invalid => return Err(Refusal::Corrupted),
+                    _ => {}
+                }
+            }
         }
+        Err(refusal(failure))
     }
 
     fn check_advance_scope(&self, stream: &AdvanceStream) -> ReadResult<()> {
