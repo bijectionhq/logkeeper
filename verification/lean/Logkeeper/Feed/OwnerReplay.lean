@@ -100,10 +100,32 @@ theorem gapOk_spec {r : Record} (ok : gapOk r = true) : GapOk r := by
   | none => rfl
   | some _ => simp [c] at isNone
 
+/-- The chain check of `restore_record` (27641e95): a gap starts at or
+above its source's last restored position, `positions.last` or `retired`. -/
+def chainOk (last : Nat) (r : Record) : Bool :=
+  match r.gapAfter with
+  | none => true
+  | some after => decide (last ≤ after)
+
+theorem chainOk_spec {last : Nat} {r : Record} (ok : chainOk last r = true) :
+    ∀ after, r.gapAfter = some after → last ≤ after := by
+  intro after gap
+  unfold chainOk at ok
+  rewrite [gap] at ok
+  exact of_decide_eq_true ok
+
+theorem chainOk_of {last : Nat} {r : Record} (reach : ∀ after, r.gapAfter = some after → last ≤ after) :
+    chainOk last r = true := by
+  unfold chainOk
+  cases gap : r.gapAfter with
+  | none => rfl
+  | some after => exact decide_eq_true (reach after gap)
+
 /-- `ReplayIndex::restore_record`, which `record` asserts. -/
 def restoreRecord (idx : Index) (r : Record) : Option Index :=
   if lastOwner idx.floor idx.records + 1 = r.ownerSeq ∧ r.sequence ≠ 0 ∧ gapOk r = true ∧
-      lastSource idx.retired r.source idx.records < r.sequence then
+      lastSource idx.retired r.source idx.records < r.sequence ∧
+      chainOk (lastSource idx.retired r.source idx.records) r = true then
     some { idx with records := r :: idx.records }
   else none
 
@@ -115,6 +137,12 @@ def Consecutive (floor : Nat) : List Record → Prop
   | [] => True
   | r :: rs => r.ownerSeq = lastOwner floor rs + 1 ∧ Consecutive floor rs
 
+/-- A gap names a jump that starts at or above every earlier position of its
+source: `begin_backfill` records `gap_after: Some(previous_high)`, and
+`restore_record` refuses any other gap (27641e95). -/
+abbrev Chained (a b : Record) : Prop :=
+  a.source = b.source → ∀ after, a.gapAfter = some after → b.sequence ≤ after
+
 theorem consecutive_cons {floor : Nat} {r : Record} {rs : List Record} :
     Consecutive floor (r :: rs) ↔ r.ownerSeq = lastOwner floor rs + 1 ∧ Consecutive floor rs :=
   Iff.rfl
@@ -125,6 +153,8 @@ structure Wf (idx : Index) : Prop where
   above : ∀ r ∈ idx.records, idx.retired r.source < r.sequence
   gaps : ∀ r ∈ idx.records, gapOk r = true
   consecutive : Consecutive idx.floor idx.records
+  chained : idx.records.Pairwise Chained
+  floored : ∀ r ∈ idx.records, ∀ after, r.gapAfter = some after → idx.retired r.source ≤ after
 
 theorem lastOwner_ge {floor : Nat} {rs : List Record} (pw : rs.Pairwise Later) {b : Record}
     (mem : b ∈ rs) : b.ownerSeq ≤ lastOwner floor rs := by
@@ -155,6 +185,18 @@ theorem lastSource_ge {retired : Source → Nat} : ∀ {rs : List Record}, rs.Pa
 
 theorem lastSource_lt {retired : Source → Nat} {src : Source} {x : Nat} : ∀ {rs : List Record},
     retired src < x → (∀ b ∈ rs, b.source = src → b.sequence < x) → lastSource retired src rs < x := by
+  intro rs
+  induction rs with
+  | nil => intro low _; exact low
+  | cons a l ih =>
+    intro low bound
+    rewrite [lastSource_cons]
+    by_cases same : a.source = src
+    · rewrite [if_pos same]; exact bound a (List.mem_cons.mpr (Or.inl rfl)) same
+    · rewrite [if_neg same]; exact ih low (fun b hb => bound b (List.mem_cons.mpr (Or.inr hb)))
+
+theorem lastSource_le {retired : Source → Nat} {src : Source} {x : Nat} : ∀ {rs : List Record},
+    retired src ≤ x → (∀ b ∈ rs, b.source = src → b.sequence ≤ x) → lastSource retired src rs ≤ x := by
   intro rs
   induction rs with
   | nil => intro low _; exact low
@@ -236,11 +278,12 @@ theorem restore_preserves_wf {idx : Index} {r : Record} {next : Index} (wf : Wf 
     (restored : restoreRecord idx r = some next) : Wf next := by
   unfold restoreRecord at restored
   by_cases ok : lastOwner idx.floor idx.records + 1 = r.ownerSeq ∧ r.sequence ≠ 0 ∧ gapOk r = true ∧
-      lastSource idx.retired r.source idx.records < r.sequence
+      lastSource idx.retired r.source idx.records < r.sequence ∧
+      chainOk (lastSource idx.retired r.source idx.records) r = true
   · rewrite [if_pos ok] at restored
     cases restored
-    obtain ⟨owner, _, gap, fresh⟩ := ok
-    refine ⟨?_, ?_, ?_, ?_⟩
+    obtain ⟨owner, _, gap, fresh, chain⟩ := ok
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
     · refine List.pairwise_cons.mpr ⟨fun b hb => ⟨?_, fun hs => ?_⟩, wf.later⟩
       · have := lastOwner_ge (floor := idx.floor) wf.later hb
         omega
@@ -259,6 +302,16 @@ theorem restore_preserves_wf {idx : Index} {r : Record} {next : Index} (wf : Wf 
       · rewrite [same]; exact gap
       · exact wf.gaps b inner
     · exact consecutive_cons.mpr ⟨owner.symm, wf.consecutive⟩
+    · refine List.pairwise_cons.mpr ⟨fun b hb hs after hgap => ?_, wf.chained⟩
+      have below := lastSource_ge (retired := idx.retired) wf.later hb
+      rewrite [← hs] at below
+      exact Nat.le_trans below (chainOk_spec chain after hgap)
+    · intro b hb after hgap
+      show idx.retired b.source ≤ after
+      rcases List.mem_cons.mp hb with same | inner
+      · rewrite [same] at hgap ⊢
+        exact Nat.le_trans (retired_le_lastSource (src := r.source) wf.above) (chainOk_spec chain after hgap)
+      · exact wf.floored b inner after hgap
   · rewrite [if_neg ok] at restored
     cases restored
 
@@ -302,7 +355,10 @@ theorem evict_preserves_wf {idx : Index} {rest : List Record} {removed : Record}
   obtain ⟨restPw, _, cross⟩ := List.pairwise_append.mp pw
   have inRecords : ∀ r ∈ rest, r ∈ idx.records := fun r hr => by
     rewrite [shape]; exact List.mem_append.mpr (Or.inl hr)
-  refine ⟨restPw, ?_, fun r hr => wf.gaps r (inRecords r hr), ?_⟩
+  have pc := wf.chained
+  rewrite [shape] at pc
+  obtain ⟨restChained, _, crossChained⟩ := List.pairwise_append.mp pc
+  refine ⟨restPw, ?_, fun r hr => wf.gaps r (inRecords r hr), ?_, restChained, ?_⟩
   · intro r hr
     show setRetired idx.retired removed.source removed.sequence r.source < r.sequence
     rewrite [setRetired_apply]
@@ -313,6 +369,13 @@ theorem evict_preserves_wf {idx : Index} {rest : List Record} {removed : Record}
   · have c := wf.consecutive
     rewrite [shape] at c
     exact consecutive_drop_oldest c
+  · intro r hr after hgap
+    show setRetired idx.retired removed.source removed.sequence r.source ≤ after
+    rewrite [setRetired_apply]
+    by_cases same : r.source = removed.source
+    · rewrite [if_pos same]
+      exact crossChained r hr removed (List.mem_singleton.mpr rfl) same after hgap
+    · rewrite [if_neg same]; exact wf.floored r (inRecords r hr) after hgap
 
 /-- Eviction only raises a source's retirement floor. -/
 theorem evict_raises_retired {idx : Index} {rest : List Record} {removed : Record}
@@ -354,7 +417,9 @@ theorem wf_tail {floor : Nat} {retired : Source → Nat} {a : Record} {l : List 
   ⟨(List.pairwise_cons.mp wf.later).2,
     fun r hr => wf.above r (List.mem_cons.mpr (Or.inr hr)),
     fun r hr => wf.gaps r (List.mem_cons.mpr (Or.inr hr)),
-    (consecutive_cons.mp wf.consecutive).2⟩
+    (consecutive_cons.mp wf.consecutive).2,
+    (List.pairwise_cons.mp wf.chained).2,
+    fun r hr => wf.floored r (List.mem_cons.mpr (Or.inr hr))⟩
 
 /-- `snapshot` writes the retained records oldest first; reading them back on
 top of the same head floor and retired floors rebuilds the same index. -/
@@ -371,14 +436,55 @@ theorem snapshot_restores_index : ∀ {floor : Nat} {retired : Source → Nat} {
     have positive := wf.above a (List.mem_cons.mpr (Or.inl rfl))
     have fresh : lastSource retired a.source l < a.sequence :=
       lastSource_lt positive (fun b hb hs => (List.pairwise_cons.mp wf.later).1 b hb |>.2 hs.symm)
+    have chain : chainOk (lastSource retired a.source l) a = true :=
+      chainOk_of (fun after gap => lastSource_le (wf.floored a (List.mem_cons.mpr (Or.inl rfl)) after gap)
+        (fun b hb hs => (List.pairwise_cons.mp wf.chained).1 b hb hs.symm after gap))
     have ok : lastOwner floor l + 1 = a.ownerSeq ∧ a.sequence ≠ 0 ∧ gapOk a = true ∧
-        lastSource retired a.source l < a.sequence :=
-      ⟨owner.symm, by omega, wf.gaps a (List.mem_cons.mpr (Or.inl rfl)), fresh⟩
+        lastSource retired a.source l < a.sequence ∧ chainOk (lastSource retired a.source l) a = true :=
+      ⟨owner.symm, by omega, wf.gaps a (List.mem_cons.mpr (Or.inl rfl)), fresh, chain⟩
     have step : restoreRecord ⟨floor, retired, l⟩ a = some ⟨floor, retired, a :: l⟩ := by
       unfold restoreRecord
       exact if_pos ok
     rewrite [restoreAll_cons, step]
     rfl
+
+/-- An empty index with any head floor and retired floors (`restore_floor`)
+is well formed. -/
+theorem empty_wf (floor : Nat) (retired : Source → Nat) : Wf ⟨floor, retired, []⟩ :=
+  ⟨List.Pairwise.nil, fun _ h => by simp at h, fun _ h => by simp at h, True.intro, List.Pairwise.nil,
+    fun _ h => by simp at h⟩
+
+/-- Every accepted sequence of `restore_record` calls keeps the index well
+formed. -/
+theorem restoreAll_preserves_wf : ∀ (rs : List Record) {idx next : Index},
+    Wf idx → restoreAll idx rs = some next → Wf next := by
+  intro rs
+  induction rs with
+  | nil =>
+    intro idx next wf restored
+    have same : some idx = some next := restored
+    cases same
+    exact wf
+  | cons r rs ih =>
+    intro idx next wf restored
+    rewrite [restoreAll_cons] at restored
+    cases step : restoreRecord idx r with
+    | none =>
+      rewrite [step] at restored
+      simp at restored
+    | some mid =>
+      rewrite [step] at restored
+      exact ih (restore_preserves_wf wf step) restored
+
+/-- Chained is discharged by the restore check (27641e95): any image that
+`restore_record` accepts, record by record, has chained gaps and gaps at or
+above their source's retired floor. The live `record` path goes through
+`restore_record` and eviction, which `restore_preserves_wf` and
+`evict_preserves_wf` cover. -/
+theorem restored_image_is_chained {floor : Nat} {retired : Source → Nat} {image : List Record}
+    {next : Index} (restored : restoreAll ⟨floor, retired, []⟩ image = some next) :
+    next.records.Pairwise Chained :=
+  (restoreAll_preserves_wf image (empty_wf floor retired) restored).chained
 
 /-! ## Gaps and evictions intersecting the pinned span -/
 
@@ -416,11 +522,6 @@ def gapCrosses (upper : Nat) : Option Record → Bool
 def spanExpired (idx : Index) (src : Source) (lower upper : Nat) : Bool :=
   decide (lower < upper) &&
     (decide (lower < idx.retired src) || gapCrosses upper (firstGap src lower idx.records))
-
-/-- A gap names a jump that starts at or above every earlier position of its
-source: `begin_backfill` records `gap_after: Some(previous_high)`. -/
-abbrev Chained (a b : Record) : Prop :=
-  a.source = b.source → ∀ after, a.gapAfter = some after → b.sequence ≤ after
 
 theorem firstGap_sound {src : Source} {lower : Nat} {g : Record} : ∀ {rs : List Record},
     firstGap src lower rs = some g → g ∈ rs ∧ isGapAfter src lower g = true := by
@@ -498,12 +599,12 @@ theorem gap_in_span_is_found {src : Source} {lower upper : Nat} : ∀ {rs : List
         rewrite [older] at found
         simp [gapCrosses] at found
 
-theorem gap_in_span_expires {idx : Index} (wf : Wf idx) (chained : idx.records.Pairwise Chained)
+theorem gap_in_span_expires {idx : Index} (wf : Wf idx)
     {src : Source} {lower upper : Nat} {g : Record} {after : Nat} (mem : g ∈ idx.records)
     (same : g.source = src) (low : lower < g.sequence) (gap : g.gapAfter = some after)
     (cross : after < upper) (span : lower < upper) :
     spanExpired idx src lower upper = true := by
-  have found := gap_in_span_is_found chained wf.gaps mem same low gap cross
+  have found := gap_in_span_is_found wf.chained wf.gaps mem same low gap cross
   simp only [spanExpired, found, Bool.or_true, Bool.and_true, decide_eq_true_eq]
   exact span
 
@@ -584,14 +685,14 @@ theorem owner_expiry_requires_held_span {α : Type} {idx : Index} {high : Source
         exact List.any_eq_true.mpr ⟨entry, mem, by simp [unheld, hh, live, lt]⟩
 
 theorem gap_in_pinned_span_returns_floor {α : Type} {idx : Index} (wf : Wf idx)
-    (chained : idx.records.Pairwise Chained) {high : Source → Option Nat} {after : Source → Nat}
+    {high : Source → Option Nat} {after : Source → Nat}
     {through : List (Source × Nat)} {select : α} {src : Source} {upper : Nat}
     (pinned : (src, upper) ∈ through) (held : through.any (unheld high after) = false)
     {g : Record} {gapFrom : Nat} (mem : g ∈ idx.records) (same : g.source = src)
     (low : after src < g.sequence) (gap : g.gapAfter = some gapFrom) (cross : gapFrom < upper)
     (span : after src < upper) :
     ownerReplay idx high after through select = .expired idx.floor := by
-  have expires := gap_in_span_expires wf chained mem same low gap cross span
+  have expires := gap_in_span_expires wf mem same low gap cross span
   have invalid : pageValid idx after through = false := by
     cases valid : pageValid idx after through with
     | false => rfl
@@ -1063,6 +1164,26 @@ theorem control_retired_prefix :
     let idx : Index := ⟨1, fun _ => 5, [⟨2, oldSource, 7, none, none⟩]⟩
     spanExpired idx oldSource 3 9 = true ∧ spanExpiredIgnoringRetirement idx oldSource 3 9 = false ∧
       stabbed 3 5 [7] = [] ∧ firstAbove 3 [7] = some 7 := by
+  decide
+
+/-- Restore without the chain check (before 27641e95): a gap behind its
+source's earlier position restores, and behind a non-crossing gap the page
+serves a span that the later gap crosses. -/
+def restoreUnchained (idx : Index) (r : Record) : Option Index :=
+  if lastOwner idx.floor idx.records + 1 = r.ownerSeq ∧ r.sequence ≠ 0 ∧ gapOk r = true ∧
+      lastSource idx.retired r.source idx.records < r.sequence then
+    some { idx with records := r :: idx.records }
+  else none
+
+def restoreAllUnchained (idx : Index) : List Record → Option Index
+  | [] => some idx
+  | r :: rs => (restoreUnchained idx r).bind (fun next => restoreAllUnchained next rs)
+
+theorem control_unchained_restore :
+    let image : List Record := [⟨1, oldSource, 8, some 7, none⟩, ⟨2, oldSource, 12, some 2, none⟩]
+    (restoreAll ⟨0, fun _ => 0, []⟩ image).isSome = false ∧
+      (restoreAllUnchained ⟨0, fun _ => 0, []⟩ image).isSome = true ∧
+      spanExpired ⟨0, fun _ => 0, image.reverse⟩ oldSource 5 6 = false ∧ decide (2 < 6) = true := by
   decide
 
 /-- Partial replica loss: a mutant that lets the first expiry win over a busy
