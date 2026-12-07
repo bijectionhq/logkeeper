@@ -1213,6 +1213,17 @@ ruling (logkeeper-c7, 2026-12-07): amend the obligation to the shipped v2 hash, 
   (range_id = start, end, birth). Scope correctness comes from the per-scope view snapshot, and
   two pools never share a ranking input set. Cross-pool load correlation for identical range ids
   is a cost, not a safety property. No source change.
+question: Proved in `verification/lean/Logkeeper/Feed/OwnerRanking.lean`: the loop equals the
+  first three of the strictly descending ranking (`owners_eq`, `owners_sorted`, `owners_best`),
+  permutation and duplicate invariance (`owners_congr`, `owners_perm`, `owners_duplicate`), and an
+  injective owner key over start, end flag, end and birth (`ownerKey_injective`,
+  `message_injective`), with Lean controls for dropping each field, truncation and double
+  occupancy; the golden tests in `contract/tests/advance_owners.rs` are the Rust controls. The
+  control "rank over a membership list not taken from the stream's own scope" is a caller
+  property (`Views::install`, `range_owner`, the `forwarding.rs` view loop, `AdvanceForwarder::new`
+  each build the stream and the members from one scope's view); no regression observes it. Should
+  a source lane add one (two pools with different memberships ranking one range id), or is
+  inspection of those four call sites enough?
 
 ## AUDIT4-B6 Advance shard reclamation preserves the resume floor
 status: written cb7082508b8ae87e134e6c7b28e7a0d22b4de2d0
