@@ -1104,6 +1104,15 @@ mutation-controls: Replace `last <= seq` by `last >= seq` (a full set then keeps
   sequence), drop `pop_last` (the set exceeds `limit`), or drop the `break` guard so a full set
   always evicts its greatest element for a greater one. The
   `prefix_ranges_include_the_start_and_exclude_the_end` test must fail for each.
+question: Proved in `verification/lean/Logkeeper/Feed/FirstLimit.lean` (`first_eq`, `first_least`,
+  `ranking_sorted`, `ranking_mem`, controls `stop_and_pop_controls`) for `0 < limit`, under the premise
+  that no sequence appears in two visited node sets. Two parts of the obligation as LK-A wrote it
+  do not hold for `first` itself: (a) for `limit = 0` the loop inserts every sequence
+  (`limit_zero_control`); only `ScopeFeed::select`'s `limit == 0` guard makes the page empty;
+  (b) with a sequence in two visited sets, `pop_last` then a no-op insert drops an element. The
+  premise holds because `RangeIndex::insert` refuses a held sequence and `visit` hands over
+  disjoint subtrees, but `Feed/RangeIndex.lean`'s `Visits` does not state disjointness. Accept
+  the guard as the `limit = 0` clause, and should disjointness of `visit` become its own task?
 
 ## UNBORN-FENCE An unborn fence and a birth never both succeed
 status: blocked
