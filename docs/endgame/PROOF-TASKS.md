@@ -978,7 +978,7 @@ mutation-controls: Let an earlier-expiring observation replace a later one
   freshness or one-bucket directory regression must fail.
 
 ## W4d-cold-image One cut in a cold head
-status: todo
+status: claimed LK-A 2026-12-07
 files: contract/src/{head,verify,seal_plan}.rs; contract/tests/log.rs
 obligation: Birth, a parked head and a recovered fence share the Cut value
   without changing which position, chain or masking point their transition
