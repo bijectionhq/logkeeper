@@ -1405,7 +1405,10 @@ files: (to be written) keeper directory chain, logkeeper-proto view delta, keepe
 obligation: VIEW-CHAIN: per (cell, pool) the deltas form a total order with exactly one delta per V,
   V strictly +1, each naming V-1 and bound to its proposer's signature. MEM-FENCE: no `src_seq` is
   assigned under incarnation I once now + drift >= its lease deadline, and removal waits for
-  deadline + drift + G_rm; a removed incarnation never resumes. OWNER-READY: no non-`Busy` page for S
+  deadline + drift + G_rm; a removed incarnation never resumes. A source also stops assigning under I as soon
+  as its follower observes I removed in any applied V, whatever its lease says, and rejoins with a
+  fresh incarnation. VIEW-CHAIN includes idempotent proposal: a proposer whose delta won but whose head
+  CAS lost reports success, and repeating a won proposal is a no-op. OWNER-READY: no non-`Busy` page for S
   at V without a forwarded watermark from every member of V, and `complete_through` is the minimum
   over members(V). MEM-COVER: every acknowledged advance is forwarded by each acceptor from its WAL
   outbox, and some live member covers each removed incarnation's acknowledged advances. RANGE-SPLIT:
@@ -1416,7 +1419,8 @@ obligation: VIEW-CHAIN: per (cell, pool) the deltas form a total order with exac
 maps-to: (to be written)
 mutation-controls: Become ready with one member's watermark missing; remove a member without the
   drift margin; serve a successor before its marker; close a predecessor without a removed-but-live
-  member's marker; resume an incarnation after its removal.
+  member's marker; resume an incarnation after its removal; keep assigning after observing one's own
+  removal; report a won proposal as failed when a helper advanced the head first.
 
 ## LKVIEW-CHAIN Signed directory publication and following
 

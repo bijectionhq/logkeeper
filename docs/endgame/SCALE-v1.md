@@ -374,7 +374,7 @@ proposing its own add. Its last successful hint renewal t gives a lease deadline
 assigns `src_seq` under incarnation I only while now + drift < deadline (already-assigned entries may
 still be forwarded later). Removal is proposed only after hint absence exceeds deadline + drift + G_rm,
 with G_rm = 3 x TTL (30 s at today's 10 s TTL); a completed drain removes immediately; proposers coalesce
-every expired member into one delta. A removed keeper never resumes I: it rejoins with a fresh
+every expired member into one delta. A source also stops assigning under I as soon as its follower sees I removed in any applied V, whatever its lease says. A removed keeper never resumes I: it rejoins with a fresh
 incarnation and fresh `src_seq`. A flap shorter than G_rm changes nothing; a longer one costs exactly two
 deltas. Hints remain load and liveness input only.
 
