@@ -1093,7 +1093,7 @@ mutation-controls: Serialize decisions or omit the required protocol check.
   The out-of-order and retired-ALPN regressions must fail.
 
 ## AUDIT4-B2-bytes Keeper byte admission covers all connections
-status: claimed LK-A 2026-12-07
+status: written 4722410488f14a1846e1da7ab99b69db2590cca7
 files: net/src/transport/{budget,serve}.rs; proto/src/wire/encode.rs
 obligation: Admitted request bytes and retained encoded reply bytes each
   fit the keeper's corresponding shared budget. A request reserves before
