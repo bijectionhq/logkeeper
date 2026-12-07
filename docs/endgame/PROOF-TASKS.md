@@ -1470,7 +1470,7 @@ mutation-controls: Forward to a nonowner, authenticate a different cell, close a
   or invent a new source position when the acknowledgement is lost.
 
 ## POOLFEED-OWNER-CHECKPOINT-SEND Replicate a durable checkpoint chain per peer
-status: todo
+status: claimed LK-B 2026-12-07T22:00
 files: server/src/advance_forwarder.rs; server/src/serve/serve_tests.rs; keeper/src/store/owner.rs
 obligation: Each checkpoint replication turn sends the next synced link for that replica.
   A due local checkpoint is persisted before returning it to the sender. The issuer sends only
