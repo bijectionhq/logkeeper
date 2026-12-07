@@ -1514,7 +1514,7 @@ mutation-controls: keep assigning after observing own removal, match the replace
 
 ## LKVIEW-REOPEN-FENCE Recover the source identity before following the directory
 
-status: claimed LK-B 2026-12-07
+status: written 272ef32f34808bac5779818f003ab28b74e6e7e7
 files: keeper/src/store/{source_lease,wal,checkpoint}.rs; server/src/membership.rs
 obligation: Sync the incarnation and store binding before giving it local numbering authority. A reopen recovers only the identity. Before applying a verified prefix, membership revokes a recovered incarnation absent from the prefix, or records that it is still a member. A recovered member needs a successful renewal to gain numbering authority. Catch-up follows the same rule until the follower reaches the current view.
 maps-to: `SourceLeases::{recorded,observe,install}`; `refresh_source_view`; `fence_departed`.
