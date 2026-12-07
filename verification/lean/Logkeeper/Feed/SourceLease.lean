@@ -18,7 +18,14 @@ lease and, for a drain fence, on the drain payload. Every write is a
 when the record it read is still current. No successful write leaves the
 record unchanged (a renewal strictly raises `renewed_ms`, a fence sets the
 irreversible fence time), so a matching tag is a matching record. Times are
-milliseconds; the `saturating_*` arithmetic does not saturate in the model. -/
+milliseconds; the `saturating_*` arithmetic does not saturate in the model.
+
+The control that omits the drift and flap window (`control_omit_window`) is
+killed by the fence-time obligation (`fence_respects_the_window`: every valid
+absence fence lies at or after `removal_ms`), not by the safety theorem
+`fenced_source_cannot_assign`, which takes the window as a hypothesis. That
+split is deliberate (coordinator ruling on LKVIEW-LEASE, 2026-12-07): the
+mutant changes the directory write, so the directory obligation catches it. -/
 
 structure Lease where
   keeper : Nat
