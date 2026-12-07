@@ -1,6 +1,6 @@
 //! Configuration read by the keeper process.
 
-use logkeeper_contract::Zone;
+use logkeeper_contract::{PoolId, Zone};
 use std::{
     io,
     net::SocketAddr,
@@ -59,6 +59,9 @@ pub struct Config {
     /// trie splits itself; there is no bucket count to configure.
     #[serde(default)]
     pub hints: Option<HintConfig>,
+    /// A Logkeeper-owned directory for the configured pools.
+    #[serde(default)]
+    pub advance_directory: Option<AdvanceDirectoryConfig>,
     /// How often to check `certificate`, `private_key`, and `ca` for hot reload
     /// (default 1000 ms, `IDEAL.md` §0.3 item 2).
     #[serde(default = "default_identity_reload_ms")]
@@ -80,6 +83,16 @@ pub struct HintConfig {
     /// How long a hint stays live; it is republished every third of it.
     #[serde(default = "default_hint_ttl_secs")]
     pub ttl_secs: u64,
+}
+
+/// Storage and the cell clock bound for the signed advance directory.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvanceDirectoryConfig {
+    pub bucket: Option<String>,
+    pub directory: Option<PathBuf>,
+    pub pools: Vec<PoolId>,
+    pub drift_ms: u64,
 }
 
 fn default_hint_ttl_secs() -> u64 {

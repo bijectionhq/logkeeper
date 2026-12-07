@@ -40,7 +40,7 @@ pub(crate) async fn publish_local(
     .map_err(io::Error::other)?
 }
 
-struct FileObjects(PathBuf);
+pub(crate) struct FileObjects(pub(crate) PathBuf);
 
 impl FileObjects {
     fn read(path: &Path) -> Result<Option<(Bytes, Tag)>, RegisterError> {

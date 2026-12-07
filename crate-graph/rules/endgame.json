@@ -147,6 +147,6 @@
       "why": "deliberate: the signed keeper directory format, publication and following API for keepers and pool feed clients"}],
     "logkeeper-server": [
      {"items": ["AdvanceDelivery", "AdvanceForwarder"], "why": "deliberate: dispatch one source turn to an owner ranked from a supplied shard membership snapshot"},
-     {"items": ["HintConfig"], "why": "deliberate: the type of Config's hints field, read from the keeper's JSON"}]}}
+     {"items": ["AdvanceDirectoryConfig", "HintConfig"], "why": "deliberate: the types of Config's directory and hint fields, read from the keeper's JSON"}]}}
  ]
 }

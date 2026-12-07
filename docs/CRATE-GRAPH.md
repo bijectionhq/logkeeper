@@ -1113,10 +1113,10 @@ shard. `CursorExpired` names the interval and can carry the scope retirement wat
 #### Source WAL outbox (audit-4 B4)
 
 `logkeeper_keeper::SegmentStore::advance_outbox` reads a bounded, range-indexed page of
-durable source observations for forwarding. The keeper opens `LKCUT012` manifests and
+durable source observations for forwarding. The keeper opens `LKCUT013` manifests and
 `LKADV003` shard images with original acceptance times and refuses older formats.
 `SegmentStore::source_advances` materializes source sequence assignments after segment WAL
-sync and replays them from `LKSRC002` heads and `LKSRP002` pages.
+sync and replays them from `LKSRC003` heads and `LKSRP003` pages.
 
 #### Split ending delta
 

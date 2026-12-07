@@ -17,7 +17,7 @@ use logkeeper_net::{
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::{config::Config, hints, metrics, service::KeeperService};
+use crate::{config::Config, hints, membership::Membership, metrics, service::KeeperService};
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -46,7 +46,12 @@ impl Config {
         start_reload(self.identity_reload_ms, &reloading, &stop, &mut background);
         start_owner_maintenance(&segments, &stop, &mut background);
         start_drain_signal(&segments, &stop, &mut background)?;
-        start_hints(&self, keeper, &listener, &segments, &stop, &mut background).await?;
+        let membership = match self.advance_directory.clone() {
+            Some(config) if self.hints.is_some() => Some(Membership::open(config, &cell, keeper, Arc::clone(&reloading)).await?),
+            Some(_) => return Err(invalid("advance_directory requires keeper hints")),
+            None => None,
+        };
+        start_hints(&self, keeper, &listener, &segments, membership, &stop, &mut background).await?;
         metrics::start_metrics(self.metrics_listen, &segments, &stop, &mut background).await?;
 
         let service = Arc::new(KeeperService(segments)) as Arc<dyn SegmentService>;
@@ -176,6 +181,7 @@ async fn start_hints(
     keeper: KeeperId,
     listener: &TcpListener,
     segments: &Arc<SegmentStore>,
+    mut membership: Option<Membership>,
     stop: &CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
 ) -> io::Result<()> {
@@ -219,14 +225,16 @@ async fn start_hints(
             let period = Duration::from_millis(advertiser.ttl_ms / 3);
             loop {
                 let now_ms = u64::try_from(logkeeper_keeper::wall_us() / 1000).unwrap_or(0);
-                match &destination {
+                let renewed = match &destination {
                     Destination::Directory(directory) => {
                         let hint = advertiser.hint(&segments, now_ms);
                         hints::publish_local(directory, &advertiser.cell, &hint, now_ms).await?;
+                        true
                     }
-                    Destination::S3(store) => {
-                        let _ = advertiser.round(store, &segments, now_ms).await;
-                    }
+                    Destination::S3(store) => advertiser.round(store, &segments, now_ms).await.is_ok(),
+                };
+                if renewed && let Some(membership) = &mut membership {
+                    membership.renew(&segments, &advertiser.address, now_ms, advertiser.ttl_ms).await;
                 }
                 tokio::select! {
                     () = stop.cancelled() => return Ok::<_, io::Error>(()),

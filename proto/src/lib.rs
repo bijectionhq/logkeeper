@@ -26,6 +26,7 @@ mod objects;
 mod segment;
 mod view;
 mod view_chain;
+mod view_lease;
 pub mod wire;
 
 pub use hint::{
@@ -41,3 +42,5 @@ pub use segment::{
 
 pub use view::{RangeId, SignedView, ViewChanges, ViewDelta, ViewLink, ViewSnapshot};
 pub use view_chain::{ViewFollower, ViewUpdate};
+
+pub use view_lease::{KeeperLease, LeaseDirectory};

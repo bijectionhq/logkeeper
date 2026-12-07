@@ -2,6 +2,8 @@
 
 pub(crate) mod codec;
 
+use std::fmt::Write;
+
 use logkeeper_contract::{Digest32, FeedKeyRange, IdentitySignature, KeeperId, Scope, SourceIncarnation};
 
 pub(crate) const SNAPSHOT_INTERVAL: u64 = 64;
@@ -78,7 +80,7 @@ impl ViewSnapshot {
         if !changes.valid(epoch) {
             return None;
         }
-        if changes.join.iter().any(|add| add.keeper != proposer
+        if changes.join.iter().any(|add| add.keeper != proposer || add.incarnation >> 64 != u128::from(epoch)
             || changes.remove.iter().any(|remove| remove.keeper == add.keeper))
         {
             return None;
@@ -149,4 +151,21 @@ fn partition(ranges: &[RangeId], epoch: u64) -> Option<FeedKeyRange> {
         return None;
     }
     Some(FeedKeyRange { start: ranges.first()?.bounds.start.clone(), end: ranges.last()?.bounds.end.clone() })
+}
+pub(crate) fn directory_prefix(scope: &Scope) -> String {
+    format!("dir/{}/{}", component(scope.cell.as_str()), component(scope.pool.as_str()))
+}
+
+fn component(name: &str) -> String {
+    let mut key = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+            || (byte == b'.' && !matches!(name, "." | ".."))
+        {
+            key.push(char::from(byte));
+        } else {
+            write!(key, "%{byte:02X}").expect("writing to a String");
+        }
+    }
+    key
 }

@@ -231,6 +231,13 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     };
     let chain = append(1, chain_base(segment));
     let stream = AdvanceStream { scope: Scope { cell: db.cell, pool: db.pool }, range: Default::default() };
+    let origin = store.outbox_origin(&stream.scope).unwrap();
+    store.install_source_lease(stream.scope.clone(), logkeeper_proto::KeeperLease {
+        member: logkeeper_contract::SourceIncarnation { keeper: SOURCE, incarnation: 1 },
+        store_generation: origin.incarnation,
+        renewed_ms: u64::try_from(logkeeper_keeper::wall_us() / 1_000).unwrap(),
+        ttl_ms: 60_000, drift_ms: 10, address: "127.0.0.1:5448".into(),
+    }).unwrap();
     let cut = store.sample_source_cut(&stream.scope).unwrap();
     let membership = [SLOW, OTHER, FOREIGN, OTHER];
     let forwarder = Arc::new(AdvanceForwarder::new(store.clone(), gate.clone(), stream.clone(), &membership));
@@ -331,6 +338,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
         draining: false,
         segment_expiry_secs: 3600,
         hints: None,
+        advance_directory: None,
         identity_reload_ms: 20,
     };
     let server = tokio::spawn(cfg.serve(listener, stop.clone()));
@@ -479,6 +487,7 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
             draining: false,
             segment_expiry_secs: 3600,
             hints: None,
+            advance_directory: None,
             identity_reload_ms: 1000,
         }
         .serve(listener, stop.clone()),
@@ -604,6 +613,7 @@ async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
         draining: false,
         segment_expiry_secs: 3600,
         hints: None,
+        advance_directory: None,
         identity_reload_ms: 1000,
     }
     .serve(listener, CancellationToken::new())

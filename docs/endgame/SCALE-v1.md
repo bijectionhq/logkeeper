@@ -203,7 +203,7 @@ tail can be truncated.
 Format 20 stores the opaque plaintext commitment with each ciphertext record in WAL events.
 A slot checkpoint retains commitments and signed batch spans for ciphertext removed by trim, so
 rebuilding a batch root never requires reopening erased records. Both replay and checkpoint
-load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT012` and slot `LKSLOT08`
+load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT013` and slot `LKSLOT08`
 refuse earlier formats. See [HEADS-v1 plaintext commitments](HEADS-v1.md#plaintext-commitments).
 
 Every write window (2 ms) shares one WAL data sync. Mutations decide in order against staged state. The
@@ -264,7 +264,7 @@ The segmented WAL stores the advance's sequence and time alongside the signed se
 segment change. The checkpoint manifest durably names the feed generation before the first WAL
 request, and keeps that generation across ordinary opens. Only changed shards and scope watermarks
 are checkpointed. A checkpoint publishes the affected `LKAFLO01` scope watermarks before `LKADV003`
-shard images or removal markers, then publishes the `LKCUT012` manifest. The covered removal files
+shard images or removal markers, then publishes the `LKCUT013` manifest. The covered removal files
 are unlinked after the manifest, including during idle maintenance. Ahead-of-cut markers cover WAL
 advances for their own keys only. Slot replay has its own cut.
 
@@ -307,11 +307,11 @@ Retry a load error from the same position.
 retention, including through wall-clock rollback and checkpoint compaction.
 
 `SegmentStore::source_advances` assigns contiguous source sequences within each stream range
-after the corresponding segment WAL records sync. It writes bounded `LKSRP002` assignment
-pages and then a `LKSRC002` head for that stream and incarnation. The head bounds every replay
+after the corresponding segment WAL records sync. It writes bounded `LKSRP003` assignment
+pages and then a `LKSRC003` head for that stream and incarnation. The head bounds every replay
 and persists the numbered retention floor before old pages are removed. A prefix lost before
 numbering reserves a gap position. Source WAL work takes place outside Append admission and
-publication. The keeper opens `LKCUT012` manifests and requires their source WAL directory.
+publication. The keeper opens `LKCUT013` manifests and requires their source WAL directory.
 
 `SegmentStore::sample_source_cut` samples the scope's decided WAL high-water mark and clock
 time. The forwarder can keep that cut while it drains streams in the scope, even as newer
@@ -363,8 +363,8 @@ certificate key and verified on read. Any member may propose; V is strictly +1 a
 delta per V. Keepers follow the head with conditional GETs. There is no RTDB publisher, no keeper-role
 grant on RTDB storage and no Terraform change.
 
-The `LKVIEW01` delta covers the scope, predecessor digest, epoch and proposer. Every 64th signed
-record includes the resulting full view. The `LKVHEAD1` CAS record names the tip and latest
+The `LKVIEW02` delta covers the scope, predecessor digest, epoch and proposer. Every 64th signed
+record includes the resulting full view. The `LKVHEAD2` CAS record names the tip and latest
 snapshot by digest. Readers reject unsupported record tags. The first delta opens one range
 covering all feed keys. A winning create can be published by a different keeper after a lost CAS
 reply or a proposer crash. An established follower applies intervening epochs in order.
@@ -377,6 +377,14 @@ with G_rm = 3 x TTL (30 s at today's 10 s TTL); a completed drain removes immedi
 every expired member into one delta. A source also stops assigning under I as soon as its follower sees I removed in any applied V, whatever its lease says. A removed keeper never resumes I: it rejoins with a fresh
 incarnation and fresh `src_seq`. A flap shorter than G_rm changes nothing; a longer one costs exactly two
 deltas. Hints remain load and liveness input only.
+The lease record (`LKLEASE1`) binds a renewal to its source's certificate and local WAL generation.
+A conditional fence competes with renewal on the same object. A directory join carries its epoch in
+its new incarnation, and removal requires that incarnation's fence. Joining keepers configure the
+Logkeeper directory store, assigned pools, and the common drift margin in `advance_directory`.
+The keeper uses a monotonic deadline alongside the wall-clock check for source numbering. A new
+incarnation uses a separate source WAL, and a completed drain can sign an immediate fence after its
+outbox is delivered. Keepers probe their membership successor in steady state and check the rest
+of the view only after confirming an expired lease, to coalesce removals.
 
 **Owner readiness.** An owner serves a non-`Busy` page for S at V only when it holds a forwarded
 watermark from every incarnation in members(V); `complete_through` is the minimum over members(V). Stale

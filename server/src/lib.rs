@@ -18,9 +18,10 @@
 mod advance_forwarder;
 mod config;
 mod hints;
+mod membership;
 mod metrics;
 mod serve;
 mod service;
 
-pub use config::{Config, HintConfig};
+pub use config::{AdvanceDirectoryConfig, Config, HintConfig};
 pub use advance_forwarder::{AdvanceDelivery, AdvanceForwarder};

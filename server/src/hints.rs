@@ -21,7 +21,7 @@ use logkeeper_proto::{
 };
 
 mod local;
-pub(crate) use local::publish_local;
+pub(crate) use local::{FileObjects, publish_local};
 
 /// A keeper's advertising round.
 #[derive(Debug)]

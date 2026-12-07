@@ -1429,3 +1429,11 @@ files: proto/src/{view,view_chain}.rs; proto/src/view/codec.rs; net/src/s3_objec
 obligation: A view delta binds one scope, a strictly succeeding epoch and the digest of its immediate predecessor. A conditional create fixes the only candidate for that epoch. A CAS publishes it, and any proposer can complete publication of a verified winning candidate after a crash. A new follower opens the published signed snapshot and ordered deltas. A live follower applies each intervening epoch in order in bounded turns. A failed verification publishes no state. An unchanged head requires only a conditional read.
 maps-to: `ViewFollower::{propose,refresh}`; `SignedView::{sign,verify,decode}`.
 mutation-controls: overwrite a staged delta after losing a create, publish before creating the signed delta, accept another scope's keeper certificate, accept a delta naming the wrong predecessor, follow a live view by skipping to a snapshot, or fetch a delta on an unchanged head.
+
+## LKVIEW-LEASE Incarnation leases fence source numbering
+
+status: todo
+files: proto/src/{view,view_chain,view_lease}.rs; keeper/src/store/{source_lease,source_wal}.rs; server/src/membership.rs
+obligation: A lease binds one scope, source incarnation, and durable store generation. Renewal and fencing compete on one conditional write. A completed drain supplies the source's signature. An absence fence waits for deadline plus drift plus three times TTL. Every removal references a prior fence, and every join uses its own epoch in a new incarnation. Assigning a sequence, including a retention gap position, requires the current incarnation's unexpired local lease. A stale renewal or wall rollback cannot restore an ended numbering window. Numbered entries remain replayable after expiry while reserved evidence is retained.
+maps-to: `LeaseDirectory`, `Membership::renew`, `SourceLeases`, `StreamWal::{stage,advance_floor}`.
+mutation-controls: renew through a successful fence, omit the drift or flap window, reuse a removed incarnation, change the store generation in a renewal, reassign a position after expiry, or delay Append on a lease lookup.

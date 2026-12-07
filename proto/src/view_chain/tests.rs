@@ -10,6 +10,7 @@ use logkeeper_testkit::TestIdentities;
 
 use super::*;
 use crate::view::RangeId;
+use crate::view_lease::KeeperLease;
 
 #[derive(Default)]
 struct Registers {
@@ -75,12 +76,24 @@ fn scope() -> Scope {
 }
 
 fn member(keeper: KeeperId, epoch: u64) -> SourceIncarnation {
-    SourceIncarnation { keeper, incarnation: u128::from(epoch) }
+    SourceIncarnation { keeper, incarnation: u128::from(epoch) << 64 }
 }
 
 fn birth(keeper: KeeperId) -> ViewChanges {
     ViewChanges { join: vec![member(keeper, 1)], open: vec![RangeId { bounds: FeedKeyRange::default(), birth: 1 }],
         ..ViewChanges::default() }
+}
+
+fn grant(
+    directory: &LeaseDirectory, objects: &Registers, identities: &TestIdentities,
+    signer: &dyn IdentitySigner, epoch: u64, renewed_ms: u64,
+) -> KeeperLease {
+    let lease = KeeperLease {
+        member: member(signer.keeper(), epoch), store_generation: 99, renewed_ms,
+        ttl_ms: 100, drift_ms: 7, address: "127.0.0.1:5448".into(),
+    };
+    run(directory.renew(objects, signer, identities, lease.clone())).unwrap();
+    lease
 }
 
 #[test]
@@ -91,6 +104,9 @@ fn a_competing_proposer_finishes_the_winning_record_after_a_crash_before_head_ca
     let a = identities.issue_node(A, scope.cell.clone(), reserved.clone());
     let b = identities.issue_node(B, scope.cell.clone(), reserved);
     let objects = Registers::default();
+    let leases = LeaseDirectory::new(scope.clone());
+    grant(&leases, &objects, &identities, &a, 1, 1);
+    grant(&leases, &objects, &identities, &b, 1, 2);
     let mut left = ViewFollower::new(scope.clone());
     let mut right = ViewFollower::new(scope);
     objects.fail_head_once.store(true, Ordering::Relaxed);
@@ -119,15 +135,19 @@ fn cold_follow_starts_at_a_signed_snapshot_and_a_live_follower_applies_the_prefi
     let b = identities.issue_node(B, scope.cell.clone(), reserved);
     let objects = Registers::default();
     let mut writer = ViewFollower::new(scope.clone());
+    let leases = LeaseDirectory::new(scope.clone());
+    grant(&leases, &objects, &identities, &a, 1, 1);
     assert_eq!(run(writer.propose(&objects, &a, &identities, 1, birth(A))), Ok(true));
     let mut behind = ViewFollower::new(scope.clone());
     assert_eq!(run(behind.refresh(&objects, &identities)), Ok(ViewUpdate::Advanced));
     for epoch in 2..=67 {
         let mut changes = ViewChanges::default();
         let signer = if epoch % 2 == 0 {
+            grant(&leases, &objects, &identities, &b, epoch, epoch);
             changes.join.push(member(B, epoch));
             &b
         } else {
+            run(leases.complete_drain(&objects, &b, &identities, member(B, epoch - 1), epoch)).unwrap();
             changes.remove.push(member(B, epoch - 1));
             &a
         };
@@ -165,9 +185,9 @@ fn old_formats_forged_records_and_cross_scope_replay_are_refused() {
     let mut bad = bytes.clone();
     *bad.last_mut().unwrap() ^= 1;
     assert!(!SignedView::decode(&bad).unwrap().verify(&scope, &identities));
-    bytes[7] = b'0';
+    bytes[7] = b'1';
     assert!(SignedView::decode(&bytes).is_none());
-    assert!(decode_head(b"LKVHEAD0").is_none());
+    assert!(decode_head(b"LKVHEAD1").is_none());
 }
 
 #[test]
@@ -177,6 +197,7 @@ fn a_committed_delta_with_the_wrong_predecessor_cannot_change_a_followers_view()
     let a = identities.issue_node(A, scope.cell.clone(), PoolId::new(PoolId::KEEPERS).unwrap());
     let objects = Registers::default();
     let mut follower = ViewFollower::new(scope.clone());
+    grant(&LeaseDirectory::new(scope.clone()), &objects, &identities, &a, 1, 1);
     assert_eq!(run(follower.propose(&objects, &a, &identities, 1, birth(A))), Ok(true));
     let saved = follower.position();
     let fork = SignedView::sign(ViewDelta {
@@ -190,4 +211,42 @@ fn a_committed_delta_with_the_wrong_predecessor_cannot_change_a_followers_view()
     assert!(matches!(run(follower.refresh(&objects, &identities)), Err(RegisterError::Failed(_))));
     assert_eq!(follower.position(), saved);
     assert_eq!(follower.current().members, vec![member(A, 1)]);
+}
+
+#[test]
+fn a_short_flap_keeps_the_incarnation_and_a_fenced_incarnation_cannot_renew_or_rejoin() {
+    let scope = scope();
+    let identities = TestIdentities::new();
+    let reserved = PoolId::new(PoolId::KEEPERS).unwrap();
+    let a = identities.issue_node(A, scope.cell.clone(), reserved.clone());
+    let b = identities.issue_node(B, scope.cell.clone(), reserved);
+    let objects = Registers::default();
+    let leases = LeaseDirectory::new(scope.clone());
+    let source = grant(&leases, &objects, &identities, &a, 1, 1_000);
+    let mut chain = ViewFollower::new(scope);
+    assert_eq!(run(chain.propose(&objects, &a, &identities, 1_000, birth(A))), Ok(true));
+    assert!(source.assigns_at(1_092));
+    assert!(!source.assigns_at(1_093));
+    assert!(!run(leases.fence_expired(&objects, &identities, source.member, 1_406)).unwrap());
+
+    let renewed = KeeperLease { renewed_ms: 1_406, ..source.clone() };
+    run(leases.renew(&objects, &a, &identities, renewed.clone())).unwrap();
+    assert!(renewed.assigns_at(1_406));
+    assert!(!run(leases.fence_expired(&objects, &identities, source.member, 1_812)).unwrap());
+    assert_eq!(chain.position().epoch, 1);
+    let other = grant(&leases, &objects, &identities, &b, 2, 1_810);
+    let join = ViewChanges { join: vec![other.member], ..ViewChanges::default() };
+    assert_eq!(run(chain.propose(&objects, &b, &identities, 1_810, join)), Ok(true));
+    let remove = ViewChanges { remove: vec![source.member], ..ViewChanges::default() };
+    assert!(matches!(run(chain.propose(&objects, &b, &identities, 1_812, remove.clone())), Err(RegisterError::Failed(_))));
+    assert!(run(leases.fence_expired(&objects, &identities, source.member, 1_813)).unwrap());
+    assert_eq!(run(chain.propose(&objects, &b, &identities, 1_813, remove)), Ok(true));
+    let late = KeeperLease { renewed_ms: 1_814, ..renewed };
+    assert_eq!(run(leases.renew(&objects, &a, &identities, late)), Err(RegisterError::Lost));
+    let reuse = ViewChanges { join: vec![source.member], ..ViewChanges::default() };
+    assert!(matches!(run(chain.propose(&objects, &a, &identities, 1_814, reuse)), Err(RegisterError::Failed(_))));
+    let replacement = grant(&leases, &objects, &identities, &a, 4, 1_815);
+    let join = ViewChanges { join: vec![replacement.member], ..ViewChanges::default() };
+    assert_eq!(run(chain.propose(&objects, &a, &identities, 1_815, join)), Ok(true));
+    assert_eq!(chain.current().members, [replacement.member, other.member]);
 }

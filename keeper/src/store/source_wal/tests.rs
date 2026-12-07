@@ -14,7 +14,9 @@ fn committed_head_limits_replay_across_source_pages() {
         dir: dir.path(),
         digest: stream_digest(&stream),
         origin: OutboxPosition { source: KeeperId(9), incarnation: 42, stream, offset: 0 },
+        source: SourceIncarnation { keeper: KeeperId(9), incarnation: 7 },
         failed: &mut failed,
+        check: &|| Ok(()),
         read_outbox: &|_, _| unreachable!("this test writes the source WAL directly"),
     };
     let assignments: Vec<_> = (1..PAGE).map(|seq| Assignment { offset: seq * 2, at_us: -(seq as i64) }).collect();
@@ -47,7 +49,7 @@ fn committed_head_limits_replay_across_source_pages() {
     assert!(!dir.path().join(wal.page_name(0)).exists());
     assert_eq!(wal.assignment(PAGE + 1).unwrap().at_us, 9);
 
-    std::fs::write(dir.path().join(wal.head_name()), b"LKSRC001").unwrap();
+    std::fs::write(dir.path().join(wal.head_name()), b"LKSRC002").unwrap();
     let error = wal.head().err().expect("old source WAL format must be refused");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("unsupported source WAL format"));

@@ -9,6 +9,7 @@ mod commit;
 pub mod durability;
 mod format;
 mod owner;
+mod source_lease;
 mod source_wal;
 mod wal;
 mod witness;
@@ -23,7 +24,7 @@ use std::time::Instant;
 use logkeeper_contract::{AdvanceStream, Caller, CellId, OwnerCheckpoint, OwnerCursor, Scope, SourceIncarnation};
 #[cfg(test)]
 use logkeeper_contract::KeeperId;
-use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
+use logkeeper_proto::{KeeperLease, SegRefusal, SegReply, SegRequest};
 use parking_lot::Mutex;
 
 use crate::core::Segments;
@@ -34,6 +35,7 @@ use crate::{KeeperIdentity, WitnessSigner};
 use self::change::Published;
 use self::commit::{CommitHooks, Committer, elapsed_ms};
 use self::owner::OwnerJournals;
+use self::source_lease::SourceLeases;
 use self::source_wal::SourceWals;
 use self::wal::Wal;
 use self::witness::{read_witness, write_witness};
@@ -67,6 +69,7 @@ pub struct SegmentStore {
     dir: std::path::PathBuf,
     commit: Committer,
     source_wals: SourceWals,
+    source_leases: SourceLeases,
     owner_journals: OwnerJournals,
     // Retain the directory lock until the commit worker has stopped.
     _lock: File,
@@ -119,6 +122,7 @@ impl SegmentStore {
             dir: dir.to_path_buf(),
             commit,
             source_wals,
+            source_leases: SourceLeases::default(),
             owner_journals,
             _lock: lock,
             witness,
@@ -157,28 +161,60 @@ impl SegmentStore {
         self.commit.advance_outbox(stream, after, limit)
     }
 
-    /// Read source-numbered observations, assigning the next batch from the
-    /// synced segment WAL when the cursor reaches this stream's durable tail.
-    /// The assignment and its replay position are durable before this returns.
+    /// Bind source assignments to a successful renewal of this store's
+    /// current directory incarnation. Segment admission does not consult it.
+    pub fn install_source_lease(&self, scope: Scope, lease: KeeperLease) -> io::Result<()> {
+        let raw = self.outbox_origin(&scope)?;
+        if raw.source != lease.member.keeper || raw.incarnation != lease.store_generation {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "lease belongs to another keeper store"));
+        }
+        self.source_leases.install(scope, lease, (self.clock)())
+    }
+
+    /// Revoke this store's local permission to number new advances for the
+    /// specified incarnation. Already numbered positions remain replayable.
+    pub fn fence_source_lease(&self, scope: &Scope, source: SourceIncarnation) {
+        self.source_leases.revoke(scope, source);
+    }
+
+    /// Source WAL identity retained across a restart with the same data.
+    pub fn outbox_origin(&self, scope: &Scope) -> io::Result<OutboxPosition> {
+        let stream = AdvanceStream { scope: scope.clone(), range: Default::default() };
+        Ok(match self.advance_outbox(&stream, None, 0)? {
+            OutboxRead::Page { next, .. } => next,
+            OutboxRead::Gap { floor } => floor,
+        })
+    }
+
+    /// Read source-numbered observations or assign a fresh batch under the
+    /// current incarnation's lease. An old cursor can replay assigned entries.
     pub fn source_advances(
         &self, stream: &AdvanceStream, after: Option<&SourcePosition>, limit: usize,
     ) -> io::Result<SourcePage> {
-        self.source_wals.read(stream, after, limit, &|position, count| self.advance_outbox(stream, position, count))
+        let source = match after {
+            Some(after) => after.source,
+            None => self.source_identity(&stream.scope)?,
+        };
+        self.source_wals.read(stream, source, after, limit,
+            &|position, count| self.advance_outbox(stream, position, count),
+            &|| self.check_source_assignment(&stream.scope, source))
     }
 
     /// Sample a fixed WAL target before draining a stream. The same cut
     /// can cover several streams within this scope.
     pub fn sample_source_cut(&self, scope: &Scope) -> io::Result<SourceCut> {
-        let stream = AdvanceStream { scope: scope.clone(), range: Default::default() };
-        let position = match self.advance_outbox(&stream, None, 0)? {
-            OutboxRead::Page { next, .. } => next,
-            OutboxRead::Gap { floor } => floor,
-        };
+        let source = self.source_identity(scope)?;
         let (offset, at_us) = self.commit.source_cut(scope)?;
-        Ok(SourceCut {
-            source: SourceIncarnation { keeper: position.source, incarnation: position.incarnation },
-            scope: scope.clone(), offset, at_us,
-        })
+        self.source_leases.check(scope, source, at_us)?;
+        Ok(SourceCut { source, scope: scope.clone(), offset, at_us })
+    }
+
+    fn source_identity(&self, scope: &Scope) -> io::Result<SourceIncarnation> {
+        self.source_leases.current(scope, (self.clock)())
+    }
+
+    fn check_source_assignment(&self, scope: &Scope, source: SourceIncarnation) -> io::Result<()> {
+        self.source_leases.check(scope, source, (self.clock)())
     }
 
     /// Certify the sampled time through a forwarded stream tail. While the
@@ -190,6 +226,7 @@ impl SegmentStore {
         }
         self.source_wals.watermark(
             through, cut.offset, cut.at_us, &|position, count| self.advance_outbox(stream, position, count),
+            &|| self.check_source_assignment(&stream.scope, cut.source),
         )
     }
 
@@ -199,7 +236,9 @@ impl SegmentStore {
         if cut.scope != stream.scope {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "source cut belongs to another scope"));
         }
-        self.source_wals.prepare_backfill(stream, cut, &|position, count| self.advance_outbox(stream, position, count))
+        self.source_wals.prepare_backfill(stream, cut,
+            &|position, count| self.advance_outbox(stream, position, count),
+            &|| self.check_source_assignment(&stream.scope, cut.source))
     }
 
     /// Sync a due local checkpoint, then seek the next link in the issuer's

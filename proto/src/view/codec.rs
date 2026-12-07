@@ -7,8 +7,8 @@ use logkeeper_contract::{
 
 use super::{RangeId, SignedView, ViewChanges, ViewDelta, ViewLink, ViewSnapshot};
 
-const DELTA: &[u8] = b"LKVIEW01";
-const HEAD: &[u8] = b"LKVHEAD1";
+const DELTA: &[u8] = b"LKVIEW02";
+const HEAD: &[u8] = b"LKVHEAD2";
 
 impl SignedView {
     pub fn sign(delta: ViewDelta, signer: &dyn IdentitySigner) -> io::Result<Self> {

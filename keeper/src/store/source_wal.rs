@@ -13,8 +13,10 @@ use crate::advances::{OutboxAdvance, OutboxPosition, OutboxRead};
 use super::durability::sync_directory;
 use super::format::{Frame, corrupt, ensure_dir, frame, publish, read_frame, required_frame};
 
-const HEAD_TAG: &[u8; 8] = b"LKSRC002";
-const PAGE_TAG: &[u8; 8] = b"LKSRP002";
+const HEAD_TAG: &[u8; 8] = b"LKSRC003";
+const PAGE_TAG: &[u8; 8] = b"LKSRP003";
+type CheckAssignment<'a> = dyn Fn() -> io::Result<()> + 'a;
+
 const STRIPES: usize = 64;
 const PAGE: u64 = 128;
 const ASSIGNMENT_BYTES: usize = 16;
@@ -105,26 +107,29 @@ impl SourceWals {
     }
 
     pub(super) fn read(
-        &self, stream: &AdvanceStream, after: Option<&SourcePosition>, limit: usize,
-        read_outbox: &ReadOutbox<'_>,
+        &self, stream: &AdvanceStream, source: SourceIncarnation, after: Option<&SourcePosition>, limit: usize,
+        read_outbox: &ReadOutbox<'_>, check: &CheckAssignment<'_>,
     ) -> io::Result<SourcePage> {
-        self.with_stream(stream, after, read_outbox, |wal| wal.read(after, limit.min(MAX_ADVANCES as usize)))
+        self.with_stream(stream, source, after, read_outbox, check, |wal| wal.read(after, limit.min(MAX_ADVANCES as usize)))
     }
 
     pub(super) fn watermark(
         &self, through: &SourcePosition, offset: u64, at_us: i64, read_outbox: &ReadOutbox<'_>,
+        check: &CheckAssignment<'_>,
     ) -> io::Result<Option<SourceWatermark>> {
-        self.with_stream(&through.stream, Some(through), read_outbox, |wal| wal.watermark(through, offset, at_us))
+        self.with_stream(&through.stream, through.source, Some(through), read_outbox, check,
+            |wal| wal.watermark(through, offset, at_us))
     }
 
     pub(super) fn prepare_backfill(
-        &self, stream: &AdvanceStream, cut: &SourceCut, read_outbox: &ReadOutbox<'_>,
+        &self, stream: &AdvanceStream, cut: &SourceCut, read_outbox: &ReadOutbox<'_>, check: &CheckAssignment<'_>,
     ) -> io::Result<Option<SourceBackfill>> {
-        self.with_stream(stream, None, read_outbox, |wal| wal.prepare_backfill(cut))
+        self.with_stream(stream, cut.source, None, read_outbox, check, |wal| wal.prepare_backfill(cut))
     }
 
     fn with_stream<T>(
-        &self, stream: &AdvanceStream, after: Option<&SourcePosition>, read_outbox: &ReadOutbox<'_>,
+        &self, stream: &AdvanceStream, source: SourceIncarnation, after: Option<&SourcePosition>,
+        read_outbox: &ReadOutbox<'_>, check: &CheckAssignment<'_>,
         operation: impl FnOnce(&mut StreamWal<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
         let digest = stream_digest(stream);
@@ -136,10 +141,10 @@ impl SourceWals {
             OutboxRead::Page { next, .. } => next,
             OutboxRead::Gap { floor } => floor,
         };
-        if after.is_some_and(|after| after.source.keeper != origin.source || after.stream != *stream) {
+        if source.keeper != origin.source || after.is_some_and(|after| after.stream != *stream) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "source position belongs to another stream"));
         }
-        let mut wal = StreamWal { dir: &self.dir, digest, origin, failed: &mut failed, read_outbox };
+        let mut wal = StreamWal { dir: &self.dir, digest, origin, source, failed: &mut failed, read_outbox, check };
         operation(&mut wal)
     }
 
@@ -153,15 +158,14 @@ struct StreamWal<'a> {
     dir: &'a Path,
     digest: Digest32,
     origin: OutboxPosition,
+    source: SourceIncarnation,
     failed: &'a mut bool,
     read_outbox: &'a ReadOutbox<'a>,
+    check: &'a CheckAssignment<'a>,
 }
 
 impl StreamWal<'_> {
     fn prepare_backfill(&mut self, cut: &SourceCut) -> io::Result<Option<SourceBackfill>> {
-        if cut.source.keeper != self.origin.source || cut.source.incarnation != self.origin.incarnation {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "source cut belongs to another incarnation"));
-        }
         let mut head = self.head()?;
         self.advance_floor(&mut head)?;
         self.reclaim(&mut head)?;
@@ -183,7 +187,7 @@ impl StreamWal<'_> {
         self.advance_floor(&mut head)?;
         self.reclaim(&mut head)?;
         let sequence = after.map_or(0, |after| after.sequence);
-        if after.is_some_and(|after| after.source.incarnation != self.origin.incarnation)
+        if after.is_some_and(|after| after.source != self.source)
             || sequence < head.floor || sequence > head.high
         {
             return Ok(SourcePage::Gap { floor: self.position(head.floor) });
@@ -201,7 +205,7 @@ impl StreamWal<'_> {
     fn watermark(&mut self, through: &SourcePosition, offset: u64, at_us: i64) -> io::Result<Option<SourceWatermark>> {
         let mut head = self.head()?;
         self.advance_floor(&mut head)?;
-        if through.source.incarnation != self.origin.incarnation
+        if through.source != self.source
             || through.sequence != head.high
             || offset > head.offset
         {
@@ -236,6 +240,7 @@ impl StreamWal<'_> {
     }
 
     fn stage(&mut self, head: &mut Head, limit: usize) -> io::Result<SourcePage> {
+        (self.check)()?;
         let (observations, through) = self.observations(head.offset, limit)?;
         if observations.is_empty() {
             if through > head.offset {
@@ -251,7 +256,9 @@ impl StreamWal<'_> {
             offset: entry.evidence.sequence,
             at_us: entry.accepted_at_us.max(head.time_floor),
         }).collect();
+        (self.check)()?;
         self.write_assignments(after, head.floor, &assignments)?;
+        (self.check)()?;
         head.high = last;
         head.offset = through;
         self.save_head(head)?;
@@ -264,6 +271,7 @@ impl StreamWal<'_> {
             return Ok(());
         }
         if raw_floor > head.offset {
+            (self.check)()?;
             // Some WAL observations expired before they could be assigned.
             // Reserve a position for the gap, so retrying the previous tail
             // after a lost reply must still observe it.
@@ -330,14 +338,17 @@ impl StreamWal<'_> {
 
     fn position(&self, sequence: u64) -> SourcePosition {
         SourcePosition {
-            source: SourceIncarnation { keeper: self.origin.source, incarnation: self.origin.incarnation },
+            source: self.source,
             stream: self.origin.stream.clone(),
             sequence,
         }
     }
 
     fn head(&self) -> io::Result<Head> {
-        let Some(bytes) = self.load(&self.head_name(), HEAD_TAG)? else { return Ok(Head::default()); };
+        let Some(bytes) = self.load(&self.head_name(), HEAD_TAG)? else {
+            (self.check)()?;
+            return Ok(Head::default());
+        };
         let (words, tail) = bytes.as_chunks::<8>();
         let words: [[u8; 8]; 6] = words.try_into().map_err(|_| corrupt("invalid source WAL head"))?;
         let [high, floor, floor_offset, offset, next_unlink, time_floor] = words.map(u64::from_be_bytes);
@@ -412,15 +423,17 @@ impl StreamWal<'_> {
     }
 
     fn prefix(&self) -> String {
-        format!("{:032x}{:032x}",
+        format!("{:032x}{:032x}-{:032x}",
             u128::from_be_bytes(self.digest[..16].try_into().expect("fixed width")),
-            u128::from_be_bytes(self.digest[16..].try_into().expect("fixed width")))
+            u128::from_be_bytes(self.digest[16..].try_into().expect("fixed width")),
+            self.source.incarnation)
     }
 
     fn binding(&self) -> Vec<u8> {
         let mut bytes = self.digest.to_vec();
         bytes.extend_from_slice(&self.origin.source.0.to_be_bytes());
         bytes.extend_from_slice(&self.origin.incarnation.to_be_bytes());
+        bytes.extend_from_slice(&self.source.incarnation.to_be_bytes());
         bytes
     }
 

@@ -47,6 +47,7 @@ impl AdvanceForwarder {
             .await.map_err(|_| OwnerReadError::Unavailable)?
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::InvalidInput => OwnerReadError::Invalid,
+                std::io::ErrorKind::WouldBlock => OwnerReadError::Busy,
                 _ => OwnerReadError::Unavailable,
             })?;
         let Some(window) = window else { return Ok(AdvanceDelivery::Numbering) };

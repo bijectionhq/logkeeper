@@ -1,13 +1,12 @@
 //! The pool directory's create-only change records and compare-and-set head.
 
-use std::fmt::Write;
-
 use bytes::Bytes;
 use logkeeper_contract::{IdentitySigner, IdentityVerifier, Scope};
 
 use crate::objects::{Condition, ConditionalObjects, Objects, RegisterError, Tag, TaggedObject};
-use crate::view::{SignedView, SNAPSHOT_INTERVAL, ViewChanges, ViewDelta, ViewLink, ViewSnapshot};
+use crate::view::{SignedView, SNAPSHOT_INTERVAL, ViewChanges, ViewDelta, ViewLink, ViewSnapshot, directory_prefix};
 use crate::view::codec::{decode_head, encode_head};
+use crate::view_lease::LeaseDirectory;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewUpdate {
@@ -30,7 +29,7 @@ pub struct ViewFollower {
 
 impl ViewFollower {
     pub fn new(scope: Scope) -> Self {
-        let prefix = format!("dir/{}/{}", component(scope.cell.as_str()), component(scope.pool.as_str()));
+        let prefix = directory_prefix(&scope);
         Self { scope, prefix, tip: ViewLink::default(), snapshot: ViewLink::default(),
             view: ViewSnapshot::default(), tag: None }
     }
@@ -71,6 +70,7 @@ impl ViewFollower {
         while tip.epoch < until {
             let signed = self.read(objects, verifier, tip.epoch + 1).await?;
             view = apply(&view, tip, &signed)?;
+            self.verify_membership(objects, verifier, signed.delta()).await?;
             tip = signed.link();
             if signed.delta().snapshot.is_some() { snapshot = tip; }
         }
@@ -100,6 +100,7 @@ impl ViewFollower {
             snapshot: epoch.is_multiple_of(SNAPSHOT_INTERVAL).then_some(image),
         }, signer).map_err(|error| invalid(&error.to_string()))?;
         if !candidate.verify(&self.scope, verifier) { return Err(invalid("untrusted view proposer")); }
+        self.verify_membership(objects, verifier, candidate.delta()).await?;
         let candidate_link = candidate.link();
         let winner = match objects.put_if(&self.delta_key(epoch), candidate.bytes().into(), Condition::Absent).await {
             Ok(_) => candidate,
@@ -107,6 +108,7 @@ impl ViewFollower {
             Err(error) => return Err(error),
         };
         let view = apply(&self.view, self.tip, &winner)?;
+        self.verify_membership(objects, verifier, winner.delta()).await?;
         let tip = winner.link();
         let snapshot = if winner.delta().snapshot.is_some() { tip } else { self.snapshot };
         let bytes = Bytes::from(encode_head(tip, snapshot));
@@ -121,6 +123,27 @@ impl ViewFollower {
         };
         self.install(tip, snapshot, view, Some(tag));
         Ok(tip == candidate_link)
+    }
+
+    async fn verify_membership(
+        &self, objects: &dyn Objects, verifier: &dyn IdentityVerifier, delta: &ViewDelta,
+    ) -> Result<(), RegisterError> {
+        let leases = LeaseDirectory::new(self.scope.clone());
+        for &member in &delta.changes.join {
+            let Some((lease, fence)) = leases.read(objects, verifier, member).await? else {
+                return Err(invalid("joining keeper has no lease"));
+            };
+            if fence.is_some_and(|at| at <= delta.signed_ms) || !lease.assigns_at(delta.signed_ms) {
+                return Err(invalid("joining keeper was outside its lease"));
+            }
+        }
+        for &member in &delta.changes.remove {
+            let fence = leases.read(objects, verifier, member).await?.and_then(|(_, fence)| fence);
+            if fence.is_none_or(|at| at > delta.signed_ms) {
+                return Err(invalid("removed keeper has no prior lease fence"));
+            }
+        }
+        Ok(())
     }
 
     async fn read(
@@ -153,20 +176,6 @@ fn apply(view: &ViewSnapshot, tip: ViewLink, signed: &SignedView) -> Result<View
         return Err(invalid("view snapshot does not match its delta"));
     }
     Ok(next)
-}
-
-fn component(name: &str) -> String {
-    let mut key = String::new();
-    for byte in name.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
-            || (byte == b'.' && !matches!(name, "." | ".."))
-        {
-            key.push(char::from(byte));
-        } else {
-            write!(key, "%{byte:02X}").expect("writing to a String");
-        }
-    }
-    key
 }
 
 fn invalid(message: &str) -> RegisterError { RegisterError::Failed(message.to_owned()) }

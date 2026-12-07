@@ -62,7 +62,23 @@ fn caller() -> Caller {
 }
 
 fn open(dir: &Path) -> SegmentStore {
-    SegmentStore::open_with_clock(dir, settings(), Arc::new(|| WALL_US)).unwrap()
+    open_source(dir, Arc::new(|| WALL_US))
+}
+
+fn open_source(dir: &Path, clock: WallClock) -> SegmentStore {
+    let store = SegmentStore::open_with_clock(dir, settings(), clock).unwrap();
+    test_source_lease(&store, &caller().scope);
+    store
+}
+
+fn test_source_lease(store: &SegmentStore, scope: &Scope) {
+    let raw = store.outbox_origin(scope).unwrap();
+    store.install_source_lease(scope.clone(), KeeperLease {
+        member: SourceIncarnation { keeper: raw.source, incarnation: 1 },
+        store_generation: raw.incarnation,
+        renewed_ms: (WALL_US / 1_000 - 1_000) as u64,
+        ttl_ms: 600_000, drift_ms: 10, address: "127.0.0.1:5448".into(),
+    }).unwrap();
 }
 
 fn step(store: &SegmentStore, request: SegRequest) -> SegReply {
@@ -168,6 +184,7 @@ fn wal_round_trips_and_refuses_old_magic() {
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
+        ("checkpoint".into(), [b"LKCUT012".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT011".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT010".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT009".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
@@ -516,8 +533,13 @@ fn source_sequences_are_contiguous_per_stream_and_replayed_after_restart() {
     let blank = tempfile::tempdir().unwrap();
     let replacement = open(blank.path());
     let origin = SourcePosition { sequence: 0, ..first };
-    assert!(matches!(replacement.source_advances(&left_stream, Some(&origin), 0).unwrap(),
-        SourcePage::Gap { floor } if floor.sequence == 0 && floor.source.incarnation != origin.source.incarnation));
+    replacement.install_source_lease(left_stream.scope.clone(), KeeperLease {
+        member: SourceIncarnation { keeper: origin.source.keeper, incarnation: 2 },
+        store_generation: replacement.outbox_origin(&left_stream.scope).unwrap().incarnation,
+        renewed_ms: (WALL_US / 1_000) as u64, ttl_ms: 600_000, drift_ms: 10,
+        address: "127.0.0.1:5448".into(),
+    }).unwrap();
+    assert_eq!(replacement.source_advances(&left_stream, Some(&origin), 0).unwrap_err().kind(), io::ErrorKind::WouldBlock);
 }
 
 #[test]
@@ -527,7 +549,7 @@ fn source_replay_retains_exact_numbered_floor_and_recognizes_unassigned_loss() {
     let clock_time = Arc::clone(&time);
     let clock: WallClock = Arc::new(move || clock_time.load(Ordering::SeqCst));
     let stream = outbox_stream();
-    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
+    let store = open_source(dir.path(), Arc::clone(&clock));
     let g = genesis();
     let mut writer = TestWriter::new(1, &g);
     create(&store, &g);
@@ -547,7 +569,7 @@ fn source_replay_retains_exact_numbered_floor_and_recognizes_unassigned_loss() {
     drop(store);
 
     time.store(WALL_US + 60_000_000, Ordering::SeqCst);
-    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
+    let store = open_source(dir.path(), Arc::clone(&clock));
     assert_eq!(store.source_advances(&stream, None, 1).unwrap(), SourcePage::Gap { floor: first.clone() });
     assert!(matches!(store.source_advances(&stream, Some(&first), 1).unwrap(),
         SourcePage::Entries { entries, next } if next == second && entries[0].src_seq == 2));
@@ -555,7 +577,7 @@ fn source_replay_retains_exact_numbered_floor_and_recognizes_unassigned_loss() {
     drop(store);
 
     time.store(WALL_US + 120_000_000, Ordering::SeqCst);
-    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
+    let store = open_source(dir.path(), Arc::clone(&clock));
     let SourcePage::Gap { floor } = store.source_advances(&stream, Some(&second), 1).unwrap() else {
         panic!("the unassigned observation expired");
     };
@@ -733,7 +755,7 @@ fn source_watermark_survives_reopen_and_bounds_later_assignments_after_clock_rol
     let clock_time = Arc::clone(&time);
     let clock: WallClock = Arc::new(move || clock_time.load(Ordering::SeqCst));
     let stream = outbox_stream();
-    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
+    let store = open_source(dir.path(), Arc::clone(&clock));
     let g = genesis();
     create(&store, &g);
     let mut writer = TestWriter::new(1, &g);
@@ -753,13 +775,14 @@ fn source_watermark_survives_reopen_and_bounds_later_assignments_after_clock_rol
     let watermark = store.source_watermark(&first, &cut).unwrap().expect("forwarded tail covers the cut");
     assert_eq!(watermark.at_us, WALL_US + 5_000);
     let other_scope = Scope { pool: PoolId::new("other").unwrap(), ..stream.scope.clone() };
+    test_source_lease(&store, &other_scope);
     let other_cut = store.sample_source_cut(&other_scope).unwrap();
     assert_eq!(store.source_watermark(&first, &other_cut).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     assert!(owner.watermark(watermark.through.source, watermark.through.sequence, watermark.at_us));
     drop(store);
 
     time.store(WALL_US - 1_000, Ordering::SeqCst);
-    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::clone(&clock)).unwrap();
+    let store = open_source(dir.path(), Arc::clone(&clock));
     let rolled_back = store.sample_source_cut(&stream.scope).unwrap();
     assert_eq!(store.source_watermark(&first, &rolled_back).unwrap(), Some(watermark.clone()));
     append(&store, &mut writer);
@@ -778,7 +801,7 @@ fn source_watermark_survives_reopen_and_bounds_later_assignments_after_clock_rol
     let later = store.sample_source_cut(&stream.scope).unwrap();
     assert!(store.source_watermark(next, &later).unwrap().is_some());
     drop(store);
-    let store = SegmentStore::open_with_clock(dir.path(), settings(), clock).unwrap();
+    let store = open_source(dir.path(), clock);
     assert_eq!(store.source_advances(&stream, Some(&first), 1).unwrap(), second);
 }
 
@@ -927,6 +950,7 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     let store = Arc::new(SegmentStore::open_inner(
         dir.path(), StoreSettings::new(identity, 1_000), Arc::new(|| WALL_US), hooks,
     ).unwrap());
+    test_source_lease(&store, &caller().scope);
     let g = genesis();
     create(&store, &g);
     armed.store(true, Ordering::SeqCst);
@@ -1556,4 +1580,44 @@ fn owner_wal_replays_positions_watermarks_and_replicated_checkpoints() {
     let entry = entries.remove(0);
     assert_eq!(a.ingest(entry).unwrap(), Ok(3));
     assert_eq!(a.page(Some(&floor), &stream.range, 1).unwrap().entries[0].seq, 3);
+}
+
+#[test]
+fn expiry_fences_new_sequences_without_blocking_append_or_numbered_replay() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Arc::new(AtomicI64::new(WALL_US));
+    let for_clock = Arc::clone(&now);
+    let store = SegmentStore::open_with_clock(directory.path(), settings(),
+        Arc::new(move || for_clock.load(Ordering::SeqCst))).unwrap();
+    let stream = outbox_stream();
+    let raw = store.outbox_origin(&stream.scope).unwrap();
+    let lease = KeeperLease {
+        member: SourceIncarnation { keeper: raw.source, incarnation: 1 }, store_generation: raw.incarnation,
+        renewed_ms: (WALL_US / 1_000) as u64, ttl_ms: 10_000, drift_ms: 10, address: "127.0.0.1:5448".into(),
+    };
+    store.install_source_lease(stream.scope.clone(), lease.clone()).unwrap();
+    let genesis = genesis();
+    create(&store, &genesis);
+    let mut writer = TestWriter::new(1, &genesis);
+    let append = |writer: &mut TestWriter| {
+        assert!(matches!(step(&store, writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"lease")], Lsn(0))),
+            SegReply::Accepted { .. }));
+    };
+    append(&mut writer);
+    let SourcePage::Entries { next: first, .. } = store.source_advances(&stream, None, 1).unwrap() else { panic!("first source entry") };
+    let cut = store.sample_source_cut(&stream.scope).unwrap();
+    append(&mut writer);
+    now.store(WALL_US + 9_990_000, Ordering::SeqCst);
+    assert_eq!(store.source_advances(&stream, Some(&first), 1).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    now.store(WALL_US + 1_000, Ordering::SeqCst);
+    assert_eq!(store.sample_source_cut(&stream.scope).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(store.prepare_source_backfill(&stream, &cut).unwrap().unwrap().watermark.through, first);
+    let origin = SourcePosition { sequence: 0, ..first.clone() };
+    assert!(matches!(store.source_advances(&stream, Some(&origin), 1).unwrap(), SourcePage::Entries { entries, next }
+        if next == first && entries.len() == 1));
+    let next_lease = KeeperLease { member: SourceIncarnation { incarnation: 2, ..lease.member },
+        renewed_ms: (WALL_US / 1_000 + 1) as u64, ..lease };
+    store.install_source_lease(stream.scope.clone(), next_lease.clone()).unwrap();
+    let SourcePage::Entries { next, .. } = store.source_advances(&stream, None, 1).unwrap() else { panic!("fresh source numbering") };
+    assert_eq!((next.source, next.sequence), (next_lease.member, 1));
 }
