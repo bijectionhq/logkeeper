@@ -562,8 +562,9 @@ forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#
 ### 9.2 Terminal seal (TERM-v1)
 
 - **TM1 (Cause).** `Head::End` carries `cause: EndCause = Moved { to } | Lost { successor } | Terminal {
-  last, memo }` in place of `successor` and `lost`. The cause is `Lost` iff the basis is `RootBasis::Lost`
-  (else `UnprovenLoss`). `HEAD_TAG` becomes `"logkeeper/head/v14\0"`.
+  last, memo }` in place of `successor` and `lost`. A `Lost` cause needs a `RootBasis::Lost` basis
+  (else `UnprovenLoss`). A `Lost` basis under another cause (a cold head born after a declared loss, then
+  ended) is admitted iff its carried loss evidence verifies (else `UnprovenLoss`). `HEAD_TAG` becomes `"logkeeper/head/v14\0"`.
 - **TM2 (Exact end).** `seal(Next::End(Ending::Terminal { expected_end, memo }))` fences a hot head at a
   quorum and recovers `E`, or reads a cold head's `through`. It installs `End { end, cause: Terminal }` only
   if that end equals `expected_end`. Otherwise it is refused `EndMismatch { actual }` and the head is unchanged.

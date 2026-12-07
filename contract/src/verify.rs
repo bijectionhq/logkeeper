@@ -396,8 +396,12 @@ impl RootBasis {
 
 impl Head {
     /// Verifies a `Cold` or `End` head's basis against `db`, `through`/`end`,
-    /// `chain`, `last_masking` and `root`, and that an `End`'s cause is
-    /// `Lost` iff its basis is (`UnprovenLoss` otherwise).
+    /// `chain`, `last_masking` and `root`. An `End` whose cause is `Lost`
+    /// needs a `Lost` basis (`UnprovenLoss` otherwise). A `Lost` basis under
+    /// another cause (`Terminal`, `Moved` or `Split` of a cold head born after
+    /// a declared loss) is admitted iff its loss evidence verifies, the same
+    /// check that admitted the cold head: the basis is a fact about the
+    /// database's origin, and ending it does not change that (API-v1 §4.2).
     pub fn check_basis(
         &self,
         db: &DbRef,
@@ -427,7 +431,12 @@ impl Head {
                 cause,
                 last_masking,
             } => {
-                if matches!(cause, EndCause::Lost { .. }) != basis.is_lost() {
+                // A `Lost` cause needs a `Lost` basis. The converse is not
+                // required: a `Lost` basis under another cause keeps the
+                // evidence its cold predecessor carried, and `basis.check`
+                // below refuses it as `UnprovenLoss` unless that evidence
+                // covers a lost quorum.
+                if matches!(cause, EndCause::Lost { .. }) && !basis.is_lost() {
                     return Err(Refusal::UnprovenLoss);
                 }
                 if matches!(

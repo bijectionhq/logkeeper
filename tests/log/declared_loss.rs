@@ -421,3 +421,121 @@ async fn a_loss_after_waking_from_a_parked_head_keeps_its_fetched_root_or_falls_
         drop((first, writer));
     }
 }
+
+/// The successor-basis ruling (API-v1 §4.2): the basis is a fact about the
+/// database's origin, and ending it does not change that. A cold (parked)
+/// head born after a declared loss carries the loss's `RootBasis::Lost`;
+/// ending it `Terminal`, `Moved` or `Split` without a wake commits an `End`
+/// with the same basis and the same verified evidence, which passes its own
+/// basis check. The same flow with the evidence stripped is refused
+/// `UnprovenLoss` at birth, so no such end can be committed.
+#[tokio::test(start_paused = true)]
+async fn an_end_of_a_cold_head_born_after_a_declared_loss_keeps_its_evidence() {
+    let world = World::new(Q);
+    let db = world.db(2);
+    let log = world.log(1);
+    let (head, w) = wake(&log, &db, 1).await;
+    let m = members(&hot(&head));
+    world.keepers.stop(m[0]);
+    world.keepers.stop(m[1]);
+    let ended = log
+        .seal(
+            &db,
+            head.version,
+            Next::End(Ending::Lost {
+                evidence: LossEvidence {
+                    keepers: m[..2].to_vec(),
+                    statement: Bytes::from_static(b"terminated"),
+                },
+                durable: None,
+                successor: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_head();
+    let Head::End {
+        basis: lost_basis @ RootBasis::Lost { .. },
+        end,
+        chain,
+        ..
+    } = ended.value.clone()
+    else {
+        panic!("expected a declared loss, got {:?}", ended.value)
+    };
+    let birth = |successor: &logkeeper_contract::DbRef, basis: RootBasis| Birth {
+        feed_key: FeedKey::for_database(successor.db),
+        after: HeadVersion(0),
+        image: ColdImage {
+            root: Bytes::from_static(b"reborn"),
+            basis,
+            cut: Cut {
+                through: end,
+                chain,
+                last_masking: Lsn(0),
+            },
+        },
+    };
+    for (n, next) in [
+        (
+            3,
+            Next::End(Ending::Terminal {
+                expected_end: end,
+                memo: Bytes::from_static(b"done"),
+            }),
+        ),
+        (
+            4,
+            Next::End(Ending::Moved {
+                to: (pool(), DbId(40)),
+                checkpoint: None,
+            }),
+        ),
+        (
+            5,
+            Next::End(Ending::Split {
+                successors: vec![(world.db(50), [5; 32]), (world.db(51), [6; 32])],
+                expected_end: end,
+            }),
+        ),
+    ] {
+        let successor = world.db(n);
+        let cold = log
+            .birth(&successor, birth(&successor, lost_basis.clone()))
+            .await
+            .unwrap();
+        let sealed = log
+            .seal(&successor, cold.version, next.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{next:?} of a cold head born after a loss: {e:?}"))
+            .into_head();
+        let Head::End { basis, cause, .. } = &sealed.value else {
+            panic!("expected an end, got {:?}", sealed.value)
+        };
+        assert!(!matches!(cause, EndCause::Lost { .. }));
+        assert_eq!(basis, &lost_basis, "{next:?} keeps the loss evidence");
+        assert_eq!(
+            sealed
+                .value
+                .check_basis(&successor, &*world.keepers.identities(), Some(world.roots.as_ref())),
+            Ok(())
+        );
+    }
+
+    let RootBasis::Lost { durable, .. } = lost_basis else {
+        unreachable!()
+    };
+    let stripped = RootBasis::Lost {
+        durable,
+        evidence: LossEvidence {
+            keepers: m[..1].to_vec(),
+            statement: Bytes::from_static(b"terminated"),
+        },
+    };
+    let successor = world.db(6);
+    assert_eq!(
+        log.birth(&successor, birth(&successor, stripped)).await,
+        Err(WriteError::Definite(Refusal::UnprovenLoss))
+    );
+    drop(w);
+}

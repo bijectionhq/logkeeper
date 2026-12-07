@@ -265,7 +265,8 @@ The cause encoding is:
 - any other cause byte. Old head tags and log formats are refused as well.
 
 `Head::End`'s `lost: bool` is gone. The invariant it carried becomes `Head::check_basis`:
-`matches!(cause, EndCause::Lost { .. }) == basis.is_lost()`, else `UnprovenLoss`.
+a `Lost` cause needs `basis.is_lost()`, else `UnprovenLoss`; a `Lost` basis under another cause is admitted iff
+its loss evidence verifies, else `UnprovenLoss` (§4.2).
 
 #### `checkpoint` (`contract/src/checkpoint.rs`)
 
@@ -855,7 +856,8 @@ End {
 End { end: through, root: Some(root), chain, basis, cause: Terminal { last: None, memo }, last_masking }
 ```
 
-`check_basis` accepts both. The cause is not `Lost` and the basis is not `Lost`. A `None` root checks the
+`check_basis` accepts both. The cause is not `Lost`; a cold head's `Lost` basis carries over with its evidence
+(below). A `None` root checks the
 basis checkpoint's evidence only (`verify_evidence`), as it does today for rootless ends.
 
 The other ends, for completeness (behaviour as today unless marked):
@@ -863,6 +865,10 @@ The other ends, for completeness (behaviour as today unless marked):
   - `root: Some(fetched.bytes)`, where `fetched` comes from verifying the given checkpoint `cp`;
   - `basis: Checkpoint(Checkpoint::sealed(last, E, chain_E, cp.root, max(cp.last_masking, m).min(E), cert))`.
 - **`Moved` from `Cold`:** the root, basis, chain and `last_masking` carry over, with `end = through`.
+- **A `Lost` basis under `Terminal`, `Moved` or `Split`:** the basis is a fact about the database's origin, and
+  ending it does not change that, so an `End` of a cold head born after a declared loss carries forward the same
+  `RootBasis::Lost` with the same verified loss evidence (no re-base, no wake), and `check_basis` admits it iff
+  that evidence verifies, as it did for the cold head (else `UnprovenLoss`).
 - **`Lost`:**
   - `basis: Lost { durable, evidence }`;
   - `root` is the `fetched.bytes` of `durable` when there is one, else `None`;

@@ -611,8 +611,10 @@ fn split_head_encoding_bounds_the_ordered_successors() {
     assert!(HeadRecord::decode(&legacy).is_none(), "v19 plaintext split");
 }
 
-/// TM1: an `End` head's cause is `Lost` iff its basis is `RootBasis::Lost`;
-/// either disagreement is `UnprovenLoss`, decided before any verification.
+/// TM1: an `End` head whose cause is `Lost` needs a `RootBasis::Lost` basis
+/// (`UnprovenLoss` otherwise, decided before any verification). A `Lost`
+/// basis under another cause is admitted iff its loss evidence verifies
+/// (API-v1 §4.2); with the evidence stripped it is `UnprovenLoss`.
 #[test]
 fn an_end_cause_disagreeing_with_its_basis_is_refused() {
     let g = genesis();
@@ -621,44 +623,55 @@ fn an_end_cause_disagreeing_with_its_basis_is_refused() {
     let cert = certificate(seg.id, &[(4, 12, chain), (5, 12, chain)]);
     let sealed = Checkpoint::sealed(&seg, Lsn(12), chain, NO_ROOT, Lsn(11), cert);
     let roots = MapRoots(std::collections::HashMap::new());
-    let lost_basis = RootBasis::Lost {
+    let unlost = Head::End {
+        end: Lsn(12),
+        root: None,
+        chain,
+        basis: RootBasis::Checkpoint(Box::new(sealed)),
+        cause: EndCause::Lost { successor: None },
+        last_masking: Lsn(11),
+    };
+    assert_eq!(unlost.check_basis(&g.db, ids(), Some(&roots)), Err(Refusal::UnprovenLoss));
+    let lost_basis = |keepers: Vec<KeeperId>| RootBasis::Lost {
         durable: DurablePoint::Empty,
         evidence: LossEvidence {
-            keepers: vec![KeeperId(4), KeeperId(5)],
+            keepers,
             statement: Bytes::from_static(b"ticket"),
         },
     };
     let head = |basis: RootBasis, cause: EndCause| Head::End {
-        end: Lsn(12),
+        end: Lsn(0),
         root: None,
-        chain,
+        chain: EMPTY_CHAIN,
         basis,
         cause,
-        last_masking: Lsn(11),
+        last_masking: Lsn(0),
     };
-    for (basis, cause) in [
-        (
-            RootBasis::Checkpoint(Box::new(sealed.clone())),
-            EndCause::Lost { successor: None },
-        ),
-        (
-            lost_basis.clone(),
-            EndCause::Terminal {
-                last: None,
-                memo: Bytes::new(),
-            },
-        ),
-        (
-            lost_basis,
-            EndCause::Moved {
-                to: (PoolId::new("q").unwrap(), DbId(3)),
-            },
-        ),
+    for cause in [
+        EndCause::Terminal {
+            last: None,
+            memo: Bytes::new(),
+        },
+        EndCause::Moved {
+            to: (PoolId::new("q").unwrap(), DbId(3)),
+        },
+        EndCause::Split {
+            successors: vec![(DbRef { db: DbId(8), ..g.db.clone() }, [6; 32])],
+        },
     ] {
         assert_eq!(
-            head(basis, cause).check_basis(&g.db, ids(), Some(&roots)),
-            Err(Refusal::UnprovenLoss)
+            head(lost_basis(vec![KeeperId(4), KeeperId(5)]), cause.clone())
+                .check_basis(&g.db, ids(), Some(&roots)),
+            Ok(()),
+            "verified loss evidence carried under {cause:?}"
         );
+        for stripped in [vec![], vec![KeeperId(4)], vec![KeeperId(4), KeeperId(4)]] {
+            assert_eq!(
+                head(lost_basis(stripped), cause.clone()).check_basis(&g.db, ids(), Some(&roots)),
+                Err(Refusal::UnprovenLoss),
+                "loss evidence stripped under {cause:?}"
+            );
+        }
     }
 }
 
@@ -1096,20 +1109,115 @@ fn the_seal_guard_refuses_a_planned_head_that_fails_its_basis_check() {
         last_masking: cp.last_masking,
     };
     assert_eq!(check_planned(&db(), &planned(None), ids()), Err(Refusal::InvalidBasis));
-    assert_eq!(check_planned(&db(), &planned(Some(root)), ids()), Ok(()));
-    // A loss basis under another cause is refused as well.
-    let Head::End { end, root, chain, basis, last_masking, .. } = planned(None) else {
-        unreachable!()
-    };
-    let terminal = Head::End {
-        end,
+    assert_eq!(check_planned(&db(), &planned(Some(root.clone())), ids()), Ok(()));
+    // A loss basis under another cause keeps the same root rule, and its
+    // evidence must still verify (API-v1 §4.2).
+    let terminal = |root: Option<Bytes>, evidence: LossEvidence| Head::End {
+        end: cp.through,
         root,
-        chain,
-        basis,
+        chain: cp.chain,
+        basis: RootBasis::Lost {
+            durable: DurablePoint::Checkpoint(Box::new(cp.clone())),
+            evidence,
+        },
         cause: EndCause::Terminal { last: None, memo: Bytes::new() },
-        last_masking,
+        last_masking: cp.last_masking,
     };
-    assert_eq!(check_planned(&db(), &terminal, ids()), Err(Refusal::UnprovenLoss));
+    assert_eq!(
+        check_planned(&db(), &terminal(None, covering_loss()), ids()),
+        Err(Refusal::InvalidBasis)
+    );
+    assert_eq!(check_planned(&db(), &terminal(Some(root.clone()), covering_loss()), ids()), Ok(()));
+    assert_eq!(
+        check_planned(&db(), &terminal(Some(root), stripped_loss()), ids()),
+        Err(Refusal::UnprovenLoss)
+    );
+}
+
+/// Loss evidence that covers no lost quorum: a single keeper.
+fn stripped_loss() -> LossEvidence {
+    LossEvidence {
+        keepers: vec![KeeperId(4)],
+        statement: Bytes::from_static(b"destroyed"),
+    }
+}
+
+/// The successor-basis ruling (API-v1 §4.2): a cold head born after a
+/// declared loss and then ended `Terminal`, `Moved` or `Split`, without a
+/// wake, carries forward the same `RootBasis::Lost` with the same verified
+/// loss evidence, and the planned head passes `check_planned`. With the
+/// evidence stripped, the same flow is refused `UnprovenLoss`. This is also
+/// the mutation control for a cold successor that drops or rewrites the
+/// evidence: the planned basis must equal the cold head's.
+#[test]
+fn an_end_of_a_cold_head_born_after_a_loss_carries_its_loss_evidence() {
+    let (cp, root, _) = parked_checkpoint();
+    let born = |durable: DurablePoint, evidence: LossEvidence| {
+        let (root, cut) = match &durable {
+            DurablePoint::Checkpoint(cp) => (
+                root.clone(),
+                Cut { through: cp.through, chain: cp.chain, last_masking: cp.last_masking },
+            ),
+            _ => (
+                Bytes::from_static(b"reborn"),
+                Cut { through: Lsn(0), chain: EMPTY_CHAIN, last_masking: Lsn(0) },
+            ),
+        };
+        Versioned {
+            value: Head::Cold(ColdImage {
+                root,
+                basis: RootBasis::Lost { durable, evidence },
+                cut,
+            }),
+            version: HeadVersion(2),
+            annex: Bytes::new(),
+        }
+    };
+    let endings = |end: Lsn| {
+        [
+            Next::End(Ending::Terminal { expected_end: end, memo: Bytes::from_static(b"done") }),
+            Next::End(Ending::Moved { to: (PoolId::new("q").unwrap(), DbId(3)), checkpoint: None }),
+            Next::End(Ending::Split {
+                successors: vec![
+                    (DbRef { db: DbId(8), ..db() }, [6; 32]),
+                    (DbRef { db: DbId(9), ..db() }, [7; 32]),
+                ],
+                expected_end: end,
+            }),
+        ]
+    };
+    for durable in [DurablePoint::Empty, DurablePoint::Checkpoint(Box::new(cp.clone()))] {
+        let cold = born(durable.clone(), covering_loss());
+        assert_eq!(cold.value.check_basis(&db(), ids(), None), Ok(()), "the birth is admitted");
+        let Head::Cold(ColdImage { basis: cold_basis, cut, .. }) = &cold.value else {
+            unreachable!()
+        };
+        for next in endings(cut.through) {
+            let Planned::Commit(ended) = successor(&cold, next.clone(), Recovered::NotRun, None).unwrap()
+            else {
+                panic!("a cold end commits directly: {next:?}");
+            };
+            let Head::End { basis, cause, .. } = &ended else {
+                panic!("expected an end, got {ended:?}");
+            };
+            assert!(!matches!(cause, EndCause::Lost { .. }));
+            assert_eq!(basis, cold_basis, "the end keeps the cold head's loss evidence: {next:?}");
+            assert_eq!(check_planned(&db(), &ended, ids()), Ok(()), "{next:?}");
+        }
+
+        // The same flow with the evidence stripped: the cold head fails its
+        // own check, and so does every end planned from it.
+        let stripped = born(durable, stripped_loss());
+        assert_eq!(stripped.value.check_basis(&db(), ids(), None), Err(Refusal::UnprovenLoss));
+        for next in endings(cut.through) {
+            let Planned::Commit(ended) =
+                successor(&stripped, next.clone(), Recovered::NotRun, None).unwrap()
+            else {
+                panic!("a cold end commits directly: {next:?}");
+            };
+            assert_eq!(check_planned(&db(), &ended, ids()), Err(Refusal::UnprovenLoss), "{next:?}");
+        }
+    }
 }
 
 #[test]

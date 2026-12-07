@@ -487,3 +487,89 @@ fn a_loss_after_waking_from_a_parked_head_settles_on_its_root_or_the_birth_basis
         }
     });
 }
+
+/// The successor-basis ruling (API-v1 §4.2), on the reference: a cold head
+/// born after a declared loss carries the loss's `RootBasis::Lost`. Ending it
+/// `Terminal`, `Moved` or `Split` without a wake commits an `End` with the
+/// same basis and the same verified evidence, which passes its own basis
+/// check. Without covering evidence the birth is refused `UnprovenLoss`, so
+/// no such end exists.
+#[test]
+fn an_end_of_a_cold_head_born_after_a_loss_keeps_its_loss_evidence() {
+    block_on(async {
+        let (world, log, head, writer) = hot().await;
+        let segment = writer.segment().clone();
+        hooks(&world).lose_quorum(segment.id);
+        let covered = Ending::Lost {
+            evidence: LossEvidence {
+                keepers: vec![KeeperId(1), KeeperId(2)],
+                statement: Bytes::from_static(b"two gone before a successor birth"),
+            },
+            durable: None,
+            successor: None,
+        };
+        let lost = Heads::seal(&log, &db(), head.version, Next::End(covered))
+            .await
+            .unwrap()
+            .into_head();
+        let Head::End { basis: lost_basis @ RootBasis::Lost { .. }, end, chain, .. } = lost.value.clone() else {
+            panic!("expected a declared loss, got {:?}", lost.value)
+        };
+        let born = |n: u128, basis: RootBasis| {
+            let child = DbRef { db: DbId(n), ..db() };
+            let birth = Birth {
+                image: ColdImage {
+                    root: Bytes::from_static(b"reborn"),
+                    basis,
+                    cut: Cut { through: end, chain, last_masking: Lsn(0) },
+                },
+                ..Birth::empty(child.db, Bytes::new())
+            };
+            (child, birth)
+        };
+        let identities = hooks(&world).identities();
+        for (n, next) in [
+            (3, Next::End(Ending::Terminal { expected_end: end, memo: Bytes::from_static(b"done") })),
+            (4, Next::End(Ending::Moved { to: (PoolId::new("elsewhere").unwrap(), DbId(40)), checkpoint: None })),
+            (
+                5,
+                Next::End(Ending::Split {
+                    successors: vec![
+                        (DbRef { db: DbId(50), ..db() }, [5; 32]),
+                        (DbRef { db: DbId(51), ..db() }, [6; 32]),
+                    ],
+                    expected_end: end,
+                }),
+            ),
+        ] {
+            let (child, birth) = born(n, lost_basis.clone());
+            let cold = Heads::birth(&log, &child, birth).await.unwrap();
+            let ended = Heads::seal(&log, &child, cold.version, next.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{next:?} of a cold head born after a loss: {e:?}"))
+                .into_head();
+            let Head::End { basis, cause, .. } = &ended.value else {
+                panic!("expected an end, got {:?}", ended.value)
+            };
+            assert!(!matches!(cause, EndCause::Lost { .. }));
+            assert_eq!(basis, &lost_basis, "{next:?} keeps the loss evidence");
+            assert_eq!(ended.value.check_basis(&child, &*identities, None), Ok(()));
+        }
+
+        // The same flow with the evidence stripped is refused at birth.
+        let RootBasis::Lost { durable, .. } = lost_basis else { unreachable!() };
+        let stripped = RootBasis::Lost {
+            durable,
+            evidence: LossEvidence {
+                keepers: vec![KeeperId(1)],
+                statement: Bytes::from_static(b"one gone"),
+            },
+        };
+        let (child, birth) = born(6, stripped);
+        assert_eq!(
+            Heads::birth(&log, &child, birth).await.err(),
+            Some(WriteError::Definite(Refusal::UnprovenLoss))
+        );
+        drop(writer);
+    });
+}
