@@ -1,7 +1,7 @@
-use logkeeper_contract::{Caller, FeedKey, NodeId};
+use logkeeper_contract::{Caller, FeedKey, NodeId, Scope};
 use logkeeper_proto::{OwnerMutation, RangeChange, RangeId, SegRefusal, SegReply, ViewSnapshot};
 
-use super::super::{AdvanceStream, FeedKeyRange, KeeperId, OwnerCursor, OwnerJournals, SourceIncarnation, SourceMarker};
+use super::super::{AdvanceStream, FeedKeyRange, KeeperId, OwnerCursor, OwnerJournal, OwnerJournals, OwnerReadError, SourceIncarnation, SourceMarker};
 use super::{observation, stream};
 
 const A: SourceIncarnation = SourceIncarnation { keeper: KeeperId(1), incarnation: (1 << 64) | 1 };
@@ -49,10 +49,14 @@ impl Split {
     }
 
     fn send(&self, view: u64, source: SourceIncarnation, mutation: OwnerMutation) -> SegReply {
-        let mut scope = self.parent.scope.clone();
+        self.send_to(&self.parent, view, source, mutation)
+    }
+
+    fn send_to(&self, stream: &AdvanceStream, view: u64, source: SourceIncarnation, mutation: OwnerMutation) -> SegReply {
+        let mut scope = stream.scope.clone();
         scope.pool = logkeeper_contract::PoolId::new(logkeeper_contract::PoolId::KEEPERS).unwrap();
         let caller = Caller { key: [0; 32], node: NodeId(source.keeper.0), scope };
-        self.journals.receive(&caller, self.parent.clone(), view, mutation, view as i64).unwrap()
+        self.journals.receive(&caller, stream.clone(), view, mutation, view as i64).unwrap()
     }
 
     fn mark(&self, view: u64, source: SourceIncarnation, sequence: u64) {
@@ -135,4 +139,83 @@ fn closed_predecessor_uses_retained_floors_after_route_grace() {
     split.journals.maintain(now).unwrap();
     assert_eq!(split.page(2, None, 1, now), SegReply::Refused(SegRefusal::CursorExpired { floor: page.next.clone() }));
     assert_eq!(split.page(2, Some(&page.next), 1, now), SegReply::OwnerPage(terminal));
+}
+
+#[test]
+fn merged_range_requires_both_predecessor_markers_from_each_source() {
+    let mut split = Split::new();
+    let parents = split.view.ranges.clone();
+    let merged = RangeId { birth: 3, bounds: split.parent.range.clone() };
+    split.view.ranges = vec![merged.clone()];
+    let change = RangeChange { view: 3, before: parents, after: vec![merged] };
+    split.view.transitions.push(change.clone());
+    split.install(3, vec![A, B, C]);
+    let transition = change.scoped(&split.parent.scope);
+    let successor = &transition.successors[0];
+    let backfill = OwnerMutation::Backfill { source: B, floor: 0, through: 0 };
+    let boundary = |predecessor: &AdvanceStream, source| OwnerMutation::Boundary(SourceMarker {
+        predecessor: predecessor.clone(), source, sequence: 1, view: 3,
+    });
+
+    assert_eq!(split.send_to(successor, 3, B, boundary(&transition.predecessors[0], B)), SegReply::OwnerAdvanced { seq: 1 });
+    assert_eq!(split.send_to(successor, 3, C, boundary(&transition.predecessors[1], C)), SegReply::OwnerAdvanced { seq: 1 });
+    assert_eq!(split.send_to(successor, 3, B, backfill.clone()), BUSY);
+    assert_eq!(split.send_to(successor, 3, B, boundary(&transition.predecessors[1], B)), SegReply::OwnerAdvanced { seq: 1 });
+    assert_eq!(split.send_to(successor, 3, B, backfill), SegReply::OwnerAdvanced { seq: 0 });
+}
+
+#[test]
+fn compacted_predecessor_preserves_boundaries_and_terminal_starts() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = stream();
+    let open = || OwnerJournal::open(directory.path(), parent.clone(), B.keeper).unwrap();
+    let mut journal = open();
+    for source in [A, B, C] {
+        assert!(journal.begin_backfill(source, 0, 0).unwrap());
+        assert_eq!(journal.mark(SourceMarker {
+            predecessor: parent.clone(), source, sequence: 1, view: 2,
+        }, 2).unwrap(), Ok(true));
+    }
+    let start = OwnerCursor { stream: AdvanceStream { birth: 2, ..parent.clone() }, owner: B.keeper, generation: 1, seq: 0 };
+    assert!(journal.close(2, vec![start.clone()]).unwrap());
+    journal.compact().unwrap();
+    drop(journal);
+
+    let mut journal = open();
+    assert_eq!(journal.state.closed(), Some((2, std::slice::from_ref(&start))));
+    assert_eq!(journal.state.high(), 3);
+    assert!(!journal.state.has_predecessor_marks(2, 2, &[A, B, C], 2));
+    assert!(journal.state.has_predecessor_marks(2, 2, &[A, B, C], 2));
+    assert!(!journal.state.has_predecessor_marks(3, 2, &[B, C], 1));
+    assert!(journal.state.has_predecessor_marks(3, 2, &[B, C], 1));
+    assert_eq!(journal.ingest(observation(C, 2, b"a", 3)).unwrap(), Err(OwnerReadError::Invalid));
+}
+
+#[test]
+fn interval_lookup_only_includes_intersecting_leaves_and_held_predecessors() {
+    let split = Split::new();
+    let range = FeedKeyRange {
+        start: FeedKey::new(b"a".to_vec()).unwrap(),
+        end: Some(FeedKey::new(b"b".to_vec()).unwrap()),
+    };
+    let caller = Caller { key: [0; 32], node: NodeId(9), scope: split.parent.scope.clone() };
+    let held = [split.parent.clone(), split.parent.clone()];
+    let lookup = |scope: &Scope, held: &[AdvanceStream]| split.journals.routing(&caller, scope, &range, held);
+    let SegReply::AdvanceRoutes(found) = lookup(&caller.scope, &held) else { panic!("no applied route") };
+    assert_eq!(found.view, 2);
+    assert_eq!(found.routes.len(), 2);
+    assert!(found.routes[0].active);
+    assert_eq!(found.routes[0].stream.range, split.view.ranges[0].bounds);
+    assert!(!found.routes[1].active);
+    assert_eq!(found.routes[1].stream, split.parent);
+    assert_eq!(lookup(&caller.scope, &[]), SegReply::AdvanceRoutes(logkeeper_contract::AdvanceRouting {
+        view: 2, routes: vec![found.routes[0].clone()],
+    }));
+
+    let foreign = Scope {
+        pool: logkeeper_contract::PoolId::new("other").unwrap(), ..caller.scope.clone()
+    };
+    assert_eq!(lookup(&foreign, &[]), SegReply::Refused(SegRefusal::NotInScope));
+    let foreign_caller = Caller { scope: foreign.clone(), ..caller };
+    assert_eq!(split.journals.routing(&foreign_caller, &foreign, &range, &[]), BUSY);
 }

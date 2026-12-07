@@ -73,6 +73,25 @@ fn delivered(page: &OwnerPage) -> Vec<(u64, SourceIncarnation, u64)> {
 }
 
 #[test]
+fn replayed_watermarks_are_certified_in_bounded_turns() {
+    let mut owner = owner(KeeperId(1), 1);
+    let members: Arc<[SourceIncarnation]> = (1..=u128::from(MAX_ADVANCES) + 1)
+        .map(|id| SourceIncarnation { keeper: KeeperId(id), incarnation: id })
+        .collect();
+    for (time, &source) in members.iter().enumerate() {
+        assert!(owner.begin_backfill(source, 0, 0));
+        assert!(owner.watermark(source, 0, time as i64, 2));
+    }
+
+    assert_eq!(owner.complete_view(2, &members), Err(OwnerReadError::Busy));
+    assert_eq!(owner.complete_view(2, &members), Ok(0));
+    assert!(owner.begin_backfill(members[0], 1, 1));
+    assert_eq!(owner.complete_view(2, &members), Err(OwnerReadError::Busy));
+    assert!(owner.watermark(members[0], 1, 200, 2));
+    assert_eq!(owner.complete_view(2, &members), Ok(1));
+}
+
+#[test]
 fn handoff_uses_greatest_checkpoint_and_minimum_position_in_receiving_order() {
     let mut a = owner(A, 7);
     let mut b = owner(B, 8);

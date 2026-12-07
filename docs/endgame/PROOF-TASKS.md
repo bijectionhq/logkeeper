@@ -1543,3 +1543,11 @@ files: server/src/forwarding.rs; server/src/serve/serve_tests.rs
 obligation: Installing a signed route starts source delivery for its epoch even when the source WAL is idle. After a failed delivery a live source retries with a fresh sampled cut. A drain retries its fixed final cut. A stalled lane does not interfere with other owners' independent delivery.
 maps-to: `Route::start`; `source_lane`; `try_deliver_cut`; `drain_routes`.
 mutation-controls: Wait for an Append to certify the route, retry a failed idle watermark from the original sample, send it under the previous epoch, or resample a drain cut.
+
+## LKVIEW-BOUNDED-CERTIFICATION Bound owner certification work per request
+
+status: todo
+files: keeper/src/advances/owner.rs; keeper/src/advances/owner/watermarks.rs; keeper/src/store/owner/incoming.rs
+obligation: A predecessor closure turn checks a bounded prefix of the outstanding incarnation identities. It resumes after the verified prefix for the same immutable view and restarts the check on a new view. After owner journal replay, a request classifies only a bounded set of replayed watermarks against that view. New watermarks join the ranked time index after checking their identities.
+maps-to: `OwnerStream::has_predecessor_marks`; `ViewWatermarks::{bind,insert}`.
+mutation-controls: Rescan the checked frontier on every request, reuse it for another view, bind every replayed watermark in one request, or return a page before every expected watermark is certified.

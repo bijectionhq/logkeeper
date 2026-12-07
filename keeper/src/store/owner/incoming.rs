@@ -133,7 +133,7 @@ impl OwnerJournals {
                 OwnerMutation::Backfill { source, .. } | OwnerMutation::Watermark { source, .. } => opens_after_markers(*source),
                 OwnerMutation::Forward(advance) => opens_after_markers(advance.source),
                 OwnerMutation::Starts { transition, .. } => journal.state.closed().is_some()
-                    || journal.state.has_predecessor_marks(*transition, &access.members),
+                    || journal.state.has_predecessor_marks(view, *transition, &access.members, MAINTENANCE_BATCH),
                 _ => true,
             };
             if !ready { return Ok(SegReply::Refused(SegRefusal::Unavailable)); }

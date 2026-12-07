@@ -298,6 +298,9 @@ fn a_short_flap_keeps_the_incarnation_and_a_fenced_incarnation_cannot_renew_or_r
     assert!(!run(leases.fence_expired(&objects, &identities, source.member, 1_406)).unwrap());
 
     let renewed = KeeperLease { renewed_ms: 1_406, ..source.clone() };
+    let wrong_store = KeeperLease { store_generation: renewed.store_generation + 1, ..renewed.clone() };
+    assert_eq!(run(leases.renew(&objects, &a, &identities, wrong_store)), Err(RegisterError::Lost));
+    assert_eq!(run(leases.read(&objects, &identities, source.member)), Ok(Some((source.clone(), None))));
     run(leases.renew(&objects, &a, &identities, renewed.clone())).unwrap();
     assert!(renewed.assigns_at(1_406));
     assert!(!run(leases.fence_expired(&objects, &identities, source.member, 1_812)).unwrap());

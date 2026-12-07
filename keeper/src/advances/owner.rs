@@ -56,6 +56,7 @@ pub struct OwnerStream {
     view_watermarks: BTreeMap<u64, ViewWatermarks>,
     checkpoints: Checkpoints,
     boundaries: BTreeMap<AdvanceStream, BTreeMap<SourceIncarnation, Boundary>>,
+    closure_check: Option<(u64, usize)>,
     closed: Option<Closed>,
 }
 
@@ -77,6 +78,7 @@ impl OwnerStream {
         Self {
             checkpoints: Checkpoints::new(origin.clone()),
             boundaries: BTreeMap::new(),
+            closure_check: None,
             closed: None,
             origin,
             high: 0,
@@ -111,8 +113,11 @@ impl OwnerStream {
     }
 
     pub(crate) fn complete_view(&mut self, view: u64, members: &Arc<[SourceIncarnation]>) -> Result<i64, OwnerReadError> {
-        self.bind_view_members(view, members);
-        self.view_watermarks.get(&view).and_then(ViewWatermarks::complete).ok_or(OwnerReadError::Busy)
+        let marks = self.view_watermarks.get_mut(&view).ok_or(OwnerReadError::Busy)?;
+        if !marks.bind(members) {
+            return Err(OwnerReadError::Busy);
+        }
+        marks.complete().ok_or(OwnerReadError::Busy)
     }
 
     pub(crate) fn origin(&self) -> OwnerCursor { self.origin.clone() }
@@ -147,11 +152,23 @@ impl OwnerStream {
         predecessors.iter().all(|range| self.boundaries.get(range).is_some_and(|marks| marks.contains_key(&source)))
     }
 
-    pub(crate) fn has_predecessor_marks(&self, transition: u64, members: &[SourceIncarnation]) -> bool {
+    pub(crate) fn has_predecessor_marks(&mut self, view: u64, transition: u64, members: &[SourceIncarnation], limit: usize) -> bool {
+        // Durable markers are monotone. Retry at the first unverified member
+        // while the signed membership epoch remains unchanged.
+        let (checked_view, next) = self.closure_check.get_or_insert((view, 0));
+        if *checked_view != view {
+            (*checked_view, *next) = (view, 0);
+        }
         let marks = self.boundaries.get(&self.origin.stream);
-        members.iter().filter(|member| member.incarnation >> 64 <= u128::from(transition)).all(|member| {
-            marks.and_then(|marks| marks.get(member)).is_some_and(|mark| mark.marker.view == transition)
-        })
+        for member in members[*next..].iter().take(limit) {
+            if member.incarnation >> 64 <= u128::from(transition)
+                && !marks.and_then(|marks| marks.get(member)).is_some_and(|mark| mark.marker.view == transition)
+            {
+                return false;
+            }
+            *next += 1;
+        }
+        *next == members.len()
     }
 
     pub(crate) fn closed(&self) -> Option<(i64, &[OwnerCursor])> {
