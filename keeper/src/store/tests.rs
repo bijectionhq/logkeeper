@@ -1620,4 +1620,7 @@ fn expiry_fences_new_sequences_without_blocking_append_or_numbered_replay() {
     store.install_source_lease(stream.scope.clone(), next_lease.clone()).unwrap();
     let SourcePage::Entries { next, .. } = store.source_advances(&stream, None, 1).unwrap() else { panic!("fresh source numbering") };
     assert_eq!((next.source, next.sequence), (next_lease.member, 1));
+    store.fence_source_lease(&stream.scope, next_lease.member);
+    assert_eq!(store.install_source_lease(stream.scope.clone(), next_lease).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(store.source_advances(&stream, Some(&next), 1).unwrap_err().kind(), io::ErrorKind::WouldBlock);
 }

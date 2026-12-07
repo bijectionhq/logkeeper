@@ -19,6 +19,7 @@ struct Registers {
     conditional_reads: AtomicUsize,
     fail_head_once: AtomicBool,
     lose_head_reply_once: AtomicBool,
+    helper_wins_cas_once: AtomicBool,
 }
 
 impl Objects for Registers {
@@ -42,6 +43,9 @@ impl Objects for Registers {
             values.insert(key.into(), (bytes, tag.clone()));
             if head && self.lose_head_reply_once.swap(false, Ordering::Relaxed) {
                 return Err(RegisterError::Ambiguous);
+            }
+            if head && self.helper_wins_cas_once.swap(false, Ordering::Relaxed) {
+                return Err(RegisterError::Lost);
             }
             Ok(tag)
         })
@@ -110,20 +114,37 @@ fn a_competing_proposer_finishes_the_winning_record_after_a_crash_before_head_ca
     let mut left = ViewFollower::new(scope.clone());
     let mut right = ViewFollower::new(scope);
     objects.fail_head_once.store(true, Ordering::Relaxed);
-    assert_eq!(run(left.propose(&objects, &a, &identities, 1, birth(A))), Err(RegisterError::Busy));
+    assert_eq!(run(left.propose(&objects, &a, &identities, left.position(), 1, birth(A))), Err(RegisterError::Busy));
     assert_eq!(left.position(), ViewLink::default());
     assert_eq!(run(right.refresh(&objects, &identities)), Ok(ViewUpdate::Unchanged));
 
     objects.lose_head_reply_once.store(true, Ordering::Relaxed);
-    assert_eq!(run(right.propose(&objects, &b, &identities, 2, birth(B))), Ok(false));
+    assert_eq!(run(right.propose(&objects, &b, &identities, right.position(), 2, birth(B))), Ok(false));
     assert_eq!(run(left.refresh(&objects, &identities)), Ok(ViewUpdate::Advanced));
     assert_eq!(left.current().members, vec![member(A, 1)]);
     assert_eq!(left.position(), right.position());
+    assert_eq!(run(left.propose(&objects, &a, &identities, ViewLink::default(), 3, birth(A))), Ok(true));
+    assert_eq!(left.position().epoch, 1);
     let deltas = objects.delta_reads.load(Ordering::Relaxed);
     let reads = objects.conditional_reads.load(Ordering::Relaxed);
     assert_eq!(run(left.refresh(&objects, &identities)), Ok(ViewUpdate::Unchanged));
     assert_eq!(objects.delta_reads.load(Ordering::Relaxed), deltas);
     assert_eq!(objects.conditional_reads.load(Ordering::Relaxed), reads + 1);
+}
+
+#[test]
+fn a_helper_winning_the_head_cas_still_acknowledges_the_original_proposal() {
+    let scope = scope();
+    let identities = TestIdentities::new();
+    let a = identities.issue_node(A, scope.cell.clone(), PoolId::new(PoolId::KEEPERS).unwrap());
+    let objects = Registers::default();
+    grant(&LeaseDirectory::new(scope.clone()), &objects, &identities, &a, 1, 1);
+    let mut follower = ViewFollower::new(scope);
+    let base = follower.position();
+    objects.helper_wins_cas_once.store(true, Ordering::Relaxed);
+    assert_eq!(run(follower.propose(&objects, &a, &identities, base, 1, birth(A))), Ok(true));
+    assert_eq!(run(follower.propose(&objects, &a, &identities, base, 2, birth(A))), Ok(true));
+    assert_eq!(follower.position().epoch, 1);
 }
 
 #[test]
@@ -137,7 +158,7 @@ fn cold_follow_starts_at_a_signed_snapshot_and_a_live_follower_applies_the_prefi
     let mut writer = ViewFollower::new(scope.clone());
     let leases = LeaseDirectory::new(scope.clone());
     grant(&leases, &objects, &identities, &a, 1, 1);
-    assert_eq!(run(writer.propose(&objects, &a, &identities, 1, birth(A))), Ok(true));
+    assert_eq!(run(writer.propose(&objects, &a, &identities, writer.position(), 1, birth(A))), Ok(true));
     let mut behind = ViewFollower::new(scope.clone());
     assert_eq!(run(behind.refresh(&objects, &identities)), Ok(ViewUpdate::Advanced));
     for epoch in 2..=67 {
@@ -151,7 +172,7 @@ fn cold_follow_starts_at_a_signed_snapshot_and_a_live_follower_applies_the_prefi
             changes.remove.push(member(B, epoch - 1));
             &a
         };
-        assert_eq!(run(writer.propose(&objects, signer, &identities, epoch, changes)), Ok(true));
+        assert_eq!(run(writer.propose(&objects, signer, &identities, writer.position(), epoch, changes)), Ok(true));
     }
     let mut cold = ViewFollower::new(scope);
     let reads = objects.delta_reads.load(Ordering::Relaxed);
@@ -198,7 +219,7 @@ fn a_committed_delta_with_the_wrong_predecessor_cannot_change_a_followers_view()
     let objects = Registers::default();
     let mut follower = ViewFollower::new(scope.clone());
     grant(&LeaseDirectory::new(scope.clone()), &objects, &identities, &a, 1, 1);
-    assert_eq!(run(follower.propose(&objects, &a, &identities, 1, birth(A))), Ok(true));
+    assert_eq!(run(follower.propose(&objects, &a, &identities, follower.position(), 1, birth(A))), Ok(true));
     let saved = follower.position();
     let fork = SignedView::sign(ViewDelta {
         scope, epoch: 2, previous: ViewLink { epoch: 1, digest: [0xa5; 32] }, proposer: A, signed_ms: 2,
@@ -224,7 +245,7 @@ fn a_short_flap_keeps_the_incarnation_and_a_fenced_incarnation_cannot_renew_or_r
     let leases = LeaseDirectory::new(scope.clone());
     let source = grant(&leases, &objects, &identities, &a, 1, 1_000);
     let mut chain = ViewFollower::new(scope);
-    assert_eq!(run(chain.propose(&objects, &a, &identities, 1_000, birth(A))), Ok(true));
+    assert_eq!(run(chain.propose(&objects, &a, &identities, chain.position(), 1_000, birth(A))), Ok(true));
     assert!(source.assigns_at(1_092));
     assert!(!source.assigns_at(1_093));
     assert!(!run(leases.fence_expired(&objects, &identities, source.member, 1_406)).unwrap());
@@ -236,17 +257,17 @@ fn a_short_flap_keeps_the_incarnation_and_a_fenced_incarnation_cannot_renew_or_r
     assert_eq!(chain.position().epoch, 1);
     let other = grant(&leases, &objects, &identities, &b, 2, 1_810);
     let join = ViewChanges { join: vec![other.member], ..ViewChanges::default() };
-    assert_eq!(run(chain.propose(&objects, &b, &identities, 1_810, join)), Ok(true));
+    assert_eq!(run(chain.propose(&objects, &b, &identities, chain.position(), 1_810, join)), Ok(true));
     let remove = ViewChanges { remove: vec![source.member], ..ViewChanges::default() };
-    assert!(matches!(run(chain.propose(&objects, &b, &identities, 1_812, remove.clone())), Err(RegisterError::Failed(_))));
+    assert!(matches!(run(chain.propose(&objects, &b, &identities, chain.position(), 1_812, remove.clone())), Err(RegisterError::Failed(_))));
     assert!(run(leases.fence_expired(&objects, &identities, source.member, 1_813)).unwrap());
-    assert_eq!(run(chain.propose(&objects, &b, &identities, 1_813, remove)), Ok(true));
+    assert_eq!(run(chain.propose(&objects, &b, &identities, chain.position(), 1_813, remove)), Ok(true));
     let late = KeeperLease { renewed_ms: 1_814, ..renewed };
     assert_eq!(run(leases.renew(&objects, &a, &identities, late)), Err(RegisterError::Lost));
     let reuse = ViewChanges { join: vec![source.member], ..ViewChanges::default() };
-    assert!(matches!(run(chain.propose(&objects, &a, &identities, 1_814, reuse)), Err(RegisterError::Failed(_))));
+    assert!(matches!(run(chain.propose(&objects, &a, &identities, chain.position(), 1_814, reuse)), Err(RegisterError::Failed(_))));
     let replacement = grant(&leases, &objects, &identities, &a, 4, 1_815);
     let join = ViewChanges { join: vec![replacement.member], ..ViewChanges::default() };
-    assert_eq!(run(chain.propose(&objects, &a, &identities, 1_815, join)), Ok(true));
+    assert_eq!(run(chain.propose(&objects, &a, &identities, chain.position(), 1_815, join)), Ok(true));
     assert_eq!(chain.current().members, [replacement.member, other.member]);
 }

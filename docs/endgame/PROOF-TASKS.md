@@ -1437,3 +1437,11 @@ files: proto/src/{view,view_chain,view_lease}.rs; keeper/src/store/{source_lease
 obligation: A lease binds one scope, source incarnation, and durable store generation. Renewal and fencing compete on one conditional write. A completed drain supplies the source's signature. An absence fence waits for deadline plus drift plus three times TTL. Every removal references a prior fence, and every join uses its own epoch in a new incarnation. Assigning a sequence, including a retention gap position, requires the current incarnation's unexpired local lease. A stale renewal or wall rollback cannot restore an ended numbering window. Numbered entries remain replayable after expiry while reserved evidence is retained.
 maps-to: `LeaseDirectory`, `Membership::renew`, `SourceLeases`, `StreamWal::{stage,advance_floor}`.
 mutation-controls: renew through a successful fence, omit the drift or flap window, reuse a removed incarnation, change the store generation in a renewal, reassign a position after expiry, or delay Append on a lease lookup.
+
+## LKVIEW-PROPOSE Settle a view proposal at its explicit base
+
+status: todo
+files: proto/src/view_chain.rs; server/src/membership.rs; keeper/src/store/source_lease.rs
+obligation: A proposal is identified by its base, proposing keeper and changes. Losing the head CAS to a helper succeeds when that proposal won at its target epoch. Repeating it preserves the epoch. Observing the departure of the installed incarnation revokes that local numbering lease before the follower uses the new directory view.
+maps-to: `ViewFollower::propose`; `PoolView::fence_departed`; `SourceLeases::revoke`.
+mutation-controls: rebase a retry onto the current tip, report a fixed-epoch winner as failed after a helper CAS, or keep the local lease active after its incarnation leaves the applied view.

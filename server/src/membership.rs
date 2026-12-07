@@ -24,6 +24,7 @@ struct PoolView {
     scope: Scope,
     chain: ViewFollower,
     leases: LeaseDirectory,
+    installed: Option<SourceIncarnation>,
 }
 
 impl Membership {
@@ -45,7 +46,7 @@ impl Membership {
         }
         let views = pools.into_iter().map(|pool| {
             let scope = Scope { cell: cell.clone(), pool };
-            PoolView { scope: scope.clone(), chain: ViewFollower::new(scope.clone()), leases: LeaseDirectory::new(scope) }
+            PoolView { scope: scope.clone(), chain: ViewFollower::new(scope.clone()), leases: LeaseDirectory::new(scope), installed: None }
         }).collect();
         Ok(Self { objects, views, identity, keeper, drift_ms: config.drift_ms })
     }
@@ -72,7 +73,9 @@ impl PoolView {
         &mut self, objects: &dyn ConditionalObjects, identity: &ReloadingIdentity,
         store: &SegmentStore, mut lease: KeeperLease,
     ) -> Result<(), RegisterError> {
-        if self.chain.refresh(objects, identity).await? == ViewUpdate::CatchingUp { return Ok(()); }
+        let update = self.chain.refresh(objects, identity).await?;
+        self.fence_departed(store);
+        if update == ViewUpdate::CatchingUp { return Ok(()); }
         let keeper = lease.member.keeper;
         let current = self.chain.current().members.binary_search_by_key(&keeper, |member| member.keeper)
             .ok().map(|at| self.chain.current().members[at]);
@@ -80,7 +83,10 @@ impl PoolView {
         if let Some(member) = current {
             lease.member = member;
             match self.leases.renew(objects, identity, identity, lease.clone()).await {
-                Ok(()) => store.install_source_lease(self.scope.clone(), lease.clone()).map_err(register_error)?,
+                Ok(()) => {
+                    store.install_source_lease(self.scope.clone(), lease.clone()).map_err(register_error)?;
+                    self.installed = Some(member);
+                }
                 Err(RegisterError::Lost) => {
                     if self.leases.read(objects, identity, member).await?.is_some_and(|(_, fence)| fence.is_some()) {
                         store.fence_source_lease(&self.scope, member);
@@ -89,17 +95,33 @@ impl PoolView {
                 Err(error) => return Err(error),
             }
             self.remove_expired(objects, identity, member, lease.renewed_ms).await?;
+            self.fence_departed(store);
         } else {
             let epoch = self.chain.position().epoch.checked_add(1).ok_or_else(|| register_error(invalid("view epoch exhausted")))?;
             lease.member.incarnation = (u128::from(epoch) << 64) | (uuid::Uuid::new_v4().as_u128() & u128::from(u64::MAX));
             self.leases.renew(objects, identity, identity, lease.clone()).await?;
             let mut changes = ViewChanges { join: vec![lease.member], ..ViewChanges::default() };
             if epoch == 1 { changes.open.push(RangeId { bounds: Default::default(), birth: epoch }); }
-            if self.chain.propose(objects, identity, identity, lease.renewed_ms, changes).await? {
-                store.install_source_lease(self.scope.clone(), lease).map_err(register_error)?;
+            let base = self.chain.position();
+            if self.chain.propose(objects, identity, identity, base, lease.renewed_ms, changes).await? {
+                // A helper may have advanced the head again before our CAS.
+                let update = self.chain.refresh(objects, identity).await?;
+                self.fence_departed(store);
+                if update != ViewUpdate::CatchingUp && self.chain.current().members.binary_search(&lease.member).is_ok() {
+                    let member = lease.member;
+                    store.install_source_lease(self.scope.clone(), lease).map_err(register_error)?;
+                    self.installed = Some(member);
+                }
             }
         }
         Ok(())
+    }
+
+    fn fence_departed(&mut self, store: &SegmentStore) {
+        if let Some(installed) = self.installed && self.chain.current().members.binary_search(&installed).is_err() {
+            store.fence_source_lease(&self.scope, installed);
+            self.installed = None;
+        }
     }
 
     async fn remove_expired(
@@ -121,7 +143,7 @@ impl PoolView {
             if self.leases.fence_expired(objects, identity, member, now_ms).await? { remove.push(member); }
         }
         let changes = ViewChanges { remove, ..ViewChanges::default() };
-        self.chain.propose(objects, identity, identity, now_ms, changes).await?;
+        self.chain.propose(objects, identity, identity, self.chain.position(), now_ms, changes).await?;
         Ok(())
     }
 }

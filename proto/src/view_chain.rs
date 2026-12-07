@@ -82,31 +82,44 @@ impl ViewFollower {
         Ok(if caught_up { ViewUpdate::Advanced } else { ViewUpdate::CatchingUp })
     }
 
-    /// Propose the successor of the current committed view. If another
+    /// Propose the successor of an explicit base. Repeat the same base and
+    /// change to settle a prior attempt. If another
     /// proposer wrote that immutable object, validate and help publish it.
     /// A retry never overwrites a winning delta or skips a predecessor.
     pub async fn propose(
         &mut self, objects: &dyn ConditionalObjects, signer: &dyn IdentitySigner,
-        verifier: &dyn IdentityVerifier, signed_ms: u64, changes: ViewChanges,
+        verifier: &dyn IdentityVerifier, base: ViewLink, signed_ms: u64, changes: ViewChanges,
     ) -> Result<bool, RegisterError> {
-        if self.refresh(objects, verifier).await? == ViewUpdate::CatchingUp {
+        let epoch = base.epoch.checked_add(1).ok_or_else(|| invalid("view epoch exhausted"))?;
+        let proposer = signer.keeper();
+        if self.tip.epoch >= epoch {
+            let won = self.read(objects, verifier, epoch).await?;
+            return Ok(same_proposal(won.delta(), base, proposer, &changes));
+        }
+        if self.tip != base || (base.epoch != 0 && self.tag.is_none()) {
             return Err(RegisterError::Busy);
         }
-        let epoch = self.tip.epoch.checked_add(1).ok_or_else(|| invalid("view epoch exhausted"))?;
-        let proposer = signer.keeper();
+        if let TaggedObject::Changed(bytes, _) = objects.get_if_changed(&self.head_key(), self.tag.as_ref()).await? {
+            let (head, _) = decode_head(&bytes).ok_or_else(|| invalid("invalid competing head"))?;
+            if head.epoch >= epoch {
+                let won = self.read(objects, verifier, epoch).await?;
+                return Ok(same_proposal(won.delta(), base, proposer, &changes));
+            }
+            if head != base { return Err(invalid("view head regressed or changed at a fixed epoch")); }
+        }
         let image = self.view.apply(proposer, &changes, epoch).ok_or_else(|| invalid("invalid view change"))?;
         let candidate = SignedView::sign(ViewDelta {
-            scope: self.scope.clone(), epoch, previous: self.tip, proposer, signed_ms, changes,
+            scope: self.scope.clone(), epoch, previous: base, proposer, signed_ms, changes: changes.clone(),
             snapshot: epoch.is_multiple_of(SNAPSHOT_INTERVAL).then_some(image),
         }, signer).map_err(|error| invalid(&error.to_string()))?;
         if !candidate.verify(&self.scope, verifier) { return Err(invalid("untrusted view proposer")); }
         self.verify_membership(objects, verifier, candidate.delta()).await?;
-        let candidate_link = candidate.link();
         let winner = match objects.put_if(&self.delta_key(epoch), candidate.bytes().into(), Condition::Absent).await {
             Ok(_) => candidate,
             Err(RegisterError::Lost | RegisterError::Ambiguous) => self.read(objects, verifier, epoch).await?,
             Err(error) => return Err(error),
         };
+        let won = same_proposal(winner.delta(), base, proposer, &changes);
         let view = apply(&self.view, self.tip, &winner)?;
         self.verify_membership(objects, verifier, winner.delta()).await?;
         let tip = winner.link();
@@ -115,14 +128,20 @@ impl ViewFollower {
         let condition = self.tag.clone().map_or(Condition::Absent, Condition::Matches);
         let tag = match objects.put_if(&self.head_key(), bytes.clone(), condition).await {
             Ok(tag) => tag,
-            Err(RegisterError::Ambiguous) => match objects.get(&self.head_key()).await? {
-                Some((found, tag)) if found == bytes => tag,
-                _ => return Err(RegisterError::Ambiguous),
-            },
+            Err(error @ (RegisterError::Lost | RegisterError::Ambiguous)) => {
+                let Some((found, tag)) = objects.get(&self.head_key()).await? else { return Err(error) };
+                if found == bytes {
+                    tag
+                } else {
+                    let (head, _) = decode_head(&found).ok_or_else(|| invalid("invalid competing head"))?;
+                    if head.epoch > epoch { return Ok(won); }
+                    return Err(error);
+                }
+            }
             Err(error) => return Err(error),
         };
         self.install(tip, snapshot, view, Some(tag));
-        Ok(tip == candidate_link)
+        Ok(won)
     }
 
     async fn verify_membership(
@@ -166,6 +185,10 @@ impl ViewFollower {
 
     fn head_key(&self) -> String { format!("{}/head", self.prefix) }
     fn delta_key(&self, epoch: u64) -> String { format!("{}/v/{epoch}", self.prefix) }
+}
+
+fn same_proposal(delta: &ViewDelta, base: ViewLink, proposer: logkeeper_contract::KeeperId, changes: &ViewChanges) -> bool {
+    delta.previous == base && delta.proposer == proposer && &delta.changes == changes
 }
 
 fn apply(view: &ViewSnapshot, tip: ViewLink, signed: &SignedView) -> Result<ViewSnapshot, RegisterError> {
