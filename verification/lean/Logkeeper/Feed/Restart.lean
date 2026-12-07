@@ -69,7 +69,7 @@ inductive Write (g : Nat) : Disk → Disk → Prop
 
 /-- Any prefix of those writes: a crash can stop at every point. -/
 inductive Writes (g : Nat) : Disk → Disk → Prop
-  | refl (d : Disk) : Writes g d d
+  | stay (d : Disk) : Writes g d d
   | step (d d' d'' : Disk) : Write g d d' → Writes g d' d'' → Writes g d d''
 
 theorem write_keeps {g : Nat} {d d' : Disk} (w : Write g d d') (h : d.manifest = some g) :
@@ -82,7 +82,7 @@ theorem write_keeps {g : Nat} {d d' : Disk} (w : Write g d d') (h : d.manifest =
 theorem writes_keep {g : Nat} {d d' : Disk} (ws : Writes g d d') :
     d.manifest = some g → d'.manifest = some g := by
   induction ws with
-  | refl => exact id
+  | stay => exact id
   | step _ _ _ w _ ih => exact fun h => ih (write_keeps w h)
 
 theorem reopen_restores {d : Disk} {g : Nat} (h : d.manifest = some g) (fresh : Nat) :
@@ -186,23 +186,23 @@ theorem after_pos {a : Nat} {k : K} {f : Frame K E} {fs : List (Frame K E)}
 theorem after_neg {a : Nat} {k : K} {f : Frame K E} {fs : List (Frame K E)}
     (h : ¬ (f.key = k ∧ a < f.gen)) : after a k (f :: fs) = after a k fs := if_neg h
 
-/-- Replay records exactly the key's frames after its own image cut. `clean`
+/-- Replay records exactly the key's frames after its own image cut. `noGap`
 is the dirtiness invariant for an image at or below the manifest cut. -/
 theorem replay_selects (c a : Nat) (k : K) (log : List (Frame K E))
-    (clean : a ≤ c → ∀ f ∈ log, f.key = k → a < f.gen → c < f.gen) :
+    (noGap : a ≤ c → ∀ f ∈ log, f.key = k → a < f.gen → c < f.gen) :
     replayed c a k (onDisk c log) = after a k log := by
   induction log with
   | nil => rfl
   | cons f fs ih =>
-    have clean' : a ≤ c → ∀ g ∈ fs, g.key = k → a < g.gen → c < g.gen :=
-      fun le g mem => clean le g (List.mem_cons.mpr (Or.inr mem))
+    have noGap' : a ≤ c → ∀ g ∈ fs, g.key = k → a < g.gen → c < g.gen :=
+      fun le g mem => noGap le g (List.mem_cons.mpr (Or.inr mem))
     by_cases disk : c < f.gen
     · rw [onDisk_pos disk]
       by_cases mine : f.key = k ∧ a < f.gen
       · have keep : f.key = k ∧ ¬ (c < a ∧ f.gen ≤ a) :=
           ⟨mine.1, fun h => Nat.lt_irrefl _ (Nat.lt_of_lt_of_le mine.2 h.2)⟩
-        rw [replayed_pos keep, after_pos mine, ih clean']
-      · have skip : ¬ (f.key = k ∧ ¬ (c < a ∧ f.gen ≤ a)) := by
+        rw [replayed_pos keep, after_pos mine, ih noGap']
+      · have dropped : ¬ (f.key = k ∧ ¬ (c < a ∧ f.gen ≤ a)) := by
           rintro ⟨key, uncovered⟩
           apply mine
           refine ⟨key, ?_⟩
@@ -211,11 +211,11 @@ theorem replay_selects (c a : Nat) (k : K) (log : List (Frame K E))
             · exact lt
             · exact (uncovered ⟨ca, ge⟩).elim
           · omega
-        rw [replayed_neg skip, after_neg mine, ih clean']
+        rw [replayed_neg dropped, after_neg mine, ih noGap']
     · have notMine : ¬ (f.key = k ∧ a < f.gen) := by
         rintro ⟨key, lt⟩
-        exact disk (clean (by omega) f (List.mem_cons.mpr (Or.inl rfl)) key lt)
-      rw [onDisk_neg disk, after_neg notMine, ih clean']
+        exact disk (noGap (by omega) f (List.mem_cons.mpr (Or.inl rfl)) key lt)
+      rw [onDisk_neg disk, after_neg notMine, ih noGap']
 
 /-- Control: ignoring the key's image replays a frame it already holds. -/
 def replayedIgnoringImage (k : K) : List (Frame K E) → List E
@@ -293,20 +293,20 @@ variable {σ K E : Type} [DecidableEq K]
 /-- The reopened key, its image taken after `pre` at cut `a` and replayed from
 the WAL above the manifest cut `c`, is `Le`-behind the live key at the crash. -/
 theorem reopened_behind_live (record : σ → E → σ) (ev : σ → σ) (Le : σ → σ → Prop)
-    (refl : ∀ x, Le x x) (mono : ∀ x y e, Le x y → Le (record x e) (record y e))
+    (reflexive : ∀ x, Le x x) (mono : ∀ x y e, Le x y → Le (record x e) (record y e))
     (absorb : ∀ x y, Le x y → Le x (ev y))
     (base : σ) (pre post : List (Op E)) (c a : Nat) (k : K) (log : List (Frame K E))
     (snapshot : frames post = after a k log)
-    (clean : a ≤ c → ∀ f ∈ log, f.key = k → a < f.gen → c < f.gen) :
+    (noGap : a ≤ c → ∀ f ∈ log, f.key = k → a < f.gen → c < f.gen) :
     Le ((replayed c a k (onDisk c log)).foldl record (run record ev base pre))
       (run record ev base (pre ++ post)) := by
-  rw [replay_selects c a k log clean, ← snapshot, run_append]
-  exact simulate record ev Le mono absorb post _ _ (refl _)
+  rw [replay_selects c a k log noGap, ← snapshot, run_append]
+  exact simulate record ev Le mono absorb post _ _ (reflexive _)
 
 /-- A clean reopen from the previous image (cut `a0`, after `pre`) is
 `Le`-behind the reopen from the in-flight image (cut `a`, after `pre ++ mid`). -/
 theorem clean_behind_reopened (record : σ → E → σ) (ev : σ → σ) (Le : σ → σ → Prop)
-    (refl : ∀ x, Le x x) (mono : ∀ x y e, Le x y → Le (record x e) (record y e))
+    (reflexive : ∀ x, Le x x) (mono : ∀ x y e, Le x y → Le (record x e) (record y e))
     (absorb : ∀ x y, Le x y → Le x (ev y))
     (base : σ) (pre mid post : List (Op E)) (a0 a : Nat) (k : K) (log : List (Frame K E))
     (older : after a0 k log = frames mid ++ frames post) (newer : after a k log = frames post) :
@@ -314,7 +314,7 @@ theorem clean_behind_reopened (record : σ → E → σ) (ev : σ → σ) (Le : 
       ((after a k log).foldl record (run record ev base (pre ++ mid))) := by
   rw [older, newer, List.foldl_append, run_append]
   exact fold_mono record Le mono (frames post) _ _
-    (simulate record ev Le mono absorb mid _ _ (refl _))
+    (simulate record ev Le mono absorb mid _ _ (reflexive _))
 
 end Reopen
 
@@ -409,13 +409,13 @@ theorem behind_record (limit : Nat) (e : E) {a b : Window E} (h : Behind a b) :
 shard only evicted more of its oldest entries. -/
 theorem window_reopen_behind_live (limit : Nat) (base : Window E) (pre post : List (Op E))
     (c a : Nat) (k : K) (log : List (Frame K E)) (snapshot : frames post = after a k log)
-    (clean : a ≤ c → ∀ f ∈ log, f.key = k → a < f.gen → c < f.gen) :
+    (noGap : a ≤ c → ∀ f ∈ log, f.key = k → a < f.gen → c < f.gen) :
     Behind ((replayed c a k (onDisk c log)).foldl (recordIn limit)
         (run (recordIn limit) evictOldest base pre))
       (run (recordIn limit) evictOldest base (pre ++ post)) :=
   reopened_behind_live (recordIn limit) evictOldest Behind behind_refl
     (fun _ _ e h => behind_record limit e h) (fun _ _ h => behind_evict h)
-    base pre post c a k log snapshot clean
+    base pre post c a k log snapshot noGap
 
 /-- A clean reopen from the previous image is behind the reopen at mixed cuts:
 the in-flight image never loses a sequence or lowers a floor. -/

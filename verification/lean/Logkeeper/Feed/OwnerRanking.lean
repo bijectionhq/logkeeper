@@ -43,17 +43,17 @@ namespace Logkeeper.Feed.OwnerRanking
 `FeedKey` bytes and `birth` is `birth.to_be_bytes()`. -/
 structure OwnerStream where
   start : List Nat
-  stop : Option (List Nat)
+  stopKey : Option (List Nat)
   birth : List Nat
 
 /-- The end flag, then `end.put` when the range has an end. -/
 def endBytes : Option (List Nat) → List Nat
   | none => [0]
-  | some stop => 1 :: stop.length :: stop
+  | some stopKey => 1 :: stopKey.length :: stopKey
 
 /-- `start.put`, the end flag and `end.put`, then the birth view. -/
 def ownerKey (s : OwnerStream) : List Nat :=
-  s.start.length :: (s.start ++ (endBytes s.stop ++ s.birth))
+  s.start.length :: (s.start ++ (endBytes s.stopKey ++ s.birth))
 
 theorem endBytes_inj {a b : Option (List Nat)} {x y : List Nat}
     (h : endBytes a ++ x = endBytes b ++ y) : a = b ∧ x = y := by
@@ -80,11 +80,11 @@ theorem endBytes_inj {a b : Option (List Nat)} {x y : List Nat}
 /-- Distinct streams have distinct owner keys. -/
 theorem ownerKey_injective {s t : OwnerStream} (h : ownerKey s = ownerKey t) : s = t := by
   cases s with
-  | mk start stop birth =>
+  | mk start stopKey birth =>
     cases t with
-    | mk start' stop' birth' =>
-      have h' : start.length :: (start ++ (endBytes stop ++ birth)) =
-          start'.length :: (start' ++ (endBytes stop' ++ birth')) := h
+    | mk start' stopKey' birth' =>
+      have h' : start.length :: (start ++ (endBytes stopKey ++ birth)) =
+          start'.length :: (start' ++ (endBytes stopKey' ++ birth')) := h
       have heads := List.cons.inj h'
       have parts := List.append_inj heads.2 heads.1
       have fields := endBytes_inj parts.2
@@ -104,9 +104,9 @@ Dropping the birth view, the start, or the end flag and end from the hashed
 bytes makes two distinct streams of one scope share every score, so a
 successor range (birth 2) or the two sides of a split rank identically. -/
 
-def keyWithoutBirth (s : OwnerStream) : List Nat := s.start.length :: (s.start ++ endBytes s.stop)
+def keyWithoutBirth (s : OwnerStream) : List Nat := s.start.length :: (s.start ++ endBytes s.stopKey)
 
-def keyWithoutStart (s : OwnerStream) : List Nat := endBytes s.stop ++ s.birth
+def keyWithoutStart (s : OwnerStream) : List Nat := endBytes s.stopKey ++ s.birth
 
 def keyWithoutEnd (s : OwnerStream) : List Nat := s.start.length :: (s.start ++ s.birth)
 
