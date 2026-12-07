@@ -1110,7 +1110,7 @@ ruling (logkeeper-c7, 2026-12-07): source fix routed. `first` returns empty for 
   pairwise disjoint visited sets; disjointness is AUDIT3-S1-visit-disjoint.
 
 ## AUDIT3-S1-visit-disjoint The prefix nodes `visit` yields hold pairwise disjoint sequences
-status: todo
+status: claimed LK-A 2026-12-07T22:00
 files: keeper/src/advances/index.rs; verification/lean/Logkeeper/Feed/RangeIndex.lean
 obligation: Because `RangeIndex::insert` refuses a sequence the index already holds, the
   `sequences` sets of the nodes `visit` yields for a valid range are pairwise disjoint. State it
@@ -1300,6 +1300,8 @@ ruling (logkeeper-c7, 2026-12-07): replace the two unreal controls ("keep a mark
   `verification/lean/Logkeeper/Feed/ReplayCover.lean`: `covered_iff_own_image`,
   `floor_never_covers`, `other_key_never_covers`, `stale_never_covers`, `covered_matches_restart`,
   `zero_limit_loads_nothing`, with `scope_cover_control` and `missing_guard_control`.
+  The ruled control is written in 551b3c07fd520de2939596332be72b778f18c1bd (`stale_marker_control`, with `restored_sound`,
+  `stale_never_restored`).
 
 ## POOLFEED-OWNER-OUTBOX Durable source replay and exact acceptance times
 status: todo
