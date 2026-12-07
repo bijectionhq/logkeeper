@@ -885,3 +885,62 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
     for (_, stop, _, _) in workers.values() { stop.cancel(); }
     while let Some(done) = tasks.join_next().await { done.unwrap().unwrap(); }
 }
+
+#[tokio::test]
+async fn graceful_directory_drain_waits_for_every_owner_acknowledgement() {
+    use std::{collections::HashMap, sync::RwLock};
+    use logkeeper_contract::{Caller, Scope, SourceIncarnation};
+    use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
+    use logkeeper_proto::{KeeperLease, RangeId, ViewSnapshot};
+
+    let root = tempfile::tempdir().unwrap();
+    let scope = Scope { cell: CellId::new("c").unwrap(), pool: PoolId::new("p").unwrap() };
+    let source = SourceIncarnation { keeper: KeeperId(1), incarnation: 1 };
+    let replica = SourceIncarnation { keeper: KeeperId(2), incarnation: 1 };
+    let open = |keeper: KeeperId| {
+        let settings = StoreSettings::new(KeeperIdentity::unsigned(keeper, Zone::new("z").unwrap(), Some(scope.cell.clone())), 100);
+        Arc::new(SegmentStore::open(&root.path().join(keeper.0.to_string()), settings).unwrap())
+    };
+    let local = open(source.keeper);
+    let remote = open(replica.keeper);
+    let now = u64::try_from(logkeeper_keeper::wall_us() / 1_000).unwrap();
+    local.install_source_lease(scope.clone(), KeeperLease {
+        member: source, store_generation: local.outbox_origin(&scope).unwrap().incarnation,
+        renewed_ms: now, ttl_ms: 60_000, drift_ms: 1, address: "127.0.0.1:5448".into(),
+    }).unwrap();
+    let view = ViewSnapshot { members: vec![source, replica], transitions: Vec::new(), ranges: vec![RangeId { birth: 1, bounds: Default::default() }] };
+    for store in [&local, &remote] { store.install_owner_view(scope.clone(), 1, &view); }
+    assert!(local.drain_source_cut(&scope).unwrap().is_none());
+    local.set_draining(true);
+    let cut = local.drain_source_cut(&scope).unwrap().unwrap();
+    let endpoints = Arc::new(RwLock::new(HashMap::from([(source.keeper, local.clone())])));
+    let transport = Arc::new(ViewTestTransport {
+        caller: Caller { key: [7; 32], node: NodeId(source.keeper.0), scope: Scope {
+            cell: scope.cell.clone(), pool: PoolId::new(PoolId::KEEPERS).unwrap(),
+        } },
+        endpoints: endpoints.clone(), block_markers: Arc::default(),
+    });
+    let stop = CancellationToken::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    let routes = crate::forwarding::start(local, stop.clone(), &mut tasks);
+    routes.publish(crate::forwarding::RoutingUpdate {
+        scope: scope.clone(), epoch: 1, transport_revision: 0, transport, view, predecessor: None,
+    });
+    // Publication and drain requests use separate channels. A drain request
+    // racing an unapplied view is retried by membership.
+    let mut drained = {
+        let until = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let mut attempt = routes.drain(scope.clone(), 1, cut.clone());
+            match tokio::time::timeout(Duration::from_millis(100), &mut attempt).await {
+                Err(_) => break attempt,
+                Ok(Err(_)) => assert!(tokio::time::Instant::now() < until),
+                Ok(Ok(())) => panic!("missing owner acknowledged a drain"),
+            }
+        }
+    };
+    endpoints.write().unwrap().insert(replica.keeper, remote);
+    tokio::time::timeout(Duration::from_secs(8), &mut drained).await.unwrap().unwrap();
+    stop.cancel();
+    tasks.join_next().await.unwrap().unwrap().unwrap();
+}

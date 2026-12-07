@@ -217,6 +217,14 @@ impl SegmentStore {
         Ok(SourceCut { source, scope: scope.clone(), offset, at_us })
     }
 
+    /// Sample the final WAL cut once no segment can accept another advance.
+    pub fn drain_source_cut(&self, scope: &Scope) -> io::Result<Option<SourceCut>> {
+        let Some((offset, at_us)) = self.commit.drain_cut(scope)? else { return Ok(None) };
+        let source = self.source_identity(scope)?;
+        self.source_leases.check(scope, source, at_us)?;
+        Ok(Some(SourceCut { source, scope: scope.clone(), offset, at_us }))
+    }
+
     /// Atomically fence the source's predecessor streams and open successors
     /// at one WAL cut. This never waits for the segment WAL to sync.
     pub fn apply_source_transition(

@@ -30,6 +30,7 @@ struct PoolView {
     installed: Option<SourceIncarnation>,
     published: u64,
     numbered_through: u64,
+    drain: Option<(u64, tokio::sync::oneshot::Receiver<()>)>,
     identity_revision: u64,
     discovery: Arc<DirectoryDiscovery>,
     transport: Arc<dyn Transport>,
@@ -91,6 +92,10 @@ impl Membership {
                 view.fence_departed(store);
             }
             view.publish(&self.routing, identity, store);
+            match view.finish_drain(self.objects.as_ref(), identity, store, &self.routing, renewed_ms).await {
+                Ok(()) | Err(RegisterError::Busy | RegisterError::Lost | RegisterError::Ambiguous) => {}
+                Err(error) => eprintln!("logkeeper keeper: drain for {}: {error:?}", view.scope.pool),
+            }
         }
     }
 }
@@ -102,7 +107,7 @@ impl PoolView {
         let (certificate, identity_revision) = identity.current_with_revision();
         let transport = connect(certificate, discovery.clone());
         Self { scope: scope.clone(), chain: ViewFollower::new(scope.clone()), leases: LeaseDirectory::new(scope),
-            installed: None, published: 0, numbered_through: 0, identity_revision, discovery, transport }
+            installed: None, published: 0, numbered_through: 0, drain: None, identity_revision, discovery, transport }
     }
 
     fn publish(&mut self, routing: &RoutingPublisher, identity: &ReloadingIdentity, store: &SegmentStore) {
@@ -148,6 +153,42 @@ impl PoolView {
         }
     }
 
+    async fn finish_drain(
+        &mut self, objects: &dyn ConditionalObjects, identity: &ReloadingIdentity, store: &SegmentStore,
+        routing: &RoutingPublisher, now_ms: u64,
+    ) -> Result<(), RegisterError> {
+        let base = self.chain.position();
+        if self.published != base.epoch || self.installed.is_none() {
+            self.drain = None;
+            return Ok(());
+        }
+        let member = self.installed.expect("published local member");
+        if self.drain.as_ref().is_some_and(|(epoch, _)| *epoch != base.epoch) {
+            self.drain = None;
+        }
+        if let Some((_, pending)) = &mut self.drain {
+            use tokio::sync::oneshot::error::TryRecvError;
+            match pending.try_recv() {
+                Ok(()) => {
+                    self.drain = None;
+                    if !store.draining() { return Ok(()); }
+                    self.leases.complete_drain(objects, identity, identity, member, now_ms).await?;
+                    store.fence_source_lease(&self.scope, member);
+                    let changes = ViewChanges { remove: vec![member], ..ViewChanges::default() };
+                    self.chain.propose(objects, identity, identity, base, now_ms, changes).await?;
+                    self.fence_departed(store);
+                    return Ok(());
+                }
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Closed) => self.drain = None,
+            }
+        }
+        if let Some(cut) = store.drain_source_cut(&self.scope).map_err(register_error)? {
+            self.drain = Some((base.epoch, routing.drain(self.scope.clone(), base.epoch, cut)));
+        }
+        Ok(())
+    }
+
     async fn renew(
         &mut self, objects: &dyn ConditionalObjects, identity: &ReloadingIdentity,
         store: &SegmentStore, mut lease: KeeperLease,
@@ -169,6 +210,11 @@ impl PoolView {
                 Err(RegisterError::Lost) => {
                     if self.leases.read(objects, identity, member).await?.is_some_and(|(_, fence)| fence.is_some()) {
                         store.fence_source_lease(&self.scope, member);
+                        let base = self.chain.position();
+                        let changes = ViewChanges { remove: vec![member], ..ViewChanges::default() };
+                        self.chain.propose(objects, identity, identity, base, lease.renewed_ms, changes).await?;
+                        self.fence_departed(store);
+                        return Ok(());
                     }
                 }
                 Err(error) => return Err(error),
@@ -176,6 +222,7 @@ impl PoolView {
             self.remove_expired(objects, identity, member, lease.renewed_ms).await?;
             self.fence_departed(store);
         } else {
+            if store.draining() && store.live() == 0 { return Ok(()); }
             let epoch = self.chain.position().epoch.checked_add(1).ok_or_else(|| register_error(invalid("view epoch exhausted")))?;
             lease.member.incarnation = (u128::from(epoch) << 64) | (uuid::Uuid::new_v4().as_u128() & u128::from(u64::MAX));
             self.leases.renew(objects, identity, identity, lease.clone()).await?;

@@ -3,10 +3,10 @@
 use std::{collections::{BTreeMap, HashMap, HashSet}, io, sync::Arc, time::Duration};
 
 use logkeeper_contract::{AdvanceStream, BoxFuture, FeedKey, IdentityVerifier, KeeperId, OwnerReadError, Scope, SourceIncarnation};
-use logkeeper_keeper::SegmentStore;
+use logkeeper_keeper::{SegmentStore, SourceCut};
 use logkeeper_net::{Discovery, Transport};
 use logkeeper_proto::{ConditionalObjects, LeaseDirectory, ViewSnapshot};
-use tokio::{sync::{Notify, Semaphore, mpsc}, task::JoinSet};
+use tokio::{sync::{Notify, Semaphore, mpsc, oneshot}, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{AdvanceDelivery, AdvanceForwarder, range_policy::{self, RangeProposal, RateWork}};
@@ -62,14 +62,28 @@ pub(crate) struct RoutingUpdate {
     pub transport: Arc<dyn Transport>,
 }
 
+struct Drain {
+    scope: Scope,
+    epoch: u64,
+    cut: SourceCut,
+    done: oneshot::Sender<()>,
+}
+
 pub(crate) struct RoutingPublisher {
     updates: mpsc::UnboundedSender<RoutingUpdate>,
     discovered: mpsc::UnboundedReceiver<Scope>,
     proposals: mpsc::UnboundedReceiver<RangeProposal>,
+    drains: mpsc::UnboundedSender<Drain>,
 }
 
 impl RoutingPublisher {
     pub(crate) fn publish(&self, update: RoutingUpdate) { let _ = self.updates.send(update); }
+
+    pub(crate) fn drain(&self, scope: Scope, epoch: u64, cut: SourceCut) -> oneshot::Receiver<()> {
+        let (done, receiver) = oneshot::channel();
+        let _ = self.drains.send(Drain { scope, epoch, cut, done });
+        receiver
+    }
 
     pub(crate) fn discovered(&mut self) -> Vec<Scope> {
         (0..BATCH).map_while(|_| self.discovered.try_recv().ok()).collect()
@@ -85,11 +99,12 @@ pub(crate) fn start(
     let (updates, receive) = mpsc::unbounded_channel();
     let (discovered, events) = mpsc::unbounded_channel();
     let (proposals, proposals_read) = mpsc::unbounded_channel();
+    let (drains, drain_requests) = mpsc::unbounded_channel();
     background.spawn(async move {
-        let _ = stop.run_until_cancelled(run(store, receive, discovered, proposals)).await;
+        let _ = stop.run_until_cancelled(run(store, receive, discovered, proposals, drain_requests)).await;
         Ok(())
     });
-    RoutingPublisher { updates, discovered: events, proposals: proposals_read }
+    RoutingPublisher { updates, discovered: events, proposals: proposals_read, drains }
 }
 
 struct ActiveView {
@@ -106,6 +121,7 @@ struct Route {
     peers: Vec<Signals>,
     forwarder: Arc<AdvanceForwarder>,
     local_owner: bool,
+    forward_source: bool,
 }
 
 impl Drop for Route {
@@ -121,6 +137,7 @@ struct Signals {
 async fn run(
     store: Arc<SegmentStore>, mut updates: mpsc::UnboundedReceiver<RoutingUpdate>,
     discovered: mpsc::UnboundedSender<Scope>, proposals: mpsc::UnboundedSender<RangeProposal>,
+    mut drains: mpsc::UnboundedReceiver<Drain>,
 ) {
     let mut views = HashMap::<Scope, ActiveView>::new();
     let mut waiting = HashSet::new();
@@ -190,6 +207,13 @@ async fn run(
                     rate_work.at(route.stream.clone(), now);
                 }
                 views.insert(update.scope, ActiveView { epoch: update.epoch, transport_revision: update.transport_revision, streams, closed, siblings });
+            }
+            Some(drain) = drains.recv() => {
+                if let Some(view) = views.get(&drain.scope).filter(|view| view.epoch == drain.epoch) {
+                    let lanes = view.streams.values().chain(view.closed.values()).filter(|route| route.forward_source)
+                        .map(|route| (route.forwarder.clone(), route.stop.clone())).collect();
+                    tokio::spawn(drain_routes(lanes, drain.cut, capacity.clone(), drain.done));
+                }
             }
             Some((epoch, stream)) = retries.recv() => {
                 if views.get(&stream.scope).is_some_and(|view| view.epoch == epoch) {
@@ -269,7 +293,7 @@ impl Route {
             }
             signals
         }).collect();
-        let route = Self { stream, stop, peers, forwarder, local_owner: is_owner };
+        let route = Self { stream, stop, peers, forwarder, local_owner: is_owner, forward_source };
         route.source();
         route.checkpoint();
         route
@@ -310,6 +334,46 @@ impl Route {
     }
 }
 
+async fn drain_routes(
+    lanes: Vec<(Arc<AdvanceForwarder>, CancellationToken)>, cut: SourceCut,
+    capacity: Arc<Semaphore>, mut done: oneshot::Sender<()>,
+) {
+    // Drain work is explicit and one-shot. The normal dispatch turn still
+    // visits only ready queues. Dropping this task aborts all outstanding turns.
+    let mut tasks = JoinSet::new();
+    for (forwarder, route) in lanes {
+        for &owner in forwarder.owners() {
+            let (forwarder, route, cut, capacity) = (forwarder.clone(), route.clone(), cut.clone(), capacity.clone());
+            tasks.spawn(async move {
+                route.run_until_cancelled(deliver_cut(&forwarder, owner, &cut, &capacity)).await.is_some()
+            });
+        }
+    }
+    loop {
+        tokio::select! {
+            _ = done.closed() => return,
+            result = tasks.join_next() => match result {
+                Some(Ok(true)) => {}
+                None => { let _ = done.send(()); return; }
+                _ => return,
+            }
+        }
+    }
+}
+
+async fn deliver_cut(forwarder: &AdvanceForwarder, owner: KeeperId, cut: &SourceCut, capacity: &Semaphore) {
+    loop {
+        let permit = capacity.acquire().await.expect("forwarding capacity");
+        let result = tokio::time::timeout(TURN, forwarder.forward(owner, cut)).await;
+        drop(permit);
+        match result {
+            Ok(Ok(AdvanceDelivery::WatermarkDelivered)) => return,
+            Ok(Ok(_)) => continue,
+            _ => tokio::time::sleep(RETRY).await,
+        }
+    }
+}
+
 async fn source_lane(
     store: &Arc<SegmentStore>, forwarder: &AdvanceForwarder, scope: &Scope,
     owner: KeeperId, ready: &Notify, capacity: &Semaphore,
@@ -324,16 +388,7 @@ async fn source_lane(
                 _ => tokio::time::sleep(RETRY).await,
             }
         };
-        loop {
-            let permit = capacity.acquire().await.expect("forwarding capacity");
-            let result = tokio::time::timeout(TURN, forwarder.forward(owner, &cut)).await;
-            drop(permit);
-            match result {
-                Ok(Ok(AdvanceDelivery::WatermarkDelivered)) => break,
-                Ok(Ok(_)) => continue,
-                _ => tokio::time::sleep(RETRY).await,
-            }
-        }
+        deliver_cut(forwarder, owner, &cut, capacity).await;
     }
 }
 

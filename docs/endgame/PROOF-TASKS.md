@@ -1479,3 +1479,11 @@ files: keeper/src/store/owner/{incoming,views}.rs; proto/src/wire/{encode,decode
 obligation: A caller can resolve the signed applied view for its own pool's interval and the predecessors named by its held cursors. Entries are routed using that view's ranking and carry that epoch. An unavailable view is retryable. The lookup scans the intersecting interval index and explicitly held positions only.
 maps-to: `Views::routing`; `OwnerJournals::routing`; `Log::advance_routes`.
 mutation-controls: look up another scope, scan every range for one bounded interval, drop a held predecessor, or synthesize an active route for a missing view.
+
+## LKVIEW-DRAIN Completed source drain
+
+status: todo
+files: keeper/src/store/{commit,source_wal}.rs; server/src/{forwarding,membership}.rs
+obligation: A completed drain samples the final WAL cut after local admission for segments ends and every live segment has left the store. Every ranked owner acknowledges that cut, including required predecessor markers, before the keeper signs its drain fence. Losing the publication of a removal retries from the signed fence. A draining empty keeper never rejoins itself.
+maps-to: `Committer::drain_cut`; `drain_routes`; `PoolView::finish_drain`; `LeaseDirectory::complete_drain`.
+mutation-controls: fence while the keeper still accepts an append, complete with one ranked owner missing, use a completion from a different view, or rejoin an empty drained keeper.

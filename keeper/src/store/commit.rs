@@ -163,6 +163,14 @@ impl Committer {
         (state.advances.scope_high(scope), (self.shared.clock)())
     }
 
+    pub(super) fn drain_cut(&self, scope: &Scope) -> io::Result<Option<(u64, i64)>> {
+        let queue = self.shared.queue.lock();
+        queue.result()?;
+        if !queue.decided.draining() || queue.decided.live() != 0 { return Ok(None); }
+        let offset = queue.advance_high.get(scope).copied().unwrap_or_default();
+        Ok(Some((offset, (self.shared.clock)())))
+    }
+
     pub(super) fn source_cut(&self, scope: &Scope) -> io::Result<(u64, i64)> {
         let queue = self.shared.queue.lock();
         queue.result()?;
