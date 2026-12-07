@@ -1674,6 +1674,8 @@ files: proto/src/view_chain.rs; server/src/membership.rs; keeper/src/store/sourc
 obligation: A proposal is identified by its base, proposing keeper and changes. Losing the head CAS to a helper succeeds when that proposal won at its target epoch. Repeating it preserves the epoch. Observing the departure of the installed incarnation revokes that local numbering lease before the follower uses the new directory view.
 maps-to: `ViewFollower::propose`; `PoolView::fence_departed`; `SourceLeases::revoke`.
 mutation-controls: rebase a retry onto the current tip, report a fixed-epoch winner as failed after a helper CAS, or keep the local lease active after its incarnation leaves the applied view.
+verify (LK-A audit, 2026-12-07): the `Verify:` trailer of 9bbd91d97b passes two test filters to one
+  `cargo test`, which accepts one. Run instead: `cargo test -p logkeeper-proto a_helper_winning_the_head_cas_still_acknowledges_the_original_proposal` && `cargo test -p logkeeper-proto losing_the_head_cas_follows_a_helpers_later_view_and_settles_the_original_join`.
 
 ## LKVIEW-DISPATCH WAL and checkpoint delivery follow the signed view
 
@@ -1770,6 +1772,8 @@ files: server/src/forwarding.rs; server/src/serve/serve_tests.rs
 obligation: Installing a signed route starts source delivery for its epoch even when the source WAL is idle. After a failed delivery a live source retries with a fresh sampled cut. A drain retries its fixed final cut. A stalled lane does not interfere with other owners' independent delivery.
 maps-to: `Route::start`; `source_lane`; `try_deliver_cut`; `drain_routes`.
 mutation-controls: Wait for an Append to certify the route, retry a failed idle watermark from the original sample, send it under the previous epoch, or resample a drain cut.
+verify (LK-A audit, 2026-12-07): the `Verify:` trailer of b8fff524f4 passes two test filters to one
+  `cargo test`, which accepts one. Run instead: `cargo test -p logkeeper-server idle_sources_retry_a_fresh_watermark_after_a_view_change` && `cargo test -p logkeeper-server graceful_directory_drain_waits_for_every_owner_acknowledgement`.
 
 ## LKVIEW-BOUNDED-CERTIFICATION Bound owner certification work per request
 
