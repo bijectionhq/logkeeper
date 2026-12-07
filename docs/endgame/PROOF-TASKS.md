@@ -1483,7 +1483,7 @@ mutation-controls: Use the latest delta for a fresh replica, omit the sync, use 
   an acknowledgement of a different position as progress.
 
 ## POOLFEED-OWNER-MAINTENANCE Schedule journal work by deadline
-status: claimed LK-B 2026-12-07T21:30
+status: written 35d93ad7b1f44a511b17a8a97913a2b06df2b412
 files: keeper/src/store/{owner,tests}.rs; keeper/src/store/owner/incoming.rs; server/src/serve.rs
 obligation: An open journal contributes one deadline for its next due key or compaction.
   Maintenance seeks only due journals and bounds its work per turn. The journal's lock
