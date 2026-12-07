@@ -1078,6 +1078,18 @@ mutation-controls: Drop `set_generation` on reopen (a reopened cursor of the old
   own image cut; replay a covered feed frame (a sequence is recorded twice and `record_at` refuses);
   accept an image at generation `last`. The partial-checkpoint regression in
   `keeper/src/store/tests.rs` must fail for each.
+question: Proved in `verification/lean/Logkeeper/Feed/Restart.lean`: (1) `restart_keeps_generation`,
+  `reopen_refuses_orphans`; (2) `replay_selects` (a key replays exactly its frames after its own
+  image cut, whatever the slot cut); (3) restated, because maintenance evictions are not logged:
+  with the retention budget as `Retention.Window`'s count limit, a reopened shard keeps the live
+  shard's high water and sequences, its floor is at most the live floor and the live entries are
+  a suffix of its entries (`window_reopen_behind_live`), and a clean reopen from the previous
+  manifest is in the same relation to the mixed-cut reopen (`window_clean_behind_reopen`); they
+  are equal only when no maintenance eviction ran between the cuts, so "same floors as replaying
+  the full WAL from the previous manifest" in (3) is false as written (by LK-A, who wrote it).
+  Accept the `Behind` restatement? Also, the control "accept an image at generation `last`" is
+  not observed by the partial-checkpoint regression (its images are at cut 1 below `last` = 2);
+  it needs its own regression or should be dropped.
 
 ## AUDIT3-S1-first-limit `RangeIndex::first` returns the `limit` least sequences above the cursor
 status: todo
