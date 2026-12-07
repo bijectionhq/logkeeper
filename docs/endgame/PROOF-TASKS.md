@@ -1137,7 +1137,7 @@ mutation-controls: Let `insert` accept a held sequence (two visited sets then sh
   `visit` yield a node and one of its descendants.
 
 ## UNBORN-FENCE An unborn fence and a birth never both succeed
-status: todo
+status: claimed LK-B 2026-12-07
 files: contract/src/head.rs; src/log/heads.rs; src/log/mod.rs
 obligation: For one database, `retire_unborn` and `birth` both write the
   head key with `Condition::Absent`, so at most one of them installs a
