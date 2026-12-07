@@ -1354,7 +1354,7 @@ finding (LK-A, 2026-12-07): proved in `verification/lean/Logkeeper/Feed/Outbox.l
   `Feed/Restart.window_reopen_behind_live`.
 
 ## POOLFEED-OWNER-INDEX Owner order and checkpoint reconstruction
-status: claimed LK-A 2026-12-07T21:45
+status: todo
 files: contract/src/advances.rs; keeper/src/advances/owner.rs; keeper/src/advances/owner/{checkpoints,tests}.rs
 obligation: A source entry acquires one owner position only after its predecessor for
   that incarnation. Replaying a known observation returns the same position. An indexed
