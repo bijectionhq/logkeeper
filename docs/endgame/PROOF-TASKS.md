@@ -1563,8 +1563,4 @@ obligation: Each persisted owner prefix resolves to its exact exclusive source v
   A live resume from the repaired vector skips delivered source positions through owner reorder.
 maps-to: OwnerStream::{replay_vector,replay_page}; ReplayIndex::{restore_record,page}; Log::replay_advances
 mutation-controls: Compare owner ordinals across generations, collapse source incarnations, count an out-of-range entry, ignore a backfill jump, or advance through a retired prefix.
-question: LK-B proves the gap check (only the first gap above `lower` is examined) under the premise that each gap
-  record's `gap_after` is at least every earlier position of its source (`Chained` in Feed/OwnerReplay.lean). The
-  live path records `gap_after: Some(previous_high)`, but `ReplayIndex::restore_record` does not check it on image
-  restore, so a restored record with a smaller `gap_after` behind a non-crossing gap would let a crossing span be served.
-  Should restore refuse `gap_after < last source position` (keeping a fresh source's `Some(0)`)?
+ruling: yes. Restore must refuse an image whose gap_after < the source's last restored position (a fresh source's Some(0) stays allowed). The source fix is routed; once it lands, a follow-up discharges Chained for restore as well.
