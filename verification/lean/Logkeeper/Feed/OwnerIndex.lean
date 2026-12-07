@@ -221,8 +221,7 @@ theorem pick_split {pa pb pab : Nat → Bool} (s : σ)
     · cases hab : pab n.pos with
       | true =>
         have hb : pb n.pos = true := by rw [hit, hab, Bool.true_or]
-        rw [firstOf_cons_hit hab hs, firstOf_cons_hit hb hs]
-        rfl
+        rw [firstOf_cons_hit hab hs, firstOf_cons_hit hb hs] <;> rfl
       | false =>
         cases ha : pa n.pos with
         | true =>
@@ -235,8 +234,7 @@ theorem pick_split {pa pb pab : Nat → Bool} (s : σ)
               rw [disj m.pos e] at lower
               cases lower)
           rw [firstOf_cons_miss (miss_of_false hab), none', firstOf_cons_hit ha hs,
-            firstOf_cons_hit hb hs]
-          rfl
+            firstOf_cons_hit hb hs] <;> rfl
         | false =>
           have hb : pb n.pos = false := by rw [hit, hab, ha, Bool.false_or]
           rw [firstOf_cons_miss (miss_of_false hab), firstOf_cons_miss (miss_of_false ha),
