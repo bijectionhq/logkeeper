@@ -21,4 +21,5 @@ import Logkeeper.Split.Metadata
 import Logkeeper.Split.Source
 import Logkeeper.Streams.Ideal
 import Logkeeper.WriterLifecycle
+import Logkeeper.ZoneDomain
 import Logkeeper.FenceEviction
