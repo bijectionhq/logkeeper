@@ -1183,7 +1183,7 @@ ruling (logkeeper-c7, 2026-12-07): amend the obligation to the shipped v2 hash, 
   is a cost, not a safety property. No source change.
 
 ## AUDIT4-B6 Advance shard reclamation preserves the resume floor
-status: claimed LK-A 2026-12-07
+status: written cb7082508b8ae87e134e6c7b28e7a0d22b4de2d0
 files: keeper/src/advances.rs; keeper/src/advances/{index,shard}.rs; keeper/src/store/{advance_checkpoint,checkpoint,commit,tests,wal}.rs
 obligation: A shard leaves the live index only after it is empty and its last
   observation is past retention. Its final floor lifts the scope retirement
