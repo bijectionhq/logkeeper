@@ -1199,6 +1199,8 @@ proof: verification/lean/Logkeeper/UnbornFence.lean (`at_most_one`,
   regressions: tests/log/register.rs
   `an_ambiguous_retirement_replays_the_receipt_and_fences_writes` (fails under
   all three controls) and `retirement_and_birth_compete_for_the_same_head_slot`.
+  `an_ambiguous_retirement_reply_with_a_different_receipt_is_a_conflict` drives
+  the `Ambiguous` reply (not only `Lost`) to a different receipt and to a born head.
 
 question (answered): Should retirement take precedence over birth preflight? For an in-scope
   child with a stored `RetiredUnborn` slot, pass an empty `Birth` with

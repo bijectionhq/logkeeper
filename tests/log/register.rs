@@ -59,6 +59,66 @@ async fn an_ambiguous_retirement_replays_the_receipt_and_fences_writes() {
     assert_eq!(log.seal(&child, HeadVersion(1), Next::Hot { checkpoint: None }).await, Err(retired.into()));
 }
 
+/// A register store whose every put answers `Ambiguous` without applying,
+/// while reads pass through: a retirement's re-read then sees only what
+/// another writer installed.
+struct AmbiguousPuts(Arc<MemoryRegisters>);
+
+impl RegisterStore for AmbiguousPuts {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> logkeeper_contract::BoxFuture<
+        'a,
+        Result<Option<(Bytes, logkeeper::Tag)>, logkeeper::RegisterError>,
+    > {
+        self.0.get(key)
+    }
+
+    fn put<'a>(
+        &'a self,
+        _key: &'a str,
+        _bytes: Bytes,
+        _condition: logkeeper::Condition,
+    ) -> logkeeper_contract::BoxFuture<'a, Result<logkeeper::Tag, logkeeper::RegisterError>> {
+        Box::pin(async { Err(logkeeper::RegisterError::Ambiguous) })
+    }
+}
+
+/// UNBORN-FENCE: the `Ambiguous` reply (not only `Lost`) settles by re-read,
+/// and a different receipt or a born head in the slot never reads as this
+/// retirement's success.
+#[tokio::test]
+async fn an_ambiguous_retirement_reply_with_a_different_receipt_is_a_conflict() {
+    let world = World::new(Q);
+    let child = world.db(21);
+    let born = world.db(22);
+    let ambiguous = world.log_over(1, Arc::new(AmbiguousPuts(world.registers.clone())));
+    let other = world.log(2);
+    let order = RetireUnborn {
+        child: child.clone(), feed_key: FeedKey::for_database(child.db), reservation: [2; 32], decision: [3; 32],
+    };
+    let winner = order.receipt();
+    assert_eq!(other.retire_unborn(order.clone()).await, Ok(RetireUnbornOutcome::RetiredUnborn(winner.clone())));
+    let loser = RetireUnborn { decision: [4; 32], ..order.clone() };
+    assert_ne!(loser.receipt(), winner);
+    assert_eq!(ambiguous.retire_unborn(loser).await, Err(Refusal::RetireUnbornConflict.into()));
+    assert_eq!(ambiguous.retire_unborn(order).await, Ok(RetireUnbornOutcome::RetiredUnborn(winner)));
+
+    let head = other.birth(&born, Birth::empty(born.db, Bytes::from_static(b"root"))).await.unwrap();
+    let order = RetireUnborn {
+        child: born.clone(), feed_key: FeedKey::for_database(born.db), reservation: [2; 32], decision: [3; 32],
+    };
+    match ambiguous.retire_unborn(order).await {
+        Ok(RetireUnbornOutcome::Occupied(record)) => {
+            assert_eq!(record.db, born);
+            assert_eq!(record.version, head.version);
+            assert_eq!(record.head, head.value);
+        }
+        other => panic!("an ambiguous retirement over a born head: {other:?}"),
+    }
+}
+
 /// Q8: throttling is `Busy`, and an ambiguous put is settled by the nonce.
 #[tokio::test(start_paused = true)]
 async fn register_throttling_is_busy_and_ambiguity_is_settled() {
