@@ -1384,7 +1384,7 @@ mutation-controls: Expose the unsynced prefix after a write or replay sync failu
   or accept the header for a different stream or owner.
 
 ## POOLFEED-OWNER-SOURCE Source sequence assignment survives retries and retention
-status: claimed LK-B 2026-12-08T00:30
+status: written a8b0f4930506665cdabc43b31a930b493e9111b0
 files: keeper/src/store/{source_wal,wal,tests}.rs
 obligation: A source WAL assigns each selected observation one sequence in its stream and keeper
   incarnation, in indexed segment WAL order. The returned assignment is covered by the saved source
