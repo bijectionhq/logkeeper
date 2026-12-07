@@ -21,6 +21,7 @@ import Logkeeper.Feed.ViewPropose
 import Logkeeper.Feed.OwnerRanking
 import Logkeeper.Feed.SourceLease
 import Logkeeper.Feed.ViewChain
+import Logkeeper.Feed.CheckpointRetention
 import Logkeeper.Feed.Restart
 import Logkeeper.History.ForkDescent
 import Logkeeper.ColdImage
