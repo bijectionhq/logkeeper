@@ -2,6 +2,7 @@ import Logkeeper.Ideal
 import Logkeeper.Feed.BirthKey
 import Logkeeper.Feed.Continuity
 import Logkeeper.Feed.Retention
+import Logkeeper.Feed.OwnerReplay
 import Logkeeper.History.ForkDescent
 import Logkeeper.HeadAnnex
 import Logkeeper.LocalSegments
