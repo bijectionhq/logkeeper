@@ -1506,7 +1506,7 @@ mutation-controls: return success from an unverified head, acknowledge a differe
 
 ## LKVIEW-APPLY-FENCE Apply a view only after fencing a departed source
 
-status: todo
+status: claimed LK-B 2026-12-07
 files: proto/src/view_chain.rs; server/src/membership.rs; keeper/src/store/{source_routes,source_wal}.rs
 obligation: Before a verified view prefix becomes current, locally revoke any installed incarnation it removed, even while its lease remains valid. The revocation serializes with the source WAL commit point for entries, retention gaps and split markers. An overlapping assignment either commits before removal applies or fails the revoked lease. A catch-up prefix can remove the keeper and rejoin it with a fresh incarnation, so matching only the keeper id is insufficient. One delta cannot remove and re-add the same keeper.
 maps-to: `ViewFollower::{refresh_observing,propose_observing}`; `fence_departed`; `SegmentStore::fence_source_lease`; `SourceRoutes::synchronize`.
@@ -1563,4 +1563,4 @@ obligation: Each persisted owner prefix resolves to its exact exclusive source v
   A live resume from the repaired vector skips delivered source positions through owner reorder.
 maps-to: OwnerStream::{replay_vector,replay_page}; ReplayIndex::{restore_record,page}; Log::replay_advances
 mutation-controls: Compare owner ordinals across generations, collapse source incarnations, count an out-of-range entry, ignore a backfill jump, or advance through a retired prefix.
-ruling: yes. Restore must refuse an image whose gap_after < the source's last restored position (a fresh source's Some(0) stays allowed). The source fix is routed; once it lands, a follow-up discharges Chained for restore as well.
+ruling: yes. Restore must refuse an image whose gap_after < the source's last restored position (a fresh source's Some(0) stays allowed). Fixed in 27641e95; Chained is discharged from that restore check in ed84034388b651d2cf68127f6223274b644de990.
