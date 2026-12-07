@@ -5,7 +5,7 @@ use std::sync::Arc;
 use logkeeper_contract::SealAdvance;
 use parking_lot::Mutex;
 
-pub(super) const RETENTION_US: i64 = 60_000_000;
+pub(crate) const RETENTION_US: i64 = 60_000_000;
 pub(crate) const SHARD_BYTES: usize = 64 << 20;
 
 /// The checkpoint index can expire, seek and charge entries without decoding seals.

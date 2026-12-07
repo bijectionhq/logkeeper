@@ -22,7 +22,7 @@ use index::RangeIndex;
 pub use outbox::{OutboxAdvance, OutboxPosition, OutboxRead};
 pub use owner::OwnerStream;
 pub(crate) use owner::{OwnerImage, OwnerImageHead};
-pub(crate) use shard::{AdvanceMeta, AdvanceShard, SHARD_BYTES};
+pub(crate) use shard::{AdvanceMeta, AdvanceShard, RETENTION_US, SHARD_BYTES};
 use shard::RetainedAdvance;
 
 pub(crate) type ShardKey = (Scope, FeedKey);

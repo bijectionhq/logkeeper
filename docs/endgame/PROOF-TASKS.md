@@ -1527,3 +1527,11 @@ files: keeper/src/advances/owner.rs; keeper/src/advances/owner/watermarks.rs; ke
 obligation: A predecessor closes only after its durable boundary contains the marker for each current incarnation born by the transition epoch. Markers from departed incarnations cannot substitute for a live member's marker. Newer incarnations do not participate in an earlier transition. For each readable epoch, the watermark index certifies the exact signed member identities and returns the minimum of their watermarks, or Busy if any member is missing. Rebinding after replay preserves this identity check.
 maps-to: `OwnerStream::{has_predecessor_marks,complete_view}`; `ViewWatermarks::{bind,insert,complete}`.
 mutation-controls: Count markers instead of checking identities, compare only keeper ids, count a non-member watermark, or return the maximum certified watermark.
+
+## LKVIEW-PREDECESSOR-RETENTION Route grace cannot expire a retained cursor
+
+status: todo
+files: keeper/src/store/owner/{incoming,views}.rs; keeper/src/store/owner/tests/ranges.rs
+obligation: A closed predecessor serves its retained entries and then its terminal successor starts. Its ordinary indexed retention floors and checkpoint evidence govern cursor expiry. Expiring an old owner route requires a fresh route lookup and has no effect on the cursor's data retention.
+maps-to: `OwnerJournals::page`; `OwnerStream::read_page`; `Views::get`.
+mutation-controls: Synthesize a cursor floor from closure age, return successor starts before the prefix is drained, or keep serving on an expired view route.

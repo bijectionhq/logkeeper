@@ -110,3 +110,29 @@ fn a_removed_live_sources_marker_is_ignored_while_remaining_members_mark() {
     split.mark(4, B, 1);
     assert_eq!(split.starts(4), SegReply::OwnerAdvanced { seq: 3 });
 }
+
+#[test]
+fn closed_predecessor_uses_retained_floors_after_route_grace() {
+    use super::super::views::GRACE_US;
+
+    let split = Split::new();
+    let pending = observation(A, 1, b"a", 1);
+    assert_eq!(split.send(2, A, OwnerMutation::Forward(pending.clone())), SegReply::OwnerAdvanced { seq: 1 });
+    split.mark(2, A, 2);
+    split.mark(2, B, 1);
+    split.mark(2, C, 1);
+    assert_eq!(split.starts(2), SegReply::OwnerAdvanced { seq: 4 });
+
+    // The due journal has yet to be visited by the bounded retention worker.
+    let now = 2 + 2 * GRACE_US;
+    assert_eq!(split.page(1, None, 1, now), BUSY, "the old view must reroute");
+    let SegReply::OwnerPage(page) = split.page(2, None, 1, now) else { panic!("closed predecessor expired its retained prefix") };
+    assert_eq!(page.entries[0].advance, pending);
+    assert!(page.successors.is_empty());
+    let SegReply::OwnerPage(terminal) = split.page(2, Some(&page.next), 1, now) else { panic!("closed predecessor lost its terminal") };
+    assert_eq!(terminal.successors.len(), 2);
+
+    split.journals.maintain(now).unwrap();
+    assert_eq!(split.page(2, None, 1, now), SegReply::Refused(SegRefusal::CursorExpired { floor: page.next.clone() }));
+    assert_eq!(split.page(2, Some(&page.next), 1, now), SegReply::OwnerPage(terminal));
+}

@@ -7,7 +7,8 @@ use logkeeper_contract::{AdvanceStream, Caller, CellId, Digest32, FeedKeyRange, 
 use logkeeper_proto::{OwnerMutation, SegRefusal, SegReply, ViewSnapshot};
 use parking_lot::Mutex;
 
-use super::{OwnerJournal, codec, traffic::Traffic, views::{GRACE_US, Views}};
+use super::{OwnerJournal, codec, traffic::Traffic, views::Views};
+use crate::advances::RETENTION_US;
 use crate::store::{durability::sync_directory, format::ensure_dir};
 
 const MAINTENANCE_BATCH: usize = 16;
@@ -167,10 +168,7 @@ impl OwnerJournals {
             let page = (|| {
                 if journal.writable().is_err() { return Err(OwnerReadError::Busy); }
                 if access.closing.is_some() {
-                    let Some((closed_at, starts)) = journal.state.closed() else { return Err(OwnerReadError::Busy) };
-                    if now_us >= closed_at.saturating_add(GRACE_US) {
-                        return Err(OwnerReadError::CursorExpired { floor: OwnerCursor { seq: journal.state.high().saturating_add(1), ..journal.state.tail() } });
-                    }
+                    let Some((_, starts)) = journal.state.closed() else { return Err(OwnerReadError::Busy) };
                     let mut page = journal.state.read_page(cursor, interval, limit, None)?;
                     if limit != 0 && page.next.seq == journal.state.high() {
                         page.successors.extend(starts.iter().cloned());
@@ -320,7 +318,7 @@ impl OwnerJournals {
 
     fn retain_until(&self, stream: &AdvanceStream, journal: &OwnerJournal) -> i64 {
         if self.views.is_retiring(stream) {
-            return journal.state.closed().map_or(i64::MAX, |(at, _)| at.saturating_add(GRACE_US));
+            return journal.state.closed().map_or(i64::MAX, |(at, _)| at.saturating_add(RETENTION_US));
         }
         i64::MIN
     }

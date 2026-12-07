@@ -415,7 +415,8 @@ source until it holds that source's predecessor markers. For a merge, a client h
 predecessor cursors starts the successor only after every one has returned its terminal page; a client
 whose interval touches one predecessor reads the successor filtered by interval. q0 translation is
 unchanged: it is per range, and markers are ordinary entries under `V_s`. Predecessors are retained for
-the normal window after closure, then `CursorExpired` as today. The signed snapshot carries the range boundaries
+the normal window after closure. The ordinary retention floors govern `CursorExpired`, including
+after old owner routes leave grace. The signed snapshot carries the range boundaries
 needed by reopened followers. Each source records its split or merge cut in a
 `LKBOUND1` file before assigning successor entries. The owner journal persists
 markers and the terminal cursors. The owner's rate policy currently samples
