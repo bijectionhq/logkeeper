@@ -1509,7 +1509,7 @@ mutation-controls: Become ready with one member's watermark missing; remove a me
 
 ## LKVIEW-CHAIN Signed directory publication and following
 
-status: claimed LK-B 2026-12-07
+status: written 1ee9ccd4f7e67fb403115cebff76613908c0c691
 files: proto/src/{view,view_chain}.rs; proto/src/view/codec.rs; net/src/s3_objects.rs
 obligation: A view delta binds one scope, a strictly succeeding epoch and the digest of its immediate predecessor. A conditional create fixes the only candidate for that epoch. A CAS publishes it, and any proposer can complete publication of a verified winning candidate after a crash. A new follower opens the published signed snapshot and ordered deltas. A live follower applies each intervening epoch in order in bounded turns. A failed verification publishes no state. An unchanged head requires only a conditional read.
 maps-to: `ViewFollower::{propose,refresh}`; `SignedView::{sign,verify,decode}`.
