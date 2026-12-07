@@ -1498,7 +1498,7 @@ mutation-controls: replace instead of preserving the older view watermark, copy 
 
 ## LKVIEW-CAS-RECOVERY Follow the published head after a lost CAS
 
-status: claimed LK-B 2026-12-07T16:30Z
+status: written 17e7cef7b01e012e6d3e80be8b767c09d1644eda
 files: proto/src/view_chain.rs; proto/src/view_chain/tests.rs
 obligation: Losing the head CAS refreshes the signed applied view before settling the proposal. Success names the immutable record at the proposed epoch even when the head has already advanced farther. Repeating the same proposal at the same base creates no record and changes no epoch.
 maps-to: `ViewFollower::{propose,refresh}`, `same_proposal`.
