@@ -1506,7 +1506,7 @@ mutation-controls: return success from an unverified head, acknowledge a differe
 
 ## LKVIEW-APPLY-FENCE Apply a view only after fencing a departed source
 
-status: claimed LK-B 2026-12-07
+status: written b22636cbf253903adce7750c039bbe55a3c3dee6
 files: proto/src/view_chain.rs; server/src/membership.rs; keeper/src/store/{source_routes,source_wal}.rs
 obligation: Before a verified view prefix becomes current, locally revoke any installed incarnation it removed, even while its lease remains valid. The revocation serializes with the source WAL commit point for entries, retention gaps and split markers. An overlapping assignment either commits before removal applies or fails the revoked lease. A catch-up prefix can remove the keeper and rejoin it with a fresh incarnation, so matching only the keeper id is insufficient. One delta cannot remove and re-add the same keeper.
 maps-to: `ViewFollower::{refresh_observing,propose_observing}`; `fence_departed`; `SegmentStore::fence_source_lease`; `SourceRoutes::synchronize`.
