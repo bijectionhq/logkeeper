@@ -1283,7 +1283,7 @@ ruling (logkeeper-c7, 2026-12-07): the feed part is proved in
   parts became AUDIT4-B6-replay.
 
 ## AUDIT4-B6-replay WAL replay skips a frame only through its own key's image or marker
-status: todo
+status: claimed LK-A 2026-12-07
 files: keeper/src/store/{advance_checkpoint,checkpoint,wal,change}.rs; keeper/src/advances.rs
 obligation: WAL replay skips a frame only through its own key's image or marker (`covered` in
   `advance_checkpoint::load`): a `Change::Advance` frame for key `k` at WAL generation `g` is
