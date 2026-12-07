@@ -12,6 +12,7 @@ import Logkeeper.Keeper.Checkpoint
 import Logkeeper.Keeper.FencingFormat
 import Logkeeper.Keeper.GroupCommit
 import Logkeeper.Keeper.Publication
+import Logkeeper.Keeper.ReplayPublication
 import Logkeeper.Keeper.Retention
 import Logkeeper.Plain.Writer
 import Logkeeper.Plain.Payload
