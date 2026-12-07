@@ -1451,7 +1451,7 @@ mutation-controls: Reconcile on the first CursorExpired, count Busy or an unavai
 
 ## POOLFEED-OWNER-RECEIVE Authenticated and durable owner mutations
 status: written 1aa167f0b42b48f4e8f931e95dbcda1e2376eacd
-files: keeper/src/store/owner/incoming.rs; keeper/src/store/tests.rs; proto/src/wire/{encode,decode,tests}.rs
+files: keeper/src/store/owner/incoming.rs; keeper/src/store/{owner,tests}.rs; proto/src/wire/{encode,decode,tests}.rs
 obligation: A same-cell keeper certificate authorizes mutations for its own source or checkpoint
   issuer only. An owner reopens the named stream lazily and acknowledges its durable position.
   A retransmitted registration returns the existing source high water without rebasing it to a
@@ -1462,6 +1462,11 @@ maps-to: OwnerJournals::receive; store/owner/incoming.rs::apply; wire::{encode_r
 mutation-controls: Accept a pool-node or different keeper as the source, accept a different cell,
   register a fresh source when an acknowledged prefix already exists, advance past a gap,
   acknowledge a watermark before backfill completes, or accept a delta without its base.
+note (LK-B, 2026-12-07): c5763bef gives `OwnerJournal::record_checkpoint_floor` its own
+  `writable` check. `Feed/OwnerReceive.lean` models it directly as `recordFloor`
+  (`record_floor_failed_refuses`, `record_floor_durable`, `record_floor_writes`) with no
+  call-order premise on `replicate_checkpoint`. Regression bound here:
+  `checkpoint_floor_on_a_failed_handle_refuses_and_records_nothing` in `keeper/src/store/owner.rs`.
 
 ## POOLFEED-OWNER-COMPACT Atomically replace one owner journal prefix
 status: written e014663d874ebe09c381ac52577c738fb7f439c4

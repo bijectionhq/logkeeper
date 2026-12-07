@@ -25,8 +25,12 @@ view), that issuer's chain of `(seq, previous)` links, and its retired floor.
 a new state and reply. `receive` runs `writable` and then, for a write, one
 framed append and data sync (`persist_with`) before any reply; a failed sync
 is an I/O error with no reply. A replicated link and its retired floor are
-two records synced in order before the acknowledgement; the projection
-writes their final state at once.
+two records synced in order before the acknowledgement; `receive` writes
+their final state at once. The floor record is also projected on its own as
+`recordFloor`: since c5763bef `OwnerJournal::record_checkpoint_floor` runs
+its own `writable` check, so its refusal on a failed handle
+(`record_floor_failed_refuses`) holds for every journal state and does not
+rely on the caller having run `replicate_checkpoint` first.
 
 Scope edges. View membership and owner checks (`Views::get`, LKVIEW-DISPATCH),
 the marker gate and boundary markers (LKVIEW-RANGE, `opens_after_markers`),
@@ -258,6 +262,72 @@ theorem replies_are_durable {j j' : J} {m : Mut} {syncs : Bool} {r : Reply} (inv
 /-- A failed handle acknowledges nothing until it is reopened. -/
 theorem failed_handle_refuses (j : J) (m : Mut) (syncs : Bool) (hf : j.failed = true) : receive j m syncs = none := by
   simp [receive, hf]
+
+/-- `OwnerJournal::record_checkpoint_floor`: its own `writable` check, then
+`Checkpoints::record_floor`, and for a change one `CheckpointFloor` append and
+data sync before returning. `none` is the I/O error: the caller keeps the
+journal it had, so nothing is recorded. -/
+def recordFloor (j : J) (f : Nat) (syncs : Bool) : Option J :=
+  if j.failed then none
+  else
+    match floorState j.st (some f) with
+    | some st' => if syncs then some ⟨st', st', false⟩ else none
+    | none => some j
+
+/-- A failed handle refuses a checkpoint floor and records nothing, whatever
+ran before it on the journal: no call-order premise. -/
+theorem record_floor_failed_refuses (j : J) (f : Nat) (syncs : Bool) (hf : j.failed = true) :
+    recordFloor j f syncs = none := by
+  simp [recordFloor, hf]
+
+/-- A recorded floor is durable before `record_checkpoint_floor` returns, and
+an unchanged floor leaves the journal as it was. -/
+theorem record_floor_durable {j j' : J} {f : Nat} {syncs : Bool} (inv : j.durable = j.st)
+    (h : recordFloor j f syncs = some j') : j'.durable = j'.st ∧ j'.failed = false := by
+  unfold recordFloor at h
+  by_cases hf : j.failed = true
+  · rw [if_pos hf] at h
+    cases h
+  · rw [if_neg hf] at h
+    cases hs : floorState j.st (some f) with
+    | none =>
+      rw [hs] at h
+      change some j = some j' at h
+      cases h
+      exact ⟨inv, by simpa using hf⟩
+    | some st' =>
+      rw [hs] at h
+      change (if syncs = true then some (⟨st', st', false⟩ : J) else none) = some j' at h
+      by_cases hy : syncs = true
+      · rw [if_pos hy] at h
+        cases h
+        exact ⟨rfl, rfl⟩
+      · rw [if_neg hy] at h
+        cases h
+
+/-- What `recordFloor` writes is exactly `Checkpoints::record_floor`'s state. -/
+theorem record_floor_writes {j j' : J} {f : Nat} {syncs : Bool} (h : recordFloor j f syncs = some j') :
+    floorState j.st (some f) = some j'.st ∨ (floorState j.st (some f) = none ∧ j' = j) := by
+  unfold recordFloor at h
+  by_cases hf : j.failed = true
+  · rw [if_pos hf] at h
+    cases h
+  · rw [if_neg hf] at h
+    cases hs : floorState j.st (some f) with
+    | none =>
+      rw [hs] at h
+      change some j = some j' at h
+      cases h
+      exact Or.inr ⟨rfl, rfl⟩
+    | some st' =>
+      rw [hs] at h
+      change (if syncs = true then some (⟨st', st', false⟩ : J) else none) = some j' at h
+      by_cases hy : syncs = true
+      · rw [if_pos hy] at h
+        cases h
+        exact Or.inl rfl
+      · rw [if_neg hy] at h
+        cases h
 
 /-! ## Registration, forwarding and watermarks -/
 
