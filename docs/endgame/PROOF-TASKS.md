@@ -1538,7 +1538,7 @@ mutation-controls: Synthesize a cursor floor from closure age, return successor 
 
 ## LKVIEW-IDLE-WATERMARK Certify a new view without an advance
 
-status: todo
+status: claimed LK-B 2026-12-07T16:24Z
 files: server/src/forwarding.rs; server/src/serve/serve_tests.rs
 obligation: Installing a signed route starts source delivery for its epoch even when the source WAL is idle. After a failed delivery a live source retries with a fresh sampled cut. A drain retries its fixed final cut. A stalled lane does not interfere with other owners' independent delivery.
 maps-to: `Route::start`; `source_lane`; `try_deliver_cut`; `drain_routes`.
