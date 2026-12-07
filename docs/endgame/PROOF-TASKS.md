@@ -1495,3 +1495,11 @@ files: keeper/src/advances/owner/{snapshot.rs,../owner.rs}; keeper/src/store/own
 obligation: Installing a newer view does not erase the previous view's already certified completeness while the prior ranked owner can still serve it. Each view retains its own minimum across exactly its members. A real source gap invalidates that source's certificates before returning any page in the affected view. Expired grace views are reclaimed with a bounded journal turn.
 maps-to: `OwnerStream::{watermark,begin_backfill,complete_view,release_views_before}`; `Views::{get,oldest_readable}`.
 mutation-controls: replace instead of preserving the older view watermark, copy a watermark into a new view without a new source delivery, compact away a live view's watermark, or let a source gap leave prior readiness intact.
+
+## LKVIEW-CAS-RECOVERY Follow the published head after a lost CAS
+
+status: todo
+files: proto/src/view_chain.rs; proto/src/view_chain/tests.rs
+obligation: Losing the head CAS refreshes the signed applied view before settling the proposal. Success names the immutable record at the proposed epoch even when the head has already advanced farther. Repeating the same proposal at the same base creates no record and changes no epoch.
+maps-to: `ViewFollower::{propose,refresh}`, `same_proposal`.
+mutation-controls: return success from an unverified head, acknowledge a different proposal's record, leave the follower behind when a helper advances the head, or advance another epoch on retry.

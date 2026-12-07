@@ -137,17 +137,17 @@ impl ViewFollower {
         let snapshot = if winner.delta().snapshot.is_some() { tip } else { self.snapshot };
         let bytes = Bytes::from(encode_head(tip, snapshot));
         let condition = self.tag.clone().map_or(Condition::Absent, Condition::Matches);
-        let tag = match objects.put_if(&self.head_key(), bytes.clone(), condition).await {
+        let tag = match objects.put_if(&self.head_key(), bytes, condition).await {
             Ok(tag) => tag,
             Err(error @ (RegisterError::Lost | RegisterError::Ambiguous)) => {
-                let Some((found, tag)) = objects.get(&self.head_key()).await? else { return Err(error) };
-                if found == bytes {
-                    tag
+                self.refresh(objects, verifier).await?;
+                if self.tip.epoch < epoch { return Err(error); }
+                let committed = if self.tip.epoch == epoch {
+                    self.tip
                 } else {
-                    let (head, _) = decode_head(&found).ok_or_else(|| invalid("invalid competing head"))?;
-                    if head.epoch > epoch { return Ok(won); }
-                    return Err(error);
-                }
+                    self.read(objects, verifier, epoch).await?.link()
+                };
+                return Ok(won && committed == tip);
             }
             Err(error) => return Err(error),
         };

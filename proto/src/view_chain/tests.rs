@@ -12,6 +12,8 @@ use super::*;
 use crate::view::RangeId;
 use crate::view_lease::KeeperLease;
 
+type PublishSuccessor = Box<dyn FnOnce(ViewLink) -> SignedView + Send>;
+
 #[derive(Default)]
 struct Registers {
     values: Mutex<BTreeMap<String, (Bytes, Tag)>>,
@@ -20,6 +22,7 @@ struct Registers {
     fail_head_once: AtomicBool,
     lose_head_reply_once: AtomicBool,
     helper_wins_cas_once: AtomicBool,
+    helper_publishes_successor: Mutex<Option<PublishSuccessor>>,
 }
 
 impl Objects for Registers {
@@ -38,6 +41,18 @@ impl Objects for Registers {
             let head = key.ends_with("/head");
             if head && self.fail_head_once.swap(false, Ordering::Relaxed) {
                 return Err(RegisterError::Busy);
+            }
+            if head && let Some(successor) = self.helper_publishes_successor.lock().unwrap().take() {
+                let (tip, anchor) = decode_head(&bytes).unwrap();
+                let next = successor(tip);
+                let prefix = key.strip_suffix("/head").unwrap();
+                let delta = Bytes::from(next.bytes());
+                let delta_tag = Tag(format!("{:02x?}", logkeeper_contract::root_digest(&delta)));
+                assert!(values.insert(format!("{prefix}/v/{}", next.link().epoch), (delta, delta_tag)).is_none());
+                let head = Bytes::from(encode_head(next.link(), anchor));
+                let head_tag = Tag(format!("{:02x?}", logkeeper_contract::root_digest(&head)));
+                values.insert(key.into(), (head, head_tag));
+                return Err(RegisterError::Lost);
             }
             let tag = Tag(format!("{:02x?}", logkeeper_contract::root_digest(&bytes)));
             values.insert(key.into(), (bytes, tag.clone()));
@@ -143,8 +158,40 @@ fn a_helper_winning_the_head_cas_still_acknowledges_the_original_proposal() {
     let base = follower.position();
     objects.helper_wins_cas_once.store(true, Ordering::Relaxed);
     assert_eq!(run(follower.propose(&objects, &a, &identities, base, 1, birth(A))), Ok(true));
+    assert_eq!(objects.conditional_reads.load(Ordering::Relaxed), 2);
+    let first = follower.position();
+    let objects_before_retry = objects.values.lock().unwrap().clone();
     assert_eq!(run(follower.propose(&objects, &a, &identities, base, 2, birth(A))), Ok(true));
-    assert_eq!(follower.position().epoch, 1);
+    assert_eq!(follower.position(), first);
+    assert_eq!(*objects.values.lock().unwrap(), objects_before_retry);
+}
+
+#[test]
+fn losing_the_head_cas_follows_a_helpers_later_view_and_settles_the_original_join() {
+    let scope = scope();
+    let identities = TestIdentities::new();
+    let reserved = PoolId::new(PoolId::KEEPERS).unwrap();
+    let a = identities.issue_node(A, scope.cell.clone(), reserved.clone());
+    let b = identities.issue_node(B, scope.cell.clone(), reserved);
+    let objects = Registers::default();
+    let directory = LeaseDirectory::new(scope.clone());
+    grant(&directory, &objects, &identities, &a, 1, 1);
+    let joined = grant(&directory, &objects, &identities, &b, 2, 2).member;
+    let mut follower = ViewFollower::new(scope.clone());
+    let base = follower.position();
+    *objects.helper_publishes_successor.lock().unwrap() = Some(Box::new(move |previous| {
+        SignedView::sign(ViewDelta {
+            scope, epoch: 2, previous, proposer: B, signed_ms: 2,
+            changes: ViewChanges { join: vec![joined], ..ViewChanges::default() }, snapshot: None,
+        }, &b).unwrap()
+    }));
+
+    assert_eq!(run(follower.propose(&objects, &a, &identities, base, 1, birth(A))), Ok(true));
+    assert_eq!(follower.position().epoch, 2);
+    assert_eq!(follower.current().members, [member(A, 1), joined]);
+    let records = objects.values.lock().unwrap().clone();
+    assert_eq!(run(follower.propose(&objects, &a, &identities, base, 3, birth(A))), Ok(true));
+    assert_eq!(*objects.values.lock().unwrap(), records);
 }
 
 #[test]
