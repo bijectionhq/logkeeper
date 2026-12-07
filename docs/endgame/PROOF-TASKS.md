@@ -1177,7 +1177,7 @@ question: The obligation looks false against the shipped code. Since 552d0d8d,
   ascending keeper id, invariance under permutation and duplicates) is provable as stated.
 
 ## AUDIT4-B6 Advance shard reclamation preserves the resume floor
-status: todo
+status: claimed LK-A 2026-12-07
 files: keeper/src/advances.rs; keeper/src/advances/{index,shard}.rs; keeper/src/store/{advance_checkpoint,checkpoint,commit,tests,wal}.rs
 obligation: A shard leaves the live index only after it is empty and its last
   observation is past retention. Its final floor lifts the scope retirement
