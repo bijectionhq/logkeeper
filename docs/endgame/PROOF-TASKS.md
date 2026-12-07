@@ -954,7 +954,7 @@ mutation-controls: Accept the retired fenced-reply tag or return a signed
   must fail.
 
 ## W4d-zone-domain One typed placement zone
-status: todo
+status: claimed LK-A 2026-12-07
 files: contract/src/{identity,segment,codec,api}.rs; proto/src/{hint,hint_trie}.rs
 obligation: Every admitted member, hint and witness has a zone of 1 to 255
   UTF-8 bytes. The typed zone preserves the bytes of a valid genesis, hint or
