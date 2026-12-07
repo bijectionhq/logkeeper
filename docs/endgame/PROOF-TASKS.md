@@ -965,7 +965,7 @@ mutation-controls: Admit the empty name or a name of 256 bytes. The zone
   constructor regression must fail.
 
 ## W4d-keeper-directory One zone list and hint cache per directory
-status: claimed LK-A 2026-12-07
+status: written fceeeffe2cdaea99b84843fe3631b1dec87cedb2
 files: src/node.rs; src/hints.rs; tests/scale.rs
 obligation: Static discovery asks only its configured addresses. Hint
   discovery uses one configured zone set and a positive per-zone refresh
