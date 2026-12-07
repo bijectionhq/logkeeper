@@ -1108,6 +1108,10 @@ ruling (logkeeper-c7, 2026-12-07): source fix routed. `first` returns empty for 
   `verification/lean/Logkeeper/Feed/FirstLimit.lean` (`first_eq`, `first_least`, `ranking_sorted`,
   `ranking_mem`, controls `stop_and_pop_controls`, `limit_zero_control`) for `0 < limit` and
   pairwise disjoint visited sets; disjointness is AUDIT3-S1-visit-disjoint.
+note (source fix, 2026-12-07): landed; regressions `first_with_limit_zero_is_empty_without_select`
+  and `first_keeps_limit_distinct_entries_when_a_sequence_is_in_two_keys` in
+  `keeper/src/advances/index.rs`. `FirstLimit.lean`'s `scan` still models the old
+  pop-before-insert loop until `first-limit-standalone` re-proves it.
 
 ## AUDIT3-S1-visit-disjoint The prefix nodes `visit` yields hold pairwise disjoint sequences
 status: claimed LK-A 2026-12-07T22:00

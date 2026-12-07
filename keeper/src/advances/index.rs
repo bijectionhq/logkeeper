@@ -49,18 +49,23 @@ impl RangeIndex {
         floor
     }
 
+    /// The `limit` least sequences above `after` in `range`. Empty for `limit == 0`, and a
+    /// sequence handed over twice by `visit` never evicts a held one: the greatest element is
+    /// popped only after an insert actually grew the set past `limit`.
     pub(super) fn first(&self, range: &FeedKeyRange, after: u64, limit: usize) -> BTreeSet<u64> {
         let mut first = BTreeSet::new();
+        if limit == 0 {
+            return first;
+        }
         self.root.visit(range.start.as_bytes(), range.end.as_ref().map(FeedKey::as_bytes),
             &mut |sequences, _| {
                 for &seq in sequences.range((Excluded(after), Unbounded)) {
-                    if first.len() == limit {
-                        if first.last().is_some_and(|&last| last <= seq) {
-                            break;
-                        }
+                    if first.len() == limit && first.last().is_some_and(|&last| last <= seq) {
+                        break;
+                    }
+                    if first.insert(seq) && first.len() > limit {
                         first.pop_last();
                     }
-                    first.insert(seq);
                 }
             });
         first
@@ -156,5 +161,30 @@ mod tests {
         assert_eq!(index.floor(&range), 4);
         assert!(index.first(&range, 12, 1).is_empty());
         assert_eq!(index.first(&FeedKeyRange::default(), 0, 2), BTreeSet::from([11, 12]));
+    }
+
+    #[test]
+    fn first_with_limit_zero_is_empty_without_select() {
+        let mut index = RangeIndex::default();
+        for (bytes, sequence) in [(b"a".as_slice(), 1), (b"b", 2), (b"c", 3)] {
+            assert!(index.insert(&FeedKey::new(bytes.to_vec()).unwrap(), sequence));
+        }
+        assert!(index.first(&FeedKeyRange::default(), 0, 0).is_empty());
+    }
+
+    #[test]
+    fn first_keeps_limit_distinct_entries_when_a_sequence_is_in_two_keys() {
+        let key = |bytes: &[u8]| FeedKey::new(bytes.to_vec()).unwrap();
+        let mut index = RangeIndex::default();
+        for (bytes, sequence) in [(b"a".as_slice(), 1), (b"a", 2), (b"b", 3)] {
+            assert!(index.insert(&key(bytes), sequence));
+        }
+        // `insert` refuses a held sequence, so duplicate 1 under `b` in the trie directly.
+        assert!(!index.insert(&key(b"b"), 1));
+        index.root.children.get_mut(&b'b').expect("indexed prefix").insert(b"", 1);
+        let range = FeedKeyRange { start: key(b"a"), end: Some(key(b"c")) };
+        // Visiting `b` with {1, 2} held: 1 is a no-op insert and must not evict 2.
+        assert_eq!(index.first(&range, 0, 2), BTreeSet::from([1, 2]));
+        assert_eq!(index.first(&range, 0, 3), BTreeSet::from([1, 2, 3]));
     }
 }
