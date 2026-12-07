@@ -178,11 +178,11 @@ theorem visits_le (e : Option Nat) : ∀ l : List Nat, visits e l ≤ (emit e l)
     by_cases b : beforeEnd e s = true
     · show (if beforeEnd e s = true then visits e rest + 1 else 1) ≤
         (if beforeEnd e s = true then s :: emit e rest else []).length + 1
-      rw [if_pos b, if_pos b]
+      rewrite [if_pos b, if_pos b]
       exact Nat.succ_le_succ (visits_le e rest)
     · show (if beforeEnd e s = true then visits e rest + 1 else 1) ≤
         (if beforeEnd e s = true then s :: emit e rest else []).length + 1
-      rw [if_neg b, if_neg b]
+      rewrite [if_neg b, if_neg b]
       exact Nat.le_refl _
 
 /-- A leaf starting at `s` intersects `[k, e)`: it starts before `e`, and
@@ -204,8 +204,7 @@ theorem active_exact {r : Routes} {k : Nat} {e : Option Nat} {t : List Nat}
       exact sortedT
     rw [ht] at m
     rcases List.mem_cons.mp m with same | inner
-    · rw [same]
-      exact Nat.le_refl s0
+    · exact Nat.le_of_eq same.symm
     · exact Nat.le_of_lt ((List.pairwise_cons.mp sortedCons).1 x inner)
   constructor
   · intro m
