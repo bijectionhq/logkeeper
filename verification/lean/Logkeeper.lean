@@ -31,6 +31,7 @@ import Logkeeper.Feed.OwnerReceive
 import Logkeeper.Feed.OwnerPoll
 import Logkeeper.Feed.SampledCut
 import Logkeeper.Feed.SourceTime
+import Logkeeper.Feed.OwnerFloors
 import Logkeeper.Feed.Restart
 import Logkeeper.Feed.FirstLimit
 import Logkeeper.Feed.ReplayCover
