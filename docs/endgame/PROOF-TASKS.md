@@ -1553,7 +1553,7 @@ maps-to: `OwnerStream::has_predecessor_marks`; `ViewWatermarks::{bind,insert}`.
 mutation-controls: Rescan the checked frontier on every request, reuse it for another view, bind every replayed watermark in one request, or return a page before every expected watermark is certified.
 
 ## POOLFEED-OWNER-REPLAY Keeper-floor selection survives live retirement
-status: written d177bb301b5e03c6a1a2a6bf2f6169304d8bebe6
+status: written 9ba8e0cd94ab975716d83de4a20bc2be91d05234
 files: keeper/src/advances/owner/{replay,snapshot}.rs; keeper/src/store/owner/codec.rs; src/log/advances.rs
 obligation: Each persisted owner prefix resolves to its exact exclusive source vector.
   A read of a logical range covers every selected writer in the pinned source span through live retirement, restart and replacement by a ranked owner with the span.
