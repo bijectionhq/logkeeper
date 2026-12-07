@@ -663,3 +663,225 @@ async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
     assert!(refused.is_err());
     // That a client refuses such a server: `logkeeper_net::transport`'s tests.
 }
+
+/// The wire round-trip is real, while endpoint disappearance and marker
+/// delivery can be controlled independently of the scheduler and the clock.
+struct ViewTestTransport {
+    caller: logkeeper_contract::Caller,
+    endpoints: Arc<std::sync::RwLock<std::collections::HashMap<KeeperId, Arc<logkeeper_keeper::SegmentStore>>>>,
+    block_markers: Arc<AtomicBool>,
+}
+
+impl Transport for ViewTestTransport {
+    fn identity_id(&self) -> IdentityId { self.caller.key }
+    fn node_id(&self) -> NodeId { self.caller.node }
+
+    fn call(&self, keeper: KeeperId, request: Request) -> BoxFuture<'_, Result<Reply, TransportError>> {
+        Box::pin(async move {
+            let Request::Segment { body } = request;
+            let request = wire::decode_request(&body).ok_or_else(|| TransportError::Protocol("test request".into()))?;
+            if self.block_markers.load(Ordering::Acquire) && matches!(&request, SegRequest::OwnerAdvance {
+                stream, mutation: OwnerMutation::Boundary(marker), ..
+            } if stream != &marker.predecessor) {
+                return Err(TransportError::Unreachable);
+            }
+            let store = self.endpoints.read().unwrap().get(&keeper).cloned().ok_or(TransportError::Unreachable)?;
+            let caller = self.caller.clone();
+            let reply = tokio::task::spawn_blocking(move || store.step(&caller, request)).await.unwrap()
+                .map_err(|error| TransportError::Protocol(error.to_string()))?;
+            Ok(Reply::Segment { body: wire::encode_reply(&reply).into() })
+        })
+    }
+}
+
+#[tokio::test]
+async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() {
+    use std::{collections::{BTreeSet, HashMap}, sync::RwLock};
+    use logkeeper_contract::{
+        AdvanceStream, BatchSeal, Caller, DbId, DbRef, FeedKey, FeedKeyRange, Lsn, Member, OwnerCursor, OwnerPage,
+        Predecessor, Scope, SegmentGenesis, Signer, SourceIncarnation, chain_base, chain_step, plain_root,
+    };
+    use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
+    use logkeeper_proto::{KeeperLease, RangeChange, RangeId, SegRefusal, ViewSnapshot};
+
+    type Workers = HashMap<KeeperId, (Arc<SegmentStore>, CancellationToken, crate::forwarding::RoutingPublisher, Arc<dyn Transport>)>;
+    const WAIT: Duration = Duration::from_secs(8);
+    let root = tempfile::tempdir().unwrap();
+    let scope = Scope { cell: CellId::new("c").unwrap(), pool: PoolId::new("p").unwrap() };
+    let parent = AdvanceStream { scope: scope.clone(), birth: 1, range: FeedKeyRange::default() };
+    let member = |keeper: KeeperId, view: u64| SourceIncarnation { keeper, incarnation: (u128::from(view) << 64) | keeper.0 };
+    let initial: Vec<_> = (10..14).map(|id| member(KeeperId(id), 1_u64)).collect();
+    let joined = member(KeeperId(14), 2_u64);
+    let ids = |members: &[SourceIncarnation]| members.iter().map(|member| member.keeper).collect::<Vec<_>>();
+    let issued = parent.owners(&ids(&initial))[0];
+    let backup = parent.owners(&ids(&initial))[1];
+    let non_owner = initial.iter().find(|source| !parent.owners(&ids(&initial)).contains(&source.keeper)).unwrap().keeper;
+    let zone = |keeper: KeeperId| Zone::new(&format!("z{}", keeper.0)).unwrap();
+    let endpoints = Arc::new(RwLock::new(HashMap::new()));
+    let block_markers = Arc::new(AtomicBool::new(false));
+    let caller = |node: u128, pool: PoolId| Caller {
+        key: [7; 32], node: NodeId(node), scope: Scope { pool, cell: scope.cell.clone() },
+    };
+    let transport = |caller| -> Arc<dyn Transport> {
+        Arc::new(ViewTestTransport { caller, endpoints: endpoints.clone(), block_markers: block_markers.clone() })
+    };
+    let reader = TransportPort::new(transport(caller(90, scope.pool.clone())));
+    let writer = caller(91, scope.pool.clone());
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut workers = Workers::new();
+    for source in initial.iter().copied().chain([joined]) {
+        let keeper = source.keeper;
+        let settings = StoreSettings::new(KeeperIdentity::unsigned(keeper, zone(keeper), Some(scope.cell.clone())), 100);
+        let store = Arc::new(SegmentStore::open(&root.path().join(keeper.0.to_string()), settings).unwrap());
+        let origin = store.outbox_origin(&scope).unwrap();
+        store.install_source_lease(scope.clone(), KeeperLease {
+            member: source, store_generation: origin.incarnation,
+            renewed_ms: u64::try_from(logkeeper_keeper::wall_us() / 1_000).unwrap(), ttl_ms: 60_000, drift_ms: 5,
+            address: "127.0.0.1:5448".into(),
+        }).unwrap();
+        endpoints.write().unwrap().insert(keeper, store.clone());
+        let stop = CancellationToken::new();
+        let routes = crate::forwarding::start(store.clone(), stop.clone(), &mut tasks);
+        workers.insert(keeper, (store, stop, routes, transport(caller(keeper.0, PoolId::new(PoolId::KEEPERS).unwrap()))));
+    }
+
+    let install = |view: u64, snapshot: &ViewSnapshot, workers: &Workers| {
+        for source in &snapshot.members {
+            let (store, _, _, _) = &workers[&source.keeper];
+            for change in snapshot.transitions.iter().filter(|change| change.view == view) {
+                store.apply_source_transition(&change.scoped(&scope), *source).unwrap();
+            }
+            store.install_owner_view(scope.clone(), view, snapshot);
+        }
+    };
+    let publish = |view, snapshot: &ViewSnapshot, predecessor: Option<(u64, ViewSnapshot)>, workers: &Workers| {
+        for source in &snapshot.members {
+            let (_, _, routes, transport) = &workers[&source.keeper];
+            routes.publish(crate::forwarding::RoutingUpdate {
+                scope: scope.clone(), epoch: view, transport_revision: 0, transport: transport.clone(),
+                view: snapshot.clone(), predecessor: predecessor.clone(),
+            });
+        }
+    };
+    let range = |stream: &AdvanceStream| RangeId { birth: stream.birth, bounds: stream.range.clone() };
+    let before = ViewSnapshot { members: initial, ranges: vec![range(&parent)], transitions: Vec::new() };
+    install(1, &before, &workers);
+    publish(1, &before, None, &workers);
+
+    let signer = Signer::generate();
+    let genesis = SegmentGenesis {
+        format: logkeeper_contract::LOG_FORMAT, feed_key: FeedKey::new(b"a".to_vec()).unwrap(),
+        db: DbRef { cell: scope.cell.clone(), pool: scope.pool.clone(), db: DbId(1) },
+        writer: writer.key, writer_node: writer.node, segment_key: signer.public_key(), base: Lsn(1),
+        predecessor: Predecessor::Empty, masking_base: Lsn(0), nonce: segment_nonce(1),
+        members: [issued, backup, non_owner].into_iter().map(|keeper| Member { keeper, zone: zone(keeper) }).collect(),
+    };
+    for keeper in [issued, backup, non_owner] {
+        assert_eq!(workers[&keeper].0.step(&writer, SegRequest::Genesis { genesis: genesis.clone() }).unwrap(), SegReply::Created);
+    }
+    let segment = genesis.id();
+    let append = |at, previous, targets: &[KeeperId]| {
+        let record = logkeeper_testkit::sealed_fixture(false, b"view mutation");
+        let chain = chain_step(&previous, &record);
+        let plain = plain_root(Lsn(at), [record.plain_commit]).unwrap();
+        let seal = BatchSeal::sign_batch(&signer, segment, Lsn(at), Lsn(at - 1), previous, chain, plain, Lsn(at - 1));
+        for keeper in targets {
+            let store = endpoints.read().unwrap()[keeper].clone();
+            assert!(matches!(store.step(&writer, SegRequest::Append { segment, at: Lsn(at), records: vec![record.clone()], seal }).unwrap(),
+                SegReply::Accepted { accepted, .. } if accepted == Lsn(at)));
+        }
+        chain
+    };
+    let read = |view, stream: &AdvanceStream, cursor, limit| SegRequest::ReadAdvances {
+        stream: stream.clone(), view, cursor, interval: stream.range.clone(), limit,
+    };
+    async fn page(
+        reader: &TransportPort, owner: KeeperId, request: SegRequest, until: impl Fn(&OwnerPage) -> bool,
+    ) -> OwnerPage {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                match reader.call(owner, request.clone()).await.unwrap() {
+                    SegReply::OwnerPage(page) if until(&page) => return page,
+                    SegReply::OwnerPage(_) | SegReply::Refused(SegRefusal::Unavailable) => {}
+                    other => panic!("unexpected pool feed reply {other:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("owner advances from production workers")
+    }
+    let ends = |page: &OwnerPage| page.entries.iter().map(|entry| entry.advance.evidence.seal.last.0).collect::<BTreeSet<_>>();
+    let chain = append(1, chain_base(segment), &[issued, backup, non_owner]);
+    let first = page(&reader, issued, read(1, &parent, None, 10), |page| page.entries.len() == 3).await;
+    assert_eq!(first.entries.iter().map(|entry| entry.advance.source.keeper).collect::<BTreeSet<_>>(),
+        [issued, backup, non_owner].into(), "every WAL acceptor forwarded, including the non-owner");
+    let saved = page(&reader, issued, read(1, &parent, None, 1), |_| true).await.next;
+    page(&reader, backup, read(1, &parent, Some(saved.clone()), 10), |page| !page.entries.is_empty()).await;
+
+    let mut after_join = before.clone();
+    after_join.members.push(joined);
+    install(2, &after_join, &workers);
+    let join_owner = parent.owners(&ids(&after_join.members))[0];
+    assert_eq!(reader.call(join_owner, read(2, &parent, Some(saved.clone()), 10)).await.unwrap(),
+        SegReply::Refused(SegRefusal::Unavailable), "a missing member cannot certify a new view");
+    publish(2, &after_join, Some((1, before.clone())), &workers);
+    let ready = page(&reader, join_owner, read(2, &parent, Some(saved.clone()), 10), |page| page.complete_through.is_some()).await;
+    assert_eq!(ends(&ready), [1].into());
+
+    let (_, stop, _, _) = workers.remove(&issued).unwrap();
+    stop.cancel();
+    endpoints.write().unwrap().remove(&issued);
+    assert!(matches!(reader.call(issued, read(2, &parent, Some(saved.clone()), 10)).await, Err(TransportError::Unreachable)));
+    let mut after_leave = after_join.clone();
+    after_leave.members.retain(|source| source.keeper != issued);
+    install(3, &after_leave, &workers);
+    publish(3, &after_leave, Some((2, after_join)), &workers);
+    let chain = append(2, chain, &[backup, non_owner]);
+    let owner = parent.owners(&ids(&after_leave.members))[0];
+    let continued = page(&reader, owner, read(3, &parent, Some(saved), 10), |page| ends(page).contains(&2)).await;
+    assert_eq!(continued.next.owner, owner);
+    let leaf_cursor = continued.next;
+
+    let point = FeedKey::new(b"m".to_vec()).unwrap();
+    let left = AdvanceStream { birth: 4, range: FeedKeyRange { start: parent.range.start.clone(), end: Some(point.clone()) }, ..parent.clone() };
+    let right = AdvanceStream { birth: 4, range: FeedKeyRange { start: point, end: None }, ..parent.clone() };
+    let mut split = after_leave.clone();
+    split.ranges = vec![range(&left), range(&right)];
+    split.transitions.push(RangeChange { view: 4, before: vec![range(&parent)], after: split.ranges.clone() });
+    block_markers.store(true, Ordering::Release);
+    install(4, &split, &workers);
+    publish(4, &split, Some((3, after_leave)), &workers);
+    let chain = append(3, chain, &[backup, non_owner]);
+    let left_owner = left.owners(&ids(&split.members))[0];
+    assert_eq!(reader.call(left_owner, read(4, &left, None, 10)).await.unwrap(), SegReply::Refused(SegRefusal::Unavailable));
+    block_markers.store(false, Ordering::Release);
+    let terminal = page(&reader, owner, read(4, &parent, Some(leaf_cursor), 10), |page| !page.successors.is_empty()).await;
+    assert!(terminal.entries.is_empty(), "the post-cut append must not reach the predecessor");
+    assert_eq!(terminal.successors.iter().map(|cursor| &cursor.stream).collect::<Vec<_>>(), vec![&left, &right]);
+    let mut origins = terminal.successors.into_iter();
+    let left_origin = origins.next().unwrap();
+    let right_origin = origins.next().unwrap();
+    let resumed = page(&reader, left_owner, read(4, &left, Some(left_origin), 10), |page| !page.entries.is_empty()).await;
+    assert_eq!(ends(&resumed), [3].into());
+
+    let merged = AdvanceStream { birth: 5, ..parent };
+    let mut merge = split.clone();
+    merge.ranges = vec![range(&merged)];
+    merge.transitions.push(RangeChange { view: 5, before: split.ranges.clone(), after: merge.ranges.clone() });
+    install(5, &merge, &workers);
+    publish(5, &merge, Some((4, split)), &workers);
+    append(4, chain, &[backup, non_owner]);
+    let terminal_of = |saved: OwnerCursor| {
+        let old_owner = saved.owner;
+        let request = read(5, &saved.stream.clone(), Some(saved), 10);
+        page(&reader, old_owner, request, |page| !page.successors.is_empty())
+    };
+    let (left_terminal, right_terminal) = tokio::join!(terminal_of(resumed.next), terminal_of(right_origin));
+    assert!(left_terminal.entries.is_empty() && right_terminal.entries.is_empty());
+    assert_eq!(left_terminal.successors[0].stream, merged);
+    assert_eq!(right_terminal.successors[0].stream, merged);
+    let start = left_terminal.successors.into_iter().next().unwrap();
+    let page = page(&reader, start.owner, read(5, &merged, Some(start), 10), |page| !page.entries.is_empty()).await;
+    assert_eq!(ends(&page), [4].into());
+    for (_, stop, _, _) in workers.values() { stop.cancel(); }
+    while let Some(done) = tasks.join_next().await { done.unwrap().unwrap(); }
+}
