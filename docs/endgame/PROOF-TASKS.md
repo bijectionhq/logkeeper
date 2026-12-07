@@ -1490,7 +1490,7 @@ mutation-controls: fence while the keeper still accepts an append, complete with
 
 ## LKVIEW-GRACE Separate watermarks for overlapping owner views
 
-status: todo
+status: claimed LK-B 2026-12-07
 files: keeper/src/advances/owner/{snapshot.rs,../owner.rs}; keeper/src/store/owner/{incoming,views,codec}.rs
 obligation: Installing a newer view does not erase the previous view's already certified completeness while the prior ranked owner can still serve it. Each view retains its own minimum across exactly its members. A real source gap invalidates that source's certificates before returning any page in the affected view. Expired grace views are reclaimed with a bounded journal turn.
 maps-to: `OwnerStream::{watermark,begin_backfill,complete_view,release_views_before}`; `Views::{get,oldest_readable}`.
