@@ -1482,7 +1482,7 @@ mutation-controls: look up another scope, scan every range for one bounded inter
 
 ## LKVIEW-DRAIN Completed source drain
 
-status: todo
+status: claimed LK-B 2026-12-07
 files: keeper/src/store/{commit,source_wal}.rs; server/src/{forwarding,membership}.rs
 obligation: A completed drain samples the final WAL cut after local admission for segments ends and every live segment has left the store. Every ranked owner acknowledges that cut, including required predecessor markers, before the keeper signs its drain fence. Losing the publication of a removal retries from the signed fence. A draining empty keeper never rejoins itself.
 maps-to: `Committer::drain_cut`; `drain_routes`; `PoolView::finish_drain`; `LeaseDirectory::complete_drain`.
