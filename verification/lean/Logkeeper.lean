@@ -3,6 +3,7 @@ import Logkeeper.Feed.BirthKey
 import Logkeeper.Feed.Continuity
 import Logkeeper.Feed.Retention
 import Logkeeper.Feed.RangeIndex
+import Logkeeper.Feed.Reclamation
 import Logkeeper.Feed.OwnerReplay
 import Logkeeper.Feed.OwnerCertification
 import Logkeeper.Feed.IdleWatermark

@@ -1214,6 +1214,15 @@ mutation-controls: Drop the scope watermark, unlink before publishing the
   an empty positive-limit page that does not advance to the high-water mark
   (an idle but polled interval then expires spuriously); let the watermark
   decrease after reopen; restart a removed shard's sequence at zero.
+question: LK-A proved the feed part in `verification/lean/Logkeeper/Feed/Reclamation.lean`
+  (removal only when empty and due, monotone watermark covering the removed floor, new
+  sequences above the high water, interval floors that never drop, first-failing interval
+  index, greater-only resume, high-water advance on an empty positive page, the retention
+  staleness bound, the watermark durable before a marker unlink, and reopen monotonicity),
+  reusing AUDIT3-S1's `RangeIndex` for the exact floor and prefix queries. Not modeled: WAL
+  replay skipping a frame only through its own key's image or marker (`covered` in
+  `advance_checkpoint::load`), and `select` not loading a payload for a zero-limit poll. Should
+  those become their own task?
 
 ## POOLFEED-OWNER-OUTBOX Durable source replay and exact acceptance times
 status: todo
