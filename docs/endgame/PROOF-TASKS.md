@@ -1428,7 +1428,7 @@ mutation-controls: Sample only the published offset while a batch is syncing, cl
   or recalculate an old entry's time on retry.
 
 ## POOLFEED-OWNER-SAMPLED-CUT Keep the source cut fixed during drain
-status: claimed LK-B 2026-12-07T22:55
+status: written 3bba07e30c90ee927f3e121b4ae8a0c57d749f98
 files: keeper/src/store/{commit,source_wal,tests}.rs; keeper/src/store.rs
 obligation: A source cut binds a decided offset and time to its keeper, incarnation and
   scope. Any stream in the same scope can certify that time when its forwarded tail
