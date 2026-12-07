@@ -2,15 +2,18 @@ use std::{collections::BTreeMap, io};
 
 use logkeeper_contract::{FeedKey, KeeperId, OwnerAdvance, OwnerCheckpoint, OwnerCursor, SourceMarker};
 
-use super::{AdvanceMeta, Boundary, OwnerStream, SHARD_BYTES, Source, SourceIncarnation, retention::ShardFloor};
+use super::{ReplayRecord, AdvanceMeta, Boundary, OwnerStream, SHARD_BYTES, Source, SourceIncarnation, retention::ShardFloor};
 
 pub(crate) struct OwnerImageHead {
     pub(crate) high: u64,
+    pub(crate) replay_floor: u64,
     pub(crate) retired_floor: u64,
     pub(crate) checkpoint_at_us: Option<i64>,
 }
 
 pub(crate) enum OwnerImage {
+    ReplayFloor { id: SourceIncarnation, sequence: u64 },
+    ReplayRecord(ReplayRecord),
     PriorWatermark { source: SourceIncarnation, view: u64, at_us: i64 },
     Marker { marker: SourceMarker, routed_at: u64 },
     Closed { at_us: i64, cursors: Vec<OwnerCursor> },
@@ -42,6 +45,7 @@ impl OwnerStream {
     pub(crate) fn image_head(&self) -> OwnerImageHead {
         OwnerImageHead {
             high: self.high,
+            replay_floor: self.replay.floor,
             retired_floor: self.retired_floor,
             checkpoint_at_us: self.checkpoints.saved_at(),
         }
@@ -76,6 +80,12 @@ impl OwnerStream {
                 write(OwnerImage::Entry { retained_at, entry: self.entries[&seq].clone() })?;
             }
         }
+        for (id, sequence) in self.replay.retired() {
+            write(OwnerImage::ReplayFloor { id, sequence })?;
+        }
+        for record in self.replay.records() {
+            write(OwnerImage::ReplayRecord(record.clone()))?;
+        }
         for (retained_at, checkpoint) in self.checkpoints.records() {
             write(OwnerImage::Checkpoint { retained_at, checkpoint: checkpoint.clone() })?;
         }
@@ -86,17 +96,28 @@ impl OwnerStream {
     }
 
     pub(crate) fn read_image_head(&mut self, head: &OwnerImageHead) -> bool {
-        if head.retired_floor > head.high {
+        if head.retired_floor > head.high || head.replay_floor > head.high {
             return false;
         }
         self.checkpoints.start_image();
         self.high = head.high;
+        self.replay.floor = head.replay_floor;
         self.retired_floor = head.retired_floor;
         true
     }
 
     pub(crate) fn read_image(&mut self, record: OwnerImage) -> bool {
         match record {
+            OwnerImage::ReplayFloor { id, sequence } => {
+                self.replay.floor != 0 && self.source_high(id).is_some_and(|high| sequence <= high)
+                    && self.replay.restore_floor(id, sequence)
+            }
+            OwnerImage::ReplayRecord(record) => {
+                record.owner_seq <= self.high
+                    && self.source_high(record.point.source).is_some_and(|high| record.point.sequence <= high)
+                    && record.change.as_ref().is_none_or(|change| self.origin.stream.range.contains(&change.feed_key))
+                    && self.replay.restore_record(record)
+            }
             OwnerImage::PriorWatermark { source, view, at_us } => {
                 let Some(state) = self.sources.get_mut(&source) else { return false };
                 if view == 0 || view >= state.view || state.watermark.is_none_or(|latest| latest < at_us)
@@ -179,6 +200,9 @@ impl OwnerStream {
     }
 
     pub(crate) fn finish_image(&mut self, head: OwnerImageHead) -> bool {
+        if self.replay.records().last().map_or(self.replay.floor, |record| record.owner_seq) != head.high {
+            return false;
+        }
         let marks = self.sources.iter().filter_map(|(&id, source)| {
             (source.high > source.backfill_floor || (source.backfill_floor != 0 && source.retired_floor >= source.backfill_floor))
                 .then_some((id, source.high))

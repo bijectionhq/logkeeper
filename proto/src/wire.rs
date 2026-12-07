@@ -32,7 +32,8 @@ mod tests;
 /// `0xE3` binds owner reads and mutations to a pool view.
 /// `0xE2` adds range markers and terminal successor cursors.
 /// `0xE1` adds authenticated directory interval lookup.
-pub const VERSION: u8 = 0xE1;
+/// `0xE0` adds source-vector positions and retained owner advance replay.
+pub const VERSION: u8 = 0xE0;
 
 /// The persisted event version, also recorded in segment WAL and checkpoint headers.
 pub const EVENT_VERSION: u8 = 0xE7;

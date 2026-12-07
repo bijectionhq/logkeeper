@@ -145,9 +145,9 @@ fn gaps_hold_back_backfill_and_watermarks_and_retries_keep_the_owner_position() 
     assert_eq!(b.page(None, &stream().range, 1), Err(OwnerReadError::Busy));
     assert_eq!(b.ingest(observation(new_x, 3)), Err(OwnerReadError::Busy));
     assert!(!b.watermark(new_x, 3, 10, 1));
-    assert_eq!(ingest(&mut b, new_x, 2), 1);
-    assert_eq!(ingest(&mut b, new_x, 2), 1);
-    assert_eq!(ingest(&mut b, new_x, 3), 2);
+    assert_eq!(ingest(&mut b, new_x, 2), 2);
+    assert_eq!(ingest(&mut b, new_x, 2), 2);
+    assert_eq!(ingest(&mut b, new_x, 3), 3);
     assert_eq!(b.ingest(observation(X, 3)), Err(OwnerReadError::Busy));
     assert!(b.watermark(new_x, 3, 10, 1));
     assert!(b.watermark(X, 0, 5, 1));
@@ -271,4 +271,43 @@ fn a_lost_source_prefix_leaves_an_explicit_owner_floor_after_backfill() {
     };
     assert_eq!(floor.seq, old.seq + 1);
     assert_eq!(page(&b, Some(&floor), 1).entries[0].advance.src_seq, 5);
+}
+
+#[test]
+fn replay_uses_source_offsets_across_owner_order_and_membership() {
+    let mut a = owner(A, 7);
+    ingest(&mut a, X, 1);
+    let held = a.replay_vector(&a.tail()).unwrap();
+    ingest(&mut a, Y, 1);
+    ingest(&mut a, X, 2);
+    let floor = a.replay_vector(&a.tail()).unwrap();
+
+    let mut b = owner(B, 8);
+    let replacement = SourceIncarnation { incarnation: 99, ..X };
+    assert!(b.begin_backfill(replacement, 0, 0));
+    ingest(&mut b, replacement, 1);
+    ingest(&mut b, Y, 1);
+    ingest(&mut b, X, 1);
+    ingest(&mut b, X, 2);
+    ingest(&mut b, X, 3);
+    b.prune(100_000_000, 32);
+
+    assert!(matches!(b.page(None, &stream().range, 1), Err(OwnerReadError::CursorExpired { .. })));
+    let first = b.replay_page(&stream().range, &held, &floor, None, 1).unwrap();
+    assert!(first.more);
+    assert_eq!(first.changes[0].point, AdvanceReplayPoint { source: X, sequence: 2 });
+    let second = b.replay_page(&stream().range, &held, &floor, Some(first.changes[0].point), 1).unwrap();
+    assert!(!second.more);
+    assert_eq!(second.changes[0].point, AdvanceReplayPoint { source: Y, sequence: 1 });
+}
+
+#[test]
+fn a_source_backfill_gap_cannot_prove_an_empty_replay() {
+    let mut b = owner(B, 8);
+    ingest(&mut b, X, 1);
+    let held = b.replay_vector(&b.tail()).unwrap();
+    assert!(b.begin_backfill(X, 4, 4));
+    let floor = b.replay_vector(&b.tail()).unwrap();
+    assert!(matches!(b.replay_page(&stream().range, &held, &floor, None, 1), Err(OwnerReadError::CursorExpired { .. })));
+    assert!(b.replay_page(&stream().range, &floor, &floor, None, 1).unwrap().changes.is_empty());
 }

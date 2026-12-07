@@ -1,5 +1,5 @@
 use logkeeper_contract::{
-    AdvanceRouting, AdvanceStream, Scope, BoxFuture, FeedKeyRange, KeeperId, OwnerCursor, OwnerPage, OwnerReadError,
+    AdvanceReplayPage, AdvanceReplayPoint, AdvanceVector, MAX_ADVANCES, AdvanceRouting, AdvanceStream, Scope, BoxFuture, FeedKeyRange, KeeperId, OwnerCursor, OwnerPage, OwnerReadError,
     PoolFeed, ReadResult, Refusal,
 };
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
@@ -84,6 +84,63 @@ impl Log {
             }
         }
         Err(refusal(failure))
+    }
+
+    pub async fn advance_replay_vector(&self, cursor: &OwnerCursor) -> ReadResult<AdvanceVector> {
+        self.check_advance_scope(&cursor.stream)?;
+        match self.call(cursor.owner, SegRequest::AdvanceReplayVector { cursor: cursor.clone() }).await {
+            Ok(SegReply::AdvanceReplayVector(vector)) => Ok(vector),
+            Ok(SegReply::Refused(SegRefusal::CursorExpired { floor }))
+                if floor.stream == cursor.stream && floor.owner == cursor.owner
+                    && floor.generation == cursor.generation && floor.seq > cursor.seq =>
+                Err(Refusal::CursorExpired { floor }),
+            reply => Err(refusal(read_error(reply))),
+        }
+    }
+
+    pub async fn replay_advances(
+        &self, stream: &AdvanceStream, view: u64, owners: &[KeeperId], interval: &FeedKeyRange,
+        after: &AdvanceVector, through: &AdvanceVector, point: Option<AdvanceReplayPoint>, limit: usize,
+    ) -> ReadResult<AdvanceReplayPage> {
+        self.check_advance_scope(stream)?;
+        let limit = limit.min(MAX_ADVANCES as usize);
+        let mut expired = None;
+        let mut unavailable = None;
+        for &owner in owners {
+            let request = SegRequest::ReplayAdvances {
+                stream: stream.clone(), view, interval: interval.clone(), after: after.clone(),
+                through: through.clone(), point, limit: limit as u32,
+            };
+            match self.call(owner, request).await {
+                Ok(SegReply::AdvanceReplayPage(page)) => {
+                    let mut prior = point;
+                    if page.changes.len() > limit || page.more && page.changes.len() < limit {
+                        return Err(Refusal::Corrupted);
+                    }
+                    for change in &page.changes {
+                        let delivered = after.get(&change.point.source).copied().unwrap_or(0);
+                        if !interval.contains(&change.feed_key) || change.committed.0 == 0
+                            || prior.is_some_and(|prior| prior >= change.point)
+                            || change.point.sequence <= delivered
+                            || through.get(&change.point.source).is_none_or(|&upper| change.point.sequence > upper)
+                        {
+                            return Err(Refusal::Corrupted);
+                        }
+                        prior = Some(change.point);
+                    }
+                    return Ok(page);
+                }
+                Ok(SegReply::Refused(SegRefusal::CursorExpired { floor }))
+                    if floor.owner == owner && floor.stream == *stream => { expired.get_or_insert(floor); }
+                reply => match read_error(reply) {
+                    OwnerReadError::Busy => unavailable = Some(Refusal::Busy),
+                    OwnerReadError::Unavailable => { unavailable.get_or_insert(Refusal::Unreachable); }
+                    _ => return Err(Refusal::Corrupted),
+                }
+            }
+        }
+        Err(unavailable.or_else(|| expired.map(|floor| Refusal::CursorExpired { floor }))
+            .unwrap_or(Refusal::Unreachable))
     }
 
     fn check_advance_scope(&self, stream: &AdvanceStream) -> ReadResult<()> {

@@ -21,7 +21,7 @@ use self::local_tests::{AdvanceCursor, AdvanceInterval, AdvancePage, Advances, L
 use index::RangeIndex;
 pub use outbox::{OutboxAdvance, OutboxPosition, OutboxRead};
 pub use owner::OwnerStream;
-pub(crate) use owner::{OwnerImage, OwnerImageHead};
+pub(crate) use owner::{OwnerImage, OwnerImageHead, ReplayRecord};
 pub(crate) use shard::{AdvanceMeta, AdvanceShard, RETENTION_US, SHARD_BYTES};
 use shard::RetainedAdvance;
 

@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use logkeeper_contract::{AdvanceStream, Caller, CellId, Digest32, FeedKeyRange, KeeperId, OwnerCheckpoint, OwnerCursor, OwnerReadError, RangeTraffic, Scope, SourceIncarnation, root_digest};
+use logkeeper_contract::{AdvanceReplayPoint, AdvanceVector, AdvanceStream, Caller, CellId, Digest32, FeedKeyRange, KeeperId, OwnerCheckpoint, OwnerCursor, OwnerReadError, RangeTraffic, Scope, SourceIncarnation, root_digest};
 use logkeeper_proto::{OwnerMutation, SegRefusal, SegReply, ViewSnapshot};
 use parking_lot::Mutex;
 
@@ -200,6 +200,52 @@ impl OwnerJournals {
         }))
     }
 
+    pub(in crate::store) fn replay_vector(&self, caller: &Caller, cursor: OwnerCursor) -> io::Result<SegReply> {
+        if let Some(refusal) = self.authorize_read(caller, &cursor.stream) {
+            return Ok(SegReply::Refused(refusal));
+        }
+        if cursor.owner != self.owner || !cursor.stream.valid() {
+            return Ok(SegReply::Refused(SegRefusal::Malformed));
+        }
+        self.with_journal(cursor.stream.clone(), |journal| Ok(match journal.writable() {
+            Ok(()) => journal.state.replay_vector(&cursor).map_or_else(replay_refusal, SegReply::AdvanceReplayVector),
+            Err(_) => SegReply::Refused(SegRefusal::Unavailable),
+        }))
+    }
+
+    pub(in crate::store) fn replay_page(
+        &self, caller: &Caller, stream: AdvanceStream, view: u64, interval: &FeedKeyRange,
+        after: &AdvanceVector, through: &AdvanceVector, point: Option<AdvanceReplayPoint>,
+        limit: usize, now_us: i64,
+    ) -> io::Result<SegReply> {
+        if let Some(refusal) = self.authorize_read(caller, &stream) {
+            return Ok(SegReply::Refused(refusal));
+        }
+        let Some(access) = self.views.get(&stream, view, now_us, true).filter(|access| access.owners.contains(&self.owner)) else {
+            return Ok(SegReply::Refused(SegRefusal::Unavailable));
+        };
+        self.with_journal(stream, |journal| {
+            let page = (|| {
+                if journal.writable().is_err() { return Err(OwnerReadError::Busy); }
+                if access.closing.is_some() {
+                    if journal.state.closed().is_none() { return Err(OwnerReadError::Busy); }
+                } else {
+                    journal.state.complete_view(view, &access.members)?;
+                }
+                for (&source, &upper) in through {
+                    if after.get(&source).copied().unwrap_or(0) < upper
+                        && journal.state.source_high(source).is_none()
+                        && access.members.binary_search(&source).is_err()
+                    {
+                        return Err(OwnerReadError::CursorExpired { floor: journal.state.tail() });
+                    }
+                }
+                journal.state.replay_page(interval, after, through, point, limit)
+            })();
+            Ok(page.map_or_else(replay_refusal, SegReply::AdvanceReplayPage))
+        })
+    }
+
     pub(in crate::store) fn routing(
         &self, caller: &Caller, scope: &Scope, interval: &FeedKeyRange, held: &[AdvanceStream],
     ) -> SegReply {
@@ -390,5 +436,14 @@ fn apply(journal: &mut OwnerJournal, mutation: OwnerMutation, now_us: i64, view:
             }
             ack(position.seq)
         }
+    })
+}
+
+
+fn replay_refusal(error: OwnerReadError) -> SegReply {
+    SegReply::Refused(match error {
+        OwnerReadError::CursorExpired { floor } => SegRefusal::CursorExpired { floor },
+        OwnerReadError::Invalid => SegRefusal::Malformed,
+        OwnerReadError::Busy | OwnerReadError::Unavailable => SegRefusal::Unavailable,
     })
 }

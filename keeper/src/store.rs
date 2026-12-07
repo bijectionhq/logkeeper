@@ -146,6 +146,10 @@ impl SegmentStore {
                 self.owner_journals.page(caller, stream, view, cursor.as_ref(), &interval, limit as usize, (self.clock)())
             }
             SegRequest::AdvanceRoutes { scope, interval, held } => Ok(self.owner_journals.routing(caller, &scope, &interval, &held)),
+            SegRequest::AdvanceReplayVector { cursor } => self.owner_journals.replay_vector(caller, cursor),
+            SegRequest::ReplayAdvances { stream, view, interval, after, through, point, limit } => {
+                self.owner_journals.replay_page(caller, stream, view, &interval, &after, &through, point, limit as usize, (self.clock)())
+            }
             SegRequest::AdvancePosition { stream, view } => self.owner_journals.position(caller, stream, view, (self.clock)()),
             SegRequest::Query { .. } | SegRequest::Read { .. } | SegRequest::Describe { .. } | SegRequest::PlainBatch { .. }
             => {

@@ -1,6 +1,9 @@
 //! Owner ordering and hand-off for one routed advance stream.
 
 mod checkpoints;
+mod replay;
+pub(crate) use replay::ReplayRecord;
+use replay::ReplayIndex;
 mod retention;
 mod snapshot;
 mod watermarks;
@@ -12,7 +15,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 
 use logkeeper_contract::{
-    AdvanceStream, FeedKeyRange, KeeperId, MAX_ADVANCES, OwnerAdvance, OwnerCheckpoint, OwnerCursor,
+    AdvanceReplayChange, AdvanceReplayPage, AdvanceReplayPoint, AdvanceVector, AdvanceStream, FeedKeyRange, KeeperId, MAX_ADVANCES, OwnerAdvance, OwnerCheckpoint, OwnerCursor,
     OwnerPage, OwnerReadError, SourceAdvance, SourceIncarnation, SourceMarker,
 };
 
@@ -50,6 +53,7 @@ pub struct OwnerStream {
     entries: BTreeMap<u64, OwnerAdvance>,
     index: RangeIndex,
     retention: OwnerRetention,
+    replay: ReplayIndex,
     sources: BTreeMap<SourceIncarnation, Source>,
     pending_backfills: usize,
     watermarks: BTreeSet<(Option<i64>, SourceIncarnation)>,
@@ -86,6 +90,7 @@ impl OwnerStream {
             entries: BTreeMap::new(),
             index: RangeIndex::default(),
             retention: OwnerRetention::default(),
+            replay: ReplayIndex::default(),
             sources: BTreeMap::new(),
             pending_backfills: 0,
             watermarks: BTreeSet::new(),
@@ -143,6 +148,12 @@ impl OwnerStream {
             self.high = self.high.checked_add(1).ok_or(OwnerReadError::Invalid)?;
             state.high = marker.sequence;
             self.checkpoints.note(marker.source, marker.sequence);
+            self.replay.record(ReplayRecord {
+                owner_seq: self.high,
+                point: AdvanceReplayPoint { source: marker.source, sequence: marker.sequence },
+                gap_after: None,
+                change: None,
+            });
         }
         marks.insert(marker.source, Boundary { marker, routed_at });
         Ok(true)
@@ -223,6 +234,7 @@ impl OwnerStream {
                 }
             }
             self.watermarks.remove(&(state.watermark, source));
+            let previous_high = state.high;
             state.backfill_floor = floor;
             state.backfill_through = through;
             state.high = floor;
@@ -232,9 +244,26 @@ impl OwnerStream {
             self.high = gap;
             self.retired_floor = gap;
             self.checkpoints.note(source, floor);
+            self.replay.record(ReplayRecord {
+                owner_seq: gap,
+                point: AdvanceReplayPoint { source, sequence: floor },
+                gap_after: Some(previous_high),
+                change: None,
+            });
         } else {
+            if floor != 0 {
+                let Some(gap) = self.high.checked_add(1) else { return false; };
+                self.high = gap;
+                self.checkpoints.note(source, floor);
+                self.replay.record(ReplayRecord {
+                    owner_seq: gap,
+                    point: AdvanceReplayPoint { source, sequence: floor },
+                    gap_after: Some(0),
+                    change: None,
+                });
+            }
             self.sources.insert(source, Source {
-                backfill_floor: floor, backfill_through: through, high: floor, ..Source::default()
+                backfill_floor: floor, backfill_through: through, high: floor, retired_floor: floor, ..Source::default()
             });
         }
         if floor < through { self.pending_backfills += 1; }
@@ -273,6 +302,13 @@ impl OwnerStream {
         let key = advance.evidence.feed_key.clone();
         let at = advance.accepted_at_us;
         let meta = AdvanceMeta::new(&advance.evidence, at, at);
+        let point = AdvanceReplayPoint { source: advance.source, sequence: advance.src_seq };
+        let evidence = &advance.evidence;
+        let committed = evidence.seal.commit.min(evidence.seal.last);
+        let change = (committed >= evidence.genesis.base).then(|| AdvanceReplayChange {
+            point, db: evidence.db.db, feed_key: key.clone(), segment: evidence.segment, committed,
+        });
+        self.replay.record(ReplayRecord { owner_seq: seq, point, gap_after: None, change });
         self.index_entry(seq, advance);
         self.high = seq;
         let removed = self.retention.record(key, seq, at, meta.charge, SHARD_BYTES);
@@ -364,6 +400,42 @@ impl OwnerStream {
     }
 
     pub(crate) fn tail(&self) -> OwnerCursor { OwnerCursor { seq: self.high, ..self.origin.clone() } }
+
+    pub(crate) fn replay_vector(&self, cursor: &OwnerCursor) -> Result<AdvanceVector, OwnerReadError> {
+        if cursor.stream != self.origin.stream || cursor.owner != self.origin.owner
+            || cursor.generation != self.origin.generation || cursor.seq > self.high
+        {
+            return Err(OwnerReadError::Invalid);
+        }
+        if cursor.seq == 0 { return Ok(AdvanceVector::new()); }
+        if cursor.seq < self.replay.floor {
+            return Err(self.replay_expired());
+        }
+        Ok(self.replay.vector(cursor.seq))
+    }
+
+    pub(crate) fn replay_page(
+        &self, interval: &FeedKeyRange, after: &AdvanceVector, through: &AdvanceVector,
+        point: Option<AdvanceReplayPoint>, limit: usize,
+    ) -> Result<AdvanceReplayPage, OwnerReadError> {
+        if !interval.valid() || !self.origin.stream.range.covers(interval) || limit == 0 {
+            return Err(OwnerReadError::Invalid);
+        }
+        for (&source, &upper) in through {
+            let lower = after.get(&source).copied().unwrap_or(0);
+            if upper <= lower { continue; }
+            let state = self.sources.get(&source).ok_or(OwnerReadError::Busy)?;
+            if upper > state.high {
+                return Err(OwnerReadError::Busy);
+            }
+        }
+        self.replay.page(interval, after, through, point, limit.min(MAX_ADVANCES as usize))
+            .map_err(|_| self.replay_expired())
+    }
+
+    fn replay_expired(&self) -> OwnerReadError {
+        OwnerReadError::CursorExpired { floor: OwnerCursor { seq: self.replay.floor, ..self.origin.clone() } }
+    }
 
     pub fn page(
         &self, cursor: Option<&OwnerCursor>, interval: &FeedKeyRange, limit: usize,

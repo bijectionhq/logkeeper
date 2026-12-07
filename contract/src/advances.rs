@@ -211,3 +211,28 @@ pub struct OwnerCheckpoint {
     pub previous: Option<u64>,
     pub changes: BTreeMap<SourceIncarnation, u64>,
 }
+
+/// Exclusive offsets in one logical range, keyed by the original source generation.
+pub type AdvanceVector = BTreeMap<SourceIncarnation, u64>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AdvanceReplayPoint {
+    pub source: SourceIncarnation,
+    pub sequence: u64,
+}
+
+/// A keeper-authenticated selection for a cold read of the writer's evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvanceReplayChange {
+    pub point: AdvanceReplayPoint,
+    pub db: crate::identity::DbId,
+    pub feed_key: FeedKey,
+    pub segment: crate::segment::SegmentId,
+    pub committed: crate::segment::Lsn,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvanceReplayPage {
+    pub changes: Vec<AdvanceReplayChange>,
+    pub more: bool,
+}

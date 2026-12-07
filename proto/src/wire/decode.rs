@@ -2,7 +2,7 @@ use std::{collections::{BTreeMap, HashMap, hash_map::Entry}, sync::Arc};
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    AdvanceRouting, AdvanceStream, OwnerRoute, BATCH_SEAL_BYTES, BatchSeal, CellId,
+    DbId, AdvanceReplayChange, AdvanceReplayPage, AdvanceReplayPoint, AdvanceVector, AdvanceRouting, AdvanceStream, OwnerRoute, BATCH_SEAL_BYTES, BatchSeal, CellId,
     FeedKey, FeedKeyRange, IdentitySignature, KeeperId, Lsn, MAX_ADVANCES, MAX_FEED_KEY_BYTES,
     OwnerAdvance, OwnerCheckpoint, OwnerCursor, OwnerPage, PlainBatch, RangeTraffic, PoolId, Record, Scope, SealAdvance, SourceMarker,
     SegmentGenesis, SegmentId, SignedFenced, SignedWitness, SourceAdvance, SourceIncarnation, Zone,
@@ -95,6 +95,19 @@ impl<'a> WireReader<'a> {
     }
     fn incarnation(&mut self) -> Option<SourceIncarnation> {
         Some(SourceIncarnation { keeper: KeeperId(self.u128()?), incarnation: self.u128()? })
+    }
+    fn replay_point(&mut self) -> Option<AdvanceReplayPoint> {
+        let point = AdvanceReplayPoint { source: self.incarnation()?, sequence: self.u64()? };
+        (point.sequence != 0).then_some(point)
+    }
+    fn vector(&mut self) -> Option<AdvanceVector> {
+        let mut vector = AdvanceVector::new();
+        for _ in 0..self.u32()? {
+            let point = self.replay_point()?;
+            if vector.last_key_value().is_some_and(|(&last, _)| last >= point.source) { return None; }
+            vector.insert(point.source, point.sequence);
+        }
+        Some(vector)
     }
     fn optional_position(&mut self) -> Option<Option<u64>> {
         if self.flag()? { Some(Some(self.u64()?)) } else { Some(None) }
@@ -304,6 +317,13 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
             let held = (0..count).map(|_| input.stream()).collect::<Option<_>>()?;
             SegRequest::AdvanceRoutes { scope, interval, held }
         }
+        18 => SegRequest::AdvanceReplayVector { cursor: input.cursor()? },
+        19 => SegRequest::ReplayAdvances {
+            stream: input.stream()?, view: input.u64()?, interval: input.range()?,
+            after: input.vector()?, through: input.vector()?,
+            point: if input.flag()? { Some(input.replay_point()?) } else { None },
+            limit: input.u32()?,
+        },
         16 => SegRequest::AdvancePosition { stream: input.stream()?, view: input.u64()? },
         14 => SegRequest::OwnerAdvance {
             stream: input.stream()?,
@@ -425,6 +445,17 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
             cool: input.flag()?,
             reconsider_at_us: if input.flag()? { Some(input.u64()? as i64) } else { None },
         }),
+        0x90 => SegReply::AdvanceReplayVector(input.vector()?),
+        0x91 => {
+            let more = input.flag()?;
+            let count = input.u32()?;
+            if count > MAX_ADVANCES { return None; }
+            let changes = (0..count).map(|_| Some(AdvanceReplayChange {
+                point: input.replay_point()?, feed_key: input.feed_key()?, db: DbId(input.u128()?),
+                segment: SegmentId(input.u128()?), committed: Lsn(input.u64()?),
+            })).collect::<Option<_>>()?;
+            SegReply::AdvanceReplayPage(AdvanceReplayPage { changes, more })
+        }
         0x8D => SegReply::AdvancePosition(input.cursor()?),
         0x8A => SegReply::PlainBatch(PlainBatch { seal: input.seal()?, commits: input.commits()? }),
         0x8B => SegReply::OwnerAdvanced { seq: input.u64()? },

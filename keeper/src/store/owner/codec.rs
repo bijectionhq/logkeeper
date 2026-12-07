@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use logkeeper_contract::{
-    AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, FeedKey, KeeperId, OwnerAdvance, OwnerCheckpoint, OwnerCursor, SealAdvance,
+    AdvanceReplayChange, AdvanceReplayPoint, DbId, Lsn, SegmentId, AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, FeedKey, KeeperId, OwnerAdvance, OwnerCheckpoint, OwnerCursor, SealAdvance,
     SegmentGenesis, SourceAdvance, SourceIncarnation, SourceMarker,
 };
 
-use crate::advances::{OwnerImage, OwnerImageHead};
+use crate::advances::{OwnerImage, OwnerImageHead, ReplayRecord};
 
 pub(super) enum Record {
     Marker { marker: SourceMarker, routed_at: u64 },
@@ -113,13 +113,14 @@ pub(super) fn encode_image_head(head: &OwnerImageHead) -> Vec<u8> {
     let mut out = head.high.to_be_bytes().to_vec();
     out.extend_from_slice(&head.retired_floor.to_be_bytes());
     put_time(&mut out, head.checkpoint_at_us);
+    out.extend_from_slice(&head.replay_floor.to_be_bytes());
     out
 }
 
 pub(super) fn decode_image_head(bytes: &[u8]) -> Option<OwnerImageHead> {
     let mut input = Reader(bytes);
     let head = OwnerImageHead {
-        high: input.seq()?, retired_floor: input.seq()?, checkpoint_at_us: input.optional_time()?,
+        high: input.seq()?, retired_floor: input.seq()?, checkpoint_at_us: input.optional_time()?, replay_floor: input.seq()?,
     };
     input.0.is_empty().then_some(head)
 }
@@ -127,6 +128,29 @@ pub(super) fn decode_image_head(bytes: &[u8]) -> Option<OwnerImageHead> {
 pub(super) fn encode_image(image: &OwnerImage) -> Vec<u8> {
     let mut out = Vec::new();
     match image {
+        OwnerImage::ReplayFloor { id, sequence } => {
+            out.push(9);
+            put_source(&mut out, *id);
+            out.extend_from_slice(&sequence.to_be_bytes());
+        }
+        OwnerImage::ReplayRecord(record) => {
+            out.push(10);
+            out.extend_from_slice(&record.owner_seq.to_be_bytes());
+            put_source(&mut out, record.point.source);
+            out.extend_from_slice(&record.point.sequence.to_be_bytes());
+            if let Some(after) = record.gap_after {
+                out.push(1);
+                out.extend_from_slice(&after.to_be_bytes());
+            } else if let Some(change) = &record.change {
+                out.push(2);
+                put_short(&mut out, change.feed_key.as_bytes());
+                out.extend_from_slice(&change.db.0.to_be_bytes());
+                out.extend_from_slice(&change.segment.0.to_be_bytes());
+                out.extend_from_slice(&change.committed.0.to_be_bytes());
+            } else {
+                out.push(0);
+            }
+        }
         OwnerImage::PriorWatermark { source, view, at_us } => {
             out.push(8);
             put_source(&mut out, *source);
@@ -200,6 +224,21 @@ pub(super) fn decode_image(bytes: &[u8], stream: &AdvanceStream) -> Option<Owner
         7 => {
             let (at_us, cursors) = input.closure(stream)?;
             OwnerImage::Closed { at_us, cursors }
+        }
+        9 => OwnerImage::ReplayFloor { id: input.source()?, sequence: input.seq()? },
+        10 => {
+            let owner_seq = input.seq()?;
+            let point = AdvanceReplayPoint { source: input.source()?, sequence: input.seq()? };
+            let (gap_after, change) = match input.take::<1>()?[0] {
+                0 => (None, None),
+                1 => (Some(input.seq()?), None),
+                2 => (None, Some(AdvanceReplayChange {
+                    point, feed_key: input.key()?, db: DbId(u128::from_be_bytes(input.take()?)),
+                    segment: SegmentId(u128::from_be_bytes(input.take()?)), committed: Lsn(input.seq()?),
+                })),
+                _ => return None,
+            };
+            OwnerImage::ReplayRecord(ReplayRecord { owner_seq, point, gap_after, change })
         }
         8 => OwnerImage::PriorWatermark { source: input.source()?, view: input.seq()?, at_us: i64::from_be_bytes(input.take()?) },
         _ => return None,

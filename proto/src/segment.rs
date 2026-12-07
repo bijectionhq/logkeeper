@@ -6,7 +6,7 @@
 //! contract only.
 
 use logkeeper_contract::{
-    AdvanceRouting, AdvanceStream, Scope, FeedKeyRange, OwnerCheckpoint, OwnerCursor, OwnerPage, RangeTraffic, SourceAdvance, SourceIncarnation, SourceMarker,
+    AdvanceReplayPage, AdvanceReplayPoint, AdvanceVector, AdvanceRouting, AdvanceStream, Scope, FeedKeyRange, OwnerCheckpoint, OwnerCursor, OwnerPage, RangeTraffic, SourceAdvance, SourceIncarnation, SourceMarker,
     BatchSeal, CellId, Digest32, KeeperId, Lsn, PlainBatch, Record, SegmentGenesis, SegmentId, SignKind,
     SignedFenced, SignedWitness, verify_signature,
 };
@@ -109,6 +109,16 @@ pub enum SegRequest {
     },
     AdvanceRoutes { scope: Scope, interval: FeedKeyRange, held: Vec<AdvanceStream> },
     AdvancePosition { stream: AdvanceStream, view: u64 },
+    AdvanceReplayVector { cursor: OwnerCursor },
+    ReplayAdvances {
+        stream: AdvanceStream,
+        view: u64,
+        interval: FeedKeyRange,
+        after: AdvanceVector,
+        through: AdvanceVector,
+        point: Option<AdvanceReplayPoint>,
+        limit: u32,
+    },
 }
 
 impl SegRequest {
@@ -117,6 +127,7 @@ impl SegRequest {
     pub fn segment(&self) -> Option<SegmentId> {
         Some(match self {
             SegRequest::Witness { .. } | SegRequest::ReadAdvances { .. }
+            | SegRequest::AdvanceReplayVector { .. } | SegRequest::ReplayAdvances { .. }
             | SegRequest::AdvancePosition { .. } | SegRequest::AdvanceRoutes { .. } | SegRequest::OwnerAdvance { .. } => return None,
             SegRequest::Genesis { genesis } => genesis.id(),
             SegRequest::Append { segment, .. }
@@ -200,6 +211,8 @@ pub enum SegReply {
     Refused(SegRefusal),
     OwnerPage(OwnerPage),
     AdvancePosition(OwnerCursor),
+    AdvanceReplayVector(AdvanceVector),
+    AdvanceReplayPage(AdvanceReplayPage),
     AdvanceRoutes(AdvanceRouting),
     AdvanceLoad(RangeTraffic),
     /// Durable source high water for backfill, owner sequence for a forward,

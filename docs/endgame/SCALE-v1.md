@@ -329,7 +329,7 @@ tail use the owner-addressed wire. A selection over feed-key shards calls only t
 owners. The RTDB routing and serving schedule remain separate integration work.
 
 The keeper's owner state implements indexed pages, checkpoint reconstruction and the one-page
-translation. Its `LKAOWN08` journal binds the stream, owner and generation. An atomically replaced
+translation. Its `LKAOWN09` journal binds the stream, owner and generation. An atomically replaced
 snapshot keeps the retained entries, exact floors, durable checkpoints and source progress.
 Opening a journal reads its snapshot and tail. The journal refuses earlier versions.
 The serving process uses an index of due journals to reclaim expired keys and rewrite each
@@ -347,6 +347,15 @@ state. WAL evidence in a pool discovered at runtime starts that pool's local mem
 The journal schedules local checkpoints and expires superseded runs only after
 the successor full base has been retained for the observation window. A replica
 without the issuer's history returns Busy. Shard hand-off is pending.
+
+**Keeper-floor replay (R1b-2).**
+The owner journal records compact writer selections independently of live-feed and segment retention, in a bounded window of 131,072 owner positions per range.
+Its snapshot retains the replay floor, source offsets and each remaining selection.
+The segment wire at `0xE0` resolves the exact source vector of a cursor at its issuer and reads selected writers within two vectors at a ranked owner.
+A source is identified by its keeper and lease incarnation, with offsets local to the logical range birth.
+Each page checks coverage of the original span before seeking the next position.
+A removed prefix or a source backfill gap refuses a span that intersects it.
+At the coordinated cutover, drain and stop the old keeper feed, recreate the derived owner and source feed state, and establish fresh sampled client baselines before admitting feed reads.
 
 **Stream and owners (LKVIEW-v1).** Logkeeper owns both the stream ranges and the membership, in one
 view epoch V per (cell, pool); RTDB never tells Logkeeper about its own shards and only asks by

@@ -63,6 +63,9 @@ pub fn request_kind(request: &SegRequest) -> &'static str {
         SegRequest::Drop { .. } => "drop",
         SegRequest::Witness { .. } => "witness",
         SegRequest::ReadAdvances { .. } => "advances",
+        SegRequest::AdvanceRoutes { .. } => "advance_routes",
+        SegRequest::AdvanceReplayVector { .. } => "advance_replay_vector",
+        SegRequest::ReplayAdvances { .. } => "replay_advances",
         SegRequest::AdvancePosition { .. } => "advance_position",
         SegRequest::OwnerAdvance { .. } => "owner_advance",
     }

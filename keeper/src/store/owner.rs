@@ -19,7 +19,7 @@ use super::durability;
 use super::format::{Frame, corrupt, ensure_dir, frame, open_append, publish, read_frame, required_frame};
 use codec::Record;
 
-const MAGIC: &[u8; 8] = b"LKAOWN08";
+const MAGIC: &[u8; 8] = b"LKAOWN09";
 const WAL_NAME: &str = "owner.wal";
 const PRUNE_KEYS: u32 = 128;
 const MIN_COMPACTION_TAIL: u64 = 1 << 20;
@@ -370,7 +370,7 @@ mod tests {
     fn old_format_and_wrong_stream_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
-        for old in [b"LKAOWN01", b"LKAOWN02", b"LKAOWN03", b"LKAOWN04", b"LKAOWN05", b"LKAOWN06", b"LKAOWN07"] {
+        for old in [b"LKAOWN01", b"LKAOWN02", b"LKAOWN03", b"LKAOWN04", b"LKAOWN05", b"LKAOWN06", b"LKAOWN07", b"LKAOWN08"] {
             std::fs::write(path.join(WAL_NAME), old).unwrap();
             let error = OwnerJournal::open(path, stream(), KeeperId(1)).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -427,6 +427,34 @@ mod tests {
                 seal, genesis,
             },
         }
+    }
+
+    #[test]
+    fn replay_covers_an_expired_interval_after_compaction_and_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let range = stream().range;
+        let source = SourceIncarnation { keeper: KeeperId(1), incarnation: 47 };
+        let open = || OwnerJournal::open(directory.path(), stream(), KeeperId(2)).unwrap();
+        let mut journal = open();
+        assert!(journal.begin_backfill(source, 0, 0).unwrap());
+        let origin = journal.state.tail();
+        journal.ingest(observation(source, 1, b"a", 1)).unwrap().unwrap();
+        journal.ingest(observation(source, 2, b"z", 2)).unwrap().unwrap();
+        let tail = journal.state.tail();
+        assert!(journal.prune(100_000_000).unwrap());
+        assert!(matches!(journal.page(Some(&origin), &range, 1), Err(OwnerReadError::CursorExpired { .. })));
+        journal.compact().unwrap();
+        drop(journal);
+
+        let journal = open();
+        let after = journal.state.replay_vector(&origin).unwrap();
+        let through = journal.state.replay_vector(&tail).unwrap();
+        assert_eq!(through, [(source, 2)].into());
+        let interval = FeedKeyRange { start: range.start, end: FeedKey::new(b"b".to_vec()) };
+        let page = journal.state.replay_page(&interval, &after, &through, None, 4).unwrap();
+        assert!(!page.more);
+        assert_eq!(page.changes.len(), 1);
+        assert_eq!(page.changes[0].feed_key.as_bytes(), b"a");
     }
 
     #[test]

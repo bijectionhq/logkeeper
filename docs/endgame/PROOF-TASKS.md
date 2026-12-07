@@ -1551,3 +1551,13 @@ files: keeper/src/advances/owner.rs; keeper/src/advances/owner/watermarks.rs; ke
 obligation: A predecessor closure turn checks a bounded prefix of the outstanding incarnation identities. It resumes after the verified prefix for the same immutable view and restarts the check on a new view. After owner journal replay, a request classifies only a bounded set of replayed watermarks against that view. New watermarks join the ranked time index after checking their identities.
 maps-to: `OwnerStream::has_predecessor_marks`; `ViewWatermarks::{bind,insert}`.
 mutation-controls: Rescan the checked frontier on every request, reuse it for another view, bind every replayed watermark in one request, or return a page before every expected watermark is certified.
+
+## POOLFEED-OWNER-REPLAY Keeper-floor selection survives live retirement
+status: todo
+files: keeper/src/advances/owner/{replay,snapshot}.rs; keeper/src/store/owner/codec.rs; src/log/advances.rs
+obligation: Each persisted owner prefix resolves to its exact exclusive source vector.
+  A read of a logical range covers every selected writer in the pinned source span through live retirement, restart and replacement by a ranked owner with the span.
+  A gap or replay eviction intersecting that span returns its floor, and a partial replica response cannot establish loss.
+  The continuation revalidates the original span, and every entry preserves the source generation and writer segment.
+maps-to: OwnerStream::{replay_vector,replay_page}; ReplayIndex::{restore_record,page}; Log::replay_advances
+mutation-controls: Compare owner ordinals across generations, collapse source incarnations, count an out-of-range entry, ignore a backfill jump, or advance through a retired prefix.

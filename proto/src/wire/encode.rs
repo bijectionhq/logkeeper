@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use logkeeper_contract::{
-    AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, Digest32, FeedKeyRange,
+    AdvanceReplayPoint, AdvanceVector, AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, Digest32, FeedKeyRange,
     Lsn, OwnerCheckpoint, OwnerCursor, OwnerPage, Record, Scope, SegmentId, SourceIncarnation,
 };
 
@@ -107,6 +107,16 @@ impl WireWriter {
     fn optional_position(&mut self, sequence: Option<u64>) {
         self.u8(u8::from(sequence.is_some()));
         if let Some(sequence) = sequence { self.u64(sequence); }
+    }
+    fn replay_point(&mut self, point: AdvanceReplayPoint) {
+        self.incarnation(point.source);
+        self.u64(point.sequence);
+    }
+    fn vector(&mut self, vector: &AdvanceVector) {
+        self.u32(u32::try_from(vector.len()).expect("source count"));
+        for (&source, &sequence) in vector {
+            self.replay_point(AdvanceReplayPoint { source, sequence });
+        }
     }
     fn owner_checkpoint(&mut self, checkpoint: &OwnerCheckpoint) {
         self.cursor(&checkpoint.position);
@@ -290,6 +300,21 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.range(interval);
             out.u32(u32::try_from(held.len()).expect("held range count"));
             for stream in held { out.stream(stream); }
+        }
+        SegRequest::AdvanceReplayVector { cursor } => {
+            out.u8(18);
+            out.cursor(cursor);
+        }
+        SegRequest::ReplayAdvances { stream, view, interval, after, through, point, limit } => {
+            out.u8(19);
+            out.stream(stream);
+            out.u64(*view);
+            out.range(interval);
+            out.vector(after);
+            out.vector(through);
+            out.u8(u8::from(point.is_some()));
+            if let Some(point) = point { out.replay_point(*point); }
+            out.u32(*limit);
         }
         SegRequest::AdvancePosition { stream, view } => {
             out.u8(16);
@@ -498,6 +523,22 @@ fn write_reply(out: &mut WireWriter, reply: &SegReply) {
             out.u8(u8::from(load.cool));
             out.u8(u8::from(load.reconsider_at_us.is_some()));
             if let Some(at) = load.reconsider_at_us { out.put(&at.to_be_bytes()); }
+        }
+        SegReply::AdvanceReplayVector(vector) => {
+            out.u8(0x90);
+            out.vector(vector);
+        }
+        SegReply::AdvanceReplayPage(page) => {
+            out.u8(0x91);
+            out.u8(u8::from(page.more));
+            out.u32(u32::try_from(page.changes.len()).expect("advance replay count"));
+            for change in &page.changes {
+                out.replay_point(change.point);
+                out.blob(change.feed_key.as_bytes());
+                out.u128(change.db.0);
+                out.segment(change.segment);
+                out.lsn(change.committed);
+            }
         }
         SegReply::AdvancePosition(cursor) => {
             out.u8(0x8D);
