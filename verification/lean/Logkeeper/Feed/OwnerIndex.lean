@@ -47,22 +47,33 @@ below a delta (`Feed/CheckpointRetention.lean`, `Immediate`), so the walk is
 the list walk. `vectorAt_exact`: `Checkpoints::at` decodes the greatest link at
 or below the cursor to exactly the source positions of its owner prefix.
 
-Translation (`OwnerLog`): `translate_exact`: `translate_vector` seeks each
-source at its first retained position above the delivered vector
-(`seek_some`), takes the minimum `first`, merges each source's `limit` least
-eligible positions with the `pop_last` loop (`FirstLimit.scanOld`) and returns
-exactly the `limit` least positions after `first - 1` that are in the
-interval and undelivered, with `first - 1` as the position, i.e. the page and
-plain cursor of filtering the owner stream from there.
+Translation (`OwnerLog`, after 221c0361): `translate_exact`:
+`translate_vector` seeks each source at its first retained position above the
+delivered vector (`seek_some`), takes the minimum `first`, merges each
+source's `limit` least eligible positions and returns exactly the `limit`
+least positions after `first - 1` that are in the interval and undelivered,
+with `first - 1` as the position, i.e. the page and plain cursor of filtering
+the owner stream from there. The merge is `RangeIndex::first`'s loop
+(`FirstLimit.scan`): stop when full and at or above the last, pop only after
+an insert grew the set past `limit`. `merge_eq` keeps the `limit` least
+distinct positions for every `limit` with no disjointness of the sources, so
+a position handed over by two sources never evicts a held one.
+`translate_limit_zero`: the `limit == 0` return, after the Busy and expired
+checks (not modelled: `translate` is the result once they pass) and the
+empty-`starts` return, is an empty page at cursor `first - 1`.
 `translated_never_skips`: every undelivered position at or below the
 returned cursor is on the page. `RangeIndex::first` is taken by its proved
 contract (`FirstLimit.first_eq`, `RangeIndex.Index.candidates`): the `limit`
-least in-interval positions of the source above `after`.
+least in-interval positions of the source above `after`. Rust regressions:
+`translate_vector_with_limit_zero_is_empty` (`limit_zero_control`) and
+`translate_vector_keeps_limit_distinct_entries_when_a_position_is_in_two_sources`
+(`old_merge_control`).
 
 Controls: `gap_control`, `incarnation_control`, `renumber_control`,
 `backfill_control`, `max_complete_control`, `above_cursor_control`,
 `delta_drop_control`, `full_vector_control`, `greatest_seek_control`,
-`unfiltered_cursor_control`. -/
+`unfiltered_cursor_control`, `limit_zero_control` and `old_merge_control`
+(the old pop-before-insert loop). -/
 
 /-! ## Maps and notes -/
 
@@ -1646,104 +1657,15 @@ theorem take_length_of_mem_drop : ∀ (n : Nat) (l : List Nat) {x : Nat}, x ∈ 
     show (y :: ys.take n).length = n + 1
     rw [List.length_cons, take_length_of_mem_drop n ys h]
 
-/-- With fresh sorted input and `limit > 0`, `translate_vector`'s
-pop-then-insert loop is `RangeIndex::first`'s loop. -/
-theorem scanOld_eq_scan (limit : Nat) (pos : 0 < limit) : ∀ (ss acc : List Nat),
-    acc.length ≤ limit → ss.Pairwise (· < ·) → (∀ s ∈ ss, s ∉ acc) →
-    FirstLimit.scanOld limit acc ss = FirstLimit.scan limit acc ss
-  | [], _, _, _, _ => rfl
-  | s :: ss, acc, len, sorted, fresh => by
-    have sorted' := List.pairwise_cons.mp sorted
-    have sFresh : s ∉ acc := fresh s (List.mem_cons.mpr (Or.inl rfl))
-    by_cases brk : acc.length = limit ∧ (FirstLimit.lastOf acc).any (fun last => decide (last ≤ s)) = true
-    · rw [FirstLimit.scan_break brk]
-      exact if_pos brk
-    · rw [FirstLimit.scan_continue brk]
-      have old : FirstLimit.scanOld limit acc (s :: ss) =
-          FirstLimit.scanOld limit
-            (FirstLimit.setInsert s (if acc.length = limit then acc.dropLast else acc)) ss :=
-        if_neg brk
-      rw [old]
-      by_cases full : acc.length = limit
-      · rw [if_pos full]
-        obtain ⟨z, hz⟩ := FirstLimit.lastOf_some acc (by
-          intro e
-          rw [e, List.length_nil] at full
-          omega)
-        have sz : s < z := by
-          have nb : ¬ (FirstLimit.lastOf acc).any (fun last => decide (last ≤ s)) = true :=
-            fun h => brk ⟨full, h⟩
-          rw [hz] at nb
-          have red : (some z).any (fun last => decide (last ≤ s)) = decide (z ≤ s) := rfl
-          rw [red] at nb
-          exact Nat.lt_of_not_le (fun h => nb (decide_eq_true h))
-        have shape := FirstLimit.lastOf_split acc z hz
-        have stepEq : FirstLimit.step limit s acc = FirstLimit.ins s acc.dropLast := by
-          unfold FirstLimit.step
-          rw [if_neg sFresh]
-          have over : limit < (FirstLimit.ins s acc).length := by
-            rw [FirstLimit.length_ins]
-            omega
-          rw [if_pos over, shape, FirstLimit.ins_append_last s z sz, List.dropLast_concat,
-            List.dropLast_concat]
-        have dlFresh : s ∉ acc.dropLast := fun h =>
-          sFresh (by rw [shape]; exact List.mem_append.mpr (Or.inl h))
-        have setEq : FirstLimit.setInsert s acc.dropLast = FirstLimit.ins s acc.dropLast := if_neg dlFresh
-        rw [setEq, stepEq]
-        refine scanOld_eq_scan limit pos ss _ ?_ sorted'.2 ?_
-        · rw [FirstLimit.length_ins, List.length_dropLast]
-          omega
-        · intro t ht hin
-          rcases (FirstLimit.mem_ins s t acc.dropLast).mp hin with e | m
-          · have := sorted'.1 t ht
-            omega
-          · exact fresh t (List.mem_cons.mpr (Or.inr ht))
-              (by rw [shape]; exact List.mem_append.mpr (Or.inl m))
-      · rw [if_neg full]
-        have stepEq : FirstLimit.step limit s acc = FirstLimit.ins s acc := by
-          unfold FirstLimit.step
-          rw [if_neg sFresh]
-          have notOver : ¬ limit < (FirstLimit.ins s acc).length := by
-            rw [FirstLimit.length_ins]
-            omega
-          rw [if_neg notOver]
-        have setEq : FirstLimit.setInsert s acc = FirstLimit.ins s acc := if_neg sFresh
-        rw [setEq, stepEq]
-        refine scanOld_eq_scan limit pos ss _ ?_ sorted'.2 ?_
-        · rw [FirstLimit.length_ins]
-          omega
-        · intro t ht hin
-          rcases (FirstLimit.mem_ins s t acc).mp hin with e | m
-          · have := sorted'.1 t ht
-            omega
-          · exact fresh t (List.mem_cons.mpr (Or.inr ht)) m
-
-/-- The pop-then-insert loop over pairwise disjoint sorted sources keeps the
-`limit` least positions seen. -/
-theorem foldOld_take (limit : Nat) (pos : 0 < limit) : ∀ (segs : List (List Nat)) (R : List Nat),
-    R.Pairwise (· < ·) → (∀ seg ∈ segs, seg.Pairwise (· < ·)) → (∀ seg ∈ segs, ∀ x ∈ seg, x ∉ R) →
-    segs.Pairwise (fun u w => ∀ x ∈ u, x ∉ w) →
-    segs.foldl (FirstLimit.scanOld limit) (R.take limit) =
-      (segs.flatten.foldl FirstLimit.rankStep R).take limit
-  | [], _, _, _, _, _ => rfl
-  | seg :: rest, R, sortedR, sortedSegs, fresh, disjoint => by
-    have sortedSeg := sortedSegs seg (List.mem_cons.mpr (Or.inl rfl))
-    have disj := List.pairwise_cons.mp disjoint
-    show rest.foldl (FirstLimit.scanOld limit) (FirstLimit.scanOld limit (R.take limit) seg) =
-      ((seg ++ rest.flatten).foldl FirstLimit.rankStep R).take limit
-    have lenTake : (R.take limit).length ≤ limit := by
-      rw [List.length_take]
-      exact Nat.min_le_left _ _
-    rw [scanOld_eq_scan limit pos seg (R.take limit) lenTake sortedSeg
-        (fun s hs hin => fresh seg (List.mem_cons.mpr (Or.inl rfl)) s hs (List.mem_of_mem_take hin)),
-      FirstLimit.scan_take limit seg R sortedR sortedSeg, List.foldl_append]
-    exact foldOld_take limit pos rest (seg.foldl FirstLimit.rankStep R) (FirstLimit.fold_sorted seg R sortedR)
-      (fun s mem => sortedSegs s (List.mem_cons.mpr (Or.inr mem)))
-      (fun w wm x hx hin => by
-        rcases (FirstLimit.fold_mem x seg R).mp hin with h | h
-        · exact fresh w (List.mem_cons.mpr (Or.inr wm)) x hx h
-        · exact disj.1 w wm x h hx)
-      disj.2
+/-- `translate_vector`'s merge, the loop of `RangeIndex::first` (`FirstLimit.scan`),
+keeps the `limit` least distinct positions handed over, for every `limit` and
+with no disjointness of the sources: a position handed over twice is a no-op
+insert. -/
+theorem merge_eq (limit : Nat) (segs : List (List Nat)) (sorted : ∀ seg ∈ segs, seg.Pairwise (· < ·)) :
+    segs.foldl (FirstLimit.scan limit) [] = (FirstLimit.ranking segs.flatten).take limit := by
+  have fold := FirstLimit.fold_nodes limit segs [] List.Pairwise.nil sorted
+  rw [List.take_nil] at fold
+  exact fold
 
 theorem head_filter_least {p : Nat → Bool} : ∀ {l : List Nat}, l.Pairwise (· < ·) → ∀ {s : Nat},
     (l.filter p).head? = some s → s ∈ l ∧ p s = true ∧ ∀ x ∈ l, p x = true → s ≤ x
@@ -1824,7 +1746,7 @@ def OwnerLog.translateWith (choose : List Nat → Option Nat) (st : OwnerLog σ)
   | none => ([], high)
   | some f =>
     if limit = 0 then ([], f - 1)
-    else (((st.starts V).map (fun p => st.seg limit (max f p.2 - 1) p.1)).foldl (FirstLimit.scanOld limit) [],
+    else (((st.starts V).map (fun p => st.seg limit (max f p.2 - 1) p.1)).foldl (FirstLimit.scan limit) [],
       f - 1)
 
 def minOf : List Nat → Option Nat
@@ -1928,25 +1850,6 @@ theorem startsOf_of {seek : σ → Option Nat} {i : σ} {s : Nat} (hs : seek i =
         exact List.mem_cons.mpr (Or.inl rfl)
       · exact List.mem_cons.mpr (Or.inr (startsOf_of hs m))
 
-theorem startsOf_distinct {seek : σ → Option Nat} : ∀ {l : List σ}, l.Nodup →
-    (startsOf seek l).Pairwise (fun p q => p.1 ≠ q.1)
-  | [], _ => by simp [startsOf]
-  | i :: others, nd => by
-    have nd' := List.nodup_cons.mp nd
-    have ih := startsOf_distinct (seek := seek) nd'.2
-    cases hs : seek i with
-    | none =>
-      have e : startsOf seek (i :: others) = startsOf seek others := by simp [startsOf, hs]
-      rw [e]
-      exact ih
-    | some s =>
-      have e : startsOf seek (i :: others) = (i, s) :: startsOf seek others := by simp [startsOf, hs]
-      rw [e]
-      refine List.pairwise_cons.mpr ⟨fun q mem eq => ?_, ih⟩
-      have r := startsOf_mem mem
-      have e2 : i = q.1 := eq
-      exact nd'.1 (by rw [e2]; exact r.1)
-
 theorem seek_some {st : OwnerLog σ} (ok : st.Ok) {V : σ → Nat} {i : σ} {s : Nat} (h : st.seek V i = some s) :
     s ∈ st.positions ∧ st.source s = i ∧ V i < st.srcSeq s ∧
       ∀ x ∈ st.positions, st.source x = i → V i < st.srcSeq x → s ≤ x := by
@@ -2023,8 +1926,8 @@ def OwnerLog.ownSegs (st : OwnerLog σ) (V : σ → Nat) (limit : Nat) : List (L
 /-- Merging the sources' first eligible positions is filtering the owner
 stream. -/
 theorem translate_page {st : OwnerLog σ} (ok : st.Ok) (V : σ → Nat) {f limit : Nat}
-    (hf : minOf ((st.starts V).map Prod.snd) = some f) (pos : 0 < limit) :
-    ((st.starts V).map (fun p => st.seg limit (max f p.2 - 1) p.1)).foldl (FirstLimit.scanOld limit) [] =
+    (hf : minOf ((st.starts V).map Prod.snd) = some f) :
+    ((st.starts V).map (fun p => st.seg limit (max f p.2 - 1) p.1)).foldl (FirstLimit.scan limit) [] =
       (st.reference V f).take limit := by
   have least := (minOf_spec hf).2
   have segs : (st.starts V).map (fun p => st.seg limit (max f p.2 - 1) p.1) = st.ownSegs V limit :=
@@ -2041,17 +1944,7 @@ theorem translate_page {st : OwnerLog σ} (ok : st.Ok) (V : σ → Nat) {f limit
     obtain ⟨p, _, e⟩ := List.mem_map.mp mem
     rw [← e]
     exact List.Pairwise.sublist (List.take_sublist ..) (sortedOwn p.1)
-  have segDisjoint : (st.ownSegs V limit).Pairwise (fun u w => ∀ x ∈ u, x ∉ w) := by
-    unfold OwnerLog.ownSegs
-    rw [List.pairwise_map]
-    refine (startsOf_distinct ok.nodup).imp ?_
-    intro p q ne x hx hq
-    have a := (List.mem_filter.mp (List.mem_of_mem_take hx)).2
-    have b := (List.mem_filter.mp (List.mem_of_mem_take hq)).2
-    simp at a b
-    exact ne (a.1.symm.trans b.1)
-  have fold := foldOld_take limit pos (st.ownSegs V limit) [] List.Pairwise.nil segSorted
-    (fun _ _ _ _ h => by simp at h) segDisjoint
+  have fold := FirstLimit.fold_nodes limit (st.ownSegs V limit) [] List.Pairwise.nil segSorted
   rw [List.take_nil] at fold
   rw [fold]
   have inSegs : ∀ p ∈ st.starts V, ∀ y ∈ (st.own V p.1).take limit,
@@ -2118,7 +2011,24 @@ theorem translate_exact {st : OwnerLog σ} (ok : st.Ok) (V : σ → Nat) (limit 
     · rw [if_pos z]
       subst z
       rfl
-    · rw [if_neg z, translate_page ok V hf (Nat.pos_of_ne_zero z)]
+    · rw [if_neg z, translate_page ok V hf]
+
+/-- The `limit == 0` return, which follows the Busy and expired checks and the
+empty-`starts` return: an empty page at cursor `first - 1`
+(`translate_vector_with_limit_zero_is_empty`). -/
+theorem translate_limit_zero (st : OwnerLog σ) (V : σ → Nat) (high : Nat) {f : Nat}
+    (hf : minOf ((st.starts V).map Prod.snd) = some f) :
+    st.translate V 0 high = ([], f - 1) := by
+  unfold OwnerLog.translate OwnerLog.translateWith
+  split
+  · rename_i heq
+    rw [hf] at heq
+    cases heq
+  · rename_i f' heq
+    rw [hf] at heq
+    have e := Option.some.inj heq
+    subst e
+    exact if_pos rfl
 
 /-- With no source to seek, nothing is eligible and the page is empty at the high. -/
 theorem translate_none {st : OwnerLog σ} (ok : st.Ok) (V : σ → Nat) (limit high : Nat)
@@ -2308,6 +2218,23 @@ def logA : OwnerLog Nat :=
 theorem greatest_seek_control :
     logA.translate (fun _ => 0) 2 2 = ([1, 2], 0) ∧
       logA.translateWith maxOf (fun _ => 0) 2 2 = ([2], 1) := by
+  decide
+
+/-- `translate_vector_with_limit_zero_is_empty`: source 1's first undelivered
+position is 2 and source 0's is 1, so a zero limit returns an empty page at
+cursor `first - 1 = 0`, not at `first` or the owner high 2. -/
+theorem limit_zero_control :
+    logA.translate (fun _ => 0) 0 2 = ([], 0) ∧ logA.translate (fun _ => 0) 1 2 = ([1], 0) := by
+  decide
+
+/-- `translate_vector_keeps_limit_distinct_entries_when_a_position_is_in_two_sources`:
+source X's index yields {2, 3, 4}, then source Y's, holding X's position 2 as
+well, yields {1, 2}. The merge keeps three entries; the old pop-before-insert
+loop (`FirstLimit.scanOld`, before 221c0361) pops 3 ahead of the no-op insert
+of 2 and returns two. -/
+theorem old_merge_control :
+    [[2, 3, 4], [1, 2]].foldl (FirstLimit.scan 3) [] = [1, 2, 3] ∧
+      [[2, 3, 4], [1, 2]].foldl (FirstLimit.scanOld 3) [] = [1, 2] := by
   decide
 
 /-- Position 1 is outside the interval; 2 is source 1's delivered entry. -/
