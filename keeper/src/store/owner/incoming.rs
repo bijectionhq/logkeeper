@@ -194,10 +194,18 @@ impl OwnerJournals {
         let Some(access) = self.views.get(&stream, view, now_us, true).filter(|access| access.owners.contains(&self.owner)) else {
             return Ok(SegReply::Refused(SegRefusal::Unavailable));
         };
-        self.with_journal(stream, |journal| Ok(match journal.state.complete_view(view, &access.members) {
-            Ok(_) => SegReply::AdvancePosition(journal.state.tail()),
-            Err(_) => SegReply::Refused(SegRefusal::Unavailable),
-        }))
+        self.with_journal(stream, |journal| {
+            let ready = journal.writable().is_ok() && if access.closing.is_some() {
+                journal.state.closed().is_some()
+            } else {
+                journal.state.complete_view(view, &access.members).is_ok()
+            };
+            Ok(if ready {
+                SegReply::AdvancePosition(journal.state.tail())
+            } else {
+                SegReply::Refused(SegRefusal::Unavailable)
+            })
+        })
     }
 
     pub(in crate::store) fn replay_vector(&self, caller: &Caller, cursor: OwnerCursor) -> io::Result<SegReply> {

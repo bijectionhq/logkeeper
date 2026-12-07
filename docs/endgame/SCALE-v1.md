@@ -354,6 +354,7 @@ Its snapshot retains the replay floor, source offsets and each remaining selecti
 The segment wire at `0xDF` resolves the exact source vector of a cursor at its issuer and reads selected writers within two vectors at a ranked owner.
 A source is identified by its keeper and lease incarnation, with offsets local to the logical range birth.
 The live feed can resume from that exact vector and preserves it when owner order changes.
+A closed predecessor exposes its certified tail even when the current view watermarks belong to its successors.
 Each replay page checks coverage of the original span before seeking the next position.
 A removed prefix or a source backfill gap refuses a span that intersects it.
 At the coordinated cutover, drain and stop the old keeper feed, recreate the derived owner and source feed state, and establish fresh sampled client baselines before admitting feed reads.

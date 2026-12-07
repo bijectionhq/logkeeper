@@ -142,6 +142,25 @@ fn closed_predecessor_uses_retained_floors_after_route_grace() {
 }
 
 #[test]
+fn a_closed_range_exposes_its_terminal_position_for_replay() {
+    let split = Split::new();
+    let caller = Caller { key: [0; 32], node: NodeId(9), scope: split.parent.scope.clone() };
+    let tail = || split.journals.position(&caller, split.parent.clone(), 2, 2).unwrap();
+    assert_eq!(tail(), BUSY);
+    for source in [A, B, C] { split.mark(2, source, 1); }
+    assert_eq!(split.starts(2), SegReply::OwnerAdvanced { seq: 3 });
+
+    let SegReply::AdvancePosition(terminal) = tail() else { panic!("closed predecessor has no tail") };
+    assert_eq!(terminal.seq, 3);
+    assert_eq!(split.journals.replay_vector(&caller, terminal.clone()).unwrap(),
+        SegReply::AdvanceReplayVector([(A, 1), (B, 1), (C, 1)].into()));
+    let SegReply::OwnerPage(page) = split.page(2, Some(&terminal), 1, 2) else { panic!("closed predecessor has no terminal") };
+    assert!(page.entries.is_empty());
+    assert_eq!(page.next, terminal);
+    assert_eq!(page.successors.len(), 2);
+}
+
+#[test]
 fn merged_range_requires_both_predecessor_markers_from_each_source() {
     let mut split = Split::new();
     let parents = split.view.ranges.clone();
