@@ -1514,7 +1514,7 @@ mutation-controls: renew through a successful fence, omit the drift or flap wind
 
 ## LKVIEW-PROPOSE Settle a view proposal at its explicit base
 
-status: todo
+status: claimed LK-B 2026-12-07
 files: proto/src/view_chain.rs; server/src/membership.rs; keeper/src/store/source_lease.rs
 obligation: A proposal is identified by its base, proposing keeper and changes. Losing the head CAS to a helper succeeds when that proposal won at its target epoch. Repeating it preserves the epoch. Observing the departure of the installed incarnation revokes that local numbering lease before the follower uses the new directory view.
 maps-to: `ViewFollower::propose`; `PoolView::fence_departed`; `SourceLeases::revoke`.
