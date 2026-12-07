@@ -28,6 +28,7 @@ import Logkeeper.Feed.CheckpointSend
 import Logkeeper.Feed.SourceSend
 import Logkeeper.Feed.OwnerCompact
 import Logkeeper.Feed.OwnerReceive
+import Logkeeper.Feed.OwnerPoll
 import Logkeeper.Feed.Restart
 import Logkeeper.Feed.FirstLimit
 import Logkeeper.Feed.ReplayCover
