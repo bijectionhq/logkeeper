@@ -1454,7 +1454,7 @@ mutation-controls: Accept a pool-node or different keeper as the source, accept 
   acknowledge a watermark before backfill completes, or accept a delta without its base.
 
 ## POOLFEED-OWNER-COMPACT Atomically replace one owner journal prefix
-status: todo
+status: claimed LK-B 2026-12-07T21:40
 files: keeper/src/advances/owner/{snapshot,checkpoints,retention}.rs; keeper/src/store/owner.rs
 obligation: A published image and its replayed tail restore the same owner generation, high water,
   per-source readiness, watermarks, retained entries, exact live floors and retirement watermarks.
