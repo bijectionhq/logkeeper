@@ -1066,9 +1066,11 @@ obligation: Let a crash leave a manifest at cut `c`, per-segment slot images at 
   at generation `g` calls `record_at` iff `g > a(k)` (with `a(k) = c` when `k` has no image
   above the cut), independently of the slot cut `s(id)`; every other frame leaves the feed
   unchanged. (3) Equivalence: for every crash point between the first image publish and the
-  manifest publish in `Checkpoint::save`, the reopened feed has the same per-shard floors,
-  `last_at`, sequences and high water as replaying the full WAL from the previous manifest;
-  images at or beyond `last` are refused. (4) Slot replay uses only `s(id)` (`Replay::SlotCovered`
+  manifest publish in `Checkpoint::save`, the reopened feed is behind the live feed and the
+  clean reopen from the previous manifest is behind the mixed-cut reopen: each shard has the
+  same high water and sequences, its floor is at most the other's floor, and the other's live
+  entries are a suffix of its entries (maintenance evictions are not logged, so floors are
+  equal only when no eviction ran between the cuts); images at or beyond `last` are refused. (4) Slot replay uses only `s(id)` (`Replay::SlotCovered`
   verifies the seal and skips the slot update, as AUDIT3-S13 and PLAIN-covered-wal state).
   Key-locality of the skip for removed keys is AUDIT4-B6-replay.
 maps-to: `Checkpoint::{load,save}`, `advance_checkpoint::load`, `read_cut`, `Wal::open_with_sync`,
@@ -1078,21 +1080,17 @@ mutation-controls: Drop `set_generation` on reopen (a reopened cursor of the old
   own image cut; replay a covered feed frame (a sequence is recorded twice and `record_at` refuses);
   accept an image at generation `last`. The partial-checkpoint regression in
   `keeper/src/store/tests.rs` must fail for each.
-question: Proved in `verification/lean/Logkeeper/Feed/Restart.lean`: (1) `restart_keeps_generation`,
-  `reopen_refuses_orphans`; (2) `replay_selects` (a key replays exactly its frames after its own
-  image cut, whatever the slot cut); (3) restated, because maintenance evictions are not logged:
-  with the retention budget as `Retention.Window`'s count limit, a reopened shard keeps the live
-  shard's high water and sequences, its floor is at most the live floor and the live entries are
-  a suffix of its entries (`window_reopen_behind_live`), and a clean reopen from the previous
-  manifest is in the same relation to the mixed-cut reopen (`window_clean_behind_reopen`); they
-  are equal only when no maintenance eviction ran between the cuts, so "same floors as replaying
-  the full WAL from the previous manifest" in (3) is false as written (by LK-A, who wrote it).
-  Accept the `Behind` restatement? Also, the control "accept an image at generation `last`" is
-  not observed by the partial-checkpoint regression (its images are at cut 1 below `last` = 2);
-  it needs its own regression or should be dropped.
+ruling (logkeeper-c7, 2026-12-07): the weaker relation is ACCEPTED as the obligation (same high
+  water and sequences, floor <= live, live entries a suffix). Unlogged evictions are safe because a
+  lower floor means fewer expiries and no sequence is lost or reused. A regression for the
+  "accept an image at last" control is routed. Proved in
+  `verification/lean/Logkeeper/Feed/Restart.lean`: (1) `restart_keeps_generation`,
+  `reopen_refuses_orphans`; (2) `replay_selects`; (3) `window_reopen_behind_live`,
+  `window_clean_behind_reopen`.
 
 ## AUDIT3-S1-first-limit `RangeIndex::first` returns the `limit` least sequences above the cursor
 status: written 5e96acec76fbcd684de7eb5f26c59de106150840
+  first-limit-standalone: blocked: source
 files: keeper/src/advances/index.rs; verification/lean/Logkeeper/Feed/RangeIndex.lean
 obligation: For any visit order of the prefix nodes that `visit` yields for a valid range, and
   any `after` and `limit`, the set `first` returns equals the `limit` least elements of the union
@@ -1104,15 +1102,22 @@ mutation-controls: Replace `last <= seq` by `last >= seq` (a full set then keeps
   sequence), drop `pop_last` (the set exceeds `limit`), or drop the `break` guard so a full set
   always evicts its greatest element for a greater one. The
   `prefix_ranges_include_the_start_and_exclude_the_end` test must fail for each.
-question: Proved in `verification/lean/Logkeeper/Feed/FirstLimit.lean` (`first_eq`, `first_least`,
-  `ranking_sorted`, `ranking_mem`, controls `stop_and_pop_controls`) for `0 < limit`, under the premise
-  that no sequence appears in two visited node sets. Two parts of the obligation as LK-A wrote it
-  do not hold for `first` itself: (a) for `limit = 0` the loop inserts every sequence
-  (`limit_zero_control`); only `ScopeFeed::select`'s `limit == 0` guard makes the page empty;
-  (b) with a sequence in two visited sets, `pop_last` then a no-op insert drops an element. The
-  premise holds because `RangeIndex::insert` refuses a held sequence and `visit` hands over
-  disjoint subtrees, but `Feed/RangeIndex.lean`'s `Visits` does not state disjointness. Accept
-  the guard as the `limit = 0` clause, and should disjointness of `visit` become its own task?
+ruling (logkeeper-c7, 2026-12-07): source fix routed. `first` returns empty for limit 0 and pops
+  only when an insert grew the set. After it lands, re-prove without select's guard and without
+  the disjointness premise (sub-status `first-limit-standalone`). Proved meanwhile in
+  `verification/lean/Logkeeper/Feed/FirstLimit.lean` (`first_eq`, `first_least`, `ranking_sorted`,
+  `ranking_mem`, controls `stop_and_pop_controls`, `limit_zero_control`) for `0 < limit` and
+  pairwise disjoint visited sets; disjointness is AUDIT3-S1-visit-disjoint.
+
+## AUDIT3-S1-visit-disjoint The prefix nodes `visit` yields hold pairwise disjoint sequences
+status: todo
+files: keeper/src/advances/index.rs; verification/lean/Logkeeper/Feed/RangeIndex.lean
+obligation: Because `RangeIndex::insert` refuses a sequence the index already holds, the
+  `sequences` sets of the nodes `visit` yields for a valid range are pairwise disjoint. State it
+  in `Feed/RangeIndex.lean`'s `Visits`, so FirstLimit's disjointness premise is discharged.
+maps-to: `RangeIndex::{insert,visit}`
+mutation-controls: Let `insert` accept a held sequence (two visited sets then share it), or let
+  `visit` yield a node and one of its descendants.
 
 ## UNBORN-FENCE An unborn fence and a birth never both succeed
 status: blocked
@@ -1234,17 +1239,12 @@ ruling (logkeeper-c7, 2026-12-07): amend the obligation to the shipped v2 hash, 
   (range_id = start, end, birth). Scope correctness comes from the per-scope view snapshot, and
   two pools never share a ranking input set. Cross-pool load correlation for identical range ids
   is a cost, not a safety property. No source change.
-question: Proved in `verification/lean/Logkeeper/Feed/OwnerRanking.lean`: the loop equals the
-  first three of the strictly descending ranking (`owners_eq`, `owners_sorted`, `owners_best`),
-  permutation and duplicate invariance (`owners_congr`, `owners_perm`, `owners_duplicate`), and an
-  injective owner key over start, end flag, end and birth (`ownerKey_injective`,
-  `message_injective`), with Lean controls for dropping each field, truncation and double
-  occupancy; the golden tests in `contract/tests/advance_owners.rs` are the Rust controls. The
-  control "rank over a membership list not taken from the stream's own scope" is a caller
-  property (`Views::install`, `range_owner`, the `forwarding.rs` view loop, `AdvanceForwarder::new`
-  each build the stream and the members from one scope's view); no regression observes it. Should
-  a source lane add one (two pools with different memberships ranking one range id), or is
-  inspection of those four call sites enough?
+ruling (logkeeper-c7, 2026-12-07): a source regression (two pools, identical range ids, each
+  ranks its own members) is routed. The inspected call sites stand meanwhile. Proved in
+  `verification/lean/Logkeeper/Feed/OwnerRanking.lean` (`owners_eq`, `owners_sorted`, `owners_best`,
+  `owners_congr`, `owners_perm`, `owners_duplicate`, `ownerKey_injective`, `message_injective`); the
+  caller-scope control is observed by inspection of `Views::install`, `range_owner`, the
+  `forwarding.rs` view loop and `AdvanceForwarder::new` until that regression lands.
 
 ## AUDIT4-B6 Advance shard reclamation preserves the resume floor
 status: written cb7082508b8ae87e134e6c7b28e7a0d22b4de2d0
@@ -1289,20 +1289,17 @@ obligation: WAL replay skips a frame only through its own key's image or marker 
   `advance_checkpoint::load`): a `Change::Advance` frame for key `k` at WAL generation `g` is
   skipped iff `k`'s own live image or removal marker has cut `>= g`; a scope floor file, another
   key's image or marker, or the slot cut never skips it. A marker at or below the manifest cut is
-  unlinked and covers nothing. `select` loads no payload for a zero-limit poll.
+  unlinked; it covers nothing and restores no watermark. `select` loads no payload for a
+  zero-limit poll.
 maps-to: `advance_checkpoint::load`, `wal::replay`, `Change::apply`, `AdvanceFeed::select`
-mutation-controls: Key `covered` by scope instead of shard key; let a `.floor` file enter `covered`;
-  keep a marker at or below the cut in `covered`; load an entry payload when `limit = 0`.
-question: Proved in `verification/lean/Logkeeper/Feed/ReplayCover.lean`: `covered_iff_own_image`
-  (skip exactly through the key's own image or marker above the cut, given one `.snap` per key
-  name), `floor_never_covers`, `other_key_never_covers`, `stale_never_covers`,
-  `covered_matches_restart` (the skip rule `Feed/Restart.replayed` assumes) and
-  `zero_limit_loads_nothing`, with `scope_cover_control` and `missing_guard_control`. Two of the
-  controls LK-A wrote are not real: keeping a marker at or below the cut in `covered` changes no
-  skip, because replay reads only generations above the cut; and a `.floor` file has no
-  generation, so "let it enter `covered`" needs a chosen value to mean anything. Replace them
-  with "restore a marker at or below the cut" (it would lift the watermark from a stale file) or
-  drop them?
+mutation-controls: Key `covered` by scope instead of shard key; restore a marker at or below the
+  cut (it would lift the watermark from a stale file); load an entry payload when `limit = 0`.
+ruling (logkeeper-c7, 2026-12-07): replace the two unreal controls ("keep a marker at or below the
+  cut in `covered`", "let a `.floor` file enter `covered`") with the single real one, "restore a
+  marker at or below the cut", and write it. Proved in
+  `verification/lean/Logkeeper/Feed/ReplayCover.lean`: `covered_iff_own_image`,
+  `floor_never_covers`, `other_key_never_covers`, `stale_never_covers`, `covered_matches_restart`,
+  `zero_limit_loads_nothing`, with `scope_cover_control` and `missing_guard_control`.
 
 ## POOLFEED-OWNER-OUTBOX Durable source replay and exact acceptance times
 status: todo
