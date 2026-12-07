@@ -10,6 +10,7 @@ import Logkeeper.HeadAnnex
 import Logkeeper.KeeperDirectory
 import Logkeeper.LocalSegments
 import Logkeeper.Keeper.Checkpoint
+import Logkeeper.Keeper.DoubleBuffer
 import Logkeeper.Keeper.FencingFormat
 import Logkeeper.Keeper.GroupCommit
 import Logkeeper.Keeper.Publication
