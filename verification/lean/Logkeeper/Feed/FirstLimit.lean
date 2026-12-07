@@ -305,7 +305,7 @@ theorem step_take (limit s : Nat) (R : List Nat) (sorted : R.Pairwise (· < ·))
         by_cases short : R.length < limit
         · exact absurd (by rw [take_all limit R (Nat.le_of_lt short)]; exact inR) inTake
         · omega
-      have split : (R.take limit ++ R.drop limit).Pairwise (· < ·) := by
+      have parts : (R.take limit ++ R.drop limit).Pairwise (· < ·) := by
         rw [List.take_append_drop]
         exact sorted
       have inDrop : s ∈ R.drop limit := by
@@ -316,7 +316,7 @@ theorem step_take (limit s : Nat) (R : List Nat) (sorted : R.Pairwise (· < ·))
         · exact absurd early inTake
         · exact later
       have below : ∀ x ∈ R.take limit, x < s :=
-        fun x mem => (List.pairwise_append.mp split).2.2 x mem s inDrop
+        fun x mem => (List.pairwise_append.mp parts).2.2 x mem s inDrop
       have expand : ins s R = R.take limit ++ ins s (R.drop limit) := by
         have h1 : ins s (R.take limit ++ R.drop limit) = R.take limit ++ ins s (R.drop limit) :=
           ins_append_lt s (R.drop limit) (R.take limit) below
