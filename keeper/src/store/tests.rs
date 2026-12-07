@@ -184,6 +184,7 @@ fn wal_round_trips_and_refuses_old_magic() {
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
+        ("checkpoint".into(), [b"LKCUT015".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT014".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT013".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT012".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),

@@ -27,6 +27,7 @@ struct Source {
     retired_floor: u64,
     watermark: Option<i64>,
     view: u64,
+    previous_views: BTreeMap<u64, i64>,
     positions: BTreeMap<u64, u64>,
     index: RangeIndex,
 }
@@ -164,6 +165,16 @@ impl OwnerStream {
         true
     }
 
+    pub(crate) fn release_views_before(&mut self, oldest: u64, batch: usize) {
+        for _ in 0..batch {
+            let Some((&view, _)) = self.view_watermarks.first_key_value().filter(|(view, _)| **view < oldest) else { break };
+            let marks = self.view_watermarks.get_mut(&view).expect("old view");
+            let Some((_, source)) = marks.pop_first() else { break };
+            self.sources.get_mut(&source).expect("marked source").previous_views.remove(&view);
+            if marks.is_empty() { self.view_watermarks.remove(&view); }
+        }
+    }
+
     pub(crate) fn has_checkpoint(&self, cursor: &OwnerCursor) -> bool {
         self.checkpoints.contains(cursor)
     }
@@ -183,10 +194,13 @@ impl OwnerStream {
             // Preserve a gap at a fresh owner position before accepting its suffix.
             let Some(gap) = self.high.checked_add(1) else { return false; };
             if !state.ready() { self.pending_backfills -= 1; }
-            if let Some(time) = state.watermark {
-                let marks = self.view_watermarks.get_mut(&state.view).expect("indexed source watermark");
-                marks.remove(&(time, source));
-                if marks.is_empty() { self.view_watermarks.remove(&state.view); }
+            let mut views = std::mem::take(&mut state.previous_views);
+            if let Some(time) = state.watermark { views.insert(state.view, time); }
+            for (view, time) in views {
+                if let Some(marks) = self.view_watermarks.get_mut(&view) {
+                    marks.remove(&(time, source));
+                    if marks.is_empty() { self.view_watermarks.remove(&view); }
+                }
             }
             self.watermarks.remove(&(state.watermark, source));
             state.backfill_floor = floor;
@@ -265,9 +279,13 @@ impl OwnerStream {
         if let Some(before) = state.watermark {
             if view == state.view && at_us <= before { return true; }
             if at_us < before { return false; }
-            let previous = self.view_watermarks.get_mut(&state.view).expect("indexed source watermark");
-            previous.remove(&(before, source));
-            if previous.is_empty() { self.view_watermarks.remove(&state.view); }
+            if view == state.view {
+                let previous = self.view_watermarks.get_mut(&state.view).expect("indexed source watermark");
+                previous.remove(&(before, source));
+            } else if self.view_watermarks.contains_key(&state.view) {
+                state.previous_views.insert(state.view, before);
+            }
+
         }
         self.watermarks.remove(&(state.watermark, source));
         state.watermark = Some(at_us);

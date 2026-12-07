@@ -22,6 +22,7 @@ struct Routes {
 struct PoolViews {
     current: Routes,
     recent: BTreeMap<u64, (i64, Routes)>,
+    grace: BTreeMap<(i64, u64), ()>,
 }
 
 #[derive(Default)]
@@ -69,10 +70,15 @@ impl Views {
         match views.get_mut(&scope) {
             Some(held) => {
                 let before = std::mem::replace(&mut held.current, routes);
-                held.recent.retain(|_, (until, _)| now_us < *until);
-                held.recent.insert(before.epoch, (now_us.saturating_add(GRACE_US), before));
+                while held.grace.first_key_value().is_some_and(|((until, _), _)| *until <= now_us) {
+                    let ((_, expired), ()) = held.grace.pop_first().expect("due view grace");
+                    held.recent.remove(&expired);
+                }
+                let until = now_us.saturating_add(GRACE_US).max(held.grace.last_key_value().map_or(i64::MIN, |((at, _), _)| *at));
+                held.grace.insert((until, before.epoch), ());
+                held.recent.insert(before.epoch, (until, before));
             }
-            None => { views.insert(scope, PoolViews { current: routes, recent: BTreeMap::new() }); }
+            None => { views.insert(scope, PoolViews { current: routes, recent: BTreeMap::new(), grace: BTreeMap::new() }); }
         }
     }
 
@@ -113,6 +119,13 @@ impl Views {
             out.push(OwnerRoute { stream: stream.clone(), owners, active: false });
         }
         Some(AdvanceRouting { view: routes.epoch, routes: out })
+    }
+
+    pub(super) fn oldest_readable(&self, scope: &Scope, now_us: i64) -> Option<u64> {
+        let views = self.0.read();
+        let held = views.get(scope)?;
+        let next = now_us.checked_add(1)?;
+        Some(held.grace.range((next, 0)..).next().map_or(held.current.epoch, |((_, epoch), _)| *epoch))
     }
 
     pub(super) fn is_retiring(&self, stream: &AdvanceStream) -> bool {

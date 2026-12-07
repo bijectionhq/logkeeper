@@ -127,6 +127,13 @@ pub(super) fn decode_image_head(bytes: &[u8]) -> Option<OwnerImageHead> {
 pub(super) fn encode_image(image: &OwnerImage) -> Vec<u8> {
     let mut out = Vec::new();
     match image {
+        OwnerImage::PriorWatermark { source, view, at_us } => {
+            out.push(8);
+            put_source(&mut out, *source);
+            out.extend_from_slice(&view.to_be_bytes());
+            out.extend_from_slice(&at_us.to_be_bytes());
+        }
+
         OwnerImage::Marker { marker, routed_at } => {
             out.push(6);
             put_marker(&mut out, marker);
@@ -194,6 +201,7 @@ pub(super) fn decode_image(bytes: &[u8], stream: &AdvanceStream) -> Option<Owner
             let (at_us, cursors) = input.closure(stream)?;
             OwnerImage::Closed { at_us, cursors }
         }
+        8 => OwnerImage::PriorWatermark { source: input.source()?, view: input.seq()?, at_us: i64::from_be_bytes(input.take()?) },
         _ => return None,
     };
     input.0.is_empty().then_some(image)

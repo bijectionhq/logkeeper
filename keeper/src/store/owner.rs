@@ -19,7 +19,7 @@ use super::durability;
 use super::format::{Frame, corrupt, ensure_dir, frame, open_append, publish, read_frame, required_frame};
 use codec::Record;
 
-const MAGIC: &[u8; 8] = b"LKAOWN07";
+const MAGIC: &[u8; 8] = b"LKAOWN08";
 const WAL_NAME: &str = "owner.wal";
 const PRUNE_KEYS: u32 = 128;
 const MIN_COMPACTION_TAIL: u64 = 1 << 20;
@@ -368,7 +368,7 @@ mod tests {
     fn old_format_and_wrong_stream_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
-        for old in [b"LKAOWN01", b"LKAOWN02", b"LKAOWN03", b"LKAOWN04", b"LKAOWN05", b"LKAOWN06"] {
+        for old in [b"LKAOWN01", b"LKAOWN02", b"LKAOWN03", b"LKAOWN04", b"LKAOWN05", b"LKAOWN06", b"LKAOWN07"] {
             std::fs::write(path.join(WAL_NAME), old).unwrap();
             let error = OwnerJournal::open(path, stream(), KeeperId(1)).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -425,6 +425,31 @@ mod tests {
                 seal, genesis,
             },
         }
+    }
+
+    #[test]
+    fn retained_view_watermarks_survive_newer_backfill_and_owner_compaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let stream = stream();
+        let source = SourceIncarnation { keeper: KeeperId(1), incarnation: 47 };
+        let open = || OwnerJournal::open(directory.path(), stream.clone(), KeeperId(2)).unwrap();
+        let mut journal = open();
+        assert!(journal.begin_backfill(source, 0, 0).unwrap());
+        assert!(journal.watermark(source, 0, 10, 1).unwrap());
+        assert!(journal.watermark(source, 0, 19, 2).unwrap());
+        assert_eq!(journal.state.complete_view(1, 1), Ok(10));
+        assert_eq!(journal.state.complete_view(2, 1), Ok(19));
+        journal.compact().unwrap();
+        drop(journal);
+
+        let mut journal = open();
+        assert_eq!(journal.state.complete_view(1, 1), Ok(10));
+        assert_eq!(journal.state.complete_view(2, 1), Ok(19));
+        journal.state.release_views_before(2, 1);
+        assert_eq!(journal.state.complete_view(1, 1), Err(OwnerReadError::Busy));
+        assert_eq!(journal.state.complete_view(2, 1), Ok(19));
+        assert!(journal.begin_backfill(source, 2, 2).unwrap());
+        assert_eq!(journal.state.complete_view(2, 1), Err(OwnerReadError::Busy));
     }
 
     #[test]

@@ -203,7 +203,7 @@ tail can be truncated.
 Format 20 stores the opaque plaintext commitment with each ciphertext record in WAL events.
 A slot checkpoint retains commitments and signed batch spans for ciphertext removed by trim, so
 rebuilding a batch root never requires reopening erased records. Both replay and checkpoint
-load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT015` and slot `LKSLOT08`
+load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT016` and slot `LKSLOT08`
 refuse earlier formats. See [HEADS-v1 plaintext commitments](HEADS-v1.md#plaintext-commitments).
 
 Every write window (2 ms) shares one WAL data sync. Mutations decide in order against staged state. The
@@ -264,7 +264,7 @@ The segmented WAL stores the advance's sequence and time alongside the signed se
 segment change. The checkpoint manifest durably names the feed generation before the first WAL
 request, and keeps that generation across ordinary opens. Only changed shards and scope watermarks
 are checkpointed. A checkpoint publishes the affected `LKAFLO01` scope watermarks before `LKADV003`
-shard images or removal markers, then publishes the `LKCUT015` manifest. The covered removal files
+shard images or removal markers, then publishes the `LKCUT016` manifest. The covered removal files
 are unlinked after the manifest, including during idle maintenance. Ahead-of-cut markers cover WAL
 advances for their own keys only. Slot replay has its own cut.
 
@@ -311,7 +311,7 @@ after the corresponding segment WAL records sync. It writes bounded `LKSRP005` a
 pages and then a `LKSRC005` head for that stream and incarnation. The head bounds every replay
 and persists the numbered retention floor before old pages are removed. A prefix lost before
 numbering reserves a gap position. Source WAL work takes place outside Append admission and
-publication. The keeper opens `LKCUT015` manifests and requires their source WAL directory.
+publication. The keeper opens `LKCUT016` manifests and requires their source WAL directory.
 
 `SegmentStore::sample_source_cut` samples the scope's decided WAL high-water mark and clock
 time. The forwarder can keep that cut while it drains streams in the scope, even as newer
@@ -329,7 +329,7 @@ tail use the owner-addressed wire. A selection over feed-key shards calls only t
 owners. The RTDB routing and serving schedule remain separate integration work.
 
 The keeper's owner state implements indexed pages, checkpoint reconstruction and the one-page
-translation. Its `LKAOWN07` journal binds the stream, owner and generation. An atomically replaced
+translation. Its `LKAOWN08` journal binds the stream, owner and generation. An atomically replaced
 snapshot keeps the retained entries, exact floors, durable checkpoints and source progress.
 Opening a journal reads its snapshot and tail. The journal refuses earlier versions.
 The serving process uses an index of due journals to reclaim expired keys and rewrite each
@@ -474,7 +474,8 @@ and, for a cursor below a source's backfill floor, until that source's backfill 
 owner keeps serving until V plus a grace period.
 Owner reads bind the caller's view, and a keeper serves only the ranked ranges for that view.
 The journal indexes durable watermarks by view and returns `Busy` until the expected membership
-has finished backfill for that epoch. A prior owner can relay owned or replicated checkpoint
+has finished backfill for that epoch. A newer watermark preserves the older view's readiness during
+the grace period. A real source retention gap invalidates that source's view certificates. A prior owner can relay owned or replicated checkpoint
 history to a newly ranked owner during the grace period. A late full checkpoint alone is no proof
 an earlier cursor expired. A pruned predecessor or an authenticated retirement floor is required.
 

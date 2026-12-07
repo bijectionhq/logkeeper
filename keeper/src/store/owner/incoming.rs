@@ -120,6 +120,9 @@ impl OwnerJournals {
             return Ok(SegReply::AdvanceLoad(self.traffic.lock().read(&stream, now_us)));
         }
         self.with_journal(stream.clone(), |journal| {
+            if let Some(oldest) = self.views.oldest_readable(&stream.scope, now_us) {
+                journal.state.release_views_before(oldest, MAINTENANCE_BATCH);
+            }
             let opens_after_markers = |source: SourceIncarnation| {
                 access.opening.as_ref().is_none_or(|change| {
                     source.incarnation >> 64 > u128::from(change.view) || journal.state.has_markers(source, &change.predecessors)

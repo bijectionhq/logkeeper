@@ -11,6 +11,7 @@ pub(crate) struct OwnerImageHead {
 }
 
 pub(crate) enum OwnerImage {
+    PriorWatermark { source: SourceIncarnation, view: u64, at_us: i64 },
     Marker { marker: SourceMarker, routed_at: u64 },
     Closed { at_us: i64, cursors: Vec<OwnerCursor> },
     Source {
@@ -53,6 +54,11 @@ impl OwnerStream {
                 high: source.high, retired_floor: source.retired_floor, watermark: source.watermark, view: source.view,
             })?;
         }
+        for (&source, state) in &self.sources {
+            for (&view, &at_us) in &state.previous_views {
+                write(OwnerImage::PriorWatermark { source, view, at_us })?;
+            }
+        }
         for markers in self.boundaries.values() {
             for marker in markers.values() {
                 write(OwnerImage::Marker { marker: marker.marker.clone(), routed_at: marker.routed_at })?;
@@ -91,6 +97,15 @@ impl OwnerStream {
 
     pub(crate) fn read_image(&mut self, record: OwnerImage) -> bool {
         match record {
+            OwnerImage::PriorWatermark { source, view, at_us } => {
+                let Some(state) = self.sources.get_mut(&source) else { return false };
+                if view == 0 || view >= state.view || state.watermark.is_none_or(|latest| latest < at_us)
+                    || state.previous_views.insert(view, at_us).is_some()
+                {
+                    return false;
+                }
+                self.view_watermarks.entry(view).or_default().insert((at_us, source))
+            }
             OwnerImage::Marker { marker, routed_at } => {
                 if marker.sequence == 0 || marker.predecessor.scope != self.origin.stream.scope
                     || marker.view <= marker.predecessor.birth || routed_at < marker.view
