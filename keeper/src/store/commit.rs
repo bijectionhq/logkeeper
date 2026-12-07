@@ -226,6 +226,22 @@ impl Committer {
     pub(super) fn pending(&self) -> usize {
         self.shared.queue.lock().pending.len()
     }
+
+    /// Hold the segment WAL locks, the commit queue and the published state, until the
+    /// returned guard drops. Takes them in the order the worker never inverts: it never
+    /// waits for the queue while holding the published state.
+    #[cfg(test)]
+    pub(super) fn hold_wal_locks(&self) -> WalLocksHeld<'_> {
+        let queue = self.shared.queue.lock();
+        let published = self.shared.published.write();
+        WalLocksHeld { _queue: queue, _published: published }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct WalLocksHeld<'a> {
+    _queue: MutexGuard<'a, Queue>,
+    _published: parking_lot::RwLockWriteGuard<'a, Published>,
 }
 
 impl Drop for Committer {

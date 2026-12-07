@@ -1462,6 +1462,9 @@ finding (LK-A, 2026-12-07): proved in `verification/lean/Logkeeper/Feed/OwnerWal
   completes. `Replica`, `Marker`, `Closed`, `CheckpointFloor` and `Prune` replay the same
   deterministic operation from the same recorded arguments; only the generic
   `agree`/`quiet` premise covers them.
+note (regression, 2026-12-07): `owner_io_completes_while_the_segment_wal_lock_is_held` in
+  `keeper/src/store/tests.rs` holds the commit queue and published state (`Committer::hold_wal_locks`,
+  cfg(test)) and shows owner mutations, a page read and the position complete within a timeout.
 
 ## POOLFEED-OWNER-SOURCE Source sequence assignment survives retries and retention
 status: written a8b0f4930506665cdabc43b31a930b493e9111b0

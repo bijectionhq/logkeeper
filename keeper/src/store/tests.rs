@@ -766,6 +766,76 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
 }
 
 #[test]
+fn owner_io_completes_while_the_segment_wal_lock_is_held() {
+    let root = tempfile::tempdir().unwrap();
+    let source_store = open(&root.path().join("source"));
+    let g = genesis();
+    create(&source_store, &g);
+    let mut writer = TestWriter::new(1, &g);
+    for _ in 0..2 {
+        let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"forward")], Lsn(0));
+        assert!(matches!(step(&source_store, append), SegReply::Accepted { .. }));
+    }
+    let stream = outbox_stream();
+    let cut = source_store.sample_source_cut(&stream.scope).unwrap();
+    let SourcePage::Entries { entries, next } = source_store.source_advances(&stream, None, 2).unwrap() else {
+        panic!("expected a numbered source page");
+    };
+    let source = next.source;
+    let watermark = source_store.source_watermark(&next, &cut).unwrap().unwrap();
+    // As in authenticated_owner_forwarding_resumes_after_a_reopen, the idle member makes keeper 2 an owner.
+    let idle = SourceIncarnation { keeper: KeeperId(2), incarnation: 2 };
+    let snapshot = ViewSnapshot { transitions: Vec::new(), members: vec![source, idle], ranges: vec![logkeeper_proto::RangeId {
+        bounds: stream.range.clone(), birth: stream.birth,
+    }] };
+    let owner = SegmentStore::open_with_clock(
+        &root.path().join("owner"),
+        StoreSettings::new(KeeperIdentity::unsigned(KeeperId(2), Zone::new("b").unwrap(),
+            Some(stream.scope.cell.clone())), 1_000),
+        Arc::new(|| WALL_US),
+    ).unwrap();
+    owner.install_owner_view(stream.scope.clone(), 1, &snapshot);
+    let mut peer = caller();
+    peer.scope.pool = PoolId::new(PoolId::KEEPERS).unwrap();
+    let idle_peer = Caller { node: NodeId(2), ..peer.clone() };
+    let ack = |seq| SegReply::OwnerAdvanced { seq };
+    let mutations = [
+        (peer.clone(), OwnerMutation::Backfill { source, floor: 0, through: 2 }, ack(0)),
+        (peer.clone(), OwnerMutation::Forward(entries[0].clone()), ack(1)),
+        (peer.clone(), OwnerMutation::Forward(entries[1].clone()), ack(2)),
+        (peer, OwnerMutation::Watermark { source, through: watermark.through.sequence, at_us: watermark.at_us }, ack(2)),
+        (idle_peer.clone(), OwnerMutation::Backfill { source: idle, floor: 0, through: 0 }, ack(0)),
+        (idle_peer, OwnerMutation::Watermark { source: idle, through: 0, at_us: watermark.at_us - 1 }, ack(0)),
+    ];
+    let (owner, stream) = (&owner, &stream);
+    thread::scope(|scope| {
+        // Declared inside the scope so a timeout panic releases the locks before the join.
+        let held = owner.commit.hold_wal_locks();
+        let (done, finished) = mpsc::channel();
+        scope.spawn(move || {
+            for (from, mutation, expected) in mutations {
+                let request = SegRequest::OwnerAdvance { stream: stream.clone(), view: 1, mutation };
+                assert_eq!(owner.step(&from, request).unwrap(), expected);
+            }
+            let read = SegRequest::ReadAdvances { delivered: None,
+                view: 1, stream: stream.clone(), interval: stream.range.clone(), cursor: None, limit: 2,
+            };
+            let page = owner.step(&caller(), read).unwrap();
+            let tail = owner.step(&caller(), SegRequest::AdvancePosition { stream: stream.clone(), view: 1 }).unwrap();
+            done.send((page, tail)).unwrap();
+        });
+        let (page, tail) = finished.recv_timeout(WAIT)
+            .expect("owner I/O did not complete: it panicked or waited for the segment WAL lock");
+        drop(held);
+        let SegReply::OwnerPage(page) = page else {
+            panic!("a ready owner serves its page while the segment WAL lock is held");
+        };
+        assert_eq!(page.entries.iter().map(|entry| entry.advance.clone()).collect::<Vec<_>>(), entries);
+        assert_eq!(tail, SegReply::AdvancePosition(page.next));
+    });
+}
+
+#[test]
 fn keeper_refuses_an_unsupported_source_lease_record() {
     let dir = tempfile::tempdir().unwrap();
     let scope = caller().scope;
