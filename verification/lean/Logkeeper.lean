@@ -20,6 +20,7 @@ import Logkeeper.Feed.ViewDispatch
 import Logkeeper.Feed.ViewPropose
 import Logkeeper.Feed.OwnerRanking
 import Logkeeper.Feed.SourceLease
+import Logkeeper.Feed.ViewChain
 import Logkeeper.History.ForkDescent
 import Logkeeper.ColdImage
 import Logkeeper.HeadAnnex
