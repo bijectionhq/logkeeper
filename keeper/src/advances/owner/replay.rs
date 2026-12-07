@@ -113,7 +113,13 @@ impl ReplayIndex {
             return false;
         }
         let source = self.sources.entry(record.point.source).or_default();
-        if source.positions.last_key_value().map_or(source.retired, |(_, &seq)| seq) >= record.point.sequence {
+        let last = source.positions.last_key_value().map_or(source.retired, |(_, &seq)| seq);
+        if last >= record.point.sequence {
+            return false;
+        }
+        // Chained: a gap covers every earlier position of its source, so a span below the first gap
+        // above a lower bound never crosses a gap. A restored image cannot weaken this.
+        if record.gap_after.is_some_and(|after| after < last) {
             return false;
         }
         source.positions.insert(record.owner_seq, record.point.sequence);

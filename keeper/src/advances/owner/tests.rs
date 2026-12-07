@@ -363,3 +363,36 @@ fn replay_pages_each_writer_once_per_source_through_its_latest_cut() {
     assert_eq!(page.changes[0].point.sequence, 3);
     assert_eq!(page.changes[0].committed, Lsn(3));
 }
+
+fn gap_record(owner_seq: u64, source: SourceIncarnation, sequence: u64, gap_after: u64) -> replay::ReplayRecord {
+    replay::ReplayRecord { owner_seq, point: AdvanceReplayPoint { source, sequence }, gap_after: Some(gap_after), change: None }
+}
+
+fn position_record(owner_seq: u64, source: SourceIncarnation, sequence: u64) -> replay::ReplayRecord {
+    replay::ReplayRecord { owner_seq, point: AdvanceReplayPoint { source, sequence }, gap_after: None, change: None }
+}
+
+#[test]
+fn a_restored_gap_behind_an_earlier_position_of_its_source_is_refused() {
+    let mut index = replay::ReplayIndex::default();
+    assert!(index.restore_record(position_record(1, X, 5)));
+    assert!(!index.restore_record(gap_record(2, X, 9, 3)), "gap_after 3 is behind restored position 5");
+}
+
+#[test]
+fn a_fresh_source_restores_its_first_gap_from_zero() {
+    let mut index = replay::ReplayIndex::default();
+    assert!(index.restore_record(gap_record(1, X, 4, 0)));
+    assert!(index.restore_record(position_record(2, X, 5)));
+}
+
+#[test]
+fn a_chained_gap_image_round_trips() {
+    let mut index = replay::ReplayIndex::default();
+    assert!(index.restore_record(position_record(1, X, 2)));
+    assert!(index.restore_record(gap_record(2, X, 7, 2)));
+    assert!(index.restore_record(position_record(3, X, 8)));
+    assert!(index.restore_record(gap_record(4, X, 12, 8)));
+    let restored: Vec<_> = index.records().map(|record| (record.owner_seq, record.point.sequence, record.gap_after)).collect();
+    assert_eq!(restored, vec![(1, 2, None), (2, 7, Some(2)), (3, 8, None), (4, 12, Some(8))]);
+}
