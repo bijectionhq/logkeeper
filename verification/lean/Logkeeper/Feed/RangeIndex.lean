@@ -25,7 +25,9 @@ Proved here:
 * `Index.floor_spec`: `RangeIndex::floor` is the greatest floor of a key in the
   interval (0 when none); `Index.floor_isolated`: floors outside the interval
   cannot change it. `Index.candidates`: `first` draws from exactly the
-  in-interval sequences.
+  in-interval sequences. `Index.visit_disjoint` (AUDIT3-S1-visit-disjoint): the
+  visited sets are pairwise disjoint (`Visits.disjoint`); controls
+  `held_insert_control` and `ancestor_overlap_control`.
 * `visit_fuel`: the depth bound of the model never binds; `visit_never_panics`:
   `children.range(first..=last)` always gets `first <= last` for a valid
   `FeedKeyRange` (`start < end`).
@@ -460,12 +462,43 @@ theorem visit_fuel (t : Trie) : ∀ fuel fuel' p start stop, span start stop < f
                 (Nat.lt_of_lt_of_le (span_strip h1 h2 b) (Nat.le_of_lt_succ h'))
             rw [e]
 
+theorem upto_sorted : ∀ (n lo : Nat), (upto lo n).Pairwise (· < ·)
+  | 0, _ => List.Pairwise.nil
+  | n + 1, lo => List.pairwise_cons.mpr
+      ⟨fun _ hb => Nat.lt_of_succ_le (mem_upto.mp hb).1, upto_sorted n (lo + 1)⟩
+
+/-- `BTreeMap::range` yields each present child once, by ascending byte. -/
+theorem children_sorted (t : Trie) (p : List Nat) (lo hi : Nat) :
+    (children t p lo hi).Pairwise (· < ·) := by
+  unfold children
+  exact List.Pairwise.sublist (List.filter_sublist ..) (upto_sorted _ _)
+
+/-- The callbacks of distinct children never relate their sets when no two
+children are related. -/
+theorem pairwise_flatMap_of {β : Type} {R : β → β → Prop} (f : Nat → List β) :
+    ∀ l : List Nat, l.Pairwise (· < ·) → (∀ a ∈ l, (f a).Pairwise R) →
+      (∀ a b, a < b → ∀ x ∈ f a, ∀ y ∈ f b, R x y) → (l.flatMap f).Pairwise R
+  | [], _, _, _ => by simp
+  | a :: l, hl, hf, cross => by
+    have e : (a :: l).flatMap f = f a ++ l.flatMap f := by simp
+    have hl' := List.pairwise_cons.mp hl
+    rw [e, List.pairwise_append]
+    refine ⟨hf a (List.mem_cons.mpr (Or.inl rfl)),
+      pairwise_flatMap_of f l hl'.2 (fun b hb => hf b (List.mem_cons.mpr (Or.inr hb))) cross, ?_⟩
+    intro x hx y hy
+    obtain ⟨b, hb, hy⟩ := List.mem_flatMap.mp hy
+    exact cross a b (hl'.1 b hb) x hx y hy
+
 /-- What `visit` hands its callback at `p`, against the content below `p`. -/
 structure Visits (F : List Nat → Nat) (K : Nat → Option (List Nat)) (p start : List Nat)
     (stop : Option (List Nat)) (V : List ((Nat → Prop) × Nat)) : Prop where
   seqs : ∀ s, (∃ v ∈ V, v.1 s) ↔ ∃ k, K s = some (p ++ k) ∧ InRange start stop k
   bounded : ∀ k, InRange start stop k → F (p ++ k) = 0 ∨ ∃ v ∈ V, F (p ++ k) ≤ v.2
   attained : ∀ v ∈ V, v.2 = 0 ∨ ∃ k, InRange start stop k ∧ F (p ++ k) = v.2
+  /-- No sequence is in two handed-over sets: each sequence has one key
+  (`RangeIndex::insert` refuses a held sequence), and the sets are an exact key
+  and the subtrees of distinct children. -/
+  disjoint : V.Pairwise (fun v w => ∀ s, v.1 s → ¬ w.1 s)
 
 /-- The walk invariant: each call at `p` with the stripped interval visits
 exactly the keys below `p` inside it. -/
@@ -482,7 +515,7 @@ theorem visit_visits {t : Trie} {F : List Nat → Nat} {K : Nat → Option (List
     | none =>
       rw [visit_none hp]
       have z := hs.vacant hp
-      refine ⟨fun s => ⟨?_, ?_⟩, fun k _ => Or.inl (z.no_floor k), ?_⟩
+      refine ⟨fun s => ⟨?_, ?_⟩, fun k _ => Or.inl (z.no_floor k), ?_, List.Pairwise.nil⟩
       · rintro ⟨v, hv, _⟩
         simp at hv
       · rintro ⟨k, hk, _⟩
@@ -494,7 +527,7 @@ theorem visit_visits {t : Trie} {F : List Nat → Nat} {K : Nat → Option (List
       rw [visit_some hp]
       by_cases h1 : stop = some []
       · rw [if_pos h1]
-        refine ⟨fun s => ⟨?_, ?_⟩, ?_, ?_⟩
+        refine ⟨fun s => ⟨?_, ?_⟩, ?_, ?_, List.Pairwise.nil⟩
         · rintro ⟨v, hv, _⟩
           simp at hv
         · rintro ⟨k, _, hr⟩
@@ -509,7 +542,8 @@ theorem visit_visits {t : Trie} {F : List Nat → Nat} {K : Nat → Option (List
         by_cases h2 : start = [] ∧ stop = none
         · rw [if_pos h2]
           obtain ⟨rfl, rfl⟩ := h2
-          refine ⟨fun s => ⟨?_, ?_⟩, fun k _ => Or.inr ⟨_, List.mem_singleton.mpr rfl, ns.le_max k⟩, ?_⟩
+          refine ⟨fun s => ⟨?_, ?_⟩, fun k _ => Or.inr ⟨_, List.mem_singleton.mpr rfl, ns.le_max k⟩, ?_,
+            List.pairwise_cons.mpr ⟨fun _ mem => by simp at mem, List.Pairwise.nil⟩⟩
           · rintro ⟨v, hv, hsv⟩
             rw [List.mem_singleton] at hv
             subst hv
@@ -531,7 +565,7 @@ theorem visit_visits {t : Trie} {F : List Nat → Nat} {K : Nat → Option (List
               start = [] ∧ v = (n.onKey, n.floor) := by
             intro v
             by_cases h : start = [] <;> simp [h]
-          refine ⟨fun s => ⟨?_, ?_⟩, ?_, ?_⟩
+          refine ⟨fun s => ⟨?_, ?_⟩, ?_, ?_, ?_⟩
           · rintro ⟨v, hv, hsv⟩
             rcases List.mem_append.mp hv with hv | hv
             · obtain ⟨hst, rfl⟩ := (memH v).mp hv
@@ -595,6 +629,29 @@ theorem visit_visits {t : Trie} {F : List Nat → Nat} {K : Nat → Option (List
               · exact Or.inl h0
               · exact Or.inr ⟨b :: k, (inRange_cons h1 (byte_of_high hi) k).mpr ⟨⟨lo, hi⟩, hr⟩,
                   by rw [← app_cons]; exact hf⟩
+          · rw [List.pairwise_append]
+            refine ⟨?_, ?_, ?_⟩
+            · by_cases h : start = []
+              · rw [if_pos h]
+                exact List.pairwise_cons.mpr ⟨fun _ mem => by simp at mem, List.Pairwise.nil⟩
+              · rw [if_neg h]
+                exact List.Pairwise.nil
+            · refine pairwise_flatMap_of _ _ (children_sorted t p _ _) (fun b _ => (child b).disjoint) ?_
+              intro b c hbc x hx y hy s hxs hys
+              obtain ⟨k, hk, _⟩ := ((child b).seqs s).mp ⟨x, hx, hxs⟩
+              obtain ⟨j, hj, _⟩ := ((child c).seqs s).mp ⟨y, hy, hys⟩
+              rw [app_cons] at hk
+              rw [app_cons] at hj
+              have e : b :: k = c :: j := List.append_cancel_left (Option.some.inj (hk.symm.trans hj))
+              injection e with hb _
+              exact Nat.ne_of_lt hbc hb
+            · intro x hx y hy s hxs hys
+              obtain ⟨_, rfl⟩ := (memH x).mp hx
+              obtain ⟨b, _, hy⟩ := List.mem_flatMap.mp hy
+              obtain ⟨k, hk, _⟩ := ((child b).seqs s).mp ⟨y, hy, hys⟩
+              have hp' := (ns.here s).mp hxs
+              rw [app_cons] at hk
+              exact snoc_ne p b k (Option.some.inj (hk.symm.trans hp'))
 
 /-! ## `children.range(first..=last)` never panics -/
 
@@ -1292,6 +1349,14 @@ theorem Index.candidates {idx : Index} {F : List Nat → Nat} (h : Inv idx F)
   rw [hv.seqs s]
   exact ⟨fun ⟨k, hk, hr⟩ => ⟨k, hk, hr⟩, fun ⟨k, hk, hr⟩ => ⟨k, hk, hr⟩⟩
 
+/-- AUDIT3-S1-visit-disjoint: the sets `visit` hands `first` are pairwise
+disjoint, because `insert` keeps one key per sequence (`Index.insert_inv`). -/
+theorem Index.visit_disjoint {idx : Index} {F : List Nat → Nat} (h : Inv idx F)
+    (start : List Nat) (stop : Option (List Nat)) :
+    (visit idx.root (span start stop + 1) [] start stop).Pairwise
+      (fun v w => ∀ s, v.1 s → ¬ w.1 s) :=
+  (visit_visits h.sound h.bytes (span start stop + 1) [] start stop (by omega)).disjoint
+
 /-- A valid `FeedKeyRange` never reaches the panicking `BTreeMap::range`. -/
 theorem Index.floor_never_panics (idx : Index) {start : List Nat} {stop : Option (List Nat)}
     (valid : ∀ e, stop = some e → LexLt start e) (hb : ∀ x ∈ start, x < 256) :
@@ -1339,5 +1404,48 @@ theorem scope_wide_floor_control {idx : Index} {F : List Nat → Nat} {n : Node}
         simp [InRange, Below] at hr
       rw [h0 k hk] at e
       exact e.symm
+
+theorem insertAt_nil (seq : Nat) (t : Trie) (p : List Nat) :
+    insertAt seq t p [] = putAt t p (((nodeAt t p).addSeq seq).addOnKey seq) := rfl
+
+theorem insertAt_cons (seq : Nat) (t : Trie) (p : List Nat) (b : Nat) (rest : List Nat) :
+    insertAt seq t p (b :: rest) =
+      putAt (insertAt seq t (p ++ [b]) rest) p
+        ((nodeAt (insertAt seq t (p ++ [b]) rest) p).addSeq seq) := rfl
+
+/-- Mutation: `insert` without the held-sequence refusal. A sequence already on
+key `[0]` inserted again under `[1]` sits on both siblings' exact sets, so no
+key map makes the trie `Sound`, and the visit of `[[0], none)` would hand
+over two sets sharing it. -/
+theorem held_insert_control {t : Trie} {n0 : Node} {seq : Nat} (h0 : t [0] = some n0)
+    (held : n0.onKey seq) (F : List Nat → Nat) (K : Nat → Option (List Nat)) :
+    ¬ Sound (insertAt seq t [] [1]) F K := by
+  intro hs
+  have e0 : insertAt seq t [] [1] [0] = some n0 := by
+    rw [insertAt_cons, putAt_ne (show ([0] : List Nat) ≠ [] from List.cons_ne_nil 0 []),
+      List.nil_append, insertAt_nil, putAt_ne (show ([0] : List Nat) ≠ [1] by decide)]
+    exact h0
+  have e1 : insertAt seq t [] [1] [1] = some (((nodeAt t [1]).addSeq seq).addOnKey seq) := by
+    rw [insertAt_cons, putAt_ne (show ([1] : List Nat) ≠ [] from List.cons_ne_nil 1 []),
+      List.nil_append, insertAt_nil, putAt_self]
+  have k0 : K seq = some [0] := ((hs.present e0).here seq).mp held
+  have k1 : K seq = some [1] := ((hs.present e1).here seq).mp
+    (show (((nodeAt t [1]).addSeq seq).addOnKey seq).onKey seq from Or.inl rfl)
+  have same : ([0] : List Nat) = [1] := Option.some.inj (k0.symm.trans k1)
+  exact absurd same (by decide)
+
+/-- Mutation: a walk that hands over a node's subtree set and also descends into
+its child hands over two sets sharing every sequence keyed below that child. -/
+theorem ancestor_overlap_control {t : Trie} {F : List Nat → Nat} {K : Nat → Option (List Nat)}
+    (hs : Sound t F K) {p : List Nat} {b seq : Nat} {n c : Node} (hn : t p = some n)
+    (hc : t (p ++ [b]) = some c) (hk : K seq = some (p ++ [b])) :
+    ¬ [(n.sequences, n.maxFloor), (c.sequences, c.maxFloor)].Pairwise
+      (fun v w : (Nat → Prop) × Nat => ∀ s, v.1 s → ¬ w.1 s) := by
+  intro hp
+  have h1 : n.sequences seq := ((hs.present hn).below seq).mpr ⟨[b], hk⟩
+  have h2 : c.sequences seq :=
+    ((hs.present hc).below seq).mpr ⟨[], by rw [List.append_nil]; exact hk⟩
+  exact (List.pairwise_cons.mp hp).1 (c.sequences, c.maxFloor) (List.mem_cons.mpr (Or.inl rfl))
+    seq h1 h2
 
 end Logkeeper.Feed.RangeIndex
