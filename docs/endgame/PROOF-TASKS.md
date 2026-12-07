@@ -872,6 +872,7 @@ question: What is the settlement rule when a covered loss with `durable: None` f
   while SPEC §9 describes the omitted-checkpoint fallback as `Empty` or `Fork`.
   Should the walker verify and fetch the discovered checkpoint before CAS, or
   continue to an `Empty` or `Fork` birth basis?
+ruling (logkeeper-c7, 2026-12-07): A seal must never commit a head that `Head::check_basis` rejects, so the current path is a defect. If the walker discovers a durable checkpoint, it verifies the checkpoint and fetches its root before the CAS, giving a checkpoint-backed Lost basis with that root (API-v1 §4.2). The SPEC §9 `Empty` or `Fork` fallback applies only when no durable checkpoint is discoverable, or when its verification or fetch fails definitely. Both seal implementations run `check_basis` on the planned head before the CAS. The source fix is routed; this task stays blocked on it.
 
 ## W4d-local-segments Local segment states and bounded fence caching
 status: written 570fedd2a7c0783afcee304a956aa3024a16408a
@@ -1136,7 +1137,7 @@ mutation-controls: Let `insert` accept a held sequence (two visited sets then sh
   `visit` yield a node and one of its descendants.
 
 ## UNBORN-FENCE An unborn fence and a birth never both succeed
-status: blocked
+status: todo
 files: contract/src/head.rs; src/log/heads.rs; src/log/mod.rs
 obligation: For one database, `retire_unborn` and `birth` both write the
   head key with `Condition::Absent`, so at most one of them installs a
@@ -1163,6 +1164,7 @@ question: Should retirement take precedence over birth preflight? For an in-scop
   the create-only put. The reference log has the same preflight order.
   Please specify whether the `RetiredUnborn` refusal is required before
   these checks or applies to births that pass them.
+ruling (logkeeper-c7, 2026-12-07): The safety law is "no birth installs or reports history over a RetiredUnborn slot". A malformed birth may refuse earlier with its own preflight refusal (Corrupted, RootUnavailable), since it installs nothing either. Restate the obligation: every later birth, seal or read refuses without installing or reporting history, and a birth that passes preflight refuses with RetiredUnborn. No source change.
 
 ## AUDIT4-B2-streams Keeper replies stay on the authenticated request stream
 status: written 8c9f4f3943da0beb580aa6b1351a23aef9acb930
