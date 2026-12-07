@@ -1450,7 +1450,7 @@ mutation-controls: Reconcile on the first CursorExpired, count Busy or an unavai
   the first owner's expiry floor as the cursor handed to the next owner.
 
 ## POOLFEED-OWNER-RECEIVE Authenticated and durable owner mutations
-status: todo
+status: claimed LK-B 2026-12-07T22:10
 files: keeper/src/store/owner/incoming.rs; keeper/src/store/tests.rs; proto/src/wire/{encode,decode,tests}.rs
 obligation: A same-cell keeper certificate authorizes mutations for its own source or checkpoint
   issuer only. An owner reopens the named stream lazily and acknowledges its durable position.
