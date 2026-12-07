@@ -128,7 +128,7 @@ Logkeeper is unchanged in both.
 
   Either way, `t` never goes backwards.
 
-## 6. Cross-shard transactions (candidate; built later)
+## 6. Cross-shard transactions (built; amended in §13)
 
 The full text is in `reviews/round2/engine.md` Part 2a. It is adopted with two changes: the decision rule in 6.6 below, and global records taken out of it (V6).
 
@@ -144,7 +144,7 @@ The full text is in `reviews/round2/engine.md` Part 2a. It is adopted with two c
   7. Each participant appends `Apply{v}` or `Void{v}` and releases its hold.
 - **Bystanders:**
   - later work that conflicts with a hold is **voided** (its version becomes a free hole) and re-granted after `Apply`;
-  - work that does not conflict proceeds;
+  - work that does not conflict proceeds (**amended, §13 A2:** as built, a participant takes no version above an open slot until that slot's ending lands);
   - readers at versions ≥ `v` on a participant wait for its `Apply` or `Void`.
 - **Deadlock:** waits follow version order, so no cycle can form and no wound-wait is needed.
 - **6.6 Failure:**
@@ -183,15 +183,15 @@ The full text is in `reviews/round2/engine.md` Part 2a. It is adopted with two c
 - **Trim, stage 1:**
   - The shared log trims below `min over shards of replay_start`, where `replay_start` is the Lsn after the shard root's `through`. A shard with no frames above its root counts as the log tail.
   - A shard is forced to flush when **its own** frames above its root exceed `U`.
-  - Home admits shard frames only while the log above the minimum `replay_start` is under `2U`. Above that, frames from shards other than the laggard get `Overloaded` until its flush lands.
-- **Trim, stage 2:** each shard trims its own log.
+  - Home admits shard frames only while the log above the minimum `replay_start` is under `2U`. Above that, frames from shards other than the laggard get `Overloaded` until its flush lands. **Amended, §13 A1:** terminals are never refused, so the bound is `2U` plus one terminal per shard.
+- **Trim, stage 2:** each shard trims its own log below a root the root of roots lists (§13 A5).
 - **Merging B into H** (park merges every shard into home):
   1. A global record `Place{R_B → H}` at `v`.
   2. B, caught up through `v`, hands its unflushed tail to H as `Adopted`. In stage 1 that is a reference into the shared log; in stage 2 it copies at most `U`.
   3. H's catalog **re-admits** B's live files at `v` with `producer = H` and `first` unchanged, in a catalog-only `Publish`. This keeps producer-relative erase checks correct (`fold/src/pages/publish.rs:36`).
   4. B ends Terminal; in stage 2 its database is disposed of under its last checkpoint.
   5. The root of roots drops B.
-- **Park:** a parked database is one head plus one root. **Wake** is at N = 1, in aligned mode with `d` read from the last frame.
+- **Park:** a parked database is one head plus one root. **Wake** is at N = 1, in aligned mode with `d` read from the highest version in the log (§13 A6). A stage-2 database wakes each own-log shard from its own database (§13 A5).
 - **Fork at c:**
   - Every shard first flushes to a frontier ≥ `version(c)`, as IDEAL already requires a root with `through ≥ c`.
   - The child is born at N = 1. Its Logkeeper basis is `RootBasis::Fork` on home's checkpoint, and its RTDB catalog lists each parent shard's root under the cap.
@@ -277,3 +277,19 @@ The full text is in `reviews/round2/engine.md` Part 2a. It is adopted with two c
 | Q4 | Is a 96-bit entity hash enough for placed tables? | Yes. The birthday bound is about 2^48 entities per place, and widening it later would be the costliest change |
 | Q5 | Home is a single point of failure for writes | That is inherent. Co-locate writers by availability zone; a standby only shortens the restart |
 | Q6 | Should Tier B be trimmed? | The owner decides. Tier A alone is enough to keep N > 1 possible with no data rewrite |
+
+## 13. As built (2026-12-07)
+
+The implementation landed on RTDB main from 2026-12-06 to 2026-12-07. Nothing was built or run during it; the verification pass runs once, at the end (`VERIFY-DEBT.md`, `PROOF-TASKS.md`). These are the points where the code departs from or settles this text.
+
+| # | Point | As built | Why |
+|---|---|---|---|
+| A1 | Trim bound (§8) | The trim gate never refuses a terminal. The log above the minimum `replay_start` is bounded by `2U` plus one terminal per shard | Refusing a terminal would strand a write whose original already committed |
+| A2 | §6 bystanders | A participant takes no version above an open slot until the slot's `Apply` or `Void` lands. Holds and taint are carried in `Slot` but have no effect in stage 1 | `Apply` folds at `v`, and replay needs strictly increasing positions per stream, so non-conflicting work cannot pass an open slot |
+| A3 | §6 scope | Refused with a definite `rtdb.shard/cross-shard`, permanently: scoped and scoped-funded transactions, global records, timed writes, and largest-group counts across shards | A scoped receipt counts batches across every stream; §6 reads rows, not batches across streams |
+| A4 | §6 reads | A single-shard write that only reads other shards needs no slot. Session writes resolve against every shard's part at the held version and commit as one §6 transaction | The writer re-checks the claim on every shard at `v − 1` |
+| A5 | Stage 2 (V7, §9) | Home still grants every version; the lease is a durable bound in home's log, with a 2 s time window. Home builds a participant's §6 frames and mails them to its port; their landing is the ack. A wake reads `Stream` records, takes each own database over, replays each shard from its listed root plus its frames above the root's frontier (by version, across both logs), writes a new lease and owes each shard a beacon. Each own log trims only through a root the root of roots lists, whose frontier is above `Stream` | The spec names the lease a bound; per-shard version blocks were not needed |
+| A6 | Park hand-back (§8) | `d` is taken from the highest version in the log, not from the last frame | A later shard frame must not be undercut; after a park the two agree |
+| A7 | Follower completeness (V5) | An idle shard behind home's latest real frame writes a marker after 100 ms. Markers do not count as real frames | A follower sees only the log, so `last_grant` must reach the stream |
+| A8 | Defence in depth | A shard writer refuses a placed row it does not own (`rtdb.shard/misrouted`), whatever the anchor | |
+| A9 | Moves | An UPDATE that changes a row's `PLACE BY` value is a delete of the old placed iid plus an insert of the new one; across shards, one §6 transaction | The placed iid is derived from the place |
