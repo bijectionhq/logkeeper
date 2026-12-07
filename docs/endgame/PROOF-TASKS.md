@@ -1026,7 +1026,7 @@ mutation-controls: Hold the decision mutex over sync, acknowledge a
   until checkpoint cleanup. The blocked-sync regressions must fail.
 
 ## AUDIT3-S1 A gap names its interval and durable resume floor
-status: claimed LK-A 2026-12-07
+status: written 87da00aecbd3b839cdc8a8600db07b0a0fda6cbe
 files: keeper/src/advances.rs; keeper/src/store/{advance_checkpoint,change,checkpoint,wal,tests}.rs; src/log/advances.rs
 obligation: Each keeper orders observations within a scope. A live shard
   outside an interval cannot raise that interval's exact discarded floor.
