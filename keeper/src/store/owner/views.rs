@@ -16,7 +16,6 @@ struct Routes {
     opening: HashMap<AdvanceStream, Arc<RangeTransition>>,
     closing: HashMap<AdvanceStream, Arc<RangeTransition>>,
     transitions: BTreeMap<u64, Arc<RangeTransition>>,
-    closure_members: BTreeMap<u64, usize>,
 }
 
 struct PoolViews {
@@ -33,7 +32,6 @@ pub(super) struct Access {
     pub(super) owners: Vec<KeeperId>,
     pub(super) opening: Option<Arc<RangeTransition>>,
     pub(super) closing: Option<Arc<RangeTransition>>,
-    pub(super) closure_members: usize,
 }
 
 impl Views {
@@ -61,12 +59,7 @@ impl Views {
             }
             transitions.insert(change.view, transition);
         }
-        let mut births: Vec<_> = view.members.iter().map(|member| member.incarnation >> 64).collect();
-        births.sort_unstable();
-        let closure_members = transitions.keys().map(|view| {
-            (*view, births.partition_point(|birth| *birth <= u128::from(*view)))
-        }).collect();
-        let routes = Routes { epoch, members: Arc::from(view.members.as_slice()), owners, active, opening, closing, transitions, closure_members };
+        let routes = Routes { epoch, members: Arc::from(view.members.as_slice()), owners, active, opening, closing, transitions };
         match views.get_mut(&scope) {
             Some(held) => {
                 let before = std::mem::replace(&mut held.current, routes);
@@ -96,8 +89,7 @@ impl Views {
         };
         let closing = held.current.closing.get(stream).cloned();
         let owners = routes.owners.get(stream)?.clone();
-        let closure_members = closing.as_ref().and_then(|change| routes.closure_members.get(&change.view)).copied().unwrap_or_default();
-        Some(Access { members: routes.members.clone(), owners, opening: held.current.opening.get(stream).cloned(), closing, closure_members })
+        Some(Access { members: routes.members.clone(), owners, opening: held.current.opening.get(stream).cloned(), closing })
     }
 
     pub(super) fn routing(&self, scope: &Scope, interval: &FeedKeyRange, held: &[AdvanceStream]) -> Option<AdvanceRouting> {

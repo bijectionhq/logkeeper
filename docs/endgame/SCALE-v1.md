@@ -408,7 +408,8 @@ applying V+1 each source writes a durable boundary marker into its sub-stream fo
 range (an ordinary `src_seq` entry forwarded to predecessor and successor owners) and then numbers each
 successor sub-stream from 1 under (incarnation, successor). Per source, every entry is at or before its
 marker (predecessor) or after it (successor): no skip, no duplicate across the split. A predecessor
-closes once it holds markers from every member of V+1 (removed incarnations are final as above); its
+closes once it holds the marker for every incarnation in the current view born by V+1. A removed
+incarnation's marker cannot substitute for a current member's marker. Its
 pages then end with a terminal `Successors { ranges, start cursors }`. A successor owner is `Busy` for a
 source until it holds that source's predecessor markers. For a merge, a client holding several
 predecessor cursors starts the successor only after every one has returned its terminal page; a client

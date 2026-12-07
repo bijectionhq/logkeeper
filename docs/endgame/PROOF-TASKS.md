@@ -1419,8 +1419,8 @@ obligation: VIEW-CHAIN: per (cell, pool) the deltas form a total order with exac
   view changes, splits, merges and owner switches.
 maps-to: (to be written)
 mutation-controls: Become ready with one member's watermark missing; remove a member without the
-  drift margin; serve a successor before its marker; close a predecessor without a removed-but-live
-  member's marker; resume an incarnation after its removal; keep assigning after observing one's own
+  drift margin; serve a successor before its marker; let a removed-but-live incarnation's marker
+  substitute for a current member's marker; resume an incarnation after its removal; keep assigning after observing one's own
   removal; report a won proposal as failed when a helper advanced the head first; reopen with a
   removed incarnation's persisted lease and assign before fencing.
 
@@ -1519,3 +1519,11 @@ files: keeper/src/store/{source_lease,wal,checkpoint}.rs; server/src/membership.
 obligation: Sync the incarnation and store binding before giving it local numbering authority. A reopen recovers only the identity. Before applying a verified prefix, membership revokes a recovered incarnation absent from the prefix, or records that it is still a member. A recovered member needs a successful renewal to gain numbering authority. Catch-up follows the same rule until the follower reaches the current view.
 maps-to: `SourceLeases::{recorded,observe,install}`; `refresh_source_view`; `fence_departed`.
 mutation-controls: omit the durable record, restore active numbering authority on reopen, skip the recovered incarnation in the observer, activate it before renewal, or accept a source lease for another scope or WAL generation.
+
+## LKVIEW-MEMBER-IDENTITY Certify closure and completeness by incarnation
+
+status: todo
+files: keeper/src/advances/owner.rs; keeper/src/advances/owner/watermarks.rs; keeper/src/store/owner/incoming.rs
+obligation: A predecessor closes only after its durable boundary contains the marker for each current incarnation born by the transition epoch. Markers from departed incarnations cannot substitute for a live member's marker. Newer incarnations do not participate in an earlier transition. For each readable epoch, the watermark index certifies the exact signed member identities and returns the minimum of their watermarks, or Busy if any member is missing. Rebinding after replay preserves this identity check.
+maps-to: `OwnerStream::{has_predecessor_marks,complete_view}`; `ViewWatermarks::{bind,insert,complete}`.
+mutation-controls: Count markers instead of checking identities, compare only keeper ids, count a non-member watermark, or return the maximum certified watermark.

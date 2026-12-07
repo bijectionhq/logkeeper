@@ -3,11 +3,13 @@
 mod checkpoints;
 mod retention;
 mod snapshot;
+mod watermarks;
 
 pub(crate) use snapshot::{OwnerImage, OwnerImageHead};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::Arc;
 
 use logkeeper_contract::{
     AdvanceStream, FeedKeyRange, KeeperId, MAX_ADVANCES, OwnerAdvance, OwnerCheckpoint, OwnerCursor,
@@ -18,6 +20,7 @@ use super::index::RangeIndex;
 use super::shard::{AdvanceMeta, SHARD_BYTES};
 use checkpoints::Checkpoints;
 use retention::{OwnerRetention, Removed};
+use watermarks::ViewWatermarks;
 
 #[derive(Default)]
 struct Source {
@@ -50,10 +53,9 @@ pub struct OwnerStream {
     sources: BTreeMap<SourceIncarnation, Source>,
     pending_backfills: usize,
     watermarks: BTreeSet<(Option<i64>, SourceIncarnation)>,
-    view_watermarks: BTreeMap<u64, BTreeSet<(i64, SourceIncarnation)>>,
+    view_watermarks: BTreeMap<u64, ViewWatermarks>,
     checkpoints: Checkpoints,
     boundaries: BTreeMap<AdvanceStream, BTreeMap<SourceIncarnation, Boundary>>,
-    boundary_views: BTreeMap<u64, usize>,
     closed: Option<Closed>,
 }
 
@@ -75,7 +77,6 @@ impl OwnerStream {
         Self {
             checkpoints: Checkpoints::new(origin.clone()),
             boundaries: BTreeMap::new(),
-            boundary_views: BTreeMap::new(),
             closed: None,
             origin,
             high: 0,
@@ -103,9 +104,15 @@ impl OwnerStream {
         Some((state.view, state.watermark?))
     }
 
-    pub(crate) fn complete_view(&self, view: u64, members: usize) -> Result<i64, OwnerReadError> {
-        self.view_watermarks.get(&view).filter(|marks| marks.len() == members)
-            .and_then(|marks| marks.first().map(|&(time, _)| time)).ok_or(OwnerReadError::Busy)
+    pub(crate) fn bind_view_members(&mut self, view: u64, members: &Arc<[SourceIncarnation]>) {
+        if let Some(marks) = self.view_watermarks.get_mut(&view) {
+            marks.bind(members);
+        }
+    }
+
+    pub(crate) fn complete_view(&mut self, view: u64, members: &Arc<[SourceIncarnation]>) -> Result<i64, OwnerReadError> {
+        self.bind_view_members(view, members);
+        self.view_watermarks.get(&view).and_then(ViewWatermarks::complete).ok_or(OwnerReadError::Busy)
     }
 
     pub(crate) fn origin(&self) -> OwnerCursor { self.origin.clone() }
@@ -120,12 +127,6 @@ impl OwnerStream {
         if let Some(previous) = marks.get_mut(&marker.source) {
             if previous.marker != marker { return Err(OwnerReadError::Invalid); }
             if previous.routed_at >= routed_at { return Ok(false); }
-            if marker.predecessor == self.origin.stream {
-                let prior = self.boundary_views.get_mut(&previous.routed_at).expect("indexed marker");
-                *prior -= 1;
-                if *prior == 0 { self.boundary_views.remove(&previous.routed_at); }
-                *self.boundary_views.entry(routed_at).or_default() += 1;
-            }
             previous.routed_at = routed_at;
             return Ok(true);
         }
@@ -137,7 +138,6 @@ impl OwnerStream {
             self.high = self.high.checked_add(1).ok_or(OwnerReadError::Invalid)?;
             state.high = marker.sequence;
             self.checkpoints.note(marker.source, marker.sequence);
-            *self.boundary_views.entry(routed_at).or_default() += 1;
         }
         marks.insert(marker.source, Boundary { marker, routed_at });
         Ok(true)
@@ -147,8 +147,11 @@ impl OwnerStream {
         predecessors.iter().all(|range| self.boundaries.get(range).is_some_and(|marks| marks.contains_key(&source)))
     }
 
-    pub(crate) fn has_predecessor_marks(&self, view: u64, count: usize) -> bool {
-        self.boundary_views.get(&view).copied().unwrap_or_default() == count
+    pub(crate) fn has_predecessor_marks(&self, transition: u64, members: &[SourceIncarnation]) -> bool {
+        let marks = self.boundaries.get(&self.origin.stream);
+        members.iter().filter(|member| member.incarnation >> 64 <= u128::from(transition)).all(|member| {
+            marks.and_then(|marks| marks.get(member)).is_some_and(|mark| mark.marker.view == transition)
+        })
     }
 
     pub(crate) fn closed(&self) -> Option<(i64, &[OwnerCursor])> {
@@ -282,7 +285,7 @@ impl OwnerStream {
             if view == state.view {
                 let previous = self.view_watermarks.get_mut(&state.view).expect("indexed source watermark");
                 previous.remove(&(before, source));
-            } else if self.view_watermarks.contains_key(&state.view) {
+            } else if self.view_watermarks.get(&state.view).is_some_and(|marks| marks.contains(&(before, source))) {
                 state.previous_views.insert(state.view, before);
             }
 

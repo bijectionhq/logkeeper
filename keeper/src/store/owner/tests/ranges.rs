@@ -1,0 +1,112 @@
+use logkeeper_contract::{Caller, FeedKey, NodeId};
+use logkeeper_proto::{OwnerMutation, RangeChange, RangeId, SegRefusal, SegReply, ViewSnapshot};
+
+use super::super::{AdvanceStream, FeedKeyRange, KeeperId, OwnerCursor, OwnerJournals, SourceIncarnation, SourceMarker};
+use super::{observation, stream};
+
+const A: SourceIncarnation = SourceIncarnation { keeper: KeeperId(1), incarnation: (1 << 64) | 1 };
+const B: SourceIncarnation = SourceIncarnation { keeper: KeeperId(2), incarnation: (1 << 64) | 2 };
+const C: SourceIncarnation = SourceIncarnation { keeper: KeeperId(3), incarnation: (1 << 64) | 3 };
+const BUSY: SegReply = SegReply::Refused(SegRefusal::Unavailable);
+
+struct Split {
+    _directory: tempfile::TempDir,
+    journals: OwnerJournals,
+    parent: AdvanceStream,
+    view: ViewSnapshot,
+}
+
+impl Split {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = stream();
+        let journals = OwnerJournals::open(directory.path(), B.keeper, Some(parent.scope.cell.clone())).unwrap();
+        let before = RangeId { birth: parent.birth, bounds: parent.range.clone() };
+        journals.install_view(parent.scope.clone(), 1, &ViewSnapshot {
+            members: vec![A, B, C], ranges: vec![before.clone()], transitions: Vec::new(),
+        }, 1);
+        let middle = FeedKey::new(b"m".to_vec()).unwrap();
+        let ranges = vec![
+            RangeId { birth: 2, bounds: FeedKeyRange { start: parent.range.start.clone(), end: Some(middle.clone()) } },
+            RangeId { birth: 2, bounds: FeedKeyRange { start: middle, end: None } },
+        ];
+        let view = ViewSnapshot {
+            members: vec![A, B, C],
+            transitions: vec![RangeChange { view: 2, before: vec![before], after: ranges.clone() }],
+            ranges,
+        };
+        let mut split = Self { _directory: directory, journals, parent, view };
+        for source in [A, B, C] {
+            assert_eq!(split.send(1, source, OwnerMutation::Backfill { source, floor: 0, through: 0 }), SegReply::OwnerAdvanced { seq: 0 });
+        }
+        split.install(2, vec![A, B, C]);
+        split
+    }
+
+    fn install(&mut self, epoch: u64, members: Vec<SourceIncarnation>) {
+        self.view.members = members;
+        self.journals.install_view(self.parent.scope.clone(), epoch, &self.view, epoch as i64);
+    }
+
+    fn send(&self, view: u64, source: SourceIncarnation, mutation: OwnerMutation) -> SegReply {
+        let mut scope = self.parent.scope.clone();
+        scope.pool = logkeeper_contract::PoolId::new(logkeeper_contract::PoolId::KEEPERS).unwrap();
+        let caller = Caller { key: [0; 32], node: NodeId(source.keeper.0), scope };
+        self.journals.receive(&caller, self.parent.clone(), view, mutation, view as i64).unwrap()
+    }
+
+    fn mark(&self, view: u64, source: SourceIncarnation, sequence: u64) {
+        assert_eq!(self.send(view, source, OwnerMutation::Boundary(SourceMarker {
+            predecessor: self.parent.clone(), source, sequence, view: 2,
+        })), SegReply::OwnerAdvanced { seq: sequence });
+    }
+
+    fn starts(&self, view: u64) -> SegReply {
+        let cursors = self.view.transitions[0].scoped(&self.parent.scope).successors.into_iter().map(|stream| {
+            OwnerCursor { stream, owner: B.keeper, generation: 1, seq: 0 }
+        }).collect();
+        self.send(view, B, OwnerMutation::Starts { transition: 2, cursors })
+    }
+
+    fn page(&self, view: u64, cursor: Option<&OwnerCursor>, limit: usize, now_us: i64) -> SegReply {
+        let caller = Caller { key: [0; 32], node: NodeId(9), scope: self.parent.scope.clone() };
+        self.journals.page(&caller, self.parent.clone(), view, cursor, &self.parent.range, limit, now_us).unwrap()
+    }
+}
+
+#[test]
+fn removing_a_marked_source_cannot_cover_an_unmarked_source() {
+    let mut split = Split::new();
+    split.mark(2, A, 1);
+    split.mark(2, B, 1);
+    assert_eq!(split.starts(2), BUSY);
+
+    split.install(3, vec![B, C]);
+    assert_eq!(split.starts(3), BUSY, "A's marker cannot stand in for C");
+    assert_eq!(split.page(3, None, 10, 3), BUSY);
+    let pending = observation(C, 1, b"a", 3);
+    assert_eq!(split.send(3, C, OwnerMutation::Forward(pending.clone())), SegReply::OwnerAdvanced { seq: 3 });
+    split.mark(3, C, 2);
+    assert_eq!(split.starts(3), SegReply::OwnerAdvanced { seq: 4 });
+
+    let SegReply::OwnerPage(page) = split.page(3, None, 10, 3) else { panic!("predecessor did not serve its retained prefix") };
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].advance, pending);
+    assert!(page.successors.is_empty());
+    let SegReply::OwnerPage(terminal) = split.page(3, Some(&page.next), 10, 3) else { panic!("predecessor did not reach its terminal") };
+    assert_eq!(terminal.successors.len(), 2);
+}
+
+#[test]
+fn a_removed_live_sources_marker_is_ignored_while_remaining_members_mark() {
+    let mut split = Split::new();
+    split.mark(2, A, 1);
+    split.install(3, vec![B, C]);
+    let returned = SourceIncarnation { incarnation: (4 << 64) | 1, ..A };
+    split.install(4, vec![returned, B, C]);
+
+    split.mark(4, C, 1);
+    assert_eq!(split.starts(4), BUSY, "the removed incarnation's durable marker cannot cover B");
+    split.mark(4, B, 1);
+    assert_eq!(split.starts(4), SegReply::OwnerAdvanced { seq: 3 });
+}

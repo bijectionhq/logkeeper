@@ -357,6 +357,8 @@ mod tests {
 
     use crate::core::TestWriter;
 
+    mod ranges;
+
     fn stream() -> AdvanceStream {
         AdvanceStream {
             scope: Scope { cell: CellId::new("c1").unwrap(), pool: PoolId::new("p1").unwrap() },
@@ -432,24 +434,46 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let stream = stream();
         let source = SourceIncarnation { keeper: KeeperId(1), incarnation: 47 };
+        let members = Arc::from([source]);
         let open = || OwnerJournal::open(directory.path(), stream.clone(), KeeperId(2)).unwrap();
         let mut journal = open();
         assert!(journal.begin_backfill(source, 0, 0).unwrap());
         assert!(journal.watermark(source, 0, 10, 1).unwrap());
         assert!(journal.watermark(source, 0, 19, 2).unwrap());
-        assert_eq!(journal.state.complete_view(1, 1), Ok(10));
-        assert_eq!(journal.state.complete_view(2, 1), Ok(19));
+        assert_eq!(journal.state.complete_view(1, &members), Ok(10));
+        assert_eq!(journal.state.complete_view(2, &members), Ok(19));
         journal.compact().unwrap();
         drop(journal);
 
         let mut journal = open();
-        assert_eq!(journal.state.complete_view(1, 1), Ok(10));
-        assert_eq!(journal.state.complete_view(2, 1), Ok(19));
+        assert_eq!(journal.state.complete_view(1, &members), Ok(10));
+        assert_eq!(journal.state.complete_view(2, &members), Ok(19));
         journal.state.release_views_before(2, 1);
-        assert_eq!(journal.state.complete_view(1, 1), Err(OwnerReadError::Busy));
-        assert_eq!(journal.state.complete_view(2, 1), Ok(19));
+        assert_eq!(journal.state.complete_view(1, &members), Err(OwnerReadError::Busy));
+        assert_eq!(journal.state.complete_view(2, &members), Ok(19));
         assert!(journal.begin_backfill(source, 2, 2).unwrap());
-        assert_eq!(journal.state.complete_view(2, 1), Err(OwnerReadError::Busy));
+        assert_eq!(journal.state.complete_view(2, &members), Err(OwnerReadError::Busy));
+    }
+
+    #[test]
+    fn an_unrelated_watermark_cannot_cover_a_missing_incarnation() {
+        let directory = tempfile::tempdir().unwrap();
+        let live = SourceIncarnation { keeper: KeeperId(1), incarnation: 48 };
+        let old = SourceIncarnation { incarnation: 47, ..live };
+        let peer = SourceIncarnation { keeper: KeeperId(2), incarnation: 59 };
+        let members = Arc::from([live, peer]);
+        let mut journal = OwnerJournal::open(directory.path(), stream(), peer.keeper).unwrap();
+        for (source, time) in [(old, 1), (peer, 20)] {
+            assert!(journal.begin_backfill(source, 0, 0).unwrap());
+            assert!(journal.watermark(source, 0, time, 2).unwrap());
+        }
+        assert_eq!(journal.state.complete_view(2, &members), Err(OwnerReadError::Busy));
+
+        assert!(journal.begin_backfill(live, 0, 0).unwrap());
+        assert!(journal.watermark(live, 0, 30, 2).unwrap());
+        assert_eq!(journal.state.complete_view(2, &members), Ok(20));
+        assert!(journal.watermark(peer, 0, 35, 2).unwrap());
+        assert_eq!(journal.state.complete_view(2, &members), Ok(30));
     }
 
     #[test]

@@ -114,7 +114,6 @@ impl OwnerStream {
                 }
                 if marker.predecessor == self.origin.stream {
                     if self.source_high(marker.source) != Some(marker.sequence) { return false; }
-                    *self.boundary_views.entry(routed_at).or_default() += 1;
                 }
                 self.boundaries.entry(marker.predecessor.clone()).or_default()
                     .insert(marker.source, Boundary { marker, routed_at }).is_none()

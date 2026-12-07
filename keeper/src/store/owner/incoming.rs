@@ -131,8 +131,8 @@ impl OwnerJournals {
             let ready = match &mutation {
                 OwnerMutation::Backfill { source, .. } | OwnerMutation::Watermark { source, .. } => opens_after_markers(*source),
                 OwnerMutation::Forward(advance) => opens_after_markers(advance.source),
-                OwnerMutation::Starts { .. } => journal.state.closed().is_some()
-                    || journal.state.has_predecessor_marks(view, access.closure_members),
+                OwnerMutation::Starts { transition, .. } => journal.state.closed().is_some()
+                    || journal.state.has_predecessor_marks(*transition, &access.members),
                 _ => true,
             };
             if !ready { return Ok(SegReply::Refused(SegRefusal::Unavailable)); }
@@ -141,7 +141,11 @@ impl OwnerJournals {
                 OwnerMutation::Forward(advance) if access.closing.is_none() => Some(advance.evidence.feed_key.clone()),
                 _ => None,
             };
+            let watermark = matches!(mutation, OwnerMutation::Watermark { .. });
             let reply = apply(journal, mutation, now_us, view)?;
+            if watermark && matches!(reply, SegReply::OwnerAdvanced { .. }) {
+                journal.state.bind_view_members(view, &access.members);
+            }
             if let Some(key) = key && journal.state.high() > high {
                 self.traffic.lock().record(&stream, key, now_us);
             }
@@ -173,7 +177,7 @@ impl OwnerJournals {
                     }
                     return Ok(page);
                 }
-                let complete = journal.state.complete_view(view, access.members.len())?;
+                let complete = journal.state.complete_view(view, &access.members)?;
                 journal.state.read_page(cursor, interval, limit, Some(complete))
             })();
             Ok(match page {
@@ -192,7 +196,7 @@ impl OwnerJournals {
         let Some(access) = self.views.get(&stream, view, now_us, true).filter(|access| access.owners.contains(&self.owner)) else {
             return Ok(SegReply::Refused(SegRefusal::Unavailable));
         };
-        self.with_journal(stream, |journal| Ok(match journal.state.complete_view(view, access.members.len()) {
+        self.with_journal(stream, |journal| Ok(match journal.state.complete_view(view, &access.members) {
             Ok(_) => SegReply::AdvancePosition(journal.state.tail()),
             Err(_) => SegReply::Refused(SegRefusal::Unavailable),
         }))
