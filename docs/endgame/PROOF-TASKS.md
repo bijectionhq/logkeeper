@@ -1082,7 +1082,7 @@ question: Should retirement take precedence over birth preflight? For an in-scop
   these checks or applies to births that pass them.
 
 ## AUDIT4-B2-streams Keeper replies stay on the authenticated request stream
-status: claimed LK-A 2026-12-07
+status: written 8c9f4f3943da0beb580aa6b1351a23aef9acb930
 files: net/src/kwire.rs; net/src/transport/{client,serve}.rs
 obligation: Each complete request executes at most once per admitted stream.
   Every reply delivered on that stream comes from its decision under the TLS
