@@ -1087,6 +1087,9 @@ ruling (logkeeper-c7, 2026-12-07): the weaker relation is ACCEPTED as the obliga
   `verification/lean/Logkeeper/Feed/Restart.lean`: (1) `restart_keeps_generation`,
   `reopen_refuses_orphans`; (2) `replay_selects`; (3) `window_reopen_behind_live`,
   `window_clean_behind_reopen`.
+note (2026-12-07): the "accept an image at `last`" regression landed:
+  `reopen_refuses_a_slot_or_feed_image_at_the_last_wal_generation` in `keeper/src/store/tests.rs`
+  (a slot image and a feed image at `last` = 2 are each refused; at cut 1 each is accepted).
 
 ## AUDIT3-S1-first-limit `RangeIndex::first` returns the `limit` least sequences above the cursor
 status: written 5e96acec76fbcd684de7eb5f26c59de106150840

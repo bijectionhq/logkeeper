@@ -901,6 +901,64 @@ fn partial_checkpoint_publication_skips_covered_slots_and_feed_shards_independen
 }
 
 #[test]
+fn reopen_refuses_a_slot_or_feed_image_at_the_last_wal_generation() {
+    // AUDIT3-S1-restart: an image cut must lie strictly below the active WAL
+    // generation `last`. The partial-checkpoint regression only publishes
+    // images at cut 1 < last = 2, so it cannot see `>= last` weakened to `> last`.
+    let image_at = |cut: u64, slot: bool| -> io::Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let g = genesis();
+        let store = open(dir.path());
+        create(&store, &g);
+        let append = TestWriter::new(1, &g)
+            .append(vec![logkeeper_testkit::sealed_fixture(false, b"data")], Lsn(0));
+        assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
+        drop(store);
+
+        let mut state = Published {
+            segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
+            advances: AdvanceFeed::memory(),
+        };
+        let mut wal = Wal::open(dir.path(), &mut state).unwrap();
+        // The active generation is now `last` = 2.
+        wal.rotate().unwrap();
+        let manifest = std::fs::read(dir.path().join("checkpoint")).unwrap();
+        let mut shards = state.advances.snapshot_dirty();
+        let slots = if slot {
+            shards.shards.clear();
+            vec![(g.id(), state.segments.slot(g.id()).cloned())]
+        } else {
+            assert!(shards.shards.iter().any(|((_, key), _)| *key == g.feed_key));
+            Vec::new()
+        };
+        Checkpoint {
+            cut,
+            floor: 0,
+            slots,
+            advance_generation: state.advances.generation(),
+            advances: shards,
+        }.save(dir.path()).unwrap();
+        // Power loss before the manifest for `cut` commits.
+        std::fs::write(dir.path().join("checkpoint"), manifest).unwrap();
+        drop(wal);
+
+        let mut reopened = Published {
+            segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
+            advances: AdvanceFeed::memory(),
+        };
+        let reopen = Wal::open(dir.path(), &mut reopened).map(drop);
+        reopen
+    };
+    for slot in [true, false] {
+        // Control: an image strictly between the manifest cut and `last` is accepted.
+        image_at(1, slot).unwrap();
+        let error = image_at(2, slot).expect_err("an image at `last` must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("checkpoint image beyond the closed WAL"), "{error}");
+    }
+}
+
+#[test]
 fn expired_tombstones_cannot_be_recreated_even_after_clock_rollback() {
     let dir = tempfile::tempdir().unwrap();
     let clock_us = Arc::new(AtomicI64::new(WALL_US));
