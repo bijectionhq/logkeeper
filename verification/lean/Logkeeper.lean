@@ -10,6 +10,7 @@ import Logkeeper.Feed.ViewCasRecovery
 import Logkeeper.Feed.ReopenFence
 import Logkeeper.Feed.ApplyFence
 import Logkeeper.Feed.ViewGrace
+import Logkeeper.Feed.SourceDrain
 import Logkeeper.History.ForkDescent
 import Logkeeper.ColdImage
 import Logkeeper.HeadAnnex
