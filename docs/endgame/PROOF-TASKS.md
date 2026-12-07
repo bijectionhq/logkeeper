@@ -1483,7 +1483,7 @@ mutation-controls: queue before sync, ignore a recovered key or non-owner accept
 
 ## LKVIEW-READY View-certified readiness and owner hand-off
 
-status: claimed LK-B 2026-12-07
+status: written 44d4b7b5a26c2acf308fc695ae4053a5cfc4abeb
 files: keeper/src/advances/owner.rs; keeper/src/store/owner/{incoming,views,codec}.rs; server/src/{forwarding,advance_forwarder}.rs
 obligation: A current read uses only durable watermarks from authenticated members of the requested view. The complete-through time is their minimum, and an unavailable view or partial backfill returns Busy without a cursor. Only a previous ranked owner may relay checkpoint histories to a current ranked owner. The first later checkpoint received at a replica is not a retention proof. An actual source retention gap advances an explicit owner floor before any suffix is exposed. Snapshot and tail replay preserve watermarks, floor evidence and ordering.
 maps-to: `Views`; `OwnerStream::complete_view`; `Checkpoints::{next_carried,at,record_floor}`; `handoff_lane`.
