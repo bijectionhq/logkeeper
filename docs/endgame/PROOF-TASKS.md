@@ -848,7 +848,7 @@ mutation-controls: Admit loss after a successful fence or substitute a fresh
   observation in an Ended refusal. Each mutation must fail its obligation.
 
 ## W2d-successor-effects A seal plan carries the cut into the committed head
-status: claimed LK-B 2026-12-07 (End-over-Lost-basis evidence carry-forward pending, see ruling)
+status: written 1f2f8367a56d7115ee069d3cea77809ec218b8da
 files: contract/src/seal_plan.rs; src/log/heads/seal.rs; testkit/src/reference/heads.rs
 obligation: Prove that a plan either supplies the complete settled head or
   requests exactly the genesis or birth lookup needed to complete it. A hot
