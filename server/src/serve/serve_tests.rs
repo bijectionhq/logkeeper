@@ -169,6 +169,14 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
         id, Zone::new(zone).unwrap(), Some(cell.clone()),
     ), 100);
     let store = Arc::new(SegmentStore::open(&dir.path().join("source"), settings(SOURCE, "a")).unwrap());
+    let scope = Scope { cell: cell.clone(), pool: PoolId::new("p").unwrap() };
+    let stream = AdvanceStream { scope: scope.clone(), birth: 1, range: Default::default() };
+    let view = logkeeper_proto::ViewSnapshot {
+        members: [SOURCE, SLOW, OTHER].into_iter().map(|keeper| {
+            logkeeper_contract::SourceIncarnation { keeper, incarnation: 1 }
+        }).collect(),
+        ranges: vec![logkeeper_proto::RangeId { bounds: stream.range.clone(), birth: 1 }],
+    };
     let mut discovery = Vec::new();
     let mut listeners = Vec::new();
     for (id, name, cell_name) in [(SOURCE, "a", "c"), (SLOW, "b", "c"), (OTHER, "c", "c"), (FOREIGN, "d", "foreign")] {
@@ -179,6 +187,17 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
         let segments = if id == SOURCE { store.clone() } else {
             Arc::new(SegmentStore::open(&dir.path().join(name), settings(id, name)).unwrap())
         };
+        segments.install_owner_view(scope.clone(), 1, &view);
+        if id != FOREIGN {
+            for source in view.members.iter().copied().filter(|source| source.keeper != SOURCE) {
+                let peer = logkeeper_contract::Caller { node: NodeId(source.keeper.0), ..identity.caller().clone() };
+                for mutation in [OwnerMutation::Backfill { source, floor: 0, through: 0 },
+                    OwnerMutation::Watermark { source, through: 0, at_us: 0 }] {
+                    assert_eq!(segments.step(&peer, SegRequest::OwnerAdvance { stream: stream.clone(), view: 1, mutation }).unwrap(),
+                        SegReply::OwnerAdvanced { seq: 0 });
+                }
+            }
+        }
         let service = Arc::new(KeeperService(segments));
         let served_cell = identity.caller().scope.cell.clone();
         listeners.push(tokio::spawn(async move {
@@ -230,7 +249,6 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
         chain
     });
     let chain = append(1, chain_base(segment));
-    let stream = AdvanceStream { scope: Scope { cell: db.cell, pool: db.pool }, birth: 1, range: Default::default() };
     let origin = store.outbox_origin(&stream.scope).unwrap();
     store.install_source_lease(stream.scope.clone(), logkeeper_proto::KeeperLease {
         member: logkeeper_contract::SourceIncarnation { keeper: SOURCE, incarnation: 1 },
@@ -240,7 +258,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     }).unwrap();
     let cut = store.sample_source_cut(&stream.scope).unwrap();
     let membership = [SLOW, OTHER, FOREIGN, OTHER];
-    let forwarder = Arc::new(AdvanceForwarder::new(store.clone(), gate.clone(), stream.clone(), &membership));
+    let forwarder = Arc::new(AdvanceForwarder::new(store.clone(), gate.clone(), stream.clone(), 1, &membership));
     assert_eq!(forwarder.owners(), stream.owners(&membership).as_slice());
     assert_eq!(forwarder.forward(SOURCE, &cut).await, Err(OwnerReadError::Invalid));
     let waiting = tokio::spawn({
@@ -264,7 +282,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     assert_eq!(forwarder.forward(FOREIGN, &cut).await, Err(OwnerReadError::Invalid));
     let later = store.sample_source_cut(&stream.scope).unwrap();
     assert_eq!(forwarder.forward(SLOW, &later).await, Ok(AdvanceDelivery::WatermarkDelivered));
-    let active = AdvanceForwarder::new(store.clone(), gate.clone(), stream.clone(), &[SOURCE, SLOW, OTHER]);
+    let active = AdvanceForwarder::new(store.clone(), gate.clone(), stream.clone(), 1, &[SOURCE, SLOW, OTHER]);
     assert_eq!(active.forward(SOURCE, &later).await, Ok(AdvanceDelivery::WatermarkDelivered));
     let origin = active.replicate_checkpoint(SLOW, None).await.unwrap().unwrap();
     assert_eq!((origin.owner, origin.seq), (SOURCE, 0));
@@ -275,7 +293,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     assert_eq!(origin_elsewhere, origin);
     assert_eq!(active.replicate_checkpoint(OTHER, Some(&origin_elsewhere)).await, Ok(Some(checkpoint)));
     let request = |cursor| SegRequest::ReadAdvances {
-        stream: stream.clone(), interval: stream.range.clone(), cursor, limit: 1,
+        view: 1, stream: stream.clone(), interval: stream.range.clone(), cursor, limit: 1,
     };
     let SegReply::OwnerPage(first) = reader.call(SOURCE, request(None)).await.unwrap() else {
         panic!("source owner must return the first seal");
@@ -293,20 +311,14 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     assert_eq!(second.entries[0].advance.src_seq, 2);
     assert_eq!(second.entries[0].advance.evidence.seal.last, Lsn(2));
     assert_eq!(
-        reader.call(SLOW, SegRequest::AdvancePosition { stream: stream.clone() }).await.unwrap(),
+        reader.call(SLOW, SegRequest::AdvancePosition { stream: stream.clone(), view: 1 }).await.unwrap(),
         SegReply::AdvancePosition(second.next),
     );
     let stop = tokio_util::sync::CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
     let routes = crate::forwarding::start(store.clone(), stop.clone(), &mut tasks);
     routes.publish(crate::forwarding::RoutingUpdate {
-        scope: stream.scope.clone(), epoch: 1, transport_revision: 0, transport: gate,
-        view: logkeeper_proto::ViewSnapshot {
-            members: [SOURCE, SLOW, OTHER].into_iter().map(|keeper| {
-                logkeeper_contract::SourceIncarnation { keeper, incarnation: 1 }
-            }).collect(),
-            ranges: vec![logkeeper_proto::RangeId { bounds: stream.range.clone(), birth: 1 }],
-        },
+        scope: stream.scope.clone(), epoch: 1, transport_revision: 0, transport: gate, view, predecessor: None,
     });
     let before = store.sample_source_cut(&stream.scope).unwrap();
     assert!(matches!(active.forward(SLOW, &before).await, Ok(AdvanceDelivery::WatermarkDelivered)));
@@ -314,7 +326,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     for owner in [SOURCE, SLOW, OTHER] {
         tokio::time::timeout(WAIT, async {
             loop {
-                let request = SegRequest::AdvancePosition { stream: stream.clone() };
+                let request = SegRequest::AdvancePosition { stream: stream.clone(), view: 1 };
                 if matches!(reader.call(owner, request).await.unwrap(), SegReply::AdvancePosition(cursor) if cursor.seq == 3) {
                     break;
                 }

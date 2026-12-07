@@ -1455,3 +1455,11 @@ files: server/src/{forwarding,membership,serve}.rs; keeper/src/advances.rs; keep
 obligation: Each acceptor queues its own synced WAL evidence. The queue coalesces keys and reopens from checkpoint metadata without loading evidence payloads. A serving keeper uses the active view's range birth and rendezvous owners, independently delivers to every ranked owner, and replicates a synced local checkpoint to each peer. No forwarding request can delay an Append acknowledgement. An idle scheduling turn takes only bounded local work.
 maps-to: `AdvanceFeed::take_dispatch`; `Route::start`; `source_lane`; `checkpoint_lane`; `AdvanceStream::owners`.
 mutation-controls: queue before sync, ignore a recovered key or non-owner acceptor, reuse a retired range identity, wait on a stalled owner before driving another, or require forwarding before Append acknowledges.
+
+## LKVIEW-READY View-certified readiness and owner hand-off
+
+status: todo
+files: keeper/src/advances/owner.rs; keeper/src/store/owner/{incoming,views,codec}.rs; server/src/{forwarding,advance_forwarder}.rs
+obligation: A current read uses only durable watermarks from authenticated members of the requested view. The complete-through time is their minimum, and an unavailable view or partial backfill returns Busy without a cursor. Only a previous ranked owner may relay checkpoint histories to a current ranked owner. The first later checkpoint received at a replica is not a retention proof. An actual source retention gap advances an explicit owner floor before any suffix is exposed. Snapshot and tail replay preserve watermarks, floor evidence and ordering.
+maps-to: `Views`; `OwnerStream::complete_view`; `Checkpoints::{next_carried,at,record_floor}`; `handoff_lane`.
+mutation-controls: count a watermark from the wrong view, take the maximum time, let a non-owner relay history, treat the first later full checkpoint as expired, or return an owner page across a known source gap.

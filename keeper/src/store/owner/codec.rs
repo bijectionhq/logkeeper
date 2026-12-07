@@ -11,10 +11,11 @@ use crate::advances::{OwnerImage, OwnerImageHead};
 pub(super) enum Record {
     Backfill { source: SourceIncarnation, floor: u64, through: u64 },
     Accepted { seq: u64, advance: SourceAdvance },
-    Watermark { source: SourceIncarnation, through: u64, at_us: i64 },
+    Watermark { source: SourceIncarnation, through: u64, at_us: i64, view: u64 },
     Checkpoint { at_us: i64, checkpoint: OwnerCheckpoint },
     Replica { at_us: i64, checkpoint: OwnerCheckpoint },
     Prune { now_us: i64, keys: u32 },
+    CheckpointFloor { owner: KeeperId, generation: u128, floor: u64 },
 }
 
 pub(super) fn header(stream: &AdvanceStream, owner: KeeperId) -> Vec<u8> {
@@ -67,6 +68,12 @@ fn put_advance(out: &mut Vec<u8>, advance: &SourceAdvance) {
     out.extend_from_slice(&advance.evidence.genesis.bytes());
 }
 
+fn put_checkpoint_floor(out: &mut Vec<u8>, owner: KeeperId, generation: u128, floor: u64) {
+    out.extend_from_slice(&owner.0.to_be_bytes());
+    out.extend_from_slice(&generation.to_be_bytes());
+    out.extend_from_slice(&floor.to_be_bytes());
+}
+
 fn put_time(out: &mut Vec<u8>, time: Option<i64>) {
     out.push(u8::from(time.is_some()));
     if let Some(time) = time {
@@ -92,13 +99,14 @@ pub(super) fn decode_image_head(bytes: &[u8]) -> Option<OwnerImageHead> {
 pub(super) fn encode_image(image: &OwnerImage) -> Vec<u8> {
     let mut out = Vec::new();
     match image {
-        OwnerImage::Source { id, backfill_floor, backfill_through, high, retired_floor, watermark } => {
+        OwnerImage::Source { id, backfill_floor, backfill_through, high, retired_floor, watermark, view } => {
             out.push(1);
             put_source(&mut out, *id);
             for seq in [backfill_floor, backfill_through, high, retired_floor] {
                 out.extend_from_slice(&seq.to_be_bytes());
             }
             put_time(&mut out, *watermark);
+            out.extend_from_slice(&view.to_be_bytes());
         }
         OwnerImage::Shard { key, last_at, owner_floor, source_floors } => {
             out.push(2);
@@ -112,6 +120,10 @@ pub(super) fn encode_image(image: &OwnerImage) -> Vec<u8> {
             out.extend_from_slice(&retained_at.to_be_bytes());
             out.extend_from_slice(&entry.seq.to_be_bytes());
             put_advance(&mut out, &entry.advance);
+        }
+        OwnerImage::CheckpointFloor { owner, generation, floor } => {
+            out.push(5);
+            put_checkpoint_floor(&mut out, *owner, *generation, *floor);
         }
         OwnerImage::Checkpoint { retained_at, checkpoint } => {
             out.push(4);
@@ -127,7 +139,7 @@ pub(super) fn decode_image(bytes: &[u8], stream: &AdvanceStream) -> Option<Owner
     let image = match input.take::<1>()?[0] {
         1 => OwnerImage::Source {
             id: input.source()?, backfill_floor: input.seq()?, backfill_through: input.seq()?,
-            high: input.seq()?, retired_floor: input.seq()?, watermark: input.optional_time()?,
+            high: input.seq()?, retired_floor: input.seq()?, watermark: input.optional_time()?, view: input.seq()?,
         },
         2 => OwnerImage::Shard {
             key: input.key()?, last_at: i64::from_be_bytes(input.take()?), owner_floor: input.seq()?,
@@ -137,6 +149,7 @@ pub(super) fn decode_image(bytes: &[u8], stream: &AdvanceStream) -> Option<Owner
             retained_at: i64::from_be_bytes(input.take()?),
             entry: OwnerAdvance { seq: input.seq()?, advance: input.advance()? },
         },
+        5 => OwnerImage::CheckpointFloor { owner: KeeperId(u128::from_be_bytes(input.take()?)), generation: u128::from_be_bytes(input.take()?), floor: input.seq()? },
         4 => OwnerImage::Checkpoint { retained_at: i64::from_be_bytes(input.take()?), checkpoint: input.checkpoint(stream)? },
         _ => return None,
     };
@@ -158,11 +171,12 @@ impl Record {
                 out.extend_from_slice(&seq.to_be_bytes());
                 put_advance(&mut out, advance);
             }
-            Self::Watermark { source, through, at_us } => {
+            Self::Watermark { source, through, at_us, view } => {
                 out.push(3);
                 put_source(&mut out, *source);
                 out.extend_from_slice(&through.to_be_bytes());
                 out.extend_from_slice(&at_us.to_be_bytes());
+                out.extend_from_slice(&view.to_be_bytes());
             }
             Self::Checkpoint { at_us, checkpoint } => {
                 out.push(4);
@@ -173,6 +187,10 @@ impl Record {
                 out.push(5);
                 out.extend_from_slice(&at_us.to_be_bytes());
                 put_checkpoint(&mut out, checkpoint);
+            }
+            Self::CheckpointFloor { owner, generation, floor } => {
+                out.push(7);
+                put_checkpoint_floor(&mut out, *owner, *generation, *floor);
             }
             Self::Prune { now_us, keys } => {
                 out.push(6);
@@ -195,13 +213,14 @@ impl Record {
             3 => Self::Watermark {
                 source: input.source()?,
                 through: input.seq()?,
-                at_us: i64::from_be_bytes(input.take()?),
+                at_us: i64::from_be_bytes(input.take()?), view: input.seq()?,
             },
             4 => Self::Checkpoint {
                 at_us: i64::from_be_bytes(input.take()?),
                 checkpoint: input.checkpoint(stream)?,
             },
             5 => Self::Replica { at_us: i64::from_be_bytes(input.take()?), checkpoint: input.checkpoint(stream)? },
+            7 => Self::CheckpointFloor { owner: KeeperId(u128::from_be_bytes(input.take()?)), generation: u128::from_be_bytes(input.take()?), floor: input.seq()? },
             6 => Self::Prune {
                 now_us: i64::from_be_bytes(input.take()?),
                 keys: u32::from_be_bytes(input.take()?),

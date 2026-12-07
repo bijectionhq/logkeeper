@@ -343,7 +343,7 @@ impl<L: SegmentReads> SegmentReads for FaultLog<L> {
 
 impl<L: PoolFeed> PoolFeed for FaultLog<L> {
     fn advances<'a>(
-        &'a self, stream: &'a AdvanceStream, owners: &'a [KeeperId], cursor: Option<&'a OwnerCursor>,
+        &'a self, stream: &'a AdvanceStream, view: u64, owners: &'a [KeeperId], cursor: Option<&'a OwnerCursor>,
         interval: &'a FeedKeyRange, limit: usize,
     ) -> BoxFuture<'a, ReadResult<OwnerPage>> {
         let fault = self.faults.take_refusal(LogCall::Advances);
@@ -351,14 +351,14 @@ impl<L: PoolFeed> PoolFeed for FaultLog<L> {
             if let Some(refusal) = fault {
                 return Err(refusal);
             }
-            self.inner.advances(stream, owners, cursor, interval, limit).await
+            self.inner.advances(stream, view, owners, cursor, interval, limit).await
         })
     }
 
     fn advance_position<'a>(
-        &'a self, stream: &'a AdvanceStream, owners: &'a [KeeperId],
+        &'a self, stream: &'a AdvanceStream, view: u64, owners: &'a [KeeperId],
     ) -> BoxFuture<'a, ReadResult<OwnerCursor>> {
-        self.inner.advance_position(stream, owners)
+        self.inner.advance_position(stream, view, owners)
     }
 }
 
@@ -616,8 +616,8 @@ mod tests {
                 floor: OwnerCursor { generation: 3, seq: 12, stream: stream.clone(), owner },
             };
             log.inject(LogCall::Advances, retired.clone().into());
-            assert_eq!(log.advances(&stream, &[owner], None, &stream.range, 1).await, Err(retired));
-            assert!(log.advances(&stream, &[owner], None, &stream.range, 1).await.unwrap().entries.is_empty());
+            assert_eq!(log.advances(&stream, 1, &[owner], None, &stream.range, 1).await, Err(retired));
+            assert!(log.advances(&stream, 1, &[owner], None, &stream.range, 1).await.unwrap().entries.is_empty());
         });
     }
 

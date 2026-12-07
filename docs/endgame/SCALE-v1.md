@@ -329,7 +329,7 @@ tail use the owner-addressed wire. A selection over feed-key shards calls only t
 owners. The RTDB routing and serving schedule remain separate integration work.
 
 The keeper's owner state implements indexed pages, checkpoint reconstruction and the one-page
-translation. Its `LKAOWN05` journal binds the stream, owner and generation. An atomically replaced
+translation. Its `LKAOWN06` journal binds the stream, owner and generation. An atomically replaced
 snapshot keeps the retained entries, exact floors, durable checkpoints and source progress.
 Opening a journal reads its snapshot and tail. The journal refuses earlier versions.
 The serving process uses an index of due journals to reclaim expired keys and rewrite each
@@ -463,6 +463,11 @@ expires only when it is a real retention gap on every live owner.
 per-source backfill floor; it answers `Busy` until it holds a forwarded watermark from every member of V
 and, for a cursor below a source's backfill floor, until that source's backfill completes. The old
 owner keeps serving until V plus a grace period.
+Owner reads bind the caller's view, and a keeper serves only the ranked ranges for that view.
+The journal indexes durable watermarks by view and returns `Busy` until the expected membership
+has finished backfill for that epoch. A prior owner can relay owned or replicated checkpoint
+history to a newly ranked owner during the grace period. A late full checkpoint alone is no proof
+an earlier cursor expired. A pruned predecessor or an authenticated retirement floor is required.
 
 **Client rule.** Read from the same owner. On owner loss or `Busy`, send the same cursor to the next live
 owner in `O_E(S)`. Reconcile the interval from RTDB's head feed only on a `CursorExpired` that every

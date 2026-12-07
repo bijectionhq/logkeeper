@@ -125,15 +125,15 @@ fn gaps_hold_back_backfill_and_watermarks_and_retries_keep_the_owner_position() 
     assert!(b.begin_backfill(new_x, 1, 3));
     assert_eq!(b.page(None, &stream().range, 1), Err(OwnerReadError::Busy));
     assert_eq!(b.ingest(observation(new_x, 3)), Err(OwnerReadError::Busy));
-    assert!(!b.watermark(new_x, 3, 10));
+    assert!(!b.watermark(new_x, 3, 10, 1));
     assert_eq!(ingest(&mut b, new_x, 2), 1);
     assert_eq!(ingest(&mut b, new_x, 2), 1);
     assert_eq!(ingest(&mut b, new_x, 3), 2);
     assert_eq!(b.ingest(observation(X, 3)), Err(OwnerReadError::Busy));
-    assert!(b.watermark(new_x, 3, 10));
-    assert!(b.watermark(X, 0, 5));
+    assert!(b.watermark(new_x, 3, 10, 1));
+    assert!(b.watermark(X, 0, 5, 1));
     assert_eq!(page(&b, None, 2).complete_through, None);
-    assert!(b.watermark(Y, 0, 8));
+    assert!(b.watermark(Y, 0, 8, 1));
     assert_eq!(page(&b, None, 2).complete_through, Some(5));
     assert_eq!(b.ingest(observation(X, 1)), Err(OwnerReadError::Invalid));
 
@@ -141,7 +141,7 @@ fn gaps_hold_back_backfill_and_watermarks_and_retries_keep_the_owner_position() 
     let origin = a.checkpoint(0);
     let cursor = origin.position.clone();
     assert!(b.replicate_checkpoint(origin, 0));
-    assert_eq!(b.page(Some(&cursor), &stream().range, 2), Err(OwnerReadError::Busy));
+    assert!(matches!(b.page(Some(&cursor), &stream().range, 2), Err(OwnerReadError::CursorExpired { .. })));
 }
 
 #[test]
@@ -225,4 +225,31 @@ fn translated_floor_checks_the_affected_interval_and_each_source() {
     let right = FeedKeyRange { start: FeedKey::new(b"b".to_vec()).unwrap(), end: None };
     assert!(matches!(b.page(Some(&origin), &stream().range, 1), Err(OwnerReadError::CursorExpired { .. })));
     assert_eq!(delivered(&b.page(Some(&origin), &right, 1).unwrap()), [(3, Y, 1)]);
+}
+
+#[test]
+fn a_later_full_checkpoint_does_not_expire_an_older_cursor_during_handoff() {
+    let mut b = owner(B, 8);
+    let old = OwnerCursor { stream: stream(), owner: A, generation: 7, seq: 0 };
+    let later = OwnerCursor { seq: 5, ..old.clone() };
+    assert!(b.replicate_checkpoint(OwnerCheckpoint { position: later, previous: None, changes: Default::default() }, 1));
+    assert_eq!(b.page(Some(&old), &stream().range, 1), Err(OwnerReadError::Busy));
+    assert!(b.replicate_checkpoint(OwnerCheckpoint { position: old.clone(), previous: None, changes: Default::default() }, 2));
+    assert!(b.page(Some(&old), &stream().range, 1).is_ok());
+}
+
+#[test]
+fn a_lost_source_prefix_leaves_an_explicit_owner_floor_after_backfill() {
+    let mut b = owner(B, 8);
+    ingest(&mut b, X, 1);
+    let old = page(&b, None, 1).next;
+    assert!(b.begin_backfill(X, 4, 5));
+    assert_eq!(b.page(Some(&old), &stream().range, 1), Err(OwnerReadError::Busy));
+    ingest(&mut b, X, 5);
+    assert!(b.watermark(X, 5, 10, 2));
+    let Err(OwnerReadError::CursorExpired { floor }) = b.page(Some(&old), &stream().range, 1) else {
+        panic!("a lost source prefix must name an owner floor");
+    };
+    assert_eq!(floor.seq, old.seq + 1);
+    assert_eq!(page(&b, Some(&floor), 1).entries[0].advance.src_seq, 5);
 }

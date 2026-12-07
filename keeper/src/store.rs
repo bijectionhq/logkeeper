@@ -24,7 +24,7 @@ use std::time::Instant;
 use logkeeper_contract::{AdvanceStream, Caller, CellId, FeedKey, MAX_ADVANCES, OwnerCheckpoint, OwnerCursor, Scope, SourceIncarnation};
 #[cfg(test)]
 use logkeeper_contract::KeeperId;
-use logkeeper_proto::{KeeperLease, SegRefusal, SegReply, SegRequest};
+use logkeeper_proto::{KeeperLease, SegRefusal, SegReply, SegRequest, ViewSnapshot};
 use parking_lot::Mutex;
 
 use crate::core::Segments;
@@ -138,11 +138,11 @@ impl SegmentStore {
     pub fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
         match request {
             SegRequest::Witness { cell, nonce } => self.witness(caller, &cell, &nonce),
-            SegRequest::OwnerAdvance { stream, mutation } => self.owner_journals.receive(caller, stream, mutation, (self.clock)()),
-            SegRequest::ReadAdvances { stream, cursor, interval, limit } => {
-                self.owner_journals.page(caller, stream, cursor.as_ref(), &interval, limit as usize)
+            SegRequest::OwnerAdvance { stream, view, mutation } => self.owner_journals.receive(caller, stream, view, mutation, (self.clock)()),
+            SegRequest::ReadAdvances { stream, view, cursor, interval, limit } => {
+                self.owner_journals.page(caller, stream, view, cursor.as_ref(), &interval, limit as usize, (self.clock)())
             }
-            SegRequest::AdvancePosition { stream } => self.owner_journals.position(caller, stream),
+            SegRequest::AdvancePosition { stream, view } => self.owner_journals.position(caller, stream, view, (self.clock)()),
             SegRequest::Query { .. } | SegRequest::Read { .. } | SegRequest::Describe { .. } | SegRequest::PlainBatch { .. }
             => {
                 Ok(self.commit.read(caller, request))
@@ -251,8 +251,18 @@ impl SegmentStore {
     /// chain. A new owner replica starts at the first full checkpoint.
     pub fn next_owner_checkpoint(
         &self, stream: AdvanceStream, after: Option<&OwnerCursor>,
-    ) -> io::Result<Option<OwnerCheckpoint>> {
+    ) -> io::Result<Option<(OwnerCheckpoint, Option<u64>)>> {
         self.owner_journals.checkpoint(stream, after, (self.clock)())
+    }
+
+    /// Seek one locally retained checkpoint link from a previous owner view.
+    pub fn next_carried_checkpoint(&self, stream: AdvanceStream, after: Option<&OwnerCursor>) -> io::Result<Option<(OwnerCheckpoint, Option<u64>)>> {
+        self.owner_journals.carried_checkpoint(stream, after)
+    }
+
+    /// Publish an applied signed directory view to the keeper's owner ports.
+    pub fn install_owner_view(&self, scope: Scope, view: u64, snapshot: &ViewSnapshot) {
+        self.owner_journals.install_view(scope, view, snapshot, (self.clock)());
     }
 
     /// Take streams whose synced local checkpoint chain has advanced.

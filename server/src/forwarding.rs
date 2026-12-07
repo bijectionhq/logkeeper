@@ -58,6 +58,7 @@ pub(crate) struct RoutingUpdate {
     pub epoch: u64,
     pub transport_revision: u64,
     pub view: ViewSnapshot,
+    pub predecessor: Option<(u64, ViewSnapshot)>,
     pub transport: Arc<dyn Transport>,
 }
 
@@ -128,7 +129,17 @@ async fn run(
                 let members: Vec<_> = update.view.members.iter().map(|member| member.keeper).collect();
                 let streams = update.view.ranges.into_iter().map(|range| {
                     let stream = AdvanceStream { scope: update.scope.clone(), range: range.bounds, birth: range.birth };
-                    let route = Route::start(store.clone(), update.transport.clone(), stream, &members, capacity.clone());
+                    let previous = update.predecessor.as_ref().and_then(|(epoch, before)| {
+                        let ranges = &before.ranges;
+                        let at = ranges.binary_search_by(|range| range.bounds.start.cmp(&stream.range.start)).ok()?;
+                        let prior = &ranges[at];
+                        (prior.birth == stream.birth && prior.bounds == stream.range).then(|| {
+                            let members: Vec<_> = before.members.iter().map(|member| member.keeper).collect();
+                            (*epoch, stream.owners(&members))
+                        })
+                    });
+                    let previous = previous.as_ref().map(|(epoch, owners)| (*epoch, owners.as_slice()));
+                    let route = Route::start(store.clone(), update.transport.clone(), stream, update.epoch, &members, previous, capacity.clone());
                     (route.stream.range.start.clone(), route)
                 }).collect();
                 views.insert(update.scope, ActiveView { epoch: update.epoch, transport_revision: update.transport_revision, streams });
@@ -154,10 +165,10 @@ async fn run(
 }
 
 impl Route {
-    fn start(store: Arc<SegmentStore>, transport: Arc<dyn Transport>, stream: AdvanceStream, members: &[KeeperId], capacity: Arc<Semaphore>) -> Self {
+    fn start(store: Arc<SegmentStore>, transport: Arc<dyn Transport>, stream: AdvanceStream, view: u64, members: &[KeeperId], previous: Option<(u64, &[KeeperId])>, capacity: Arc<Semaphore>) -> Self {
         let stop = CancellationToken::new();
         let local = KeeperId(transport.node_id().0);
-        let forwarder = Arc::new(AdvanceForwarder::new(store.clone(), transport, stream.clone(), members));
+        let forwarder = Arc::new(AdvanceForwarder::new(store.clone(), transport, stream.clone(), view, members));
         let is_owner = forwarder.owners().contains(&local);
         let peers = forwarder.owners().iter().map(|&owner| {
             let signals = Signals::default();
@@ -172,6 +183,12 @@ impl Route {
                 let (forwarder, stop, ready, capacity) = (forwarder.clone(), stop.clone(), signals.checkpoint.clone(), capacity.clone());
                 tokio::spawn(async move {
                     let _ = stop.run_until_cancelled(checkpoint_lane(&forwarder, owner, &ready, &capacity)).await;
+                });
+            }
+            if let Some((epoch, previous)) = previous && previous.contains(&local) && !previous.contains(&owner) {
+                let (forwarder, stop, capacity) = (forwarder.clone(), stop.clone(), capacity.clone());
+                tokio::spawn(async move {
+                    let _ = stop.run_until_cancelled(handoff_lane(&forwarder, owner, epoch, &capacity)).await;
                 });
             }
             signals
@@ -233,6 +250,20 @@ async fn checkpoint_lane(forwarder: &AdvanceForwarder, owner: KeeperId, ready: &
                     tokio::time::sleep(RETRY).await;
                 }
             }
+        }
+    }
+}
+
+async fn handoff_lane(forwarder: &AdvanceForwarder, owner: KeeperId, previous: u64, capacity: &Semaphore) {
+    let mut after = None;
+    loop {
+        let permit = capacity.acquire().await.expect("checkpoint hand-off capacity");
+        let result = tokio::time::timeout(TURN, forwarder.hand_off_checkpoint(owner, previous, after.as_ref())).await;
+        drop(permit);
+        match result {
+            Ok(Ok(Some(position))) => after = Some(position),
+            Ok(Ok(None)) => return,
+            _ => tokio::time::sleep(RETRY).await,
         }
     }
 }

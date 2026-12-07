@@ -104,6 +104,10 @@ impl WireWriter {
         self.u128(source.keeper.0);
         self.u128(source.incarnation);
     }
+    fn optional_position(&mut self, sequence: Option<u64>) {
+        self.u8(u8::from(sequence.is_some()));
+        if let Some(sequence) = sequence { self.u64(sequence); }
+    }
     fn owner_checkpoint(&mut self, checkpoint: &OwnerCheckpoint) {
         self.cursor(&checkpoint.position);
         self.u8(u8::from(checkpoint.previous.is_some()));
@@ -261,9 +265,10 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.blob(cell.as_str().as_bytes());
             out.put(nonce);
         }
-        SegRequest::ReadAdvances { stream, cursor, interval, limit } => {
+        SegRequest::ReadAdvances { stream, view, cursor, interval, limit } => {
             out.u8(15);
             out.stream(stream);
+            out.u64(*view);
             out.u8(u8::from(cursor.is_some()));
             if let Some(cursor) = cursor {
                 out.cursor(cursor);
@@ -272,13 +277,15 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.u32(*limit);
             out.blob(&[]); // Reserved request extension.
         }
-        SegRequest::AdvancePosition { stream } => {
+        SegRequest::AdvancePosition { stream, view } => {
             out.u8(16);
             out.stream(stream);
+            out.u64(*view);
         }
-        SegRequest::OwnerAdvance { stream, mutation } => {
+        SegRequest::OwnerAdvance { stream, view, mutation } => {
             out.u8(14);
             out.stream(stream);
+            out.u64(*view);
             match mutation {
                 OwnerMutation::Backfill { source, floor, through } => {
                     out.u8(1);
@@ -302,9 +309,16 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
                     out.u64(*through);
                     out.put(&at_us.to_be_bytes());
                 }
-                OwnerMutation::Replicate(checkpoint) => {
+                OwnerMutation::Replicate { checkpoint, retired_before } => {
                     out.u8(4);
                     out.owner_checkpoint(checkpoint);
+                    out.optional_position(*retired_before);
+                }
+                OwnerMutation::Relay { predecessor, checkpoint, retired_before } => {
+                    out.u8(5);
+                    out.u64(*predecessor);
+                    out.owner_checkpoint(checkpoint);
+                    out.optional_position(*retired_before);
                 }
             }
         }

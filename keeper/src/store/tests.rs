@@ -650,22 +650,28 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     };
     let source = next.source;
     let watermark = source_store.source_watermark(&next, &cut).unwrap().unwrap();
+    let idle = SourceIncarnation { keeper: KeeperId(2), incarnation: 2 };
+    let snapshot = ViewSnapshot { members: vec![source, idle], ranges: vec![logkeeper_proto::RangeId {
+        bounds: stream.range.clone(), birth: stream.birth,
+    }] };
     let owner_path = root.path().join("owner");
     let owner_clock = Arc::new(AtomicI64::new(WALL_US));
     let open_owner = || {
         let clock = Arc::clone(&owner_clock);
-        SegmentStore::open_with_clock(
+        let store = SegmentStore::open_with_clock(
             &owner_path,
             StoreSettings::new(KeeperIdentity::unsigned(KeeperId(2), Zone::new("b").unwrap(),
                 Some(stream.scope.cell.clone())), 1_000),
             Arc::new(move || clock.load(Ordering::SeqCst)),
-        ).unwrap()
+        ).unwrap();
+        store.install_owner_view(stream.scope.clone(), 1, &snapshot);
+        store
     };
     let owner = open_owner();
     let mut peer = caller();
     peer.scope.pool = PoolId::new(PoolId::KEEPERS).unwrap();
     let receive = |store: &SegmentStore, peer: &Caller, mutation| {
-        let request = SegRequest::OwnerAdvance { stream: stream.clone(), mutation };
+        let request = SegRequest::OwnerAdvance { stream: stream.clone(), view: 1, mutation };
         let request = wire::decode_request(&wire::encode_request(&request)).unwrap();
         store.step(peer, request).unwrap()
     };
@@ -675,14 +681,14 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     let ack = |seq| SegReply::OwnerAdvanced { seq };
     let read = |store: &SegmentStore, reader: &Caller, cursor| {
         let request = SegRequest::ReadAdvances {
-            stream: stream.clone(), interval: stream.range.clone(), cursor, limit: 1,
+            view: 1, stream: stream.clone(), interval: stream.range.clone(), cursor, limit: 1,
         };
         let request = wire::decode_request(&wire::encode_request(&request)).unwrap();
         let reply = store.step(reader, request).unwrap();
         wire::decode_reply(&wire::encode_reply(&reply)).unwrap()
     };
     let tail = |store: &SegmentStore| {
-        store.step(&caller(), SegRequest::AdvancePosition { stream: stream.clone() }).unwrap()
+        store.step(&caller(), SegRequest::AdvancePosition { stream: stream.clone(), view: 1 }).unwrap()
     };
     let start = OwnerMutation::Backfill { source, floor: 0, through: 2 };
     for outsider in [
@@ -710,25 +716,29 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     let owner = open_owner();
     assert_eq!(send(&owner, start), ack(1));
     assert_eq!(send(&owner, OwnerMutation::Forward(entries[0].clone())), ack(1));
-    assert_eq!(send(&owner, OwnerMutation::Backfill { source, floor: 2, through: 2 }), busy);
     assert_eq!(send(&owner, OwnerMutation::Forward(entries[1].clone())), ack(2));
     assert_eq!(send(&owner, close), ack(2));
+    assert_eq!(read(&owner, &caller(), None), busy);
+    assert_eq!(tail(&owner), busy);
+    let idle_caller = Caller { node: NodeId(2), ..peer.clone() };
+    assert_eq!(receive(&owner, &idle_caller, OwnerMutation::Backfill { source: idle, floor: 0, through: 0 }), ack(0));
+    assert_eq!(receive(&owner, &idle_caller, OwnerMutation::Watermark { source: idle, through: 0, at_us: watermark.at_us - 1 }), ack(0));
     let SegReply::OwnerPage(first) = read(&owner, &caller(), None) else {
         panic!("ready owner must expose the forwarded prefix");
     };
     assert_eq!(first.entries[0].advance, entries[0]);
     assert_eq!(first.next.owner, KeeperId(2));
-    assert_eq!(first.complete_through, Some(watermark.at_us));
+    assert_eq!(first.complete_through, Some(watermark.at_us - 1));
     let SegReply::OwnerPage(second) = read(&owner, &caller(), Some(first.next)) else {
         panic!("owner cursor must resume the same generation");
     };
     assert_eq!(second.entries[0].advance, entries[1]);
     assert_eq!(tail(&owner), SegReply::AdvancePosition(second.next.clone()));
     let position = OwnerCursor { stream: stream.clone(), generation: 4, owner: KeeperId(1), seq: 0 };
-    let origin = OwnerMutation::Replicate(OwnerCheckpoint { position: position.clone(), previous: None, changes: Default::default() });
-    let delta = OwnerMutation::Replicate(OwnerCheckpoint {
+    let origin = OwnerMutation::Replicate { checkpoint: OwnerCheckpoint { position: position.clone(), previous: None, changes: Default::default() }, retired_before: None };
+    let delta = OwnerMutation::Replicate { checkpoint: OwnerCheckpoint {
         position: OwnerCursor { seq: 2, ..position }, previous: Some(0), changes: [(source, 2)].into(),
-    });
+    }, retired_before: None };
     assert_eq!(receive(&owner, &Caller { node: NodeId(3), ..peer.clone() }, origin.clone()), refused);
     assert_eq!(send(&owner, delta.clone()), busy);
     assert_eq!(send(&owner, origin), ack(0));
@@ -787,7 +797,7 @@ fn source_watermark_survives_reopen_and_bounds_later_assignments_after_clock_rol
     test_source_lease(&store, &other_scope);
     let other_cut = store.sample_source_cut(&other_scope).unwrap();
     assert_eq!(store.source_watermark(&first, &other_cut).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    assert!(owner.watermark(watermark.through.source, watermark.through.sequence, watermark.at_us));
+    assert!(owner.watermark(watermark.through.source, watermark.through.sequence, watermark.at_us, 1));
     drop(store);
 
     time.store(WALL_US - 1_000, Ordering::SeqCst);
@@ -1552,7 +1562,7 @@ fn owner_wal_replays_positions_watermarks_and_replicated_checkpoints() {
     assert_eq!(a.ingest(last.clone()).unwrap(), Ok(2));
     assert_eq!(b.ingest(first).unwrap(), Ok(1));
     assert_eq!(b.ingest(last.clone()).unwrap(), Ok(2));
-    assert!(b.watermark(source, 2, WALL_US + 1).unwrap());
+    assert!(b.watermark(source, 2, WALL_US + 1, 1).unwrap());
     drop((a, b));
 
     let mut a = OwnerJournal::open(&a_path, stream.clone(), KeeperId(1)).unwrap();
@@ -1633,4 +1643,52 @@ fn expiry_fences_new_sequences_without_blocking_append_or_numbered_replay() {
     store.fence_source_lease(&stream.scope, next_lease.member);
     assert_eq!(store.install_source_lease(stream.scope.clone(), next_lease).unwrap_err().kind(), io::ErrorKind::WouldBlock);
     assert_eq!(store.source_advances(&stream, Some(&next), 1).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
+    use logkeeper_contract::{OwnerCheckpoint, OwnerCursor};
+
+    let directory = tempfile::tempdir().unwrap();
+    let scope = caller().scope;
+    let stream = outbox_stream();
+    let source = SourceIncarnation { keeper: KeeperId(1), incarnation: 1 };
+    let added = SourceIncarnation { keeper: KeeperId(2), incarnation: 2 };
+    let store = SegmentStore::open_with_clock(directory.path(), StoreSettings::new(KeeperIdentity::unsigned(
+        added.keeper, Zone::new("b").unwrap(), Some(scope.cell.clone()),
+    ), 1_000), Arc::new(|| WALL_US)).unwrap();
+    let before = ViewSnapshot { members: vec![source], ranges: vec![logkeeper_proto::RangeId {
+        birth: stream.birth, bounds: stream.range.clone(),
+    }] };
+    let current = ViewSnapshot { members: vec![source, added], ..before.clone() };
+    store.install_owner_view(scope.clone(), 1, &before);
+    store.install_owner_view(scope.clone(), 2, &current);
+    let send = |peer: SourceIncarnation, mutation| {
+        let caller = Caller { node: NodeId(peer.keeper.0), key: [1; 32],
+            scope: Scope { pool: PoolId::new(PoolId::KEEPERS).unwrap(), ..scope.clone() } };
+        store.step(&caller, SegRequest::OwnerAdvance { stream: stream.clone(), view: 2, mutation }).unwrap()
+    };
+    let old = OwnerCursor { stream: stream.clone(), owner: source.keeper, generation: 14, seq: 0 };
+    let read = |view| store.step(&caller(), SegRequest::ReadAdvances {
+        stream: stream.clone(), interval: stream.range.clone(), cursor: Some(old.clone()), view, limit: 1,
+    }).unwrap();
+    let busy = SegReply::Refused(SegRefusal::Unavailable);
+    assert_eq!(read(1), busy);
+    for (member, at_us) in [(source, 11), (added, 7)] {
+        assert_eq!(read(2), busy);
+        assert_eq!(send(member, OwnerMutation::Backfill { source: member, floor: 0, through: 0 }), SegReply::OwnerAdvanced { seq: 0 });
+        assert_eq!(send(member, OwnerMutation::Watermark { source: member, through: 0, at_us }), SegReply::OwnerAdvanced { seq: 0 });
+    }
+    assert_eq!(read(2), busy, "all members are ready, but the issuing checkpoint has not arrived");
+    let handoff = OwnerMutation::Relay {
+        predecessor: 1,
+        checkpoint: OwnerCheckpoint { position: old.clone(), previous: None, changes: Default::default() },
+        retired_before: None,
+    };
+    assert_eq!(send(added, handoff.clone()), busy);
+    assert_eq!(send(source, handoff), SegReply::OwnerAdvanced { seq: 0 });
+    let SegReply::OwnerPage(ready) = read(2) else { panic!("backfilled owner") };
+    assert!(ready.entries.is_empty());
+    assert_eq!(ready.complete_through, Some(7));
+    assert_eq!(ready.next.owner, added.keeper);
 }

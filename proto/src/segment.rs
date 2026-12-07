@@ -20,7 +20,8 @@ pub enum OwnerMutation {
     Backfill { source: SourceIncarnation, floor: u64, through: u64 },
     Forward(SourceAdvance),
     Watermark { source: SourceIncarnation, through: u64, at_us: i64 },
-    Replicate(OwnerCheckpoint),
+    Replicate { checkpoint: OwnerCheckpoint, retired_before: Option<u64> },
+    Relay { predecessor: u64, checkpoint: OwnerCheckpoint, retired_before: Option<u64> },
 }
 
 /// Whether `seal` is the segment writer's batch signature (`SignKind::Batch`)
@@ -39,7 +40,7 @@ pub fn seal_verifies(genesis: &SegmentGenesis, segment: SegmentId, seal: &BatchS
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SegRequest {
-    OwnerAdvance { stream: AdvanceStream, mutation: OwnerMutation },
+    OwnerAdvance { stream: AdvanceStream, view: u64, mutation: OwnerMutation },
     Genesis {
         genesis: SegmentGenesis,
     },
@@ -97,11 +98,12 @@ pub enum SegRequest {
     },
     ReadAdvances {
         stream: AdvanceStream,
+        view: u64,
         cursor: Option<OwnerCursor>,
         interval: FeedKeyRange,
         limit: u32,
     },
-    AdvancePosition { stream: AdvanceStream },
+    AdvancePosition { stream: AdvanceStream, view: u64 },
 }
 
 impl SegRequest {

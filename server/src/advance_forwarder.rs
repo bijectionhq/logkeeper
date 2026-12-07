@@ -20,13 +20,14 @@ pub struct AdvanceForwarder {
     store: Arc<SegmentStore>,
     transport: Arc<dyn Transport>,
     stream: AdvanceStream,
+    view: u64,
     owners: Vec<KeeperId>,
 }
 
 impl AdvanceForwarder {
-    pub fn new(store: Arc<SegmentStore>, transport: Arc<dyn Transport>, stream: AdvanceStream, membership: &[KeeperId]) -> Self {
+    pub fn new(store: Arc<SegmentStore>, transport: Arc<dyn Transport>, stream: AdvanceStream, view: u64, membership: &[KeeperId]) -> Self {
         let owners = stream.owners(membership);
-        Self { store, transport, stream, owners }
+        Self { store, transport, stream, view, owners }
     }
 
     pub fn owners(&self) -> &[KeeperId] {
@@ -105,16 +106,33 @@ impl AdvanceForwarder {
                 std::io::ErrorKind::InvalidInput => OwnerReadError::Invalid,
                 _ => OwnerReadError::Unavailable,
             })?;
-        let Some(checkpoint) = checkpoint else { return Ok(None) };
+        let Some((checkpoint, retired_before)) = checkpoint else { return Ok(None) };
         let position = checkpoint.position.clone();
-        if self.send(owner, OwnerMutation::Replicate(checkpoint)).await? != position.seq {
+        if self.send(owner, OwnerMutation::Replicate { checkpoint, retired_before }).await? != position.seq {
+            return Err(OwnerReadError::Invalid);
+        }
+        Ok(Some(position))
+    }
+
+    pub(crate) async fn hand_off_checkpoint(
+        &self, owner: KeeperId, predecessor: u64, after: Option<&OwnerCursor>,
+    ) -> Result<Option<OwnerCursor>, OwnerReadError> {
+        let store = self.store.clone();
+        let stream = self.stream.clone();
+        let after = after.cloned();
+        let checkpoint = tokio::task::spawn_blocking(move || store.next_carried_checkpoint(stream, after.as_ref()))
+            .await.map_err(|_| OwnerReadError::Unavailable)?
+            .map_err(|_| OwnerReadError::Unavailable)?;
+        let Some((checkpoint, retired_before)) = checkpoint else { return Ok(None) };
+        let position = checkpoint.position.clone();
+        if self.send(owner, OwnerMutation::Relay { predecessor, checkpoint, retired_before }).await? != position.seq {
             return Err(OwnerReadError::Invalid);
         }
         Ok(Some(position))
     }
 
     async fn send(&self, owner: KeeperId, mutation: OwnerMutation) -> Result<u64, OwnerReadError> {
-        let request = SegRequest::OwnerAdvance { stream: self.stream.clone(), mutation };
+        let request = SegRequest::OwnerAdvance { stream: self.stream.clone(), view: self.view, mutation };
         match call(self.transport.as_ref(), owner, &request).await {
             Ok(SegReply::OwnerAdvanced { seq }) => Ok(seq),
             Ok(SegReply::Refused(SegRefusal::Unavailable)) => Err(OwnerReadError::Busy),

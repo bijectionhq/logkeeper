@@ -357,14 +357,14 @@ impl MemoryKeepers {
         }
         let cell = self.0.keepers.get(&keeper).ok_or(PortError::Unreachable)?;
         let request = match request {
-            SegRequest::ReadAdvances { stream, cursor, interval, limit } => {
+            SegRequest::ReadAdvances { stream, cursor, interval, limit, .. } => {
                 if !self.admits_advance(caller, &stream) {
                     return Ok(SegReply::Refused(SegRefusal::NotInScope));
                 }
                 let page = self.0.advances.lock().page(&stream, keeper, cursor.as_ref(), &interval, limit as usize);
                 return Ok(page.map_or_else(feed_refusal, SegReply::OwnerPage));
             }
-            SegRequest::AdvancePosition { stream } => {
+            SegRequest::AdvancePosition { stream, .. } => {
                 if !self.admits_advance(caller, &stream) {
                     return Ok(SegReply::Refused(SegRefusal::NotInScope));
                 }

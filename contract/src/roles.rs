@@ -162,6 +162,7 @@ pub trait PoolFeed: Send + Sync {
     fn advances<'a>(
         &'a self,
         stream: &'a AdvanceStream,
+        view: u64,
         owners: &'a [KeeperId],
         cursor: Option<&'a OwnerCursor>,
         interval: &'a FeedKeyRange,
@@ -172,6 +173,7 @@ pub trait PoolFeed: Send + Sync {
     fn advance_position<'a>(
         &'a self,
         stream: &'a AdvanceStream,
+        view: u64,
         owners: &'a [KeeperId],
     ) -> BoxFuture<'a, ReadResult<OwnerCursor>>;
 }

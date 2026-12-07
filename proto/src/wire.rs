@@ -29,7 +29,8 @@ mod tests;
 /// `0xE6` adds authenticated owner advance mutations and acknowledgement.
 /// `0xE5` replaces keeper-local polling with owner pages and a stream tail.
 /// `0xE4` adds the birth view to the identity of an advance range.
-pub const VERSION: u8 = 0xE4;
+/// `0xE3` binds owner reads and mutations to a pool view.
+pub const VERSION: u8 = 0xE3;
 
 /// The persisted event version, also recorded in segment WAL and checkpoint headers.
 pub const EVENT_VERSION: u8 = 0xE7;

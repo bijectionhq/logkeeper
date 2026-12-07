@@ -20,11 +20,12 @@ impl MemoryLogWorld {
 
 impl PoolFeed for MemoryLog {
     fn advances<'a>(
-        &'a self, stream: &'a AdvanceStream, owners: &'a [KeeperId], cursor: Option<&'a OwnerCursor>,
+        &'a self, stream: &'a AdvanceStream, view: u64, owners: &'a [KeeperId], cursor: Option<&'a OwnerCursor>,
         interval: &'a FeedKeyRange, limit: usize,
     ) -> BoxFuture<'a, ReadResult<OwnerPage>> {
         Box::pin(async move {
             self.check_stream(stream)?;
+            if view == 0 { return Err(Refusal::Busy); }
             logkeeper::poll_advance_owners(stream, owners, interval, cursor, limit, |owner, cursor, limit| {
                 Box::pin(async move { self.lock().advances.page(stream, owner, cursor, interval, limit) })
             }).await.map_err(read_error)
@@ -32,10 +33,11 @@ impl PoolFeed for MemoryLog {
     }
 
     fn advance_position<'a>(
-        &'a self, stream: &'a AdvanceStream, owners: &'a [KeeperId],
+        &'a self, stream: &'a AdvanceStream, view: u64, owners: &'a [KeeperId],
     ) -> BoxFuture<'a, ReadResult<OwnerCursor>> {
         Box::pin(async move {
             self.check_stream(stream)?;
+            if view == 0 { return Err(Refusal::Busy); }
             let owner = *owners.first().ok_or(Refusal::Unreachable)?;
             self.lock().advances.position(stream, owner).map_err(read_error)
         })

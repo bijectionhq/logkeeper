@@ -29,11 +29,11 @@ where
     let segment = writer.segment();
     let members: Vec<_> = segment.members().iter().map(|member| member.keeper).collect();
     let owners = stream.owners(&members);
-    let mut cursor = reader.advance_position(&stream, &owners).await.unwrap();
+    let mut cursor = reader.advance_position(&stream, 1, &owners).await.unwrap();
     assert_eq!(cursor.seq, 0);
     assert_eq!(cursor.owner, owners[0]);
     assert_eq!(
-        harness.outsider().advances(&stream, &owners, None, &stream.range, 1).await,
+        harness.outsider().advances(&stream, 1, &owners, None, &stream.range, 1).await,
         Err(Refusal::NotInScope)
     );
 
@@ -42,7 +42,7 @@ where
     }
     let mut unique: Vec<SealAdvance> = Vec::new();
     for _ in 0..64 {
-        let page = reader.advances(&stream, &owners, Some(&cursor), &stream.range, 1).await.unwrap();
+        let page = reader.advances(&stream, 1, &owners, Some(&cursor), &stream.range, 1).await.unwrap();
         assert!(page.entries.len() <= 1);
         assert!(page.next.seq >= cursor.seq);
         if let Some(entry) = page.entries.into_iter().next() {
@@ -71,5 +71,5 @@ where
     assert_eq!(unique.first().unwrap().genesis.as_ref(), &segment.genesis);
     assert_eq!(unique.last().unwrap().seal.last, Lsn(3));
     assert!(!unique.last().unwrap().links_onto(unique.first().unwrap()));
-    assert!(reader.advance_position(&stream, &owners).await.unwrap().seq >= cursor.seq);
+    assert!(reader.advance_position(&stream, 1, &owners).await.unwrap().seq >= cursor.seq);
 }

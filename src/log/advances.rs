@@ -12,6 +12,7 @@ impl PoolFeed for Log {
     fn advances<'a>(
         &'a self,
         stream: &'a AdvanceStream,
+        view: u64,
         owners: &'a [KeeperId],
         cursor: Option<&'a OwnerCursor>,
         interval: &'a FeedKeyRange,
@@ -23,6 +24,7 @@ impl PoolFeed for Log {
                 Box::pin(async move {
                     let request = SegRequest::ReadAdvances {
                         stream: stream.clone(),
+                        view,
                         cursor: cursor.cloned(),
                         interval: interval.clone(),
                         limit: limit as u32,
@@ -42,13 +44,14 @@ impl PoolFeed for Log {
     fn advance_position<'a>(
         &'a self,
         stream: &'a AdvanceStream,
+        view: u64,
         owners: &'a [KeeperId],
     ) -> BoxFuture<'a, ReadResult<OwnerCursor>> {
         Box::pin(async move {
             self.check_advance_scope(stream)?;
             poll_advance_owners(stream, owners, &stream.range, None, 1, |owner, _, _| {
                 Box::pin(async move {
-                    let request = SegRequest::AdvancePosition { stream: stream.clone() };
+                    let request = SegRequest::AdvancePosition { stream: stream.clone(), view };
                     match self.call(owner, request).await {
                         Ok(SegReply::AdvancePosition(next)) => Ok(OwnerPage {
                             entries: Vec::new(), next, complete_through: None,

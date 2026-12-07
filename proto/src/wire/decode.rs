@@ -96,6 +96,9 @@ impl<'a> WireReader<'a> {
     fn incarnation(&mut self) -> Option<SourceIncarnation> {
         Some(SourceIncarnation { keeper: KeeperId(self.u128()?), incarnation: self.u128()? })
     }
+    fn optional_position(&mut self) -> Option<Option<u64>> {
+        if self.flag()? { Some(Some(self.u64()?)) } else { Some(None) }
+    }
     fn owner_checkpoint(&mut self) -> Option<OwnerCheckpoint> {
         let position = self.cursor()?;
         let previous = if self.flag()? { Some(self.u64()?) } else { None };
@@ -277,22 +280,25 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
         },
         15 => {
             let stream = input.stream()?;
+            let view = input.u64()?;
             let cursor = if input.flag()? { Some(input.cursor()?) } else { None };
             let interval = input.range()?;
             let limit = input.u32()?;
             input.extension()?;
-            SegRequest::ReadAdvances { stream, cursor, interval, limit }
+            SegRequest::ReadAdvances { stream, view, cursor, interval, limit }
         }
-        16 => SegRequest::AdvancePosition { stream: input.stream()? },
+        16 => SegRequest::AdvancePosition { stream: input.stream()?, view: input.u64()? },
         14 => SegRequest::OwnerAdvance {
             stream: input.stream()?,
+            view: input.u64()?,
             mutation: match input.u8()? {
                 1 => OwnerMutation::Backfill { source: input.incarnation()?, floor: input.u64()?, through: input.u64()? },
                 2 => OwnerMutation::Forward(input.source_advance()?),
                 3 => OwnerMutation::Watermark {
                     source: input.incarnation()?, through: input.u64()?, at_us: input.u64()? as i64,
                 },
-                4 => OwnerMutation::Replicate(input.owner_checkpoint()?),
+                4 => OwnerMutation::Replicate { checkpoint: input.owner_checkpoint()?, retired_before: input.optional_position()? },
+                5 => OwnerMutation::Relay { predecessor: input.u64()?, checkpoint: input.owner_checkpoint()?, retired_before: input.optional_position()? },
                 _ => return None,
             },
         },

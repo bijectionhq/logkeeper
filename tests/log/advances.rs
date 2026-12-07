@@ -46,7 +46,7 @@ async fn the_pool_feed_rejects_bad_evidence_and_cursor_progress() {
     writer.append(Lsn(1), vec![rec(b"first")]).await.unwrap();
     let members: Vec<_> = world.keepers.members().iter().map(|member| member.keeper).collect();
     let owners = stream.owners(&members);
-    let valid = log.advances(&stream, &owners, None, &stream.range, 1).await.unwrap();
+    let valid = log.advances(&stream, 1, &owners, None, &stream.range, 1).await.unwrap();
     assert_eq!(valid.entries.len(), 1);
     let mut bad_signature = valid.clone();
     bad_signature.entries[0].advance.evidence.seal.signature.0[0] ^= 1;
@@ -70,6 +70,6 @@ async fn the_pool_feed_rejects_bad_evidence_and_cursor_progress() {
             world.keepers.identities(),
             Arc::new(NoRoots),
         ).unwrap();
-        assert_eq!(client.advances(&stream, &owners, None, &stream.range, 1).await, Err(Refusal::Corrupted));
+        assert_eq!(client.advances(&stream, 1, &owners, None, &stream.range, 1).await, Err(Refusal::Corrupted));
     }
 }

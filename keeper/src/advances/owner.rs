@@ -26,6 +26,7 @@ struct Source {
     high: u64,
     retired_floor: u64,
     watermark: Option<i64>,
+    view: u64,
     positions: BTreeMap<u64, u64>,
     index: RangeIndex,
 }
@@ -48,6 +49,7 @@ pub struct OwnerStream {
     sources: BTreeMap<SourceIncarnation, Source>,
     pending_backfills: usize,
     watermarks: BTreeSet<(Option<i64>, SourceIncarnation)>,
+    view_watermarks: BTreeMap<u64, BTreeSet<(i64, SourceIncarnation)>>,
     checkpoints: Checkpoints,
 }
 
@@ -65,6 +67,7 @@ impl OwnerStream {
             sources: BTreeMap::new(),
             pending_backfills: 0,
             watermarks: BTreeSet::new(),
+            view_watermarks: BTreeMap::new(),
         }
     }
 
@@ -76,8 +79,14 @@ impl OwnerStream {
         self.sources.get(&source).map(|state| state.high)
     }
 
-    pub(crate) fn watermark_time(&self, source: SourceIncarnation) -> Option<i64> {
-        self.sources.get(&source).and_then(|state| state.watermark)
+    pub(crate) fn watermark_status(&self, source: SourceIncarnation) -> Option<(u64, i64)> {
+        let state = self.sources.get(&source)?;
+        Some((state.view, state.watermark?))
+    }
+
+    pub(crate) fn complete_view(&self, view: u64, members: usize) -> Result<i64, OwnerReadError> {
+        self.view_watermarks.get(&view).filter(|marks| marks.len() == members)
+            .and_then(|marks| marks.first().map(|&(time, _)| time)).ok_or(OwnerReadError::Busy)
     }
 
     pub(crate) fn has_checkpoint(&self, cursor: &OwnerCursor) -> bool {
@@ -87,25 +96,38 @@ impl OwnerStream {
     /// Register the source's retained prefix and the high water read at
     /// the beginning of backfill. Repeating the same registration is safe.
     pub fn begin_backfill(&mut self, source: SourceIncarnation, floor: u64, through: u64) -> bool {
-        if floor > through {
-            return false;
-        }
-        match self.sources.entry(source) {
-            std::collections::btree_map::Entry::Occupied(entry) => {
-                let state = entry.get();
-                (state.backfill_floor, state.backfill_through) == (floor, through)
+        if floor > through { return false; }
+        if let Some(state) = self.sources.get_mut(&source) {
+            if floor <= state.high {
+                return (state.backfill_floor, state.backfill_through) == (floor, through);
             }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Source {
-                    backfill_floor: floor, backfill_through: through, high: floor, ..Source::default()
-                });
-                if floor < through {
-                    self.pending_backfills += 1;
-                }
-                self.watermarks.insert((None, source));
-                true
+            // The authenticated source lost its prefix after our last ACK.
+            // Preserve a gap at a fresh owner position before accepting its suffix.
+            let Some(gap) = self.high.checked_add(1) else { return false; };
+            if !state.ready() { self.pending_backfills -= 1; }
+            if let Some(time) = state.watermark {
+                let marks = self.view_watermarks.get_mut(&state.view).expect("indexed source watermark");
+                marks.remove(&(time, source));
+                if marks.is_empty() { self.view_watermarks.remove(&state.view); }
             }
+            self.watermarks.remove(&(state.watermark, source));
+            state.backfill_floor = floor;
+            state.backfill_through = through;
+            state.high = floor;
+            state.retired_floor = state.retired_floor.max(floor);
+            state.watermark = None;
+            state.view = 0;
+            self.high = gap;
+            self.retired_floor = gap;
+            self.checkpoints.note(source, floor);
+        } else {
+            self.sources.insert(source, Source {
+                backfill_floor: floor, backfill_through: through, high: floor, ..Source::default()
+            });
         }
+        if floor < through { self.pending_backfills += 1; }
+        self.watermarks.insert((None, source));
+        true
     }
 
     /// Preserve source numbering. A retry of the same forwarded evidence
@@ -154,17 +176,23 @@ impl OwnerStream {
 
     /// Advance the source's promise that all observations accepted before
     /// the supplied timestamp are covered by its prefix through the given sequence.
-    pub fn watermark(&mut self, source: SourceIncarnation, through: u64, at_us: i64) -> bool {
+    pub fn watermark(&mut self, source: SourceIncarnation, through: u64, at_us: i64, view: u64) -> bool {
         let Some(state) = self.sources.get_mut(&source) else { return false };
-        if !state.ready() || through != state.high {
+        if !state.ready() || through != state.high || view == 0 || view < state.view {
             return false;
         }
-        if state.watermark.is_some_and(|before| at_us <= before) {
-            return true;
+        if let Some(before) = state.watermark {
+            if view == state.view && at_us <= before { return true; }
+            if at_us < before { return false; }
+            let previous = self.view_watermarks.get_mut(&state.view).expect("indexed source watermark");
+            previous.remove(&(before, source));
+            if previous.is_empty() { self.view_watermarks.remove(&state.view); }
         }
         self.watermarks.remove(&(state.watermark, source));
         state.watermark = Some(at_us);
+        state.view = view;
         self.watermarks.insert((state.watermark, source));
+        self.view_watermarks.entry(view).or_default().insert((at_us, source));
         true
     }
 
@@ -174,7 +202,8 @@ impl OwnerStream {
 
     pub fn checkpoint(&mut self, now_us: i64) -> OwnerCheckpoint {
         let marks = self.sources.iter().filter_map(|(&source, state)| {
-            (state.high > state.backfill_floor).then_some((source, state.high))
+            (state.high > state.backfill_floor || (state.backfill_floor != 0 && state.retired_floor >= state.backfill_floor))
+                .then_some((source, state.high))
         });
         self.checkpoints.record(self.high, now_us, marks)
     }
@@ -183,10 +212,24 @@ impl OwnerStream {
         self.checkpoints.next_local(after)
     }
 
+    pub(crate) fn next_carried_checkpoint(&self, after: Option<&OwnerCursor>) -> Option<OwnerCheckpoint> {
+        self.checkpoints.next_carried(after)
+    }
+
     pub fn replicate_checkpoint(&mut self, checkpoint: OwnerCheckpoint, now_us: i64) -> bool {
         let from = &checkpoint.position;
-        (from.owner, from.generation) != (self.origin.owner, self.origin.generation)
-            && self.checkpoints.replicate(checkpoint, now_us)
+        if (from.owner, from.generation) == (self.origin.owner, self.origin.generation) {
+            return self.checkpoints.equals(&checkpoint);
+        }
+        self.checkpoints.replicate(checkpoint, now_us)
+    }
+
+    pub(crate) fn checkpoint_floor(&self, cursor: &OwnerCursor) -> Option<u64> {
+        self.checkpoints.retired_before(cursor)
+    }
+
+    pub(crate) fn record_checkpoint_floor(&mut self, issuer: (KeeperId, u128), floor: u64) -> bool {
+        self.checkpoints.record_floor(issuer, floor)
     }
 
     pub(crate) fn ready_for_reads(&self) -> Result<(), OwnerReadError> {
@@ -198,11 +241,21 @@ impl OwnerStream {
 
     pub fn position(&self) -> Result<OwnerCursor, OwnerReadError> {
         self.ready_for_reads()?;
-        Ok(OwnerCursor { seq: self.high, ..self.origin.clone() })
+        Ok(self.tail())
     }
+
+    pub(crate) fn tail(&self) -> OwnerCursor { OwnerCursor { seq: self.high, ..self.origin.clone() } }
 
     pub fn page(
         &self, cursor: Option<&OwnerCursor>, interval: &FeedKeyRange, limit: usize,
+    ) -> Result<OwnerPage, OwnerReadError> {
+        if self.pending_backfills != 0 { return Err(OwnerReadError::Busy); }
+        let complete = self.watermarks.first().and_then(|&(time, _)| time);
+        self.read_page(cursor, interval, limit, complete)
+    }
+
+    pub(crate) fn read_page(
+        &self, cursor: Option<&OwnerCursor>, interval: &FeedKeyRange, limit: usize, complete_through: Option<i64>,
     ) -> Result<OwnerPage, OwnerReadError> {
         if !interval.valid() || !self.origin.stream.range.covers(interval)
             || cursor.is_some_and(|cursor| cursor.stream.scope != self.origin.stream.scope
@@ -210,7 +263,7 @@ impl OwnerStream {
         {
             return Err(OwnerReadError::Invalid);
         }
-        if self.pending_backfills != 0 || cursor.is_some_and(|cursor| cursor.stream != self.origin.stream) {
+        if cursor.is_some_and(|cursor| cursor.stream != self.origin.stream) {
             return Err(OwnerReadError::Busy);
         }
 
@@ -233,7 +286,6 @@ impl OwnerStream {
         };
         let seq = entries.last().map_or(if limit == 0 { pos } else { self.high }, |entry| entry.seq);
         let next = OwnerCursor { seq, ..self.origin.clone() };
-        let complete_through = self.watermarks.first().and_then(|&(time, _)| time);
         Ok(OwnerPage { entries, next, complete_through })
     }
 
@@ -245,10 +297,10 @@ impl OwnerStream {
         let mut expired = false;
         for (&source, state) in &self.sources {
             let delivered = vector.get(&source).copied().unwrap_or(0);
-            if delivered < state.backfill_floor {
+            if delivered < state.backfill_floor && state.watermark.is_none() {
                 return Err(OwnerReadError::Busy);
             }
-            expired |= delivered < state.retired_floor.max(state.index.floor(interval));
+            expired |= delivered < state.backfill_floor.max(state.retired_floor).max(state.index.floor(interval));
             if let Some((_, &seq)) = state.positions.range((Excluded(delivered), Unbounded)).next() {
                 starts.push((&state.index, seq));
             }

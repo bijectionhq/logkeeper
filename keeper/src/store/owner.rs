@@ -1,5 +1,6 @@
 mod codec;
 mod incoming;
+mod views;
 
 pub(super) use incoming::OwnerJournals;
 
@@ -17,7 +18,7 @@ use super::durability;
 use super::format::{Frame, corrupt, ensure_dir, frame, open_append, publish, read_frame, required_frame};
 use codec::Record;
 
-const MAGIC: &[u8; 8] = b"LKAOWN05";
+const MAGIC: &[u8; 8] = b"LKAOWN06";
 const WAL_NAME: &str = "owner.wal";
 const PRUNE_KEYS: u32 = 128;
 const MIN_COMPACTION_TAIL: u64 = 1 << 20;
@@ -116,9 +117,9 @@ impl OwnerJournal {
 
     pub fn begin_backfill(&mut self, source: SourceIncarnation, floor: u64, through: u64) -> io::Result<bool> {
         self.writable()?;
-        let known = self.state.source_high(source).is_some();
+        let previous = self.state.source_high(source);
         let admitted = self.state.begin_backfill(source, floor, through);
-        if admitted && !known {
+        if admitted && previous.is_none_or(|high| high < floor) {
             self.persist(Record::Backfill { source, floor, through })?;
         }
         Ok(admitted)
@@ -136,12 +137,12 @@ impl OwnerJournal {
         Ok(decision)
     }
 
-    pub fn watermark(&mut self, source: SourceIncarnation, through: u64, at_us: i64) -> io::Result<bool> {
+    pub fn watermark(&mut self, source: SourceIncarnation, through: u64, at_us: i64, view: u64) -> io::Result<bool> {
         self.writable()?;
-        let previous = self.state.watermark_time(source);
-        let admitted = self.state.watermark(source, through, at_us);
-        if admitted && previous.is_none_or(|before| before < at_us) {
-            self.persist(Record::Watermark { source, through, at_us })?;
+        let previous = self.state.watermark_status(source);
+        let admitted = self.state.watermark(source, through, at_us, view);
+        if admitted && previous.is_none_or(|before| before < (view, at_us)) {
+            self.persist(Record::Watermark { source, through, at_us, view })?;
         }
         Ok(admitted)
     }
@@ -176,6 +177,15 @@ impl OwnerJournal {
             self.persist(Record::Replica { at_us: now_us, checkpoint })?;
         }
         Ok(admitted)
+    }
+
+    fn record_checkpoint_floor(&mut self, position: &OwnerCursor, floor: u64) -> io::Result<()> {
+        let owner = position.owner;
+        let generation = position.generation;
+        if self.state.record_checkpoint_floor((owner, generation), floor) {
+            self.persist(Record::CheckpointFloor { owner, generation, floor })?;
+        }
+        Ok(())
     }
 
     pub fn page(
@@ -300,11 +310,12 @@ fn replay(state: &mut OwnerStream, record: Record) -> bool {
         Record::Accepted { seq, advance } => {
             state.high().checked_add(1) == Some(seq) && state.ingest(advance) == Ok(seq)
         }
-        Record::Watermark { source, through, at_us } => state.watermark(source, through, at_us),
+        Record::Watermark { source, through, at_us, view } => state.watermark(source, through, at_us, view),
         Record::Checkpoint { at_us, checkpoint } => {
             checkpoint.position.seq > state.last_checkpoint() && state.checkpoint(at_us) == checkpoint
         }
         Record::Replica { at_us, checkpoint } => state.replicate_checkpoint(checkpoint, at_us),
+        Record::CheckpointFloor { owner, generation, floor } => state.record_checkpoint_floor((owner, generation), floor),
         Record::Prune { now_us, keys } => state.prune(now_us, keys as usize),
     }
 }
@@ -332,7 +343,7 @@ mod tests {
     fn old_format_and_wrong_stream_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
-        for old in [b"LKAOWN01", b"LKAOWN02", b"LKAOWN03", b"LKAOWN04"] {
+        for old in [b"LKAOWN01", b"LKAOWN02", b"LKAOWN03", b"LKAOWN04", b"LKAOWN05"] {
             std::fs::write(path.join(WAL_NAME), old).unwrap();
             let error = OwnerJournal::open(path, stream(), KeeperId(1)).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -355,14 +366,14 @@ mod tests {
             Err(io::Error::other("injected owner sync failure"))
         }).is_err());
         assert_eq!(journal.page(Some(&origin), &stream().range, 1), Err(OwnerReadError::Busy));
-        assert!(journal.watermark(source, 0, 1).is_err());
+        assert!(journal.watermark(source, 0, 1, 1).is_err());
         drop(journal);
         assert!(OwnerJournal::open_with_sync(path, stream(), KeeperId(1), |_| {
             Err(io::Error::other("injected recovery sync failure"))
         }).is_err());
 
         let mut journal = OwnerJournal::open(path, stream(), KeeperId(1)).unwrap();
-        assert!(journal.watermark(source, 0, 1).unwrap());
+        assert!(journal.watermark(source, 0, 1, 1).unwrap());
         let page = journal.page(Some(&origin), &stream().range, 1).unwrap();
         assert_eq!(page.next, origin);
         assert_eq!(page.complete_through, Some(1));
@@ -449,8 +460,8 @@ mod tests {
         let local = journal.checkpoint(3).unwrap();
         let next_x = observation(x, 17, b"a", 200);
         assert_eq!(journal.ingest(next_x.clone()).unwrap(), Ok(18));
-        assert!(journal.watermark(x, 17, 200).unwrap());
-        assert!(journal.watermark(y, 1, 150).unwrap());
+        assert!(journal.watermark(x, 17, 200, 1).unwrap());
+        assert!(journal.watermark(y, 1, 150, 1).unwrap());
 
         let foreign = OwnerCursor { owner: KeeperId(1), generation: 1, seq: 25, ..origin.clone() };
         assert!(journal.replicate_checkpoint(OwnerCheckpoint {
@@ -504,11 +515,11 @@ mod tests {
         let source = SourceIncarnation { keeper: owner, incarnation: 47 };
         let mut journal = OwnerJournal::open(path, stream.clone(), owner).unwrap();
         assert!(journal.begin_backfill(source, 0, 0).unwrap());
-        assert!(journal.watermark(source, 0, 19).unwrap());
+        assert!(journal.watermark(source, 0, 19, 1).unwrap());
         std::fs::create_dir(path.join("owner.wal.tmp")).unwrap();
         assert!(journal.compact().is_err());
         assert_eq!(journal.page(None, &stream.range, 0), Err(OwnerReadError::Busy));
-        assert!(journal.watermark(source, 0, 20).is_err());
+        assert!(journal.watermark(source, 0, 20, 1).is_err());
         drop(journal);
 
         let journal = OwnerJournal::open(path, stream.clone(), owner).unwrap();

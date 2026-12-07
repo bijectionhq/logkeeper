@@ -75,7 +75,7 @@ impl Membership {
                 Ok(()) | Err(RegisterError::Busy | RegisterError::Lost | RegisterError::Ambiguous) => {}
                 Err(error) => eprintln!("logkeeper keeper: directory renewal failed for {}: {error:?}", view.scope.pool),
             }
-            view.publish(&self.routing, identity);
+            view.publish(&self.routing, identity, store);
         }
     }
 }
@@ -90,7 +90,7 @@ impl PoolView {
             installed: None, published: 0, identity_revision, discovery, transport }
     }
 
-    fn publish(&mut self, routing: &RoutingPublisher, identity: &ReloadingIdentity) {
+    fn publish(&mut self, routing: &RoutingPublisher, identity: &ReloadingIdentity, store: &SegmentStore) {
         let (cert, revision) = identity.current_with_revision();
         let mut replaced = false;
         if self.identity_revision != revision {
@@ -108,8 +108,15 @@ impl PoolView {
         let epoch = self.chain.position().epoch;
         if epoch > self.published || (replaced && epoch != 0) {
             let view = self.chain.current().clone();
+            let predecessor = self.chain.predecessor().filter(|(link, _)| link.epoch != 0);
+            if let Some((link, before)) = predecessor {
+                store.install_owner_view(self.scope.clone(), link.epoch, before);
+            }
+            store.install_owner_view(self.scope.clone(), epoch, &view);
             self.discovery.set_members(&view.members);
-            routing.publish(RoutingUpdate { scope: self.scope.clone(), epoch, transport_revision: revision, view, transport: self.transport.clone() });
+            routing.publish(RoutingUpdate { scope: self.scope.clone(), epoch, transport_revision: revision, view,
+                predecessor: predecessor.map(|(link, before)| (link.epoch, before.clone())),
+                transport: self.transport.clone() });
             self.published = epoch;
         }
     }

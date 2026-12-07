@@ -25,17 +25,22 @@ pub struct ViewFollower {
     snapshot: ViewLink,
     view: ViewSnapshot,
     tag: Option<Tag>,
+    predecessor: Option<(ViewLink, ViewSnapshot)>,
 }
 
 impl ViewFollower {
     pub fn new(scope: Scope) -> Self {
         let prefix = directory_prefix(&scope);
         Self { scope, prefix, tip: ViewLink::default(), snapshot: ViewLink::default(),
-            view: ViewSnapshot::default(), tag: None }
+            view: ViewSnapshot::default(), tag: None, predecessor: None }
     }
 
     pub fn position(&self) -> ViewLink { self.tip }
     pub fn current(&self) -> &ViewSnapshot { &self.view }
+
+    pub fn predecessor(&self) -> Option<(ViewLink, &ViewSnapshot)> {
+        self.predecessor.as_ref().map(|(link, view)| (*link, view))
+    }
 
     pub async fn refresh(
         &mut self, objects: &dyn ConditionalObjects, verifier: &dyn IdentityVerifier,
@@ -66,11 +71,13 @@ impl ViewFollower {
             tip = anchor;
             snapshot = anchor;
         }
+        let mut predecessor = None;
         let until = target.epoch.min(tip.epoch.saturating_add(SNAPSHOT_INTERVAL));
         while tip.epoch < until {
             let signed = self.read(objects, verifier, tip.epoch + 1).await?;
-            view = apply(&view, tip, &signed)?;
+            let next = apply(&view, tip, &signed)?;
             self.verify_membership(objects, verifier, signed.delta()).await?;
+            predecessor = Some((tip, std::mem::replace(&mut view, next)));
             tip = signed.link();
             if signed.delta().snapshot.is_some() { snapshot = tip; }
         }
@@ -79,6 +86,7 @@ impl ViewFollower {
             return Err(invalid("view head does not match the immutable chain"));
         }
         self.install(tip, snapshot, view, caught_up.then_some(tag));
+        self.predecessor = predecessor;
         Ok(if caught_up { ViewUpdate::Advanced } else { ViewUpdate::CatchingUp })
     }
 
@@ -140,6 +148,7 @@ impl ViewFollower {
             }
             Err(error) => return Err(error),
         };
+        self.predecessor = Some((base, std::mem::take(&mut self.view)));
         self.install(tip, snapshot, view, Some(tag));
         Ok(won)
     }

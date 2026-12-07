@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, io};
 
-use logkeeper_contract::{FeedKey, OwnerAdvance, OwnerCheckpoint};
+use logkeeper_contract::{FeedKey, KeeperId, OwnerAdvance, OwnerCheckpoint};
 
 use super::{AdvanceMeta, OwnerStream, SHARD_BYTES, Source, SourceIncarnation, retention::ShardFloor};
 
@@ -18,6 +18,7 @@ pub(crate) enum OwnerImage {
         high: u64,
         retired_floor: u64,
         watermark: Option<i64>,
+        view: u64,
     },
     Shard {
         key: FeedKey,
@@ -27,6 +28,7 @@ pub(crate) enum OwnerImage {
     },
     Entry { retained_at: i64, entry: OwnerAdvance },
     Checkpoint { retained_at: i64, checkpoint: OwnerCheckpoint },
+    CheckpointFloor { owner: KeeperId, generation: u128, floor: u64 },
 }
 
 impl OwnerStream {
@@ -46,7 +48,7 @@ impl OwnerStream {
         for (&id, source) in &self.sources {
             write(OwnerImage::Source {
                 id, backfill_floor: source.backfill_floor, backfill_through: source.backfill_through,
-                high: source.high, retired_floor: source.retired_floor, watermark: source.watermark,
+                high: source.high, retired_floor: source.retired_floor, watermark: source.watermark, view: source.view,
             })?;
         }
         for (key, shard) in self.retention.shards() {
@@ -60,6 +62,9 @@ impl OwnerStream {
         }
         for (retained_at, checkpoint) in self.checkpoints.records() {
             write(OwnerImage::Checkpoint { retained_at, checkpoint: checkpoint.clone() })?;
+        }
+        for (owner, generation, floor) in self.checkpoints.retired_floors() {
+            write(OwnerImage::CheckpointFloor { owner, generation, floor })?;
         }
         Ok(())
     }
@@ -76,17 +81,18 @@ impl OwnerStream {
 
     pub(crate) fn read_image(&mut self, record: OwnerImage) -> bool {
         match record {
-            OwnerImage::Source { id, backfill_floor, backfill_through, high, retired_floor, watermark } => {
+            OwnerImage::Source { id, backfill_floor, backfill_through, high, retired_floor, watermark, view } => {
                 if self.sources.contains_key(&id) || backfill_floor > backfill_through
                     || backfill_floor > high || retired_floor > high
-                    || (high < backfill_through && watermark.is_some())
+                    || (high < backfill_through && watermark.is_some()) || (view == 0) != watermark.is_none()
                 {
                     return false;
                 }
                 self.sources.insert(id, Source {
-                    backfill_floor, backfill_through, high, retired_floor, watermark, ..Source::default()
+                    backfill_floor, backfill_through, high, retired_floor, watermark, view, ..Source::default()
                 });
                 self.watermarks.insert((watermark, id));
+                if let Some(time) = watermark { self.view_watermarks.entry(view).or_default().insert((time, id)); }
                 if high < backfill_through {
                     self.pending_backfills += 1;
                 }
@@ -110,7 +116,8 @@ impl OwnerStream {
                 let Some(source) = self.sources.get(&advance.source) else { return false };
                 let key = &advance.evidence.feed_key;
                 if seq == 0 || seq > self.high || self.entries.contains_key(&seq)
-                    || advance.src_seq <= source.backfill_floor || advance.src_seq > source.high
+                    || (advance.src_seq <= source.backfill_floor && advance.src_seq > source.retired_floor)
+                    || advance.src_seq > source.high
                     || source.positions.contains_key(&advance.src_seq)
                     || retained_at < advance.accepted_at_us
                     || !advance.evidence.verifies(advance.source.keeper, &self.origin.stream.scope)
@@ -124,6 +131,7 @@ impl OwnerStream {
                 self.index_entry(seq, advance);
                 true
             }
+            OwnerImage::CheckpointFloor { owner, generation, floor } => self.record_checkpoint_floor((owner, generation), floor),
             OwnerImage::Checkpoint { retained_at, checkpoint } => {
                 let p = &checkpoint.position;
                 let local = (p.owner, p.generation) == (self.origin.owner, self.origin.generation);
@@ -134,7 +142,8 @@ impl OwnerStream {
 
     pub(crate) fn finish_image(&mut self, head: OwnerImageHead) -> bool {
         let marks = self.sources.iter().filter_map(|(&id, source)| {
-            (source.high > source.backfill_floor).then_some((id, source.high))
+            (source.high > source.backfill_floor || (source.backfill_floor != 0 && source.retired_floor >= source.backfill_floor))
+                .then_some((id, source.high))
         }).collect();
         self.checkpoints.restore_clock_and_changes(head.checkpoint_at_us, marks)
     }

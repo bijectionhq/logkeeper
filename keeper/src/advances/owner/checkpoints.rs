@@ -24,6 +24,7 @@ struct StoredCheckpoint {
 struct History {
     links: BTreeMap<u64, StoredCheckpoint>,
     bases: BTreeSet<u64>,
+    retired_before: Option<u64>,
 }
 
 impl History {
@@ -31,7 +32,8 @@ impl History {
         // Keep the entire run until its successor full base has itself been
         // visible here for the retention window.
         let second = self.bases.iter().nth(1)?;
-        Some(self.links[second].retained_at.saturating_add(RETENTION_US))
+        let older = self.links.range(..*second).map(|(_, record)| record.retained_at).max()?;
+        Some(self.links[second].retained_at.max(older).saturating_add(RETENTION_US))
     }
 
     fn expire_first(&mut self) {
@@ -40,6 +42,7 @@ impl History {
         // Each run holds up to DELTAS_PER_FULL deltas. Splitting at a full
         // base keeps the surviving chain independently decodable.
         self.links = self.links.split_off(&keep);
+        self.retired_before = Some(keep);
     }
 }
 
@@ -119,6 +122,32 @@ impl Checkpoints {
             .map(|link| (link.retained_at, &link.checkpoint))
     }
 
+    pub(super) fn retired_floors(&self) -> impl Iterator<Item = (KeeperId, u128, u64)> + '_ {
+        self.histories.iter().filter_map(|(&(owner, generation), history)| {
+            Some((owner, generation, history.retired_before?))
+        })
+    }
+
+    pub(super) fn retired_before(&self, cursor: &OwnerCursor) -> Option<u64> {
+        self.histories.get(&(cursor.owner, cursor.generation))?.retired_before
+    }
+
+    pub(super) fn record_floor(&mut self, issuer: Issuer, floor: u64) -> bool {
+        let Some(history) = self.histories.get_mut(&issuer) else { return false };
+        if history.bases.first() != Some(&floor) || history.retired_before.is_some_and(|prior| prior >= floor) {
+            return false;
+        }
+        history.retired_before = Some(floor);
+        true
+    }
+
+    pub(super) fn equals(&self, checkpoint: &OwnerCheckpoint) -> bool {
+        let position = &checkpoint.position;
+        self.histories.get(&(position.owner, position.generation))
+            .and_then(|history| history.links.get(&position.seq))
+            .is_some_and(|record| &record.checkpoint == checkpoint)
+    }
+
     pub(super) fn start_image(&mut self) {
         self.histories.clear();
         self.deadlines.clear();
@@ -129,6 +158,17 @@ impl Checkpoints {
         let after = after.filter(|cursor| cursor.generation == self.local.generation)
             .map_or(Unbounded, |cursor| Excluded(cursor.seq));
         history.links.range((after, Unbounded)).next().map(|(_, record)| record.checkpoint.clone())
+    }
+
+    pub(super) fn next_carried(&self, after: Option<&OwnerCursor>) -> Option<OwnerCheckpoint> {
+        let issuer = after.map(|cursor| (cursor.owner, cursor.generation));
+        if let Some(after) = after && let Some(history) = self.histories.get(&(after.owner, after.generation))
+            && let Some((_, record)) = history.links.range((Excluded(after.seq), Unbounded)).next()
+        {
+            return Some(record.checkpoint.clone());
+        }
+        self.histories.range((issuer.map_or(Unbounded, Excluded), Unbounded))
+            .find_map(|(_, history)| history.links.first_key_value().map(|(_, record)| record.checkpoint.clone()))
     }
 
     pub(super) fn restore_clock_and_changes(&mut self, at_us: Option<i64>, marks: Vector) -> bool {
@@ -159,18 +199,21 @@ impl Checkpoints {
             return false;
         }
         let issuer = (position.owner, position.generation);
+        if checkpoint.previous.is_some() && !self.histories.contains_key(&issuer) { return false; }
         let history = self.histories.entry(issuer).or_default();
         if let Some(known) = history.links.get(&position.seq) {
             return known.checkpoint == checkpoint;
         }
-
-        let latest = history.links.last_key_value();
-        if latest.is_some_and(|(&last, _)| position.seq <= last) {
+        if history.retired_before.is_some_and(|before| position.seq < before) { return false; }
+        let previous = history.links.range(..position.seq).next_back();
+        if history.links.range((Excluded(position.seq), Unbounded)).next()
+            .is_some_and(|(_, next)| next.checkpoint.previous.is_some())
+        {
             return false;
         }
         let depth = match checkpoint.previous {
             Some(base) => {
-                let Some((&last, before)) = latest else { return false };
+                let Some((&last, before)) = previous else { return false; };
                 if base != last || before.depth == DELTAS_PER_FULL || checkpoint.changes.is_empty() {
                     return false;
                 }
@@ -178,7 +221,7 @@ impl Checkpoints {
             }
             None => 0,
         };
-        let retained_at = latest.map_or(now_us, |(_, link)| now_us.max(link.retained_at));
+        let retained_at = now_us;
         let before = history.expiry();
         if depth == 0 {
             history.bases.insert(position.seq);
@@ -223,7 +266,9 @@ impl Checkpoints {
         if history.links.is_empty() {
             return Err(OwnerReadError::Busy);
         }
-        let Some((_, mut latest)) = history.links.range(..=cursor.seq).next_back() else { return Ok(None) };
+        let Some((_, mut latest)) = history.links.range(..=cursor.seq).next_back() else {
+            return if history.retired_before.is_some_and(|floor| cursor.seq < floor) { Ok(None) } else { Err(OwnerReadError::Busy) };
+        };
         let mut deltas = Vec::with_capacity(latest.depth);
         while let Some(previous) = latest.checkpoint.previous {
             deltas.push(&latest.checkpoint.changes);
