@@ -23,6 +23,7 @@ import Logkeeper.Feed.SourceLease
 import Logkeeper.Feed.ViewChain
 import Logkeeper.Feed.CheckpointRetention
 import Logkeeper.Feed.OwnerRead
+import Logkeeper.Feed.OwnerMaintenance
 import Logkeeper.Feed.Restart
 import Logkeeper.Feed.FirstLimit
 import Logkeeper.Feed.ReplayCover
