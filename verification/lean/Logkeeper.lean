@@ -6,6 +6,7 @@ import Logkeeper.History.ForkDescent
 import Logkeeper.HeadAnnex
 import Logkeeper.LocalSegments
 import Logkeeper.Keeper.Checkpoint
+import Logkeeper.Keeper.FencingFormat
 import Logkeeper.Keeper.GroupCommit
 import Logkeeper.Keeper.Publication
 import Logkeeper.Keeper.Retention
