@@ -199,6 +199,7 @@ impl OwnerJournal {
     }
 
     fn record_checkpoint_floor(&mut self, position: &OwnerCursor, floor: u64) -> io::Result<()> {
+        self.writable()?;
         let owner = position.owner;
         let generation = position.generation;
         if self.state.record_checkpoint_floor((owner, generation), floor) {
@@ -606,6 +607,29 @@ mod tests {
         let mut journal = OwnerJournal::open(path, stream.clone(), owner).unwrap();
         assert_eq!(journal.page(Some(&origin), &right, 1), Err(OwnerReadError::CursorExpired { floor: switched.next }));
         assert_eq!(journal.ingest(observation(x, 18, b"a", 60_000_201)).unwrap(), Ok(19));
+    }
+
+    #[test]
+    fn checkpoint_floor_on_a_failed_handle_refuses_and_records_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let stream = stream();
+        let open = || OwnerJournal::open(directory.path(), stream.clone(), KeeperId(2)).unwrap();
+        let position = OwnerCursor { stream: stream.clone(), owner: KeeperId(1), generation: 7, seq: 5 };
+        let full = OwnerCheckpoint { position: position.clone(), previous: None, changes: Default::default() };
+        let mut journal = open();
+        assert!(journal.replicate_checkpoint(full, 0).unwrap());
+        journal.failed = true;
+        let error = journal.record_checkpoint_floor(&position, 5).err().unwrap();
+        assert!(error.to_string().contains("reopen required"));
+        assert_eq!(journal.state.checkpoint_floor(&position), None);
+        drop(journal);
+
+        let mut journal = open();
+        assert_eq!(journal.state.checkpoint_floor(&position), None);
+        journal.record_checkpoint_floor(&position, 5).unwrap();
+        assert_eq!(journal.state.checkpoint_floor(&position), Some(5));
+        drop(journal);
+        assert_eq!(open().state.checkpoint_floor(&position), Some(5));
     }
 
     #[test]

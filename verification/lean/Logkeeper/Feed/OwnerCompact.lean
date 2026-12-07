@@ -624,10 +624,9 @@ def compact (h : Handle) : Option Nat → Handle
   | some d => { h with desc := d }
   | none => { h with failed := true }
 
-/-- Every mutation runs `writable` before `persist` appends a framed record
-to the current descriptor (`record_checkpoint_floor` runs only after
-`replicate_checkpoint` passed `writable` in the same call); `log` lists
-(descriptor, record). -/
+/-- Every mutation, `record_checkpoint_floor` included, runs `writable`
+before `persist` appends a framed record to the current descriptor; `log`
+lists (descriptor, record). -/
 def mutate (h : Handle) (log : List (Nat × Nat)) (r : Nat) : Option (List (Nat × Nat)) :=
   if h.failed then none else some (log ++ [(h.desc, r)])
 
