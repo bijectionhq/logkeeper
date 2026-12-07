@@ -140,10 +140,21 @@ def make_plan(repo: Path, since: str, head: str, layout: str | None) -> dict:
             if source_id not in step.sources:
                 step.sources.append(source_id)
 
+    # A row that names a commit is the current word on that commit's debt: its commands supersede the
+    # commit's own Verify: trailer, which may name packages, targets or tests the row has since re-pointed or retired.
+    naming = {}
     for row in read_ledger(ledger, layout):
         source = ledger_source(row, history, blame.get(row.line))
+        if source.attribution == "ledger reference":
+            for sha in source.commits:
+                naming.setdefault(sha, []).append(f"ledger:{row.line}")
         add(f"ledger:{row.line}", source, row.cwd)
+    superseded = []
     for commit in history:
+        if commit.sha in naming and commit.trailers:
+            superseded.append({"commit": commit.sha, "subject": commit.subject, "rows": naming[commit.sha],
+                               "trailers": list(commit.trailers)})
+            continue
         for index, trailer in enumerate(commit.trailers, 1):
             add(f"verify:{commit.sha}:{index}", Source(commit.subject, trailer, (commit.sha,), "Verify trailer"))
 
@@ -171,7 +182,7 @@ def make_plan(repo: Path, since: str, head: str, layout: str | None) -> dict:
     return {
         "repo": str(repo), "format": layout, "since": since, "head": head,
         "commits_scanned": len(history), "groups": groups, "sources": sources, "unparsed": unparsed,
-        "no_check_owed": no_check_owed, "notes": notes,
+        "no_check_owed": no_check_owed, "notes": notes, "superseded_trailers": superseded,
     }
 
 
@@ -231,6 +242,12 @@ def markdown(plan: dict) -> str:
     for source_id in plan["no_check_owed"]:
         lines.append(f"- {inline(source_name(source_id))} {inline(plan['sources'][source_id]['text'])}")
     if not plan["no_check_owed"]:
+        lines.append("None.")
+    lines += ["", "## Superseded Verify trailers", ""]
+    for entry in plan.get("superseded_trailers", []):
+        rows = ", ".join(inline(f"{LEDGER}:{row.split(':', 1)[1]}") for row in entry["rows"])
+        lines.append(f"- {inline(entry['commit'][:12])} {inline(entry['subject'])} (superseded by {rows})")
+    if not plan.get("superseded_trailers"):
         lines.append("None.")
     lines += ["", "## Unparsed entries", ""]
     for note in plan["unparsed"]:

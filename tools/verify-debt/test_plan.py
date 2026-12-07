@@ -46,11 +46,13 @@ class PlanTests(unittest.TestCase):
             ], check=True, capture_output=True)
             report = json.loads((output / "verify-plan.json").read_text())
             self.assertEqual(report["commits_scanned"], 2)
-            self.assertEqual([group["phase"] for group in report["groups"]], ["check", "clippy", "unit tests"])
+            # The ledger row naming the first change supersedes that commit's own Verify: trailer.
+            self.assertEqual([group["phase"] for group in report["groups"]], ["check", "clippy"])
             first_group = report["groups"][0]
             self.assertEqual(first_group["range"], {"base": since, "tip": head, "commits": [first, head]})
             step, = first_group["steps"]
-            self.assertEqual(len(step["sources"]), 3)
+            self.assertEqual(step["sources"], ["ledger:5", f"verify:{head}:1"])
+            self.assertEqual([entry["commit"] for entry in report["superseded_trailers"]], [first])
             self.assertEqual(report["sources"]["ledger:5"]["attribution"], "ledger reference")
             self.assertEqual({note["source"] for note in report["unparsed"]}, {"ledger:3", "ledger:5"})
             self.assertEqual(report["no_check_owed"], ["ledger:4"])
@@ -63,6 +65,35 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(make_plan(repo, head, head, None)["commits_scanned"], 0)
             rtdb = make_plan(repo, since, head, "rtdb")
             self.assertTrue(all(step["cwd"] == "rust" for group in rtdb["groups"] for step in group["steps"]))
+
+    def test_a_ledger_row_naming_a_commit_supersedes_its_verify_trailer(self):
+        with tempfile.TemporaryDirectory() as root:
+            repo = Path(root)
+            git(repo, "init", "-q")
+            git(repo, "config", "user.name", "Fixture")
+            git(repo, "config", "user.email", "fixture@example.invalid")
+            git(repo, "config", "core.hooksPath", "/dev/null")
+            ledger = repo / "VERIFY-DEBT.md"
+            ledger.write_text("| SHA | Change | Checks run | Checks owed |\n|---|---|---|---|\n", encoding="utf-8")
+            git(repo, "add", ledger.name)
+            git(repo, "commit", "-qm", "Baseline")
+            since = revision(repo, "HEAD")
+            git(repo, "commit", "--allow-empty", "-qm", "Move the test", "-m",
+                "Verify: cargo test -p removed-crate --lib moved_test")
+            moved = revision(repo, "HEAD")
+            git(repo, "commit", "--allow-empty", "-qm", "Unnamed change", "-m", "Verify: cargo check -p kept")
+            with ledger.open("a", encoding="utf-8") as file:
+                file.write(f"| `{moved[:8]}` | Move the test | Built: no | `cargo test -p new-crate --lib moved_test` |\n")
+            git(repo, "add", ledger.name)
+            git(repo, "commit", "-qm", "Re-point the owed test")
+            head = revision(repo, "HEAD")
+            plan = make_plan(repo, since, head, None)
+            argvs = {tuple(step["argv"]) for group in plan["groups"] for step in group["steps"]}
+            self.assertIn(("cargo", "test", "--lib", "-p", "new-crate", "moved_test"), argvs)
+            self.assertIn(("cargo", "check", "-p", "kept"), argvs)
+            self.assertFalse(any("removed-crate" in argv for argv in argvs))
+            entry, = plan["superseded_trailers"]
+            self.assertEqual((entry["commit"], entry["rows"]), (moved, ["ledger:3"]))
 
     def test_shell_quotes_required_variables_and_keeps_other_dollars_literal(self):
         command = quote_command({"env": (), "argv": ["printf", "%s", "${PROOF_OUTPUT:?}/fold", "$(ignored)"]})
