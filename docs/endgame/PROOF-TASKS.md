@@ -923,7 +923,7 @@ mutation-controls: Evict an end while the head still names that writer epoch
   definite refusal and no-send assertions must fail.
 
 ## W4d-keeper-publication Advance and witness publication
-status: claimed LK-A 2026-12-07
+status: written ad6be8ef976149f9fe0ac39b4ccb5e00ed96cabd
 files: keeper/src/store.rs; keeper/src/store/{commit,change,wal}.rs; keeper/src/witness.rs; keeper/src/advances.rs
 obligation: Only synced events publish an advance, even when a checkpoint
   already covers the corresponding slot. Queries and feed reads observe a
