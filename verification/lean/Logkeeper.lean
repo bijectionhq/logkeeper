@@ -7,6 +7,7 @@ import Logkeeper.HeadAnnex
 import Logkeeper.LocalSegments
 import Logkeeper.Keeper.Checkpoint
 import Logkeeper.Keeper.GroupCommit
+import Logkeeper.Keeper.Publication
 import Logkeeper.Keeper.Retention
 import Logkeeper.Plain.Writer
 import Logkeeper.Plain.Payload
