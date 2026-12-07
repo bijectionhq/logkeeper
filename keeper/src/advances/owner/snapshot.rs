@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, io};
 
 use logkeeper_contract::{FeedKey, KeeperId, OwnerAdvance, OwnerCheckpoint, OwnerCursor, SourceMarker};
 
-use super::{ReplayRecord, AdvanceMeta, Boundary, OwnerStream, SHARD_BYTES, Source, SourceIncarnation, retention::ShardFloor};
+use super::{ReplayIndex, ReplayRecord, AdvanceMeta, Boundary, OwnerStream, SHARD_BYTES, Source, SourceIncarnation, retention::ShardFloor};
 
 pub(crate) struct OwnerImageHead {
     pub(crate) high: u64,
@@ -96,7 +96,7 @@ impl OwnerStream {
     }
 
     pub(crate) fn read_image_head(&mut self, head: &OwnerImageHead) -> bool {
-        if head.retired_floor > head.high || head.replay_floor > head.high {
+        if head.retired_floor > head.high || !ReplayIndex::valid_size(head.replay_floor, head.high) {
             return false;
         }
         self.checkpoints.start_image();

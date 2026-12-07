@@ -1559,5 +1559,7 @@ obligation: Each persisted owner prefix resolves to its exact exclusive source v
   A read of a logical range covers every selected writer in the pinned source span through live retirement, restart and replacement by a ranked owner with the span.
   A gap or replay eviction intersecting that span returns its floor, and a partial replica response cannot establish loss.
   The continuation revalidates the original span, and every entry preserves the source generation and writer segment.
+  A source cut stabs the first retained occurrence of each affected segment and the selection names that segment's final cut in the span.
+  A live resume from the repaired vector skips delivered source positions through owner reorder.
 maps-to: OwnerStream::{replay_vector,replay_page}; ReplayIndex::{restore_record,page}; Log::replay_advances
 mutation-controls: Compare owner ordinals across generations, collapse source incarnations, count an out-of-range entry, ignore a backfill jump, or advance through a retired prefix.

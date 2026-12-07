@@ -155,7 +155,7 @@ impl OwnerJournals {
     }
 
     pub(in crate::store) fn page(
-        &self, caller: &Caller, stream: AdvanceStream, view: u64, cursor: Option<&OwnerCursor>,
+        &self, caller: &Caller, stream: AdvanceStream, view: u64, cursor: Option<&OwnerCursor>, delivered: Option<&AdvanceVector>,
         interval: &FeedKeyRange, limit: usize, now_us: i64,
     ) -> io::Result<SegReply> {
         if let Some(refusal) = self.authorize_read(caller, &stream) {
@@ -169,14 +169,14 @@ impl OwnerJournals {
                 if journal.writable().is_err() { return Err(OwnerReadError::Busy); }
                 if access.closing.is_some() {
                     let Some((_, starts)) = journal.state.closed() else { return Err(OwnerReadError::Busy) };
-                    let mut page = journal.state.read_page(cursor, interval, limit, None)?;
+                    let mut page = journal.state.read_page(cursor, delivered, interval, limit, None)?;
                     if limit != 0 && page.next.seq == journal.state.high() {
                         page.successors.extend(starts.iter().cloned());
                     }
                     return Ok(page);
                 }
                 let complete = journal.state.complete_view(view, &access.members)?;
-                journal.state.read_page(cursor, interval, limit, Some(complete))
+                journal.state.read_page(cursor, delivered, interval, limit, Some(complete))
             })();
             Ok(match page {
                 Ok(page) => SegReply::OwnerPage(page),
@@ -206,6 +206,10 @@ impl OwnerJournals {
         }
         if cursor.owner != self.owner || !cursor.stream.valid() {
             return Ok(SegReply::Refused(SegRefusal::Malformed));
+        }
+        let digest = root_digest(&codec::header(&cursor.stream, self.owner));
+        if !self.directory(&digest).join(super::WAL_NAME).try_exists()? {
+            return Ok(SegReply::Refused(SegRefusal::NotFound));
         }
         self.with_journal(cursor.stream.clone(), |journal| Ok(match journal.writable() {
             Ok(()) => journal.state.replay_vector(&cursor).map_or_else(replay_refusal, SegReply::AdvanceReplayVector),
@@ -296,6 +300,11 @@ impl OwnerJournals {
         })))
     }
 
+    fn directory(&self, digest: &Digest32) -> PathBuf {
+        let name = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        self.dir.join(name)
+    }
+
     fn with_journal<T>(
         &self, stream: AdvanceStream, operation: impl FnOnce(&mut OwnerJournal) -> io::Result<T>,
     ) -> io::Result<T> {
@@ -306,8 +315,7 @@ impl OwnerJournals {
             slot.journal = None;
         }
         if slot.journal.is_none() {
-            let name = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-            slot.journal = Some(OwnerJournal::open(&self.dir.join(name), stream.clone(), self.owner)?);
+            slot.journal = Some(OwnerJournal::open(&self.directory(&digest), stream.clone(), self.owner)?);
         }
         let journal = slot.journal.as_mut().expect("opened journal");
         let before = journal.state.last_checkpoint();

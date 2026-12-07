@@ -282,7 +282,7 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.blob(cell.as_str().as_bytes());
             out.put(nonce);
         }
-        SegRequest::ReadAdvances { stream, view, cursor, interval, limit } => {
+        SegRequest::ReadAdvances { stream, view, cursor, delivered, interval, limit } => {
             out.u8(15);
             out.stream(stream);
             out.u64(*view);
@@ -292,7 +292,8 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             }
             out.range(interval);
             out.u32(*limit);
-            out.blob(&[]); // Reserved request extension.
+            out.u8(u8::from(delivered.is_some()));
+            if let Some(vector) = delivered { out.vector(vector); }
         }
         SegRequest::AdvanceRoutes { scope, interval, held } => {
             out.u8(17);

@@ -1,8 +1,8 @@
-use std::{collections::{BTreeMap, VecDeque}, ops::Bound::{Excluded, Unbounded}};
+use std::{collections::{BTreeMap, BTreeSet, VecDeque}, ops::Bound::{Excluded, Unbounded}};
 
 use logkeeper_contract::{
-    AdvanceReplayChange, AdvanceReplayPage, AdvanceReplayPoint, AdvanceVector, FeedKeyRange, OwnerReadError,
-    SourceIncarnation,
+    AdvanceReplayChange, AdvanceReplayPage, AdvanceReplayPoint, AdvanceVector, DbId, FeedKey, FeedKeyRange,
+    OwnerReadError, SegmentId, SourceIncarnation,
 };
 
 use super::RangeIndex;
@@ -18,13 +18,60 @@ pub(crate) struct ReplayRecord {
     pub(crate) change: Option<AdvanceReplayChange>,
 }
 
+type Writer = (DbId, SegmentId);
+
+#[derive(Default)]
+struct FirstOccurrences(BTreeMap<(u64, u32), RangeIndex>);
+
+impl FirstOccurrences {
+    fn blocks(mut start: u64, end: u64) -> impl Iterator<Item = (u64, u32)> {
+        std::iter::from_fn(move || {
+            if start == end { return None; }
+            let width = start.trailing_zeros().min((end - start).ilog2());
+            let block = (start, width);
+            start += 1 << width;
+            Some(block)
+        })
+    }
+
+    fn insert(&mut self, key: &FeedKey, previous: u64, sequence: u64) {
+        for block in Self::blocks(previous, sequence) {
+            self.0.entry(block).or_default().insert(key, sequence);
+        }
+    }
+
+    fn remove(&mut self, key: &FeedKey, previous: u64, sequence: u64) {
+        for block in Self::blocks(previous, sequence) {
+            let index = self.0.get_mut(&block).expect("indexed occurrence");
+            index.remove(key, sequence);
+            if index.is_empty() { self.0.remove(&block); }
+        }
+    }
+
+    // Each event is the first for its writer at cuts in [previous, sequence).
+    // Only the blocks containing the original exclusive cut can contribute a writer.
+    fn select(&self, range: &FeedKeyRange, lower: u64, seek: u64, upper: u64, limit: usize) -> BTreeSet<u64> {
+        let mut positions = BTreeSet::new();
+        for width in 0..u64::BITS {
+            let Some(index) = self.0.get(&((lower >> width) << width, width)) else { continue };
+            for sequence in index.first(range, seek, limit) {
+                if sequence > upper { break; }
+                positions.insert(sequence);
+                if positions.len() > limit { positions.pop_last(); }
+            }
+        }
+        positions
+    }
+}
+
 #[derive(Default)]
 struct SourceHistory {
     retired: u64,
     positions: BTreeMap<u64, u64>,
-    changes: BTreeMap<u64, AdvanceReplayChange>,
+    changes: BTreeMap<u64, (u64, AdvanceReplayChange)>,
+    writers: BTreeMap<Writer, BTreeSet<u64>>,
     gaps: BTreeMap<u64, u64>,
-    keys: RangeIndex,
+    first: FirstOccurrences,
 }
 
 #[derive(Default)]
@@ -35,6 +82,10 @@ pub(super) struct ReplayIndex {
 }
 
 impl ReplayIndex {
+    pub(super) fn valid_size(floor: u64, high: u64) -> bool {
+        high.checked_sub(floor).is_some_and(|count| count <= CAPACITY as u64)
+    }
+
     pub(super) fn record(&mut self, record: ReplayRecord) {
         assert!(self.restore_record(record));
         if self.records.len() > CAPACITY {
@@ -44,8 +95,12 @@ impl ReplayIndex {
             source.retired = removed.point.sequence;
             source.positions.remove(&removed.owner_seq);
             source.gaps.remove(&removed.point.sequence);
-            if let Some(change) = source.changes.remove(&removed.point.sequence) {
-                source.keys.remove(&change.feed_key, removed.point.sequence);
+            if let Some((previous, change)) = source.changes.remove(&removed.point.sequence) {
+                let key = (change.db, change.segment);
+                let writer = source.writers.get_mut(&key).expect("indexed writer");
+                writer.remove(&removed.point.sequence);
+                if writer.is_empty() { source.writers.remove(&key); }
+                source.first.remove(&change.feed_key, previous, removed.point.sequence);
             }
         }
     }
@@ -66,8 +121,11 @@ impl ReplayIndex {
             source.gaps.insert(record.point.sequence, after);
         }
         if let Some(change) = &record.change {
-            source.keys.insert(&change.feed_key, record.point.sequence);
-            source.changes.insert(record.point.sequence, change.clone());
+            let writer = source.writers.entry((change.db, change.segment)).or_default();
+            let previous = writer.last().copied().unwrap_or(source.retired);
+            writer.insert(record.point.sequence);
+            source.first.insert(&change.feed_key, previous, record.point.sequence);
+            source.changes.insert(record.point.sequence, (previous, change.clone()));
         }
         self.records.push_back(record);
         true
@@ -116,12 +174,16 @@ impl ReplayIndex {
             if upper <= lower || point.is_some_and(|point| point.source > source) { continue; }
             let Some(history) = self.sources.get(&source) else { continue };
             let seek = point.filter(|point| point.source == source).map_or(lower, |point| point.sequence.max(lower));
-            for seq in history.keys.first(interval, seek, limit + 1 - changes.len()) {
-                if seq > upper { break; }
+            for seq in history.first.select(interval, lower, seek, upper, limit + 1 - changes.len()) {
                 if changes.len() == limit {
                     return Ok(AdvanceReplayPage { changes, more: true });
                 }
-                changes.push(history.changes[&seq].clone());
+                let (_, first) = &history.changes[&seq];
+                let latest = history.writers[&(first.db, first.segment)].range(..=upper)
+                    .next_back().expect("selected writer");
+                let mut change = history.changes[latest].1.clone();
+                change.point = first.point;
+                changes.push(change);
             }
         }
         Ok(AdvanceReplayPage { changes, more: false })

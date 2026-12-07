@@ -22,6 +22,8 @@ struct Prefix {
 }
 
 impl RangeIndex {
+    pub(super) fn is_empty(&self) -> bool { self.keys.is_empty() }
+
     pub(super) fn insert(&mut self, key: &FeedKey, seq: u64) -> bool {
         let Entry::Vacant(entry) = self.keys.entry(seq) else {
             return false;

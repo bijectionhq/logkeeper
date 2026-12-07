@@ -33,7 +33,8 @@ mod tests;
 /// `0xE2` adds range markers and terminal successor cursors.
 /// `0xE1` adds authenticated directory interval lookup.
 /// `0xE0` adds source-vector positions and retained owner advance replay.
-pub const VERSION: u8 = 0xE0;
+/// `0xDF` resumes an owner feed from the exact source vector.
+pub const VERSION: u8 = 0xDF;
 
 /// The persisted event version, also recorded in segment WAL and checkpoint headers.
 pub const EVENT_VERSION: u8 = 0xE7;

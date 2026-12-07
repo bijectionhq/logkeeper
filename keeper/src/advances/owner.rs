@@ -254,6 +254,7 @@ impl OwnerStream {
             if floor != 0 {
                 let Some(gap) = self.high.checked_add(1) else { return false; };
                 self.high = gap;
+                self.retired_floor = gap;
                 self.checkpoints.note(source, floor);
                 self.replay.record(ReplayRecord {
                     owner_seq: gap,
@@ -442,11 +443,12 @@ impl OwnerStream {
     ) -> Result<OwnerPage, OwnerReadError> {
         if self.pending_backfills != 0 { return Err(OwnerReadError::Busy); }
         let complete = self.watermarks.first().and_then(|&(time, _)| time);
-        self.read_page(cursor, interval, limit, complete)
+        self.read_page(cursor, None, interval, limit, complete)
     }
 
     pub(crate) fn read_page(
-        &self, cursor: Option<&OwnerCursor>, interval: &FeedKeyRange, limit: usize, complete_through: Option<i64>,
+        &self, cursor: Option<&OwnerCursor>, delivered: Option<&AdvanceVector>, interval: &FeedKeyRange, limit: usize,
+        complete_through: Option<i64>,
     ) -> Result<OwnerPage, OwnerReadError> {
         if !interval.valid() || !self.origin.stream.range.covers(interval)
             || cursor.is_some_and(|cursor| cursor.stream.scope != self.origin.stream.scope
@@ -460,10 +462,13 @@ impl OwnerStream {
 
         let limit = limit.min(MAX_ADVANCES as usize);
         let from = cursor.unwrap_or(&self.origin);
-        let (entries, pos) = if (from.owner, from.generation) == (self.origin.owner, self.origin.generation) {
-            if from.seq > self.high {
-                return Err(OwnerReadError::Invalid);
-            }
+        let local = (from.owner, from.generation) == (self.origin.owner, self.origin.generation);
+        if local && from.seq > self.high || delivered.is_some() && cursor.is_none() {
+            return Err(OwnerReadError::Invalid);
+        }
+        let (entries, pos) = if let Some(vector) = delivered {
+            self.translate_vector(vector, interval, limit)?
+        } else if local {
             if from.seq < self.floor(interval) {
                 return Err(self.expired(interval));
             }
@@ -489,6 +494,12 @@ impl OwnerStream {
         } else {
             self.checkpoints.at(from)?.ok_or_else(|| self.expired(interval))?
         };
+        self.translate_vector(&vector, interval, limit)
+    }
+
+    fn translate_vector(
+        &self, vector: &AdvanceVector, interval: &FeedKeyRange, limit: usize,
+    ) -> Result<(Vec<OwnerAdvance>, u64), OwnerReadError> {
         let mut starts = Vec::new();
         let mut expired = false;
         for (&source, state) in &self.sources {

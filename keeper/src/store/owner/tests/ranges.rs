@@ -74,7 +74,7 @@ impl Split {
 
     fn page(&self, view: u64, cursor: Option<&OwnerCursor>, limit: usize, now_us: i64) -> SegReply {
         let caller = Caller { key: [0; 32], node: NodeId(9), scope: self.parent.scope.clone() };
-        self.journals.page(&caller, self.parent.clone(), view, cursor, &self.parent.range, limit, now_us).unwrap()
+        self.journals.page(&caller, self.parent.clone(), view, cursor, None, &self.parent.range, limit, now_us).unwrap()
     }
 }
 

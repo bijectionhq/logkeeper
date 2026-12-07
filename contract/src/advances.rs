@@ -131,6 +131,10 @@ pub struct SourceIncarnation {
     pub incarnation: u128,
 }
 
+impl SourceIncarnation {
+    pub fn generation(self) -> u128 { self.incarnation }
+}
+
 /// An exclusive position in an issuing owner's stream generation.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,6 +223,12 @@ pub type AdvanceVector = BTreeMap<SourceIncarnation, u64>;
 pub struct AdvanceReplayPoint {
     pub source: SourceIncarnation,
     pub sequence: u64,
+}
+
+impl AdvanceReplayPoint {
+    pub fn new(keeper: KeeperId, generation: u128, sequence: u64) -> Self {
+        Self { source: SourceIncarnation { keeper, incarnation: generation }, sequence }
+    }
 }
 
 /// A keeper-authenticated selection for a cold read of the writer's evidence.

@@ -293,7 +293,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     let origin_elsewhere = active.replicate_checkpoint(OTHER, None).await.unwrap().unwrap();
     assert_eq!(origin_elsewhere, origin);
     assert_eq!(active.replicate_checkpoint(OTHER, Some(&origin_elsewhere)).await, Ok(Some(checkpoint)));
-    let request = |cursor| SegRequest::ReadAdvances {
+    let request = |cursor| SegRequest::ReadAdvances { delivered: None,
         view: 1, stream: stream.clone(), interval: stream.range.clone(), cursor, limit: 1,
     };
     let SegReply::OwnerPage(first) = reader.call(SOURCE, request(None)).await.unwrap() else {
@@ -738,7 +738,7 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
         let stream = &stream;
         async move {
             loop {
-                match reader.call(owner, SegRequest::ReadAdvances {
+                match reader.call(owner, SegRequest::ReadAdvances { delivered: None,
                     stream: stream.clone(), view, cursor: None, interval: stream.range.clone(), limit: 1,
                 }).await.unwrap() {
                     SegReply::OwnerPage(page) => {
@@ -900,7 +900,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
         }
         chain
     };
-    let read = |view, stream: &AdvanceStream, cursor, limit| SegRequest::ReadAdvances {
+    let read = |view, stream: &AdvanceStream, cursor, limit| SegRequest::ReadAdvances { delivered: None,
         stream: stream.clone(), view, cursor, interval: stream.range.clone(), limit,
     };
     async fn page(

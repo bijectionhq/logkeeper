@@ -104,6 +104,7 @@ pub enum SegRequest {
         stream: AdvanceStream,
         view: u64,
         cursor: Option<OwnerCursor>,
+        delivered: Option<AdvanceVector>,
         interval: FeedKeyRange,
         limit: u32,
     },

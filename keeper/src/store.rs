@@ -142,8 +142,8 @@ impl SegmentStore {
         match request {
             SegRequest::Witness { cell, nonce } => self.witness(caller, &cell, &nonce),
             SegRequest::OwnerAdvance { stream, view, mutation } => self.owner_journals.receive(caller, stream, view, mutation, (self.clock)()),
-            SegRequest::ReadAdvances { stream, view, cursor, interval, limit } => {
-                self.owner_journals.page(caller, stream, view, cursor.as_ref(), &interval, limit as usize, (self.clock)())
+            SegRequest::ReadAdvances { stream, view, cursor, delivered, interval, limit } => {
+                self.owner_journals.page(caller, stream, view, cursor.as_ref(), delivered.as_ref(), &interval, limit as usize, (self.clock)())
             }
             SegRequest::AdvanceRoutes { scope, interval, held } => Ok(self.owner_journals.routing(caller, &scope, &interval, &held)),
             SegRequest::AdvanceReplayVector { cursor } => self.owner_journals.replay_vector(caller, cursor),

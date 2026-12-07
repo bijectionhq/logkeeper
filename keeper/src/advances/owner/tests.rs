@@ -151,9 +151,12 @@ fn gaps_hold_back_backfill_and_watermarks_and_retries_keep_the_owner_position() 
     assert_eq!(b.ingest(observation(X, 3)), Err(OwnerReadError::Busy));
     assert!(b.watermark(new_x, 3, 10, 1));
     assert!(b.watermark(X, 0, 5, 1));
-    assert_eq!(page(&b, None, 2).complete_through, None);
+    let Err(OwnerReadError::CursorExpired { floor }) = b.page(None, &stream().range, 2) else {
+        panic!("initial backfill gap must name an owner floor");
+    };
+    assert_eq!(page(&b, Some(&floor), 2).complete_through, None);
     assert!(b.watermark(Y, 0, 8, 1));
-    assert_eq!(page(&b, None, 2).complete_through, Some(5));
+    assert_eq!(page(&b, Some(&floor), 2).complete_through, Some(5));
     assert_eq!(b.ingest(observation(X, 1)), Err(OwnerReadError::Invalid));
 
     let mut a = owner(A, 7);
@@ -310,4 +313,53 @@ fn a_source_backfill_gap_cannot_prove_an_empty_replay() {
     let floor = b.replay_vector(&b.tail()).unwrap();
     assert!(matches!(b.replay_page(&stream().range, &held, &floor, None, 1), Err(OwnerReadError::CursorExpired { .. })));
     assert!(b.replay_page(&stream().range, &floor, &floor, None, 1).unwrap().changes.is_empty());
+}
+
+
+#[test]
+fn replay_resume_skips_the_repaired_floor_across_owner_reordering() {
+    let mut a = owner(A, 7);
+    ingest(&mut a, X, 1);
+    ingest(&mut a, X, 2);
+    ingest(&mut a, Y, 1);
+    let expired = a.tail();
+    let repaired = a.replay_vector(&expired).unwrap();
+
+    let mut b = owner(B, 8);
+    ingest(&mut b, Y, 1);
+    ingest(&mut b, Y, 2);
+    ingest(&mut b, X, 1);
+    ingest(&mut b, X, 2);
+    ingest(&mut b, X, 3);
+
+    let one = b.read_page(Some(&expired), Some(&repaired), &stream().range, 1, None).unwrap();
+    assert_eq!(delivered(&one), [(2, Y, 2)]);
+    let mut held = repaired;
+    for (source, sequence) in b.replay_vector(&one.next).unwrap() {
+        held.entry(source).and_modify(|before| *before = (*before).max(sequence)).or_insert(sequence);
+    }
+    let two = b.read_page(Some(&one.next), Some(&held), &stream().range, 1, None).unwrap();
+    assert_eq!(delivered(&two), [(5, X, 3)]);
+}
+
+
+#[test]
+fn replay_pages_each_writer_once_per_source_through_its_latest_cut() {
+    let mut a = owner(A, 7);
+    ingest(&mut a, X, 1);
+    let held = a.replay_vector(&a.tail()).unwrap();
+    ingest(&mut a, X, 2);
+    a.ingest(observation_at(X, 3, b"other", 3)).unwrap();
+    ingest(&mut a, X, 4);
+    let floor = a.replay_vector(&a.tail()).unwrap();
+    ingest(&mut a, X, 5);
+
+    let page = a.replay_page(&stream().range, &held, &floor, None, 1).unwrap();
+    assert!(page.more);
+    assert_eq!(page.changes[0].point.sequence, 2);
+    assert_eq!(page.changes[0].committed, Lsn(4));
+    let page = a.replay_page(&stream().range, &held, &floor, Some(page.changes[0].point), 1).unwrap();
+    assert!(!page.more);
+    assert_eq!(page.changes[0].point.sequence, 3);
+    assert_eq!(page.changes[0].committed, Lsn(3));
 }

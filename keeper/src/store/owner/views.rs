@@ -106,7 +106,10 @@ impl Views {
         let mut included = std::collections::HashSet::new();
         for stream in held {
             if routes.active.get(&stream.range.start) == Some(stream) || !included.insert(stream) { continue; }
-            let owners = routes.owners.get(stream)?.clone();
+            let Some(owners) = routes.owners.get(stream).cloned() else {
+                if stream.birth > routes.epoch { return None; }
+                continue;
+            };
             if owners.is_empty() { return None; }
             out.push(OwnerRoute { stream: stream.clone(), owners, active: false });
         }

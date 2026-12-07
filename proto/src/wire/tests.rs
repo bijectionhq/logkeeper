@@ -65,7 +65,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
     let cursor = OwnerCursor { generation: 7, seq: 2, stream: stream.clone(), owner: KeeperId(2) };
     let source = SourceIncarnation { keeper: KeeperId(1), incarnation: 42 };
     let requests = vec![
-        SegRequest::ReadAdvances { stream: stream.clone(), view: 1, cursor: Some(cursor.clone()), interval: range, limit: 1 },
+        SegRequest::ReadAdvances { stream: stream.clone(), view: 1, cursor: Some(cursor.clone()), delivered: Some([(source, 2)].into()), interval: range, limit: 1 },
         SegRequest::AdvanceReplayVector { cursor: cursor.clone() },
         SegRequest::ReplayAdvances {
             stream: stream.clone(), view: 1, interval: stream.range.clone(),
@@ -110,7 +110,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_request(&req);
         assert_eq!(bytes[0], VERSION);
         assert_eq!(decode_request(&bytes), Some(req));
-        for older in [0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xFE, 0xFF] {
+        for older in [0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xFE, 0xFF] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_request(&old), None, "old {older:#x} version refused");
@@ -224,7 +224,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         assert_eq!(reserved, bytes);
         assert_eq!(decode_reply(&bytes), Some(rep));
         // Every retired segment wire version is refused.
-        for older in [0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xFE] {
+        for older in [0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xFE] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_reply(&old), None);

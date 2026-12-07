@@ -18,27 +18,7 @@ impl PoolFeed for Log {
         interval: &'a FeedKeyRange,
         limit: usize,
     ) -> BoxFuture<'a, ReadResult<OwnerPage>> {
-        Box::pin(async move {
-            self.check_advance_scope(stream)?;
-            poll_advance_owners(stream, owners, interval, cursor, limit, |owner, cursor, limit| {
-                Box::pin(async move {
-                    let request = SegRequest::ReadAdvances {
-                        stream: stream.clone(),
-                        view,
-                        cursor: cursor.cloned(),
-                        interval: interval.clone(),
-                        limit: limit as u32,
-                    };
-                    match self.call(owner, request).await {
-                        Ok(SegReply::OwnerPage(page)) => Ok(page),
-                        Ok(SegReply::Refused(SegRefusal::CursorExpired { floor })) => {
-                            Err(OwnerReadError::CursorExpired { floor })
-                        }
-                        reply => Err(read_error(reply)),
-                    }
-                })
-            }).await.map_err(refusal)
-        })
+        Box::pin(self.advances_from(stream, view, owners, cursor, None, interval, limit))
     }
 
     fn advance_position<'a>(
@@ -86,10 +66,40 @@ impl Log {
         Err(refusal(failure))
     }
 
+    pub async fn advances_from(
+        &self, stream: &AdvanceStream, view: u64, owners: &[KeeperId], cursor: Option<&OwnerCursor>,
+        delivered: Option<&AdvanceVector>, interval: &FeedKeyRange, limit: usize,
+    ) -> ReadResult<OwnerPage> {
+        self.check_advance_scope(stream)?;
+        poll_advance_owners(stream, owners, interval, cursor, limit, |owner, cursor, limit| {
+            Box::pin(async move {
+                let request = SegRequest::ReadAdvances {
+                    stream: stream.clone(),
+                    view,
+                    cursor: cursor.cloned(),
+                    delivered: delivered.cloned(),
+                    interval: interval.clone(),
+                    limit: limit as u32,
+                };
+                match self.call(owner, request).await {
+                    Ok(SegReply::OwnerPage(page)) if delivered.is_none_or(|vector| {
+                        page.entries.iter().all(|entry| vector.get(&entry.advance.source)
+                            .is_none_or(|&before| entry.advance.src_seq > before))
+                    }) => Ok(page),
+                    Ok(SegReply::Refused(SegRefusal::CursorExpired { floor })) => {
+                        Err(OwnerReadError::CursorExpired { floor })
+                    }
+                    reply => Err(read_error(reply)),
+                }
+            })
+        }).await.map_err(refusal)
+    }
+
     pub async fn advance_replay_vector(&self, cursor: &OwnerCursor) -> ReadResult<AdvanceVector> {
         self.check_advance_scope(&cursor.stream)?;
         match self.call(cursor.owner, SegRequest::AdvanceReplayVector { cursor: cursor.clone() }).await {
             Ok(SegReply::AdvanceReplayVector(vector)) => Ok(vector),
+            Ok(SegReply::Refused(SegRefusal::NotFound)) => Err(Refusal::NotFound),
             Ok(SegReply::Refused(SegRefusal::CursorExpired { floor }))
                 if floor.stream == cursor.stream && floor.owner == cursor.owner
                     && floor.generation == cursor.generation && floor.seq > cursor.seq =>

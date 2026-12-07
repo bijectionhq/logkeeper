@@ -688,7 +688,7 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     let busy = SegReply::Refused(SegRefusal::Unavailable);
     let ack = |seq| SegReply::OwnerAdvanced { seq };
     let read = |store: &SegmentStore, reader: &Caller, cursor| {
-        let request = SegRequest::ReadAdvances {
+        let request = SegRequest::ReadAdvances { delivered: None,
             view: 1, stream: stream.clone(), interval: stream.range.clone(), cursor, limit: 1,
         };
         let request = wire::decode_request(&wire::encode_request(&request)).unwrap();
@@ -1693,7 +1693,7 @@ fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
         store.step(&caller, SegRequest::OwnerAdvance { stream: stream.clone(), view: 2, mutation }).unwrap()
     };
     let old = OwnerCursor { stream: stream.clone(), owner: source.keeper, generation: 14, seq: 0 };
-    let read = |view| store.step(&caller(), SegRequest::ReadAdvances {
+    let read = |view| store.step(&caller(), SegRequest::ReadAdvances { delivered: None,
         stream: stream.clone(), interval: stream.range.clone(), cursor: Some(old.clone()), view, limit: 1,
     }).unwrap();
     let busy = SegReply::Refused(SegRefusal::Unavailable);

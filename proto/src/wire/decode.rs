@@ -306,8 +306,9 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
             let cursor = if input.flag()? { Some(input.cursor()?) } else { None };
             let interval = input.range()?;
             let limit = input.u32()?;
-            input.extension()?;
-            SegRequest::ReadAdvances { stream, view, cursor, interval, limit }
+            let delivered = if input.flag()? { Some(input.vector()?) } else { None };
+            if delivered.is_some() && cursor.is_none() { return None; }
+            SegRequest::ReadAdvances { stream, view, cursor, delivered, interval, limit }
         }
         17 => {
             let scope = input.scope()?;

@@ -351,9 +351,10 @@ without the issuer's history returns Busy. Shard hand-off is pending.
 **Keeper-floor replay (R1b-2).**
 The owner journal records compact writer selections independently of live-feed and segment retention, in a bounded window of 131,072 owner positions per range.
 Its snapshot retains the replay floor, source offsets and each remaining selection.
-The segment wire at `0xE0` resolves the exact source vector of a cursor at its issuer and reads selected writers within two vectors at a ranked owner.
+The segment wire at `0xDF` resolves the exact source vector of a cursor at its issuer and reads selected writers within two vectors at a ranked owner.
 A source is identified by its keeper and lease incarnation, with offsets local to the logical range birth.
-Each page checks coverage of the original span before seeking the next position.
+The live feed can resume from that exact vector and preserves it when owner order changes.
+Each replay page checks coverage of the original span before seeking the next position.
 A removed prefix or a source backfill gap refuses a span that intersects it.
 At the coordinated cutover, drain and stop the old keeper feed, recreate the derived owner and source feed state, and establish fresh sampled client baselines before admitting feed reads.
 
