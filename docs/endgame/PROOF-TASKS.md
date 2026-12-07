@@ -1079,7 +1079,8 @@ mutation-controls: Drop `set_generation` on reopen (a reopened cursor of the old
   expire); compute `advance_covered` from the slot cut or the manifest cut instead of the key's
   own image cut; replay a covered feed frame (a sequence is recorded twice and `record_at` refuses);
   accept an image at generation `last`. The partial-checkpoint regression in
-  `keeper/src/store/tests.rs` must fail for each.
+  `keeper/src/store/tests.rs` must fail for each of the first three, and
+  `reopen_refuses_a_slot_or_feed_image_at_the_last_wal_generation` for the last.
 ruling (logkeeper-c7, 2026-12-07): the weaker relation is ACCEPTED as the obligation (same high
   water and sequences, floor <= live, live entries a suffix). Unlogged evictions are safe because a
   lower floor means fewer expiries and no sequence is lost or reused. A regression for the
@@ -1093,7 +1094,7 @@ note (2026-12-07): the "accept an image at `last`" regression landed:
 
 ## AUDIT3-S1-first-limit `RangeIndex::first` returns the `limit` least sequences above the cursor
 status: written 5e96acec76fbcd684de7eb5f26c59de106150840
-  first-limit-standalone: claimed LK-A 2026-12-07T21:10 (source landed in ed7c9d5e)
+  first-limit-standalone: written f43963a9f33c0d55f5993f9aed9ca6d61958bada
 files: keeper/src/advances/index.rs; verification/lean/Logkeeper/Feed/RangeIndex.lean
 obligation: For any visit order of the prefix nodes that `visit` yields for a valid range, and
   any `after` and `limit`, the set `first` returns equals the `limit` least elements of the union
@@ -1102,15 +1103,23 @@ obligation: For any visit order of the prefix nodes that `visit` yields for a va
   greatest held element, and the result never exceeds `limit` elements (empty for `limit = 0`).
 maps-to: `RangeIndex::first`
 mutation-controls: Replace `last <= seq` by `last >= seq` (a full set then keeps the greater
-  sequence), drop `pop_last` (the set exceeds `limit`), or drop the `break` guard so a full set
-  always evicts its greatest element for a greater one. The
-  `prefix_ranges_include_the_start_and_exclude_the_end` test must fail for each.
+  sequence) or drop `pop_last` (the set exceeds `limit`); the
+  `prefix_ranges_include_the_start_and_exclude_the_end` test must fail for each. Restore the loop
+  before ed7c9d5e (pop when full, then insert): `first_keeps_limit_distinct_entries_when_a_sequence_is_in_two_keys`
+  and `first_with_limit_zero_is_empty_without_select` must fail.
 ruling (logkeeper-c7, 2026-12-07): source fix routed. `first` returns empty for limit 0 and pops
   only when an insert grew the set. After it lands, re-prove without select's guard and without
   the disjointness premise (sub-status `first-limit-standalone`). Proved meanwhile in
   `verification/lean/Logkeeper/Feed/FirstLimit.lean` (`first_eq`, `first_least`, `ranking_sorted`,
   `ranking_mem`, controls `stop_and_pop_controls`, `limit_zero_control`) for `0 < limit` and
   pairwise disjoint visited sets; disjointness is AUDIT3-S1-visit-disjoint.
+finding (LK-A, first-limit-standalone f43963a9): `Feed/FirstLimit.lean` now models the ed7c9d5e
+  loop; `first_eq`/`first_least` hold for every `limit` with no select guard (`first_zero`) and no
+  disjointness premise (`step_take`). Since `pop_last` now follows only a growing insert, dropping
+  the `break` or the `limit == 0` return alone changes no result (the greater sequence is inserted
+  and popped again); both are early exits, so the former "drop the `break` guard" control is not
+  real and was replaced by the old-loop control (`old_loop_controls`). The new limit-0 regression
+  likewise catches the old loop, not the removal of the early return alone.
 note (source fix, 2026-12-07): landed; regressions `first_with_limit_zero_is_empty_without_select`
   and `first_keeps_limit_distinct_entries_when_a_sequence_is_in_two_keys` in
   `keeper/src/advances/index.rs`. `FirstLimit.lean`'s `scan` still models the old
@@ -1240,7 +1249,9 @@ obligation: Return the first three distinct members in descending rendezvous ran
   scope is bound by ranking only over the per-(cell, pool) membership snapshot of view V.
 maps-to: `AdvanceStream::owners`
 mutation-controls: Drop either range endpoint or the birth view from the hash, rank over a
-  membership list not taken from the stream's own scope, truncate the membership
+  membership list not taken from the stream's own scope
+  (`identical_range_ids_in_two_pools_rank_only_their_own_members` in
+  `keeper/src/store/owner/views.rs` must fail), truncate the membership
   before ranking, or allow the same member to occupy more than one place.
 ruling (logkeeper-c7, 2026-12-07): amend the obligation to the shipped v2 hash, per LKVIEW-v1
   (range_id = start, end, birth). Scope correctness comes from the per-scope view snapshot, and
