@@ -179,6 +179,38 @@ theorem closure_covers_every_member {check : Option (Nat × Nat)} {view transiti
     rewrite [← whole] at late
     exact passed m late
 
+/-- LKVIEW-MEMBER-IDENTITY: a predecessor closes only when its durable
+boundary holds, for each current incarnation that joined by the transition
+epoch, that incarnation's own marker for the transition. -/
+theorem closure_requires_exact_markers {check : Option (Nat × Nat)} {view transition : Nat}
+    {marks marks' : Source → Option Nat} {members : List Source} {limit : Nat}
+    (sound : Sound transition marks members view check) (grows : Grows marks marks')
+    (closed : (hasPredecessorMarks check view transition marks' members limit).1 = true) :
+    ∀ m ∈ members, m.born ≤ transition → marks' m = some transition := by
+  intro m mem early
+  have ok := closure_covers_every_member sound grows closed m mem
+  simp only [verified, Bool.or_eq_true, decide_eq_true_eq] at ok
+  rcases ok with newer | marked
+  · exact absurd early (Nat.not_le.mpr newer)
+  · exact marked
+
+/-- A marker recorded under another incarnation, such as a departed one of
+the same keeper, cannot stand in for a current member's marker. -/
+theorem departed_marker_cannot_substitute {check : Option (Nat × Nat)} {view transition : Nat}
+    {marks marks' : Source → Option Nat} {members : List Source} {limit : Nat}
+    (sound : Sound transition marks members view check) (grows : Grows marks marks')
+    {m : Source} (mem : m ∈ members) (early : m.born ≤ transition)
+    (unmarked : marks' m ≠ some transition) :
+    (hasPredecessorMarks check view transition marks' members limit).1 = false := by
+  cases closed : (hasPredecessorMarks check view transition marks' members limit).1 with
+  | false => rfl
+  | true => exact absurd (closure_requires_exact_markers sound grows closed m mem early) unmarked
+
+/-- Incarnations that joined after the transition do not take part in it. -/
+theorem later_incarnation_does_not_participate (transition : Nat) (marks : Source → Option Nat)
+    {m : Source} (later : transition < m.born) : verified transition marks m = true := by
+  simp [verified, later]
+
 /-! ## View watermarks: classified once, certified by identity -/
 
 abbrev Mark := Int × Source
@@ -585,6 +617,60 @@ def completeAnyRanked (w : Watermarks) : Option Int :=
 theorem control_uncertified_page :
     let w : Watermarks := ⟨some ⟨5, [a1, b1]⟩, [(4, a1)], [], [(6, b1)]⟩
     complete w = none ∧ completeAnyRanked w = some 4 := by
+  decide
+
+def c1 : Source := ⟨3, 1, 9⟩
+
+/-- Count markers instead of checking identities. -/
+def closesByCount (transition : Nat) (boundary members : List Source) : Bool :=
+  decide ((members.filter (fun m => decide (m.born ≤ transition))).length ≤ boundary.length)
+
+/-- Compare only keeper ids. -/
+def marksByKeeper (transition : Nat) (boundary : List Source) (s : Source) : Option Nat :=
+  if boundary.any (fun d => decide (d.keeper = s.keeper)) then some transition else none
+
+theorem control_closure_identities :
+    (hasPredecessorMarks none 3 2 (marksOf 2 [a0, a1]) [a1, b1] 2).1 = false ∧
+      closesByCount 2 [a0, a1] [a1, b1] = true ∧
+      (hasPredecessorMarks none 3 2 (marksOf 2 [a0]) [a1] 2).1 = false ∧
+      (hasPredecessorMarks none 3 2 (marksByKeeper 2 [a0]) [a1] 2).1 = true := by
+  decide
+
+/-- Count a non-member watermark. -/
+def insertAny (w : Watermarks) (mark : Mark) : Watermarks :=
+  match w.members with
+  | none => { w with pending := mark :: w.pending }
+  | some _ => { w with matched := mark :: w.matched }
+
+/-- Compare only keeper ids when classifying a watermark. -/
+def insertByKeeper (w : Watermarks) (mark : Mark) : Watermarks :=
+  match w.members with
+  | none => { w with pending := mark :: w.pending }
+  | some b =>
+    if b.members.any (fun m => decide (m.keeper = mark.2.keeper)) then { w with matched := mark :: w.matched }
+    else { w with other := mark :: w.other }
+
+def maxTime : List Mark → Option Int
+  | [] => none
+  | m :: rest =>
+    some (match maxTime rest with
+      | none => m.1
+      | some t => if t ≤ m.1 then m.1 else t)
+
+/-- Return the maximum certified watermark. -/
+def completeMax (w : Watermarks) : Option Int :=
+  match w.members with
+  | none => none
+  | some b => if w.matched.length = b.members.length then maxTime w.matched else none
+
+theorem control_watermark_identities :
+    let w0 : Watermarks := ⟨some ⟨5, [a1, b1]⟩, [], [], []⟩
+    complete (insert (insert w0 (5, a1)) (3, c1)) = none ∧
+      complete (insertAny (insertAny w0 (5, a1)) (3, c1)) = some 3 ∧
+      complete (insert (insert w0 (4, a0)) (6, b1)) = none ∧
+      complete (insertByKeeper (insertByKeeper w0 (4, a0)) (6, b1)) = some 4 ∧
+      complete (insert (insert w0 (5, a1)) (3, b1)) = some 3 ∧
+      completeMax (insert (insert w0 (5, a1)) (3, b1)) = some 5 := by
   decide
 
 end Controls
