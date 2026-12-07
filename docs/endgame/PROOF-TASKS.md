@@ -1414,7 +1414,7 @@ mutation-controls: Apply a live key's floor across the stream, drop a reclaimed 
   cursor at its input position.
 
 ## POOLFEED-OWNER-SOURCE-TIME A source watermark closes a numbered WAL prefix
-status: claimed LK-B 2026-12-07T23:10
+status: written 2c626acccfbbe7a81290377e303198efc6296169
 files: keeper/src/store/{commit,source_wal,tests}.rs; keeper/src/store/source_wal/tests.rs
 obligation: Sampling a scope cut includes staged observations in both WAL buffers. A source
   returns a watermark only when the forwarded source tail covers the sampled scope offset.
