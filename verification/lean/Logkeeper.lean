@@ -4,6 +4,7 @@ import Logkeeper.Feed.Continuity
 import Logkeeper.Feed.Retention
 import Logkeeper.Feed.OwnerReplay
 import Logkeeper.History.ForkDescent
+import Logkeeper.ColdImage
 import Logkeeper.HeadAnnex
 import Logkeeper.KeeperDirectory
 import Logkeeper.LocalSegments
