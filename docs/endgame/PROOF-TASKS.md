@@ -1546,7 +1546,7 @@ mutation-controls: Wait for an Append to certify the route, retry a failed idle 
 
 ## LKVIEW-BOUNDED-CERTIFICATION Bound owner certification work per request
 
-status: todo
+status: claimed LK-B 2026-12-07T16:14Z
 files: keeper/src/advances/owner.rs; keeper/src/advances/owner/watermarks.rs; keeper/src/store/owner/incoming.rs
 obligation: A predecessor closure turn checks a bounded prefix of the outstanding incarnation identities. It resumes after the verified prefix for the same immutable view and restarts the check on a new view. After owner journal replay, a request classifies only a bounded set of replayed watermarks against that view. New watermarks join the ranked time index after checking their identities.
 maps-to: `OwnerStream::has_predecessor_marks`; `ViewWatermarks::{bind,insert}`.
