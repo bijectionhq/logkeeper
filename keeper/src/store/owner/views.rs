@@ -2,16 +2,20 @@
 
 use std::{collections::{BTreeMap, HashMap}, sync::Arc};
 
-use logkeeper_contract::{AdvanceStream, KeeperId, Scope, SourceIncarnation};
+use logkeeper_contract::{AdvanceStream, KeeperId, RangeTransition, Scope, SourceIncarnation};
 use logkeeper_proto::ViewSnapshot;
 use parking_lot::RwLock;
 
-const GRACE_US: i64 = 60_000_000;
+pub(super) const GRACE_US: i64 = 60_000_000;
 
 struct Routes {
     epoch: u64,
     members: Arc<[SourceIncarnation]>,
     owners: HashMap<AdvanceStream, Vec<KeeperId>>,
+    opening: HashMap<AdvanceStream, Arc<RangeTransition>>,
+    closing: HashMap<AdvanceStream, Arc<RangeTransition>>,
+    transitions: BTreeMap<u64, Arc<RangeTransition>>,
+    closure_members: BTreeMap<u64, usize>,
 }
 
 struct PoolViews {
@@ -25,6 +29,9 @@ pub(super) struct Views(RwLock<HashMap<Scope, PoolViews>>);
 pub(super) struct Access {
     pub(super) members: Arc<[SourceIncarnation]>,
     pub(super) owners: Vec<KeeperId>,
+    pub(super) opening: Option<Arc<RangeTransition>>,
+    pub(super) closing: Option<Arc<RangeTransition>>,
+    pub(super) closure_members: usize,
 }
 
 impl Views {
@@ -32,12 +39,31 @@ impl Views {
         let mut views = self.0.write();
         if epoch == 0 || views.get(&scope).is_some_and(|prior| prior.current.epoch >= epoch) { return; }
         let members: Vec<_> = view.members.iter().map(|member| member.keeper).collect();
-        let owners = view.ranges.iter().map(|range| {
+        let mut owners: HashMap<_, _> = view.ranges.iter().map(|range| {
             let stream = AdvanceStream { scope: scope.clone(), range: range.bounds.clone(), birth: range.birth };
             let owners = stream.owners(&members);
             (stream, owners)
         }).collect();
-        let routes = Routes { epoch, members: Arc::from(view.members.as_slice()), owners };
+        let mut opening = HashMap::new();
+        let mut closing = HashMap::new();
+        let mut transitions = BTreeMap::new();
+        for change in &view.transitions {
+            let transition = Arc::new(change.scoped(&scope));
+            for stream in &transition.predecessors {
+                closing.insert(stream.clone(), transition.clone());
+                owners.entry(stream.clone()).or_insert_with(|| stream.owners(&members));
+            }
+            for stream in &transition.successors {
+                opening.insert(stream.clone(), transition.clone());
+            }
+            transitions.insert(change.view, transition);
+        }
+        let mut births: Vec<_> = view.members.iter().map(|member| member.incarnation >> 64).collect();
+        births.sort_unstable();
+        let closure_members = transitions.keys().map(|view| {
+            (*view, births.partition_point(|birth| *birth <= u128::from(*view)))
+        }).collect();
+        let routes = Routes { epoch, members: Arc::from(view.members.as_slice()), owners, opening, closing, transitions, closure_members };
         match views.get_mut(&scope) {
             Some(held) => {
                 let before = std::mem::replace(&mut held.current, routes);
@@ -60,6 +86,17 @@ impl Views {
         } else {
             return None;
         };
-        Some(Access { members: routes.members.clone(), owners: routes.owners.get(stream)?.clone() })
+        let closing = held.current.closing.get(stream).cloned();
+        let owners = routes.owners.get(stream)?.clone();
+        let closure_members = closing.as_ref().and_then(|change| routes.closure_members.get(&change.view)).copied().unwrap_or_default();
+        Some(Access { members: routes.members.clone(), owners, opening: held.current.opening.get(stream).cloned(), closing, closure_members })
+    }
+
+    pub(super) fn is_retiring(&self, stream: &AdvanceStream) -> bool {
+        self.0.read().get(&stream.scope).is_some_and(|view| view.current.closing.contains_key(stream))
+    }
+
+    pub(super) fn transition(&self, scope: &Scope, epoch: u64) -> Option<Arc<RangeTransition>> {
+        self.0.read().get(scope)?.current.transitions.get(&epoch).cloned()
     }
 }

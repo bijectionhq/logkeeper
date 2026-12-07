@@ -5,10 +5,10 @@ use logkeeper_contract::{
     PoolId, Scope, SignKind, SourceIncarnation, root_digest,
 };
 
-use super::{RangeId, SignedView, ViewChanges, ViewDelta, ViewLink, ViewSnapshot};
+use super::{RangeChange, RangeId, SignedView, ViewChanges, ViewDelta, ViewLink, ViewSnapshot};
 
-const DELTA: &[u8] = b"LKVIEW02";
-const HEAD: &[u8] = b"LKVHEAD2";
+const DELTA: &[u8] = b"LKVIEW03";
+const HEAD: &[u8] = b"LKVHEAD3";
 
 impl SignedView {
     pub fn sign(delta: ViewDelta, signer: &dyn IdentitySigner) -> io::Result<Self> {
@@ -66,6 +66,12 @@ fn payload(delta: &ViewDelta) -> Vec<u8> {
     if let Some(snapshot) = &delta.snapshot {
         put_members(&mut out, &snapshot.members);
         put_ranges(&mut out, &snapshot.ranges);
+        out.extend_from_slice(&(snapshot.transitions.len() as u64).to_be_bytes());
+        for transition in &snapshot.transitions {
+            out.extend_from_slice(&transition.view.to_be_bytes());
+            put_ranges(&mut out, &transition.before);
+            put_ranges(&mut out, &transition.after);
+        }
     }
     out
 }
@@ -84,7 +90,7 @@ fn decode_delta(bytes: &[u8]) -> Option<(ViewDelta, &[u8])> {
             join: input.members()?, remove: input.members()?, close: input.ranges()?, open: input.ranges()?,
         },
         snapshot: if input.flag()? {
-            Some(ViewSnapshot { members: input.members()?, ranges: input.ranges()? })
+            Some(ViewSnapshot { members: input.members()?, ranges: input.ranges()?, transitions: input.transitions()? })
         } else {
             None
         },
@@ -169,6 +175,11 @@ impl<'a> ViewReader<'a> {
     }
     fn key(&mut self) -> Option<FeedKey> {
         FeedKey::new(bytes::Bytes::copy_from_slice(self.short()?))
+    }
+    fn transitions(&mut self) -> Option<Vec<RangeChange>> {
+        let count = self.u64()?;
+        if count > (self.0.len() / 46) as u64 { return None; }
+        (0..count).map(|_| Some(RangeChange { view: self.u64()?, before: self.ranges()?, after: self.ranges()? })).collect()
     }
     fn ranges(&mut self) -> Option<Vec<RangeId>> {
         let count = self.u64()?;

@@ -3,12 +3,14 @@ use std::sync::Arc;
 
 use logkeeper_contract::{
     AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, FeedKey, KeeperId, OwnerAdvance, OwnerCheckpoint, OwnerCursor, SealAdvance,
-    SegmentGenesis, SourceAdvance, SourceIncarnation,
+    SegmentGenesis, SourceAdvance, SourceIncarnation, SourceMarker,
 };
 
 use crate::advances::{OwnerImage, OwnerImageHead};
 
 pub(super) enum Record {
+    Marker { marker: SourceMarker, routed_at: u64 },
+    Closed { at_us: i64, cursors: Vec<OwnerCursor> },
     Backfill { source: SourceIncarnation, floor: u64, through: u64 },
     Accepted { seq: u64, advance: SourceAdvance },
     Watermark { source: SourceIncarnation, through: u64, at_us: i64, view: u64 },
@@ -29,6 +31,32 @@ pub(super) fn header(stream: &AdvanceStream, owner: KeeperId) -> Vec<u8> {
     }
     out.extend_from_slice(&stream.birth.to_be_bytes());
     out
+}
+
+fn put_stream(out: &mut Vec<u8>, stream: &AdvanceStream) {
+    put_short(out, stream.range.start.as_bytes());
+    out.push(u8::from(stream.range.end.is_some()));
+    if let Some(end) = &stream.range.end {
+        put_short(out, end.as_bytes());
+    }
+    out.extend_from_slice(&stream.birth.to_be_bytes());
+}
+
+fn put_marker(out: &mut Vec<u8>, marker: &SourceMarker) {
+    put_stream(out, &marker.predecessor);
+    put_source(out, marker.source);
+    out.extend_from_slice(&marker.sequence.to_be_bytes());
+    out.extend_from_slice(&marker.view.to_be_bytes());
+}
+
+fn put_closure(out: &mut Vec<u8>, at_us: i64, cursors: &[OwnerCursor]) {
+    out.extend_from_slice(&at_us.to_be_bytes());
+    out.push(cursors.len() as u8);
+    for cursor in cursors {
+        put_stream(out, &cursor.stream);
+        out.extend_from_slice(&cursor.owner.0.to_be_bytes());
+        out.extend_from_slice(&cursor.generation.to_be_bytes());
+    }
 }
 
 fn put_short(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -99,6 +127,16 @@ pub(super) fn decode_image_head(bytes: &[u8]) -> Option<OwnerImageHead> {
 pub(super) fn encode_image(image: &OwnerImage) -> Vec<u8> {
     let mut out = Vec::new();
     match image {
+        OwnerImage::Marker { marker, routed_at } => {
+            out.push(6);
+            put_marker(&mut out, marker);
+            out.extend_from_slice(&routed_at.to_be_bytes());
+        }
+        OwnerImage::Closed { at_us, cursors } => {
+            out.push(7);
+            put_closure(&mut out, *at_us, cursors);
+        }
+
         OwnerImage::Source { id, backfill_floor, backfill_through, high, retired_floor, watermark, view } => {
             out.push(1);
             put_source(&mut out, *id);
@@ -151,6 +189,11 @@ pub(super) fn decode_image(bytes: &[u8], stream: &AdvanceStream) -> Option<Owner
         },
         5 => OwnerImage::CheckpointFloor { owner: KeeperId(u128::from_be_bytes(input.take()?)), generation: u128::from_be_bytes(input.take()?), floor: input.seq()? },
         4 => OwnerImage::Checkpoint { retained_at: i64::from_be_bytes(input.take()?), checkpoint: input.checkpoint(stream)? },
+        6 => OwnerImage::Marker { marker: input.marker(stream)?, routed_at: input.seq()? },
+        7 => {
+            let (at_us, cursors) = input.closure(stream)?;
+            OwnerImage::Closed { at_us, cursors }
+        }
         _ => return None,
     };
     input.0.is_empty().then_some(image)
@@ -160,6 +203,16 @@ impl Record {
     pub(super) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
+            Self::Marker { marker, routed_at } => {
+                out.push(8);
+                put_marker(&mut out, marker);
+                out.extend_from_slice(&routed_at.to_be_bytes());
+            }
+            Self::Closed { at_us, cursors } => {
+                out.push(9);
+                put_closure(&mut out, *at_us, cursors);
+            }
+
             Self::Backfill { source, floor, through } => {
                 out.push(1);
                 put_source(&mut out, *source);
@@ -225,6 +278,11 @@ impl Record {
                 now_us: i64::from_be_bytes(input.take()?),
                 keys: u32::from_be_bytes(input.take()?),
             },
+            8 => Self::Marker { marker: input.marker(stream)?, routed_at: input.seq()? },
+            9 => {
+                let (at_us, cursors) = input.closure(stream)?;
+                Self::Closed { at_us, cursors }
+            }
             _ => return None,
         };
         input.0.is_empty().then_some(record)
@@ -250,6 +308,31 @@ impl Reader<'_> {
             1 => Some(Some(i64::from_be_bytes(self.take()?))),
             _ => None,
         }
+    }
+
+    fn range_stream(&mut self, base: &AdvanceStream) -> Option<AdvanceStream> {
+        let start = self.key()?;
+        let end = match self.take::<1>()?[0] { 0 => None, 1 => Some(self.key()?), _ => return None };
+        let birth = self.seq()?;
+        let stream = AdvanceStream { scope: base.scope.clone(), range: FeedKeyRange { start, end }, birth };
+        stream.valid().then_some(stream)
+    }
+
+    fn marker(&mut self, base: &AdvanceStream) -> Option<SourceMarker> {
+        Some(SourceMarker { predecessor: self.range_stream(base)?, source: self.source()?, sequence: self.seq()?, view: self.seq()? })
+    }
+
+    fn closure(&mut self, base: &AdvanceStream) -> Option<(i64, Vec<OwnerCursor>)> {
+        let at_us = i64::from_be_bytes(self.take()?);
+        let count = self.take::<1>()?[0];
+        if !(1..=2).contains(&count) { return None; }
+        let cursors = (0..count).map(|_| Some(OwnerCursor {
+            stream: self.range_stream(base)?,
+            owner: KeeperId(u128::from_be_bytes(self.take()?)),
+            generation: u128::from_be_bytes(self.take()?),
+            seq: 0,
+        })).collect::<Option<_>>()?;
+        Some((at_us, cursors))
     }
 
     fn key(&mut self) -> Option<FeedKey> {

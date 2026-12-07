@@ -10,6 +10,7 @@ pub mod durability;
 mod format;
 mod owner;
 mod source_lease;
+mod source_routes;
 mod source_wal;
 mod wal;
 mod witness;
@@ -215,6 +216,18 @@ impl SegmentStore {
         Ok(SourceCut { source, scope: scope.clone(), offset, at_us })
     }
 
+    /// Atomically fence the source's predecessor streams and open successors
+    /// at one WAL cut. This never waits for the segment WAL to sync.
+    pub fn apply_source_transition(
+        &self, transition: &logkeeper_contract::RangeTransition, source: SourceIncarnation,
+    ) -> io::Result<()> {
+        self.source_wals.apply_transition(transition, source, || {
+            let cut = self.commit.published_source_cut(&transition.scope);
+            self.source_leases.check(&transition.scope, source, cut.1)?;
+            Ok(cut)
+        })
+    }
+
     fn source_identity(&self, scope: &Scope) -> io::Result<SourceIncarnation> {
         self.source_leases.current(scope, (self.clock)())
     }
@@ -263,6 +276,15 @@ impl SegmentStore {
     /// Publish an applied signed directory view to the keeper's owner ports.
     pub fn install_owner_view(&self, scope: Scope, view: u64, snapshot: &ViewSnapshot) {
         self.owner_journals.install_view(scope, view, snapshot, (self.clock)());
+    }
+
+    /// Take owner streams whose sampled advance rate changed.
+    pub fn take_range_activity(&self, limit: usize) -> Vec<AdvanceStream> {
+        self.owner_journals.take_traffic(limit.min(MAX_ADVANCES as usize))
+    }
+
+    pub fn range_traffic(&self, stream: &AdvanceStream) -> logkeeper_contract::RangeTraffic {
+        self.owner_journals.range_traffic(stream, (self.clock)())
     }
 
     /// Take streams whose synced local checkpoint chain has advanced.

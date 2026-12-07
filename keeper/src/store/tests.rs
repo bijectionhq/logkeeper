@@ -184,6 +184,7 @@ fn wal_round_trips_and_refuses_old_magic() {
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
+        ("checkpoint".into(), [b"LKCUT014".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT013".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT012".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT011".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
@@ -651,7 +652,7 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     let source = next.source;
     let watermark = source_store.source_watermark(&next, &cut).unwrap().unwrap();
     let idle = SourceIncarnation { keeper: KeeperId(2), incarnation: 2 };
-    let snapshot = ViewSnapshot { members: vec![source, idle], ranges: vec![logkeeper_proto::RangeId {
+    let snapshot = ViewSnapshot { transitions: Vec::new(), members: vec![source, idle], ranges: vec![logkeeper_proto::RangeId {
         bounds: stream.range.clone(), birth: stream.birth,
     }] };
     let owner_path = root.path().join("owner");
@@ -1657,7 +1658,7 @@ fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
     let store = SegmentStore::open_with_clock(directory.path(), StoreSettings::new(KeeperIdentity::unsigned(
         added.keeper, Zone::new("b").unwrap(), Some(scope.cell.clone()),
     ), 1_000), Arc::new(|| WALL_US)).unwrap();
-    let before = ViewSnapshot { members: vec![source], ranges: vec![logkeeper_proto::RangeId {
+    let before = ViewSnapshot { transitions: Vec::new(), members: vec![source], ranges: vec![logkeeper_proto::RangeId {
         birth: stream.birth, bounds: stream.range.clone(),
     }] };
     let current = ViewSnapshot { members: vec![source, added], ..before.clone() };
@@ -1691,4 +1692,53 @@ fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
     assert!(ready.entries.is_empty());
     assert_eq!(ready.complete_through, Some(7));
     assert_eq!(ready.next.owner, added.keeper);
+}
+
+#[test]
+fn source_boundaries_partition_split_and_merge_across_reopen() {
+    use logkeeper_contract::{FeedKey, RangeTransition};
+
+    let dir = tempfile::tempdir().unwrap();
+    let parent = outbox_stream();
+    let split_key = FeedKey::new(vec![b'm']).unwrap();
+    let left = AdvanceStream { birth: 2, range: FeedKeyRange { start: parent.range.start.clone(), end: Some(split_key.clone()) }, ..parent.clone() };
+    let right = AdvanceStream { birth: 2, range: FeedKeyRange { start: split_key, end: None }, ..parent.clone() };
+    let merged = AdvanceStream { birth: 3, ..parent.clone() };
+    let split = RangeTransition { scope: parent.scope.clone(), view: 2, predecessors: vec![parent.clone()], successors: vec![left.clone(), right.clone()] };
+    let merge = RangeTransition { scope: parent.scope.clone(), view: 3, predecessors: vec![left.clone(), right.clone()], successors: vec![merged.clone()] };
+    let g = genesis();
+    let active = if left.range.contains(&g.feed_key) { &left } else { &right };
+    let inactive = if active == &left { &right } else { &left };
+    let mut writer = TestWriter::new(1, &g);
+    let store = open(dir.path());
+    create(&store, &g);
+    let append = |store: &SegmentStore, writer: &mut TestWriter| {
+        let request = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"range")], Lsn(0));
+        assert!(matches!(step(store, request), SegReply::Accepted { .. }));
+    };
+    append(&store, &mut writer);
+    let source = store.source_identity(&parent.scope).unwrap();
+    store.apply_source_transition(&split, source).unwrap();
+    append(&store, &mut writer);
+    let cut = store.sample_source_cut(&parent.scope).unwrap();
+    let before = store.prepare_source_backfill(&parent, &cut).unwrap().unwrap();
+    assert_eq!(before.watermark.through.sequence, 1);
+    assert_eq!(before.marker.as_ref().unwrap().sequence, 2);
+    assert_eq!(before.marker.as_ref().unwrap().view, 2);
+    assert!(matches!(store.source_advances(active, None, 2).unwrap(),
+        SourcePage::Entries { entries, next } if next.sequence == 1 && entries[0].evidence.seal.last == Lsn(2)));
+    drop(store);
+
+    let store = open(dir.path());
+    store.apply_source_transition(&split, source).unwrap();
+    assert_eq!(store.prepare_source_backfill(&parent, &cut).unwrap().unwrap(), before);
+    store.apply_source_transition(&merge, source).unwrap();
+    append(&store, &mut writer);
+    let cut = store.sample_source_cut(&parent.scope).unwrap();
+    for (stream, seq) in [(active, 2), (inactive, 1)] {
+        let boundary = store.prepare_source_backfill(stream, &cut).unwrap().unwrap().marker.unwrap();
+        assert_eq!((boundary.view, boundary.sequence), (3, seq));
+    }
+    assert!(matches!(store.source_advances(&merged, None, 2).unwrap(),
+        SourcePage::Entries { entries, next } if next.sequence == 1 && entries[0].evidence.seal.last == Lsn(3)));
 }

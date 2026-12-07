@@ -62,6 +62,14 @@ fn page_verifies(
     if page.next.owner != owner || page.next.stream != *stream || page.entries.len() > limit {
         return false;
     }
+    if !page.successors.is_empty()
+        && (limit == 0 || page.successors.len() > 2 || page.successors.iter().any(|cursor| {
+            cursor.seq != 0 || cursor.stream.birth <= stream.birth
+                || cursor.stream.scope != stream.scope || !cursor.stream.valid()
+        }))
+    {
+        return false;
+    }
     let before = cursor.filter(|cursor| {
         cursor.owner == owner && cursor.stream == *stream && cursor.generation == page.next.generation
     });
@@ -106,7 +114,7 @@ mod tests {
     }
 
     fn empty(owner: KeeperId, seq: u64) -> Result<OwnerPage, OwnerReadError> {
-        Ok(OwnerPage { entries: Vec::new(), next: cursor(owner, seq), complete_through: Some(12) })
+        Ok(OwnerPage { entries: Vec::new(), next: cursor(owner, seq), complete_through: Some(12), successors: Vec::new() })
     }
 
     async fn poll(

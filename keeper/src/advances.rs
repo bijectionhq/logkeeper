@@ -118,6 +118,10 @@ impl AdvanceFeed {
         self.generation = generation;
     }
 
+    pub(crate) fn scope_high(&self, scope: &Scope) -> u64 {
+        self.scopes.get(scope).map_or(0, |state| state.high)
+    }
+
     pub(crate) fn watermarks(&self) -> HashMap<Scope, u64> {
         self.scopes.iter().map(|(scope, state)| (scope.clone(), state.high)).collect()
     }

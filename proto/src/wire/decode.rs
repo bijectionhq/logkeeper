@@ -4,7 +4,7 @@ use bytes::Bytes;
 use logkeeper_contract::{
     AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, CellId,
     FeedKey, FeedKeyRange, IdentitySignature, KeeperId, Lsn, MAX_ADVANCES, MAX_FEED_KEY_BYTES,
-    OwnerAdvance, OwnerCheckpoint, OwnerCursor, OwnerPage, PlainBatch, PoolId, Record, Scope, SealAdvance,
+    OwnerAdvance, OwnerCheckpoint, OwnerCursor, OwnerPage, PlainBatch, RangeTraffic, PoolId, Record, Scope, SealAdvance, SourceMarker,
     SegmentGenesis, SegmentId, SignedFenced, SignedWitness, SourceAdvance, SourceIncarnation, Zone,
 };
 
@@ -157,8 +157,17 @@ impl<'a> WireReader<'a> {
             let advance = SourceAdvance { source, src_seq, accepted_at_us, evidence };
             entries.push(OwnerAdvance { seq, advance });
         }
+        let successors = self.starts()?;
         self.extension()?;
-        Some(OwnerPage { entries, next, complete_through })
+        Some(OwnerPage { entries, next, complete_through, successors })
+    }
+    fn starts(&mut self) -> Option<Vec<OwnerCursor>> {
+        let count = self.u8()?;
+        if count > 2 { return None; }
+        (0..count).map(|_| {
+            let cursor = self.cursor()?;
+            (cursor.seq == 0).then_some(cursor)
+        }).collect()
     }
     fn lsn(&mut self) -> Option<Lsn> {
         Some(Lsn(self.u64()?))
@@ -299,6 +308,12 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
                 },
                 4 => OwnerMutation::Replicate { checkpoint: input.owner_checkpoint()?, retired_before: input.optional_position()? },
                 5 => OwnerMutation::Relay { predecessor: input.u64()?, checkpoint: input.owner_checkpoint()?, retired_before: input.optional_position()? },
+                6 => OwnerMutation::Boundary(SourceMarker {
+                    predecessor: input.stream()?, source: input.incarnation()?, sequence: input.u64()?, view: input.u64()?,
+                }),
+                7 => OwnerMutation::Starts { transition: input.u64()?, cursors: input.starts()? },
+                8 => OwnerMutation::Origin,
+                9 => OwnerMutation::Load,
                 _ => return None,
             },
         },
@@ -382,6 +397,11 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
             signature: input.signature()?,
         }),
         0x8C => SegReply::OwnerPage(input.owner_page()?),
+        0x8E => SegReply::AdvanceLoad(RangeTraffic {
+            hot_key: if input.flag()? { Some(input.feed_key()?) } else { None },
+            cool: input.flag()?,
+            reconsider_at_us: if input.flag()? { Some(input.u64()? as i64) } else { None },
+        }),
         0x8D => SegReply::AdvancePosition(input.cursor()?),
         0x8A => SegReply::PlainBatch(PlainBatch { seal: input.seal()?, commits: input.commits()? }),
         0x8B => SegReply::OwnerAdvanced { seq: input.u64()? },

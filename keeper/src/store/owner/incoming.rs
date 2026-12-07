@@ -3,11 +3,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use logkeeper_contract::{AdvanceStream, Caller, CellId, Digest32, FeedKeyRange, KeeperId, OwnerCheckpoint, OwnerCursor, OwnerReadError, Scope, root_digest};
+use logkeeper_contract::{AdvanceStream, Caller, CellId, Digest32, FeedKeyRange, KeeperId, OwnerCheckpoint, OwnerCursor, OwnerReadError, RangeTraffic, Scope, SourceIncarnation, root_digest};
 use logkeeper_proto::{OwnerMutation, SegRefusal, SegReply, ViewSnapshot};
 use parking_lot::Mutex;
 
-use super::{OwnerJournal, codec, views::Views};
+use super::{OwnerJournal, codec, traffic::Traffic, views::{GRACE_US, Views}};
 use crate::store::{durability::sync_directory, format::ensure_dir};
 
 const MAINTENANCE_BATCH: usize = 16;
@@ -48,6 +48,7 @@ pub(in crate::store) struct OwnerJournals {
     deadlines: Mutex<BTreeMap<(i64, Digest32), AdvanceStream>>,
     dispatch: Mutex<CheckpointDispatch>,
     views: Views,
+    traffic: Mutex<Traffic>,
 }
 
 impl OwnerJournals {
@@ -55,7 +56,7 @@ impl OwnerJournals {
         let dir = store.join("advance-owner");
         ensure_dir(&dir)?;
         sync_directory(store)?;
-        Ok(Self { dir, cell, owner, journals: Mutex::default(), deadlines: Mutex::default(), dispatch: Mutex::default(), views: Views::default() })
+        Ok(Self { dir, cell, owner, journals: Mutex::default(), deadlines: Mutex::default(), dispatch: Mutex::default(), views: Views::default(), traffic: Mutex::default() })
     }
 
     pub(in crate::store) fn install_view(&self, scope: Scope, view: u64, snapshot: &ViewSnapshot, now_us: i64) {
@@ -70,7 +71,8 @@ impl OwnerJournals {
             OwnerMutation::Backfill { source, .. } | OwnerMutation::Watermark { source, .. } => source.keeper,
             OwnerMutation::Forward(advance) => advance.source.keeper,
             OwnerMutation::Replicate { checkpoint, .. } => checkpoint.position.owner,
-            OwnerMutation::Relay { .. } => peer,
+            OwnerMutation::Boundary(marker) => marker.source.keeper,
+            OwnerMutation::Origin | OwnerMutation::Load | OwnerMutation::Starts { .. } | OwnerMutation::Relay { .. } => peer,
         };
         if self.cell.as_ref() != Some(&stream.scope.cell) || caller.scope.cell != stream.scope.cell
             || !caller.scope.pool.is_keepers() || issuer != peer
@@ -93,6 +95,20 @@ impl OwnerJournals {
         let allowed = match &mutation {
             OwnerMutation::Backfill { source, .. } | OwnerMutation::Watermark { source, .. } => access.members.binary_search(source).is_ok(),
             OwnerMutation::Forward(advance) => access.members.binary_search(&advance.source).is_ok(),
+            OwnerMutation::Boundary(marker) => access.members.binary_search(&marker.source).is_ok()
+                && marker.source.incarnation >> 64 <= u128::from(marker.view)
+                && self.views.transition(&stream.scope, marker.view).is_some_and(|change| {
+                    change.predecessors.contains(&marker.predecessor)
+                        && (stream == marker.predecessor || change.successors.contains(&stream))
+                }),
+            OwnerMutation::Origin | OwnerMutation::Load => access.members.binary_search_by_key(&peer, |member| member.keeper).is_ok(),
+            OwnerMutation::Starts { transition, cursors } => access.members.binary_search_by_key(&peer, |member| member.keeper).is_ok()
+                && access.closing.as_ref().is_some_and(|change| {
+                    *transition == change.view && cursors.len() == change.successors.len()
+                        && cursors.iter().zip(&change.successors).all(|(cursor, range)| {
+                            cursor.seq == 0 && cursor.stream == *range && self.views.get(range, view, now_us, false).is_some_and(|target| target.owners.contains(&cursor.owner))
+                        })
+                }),
             OwnerMutation::Replicate { .. } => access.owners.contains(&peer),
             OwnerMutation::Relay { predecessor, .. } => *predecessor < view && self.views.get(&stream, *predecessor, now_us, true)
                 .is_some_and(|previous| previous.owners.contains(&peer)),
@@ -100,7 +116,34 @@ impl OwnerJournals {
         if !allowed || !access.owners.contains(&self.owner) {
             return Ok(SegReply::Refused(SegRefusal::Unavailable));
         }
-        self.with_journal(stream, |journal| apply(journal, mutation, now_us, view))
+        if matches!(mutation, OwnerMutation::Load) {
+            return Ok(SegReply::AdvanceLoad(self.traffic.lock().read(&stream, now_us)));
+        }
+        self.with_journal(stream.clone(), |journal| {
+            let opens_after_markers = |source: SourceIncarnation| {
+                access.opening.as_ref().is_none_or(|change| {
+                    source.incarnation >> 64 > u128::from(change.view) || journal.state.has_markers(source, &change.predecessors)
+                })
+            };
+            let ready = match &mutation {
+                OwnerMutation::Backfill { source, .. } | OwnerMutation::Watermark { source, .. } => opens_after_markers(*source),
+                OwnerMutation::Forward(advance) => opens_after_markers(advance.source),
+                OwnerMutation::Starts { .. } => journal.state.closed().is_some()
+                    || journal.state.has_predecessor_marks(view, access.closure_members),
+                _ => true,
+            };
+            if !ready { return Ok(SegReply::Refused(SegRefusal::Unavailable)); }
+            let high = journal.state.high();
+            let key = match &mutation {
+                OwnerMutation::Forward(advance) if access.closing.is_none() => Some(advance.evidence.feed_key.clone()),
+                _ => None,
+            };
+            let reply = apply(journal, mutation, now_us, view)?;
+            if let Some(key) = key && journal.state.high() > high {
+                self.traffic.lock().record(&stream, key, now_us);
+            }
+            Ok(reply)
+        })
     }
 
     pub(in crate::store) fn page(
@@ -114,8 +157,22 @@ impl OwnerJournals {
             return Ok(SegReply::Refused(SegRefusal::Unavailable));
         };
         self.with_journal(stream, |journal| {
-            let page = journal.state.complete_view(view, access.members.len())
-                .and_then(|complete| journal.state.read_page(cursor, interval, limit, Some(complete)));
+            let page = (|| {
+                if journal.writable().is_err() { return Err(OwnerReadError::Busy); }
+                if access.closing.is_some() {
+                    let Some((closed_at, starts)) = journal.state.closed() else { return Err(OwnerReadError::Busy) };
+                    if now_us >= closed_at.saturating_add(GRACE_US) {
+                        return Err(OwnerReadError::CursorExpired { floor: OwnerCursor { seq: journal.state.high().saturating_add(1), ..journal.state.tail() } });
+                    }
+                    let mut page = journal.state.read_page(cursor, interval, limit, None)?;
+                    if limit != 0 && page.next.seq == journal.state.high() {
+                        page.successors.extend(starts.iter().cloned());
+                    }
+                    return Ok(page);
+                }
+                let complete = journal.state.complete_view(view, access.members.len())?;
+                journal.state.read_page(cursor, interval, limit, Some(complete))
+            })();
             Ok(match page {
                 Ok(page) => SegReply::OwnerPage(page),
                 Err(OwnerReadError::CursorExpired { floor }) => SegReply::Refused(SegRefusal::CursorExpired { floor }),
@@ -216,7 +273,8 @@ impl OwnerJournals {
             slot.deadline = None;
             let journal = slot.journal.as_mut().expect("scheduled journal");
             let before = journal.state.last_checkpoint();
-            let result = journal.maintain(now_us);
+            let keep_until = self.retain_until(&stream, journal);
+            let result = journal.maintain(now_us, now_us >= keep_until);
             if result.is_ok() && journal.state.last_checkpoint() > before {
                 self.dispatch.lock().push(stream.clone());
             }
@@ -228,12 +286,27 @@ impl OwnerJournals {
         outcome
     }
 
+    pub(in crate::store) fn take_traffic(&self, limit: usize) -> Vec<AdvanceStream> {
+        self.traffic.lock().take(limit)
+    }
+
+    pub(in crate::store) fn range_traffic(&self, stream: &AdvanceStream, now_us: i64) -> RangeTraffic {
+        self.traffic.lock().read(stream, now_us)
+    }
+
     pub(in crate::store) fn take_dispatch(&self, limit: usize) -> Vec<AdvanceStream> {
         self.dispatch.lock().take(limit)
     }
 
+    fn retain_until(&self, stream: &AdvanceStream, journal: &OwnerJournal) -> i64 {
+        if self.views.is_retiring(stream) {
+            return journal.state.closed().map_or(i64::MAX, |(at, _)| at.saturating_add(GRACE_US));
+        }
+        i64::MIN
+    }
+
     fn reschedule(&self, slot: &mut Slot, stream: &AdvanceStream, digest: Digest32) {
-        let next = slot.journal.as_ref().and_then(OwnerJournal::maintenance_due);
+        let next = slot.journal.as_ref().and_then(|journal| journal.maintenance_due(self.retain_until(stream, journal)));
         if slot.deadline == next {
             return;
         }
@@ -270,6 +343,22 @@ fn apply(journal: &mut OwnerJournal, mutation: OwnerMutation, now_us: i64, view:
         },
         OwnerMutation::Watermark { source, through, at_us } => {
             if journal.watermark(source, through, at_us, view)? { ack(through) } else { busy }
+        }
+        OwnerMutation::Load => SegReply::Refused(SegRefusal::Malformed),
+        OwnerMutation::Origin => {
+            journal.writable()?;
+            SegReply::AdvancePosition(journal.state.origin())
+        }
+        OwnerMutation::Boundary(marker) => {
+            let sequence = marker.sequence;
+            match journal.mark(marker, view)? {
+                Ok(_) => ack(sequence),
+                Err(OwnerReadError::Invalid) => SegReply::Refused(SegRefusal::Malformed),
+                Err(_) => busy,
+            }
+        }
+        OwnerMutation::Starts { cursors, .. } => {
+            if journal.close(now_us, cursors)? { ack(journal.state.high()) } else { busy }
         }
         OwnerMutation::Replicate { checkpoint, retired_before } | OwnerMutation::Relay { checkpoint, retired_before, .. } => {
             let position = checkpoint.position.clone();

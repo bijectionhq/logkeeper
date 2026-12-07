@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, io};
 
-use logkeeper_contract::{FeedKey, KeeperId, OwnerAdvance, OwnerCheckpoint};
+use logkeeper_contract::{FeedKey, KeeperId, OwnerAdvance, OwnerCheckpoint, OwnerCursor, SourceMarker};
 
-use super::{AdvanceMeta, OwnerStream, SHARD_BYTES, Source, SourceIncarnation, retention::ShardFloor};
+use super::{AdvanceMeta, Boundary, OwnerStream, SHARD_BYTES, Source, SourceIncarnation, retention::ShardFloor};
 
 pub(crate) struct OwnerImageHead {
     pub(crate) high: u64,
@@ -11,6 +11,8 @@ pub(crate) struct OwnerImageHead {
 }
 
 pub(crate) enum OwnerImage {
+    Marker { marker: SourceMarker, routed_at: u64 },
+    Closed { at_us: i64, cursors: Vec<OwnerCursor> },
     Source {
         id: SourceIncarnation,
         backfill_floor: u64,
@@ -51,6 +53,14 @@ impl OwnerStream {
                 high: source.high, retired_floor: source.retired_floor, watermark: source.watermark, view: source.view,
             })?;
         }
+        for markers in self.boundaries.values() {
+            for marker in markers.values() {
+                write(OwnerImage::Marker { marker: marker.marker.clone(), routed_at: marker.routed_at })?;
+            }
+        }
+        if let Some(closed) = &self.closed {
+            write(OwnerImage::Closed { at_us: closed.at_us, cursors: closed.cursors.clone() })?;
+        }
         for (key, shard) in self.retention.shards() {
             write(OwnerImage::Shard {
                 key: key.clone(), last_at: shard.last_at, owner_floor: shard.floor.owner,
@@ -81,6 +91,20 @@ impl OwnerStream {
 
     pub(crate) fn read_image(&mut self, record: OwnerImage) -> bool {
         match record {
+            OwnerImage::Marker { marker, routed_at } => {
+                if marker.sequence == 0 || marker.predecessor.scope != self.origin.stream.scope
+                    || marker.view <= marker.predecessor.birth || routed_at < marker.view
+                {
+                    return false;
+                }
+                if marker.predecessor == self.origin.stream {
+                    if self.source_high(marker.source) != Some(marker.sequence) { return false; }
+                    *self.boundary_views.entry(routed_at).or_default() += 1;
+                }
+                self.boundaries.entry(marker.predecessor.clone()).or_default()
+                    .insert(marker.source, Boundary { marker, routed_at }).is_none()
+            }
+            OwnerImage::Closed { at_us, cursors } => self.close(at_us, cursors),
             OwnerImage::Source { id, backfill_floor, backfill_through, high, retired_floor, watermark, view } => {
                 if self.sources.contains_key(&id) || backfill_floor > backfill_through
                     || backfill_floor > high || retired_floor > high

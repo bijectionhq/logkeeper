@@ -6,7 +6,7 @@
 //! contract only.
 
 use logkeeper_contract::{
-    AdvanceStream, FeedKeyRange, OwnerCheckpoint, OwnerCursor, OwnerPage, SourceAdvance, SourceIncarnation,
+    AdvanceStream, FeedKeyRange, OwnerCheckpoint, OwnerCursor, OwnerPage, RangeTraffic, SourceAdvance, SourceIncarnation, SourceMarker,
     BatchSeal, CellId, Digest32, KeeperId, Lsn, PlainBatch, Record, SegmentGenesis, SegmentId, SignKind,
     SignedFenced, SignedWitness, verify_signature,
 };
@@ -21,6 +21,10 @@ pub enum OwnerMutation {
     Forward(SourceAdvance),
     Watermark { source: SourceIncarnation, through: u64, at_us: i64 },
     Replicate { checkpoint: OwnerCheckpoint, retired_before: Option<u64> },
+    Boundary(SourceMarker),
+    Starts { transition: u64, cursors: Vec<OwnerCursor> },
+    Origin,
+    Load,
     Relay { predecessor: u64, checkpoint: OwnerCheckpoint, retired_before: Option<u64> },
 }
 
@@ -195,6 +199,7 @@ pub enum SegReply {
     Refused(SegRefusal),
     OwnerPage(OwnerPage),
     AdvancePosition(OwnerCursor),
+    AdvanceLoad(RangeTraffic),
     /// Durable source high water for backfill, owner sequence for a forward,
     /// or the acknowledged prefix for a watermark or checkpoint.
     OwnerAdvanced { seq: u64 },

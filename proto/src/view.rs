@@ -4,7 +4,7 @@ pub(crate) mod codec;
 
 use std::fmt::Write;
 
-use logkeeper_contract::{Digest32, FeedKeyRange, IdentitySignature, KeeperId, Scope, SourceIncarnation};
+use logkeeper_contract::{AdvanceStream, Digest32, RangeTransition, FeedKeyRange, IdentitySignature, KeeperId, Scope, SourceIncarnation};
 
 pub(crate) const SNAPSHOT_INTERVAL: u64 = 64;
 
@@ -26,8 +26,39 @@ pub struct ViewLink {
 /// and ranges by their start key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewSnapshot {
+    /// Ordered immutable range changes, required when a source reopens
+    /// after a snapshot and must finish its old range boundaries.
+    pub transitions: Vec<RangeChange>,
     pub members: Vec<SourceIncarnation>,
     pub ranges: Vec<RangeId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeChange {
+    pub view: u64,
+    pub before: Vec<RangeId>,
+    pub after: Vec<RangeId>,
+}
+
+impl RangeChange {
+    pub fn scoped(&self, scope: &Scope) -> RangeTransition {
+        let stream = |range: &RangeId| AdvanceStream { scope: scope.clone(), birth: range.birth, range: range.bounds.clone() };
+        RangeTransition {
+            scope: scope.clone(), view: self.view,
+            predecessors: self.before.iter().map(stream).collect(),
+            successors: self.after.iter().map(stream).collect(),
+        }
+    }
+
+    fn valid(&self, epoch: u64) -> bool {
+        if self.view <= 1 || self.view > epoch || !matches!((self.before.len(), self.after.len()), (1, 2) | (2, 1))
+            || self.after.iter().any(|range| range.birth != self.view)
+        {
+            return false;
+        }
+        let bounds = partition(&self.before, self.view - 1);
+        bounds.is_some() && bounds == partition(&self.after, self.view)
+    }
 }
 
 /// Membership and range changes at a single epoch. Range transitions replace
@@ -73,6 +104,8 @@ impl ViewDelta {
 impl ViewSnapshot {
     pub(crate) fn valid(&self, epoch: u64) -> bool {
         ordered_members(&self.members)
+            && self.transitions.windows(2).all(|pair| pair[0].view < pair[1].view)
+            && self.transitions.iter().all(|change| change.valid(epoch))
             && partition(&self.ranges, epoch).is_some_and(|bounds| bounds == FeedKeyRange::default())
     }
 
@@ -115,6 +148,9 @@ impl ViewSnapshot {
                 return None;
             }
             next.ranges.splice(index..end, changes.open.iter().cloned());
+            if epoch > 1 {
+                next.transitions.push(RangeChange { view: epoch, before: changes.close.clone(), after: changes.open.clone() });
+            }
         }
         next.valid(epoch).then_some(next)
     }
@@ -134,6 +170,7 @@ impl ViewChanges {
         if self.open.is_empty() {
             return self.close.is_empty() && !(self.join.is_empty() && self.remove.is_empty());
         }
+        if !matches!((self.close.len(), self.open.len()), (1, 2) | (2, 1)) { return false; }
         let removed = partition(&self.close, epoch - 1);
         removed.is_some() && removed == partition(&self.open, epoch)
     }

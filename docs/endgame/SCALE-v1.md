@@ -203,7 +203,7 @@ tail can be truncated.
 Format 20 stores the opaque plaintext commitment with each ciphertext record in WAL events.
 A slot checkpoint retains commitments and signed batch spans for ciphertext removed by trim, so
 rebuilding a batch root never requires reopening erased records. Both replay and checkpoint
-load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT014` and slot `LKSLOT08`
+load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT015` and slot `LKSLOT08`
 refuse earlier formats. See [HEADS-v1 plaintext commitments](HEADS-v1.md#plaintext-commitments).
 
 Every write window (2 ms) shares one WAL data sync. Mutations decide in order against staged state. The
@@ -264,7 +264,7 @@ The segmented WAL stores the advance's sequence and time alongside the signed se
 segment change. The checkpoint manifest durably names the feed generation before the first WAL
 request, and keeps that generation across ordinary opens. Only changed shards and scope watermarks
 are checkpointed. A checkpoint publishes the affected `LKAFLO01` scope watermarks before `LKADV003`
-shard images or removal markers, then publishes the `LKCUT014` manifest. The covered removal files
+shard images or removal markers, then publishes the `LKCUT015` manifest. The covered removal files
 are unlinked after the manifest, including during idle maintenance. Ahead-of-cut markers cover WAL
 advances for their own keys only. Slot replay has its own cut.
 
@@ -307,11 +307,11 @@ Retry a load error from the same position.
 retention, including through wall-clock rollback and checkpoint compaction.
 
 `SegmentStore::source_advances` assigns contiguous source sequences within each stream range
-after the corresponding segment WAL records sync. It writes bounded `LKSRP004` assignment
-pages and then a `LKSRC004` head for that stream and incarnation. The head bounds every replay
+after the corresponding segment WAL records sync. It writes bounded `LKSRP005` assignment
+pages and then a `LKSRC005` head for that stream and incarnation. The head bounds every replay
 and persists the numbered retention floor before old pages are removed. A prefix lost before
 numbering reserves a gap position. Source WAL work takes place outside Append admission and
-publication. The keeper opens `LKCUT014` manifests and requires their source WAL directory.
+publication. The keeper opens `LKCUT015` manifests and requires their source WAL directory.
 
 `SegmentStore::sample_source_cut` samples the scope's decided WAL high-water mark and clock
 time. The forwarder can keep that cut while it drains streams in the scope, even as newer
@@ -329,7 +329,7 @@ tail use the owner-addressed wire. A selection over feed-key shards calls only t
 owners. The RTDB routing and serving schedule remain separate integration work.
 
 The keeper's owner state implements indexed pages, checkpoint reconstruction and the one-page
-translation. Its `LKAOWN06` journal binds the stream, owner and generation. An atomically replaced
+translation. Its `LKAOWN07` journal binds the stream, owner and generation. An atomically replaced
 snapshot keeps the retained entries, exact floors, durable checkpoints and source progress.
 Opening a journal reads its snapshot and tail. The journal refuses earlier versions.
 The serving process uses an index of due journals to reclaim expired keys and rewrite each
@@ -365,8 +365,8 @@ certificate key and verified on read. Any member may propose; V is strictly +1 a
 delta per V. Keepers follow the head with conditional GETs. There is no RTDB publisher, no keeper-role
 grant on RTDB storage and no Terraform change.
 
-The `LKVIEW02` delta covers the scope, predecessor digest, epoch and proposer. Every 64th signed
-record includes the resulting full view. The `LKVHEAD2` CAS record names the tip and latest
+The `LKVIEW03` delta covers the scope, predecessor digest, epoch and proposer. Every 64th signed
+record includes the resulting full view. The `LKVHEAD3` CAS record names the tip and latest
 snapshot by digest. Readers reject unsupported record tags. The first delta opens one range
 covering all feed keys. A winning create can be published by a different keeper after a lost CAS
 reply or a proposer crash. An established follower applies intervening epochs in order.
@@ -407,7 +407,13 @@ source until it holds that source's predecessor markers. For a merge, a client h
 predecessor cursors starts the successor only after every one has returned its terminal page; a client
 whose interval touches one predecessor reads the successor filtered by interval. q0 translation is
 unchanged: it is per range, and markers are ordinary entries under `V_s`. Predecessors are retained for
-the normal window after closure, then `CursorExpired` as today.
+the normal window after closure, then `CursorExpired` as today. The signed snapshot carries the range boundaries
+needed by reopened followers. Each source records its split or merge cut in a
+`LKBOUND1` file before assigning successor entries. The owner journal persists
+markers and the terminal cursors. The owner's rate policy currently samples
+one-second buckets, with W of 30 seconds, high water above 256 forwarded
+observations per second, and low water below 64. An owner considers a sibling
+merge through its ranked owners and indexes rate deadlines by range.
 
 **Ingest.** A segment keeper that durably accepts an advance treats its existing WAL record as an
 outbox and forwards the advance to every owner of the stream holding its feed key. Forwarding is

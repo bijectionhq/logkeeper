@@ -40,7 +40,7 @@ pub use segment::{
     Event, Fencing, MAX_RECORDS, OwnerMutation, SegRefusal, SegReply, SegRequest, SegState, seal_verifies,
 };
 
-pub use view::{RangeId, SignedView, ViewChanges, ViewDelta, ViewLink, ViewSnapshot};
+pub use view::{RangeChange, RangeId, SignedView, ViewChanges, ViewDelta, ViewLink, ViewSnapshot};
 pub use view_chain::{ViewFollower, ViewUpdate};
 
 pub use view_lease::{KeeperLease, LeaseDirectory};

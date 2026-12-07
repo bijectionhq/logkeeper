@@ -3,7 +3,7 @@
 
 use std::{io, sync::Arc};
 
-use logkeeper_contract::{CellId, KeeperId, Scope, SourceIncarnation};
+use logkeeper_contract::{CellId, IdentitySigner, KeeperId, Scope, SourceIncarnation};
 use logkeeper_keeper::SegmentStore;
 use logkeeper_net::{ReloadingIdentity, S3Objects, Transport, connect};
 use logkeeper_proto::{
@@ -29,6 +29,7 @@ struct PoolView {
     leases: LeaseDirectory,
     installed: Option<SourceIncarnation>,
     published: u64,
+    numbered_through: u64,
     identity_revision: u64,
     discovery: Arc<DirectoryDiscovery>,
     transport: Arc<dyn Transport>,
@@ -66,6 +67,10 @@ impl Membership {
             }
         }
         let identity = self.identity.as_ref();
+        let mut changes = std::collections::HashMap::new();
+        for proposal in self.routing.proposals() {
+            changes.insert(proposal.scope, (proposal.view, proposal.changes));
+        }
         for view in &mut self.views {
             let hint = KeeperLease {
                 member: SourceIncarnation { keeper: self.keeper, incarnation: 0 },
@@ -74,6 +79,16 @@ impl Membership {
             match view.renew(self.objects.as_ref(), identity, store, hint).await {
                 Ok(()) | Err(RegisterError::Busy | RegisterError::Lost | RegisterError::Ambiguous) => {}
                 Err(error) => eprintln!("logkeeper keeper: directory renewal failed for {}: {error:?}", view.scope.pool),
+            }
+            if let Some((epoch, change)) = changes.remove(&view.scope)
+                && view.installed.is_some() && view.chain.position().epoch == epoch
+            {
+                let base = view.chain.position();
+                match view.chain.propose(self.objects.as_ref(), identity, identity, base, renewed_ms, change).await {
+                    Ok(_) | Err(RegisterError::Busy | RegisterError::Lost | RegisterError::Ambiguous) => {}
+                    Err(error) => eprintln!("logkeeper keeper: range proposal for {}: {error:?}", view.scope.pool),
+                }
+                view.fence_departed(store);
             }
             view.publish(&self.routing, identity, store);
         }
@@ -87,7 +102,7 @@ impl PoolView {
         let (certificate, identity_revision) = identity.current_with_revision();
         let transport = connect(certificate, discovery.clone());
         Self { scope: scope.clone(), chain: ViewFollower::new(scope.clone()), leases: LeaseDirectory::new(scope),
-            installed: None, published: 0, identity_revision, discovery, transport }
+            installed: None, published: 0, numbered_through: 0, identity_revision, discovery, transport }
     }
 
     fn publish(&mut self, routing: &RoutingPublisher, identity: &ReloadingIdentity, store: &SegmentStore) {
@@ -108,6 +123,18 @@ impl PoolView {
         let epoch = self.chain.position().epoch;
         if epoch > self.published || (replaced && epoch != 0) {
             let view = self.chain.current().clone();
+            if self.installed.is_none() && view.members.binary_search_by_key(&identity.keeper(), |source| source.keeper).is_ok() { return; }
+            if let Some(source) = self.installed {
+                let first = ((source.incarnation >> 64) as u64).max(self.numbered_through.saturating_add(1));
+                let at = view.transitions.partition_point(|change| change.view < first);
+                for change in &view.transitions[at..] {
+                    if let Err(error) = store.apply_source_transition(&change.scoped(&self.scope), source) {
+                        eprintln!("logkeeper keeper: source boundary for {} at {}: {error}", self.scope.pool, change.view);
+                        return;
+                    }
+                    self.numbered_through = change.view;
+                }
+            }
             let predecessor = self.chain.predecessor().filter(|(link, _)| link.epoch != 0);
             if let Some((link, before)) = predecessor {
                 store.install_owner_view(self.scope.clone(), link.epoch, before);

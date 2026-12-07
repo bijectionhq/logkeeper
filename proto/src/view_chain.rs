@@ -1,7 +1,7 @@
 //! The pool directory's create-only change records and compare-and-set head.
 
 use bytes::Bytes;
-use logkeeper_contract::{IdentitySigner, IdentityVerifier, Scope};
+use logkeeper_contract::{AdvanceStream, IdentitySigner, IdentityVerifier, KeeperId, Scope};
 
 use crate::objects::{Condition, ConditionalObjects, Objects, RegisterError, Tag, TaggedObject};
 use crate::view::{SignedView, SNAPSHOT_INTERVAL, ViewChanges, ViewDelta, ViewLink, ViewSnapshot, directory_prefix};
@@ -115,6 +115,9 @@ impl ViewFollower {
             }
             if head != base { return Err(invalid("view head regressed or changed at a fixed epoch")); }
         }
+        if !range_owner(&self.view, &self.scope, proposer, &changes) {
+            return Err(invalid("range change proposer does not own a predecessor"));
+        }
         let image = self.view.apply(proposer, &changes, epoch).ok_or_else(|| invalid("invalid view change"))?;
         let candidate = SignedView::sign(ViewDelta {
             scope: self.scope.clone(), epoch, previous: base, proposer, signed_ms, changes: changes.clone(),
@@ -203,11 +206,23 @@ fn same_proposal(delta: &ViewDelta, base: ViewLink, proposer: logkeeper_contract
 fn apply(view: &ViewSnapshot, tip: ViewLink, signed: &SignedView) -> Result<ViewSnapshot, RegisterError> {
     let delta = signed.delta();
     if delta.previous != tip { return Err(invalid("view delta names a different predecessor")); }
+    if !range_owner(view, &delta.scope, delta.proposer, &delta.changes) {
+        return Err(invalid("range change proposer does not own a predecessor"));
+    }
     let next = view.apply(delta.proposer, &delta.changes, delta.epoch).ok_or_else(|| invalid("invalid view transition"))?;
     if delta.snapshot.as_ref().is_some_and(|snapshot| snapshot != &next) {
         return Err(invalid("view snapshot does not match its delta"));
     }
     Ok(next)
+}
+
+fn range_owner(view: &ViewSnapshot, scope: &Scope, proposer: KeeperId, changes: &ViewChanges) -> bool {
+    if changes.close.is_empty() { return true; }
+    let members: Vec<_> = view.members.iter().map(|member| member.keeper).collect();
+    changes.close.iter().any(|range| {
+        let stream = AdvanceStream { scope: scope.clone(), range: range.bounds.clone(), birth: range.birth };
+        stream.owners(&members).contains(&proposer)
+    })
 }
 
 fn invalid(message: &str) -> RegisterError { RegisterError::Failed(message.to_owned()) }

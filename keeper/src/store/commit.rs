@@ -158,6 +158,11 @@ impl Committer {
         self.shared.published.write().advances.take_dispatch(limit)
     }
 
+    pub(super) fn published_source_cut(&self, scope: &Scope) -> (u64, i64) {
+        let state = self.shared.published.read();
+        (state.advances.scope_high(scope), (self.shared.clock)())
+    }
+
     pub(super) fn source_cut(&self, scope: &Scope) -> io::Result<(u64, i64)> {
         let queue = self.shared.queue.lock();
         queue.result()?;

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use logkeeper_contract::{AdvanceStream, KeeperId, MAX_ADVANCES, OwnerCursor, OwnerReadError};
+use logkeeper_contract::{AdvanceStream, KeeperId, MAX_ADVANCES, OwnerCursor, OwnerReadError, RangeTraffic, SourceMarker};
 use logkeeper_keeper::{SegmentStore, SourceCut, SourcePage};
 use logkeeper_net::{Transport, call};
 use logkeeper_proto::{OwnerMutation, SegRefusal, SegReply, SegRequest};
@@ -61,6 +61,10 @@ impl AdvanceForwarder {
             return Err(OwnerReadError::Invalid);
         }
         if position.sequence > through {
+            if let Some(marker) = window.marker.filter(|marker| marker.sequence == position.sequence) {
+                self.send_boundary(owner, marker).await?;
+                return Ok(AdvanceDelivery::WatermarkDelivered);
+            }
             // A newer cut reached this owner during the turn.
             return Err(OwnerReadError::Busy);
         }
@@ -84,7 +88,39 @@ impl AdvanceForwarder {
         if self.send(owner, OwnerMutation::Watermark { source, through, at_us }).await? != through {
             return Err(OwnerReadError::Invalid);
         }
+        if let Some(marker) = window.marker {
+            self.send_boundary(owner, marker).await?;
+        }
         Ok(AdvanceDelivery::WatermarkDelivered)
+    }
+
+    pub(crate) async fn send_boundary(&self, owner: KeeperId, marker: SourceMarker) -> Result<(), OwnerReadError> {
+        let sequence = marker.sequence;
+        if self.send(owner, OwnerMutation::Boundary(marker)).await? == sequence { Ok(()) } else { Err(OwnerReadError::Invalid) }
+    }
+
+    pub(crate) async fn start_cursor(&self, owner: KeeperId) -> Result<OwnerCursor, OwnerReadError> {
+        let request = SegRequest::OwnerAdvance { stream: self.stream.clone(), view: self.view, mutation: OwnerMutation::Origin };
+        match call(self.transport.as_ref(), owner, &request).await {
+            Ok(SegReply::AdvancePosition(cursor)) if cursor.stream == self.stream && cursor.owner == owner && cursor.seq == 0 => Ok(cursor),
+            Ok(SegReply::Refused(SegRefusal::Unavailable)) => Err(OwnerReadError::Busy),
+            Ok(_) => Err(OwnerReadError::Invalid),
+            Err(_) => Err(OwnerReadError::Unavailable),
+        }
+    }
+
+    pub(crate) async fn traffic(&self, owner: KeeperId) -> Result<RangeTraffic, OwnerReadError> {
+        let request = SegRequest::OwnerAdvance { stream: self.stream.clone(), view: self.view, mutation: OwnerMutation::Load };
+        match call(self.transport.as_ref(), owner, &request).await {
+            Ok(SegReply::AdvanceLoad(load)) => Ok(load),
+            Ok(SegReply::Refused(SegRefusal::Unavailable)) => Err(OwnerReadError::Busy),
+            Ok(_) => Err(OwnerReadError::Invalid),
+            Err(_) => Err(OwnerReadError::Unavailable),
+        }
+    }
+
+    pub(crate) async fn finish(&self, owner: KeeperId, transition: u64, cursors: Vec<OwnerCursor>) -> Result<(), OwnerReadError> {
+        self.send(owner, OwnerMutation::Starts { transition, cursors }).await.map(drop)
     }
 
     /// Replicate one local checkpoint to one other owner. Keep its returned

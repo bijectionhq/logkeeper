@@ -11,7 +11,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use logkeeper_contract::{
     AdvanceStream, FeedKeyRange, KeeperId, MAX_ADVANCES, OwnerAdvance, OwnerCheckpoint, OwnerCursor,
-    OwnerPage, OwnerReadError, SourceAdvance, SourceIncarnation,
+    OwnerPage, OwnerReadError, SourceAdvance, SourceIncarnation, SourceMarker,
 };
 
 use super::index::RangeIndex;
@@ -51,6 +51,21 @@ pub struct OwnerStream {
     watermarks: BTreeSet<(Option<i64>, SourceIncarnation)>,
     view_watermarks: BTreeMap<u64, BTreeSet<(i64, SourceIncarnation)>>,
     checkpoints: Checkpoints,
+    boundaries: BTreeMap<AdvanceStream, BTreeMap<SourceIncarnation, Boundary>>,
+    boundary_views: BTreeMap<u64, usize>,
+    closed: Option<Closed>,
+}
+
+struct Boundary {
+    marker: SourceMarker,
+    routed_at: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Closed {
+    pub(super) at_us: i64,
+    pub(super) cursors: Vec<OwnerCursor>,
+
 }
 
 impl OwnerStream {
@@ -58,6 +73,9 @@ impl OwnerStream {
         let origin = OwnerCursor { stream, generation, owner, seq: 0 };
         Self {
             checkpoints: Checkpoints::new(origin.clone()),
+            boundaries: BTreeMap::new(),
+            boundary_views: BTreeMap::new(),
+            closed: None,
             origin,
             high: 0,
             retired_floor: 0,
@@ -89,6 +107,63 @@ impl OwnerStream {
             .and_then(|marks| marks.first().map(|&(time, _)| time)).ok_or(OwnerReadError::Busy)
     }
 
+    pub(crate) fn origin(&self) -> OwnerCursor { self.origin.clone() }
+
+    pub(crate) fn mark(&mut self, marker: SourceMarker, routed_at: u64) -> Result<bool, OwnerReadError> {
+        if marker.sequence == 0 || marker.view <= marker.predecessor.birth
+            || routed_at < marker.view || marker.predecessor.scope != self.origin.stream.scope
+        {
+            return Err(OwnerReadError::Invalid);
+        }
+        let marks = self.boundaries.entry(marker.predecessor.clone()).or_default();
+        if let Some(previous) = marks.get_mut(&marker.source) {
+            if previous.marker != marker { return Err(OwnerReadError::Invalid); }
+            if previous.routed_at >= routed_at { return Ok(false); }
+            if marker.predecessor == self.origin.stream {
+                let prior = self.boundary_views.get_mut(&previous.routed_at).expect("indexed marker");
+                *prior -= 1;
+                if *prior == 0 { self.boundary_views.remove(&previous.routed_at); }
+                *self.boundary_views.entry(routed_at).or_default() += 1;
+            }
+            previous.routed_at = routed_at;
+            return Ok(true);
+        }
+        if marker.predecessor == self.origin.stream {
+            let state = self.sources.get_mut(&marker.source).ok_or(OwnerReadError::Busy)?;
+            if !state.ready() || state.high.checked_add(1) != Some(marker.sequence) {
+                return Err(OwnerReadError::Busy);
+            }
+            self.high = self.high.checked_add(1).ok_or(OwnerReadError::Invalid)?;
+            state.high = marker.sequence;
+            self.checkpoints.note(marker.source, marker.sequence);
+            *self.boundary_views.entry(routed_at).or_default() += 1;
+        }
+        marks.insert(marker.source, Boundary { marker, routed_at });
+        Ok(true)
+    }
+
+    pub(crate) fn has_markers(&self, source: SourceIncarnation, predecessors: &[AdvanceStream]) -> bool {
+        predecessors.iter().all(|range| self.boundaries.get(range).is_some_and(|marks| marks.contains_key(&source)))
+    }
+
+    pub(crate) fn has_predecessor_marks(&self, view: u64, count: usize) -> bool {
+        self.boundary_views.get(&view).copied().unwrap_or_default() == count
+    }
+
+    pub(crate) fn closed(&self) -> Option<(i64, &[OwnerCursor])> {
+        self.closed.as_ref().map(|closed| (closed.at_us, closed.cursors.as_slice()))
+    }
+
+    pub(crate) fn close(&mut self, at_us: i64, cursors: Vec<OwnerCursor>) -> bool {
+        if self.closed.is_some() || !(1..=2).contains(&cursors.len()) || cursors.iter().any(|cursor| {
+            cursor.stream.scope != self.origin.stream.scope || cursor.stream.birth <= self.origin.stream.birth || cursor.seq != 0
+        }) {
+            return false;
+        }
+        self.closed = Some(Closed { at_us, cursors });
+        true
+    }
+
     pub(crate) fn has_checkpoint(&self, cursor: &OwnerCursor) -> bool {
         self.checkpoints.contains(cursor)
     }
@@ -100,6 +175,9 @@ impl OwnerStream {
         if let Some(state) = self.sources.get_mut(&source) {
             if floor <= state.high {
                 return (state.backfill_floor, state.backfill_through) == (floor, through);
+            }
+            if self.boundaries.get(&self.origin.stream).is_some_and(|marks| marks.contains_key(&source)) {
+                return false;
             }
             // The authenticated source lost its prefix after our last ACK.
             // Preserve a gap at a fresh owner position before accepting its suffix.
@@ -137,6 +215,9 @@ impl OwnerStream {
         if let Some(&seq) = source.positions.get(&advance.src_seq) {
             let before = &self.entries[&seq].advance;
             return if before == &advance { Ok(seq) } else { Err(OwnerReadError::Invalid) };
+        }
+        if self.boundaries.get(&self.origin.stream).is_some_and(|marks| marks.contains_key(&advance.source)) {
+            return Err(OwnerReadError::Invalid);
         }
         if source.high.checked_add(1) != Some(advance.src_seq) {
             return Err(OwnerReadError::Busy);
@@ -286,13 +367,18 @@ impl OwnerStream {
         };
         let seq = entries.last().map_or(if limit == 0 { pos } else { self.high }, |entry| entry.seq);
         let next = OwnerCursor { seq, ..self.origin.clone() };
-        Ok(OwnerPage { entries, next, complete_through })
+        Ok(OwnerPage { entries, next, complete_through, successors: Vec::new() })
     }
 
     fn translate(
         &self, from: &OwnerCursor, interval: &FeedKeyRange, limit: usize,
     ) -> Result<(Vec<OwnerAdvance>, u64), OwnerReadError> {
-        let vector = self.checkpoints.at(from)?.ok_or_else(|| self.expired(interval))?;
+        let vector = if from.seq == 0 && self.origin.stream.birth > 1 {
+            // The first position is the empty prefix for every generation.
+            BTreeMap::new()
+        } else {
+            self.checkpoints.at(from)?.ok_or_else(|| self.expired(interval))?
+        };
         let mut starts = Vec::new();
         let mut expired = false;
         for (&source, state) in &self.sources {
@@ -350,10 +436,10 @@ impl OwnerStream {
         self.checkpoints.prune(now_us, keys) || changed
     }
 
-    pub(crate) fn next_maintenance(&self) -> Option<i64> {
+    pub(crate) fn next_maintenance(&self, keep_until: i64) -> Option<i64> {
         [
-            self.retention.next_deadline(),
-            self.checkpoints.next_expiry(),
+            self.retention.next_deadline().map(|deadline| deadline.max(keep_until)),
+            self.checkpoints.next_expiry().map(|deadline| deadline.max(keep_until)),
             self.checkpoints.next_record_at(self.high()),
         ].into_iter().flatten().min()
     }

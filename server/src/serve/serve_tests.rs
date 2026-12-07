@@ -172,6 +172,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     let scope = Scope { cell: cell.clone(), pool: PoolId::new("p").unwrap() };
     let stream = AdvanceStream { scope: scope.clone(), birth: 1, range: Default::default() };
     let view = logkeeper_proto::ViewSnapshot {
+        transitions: Vec::new(),
         members: [SOURCE, SLOW, OTHER].into_iter().map(|keeper| {
             logkeeper_contract::SourceIncarnation { keeper, incarnation: 1 }
         }).collect(),

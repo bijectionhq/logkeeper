@@ -1463,3 +1463,11 @@ files: keeper/src/advances/owner.rs; keeper/src/store/owner/{incoming,views,code
 obligation: A current read uses only durable watermarks from authenticated members of the requested view. The complete-through time is their minimum, and an unavailable view or partial backfill returns Busy without a cursor. Only a previous ranked owner may relay checkpoint histories to a current ranked owner. The first later checkpoint received at a replica is not a retention proof. An actual source retention gap advances an explicit owner floor before any suffix is exposed. Snapshot and tail replay preserve watermarks, floor evidence and ordering.
 maps-to: `Views`; `OwnerStream::complete_view`; `Checkpoints::{next_carried,at,record_floor}`; `handoff_lane`.
 mutation-controls: count a watermark from the wrong view, take the maximum time, let a non-owner relay history, treat the first later full checkpoint as expired, or return an owner page across a known source gap.
+
+## LKVIEW-RANGE Durable boundaries and terminal pages
+
+status: todo
+files: proto/src/{view,view_chain}.rs; keeper/src/store/{source_routes,source_wal}.rs; keeper/src/store/owner/{incoming,views,traffic}.rs; server/src/{forwarding,range_policy}.rs
+obligation: Each signed split or merge replaces exactly the same interval. A source durably records one published WAL cut for all of that transition's predecessor and successor streams. Its predecessor marker consumes the next source sequence after its retained prefix. A successor starts numbering above the cut and each owner refuses its source mutations until the predecessor markers are durable. A predecessor returns terminal successor starts only after all unfenced participating sources have marked in its current view. An earlier cursor cannot jump to a successor before the matching predecessor is drained. Compaction and reopen preserve the marker, terminal and retention decisions.
+maps-to: `RangeChange`; `SourceRoutes::apply`; `StreamWal::prepare_backfill`; `OwnerStream::mark`; `OwnerJournals::{receive,page}`; `finish_range`.
+mutation-controls: publish the cut before syncing it, sample a separate cut for each child, admit successor entries before a marker, close with a missing current marker, skip a merge parent, forget boundaries on reopen, or expire the predecessor before the post-closure retention window.

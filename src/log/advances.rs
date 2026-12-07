@@ -54,7 +54,7 @@ impl PoolFeed for Log {
                     let request = SegRequest::AdvancePosition { stream: stream.clone(), view };
                     match self.call(owner, request).await {
                         Ok(SegReply::AdvancePosition(next)) => Ok(OwnerPage {
-                            entries: Vec::new(), next, complete_through: None,
+                            entries: Vec::new(), next, complete_through: None, successors: Vec::new(),
                         }),
                         reply => Err(read_error(reply)),
                     }

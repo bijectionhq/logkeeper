@@ -73,6 +73,7 @@ mod head;
 mod identity;
 mod keys;
 mod plain;
+mod range_transition;
 mod roles;
 mod segment;
 mod sign;
@@ -81,7 +82,7 @@ mod verify;
 
 pub use advances::{
     AdvanceStream, FeedKeyRange, MAX_ADVANCES, OwnerAdvance, OwnerCheckpoint, OwnerCursor, OwnerPage,
-    OwnerReadError, SealAdvance, SourceAdvance, SourceIncarnation,
+    OwnerReadError, RangeTraffic, SealAdvance, SourceAdvance, SourceIncarnation, SourceMarker,
 };
 pub use api::{
     Answer, Appended, BoxFuture, Feed, Fresh, MAX_WITNESS_STEP, Page, Query, RecoveryBound, SignedWitness,
@@ -131,3 +132,5 @@ pub use seal_plan::{
     BirthLoss, BirthStep, FenceOutcome, FenceRecovery, Planned, Recovered, check_seal_inputs,
     successor,
 };
+
+pub use range_transition::RangeTransition;

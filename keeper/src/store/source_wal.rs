@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use logkeeper_contract::{AdvanceStream, Digest32, MAX_ADVANCES, Scope, SourceAdvance, SourceIncarnation, root_digest};
+use logkeeper_contract::{AdvanceStream, Digest32, MAX_ADVANCES, Scope, SourceAdvance, SourceIncarnation};
 use parking_lot::Mutex;
 
 use crate::advances::{OutboxAdvance, OutboxPosition, OutboxRead};
@@ -13,8 +13,10 @@ use crate::advances::{OutboxAdvance, OutboxPosition, OutboxRead};
 use super::durability::sync_directory;
 use super::format::{Frame, corrupt, ensure_dir, frame, publish, read_frame, required_frame};
 
-const HEAD_TAG: &[u8; 8] = b"LKSRC004";
-const PAGE_TAG: &[u8; 8] = b"LKSRP004";
+use super::source_routes::{Bounds, SourceRoutes, stream_digest};
+
+const HEAD_TAG: &[u8; 8] = b"LKSRC005";
+const PAGE_TAG: &[u8; 8] = b"LKSRP005";
 type CheckAssignment<'a> = dyn Fn() -> io::Result<()> + 'a;
 
 const STRIPES: usize = 64;
@@ -49,6 +51,7 @@ pub struct SourceWatermark {
 /// A durable floor and a numbered prefix covering one sampled source cut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceBackfill {
+    pub marker: Option<logkeeper_contract::SourceMarker>,
     pub floor: SourcePosition,
     pub watermark: SourceWatermark,
 }
@@ -71,11 +74,12 @@ struct Head {
     offset: u64,
     next_unlink: u64,
     time_floor: i64,
+    marker: u64,
 }
 
 impl Default for Head {
     fn default() -> Self {
-        Self { high: 0, floor: 0, floor_offset: 0, offset: 0, next_unlink: 0, time_floor: i64::MIN }
+        Self { high: 0, floor: 0, floor_offset: 0, offset: 0, next_unlink: 0, time_floor: i64::MIN, marker: 0 }
     }
 }
 
@@ -88,6 +92,7 @@ struct Assignment {
 pub(super) struct SourceWals {
     dir: PathBuf,
     failed: [Mutex<bool>; STRIPES],
+    routes: SourceRoutes,
 }
 
 impl SourceWals {
@@ -103,7 +108,7 @@ impl SourceWals {
         // A complete head rename from an unknown write must be durable
         // before any sequences recovered from it can be returned.
         sync_directory(&dir)?;
-        Ok(Self { dir, failed: std::array::from_fn(|_| Mutex::new(false)) })
+        Ok(Self { dir, failed: std::array::from_fn(|_| Mutex::new(false)), routes: SourceRoutes::default() })
     }
 
     pub(super) fn read(
@@ -127,6 +132,13 @@ impl SourceWals {
         self.with_stream(stream, cut.source, None, read_outbox, check, |wal| wal.prepare_backfill(cut))
     }
 
+    pub(super) fn apply_transition(
+        &self, transition: &logkeeper_contract::RangeTransition, source: SourceIncarnation,
+        cut: impl FnOnce() -> io::Result<(u64, i64)>,
+    ) -> io::Result<()> {
+        self.routes.apply(&self.dir, transition, source, cut)
+    }
+
     fn with_stream<T>(
         &self, stream: &AdvanceStream, source: SourceIncarnation, after: Option<&SourcePosition>,
         read_outbox: &ReadOutbox<'_>, check: &CheckAssignment<'_>,
@@ -144,8 +156,10 @@ impl SourceWals {
         if source.keeper != origin.source || after.is_some_and(|after| after.stream != *stream) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "source position belongs to another stream"));
         }
-        let mut wal = StreamWal { dir: &self.dir, digest, origin, source, failed: &mut failed, read_outbox, check };
-        operation(&mut wal)
+        self.routes.with_bounds(&self.dir, stream, source, |bounds| {
+            let mut wal = StreamWal { dir: &self.dir, digest, origin, source, failed: &mut failed, read_outbox, check, bounds };
+            operation(&mut wal)
+        })
     }
 
     #[cfg(test)]
@@ -162,6 +176,7 @@ struct StreamWal<'a> {
     failed: &'a mut bool,
     read_outbox: &'a ReadOutbox<'a>,
     check: &'a CheckAssignment<'a>,
+    bounds: Bounds,
 }
 
 impl StreamWal<'_> {
@@ -169,14 +184,28 @@ impl StreamWal<'_> {
         let mut head = self.head()?;
         self.advance_floor(&mut head)?;
         self.reclaim(&mut head)?;
-        if head.offset < cut.offset {
+        let (offset, time) = self.bounds.through.map_or((cut.offset, cut.at_us), |cut| (cut.offset, cut.at_us));
+        if head.offset < offset {
             self.stage(&mut head, MAX_ADVANCES as usize)?;
         }
-        if head.offset < cut.offset {
+        if head.offset < offset {
             return Ok(None);
         }
-        let at_us = self.close_time(&mut head, cut.at_us)?;
+        let at_us = self.close_time(&mut head, time)?;
+        let marker = if let Some(closed) = self.bounds.through {
+            if head.marker == 0 {
+                (self.check)()?;
+                head.marker = head.high.checked_add(1).ok_or_else(|| corrupt("source marker sequence exhausted"))?;
+                self.save_head(&head)?;
+            }
+            Some(logkeeper_contract::SourceMarker {
+                predecessor: self.origin.stream.clone(), source: self.source, sequence: head.marker, view: closed.view,
+            })
+        } else {
+            None
+        };
         Ok(Some(SourceBackfill {
+            marker,
             floor: self.position(head.floor),
             watermark: SourceWatermark { through: self.position(head.high), at_us },
         }))
@@ -207,7 +236,7 @@ impl StreamWal<'_> {
         self.advance_floor(&mut head)?;
         if through.source != self.source
             || through.sequence != head.high
-            || offset > head.offset
+            || offset > head.offset || self.bounds.through.is_some()
         {
             return Ok(None);
         }
@@ -240,6 +269,9 @@ impl StreamWal<'_> {
     }
 
     fn stage(&mut self, head: &mut Head, limit: usize) -> io::Result<SourcePage> {
+        if self.bounds.through.is_some_and(|cut| head.offset >= cut.offset) {
+            return Ok(self.page(head.high, Vec::new(), Vec::new()));
+        }
         (self.check)()?;
         let (observations, through) = self.observations(head.offset, limit)?;
         if observations.is_empty() {
@@ -266,7 +298,7 @@ impl StreamWal<'_> {
     }
 
     fn advance_floor(&mut self, head: &mut Head) -> io::Result<()> {
-        let raw_floor = self.origin.offset;
+        let raw_floor = self.bounds.through.map_or(self.origin.offset, |cut| self.origin.offset.min(cut.offset));
         if raw_floor <= head.floor_offset {
             return Ok(());
         }
@@ -316,7 +348,11 @@ impl StreamWal<'_> {
     fn observations(&self, offset: u64, limit: usize) -> io::Result<(Vec<OutboxAdvance>, u64)> {
         let position = OutboxPosition { offset, ..self.origin.clone() };
         match (self.read_outbox)(Some(&position), limit)? {
-            OutboxRead::Page { entries, next } => Ok((entries, next.offset)),
+            OutboxRead::Page { mut entries, next } => {
+                let through = self.bounds.through.map_or(next.offset, |cut| next.offset.min(cut.offset));
+                entries.truncate(entries.partition_point(|entry| entry.evidence.sequence <= through));
+                Ok((entries, through))
+            }
             OutboxRead::Gap { .. } => Err(outbox_moved()),
         }
     }
@@ -347,19 +383,22 @@ impl StreamWal<'_> {
     fn head(&self) -> io::Result<Head> {
         let Some(bytes) = self.load(&self.head_name(), HEAD_TAG)? else {
             (self.check)()?;
-            return Ok(Head::default());
+            return Ok(Head { offset: self.bounds.after, floor_offset: self.bounds.after, ..Head::default() });
         };
         let (words, tail) = bytes.as_chunks::<8>();
-        let words: [[u8; 8]; 6] = words.try_into().map_err(|_| corrupt("invalid source WAL head"))?;
-        let [high, floor, floor_offset, offset, next_unlink, time_floor] = words.map(u64::from_be_bytes);
-        if !tail.is_empty() || floor > high || floor_offset > offset || next_unlink > floor / PAGE {
+        let words: [[u8; 8]; 7] = words.try_into().map_err(|_| corrupt("invalid source WAL head"))?;
+        let [high, floor, floor_offset, offset, next_unlink, time_floor, marker] = words.map(u64::from_be_bytes);
+        if !tail.is_empty() || floor > high || floor_offset > offset || next_unlink > floor / PAGE
+            || offset < self.bounds.after || self.bounds.through.is_some_and(|cut| offset > cut.offset)
+            || (marker != 0 && (high.checked_add(1) != Some(marker) || self.bounds.through.is_none()))
+        {
             return Err(corrupt("invalid source WAL head bounds"));
         }
-        Ok(Head { high, floor, floor_offset, offset, next_unlink, time_floor: time_floor as i64 })
+        Ok(Head { high, floor, floor_offset, offset, next_unlink, time_floor: time_floor as i64, marker })
     }
 
     fn save_head(&mut self, head: &Head) -> io::Result<()> {
-        let bytes: Vec<_> = [head.high, head.floor, head.floor_offset, head.offset, head.next_unlink, head.time_floor as u64]
+        let bytes: Vec<_> = [head.high, head.floor, head.floor_offset, head.offset, head.next_unlink, head.time_floor as u64, head.marker]
             .into_iter().flat_map(u64::to_be_bytes).collect();
         self.save(&self.head_name(), HEAD_TAG, &bytes)
     }
@@ -477,20 +516,6 @@ impl StreamWal<'_> {
     }
 }
 
-fn stream_digest(stream: &AdvanceStream) -> Digest32 {
-    let mut bytes = b"logkeeper/source-advance-wal/v1\0".to_vec();
-    for part in [stream.scope.cell.as_str().as_bytes(), stream.scope.pool.as_str().as_bytes(), stream.range.start.as_bytes()] {
-        bytes.push(part.len() as u8);
-        bytes.extend_from_slice(part);
-    }
-    bytes.push(u8::from(stream.range.end.is_some()));
-    if let Some(end) = &stream.range.end {
-        bytes.push(end.as_bytes().len() as u8);
-        bytes.extend_from_slice(end.as_bytes());
-    }
-    bytes.extend_from_slice(&stream.birth.to_be_bytes());
-    root_digest(&bytes)
-}
 
 fn word(bytes: &[u8]) -> u64 {
     u64::from_be_bytes(bytes.try_into().expect("fixed width"))

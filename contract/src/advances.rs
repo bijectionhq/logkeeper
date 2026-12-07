@@ -149,6 +149,15 @@ pub struct SourceAdvance {
     pub evidence: SealAdvance,
 }
 
+/// The last source sequence in a closed predecessor range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceMarker {
+    pub predecessor: AdvanceStream,
+    pub source: SourceIncarnation,
+    pub sequence: u64,
+    pub view: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnerAdvance {
     pub seq: u64,
@@ -160,6 +169,16 @@ pub struct OwnerPage {
     pub entries: Vec<OwnerAdvance>,
     pub next: OwnerCursor,
     pub complete_through: Option<i64>,
+    /// Present only on the predecessor's final page.
+    pub successors: Vec<OwnerCursor>,
+}
+
+/// Sampled high and low water for one range at a ranked owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeTraffic {
+    pub hot_key: Option<FeedKey>,
+    pub cool: bool,
+    pub reconsider_at_us: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

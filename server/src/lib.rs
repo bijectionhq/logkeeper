@@ -20,6 +20,7 @@ mod config;
 mod forwarding;
 mod hints;
 mod membership;
+mod range_policy;
 mod metrics;
 mod serve;
 mod service;

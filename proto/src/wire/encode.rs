@@ -142,7 +142,14 @@ impl WireWriter {
             }
             self.blob(&[]); // Reserved entry extension.
         }
+        self.starts(&page.successors);
         self.blob(&[]); // Reserved page extension.
+    }
+    fn starts(&mut self, cursors: &[OwnerCursor]) {
+        self.u8(u8::try_from(cursors.len()).expect("validated successor count"));
+        for cursor in cursors {
+            self.cursor(cursor);
+        }
     }
     fn lsn(&mut self, v: Lsn) {
         self.u64(v.0);
@@ -314,6 +321,20 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
                     out.owner_checkpoint(checkpoint);
                     out.optional_position(*retired_before);
                 }
+                OwnerMutation::Boundary(marker) => {
+                    out.u8(6);
+                    out.stream(&marker.predecessor);
+                    out.incarnation(marker.source);
+                    out.u64(marker.sequence);
+                    out.u64(marker.view);
+                }
+                OwnerMutation::Starts { transition, cursors } => {
+                    out.u8(7);
+                    out.u64(*transition);
+                    out.starts(cursors);
+                }
+                OwnerMutation::Origin => out.u8(8),
+                OwnerMutation::Load => out.u8(9),
                 OwnerMutation::Relay { predecessor, checkpoint, retired_before } => {
                     out.u8(5);
                     out.u64(*predecessor);
@@ -451,6 +472,14 @@ fn write_reply(out: &mut WireWriter, reply: &SegReply) {
         SegReply::OwnerPage(page) => {
             out.u8(0x8C);
             out.owner_page(page);
+        }
+        SegReply::AdvanceLoad(load) => {
+            out.u8(0x8E);
+            out.u8(u8::from(load.hot_key.is_some()));
+            if let Some(key) = &load.hot_key { out.blob(key.as_bytes()); }
+            out.u8(u8::from(load.cool));
+            out.u8(u8::from(load.reconsider_at_us.is_some()));
+            if let Some(at) = load.reconsider_at_us { out.put(&at.to_be_bytes()); }
         }
         SegReply::AdvancePosition(cursor) => {
             out.u8(0x8D);

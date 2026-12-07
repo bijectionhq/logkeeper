@@ -1,5 +1,6 @@
 mod codec;
 mod incoming;
+mod traffic;
 mod views;
 
 pub(super) use incoming::OwnerJournals;
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use logkeeper_contract::{
     AdvanceStream, FeedKeyRange, KeeperId, OwnerCheckpoint, OwnerCursor, OwnerPage, OwnerReadError, SourceAdvance,
-    SourceIncarnation,
+    SourceIncarnation, SourceMarker,
 };
 use crate::OwnerStream;
 
@@ -18,7 +19,7 @@ use super::durability;
 use super::format::{Frame, corrupt, ensure_dir, frame, open_append, publish, read_frame, required_frame};
 use codec::Record;
 
-const MAGIC: &[u8; 8] = b"LKAOWN06";
+const MAGIC: &[u8; 8] = b"LKAOWN07";
 const WAL_NAME: &str = "owner.wal";
 const PRUNE_KEYS: u32 = 128;
 const MIN_COMPACTION_TAIL: u64 = 1 << 20;
@@ -147,6 +148,24 @@ impl OwnerJournal {
         Ok(admitted)
     }
 
+    fn mark(&mut self, marker: SourceMarker, routed_at: u64) -> io::Result<Result<bool, OwnerReadError>> {
+        self.writable()?;
+        let marked = self.state.mark(marker.clone(), routed_at);
+        if marked == Ok(true) {
+            self.persist(Record::Marker { marker, routed_at })?;
+        }
+        Ok(marked)
+    }
+
+    fn close(&mut self, at_us: i64, cursors: Vec<OwnerCursor>) -> io::Result<bool> {
+        self.writable()?;
+        if self.state.close(at_us, cursors.clone()) {
+            self.persist(Record::Closed { at_us, cursors })?;
+            return Ok(true);
+        }
+        Ok(self.state.closed().is_some())
+    }
+
     pub fn checkpoint_due(&self, now_us: i64) -> bool {
         !self.failed && self.state.checkpoint_due(now_us)
     }
@@ -210,11 +229,15 @@ impl OwnerJournal {
         Ok(changed)
     }
 
-    fn maintain(&mut self, now_us: i64) -> io::Result<()> {
+    fn maintain(&mut self, now_us: i64, prune: bool) -> io::Result<()> {
         if self.checkpoint_due(now_us) {
             self.checkpoint(now_us)?;
         }
-        self.prune(now_us)?;
+        if prune {
+            self.prune(now_us)?;
+        } else if self.compaction_due() {
+            self.compact()?;
+        }
         Ok(())
     }
 
@@ -222,11 +245,11 @@ impl OwnerJournal {
         self.tail_bytes >= self.image_bytes.max(MIN_COMPACTION_TAIL)
     }
 
-    fn maintenance_due(&self) -> Option<i64> {
+    fn maintenance_due(&self, keep_until: i64) -> Option<i64> {
         if self.failed {
             return None;
         }
-        if self.compaction_due() { Some(i64::MIN) } else { self.state.next_maintenance() }
+        if self.compaction_due() { Some(i64::MIN) } else { self.state.next_maintenance(keep_until) }
     }
 
     fn compact(&mut self) -> io::Result<()> {
@@ -306,6 +329,8 @@ fn read_image(input: &mut impl Read, state: &mut OwnerStream, stream: &AdvanceSt
 
 fn replay(state: &mut OwnerStream, record: Record) -> bool {
     match record {
+        Record::Marker { marker, routed_at } => state.mark(marker, routed_at) == Ok(true),
+        Record::Closed { at_us, cursors } => state.close(at_us, cursors),
         Record::Backfill { source, floor, through } => state.begin_backfill(source, floor, through),
         Record::Accepted { seq, advance } => {
             state.high().checked_add(1) == Some(seq) && state.ingest(advance) == Ok(seq)
@@ -343,7 +368,7 @@ mod tests {
     fn old_format_and_wrong_stream_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
-        for old in [b"LKAOWN01", b"LKAOWN02", b"LKAOWN03", b"LKAOWN04", b"LKAOWN05"] {
+        for old in [b"LKAOWN01", b"LKAOWN02", b"LKAOWN03", b"LKAOWN04", b"LKAOWN05", b"LKAOWN06"] {
             std::fs::write(path.join(WAL_NAME), old).unwrap();
             let error = OwnerJournal::open(path, stream(), KeeperId(1)).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -421,12 +446,12 @@ mod tests {
         assert!(journal.replicate_checkpoint(first.clone(), 0).unwrap());
         assert!(journal.replicate_checkpoint(full, 20_000_000).unwrap());
 
-        journal.maintain(10).unwrap();
+        journal.maintain(10, true).unwrap();
         assert_eq!(journal.state.last_checkpoint(), 1);
         assert!(journal.page(Some(&old), &stream.range, 1).is_ok());
-        journal.maintain(79_999_999).unwrap();
+        journal.maintain(79_999_999, true).unwrap();
         assert!(journal.state.has_checkpoint(&old));
-        journal.maintain(80_000_000).unwrap();
+        journal.maintain(80_000_000, true).unwrap();
         drop(journal);
 
         let mut journal = open();
