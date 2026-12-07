@@ -1093,7 +1093,7 @@ note (2026-12-07): the "accept an image at `last`" regression landed:
 
 ## AUDIT3-S1-first-limit `RangeIndex::first` returns the `limit` least sequences above the cursor
 status: written 5e96acec76fbcd684de7eb5f26c59de106150840
-  first-limit-standalone: blocked: source
+  first-limit-standalone: claimed LK-A 2026-12-07T21:10 (source landed in ed7c9d5e)
 files: keeper/src/advances/index.rs; verification/lean/Logkeeper/Feed/RangeIndex.lean
 obligation: For any visit order of the prefix nodes that `visit` yields for a valid range, and
   any `after` and `limit`, the set `first` returns equals the `limit` least elements of the union
@@ -1117,7 +1117,7 @@ note (source fix, 2026-12-07): landed; regressions `first_with_limit_zero_is_emp
   pop-before-insert loop until `first-limit-standalone` re-proves it.
 
 ## AUDIT3-S1-visit-disjoint The prefix nodes `visit` yields hold pairwise disjoint sequences
-status: claimed LK-A 2026-12-07T22:00
+status: written 24550fd5fd2042bd2f37b42c0494c2b48450a09f
 files: keeper/src/advances/index.rs; verification/lean/Logkeeper/Feed/RangeIndex.lean
 obligation: Because `RangeIndex::insert` refuses a sequence the index already holds, the
   `sequences` sets of the nodes `visit` yields for a valid range are pairwise disjoint. State it
