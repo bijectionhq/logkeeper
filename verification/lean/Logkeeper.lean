@@ -17,6 +17,7 @@ import Logkeeper.Feed.ViewRouting
 import Logkeeper.Feed.RangeBoundary
 import Logkeeper.Feed.OwnerReadiness
 import Logkeeper.Feed.ViewDispatch
+import Logkeeper.Feed.ViewPropose
 import Logkeeper.History.ForkDescent
 import Logkeeper.ColdImage
 import Logkeeper.HeadAnnex
