@@ -1522,7 +1522,7 @@ mutation-controls: omit the durable record, restore active numbering authority o
 
 ## LKVIEW-MEMBER-IDENTITY Certify closure and completeness by incarnation
 
-status: todo
+status: claimed LK-B 2026-12-07T16:18Z
 files: keeper/src/advances/owner.rs; keeper/src/advances/owner/watermarks.rs; keeper/src/store/owner/incoming.rs
 obligation: A predecessor closes only after its durable boundary contains the marker for each current incarnation born by the transition epoch. Markers from departed incarnations cannot substitute for a live member's marker. Newer incarnations do not participate in an earlier transition. For each readable epoch, the watermark index certifies the exact signed member identities and returns the minimum of their watermarks, or Busy if any member is missing. Rebinding after replay preserves this identity check.
 maps-to: `OwnerStream::{has_predecessor_marks,complete_view}`; `ViewWatermarks::{bind,insert,complete}`.
