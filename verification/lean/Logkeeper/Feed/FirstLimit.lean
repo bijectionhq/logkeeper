@@ -1,24 +1,27 @@
 /-!
-AUDIT3-S1-first-limit: `RangeIndex::first` in `keeper/src/advances/index.rs`.
+AUDIT3-S1-first-limit: `RangeIndex::first` in `keeper/src/advances/index.rs`
+(after ed7c9d5e).
 
-`visit` hands the callback one `BTreeSet` of sequences per visited prefix node.
-For each, the loop walks `sequences.range((Excluded(after), Unbounded))` in
-ascending order: when the bounded set `first` is full and its greatest
-element is at most `seq`, it leaves this node (`break`); when full otherwise,
-it pops its greatest element; then it inserts `seq`. Sets are modelled as
-strictly ascending lists: `ins` is `BTreeSet::insert` of an absent element,
-`lastOf` is `BTreeSet::last` and `dropLast` is `pop_last`. `first` restricts
-each node above `after` first, which is the same walk.
+`first` returns the empty set for `limit == 0`. Otherwise `visit` hands the
+callback one `BTreeSet` of sequences per visited prefix node. For each, the
+loop walks `sequences.range((Excluded(after), Unbounded))` in ascending order:
+when the bounded set `first` is full and its greatest element is at most
+`seq`, it leaves this node (`break`); otherwise it inserts `seq` and, only when
+that insert grew the set past `limit`, pops its greatest element. Sets are
+modelled as strictly ascending lists: `ins` is `BTreeSet::insert` of an absent
+element, `lastOf` is `BTreeSet::last` and `dropLast` is `pop_last`. `first`
+restricts each node above `after` first, which is the same walk.
 
-`first_eq`: for `0 < limit`, when the visited nodes are ascending and no
-sequence appears in two of them, `first` returns the `limit` least distinct
-sequences above `after` (`ranking_sorted`, `ranking_mem`, `first_least`). The
-distinctness premise holds because every sequence is indexed under exactly
-one key (`RangeIndex::insert` refuses a held sequence) and `visit` hands over
-disjoint subtrees; with a repeated sequence, `pop_last` followed by a no-op
-insert would drop an element. For `limit = 0` the loop never stops inserting
-(`limit_zero_control`); `ScopeFeed::select` returns before calling `first`
-when `limit == 0`.
+`first_eq`: for every `limit`, when each visited node is ascending, `first`
+returns the `limit` least distinct sequences above `after`
+(`ranking_sorted`, `ranking_mem`, `first_least`), with no premise on the
+callers: no `limit == 0` guard in `ScopeFeed::select` (`first_zero`) and no
+disjointness of the visited sets (a sequence handed over twice is a no-op
+insert, `step_take`). Controls: `stop_and_pop_controls` (a reversed stop test,
+no `pop_last`) and `old_loop_controls` (the loop before ed7c9d5e, which popped
+before a no-op insert and filled the set for `limit = 0`). Dropping the
+`break` or the `limit == 0` return alone changes no result: the greater
+sequence is inserted and popped again, so both are early exits.
 -/
 
 namespace Logkeeper.Feed.FirstLimit
@@ -39,16 +42,22 @@ def lastOf : List Nat → Option Nat
   | [x] => some x
   | _ :: y :: ys => lastOf (y :: ys)
 
+/-- `if first.insert(seq) && first.len() > limit { first.pop_last(); }` -/
+def step (limit s : Nat) (acc : List Nat) : List Nat :=
+  if s ∈ acc then acc
+  else if limit < (ins s acc).length then (ins s acc).dropLast else ins s acc
+
 /-- One visited node's ascending sequences above `after`. -/
 def scan (limit : Nat) : List Nat → List Nat → List Nat
   | acc, [] => acc
   | acc, s :: ss =>
     if acc.length = limit ∧ (lastOf acc).any (fun last => decide (last ≤ s)) = true then acc
-    else scan limit (setInsert s (if acc.length = limit then acc.dropLast else acc)) ss
+    else scan limit (step limit s acc) ss
 
 /-- `RangeIndex::first` over the sets `visit` hands the callback. -/
 def rangeFirst (limit after : Nat) (nodes : List (List Nat)) : List Nat :=
-  (nodes.map (fun node => node.filter (fun seq => decide (after < seq)))).foldl (scan limit) []
+  if limit = 0 then []
+  else (nodes.map (fun node => node.filter (fun seq => decide (after < seq)))).foldl (scan limit) []
 
 def rankStep (acc : List Nat) (s : Nat) : List Nat := setInsert s acc
 
@@ -252,6 +261,73 @@ theorem ranking_sorted (l : List Nat) : (ranking l).Pairwise (· < ·) :=
 theorem ranking_mem (y : Nat) (l : List Nat) : y ∈ ranking l ↔ y ∈ l :=
   (fold_mem y l []).trans (by simp)
 
+/-! ## One step -/
+
+theorem dropLast_eq_take : ∀ (l : List Nat) (n : Nat), l.length = n + 1 → l.dropLast = l.take n
+  | [], n, h => absurd h (Nat.succ_ne_zero n).symm
+  | [_], n, h => by
+    have one : n + 1 = 0 + 1 := h.symm
+    have zero : n = 0 := by omega
+    subst zero
+    rfl
+  | x :: y :: ys, n, h => by
+    have len : ys.length + 1 + 1 = n + 1 := h
+    cases n with
+    | zero => omega
+    | succ m =>
+      show x :: (y :: ys).dropLast = x :: (y :: ys).take m
+      rw [dropLast_eq_take (y :: ys) m (by show ys.length + 1 = m + 1; omega)]
+
+/-- One step on the `limit` least of a ranking is the `limit` least of the next
+ranking, whether or not `s` is already ranked or held. -/
+theorem step_take (limit s : Nat) (R : List Nat) (sorted : R.Pairwise (· < ·)) :
+    step limit s (R.take limit) = (rankStep R s).take limit := by
+  by_cases inTake : s ∈ R.take limit
+  · rw [rankStep_held (List.mem_of_mem_take inTake)]
+    exact if_pos inTake
+  · have hle : (R.take limit).length ≤ limit := by
+      rw [List.length_take]
+      exact Nat.min_le_left _ _
+    have bounded : step limit s (R.take limit) = (ins s R).take limit := by
+      have e : step limit s (R.take limit) =
+          (if limit < (ins s (R.take limit)).length then (ins s (R.take limit)).dropLast
+            else ins s (R.take limit)) := if_neg inTake
+      rw [e, ← ins_take s limit R]
+      by_cases over : limit < (ins s (R.take limit)).length
+      · rw [if_pos over]
+        exact dropLast_eq_take _ limit (by rw [length_ins] at over ⊢; omega)
+      · rw [if_neg over]
+        exact (take_all limit _ (Nat.not_lt.mp over)).symm
+    by_cases inR : s ∈ R
+    · rw [rankStep_held inR, bounded]
+      have full : (R.take limit).length = limit := by
+        have taken : (R.take limit).length = min limit R.length := List.length_take
+        by_cases short : R.length < limit
+        · exact absurd (by rw [take_all limit R (Nat.le_of_lt short)]; exact inR) inTake
+        · omega
+      have split : (R.take limit ++ R.drop limit).Pairwise (· < ·) := by
+        rw [List.take_append_drop]
+        exact sorted
+      have inDrop : s ∈ R.drop limit := by
+        have whole : s ∈ R.take limit ++ R.drop limit := by
+          rw [List.take_append_drop]
+          exact inR
+        rcases List.mem_append.mp whole with early | later
+        · exact absurd early inTake
+        · exact later
+      have below : ∀ x ∈ R.take limit, x < s :=
+        fun x mem => (List.pairwise_append.mp split).2.2 x mem s inDrop
+      have expand : ins s R = R.take limit ++ ins s (R.drop limit) := by
+        have h1 : ins s (R.take limit ++ R.drop limit) = R.take limit ++ ins s (R.drop limit) :=
+          ins_append_lt s (R.drop limit) (R.take limit) below
+        rw [List.take_append_drop] at h1
+        exact h1
+      rw [expand]
+      have kept := take_append_length (R.take limit) (ins s (R.drop limit))
+      rw [full] at kept
+      exact kept
+    · rw [rankStep_fresh inR, bounded]
+
 /-! ## One node -/
 
 theorem scan_break {limit s : Nat} {acc ss : List Nat}
@@ -260,217 +336,146 @@ theorem scan_break {limit s : Nat} {acc ss : List Nat}
 
 theorem scan_continue {limit s : Nat} {acc ss : List Nat}
     (h : ¬ (acc.length = limit ∧ (lastOf acc).any (fun last => decide (last ≤ s)) = true)) :
-    scan limit acc (s :: ss) =
-      scan limit (setInsert s (if acc.length = limit then acc.dropLast else acc)) ss := if_neg h
+    scan limit acc (s :: ss) = scan limit (step limit s acc) ss := if_neg h
 
-/-- Once the bounded set is full with greatest element `z`, later sequences
-at or above `z` leave the `limit` least unchanged. -/
+/-- Once the `limit` least end with `z`, later sequences at or above `z`, held
+or not, leave the `limit` least unchanged. -/
 theorem skip_all (limit : Nat) (init : List Nat) (z : Nat) (hlen : (init ++ [z]).length = limit) :
     ∀ (ys R : List Nat), R.Pairwise (· < ·) → R.take limit = init ++ [z] →
-      ys.Pairwise (· < ·) → (∀ y ∈ ys, z ≤ y ∧ y ∉ R) →
-      (ys.foldl rankStep R).take limit = init ++ [z] := by
+      (∀ y ∈ ys, z ≤ y) → (ys.foldl rankStep R).take limit = init ++ [z] := by
   intro ys
   induction ys with
   | nil =>
-    intro R _ htake _ _
+    intro R _ htake _
     exact htake
   | cons y ys ih =>
-    intro R sortedR htake sortedY above
-    have sortedY' := List.pairwise_cons.mp sortedY
-    have hy := above y (List.mem_cons.mpr (Or.inl rfl))
-    have zR : z ∈ R := by
-      have mem : z ∈ R.take limit := by
-        rw [htake]
-        exact List.mem_append.mpr (Or.inr (List.mem_singleton.mpr rfl))
-      exact List.mem_of_mem_take mem
-    have zy : z < y := Nat.lt_of_le_of_ne hy.1 (fun eq => hy.2 (by rw [← eq]; exact zR))
-    have sortedTake : (init ++ [z]).Pairwise (· < ·) := by
-      rw [← htake]
-      exact List.Pairwise.sublist (List.take_sublist ..) sortedR
-    have below : ∀ x ∈ R.take limit, x < y := by
-      rw [htake]
-      intro x mem
-      rcases List.mem_append.mp mem with early | last
-      · exact Nat.lt_trans
-          ((List.pairwise_append.mp sortedTake).2.2 x early z (List.mem_singleton.mpr rfl)) zy
-      · rw [List.mem_singleton.mp last]
-        exact zy
-    have expand : ins y R = (init ++ [z]) ++ ins y (R.drop limit) := by
-      have h1 : ins y (R.take limit ++ R.drop limit) = R.take limit ++ ins y (R.drop limit) :=
-        ins_append_lt y (R.drop limit) (R.take limit) below
-      rw [List.take_append_drop] at h1
-      rw [h1, htake]
-    have taken : (ins y R).take limit = init ++ [z] := by
-      rw [expand, ← hlen]
-      exact take_append_length _ _
-    have step : rankStep R y = ins y R := rankStep_fresh hy.2
+    intro R sortedR htake above
+    have hy : z ≤ y := above y (List.mem_cons.mpr (Or.inl rfl))
+    have rest : ∀ w ∈ ys, z ≤ w := fun w mem => above w (List.mem_cons.mpr (Or.inr mem))
     show (ys.foldl rankStep (rankStep R y)).take limit = init ++ [z]
-    rw [step]
-    refine ih (ins y R) (ins_sorted y R sortedR hy.2) taken sortedY'.2 ?_
-    intro w mem
-    have hw := above w (List.mem_cons.mpr (Or.inr mem))
-    refine ⟨hw.1, ?_⟩
-    intro inR
-    rcases (mem_ins y w R).mp inR with eq | old
-    · have yw := sortedY'.1 w mem
-      rw [eq] at yw
-      exact Nat.lt_irrefl y yw
-    · exact hw.2 old
+    by_cases inR : y ∈ R
+    · rw [rankStep_held inR]
+      exact ih R sortedR htake rest
+    · have zR : z ∈ R := by
+        have mem : z ∈ R.take limit := by
+          rw [htake]
+          exact List.mem_append.mpr (Or.inr (List.mem_singleton.mpr rfl))
+        exact List.mem_of_mem_take mem
+      have zy : z < y := Nat.lt_of_le_of_ne hy (fun eq => inR (by rw [← eq]; exact zR))
+      have sortedTake : (init ++ [z]).Pairwise (· < ·) := by
+        rw [← htake]
+        exact List.Pairwise.sublist (List.take_sublist ..) sortedR
+      have below : ∀ x ∈ R.take limit, x < y := by
+        rw [htake]
+        intro x mem
+        rcases List.mem_append.mp mem with early | last
+        · exact Nat.lt_trans
+            ((List.pairwise_append.mp sortedTake).2.2 x early z (List.mem_singleton.mpr rfl)) zy
+        · rw [List.mem_singleton.mp last]
+          exact zy
+      have expand : ins y R = (init ++ [z]) ++ ins y (R.drop limit) := by
+        have h1 : ins y (R.take limit ++ R.drop limit) = R.take limit ++ ins y (R.drop limit) :=
+          ins_append_lt y (R.drop limit) (R.take limit) below
+        rw [List.take_append_drop] at h1
+        rw [h1, htake]
+      have taken : (ins y R).take limit = init ++ [z] := by
+        rw [expand, ← hlen]
+        exact take_append_length _ _
+      rw [rankStep_fresh inR]
+      exact ih (ins y R) (ins_sorted y R sortedR inR) taken rest
 
 /-- One node's loop keeps the bounded set equal to the `limit` least sequences seen. -/
-theorem scan_take (limit : Nat) (pos : 0 < limit) : ∀ (ss R : List Nat),
-    R.Pairwise (· < ·) → ss.Pairwise (· < ·) → (∀ y ∈ ss, y ∉ R) →
+theorem scan_take (limit : Nat) : ∀ (ss R : List Nat),
+    R.Pairwise (· < ·) → ss.Pairwise (· < ·) →
     scan limit (R.take limit) ss = (ss.foldl rankStep R).take limit := by
   intro ss
   induction ss with
   | nil =>
-    intro R _ _ _
+    intro R _ _
     rfl
   | cons s ss ih =>
-    intro R sortedR sortedS fresh
+    intro R sortedR sortedS
     have sortedS' := List.pairwise_cons.mp sortedS
-    have freshS : s ∉ R := fresh s (List.mem_cons.mpr (Or.inl rfl))
-    have freshT : ∀ y ∈ ss, y ∉ R := fun y mem => fresh y (List.mem_cons.mpr (Or.inr mem))
-    have sortedR' : (ins s R).Pairwise (· < ·) := ins_sorted s R sortedR freshS
-    have freshT' : ∀ y ∈ ss, y ∉ ins s R := by
-      intro y mem inR
-      rcases (mem_ins s y R).mp inR with eq | old
-      · have sy := sortedS'.1 y mem
-        rw [eq] at sy
-        exact Nat.lt_irrefl s sy
-      · exact freshT y mem old
-    have sortedTake : (R.take limit).Pairwise (· < ·) :=
-      List.Pairwise.sublist (List.take_sublist ..) sortedR
-    have notTaken : s ∉ R.take limit := fun mem => freshS (List.mem_of_mem_take mem)
     show scan limit (R.take limit) (s :: ss) = (ss.foldl rankStep (rankStep R s)).take limit
-    rw [rankStep_fresh freshS]
     by_cases brk : (R.take limit).length = limit ∧
         (lastOf (R.take limit)).any (fun last => decide (last ≤ s)) = true
     · rw [scan_break brk]
-      have nonempty : R.take limit ≠ [] := by
-        intro empty
-        have noLength := brk.1
-        rw [empty, List.length_nil] at noLength
-        omega
-      obtain ⟨z, hz⟩ := lastOf_some _ nonempty
-      have zs : z ≤ s := by
+      cases hz : lastOf (R.take limit) with
+      | none =>
         have test := brk.2
         rw [hz] at test
-        exact of_decide_eq_true test
-      have shape := lastOf_split _ z hz
-      have hlen : ((R.take limit).dropLast ++ [z]).length = limit := by
-        rw [← shape]
-        exact brk.1
-      have whole : (ins s R).take limit = (R.take limit).dropLast ++ [z] := by
-        have one := skip_all limit (R.take limit).dropLast z hlen [s] R sortedR shape
-          (List.pairwise_cons.mpr ⟨fun _ mem => by simp at mem, List.Pairwise.nil⟩)
-          (fun y mem => by
-            rw [List.mem_singleton.mp mem]
-            exact ⟨zs, freshS⟩)
-        rw [show [s].foldl rankStep R = rankStep R s from rfl, rankStep_fresh freshS] at one
-        exact one
-      have rest := skip_all limit (R.take limit).dropLast z hlen ss (ins s R) sortedR' whole
-        sortedS'.2 (fun y mem => ⟨Nat.le_trans zs (Nat.le_of_lt (sortedS'.1 y mem)), freshT' y mem⟩)
-      rw [rest, ← shape]
-    · rw [scan_continue brk]
-      by_cases full : (R.take limit).length = limit
-      · rw [if_pos full]
-        have nonempty : R.take limit ≠ [] := by
-          intro empty
-          have noLength := full
-          rw [empty, List.length_nil] at noLength
-          omega
-        obtain ⟨z, hz⟩ := lastOf_some _ nonempty
-        have sz : s < z := by
-          apply Nat.not_le.mp
-          intro zs
-          apply brk
-          refine ⟨full, ?_⟩
-          rw [hz]
-          exact decide_eq_true zs
+        have never : false = true := test
+        cases never
+      | some z =>
+        have zs : z ≤ s := by
+          have test := brk.2
+          rw [hz] at test
+          exact of_decide_eq_true test
         have shape := lastOf_split _ z hz
-        have freshInit : s ∉ (R.take limit).dropLast := by
-          intro mem
-          apply notTaken
-          rw [shape]
-          exact List.mem_append.mpr (Or.inl mem)
-        have hlen : (R.take limit).dropLast.length + 1 = limit := by
-          have total : ((R.take limit).dropLast ++ [z]).length = limit := by
-            rw [← shape]
-            exact full
-          rw [List.length_append] at total
-          exact total
-        generalize hinit : (R.take limit).dropLast = init at shape freshInit hlen ⊢
-        have key : setInsert s init = (ins s R).take limit := by
-          rw [show setInsert s init = ins s init from if_neg freshInit, ← ins_take s limit R, shape,
-            ins_append_last s z sz, ← hlen, ← length_ins s, take_append_length]
-        rw [key]
-        exact ih (ins s R) sortedR' sortedS'.2 freshT'
-      · rw [if_neg full]
-        have short : R.length < limit := by
-          have taken : (R.take limit).length = min limit R.length := List.length_take
-          omega
-        have same : R.take limit = R := take_all limit R (Nat.le_of_lt short)
-        have key : setInsert s (R.take limit) = (ins s R).take limit := by
-          rw [same, take_all limit (ins s R) (by rw [length_ins]; omega)]
-          exact if_neg freshS
-        rw [key]
-        exact ih (ins s R) sortedR' sortedS'.2 freshT'
+        have hlen : ((R.take limit).dropLast ++ [z]).length = limit := by
+          rw [← shape]
+          exact brk.1
+        have all := skip_all limit (R.take limit).dropLast z hlen (s :: ss) R sortedR shape
+          (fun y mem => by
+            rcases List.mem_cons.mp mem with eq | later
+            · rw [eq]
+              exact zs
+            · exact Nat.le_trans zs (Nat.le_of_lt (sortedS'.1 y later)))
+        rw [← shape] at all
+        exact all.symm
+    · rw [scan_continue brk, step_take limit s R sortedR]
+      exact ih (rankStep R s) (rankStep_sorted R s sortedR) sortedS'.2
 
 /-! ## All nodes -/
 
-theorem fold_nodes (limit : Nat) (pos : 0 < limit) : ∀ (segs : List (List Nat)) (R : List Nat),
+theorem fold_nodes (limit : Nat) : ∀ (segs : List (List Nat)) (R : List Nat),
     R.Pairwise (· < ·) → (∀ seg ∈ segs, seg.Pairwise (· < ·)) →
-    segs.flatten.Pairwise (· ≠ ·) → (∀ y ∈ segs.flatten, y ∉ R) →
     segs.foldl (scan limit) (R.take limit) = (segs.flatten.foldl rankStep R).take limit := by
   intro segs
   induction segs with
   | nil =>
-    intro R _ _ _ _
+    intro R _ _
     rfl
   | cons seg rest ih =>
-    intro R sortedR sortedSegs distinct fresh
-    have distinct' : (seg ++ rest.flatten).Pairwise (· ≠ ·) := distinct
-    have parts := List.pairwise_append.mp distinct'
-    have freshSeg : ∀ y ∈ seg, y ∉ R := fun y mem => fresh y (List.mem_append.mpr (Or.inl mem))
+    intro R sortedR sortedSegs
     have sortedSeg := sortedSegs seg (List.mem_cons.mpr (Or.inl rfl))
-    have one := scan_take limit pos seg R sortedR sortedSeg freshSeg
     show rest.foldl (scan limit) (scan limit (R.take limit) seg) =
       ((seg ++ rest.flatten).foldl rankStep R).take limit
-    rw [one, List.foldl_append]
-    refine ih (seg.foldl rankStep R) (fold_sorted seg R sortedR)
-      (fun s mem => sortedSegs s (List.mem_cons.mpr (Or.inr mem))) parts.2.1 ?_
-    intro y mem inFold
-    rcases (fold_mem y seg R).mp inFold with old | inSeg
-    · exact fresh y (List.mem_append.mpr (Or.inr mem)) old
-    · exact parts.2.2 y inSeg y mem rfl
+    rw [scan_take limit seg R sortedR sortedSeg, List.foldl_append]
+    exact ih (seg.foldl rankStep R) (fold_sorted seg R sortedR)
+      (fun s mem => sortedSegs s (List.mem_cons.mpr (Or.inr mem)))
+
+/-- `first` is empty for `limit = 0` on its own, without `select`'s guard. -/
+theorem first_zero (after : Nat) (nodes : List (List Nat)) : rangeFirst 0 after nodes = [] :=
+  if_pos rfl
 
 /-- `RangeIndex::first` returns the `limit` least distinct sequences above `after`. -/
-theorem first_eq (limit after : Nat) (pos : 0 < limit) (nodes : List (List Nat))
-    (sorted : ∀ node ∈ nodes, node.Pairwise (· < ·))
-    (distinct : (nodes.map (fun node => node.filter (fun seq => decide (after < seq)))).flatten.Pairwise
-      (· ≠ ·)) :
+theorem first_eq (limit after : Nat) (nodes : List (List Nat))
+    (sorted : ∀ node ∈ nodes, node.Pairwise (· < ·)) :
     rangeFirst limit after nodes =
       (ranking (nodes.map (fun node => node.filter (fun seq => decide (after < seq)))).flatten).take
         limit := by
-  have sortedSegs : ∀ seg ∈ nodes.map (fun node => node.filter (fun seq => decide (after < seq))),
-      seg.Pairwise (· < ·) := by
-    intro seg mem
-    obtain ⟨node, inNodes, rfl⟩ := List.mem_map.mp mem
-    exact (sorted node inNodes).filter _
-  have main := fold_nodes limit pos _ [] List.Pairwise.nil sortedSegs distinct
-    (fun _ _ mem => by simp at mem)
-  rw [List.take_nil] at main
-  exact main
+  unfold rangeFirst
+  by_cases zero : limit = 0
+  · rw [if_pos zero]
+    subst zero
+    rfl
+  · rw [if_neg zero]
+    have sortedSegs : ∀ seg ∈ nodes.map (fun node => node.filter (fun seq => decide (after < seq))),
+        seg.Pairwise (· < ·) := by
+      intro seg mem
+      obtain ⟨node, inNodes, rfl⟩ := List.mem_map.mp mem
+      exact (sorted node inNodes).filter _
+    have main := fold_nodes limit _ [] List.Pairwise.nil sortedSegs
+    rw [List.take_nil] at main
+    exact main
 
 /-- A sequence left out ranks above every returned one. -/
-theorem first_least (limit after : Nat) (pos : 0 < limit) (nodes : List (List Nat))
+theorem first_least (limit after : Nat) (nodes : List (List Nat))
     (sorted : ∀ node ∈ nodes, node.Pairwise (· < ·))
-    (distinct : (nodes.map (fun node => node.filter (fun seq => decide (after < seq)))).flatten.Pairwise
-      (· ≠ ·))
     {x y : Nat} (candidate : y ∈ (nodes.map (fun node => node.filter (fun seq => decide (after < seq)))).flatten)
     (out : y ∉ rangeFirst limit after nodes) (chosen : x ∈ rangeFirst limit after nodes) : x < y := by
-  rw [first_eq limit after pos nodes sorted distinct] at out chosen
+  rw [first_eq limit after nodes sorted] at out chosen
   have whole := ranking_sorted (nodes.map (fun node => node.filter (fun seq => decide (after < seq)))).flatten
   have ordered : ((ranking (nodes.map (fun node => node.filter (fun seq => decide (after < seq)))).flatten).take
       limit ++ (ranking (nodes.map (fun node => node.filter (fun seq => decide (after < seq)))).flatten).drop
@@ -488,26 +493,43 @@ theorem first_least (limit after : Nat) (pos : 0 < limit) (nodes : List (List Na
 
 /-! ## Controls -/
 
+/-- The step without `pop_last` when `pop` is false. -/
+def stepControl (pop : Bool) (limit s : Nat) (acc : List Nat) : List Nat :=
+  if s ∈ acc then acc
+  else if pop = true ∧ limit < (ins s acc).length then (ins s acc).dropLast else ins s acc
+
 /-- The loop with a different stop test or without `pop_last`. -/
 def scanControl (halts : Nat → Nat → Bool) (pop : Bool) (limit : Nat) : List Nat → List Nat → List Nat
   | acc, [] => acc
   | acc, s :: ss =>
     if acc.length = limit ∧ (lastOf acc).any (fun last => halts last s) = true then acc
-    else scanControl halts pop limit
-      (setInsert s (if acc.length = limit ∧ pop = true then acc.dropLast else acc)) ss
+    else scanControl halts pop limit (stepControl pop limit s acc) ss
 
 /-- `last >= seq` keeps the greater sequence; without `pop_last` the set
-exceeds `limit`; without the stop test a full set trades its least element
-for a greater one. -/
+exceeds `limit`. -/
 theorem stop_and_pop_controls :
     [[5], [3]].foldl (scan 1) [] = [3] ∧
       [[5], [3]].foldl (scanControl (fun last s => decide (s ≤ last)) true 1) [] = [5] ∧
-      [[5], [3]].foldl (scanControl (fun last s => decide (last ≤ s)) false 1) [] = [3, 5] ∧
-      [[1, 2]].foldl (scan 1) [] = [1] ∧
-      [[1, 2]].foldl (scanControl (fun _ _ => false) true 1) [] = [2] := by
+      [[5], [3]].foldl (scanControl (fun last s => decide (last ≤ s)) false 1) [] = [3, 5] := by
   decide
 
-/-- With `limit = 0` the loop never stops inserting; `select` guards it. -/
-theorem limit_zero_control : rangeFirst 0 0 [[1, 2]] = [1, 2] := by decide
+/-- The loop before ed7c9d5e: pop when full, then insert. -/
+def scanOld (limit : Nat) : List Nat → List Nat → List Nat
+  | acc, [] => acc
+  | acc, s :: ss =>
+    if acc.length = limit ∧ (lastOf acc).any (fun last => decide (last ≤ s)) = true then acc
+    else scanOld limit (setInsert s (if acc.length = limit then acc.dropLast else acc)) ss
+
+/-- `RangeIndex::first` before ed7c9d5e, without the `limit == 0` return. -/
+def rangeFirstOld (limit after : Nat) (nodes : List (List Nat)) : List Nat :=
+  (nodes.map (fun node => node.filter (fun seq => decide (after < seq)))).foldl (scanOld limit) []
+
+/-- Sequence 1 handed over twice: the old loop pops 2 before the no-op insert
+of 1 and returns one entry for `limit = 2`; the new loop keeps both. For
+`limit = 0` the old loop fills the set; the new `first` is empty. -/
+theorem old_loop_controls :
+    rangeFirst 2 0 [[1, 2], [1]] = [1, 2] ∧ rangeFirstOld 2 0 [[1, 2], [1]] = [1] ∧
+      rangeFirst 0 0 [[1, 2]] = [] ∧ rangeFirstOld 0 0 [[1, 2]] = [1, 2] := by
+  decide
 
 end Logkeeper.Feed.FirstLimit

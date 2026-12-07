@@ -21,8 +21,9 @@ file, another key's file, or a file at or below the cut never skips it
 `covered_matches_restart` is the skip rule `Feed.Restart.replayed` assumes, with
 the key's image cut `imageCut`. `select` loads a payload for each sequence
 `RangeIndex::first` returns, and nothing for `limit == 0`
-(`zero_limit_loads_nothing`); without that guard `first` would load
-(`missing_guard_control`). A removal marker is restored, lifting its scope
+(`zero_limit_loads_nothing`); since ed7c9d5e `first` alone returns nothing for
+`limit == 0` (`zero_limit_first_loads_nothing`), and only without both guards
+would it load (`missing_guard_control`). A removal marker is restored, lifting its scope
 watermark, only above the cut (`restored_sound`, `stale_never_restored`); restoring
 a stale marker is `stale_marker_control`.
 -/
@@ -222,12 +223,19 @@ theorem zero_limit_loads_nothing (after high : Nat) (nodes : List (List Nat)) :
     selectLoads 0 after high nodes = [] :=
   if_pos (Or.inl rfl)
 
-/-- Control: without the `limit == 0` guard, `select` loads every visited sequence. -/
+/-- Since ed7c9d5e `first` is empty for `limit = 0` on its own, so a zero-limit
+poll loads nothing even without `select`'s guard. -/
+theorem zero_limit_first_loads_nothing (after : Nat) (nodes : List (List Nat)) :
+    FirstLimit.rangeFirst 0 after nodes = [] :=
+  FirstLimit.first_zero after nodes
+
+/-- Control: without the `limit == 0` guard and with the loop before ed7c9d5e,
+`select` loads every visited sequence. -/
 def selectWithoutGuard (limit after : Nat) (nodes : List (List Nat)) : List Nat :=
-  FirstLimit.rangeFirst limit after nodes
+  FirstLimit.rangeFirstOld limit after nodes
 
 theorem missing_guard_control : selectWithoutGuard 0 0 [[1, 2]] = [1, 2] :=
-  FirstLimit.limit_zero_control
+  FirstLimit.old_loop_controls.2.2.2
 
 /-! ## Controls for the cover key -/
 
