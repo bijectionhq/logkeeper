@@ -1438,7 +1438,7 @@ mutation-controls: Resample the cut when closing it, compare against the latest 
   scope offset, or accept a cut across source incarnations or scopes.
 
 ## POOLFEED-OWNER-POLL Owner preference and expiry agreement
-status: todo
+status: claimed LK-B 2026-12-07T22:35
 files: src/owner_feed.rs
 obligation: Poll only the ranked live owners supplied by the membership snapshot, beginning
   with the issuing owner if present. Send the original cursor unchanged to each fallback.
