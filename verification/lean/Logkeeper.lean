@@ -42,6 +42,7 @@ import Logkeeper.History.ForkDescent
 import Logkeeper.ColdImage
 import Logkeeper.HeadAnnex
 import Logkeeper.UnbornFence
+import Logkeeper.SealPlan
 import Logkeeper.KeeperDirectory
 import Logkeeper.LocalSegments
 import Logkeeper.Keeper.Checkpoint

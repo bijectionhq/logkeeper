@@ -861,8 +861,35 @@ maps-to: `cold_successor`, `fenced_successor`, `BirthLoss::{step,finish}`
 mutation-controls: Drop the certificate from a park, change its masking fold, or
   use a lost segment's volatile end as its durable point. Each mutation must fail
   its obligation.
+obligation (added per the ruling and eeb6b497): a seal never commits a head that
+  `Head::check_basis` rejects (`check_planned` before the CAS); a walked loss
+  that discovers a checkpoint commits it only with its fetched root; an End
+  (Terminal, Moved, Split) over a Cold `Lost` basis carries the same durable
+  point and evidence and passes the End rules whenever the Cold head passed its
+  own. Added controls: an End that drops the loss evidence (the mutation control
+  for this clause, since no Rust mutation mechanism covers `check_basis`), and a
+  walked checkpoint settled without its root.
+proof: verification/lean/Logkeeper/SealPlan.lean. Shape: `commit_settled`,
+  `fence_only_unfenced_hot`, `find_birth_only_uncheckpointed_loss`; install:
+  `hot_install_inherits`; park and ends: `park_preserves_cut` (`ParkLaw`),
+  `moved_preserves_cut`, `terminal_preserves_cut`, `split_preserves_cut`
+  (`FencedEndLaw`), `cold_end_preserves`, `cold_lost_end_admitted`; reroot:
+  `reroot_extends`, `cold_reroot_commits`; loss: `loss_with_checkpoint*`,
+  `loss_without_checkpoint_walks`, `finish_verified`, `finish_unverified`,
+  `finish_birth_basis`, `finish_root_rule`, `finish_end_rules`, `walk_durable`
+  (`Records`, `unrecorded_volatile_end`); guard: `seal_never_commits_rejected`.
+  Controls: `control_park_drops_certificate`, `control_park_masking_fold`,
+  `control_volatile_end`, `control_end_drops_evidence`,
+  `control_finish_without_root`. Regressions bound: contract/tests/log.rs
+  `successor_carries_the_recovered_certificate_and_cut_into_a_park`,
+  `a_loss_after_a_checkpointed_wake_settles_on_the_fetched_root_or_the_birth_basis`,
+  `the_seal_guard_refuses_a_planned_head_that_fails_its_basis_check`,
+  `an_end_of_a_cold_head_born_after_a_loss_carries_its_loss_evidence`;
+  tests/log/declared_loss.rs
+  `a_loss_after_waking_from_a_parked_head_keeps_its_fetched_root_or_falls_back_to_empty`,
+  `an_end_of_a_cold_head_born_after_a_declared_loss_keeps_its_evidence`.
 
-question: What is the settlement rule when a covered loss with `durable: None` follows a
+question (answered): What is the settlement rule when a covered loss with `durable: None` follows a
   wake from a checkpointed Cold head? `cold_successor` installs a
   `Predecessor::Checkpoint`, so `BirthLoss::step` finds that checkpoint even
   without any predecessor fetch. `BirthLoss::finish` sets `root: None`, and both
