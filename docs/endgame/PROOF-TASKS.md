@@ -1055,7 +1055,7 @@ ruling (logkeeper-c7, 2026-12-07): index part proved in `verification/lean/Logke
   that spec became AUDIT3-S1-first-limit.
 
 ## AUDIT3-S1-restart Reopen preserves the feed generation, shard floors and sequences at mixed cuts
-status: todo
+status: claimed LK-A 2026-12-07
 files: keeper/src/store/{checkpoint,advance_checkpoint,wal,change}.rs; keeper/src/advances.rs
 obligation: Let a crash leave a manifest at cut `c`, per-segment slot images at cuts `s(id) >= c`
   (cuts above `c` kept in `Cuts::slots`), per-key advance images at cuts `a(k) >= c` (kept in
