@@ -1372,7 +1372,7 @@ finding (LK-A, 2026-12-07): proved in `verification/lean/Logkeeper/Feed/Outbox.l
   `Feed/Restart.window_reopen_behind_live`.
 
 ## POOLFEED-OWNER-INDEX Owner order and checkpoint reconstruction
-status: claimed LK-A 2026-12-07
+status: written 07c6b5807e146ee219fc03dafdc6e4bde918bc88
 files: contract/src/advances.rs; keeper/src/advances/owner.rs; keeper/src/advances/owner/{checkpoints,tests}.rs
 obligation: A source entry acquires one owner position only after its predecessor for
   that incarnation. Replaying a known observation returns the same position. An indexed
@@ -1387,6 +1387,19 @@ mutation-controls: Accept a gap, combine source incarnations, assign a new posit
   retry, serve during backfill, take the maximum completeness time, seek from the greatest
   first-undelivered position, return a position from an unfiltered page, use a checkpoint
   above the cursor, or drop a source from a delta or reconstructed full vector.
+
+finding (LK-A, 2026-12-07): proved in `verification/lean/Logkeeper/Feed/OwnerIndex.lean`:
+  `ingest_new_position`, `retry_keeps_position`, `accepted_is_never_renumbered`, `step_inv`
+  (`ingest`/`mark`/`begin_backfill`/retention keep `Inv`), `ordered_mono`,
+  `page_never_crosses_backfill`, `complete_spec`/`complete_none`, `record_inv`/`note_inv`/
+  `replicate_good`/`vectorAt_exact` with `full_marks_exact` and `mark_filter_iff`, and
+  `translate_exact`/`translated_never_skips`. Controls: `gap_control`, `incarnation_control`,
+  `renumber_control`, `backfill_control`, `max_complete_control`, `above_cursor_control`,
+  `delta_drop_control`, `full_vector_control`, `greatest_seek_control`, `unfiltered_cursor_control`.
+  The merge in `translate_vector` pops before inserting (the loop `RangeIndex::first` dropped in
+  ed7c9d5e); it is exact only because each source's index holds disjoint positions and
+  `limit == 0` returns first (`scanOld_eq_scan`). The full-vector filter relies on
+  `backfill_floor <= retired_floor`, which `begin_backfill` and `discard` maintain.
 
 ## POOLFEED-OWNER-WAL Durable owner positions and checkpoint deltas
 status: claimed LK-A 2026-12-07
