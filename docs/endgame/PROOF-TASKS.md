@@ -1041,6 +1041,16 @@ maps-to: `AdvanceFeed::{page,record_at,restore_shard}`, `Checkpoint::load`,
 mutation-controls: Use a scope-wide discard floor for live shards, drop the persisted
   feed generation on reopen, or replay a covered feed frame. The interval
   isolation, expired-shard, or partial-checkpoint regression must fail.
+question: LK-A proved the index part in `verification/lean/Logkeeper/Feed/RangeIndex.lean`:
+  the prefix-trie `visit` equals the interval spec (`visit_visits`, `Index.floor_spec`),
+  floors outside an interval cannot change its floor (`Index.floor_isolated`,
+  `scopeFloor_isolated`), `first` draws from exactly the in-interval sequences, a valid
+  range never panics in `BTreeMap::range`, and `insert`, `remove` and `set_floor`
+  (hence `restore_shard`) preserve the trie invariant. Not modeled here: the persisted
+  feed generation and the replay of slot and feed images at different cuts through
+  `Checkpoint::load`, `Wal::open_with_sync` and `Change::apply`, and `first`'s bounded
+  top-`limit` loop. Are those covered by S2-advance-retirement's `Feed/Retention` model,
+  or should they become a separate task?
 
 ## UNBORN-FENCE An unborn fence and a birth never both succeed
 status: blocked
