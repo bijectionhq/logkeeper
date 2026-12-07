@@ -1517,7 +1517,7 @@ mutation-controls: overwrite a staged delta after losing a create, publish befor
 
 ## LKVIEW-LEASE Incarnation leases fence source numbering
 
-status: claimed LK-B 2026-12-07
+status: written 5d3589e602f8ef01efb75672de96e725188b08d1
 files: proto/src/{view,view_chain,view_lease}.rs; keeper/src/store/{source_lease,source_wal}.rs; server/src/membership.rs
 obligation: A lease binds one scope, source incarnation, and durable store generation. Renewal and fencing compete on one conditional write. A completed drain supplies the source's signature. An absence fence waits for deadline plus drift plus three times TTL. Every removal references a prior fence, and every join uses its own epoch in a new incarnation. Assigning a sequence, including a retention gap position, requires the current incarnation's unexpired local lease. A stale renewal or wall rollback cannot restore an ended numbering window. Numbered entries remain replayable after expiry while reserved evidence is retained.
 maps-to: `LeaseDirectory`, `Membership::renew`, `SourceLeases`, `StreamWal::{stage,advance_floor}`.
