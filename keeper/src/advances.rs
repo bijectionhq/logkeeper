@@ -264,7 +264,7 @@ impl AdvanceFeed {
     }
 
     pub(crate) fn restore_floor(&mut self, scope: Scope, floor: u64) {
-        let state = self.scopes.entry(scope).or_default();
+        let state = self.scopes.entry(scope.clone()).or_default();
         state.high = state.high.max(floor);
         state.retired_floor = state.retired_floor.max(floor);
     }
@@ -279,7 +279,7 @@ impl AdvanceFeed {
         if let Some(at) = shard.deadline() {
             self.deadlines.insert((at, scope.clone(), key.clone()));
         }
-        let state = self.scopes.entry(scope).or_default();
+        let state = self.scopes.entry(scope.clone()).or_default();
         state.high = state.high.max(shard.high());
         if shard.floor != 0 {
             state.index.set_floor(&key, shard.floor);

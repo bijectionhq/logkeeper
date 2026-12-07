@@ -47,7 +47,7 @@ use parking_lot::Mutex;
 use logkeeper_contract::{
     AdvanceStream, FeedKeyRange, OwnerCursor, OwnerPage, Appended, BatchSeal, Birth, BoxFuture, Checkpoint, Clock, DbRef, Digest32, FenceCertificate, Feed, Fresh,
     Head, HeadReads, HeadVersion, Heads, KeeperId, Lsn, Maintenance, Member, Next, Page, PlainBatch, PoolFeed, Query, ReadResult, SegmentReads,
-    Record, RecoveryBound, Refusal, ResealFailed, Scope, Sealed, SegmentId, SegmentRef, UnknownCause,
+    Record, RecoveryBound, Refusal, ResealFailed, RetireUnborn, RetireUnbornOutcome, Scope, Sealed, SegmentId, SegmentRef, UnknownCause,
     Versioned, Witnessed, WriteError, WriteResult, Writer, feed_via,
 };
 
@@ -165,6 +165,16 @@ impl<L: Heads> Heads for FaultLog<L> {
                 return Err(error);
             }
             self.inner.birth(db, birth).await
+        })
+    }
+
+    fn retire_unborn(&self, order: RetireUnborn) -> BoxFuture<'_, WriteResult<RetireUnbornOutcome>> {
+        let fault = self.faults.take(LogCall::Birth);
+        Box::pin(async move {
+            if let Some(error) = fault {
+                return Err(error);
+            }
+            self.inner.retire_unborn(order).await
         })
     }
 

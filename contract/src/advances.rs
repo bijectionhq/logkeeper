@@ -11,7 +11,7 @@ use crate::segment::{BatchSeal, SegmentId, chain_base};
 
 /// A lexicographic `[start, end)` interval. `None` is an unbounded end.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FeedKeyRange {
     pub start: FeedKey,
     pub end: Option<FeedKey>,
@@ -36,7 +36,7 @@ impl FeedKeyRange {
 
 /// One leaf of a pool's feed-key shard tree.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AdvanceStream {
     pub scope: Scope,
     pub range: FeedKeyRange,
@@ -137,7 +137,7 @@ impl SourceIncarnation {
 
 /// An exclusive position in an issuing owner's stream generation.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OwnerCursor {
     pub stream: AdvanceStream,
     pub generation: u128,

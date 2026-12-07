@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use logkeeper_contract::{
-    AdvanceReplayChange, AdvanceReplayPoint, DbId, Lsn, SegmentId, AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, FeedKey, KeeperId, OwnerAdvance, OwnerCheckpoint, OwnerCursor, SealAdvance,
+    AdvanceReplayChange, AdvanceReplayPoint, DbId, Lsn, SegmentId, AdvanceStream, BATCH_SEAL_BYTES, FeedKeyRange, BatchSeal, FeedKey, KeeperId, OwnerAdvance, OwnerCheckpoint, OwnerCursor, SealAdvance,
     SegmentGenesis, SourceAdvance, SourceIncarnation, SourceMarker,
 };
 

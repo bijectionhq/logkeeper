@@ -12,9 +12,10 @@ use bytes::Bytes;
 use crate::basis::{DurablePoint, FetchedRoot, RootBasis, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointError, CheckpointEvidence, fork_chain, root_digest};
 use crate::error::{ReadResult, Refusal};
+use crate::feed_key::FeedKey;
 use crate::genesis::SegmentRef;
 use crate::head::{
-    Birth, ColdImage, EndCause, Ending, Head, HeadVersion, MAX_SPLIT_SUCCESSORS, MAX_TERMINAL_MEMO, Next, Versioned,
+    Birth, ColdImage, Cut, EndCause, Ending, Head, HeadVersion, MAX_SPLIT_SUCCESSORS, MAX_TERMINAL_MEMO, Next, Versioned,
     distinct_split_successors,
 };
 use crate::identity::{DbRef, IdentityVerifier, Member};
