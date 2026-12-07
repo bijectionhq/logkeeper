@@ -1511,3 +1511,11 @@ files: proto/src/view_chain.rs; server/src/membership.rs; keeper/src/store/{sour
 obligation: Before a verified view prefix becomes current, locally revoke any installed incarnation it removed, even while its lease remains valid. The revocation serializes with the source WAL commit point for entries, retention gaps and split markers. An overlapping assignment either commits before removal applies or fails the revoked lease. A catch-up prefix can remove the keeper and rejoin it with a fresh incarnation, so matching only the keeper id is insufficient. One delta cannot remove and re-add the same keeper.
 maps-to: `ViewFollower::{refresh_observing,propose_observing}`; `fence_departed`; `SegmentStore::fence_source_lease`; `SourceRoutes::synchronize`.
 mutation-controls: keep assigning after observing own removal, match the replacement by keeper id alone, publish the view before the local fence, or admit removal and rejoin in one delta.
+
+## LKVIEW-REOPEN-FENCE Recover the source identity before following the directory
+
+status: todo
+files: keeper/src/store/{source_lease,wal,checkpoint}.rs; server/src/membership.rs
+obligation: Sync the incarnation and store binding before giving it local numbering authority. A reopen recovers only the identity. Before applying a verified prefix, membership revokes a recovered incarnation absent from the prefix, or records that it is still a member. A recovered member needs a successful renewal to gain numbering authority. Catch-up follows the same rule until the follower reaches the current view.
+maps-to: `SourceLeases::{recorded,observe,install}`; `refresh_source_view`; `fence_departed`.
+mutation-controls: omit the durable record, restore active numbering authority on reopen, skip the recovered incarnation in the observer, activate it before renewal, or accept a source lease for another scope or WAL generation.

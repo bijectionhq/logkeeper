@@ -73,8 +73,13 @@ fn open_source(dir: &Path, clock: WallClock) -> SegmentStore {
 
 fn test_source_lease(store: &SegmentStore, scope: &Scope) {
     let raw = store.outbox_origin(scope).unwrap();
+    let member = SourceIncarnation { keeper: raw.source, incarnation: 1 };
+    if let Some(recorded) = store.recorded_source_lease(scope).unwrap() {
+        assert_eq!(recorded, member);
+        store.observe_recovered_source_lease(scope, member);
+    }
     store.install_source_lease(scope.clone(), KeeperLease {
-        member: SourceIncarnation { keeper: raw.source, incarnation: 1 },
+        member,
         store_generation: raw.incarnation,
         renewed_ms: (WALL_US / 1_000 - 1_000) as u64,
         ttl_ms: 600_000, drift_ms: 10, address: "127.0.0.1:5448".into(),
@@ -184,6 +189,7 @@ fn wal_round_trips_and_refuses_old_magic() {
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
+        ("checkpoint".into(), [b"LKCUT016".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT015".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT014".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT013".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
@@ -757,6 +763,22 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     assert_eq!(send(&owner, OwnerMutation::Forward(entries[0].clone())), busy);
     drop(owner);
     assert_eq!(send(&open_owner(), OwnerMutation::Backfill { source, floor: 2, through: 2 }), ack(2));
+}
+
+#[test]
+fn keeper_refuses_an_unsupported_source_lease_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = caller().scope;
+    let store = open(dir.path());
+    assert!(store.recorded_source_lease(&scope).unwrap().is_some());
+    drop(store);
+    let lease = std::fs::read_dir(dir.path().join("advance-lease")).unwrap()
+        .next().unwrap().unwrap().path();
+    std::fs::write(lease, b"LKSLEAS0").unwrap();
+    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::new(|| WALL_US)).unwrap();
+    let error = store.recorded_source_lease(&scope).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("unsupported source lease format"));
 }
 
 #[test]

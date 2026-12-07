@@ -109,7 +109,8 @@ impl SegmentStore {
             .with_expiry(settings.expiry_ms)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let durable_at = read_witness(dir)?;
-        let owner_journals = OwnerJournals::open(dir, settings.identity.keeper(), settings.identity.cell().cloned())?;
+        let keeper = settings.identity.keeper();
+        let owner_journals = OwnerJournals::open(dir, keeper, settings.identity.cell().cloned())?;
         let witness = Mutex::new(WitnessState {
             signer: WitnessSigner::new(settings.identity, durable_at),
             durable_at,
@@ -118,12 +119,13 @@ impl SegmentStore {
         let wal = Wal::open(dir, &mut published)?;
         published.advances.prune(clock(), usize::MAX);
         let source_wals = SourceWals::open(dir)?;
+        let source_leases = SourceLeases::open(dir, keeper, published.advances.generation())?;
         let commit = Committer::start(published, wal, Arc::clone(&clock), hooks)?;
         let store = Self {
             dir: dir.to_path_buf(),
             commit,
             source_wals,
-            source_leases: SourceLeases::default(),
+            source_leases,
             owner_journals,
             _lock: lock,
             witness,
@@ -177,6 +179,18 @@ impl SegmentStore {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "lease belongs to another keeper store"));
         }
         self.source_leases.install(scope, lease, (self.clock)())
+    }
+
+    /// The last activated incarnation recorded for a scope. A recovered
+    /// identity cannot number entries until the directory accounts for it.
+    pub fn recorded_source_lease(&self, scope: &Scope) -> io::Result<Option<SourceIncarnation>> {
+        self.source_leases.recorded(scope)
+    }
+
+    /// The applied directory still contains this recovered incarnation. A
+    /// successful lease renewal is required before it can assign again.
+    pub fn observe_recovered_source_lease(&self, scope: &Scope, source: SourceIncarnation) {
+        self.source_leases.observe(scope, source);
     }
 
     /// Revoke this store's local permission to number new advances for the

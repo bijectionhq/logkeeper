@@ -241,7 +241,7 @@ impl PoolView {
         let base = self.chain.position();
         self.chain.propose_observing(
             objects, identity, identity, base, signed_ms, changes,
-            fence_departed(store, &self.scope, &mut self.installed),
+            fence_departed(store, &self.scope, &mut self.installed, None),
         ).await
     }
 
@@ -273,18 +273,29 @@ async fn refresh_source_view(
     chain: &mut ViewFollower, objects: &dyn ConditionalObjects, verifier: &dyn IdentityVerifier,
     store: &SegmentStore, scope: &Scope, installed: &mut Option<SourceIncarnation>,
 ) -> Result<ViewUpdate, RegisterError> {
-    chain.refresh_observing(objects, verifier, fence_departed(store, scope, installed)).await
+    let recovered = if installed.is_none() { store.recorded_source_lease(scope).map_err(register_error)? } else { None };
+    let update = chain.refresh_observing(objects, verifier, fence_departed(store, scope, installed, recovered)).await?;
+    if let Some(source) = recovered
+        && update != ViewUpdate::CatchingUp
+        && chain.current().members.binary_search(&source).is_ok()
+    {
+        store.observe_recovered_source_lease(scope, source);
+    }
+    Ok(update)
 }
 
 fn fence_departed<'a>(
     store: &'a SegmentStore, scope: &'a Scope, installed: &'a mut Option<SourceIncarnation>,
+    recovered: Option<SourceIncarnation>,
 ) -> impl FnOnce(&ViewSnapshot) + Send + 'a {
     move |view| {
         // A verified join binds a fresh incarnation to its birth epoch.
         // An incarnation removed within this prefix cannot reappear at its tip.
-        if let Some(source) = *installed && view.members.binary_search(&source).is_err() {
-            store.fence_source_lease(scope, source);
-            *installed = None;
+        if let Some(source) = (*installed).or(recovered) {
+            if view.members.binary_search(&source).is_err() {
+                store.fence_source_lease(scope, source);
+                *installed = None;
+            }
         }
     }
 }
@@ -301,6 +312,83 @@ mod tests {
     use logkeeper_contract::{AdvanceStream, PoolId, Zone};
     use logkeeper_keeper::{KeeperIdentity, StoreSettings};
     use logkeeper_testkit::TestIdentities;
+
+    #[tokio::test]
+    async fn first_refresh_fences_the_persisted_incarnation_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let objects = FileObjects(temp.path().join("directory"));
+        let scope = Scope { cell: CellId::new("cell").unwrap(), pool: PoolId::new("pool").unwrap() };
+        let keeper = KeeperId(1);
+        let identities = TestIdentities::new();
+        let signer = identities.issue_node(keeper, scope.cell.clone(), PoolId::new(PoolId::KEEPERS).unwrap());
+        let directory = LeaseDirectory::new(scope.clone());
+        let open = || SegmentStore::open_with_clock(
+            &temp.path().join("keeper"),
+            StoreSettings::new(KeeperIdentity::unsigned(keeper, Zone::new("a").unwrap(), Some(scope.cell.clone())), 100),
+            Arc::new(|| 10_000),
+        ).unwrap();
+        let stream = AdvanceStream { scope: scope.clone(), birth: 1, range: Default::default() };
+        let store = open();
+        let lease = KeeperLease {
+            member: SourceIncarnation { keeper, incarnation: 1_u128 << 64 },
+            store_generation: store.outbox_origin(&scope).unwrap().incarnation,
+            renewed_ms: 1, ttl_ms: 60_000, drift_ms: 1, address: "127.0.0.1:5448".into(),
+        };
+        directory.renew(&objects, &signer, &identities, lease.clone()).await.unwrap();
+        let mut writer = ViewFollower::new(scope.clone());
+        let birth = ViewChanges {
+            join: vec![lease.member], open: vec![RangeId { bounds: Default::default(), birth: 1 }],
+            ..ViewChanges::default()
+        };
+        assert_eq!(writer.propose(&objects, &signer, &identities, writer.position(), 1, birth).await, Ok(true));
+        store.install_source_lease(scope.clone(), lease.clone()).unwrap();
+        drop(store);
+
+        let store = open();
+        assert_eq!(store.recorded_source_lease(&scope).unwrap(), Some(lease.member));
+        let blocked = io::ErrorKind::WouldBlock;
+        assert_eq!(store.install_source_lease(scope.clone(), lease.clone()).unwrap_err().kind(), blocked);
+        let mut follower = ViewFollower::new(scope.clone());
+        let mut installed = None;
+        assert_eq!(refresh_source_view(&mut follower, &objects, &identities, &store, &scope, &mut installed).await,
+            Ok(ViewUpdate::Advanced));
+        let renewed = KeeperLease { renewed_ms: 9, ..lease };
+        directory.renew(&objects, &signer, &identities, renewed.clone()).await.unwrap();
+        store.install_source_lease(scope.clone(), renewed.clone()).unwrap();
+        assert!(store.source_advances(&stream, None, 1).is_ok());
+        drop(store);
+
+        directory.complete_drain(&objects, &signer, &identities, renewed.member, 10).await.unwrap();
+        let removal = ViewChanges { remove: vec![renewed.member], ..ViewChanges::default() };
+        assert_eq!(writer.propose(&objects, &signer, &identities, writer.position(), 10, removal).await, Ok(true));
+
+        let store = open();
+        assert_eq!(store.recorded_source_lease(&scope).unwrap(), Some(renewed.member));
+        assert!(renewed.assigns_at(10));
+        assert_eq!(store.source_advances(&stream, None, 1).unwrap_err().kind(), blocked);
+        let mut follower = ViewFollower::new(scope.clone());
+        let mut installed = None;
+        assert_eq!(refresh_source_view(&mut follower, &objects, &identities, &store, &scope, &mut installed).await,
+            Ok(ViewUpdate::Advanced));
+        assert_eq!(follower.position().epoch, 2);
+        assert!(follower.current().members.is_empty());
+        // A later reference to the recovered identity must not grant authority
+        // after the verified removal.
+        store.observe_recovered_source_lease(&scope, renewed.member);
+        assert_eq!(store.install_source_lease(scope.clone(), renewed.clone()).unwrap_err().kind(), blocked);
+        assert_eq!(store.source_advances(&stream, None, 1).unwrap_err().kind(), blocked);
+
+        let replacement = KeeperLease {
+            member: SourceIncarnation { keeper, incarnation: 3_u128 << 64 }, renewed_ms: 10, ..renewed
+        };
+        directory.renew(&objects, &signer, &identities, replacement.clone()).await.unwrap();
+        let rejoin = ViewChanges { join: vec![replacement.member], ..ViewChanges::default() };
+        assert_eq!(writer.propose(&objects, &signer, &identities, writer.position(), 10, rejoin).await, Ok(true));
+        assert_eq!(refresh_source_view(&mut follower, &objects, &identities, &store, &scope, &mut installed).await,
+            Ok(ViewUpdate::Advanced));
+        store.install_source_lease(scope, replacement.clone()).unwrap();
+        assert_eq!(store.recorded_source_lease(&stream.scope).unwrap(), Some(replacement.member));
+    }
 
     #[tokio::test]
     async fn applying_own_removal_revokes_a_live_numbering_lease_before_rejoin() {

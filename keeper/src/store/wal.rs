@@ -71,6 +71,7 @@ impl Wal {
             _ if cut == 0 && cuts.slots.is_empty() && cuts.advances.is_empty() => {
                 if !cuts.has_manifest {
                     super::source_wal::SourceWals::initialize(dir)?;
+                    super::source_lease::SourceLeases::initialize(dir)?;
                     state.advances = crate::advances::AdvanceFeed::fresh()?;
                     Checkpoint {
                         cut: 0, floor: 0, slots: Vec::new(),

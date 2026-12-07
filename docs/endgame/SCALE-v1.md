@@ -203,7 +203,7 @@ tail can be truncated.
 Format 20 stores the opaque plaintext commitment with each ciphertext record in WAL events.
 A slot checkpoint retains commitments and signed batch spans for ciphertext removed by trim, so
 rebuilding a batch root never requires reopening erased records. Both replay and checkpoint
-load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT016` and slot `LKSLOT08`
+load refuse a mismatching batch root. WAL `LKSEGW27`, manifest `LKCUT017` and slot `LKSLOT08`
 refuse earlier formats. See [HEADS-v1 plaintext commitments](HEADS-v1.md#plaintext-commitments).
 
 Every write window (2 ms) shares one WAL data sync. Mutations decide in order against staged state. The
@@ -264,7 +264,7 @@ The segmented WAL stores the advance's sequence and time alongside the signed se
 segment change. The checkpoint manifest durably names the feed generation before the first WAL
 request, and keeps that generation across ordinary opens. Only changed shards and scope watermarks
 are checkpointed. A checkpoint publishes the affected `LKAFLO01` scope watermarks before `LKADV003`
-shard images or removal markers, then publishes the `LKCUT016` manifest. The covered removal files
+shard images or removal markers, then publishes the `LKCUT017` manifest. The covered removal files
 are unlinked after the manifest, including during idle maintenance. Ahead-of-cut markers cover WAL
 advances for their own keys only. Slot replay has its own cut.
 
@@ -311,7 +311,7 @@ after the corresponding segment WAL records sync. It writes bounded `LKSRP005` a
 pages and then a `LKSRC005` head for that stream and incarnation. The head bounds every replay
 and persists the numbered retention floor before old pages are removed. A prefix lost before
 numbering reserves a gap position. Source WAL work takes place outside Append admission and
-publication. The keeper opens `LKCUT016` manifests and requires their source WAL directory.
+publication. The keeper opens `LKCUT017` manifests and requires their source WAL directory.
 
 `SegmentStore::sample_source_cut` samples the scope's decided WAL high-water mark and clock
 time. The forwarder can keep that cut while it drains streams in the scope, even as newer
@@ -390,6 +390,10 @@ The keeper uses a monotonic deadline alongside the wall-clock check for source n
 incarnation uses a separate source WAL, and a completed drain can sign an immediate fence after its
 outbox is delivered. Keepers probe their membership successor in steady state and check the rest
 of the view only after confirming an expired lease, to coalesce removals.
+The local `LKSLEAS1` record names the last activated incarnation for a scope and its WAL
+generation. The keeper syncs this record before granting numbering authority. A reopened keeper
+keeps it inactive while following the directory. Applying a view that excludes it revokes it
+before publication. If the view still contains it, numbering requires a fresh successful renewal.
 
 **Owner readiness.** An owner serves a non-`Busy` page for S at V only when it holds a forwarded
 watermark from every incarnation in members(V); `complete_through` is the minimum over members(V). Stale
