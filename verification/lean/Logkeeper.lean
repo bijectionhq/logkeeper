@@ -25,6 +25,7 @@ import Logkeeper.Keeper.GroupCommit
 import Logkeeper.Keeper.Publication
 import Logkeeper.Keeper.ReplayPublication
 import Logkeeper.Keeper.Retention
+import Logkeeper.Keeper.WireBytes
 import Logkeeper.Keeper.WireStreams
 import Logkeeper.Plain.Writer
 import Logkeeper.Plain.Payload
