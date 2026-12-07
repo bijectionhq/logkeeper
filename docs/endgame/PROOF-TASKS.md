@@ -940,7 +940,7 @@ Startup replay shares this publication rule through the active-tail sync
 in W4d-replay-publication.
 
 ## W4d-fencing-format Only a fenced state carries fence evidence
-status: todo
+status: claimed LK-A 2026-12-07
 files: proto/src/segment.rs; proto/src/wire/{encode,decode}.rs; keeper/src/store/{checkpoint,wal}.rs
 obligation: A state has one fencing tag. Open carries no evidence. A fenced
   state may carry the signing keeper's certificate for its accepted position.
