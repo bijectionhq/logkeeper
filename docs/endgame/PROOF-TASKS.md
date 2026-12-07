@@ -1426,14 +1426,16 @@ finding (LK-A, 2026-12-07): proved in `verification/lean/Logkeeper/Feed/OwnerInd
   `translate_exact`/`translated_never_skips`. Controls: `gap_control`, `incarnation_control`,
   `renumber_control`, `backfill_control`, `max_complete_control`, `above_cursor_control`,
   `delta_drop_control`, `full_vector_control`, `greatest_seek_control`, `unfiltered_cursor_control`.
-  The merge in `translate_vector` pops before inserting (the loop `RangeIndex::first` dropped in
-  ed7c9d5e); it is exact only because each source's index holds disjoint positions and
-  `limit == 0` returns first (`scanOld_eq_scan`). The full-vector filter relies on
-  `backfill_floor <= retired_floor`, which `begin_backfill` and `discard` maintain.
-note (source fix, 2026-12-07): `translate_vector` now pops only after an insert grew the set
-  past `limit` (as `RangeIndex::first` in ed7c9d5e); regressions `translate_vector_with_limit_zero_is_empty`
-  and `translate_vector_keeps_limit_distinct_entries_when_a_position_is_in_two_sources` in
-  `keeper/src/advances/owner/tests.rs`. `OwnerIndex.lean` still models the old loop via `scanOld`.
+  The full-vector filter relies on `backfill_floor <= retired_floor`, which `begin_backfill` and
+  `discard` maintain.
+re-proved d437f14558e48faef8280f2e4482f84d24a29284 (LK-A, against 221c0361): the merge is `FirstLimit.scan`, the loop of
+  `RangeIndex::first` (pop only after an insert grew the set past `limit`); `merge_eq` keeps the
+  `limit` least distinct positions with no disjointness premise, and `scanOld_eq_scan`/`foldOld_take`
+  are retired. `translate_limit_zero`: after the Busy and expired checks and the empty-`starts`
+  return, `limit == 0` is an empty page at cursor `first - 1`. Regressions bound as controls in
+  `keeper/src/advances/owner/tests.rs`: `translate_vector_with_limit_zero_is_empty`
+  (`limit_zero_control`) and `translate_vector_keeps_limit_distinct_entries_when_a_position_is_in_two_sources`
+  (`old_merge_control`, the old pop-before-insert loop `FirstLimit.scanOld` returns two entries).
 
 ## POOLFEED-OWNER-WAL Durable owner positions and checkpoint deltas
 status: written aa29f61992055798644f57ac51d0c8b3884f7894
@@ -1455,16 +1457,17 @@ finding (LK-A, 2026-12-07): proved in `verification/lean/Logkeeper/Feed/OwnerWal
   `unrecorded_watermark_is_quiet`, `checkpoint_replays`/`unrecorded_checkpoint_is_quiet` with
   `replayed_checkpoint_exact`. Controls: `unsynced_read_control`, `renewed_generation_control`,
   `foreign_header_control`, `unsynced_open_control`, `omitted_position_control`,
-  `omitted_delta_control`. "Owner I/O never takes the segment WAL lock" is by inspection:
-  `SegmentStore::step` hands every owner request to `OwnerJournals` without entering `commit`,
-  and `OwnerJournals` takes only its own mutexes and the per-stream `owner.lock`. A Rust
-  regression would have to hold the segment WAL lock in a test and show an owner mutation still
-  completes. `Replica`, `Marker`, `Closed`, `CheckpointFloor` and `Prune` replay the same
+  `omitted_delta_control`. "Owner I/O never takes the segment WAL lock": `SegmentStore::step`
+  hands every owner request to `OwnerJournals` without entering `commit`, and `OwnerJournals`
+  takes only its own mutexes and the per-stream `owner.lock`. `Replica`, `Marker`, `Closed`, `CheckpointFloor` and `Prune` replay the same
   deterministic operation from the same recorded arguments; only the generic
   `agree`/`quiet` premise covers them.
-note (regression, 2026-12-07): `owner_io_completes_while_the_segment_wal_lock_is_held` in
-  `keeper/src/store/tests.rs` holds the commit queue and published state (`Committer::hold_wal_locks`,
-  cfg(test)) and shows owner mutations, a page read and the position complete within a timeout.
+mutation-control (LK-A, 13cbbfa6): "Owner I/O never takes the segment WAL lock" is covered by the
+  checked Rust control `owner_io_completes_while_the_segment_wal_lock_is_held` in
+  `keeper/src/store/tests.rs`, no longer by inspection only: it holds the commit queue and published
+  state (`Committer::hold_wal_locks`, cfg(test)) and shows owner backfills, forwards, watermarks, a
+  page read and the position complete within a timeout. An owner path that takes the segment WAL
+  lock deadlocks and fails it. `Feed/OwnerWal.lean`'s header says so.
 
 ## POOLFEED-OWNER-SOURCE Source sequence assignment survives retries and retention
 status: written a8b0f4930506665cdabc43b31a930b493e9111b0

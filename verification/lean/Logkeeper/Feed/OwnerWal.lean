@@ -51,8 +51,14 @@ Proved:
 
 Owner I/O and the segment WAL: `SegmentStore::step` dispatches every owner
 request straight to `OwnerJournals`, which takes only its own mutexes and the
-per-stream `owner.lock`; it never calls into `commit`. This is observed by
-inspection of `keeper/src/store.rs` and `store/owner/incoming.rs`.
+per-stream `owner.lock`; it never calls into `commit`. This clause is not
+modelled in Lean. It is covered by the checked Rust control
+`owner_io_completes_while_the_segment_wal_lock_is_held` in
+`keeper/src/store/tests.rs` (13cbbfa6), no longer by inspection only: with the
+commit queue and published state held (`Committer::hold_wal_locks`), owner
+backfills, forwards, watermarks, a page read and the position complete within
+the test timeout, so an owner path that took the segment WAL lock deadlocks
+and fails the test.
 
 Controls: `unsynced_read_control`, `renewed_generation_control`,
 `foreign_header_control`, `unsynced_open_control`, `omitted_position_control`,
