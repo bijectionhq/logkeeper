@@ -1503,3 +1503,11 @@ files: proto/src/view_chain.rs; proto/src/view_chain/tests.rs
 obligation: Losing the head CAS refreshes the signed applied view before settling the proposal. Success names the immutable record at the proposed epoch even when the head has already advanced farther. Repeating the same proposal at the same base creates no record and changes no epoch.
 maps-to: `ViewFollower::{propose,refresh}`, `same_proposal`.
 mutation-controls: return success from an unverified head, acknowledge a different proposal's record, leave the follower behind when a helper advances the head, or advance another epoch on retry.
+
+## LKVIEW-APPLY-FENCE Apply a view only after fencing a departed source
+
+status: todo
+files: proto/src/view_chain.rs; server/src/membership.rs; keeper/src/store/{source_routes,source_wal}.rs
+obligation: Before a verified view prefix becomes current, locally revoke any installed incarnation it removed, even while its lease remains valid. The revocation serializes with the source WAL commit point for entries, retention gaps and split markers. An overlapping assignment either commits before removal applies or fails the revoked lease. A catch-up prefix can remove the keeper and rejoin it with a fresh incarnation, so matching only the keeper id is insufficient. One delta cannot remove and re-add the same keeper.
+maps-to: `ViewFollower::{refresh_observing,propose_observing}`; `fence_departed`; `SegmentStore::fence_source_lease`; `SourceRoutes::synchronize`.
+mutation-controls: keep assigning after observing own removal, match the replacement by keeper id alone, publish the view before the local fence, or admit removal and rejoin in one delta.

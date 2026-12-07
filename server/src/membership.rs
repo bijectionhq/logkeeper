@@ -3,11 +3,11 @@
 
 use std::{io, sync::Arc};
 
-use logkeeper_contract::{CellId, IdentitySigner, KeeperId, Scope, SourceIncarnation};
+use logkeeper_contract::{CellId, IdentitySigner, IdentityVerifier, KeeperId, Scope, SourceIncarnation};
 use logkeeper_keeper::SegmentStore;
 use logkeeper_net::{ReloadingIdentity, S3Objects, Transport, connect};
 use logkeeper_proto::{
-    ConditionalObjects, KeeperLease, LeaseDirectory, RangeId, RegisterError, ViewChanges, ViewFollower, ViewUpdate,
+    ConditionalObjects, KeeperLease, LeaseDirectory, RangeId, RegisterError, ViewChanges, ViewFollower, ViewSnapshot, ViewUpdate,
 };
 
 use crate::{
@@ -84,12 +84,10 @@ impl Membership {
             if let Some((epoch, change)) = changes.remove(&view.scope)
                 && view.installed.is_some() && view.chain.position().epoch == epoch
             {
-                let base = view.chain.position();
-                match view.chain.propose(self.objects.as_ref(), identity, identity, base, renewed_ms, change).await {
+                match view.propose(self.objects.as_ref(), identity, store, renewed_ms, change).await {
                     Ok(_) | Err(RegisterError::Busy | RegisterError::Lost | RegisterError::Ambiguous) => {}
                     Err(error) => eprintln!("logkeeper keeper: range proposal for {}: {error:?}", view.scope.pool),
                 }
-                view.fence_departed(store);
             }
             view.publish(&self.routing, identity, store);
             match view.finish_drain(self.objects.as_ref(), identity, store, &self.routing, renewed_ms).await {
@@ -175,8 +173,7 @@ impl PoolView {
                     self.leases.complete_drain(objects, identity, identity, member, now_ms).await?;
                     store.fence_source_lease(&self.scope, member);
                     let changes = ViewChanges { remove: vec![member], ..ViewChanges::default() };
-                    self.chain.propose(objects, identity, identity, base, now_ms, changes).await?;
-                    self.fence_departed(store);
+                    self.propose(objects, identity, store, now_ms, changes).await?;
                     return Ok(());
                 }
                 Err(TryRecvError::Empty) => return Ok(()),
@@ -193,8 +190,7 @@ impl PoolView {
         &mut self, objects: &dyn ConditionalObjects, identity: &ReloadingIdentity,
         store: &SegmentStore, mut lease: KeeperLease,
     ) -> Result<(), RegisterError> {
-        let update = self.chain.refresh(objects, identity).await?;
-        self.fence_departed(store);
+        let update = refresh_source_view(&mut self.chain, objects, identity, store, &self.scope, &mut self.installed).await?;
         if update == ViewUpdate::CatchingUp { return Ok(()); }
         let keeper = lease.member.keeper;
         let current = self.chain.current().members.binary_search_by_key(&keeper, |member| member.keeper)
@@ -210,17 +206,14 @@ impl PoolView {
                 Err(RegisterError::Lost) => {
                     if self.leases.read(objects, identity, member).await?.is_some_and(|(_, fence)| fence.is_some()) {
                         store.fence_source_lease(&self.scope, member);
-                        let base = self.chain.position();
                         let changes = ViewChanges { remove: vec![member], ..ViewChanges::default() };
-                        self.chain.propose(objects, identity, identity, base, lease.renewed_ms, changes).await?;
-                        self.fence_departed(store);
+                        self.propose(objects, identity, store, lease.renewed_ms, changes).await?;
                         return Ok(());
                     }
                 }
                 Err(error) => return Err(error),
             }
-            self.remove_expired(objects, identity, member, lease.renewed_ms).await?;
-            self.fence_departed(store);
+            self.remove_expired(objects, identity, store, member, lease.renewed_ms).await?;
         } else {
             if store.draining() && store.live() == 0 { return Ok(()); }
             let epoch = self.chain.position().epoch.checked_add(1).ok_or_else(|| register_error(invalid("view epoch exhausted")))?;
@@ -228,11 +221,9 @@ impl PoolView {
             self.leases.renew(objects, identity, identity, lease.clone()).await?;
             let mut changes = ViewChanges { join: vec![lease.member], ..ViewChanges::default() };
             if epoch == 1 { changes.open.push(RangeId { bounds: Default::default(), birth: epoch }); }
-            let base = self.chain.position();
-            if self.chain.propose(objects, identity, identity, base, lease.renewed_ms, changes).await? {
+            if self.propose(objects, identity, store, lease.renewed_ms, changes).await? {
                 // A helper may have advanced the head again before our CAS.
-                let update = self.chain.refresh(objects, identity).await?;
-                self.fence_departed(store);
+                let update = refresh_source_view(&mut self.chain, objects, identity, store, &self.scope, &mut self.installed).await?;
                 if update != ViewUpdate::CatchingUp && self.chain.current().members.binary_search(&lease.member).is_ok() {
                     let member = lease.member;
                     store.install_source_lease(self.scope.clone(), lease).map_err(register_error)?;
@@ -243,16 +234,20 @@ impl PoolView {
         Ok(())
     }
 
-    fn fence_departed(&mut self, store: &SegmentStore) {
-        if let Some(installed) = self.installed && self.chain.current().members.binary_search(&installed).is_err() {
-            store.fence_source_lease(&self.scope, installed);
-            self.installed = None;
-        }
+    async fn propose(
+        &mut self, objects: &dyn ConditionalObjects, identity: &ReloadingIdentity, store: &SegmentStore,
+        signed_ms: u64, changes: ViewChanges,
+    ) -> Result<bool, RegisterError> {
+        let base = self.chain.position();
+        self.chain.propose_observing(
+            objects, identity, identity, base, signed_ms, changes,
+            fence_departed(store, &self.scope, &mut self.installed),
+        ).await
     }
 
     async fn remove_expired(
         &mut self, objects: &dyn ConditionalObjects, identity: &ReloadingIdentity,
-        own: SourceIncarnation, now_ms: u64,
+        store: &SegmentStore, own: SourceIncarnation, now_ms: u64,
     ) -> Result<(), RegisterError> {
         let members = &self.chain.current().members;
         let index = members.binary_search(&own).expect("current member");
@@ -269,8 +264,28 @@ impl PoolView {
             if self.leases.fence_expired(objects, identity, member, now_ms).await? { remove.push(member); }
         }
         let changes = ViewChanges { remove, ..ViewChanges::default() };
-        self.chain.propose(objects, identity, identity, self.chain.position(), now_ms, changes).await?;
+        self.propose(objects, identity, store, now_ms, changes).await?;
         Ok(())
+    }
+}
+
+async fn refresh_source_view(
+    chain: &mut ViewFollower, objects: &dyn ConditionalObjects, verifier: &dyn IdentityVerifier,
+    store: &SegmentStore, scope: &Scope, installed: &mut Option<SourceIncarnation>,
+) -> Result<ViewUpdate, RegisterError> {
+    chain.refresh_observing(objects, verifier, fence_departed(store, scope, installed)).await
+}
+
+fn fence_departed<'a>(
+    store: &'a SegmentStore, scope: &'a Scope, installed: &'a mut Option<SourceIncarnation>,
+) -> impl FnOnce(&ViewSnapshot) + Send + 'a {
+    move |view| {
+        // A verified join binds a fresh incarnation to its birth epoch.
+        // An incarnation removed within this prefix cannot reappear at its tip.
+        if let Some(source) = *installed && view.members.binary_search(&source).is_err() {
+            store.fence_source_lease(scope, source);
+            *installed = None;
+        }
     }
 }
 
@@ -278,4 +293,84 @@ fn invalid(message: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidIn
 
 fn register_error(error: io::Error) -> RegisterError {
     if error.kind() == io::ErrorKind::WouldBlock { RegisterError::Busy } else { RegisterError::Failed(error.to_string()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use logkeeper_contract::{AdvanceStream, PoolId, Zone};
+    use logkeeper_keeper::{KeeperIdentity, StoreSettings};
+    use logkeeper_testkit::TestIdentities;
+
+    #[tokio::test]
+    async fn applying_own_removal_revokes_a_live_numbering_lease_before_rejoin() {
+        let temp = tempfile::tempdir().unwrap();
+        let objects = FileObjects(temp.path().join("directory"));
+        let scope = Scope { cell: CellId::new("cell").unwrap(), pool: PoolId::new("pool").unwrap() };
+        let keeper = KeeperId(1);
+        let identities = TestIdentities::new();
+        let signer = identities.issue_node(keeper, scope.cell.clone(), PoolId::new(PoolId::KEEPERS).unwrap());
+        let directory = LeaseDirectory::new(scope.clone());
+        let store = SegmentStore::open_with_clock(
+            &temp.path().join("keeper"),
+            StoreSettings::new(KeeperIdentity::unsigned(keeper, Zone::new("a").unwrap(), Some(scope.cell.clone())), 100),
+            Arc::new(|| 10_000),
+        ).unwrap();
+        let stream = AdvanceStream { scope: scope.clone(), birth: 1, range: Default::default() };
+        let lease = KeeperLease {
+            member: SourceIncarnation { keeper, incarnation: 1_u128 << 64 },
+            store_generation: store.outbox_origin(&scope).unwrap().incarnation,
+            renewed_ms: 1, ttl_ms: 60_000, drift_ms: 1, address: "127.0.0.1:5448".into(),
+        };
+        directory.renew(&objects, &signer, &identities, lease.clone()).await.unwrap();
+        let mut writer = ViewFollower::new(scope.clone());
+        let base = writer.position();
+        let birth = ViewChanges {
+            join: vec![lease.member], open: vec![RangeId { bounds: Default::default(), birth: 1 }],
+            ..ViewChanges::default()
+        };
+        assert_eq!(writer.propose(&objects, &signer, &identities, base, 1, birth).await, Ok(true));
+        store.install_source_lease(scope.clone(), lease.clone()).unwrap();
+        let mut follower = ViewFollower::new(scope.clone());
+        let mut installed = Some(lease.member);
+        assert_eq!(refresh_source_view(&mut follower, &objects, &identities, &store, &scope, &mut installed).await,
+            Ok(ViewUpdate::Advanced));
+        assert!(store.source_advances(&stream, None, 1).is_ok());
+
+        let base = writer.position();
+        let remove_and_readd = ViewChanges {
+            remove: vec![lease.member],
+            join: vec![SourceIncarnation { keeper, incarnation: 2_u128 << 64 }],
+            ..ViewChanges::default()
+        };
+        assert!(matches!(writer.propose(&objects, &signer, &identities, base, 2, remove_and_readd).await,
+            Err(RegisterError::Failed(_))));
+        assert_eq!(writer.position(), base);
+        directory.complete_drain(&objects, &signer, &identities, lease.member, 2).await.unwrap();
+        let removal = ViewChanges { remove: vec![lease.member], ..ViewChanges::default() };
+        assert_eq!(writer.propose(&objects, &signer, &identities, base, 2, removal).await, Ok(true));
+
+        let replacement = KeeperLease {
+            member: SourceIncarnation { keeper, incarnation: 3_u128 << 64 }, renewed_ms: 3, ..lease.clone()
+        };
+        directory.renew(&objects, &signer, &identities, replacement.clone()).await.unwrap();
+        let base = writer.position();
+        let rejoin = ViewChanges { join: vec![replacement.member], ..ViewChanges::default() };
+        assert_eq!(writer.propose(&objects, &signer, &identities, base, 3, rejoin).await, Ok(true));
+
+        assert!(lease.assigns_at(10));
+        assert!(store.source_advances(&stream, None, 1).is_ok());
+        assert_eq!(refresh_source_view(&mut follower, &objects, &identities, &store, &scope, &mut installed).await,
+            Ok(ViewUpdate::Advanced));
+        assert_eq!(follower.current().members, [replacement.member]);
+        assert_eq!(installed, None);
+        assert_eq!(store.source_advances(&stream, None, 1).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(store.install_source_lease(scope.clone(), lease).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        store.install_source_lease(scope, replacement.clone()).unwrap();
+        let logkeeper_keeper::SourcePage::Entries { next, .. } = store.source_advances(&stream, None, 1).unwrap() else {
+            panic!("fresh source origin");
+        };
+        assert_eq!((next.source, next.sequence), (replacement.member, 0));
+    }
 }

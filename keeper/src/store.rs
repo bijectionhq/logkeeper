@@ -182,7 +182,10 @@ impl SegmentStore {
     /// Revoke this store's local permission to number new advances for the
     /// specified incarnation. Already numbered positions remain replayable.
     pub fn fence_source_lease(&self, scope: &Scope, source: SourceIncarnation) {
-        self.source_leases.revoke(scope, source);
+        // A numbered batch publishes its source head under this same lock.
+        // A follower applying removal waits for that commit point, never
+        // for Append or for the segment WAL.
+        self.source_wals.synchronize(scope, source, || self.source_leases.revoke(scope, source));
     }
 
     /// Source WAL identity retained across a restart with the same data.

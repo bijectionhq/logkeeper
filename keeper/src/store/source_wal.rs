@@ -96,6 +96,12 @@ pub(super) struct SourceWals {
 }
 
 impl SourceWals {
+    pub(super) fn synchronize(
+        &self, scope: &Scope, source: SourceIncarnation, operation: impl FnOnce(),
+    ) {
+        self.routes.synchronize(&self.dir, scope, source, operation);
+    }
+
     pub(super) fn initialize(store: &Path) -> io::Result<()> {
         ensure_dir(&store.join("advance-source"))
     }

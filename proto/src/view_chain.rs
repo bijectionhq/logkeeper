@@ -45,6 +45,14 @@ impl ViewFollower {
     pub async fn refresh(
         &mut self, objects: &dyn ConditionalObjects, verifier: &dyn IdentityVerifier,
     ) -> Result<ViewUpdate, RegisterError> {
+        self.refresh_observing(objects, verifier, |_| {}).await
+    }
+
+    /// Run the local observer before making a verified view prefix current.
+    pub async fn refresh_observing(
+        &mut self, objects: &dyn ConditionalObjects, verifier: &dyn IdentityVerifier,
+        before_apply: impl FnOnce(&ViewSnapshot) + Send,
+    ) -> Result<ViewUpdate, RegisterError> {
         let (bytes, tag) = match objects.get_if_changed(&self.head_key(), self.tag.as_ref()).await? {
             TaggedObject::Unchanged if self.tag.is_some() => return Ok(ViewUpdate::Unchanged),
             TaggedObject::Missing if self.tip.epoch == 0 => return Ok(ViewUpdate::Unchanged),
@@ -85,6 +93,7 @@ impl ViewFollower {
         if caught_up && (tip != target || snapshot != anchor) {
             return Err(invalid("view head does not match the immutable chain"));
         }
+        before_apply(&view);
         self.install(tip, snapshot, view, caught_up.then_some(tag));
         self.predecessor = predecessor;
         Ok(if caught_up { ViewUpdate::Advanced } else { ViewUpdate::CatchingUp })
@@ -98,6 +107,16 @@ impl ViewFollower {
         &mut self, objects: &dyn ConditionalObjects, signer: &dyn IdentitySigner,
         verifier: &dyn IdentityVerifier, base: ViewLink, signed_ms: u64, changes: ViewChanges,
     ) -> Result<bool, RegisterError> {
+        self.propose_observing(objects, signer, verifier, base, signed_ms, changes, |_| {}).await
+    }
+
+    /// Apply the same observer whether this proposer or a helper publishes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn propose_observing(
+        &mut self, objects: &dyn ConditionalObjects, signer: &dyn IdentitySigner,
+        verifier: &dyn IdentityVerifier, base: ViewLink, signed_ms: u64, changes: ViewChanges,
+        before_apply: impl FnOnce(&ViewSnapshot) + Send,
+    ) -> Result<bool, RegisterError> {
         let epoch = base.epoch.checked_add(1).ok_or_else(|| invalid("view epoch exhausted"))?;
         let proposer = signer.keeper();
         if self.tip.epoch >= epoch {
@@ -110,6 +129,7 @@ impl ViewFollower {
         if let TaggedObject::Changed(bytes, _) = objects.get_if_changed(&self.head_key(), self.tag.as_ref()).await? {
             let (head, _) = decode_head(&bytes).ok_or_else(|| invalid("invalid competing head"))?;
             if head.epoch >= epoch {
+                self.refresh_observing(objects, verifier, before_apply).await?;
                 let won = self.read(objects, verifier, epoch).await?;
                 return Ok(same_proposal(won.delta(), base, proposer, &changes));
             }
@@ -140,7 +160,7 @@ impl ViewFollower {
         let tag = match objects.put_if(&self.head_key(), bytes, condition).await {
             Ok(tag) => tag,
             Err(error @ (RegisterError::Lost | RegisterError::Ambiguous)) => {
-                self.refresh(objects, verifier).await?;
+                self.refresh_observing(objects, verifier, before_apply).await?;
                 if self.tip.epoch < epoch { return Err(error); }
                 let committed = if self.tip.epoch == epoch {
                     self.tip
@@ -151,6 +171,7 @@ impl ViewFollower {
             }
             Err(error) => return Err(error),
         };
+        before_apply(&view);
         self.predecessor = Some((base, std::mem::take(&mut self.view)));
         self.install(tip, snapshot, view, Some(tag));
         Ok(won)
