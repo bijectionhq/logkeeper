@@ -1475,7 +1475,7 @@ mutation-controls: rebase a retry onto the current tip, report a fixed-epoch win
 
 ## LKVIEW-DISPATCH WAL and checkpoint delivery follow the signed view
 
-status: todo
+status: claimed LK-B 2026-12-07
 files: server/src/{forwarding,membership,serve}.rs; keeper/src/advances.rs; keeper/src/store/owner/incoming.rs
 obligation: Each acceptor queues its own synced WAL evidence. The queue coalesces keys and reopens from checkpoint metadata without loading evidence payloads. A serving keeper uses the active view's range birth and rendezvous owners, independently delivers to every ranked owner, and replicates a synced local checkpoint to each peer. No forwarding request can delay an Append acknowledgement. An idle scheduling turn takes only bounded local work.
 maps-to: `AdvanceFeed::take_dispatch`; `Route::start`; `source_lane`; `checkpoint_lane`; `AdvanceStream::owners`.
