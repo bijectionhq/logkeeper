@@ -23,6 +23,7 @@ import Logkeeper.Keeper.Checkpoint
 import Logkeeper.Keeper.DoubleBuffer
 import Logkeeper.Keeper.FencingFormat
 import Logkeeper.Keeper.GroupCommit
+import Logkeeper.Keeper.NodePools
 import Logkeeper.Keeper.Publication
 import Logkeeper.Keeper.ReplayPublication
 import Logkeeper.Keeper.Retention
