@@ -1430,6 +1430,10 @@ finding (LK-A, 2026-12-07): proved in `verification/lean/Logkeeper/Feed/OwnerInd
   ed7c9d5e); it is exact only because each source's index holds disjoint positions and
   `limit == 0` returns first (`scanOld_eq_scan`). The full-vector filter relies on
   `backfill_floor <= retired_floor`, which `begin_backfill` and `discard` maintain.
+note (source fix, 2026-12-07): `translate_vector` now pops only after an insert grew the set
+  past `limit` (as `RangeIndex::first` in ed7c9d5e); regressions `translate_vector_with_limit_zero_is_empty`
+  and `translate_vector_keeps_limit_distinct_entries_when_a_position_is_in_two_sources` in
+  `keeper/src/advances/owner/tests.rs`. `OwnerIndex.lean` still models the old loop via `scanOld`.
 
 ## POOLFEED-OWNER-WAL Durable owner positions and checkpoint deltas
 status: written aa29f61992055798644f57ac51d0c8b3884f7894

@@ -521,16 +521,17 @@ impl OwnerStream {
         if limit == 0 {
             return Ok((Vec::new(), first - 1));
         }
+        // A position handed over by two sources never evicts a held one: the greatest is
+        // popped only after an insert actually grew the set past `limit`.
         let mut positions = BTreeSet::new();
         for (index, seq) in starts {
             for position in index.first(interval, first.max(seq) - 1, limit) {
-                if positions.len() == limit {
-                    if positions.last().is_some_and(|&last| position >= last) {
-                        break;
-                    }
+                if positions.len() == limit && positions.last().is_some_and(|&last| position >= last) {
+                    break;
+                }
+                if positions.insert(position) && positions.len() > limit {
                     positions.pop_last();
                 }
-                positions.insert(position);
             }
         }
         let entries = positions.into_iter().map(|seq| self.entries[&seq].clone()).collect();

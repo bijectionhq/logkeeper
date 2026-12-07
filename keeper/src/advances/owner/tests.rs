@@ -138,6 +138,32 @@ fn handoff_returns_a_plain_cursor_even_when_a_delivered_entry_is_later_in_b() {
 }
 
 #[test]
+fn translate_vector_with_limit_zero_is_empty() {
+    let mut b = owner(B, 8);
+    ingest(&mut b, X, 1);
+    ingest(&mut b, Y, 1);
+    let (entries, pos) = b.translate_vector(&AdvanceVector::new(), &stream().range, 0).unwrap();
+    assert!(entries.is_empty());
+    assert_eq!(pos, 0);
+}
+
+#[test]
+fn translate_vector_keeps_limit_distinct_entries_when_a_position_is_in_two_sources() {
+    let mut b = owner(B, 8);
+    assert_eq!(ingest(&mut b, Y, 1), 1);
+    assert_eq!(ingest(&mut b, X, 1), 2);
+    assert_eq!(ingest(&mut b, X, 2), 3);
+    assert_eq!(ingest(&mut b, X, 3), 4);
+    // Each source's index holds disjoint positions, so duplicate X's position 2 under Y directly.
+    let key = FeedKey::new(b"key".to_vec()).unwrap();
+    assert!(b.sources.get_mut(&Y).expect("registered source").index.insert(&key, 2));
+    // X (keeper A) is merged before Y. X yields {2, 3, 4}; Y then yields 1 (evicting 4) and 2, a no-op insert that must not evict 3.
+    let (entries, pos) = b.translate_vector(&AdvanceVector::new(), &stream().range, 3).unwrap();
+    assert_eq!(entries.iter().map(|entry| entry.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(pos, 0);
+}
+
+#[test]
 fn gaps_hold_back_backfill_and_watermarks_and_retries_keep_the_owner_position() {
     let mut b = owner(B, 8);
     let new_x = SourceIncarnation { incarnation: 99, ..X };
