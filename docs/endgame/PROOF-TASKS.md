@@ -1354,7 +1354,7 @@ finding (LK-A, 2026-12-07): proved in `verification/lean/Logkeeper/Feed/Outbox.l
   `Feed/Restart.window_reopen_behind_live`.
 
 ## POOLFEED-OWNER-INDEX Owner order and checkpoint reconstruction
-status: todo
+status: claimed LK-A 2026-12-07
 files: contract/src/advances.rs; keeper/src/advances/owner.rs; keeper/src/advances/owner/{checkpoints,tests}.rs
 obligation: A source entry acquires one owner position only after its predecessor for
   that incarnation. Replaying a known observation returns the same position. An indexed
@@ -1371,7 +1371,7 @@ mutation-controls: Accept a gap, combine source incarnations, assign a new posit
   above the cursor, or drop a source from a delta or reconstructed full vector.
 
 ## POOLFEED-OWNER-WAL Durable owner positions and checkpoint deltas
-status: todo
+status: claimed LK-A 2026-12-07
 files: keeper/src/store/{owner,tests}.rs; keeper/src/store/owner/codec.rs
 obligation: An acknowledgement or read reflects only the synced owner prefix. A synced
   replay restores the same owner generation, source positions and times, and local and
