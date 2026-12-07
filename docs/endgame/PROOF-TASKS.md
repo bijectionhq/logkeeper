@@ -1484,7 +1484,7 @@ mutation-controls: publish the cut before syncing it, sample a separate cut for 
 
 ## LKVIEW-ROUTING Scoped, interval-only directory lookup
 
-status: claimed LK-B 2026-12-07
+status: written 41a399a5e4ce7b1b3a82f39b212114fad916d466
 files: keeper/src/store/owner/{incoming,views}.rs; proto/src/wire/{encode,decode}.rs; src/log/advances.rs
 obligation: A caller can resolve the signed applied view for its own pool's interval and the predecessors named by its held cursors. Entries are routed using that view's ranking and carry that epoch. An unavailable view is retryable. The lookup scans the intersecting interval index and explicitly held positions only.
 maps-to: `Views::routing`; `OwnerJournals::routing`; `Log::advance_routes`.
