@@ -143,6 +143,7 @@ impl SegmentStore {
             SegRequest::ReadAdvances { stream, view, cursor, interval, limit } => {
                 self.owner_journals.page(caller, stream, view, cursor.as_ref(), &interval, limit as usize, (self.clock)())
             }
+            SegRequest::AdvanceRoutes { scope, interval, held } => Ok(self.owner_journals.routing(caller, &scope, &interval, &held)),
             SegRequest::AdvancePosition { stream, view } => self.owner_journals.position(caller, stream, view, (self.clock)()),
             SegRequest::Query { .. } | SegRequest::Read { .. } | SegRequest::Describe { .. } | SegRequest::PlainBatch { .. }
             => {

@@ -1471,3 +1471,11 @@ files: proto/src/{view,view_chain}.rs; keeper/src/store/{source_routes,source_wa
 obligation: Each signed split or merge replaces exactly the same interval. A source durably records one published WAL cut for all of that transition's predecessor and successor streams. Its predecessor marker consumes the next source sequence after its retained prefix. A successor starts numbering above the cut and each owner refuses its source mutations until the predecessor markers are durable. A predecessor returns terminal successor starts only after all unfenced participating sources have marked in its current view. An earlier cursor cannot jump to a successor before the matching predecessor is drained. Compaction and reopen preserve the marker, terminal and retention decisions.
 maps-to: `RangeChange`; `SourceRoutes::apply`; `StreamWal::prepare_backfill`; `OwnerStream::mark`; `OwnerJournals::{receive,page}`; `finish_range`.
 mutation-controls: publish the cut before syncing it, sample a separate cut for each child, admit successor entries before a marker, close with a missing current marker, skip a merge parent, forget boundaries on reopen, or expire the predecessor before the post-closure retention window.
+
+## LKVIEW-ROUTING Scoped, interval-only directory lookup
+
+status: todo
+files: keeper/src/store/owner/{incoming,views}.rs; proto/src/wire/{encode,decode}.rs; src/log/advances.rs
+obligation: A caller can resolve the signed applied view for its own pool's interval and the predecessors named by its held cursors. Entries are routed using that view's ranking and carry that epoch. An unavailable view is retryable. The lookup scans the intersecting interval index and explicitly held positions only.
+maps-to: `Views::routing`; `OwnerJournals::routing`; `Log::advance_routes`.
+mutation-controls: look up another scope, scan every range for one bounded interval, drop a held predecessor, or synthesize an active route for a missing view.

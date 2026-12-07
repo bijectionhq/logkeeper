@@ -1,5 +1,5 @@
 use logkeeper_contract::{
-    AdvanceStream, BoxFuture, FeedKeyRange, KeeperId, OwnerCursor, OwnerPage, OwnerReadError,
+    AdvanceRouting, AdvanceStream, Scope, BoxFuture, FeedKeyRange, KeeperId, OwnerCursor, OwnerPage, OwnerReadError,
     PoolFeed, ReadResult, Refusal,
 };
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
@@ -65,6 +65,19 @@ impl PoolFeed for Log {
 }
 
 impl Log {
+    /// Discover only the keeper ranges intersecting the selection and the
+    /// held predecessor cursors the client still has to drain.
+    pub async fn advance_routes(
+        &self, keeper: KeeperId, interval: &FeedKeyRange, held: &[AdvanceStream],
+    ) -> ReadResult<AdvanceRouting> {
+        let scope = Scope { cell: self.heads.cell.clone(), pool: self.heads.pool.clone() };
+        let request = SegRequest::AdvanceRoutes { scope, interval: interval.clone(), held: held.to_vec() };
+        match self.call(keeper, request).await {
+            Ok(SegReply::AdvanceRoutes(routes)) => Ok(routes),
+            reply => Err(refusal(read_error(reply))),
+        }
+    }
+
     fn check_advance_scope(&self, stream: &AdvanceStream) -> ReadResult<()> {
         if self.heads.cell != stream.scope.cell || self.heads.pool != stream.scope.pool
             || stream.scope.pool.is_reserved()

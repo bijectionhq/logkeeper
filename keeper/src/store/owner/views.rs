@@ -2,7 +2,7 @@
 
 use std::{collections::{BTreeMap, HashMap}, sync::Arc};
 
-use logkeeper_contract::{AdvanceStream, KeeperId, RangeTransition, Scope, SourceIncarnation};
+use logkeeper_contract::{AdvanceRouting, AdvanceStream, FeedKey, FeedKeyRange, KeeperId, OwnerRoute, RangeTransition, Scope, SourceIncarnation};
 use logkeeper_proto::ViewSnapshot;
 use parking_lot::RwLock;
 
@@ -12,6 +12,7 @@ struct Routes {
     epoch: u64,
     members: Arc<[SourceIncarnation]>,
     owners: HashMap<AdvanceStream, Vec<KeeperId>>,
+    active: BTreeMap<FeedKey, AdvanceStream>,
     opening: HashMap<AdvanceStream, Arc<RangeTransition>>,
     closing: HashMap<AdvanceStream, Arc<RangeTransition>>,
     transitions: BTreeMap<u64, Arc<RangeTransition>>,
@@ -44,6 +45,7 @@ impl Views {
             let owners = stream.owners(&members);
             (stream, owners)
         }).collect();
+        let active = owners.keys().map(|stream| (stream.range.start.clone(), stream.clone())).collect();
         let mut opening = HashMap::new();
         let mut closing = HashMap::new();
         let mut transitions = BTreeMap::new();
@@ -63,7 +65,7 @@ impl Views {
         let closure_members = transitions.keys().map(|view| {
             (*view, births.partition_point(|birth| *birth <= u128::from(*view)))
         }).collect();
-        let routes = Routes { epoch, members: Arc::from(view.members.as_slice()), owners, opening, closing, transitions, closure_members };
+        let routes = Routes { epoch, members: Arc::from(view.members.as_slice()), owners, active, opening, closing, transitions, closure_members };
         match views.get_mut(&scope) {
             Some(held) => {
                 let before = std::mem::replace(&mut held.current, routes);
@@ -90,6 +92,27 @@ impl Views {
         let owners = routes.owners.get(stream)?.clone();
         let closure_members = closing.as_ref().and_then(|change| routes.closure_members.get(&change.view)).copied().unwrap_or_default();
         Some(Access { members: routes.members.clone(), owners, opening: held.current.opening.get(stream).cloned(), closing, closure_members })
+    }
+
+    pub(super) fn routing(&self, scope: &Scope, interval: &FeedKeyRange, held: &[AdvanceStream]) -> Option<AdvanceRouting> {
+        let views = self.0.read();
+        let routes = &views.get(scope)?.current;
+        let (first, _) = routes.active.range(..=interval.start.clone()).next_back()?;
+        let mut out = Vec::new();
+        for (_, stream) in routes.active.range(first.clone()..) {
+            if interval.end.as_ref().is_some_and(|end| &stream.range.start >= end) { break; }
+            let owners = routes.owners[stream].clone();
+            if owners.is_empty() { return None; }
+            out.push(OwnerRoute { stream: stream.clone(), owners, active: true });
+        }
+        let mut included = std::collections::HashSet::new();
+        for stream in held {
+            if routes.active.get(&stream.range.start) == Some(stream) || !included.insert(stream) { continue; }
+            let owners = routes.owners.get(stream)?.clone();
+            if owners.is_empty() { return None; }
+            out.push(OwnerRoute { stream: stream.clone(), owners, active: false });
+        }
+        Some(AdvanceRouting { view: routes.epoch, routes: out })
     }
 
     pub(super) fn is_retiring(&self, stream: &AdvanceStream) -> bool {

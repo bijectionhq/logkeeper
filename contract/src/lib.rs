@@ -81,8 +81,8 @@ mod seal_plan;
 mod verify;
 
 pub use advances::{
-    AdvanceStream, FeedKeyRange, MAX_ADVANCES, OwnerAdvance, OwnerCheckpoint, OwnerCursor, OwnerPage,
-    OwnerReadError, RangeTraffic, SealAdvance, SourceAdvance, SourceIncarnation, SourceMarker,
+    AdvanceRouting, AdvanceStream, FeedKeyRange, MAX_ADVANCES, OwnerAdvance, OwnerCheckpoint, OwnerCursor, OwnerPage,
+    OwnerReadError, OwnerRoute, RangeTraffic, SealAdvance, SourceAdvance, SourceIncarnation, SourceMarker,
 };
 pub use api::{
     Answer, Appended, BoxFuture, Feed, Fresh, MAX_WITNESS_STEP, Page, Query, RecoveryBound, SignedWitness,

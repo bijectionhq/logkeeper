@@ -284,6 +284,13 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.u32(*limit);
             out.blob(&[]); // Reserved request extension.
         }
+        SegRequest::AdvanceRoutes { scope, interval, held } => {
+            out.u8(17);
+            out.scope(scope);
+            out.range(interval);
+            out.u32(u32::try_from(held.len()).expect("held range count"));
+            for stream in held { out.stream(stream); }
+        }
         SegRequest::AdvancePosition { stream, view } => {
             out.u8(16);
             out.stream(stream);
@@ -472,6 +479,17 @@ fn write_reply(out: &mut WireWriter, reply: &SegReply) {
         SegReply::OwnerPage(page) => {
             out.u8(0x8C);
             out.owner_page(page);
+        }
+        SegReply::AdvanceRoutes(routing) => {
+            out.u8(0x8F);
+            out.u64(routing.view);
+            out.u32(u32::try_from(routing.routes.len()).expect("owner route count"));
+            for route in &routing.routes {
+                out.stream(&route.stream);
+                out.u8(u8::from(route.active));
+                out.u8(u8::try_from(route.owners.len()).expect("owner replica count"));
+                for owner in &route.owners { out.u128(owner.0); }
+            }
         }
         SegReply::AdvanceLoad(load) => {
             out.u8(0x8E);

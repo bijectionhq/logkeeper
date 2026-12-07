@@ -195,6 +195,19 @@ impl OwnerJournals {
         }))
     }
 
+    pub(in crate::store) fn routing(
+        &self, caller: &Caller, scope: &Scope, interval: &FeedKeyRange, held: &[AdvanceStream],
+    ) -> SegReply {
+        if self.cell.as_ref() != Some(&scope.cell) || caller.scope != *scope || scope.pool.is_reserved() {
+            return SegReply::Refused(SegRefusal::NotInScope);
+        }
+        if !interval.valid() || held.iter().any(|stream| !stream.valid() || stream.scope != *scope) {
+            return SegReply::Refused(SegRefusal::Malformed);
+        }
+        self.views.routing(scope, interval, held).map(SegReply::AdvanceRoutes)
+            .unwrap_or(SegReply::Refused(SegRefusal::Unavailable))
+    }
+
     fn authorize_read(&self, caller: &Caller, stream: &AdvanceStream) -> Option<SegRefusal> {
         if self.cell.as_ref() != Some(&stream.scope.cell) || caller.scope != stream.scope
             || stream.scope.pool.is_reserved()

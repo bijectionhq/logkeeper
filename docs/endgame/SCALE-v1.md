@@ -355,6 +355,9 @@ none, birth V)`. Its owners at view V are `O_V(S)`: the first r = 3 members of V
 `range_id`. A reply whose interval spans several ranges returns one cursor per range (the shard field of
 `KeeperFeedCursor`). g stays the audit-4 B6 generation. Advisory RTDB split points are declined for now;
 if added later they are a contract call, never a storage dependency.
+A pool node looks up intersecting ranges and held predecessors through an authenticated keeper
+interval lookup. The applied view indexes range starts and directory identities. A lookup
+visits only the intersecting leaves and the explicitly held predecessors.
 
 **View chain.** Per (cell, pool) the keeper directory is an object-store chain: deltas
 `dir/<cell>/<pool>/v/<V>` written put-if-absent (create-only exclusivity, as UNBORN-FENCE), a head

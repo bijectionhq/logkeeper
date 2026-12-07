@@ -30,7 +30,9 @@ mod tests;
 /// `0xE5` replaces keeper-local polling with owner pages and a stream tail.
 /// `0xE4` adds the birth view to the identity of an advance range.
 /// `0xE3` binds owner reads and mutations to a pool view.
-pub const VERSION: u8 = 0xE2;
+/// `0xE2` adds range markers and terminal successor cursors.
+/// `0xE1` adds authenticated directory interval lookup.
+pub const VERSION: u8 = 0xE1;
 
 /// The persisted event version, also recorded in segment WAL and checkpoint headers.
 pub const EVENT_VERSION: u8 = 0xE7;

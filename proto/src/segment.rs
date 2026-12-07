@@ -6,7 +6,7 @@
 //! contract only.
 
 use logkeeper_contract::{
-    AdvanceStream, FeedKeyRange, OwnerCheckpoint, OwnerCursor, OwnerPage, RangeTraffic, SourceAdvance, SourceIncarnation, SourceMarker,
+    AdvanceRouting, AdvanceStream, Scope, FeedKeyRange, OwnerCheckpoint, OwnerCursor, OwnerPage, RangeTraffic, SourceAdvance, SourceIncarnation, SourceMarker,
     BatchSeal, CellId, Digest32, KeeperId, Lsn, PlainBatch, Record, SegmentGenesis, SegmentId, SignKind,
     SignedFenced, SignedWitness, verify_signature,
 };
@@ -107,6 +107,7 @@ pub enum SegRequest {
         interval: FeedKeyRange,
         limit: u32,
     },
+    AdvanceRoutes { scope: Scope, interval: FeedKeyRange, held: Vec<AdvanceStream> },
     AdvancePosition { stream: AdvanceStream, view: u64 },
 }
 
@@ -116,7 +117,7 @@ impl SegRequest {
     pub fn segment(&self) -> Option<SegmentId> {
         Some(match self {
             SegRequest::Witness { .. } | SegRequest::ReadAdvances { .. }
-            | SegRequest::AdvancePosition { .. } | SegRequest::OwnerAdvance { .. } => return None,
+            | SegRequest::AdvancePosition { .. } | SegRequest::AdvanceRoutes { .. } | SegRequest::OwnerAdvance { .. } => return None,
             SegRequest::Genesis { genesis } => genesis.id(),
             SegRequest::Append { segment, .. }
             | SegRequest::Beacon { segment, .. }
@@ -199,6 +200,7 @@ pub enum SegReply {
     Refused(SegRefusal),
     OwnerPage(OwnerPage),
     AdvancePosition(OwnerCursor),
+    AdvanceRoutes(AdvanceRouting),
     AdvanceLoad(RangeTraffic),
     /// Durable source high water for backfill, owner sequence for a forward,
     /// or the acknowledged prefix for a watermark or checkpoint.

@@ -2,7 +2,7 @@ use std::{collections::{BTreeMap, HashMap, hash_map::Entry}, sync::Arc};
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, CellId,
+    AdvanceRouting, AdvanceStream, OwnerRoute, BATCH_SEAL_BYTES, BatchSeal, CellId,
     FeedKey, FeedKeyRange, IdentitySignature, KeeperId, Lsn, MAX_ADVANCES, MAX_FEED_KEY_BYTES,
     OwnerAdvance, OwnerCheckpoint, OwnerCursor, OwnerPage, PlainBatch, RangeTraffic, PoolId, Record, Scope, SealAdvance, SourceMarker,
     SegmentGenesis, SegmentId, SignedFenced, SignedWitness, SourceAdvance, SourceIncarnation, Zone,
@@ -296,6 +296,14 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
             input.extension()?;
             SegRequest::ReadAdvances { stream, view, cursor, interval, limit }
         }
+        17 => {
+            let scope = input.scope()?;
+            let interval = input.range()?;
+            let count = input.u32()? as usize;
+            if count > input.0.len() / 21 { return None; }
+            let held = (0..count).map(|_| input.stream()).collect::<Option<_>>()?;
+            SegRequest::AdvanceRoutes { scope, interval, held }
+        }
         16 => SegRequest::AdvancePosition { stream: input.stream()?, view: input.u64()? },
         14 => SegRequest::OwnerAdvance {
             stream: input.stream()?,
@@ -397,6 +405,21 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
             signature: input.signature()?,
         }),
         0x8C => SegReply::OwnerPage(input.owner_page()?),
+        0x8F => {
+            let view = input.u64()?;
+            let count = input.u32()? as usize;
+            if count > input.0.len() / 23 { return None; }
+            let mut routes = Vec::with_capacity(count);
+            for _ in 0..count {
+                let stream = input.stream()?;
+                let active = input.flag()?;
+                let owners = input.u8()?;
+                if !(1..=3).contains(&owners) { return None; }
+                let owners = (0..owners).map(|_| input.u128().map(KeeperId)).collect::<Option<_>>()?;
+                routes.push(OwnerRoute { stream, active, owners });
+            }
+            SegReply::AdvanceRoutes(AdvanceRouting { view, routes })
+        }
         0x8E => SegReply::AdvanceLoad(RangeTraffic {
             hot_key: if input.flag()? { Some(input.feed_key()?) } else { None },
             cool: input.flag()?,

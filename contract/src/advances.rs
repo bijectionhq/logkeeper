@@ -173,6 +173,20 @@ pub struct OwnerPage {
     pub successors: Vec<OwnerCursor>,
 }
 
+/// A scoped interval lookup in the keeper-owned directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvanceRouting {
+    pub view: u64,
+    pub routes: Vec<OwnerRoute>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerRoute {
+    pub stream: AdvanceStream,
+    pub owners: Vec<KeeperId>,
+    pub active: bool,
+}
+
 /// Sampled high and low water for one range at a ranked owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RangeTraffic {

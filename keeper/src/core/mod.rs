@@ -222,7 +222,7 @@ impl Segments {
         wall_us: i64,
         request: SegRequest,
     ) -> (SegReply, Vec<Event>) {
-        if matches!(request, SegRequest::Witness { .. } | SegRequest::ReadAdvances { .. } | SegRequest::AdvancePosition { .. } | SegRequest::OwnerAdvance { .. }) {
+        if matches!(request, SegRequest::Witness { .. } | SegRequest::ReadAdvances { .. } | SegRequest::AdvancePosition { .. } | SegRequest::AdvanceRoutes { .. } | SegRequest::OwnerAdvance { .. }) {
             return refused(SegRefusal::Malformed);
         }
         let expired = self.expire(now_ms);
@@ -242,7 +242,7 @@ impl Segments {
     ) -> Decision {
         match request {
             SegRequest::Genesis { genesis } => return self.genesis(caller, now_ms, genesis),
-            SegRequest::Witness { .. } | SegRequest::ReadAdvances { .. } | SegRequest::AdvancePosition { .. } | SegRequest::OwnerAdvance { .. } => {
+            SegRequest::Witness { .. } | SegRequest::ReadAdvances { .. } | SegRequest::AdvancePosition { .. } | SegRequest::AdvanceRoutes { .. } | SegRequest::OwnerAdvance { .. } => {
                 return refused(SegRefusal::Malformed);
             }
             _ => {}
@@ -257,7 +257,7 @@ impl Segments {
             Err(decision) => return decision,
         };
         let decision = match request {
-            SegRequest::Genesis { .. } | SegRequest::Witness { .. } | SegRequest::ReadAdvances { .. } | SegRequest::AdvancePosition { .. }
+            SegRequest::Genesis { .. } | SegRequest::Witness { .. } | SegRequest::ReadAdvances { .. } | SegRequest::AdvancePosition { .. } | SegRequest::AdvanceRoutes { .. }
             | SegRequest::OwnerAdvance { .. } => {
                 unreachable!("handled in decide")
             }
