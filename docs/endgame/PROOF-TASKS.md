@@ -1092,7 +1092,7 @@ question: Proved in `verification/lean/Logkeeper/Feed/Restart.lean`: (1) `restar
   it needs its own regression or should be dropped.
 
 ## AUDIT3-S1-first-limit `RangeIndex::first` returns the `limit` least sequences above the cursor
-status: todo
+status: claimed LK-A 2026-12-07
 files: keeper/src/advances/index.rs; verification/lean/Logkeeper/Feed/RangeIndex.lean
 obligation: For any visit order of the prefix nodes that `visit` yields for a valid range, and
   any `after` and `limit`, the set `first` returns equals the `limit` least elements of the union
