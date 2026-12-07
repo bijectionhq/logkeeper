@@ -6,6 +6,7 @@ import Logkeeper.Feed.OwnerReplay
 import Logkeeper.Feed.OwnerCertification
 import Logkeeper.Feed.IdleWatermark
 import Logkeeper.Feed.PredecessorRetention
+import Logkeeper.Feed.ViewCasRecovery
 import Logkeeper.History.ForkDescent
 import Logkeeper.ColdImage
 import Logkeeper.HeadAnnex
