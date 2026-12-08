@@ -1,0 +1,190 @@
+# SHARD-v2: one version line, one database per shard
+
+Status: **adopted by the owner on 2026-12-09**, who ordered its implementation end to end on RTDB main. SHARD-v2 replaces the parts of SHARD-v1 it names. Everything else in SHARD-v1 stands, including the §0–§5 model and the §13 as-built record. N = 1 is unchanged.
+
+Origin: three independent designers reviewed SHARD-v1 as implemented. Over five rounds they wrote independent reviews, settled their disagreements, and signed off. All three signed rev 3. Two splits that remained were decided by a ruling, marked **[ruling]**. Tags (A), (B) and (C) name the designer behind an edit. Section numbers in parentheses, such as "(§7)" inside §1, refer to SHARD-v1 where they name a SHARD-v1 concept.
+
+## 1. What stays from SHARD-v1
+
+- Home's sequencer grants `(version, time)` per batch, on arrival. There is one version line, with early binding. Shards write version-monotone streams. `Version` and `Lsn` stay distinct types.
+- Also kept:
+  - global-record placement (§7), with the narrowing below;
+  - epochs (V9);
+  - place-prefixed iids;
+  - per-shard catalog roots with a split frontier/through;
+  - receipts at the anchor;
+  - undeclared tables at HOME;
+  - E-WINDOW's principle that no decision reads a clock.
+- **A13 is kept** (A). A shard stamps home's global records at their own version `vg`, and claims compare against home's versions. That is about the version line, not stage 1.
+- **A21 is kept** (A), with its shipping step now going to per-shard databases:
+  - a possibly-landed home global keeps gating until recovery reads it back;
+  - retention-only globals are shipped and don't gate;
+  - a resumed home covers its adopted frames.
+- **Unchanged:** flush, park, wake, fork, restore, split and merge (A).
+- **A20, restated for `Xact`** (C, blocking; wording A). The gate starts when the global's version `vg` is assigned. The global's append waits until every `Xact` below `vg` is decided. A `Place` that involves a participant waits for that participant's open `Xact` (A). Without this, a `Restored{cap=400}` at 502 could commit while `Xact(500)` is still open on a non-home coordinator. `Xact(500)` would then commit everywhere above the cap.
+- **No per-shard block leases**: they break strict serializability. There is one grant order. The sequencer runs as its own task, so a hot HOME table can't delay grants. Home has a warm standby that tails home's log.
+
+## 2. Storage: one Logkeeper database per shard; stage 1 is deleted
+
+- Every shard owns its own Logkeeper database, home included. Stage 1, where streams were multiplexed into home's log, has no production role. The testkit runs stage 2 over in-memory logs.
+- **Deleted:**
+  - A1;
+  - A10 (home folding every stream's witnesses);
+  - A19;
+  - the shared-log trim of §8 (TrimLedger, TrimGate, the 2U bound);
+  - home's role as a multi-stream appender.
+- The first split creates the new shard's database. That is the only cost stage 1 used to avoid.
+
+## 3. Completeness: the home `Mark`; idle markers are deleted
+
+- **Record:** `Mark{w, lease_v, lease_t, last_grant: Delta | Full}` in home's stream. `through_t` is dropped because it overlapped `lease_t` (A).
+  - A delta lists only the shards whose `last_grant` changed since the last Mark.
+  - A full Mark lists every shard. Every K-th Mark is full, and so is the Mark folded into each home root checkpoint, so a reader starting at a root never scans back to genesis (A, B, C).
+- **Participants owe versions** (A, B; the gap all of them found). `last_grant_s` counts every version at which s owes a record, including a version where s is an `Xact` participant. At `(v, v+1)` the sequencer lists each predicted participant in the Mark delta at v. A participant that is idle otherwise therefore can't look complete before its copy of `Xact(v)` lands.
+- **Written when:** home folds the Mark into its own batch, coalesced to one append per keeper round. It writes one:
+  1. on demand, when a reader or a feed asks;
+  2. at lease extension;
+  3. as a backstop, every `mark_backstop` (default 100 ms, tunable), only while a follower or feed is attached and some grant is unaccounted for.
+
+  **[ruling]** The backstop stays. A pool node that can't reach home has no other way to advance. The "attached" state is a lease-like registration that home tracks, and it expires (B's note, accepted).
+- **Never written** while home is idle, or at N = 1.
+- **Reader check, V5′** (C, B: one text). Take the earliest durable Mark with `w ≥ v`, plus the latest full vector at or before it. Read the vector from the root of roots if home's log is trimmed. Shard s is complete through v iff:
+  - s has a frame at or above `min(last_grant_s, v)`, or is fenced past it. A participant's copy at u counts as its frame at u.
+
+  Every participant, or its successor under X6, writes a copy at every version u it owes. The copy is the `Xact` copy, the `Refuse` copy, or a `Void` copy when u was voided (C, rev 3). So one clause is enough. There is no "coordinator fenced, therefore complete" shortcut. Without that rule, a participant's unframed plain grant below a voided u could land after a reader had already passed it (C's and A's round-5 finding). The check is conservative when `last_grant_s > v`. A frame at g proves s complete through g, by monotonicity.
+- **Feed latency:**
+  - with an ask: one keeper round after the ask, plus the slowest active shard's lag;
+  - without one: at most `mark_backstop` plus one round.
+- **Deleted:**
+  - shard-written idle markers;
+  - the IdleMarker section;
+  - the marker table and MARKERS_KEPT;
+  - the marker timer each shard runs;
+  - A7;
+  - A12 (invisible marker versions);
+  - `prev_s`.
+
+## 4. Cross-shard: one `Xact` record; Slot / Settle / Apply / Void are deleted
+
+Notation: coordinator C, participant p, and v, the transaction's version.
+
+- **X1 Hold.** The sequencer grants `(v, v+1)` to C and names the predicted participants. It sends `Hold v` to each participant, and grants that participant nothing above v until the participant **acknowledges** the hold (C). A lost message would otherwise let p resolve above v without knowing.
+- **X2 Durable prefix.** p answers C's read at `v−1` only from its durable stream, and only once every grant to p below v is framed and durable or voided (C). C appends `Xact(v)` only after every participant has answered on that basis. The check runs in parallel with the reads, so it adds no serial round.
+- **X3 Commit point and outcome.**
+  - C always appends `Xact{v, T, outcome, writes_by_participant}`, covering both versions of its framed grant, with `outcome ∈ {Commit, Refuse}` (A). The record becoming durable is the commit point.
+  - `Refuse` covers the timed window and the transaction's own refusals. Every participant still writes a copy of a `Refuse`, which carries no writes, so completeness never stalls on an idle coordinator (A).
+  - A **void** exists only when C fails before its `Xact` becomes durable (X7).
+- **X4 Copy before later frames.** p may resolve later work in memory over the result straight away. It appends no frame above v before its own copy of `Xact(v)`, in the same batch or an earlier one. The copy is idempotent and keyed by v.
+- **X5 No ack, no root above v before the copy is durable.** A client acknowledgement of work at or above v waits for the batch that holds the copy, and so does p's root `frontier ≥ v`. A read on p at or above v waits for the decision and may take it from C's stream.
+- **X6 Successor.**
+  - A new writer of p reads C's stream through C's installed end before resuming or answering above v, and applies any `Xact` naming p. If home's delivery list is lost, it reads the other shards' tails.
+  - A new writer of C replays its own stream and re-sends its decisions.
+- **X7 Atomic outcome.** v commits iff `Xact(v)` is durable in C's stream: for a failed C, iff it is at or below C's installed end (B). So it commits everywhere or nowhere. Otherwise every participant writes a `Void` copy at v, under the X4 ordering. This `Void` copy, rather than the next plain frame, is what closes the hole. The outcome is decided only by the installed end, never by a timeout or a fence certificate.
+- **X8 Hold timeout.** After `slot_window_max`, p stops waiting and applies X6, failing C over if needed. If a participant never answers C's `v−1` read within `slot_window_max`, C appends `Refuse` (B). This rule exists for liveness only.
+- **X9 Trim.** C trims `Xact(v)` only once every participant's copy is durable, or every participant's root covers v.
+- **X10 Readers and feeds** merge by version. If p's copy isn't in yet, they take p's writes from `Xact(v)` in C's stream. The transaction is emitted once.
+- **Cost:**
+  - Normal case: the X2 wait for a durable prefix, plus one peer round trip, plus one keeper round on C. The participant's whole stream is held for that window.
+  - Worst case: a held participant's coordinator dies. The participant waits `slot_window_max`, plus one detection interval, plus the X6 read (B).
+- **Range holds are deferred.** No format change is needed to add them later. Build them only if testkit measurement at 1–10% cross-shard traffic shows a shard saturating.
+
+## 5. Global records and the gate (V6 narrowed)
+
+- `Place` and `Stream` gate only the giving and receiving shards. A shard failover gates nobody.
+- **[ruling]** Every visible-class global gates grants to shards other than home. That covers definitions, custody revocation, `Restored`, erase and masking.
+  - Globals queued in one gate window are batched at consecutive versions.
+  - Gate windows are spaced at least `gate_window_gap` apart (default 10 keeper rounds, tunable) (B).
+  - Home's own pipeline still speculates past a global, as V6 already allows (B).
+  - B's ack-gating is rejected: it would need to void frames already written, which breaks §7.
+  - A's proposal to stop erase and masking from gating is deferred. It may come later as a relaxation, gated on an audit showing that no write decision reads masked rows.
+  - The erase-campaign rate through this gate is the throughput risk to measure (A).
+- Global records mixed with placed writes stay refused in a cross-shard transaction.
+
+## 6. Time
+
+- **Law V11:**
+  - `t` is non-decreasing in v, and ties are ordered by v.
+  - Time-to-version returns the last version with `t ≤ x`.
+  - The sequencer still emits strict µs, so N = 1 bytes are unchanged.
+  - A testkit mode that emits ties is how the law gets verified.
+- **Timed cross-shard writes are admitted.**
+  - The window is judged once at the coordinator, on home's witnessed bounds: `not_before ≤ witnessed_lo` and `before > witnessed_hi`.
+  - The upper bound is also enforced by `admit_before` on the keeper witness of C's `Xact` append (A). If it fails, the transaction is not committed, and C appends `Refuse` at its next attempt or its successor voids it.
+- **Scoped cross-shard writes stay refused**, as a stated limit, until a placed counter exists.
+
+## 7. Home failover (V9′)
+
+The new home:
+1. reads its installed end;
+2. resumes above `lease_v` and `lease_t` of the last durable Mark;
+3. beacons every shard;
+4. grants nothing until **every shard has either registered the new home epoch or been failed over**. Shards refuse new grants from older home epochs.
+
+A shard that hasn't registered within one detection interval is failed over (A, B). "Failed over" means the Logkeeper head CAS installing the shard's successor has completed, and that successor registers before it accepts grants (B, C). That bounds the stall to one detection interval, which meets req 7.
+
+**[ruling]** Every shard must register, not each shard as it comes; C's per-shard variant is rejected. Scenario: a deposed home still holds unused versions inside its lease. Suppose the new home acknowledges T1 at `v > lease_v` on a shard that has registered. A zombie could then grant T2 at `v' ≤ lease_v` on a shard that hasn't, and acknowledge it after T1. That breaks strict serializability.
+
+A frame granted by the old home stays valid across failover iff:
+1. its version and time are at or below `lease_v` / `lease_t`;
+2. its shard's own Logkeeper epoch is current;
+3. no grant above `lease_v` was ever issued (the lease is durable before any grant above it);
+4. no grant **to a shard other than home** was issued above an uncommitted gating global (§5) (B);
+5. any home-coordinated `Xact` it depends on is at or below home's installed end.
+
+A TLA+ model that includes the zombie must check that no frame granted under an old epoch lands above the successor's first beacon version, and that strict serializability holds across failover.
+
+## 8. Laws
+
+- **Unchanged:** V1–V4, V8.
+- **Restated:** A13, A20 (for `Xact`), A21.
+- **Changed:**
+  - V5′: completeness from the Mark, including owed copies (§3);
+  - V6′: the narrowed gate (§5);
+  - V7′: cross-shard atomicity by `Xact`, X1–X10;
+  - V9′: home failover (§7).
+- **New:**
+  - V10: a shard's log bytes are independent of other shards' traffic;
+  - V11: time (§6).
+- **Removed:**
+  - A1;
+  - A2 (replaced by the stated X cost);
+  - A7, A10, A12, A14, A19;
+  - the §8 trim laws.
+
+## 9. N = 1
+
+At N = 1 there is:
+- no Mark, lease, `Xact`, hold, `Place`, extra database or epoch record;
+- the grant is today's in-process reservation;
+- strict time emission;
+- frames byte-identical to today's apart from the version-flag bit.
+
+Deleting stage 1 changes no N = 1 byte.
+
+## 10. Open: to measure, not to design
+
+- The cross-shard stall at 0.1, 1, 5 and 10% cross-shard traffic. This decides whether range holds are built.
+- `Xact` payload size.
+- The participant stall across AZs. The fallback is a Calvin-style input exchange.
+- Erase-campaign throughput through the §5 gate.
+- Whether the sequencer needs its own process.
+- The cost of creating a database at the first split, against req 6's "no data copy".
+
+## 11. Implementation order (RTDB)
+
+Each wave lands on RTDB main commit by commit. Waves overlap only where their files are disjoint.
+
+1. **Wave 1**
+   - *stage-2 only*: delete stage 1. Home becomes a shard with its own database (§2).
+   - *Xact*: replace Slot/Settle/Apply/Void (§4), with A20 restated (§1).
+   - *time*: V11 and timed cross-shard admission (§6).
+2. **Wave 2**
+   - *Mark*: delete idle markers. Write the home Mark with its triggers and full vectors, including owed participants. Apply V5′ in reads and feeds (§3).
+3. **Wave 3**
+   - *gate*: V6′ narrowing and batched gate windows (§5).
+   - *failover*: V9′, the registration round, and the rules for which frames stay valid (§7).
+4. **Wave 4**
+   - Testkit model laws for V5′, V7′, V9′, V10 and V11.
+   - TLA+ obligations for §4 and §7, filed in PROOF-TASKS and owned by Codex.
+   - Shell rules rebound to the v2 law text, landed with their code.
+   - The §13 as-built record.
