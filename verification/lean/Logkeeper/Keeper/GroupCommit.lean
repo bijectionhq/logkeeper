@@ -165,7 +165,7 @@ theorem replied_witness_time_is_durable (durable : Option Int) (signed : Int) (p
 
 /-- Publishing a nonempty group while `sync_data` is still running exposes
 an event beyond the synced prefix. Releasing the guard before the failure
-latch would instead let the old open-queue result admit another decision. -/
+latch would instead let the old open-queue result allow another decision. -/
 theorem early_publication_and_late_latch_controls :
     (1 : Nat) > syncedCount ([] : List Nat) [1] .syncing ∧
     mayDecide .queued = .openQueue ∧ mayDecide (finishIo true false) = .refuseFailure := by decide
