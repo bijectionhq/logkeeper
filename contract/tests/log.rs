@@ -128,7 +128,7 @@ fn changing_any_genesis_field_changes_the_id() {
             }
         }),
         ("members", |g| g.members[0].keeper = KeeperId(9)),
-        ("member zone", |g| g.members[0].zone = "z".to_owned()),
+        ("member zone", |g| g.members[0].zone = Zone::new("z").unwrap()),
         ("masking_base", |g| g.masking_base = Lsn(4)),
         ("nonce", |g| g.nonce += 1),
     ];

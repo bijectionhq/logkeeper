@@ -13,7 +13,6 @@ use std::{
 };
 
 use logkeeper_contract::{
-    Birth,
     Appended, BatchSeal, BoxFuture, Checkpoint, DbRef, Digest32, Head, Lsn,
     ReadResult, Record, Refusal, ResealFailed, SegmentId, SegmentRef, WriteResult,
     Writer,
@@ -143,8 +142,8 @@ mod tests {
 
     use bytes::Bytes;
     use logkeeper_contract::{
-        CellId, DbId, DbRef, Ending, Head, Heads, Lsn, Maintenance, Next, NoRoots, NodeId, PoolId,
-        HeadReads, Record, Refusal, WriteError,
+        Birth, CellId, DbId, DbRef, Ending, Head, HeadReads, Heads, Lsn, Maintenance, Next,
+        NoRoots, NodeId, PoolId, Record, Refusal, WriteError,
     };
 
     use crate::MemoryLog;

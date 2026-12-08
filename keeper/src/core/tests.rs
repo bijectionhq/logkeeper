@@ -5,7 +5,7 @@ use std::sync::Arc;
 use logkeeper_contract::{
     BatchSeal, CellId, Checkpoint, DbId, DbRef, Digest32, FenceCertificate, KeeperId, LOG_FORMAT,
     Lsn, Member, NodeId, PoolId, Predecessor, Record, Scope, SegmentGenesis, SegmentId, SegmentRef,
-    chain_base, chain_step, root_digest,
+    Zone, chain_base, chain_step, root_digest,
 };
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
 use logkeeper_testkit::TestIdentities;

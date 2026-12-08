@@ -1122,10 +1122,15 @@ fn unmaterialized_forks(loss: Option<&LossEvidence>) -> (DbRef, Head, DbRoots, I
         db: DbId(120),
         ..db()
     };
+    let cut = Cut {
+        through: cap,
+        chain: fork_chain(&previous, cap),
+        last_masking: previous.last_masking.min(cap),
+    };
     let head = Head::Cold(ColdImage {
         root: Bytes::from_static(b"leaf-root"),
         basis: fork_basis(previous),
-        cut: Cut { through: cap, chain: fork_chain(&previous, cap), last_masking: previous.last_masking.min(cap) },
+        cut,
     });
     let mut proof = ancestor.proof(4, 4, walk, Anchor::Root);
     proof.steps.extend(ancestor.rest(4));
@@ -1249,13 +1254,14 @@ fn a_fetched_root_cycle_exhausts_the_proof_budget() {
         max_fetches: 2,
     };
     let cap = cp.through;
+    let chain = fork_chain(&cp, cap);
     let head = Head::Cold(ColdImage {
         root: Bytes::from_static(b"child-root"),
         basis: RootBasis::Fork {
             parent: Box::new(cp),
             cap,
         },
-        cut: Cut { through: cap, chain: fork_chain(&cp, cap), last_masking: Lsn(0) },
+        cut: Cut { through: cap, chain, last_masking: Lsn(0) },
     });
     let mut ancestor = Seg::new(2, 1, Predecessor::Empty);
     ancestor.records.push(rec(b"ancestor"));
@@ -1438,10 +1444,11 @@ fn proofs_anchor_across_a_database_moved_to_another_pool() {
         cp3.chain,
         RootBasis::Checkpoint(Box::new(cp3.clone())),
     );
+    let chain = cp3.chain;
     let parked = Head::Cold(ColdImage {
         root: Bytes::from_static(b"root3"),
         basis: RootBasis::Checkpoint(Box::new(cp3)),
-        cut: Cut { through: Lsn(7), chain: cp3.chain, last_masking: Lsn(0) },
+        cut: Cut { through: Lsn(7), chain, last_masking: Lsn(0) },
     });
     let mut across = proof.clone();
     across

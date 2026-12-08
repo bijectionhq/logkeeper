@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    AdvanceStream, FeedKeyRange, OwnerAdvance, OwnerCursor, OwnerPage, SourceAdvance, SourceIncarnation, BatchSeal, CellId, DbId, DbRef, FenceCertificate, IdentitySignature, KeeperId, LOG_FORMAT,
-    Lsn, Member, NodeId, PoolId, Predecessor, Record, Scope, SealAdvance, SegmentGenesis, Signature, SignedFenced,
-    SignedWitness,
+    AdvanceStream, BatchSeal, CellId, DbId, DbRef, FeedKey, FeedKeyRange, FenceCertificate,
+    IdentitySignature, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, OwnerAdvance, OwnerCursor,
+    OwnerPage, PoolId, Predecessor, Record, Scope, SealAdvance, SegmentGenesis, Signature,
+    SignedFenced, SignedWitness, SourceAdvance, SourceIncarnation,
 };
 
 use super::{

@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn node_targets_differ_by_node_zone_and_index() {
-        let t = |n: u128, z: &str, i: usize| node_target(NodeId(n), z, i);
+        let t = |n: u128, z: &str, i: usize| node_target(NodeId(n), &Zone::new(z).unwrap(), i);
         assert_ne!(t(1, "z0", 0), t(1, "z0", 1));
         assert_ne!(t(1, "z0", 0), t(1, "z1", 0));
         assert_ne!(t(1, "z0", 0), t(2, "z0", 0));

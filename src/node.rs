@@ -449,7 +449,14 @@ impl KeeperDirectory {
 mod tests {
     use super::*;
     use logkeeper_net::Discovery as _;
-    use logkeeper_testkit::MemoryHints;
+
+    struct EmptyHints;
+
+    impl HintStore for EmptyHints {
+        fn get(&self, _key: String) -> BoxFuture<'_, Result<Option<Vec<u8>>, crate::RegisterError>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
 
     fn config(json: &str) -> NodeConfig {
         serde_json::from_str(json).unwrap()
@@ -507,7 +514,7 @@ mod tests {
         assert!(parse(r#","discovery":{"mode":"hints","zones":[""]}"#).is_err());
         assert!(parse(r#","keeper_hints":true"#).is_err());
         assert!(KeeperDirectory::new(
-            Arc::new(MemoryHints::new()), CellId::new("c").unwrap(), Vec::new(), default_buckets(), [],
+            Arc::new(EmptyHints), CellId::new("c").unwrap(), Vec::new(), default_buckets(), [],
         ).is_err());
     }
 
@@ -525,7 +532,7 @@ mod tests {
         let far = u64::MAX / 2;
         let seeded = || HintDiscovery::new(
             [(KeeperId(1), "seed:1".to_owned())],
-            MemberLookup::new(Arc::new(MemoryHints::new()), CellId::new("c").unwrap(), vec![Zone::new("a").unwrap()]),
+            MemberLookup::new(Arc::new(EmptyHints), CellId::new("c").unwrap(), vec![Zone::new("a").unwrap()]),
         );
         let discovery = seeded();
         assert_eq!(discovery.locate(KeeperId(1)).await.unwrap(), "seed:1");

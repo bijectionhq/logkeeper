@@ -553,8 +553,9 @@ mod tests {
 
     use bytes::Bytes;
     use logkeeper_contract::{
-        Birth, CellId, DbId, DbRef, Heads, Lsn, Maintenance, Next, NoRoots, NodeId, PoolId, HeadReads, SegmentReads, Record,
-        Refusal, Scope, UnknownCause, WriteError,
+        AdvanceStream, Birth, CellId, DbId, DbRef, FeedKeyRange, HeadReads, Heads, KeeperId, Lsn,
+        Maintenance, Next, NoRoots, NodeId, OwnerCursor, PoolFeed, PoolId, Record, Refusal, Scope,
+        SegmentReads, UnknownCause, WriteError,
     };
 
     use super::{FaultLog, LogCall};

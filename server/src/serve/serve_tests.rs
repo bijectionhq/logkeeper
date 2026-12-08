@@ -242,7 +242,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     let append = Arc::new(move |at: u64, previous| {
         let record = logkeeper_testkit::sealed_fixture(false, b"forward");
         let chain = chain_step(&previous, &record);
-        let plain = plain_root(Lsn(at), [record.plain_commit]).unwrap();
+        let plain = plain_root(Lsn(at), [record.plain_commit].into_iter()).unwrap();
         let seal = BatchSeal::sign_batch(&signer, segment, Lsn(at), Lsn(at - 1), previous, chain, plain, Lsn(at - 1));
         assert!(matches!(append_store.step(writer.caller(), SegRequest::Append {
             segment, at: Lsn(at), records: vec![record], seal,
@@ -891,7 +891,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
     let append = |at, previous, targets: &[KeeperId]| {
         let record = logkeeper_testkit::sealed_fixture(false, b"view mutation");
         let chain = chain_step(&previous, &record);
-        let plain = plain_root(Lsn(at), [record.plain_commit]).unwrap();
+        let plain = plain_root(Lsn(at), [record.plain_commit].into_iter()).unwrap();
         let seal = BatchSeal::sign_batch(&signer, segment, Lsn(at), Lsn(at - 1), previous, chain, plain, Lsn(at - 1));
         for keeper in targets {
             let store = endpoints.read().unwrap()[keeper].clone();
