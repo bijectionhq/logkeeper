@@ -618,6 +618,8 @@ The client's public surface gains no concrete writer type: callers hold `Box<dyn
   `law::transition`, as `Log::seal` does.
 - A private `MemoryWriter` implements `Writer`.
 - `MemoryLog::handle(..)` gains `roots: Arc<dyn RootFetch>`.
+- `MemoryLogWorld::retained_bytes(&self, db: &DbRef) -> u64`: the sealed record bytes of `db`'s segments not yet
+  dropped, the open segment's appends included, from per-segment counters (no record reads). A test-world read, not a role-trait method.
 - `conformance::LogHarness` becomes:
 
 ```rust

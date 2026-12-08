@@ -97,6 +97,7 @@ impl MemoryLog {
                                 genesis,
                                 signer,
                                 records: Vec::new(),
+                                bytes: 0,
                                 batch_ends: Default::default(),
                                 fenced: false,
                                 base,

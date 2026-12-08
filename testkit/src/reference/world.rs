@@ -18,6 +18,9 @@ pub(super) struct Segment {
     pub(super) signer: logkeeper_contract::Signer,
     /// Ciphertext records sealed under `K_S`.
     pub(super) records: Vec<Record>,
+    /// The sum of `records`' sealed lengths (`Record::len`), kept by
+    /// `append_batch` so `MemoryLogWorld::retained_bytes` reads no record.
+    pub(super) bytes: u64,
     /// The signed root at each batch end, kept independently of the records.
     pub(super) batch_ends: BTreeMap<Lsn, Digest32>,
     pub(super) fenced: bool,
@@ -99,6 +102,7 @@ impl Segment {
         let at = Lsn(self.end().0 + 1);
         let start = self.records.len();
         self.records.extend(records);
+        self.bytes += self.records[start..].iter().map(|record| record.len() as u64).sum::<u64>();
         let root = logkeeper_contract::plain_root(at, self.records[start..].iter().map(|r| r.plain_commit))
             .expect("bounded batch");
         self.batch_ends.insert(self.end(), root);
@@ -167,4 +171,25 @@ impl MemoryLogWorld {
     pub fn set_max_segment_records(&mut self, max_records: u64) {
         self.max_segment_records = max_records;
     }
+
+    /// The bytes `db`'s log holds: the sealed record bytes (`masking u8 ‖
+    /// nonce ‖ ct ‖ tag`, `Record::len`) of every segment of `db` not yet
+    /// dropped by `Maintenance::drop_segment`. The open (Hot, unsealed)
+    /// segment counts with every record appended to it so far, so the sum
+    /// grows with each append, and falls by exactly a segment's bytes when
+    /// that segment is dropped. A `trim` does not lower it: the reference
+    /// keeps a trimmed prefix's records until the segment is dropped.
+    /// Read-only and cheap: a sum of per-segment counters kept on append,
+    /// with no record read. The world is the reference's keepers, so these
+    /// are the bytes they hold, not a file size.
+    pub fn retained_bytes(&self, db: &DbRef) -> u64 {
+        self.segments
+            .values()
+            .filter(|segment| !segment.dropped && segment.genesis.db == *db)
+            .map(|segment| segment.bytes)
+            .sum()
+    }
 }
+
+#[cfg(test)]
+mod tests;
