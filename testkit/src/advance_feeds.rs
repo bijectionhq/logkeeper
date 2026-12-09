@@ -1,15 +1,43 @@
-use std::{collections::{BTreeMap, HashMap}, sync::Arc};
+use std::{collections::{BTreeMap, HashMap}, sync::Arc, time::Duration};
 
 use logkeeper_contract::{
-    AdvanceStream, BatchSeal, FeedKeyRange, KeeperId, OwnerCursor, OwnerPage, OwnerReadError, SealAdvance,
+    AdvanceStream, BatchSeal, FeedKeyRange, HeldAdvance, KeeperId, OwnerCursor, OwnerPage, OwnerReadError, SealAdvance,
     SegmentGenesis, SegmentId, SourceAdvance, SourceIncarnation,
 };
 use logkeeper_keeper::OwnerStream;
+use tokio::sync::Notify;
 
 #[derive(Default)]
 pub(crate) struct AdvanceFeeds {
     observations: Vec<(KeeperId, i64, SealAdvance)>,
     owners: HashMap<(AdvanceStream, KeeperId), Feed>,
+    /// Notified on every recorded observation: what a held read waits on.
+    changed: Arc<Notify>,
+}
+
+/// A held tail read over the fixture feeds, as a keeper owner holds it:
+/// wait until `position` passes `cursor` or `bound` elapses, woken by each
+/// recorded observation. Nothing polls.
+pub(crate) async fn hold(
+    changed: Arc<Notify>, cursor: &OwnerCursor, bound: Duration,
+    position: impl Fn() -> Result<OwnerCursor, OwnerReadError>,
+) -> Result<HeldAdvance, OwnerReadError> {
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        let mut notified = std::pin::pin!(changed.notified());
+        // Registered before the tail is read, so no observation is missed.
+        notified.as_mut().enable();
+        let tail = position()?;
+        if tail.generation == cursor.generation && tail.seq < cursor.seq {
+            return Err(OwnerReadError::Invalid);
+        }
+        if cursor.passed_by(&tail) {
+            return Ok(HeldAdvance::Advanced { tail });
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return Ok(HeldAdvance::Elapsed);
+        }
+    }
 }
 
 struct Feed {
@@ -28,6 +56,11 @@ impl AdvanceFeeds {
             sequence, segment, db: genesis.db.clone(), feed_key: genesis.feed_key.clone(), seal, genesis,
         };
         self.observations.push((keeper, at_us, evidence));
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn changed(&self) -> Arc<Notify> {
+        Arc::clone(&self.changed)
     }
 
     pub(crate) fn page(

@@ -421,12 +421,22 @@ impl Log {
     async fn call(&self, keeper: KeeperId, request: SegRequest) -> Result<SegReply, PortError> {
         self.segments.io.call(keeper, request).await
     }
+
+    async fn call_held(&self, keeper: KeeperId, request: SegRequest, hold: Duration) -> Result<SegReply, PortError> {
+        self.segments.io.call_within(keeper, request, hold).await
+    }
 }
 
 impl KeeperIo {
     async fn call(&self, keeper: KeeperId, request: SegRequest) -> Result<SegReply, PortError> {
+        self.call_within(keeper, request, Duration::ZERO).await
+    }
+
+    /// A call the keeper may hold for up to `hold` before it answers: the
+    /// call timeout runs from the end of the hold.
+    async fn call_within(&self, keeper: KeeperId, request: SegRequest, hold: Duration) -> Result<SegReply, PortError> {
         match tokio::time::timeout(
-            self.config.call_timeout,
+            self.config.call_timeout.saturating_add(hold),
             self.port.call(keeper, request),
         )
         .await

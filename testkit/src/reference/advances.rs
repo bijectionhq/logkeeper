@@ -1,7 +1,8 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use logkeeper_contract::{
-    AdvanceStream, BatchSeal, BoxFuture, FeedKeyRange, KeeperId, OwnerCursor, OwnerPage, OwnerReadError,
+    AdvanceStream, BatchSeal, BoxFuture, FeedKeyRange, HeldAdvance, KeeperId, OwnerCursor, OwnerPage, OwnerReadError,
     PoolFeed, ReadResult, Refusal, SegmentRef,
 };
 
@@ -40,6 +41,19 @@ impl PoolFeed for MemoryLog {
             if view == 0 { return Err(Refusal::Busy); }
             let owner = *owners.first().ok_or(Refusal::Unreachable)?;
             self.lock().advances.position(stream, owner).map_err(read_error)
+        })
+    }
+
+    fn await_advance<'a>(
+        &'a self, view: u64, cursor: &'a OwnerCursor, bound: Duration,
+    ) -> BoxFuture<'a, ReadResult<HeldAdvance>> {
+        Box::pin(async move {
+            self.check_stream(&cursor.stream)?;
+            if view == 0 { return Err(Refusal::Busy); }
+            let changed = self.lock().advances.changed();
+            crate::advance_feeds::hold(changed, cursor, bound, || {
+                self.lock().advances.position(&cursor.stream, cursor.owner)
+            }).await.map_err(read_error)
         })
     }
 }

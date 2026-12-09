@@ -11,11 +11,12 @@
 
 use crate::{ColdImage, Cut};
 use std::fmt;
+use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper_law as law;
 
-use crate::advances::{AdvanceStream, FeedKeyRange, OwnerCursor, OwnerPage};
+use crate::advances::{AdvanceStream, FeedKeyRange, HeldAdvance, OwnerCursor, OwnerPage};
 use crate::api::{Appended, BoxFuture, Feed, Fresh, Page, Query, RecoveryBound, Witnessed};
 use crate::basis::{Predecessor, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointEvidence, drop_admitted};
@@ -176,6 +177,22 @@ pub trait PoolFeed: Send + Sync {
         view: u64,
         owners: &'a [KeeperId],
     ) -> BoxFuture<'a, ReadResult<OwnerCursor>>;
+
+    /// Wait at `cursor.owner`, under pool view `view`, for its tail of
+    /// `cursor.stream` to pass `cursor` ([`OwnerCursor::passed_by`]) or for
+    /// the range to close, and answer [`HeldAdvance::Advanced`] with the
+    /// tail; or answer [`HeldAdvance::Elapsed`] once `bound` elapses first.
+    /// The owner holds the read and wakes it on its own append: nothing
+    /// polls. A bound over [`crate::MAX_ADVANCE_HOLD_MS`] is served by
+    /// successive holds. Dropping the future cancels the read. An owner
+    /// move, a view the owner no longer serves, or a cap on held reads ends
+    /// it with the refusal [`Self::advance_position`] gives.
+    fn await_advance<'a>(
+        &'a self,
+        view: u64,
+        cursor: &'a OwnerCursor,
+        bound: Duration,
+    ) -> BoxFuture<'a, ReadResult<HeldAdvance>>;
 }
 
 /// Database reads that begin at the head register.

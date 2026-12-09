@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use bytes::Bytes;
 use logkeeper_contract::{
-    AdvanceStream, Birth, ColdImage, FeedKey, FeedKeyRange, HeadVersion, Heads, Lsn, Next, PoolFeed,
-    Refusal, Scope, SealAdvance,
+    AdvanceStream, Birth, ColdImage, FeedKey, FeedKeyRange, HeadVersion, Heads, HeldAdvance, Lsn, Next, OwnerCursor,
+    PoolFeed, Refusal, Scope, SealAdvance,
 };
 
 use super::support::{LogHarness, record};
@@ -72,4 +74,26 @@ where
     assert_eq!(unique.last().unwrap().seal.last, Lsn(3));
     assert!(!unique.last().unwrap().links_onto(unique.first().unwrap()));
     assert!(reader.advance_position(&stream, 1, &owners).await.unwrap().seq >= cursor.seq);
+
+    // A held read at the owner's tail waits out its bound; one the tail
+    // passed is answered at once with the tail.
+    let tail = reader.advance_position(&stream, 1, &owners).await.unwrap();
+    assert_eq!(reader.await_advance(1, &tail, Duration::from_millis(20)).await, Ok(HeldAdvance::Elapsed));
+    let origin = OwnerCursor { seq: 0, ..tail.clone() };
+    assert_eq!(
+        reader.await_advance(1, &origin, Duration::from_secs(10)).await,
+        Ok(HeldAdvance::Advanced { tail: tail.clone() }),
+    );
+    // A held read is woken by the next append, well before its bound.
+    let held = reader.await_advance(1, &tail, Duration::from_secs(10));
+    let (held, appended) = tokio::join!(held, writer.append(Lsn(4), vec![record(b"record")]));
+    appended.unwrap();
+    let next = match held {
+        Ok(HeldAdvance::Advanced { tail }) => tail,
+        other => panic!("the append did not end the held read: {other:?}"),
+    };
+    assert!(tail.passed_by(&next));
+    assert_eq!(next.owner, tail.owner);
+    // Outside the reader's pool the held read is refused, as every read is.
+    assert_eq!(harness.outsider().await_advance(1, &tail, Duration::from_millis(20)).await, Err(Refusal::NotInScope));
 }

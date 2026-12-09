@@ -10,11 +10,11 @@ use std::sync::Arc;
 use logkeeper_contract::Caller;
 use logkeeper_keeper::{ KeeperIdentity, Segments, WitnessSigner};
 use logkeeper::{KeeperPort, PortError};
-use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
+use logkeeper_proto::{AdvanceHold, Event, SegRefusal, SegReply, SegRequest, SegState};
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
-    AdvanceStream, BatchSeal, CellId, DbId, IdentitySigner, KeeperId, KeyDigest, Lsn, Member, NodeId, OwnerReadError, PoolId,
-    SegmentId, Signer, chain_step,
+    AdvanceStream, BatchSeal, CellId, DbId, HeldAdvance, IdentitySigner, KeeperId, KeyDigest, Lsn, Member, NodeId, OwnerCursor,
+    OwnerReadError, PoolId, SegmentId, Signer, chain_step,
 };
 use parking_lot::Mutex;
 
@@ -393,6 +393,39 @@ impl MemoryKeepers {
         Ok(k.step(caller, now, wall, request, &self.0.advances))
     }
 
+    /// A held tail read, as a keeper owner holds it: answered once the
+    /// owner's tail passes the held position, or `AdvanceElapsed` at the
+    /// bound. Woken by each recorded observation; dropping the call drops
+    /// the wait.
+    async fn hold_position(
+        &self, caller: &Caller, keeper: KeeperId, stream: &AdvanceStream, hold: AdvanceHold,
+    ) -> Result<SegReply, PortError> {
+        {
+            let faults = self.0.faults.lock();
+            if faults.down.contains(&keeper) || faults.cut.contains(&(caller.key, keeper)) {
+                return Err(PortError::Unreachable);
+            }
+        }
+        if !self.0.keepers.contains_key(&keeper) {
+            return Err(PortError::Unreachable);
+        }
+        if !self.admits_advance(caller, stream) {
+            return Ok(SegReply::Refused(SegRefusal::NotInScope));
+        }
+        if !hold.bounded() {
+            return Ok(SegReply::Refused(SegRefusal::Malformed));
+        }
+        let cursor = OwnerCursor { stream: stream.clone(), owner: keeper, generation: hold.generation, seq: hold.seq };
+        let changed = self.0.advances.lock().changed();
+        let bound = std::time::Duration::from_millis(u64::from(hold.bound_ms));
+        let held = crate::advance_feeds::hold(changed, &cursor, bound, || self.0.advances.lock().position(stream, keeper)).await;
+        Ok(match held {
+            Ok(HeldAdvance::Advanced { tail }) => SegReply::AdvancePosition(tail),
+            Ok(HeldAdvance::Elapsed) => SegReply::AdvanceElapsed,
+            Err(error) => feed_refusal(error),
+        })
+    }
+
     fn admits_advance(&self, caller: &Caller, stream: &AdvanceStream) -> bool {
         caller.scope == stream.scope && !stream.scope.pool.is_reserved()
             && self.0.cell.as_ref().is_none_or(|cell| *cell == stream.scope.cell)
@@ -494,7 +527,12 @@ impl KeeperPort for MemoryPort {
             }
             // One scheduling point each way, so concurrent callers interleave.
             tokio::task::yield_now().await;
-            let reply = self.keepers.deliver(&self.caller, keeper, request);
+            let reply = match request {
+                SegRequest::AdvancePosition { stream, hold: Some(hold), .. } => {
+                    self.keepers.hold_position(&self.caller, keeper, &stream, hold).await
+                }
+                request => self.keepers.deliver(&self.caller, keeper, request),
+            };
             tokio::task::yield_now().await;
             reply
         })

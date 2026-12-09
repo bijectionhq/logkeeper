@@ -370,6 +370,12 @@ impl<L: PoolFeed> PoolFeed for FaultLog<L> {
     ) -> BoxFuture<'a, ReadResult<OwnerCursor>> {
         self.inner.advance_position(stream, view, owners)
     }
+
+    fn await_advance<'a>(
+        &'a self, view: u64, cursor: &'a OwnerCursor, bound: std::time::Duration,
+    ) -> BoxFuture<'a, ReadResult<logkeeper_contract::HeldAdvance>> {
+        self.inner.await_advance(view, cursor, bound)
+    }
 }
 
 impl<L: Maintenance> Maintenance for FaultLog<L> {

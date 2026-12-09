@@ -1,9 +1,10 @@
 use logkeeper::{KeeperPort, KeeperSet, Log, PortError};
 use logkeeper_contract::{
     Birth,
-    AdvanceStream, BoxFuture, FeedKeyRange, Heads, KeeperId, KeyDigest, Lsn, Next, NoRoots, NodeId, PoolFeed, Refusal,
-    Scope,
+    AdvanceStream, BoxFuture, FeedKeyRange, Heads, HeldAdvance, KeeperId, KeyDigest, Lsn, MAX_ADVANCE_HOLD_MS, Next, NoRoots,
+    NodeId, OwnerCursor, PoolFeed, PoolId, Refusal, Scope,
 };
+use std::time::Duration;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
 use logkeeper_testkit::conformance::run_advances;
 use std::sync::Arc;
@@ -72,4 +73,88 @@ async fn the_pool_feed_rejects_bad_evidence_and_cursor_progress() {
         ).unwrap();
         assert_eq!(client.advances(&stream, 1, &owners, None, &stream.range, 1).await, Err(Refusal::Corrupted));
     }
+}
+
+/// Answers every held tail read with one reply, holding an `AdvanceElapsed`
+/// for its whole bound as a keeper does, and records each bound.
+struct HoldPort {
+    reply: SegReply,
+    bounds: std::sync::Mutex<Vec<u32>>,
+}
+
+impl KeeperPort for HoldPort {
+    fn key(&self) -> KeyDigest {
+        [2; 32]
+    }
+
+    fn node(&self) -> NodeId {
+        NodeId(2)
+    }
+
+    fn call(&self, keeper: KeeperId, request: SegRequest) -> BoxFuture<'_, Result<SegReply, PortError>> {
+        let SegRequest::AdvancePosition { hold: Some(hold), .. } = request else {
+            panic!("expected a held tail read");
+        };
+        assert_eq!(keeper, KeeperId(1), "a held read is addressed to the cursor's owner");
+        assert!(hold.bounded());
+        self.bounds.lock().unwrap().push(hold.bound_ms);
+        Box::pin(async move {
+            if self.reply == SegReply::AdvanceElapsed {
+                tokio::time::sleep(Duration::from_millis(u64::from(hold.bound_ms))).await;
+            }
+            Ok(self.reply.clone())
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_read_chains_bounded_holds_and_checks_the_owner_tail() {
+    let world = World::new(Q);
+    let client = |port: Arc<HoldPort>| Log::new(
+        port,
+        world.registers.clone(),
+        world.segment_keys.clone(),
+        KeeperSet::new(world.keepers.members()),
+        cell(),
+        pool(),
+        world.config.clone(),
+        world.keepers.identities(),
+        Arc::new(NoRoots),
+    ).unwrap();
+    let stream = AdvanceStream {
+        scope: Scope { cell: cell(), pool: pool() }, birth: 1, range: FeedKeyRange::default(),
+    };
+    let cursor = OwnerCursor { stream: stream.clone(), owner: KeeperId(1), generation: 5, seq: 3 };
+
+    // A bound past the keeper's maximum is served by successive holds.
+    let elapsed = Arc::new(HoldPort { reply: SegReply::AdvanceElapsed, bounds: Default::default() });
+    let log = client(elapsed.clone());
+    let started = tokio::time::Instant::now();
+    assert_eq!(log.await_advance(1, &cursor, Duration::from_secs(50)).await, Ok(HeldAdvance::Elapsed));
+    assert!(started.elapsed() >= Duration::from_secs(50));
+    assert_eq!(*elapsed.bounds.lock().unwrap(), vec![MAX_ADVANCE_HOLD_MS, MAX_ADVANCE_HOLD_MS, 10_000]);
+
+    let advanced = OwnerCursor { seq: 4, ..cursor.clone() };
+    let replaced = OwnerCursor { generation: 6, seq: 0, ..cursor.clone() };
+    for (reply, expected) in [
+        (SegReply::AdvancePosition(advanced.clone()), Ok(HeldAdvance::Advanced { tail: advanced })),
+        (SegReply::AdvancePosition(replaced.clone()), Ok(HeldAdvance::Advanced { tail: replaced })),
+        // A closed range answers its final tail even at the cursor.
+        (SegReply::AdvancePosition(cursor.clone()), Ok(HeldAdvance::Advanced { tail: cursor.clone() })),
+        (SegReply::AdvancePosition(OwnerCursor { seq: 2, ..cursor.clone() }), Err(Refusal::Corrupted)),
+        (SegReply::AdvancePosition(OwnerCursor { owner: KeeperId(2), ..cursor.clone() }), Err(Refusal::Corrupted)),
+        (SegReply::Refused(SegRefusal::Unavailable), Err(Refusal::Busy)),
+        (SegReply::Refused(SegRefusal::Malformed), Err(Refusal::Corrupted)),
+    ] {
+        let log = client(Arc::new(HoldPort { reply, bounds: Default::default() }));
+        assert_eq!(log.await_advance(1, &cursor, Duration::from_secs(5)).await, expected);
+    }
+
+    // Outside the log's pool the read is refused before any call.
+    let foreign = OwnerCursor {
+        stream: AdvanceStream { scope: Scope { cell: cell(), pool: PoolId::new("other").unwrap() }, ..stream },
+        ..cursor
+    };
+    assert_eq!(log.await_advance(1, &foreign, Duration::from_secs(5)).await, Err(Refusal::NotInScope));
+    assert_eq!(elapsed.bounds.lock().unwrap().len(), 3);
 }

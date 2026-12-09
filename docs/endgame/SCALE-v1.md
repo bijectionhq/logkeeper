@@ -359,6 +359,31 @@ Each replay page checks coverage of the original span before seeking the next po
 A removed prefix or a source backfill gap refuses a span that intersects it.
 At the coordinated cutover, drain and stop the old keeper feed, recreate the derived owner and source feed state, and establish fresh sampled client baselines before admitting feed reads.
 
+**Held tail read (RTDB pass C T29).**
+A pool reader waits for a range to advance with one held read at the owner, never by polling.
+`PoolFeed::await_advance(view, cursor, bound)` sends `SegRequest::AdvancePosition` to `cursor.owner`
+with an `AdvanceHold` carrying the cursor's generation and sequence and a bound of at most
+`MAX_ADVANCE_HOLD_MS` (20 s). The client serves a longer bound as successive holds.
+The owner answers `SegReply::AdvancePosition(tail)` once its tail passes the cursor, either with a later
+sequence in the same generation or with another generation. It answers at once when the range is closed, because the
+final tail and its successors are then readable. Otherwise it answers `SegReply::AdvanceElapsed`
+when the bound runs out. The client returns `HeldAdvance::Advanced { tail }` or
+`HeldAdvance::Elapsed`. There is one position read, and the hold is optional.
+Authorization, the view check and the refusals are the unheld read's. A bound over the maximum, or a cursor
+ahead of the owner's tail, is refused as `Malformed`.
+
+The owner admits a waiter under the stream's journal lock, after reading a tail that does not pass it.
+Every journal operation publishes the tail under that lock, and this wakes exactly the waiters it passes.
+A closed range, a failed journal, a view change in the scope (an owner may have moved) and the end of
+serving wake every waiter concerned. The read then decides again and ends with the unheld read's answer:
+the tail, or `SegRefusal::Unavailable` when the keeper no longer owns the range.
+Resources are bounded. A keeper holds at most `MAX_HELD_ADVANCES` (4,096) reads, and a connection at most
+256. Past either cap, a held read is refused at once with the busy refusal (`SegRefusal::Unavailable`, the client's
+`Refusal::Busy`) and is never queued. A waiter is a fixed size, whatever its wait. The request body's
+transport charge is released once the request is decoded. Dropping the call resets its stream, and the
+keeper then drops the waiter. A closed connection, or a keeper that stops serving, ends every held read
+at once.
+
 **Stream and owners (LKVIEW-v1).** Logkeeper owns both the stream ranges and the membership, in one
 view epoch V per (cell, pool); RTDB never tells Logkeeper about its own shards and only asks by
 feed-key interval. A stream is `S = (cell, pool, range_id)` with `range_id = (start key, end key or

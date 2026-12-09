@@ -471,6 +471,10 @@ pub trait PoolFeed: Send + Sync {
                     limit: usize) -> BoxFuture<'a, ReadResult<OwnerPage>>;
     fn advance_position<'a>(&'a self, stream: &'a AdvanceStream,
                             owners: &'a [KeeperId]) -> BoxFuture<'a, ReadResult<OwnerCursor>>;
+    // Held at cursor.owner until its tail passes cursor or the range closes
+    // (Advanced { tail }), or Elapsed at bound. SCALE-v1 "Held tail read".
+    fn await_advance<'a>(&'a self, view: u64, cursor: &'a OwnerCursor,
+                         bound: Duration) -> BoxFuture<'a, ReadResult<HeldAdvance>>;
 }
 
 /// The capability to write one segment, returned only by `Heads::seal(Next::Hot)`

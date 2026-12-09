@@ -1,8 +1,10 @@
+use std::time::Duration;
+
 use logkeeper_contract::{
-    AdvanceReplayPage, AdvanceReplayPoint, AdvanceVector, MAX_ADVANCES, AdvanceRouting, AdvanceStream, Scope, BoxFuture, FeedKeyRange, KeeperId, OwnerCursor, OwnerPage, OwnerReadError,
+    AdvanceReplayPage, AdvanceReplayPoint, AdvanceVector, MAX_ADVANCE_HOLD_MS, MAX_ADVANCES, AdvanceRouting, AdvanceStream, Scope, BoxFuture, FeedKeyRange, HeldAdvance, KeeperId, OwnerCursor, OwnerPage, OwnerReadError,
     PoolFeed, ReadResult, Refusal,
 };
-use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
+use logkeeper_proto::{AdvanceHold, SegRefusal, SegReply, SegRequest};
 
 use crate::poll_advance_owners;
 
@@ -40,6 +42,40 @@ impl PoolFeed for Log {
                     }
                 })
             }).await.map(|page| page.next).map_err(refusal)
+        })
+    }
+
+    fn await_advance<'a>(
+        &'a self,
+        view: u64,
+        cursor: &'a OwnerCursor,
+        bound: Duration,
+    ) -> BoxFuture<'a, ReadResult<HeldAdvance>> {
+        Box::pin(async move {
+            self.check_advance_scope(&cursor.stream)?;
+            let deadline = tokio::time::Instant::now() + bound;
+            // One held read per keeper bound; a longer bound chains them.
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let hold_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX).min(MAX_ADVANCE_HOLD_MS);
+                let request = SegRequest::AdvancePosition {
+                    stream: cursor.stream.clone(), view, hold: Some(AdvanceHold::after(cursor, hold_ms)),
+                };
+                let hold = Duration::from_millis(u64::from(hold_ms));
+                match self.call_held(cursor.owner, request, hold).await {
+                    Ok(SegReply::AdvancePosition(tail)) if tail.stream == cursor.stream && tail.owner == cursor.owner
+                        && (tail.generation != cursor.generation || tail.seq >= cursor.seq) =>
+                    {
+                        return Ok(HeldAdvance::Advanced { tail });
+                    }
+                    Ok(SegReply::AdvanceElapsed) => {
+                        if hold_ms == 0 || tokio::time::Instant::now() >= deadline {
+                            return Ok(HeldAdvance::Elapsed);
+                        }
+                    }
+                    reply => return Err(refusal(read_error(reply))),
+                }
+            }
         })
     }
 }
