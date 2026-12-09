@@ -74,7 +74,10 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
             point: Some(logkeeper_contract::AdvanceReplayPoint { source, sequence: 3 }), limit: 1,
         },
         SegRequest::AdvanceRoutes { scope: stream.scope.clone(), interval: stream.range.clone(), held: vec![stream.clone()] },
-        SegRequest::AdvancePosition { stream, view: 1 },
+        SegRequest::AdvancePosition { stream: stream.clone(), view: 1, hold: None },
+        SegRequest::AdvancePosition {
+            stream, view: 1, hold: Some(crate::AdvanceHold { generation: u128::MAX - 3, seq: 2, bound_ms: logkeeper_contract::MAX_ADVANCE_HOLD_MS }),
+        },
         SegRequest::Genesis { genesis: g.clone() },
         SegRequest::Append {
             segment: id,
@@ -111,7 +114,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         let bytes = encode_request(&req);
         assert_eq!(bytes[0], VERSION);
         assert_eq!(decode_request(&bytes), Some(req));
-        for older in [0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xFE, 0xFF] {
+        for older in [0xDF, 0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xFE, 0xFF] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_request(&old), None, "old {older:#x} version refused");
@@ -169,6 +172,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
             successors: vec![OwnerCursor { stream: AdvanceStream { birth: 2, ..cursor.stream.clone() }, seq: 0, ..cursor.clone() }],
         }),
         SegReply::AdvancePosition(cursor.clone()),
+        SegReply::AdvanceElapsed,
         SegReply::AdvanceReplayVector([(source, 2)].into()),
         SegReply::AdvanceReplayPage(logkeeper_contract::AdvanceReplayPage {
             changes: vec![logkeeper_contract::AdvanceReplayChange {
@@ -225,7 +229,7 @@ fn every_request_reply_and_event_round_trips_and_refuses_older_versions() {
         assert_eq!(reserved, bytes);
         assert_eq!(decode_reply(&bytes), Some(rep));
         // Every retired segment wire version is refused.
-        for older in [0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xFE] {
+        for older in [0xDF, 0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xFE] {
             let mut old = bytes.clone();
             old[0] = older;
             assert_eq!(decode_reply(&old), None);
@@ -350,4 +354,64 @@ fn fencing_has_one_state_tag_and_refuses_the_retired_reply() {
     bytes[1] = 0x84;
     *bytes.last_mut().unwrap() = 3;
     assert_eq!(decode_reply(&bytes), None);
+}
+
+#[test]
+fn a_held_advance_position_round_trips_and_refuses_torn_or_unknown_holds() {
+    use std::time::Duration;
+
+    use logkeeper_contract::MAX_ADVANCE_HOLD_MS;
+
+    use crate::AdvanceHold;
+
+    let stream = AdvanceStream {
+        scope: Scope { cell: CellId::new("c1").unwrap(), pool: PoolId::new("p1").unwrap() },
+        birth: 1, range: FeedKeyRange::default(),
+    };
+    let cursor = OwnerCursor { stream: stream.clone(), owner: KeeperId(2), generation: 7, seq: 9 };
+    let hold = AdvanceHold::after(&cursor, 1_500);
+    assert_eq!(hold, AdvanceHold { generation: 7, seq: 9, bound_ms: 1_500 });
+    let held = SegRequest::AdvancePosition { stream: stream.clone(), view: 3, hold: Some(hold) };
+    let unheld = SegRequest::AdvancePosition { stream, view: 3, hold: None };
+    assert_eq!(held.hold_bound(), Some(Duration::from_millis(1_500)));
+    assert_eq!(unheld.hold_bound(), None);
+
+    // The hold trails the unheld read: a flag, then generation, sequence and bound.
+    let bytes = encode_request(&held);
+    let plain = encode_request(&unheld);
+    assert_eq!(plain.last(), Some(&0));
+    let prefix = plain.len() - 1;
+    assert_eq!(bytes[..prefix], plain[..prefix]);
+    let mut trailer = vec![1];
+    trailer.extend_from_slice(&7u128.to_be_bytes());
+    trailer.extend_from_slice(&9u64.to_be_bytes());
+    trailer.extend_from_slice(&1_500u32.to_be_bytes());
+    assert_eq!(&bytes[prefix..], trailer.as_slice());
+    assert_eq!(decode_request(&bytes), Some(held));
+    assert_eq!(decode_request(&plain), Some(unheld));
+    for end in 0..bytes.len() {
+        assert_eq!(decode_request(&bytes[..end]), None, "a torn held read at {end} decodes");
+    }
+    let mut unknown = plain.clone();
+    *unknown.last_mut().unwrap() = 2;
+    assert_eq!(decode_request(&unknown), None);
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert_eq!(decode_request(&trailing), None);
+
+    // The held position is exclusive; another generation always passes it.
+    assert!(!hold.passed_by(&cursor));
+    assert!(hold.passed_by(&OwnerCursor { seq: 10, ..cursor.clone() }));
+    assert!(hold.passed_by(&OwnerCursor { generation: 8, seq: 0, ..cursor.clone() }));
+    assert!(hold.ahead_of(&OwnerCursor { seq: 8, ..cursor.clone() }));
+    assert!(!hold.ahead_of(&OwnerCursor { generation: 8, seq: 0, ..cursor.clone() }));
+    assert!(cursor.passed_by(&OwnerCursor { generation: 8, seq: 0, ..cursor.clone() }));
+    assert!(hold.bounded());
+    assert!(AdvanceHold { bound_ms: MAX_ADVANCE_HOLD_MS, ..hold }.bounded());
+    assert!(!AdvanceHold { bound_ms: MAX_ADVANCE_HOLD_MS + 1, ..hold }.bounded());
+
+    let elapsed = encode_reply(&SegReply::AdvanceElapsed);
+    assert_eq!(elapsed, vec![VERSION, 0x92]);
+    assert_eq!(decode_reply(&elapsed), Some(SegReply::AdvanceElapsed));
+    assert_eq!(decode_reply(&[VERSION, 0x92, 0]), None);
 }

@@ -31,7 +31,7 @@ impl PoolFeed for Log {
             self.check_advance_scope(stream)?;
             poll_advance_owners(stream, owners, &stream.range, None, 1, |owner, _, _| {
                 Box::pin(async move {
-                    let request = SegRequest::AdvancePosition { stream: stream.clone(), view };
+                    let request = SegRequest::AdvancePosition { stream: stream.clone(), view, hold: None };
                     match self.call(owner, request).await {
                         Ok(SegReply::AdvancePosition(next)) => Ok(OwnerPage {
                             entries: Vec::new(), next, complete_through: None, successors: Vec::new(),

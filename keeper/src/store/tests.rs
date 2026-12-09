@@ -696,7 +696,7 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
         wire::decode_reply(&wire::encode_reply(&reply)).unwrap()
     };
     let tail = |store: &SegmentStore| {
-        store.step(&caller(), SegRequest::AdvancePosition { stream: stream.clone(), view: 1 }).unwrap()
+        store.step(&caller(), SegRequest::AdvancePosition { stream: stream.clone(), view: 1, hold: None }).unwrap()
     };
     let start = OwnerMutation::Backfill { source, floor: 0, through: 2 };
     for outsider in [
@@ -821,7 +821,7 @@ fn owner_io_completes_while_the_segment_wal_lock_is_held() {
                 view: 1, stream: stream.clone(), interval: stream.range.clone(), cursor: None, limit: 2,
             };
             let page = owner.step(&caller(), read).unwrap();
-            let tail = owner.step(&caller(), SegRequest::AdvancePosition { stream: stream.clone(), view: 1 }).unwrap();
+            let tail = owner.step(&caller(), SegRequest::AdvancePosition { stream: stream.clone(), view: 1, hold: None }).unwrap();
             done.send((page, tail)).unwrap();
         });
         let (page, tail) = finished.recv_timeout(WAIT)

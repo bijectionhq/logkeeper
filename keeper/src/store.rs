@@ -42,7 +42,7 @@ use self::wal::Wal;
 use self::witness::{read_witness, write_witness};
 
 pub use self::commit::WallClock;
-pub use self::owner::OwnerJournal;
+pub use self::owner::{AdvanceWake, Held, MAX_HELD_ADVANCES, OwnerJournal};
 pub use self::source_wal::{SourceBackfill, SourceCut, SourcePage, SourcePosition, SourceWatermark};
 
 /// What a keeper's store is configured with.
@@ -150,13 +150,35 @@ impl SegmentStore {
             SegRequest::ReplayAdvances { stream, view, interval, after, through, point, limit } => {
                 self.owner_journals.replay_page(caller, stream, view, &interval, &after, &through, point, limit as usize, (self.clock)())
             }
-            SegRequest::AdvancePosition { stream, view } => self.owner_journals.position(caller, stream, view, (self.clock)()),
+            SegRequest::AdvancePosition { stream, view, hold } => {
+                self.owner_journals.position(caller, stream, view, hold.as_ref(), (self.clock)())
+            }
             SegRequest::Query { .. } | SegRequest::Read { .. } | SegRequest::Describe { .. } | SegRequest::PlainBatch { .. }
             => {
                 Ok(self.commit.read(caller, request))
             }
             _ => self.commit.decide(caller, request),
         }
+    }
+
+    /// Decides a request the keeper may hold ([`SegRequest::hold_bound`]):
+    /// its answer now, or the wake-up after which the caller decides it
+    /// again with `hold`. The caller owns the bound: once it runs out,
+    /// [`SegmentStore::step`] decides the request without waiting. Every
+    /// other request is [`SegmentStore::step`]'s answer.
+    pub fn hold(&self, caller: &Caller, request: SegRequest) -> io::Result<Held> {
+        match request {
+            SegRequest::AdvancePosition { stream, view, hold: Some(hold) } => {
+                self.owner_journals.hold(caller, stream, view, &hold, (self.clock)())
+            }
+            request => self.step(caller, request).map(Held::Answer),
+        }
+    }
+
+    /// Stop holding reads, when the keeper stops serving: every held read
+    /// decides again at once, and a later hold is refused as busy.
+    pub fn end_holds(&self) {
+        self.owner_journals.end_holds();
     }
 
     /// Read a bounded range of durable source observations for forwarding.

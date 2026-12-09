@@ -9,7 +9,7 @@ use logkeeper_contract::{
 };
 
 use super::{EVENT_VERSION, VERSION};
-use crate::segment::{Event, Fencing, MAX_RECORDS, OwnerMutation, SegRefusal, SegReply, SegRequest, SegState};
+use crate::segment::{AdvanceHold, Event, Fencing, MAX_RECORDS, OwnerMutation, SegRefusal, SegReply, SegRequest, SegState};
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
@@ -325,7 +325,15 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
             point: if input.flag()? { Some(input.replay_point()?) } else { None },
             limit: input.u32()?,
         },
-        16 => SegRequest::AdvancePosition { stream: input.stream()?, view: input.u64()? },
+        16 => SegRequest::AdvancePosition {
+            stream: input.stream()?,
+            view: input.u64()?,
+            hold: if input.flag()? {
+                Some(AdvanceHold { generation: input.u128()?, seq: input.u64()?, bound_ms: input.u32()? })
+            } else {
+                None
+            },
+        },
         14 => SegRequest::OwnerAdvance {
             stream: input.stream()?,
             view: input.u64()?,
@@ -458,6 +466,7 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
             SegReply::AdvanceReplayPage(AdvanceReplayPage { changes, more })
         }
         0x8D => SegReply::AdvancePosition(input.cursor()?),
+        0x92 => SegReply::AdvanceElapsed,
         0x8A => SegReply::PlainBatch(PlainBatch { seal: input.seal()?, commits: input.commits()? }),
         0x8B => SegReply::OwnerAdvanced { seq: input.u64()? },
         _ => return None,

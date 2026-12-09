@@ -34,7 +34,9 @@ mod tests;
 /// `0xE1` adds authenticated directory interval lookup.
 /// `0xE0` adds source-vector positions and retained owner advance replay.
 /// `0xDF` resumes an owner feed from the exact source vector.
-pub const VERSION: u8 = 0xDF;
+/// `0xDE` adds the held advance-position read (an optional hold after the
+/// view) and its `AdvanceElapsed` reply (`0x92`).
+pub const VERSION: u8 = 0xDE;
 
 /// The persisted event version, also recorded in segment WAL and checkpoint headers.
 pub const EVENT_VERSION: u8 = 0xE7;

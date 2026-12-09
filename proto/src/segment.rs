@@ -6,7 +6,7 @@
 //! contract only.
 
 use logkeeper_contract::{
-    AdvanceReplayPage, AdvanceReplayPoint, AdvanceVector, AdvanceRouting, AdvanceStream, Scope, FeedKeyRange, OwnerCheckpoint, OwnerCursor, OwnerPage, RangeTraffic, SourceAdvance, SourceIncarnation, SourceMarker,
+    AdvanceReplayPage, AdvanceReplayPoint, AdvanceVector, AdvanceRouting, AdvanceStream, Scope, FeedKeyRange, MAX_ADVANCE_HOLD_MS, OwnerCheckpoint, OwnerCursor, OwnerPage, RangeTraffic, SourceAdvance, SourceIncarnation, SourceMarker,
     BatchSeal, CellId, Digest32, KeeperId, Lsn, PlainBatch, Record, SegmentGenesis, SegmentId, SignKind,
     SignedFenced, SignedWitness, verify_signature,
 };
@@ -26,6 +26,44 @@ pub enum OwnerMutation {
     Origin,
     Load,
     Relay { predecessor: u64, checkpoint: OwnerCheckpoint, retired_before: Option<u64> },
+}
+
+/// What a held [`SegRequest::AdvancePosition`] waits past, and for how long.
+/// The owner answers once its tail of the stream passes the exclusive
+/// position (`generation`, `seq`) ([`OwnerCursor::passed_by`]) or the range
+/// closes, or [`SegReply::AdvanceElapsed`] once `bound_ms` elapses first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdvanceHold {
+    /// The owner journal generation of the caller's cursor.
+    pub generation: u128,
+    /// The caller's exclusive sequence in that generation.
+    pub seq: u64,
+    /// At most [`MAX_ADVANCE_HOLD_MS`]; the keeper refuses a longer hold as
+    /// [`SegRefusal::Malformed`]. Zero decides at once.
+    pub bound_ms: u32,
+}
+
+impl AdvanceHold {
+    /// The hold waiting past `cursor`'s position for `bound_ms`.
+    pub fn after(cursor: &OwnerCursor, bound_ms: u32) -> Self {
+        Self { generation: cursor.generation, seq: cursor.seq, bound_ms }
+    }
+
+    /// Whether `tail` passes the held position, as [`OwnerCursor::passed_by`].
+    pub fn passed_by(&self, tail: &OwnerCursor) -> bool {
+        tail.generation != self.generation || tail.seq > self.seq
+    }
+
+    /// Whether `tail` is behind the held position in its generation: the
+    /// held position cannot come from this owner.
+    pub fn ahead_of(&self, tail: &OwnerCursor) -> bool {
+        tail.generation == self.generation && self.seq > tail.seq
+    }
+
+    /// Whether the keeper may hold this long ([`MAX_ADVANCE_HOLD_MS`]).
+    pub fn bounded(&self) -> bool {
+        self.bound_ms <= MAX_ADVANCE_HOLD_MS
+    }
 }
 
 /// Whether `seal` is the segment writer's batch signature (`SignKind::Batch`)
@@ -109,7 +147,11 @@ pub enum SegRequest {
         limit: u32,
     },
     AdvanceRoutes { scope: Scope, interval: FeedKeyRange, held: Vec<AdvanceStream> },
-    AdvancePosition { stream: AdvanceStream, view: u64 },
+    /// The owner's tail of `stream`. With `hold`, the owner holds the read
+    /// until its tail passes the held position or the range closes, and
+    /// answers [`SegReply::AdvancePosition`]; or [`SegReply::AdvanceElapsed`]
+    /// when the bound runs out. Refusals are those of the unheld read.
+    AdvancePosition { stream: AdvanceStream, view: u64, hold: Option<AdvanceHold> },
     AdvanceReplayVector { cursor: OwnerCursor },
     ReplayAdvances {
         stream: AdvanceStream,
@@ -123,6 +165,17 @@ pub enum SegRequest {
 }
 
 impl SegRequest {
+    /// How long the keeper may hold this request before it answers: `Some`
+    /// only for a held [`SegRequest::AdvancePosition`].
+    pub fn hold_bound(&self) -> Option<std::time::Duration> {
+        match self {
+            SegRequest::AdvancePosition { hold: Some(hold), .. } => {
+                Some(std::time::Duration::from_millis(u64::from(hold.bound_ms)))
+            }
+            _ => None,
+        }
+    }
+
     /// The segment a request names (its genesis's id for `Genesis`); `None`
     /// for clock and pool advance requests.
     pub fn segment(&self) -> Option<SegmentId> {
@@ -212,6 +265,9 @@ pub enum SegReply {
     Refused(SegRefusal),
     OwnerPage(OwnerPage),
     AdvancePosition(OwnerCursor),
+    /// A held [`SegRequest::AdvancePosition`]'s bound ran out with the
+    /// owner's tail still at the held position.
+    AdvanceElapsed,
     AdvanceReplayVector(AdvanceVector),
     AdvanceReplayPage(AdvanceReplayPage),
     AdvanceRoutes(AdvanceRouting),

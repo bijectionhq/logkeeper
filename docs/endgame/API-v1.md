@@ -667,7 +667,7 @@ signatures are standard, so this changes no bytes on the wire or at rest. `Signe
   predecessor links. `verify_with` allows `2 + 2 * walk.len() + steps.len()` root fetches, using the
   proof's encoded item counts, and returns `ProofError::RootFetchBudget` before issuing any excess fetch.
   `ProofError::ForkParent` covers a parent checkpoint mismatch.
-- Keeper fence and repair requests follow §4.5. Segment wire version `0xDF` and proof tag v19 require
+- Keeper fence and repair requests follow §4.5. Segment wire version `0xDE` and proof tag v19 require
   log format 20. Keeper WAL generations use `LKSEGW27` and checkpoint files use `LKCUT015`, `LKSLOT08`, `LKADV003` and `LKAFLO01`.
 
 ---

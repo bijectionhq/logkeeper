@@ -1,8 +1,11 @@
 mod codec;
+mod holds;
 mod incoming;
 mod traffic;
 mod views;
 
+pub use holds::{AdvanceWake, MAX_HELD_ADVANCES};
+pub use incoming::Held;
 pub(super) use incoming::OwnerJournals;
 
 use std::fs::{File, OpenOptions};
@@ -358,6 +361,7 @@ mod tests {
 
     use crate::core::TestWriter;
 
+    mod held;
     mod ranges;
 
     fn stream() -> AdvanceStream {

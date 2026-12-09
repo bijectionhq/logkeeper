@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use logkeeper_contract::{AdvanceReplayPoint, AdvanceVector, AdvanceStream, Caller, CellId, Digest32, FeedKeyRange, KeeperId, OwnerCheckpoint, OwnerCursor, OwnerReadError, RangeTraffic, Scope, SourceIncarnation, root_digest};
-use logkeeper_proto::{OwnerMutation, SegRefusal, SegReply, ViewSnapshot};
+use logkeeper_proto::{AdvanceHold, OwnerMutation, SegRefusal, SegReply, ViewSnapshot};
 use parking_lot::Mutex;
 
+use super::holds::{AdvanceWake, Holds, MAX_HELD_ADVANCES, Refused};
 use super::{OwnerJournal, codec, traffic::Traffic, views::Views};
 use crate::advances::RETENTION_US;
 use crate::store::{durability::sync_directory, format::ensure_dir};
@@ -39,6 +40,14 @@ impl CheckpointDispatch {
     }
 }
 
+/// A held advance-position read decided now: its answer, or the wake-up
+/// after which the keeper decides it again (`SegmentStore::hold`).
+#[derive(Debug)]
+pub enum Held {
+    Answer(SegReply),
+    Wait(AdvanceWake),
+}
+
 /// Open each journal on its first mutation. A cold open or sync in one
 /// stream never holds the segment WAL lock or a different stream's lock.
 pub(in crate::store) struct OwnerJournals {
@@ -50,6 +59,7 @@ pub(in crate::store) struct OwnerJournals {
     dispatch: Mutex<CheckpointDispatch>,
     views: Views,
     traffic: Mutex<Traffic>,
+    holds: Holds,
 }
 
 impl OwnerJournals {
@@ -57,11 +67,33 @@ impl OwnerJournals {
         let dir = store.join("advance-owner");
         ensure_dir(&dir)?;
         sync_directory(store)?;
-        Ok(Self { dir, cell, owner, journals: Mutex::default(), deadlines: Mutex::default(), dispatch: Mutex::default(), views: Views::default(), traffic: Mutex::default() })
+        Ok(Self {
+            dir, cell, owner, journals: Mutex::default(), deadlines: Mutex::default(), dispatch: Mutex::default(),
+            views: Views::default(), traffic: Mutex::default(), holds: Holds::new(MAX_HELD_ADVANCES),
+        })
+    }
+
+    /// Hold at most `limit` reads instead of [`MAX_HELD_ADVANCES`].
+    #[cfg(test)]
+    pub(in crate::store) fn cap_holds(&mut self, limit: usize) {
+        self.holds = Holds::new(limit);
+    }
+
+    #[cfg(test)]
+    pub(in crate::store) fn held(&self) -> usize {
+        self.holds.held()
     }
 
     pub(in crate::store) fn install_view(&self, scope: Scope, view: u64, snapshot: &ViewSnapshot, now_us: i64) {
-        self.views.install(scope, view, snapshot, now_us);
+        self.views.install(scope.clone(), view, snapshot, now_us);
+        // An owner may have moved: every read held in the scope decides again.
+        self.holds.release_scope(&scope);
+    }
+
+    /// Stop holding reads: every held read decides again at once, and a
+    /// later hold is refused as busy.
+    pub(in crate::store) fn end_holds(&self) {
+        self.holds.end();
     }
 
     pub(in crate::store) fn receive(
@@ -187,23 +219,64 @@ impl OwnerJournals {
         })
     }
 
-    pub(in crate::store) fn position(&self, caller: &Caller, stream: AdvanceStream, view: u64, now_us: i64) -> io::Result<SegReply> {
+    /// The owner's tail of `stream`, decided at once. A `hold` whose
+    /// position the tail does not pass answers [`SegReply::AdvanceElapsed`]:
+    /// there is no time left to wait.
+    pub(in crate::store) fn position(
+        &self, caller: &Caller, stream: AdvanceStream, view: u64, hold: Option<&AdvanceHold>, now_us: i64,
+    ) -> io::Result<SegReply> {
+        self.decide_position(caller, stream, view, hold, now_us, |_| SegReply::AdvanceElapsed, |reply| reply)
+    }
+
+    /// A held position read: its answer now, or a wake-up admitted under
+    /// the stream's journal lock once the tail was seen not to pass `hold`.
+    /// Past the cap, or once holds ended, it is refused as busy at once.
+    pub(in crate::store) fn hold(
+        &self, caller: &Caller, stream: AdvanceStream, view: u64, hold: &AdvanceHold, now_us: i64,
+    ) -> io::Result<Held> {
+        let admitted = |hold: &AdvanceHold| {
+            if hold.bound_ms == 0 {
+                return Held::Answer(SegReply::AdvanceElapsed);
+            }
+            match self.holds.admit(&stream, hold) {
+                Ok(wake) => Held::Wait(wake),
+                Err(Refused::Full | Refused::Ended) => Held::Answer(SegReply::Refused(SegRefusal::Unavailable)),
+            }
+        };
+        self.decide_position(caller, stream.clone(), view, Some(hold), now_us, admitted, Held::Answer)
+    }
+
+    /// The position read's one decision. `pending` runs under the stream's
+    /// journal lock when `hold`'s position is not passed and the range is
+    /// open; every other outcome is an `answer`.
+    fn decide_position<T>(
+        &self, caller: &Caller, stream: AdvanceStream, view: u64, hold: Option<&AdvanceHold>, now_us: i64,
+        pending: impl FnOnce(&AdvanceHold) -> T, answer: impl Fn(SegReply) -> T,
+    ) -> io::Result<T> {
         if let Some(refusal) = self.authorize_read(caller, &stream) {
-            return Ok(SegReply::Refused(refusal));
+            return Ok(answer(SegReply::Refused(refusal)));
+        }
+        if hold.is_some_and(|hold| !hold.bounded()) {
+            return Ok(answer(SegReply::Refused(SegRefusal::Malformed)));
         }
         let Some(access) = self.views.get(&stream, view, now_us, true).filter(|access| access.owners.contains(&self.owner)) else {
-            return Ok(SegReply::Refused(SegRefusal::Unavailable));
+            return Ok(answer(SegReply::Refused(SegRefusal::Unavailable)));
         };
         self.with_journal(stream, |journal| {
+            let closed = journal.state.closed().is_some();
             let ready = journal.writable().is_ok() && if access.closing.is_some() {
-                journal.state.closed().is_some()
+                closed
             } else {
                 journal.state.complete_view(view, &access.members).is_ok()
             };
-            Ok(if ready {
-                SegReply::AdvancePosition(journal.state.tail())
-            } else {
-                SegReply::Refused(SegRefusal::Unavailable)
+            if !ready {
+                return Ok(answer(SegReply::Refused(SegRefusal::Unavailable)));
+            }
+            let tail = journal.state.tail();
+            Ok(match hold {
+                Some(hold) if hold.ahead_of(&tail) => answer(SegReply::Refused(SegRefusal::Malformed)),
+                Some(hold) if !closed && !hold.passed_by(&tail) => pending(hold),
+                _ => answer(SegReply::AdvancePosition(tail)),
             })
         })
     }
@@ -323,7 +396,13 @@ impl OwnerJournals {
             slot.journal = None;
         }
         if slot.journal.is_none() {
-            slot.journal = Some(OwnerJournal::open(&self.directory(&digest), stream.clone(), self.owner)?);
+            match OwnerJournal::open(&self.directory(&digest), stream.clone(), self.owner) {
+                Ok(journal) => slot.journal = Some(journal),
+                Err(error) => {
+                    self.holds.release(&stream);
+                    return Err(error);
+                }
+            }
         }
         let journal = slot.journal.as_mut().expect("opened journal");
         let before = journal.state.last_checkpoint();
@@ -331,8 +410,20 @@ impl OwnerJournals {
         if outcome.is_ok() && journal.state.last_checkpoint() > before {
             self.dispatch.lock().push(stream.clone());
         }
+        self.publish(&stream, slot.journal.as_ref(), outcome.is_ok());
         self.reschedule(&mut slot, &stream, digest);
         outcome
+    }
+
+    /// Publish `stream`'s tail to its held reads, under its journal lock.
+    /// A failed operation or journal wakes them all to decide again.
+    fn publish(&self, stream: &AdvanceStream, journal: Option<&OwnerJournal>, succeeded: bool) {
+        match journal {
+            Some(journal) if succeeded && !journal.failed => self.holds.publish(
+                stream, journal.state.generation(), journal.state.high(), journal.state.closed().is_some(),
+            ),
+            _ => self.holds.release(stream),
+        }
     }
 
     pub(in crate::store) fn maintain(&self, now_us: i64) -> io::Result<()> {
@@ -358,6 +449,7 @@ impl OwnerJournals {
             if result.is_ok() && journal.state.last_checkpoint() > before {
                 self.dispatch.lock().push(stream.clone());
             }
+            self.publish(&stream, slot.journal.as_ref(), result.is_ok());
             self.reschedule(&mut slot, &stream, digest);
             if let Err(error) = result && outcome.is_ok() {
                 outcome = Err(error);

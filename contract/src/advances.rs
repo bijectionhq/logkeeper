@@ -84,6 +84,12 @@ impl AdvanceStream {
 /// Maximum entries returned by an advance page.
 pub const MAX_ADVANCES: u32 = 128;
 
+/// Longest an owner holds one advance-position read before it answers
+/// [`HeldAdvance::Elapsed`]. A keeper refuses a longer hold as malformed. The
+/// bound stays under the keeper wire's call and stream timeouts, so a held
+/// read always ends with a keeper answer rather than a transport timeout.
+pub const MAX_ADVANCE_HOLD_MS: u32 = 20_000;
+
 /// A single keeper's observation of a held batch or an advancing commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealAdvance {
@@ -143,6 +149,27 @@ pub struct OwnerCursor {
     pub generation: u128,
     pub owner: KeeperId,
     pub seq: u64,
+}
+
+impl OwnerCursor {
+    /// Whether `tail`, the issuing owner's tail of this cursor's stream,
+    /// passes this exclusive position: a later sequence in the same
+    /// generation, or another generation of the owner's journal.
+    pub fn passed_by(&self, tail: &OwnerCursor) -> bool {
+        tail.generation != self.generation || tail.seq > self.seq
+    }
+}
+
+/// The answer of a held owner-addressed advance read
+/// ([`crate::PoolFeed::await_advance`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeldAdvance {
+    /// The owner's tail passed the cursor ([`OwnerCursor::passed_by`]), or
+    /// the range closed: a closed range's tail is final, and its last page
+    /// names its successors, so a read may find something new.
+    Advanced { tail: OwnerCursor },
+    /// The bound elapsed with the owner's tail still at the cursor.
+    Elapsed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

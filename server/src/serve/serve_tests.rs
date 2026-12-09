@@ -312,7 +312,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     assert_eq!(second.entries[0].advance.src_seq, 2);
     assert_eq!(second.entries[0].advance.evidence.seal.last, Lsn(2));
     assert_eq!(
-        reader.call(SLOW, SegRequest::AdvancePosition { stream: stream.clone(), view: 1 }).await.unwrap(),
+        reader.call(SLOW, SegRequest::AdvancePosition { stream: stream.clone(), view: 1, hold: None }).await.unwrap(),
         SegReply::AdvancePosition(second.next),
     );
     let stop = tokio_util::sync::CancellationToken::new();
@@ -327,7 +327,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     for owner in [SOURCE, SLOW, OTHER] {
         tokio::time::timeout(WAIT, async {
             loop {
-                let request = SegRequest::AdvancePosition { stream: stream.clone(), view: 1 };
+                let request = SegRequest::AdvancePosition { stream: stream.clone(), view: 1, hold: None };
                 if matches!(reader.call(owner, request).await.unwrap(), SegReply::AdvancePosition(cursor) if cursor.seq == 3) {
                     break;
                 }

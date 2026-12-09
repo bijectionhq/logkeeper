@@ -317,10 +317,16 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             if let Some(point) = point { out.replay_point(*point); }
             out.u32(*limit);
         }
-        SegRequest::AdvancePosition { stream, view } => {
+        SegRequest::AdvancePosition { stream, view, hold } => {
             out.u8(16);
             out.stream(stream);
             out.u64(*view);
+            out.u8(u8::from(hold.is_some()));
+            if let Some(hold) = hold {
+                out.u128(hold.generation);
+                out.u64(hold.seq);
+                out.u32(hold.bound_ms);
+            }
         }
         SegRequest::OwnerAdvance { stream, view, mutation } => {
             out.u8(14);
@@ -545,6 +551,7 @@ fn write_reply(out: &mut WireWriter, reply: &SegReply) {
             out.u8(0x8D);
             out.cursor(cursor);
         }
+        SegReply::AdvanceElapsed => out.u8(0x92),
         SegReply::OwnerAdvanced { seq } => {
             out.u8(0x8B);
             out.u64(*seq);

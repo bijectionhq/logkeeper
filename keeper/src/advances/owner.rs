@@ -402,6 +402,9 @@ impl OwnerStream {
 
     pub(crate) fn tail(&self) -> OwnerCursor { OwnerCursor { seq: self.high, ..self.origin.clone() } }
 
+    /// This journal's generation: every cursor it issues carries it.
+    pub(crate) fn generation(&self) -> u128 { self.origin.generation }
+
     pub(crate) fn replay_vector(&self, cursor: &OwnerCursor) -> Result<AdvanceVector, OwnerReadError> {
         if cursor.stream != self.origin.stream || cursor.owner != self.origin.owner
             || cursor.generation != self.origin.generation || cursor.seq > self.high

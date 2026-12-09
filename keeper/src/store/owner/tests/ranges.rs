@@ -145,7 +145,7 @@ fn closed_predecessor_uses_retained_floors_after_route_grace() {
 fn a_closed_range_exposes_its_terminal_position_for_replay() {
     let split = Split::new();
     let caller = Caller { key: [0; 32], node: NodeId(9), scope: split.parent.scope.clone() };
-    let tail = || split.journals.position(&caller, split.parent.clone(), 2, 2).unwrap();
+    let tail = || split.journals.position(&caller, split.parent.clone(), 2, None, 2).unwrap();
     assert_eq!(tail(), BUSY);
     for source in [A, B, C] { split.mark(2, source, 1); }
     assert_eq!(split.starts(2), SegReply::OwnerAdvanced { seq: 3 });

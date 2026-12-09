@@ -1805,3 +1805,13 @@ obligation: Each persisted owner prefix resolves to its exact exclusive source v
 maps-to: OwnerStream::{replay_vector,replay_page}; ReplayIndex::{restore_record,page}; Log::replay_advances
 mutation-controls: Compare owner ordinals across generations, collapse source incarnations, count an out-of-range entry, ignore a backfill jump, or advance through a retired prefix.
 ruling: yes. Restore must refuse an image whose gap_after < the source's last restored position (a fresh source's Some(0) stays allowed). Fixed in 27641e95; Chained is discharged from that restore check in ed84034388b651d2cf68127f6223274b644de990.
+
+## HELD-ADVANCE-WAKE A held tail read is woken exactly when its cursor is passed, and its waiters are bounded
+status: todo
+files: keeper/src/store/owner/holds.rs; keeper/src/store/owner/incoming.rs; proto/src/segment.rs
+obligation: (1) No lost wake-up: `OwnerJournals::hold` admits a waiter only under the stream's journal slot lock after reading a tail that does not pass the hold, and every journal operation, including a failed open and owner maintenance, publishes the stream's tail or releases its waiters under that same lock before the lock is released; so every tail that passes an admitted waiter's position is either seen before admission (answered at once) or wakes it.
+  (2) Exactness: `Holds::publish(stream, g, s, closed)` wakes a waiter at place (g', s', _) iff closed or g' != g or s' < s, i.e. iff `AdvanceHold::passed_by` holds for the tail (g, s); `take_passed` leaves every other waiter registered, and no other stream's waiter.
+  (3) Bounds: the number of live `AdvanceWake` values never exceeds the limit; `admit` beyond it returns `Refused::Full`; after `end`, every admission returns `Refused::Ended` and no waiter remains registered; dropping an `AdvanceWake` decrements the count exactly once and removes its place, and an empty stream entry is removed.
+  (4) Poll: once `woken` is set, the next `poll` returns `Ready`; a wake racing with `poll` (between its first check and storing the waker) is observed by the second check.
+maps-to: `Holds::{admit, publish, release, release_scope, end}`; `take_passed`; `AdvanceWake::{poll, drop}`; `OwnerJournals::{hold, decide_position, with_journal, publish, maintain, install_view}`; `AdvanceHold::{passed_by, ahead_of, bounded}`.
+mutation-controls: Publish after releasing the slot lock; admit before reading the tail; split at `(g, s + 1, 0)` (wakes the waiter at the tail); skip later generations (no `checked_add` branch); count a woken waiter as released before its drop; skip the release on a failed journal open; drop the second `woken` check in `poll`.
