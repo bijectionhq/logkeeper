@@ -485,7 +485,12 @@ pub trait PoolFeed: Send + Sync {
 /// `append` or `needs_reseal` tells.
 pub trait Writer: Send + Sync {
     fn segment(&self) -> &SegmentRef;
-    /// Seals bytes under `K_S` and appends at `at` with each record’s caller-supplied `plain_commit`.
+    /// §5.4: claims `[at, at + records.len())` and queues the sealed batch, in one ordered step,
+    /// with each record's caller-supplied `plain_commit`. Definite refusals claim nothing.
+    fn send(&self, at: Lsn, records: Vec<Record>) -> WriteResult<Pending>;
+    /// §5.4: resolves once `send` would not refuse `Busy` (default: always ready).
+    fn ready(&self) -> BoxFuture<'_, ()>;
+    /// Provided, never overridden: `send(at, records)?.await`, claimed when called.
     fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>>;
     /// SPEC §3.3, unchanged except that `segment` is this writer's.
     fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint>;
@@ -1015,6 +1020,7 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `CursorExpired { floor }` | `PoolFeed::advances` | R | `owner_feed::tests` | Reread the head feed for the queried interval and resume from the returned owner floor. |
 | `Punctured` → same | `SegmentReads::read` (`HeadReads::feed` turns it into `History`) | R | `tests/log/drop_and_keys.rs::reading_dropped_segment_after_successor_drop_returns_punctured` | — |
 | `Busy` → same | `Heads::*` (register put `409`/`429`/`503`: "nothing happened", `register.rs`; key-home `Busy` at genesis, before the CAS) | D | `tests/log/register.rs::register_throttling_is_busy_and_ambiguity_is_settled` | — |
+| | `Writer::send` (§5.4): `pipeline_depth` appends already claimed and undelivered; nothing claimed or sent | D | `tests/log/pipeline.rs::send_refuses_busy_at_the_depth_bound_and_ready_waits_for_room` | `Writer::ready`, then send again |
 | | `HeadReads::head` | R | — | — |
 | `Unavailable` → **split** | `Writer::append` after sending, no quorum ack, and a member accepted or never answered | **U** | `tests/log/append_and_outcome.rs::a_minority_accept_among_expiries_is_unknown` (renamed from `a_minority_accept_among_expiries_is_unavailable` in c5) | Same as `Fenced`/U: the position `at` is the idempotency key, and `reseal`'s recovered `E` decides exactly |
 | | `Writer::append` before sending (the writer is degraded, or payload sealing failed) → `Unreachable` | D | *`tests/log/append_and_outcome.rs::a_degraded_writer_refuses_definitely_before_sending`* (c5) | — |
@@ -1072,6 +1078,9 @@ head chain as described in [HEADS-v1](HEADS-v1.md#keeper-tombstone-retirement).
 
 ### 5.3 Replay after `Unknown`
 
+Several appends of one writer may be `Unknown` at once (§5.4). One reseal settles them all: each batch landed
+iff `E >= last`, and by §5.4 the batches that landed are a prefix of the sends.
+
 - **Append.**
   1. Call `Writer::reseal`, which fences and recovers `E`. An ended head returns `Ended` without a writer;
      for a split, use its recorded cut or the retained segment evidence when the append was to a predecessor.
@@ -1089,6 +1098,54 @@ head chain as described in [HEADS-v1](HEADS-v1.md#keeper-tombstone-retirement).
 - **Annex.** Re-read with `HeadReads::head`. The requested value is settled when the observed head
   carries the requested annex bytes. If the bytes differ, reconsider the write from the new
   observation before retrying. An observed End refuses further annex writes.
+
+### 5.4 Pipelined appends (normative; Bijection S6, RTDB group commit)
+
+One writer may keep several appends in flight. The writer contract:
+
+- **One way to append.** `Writer::send(at, records) -> WriteResult<Pending>` claims `[at, at + n)`, seals the
+  payloads and queues the batch, in one step, before it returns. Sends therefore claim positions in call order.
+  `Pending` is a `Future<Output = WriteResult<Appended>>` that carries `at()` and `last()` (`at - 1` for an empty
+  batch). `Writer::append` is provided as `send(at, records)?.await` and is never overridden. It claims when it
+  is called, not when its future is first polled. Dropping a `Pending` does not withdraw its append.
+- **Pre-send refusals.** Every refusal from `send` is definite and claims nothing. They are §5.2's pre-send
+  refusals:
+  - `Gap { accepted }` when `at` is not the next unclaimed position;
+  - `TooLarge`, a roll due (`Expired`), a broken or degraded writer, or payload sealing failed;
+  - `Busy` at the depth bound.
+- **Bounded depth (EG5.1).** At most `LogConfig::pipeline_depth` appends are claimed and undelivered. The default
+  is 16, and the bound runs from 1 to 1024 (node config `pipeline_depth`). At the bound, `send` refuses
+  `Definite(Busy)` and claims nothing. `Writer::ready()` waits until one is delivered. Nothing queues beyond the
+  bound. A caller that wants backpressure runs `ready().await` and then `send`.
+- **The head read.** A batch is sent only after a fresh head read names its segment
+  (`HeadAuthority::check_writer_epoch`), and that read must have begun after the batch was claimed. One read covers
+  every batch claimed before it began. The reads run back to back, one per dispatch round, so they no longer
+  serialize appends. If the read refuses (`Fenced` breaks the writer, as before), or the writer is broken or
+  released before the round is sent, then every batch of the round and every batch claimed after it fails
+  `Definite` with that refusal. Nothing of them left the process. The claim position rewinds to the first of
+  them, so a still-live writer accepts a send from there, and a send from the old position is `Gap`.
+- **No gap.** Batches go to each member's lane in position order. A lane carries one request at a time, and
+  a keeper accepts a batch only at `accepted + 1`, chained onto what it holds (K1, K8). So a member holds batch
+  `N + 1` only if it holds `N`, and a quorum holding `N + 1` holds `N`.
+- **Prefix-closed commit.** Outcomes are decided front to back and delivered in position order: a `Pending`
+  completes only after every earlier one. A batch is committed once a quorum holds it, which an answer to the
+  batch or to a later batch shows (accepted `>= last`). The writer's commit advances only over committed
+  batches, in order. Committed outcomes therefore form a prefix of the sends.
+- **Failure propagation.** A sent batch that no quorum acknowledged is classified by §5.2 once every member has
+  answered it. Every such failure breaks the writer. Each later append still in the pipeline then fails without
+  waiting for its own answers, as `WriteError::for_later_append` gives:
+  - **after a definite failure:** the same `Definite` refusal (`Equivocated` becomes `Fenced`). No member can
+    ever hold the earlier batch, so by K1 and K8 none can hold a later one.
+  - **after an unknown failure:** `Unknown(Append)` for every later batch that was sent. The earlier batch may
+    be held, so a later one may be too. It is never reported definite and never committed, even if a quorum
+    later acknowledges it. A later batch that was never sent fails `Definite` with the writer's refusal.
+  - **after either:** the writer refuses new sends (`needs_reseal`). The §5.3 reseal settles every one of them
+    at the recovered `E`.
+- **Fences mid-pipeline.** Batches claimed after the head moved fail `Definite(Fenced)` at their head read,
+  before any member sees them. A sent batch that every member refuses `Fenced` is `Definite(Fenced)`, and so is
+  every later sent batch. A sent batch that some member may hold is `Unknown` (§5.2), and so is every later sent
+  batch.
+- **Wire.** Unchanged. Keepers see the same `Append` requests, in position order on each lane.
 
 ---
 
@@ -1276,6 +1333,20 @@ RTDB mirrors the contract in `rust/crates/logkeeper/src/log.rs` (`rtdb-logkeeper
 
 The RTDB split filter digest integration is listed under [Split ending](HEADS-v1.md#split-ending) and
 [the crate graph delta](../CRATE-GRAPH.md#split-ending-delta).
+
+**Pipelined appends (§5.4, contract 0.6.0).** This change breaks every `impl Writer`. An implementation
+provides `send(at, records) -> WriteResult<Pending>` in place of `append`, and keeps `ready` unless its `send`
+can refuse `Busy`. `append` is provided and must not be overridden. A forwarding writer forwards `send` and
+`ready`. A fake that resolves an append at once returns `Pending::new(at, last, Box::pin(async { .. }))`. The
+group commit holds each batch's `Pending` and keeps up to `pipeline_depth` in flight: `ready().await`, then
+`send(at, records)?`. It handles these refusals:
+- `Busy`: nothing was claimed. Wait on `ready` and send again.
+- `Gap { accepted }`: nothing was claimed. After a failure nothing of which was sent, it means the position
+  rewound to the failed batch's `at`.
+- a failed `Pending`: every later one fails too. Each later sent one is `Definite` after a definite failure and
+  `Unknown(Append)` after an unknown one. Resolve them all with one reseal (§5.3).
+
+The wire, the formats and `LOG_FORMAT` are unchanged.
 
 ### 8.5 What `rtdb.adapter.v1.seal_terminal` maps to
 

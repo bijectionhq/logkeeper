@@ -721,8 +721,8 @@ forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#
 - **A1 (Writer capability).** Only `seal(Next::Hot)` and `Writer::reseal` produce a writer. The writer is a
   `Box<dyn Writer>`:
   - it is neither `Clone` nor `Copy`;
-  - its methods are `append`, `checkpoint`, `committed_seal`, `committed_seal_holding` (HEADS-v1),
-    `needs_reseal` and `reseal(self)`, and `reseal`
+  - its methods are `send`, `ready`, `append` (provided as `send(..)?.await`), `checkpoint`,
+    `committed_seal`, `committed_seal_holding` (HEADS-v1), `needs_reseal` and `reseal(self)`, and `reseal`
     consumes it;
   - dropping it zeroizes its signer and `K_S` and stops its beacons;
   - once the segment is known fenced, `append` refuses a definite `Fenced` without sending anything;
@@ -747,6 +747,17 @@ forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#
     is resolved by `reseal`: it landed iff the recovered `E >= last`.
   - `Unreachable` is `Definite` only when nothing was sent to any member; any send, even unacknowledged, is
     `Unknown`.
+- **A4 (Pipelined appends, [API-v1 §5.4](API-v1.md#54-pipelined-appends-normative-bijection-s6-rtdb-group-commit)).**
+  - `Writer::send` claims a batch's positions and queues it in one step, so sends claim in call order. Its
+    `Pending` resolves to the outcome.
+  - At most `LogConfig::pipeline_depth` appends are undelivered. At the bound, `send` refuses `Busy` and
+    `ready` waits for room.
+  - A batch leaves only after a head read, begun after its claim, names its segment. One read serves a whole
+    dispatch round.
+  - Keepers accept only at `accepted + 1`, so no member and no quorum holds a gap.
+  - Outcomes complete in position order, and the committed ones form a prefix of the sends.
+  - After a failure, every later sent append fails as `WriteError::for_later_append` says: definite after
+    definite, `Unknown(Append)` after unknown. Every unsent one fails definitely.
 
 ## 10. HEADS-v1 (built, unverified)
 

@@ -220,7 +220,7 @@ The switch gate is LF's cross-mode differential D5: equal `σ` and equal answers
 | --- | --- | --- |
 | Live index (active plus frozen, all above `through`) and replay tail | `U` unannounced bytes | `admit_bytes` and a reservation at admission (TB-1) |
 | Live segments retained by local readers | counted in `U` until released | readers re-admit (X13) when the budget needs a segment |
-| In-flight pipeline | batch size × pipeline depth | existing staging |
+| In-flight pipeline | batch size × pipeline depth | existing staging; the log writer's depth is `LogConfig::pipeline_depth` (API-v1 §5.4, default 16, at most 1024, `send` refuses `Busy` beyond it) |
 | Catalog top page and page cache share | node `cache_bytes`, per-database share | §2.7; `RootTable` clients |
 | Block cache (RAM, optional NVMe tier) | node `cache_bytes` | `storage` cache (OS-ST5) |
 | Level-0 files per table | `max_l0` | gate (TB-2) |

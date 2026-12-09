@@ -221,6 +221,13 @@ retirement use deadline-ordered indexes on a keeper timer. An idle database with
 has no recurring slot I/O or replay work during another database's operations. Head resolution on a
 missing slot reads only that database's chain. See [HEADS-v1](HEADS-v1.md#keeper-tombstone-retirement).
 
+A writer pipelines its own appends (API-v1 §5.4). It claims batches in call order and sends each member
+its batches in position order. It keeps up to `LogConfig::pipeline_depth` of them in flight (default 16,
+EG5.1). Successive batches of one segment can therefore share a keeper's write window instead of waiting a
+round trip and a head read each. The keeper's decision order is unchanged: each batch is accepted only at
+`accepted + 1`, against the staged state. RTDB's group commit sends each commit group as one batch and keeps
+several groups in flight.
+
 On startup, a complete active WAL frame that survived an unacknowledged write
 is validated during replay. Recovery syncs the active file before exposing any
 of its records or advances. A failed sync aborts the open.

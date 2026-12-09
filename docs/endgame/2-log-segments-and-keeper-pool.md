@@ -1,4 +1,11 @@
 > **Historical record (rev 2). Superseded; see SPEC.md for the current design.**
+>
+> **Later (2026-12-09), the writer's append path.** One writer now pipelines its Appends
+> ([API-v1 §5.4](API-v1.md#54-pipelined-appends-normative-bijection-s6-rtdb-group-commit), SPEC §9.3 A4).
+> Sends claim positions in call order. Each member's lane carries the batches in position order. Keepers still
+> accept only at `accepted + 1` (K1), so no keeper and no quorum holds a gap. One head read per dispatch round
+> replaces the per-append read. Outcomes complete in position order, and a failure fails every later append.
+> The depth is `LogConfig::pipeline_depth`.
 
 # Boundary 2: the log — a virtual log over sealed segments, a self-managing keeper pool, a backend per database (converged)
 
