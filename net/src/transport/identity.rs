@@ -4,6 +4,8 @@
 //! checks the leaf's validity at every handshake. [`ReloadingIdentity`]
 //! installs a renewed leaf into the same resolver, so the next handshake
 //! presents it while established connections carry on (SPEC §7.2, §7.3).
+//! An acceptor carries the trust anchors its client verifier uses, so the
+//! keeper knows how long each peer it accepts stays authenticated (§7.4).
 
 use std::{
     fmt, io,
@@ -33,6 +35,7 @@ use x509_parser::parse_x509_certificate;
 use super::{
     provider,
     resolver::{Leaf, LeafResolver},
+    serve::KeeperAcceptor,
     verify::{CaIdentityVerifier, KeeperVerifier},
 };
 use crate::certificate::{CA_ENV, NodeIdentity, display_error, invalid, named, validity};
@@ -188,12 +191,13 @@ impl NodeIdentity {
     /// The TLS 1.3 server configuration a keeper serves with: refused
     /// unless this identity is in the `keepers` pool; every client must
     /// present a certificate under the trust anchors. A handshake while the
-    /// certificate is outside its validity window is aborted.
-    pub fn acceptor(&self) -> io::Result<TlsAcceptor> {
+    /// certificate is outside its validity window is aborted. A connection
+    /// it accepts ends when its peer's certificate path does (§7.4).
+    pub fn acceptor(&self) -> io::Result<KeeperAcceptor> {
         self.acceptor_with(Arc::new(LeafResolver::new(self.leaf()?)))
     }
 
-    pub(crate) fn acceptor_with(&self, leaf: Arc<LeafResolver>) -> io::Result<TlsAcceptor> {
+    pub(crate) fn acceptor_with(&self, leaf: Arc<LeafResolver>) -> io::Result<KeeperAcceptor> {
         if !self.named.is_keeper() {
             return Err(invalid("a keeper serves with a `keepers`-pool certificate"));
         }
@@ -209,7 +213,10 @@ impl NodeIdentity {
             .with_cert_resolver(leaf);
         config.alpn_protocols = vec![ALPN.to_vec()];
         config.send_tls13_tickets = 0;
-        Ok(TlsAcceptor::from(Arc::new(config)))
+        Ok(KeeperAcceptor {
+            tls: TlsAcceptor::from(Arc::new(config)),
+            roots: Arc::clone(&self.roots),
+        })
     }
 }
 
@@ -289,7 +296,7 @@ pub struct ReloadingIdentity {
 
 struct IdentitySnapshot {
     identity: NodeIdentity,
-    acceptor: Option<TlsAcceptor>,
+    acceptor: Option<KeeperAcceptor>,
     fingerprint: [u8; 32],
     ca: [u8; 32],
     revision: u64,
@@ -360,8 +367,10 @@ impl ReloadingIdentity {
 
     /// The TLS acceptor (`keepers` pool only). It presents the newest
     /// installed certificate at each handshake, and aborts the handshake while
-    /// that certificate is outside its validity window.
-    pub fn acceptor(&self) -> io::Result<TlsAcceptor> {
+    /// that certificate is outside its validity window. It carries the
+    /// trust anchors it verifies peers under: a change of anchors builds a
+    /// new acceptor.
+    pub fn acceptor(&self) -> io::Result<KeeperAcceptor> {
         self.current
             .read()
             .acceptor

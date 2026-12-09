@@ -6,27 +6,44 @@ use bytes::Bytes;
 use logkeeper_contract::{BoxFuture, Caller, IdentityId, KeeperId, NodeId};
 use logkeeper_proto::kwire::{ALPN, Reply, Request};
 use tokio::{net::TcpStream, sync::watch, time::timeout};
-use tokio_rustls::{TlsConnector, client::TlsStream, rustls::pki_types::ServerName};
+use tokio_rustls::{
+    TlsConnector,
+    client::TlsStream,
+    rustls::{RootCertStore, pki_types::ServerName},
+};
+use webpki::KeyUsage;
 
 use super::{
     discovery::Discovery,
+    peer::PeerExpiry,
     pool::{Lease, PoolRef, Pools},
 };
 use crate::certificate::{NodeIdentity, named};
 use crate::client::{Transport, TransportError};
 use crate::kwire::{HEADER_LIMIT, SEGMENT_URI, body_len, receive_body, send_body};
+use crate::lifetime::wall_ms;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Channel = TlsStream<TcpStream>;
 
+/// An open keeper connection: its request handle, its driver, and how long
+/// the keeper that answered stays authenticated.
+type Opened = (h2::client::SendRequest<Bytes>, h2::client::Connection<Channel>, PeerExpiry);
+
 /// Kernel-wire calls from this node to any keeper. The certificate chain
 /// is swappable in place (`Transport::renew`, SPEC P6).
+///
+/// A connection serves calls while the keeper's certificate path is valid
+/// (SPEC §7.4). At its end the node sends no new call on it: calls in flight
+/// get their replies, and the next call dials again and meets the keeper's
+/// renewal.
 pub fn connect(identity: NodeIdentity, discovery: Arc<dyn Discovery>) -> Arc<dyn Transport> {
     Arc::new(Client {
         tls: watch::Sender::new(ClientTls {
             connector: identity.connector().map_err(|error| error.to_string()),
+            roots: Arc::clone(&identity.roots),
             generation: 0,
         }),
         caller: identity.caller().clone(),
@@ -38,6 +55,8 @@ pub fn connect(identity: NodeIdentity, discovery: Arc<dyn Discovery>) -> Arc<dyn
 #[derive(Clone)]
 struct ClientTls {
     connector: Result<TlsConnector, String>,
+    /// The trust anchors the connector verifies keepers under.
+    roots: Arc<RootCertStore>,
     generation: u64,
 }
 
@@ -53,7 +72,7 @@ impl Client {
         &self,
         keeper: KeeperId,
         tls: ClientTls,
-    ) -> Result<(h2::client::SendRequest<Bytes>, h2::client::Connection<Channel>), TransportError> {
+    ) -> Result<Opened, TransportError> {
         let connector = tls.connector.map_err(TransportError::Protocol)?;
         let channel = timeout(CONNECT_TIMEOUT, async {
             let address = self.discovery.locate(keeper).await?;
@@ -70,10 +89,8 @@ impl Client {
         if session.alpn_protocol() != Some(ALPN) {
             return Err(TransportError::Protocol("keeper ALPN mismatch".into()));
         }
-        let answered = session
-            .peer_certificates()
-            .and_then(|chain| chain.first())
-            .and_then(|leaf| named(leaf).ok());
+        let chain = session.peer_certificates().unwrap_or_default();
+        let answered = chain.first().and_then(|leaf| named(leaf).ok());
         if !answered.is_some_and(|named| named.node == keeper && named.is_keeper()
             && named.caller.scope.cell == self.caller.scope.cell)
         {
@@ -81,7 +98,9 @@ impl Client {
                 "the answering certificate names another keeper or cell".into(),
             ));
         }
-        timeout(
+        let peer = PeerExpiry::verified(&tls.roots, chain, KeyUsage::server_auth(), wall_ms())
+            .map_err(|error| TransportError::Protocol(error.to_string()))?;
+        let (sender, connection) = timeout(
             CONNECT_TIMEOUT,
             h2::client::Builder::new()
                 .enable_push(false)
@@ -90,13 +109,14 @@ impl Client {
         )
         .await
         .map_err(|_| TransportError::TimedOut)?
-        .map_err(|error| StreamError::H2(error).transport())
+        .map_err(|error| StreamError::H2(error).transport())?;
+        Ok((sender, connection, peer))
     }
 
     async fn channel(&self, keeper: KeeperId, len: usize) -> Result<Lease, TransportError> {
         let pool = self.pools.get(keeper);
         let generation = self.tls.borrow().generation;
-        let opening = match pool.select(generation, len) {
+        let opening = match pool.select(generation, wall_ms(), len) {
             Some((lease, false)) => return Ok(lease),
             Some((lease, true)) => match pool.opening.try_lock() {
                 Ok(opening) => opening,
@@ -109,26 +129,35 @@ impl Client {
         let mut renewals = self.tls.subscribe();
         let tls = renewals.borrow_and_update().clone();
         let generation = tls.generation;
-        let fallback = match pool.select(generation, len) {
+        let fallback = match pool.select(generation, wall_ms(), len) {
             Some((lease, false)) => return Ok(lease),
             Some((lease, true)) => Some(lease),
             None => None,
         };
-        let (sender, connection) = match (self.open(keeper, tls).await, fallback) {
+        let (sender, connection, peer) = match (self.open(keeper, tls).await, fallback) {
             (Ok(channel), _) => channel,
             (Err(_), Some(lease)) => return Ok(lease),
             (Err(error), None) => return Err(error),
         };
-        let lease = pool.install(generation, sender, len);
+        let lease = pool.install(generation, peer, sender, wall_ms(), len);
         let weak = Arc::downgrade(&lease.session);
         let driver_pool = self.pools.get(keeper);
         drop(opening);
         tokio::spawn(async move {
             let mut connection = pin!(connection);
+            // The connection retires when this node renews its certificate,
+            // or when the keeper's certificate path ends (SPEC §7.4).
+            let retired = async {
+                tokio::select! {
+                    _ = renewals.changed() => {}
+                    () = peer.expired() => {}
+                }
+            };
             tokio::select! {
                 _ = &mut connection => {}
-                _ = renewals.changed() => {
-                    // A lease keeps the old sender alive until its call drains.
+                () = retired => {
+                    // No new call takes it. A lease keeps the sender alive
+                    // until its call drains, then the connection closes.
                     driver_pool.remove(&weak);
                     let _ = connection.await;
                 }
@@ -148,6 +177,7 @@ impl Client {
         let connector = identity.connector()?;
         self.tls.send_modify(|tls| {
             tls.connector = Ok(connector);
+            tls.roots = Arc::clone(&identity.roots);
             tls.generation = tls.generation.wrapping_add(1);
         });
         Ok(())

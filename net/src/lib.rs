@@ -10,7 +10,8 @@
 //!   certificate names: [`Named`], [`caller`], [`named`]), TLS client and
 //!   server configuration, identity signing ([`ReloadingIdentity`],
 //!   [`CaIdentityVerifier`]), keeper discovery ([`Discovery`]), the client
-//!   [`connect`] and the keeper's [`serve_connection`];
+//!   [`connect`] and the keeper's [`serve_connection`] with its
+//!   [`KeeperAcceptor`];
 //! - a certificate's lifetime ([`Validity`]) and where it stands in it
 //!   ([`Standing`]): the renewal policy (SPEC §7.3).
 //!
@@ -39,7 +40,7 @@ pub use certificate::{CA_ENV, CallerError, Named, NodeIdentity, caller, named};
 #[cfg(feature = "tls")]
 pub use transport::{
     CaIdentityVerifier, DISCOVERY_ENV, Discovery, DnsDiscovery, KEEPER_PORT, KEEPERS_ENV,
-    ReloadingIdentity, StaticDiscovery, connect, environment_discovery, serve_connection,
+    KeeperAcceptor, ReloadingIdentity, StaticDiscovery, connect, environment_discovery, serve_connection,
     validate_transport_budget,
 };
 

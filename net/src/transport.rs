@@ -24,6 +24,12 @@
 //! the certificate's validity at every handshake, and a renewal installs the
 //! new certificate into it in place (SPEC §7.3).
 //!
+//! A connection lives no longer than its peer's certificate: each side
+//! keeps the end of the peer's verified path and leaves the connection there
+//! on a timer (SPEC §7.4). The keeper decides nothing more for the peer and
+//! answers what it had not decided; a node sends no new call on it and dials
+//! again, reaching the keeper's renewal.
+//!
 //! Clients reach keepers through a [`Discovery`] (`<uuid>.<domain>:5448` in
 //! DNS deployments) and check that the answering certificate names the
 //! keeper they asked for in the `keepers` pool.
@@ -38,6 +44,9 @@ mod discovery;
 mod identity;
 #[cfg(test)]
 mod identity_tests;
+mod peer;
+#[cfg(test)]
+mod peer_tests;
 mod pool;
 mod resolver;
 mod serve;
@@ -50,7 +59,7 @@ pub use discovery::{
     environment_discovery,
 };
 pub use identity::ReloadingIdentity;
-pub use serve::serve_connection;
+pub use serve::{KeeperAcceptor, serve_connection};
 pub use verify::CaIdentityVerifier;
 
 fn provider() -> Arc<CryptoProvider> {

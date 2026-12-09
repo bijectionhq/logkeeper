@@ -102,7 +102,10 @@ Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::K
   Prometheus `/metrics`. Short-lived certificates (SPEC §7.3): `Validity` and
   `Standing`; a certificate outside its window is never presented in a
   handshake nor signed with; the keeper logs and exports its standing
-  (`logkeeper_certificate_*`).
+  (`logkeeper_certificate_*`). Peer certificate expiry (SPEC §7.4): every
+  connection keeps the end of its peer's verified path (`PeerExpiry`, from
+  the trust anchors a `KeeperAcceptor` or the client carries) and leaves the
+  connection there on a timer.
   Identity (IDEAL L7): `named` reads only the `urn:logkeeper:{node,cell,pool}`
   URI SANs and skips a `urn:logkeeper:role:` SAN. A keeper is a `keepers`-pool
   certificate (`Named::is_keeper`, `PoolId::KEEPERS`): `serve`, the acceptor,

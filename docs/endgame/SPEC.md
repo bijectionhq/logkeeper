@@ -504,7 +504,10 @@ disk by content SHA-256 fingerprint (`identity_reload_ms`, default 1000 ms):
 - A TLS configuration presents its certificate through a resolver that a
   reload swaps in place. The next handshake presents the renewal, and
   established connections carry on: a certificate is only presented in a
-  handshake. The acceptor is rebuilt only when the trust anchors change.
+  handshake. They last until the end of the certificate their handshake
+  presented (§7.4), so every connection moves to the renewal before the old
+  certificate expires. The acceptor is rebuilt only when the trust anchors
+  change.
 - A reload is refused, and the current identity kept, if it changes the
   node, cell, pool or key, ends before the current certificate, or is not
   valid now.
@@ -568,6 +571,63 @@ installed renewal restores it without a restart. It never serves an expired
 certificate silently. It exports `logkeeper_certificate_remaining_seconds`,
 `_lifetime_seconds`, `_expiring` and `_invalid`, and logs each change of
 standing and each refused reload.
+
+### 7.4 Peer certificate expiry on established connections
+
+A handshake authenticates the peer at that moment; the connection does not
+outlive it. Both sides enforce the peer's certificate on every connection,
+the keeper on the nodes and keepers it accepts, and a node (or a keeper's
+forwarding transport) on the keepers it dials.
+
+**The end.** After the handshake, each side derives the verified path of the
+peer's chain: the same chain, trust anchors, key usage and verification as
+the handshake's verifier (client auth on the keeper, server auth on the
+node), at the same moment. The connection's end is the earliest `notAfter`
+on that path, the leaf and every intermediate it uses. Certificates the peer
+presented off the path do not count, and a trust anchor has no validity of
+its own. The end is judged as §7.3 judges the process's own certificate: by
+the wall clock, both ends included, with no skew allowance either way. A
+peer whose clock runs late is cut off before its own clock says its
+certificate expired, by at most the skew, and its next handshake is refused
+until its renewal.
+
+**Event-driven.** Each connection arms one timer for the remaining time. When
+it fires, it checks the wall clock again and re-arms if the clock was
+stepped back. Nothing polls.
+
+**At the end, on the keeper** (`serve_connection`):
+- it sends GOAWAY, so the peer opens no new stream on the connection;
+- it decides nothing more: a stream it has not decided, including one that
+  arrives before the peer reads the GOAWAY, is answered with the busy
+  refusal `SegRefusal::Unavailable`. A held read is answered the same way at
+  once, and its waiter is dropped. The refusal is definite: nothing was done,
+  and the call may be retried on a new connection;
+- a decision already running completes and its reply is delivered. It was
+  taken while the peer was authenticated, and dropping it would leave the
+  outcome unknown;
+- it closes once those replies are out, and at the latest after one stream
+  timeout plus the close grace. `serve_connection` returns `PermissionDenied`
+  ("the peer certificate expired").
+
+**At the end, on the node** (`connect`): the connection takes no new call.
+Calls in flight get their replies, within the call timeout. The connection
+closes when they are done, and the next call dials again. A renewal of the
+node's own certificate retires its connections the same way.
+
+**Renewal.** A renewal keeps the key (§7.3), so a peer that reconnects with
+its renewed certificate has the same `Caller` (key digest, node, cell,
+pool). Connections cycle at least once per certificate lifetime:
+- a renewing node moves its connections to the renewal when it installs it
+  (`Transport::renew`);
+- a node leaves a keeper's connection at the end of the keeper's old
+  certificate and reaches the renewal on its next dial.
+Neither surfaces an error to the caller. A peer that has not renewed is
+refused at its next handshake. Its calls fail as unreachable until a
+renewal is installed.
+
+**EG2.** Only certificate validity time is involved. There is no revocation
+check, no CA call and no control-plane read at the end. A change of trust
+anchors applies to new handshakes.
 
 ---
 

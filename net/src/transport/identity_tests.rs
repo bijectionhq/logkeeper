@@ -16,7 +16,7 @@ use super::{identity::ReloadingIdentity, provider, verify::KeeperVerifier};
 use crate::certificate::NodeIdentity;
 use crate::lifetime::Standing;
 
-fn ca() -> (Issuer<'static, KeyPair>, RootCertStore) {
+pub(super) fn ca() -> (Issuer<'static, KeyPair>, RootCertStore) {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let key = KeyPair::generate().unwrap();
@@ -27,7 +27,7 @@ fn ca() -> (Issuer<'static, KeyPair>, RootCertStore) {
 }
 
 /// A certificate in cell `c` and `pool` (`keepers` for a keeper).
-fn keeper(issuer: &Issuer<'_, KeyPair>, roots: &RootCertStore, id: u128, pool: &str) -> NodeIdentity {
+pub(super) fn keeper(issuer: &Issuer<'_, KeyPair>, roots: &RootCertStore, id: u128, pool: &str) -> NodeIdentity {
     issue(issuer, roots, id, "c", pool, &[])
 }
 
@@ -65,7 +65,7 @@ fn issue(
     .unwrap()
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
     u64::try_from(now.as_millis()).unwrap()
 }
@@ -165,7 +165,7 @@ fn a_fence_certificate_survives_the_keepers_certificate_renewal() {
     }
 }
 
-fn ca_pem() -> (Issuer<'static, KeyPair>, String, RootCertStore) {
+pub(super) fn ca_pem() -> (Issuer<'static, KeyPair>, String, RootCertStore) {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let key = KeyPair::generate().unwrap();
@@ -482,7 +482,7 @@ fn leaf_pem(
 const JAN_2020_MS: u64 = 1_577_836_800_000;
 const DAY_MS: u64 = 86_400_000;
 
-struct Files {
+pub(super) struct Files {
     _dir: tempfile::TempDir,
     cert: std::path::PathBuf,
     key: std::path::PathBuf,
@@ -490,7 +490,7 @@ struct Files {
 }
 
 impl Files {
-    fn new(ca: &str, cert: &str, key: &KeyPair) -> Self {
+    pub(super) fn new(ca: &str, cert: &str, key: &KeyPair) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let files = Self {
             cert: dir.path().join("cert.pem"),
@@ -503,12 +503,12 @@ impl Files {
         files
     }
 
-    fn write(&self, cert: &str, key: &KeyPair) {
+    pub(super) fn write(&self, cert: &str, key: &KeyPair) {
         std::fs::write(&self.cert, cert).unwrap();
         std::fs::write(&self.key, key.serialize_pem()).unwrap();
     }
 
-    fn load(&self) -> ReloadingIdentity {
+    pub(super) fn load(&self) -> ReloadingIdentity {
         ReloadingIdentity::load(self.cert.clone(), self.key.clone(), self.ca.clone()).unwrap()
     }
 }
@@ -537,7 +537,7 @@ fn echo_keeper(
             let (socket, _) = listener.accept().await.unwrap();
             let acceptor = reloading.acceptor().unwrap();
             tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.accept(socket).await else { return };
+                let Ok(mut tls) = acceptor.tls.accept(socket).await else { return };
                 let mut byte = [0; 1];
                 while tls.read_exact(&mut byte).await.is_ok() {
                     if tls.write_all(&byte).await.is_err() || tls.flush().await.is_err() {

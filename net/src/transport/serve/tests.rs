@@ -63,8 +63,23 @@ async fn session_holding(
     JoinHandle<io::Result<()>>,
     JoinHandle<Result<(), h2::Error>>,
 ) {
+    session_until(service, budget, idle, held, PeerExpiry::through(u64::MAX)).await
+}
+
+/// A session whose peer is authenticated until `peer` (SPEC §7.4).
+async fn session_until(
+    service: Arc<dyn SegmentService>,
+    budget: Budget,
+    idle: Duration,
+    held: usize,
+    peer: PeerExpiry,
+) -> (
+    h2::client::SendRequest<Bytes>,
+    JoinHandle<io::Result<()>>,
+    JoinHandle<Result<(), h2::Error>>,
+) {
     let (client, server) = tokio::io::duplex(128 * 1024);
-    let server = tokio::spawn(async move { serve_streams(server, caller(), service, &budget, idle, held).await });
+    let server = tokio::spawn(async move { serve_streams(server, caller(), peer, service, &budget, idle, held).await });
     let (sender, connection) = h2::client::handshake(client).await.unwrap();
     (sender, server, tokio::spawn(connection))
 }
@@ -191,6 +206,69 @@ async fn a_flow_controlled_reply_keeps_its_byte_charge_until_the_stream_releases
     })
     .await
     .unwrap();
+}
+
+/// Wait until the wall clock is past `through`.
+async fn past(through: u64) {
+    loop {
+        let now = wall_ms();
+        if now > through {
+            return;
+        }
+        sleep(Duration::from_millis(through + 1 - now)).await;
+    }
+}
+
+/// SPEC §7.4: at its peer's certificate end the connection decides nothing
+/// more. A decision already running delivers its reply; a request after the
+/// end is refused, by GOAWAY or the definite busy refusal, and never
+/// decided; the keeper then closes and says why.
+#[tokio::test]
+async fn at_its_peers_certificate_end_a_connection_decides_nothing_more_and_closes() {
+    let (release, blocker) = mpsc::channel();
+    let service = Arc::new(Blocked { entered: Notify::new(), release: Mutex::new(blocker) });
+    let through = wall_ms() + 300;
+    let (sender, server, _) = session_until(
+        service.clone(), Budget::new(32 * 1024), IDLE_TIMEOUT, HELD_PER_CONNECTION, PeerExpiry::through(through),
+    ).await;
+    let running = send(&sender, 0).await;
+    timeout(DEADLINE, service.entered.notified()).await.unwrap();
+    past(through).await;
+
+    // Decided, nonce 1 would be `Malformed`.
+    let late = async {
+        let body = Bytes::from(wire::encode_request(&SegRequest::Witness { cell: caller().scope.cell, nonce: [1; 32] }));
+        let head = Request::post(SEGMENT_URI).header(CONTENT_LENGTH, body.len() as u32).body(()).unwrap();
+        let (response, mut send) = sender.clone().ready().await?.send_request(head, false)?;
+        send_body(&mut send, body).await?;
+        let response = response.await?;
+        let len = body_len(response.headers()).unwrap();
+        Ok::<_, h2::Error>(wire::decode_reply(&receive_body(response.into_body(), len).await.unwrap()).unwrap())
+    };
+    match timeout(DEADLINE, late).await.unwrap() {
+        Ok(reply) => assert_eq!(reply, SegReply::Refused(SegRefusal::Unavailable)),
+        Err(error) => assert!(error.is_go_away() || error.reason() == Some(Reason::REFUSED_STREAM), "{error}"),
+    }
+
+    release.send(()).unwrap();
+    assert_eq!(receive(running).await, SegReply::Refused(SegRefusal::NotFound));
+    let error = timeout(DEADLINE, server).await.unwrap().unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(wall_ms() > through);
+}
+
+/// SPEC §7.4: a peer certificate valid for longer keeps its connection.
+#[tokio::test]
+async fn before_its_peers_certificate_end_a_connection_serves_on() {
+    let (_release, blocker) = mpsc::channel();
+    let service = Arc::new(Blocked { entered: Notify::new(), release: Mutex::new(blocker) });
+    let through = wall_ms() + 60_000;
+    let (sender, server, _) = session_until(
+        service, Budget::new(32 * 1024), IDLE_TIMEOUT, HELD_PER_CONNECTION, PeerExpiry::through(through),
+    ).await;
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(receive(send(&sender, 1).await).await, SegReply::Refused(SegRefusal::Malformed));
+    assert!(!server.is_finished());
 }
 
 mod held {
@@ -329,6 +407,24 @@ mod held {
         settle(&service, 1).await;
         service.tail.send_replace(1);
         assert_eq!(receive(second).await, SegReply::AdvancePosition(at(1)));
+    }
+
+    /// SPEC §7.4: at its peer's certificate end a held read is answered at
+    /// once with the definite busy refusal, and its waiter dropped.
+    #[tokio::test]
+    async fn a_held_read_is_refused_at_its_peers_certificate_end() {
+        let service = Holding::new();
+        let through = wall_ms() + 300;
+        let (sender, server, _) = session_until(
+            service.clone(), Budget::new(32 * 1024), IDLE_TIMEOUT, HELD_PER_CONNECTION, PeerExpiry::through(through),
+        ).await;
+        let held = send_held(&sender, 0, 10_000).await;
+        settle(&service, 1).await;
+        assert_eq!(receive(held).await, SegReply::Refused(SegRefusal::Unavailable));
+        assert!(wall_ms() > through);
+        settle(&service, 0).await;
+        let error = timeout(DEADLINE, server).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[tokio::test]

@@ -11,14 +11,17 @@ use logkeeper_proto::{SegRefusal, SegReply, SegRequest, kwire::ALPN, wire};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::{Instant, sleep, timeout},
 };
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, rustls::RootCertStore};
+use webpki::KeyUsage;
 
 use super::budget::{Budget, transport_budget};
+use super::peer::{PeerExpiry, peer_expired};
 use crate::certificate::caller;
 use crate::kwire::{HEADER_LIMIT, SEGMENT_PATH, body_len, receive_body, send_body};
+use crate::lifetime::wall_ms;
 use crate::segment::{SegmentService, answer_held, decode_segment};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29,6 +32,17 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// with the busy refusal (`SegRefusal::Unavailable`), never queued. The
 /// keeper also caps held reads across its connections.
 pub(super) const HELD_PER_CONNECTION: usize = 256;
+
+/// A keeper's TLS server configuration, with the trust anchors its client
+/// verifier checks peers against: [`serve_connection`] derives from them how
+/// long each peer stays authenticated (SPEC §7.4). Built by
+/// [`NodeIdentity::acceptor`](crate::NodeIdentity::acceptor) and
+/// [`ReloadingIdentity::acceptor`](crate::ReloadingIdentity::acceptor).
+#[derive(Clone)]
+pub struct KeeperAcceptor {
+    pub(super) tls: TlsAcceptor,
+    pub(super) roots: Arc<RootCertStore>,
+}
 
 /// The connection-level gate (IDEAL L7). Segment authorization still
 /// follows from the segment's pool and the authenticated caller.
@@ -45,15 +59,20 @@ fn admit(cell: &CellId, caller: &Caller) -> io::Result<()> {
 /// Serve segment calls on independent streams of an authenticated
 /// connection. Every stream uses the caller derived from the same
 /// certificate and competes for the keeper process's shared byte budget.
+///
+/// The connection lives as long as its peer is authenticated: at the end of
+/// the peer's verified certificate path (SPEC §7.4) it decides nothing more,
+/// answers what it had not decided, closes, and returns the
+/// `PermissionDenied` error that says so.
 pub async fn serve_connection(
     socket: TcpStream,
-    acceptor: TlsAcceptor,
+    acceptor: KeeperAcceptor,
     cell: &CellId,
     service: Arc<dyn SegmentService>,
 ) -> io::Result<()> {
     let budget = transport_budget()?;
     socket.set_nodelay(true)?;
-    let channel = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(socket)).await??;
+    let channel = timeout(HANDSHAKE_TIMEOUT, acceptor.tls.accept(socket)).await??;
     let (_, session) = channel.get_ref();
     if session.alpn_protocol() != Some(ALPN) {
         return Err(io::Error::new(
@@ -61,18 +80,32 @@ pub async fn serve_connection(
             "kernel wire requires ALPN logkeeper/kernel/3",
         ));
     }
-    let leaf = session
+    let chain = session
         .peer_certificates()
-        .and_then(|chain| chain.first())
+        .filter(|chain| !chain.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no peer certificate"))?;
-    let caller = caller(leaf)?;
+    let caller = caller(&chain[0])?;
     admit(cell, &caller)?;
-    serve_streams(channel, caller, service, budget, IDLE_TIMEOUT, HELD_PER_CONNECTION).await
+    let peer = PeerExpiry::verified(&acceptor.roots, chain, KeyUsage::client_auth(), wall_ms())?;
+    serve_streams(channel, caller, peer, service, budget, IDLE_TIMEOUT, HELD_PER_CONNECTION).await
 }
 
+/// Serve the streams of a connection whose peer is authenticated until
+/// `peer`. At that point the connection:
+///
+/// - sends GOAWAY, so the peer opens no new stream on it;
+/// - answers every stream it has not decided, held reads included, with the
+///   definite busy refusal (`SegRefusal::Unavailable`): nothing was done;
+/// - delivers the replies of decisions already running: they were taken
+///   while the peer was authenticated, and dropping them would leave their
+///   outcome unknown;
+/// - closes once those are delivered, and at the latest after one stream
+///   timeout and the close grace.
+#[allow(clippy::too_many_arguments)]
 async fn serve_streams<T: AsyncRead + AsyncWrite + Unpin>(
     channel: T,
     caller: Caller,
+    peer: PeerExpiry,
     service: Arc<dyn SegmentService>,
     budget: &Budget,
     idle_timeout: Duration,
@@ -89,15 +122,22 @@ async fn serve_streams<T: AsyncRead + AsyncWrite + Unpin>(
     let mut active = FuturesUnordered::new();
     let held = Arc::new(Semaphore::new(held_limit));
     let mut idle = pin!(sleep(idle_timeout));
+    let (expire, expired) = watch::channel(false);
+    let mut expiry = pin!(peer.expired());
+    let mut drain = pin!(sleep(Duration::ZERO));
+    let mut ended = false;
     loop {
         tokio::select! {
             incoming = connection.accept() => {
-                let Some(incoming) = incoming else { return Ok(()) };
+                let Some(incoming) = incoming else {
+                    return if ended { Err(peer_expired()) } else { Ok(()) };
+                };
                 let (request, mut response) = incoming.map_err(io::Error::other)?;
                 match admit_stream(&request, budget) {
                     Ok((len, permit)) => active.push(serve_stream(
                         request.into_body(), response, len, permit,
                         caller.clone(), Arc::clone(&service), budget.clone(), Arc::clone(&held),
+                        expired.clone(),
                     )),
                     Err(reason) => response.send_reset(reason),
                 }
@@ -106,11 +146,19 @@ async fn serve_streams<T: AsyncRead + AsyncWrite + Unpin>(
             Some(()) = active.next(), if !active.is_empty() => {
                 idle.as_mut().reset(Instant::now() + idle_timeout);
             }
-            () = &mut idle, if active.is_empty() => {
+            () = &mut idle, if active.is_empty() && !ended => {
                 connection.graceful_shutdown();
                 let _ = timeout(HANDSHAKE_TIMEOUT, poll_fn(|cx| connection.poll_closed(cx))).await;
                 return Ok(());
             }
+            () = &mut expiry, if !ended => {
+                // SPEC §7.4: the peer is no longer authenticated.
+                ended = true;
+                expire.send_replace(true);
+                connection.graceful_shutdown();
+                drain.as_mut().reset(Instant::now() + STREAM_TIMEOUT + HANDSHAKE_TIMEOUT);
+            }
+            () = &mut drain, if ended => return Err(peer_expired()),
         }
     }
 }
@@ -162,9 +210,17 @@ async fn serve_stream(
     service: Arc<dyn SegmentService>,
     budget: Budget,
     held: Arc<Semaphore>,
+    mut expired: watch::Receiver<bool>,
 ) {
     let exchange = async {
         let body = receive_body(request, len).await.map_err(|_| Reason::PROTOCOL_ERROR)?;
+        let ended = *expired.borrow();
+        if ended {
+            // The peer's certificate expired (SPEC §7.4): decide nothing more.
+            drop(permit);
+            let reply = charged(&SegReply::Refused(SegRefusal::Unavailable), &budget)?;
+            return respond(&mut response, reply).await;
+        }
         let (decider, by, charge) = (Arc::clone(&service), caller.clone(), budget.clone());
         let decided = tokio::task::spawn_blocking(move || {
             // Blocking decisions can outlive a disconnected or timed-out stream.
@@ -187,24 +243,32 @@ async fn serve_stream(
                         reply = answer_held(service, caller, request) => reply.map_err(|_| Reason::INTERNAL_ERROR)?,
                         // The caller cancelled: dropping the hold withdraws its waiter.
                         _ = poll_fn(|context| response.poll_reset(context)) => return Err(Reason::CANCEL),
+                        // The peer's certificate expired (SPEC §7.4): the hold is withdrawn.
+                        () = async { let _ = expired.wait_for(|expired| *expired).await; } => {
+                            SegReply::Refused(SegRefusal::Unavailable)
+                        }
                     },
                     Err(_) => SegReply::Refused(SegRefusal::Unavailable),
                 };
                 charged(&reply, &budget)?
             }
         };
-        let head = Response::builder()
-            .header(CONTENT_LENGTH, reply.len() as u32)
-            .body(())
-            .expect("static keeper response headers");
-        let mut send = response.send_response(head, false).map_err(|_| Reason::CANCEL)?;
-        send_body(&mut send, reply).await.map_err(|_| Reason::CANCEL)
+        respond(&mut response, reply).await
     };
     match timeout(STREAM_TIMEOUT, exchange).await {
         Ok(Ok(())) => {}
         Ok(Err(reason)) => response.send_reset(reason),
         Err(_) => response.send_reset(Reason::CANCEL),
     }
+}
+
+async fn respond(response: &mut SendResponse<Bytes>, reply: Bytes) -> Result<(), Reason> {
+    let head = Response::builder()
+        .header(CONTENT_LENGTH, reply.len() as u32)
+        .body(())
+        .expect("static keeper response headers");
+    let mut send = response.send_response(head, false).map_err(|_| Reason::CANCEL)?;
+    send_body(&mut send, reply).await.map_err(|_| Reason::CANCEL)
 }
 
 #[cfg(test)]

@@ -1,4 +1,8 @@
 //! Connection selection and lifetime for a node's per-keeper pools.
+//!
+//! A session serves calls only while the keeper that answered it is
+//! authenticated ([`PeerExpiry`], SPEC §7.4) and only under the node's
+//! current certificate generation.
 
 use std::{
     collections::HashMap,
@@ -14,6 +18,7 @@ use logkeeper_contract::KeeperId;
 use parking_lot::Mutex;
 
 use super::budget::STREAM_BYTES;
+use super::peer::PeerExpiry;
 
 /// Use one socket below this load. A second socket separates busy
 /// connection windows under load and idles out when demand falls.
@@ -38,6 +43,7 @@ pub(super) struct PoolRef {
 
 pub(super) struct Session {
     generation: u64,
+    keeper: PeerExpiry,
     pub(super) sender: SendRequest<Bytes>,
     load: AtomicUsize,
 }
@@ -78,11 +84,12 @@ impl Drop for PoolRef {
 }
 
 impl KeeperPool {
-    /// Select a socket by current load. The flag asks for a second socket
+    /// Select a socket by current load among those of `generation` whose
+    /// keeper is authenticated at `now_ms`. The flag asks for a second socket
     /// if the dial gate is available. The lease is the fallback during a dial.
-    pub(super) fn select(&self, generation: u64, bytes: usize) -> Option<(Lease, bool)> {
+    pub(super) fn select(&self, generation: u64, now_ms: u64, bytes: usize) -> Option<(Lease, bool)> {
         let sessions = self.sessions.lock();
-        let mut current = sessions.iter().filter(|session| session.generation == generation);
+        let mut current = sessions.iter().filter(|session| session.serves(generation, now_ms));
         let first = current.next()?;
         let first_load = first.load.load(Relaxed);
         let overloaded = first_load >= SECOND_SOCKET_BYTES;
@@ -97,16 +104,19 @@ impl KeeperPool {
     pub(super) fn install(
         &self,
         generation: u64,
+        keeper: PeerExpiry,
         sender: SendRequest<Bytes>,
+        now_ms: u64,
         bytes: usize,
     ) -> Lease {
         let session = Arc::new(Session {
             generation,
+            keeper,
             sender,
             load: AtomicUsize::new(0),
         });
         let mut sessions = self.sessions.lock();
-        sessions.retain(|session| session.generation == generation);
+        sessions.retain(|session| session.serves(generation, now_ms));
         debug_assert!(sessions.len() < 2);
         let lease = Lease::new(&session, bytes);
         sessions.push(session);
@@ -117,6 +127,12 @@ impl KeeperPool {
         self.sessions
             .lock()
             .retain(|candidate| Arc::as_ptr(candidate) != session.as_ptr());
+    }
+}
+
+impl Session {
+    fn serves(&self, generation: u64, now_ms: u64) -> bool {
+        self.generation == generation && self.keeper.contains(now_ms)
     }
 }
 
