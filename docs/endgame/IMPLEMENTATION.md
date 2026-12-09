@@ -96,8 +96,13 @@ Private modules; the root (`lib.rs`) re-exports the vocabulary, so every item is
 Private modules; the root (`lib.rs`) is the API (`logkeeper::Log`, `logkeeper::KeeperPort`, ...).
 - `net/src/transport/` (`logkeeper-net`) and `server/src/serve.rs` (`Config::serve`) — mTLS 1.3 (`ALPN = logkeeper/kernel/3`), `NodeIdentity`,
   `ReloadingIdentity` (content-fingerprinted hot reload of `cert`/`key`/`ca` for
-  both `TlsAcceptor` and `IdentitySigner`/`IdentityVerifier`), `CaIdentityVerifier`,
-  `Config::serve`, `connect`, `Transport::renew`, Prometheus `/metrics`.
+  both `TlsAcceptor` and `IdentitySigner`/`IdentityVerifier`; a renewal keeps the
+  key and is installed into the acceptor's certificate resolver in place),
+  `CaIdentityVerifier`, `Config::serve`, `connect`, `Transport::renew`,
+  Prometheus `/metrics`. Short-lived certificates (SPEC §7.3): `Validity` and
+  `Standing`; a certificate outside its window is never presented in a
+  handshake nor signed with; the keeper logs and exports its standing
+  (`logkeeper_certificate_*`).
   Identity (IDEAL L7): `named` reads only the `urn:logkeeper:{node,cell,pool}`
   URI SANs and skips a `urn:logkeeper:role:` SAN. A keeper is a `keepers`-pool
   certificate (`Named::is_keeper`, `PoolId::KEEPERS`): `serve`, the acceptor,

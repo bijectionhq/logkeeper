@@ -501,6 +501,73 @@ disk by content SHA-256 fingerprint (`identity_reload_ms`, default 1000 ms):
 - Keepers serve renewed certificates on new mTLS handshakes and sign subsequent
   `SignKind::Fenced` replies with the new chain while prior `FenceCertificate`s
   remain valid under the cell CA.
+- A TLS configuration presents its certificate through a resolver that a
+  reload swaps in place. The next handshake presents the renewal, and
+  established connections carry on: a certificate is only presented in a
+  handshake. The acceptor is rebuilt only when the trust anchors change.
+- A reload is refused, and the current identity kept, if it changes the
+  node, cell, pool or key, ends before the current certificate, or is not
+  valid now.
+
+### 7.3 Short-lived certificates: renewal and expiry
+
+The cell's CA issues certificates valid for at most 7 days
+(`pki.validity_days` ≤ 7), so a process renews while it runs. A restart is
+never the renewal path.
+
+**Who renews.** Issuance stays outside the serving process. On a keeper
+host, the `logkeeper-renew` service calls the CA with the instance role
+(`acm-pca:IssueCertificate` and `GetCertificate` on the cell's CA) and
+replaces the certificate files atomically (write, then rename). It updates
+the copy on the instance store, which a restart reads, and the copy the
+keeper reads. The keeper picks the renewal up by §7.2's hot reload. The
+process's contract is the files and nothing else: it holds no CA client and
+needs no CA permission, and any renewer that writes the files (an ECS
+sidecar, a node's own agent, a test) satisfies it.
+
+**Key continuity.** A renewal re-issues the certificate for the same key.
+The key never leaves the instance store, and its life is the keeper's: a
+new key is a new identity, and on a keeper a new UUID (a lost disk). The
+reasons:
+- A genesis names its writer by key digest (`Caller.key`, K1), so a node
+  that changed keys would lose writer standing over its segments.
+- A transport renews in place only over the same key (`Transport::renew`).
+- `ReloadingIdentity` refuses a key change.
+
+Fence replies do not depend on it either way. `SignedFenced` carries its
+signer's chain, and a verifier accepts it by the keeper it names (the
+`urn:logkeeper:node` SAN in the `keepers` pool), the chain reaching the cell
+CA at the reply's own `at_ms`, and the signature under that chain's leaf.
+It never compares against a key it remembers. So replies signed before and
+after a renewal both verify, and a `FenceCertificate` keeps verifying after
+the certificates that signed it expire.
+
+**Schedule.** Each certificate is renewed at a point drawn between 2/3 and
+3/4 of its lifetime (`RENEW_AT` plus up to `RENEW_JITTER`). The draw is
+seeded by the certificate itself, so it is stable across renewer restarts
+and spread across keepers. A failed attempt is retried after 1 minute,
+doubling up to 30 minutes, with up to half of each delay added at random.
+For a 7-day certificate, renewal starts between 112 h and 126 h, leaving 42
+to 56 h of retries before expiry.
+
+**Expiry.** The serving process observes its certificate and never acts on
+the CA. Its standing (`logkeeper_net::Standing`) is:
+- `Valid` until 2/3 of the lifetime;
+- `RenewalDue` from 2/3;
+- `Expiring` from 5/6 (`EXPIRING_AT`): renewal has failed for at least a
+  twelfth of the lifetime past the latest scheduled point, which is 14 h
+  of a 7-day certificate, with 28 h left;
+- `Invalid` outside the validity window.
+
+While `Expiring`, the keeper serves as usual. EG2 holds: a credential or
+issuer error keeps the tenure, and the CA is a data-plane dependency only up
+to the certificate's remaining lifetime. While `Invalid`, it presents the
+certificate in no handshake (the handshake is aborted), signs nothing (fence
+replies go unsigned, witnesses are refused), and keeps running, so the next
+installed renewal restores it without a restart. It never serves an expired
+certificate silently. It exports `logkeeper_certificate_remaining_seconds`,
+`_lifetime_seconds`, `_expiring` and `_invalid`, and logs each change of
+standing and each refused reload.
 
 ---
 

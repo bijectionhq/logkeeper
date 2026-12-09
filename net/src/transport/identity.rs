@@ -1,4 +1,9 @@
 //! TLS configuration, signing, and reload for a node's certificate identity.
+//!
+//! A configuration presents its leaf through a [`LeafResolver`], which
+//! checks the leaf's validity at every handshake. [`ReloadingIdentity`]
+//! installs a renewed leaf into the same resolver, so the next handshake
+//! presents it while established connections carry on (SPEC §7.2, §7.3).
 
 use std::{
     fmt, io,
@@ -19,6 +24,7 @@ use tokio_rustls::{
         self, ClientConfig, RootCertStore, ServerConfig, SignatureScheme,
         pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
         server::WebPkiClientVerifier,
+        sign::CertifiedKey,
         version::TLS13,
     },
 };
@@ -26,9 +32,11 @@ use x509_parser::parse_x509_certificate;
 
 use super::{
     provider,
+    resolver::{Leaf, LeafResolver},
     verify::{CaIdentityVerifier, KeeperVerifier},
 };
-use crate::certificate::{CA_ENV, NodeIdentity, display_error, invalid, named};
+use crate::certificate::{CA_ENV, NodeIdentity, display_error, invalid, named, validity};
+use crate::lifetime::{Validity, wall_ms};
 
 impl Clone for NodeIdentity {
     fn clone(&self) -> Self {
@@ -37,6 +45,7 @@ impl Clone for NodeIdentity {
             key: self.key.clone_key(),
             roots: Arc::clone(&self.roots),
             named: self.named.clone(),
+            validity: self.validity,
         }
     }
 }
@@ -95,12 +104,19 @@ impl NodeIdentity {
             .first()
             .ok_or_else(|| invalid("empty certificate chain"))?;
         let named = named(leaf)?;
+        let validity = validity(leaf)?;
         Ok(Self {
             chain,
             key,
             roots: Arc::new(roots),
             named,
+            validity,
         })
+    }
+
+    /// The certificate's validity window (SPEC §7.3).
+    pub fn validity(&self) -> Validity {
+        self.validity
     }
 
     /// SHA-256 of this node's SubjectPublicKeyInfo: every ballot's identity.
@@ -133,10 +149,25 @@ impl NodeIdentity {
 }
 
 impl NodeIdentity {
+    /// The chain and its signing key, checked to match, as a resolver presents
+    /// them.
+    pub(crate) fn leaf(&self) -> io::Result<Leaf> {
+        let key = CertifiedKey::from_der(self.chain.clone(), self.key.clone_key(), &provider())
+            .map_err(display_error)?;
+        Ok(Leaf {
+            key: Arc::new(key),
+            validity: self.validity,
+        })
+    }
+
     /// The TLS 1.3 client configuration this identity dials keepers with:
-    /// its chain as the client certificate, and only `keepers`-pool server
-    /// certificates under its trust anchors accepted.
+    /// its chain as the client certificate while it is valid, and only
+    /// `keepers`-pool server certificates under its trust anchors accepted.
     pub fn connector(&self) -> io::Result<TlsConnector> {
+        self.connector_with(Arc::new(LeafResolver::new(self.leaf()?)))
+    }
+
+    fn connector_with(&self, leaf: Arc<LeafResolver>) -> io::Result<TlsConnector> {
         let provider = provider();
         let verifier = Arc::new(KeeperVerifier {
             roots: Arc::clone(&self.roots),
@@ -147,8 +178,7 @@ impl NodeIdentity {
             .map_err(display_error)?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
-            .with_client_auth_cert(self.chain.clone(), self.key.clone_key())
-            .map_err(display_error)?;
+            .with_client_cert_resolver(leaf);
         config.alpn_protocols = vec![ALPN.to_vec()];
         config.enable_sni = false;
         config.resumption = rustls::client::Resumption::disabled();
@@ -157,8 +187,13 @@ impl NodeIdentity {
 
     /// The TLS 1.3 server configuration a keeper serves with: refused
     /// unless this identity is in the `keepers` pool; every client must
-    /// present a certificate under the trust anchors.
+    /// present a certificate under the trust anchors. A handshake while the
+    /// certificate is outside its validity window is aborted.
     pub fn acceptor(&self) -> io::Result<TlsAcceptor> {
+        self.acceptor_with(Arc::new(LeafResolver::new(self.leaf()?)))
+    }
+
+    pub(crate) fn acceptor_with(&self, leaf: Arc<LeafResolver>) -> io::Result<TlsAcceptor> {
         if !self.named.is_keeper() {
             return Err(invalid("a keeper serves with a `keepers`-pool certificate"));
         }
@@ -171,8 +206,7 @@ impl NodeIdentity {
             .with_protocol_versions(&[&TLS13])
             .map_err(display_error)?
             .with_client_cert_verifier(verifier)
-            .with_single_cert(self.chain.clone(), self.key.clone_key())
-            .map_err(display_error)?;
+            .with_cert_resolver(leaf);
         config.alpn_protocols = vec![ALPN.to_vec()];
         config.send_tls13_tickets = 0;
         Ok(TlsAcceptor::from(Arc::new(config)))
@@ -224,17 +258,32 @@ impl NodeIdentity {
     }
 }
 
-/// Hot-reloading wrapper around a node or keeper [`NodeIdentity`] (`IDEAL.md` §0.3 item 2).
+/// Hot-reloading wrapper around a node or keeper [`NodeIdentity`] (`IDEAL.md` §0.3 item 2,
+/// SPEC §7.2–§7.3).
 ///
 /// Re-reads the PEM certificate, private key, and CA bundle whenever their bytes
-/// change on disk. Refuses any reload that fails to parse, fails TLS validation,
-/// or changes `(node, scope)`, keeping the last valid identity active.
+/// change on disk, and installs a renewal for the next handshake: a keeper's
+/// acceptor presents its leaf through one certificate resolver for the life of the
+/// process, so connections already established are untouched. It refuses any
+/// reload that fails to parse or to build its TLS configuration, changes
+/// `(node, scope)` or the key, ends earlier than the current certificate, or is
+/// not valid now, keeping the last valid identity active.
+///
+/// A renewal re-issues the certificate for the same key: the key is the
+/// identity a genesis names its writer by (`Caller.key`), and a transport
+/// renews in place only over the same key (`Transport::renew`). A new key is a
+/// new identity, which a process takes only at its start.
+///
+/// It never signs while its certificate is outside its validity window: a
+/// signature it could not stand behind fails rather than verifies nowhere.
 pub struct ReloadingIdentity {
     cert: PathBuf,
     key: PathBuf,
     ca: PathBuf,
     expected_node: KeeperId,
     expected_scope: Scope,
+    expected_key: KeyDigest,
+    leaf: Arc<LeafResolver>,
     current: RwLock<IdentitySnapshot>,
 }
 
@@ -242,6 +291,7 @@ struct IdentitySnapshot {
     identity: NodeIdentity,
     acceptor: Option<TlsAcceptor>,
     fingerprint: [u8; 32],
+    ca: [u8; 32],
     revision: u64,
 }
 
@@ -255,20 +305,24 @@ fn pem_fingerprint(cert: &[u8], key: &[u8], ca: &[u8]) -> [u8; 32] {
 }
 
 impl ReloadingIdentity {
-    /// Load and validate the initial identity from disk.
+    /// Load and validate the initial identity from disk. A certificate
+    /// outside its validity window loads, and is neither presented nor
+    /// signed with until a renewal replaces it.
     pub fn load(cert: PathBuf, key: PathBuf, ca: PathBuf) -> io::Result<Self> {
         let cert_bytes = std::fs::read(&cert)?;
         let key_bytes = std::fs::read(&key)?;
         let ca_bytes = std::fs::read(&ca)?;
         let identity = NodeIdentity::from_pem_bytes(&cert_bytes, &key_bytes, &ca_bytes)?;
+        let leaf = Arc::new(LeafResolver::new(identity.leaf()?));
         let acceptor = if identity.named.is_keeper() {
-            Some(identity.acceptor()?)
+            Some(identity.acceptor_with(Arc::clone(&leaf))?)
         } else {
             let _ = identity.connector()?;
             None
         };
         let expected_node = identity.node();
         let expected_scope = identity.caller().scope.clone();
+        let expected_key = identity.key_digest();
         let fingerprint = pem_fingerprint(&cert_bytes, &key_bytes, &ca_bytes);
         Ok(Self {
             cert,
@@ -276,10 +330,13 @@ impl ReloadingIdentity {
             ca,
             expected_node,
             expected_scope,
+            expected_key,
+            leaf,
             current: RwLock::new(IdentitySnapshot {
                 identity,
                 acceptor,
                 fingerprint,
+                ca: Sha256::digest(&ca_bytes).into(),
                 revision: 0,
             }),
         })
@@ -296,7 +353,14 @@ impl ReloadingIdentity {
         (current.identity.clone(), current.revision)
     }
 
-    /// The currently active TLS acceptor (`keepers` pool only).
+    /// The active certificate's validity window (SPEC §7.3).
+    pub fn validity(&self) -> Validity {
+        self.current.read().identity.validity
+    }
+
+    /// The TLS acceptor (`keepers` pool only). It presents the newest
+    /// installed certificate at each handshake, and aborts the handshake while
+    /// that certificate is outside its validity window.
     pub fn acceptor(&self) -> io::Result<TlsAcceptor> {
         self.current
             .read()
@@ -316,7 +380,11 @@ impl ReloadingIdentity {
         let key_bytes = std::fs::read(&self.key)?;
         let ca_bytes = std::fs::read(&self.ca)?;
         let fingerprint = pem_fingerprint(&cert_bytes, &key_bytes, &ca_bytes);
-        if self.current.read().fingerprint == fingerprint {
+        let (unchanged, current_validity, current_ca) = {
+            let current = self.current.read();
+            (current.fingerprint == fingerprint, current.identity.validity, current.ca)
+        };
+        if unchanged {
             return Ok(false);
         }
         let identity = NodeIdentity::from_pem_bytes(&cert_bytes, &key_bytes, &ca_bytes)?;
@@ -327,15 +395,32 @@ impl ReloadingIdentity {
                 "reloaded certificate must keep the same node, cell, and pool",
             ));
         }
-        let acceptor = if self.expected_scope.pool.is_keepers() {
-            Some(identity.acceptor()?)
-        } else {
+        if identity.key_digest() != self.expected_key {
+            return Err(invalid(
+                "a renewal re-issues the certificate for the same key; a new key is a new identity",
+            ));
+        }
+        if identity.validity.not_after_ms < current_validity.not_after_ms {
+            return Err(invalid("a renewal never ends before the current certificate"));
+        }
+        if !identity.validity.contains(wall_ms()) {
+            return Err(invalid("the renewed certificate is not valid now"));
+        }
+        let leaf = identity.leaf()?;
+        let ca: [u8; 32] = Sha256::digest(&ca_bytes).into();
+        let acceptor = if !self.expected_scope.pool.is_keepers() {
             let _ = identity.connector()?;
             None
+        } else if ca == current_ca {
+            // Same trust anchors: the installed acceptor presents the new leaf.
+            self.current.read().acceptor.clone()
+        } else {
+            Some(identity.acceptor_with(Arc::clone(&self.leaf))?)
         };
         let mut current = self.current.write();
+        self.leaf.install(leaf);
         let revision = current.revision.wrapping_add(1);
-        *current = IdentitySnapshot { identity, acceptor, fingerprint, revision };
+        *current = IdentitySnapshot { identity, acceptor, fingerprint, ca, revision };
         Ok(true)
     }
 }
@@ -345,12 +430,17 @@ impl IdentitySigner for ReloadingIdentity {
         logkeeper_contract::KeeperId(self.expected_node.0)
     }
 
+    /// Refused while the certificate is outside its validity window.
     fn sign(
         &self,
         kind: SignKind,
         bytes: &[u8],
     ) -> io::Result<IdentitySignature> {
-        self.current.read().identity.sign(kind, bytes)
+        let current = self.current.read();
+        if !current.identity.validity.contains(wall_ms()) {
+            return Err(invalid("the identity's certificate is not valid now"));
+        }
+        current.identity.sign(kind, bytes)
     }
 }
 

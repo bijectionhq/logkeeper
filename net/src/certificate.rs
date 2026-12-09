@@ -15,6 +15,8 @@ use tokio_rustls::rustls::{
 };
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
+use crate::lifetime::Validity;
+
 /// The trust anchors when `NodeIdentity::load` is given no CA: this
 /// variable, else `ca.pem` beside the certificate.
 pub const CA_ENV: &str = "LOGKEEPER_CA";
@@ -158,10 +160,23 @@ pub(crate) fn parse_node(value: &str) -> Result<KeeperId, CallerError> {
     Ok(KeeperId(id.as_u128()))
 }
 
+/// The validity window of a certificate, at whole seconds.
+pub(crate) fn validity(certificate: &CertificateDer<'_>) -> io::Result<Validity> {
+    let (_, certificate) = parse_x509_certificate(certificate.as_ref()).map_err(display_error)?;
+    let window = certificate.validity();
+    let ms = |seconds: i64| u64::try_from(seconds).unwrap_or(0).saturating_mul(1000);
+    Ok(Validity {
+        not_before_ms: ms(window.not_before.timestamp()),
+        not_after_ms: ms(window.not_after.timestamp()),
+    })
+}
+
 /// This node's certificate chain, private key and trust anchors.
 pub struct NodeIdentity {
     pub(crate) chain: Vec<CertificateDer<'static>>,
     pub(crate) key: PrivateKeyDer<'static>,
     pub(crate) roots: Arc<RootCertStore>,
     pub(crate) named: Named,
+    /// The leaf's validity window.
+    pub(crate) validity: Validity,
 }

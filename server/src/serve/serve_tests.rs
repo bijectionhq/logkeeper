@@ -148,6 +148,28 @@ fn cert_pem(
     (certificate.pem(), key.serialize_pem())
 }
 
+/// A renewal of `cert_pem`'s certificate: re-issued for the same key, from a
+/// later `notBefore`, to the same `notAfter`.
+fn renew_pem(issuer: &Issuer<'_, KeyPair>, key_pem: &str, id: u128, pool: &str) -> String {
+    let key = KeyPair::from_pem(key_pem).unwrap();
+    let mut params = CertificateParams::default();
+    let uuid = uuid::Uuid::from_u128(id);
+    params.subject_alt_names = [
+        format!("urn:logkeeper:node:{uuid}"),
+        "urn:logkeeper:cell:c".into(),
+        format!("urn:logkeeper:pool:{pool}"),
+    ]
+    .into_iter()
+    .map(|uri| SanType::URI(uri.try_into().unwrap()))
+    .collect();
+    params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    params.signed_by(&key, issuer).unwrap().pem()
+}
+
 #[tokio::test]
 async fn authenticated_source_forwarding_is_independent_of_append_and_other_owners() {
     use logkeeper_contract::{
@@ -431,10 +453,10 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
     let first_sig = state1.signed_fenced(ContractKeeperId(10)).expect("signed fence reply before rotation");
     assert!(first_sig.verifies(s1, &verifier));
 
-    // 2. Rotate keeper cert & key on disk (brand-new keypair for the same keeper UUID).
-    let (cert2, key2) = cert_pem(&issuer, 10, PoolId::KEEPERS);
+    // 2. Renew the keeper's certificate on disk: re-issued for the same key
+    //    (SPEC §7.3), as the host's renewer does.
+    let cert2 = renew_pem(&issuer, &key1, 10, PoolId::KEEPERS);
     std::fs::write(&cert_path, &cert2).unwrap();
-    std::fs::write(&key_path, &key2).unwrap();
 
     // Wait for the watcher to pick up the new cert and verify a fresh Fence reply uses it.
     let g2 = make_genesis(2);

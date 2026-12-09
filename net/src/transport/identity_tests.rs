@@ -4,6 +4,7 @@ use logkeeper_contract::Zone;
 use logkeeper_contract::{CellId, IdentitySigner, IdentityVerifier, KeeperId, PoolId, SignKind};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType,
+    date_time_ymd,
 };
 use tokio_rustls::rustls::{
     RootCertStore,
@@ -13,6 +14,7 @@ use tokio_rustls::rustls::{
 
 use super::{identity::ReloadingIdentity, provider, verify::KeeperVerifier};
 use crate::certificate::NodeIdentity;
+use crate::lifetime::Standing;
 
 fn ca() -> (Issuer<'static, KeyPair>, RootCertStore) {
     let mut params = CertificateParams::default();
@@ -218,10 +220,18 @@ fn reloading_identity_swaps_on_file_change_and_rejects_corrupt_or_mismatched() {
     assert!(reloading.verify_identity(k1, now_ms(), SignKind::Fenced, b"before", &sig1));
     assert!(!reloading.reload().unwrap());
 
-    // Renewed cert + new key for the same keeper swaps cleanly.
-    let (cert2, key2) = cert_pem(&issuer, 1, PoolId::KEEPERS);
+    // A renewal under a new key is a new identity: refused.
+    let (other_cert, other_key) = cert_pem(&issuer, 1, PoolId::KEEPERS);
+    std::fs::write(&cert_path, &other_cert).unwrap();
+    std::fs::write(&key_path, &other_key).unwrap();
+    assert!(reloading.reload().is_err());
+    assert_eq!(reloading.sign(SignKind::Fenced, b"kept").unwrap().chain, sig1.chain);
+
+    // A renewal re-issued for the same key swaps cleanly.
+    let key = KeyPair::from_pem(&key1).unwrap();
+    let cert2 = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2020, 1, 1), (4096, 1, 1));
     std::fs::write(&cert_path, &cert2).unwrap();
-    std::fs::write(&key_path, &key2).unwrap();
+    std::fs::write(&key_path, &key1).unwrap();
     assert!(reloading.reload().unwrap());
     let sig2 = reloading.sign(SignKind::Fenced, b"after").unwrap();
     assert_ne!(sig1.chain, sig2.chain);
@@ -437,4 +447,260 @@ async fn the_keeper_refuses_the_previous_transport_format() {
     let legacy = connector.with_alpn(vec![b"logkeeper/kernel/2".to_vec()]);
     assert!(legacy.connect(ServerName::try_from("logkeeper").unwrap(), socket).await.is_err());
     assert!(server.await.unwrap().is_err());
+}
+
+/// A certificate for `key` naming keeper or node `id` in cell `c` and
+/// `pool`, valid from `not_before` to `not_after` (year, month, day).
+fn leaf_pem(
+    issuer: &Issuer<'_, KeyPair>,
+    key: &KeyPair,
+    id: u128,
+    pool: &str,
+    not_before: (i32, u8, u8),
+    not_after: (i32, u8, u8),
+) -> String {
+    let mut params = CertificateParams::default();
+    let uuid = uuid::Uuid::from_u128(id);
+    params.subject_alt_names = [
+        format!("urn:logkeeper:node:{uuid}"),
+        "urn:logkeeper:cell:c".into(),
+        format!("urn:logkeeper:pool:{pool}"),
+    ]
+    .into_iter()
+    .map(|uri| SanType::URI(uri.try_into().unwrap()))
+    .collect();
+    params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    params.not_before = date_time_ymd(not_before.0, not_before.1, not_before.2);
+    params.not_after = date_time_ymd(not_after.0, not_after.1, not_after.2);
+    params.signed_by(key, issuer).unwrap().pem()
+}
+
+/// 2020-01-01T00:00:00Z in Unix milliseconds.
+const JAN_2020_MS: u64 = 1_577_836_800_000;
+const DAY_MS: u64 = 86_400_000;
+
+struct Files {
+    _dir: tempfile::TempDir,
+    cert: std::path::PathBuf,
+    key: std::path::PathBuf,
+    ca: std::path::PathBuf,
+}
+
+impl Files {
+    fn new(ca: &str, cert: &str, key: &KeyPair) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Self {
+            cert: dir.path().join("cert.pem"),
+            key: dir.path().join("key.pem"),
+            ca: dir.path().join("ca.pem"),
+            _dir: dir,
+        };
+        std::fs::write(&files.ca, ca).unwrap();
+        files.write(cert, key);
+        files
+    }
+
+    fn write(&self, cert: &str, key: &KeyPair) {
+        std::fs::write(&self.cert, cert).unwrap();
+        std::fs::write(&self.key, key.serialize_pem()).unwrap();
+    }
+
+    fn load(&self) -> ReloadingIdentity {
+        ReloadingIdentity::load(self.cert.clone(), self.key.clone(), self.ca.clone()).unwrap()
+    }
+}
+
+async fn echo<T>(tls: &mut T, value: u8)
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tls.write_all(&[value]).await.unwrap();
+    tls.flush().await.unwrap();
+    let mut byte = [0; 1];
+    tls.read_exact(&mut byte).await.unwrap();
+    assert_eq!(byte, [value]);
+}
+
+/// A keeper that accepts with `reloading`'s acceptor, taken per connection
+/// as the keeper's accept loop does, and echoes bytes back.
+fn echo_keeper(
+    listener: tokio::net::TcpListener,
+    reloading: Arc<ReloadingIdentity>,
+) -> tokio::task::JoinHandle<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let acceptor = reloading.acceptor().unwrap();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(socket).await else { return };
+                let mut byte = [0; 1];
+                while tls.read_exact(&mut byte).await.is_ok() {
+                    if tls.write_all(&byte).await.is_err() || tls.flush().await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    })
+}
+
+/// SPEC §7.3: a renewal re-issued for the same key is installed in place.
+/// The next handshake presents it; a connection established before carries
+/// on under the certificate its handshake presented, without a restart.
+#[tokio::test]
+async fn a_renewal_is_presented_on_new_handshakes_while_an_established_connection_survives() {
+    use tokio::net::{TcpListener, TcpStream};
+
+    let (issuer, ca, roots) = ca_pem();
+    let key = KeyPair::generate().unwrap();
+    let first = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2020, 1, 1), (3000, 1, 1));
+    let files = Files::new(&ca, &first, &key);
+    let reloading = Arc::new(files.load());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = echo_keeper(listener, Arc::clone(&reloading));
+
+    let connector = keeper(&issuer, &roots, 7, "p").connector().unwrap();
+    let dial = || {
+        let connector = connector.clone();
+        async move {
+            let socket = TcpStream::connect(address).await.unwrap();
+            connector
+                .connect(ServerName::try_from("logkeeper").unwrap(), socket)
+                .await
+                .unwrap()
+        }
+    };
+    let presented = |tls: &tokio_rustls::client::TlsStream<TcpStream>| {
+        tls.get_ref().1.peer_certificates().unwrap()[0].clone()
+    };
+
+    let mut established = dial().await;
+    echo(&mut established, 1).await;
+    let before = presented(&established);
+    let first_validity = reloading.validity();
+
+    let renewed = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2020, 1, 1), (3001, 1, 1));
+    files.write(&renewed, &key);
+    assert!(reloading.reload().unwrap());
+    assert!(reloading.validity().not_after_ms > first_validity.not_after_ms);
+
+    // The established connection is untouched by the renewal.
+    echo(&mut established, 2).await;
+    assert_eq!(presented(&established), before);
+
+    // A new handshake presents the renewed certificate.
+    let mut fresh = dial().await;
+    echo(&mut fresh, 3).await;
+    assert_ne!(presented(&fresh), before);
+    assert_eq!(
+        crate::certificate::validity(&presented(&fresh)).unwrap(),
+        reloading.validity()
+    );
+    echo(&mut established, 4).await;
+    server.abort();
+}
+
+/// SPEC §7.3: a certificate outside its validity window is never presented
+/// and never signed with. A renewal that is not valid now, is under another
+/// key, or ends before the current certificate is refused; a valid renewal
+/// for the same key restores both without a restart.
+#[tokio::test]
+async fn an_expired_certificate_is_neither_presented_nor_signed_with_until_renewed() {
+    use tokio::net::{TcpListener, TcpStream};
+
+    let (issuer, ca, roots) = ca_pem();
+    let key = KeyPair::generate().unwrap();
+    let expired = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2020, 1, 1), (2020, 1, 8));
+    let files = Files::new(&ca, &expired, &key);
+    // It loads: the keeper starts, and waits for its renewal.
+    let reloading = Arc::new(files.load());
+    assert_eq!(reloading.validity().standing(now_ms()), Standing::Invalid);
+    assert!(reloading.sign(SignKind::Fenced, b"m").is_err());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = echo_keeper(listener, Arc::clone(&reloading));
+    let connector = keeper(&issuer, &roots, 7, "p").connector().unwrap();
+    let dial = || {
+        let connector = connector.clone();
+        async move {
+            let socket = TcpStream::connect(address).await.unwrap();
+            connector.connect(ServerName::try_from("logkeeper").unwrap(), socket).await
+        }
+    };
+    assert!(dial().await.is_err(), "an expired certificate aborts the handshake");
+
+    // Not yet valid: refused.
+    let early = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2999, 1, 1), (3000, 1, 1));
+    files.write(&early, &key);
+    assert!(reloading.reload().is_err());
+    // Another key: refused.
+    let other = KeyPair::generate().unwrap();
+    let foreign = leaf_pem(&issuer, &other, 1, PoolId::KEEPERS, (2020, 1, 1), (3000, 1, 1));
+    files.write(&foreign, &other);
+    assert!(reloading.reload().is_err());
+    assert_eq!(reloading.validity().standing(now_ms()), Standing::Invalid);
+    assert!(dial().await.is_err());
+
+    // Re-issued for the same key: presented and signed with again.
+    let renewed = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2020, 1, 1), (3000, 1, 1));
+    files.write(&renewed, &key);
+    assert!(reloading.reload().unwrap());
+    assert_eq!(reloading.validity().standing(now_ms()), Standing::Valid);
+    let signature = reloading.sign(SignKind::Fenced, b"m").unwrap();
+    assert!(reloading.verify_identity(KeeperId(1), now_ms(), SignKind::Fenced, b"m", &signature));
+    let mut tls = dial().await.unwrap();
+    echo(&mut tls, 5).await;
+
+    // A renewal never ends before the current certificate.
+    let shorter = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2020, 1, 1), (2999, 1, 1));
+    files.write(&shorter, &key);
+    assert!(reloading.reload().is_err());
+    assert_eq!(reloading.sign(SignKind::Fenced, b"n").unwrap().chain, signature.chain);
+    server.abort();
+}
+
+/// SPEC §7.3: a fence reply is verified by the keeper it names and the
+/// chain it carries, judged at its signed time, never by a key the verifier
+/// remembers. Replies signed before and after a same-key renewal both
+/// verify, the earlier one even after its certificate expired; a reply
+/// claiming a time outside the certificate that signed it does not.
+#[test]
+fn fence_replies_verify_across_a_same_key_renewal() {
+    use logkeeper_contract::{Lsn, SegmentId, SignedFenced};
+
+    let (issuer, ca, _) = ca_pem();
+    let key = KeyPair::generate().unwrap();
+    let identity = |not_before, not_after| {
+        let cert = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, not_before, not_after);
+        NodeIdentity::from_pem_bytes(cert.as_bytes(), key.serialize_pem().as_bytes(), ca.as_bytes())
+            .unwrap()
+    };
+    let old = identity((2020, 1, 1), (2020, 1, 8));
+    let renewed = identity((2020, 1, 6), (3000, 1, 1));
+    assert_eq!(old.key_digest(), renewed.key_digest());
+    let verifier = renewed.identity_verifier();
+    let (segment, chain) = (SegmentId(9), [4; 32]);
+
+    let in_old_window = JAN_2020_MS + 2 * DAY_MS;
+    let before = SignedFenced::sign(&old, segment, Lsn(3), chain, in_old_window).unwrap();
+    let after = SignedFenced::sign(&renewed, segment, Lsn(3), chain, now_ms()).unwrap();
+    assert_ne!(before.signature.chain, after.signature.chain);
+    assert_eq!(before.keeper, after.keeper);
+    assert!(before.verifies(segment, &verifier));
+    assert!(after.verifies(segment, &verifier));
+    // In the overlap both certificates stand.
+    let overlap = JAN_2020_MS + 6 * DAY_MS;
+    assert!(SignedFenced::sign(&old, segment, Lsn(3), chain, overlap).unwrap().verifies(segment, &verifier));
+    assert!(SignedFenced::sign(&renewed, segment, Lsn(3), chain, overlap).unwrap().verifies(segment, &verifier));
+
+    // Claiming a time past the old certificate's end does not verify.
+    let late = SignedFenced::sign(&old, segment, Lsn(3), chain, now_ms()).unwrap();
+    assert!(!late.verifies(segment, &verifier));
 }

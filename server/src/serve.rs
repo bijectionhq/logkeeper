@@ -12,7 +12,8 @@ use std::{io, sync::Arc, time::Duration};
 use logkeeper_contract::{CellId, IdentitySigner, IdentityVerifier, KeeperId};
 use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
 use logkeeper_net::{
-    NodeIdentity, ReloadingIdentity, SegmentService, serve_connection, validate_transport_budget,
+    NodeIdentity, ReloadingIdentity, SegmentService, Standing, Validity, serve_connection,
+    validate_transport_budget,
 };
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -26,7 +27,9 @@ fn invalid(message: impl Into<String>) -> io::Error {
 impl Config {
     /// Open the segment store (ciphertext only, zero keys) and serve the
     /// segment wire on `listener` until `stop`, hot-reloading the identity
-    /// whenever its certificate, private key, or CA files change on disk.
+    /// whenever its certificate, private key, or CA files change on disk
+    /// (SPEC §7.2). The host renews the certificate; the keeper reports where
+    /// it stands (SPEC §7.3).
     pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
         validate_transport_budget()?;
         self.sync_mode.install();
@@ -43,7 +46,7 @@ impl Config {
         segments.set_draining(self.draining);
 
         let mut background = JoinSet::new();
-        start_reload(self.identity_reload_ms, &reloading, &stop, &mut background);
+        start_identity(self.identity_reload_ms, &reloading, &stop, &mut background);
         start_owner_maintenance(&segments, &stop, &mut background);
         start_drain_signal(&segments, &stop, &mut background)?;
         let membership = match self.advance_directory.clone() {
@@ -55,7 +58,7 @@ impl Config {
             None => None,
         };
         start_hints(&self, keeper, &listener, &segments, membership, &stop, &mut background).await?;
-        metrics::start_metrics(self.metrics_listen, &segments, &stop, &mut background).await?;
+        metrics::start_metrics(self.metrics_listen, &segments, &reloading, &stop, &mut background).await?;
 
         let service = Arc::new(KeeperService(segments)) as Arc<dyn SegmentService>;
         accept_connections(&listener, &reloading, &service, &cell, &stop, &mut background).await
@@ -116,7 +119,12 @@ fn open_store(
     )?))
 }
 
-fn start_reload(
+/// SPEC §7.2–§7.3: reload the identity whenever its files change, and log
+/// where its certificate stands each time that changes, and each distinct
+/// refused reload once. A refused reload keeps the current certificate: a
+/// credential or issuer error never stops the keeper (EG2), and an invalid
+/// certificate is never presented nor signed with (`ReloadingIdentity`).
+fn start_identity(
     identity_reload_ms: u64,
     reloading: &Arc<ReloadingIdentity>,
     stop: &CancellationToken,
@@ -126,15 +134,59 @@ fn start_reload(
     let stop = stop.clone();
     let period = Duration::from_millis(identity_reload_ms.max(10));
     background.spawn(async move {
+        let mut standing = None;
+        let mut refused: Option<String> = None;
         loop {
+            match reloading.reload() {
+                Ok(true) => {
+                    refused = None;
+                    let validity = reloading.validity();
+                    eprintln!(
+                        "logkeeper keeper: installed a renewed certificate, valid until {} (Unix ms)",
+                        validity.not_after_ms,
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    let message = error.to_string();
+                    if refused.as_deref() != Some(message.as_str()) {
+                        eprintln!("logkeeper keeper: kept the current certificate, refused a reload: {message}");
+                        refused = Some(message);
+                    }
+                }
+            }
+            let validity = reloading.validity();
+            let now_ms = u64::try_from(logkeeper_keeper::wall_us() / 1000).unwrap_or(0);
+            let current = validity.standing(now_ms);
+            if standing != Some(current) {
+                report_standing(current, validity, now_ms);
+                standing = Some(current);
+            }
             tokio::select! {
                 () = stop.cancelled() => return Ok::<_, io::Error>(()),
-                () = tokio::time::sleep(period) => {
-                    let _ = reloading.reload();
-                }
+                () = tokio::time::sleep(period) => {}
             }
         }
     });
+}
+
+fn report_standing(standing: Standing, validity: Validity, now_ms: u64) {
+    let left_s = validity.remaining_ms(now_ms) / 1000;
+    match standing {
+        Standing::Valid => eprintln!("logkeeper keeper: certificate valid, {left_s} s left"),
+        Standing::RenewalDue => {
+            eprintln!("logkeeper keeper: certificate renewal due, {left_s} s left");
+        }
+        Standing::Expiring => eprintln!(
+            "logkeeper keeper: certificate expiring, {left_s} s left: renewal keeps failing; \
+             once it expires the keeper refuses every handshake and signs nothing"
+        ),
+        Standing::Invalid => eprintln!(
+            "logkeeper keeper: certificate not valid now (valid {} to {} Unix ms): \
+             refusing every handshake and signing nothing until a renewal is installed",
+            validity.not_before_ms, validity.not_after_ms,
+        ),
+    }
 }
 
 /// SCALE-v1.1 S7: `SIGUSR1` puts the keeper into draining, once and for

@@ -109,22 +109,18 @@ impl PoolView {
     }
 
     fn publish(&mut self, routing: &RoutingPublisher, identity: &ReloadingIdentity, store: &SegmentStore) {
+        // A renewal keeps the key (`ReloadingIdentity`), so the transport
+        // renews in place: calls in flight drain, new connections present it.
         let (cert, revision) = identity.current_with_revision();
-        let mut replaced = false;
         if self.identity_revision != revision {
-            if self.transport.identity_id() == cert.key_digest() {
-                if let Err(error) = self.transport.renew(cert) {
-                    eprintln!("logkeeper keeper: forwarding identity renewal failed: {error}");
-                    return;
-                }
-            } else {
-                self.transport = connect(cert, self.discovery.clone());
-                replaced = true;
+            if let Err(error) = self.transport.renew(cert) {
+                eprintln!("logkeeper keeper: forwarding identity renewal failed: {error}");
+                return;
             }
             self.identity_revision = revision;
         }
         let epoch = self.chain.position().epoch;
-        if epoch > self.published || (replaced && epoch != 0) {
+        if epoch > self.published {
             let view = self.chain.current().clone();
             if self.installed.is_none() && view.members.binary_search_by_key(&identity.keeper(), |source| source.keeper).is_ok() { return; }
             if let Some(source) = self.installed {

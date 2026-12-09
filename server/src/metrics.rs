@@ -5,6 +5,7 @@
 use std::{fmt::Write as _, future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use logkeeper_keeper::SegmentStore;
+use logkeeper_net::{ReloadingIdentity, Standing, Validity};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -95,17 +96,25 @@ where
 pub(super) async fn start_metrics(
     metrics_listen: Option<SocketAddr>,
     segments: &Arc<SegmentStore>,
+    identity: &Arc<ReloadingIdentity>,
     stop: &CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
 ) -> io::Result<()> {
     if let Some(address) = metrics_listen {
         let listener = TcpListener::bind(address).await?;
         let segments = Arc::clone(segments);
+        let identity = Arc::clone(identity);
         let stop = stop.clone();
         background.spawn(async move {
             serve(listener, stop, move || {
                 let segments = Arc::clone(&segments);
-                async move { render_metrics(&segments) }
+                let identity = Arc::clone(&identity);
+                async move {
+                    let mut out = render_metrics(&segments);
+                    let now_ms = u64::try_from(logkeeper_keeper::wall_us() / 1000).unwrap_or(0);
+                    render_certificate(&mut out, identity.validity(), now_ms);
+                    out
+                }
             })
             .await;
             Ok::<_, io::Error>(())
@@ -139,6 +148,37 @@ fn render_metrics(segments: &SegmentStore) -> String {
         u64::from(segments.witness_stuck()),
     );
     out
+}
+
+/// Where the keeper's certificate stands (SPEC §7.3), for the exporter.
+fn render_certificate(out: &mut String, validity: Validity, now_ms: u64) {
+    let standing = validity.standing(now_ms);
+    gauge(
+        out,
+        "logkeeper_certificate_remaining_seconds",
+        "Seconds until the keeper's certificate expires (0 once expired).",
+        validity.remaining_ms(now_ms) / 1000,
+    );
+    gauge(
+        out,
+        "logkeeper_certificate_lifetime_seconds",
+        "The keeper's certificate's whole lifetime, notBefore to notAfter.",
+        validity.lifetime_ms() / 1000,
+    );
+    gauge(
+        out,
+        "logkeeper_certificate_expiring",
+        "Whether five sixths of the certificate's lifetime have passed without a renewal: \
+         renewal keeps failing.",
+        u64::from(standing == Standing::Expiring),
+    );
+    gauge(
+        out,
+        "logkeeper_certificate_invalid",
+        "Whether the certificate is outside its validity window: the keeper refuses every \
+         handshake and signs nothing until a renewal is installed.",
+        u64::from(standing == Standing::Invalid),
+    );
 }
 
 #[cfg(test)]
@@ -242,5 +282,54 @@ mod metrics_tests {
             line(&text, "logkeeper_witness_stuck").unwrap(),
             "logkeeper_witness_stuck 0"
         );
+    }
+
+    /// SPEC §7.3: the exporter shows the certificate's remaining lifetime,
+    /// whether renewal keeps failing past five sixths of it, and whether it
+    /// is outside its window.
+    #[test]
+    fn the_exporter_shows_where_the_certificate_stands() {
+        use logkeeper_net::Validity;
+
+        use super::render_certificate;
+
+        const DAY: u64 = 86_400_000;
+        let validity = Validity { not_before_ms: 100 * DAY, not_after_ms: 107 * DAY };
+        let render = |now_ms| {
+            let mut out = String::new();
+            render_certificate(&mut out, validity, now_ms);
+            out
+        };
+        let value = |text: &str, name: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(&format!("{name} ")).map(str::to_owned))
+                .unwrap()
+        };
+
+        // A day in: valid, six days left of seven.
+        let text = render(101 * DAY);
+        assert_eq!(value(&text, "logkeeper_certificate_remaining_seconds"), (6 * DAY / 1000).to_string());
+        assert_eq!(value(&text, "logkeeper_certificate_lifetime_seconds"), (7 * DAY / 1000).to_string());
+        assert_eq!(value(&text, "logkeeper_certificate_expiring"), "0");
+        assert_eq!(value(&text, "logkeeper_certificate_invalid"), "0");
+
+        // Past two thirds, renewal is due but nothing is raised yet.
+        let text = render(validity.renew_at_ms());
+        assert_eq!(value(&text, "logkeeper_certificate_expiring"), "0");
+
+        // Past five sixths without a renewal: expiring.
+        let text = render(validity.expiring_at_ms());
+        assert_eq!(value(&text, "logkeeper_certificate_expiring"), "1");
+        assert_eq!(value(&text, "logkeeper_certificate_invalid"), "0");
+        assert_eq!(
+            value(&text, "logkeeper_certificate_remaining_seconds"),
+            ((validity.not_after_ms - validity.expiring_at_ms()) / 1000).to_string()
+        );
+
+        // Expired: invalid, nothing left.
+        let text = render(validity.not_after_ms + 1);
+        assert_eq!(value(&text, "logkeeper_certificate_expiring"), "0");
+        assert_eq!(value(&text, "logkeeper_certificate_invalid"), "1");
+        assert_eq!(value(&text, "logkeeper_certificate_remaining_seconds"), "0");
     }
 }

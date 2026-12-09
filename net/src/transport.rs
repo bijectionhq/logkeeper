@@ -20,6 +20,10 @@
 //! `Caller.key` is the SHA-256 of the certificate's SubjectPublicKeyInfo
 //! (`Transport::identity_id`), and `Caller.node` is the certificate's node UUID.
 //!
+//! A configuration presents its certificate through a resolver that checks
+//! the certificate's validity at every handshake, and a renewal installs the
+//! new certificate into it in place (SPEC §7.3).
+//!
 //! Clients reach keepers through a [`Discovery`] (`<uuid>.<domain>:5448` in
 //! DNS deployments) and check that the answering certificate names the
 //! keeper they asked for in the `keepers` pool.
@@ -35,6 +39,7 @@ mod identity;
 #[cfg(test)]
 mod identity_tests;
 mod pool;
+mod resolver;
 mod serve;
 mod verify;
 
