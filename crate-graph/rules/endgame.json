@@ -104,7 +104,9 @@
      {"items": ["L_KEY", "Leaf", "PAGE_BITS", "Keyring", "KeyringName", "Keyrings", "Successor", "LineageId", "LineageSecrets", "BootClock", "LeaseClock", "SECONDARY_REPAIR_STUCK_TOTAL", "secondary_repair_stuck"],
       "why": "named by RTDB (origin/main, 2026-12-04): its storage engine keys pages through keyrings and lineages, and registers the counter"},
      {"items": ["OBJECT_BITS", "KEYRING_FORMAT", "PageKey", "open", "seal"],
-      "why": "deliberate: the keyring leaf layout and format beside PAGE_BITS and Leaf, and the page key's seal and open a storage engine uses with them"}],
+      "why": "deliberate: the keyring leaf layout and format beside PAGE_BITS and Leaf, and the page key's seal and open a storage engine uses with them"},
+     {"items": ["Settled"],
+      "why": "deliberate: what Keyrings::settle answers, so RTDB's erase confirms both key-home buckets hold its punctures through keyhome instead of writing the secondary itself"}],
     "logkeeper-contract": [
      {"items": ["AdvanceStream"], "why": "deliberate: shared keeper and RTDB rendezvous ranking for owner-addressed pool feeds"},
      {"items": ["check_drop", "drop_admitted", "kek_path", "segment_key_path", "MEMBERS", "SegmentHeader", "chain_link", "ciphertext_leaf"],

@@ -16,12 +16,31 @@
 //!   lease lapses (at most [`L_KEY`]).
 //! - [`SegmentKeys::list_segment_keys`] lists one database's prefix only, so
 //!   orphan collection costs what that database holds, never the cell.
+//! - A segment key is sealed only under a KEK the secondary bucket holds: a
+//!   KEK found already stored is followed into the secondary, once per node,
+//!   before the first segment key this node seals under it.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::{BootClock, Error, Key32, KeyHome, Kms, L_KEY, LeaseClock, Result, clock::Leased};
 
-type KekSlot = Arc<tokio::sync::Mutex<Option<Key32>>>;
+type KekSlot = Arc<tokio::sync::Mutex<Option<Kek>>>;
+
+/// A pool KEK as this node holds it, and whether this node has seen the secondary bucket hold it.
+struct Kek {
+    key: Key32,
+    settled: bool,
+}
+
+/// What a pool KEK is fetched for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KekUse {
+    /// Opening a stored segment key: the KEK as any bucket serves it.
+    Open,
+    /// Sealing a new segment key: a key the secondary holds is useless there without its KEK, so the KEK must be in
+    /// the secondary before the key is written.
+    Seal,
+}
 type SegSlot = Arc<tokio::sync::Mutex<Option<Leased<Key32>>>>;
 
 /// The leading byte of a segment-key payload that records its `expected` head version.
@@ -142,37 +161,51 @@ impl SegmentKeys {
     }
 
     /// The pool's key-encryption key, created create-only if absent and cached
-    /// per node so there is no KMS call per segment.
-    async fn pool_kek(&self, pool: &str) -> Result<Key32> {
+    /// per node so there is no KMS call per segment. For [`KekUse::Seal`] it
+    /// is first brought into the secondary bucket, once per node: a KEK an
+    /// earlier creator wrote to the primary alone, its follow failing, is
+    /// followed before any segment key is sealed under it.
+    async fn pool_kek(&self, pool: &str, use_: KekUse) -> Result<Key32> {
         let path = kek_path(pool)?;
         let slot = self.kek_slot(pool);
         let mut held = slot.lock().await;
         if let Some(kek) = held.as_ref() {
-            return Ok(kek.clone());
+            if kek.settled || use_ == KekUse::Open {
+                return Ok(kek.key.clone());
+            }
         }
+        let settle = use_ == KekUse::Seal;
         let context = kek_context(&path);
-        let stored = match self.home.read(&path).await? {
+        let stored = match self.fetch_kek(&path, settle).await? {
             Some(stored) => stored,
             None => {
                 let fresh = Key32::random()?;
                 let wrapped = self.kms.wrap(&context, &fresh).await?;
                 match self.home.write(&path, None, &wrapped).await {
                     Ok(()) => {
-                        *held = Some(fresh.clone());
+                        *held = Some(Kek { key: fresh.clone(), settled: true });
                         return Ok(fresh);
                     }
                     Err(Error::Conflict) => self
-                        .home
-                        .read(&path)
+                        .fetch_kek(&path, settle)
                         .await?
                         .ok_or_else(|| Error::Busy(format!("pool KEK {path} vanished as it was created")))?,
                     Err(error) => return Err(error),
                 }
             }
         };
-        let kek = self.kms.unwrap(&context, &stored.payload).await?;
-        *held = Some(kek.clone());
+        // A KEK this node already unwrapped is not unwrapped again: a KEK is create-only, so the stored one is it.
+        let kek = match held.take() {
+            Some(kek) => kek.key,
+            None => self.kms.unwrap(&context, &stored.payload).await?,
+        };
+        *held = Some(Kek { key: kek.clone(), settled: settle });
         Ok(kek)
+    }
+
+    /// The stored KEK at `path`: brought into the secondary first where `settle`, else as any bucket serves it.
+    async fn fetch_kek(&self, path: &str, settle: bool) -> Result<Option<crate::home::Stored>> {
+        if settle { self.home.settle(path).await } else { self.home.read(path).await }
     }
 
     /// Writes `key` create-only at `keys/<domain>/db/<db>/seg/<segment>`,
@@ -188,7 +221,7 @@ impl SegmentKeys {
         expected: u64,
         key: &Key32,
     ) -> Result<()> {
-        let kek = self.pool_kek(pool).await?;
+        let kek = self.pool_kek(pool, KekUse::Seal).await?;
         let aad = seg_aad_v2(pool, db, segment, expected);
         let sealed = crate::seal(&kek, &aad, key.as_bytes())?;
         let mut payload = Vec::with_capacity(SEG_PAYLOAD_V2_LEN);
@@ -232,7 +265,7 @@ impl SegmentKeys {
         let Some(stored) = self.home.read(&path).await? else {
             return Err(Error::Invalid(format!("segment key {path} does not exist")));
         };
-        let kek = self.pool_kek(pool).await?;
+        let kek = self.pool_kek(pool, KekUse::Open).await?;
         let (key, _) = open_payload(&kek, pool, db, segment, &stored.payload)?;
         let until = started + L_KEY;
         *held = Some(Leased {
@@ -283,7 +316,7 @@ impl SegmentKeys {
                 Ok(None) | Err(Error::Punctured) => continue,
                 Err(error) => return Err(error),
             };
-            let kek = self.pool_kek(pool).await?;
+            let kek = self.pool_kek(pool, KekUse::Open).await?;
             let (_, expected) = open_payload(&kek, pool, db, segment, &stored.payload)?;
             out.push((segment, expected));
         }
@@ -521,5 +554,27 @@ mod tests {
         assert_eq!(listed, vec![(1, Some(10)), (3, Some(12))]);
         assert_eq!(keys.list_segment_keys("p1", 8).await.unwrap(), vec![(4, Some(99))]);
         assert_eq!(keys.list_segment_keys("p1", 9).await.unwrap(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn a_segment_key_is_sealed_only_under_a_kek_the_secondary_holds() {
+        let a = Arc::new(MemoryKeyBucket::new("a"));
+        let b = Arc::new(crate::bucket::FlakyBucket::new("b"));
+        let home = Arc::new(KeyHome::open("dom", a.clone(), b.clone()).await.unwrap());
+        let keys = SegmentKeys::new(Arc::clone(&home), Arc::new(MemoryKms::new(Key32::new([4; 32]))));
+        let kek = "keys/dom/kek/p1".to_owned();
+        b.set_refuse_puts(true);
+        assert!(
+            matches!(keys.create_segment_key("p1", 7, 1, 10, &Key32::random().unwrap()).await, Err(Error::Unavailable(_))),
+            "the KEK's follow failed, so nothing is sealed under it"
+        );
+        assert!(a.paths().contains(&kek) && !b.inner.paths().contains(&kek), "the primary alone holds the KEK");
+        b.set_refuse_puts(false);
+        keys.create_segment_key("p1", 7, 1, 10, &Key32::random().unwrap()).await.unwrap();
+        assert!(b.inner.paths().contains(&kek), "the retry followed the KEK it found before sealing under it");
+        assert!(b.inner.paths().contains(&format!("keys/dom/{}", seg_path(7, 1))));
+        let puts = b.puts();
+        keys.create_segment_key("p1", 7, 2, 11, &Key32::random().unwrap()).await.unwrap();
+        assert_eq!(b.puts(), puts + 1, "a settled KEK is not followed again: the one write is the segment key's");
     }
 }

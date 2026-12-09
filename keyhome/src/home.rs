@@ -3,12 +3,18 @@
 //! - The primary decides every conditional write. The secondary follows by revision: each object carries a revision
 //!   that only grows, and the secondary takes a write only over a lower revision, so a slow writer never rolls it back
 //!   to a key a later puncture removed.
-//! - A write or tombstone is acknowledged only once both buckets acknowledge it. One that fails after the primary took
-//!   it is not acknowledged, and its retry finishes it.
+//! - An operation that succeeds leaves the secondary holding the primary's revision of its path, or a later one. A
+//!   write or tombstone follows what it wrote. One that finds its change already made, a keyring update that changes
+//!   nothing or a create that finds the object stored, follows what the primary holds (`KeyHome::settle`). So an
+//!   operation whose follow failed is not acknowledged, and its retry finishes it, although the primary already holds
+//!   its change.
 //! - Nothing is ever deleted: a tombstone overwrites the key material and stays, so a name once retired is never
 //!   created again. It carries the highest revision, so no write can follow it into the secondary.
 //! - A read prefers the primary and falls back to the secondary only while the primary is unreachable. It never
-//!   repairs the secondary, so a valid primary copy is served whatever the secondary holds.
+//!   repairs the secondary, so a valid primary copy is served whatever the secondary holds. A fallback read serves a
+//!   revision at or past every one an acknowledged operation wrote, so it never brings back a key whose puncture or
+//!   tombstone was acknowledged. Until its retry finishes, an unacknowledged one can still be read there: a key is
+//!   destroyed only once the operation destroying it succeeds, or a settle of its path does.
 //! - A corrupt secondary copy is replaced by a conditional overwrite, which IAM grants a role only on keyrings, custody
 //!   keys and per-segment keys. Elsewhere, a lineage key for one, the repair is refused and stays with an
 //!   operator: it is logged and counted as `keyhome_secondary_repair_stuck_total`, and the write that found it fails.
@@ -37,12 +43,14 @@ pub struct KeyHome {
     stuck_repairs: AtomicU64,
 }
 
-/// A key object as the primary holds it: its payload, its revision, and the tag a conditional write names.
+/// A key object as a read found it: its payload, its revision, the tag a conditional write names, and whether the
+/// primary served it (the secondary serves a read only while the primary is unreachable).
 #[derive(Clone, Debug)]
 pub(crate) struct Stored {
     pub(crate) payload: Bytes,
     pub(crate) revision: u64,
     pub(crate) tag: Tag,
+    pub(crate) primary: bool,
 }
 
 fn envelope(revision: u64, payload: &[u8]) -> Bytes {
@@ -101,22 +109,55 @@ impl KeyHome {
     /// The object at `relative`, or [`Error::Punctured`] where a tombstone retired it.
     pub(crate) async fn read(&self, relative: &str) -> Result<Option<Stored>> {
         let path = self.path(relative);
-        let found = match self.primary.get(&path).await {
-            Ok(found) => found,
-            Err(Error::Unavailable(_)) => self.secondary.get(&path).await?,
+        let (found, primary) = match self.primary.get(&path).await {
+            Ok(found) => (found, true),
+            Err(Error::Unavailable(_)) => (self.secondary.get(&path).await?, false),
             Err(error) => return Err(error),
         };
         let Some((bytes, tag)) = found else { return Ok(None) };
         match unwrap_envelope(&bytes)? {
-            (revision, Some(payload)) => Ok(Some(Stored { payload, revision, tag })),
+            (revision, Some(payload)) => Ok(Some(Stored { payload, revision, tag, primary })),
             (_, None) => Err(Error::Punctured),
         }
     }
 
-    /// Writes `payload` over `current` (`None`: only where nothing is stored), in both buckets. A write that loses to a
-    /// tombstone refuses [`Error::Punctured`].
+    /// Brings the secondary up to the primary's copy of `relative`, and returns that copy as [`Self::read`] would: a
+    /// tombstone is followed and then refused [`Error::Punctured`]. Success means the secondary holds the primary's
+    /// revision, as read here, or a later one. It reads the primary only: while the primary is unreachable nothing can
+    /// be confirmed, and it refuses [`Error::Unavailable`]. Where the primary holds nothing it follows nothing and
+    /// returns `None`; a copy a plain [`Self::delete`] left in the secondary is that delete's to remove on its retry.
+    pub(crate) async fn settle(&self, relative: &str) -> Result<Option<Stored>> {
+        let path = self.path(relative);
+        let Some((bytes, tag)) = self.primary.get(&path).await? else { return Ok(None) };
+        let (revision, payload) = unwrap_envelope(&bytes)?;
+        self.follow(&path, revision, bytes).await?;
+        match payload {
+            Some(payload) => Ok(Some(Stored { payload, revision, tag, primary: true })),
+            None => Err(Error::Punctured),
+        }
+    }
+
+    /// Brings the secondary up to `stored`, which [`Self::read`] returned for `relative`, where the caller acknowledges
+    /// that state without writing it. Only the primary's revision confirms anything, so a copy the secondary served is
+    /// settled from the primary instead ([`Self::settle`]).
+    pub(crate) async fn follow_stored(&self, relative: &str, stored: &Stored) -> Result<()> {
+        if !stored.primary {
+            return self.settle(relative).await.map(drop);
+        }
+        self.follow(&self.path(relative), stored.revision, envelope(stored.revision, &stored.payload)).await
+    }
+
+    /// Writes `payload` over `current` (`None`: only where nothing is stored), in both buckets: success means the
+    /// secondary holds this revision or a later one. A write that loses to a tombstone refuses [`Error::Punctured`].
+    /// One that fails after the primary took it leaves the change there: whoever retries finds it made, and settles it
+    /// (`settle`, `follow_stored`) rather than writing it again. `current` must be the primary's: a copy the secondary
+    /// served may lag the primary, and its tag is the secondary's, so it is refused [`Error::Unavailable`] as the
+    /// primary was when it was read.
     pub(crate) async fn write(&self, relative: &str, current: Option<&Stored>, payload: &[u8]) -> Result<()> {
         let path = self.path(relative);
+        if current.is_some_and(|current| !current.primary) {
+            return Err(Error::Unavailable(format!("{path} was read from the secondary, which decides no write")));
+        }
         let revision = current.map_or(1, |current| current.revision + 1);
         let condition = match current {
             None => Precondition::Absent,
@@ -184,7 +225,8 @@ impl KeyHome {
     }
 
     /// Retires `relative` in both buckets: its key material is overwritten, and no later write or create succeeds.
-    /// Retiring a retired object succeeds.
+    /// Retiring a retired object succeeds once the secondary holds the tombstone too, so a retry finishes a retirement
+    /// whose follow failed.
     pub(crate) async fn tombstone(&self, relative: &str) -> Result<()> {
         let path = self.path(relative);
         for _ in 0..RETRIES {
@@ -208,7 +250,7 @@ impl KeyHome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MemoryKeyBucket;
+    use crate::{MemoryKeyBucket, bucket::FlakyBucket};
 
     #[tokio::test]
     async fn the_key_home_refuses_a_versioned_bucket_and_a_single_bucket_twice() {
@@ -298,5 +340,54 @@ mod tests {
                 "magic {magic:?} must be refused"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_fallback_read_serves_every_acknowledged_write_and_only_the_primary_settles() {
+        let (primary, secondary) = (Arc::new(FlakyBucket::new("a")), Arc::new(FlakyBucket::new("b")));
+        let home = KeyHome::open("d", primary.clone(), secondary.clone()).await.unwrap();
+        home.write("k", None, b"one").await.unwrap();
+        let first = home.read("k").await.unwrap().unwrap();
+        home.write("k", Some(&first), b"two").await.unwrap();
+        primary.set_down(true);
+        let fallback = home.read("k").await.unwrap().unwrap();
+        assert!(!fallback.primary, "the secondary served it");
+        assert_eq!(&fallback.payload[..], b"two", "the fallback serves the acknowledged write");
+        assert!(matches!(home.settle("k").await, Err(Error::Unavailable(_))), "nothing is confirmed without the primary");
+        assert!(matches!(home.follow_stored("k", &fallback).await, Err(Error::Unavailable(_))),
+            "nor by a copy the secondary served");
+        primary.set_down(false);
+        assert!(matches!(home.write("k", Some(&fallback), b"stale").await, Err(Error::Unavailable(_))),
+            "a copy the secondary served is no base for a write");
+
+        let second = home.read("k").await.unwrap().unwrap();
+        secondary.set_refuse_puts(true);
+        assert!(matches!(home.write("k", Some(&second), b"three").await, Err(Error::Unavailable(_))), "not acknowledged");
+        secondary.set_refuse_puts(false);
+        primary.set_down(true);
+        assert_eq!(&home.read("k").await.unwrap().unwrap().payload[..], b"two", "the unacknowledged write is not there yet");
+        primary.set_down(false);
+        assert_eq!(&home.settle("k").await.unwrap().unwrap().payload[..], b"three", "a settle follows what the primary holds");
+        primary.set_down(true);
+        assert_eq!(&home.read("k").await.unwrap().unwrap().payload[..], b"three", "and the fallback serves it from then on");
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_tombstone_whose_follow_failed_retires_the_secondary_copy() {
+        let (primary, secondary) = (Arc::new(MemoryKeyBucket::new("a")), Arc::new(FlakyBucket::new("b")));
+        let home = KeyHome::open("d", primary.clone(), secondary.clone()).await.unwrap();
+        home.write("k", None, b"key").await.unwrap();
+        secondary.set_refuse_puts(true);
+        assert!(matches!(home.tombstone("k").await, Err(Error::Unavailable(_))), "not acknowledged");
+        assert_eq!(primary.get("keys/d/k").await.unwrap().unwrap().0, tombstone(), "the primary took the tombstone");
+        assert_ne!(secondary.inner.get("keys/d/k").await.unwrap().unwrap().0, tombstone(), "the secondary still holds the key");
+        assert!(matches!(home.settle("k").await, Err(Error::Unavailable(_))), "not settled");
+        secondary.set_refuse_puts(false);
+        home.tombstone("k").await.unwrap();
+        assert_eq!(secondary.inner.get("keys/d/k").await.unwrap().unwrap().0, tombstone(), "the retry retired the secondary copy");
+        let puts = secondary.puts();
+        home.tombstone("k").await.unwrap();
+        assert!(matches!(home.settle("k").await, Err(Error::Punctured)), "settled, and retired");
+        assert_eq!(secondary.puts(), puts, "a retirement both buckets hold writes nothing more");
     }
 }

@@ -1,7 +1,8 @@
 //! The key home: the one place key material exists (IDEAL L6, §0.1, §6.1).
 //!
-//! - [`KeyHome`] keeps key objects in two unversioned buckets under `keys/<domain>/`; a write or tombstone is
-//!   acknowledged only once both buckets acknowledge it, and nothing else holds a copy.
+//! - [`KeyHome`] keeps key objects in two unversioned buckets under `keys/<domain>/`; an operation succeeds only once
+//!   the secondary holds the primary's revision of what it changed, or found already changed, and nothing else holds a
+//!   copy. [`Keyrings::settle`] confirms it for a keyring, so an erase can wait for both buckets.
 //! - [`LineageSecrets`]: one key per fork family, wrapped by KMS and cached per process for at most [`L_KEY`], and the
 //!   lineage secret derived from it.
 //! - [`Keyring`]: one per publication, sealed under its lineage key: a GGM seed tree over `(object, page)` leaves, the
@@ -44,7 +45,7 @@ pub use files::{FileKeyBucket, FileKms};
 pub use ggm::{Leaf, OBJECT_BITS, PAGE_BITS};
 pub use home::KeyHome;
 pub use key::Key32;
-pub use keyring::{KEYRING_FORMAT, Keyring, KeyringName, Keyrings, Successor};
+pub use keyring::{KEYRING_FORMAT, Keyring, KeyringName, Keyrings, Settled, Successor};
 pub use lineage::{Kms, LineageId, LineageSecrets, MemoryKms};
 pub use metrics::{SECONDARY_REPAIR_STUCK_TOTAL, secondary_repair_stuck};
 #[cfg(feature = "object-store")]

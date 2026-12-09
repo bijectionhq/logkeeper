@@ -1815,3 +1815,37 @@ obligation: (1) No lost wake-up: `OwnerJournals::hold` admits a waiter only unde
   (4) Poll: once `woken` is set, the next `poll` returns `Ready`; a wake racing with `poll` (between its first check and storing the waker) is observed by the second check.
 maps-to: `Holds::{admit, publish, release, release_scope, end}`; `take_passed`; `AdvanceWake::{poll, drop}`; `OwnerJournals::{hold, decide_position, with_journal, publish, maintain, install_view}`; `AdvanceHold::{passed_by, ahead_of, bounded}`.
 mutation-controls: Publish after releasing the slot lock; admit before reading the tail; split at `(g, s + 1, 0)` (wakes the waiter at the tail); skip later generations (no `checked_add` branch); count a woken waiter as released before its drop; skip the release on a failed journal open; drop the second `woken` check in `poll`.
+
+## KEYHOME-FOLLOW Success implies the secondary is at or past the primary; erasure completes only in both buckets
+status: todo
+files: keyhome/src/home.rs; keyhome/src/keyring.rs; keyhome/src/lineage.rs; keyhome/src/segment.rs; keyhome/README.md
+obligation: Model the key home as two maps from path to (revision, payload | tombstone), the primary written only by
+  conditional puts whose revision is the replaced one's plus one (a tombstone at u64::MAX), the secondary written only
+  by `follow`, plain deletes in both, and any put or get of either bucket failing at any point.
+  (1) Success implies the secondary is at or past the primary: whenever `KeyHome::{write, tombstone, settle,
+  follow_stored}`, `Keyrings::{create, update, retire, settle}`, `LineageSecrets::{create, delete, create_custody,
+  revoke_custody}` or `SegmentKeys::{create_segment_key, delete_segment_key}` returns `Ok`, the secondary's revision at
+  each path it changed or found already changed is at least the primary's revision there as the operation read or wrote
+  it; for `update` that includes the no-op case (`next == current`), whether the read came from the primary or, the
+  primary unreachable, from the secondary (then it refuses rather than succeed); and `create_segment_key` succeeds
+  only once the pool KEK it sealed under is in the secondary.
+  (2) Retry completes: from any state an operation's failure leaves, a rerun of the same operation that succeeds
+  establishes (1); in particular a rerun of a puncturing `update` whose follow failed, and of `retire` or
+  `tombstone` whose secondary tombstone failed.
+  (3) Monotone secondary: no step lowers the secondary's revision at a path, and only `delete` removes it.
+  (4) Erasure in both buckets: if a keyring read at primary revision r has leaf L punctured, and a later
+  `Keyrings::settle` returns `Ok`, then every revision either bucket holds from then on has L punctured or is the
+  tombstone (keyring revisions only add punctures, `rotation::puncture`); `Settled::Retired` implies both hold the
+  tombstone.
+  (5) Fallback reads: `KeyHome::read` with the primary unreachable never returns a revision below one an acknowledged
+  (`Ok`) operation wrote at that path, so never a page key derivable before an acknowledged puncture or a key before an
+  acknowledged tombstone. It may return the revision before an unacknowledged one: state this as the only exception.
+maps-to: `KeyHome::{read, write, follow, settle, follow_stored, tombstone, delete}`; `Keyrings::{update, retire,
+  settle}`; `LineageSecrets::{create, delete, create_custody}`; `SegmentKeys::{pool_kek, create_segment_key}`
+mutation-controls: Restore the `if next == current { return Ok(next); }` early return in `Keyrings::update` (breaks (1)
+  and (2)); make `follow_stored` follow a secondary-served copy instead of settling from the primary (breaks (1) with
+  the primary unreachable); let `KeyHome::settle` read the secondary on `keyhome::Error::Unavailable` (breaks (4)); return `Ok` from
+  `tombstone`'s already-retired branch without `follow` (breaks (2)); drop the `KekUse::Seal` settle in
+  `SegmentKeys::pool_kek` (breaks (1) for the KEK); let `follow` write over a higher secondary revision (breaks (3));
+  let `KeyHome::write` take a secondary-served `current` as its compare-and-swap base (a lagging base can roll the
+  primary back past a puncture where tags coincide, breaking (4)).

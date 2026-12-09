@@ -55,16 +55,20 @@ impl LineageSecrets {
     /// lineage whose destruction has begun, checking the marker before and after its write, a key already stored
     /// included. Every refusal on the marker deletes the key from both buckets before it returns: a destruction that
     /// began while it wrote may have deleted before the write landed, and one that stopped between its marker and its
-    /// delete left the key behind, so no refused create leaves a key in either bucket.
+    /// delete left the key behind, so no refused create leaves a key in either bucket. A key already stored, by this
+    /// create's earlier attempt or a concurrent creator, is brought into the secondary before this succeeds.
     pub async fn create(&self, lineage: LineageId) -> Result<()> {
         if let Err(refused) = self.require_live(lineage).await {
             return self.refuse(lineage, refused).await;
         }
-        if self.home.read(&lineage.path()).await?.is_none() {
+        if self.home.settle(&lineage.path()).await?.is_none() {
             let key = Key32::random()?;
             let wrapped = self.kms.wrap(&lineage.context(), &key).await?;
             match self.home.write(&lineage.path(), None, &wrapped).await {
-                Ok(()) | Err(Error::Conflict) => {}
+                Ok(()) => {}
+                // A concurrent creator stored its key first, and may have failed to follow it; a destruction may since
+                // have deleted it, which the marker check below refuses.
+                Err(Error::Conflict) => { self.home.settle(&lineage.path()).await?; }
                 Err(error) => return Err(error),
             }
         }
@@ -129,7 +133,12 @@ impl LineageSecrets {
         let mut held = slot.lock().await;
         *held = None;
         match self.home.write(&lineage.destroyed(), None, b"").await {
-            Ok(()) | Err(Error::Conflict) => {}
+            Ok(()) => {}
+            // An earlier attempt, or a concurrent destruction, wrote the marker and may have failed to follow it.
+            Err(Error::Conflict) => match self.home.settle(&lineage.destroyed()).await {
+                Ok(_) | Err(Error::Punctured) => {}
+                Err(error) => return Err(error),
+            },
             Err(error) => return Err(error),
         }
         self.home.delete(&lineage.path()).await?;
@@ -140,14 +149,16 @@ impl LineageSecrets {
     }
 
     /// Creates `group`'s key, or keeps the one a concurrent creator stored first; refuses [`Error::Punctured`] for a
-    /// revoked group.
+    /// revoked group. A key already stored is brought into the secondary before this succeeds.
     pub async fn create_custody(&self, lineage: LineageId, origin: [u8; 16], group: [u8; 16]) -> Result<()> {
         let path = custody::path(&lineage.hex(), origin, group);
-        if self.home().read(&path).await?.is_some() { return Ok(()); }
+        if self.home().settle(&path).await?.is_some() { return Ok(()); }
         let lineage_key = self.key(lineage).await?;
         let sealed = crate::seal(&lineage_key, &custody::context(lineage.0, origin, group), Key32::random()?.as_bytes())?;
         match self.home().write(&path, None, &sealed).await {
-            Ok(()) | Err(Error::Conflict) => Ok(()),
+            Ok(()) => Ok(()),
+            Err(Error::Conflict) => self.home().settle(&path).await?.map(drop)
+                .ok_or_else(|| Error::Busy(format!("custody key {path} vanished as it was created"))),
             Err(error) => Err(error),
         }
     }

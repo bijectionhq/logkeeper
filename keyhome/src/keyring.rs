@@ -117,8 +117,9 @@ impl Keyrings {
         format::open(&key, &path(lineage, name), sealed)
     }
 
-    /// Stores `keyring` as `name`'s, refusing [`Error::Conflict`] where one is already stored and [`Error::Punctured`]
-    /// where the name was retired.
+    /// Stores `keyring` as `name`'s in both buckets, refusing [`Error::Conflict`] where one is already stored and
+    /// [`Error::Punctured`] where the name was retired. A conflict confirms nothing about the stored keyring's
+    /// secondary copy, which an earlier create may have failed to follow: [`Self::settle`] brings it there.
     pub async fn create(&self, lineage: LineageId, name: &KeyringName, keyring: &Keyring) -> Result<()> {
         let sealed = self.seal(lineage, name, keyring).await?;
         self.lineages.home().write(&path(lineage, name), None, &sealed).await
@@ -132,7 +133,10 @@ impl Keyrings {
     }
 
     /// Applies `change` to `name`'s keyring as freshly read, and writes it by compare-and-swap, re-reading on every
-    /// conflict; refuses [`Error::Busy`] after [`RETRIES`] conflicts. Returns the keyring as written.
+    /// conflict; refuses [`Error::Busy`] after [`RETRIES`] conflicts. Returns the keyring as written. Success means both
+    /// buckets hold the change: where it is already made, as when a retry finds the primary holding the puncture an
+    /// earlier attempt wrote before its follow failed, nothing is written but the secondary is still brought up to the
+    /// primary's revision.
     pub async fn update(&self, lineage: LineageId, name: &KeyringName, mut change: impl FnMut(&mut Keyring) -> Result<()>) -> Result<Keyring> {
         let home = self.lineages.home();
         for attempt in 0..RETRIES {
@@ -141,7 +145,11 @@ impl Keyrings {
             let current = self.open(lineage, name, &stored.payload).await?;
             let mut next = current.clone();
             change(&mut next)?;
-            if next == current { return Ok(next); }
+            if next == current {
+                // A GET of the secondary where it already holds this revision; a write where an earlier follow failed.
+                home.follow_stored(&path(lineage, name), &stored).await?;
+                return Ok(next);
+            }
             let sealed = self.seal(lineage, name, &next).await?;
             match home.write(&path(lineage, name), Some(&stored), &sealed).await {
                 Ok(()) => return Ok(next),
@@ -153,10 +161,37 @@ impl Keyrings {
     }
 
     /// Retires `name`'s keyring in both buckets, once every object it covers is gone: its seeds are overwritten, and
-    /// the name is never created again.
+    /// the name is never created again. Retiring a retired keyring succeeds once the secondary holds the tombstone too.
     pub async fn retire(&self, lineage: LineageId, name: &KeyringName) -> Result<()> {
         self.lineages.home().tombstone(&path(lineage, name)).await
     }
+
+    /// Brings the secondary bucket's copy of `name`'s keyring up to the primary's, and answers once it holds the
+    /// primary's revision or a later one. Every revision of a keyring holds every puncture of the revisions before it,
+    /// so a puncture read in the keyring before this call is then in both buckets: an erase is complete in the key home
+    /// once its punctures are read in the keyring and this succeeds afterwards. It reads no key material.
+    ///
+    /// It needs the primary: while the primary is unreachable, or the secondary refuses the copy, it refuses
+    /// [`Error::Unavailable`] (or [`Error::Busy`] under contention), and the keyring may still be behind in the
+    /// secondary. A keyring the key home does not hold refuses [`Error::Invalid`].
+    pub async fn settle(&self, lineage: LineageId, name: &KeyringName) -> Result<Settled> {
+        match self.lineages.home().settle(&path(lineage, name)).await {
+            Ok(Some(_)) => Ok(Settled::Live),
+            Ok(None) => Err(Error::Invalid(format!("keyring {} does not exist", name.as_str()))),
+            Err(Error::Punctured) => Ok(Settled::Retired),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// What [`Keyrings::settle`] found both buckets of the key home holding for a keyring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// The secondary holds the primary's revision of the keyring, or a later one: every puncture the primary held is
+    /// in both.
+    Live,
+    /// Both buckets hold the keyring's tombstone: its seeds are gone from both.
+    Retired,
 }
 
 /// A random wait below `2^attempt` milliseconds, capped at 128.
@@ -172,7 +207,7 @@ mod tests {
     use futures::future::BoxFuture;
 
     use super::*;
-    use crate::{KeyBucket, KeyHome, MemoryKeyBucket, Precondition, Tag, Versioning, MemoryKms};
+    use crate::{KeyBucket, KeyHome, MemoryKeyBucket, Precondition, Tag, Versioning, MemoryKms, bucket::FlakyBucket};
 
     const LINEAGE: LineageId = LineageId([4; 16]);
 
@@ -247,5 +282,83 @@ mod tests {
         other.update(LINEAGE, &name, |keyring| keyring.add_successor(kept, Successor { patch: "later".into(), page: 1, scope: [2; 16], segment: 2 }))
             .await.unwrap();
         assert!(other.read(LINEAGE, &name).await.unwrap().unwrap().is_punctured(gone), "a later writer cannot restore the seed");
+    }
+
+    async fn held(bucket: &MemoryKeyBucket, key: &str) -> bytes::Bytes { bucket.get(key).await.unwrap().unwrap().0 }
+
+    /// Keyrings over two buckets the test can take out of reach, a keyring `name` created in both, and its object path.
+    async fn flaky(name: &str) -> (Arc<FlakyBucket>, Arc<FlakyBucket>, Keyrings, KeyringName, String) {
+        let (primary, secondary) = (Arc::new(FlakyBucket::new("a")), Arc::new(FlakyBucket::new("b")));
+        let rings = keyrings(primary.clone(), secondary.clone()).await;
+        let name = KeyringName::new(name).unwrap();
+        rings.create(LINEAGE, &name, &Keyring::new().unwrap()).await.unwrap();
+        let key = format!("keys/d/{}", path(LINEAGE, &name));
+        (primary, secondary, rings, name, key)
+    }
+
+    #[tokio::test]
+    async fn a_rerun_of_an_update_whose_follow_failed_brings_the_secondary_up_to_date() {
+        let (primary, secondary, rings, name, key) = flaky("pub-3").await;
+        let gone = Leaf { object: 2, page: 1 };
+        secondary.set_refuse_puts(true);
+        assert!(matches!(rings.update(LINEAGE, &name, |keyring| keyring.puncture_page(gone)).await, Err(Error::Unavailable(_))));
+        assert!(rings.read(LINEAGE, &name).await.unwrap().unwrap().is_punctured(gone), "the primary took the puncture");
+        assert_ne!(held(&secondary.inner, &key).await, held(&primary.inner, &key).await, "the secondary missed it");
+        secondary.set_refuse_puts(false);
+
+        let rerun = rings.update(LINEAGE, &name, |keyring| keyring.puncture_page(gone)).await.unwrap();
+        assert!(rerun.is_punctured(gone));
+        assert_eq!(held(&secondary.inner, &key).await, held(&primary.inner, &key).await,
+            "the rerun found the puncture made and still followed it");
+        primary.set_down(true);
+        assert!(rings.read(LINEAGE, &name).await.unwrap().unwrap().is_punctured(gone), "a fallback read serves the puncture");
+    }
+
+    #[tokio::test]
+    async fn a_no_op_update_writes_nothing_where_both_buckets_agree_and_acknowledges_nothing_without_the_primary() {
+        let (primary, secondary, rings, name, _) = flaky("pub-4").await;
+        let gone = Leaf { object: 3, page: 0 };
+        rings.update(LINEAGE, &name, |keyring| keyring.puncture_page(gone)).await.unwrap();
+        let puts = secondary.puts();
+        rings.update(LINEAGE, &name, |keyring| keyring.puncture_page(gone)).await.unwrap();
+        assert_eq!(secondary.puts(), puts, "a no-op update over agreeing buckets reads the secondary and writes nothing");
+        primary.set_down(true);
+        assert!(matches!(rings.update(LINEAGE, &name, |keyring| keyring.puncture_page(gone)).await, Err(Error::Unavailable(_))),
+            "a no-op update read from the secondary confirms nothing about the primary");
+    }
+
+    #[tokio::test]
+    async fn a_rerun_of_a_retirement_whose_follow_failed_retires_the_secondary_copy() {
+        let (primary, secondary, rings, name, key) = flaky("pub-5").await;
+        secondary.set_refuse_puts(true);
+        assert!(matches!(rings.retire(LINEAGE, &name).await, Err(Error::Unavailable(_))));
+        assert!(matches!(rings.read(LINEAGE, &name).await, Err(Error::Punctured)), "the primary took the tombstone");
+        assert_ne!(held(&secondary.inner, &key).await, held(&primary.inner, &key).await, "the secondary still holds the seeds");
+        assert!(matches!(rings.settle(LINEAGE, &name).await, Err(Error::Unavailable(_))), "not settled");
+        secondary.set_refuse_puts(false);
+        rings.retire(LINEAGE, &name).await.unwrap();
+        assert_eq!(held(&secondary.inner, &key).await, held(&primary.inner, &key).await, "the rerun retired the secondary copy");
+        assert_eq!(rings.settle(LINEAGE, &name).await.unwrap(), Settled::Retired);
+    }
+
+    #[tokio::test]
+    async fn settle_answers_only_once_the_secondary_holds_the_primarys_punctures() {
+        let (primary, secondary, rings, name, key) = flaky("pub-6").await;
+        let gone = Leaf { object: 4, page: 7 };
+        secondary.set_refuse_puts(true);
+        assert!(rings.update(LINEAGE, &name, |keyring| keyring.puncture_page(gone)).await.is_err());
+        assert!(matches!(rings.settle(LINEAGE, &name).await, Err(Error::Unavailable(_))), "the secondary refuses the copy");
+        secondary.set_refuse_puts(false);
+        primary.set_down(true);
+        assert!(matches!(rings.settle(LINEAGE, &name).await, Err(Error::Unavailable(_))), "nothing is confirmed without the primary");
+        primary.set_down(false);
+
+        assert_eq!(rings.settle(LINEAGE, &name).await.unwrap(), Settled::Live);
+        assert_eq!(held(&secondary.inner, &key).await, held(&primary.inner, &key).await, "settle followed the puncture");
+        let puts = secondary.puts();
+        assert_eq!(rings.settle(LINEAGE, &name).await.unwrap(), Settled::Live);
+        assert_eq!(secondary.puts(), puts, "a settled keyring is only read");
+        let missing = KeyringName::new("never-created").unwrap();
+        assert!(matches!(rings.settle(LINEAGE, &missing).await, Err(Error::Invalid(_))));
     }
 }

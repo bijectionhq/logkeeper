@@ -112,3 +112,61 @@ impl KeyBucket for MemoryKeyBucket {
         Box::pin(async move { Ok(found) })
     }
 }
+
+/// A bucket over [`MemoryKeyBucket`] that can be taken out of reach, wholly or for writes only, and counts the writes
+/// asked of it, for the tests of the key home's two-bucket guarantee.
+#[cfg(test)]
+pub(crate) struct FlakyBucket {
+    pub(crate) inner: MemoryKeyBucket,
+    /// Every call refuses [`Error::Unavailable`].
+    pub(crate) down: std::sync::atomic::AtomicBool,
+    /// Every write refuses [`Error::Unavailable`] without taking effect.
+    pub(crate) refuse_puts: std::sync::atomic::AtomicBool,
+    /// The writes asked of it, refused ones included.
+    pub(crate) puts: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(test)]
+impl FlakyBucket {
+    pub(crate) fn new(name: &str) -> Self {
+        Self { inner: MemoryKeyBucket::new(name), down: Default::default(), refuse_puts: Default::default(), puts: Default::default() }
+    }
+
+    pub(crate) fn set_down(&self, down: bool) { self.down.store(down, std::sync::atomic::Ordering::SeqCst) }
+
+    pub(crate) fn set_refuse_puts(&self, refuse: bool) { self.refuse_puts.store(refuse, std::sync::atomic::Ordering::SeqCst) }
+
+    pub(crate) fn puts(&self) -> u64 { self.puts.load(std::sync::atomic::Ordering::SeqCst) }
+
+    fn is_down(&self) -> bool { self.down.load(std::sync::atomic::Ordering::SeqCst) }
+}
+
+#[cfg(test)]
+impl KeyBucket for FlakyBucket {
+    fn name(&self) -> &str { self.inner.name() }
+
+    fn versioning(&self) -> BoxFuture<'_, Result<Versioning>> { self.inner.versioning() }
+
+    fn get<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<(Bytes, Tag)>>> {
+        if self.is_down() { return Box::pin(async { Err(Error::Unavailable("the bucket is down".into())) }); }
+        self.inner.get(path)
+    }
+
+    fn put<'a>(&'a self, path: &'a str, bytes: Bytes, condition: Option<Precondition>) -> BoxFuture<'a, Result<Tag>> {
+        self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.is_down() || self.refuse_puts.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async { Err(Error::Unavailable("the bucket refused the write".into())) });
+        }
+        self.inner.put(path, bytes, condition)
+    }
+
+    fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<()>> {
+        if self.is_down() { return Box::pin(async { Err(Error::Unavailable("the bucket is down".into())) }); }
+        self.inner.delete(path)
+    }
+
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        if self.is_down() { return Box::pin(async { Err(Error::Unavailable("the bucket is down".into())) }); }
+        self.inner.list(prefix)
+    }
+}

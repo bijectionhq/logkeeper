@@ -79,7 +79,10 @@ Private modules; the root (`lib.rs`) re-exports the vocabulary, so every item is
   cache, permanent tombstones on delete, a per-database listing
   (`list_segment_keys`), `impl logkeeper_contract::SegmentKeys`.
 - `home.rs` — dual-bucket primary/secondary replication with monotone revisions
-  and permanent tombstones.
+  and permanent tombstones. An operation succeeds only once the secondary holds
+  the primary's revision of its path, or a later one: a retry that finds its
+  change already made still follows it (`KeyHome::settle`), and
+  `Keyrings::settle` lets an erase confirm both buckets hold its punctures.
 - `aws_kms.rs`, `files.rs`, `object_store_bucket.rs` — KMS and storage backends.
 - `lineage.rs`, `keyring.rs`, `custody.rs`, `ggm.rs`, `page.rs`, `metrics.rs` —
   lineage/keyring/custody-group encryption and Prometheus counters.
