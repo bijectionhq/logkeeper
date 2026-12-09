@@ -188,3 +188,32 @@ Each wave lands on RTDB main commit by commit. Waves overlap only where their fi
    - TLA+ obligations for §4 and §7, filed in PROOF-TASKS and owned by Codex.
    - Shell rules rebound to the v2 law text, landed with their code.
    - The §13 as-built record.
+
+## 12. As built (RTDB main, 2026-12-09)
+
+Every commit below was written without a build, per the owner's implement-first rule. The final build pass runs each commit's `VERIFY-DEBT.md` line. Proofs are filed in `PROOF-TASKS.md` for Codex.
+
+| Section | Commits | As built |
+|---|---|---|
+| §2 one database per shard | 464b35c565, 768b94e210, 8f47b4c4f9, d781bd3bb5, 4d55430275, 1e3e9bb38c | Trim ledger and gate, the 2U bound and `batch-too-large` deleted. Each shard flushes on its own `UnpublishedGate` (unflushed bytes > U). Every split creates the receiver's database. Home appends only its own stream and refuses a foreign frame (`SHARD_STALE`). tx replay folds one stream. Park merges each own database into home. V10 test: a shard's log bytes don't depend on other shards' traffic. |
+| §4 Xact | 2f01e72b57, d3ba2b23aa, 89529aab92, c173987b35 | `ShardRecord::{Xact, Copy}` (tags 52, 56); tags 43–46 retired. `shard/xacts.rs` replaces `slots.rs`. Hold acknowledged via `Home::ack_holds` (X1). `SLOT_WINDOW_MAX` drives liveness only (X8). A20 via `Home::decided_below`. X10 in `FollowerMerge::shares`. Timed cross-shard writes admitted, with `admit_before` on the Xact append. |
+| §6 V11 time | d6b05076d4 | `check_record` and `SubmitFrame::decode` accept a tie. The change feed windows by position. `batch_at` documented as last `t ≤ x`. The model gets a `with_ties` mode and the `version-time` shell. |
+| §3 Mark | d79735e1a1, d0476dcf81, 536b1c97bd, 95708aa9fa, af76091a78, a41ddceaba | `ShardRecord::Mark` (tag 57) replaces `VersionLease` (tag 51). Idle markers, the marker table and the multi-ordinal stream index deleted. `home/mark.rs` holds the triggers; `shard/marks.rs` holds V5′. A landed owed entry is retracted to 0. `ShardPort::register` is a TTL lease. |
+| §5 V6′ gate | f945e05db2 | `shard/gate.rs` (`Armed`, `Reach`) and `reach_of`. Windows spaced `GATE_WINDOW_GAP` sequencer rounds apart, waived when no non-home shard holds a grant. |
+| §7 V9′ failover | b2e51287cf | A resumed home holds a registry and grants nothing until every shard has registered or been failed over (`await_registration`). Shards refuse older home epochs (`register_home`). `HomeState::admit_granted_before` checks the five conditions. |
+
+**Readings taken where the text left room** (each is noted in its commit):
+- A "keeper round" in §5 is one sequencer grant batch, so no decision reads a clock.
+- Gate globals take consecutive versions only within one grant batch.
+- A globals-only window joins an open window rather than queueing behind it, which avoids a writer deadlock.
+- `last_grant_s` may decrease after a release. Release is tied to admission plus a fence or takeover, never to a timeout. A strictly monotone value would leave an idle shard Busy after a trailing release. A model check must cover a lost reply on an own-log append followed by a release.
+- Home's Mark is not held back by home's own open copy; readers exclude Marks from home's reach.
+- A merge copies a tail of at most U bytes into home; data files are re-admitted by `Place` without copy (§10, req 6).
+- Home's control frames no longer count toward its flush trigger.
+
+**Known gaps (queued):**
+1. **No remote `ShardPort`.** Shards, home and followers are in-process only. Writers on separate machines need a network transport and a proto service, which will be relayed to Bijection.
+2. **§7 condition 4 has no producer.** `HomeResume::gating` is not rebuilt from home's installed end at resume. The sequencer's gate ceiling prevents the case in normal operation.
+3. **Followers use only the newest folded Mark** (sound but conservative); the full earliest-Mark scan runs only in `stream_merge`.
+4. **The shard writer commits each typed submit alone.** Group commit as in RTDB ac6fa3f4a5 is queued.
+5. **Wave 4 is still to come:** testkit model laws for V5′, V7′, V9′ and V10, and the TLA+ models for §4 and §7 (filed for Codex).
