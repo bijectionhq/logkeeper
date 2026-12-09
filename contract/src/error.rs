@@ -91,6 +91,10 @@ pub enum Refusal {
     CursorExpired { floor: OwnerCursor },
     /// The segment's data key `K_S` was deleted from the key home.
     Punctured,
+    /// Try again later; nothing was done. From the register or key home:
+    /// throttled. From `Writer::send`: the writer's pipeline already holds
+    /// its bound of unresolved appends (`LogConfig::pipeline_depth`), so
+    /// nothing was claimed or sent; `Writer::ready` waits for room.
     Busy,
     Corrupted,
     /// The recovered (or parked) end differs from the terminal or split
@@ -192,6 +196,28 @@ impl WriteError {
         match self {
             WriteError::Definite(refusal) => Some(refusal),
             WriteError::Unknown(_) => None,
+        }
+    }
+
+    /// API-v1 §5.4: the outcome of a later append of the same writer that
+    /// was sent to the members while this earlier append's failure was
+    /// undecided. Later appends that were never sent fail definitely with the
+    /// writer's own refusal instead, since nothing of them left the process.
+    ///
+    /// - **Definite stays definite.** No member can ever hold the earlier batch.
+    ///   A keeper accepts a batch only contiguous with what it holds and
+    ///   chained onto it (K1, K8), so no member can hold a later batch either.
+    ///   The refusal carries over, and `Equivocated` becomes `Fenced`, which
+    ///   is how the writer refuses after one.
+    /// - **Unknown stays unknown.** The earlier batch may be held, and so the
+    ///   later one may be too: `Unknown(Append)`, never a definite failure and
+    ///   never committed. A reseal settles both: each batch landed iff the
+    ///   recovered `E` reaches its `last`.
+    pub fn for_later_append(&self) -> WriteError {
+        match self {
+            WriteError::Definite(Refusal::Equivocated { .. }) => WriteError::Definite(Refusal::Fenced),
+            WriteError::Definite(refusal) => WriteError::Definite(refusal.clone()),
+            WriteError::Unknown(_) => WriteError::unknown(UnknownCause::Append),
         }
     }
 }

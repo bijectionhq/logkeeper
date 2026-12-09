@@ -4,13 +4,13 @@ use std::time::Duration;
 use logkeeper_contract::{KeeperId, Key32, Refusal, SegmentRef, Signer, chain_base};
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::port::{KeeperPort, PortError};
 
-use super::{Job, Lifecycle, SealedPredecessor, Secrets, WriterCore, WriterState, WriterTuning};
+use super::{Job, Lifecycle, Pipeline, SealedPredecessor, Secrets, WriterCore, WriterState, WriterTuning};
 
 impl WriterCore {
     pub(crate) fn start(
@@ -37,6 +37,7 @@ impl WriterCore {
             beaconed: pred_end,
             last_activity: now,
             ends: Arc::default(),
+            pipeline: Pipeline::new(segment.genesis.members.len()),
             encryptions: 0,
         };
         let writer = Arc::new(Self {
@@ -45,6 +46,9 @@ impl WriterCore {
             state: Mutex::new(state),
             lanes,
             notify: Notify::new(),
+            staged: Notify::new(),
+            // EG5.1: a positive bound; `LogConfig::validate` refuses zero.
+            capacity: Arc::new(Semaphore::new(tuning.pipeline_depth.max(1))),
             stop,
             tuning,
         });
@@ -122,9 +126,9 @@ async fn beacons(writer: Arc<WriterCore>) {
                 // HEADS-v1 H1: the last batch end re-signed from `ends`, its
                 // span and `previous` kept (the empty beacon before any
                 // batch): a keeper refuses any other `previous` at that end.
-                seal: state.beacon_end().seal(&signer, writer.segment.id, state.commit),
+                seal: state.beacon_end(&writer.segment).seal(&signer, writer.segment.id, state.commit),
             };
-            writer.send(&request)
+            writer.post(&request)
         };
         for receiver in receivers {
             let watch = Arc::downgrade(&writer);

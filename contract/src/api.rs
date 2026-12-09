@@ -282,6 +282,62 @@ pub struct Appended {
     pub witnessed: TimeWitness,
 }
 
+/// One append in a writer's ordered pipeline (API-v1 §5.4), returned by
+/// [`Writer::send`](crate::Writer::send): its span `[at, last]`, fixed
+/// when `send` returned, and the future of its outcome.
+///
+/// The outcome is classified as every append's is (API-v1 §5.2). The
+/// pipeline adds three rules:
+/// - the outcomes of one writer's sends complete in position order;
+/// - the committed ones form a prefix of the sends;
+/// - once one fails, every later one still in the pipeline fails too, as
+///   [`WriteError::for_later_append`](crate::WriteError::for_later_append)
+///   says.
+///
+/// Dropping a `Pending` does not withdraw its append: the batch is still
+/// sent, and its outcome still orders every later one.
+#[must_use = "dropping a Pending does not withdraw its append; await it to learn its outcome"]
+pub struct Pending {
+    at: Lsn,
+    last: Lsn,
+    outcome: BoxFuture<'static, crate::error::WriteResult<Appended>>,
+}
+
+impl Pending {
+    /// An append that claimed `[at, last]`. An empty batch has `last = at - 1`.
+    pub fn new(at: Lsn, last: Lsn, outcome: BoxFuture<'static, crate::error::WriteResult<Appended>>) -> Self {
+        Self { at, last, outcome }
+    }
+
+    /// Its first position.
+    pub fn at(&self) -> Lsn {
+        self.at
+    }
+
+    /// Its last position (`at - 1` for an empty batch).
+    pub fn last(&self) -> Lsn {
+        self.last
+    }
+}
+
+impl Future for Pending {
+    type Output = crate::error::WriteResult<Appended>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        self.outcome.as_mut().poll(cx)
+    }
+}
+
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Pending")
+            .field("at", &self.at)
+            .field("last", &self.last)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a fresh read may answer from.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]

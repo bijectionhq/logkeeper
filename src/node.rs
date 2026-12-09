@@ -208,6 +208,10 @@ pub struct NodeConfig {
     /// (default `WITNESS_REUSE` = 1000; 0: never, SCALE-v1 S3).
     #[serde(default)]
     pub witness_reuse_ms: Option<u64>,
+    /// Most appends one writer keeps claimed and undelivered (default 16,
+    /// 1 to 1024; API-v1 §5.4, EG5.1).
+    #[serde(default)]
+    pub pipeline_depth: Option<usize>,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
     pub ca: PathBuf,
@@ -244,6 +248,9 @@ impl NodeConfig {
         }
         if let Some(ms) = self.witness_reuse_ms {
             config.witness_reuse = Duration::from_millis(ms);
+        }
+        if let Some(depth) = self.pipeline_depth {
+            config.pipeline_depth = depth;
         }
         config.validate().map_err(invalid)?;
         Ok(config)
@@ -477,6 +484,13 @@ mod tests {
         assert!(late.log_config().is_err(), "2 * 600 + 100 > 1000");
         let zero_dseg = config(&format!(r#"{base},"segment_lifetime_secs":0}}"#));
         assert!(zero_dseg.log_config().is_err(), "D_seg must be positive");
+        assert_eq!(timing.pipeline_depth, crate::log::DEFAULT_PIPELINE_DEPTH);
+        let deep = config(&format!(r#"{base},"pipeline_depth":64}}"#));
+        assert_eq!(deep.log_config().unwrap().pipeline_depth, 64);
+        for depth in [0, crate::log::MAX_PIPELINE_DEPTH + 1] {
+            let bad = config(&format!(r#"{base},"pipeline_depth":{depth}}}"#));
+            assert!(bad.log_config().is_err(), "EG5.1: the pipeline depth is bounded");
+        }
         let mut wrong = node.clone();
         wrong.registers = "http://heads".into();
         assert!(wrong.bucket().is_err());

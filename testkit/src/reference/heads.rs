@@ -163,10 +163,7 @@ impl MemoryLog {
                     let segment = SegmentRef::new(genesis.clone());
                     Sealed::Hot {
                         head,
-                        writer: Box::new(MemoryWriter {
-                            log: self.clone(),
-                            segment,
-                        }),
+                        writer: Box::new(MemoryWriter::new(self.clone(), segment)),
                     }
                 }
                 _ => Sealed::Settled(head),

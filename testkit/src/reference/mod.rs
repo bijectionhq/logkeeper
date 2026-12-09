@@ -175,4 +175,17 @@ fn members() -> Vec<Member> {
 struct MemoryWriter {
     log: MemoryLog,
     segment: SegmentRef,
+    /// The outcome of the latest send (`Some(error)` if it failed), which
+    /// the next send waits on while it is undecided (API-v1 §5.4).
+    tail: Mutex<Option<tokio::sync::oneshot::Receiver<Option<logkeeper_contract::WriteError>>>>,
+}
+
+impl MemoryWriter {
+    fn new(log: MemoryLog, segment: SegmentRef) -> Self {
+        Self {
+            log,
+            segment,
+            tail: Mutex::new(None),
+        }
+    }
 }

@@ -14,8 +14,13 @@
 //!   `r`; `Unknown(_)` answers [`Refusal::Unreachable`], the refusal a real
 //!   read gives when no quorum answered (a read has no unknown outcome).
 //! - Write calls ([`Heads`], [`Maintenance::fence`],
-//!   [`Maintenance::drop_segment`], [`Writer::append`], [`Writer::reseal`])
-//!   answer the injected [`WriteError`] as given.
+//!   [`Maintenance::drop_segment`], [`Writer::send`] and so `append`,
+//!   [`Writer::reseal`]) answer the injected [`WriteError`] as given. A
+//!   faulted send's `Pending` is ready at once with the fault.
+//! - A wrapped writer keeps the pipeline rule (API-v1 §5.4) after an
+//!   `Append` fault at `at`: a later send above `at` fails as
+//!   [`WriteError::for_later_append`] of the fault without reaching the inner
+//!   log, until a send at or below `at` re-establishes the position.
 //! - Every writer handed out through `Sealed::Hot` (and every writer a
 //!   wrapped writer's `reseal` returns) is wrapped, so `Append`,
 //!   `Checkpoint`, `CommittedSeal` and `Reseal` faults reach `Writer` calls.
@@ -46,7 +51,7 @@ use parking_lot::Mutex;
 
 use logkeeper_contract::{
     AdvanceStream, FeedKeyRange, OwnerCursor, OwnerPage, Appended, BatchSeal, Birth, BoxFuture, Checkpoint, Clock, DbRef, Digest32, FenceCertificate, Feed, Fresh,
-    Head, HeadReads, HeadVersion, Heads, KeeperId, Lsn, Maintenance, Member, Next, Page, PlainBatch, PoolFeed, Query, ReadResult, SegmentReads,
+    Head, HeadReads, HeadVersion, Heads, KeeperId, Lsn, Maintenance, Member, Next, Page, Pending, PlainBatch, PoolFeed, Query, ReadResult, SegmentReads,
     Record, RecoveryBound, Refusal, ResealFailed, RetireUnborn, RetireUnbornOutcome, Scope, Sealed, SegmentId, SegmentRef, UnknownCause,
     Versioned, Witnessed, WriteError, WriteResult, Writer, feed_via,
 };
@@ -62,7 +67,7 @@ pub enum LogCall {
     Seal,
     /// [`Heads::set_annex`].
     SetAnnex,
-    /// [`Writer::append`] of a wrapped writer.
+    /// [`Writer::send`] (and so `append`) of a wrapped writer.
     Append,
     /// [`SegmentReads::query`].
     Query,
@@ -439,6 +444,9 @@ struct FaultWriter {
     /// An injected `Append` fault reported equivocation: the capability is
     /// compromised, every later append is `Definite(Fenced)`.
     compromised: AtomicBool,
+    /// The last injected `Append` fault and its position, while no send
+    /// has re-established the position.
+    failed: Mutex<Option<(Lsn, WriteError)>>,
 }
 
 impl FaultWriter {
@@ -447,6 +455,7 @@ impl FaultWriter {
             inner,
             faults,
             compromised: AtomicBool::new(false),
+            failed: Mutex::new(None),
         })
     }
 }
@@ -468,22 +477,36 @@ impl Writer for FaultWriter {
         self.inner.segment()
     }
 
-    fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>> {
+    fn send(&self, at: Lsn, records: Vec<Record>) -> WriteResult<Pending> {
         // A compromised writer refuses before anything is sent, and takes
         // no fault (nothing reaches the log).
         if self.compromised.load(Ordering::Relaxed) {
-            return Box::pin(async { Err::<Appended, WriteError>(Refusal::Fenced.into()) });
+            return Err(Refusal::Fenced.into());
         }
-        let fault = self.faults.take(LogCall::Append);
-        Box::pin(async move {
-            if let Some(error) = fault {
-                if equivocation(&error) {
-                    self.compromised.store(true, Ordering::Relaxed);
-                }
-                return Err(error);
+        let last = Lsn(at.0.saturating_add(records.len() as u64).saturating_sub(1));
+        let failed = |error: WriteError| {
+            Ok(Pending::new(at, last, Box::pin(async move { Err::<Appended, WriteError>(error) })))
+        };
+        {
+            let mut earlier = self.failed.lock();
+            match &*earlier {
+                Some((failed_at, error)) if at > *failed_at => return failed(error.for_later_append()),
+                Some(_) => *earlier = None,
+                None => {}
             }
-            self.inner.append(at, records).await
-        })
+        }
+        if let Some(error) = self.faults.take(LogCall::Append) {
+            if equivocation(&error) {
+                self.compromised.store(true, Ordering::Relaxed);
+            }
+            *self.failed.lock() = Some((at, error.clone()));
+            return failed(error);
+        }
+        self.inner.send(at, records)
+    }
+
+    fn ready(&self) -> BoxFuture<'_, ()> {
+        self.inner.ready()
     }
 
     fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint> {
@@ -520,15 +543,18 @@ impl Writer for FaultWriter {
             inner,
             faults,
             compromised,
+            failed,
         } = *self;
         // A writer handed back is the same capability: still compromised if
         // it was. A resealed one writes a new segment under a new key.
         let compromised = compromised.into_inner();
+        let failed = failed.into_inner();
         let back = move |inner: Box<dyn Writer>, faults: Arc<Faults>| -> Box<dyn Writer> {
             Box::new(FaultWriter {
                 inner,
                 faults,
                 compromised: AtomicBool::new(compromised),
+                failed: Mutex::new(failed),
             })
         };
         let fault = faults.take(LogCall::Reseal);
@@ -716,6 +742,43 @@ mod tests {
                 writer.checkpoint(Lsn(1), [0; 32], Lsn(0)).err(),
                 Some(Refusal::NotFound)
             );
+        });
+    }
+
+    /// API-v1 §5.4: a send above a faulted one fails as the pipeline says
+    /// (`for_later_append`) without reaching the inner log, until a send at
+    /// the faulted position re-establishes it.
+    #[test]
+    fn a_send_after_a_faulted_one_fails_until_the_position_is_re_established() {
+        block_on(async {
+            let log = log();
+            let db = db();
+            let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+            let (_, writer) = log
+                .seal(&db, cold.version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap()
+                .into_parts();
+            let writer = writer.unwrap();
+            log.inject(LogCall::Append, WriteError::unknown(UnknownCause::Append));
+            let faulted = writer.send(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).unwrap();
+            let later = writer.send(Lsn(2), vec![Record::plain(&b"b"[..], [0; 32])]).unwrap();
+            assert_eq!(faulted.await.err(), Some(WriteError::unknown(UnknownCause::Append)));
+            assert_eq!(later.await.err(), Some(WriteError::unknown(UnknownCause::Append)));
+            assert_eq!(log.query(writer.segment()).await.unwrap().target, Lsn(0));
+            let appended = writer.append(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).await.unwrap();
+            assert_eq!(appended.end, Lsn(1));
+
+            log.inject(LogCall::Append, Refusal::Unreachable.into());
+            assert_eq!(
+                writer.append(Lsn(2), vec![Record::plain(&b"b"[..], [0; 32])]).await.err(),
+                Some(Refusal::Unreachable.into())
+            );
+            assert_eq!(
+                writer.append(Lsn(3), vec![Record::plain(&b"c"[..], [0; 32])]).await.err(),
+                Some(Refusal::Unreachable.into())
+            );
+            assert_eq!(writer.append(Lsn(2), vec![Record::plain(&b"b"[..], [0; 32])]).await.map(|a| a.end), Ok(Lsn(2)));
         });
     }
 

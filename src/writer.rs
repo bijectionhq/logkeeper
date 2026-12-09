@@ -3,6 +3,12 @@
 //! [`WriterHandle`], the only way to append, which `Log::seal(Next::Hot)` and
 //! `Writer::reseal` return as `Box<dyn Writer>`.
 //!
+//! Appends go through one ordered pipeline (API-v1 §5.4): `send` claims a
+//! span and stages its sealed batch (`append`), and one task per writer
+//! (`pipeline`) reads the head once per dispatch round, hands the round's
+//! batches to the member lanes in position order, and decides and delivers
+//! each outcome in position order.
+//!
 //! Dropping the handle stops the core's beacons and lanes and takes its
 //! secrets (the segment signer, `K_S`, and the signers of its own sealed
 //! predecessors), which zeroize on drop. The core may outlive the handle
@@ -14,18 +20,20 @@
 mod append;
 mod checkpoint;
 mod lanes;
+mod pipeline;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
 use logkeeper_contract::{
-    Appended, BatchSeal, EMPTY_PLAIN_ROOT, BoxFuture, Checkpoint, Digest32, FenceCertificate, IdentityVerifier, KeeperId, Key32, Lsn, ReadResult,
-    Record, Refusal, ResealFailed, SegmentId, SegmentRef, Signer, WriteError, WriteResult, Writer, roll_due,
+    Appended, BatchSeal, EMPTY_PLAIN_ROOT, BoxFuture, Checkpoint, Digest32, FenceCertificate, IdentityVerifier, KeeperId, Key32, Lsn,
+    Pending, ReadResult, Record, Refusal, ResealFailed, SegmentId, SegmentRef, Signer, WriteError, WriteResult, Writer,
+    chain_base, roll_due,
 };
 use logkeeper_proto::{SegReply, SegRequest};
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -52,6 +60,8 @@ pub fn sign_seal(
 }
 
 struct WriterState {
+    /// The next position to claim: one past the last claimed batch, which
+    /// may not have been sent yet.
     next: Lsn,
     /// Ciphertext chain digest at `next - 1`.
     chain: Digest32,
@@ -59,8 +69,11 @@ struct WriterState {
     lifecycle: Lifecycle,
     beaconed: Lsn,
     last_activity: Instant,
-    /// Every untrimmed batch this writer sealed, oldest first.
+    /// Every untrimmed batch this writer sent, oldest first. A claimed batch
+    /// joins at dispatch, so a beacon never re-signs one no member was sent.
     ends: Arc<BatchEnds>,
+    /// The appends claimed and not yet delivered, in position order.
+    pipeline: Pipeline,
     /// Total AES-256-GCM record encryptions performed under this segment's `K_S`,
     /// including unacknowledged or failed appends (`IDEAL.md` §0.1, `2^30` bound).
     encryptions: u64,
@@ -92,14 +105,17 @@ impl BatchEnd {
 }
 
 impl WriterState {
-    /// A beacon re-signs the stored batch end, or signs the empty batch.
-    fn beacon_end(&self) -> BatchEnd {
-        let last = Lsn(self.next.0 - 1);
+    /// A beacon re-signs the last batch end sent, or, before any was sent,
+    /// signs the empty batch at `base - 1`. Claimed batches still waiting
+    /// for their head read are never beaconed: a failed round rewinds them.
+    fn beacon_end(&self, segment: &SegmentRef) -> BatchEnd {
+        let last = Lsn(segment.genesis.base.0 - 1);
+        let chain = chain_base(segment.id);
         self.ends.back().copied().unwrap_or(BatchEnd {
             last,
             previous_last: last,
-            previous: self.chain,
-            chain: self.chain,
+            previous: chain,
+            chain,
             plain_root: EMPTY_PLAIN_ROOT,
         })
     }
@@ -127,6 +143,68 @@ pub(crate) struct SealedPredecessor {
     /// process wrote it (a self-seal), so a batch end below `E` can be
     /// covered by a `Committed` seal of that writer.
     pub(crate) own: Option<(Arc<Signer>, Arc<BatchEnds>)>,
+}
+
+/// One member's answer to one sent batch: its reply, or the lane's failure
+/// (a lane that stopped counts as unreachable).
+type Answer = Result<SegReply, PortError>;
+
+/// The ordered append pipeline (API-v1 §5.4; its task and rules are in
+/// `pipeline`): the appends claimed and not yet delivered, oldest first. Entry ids are
+/// consecutive: `entries[i].id == entries[0].id + i`.
+struct Pipeline {
+    entries: VecDeque<Entry>,
+    next_id: u64,
+    /// The first sent append that failed: every later sent one reports
+    /// `for_later_append` of it. The writer is broken from then on.
+    failed: Option<WriteError>,
+    /// How many members each batch is sent to.
+    members: usize,
+}
+
+/// A claimed batch's sealed records and its batch end, until it is sent.
+struct Batch {
+    records: Vec<Record>,
+    end: BatchEnd,
+}
+
+/// One claimed append.
+struct Entry {
+    id: u64,
+    at: Lsn,
+    /// `at - 1` for an empty batch.
+    last: Lsn,
+    /// The chain at `at - 1`, where a failed unsent round rewinds the claim.
+    previous: Digest32,
+    /// The chain at `last`.
+    chain: Digest32,
+    stage: Stage,
+    reply: oneshot::Sender<WriteResult<Appended>>,
+    /// Its place within `pipeline_depth`, released when it is delivered.
+    _permit: OwnedSemaphorePermit,
+}
+
+enum Stage {
+    /// Claimed; waits for the next head read. `None`: an empty batch.
+    Staged(Option<Batch>),
+    /// Its head read is running.
+    Checking(Option<Batch>),
+    /// Handed to the lanes (`None`: an empty batch, which sends nothing).
+    Sent(Option<Sent>),
+    /// Decided; delivered once every earlier entry is.
+    Decided(WriteResult<Appended>),
+}
+
+/// A batch on its way to the members.
+struct Sent {
+    /// When it left: its acks' keeper times were read after this.
+    sent_at: Instant,
+    seal: BatchSeal,
+    /// Each member's answer to this batch's own request.
+    answers: Vec<Option<Answer>>,
+    /// The members known to hold the batch, by an answer to it or to a
+    /// later batch, with that answer's keeper time.
+    acks: Vec<(KeeperId, i64)>,
 }
 
 /// Every key a writer holds while its handle lives.
@@ -177,6 +255,9 @@ pub(crate) struct WriterTuning {
     pub(crate) beacon_delay: Duration,
     pub(crate) segment_lifetime: Duration,
     pub(crate) max_segment_records: u64,
+    /// EG5.1: most appends claimed and not yet delivered
+    /// (`LogConfig::pipeline_depth`).
+    pub(crate) pipeline_depth: usize,
 }
 
 /// One segment this process writes after its winning CAS.
@@ -185,7 +266,12 @@ pub(crate) struct WriterCore {
     created_at: Instant,
     state: Mutex<WriterState>,
     lanes: Vec<mpsc::UnboundedSender<Job>>,
+    /// Wakes the beacon task after a commit.
     notify: Notify,
+    /// Wakes the pipeline task after a claim.
+    staged: Notify,
+    /// One permit per claimed, undelivered append (`pipeline_depth`).
+    capacity: Arc<Semaphore>,
     stop: CancellationToken,
     tuning: WriterTuning,
 }
@@ -197,9 +283,11 @@ impl WriterCore {
 
     pub(crate) fn halt(&self) {
         self.stop.cancel();
+        self.capacity.close();
     }
 
-    fn send(&self, request: &SegRequest) -> Vec<oneshot::Receiver<Result<SegReply, PortError>>> {
+    /// Queues `request` on every member's lane, in member order.
+    fn post(&self, request: &SegRequest) -> Vec<oneshot::Receiver<Result<SegReply, PortError>>> {
         self.lanes
             .iter()
             .map(|lane| {
@@ -273,7 +361,10 @@ pub(crate) struct WriterHandle {
 }
 
 impl WriterHandle {
+    /// The handle, and the writer's pipeline task, which runs until the
+    /// handle is dropped (or the core halted).
     pub(crate) fn new(core: Arc<WriterCore>, io: Arc<dyn SegmentIo>) -> Self {
+        tokio::spawn(core.clone().run(io.clone()));
         Self { core, io }
     }
 }
@@ -283,8 +374,17 @@ impl Writer for WriterHandle {
         &self.core.segment
     }
 
-    fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>> {
-        Box::pin(self.core.append(self.io.as_ref(), at, records))
+    fn send(&self, at: Lsn, records: Vec<Record>) -> WriteResult<Pending> {
+        self.core.send(at, records)
+    }
+
+    fn ready(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // A closed semaphore (a halted writer) is ready: `send` refuses.
+            if let Ok(permit) = self.core.capacity.acquire().await {
+                drop(permit);
+            }
+        })
     }
 
     fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint> {

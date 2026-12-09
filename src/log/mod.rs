@@ -41,6 +41,15 @@ use tokio::time::Instant;
 /// Default maximum lifetime of one segment key (`D_seg = 24 h`, `IDEAL.md` §0.1).
 pub(crate) const DEFAULT_SEGMENT_LIFETIME: Duration = D_SEG;
 
+/// Default `LogConfig::pipeline_depth`: appends one writer keeps claimed
+/// and undelivered (API-v1 §5.4, EG5.1).
+pub(crate) const DEFAULT_PIPELINE_DEPTH: usize = 16;
+
+/// Largest `LogConfig::pipeline_depth`. With at most
+/// `MAX_APPEND_RECORDS` records per batch, it bounds a writer's in-flight
+/// memory (EG5.1: batch size × pipeline depth).
+pub(crate) const MAX_PIPELINE_DEPTH: usize = 1024;
+
 /// Timing of one [`Log`]. None of it decides safety.
 #[derive(Clone, Debug)]
 pub struct LogConfig {
@@ -68,6 +77,11 @@ pub struct LogConfig {
     /// How long [`Log::bounded_time`] reuses a witnessed interval (default
     /// `WITNESS_REUSE`, 1 s; zero: never, SCALE-v1 S3).
     pub witness_reuse: Duration,
+    /// API-v1 §5.4, EG5.1: most appends one writer keeps claimed and not yet
+    /// delivered: default 16, from 1 to 1024. `Writer::send` refuses `Busy`
+    /// at the bound, and `Writer::ready` waits for room. 1 is the
+    /// unpipelined writer.
+    pub pipeline_depth: usize,
 }
 
 impl LogConfig {
@@ -85,6 +99,7 @@ impl LogConfig {
             segment_lifetime: DEFAULT_SEGMENT_LIFETIME,
             max_segment_records: MAX_SEGMENT_RECORDS,
             witness_reuse: WITNESS_REUSE,
+            pipeline_depth: DEFAULT_PIPELINE_DEPTH,
         }
     }
 
@@ -99,6 +114,9 @@ impl LogConfig {
         }
         if self.max_segment_records == 0 {
             return Err("max_segment_records must be positive".into());
+        }
+        if !(1..=MAX_PIPELINE_DEPTH).contains(&self.pipeline_depth) {
+            return Err(format!("pipeline_depth must be 1 to {MAX_PIPELINE_DEPTH}"));
         }
         if self.beacon_interval * 2 + self.delay_bound > self.quiet {
             return Err(format!(

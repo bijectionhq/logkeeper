@@ -135,6 +135,7 @@ impl Log {
             beacon_delay: config.beacon_delay,
             segment_lifetime: config.segment_lifetime,
             max_segment_records: config.max_segment_records,
+            pipeline_depth: config.pipeline_depth,
         };
         let id = segment.id;
         let writer = WriterCore::start(

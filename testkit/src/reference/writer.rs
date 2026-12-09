@@ -3,9 +3,9 @@ use std::time::Instant;
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    Appended, BatchSeal, BoxFuture, Checkpoint, Digest32, Head, KeeperId, Lsn, Next, Predecessor,
+    Appended, BatchSeal, BoxFuture, Checkpoint, Digest32, Head, KeeperId, Lsn, Next, Pending, Predecessor,
     ReadResult, Record, Refusal, ResealFailed, Sealed, SegmentId, SegmentKeyError, SegmentKeys,
-    SegmentRef, TimeWitness, WriteResult, Writer, roll_due, seal_record_payload,
+    SegmentRef, TimeWitness, UnknownCause, WriteError, WriteResult, Writer, roll_due, seal_record_payload,
 };
 
 use super::{MemoryLog, MemoryLogWorld, MemoryWriter};
@@ -376,8 +376,47 @@ impl Writer for MemoryWriter {
         &self.segment
     }
 
-    fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>> {
-        self.log.append(&self.segment, at, records)
+    /// The reference pipeline (API-v1 §5.4) runs each send as its own
+    /// task, after the previous send is decided: a sequential model of the
+    /// ordered pipeline. A send made while the previous one is undecided
+    /// waits for it, and fails as `WriteError::for_later_append` of its
+    /// failure; one made after it was decided runs on its own. Like `Log`,
+    /// it needs a Tokio runtime, and dropping the `Pending` does not withdraw
+    /// the append. Every refusal, `Gap` included, arrives through the
+    /// `Pending`; the reference never refuses `Busy`.
+    fn send(&self, at: Lsn, records: Vec<Record>) -> WriteResult<Pending> {
+        let last = Lsn(at.0.saturating_add(records.len() as u64).saturating_sub(1));
+        let (decided, outcome) = tokio::sync::oneshot::channel();
+        let earlier = {
+            let mut tail = self.tail.lock().unwrap_or_else(|p| p.into_inner());
+            let earlier = tail.take().and_then(|mut earlier| match earlier.try_recv() {
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Some(earlier),
+                _ => None,
+            });
+            *tail = Some(outcome);
+            earlier
+        };
+        let (log, segment) = (self.log.clone(), self.segment.clone());
+        let task = tokio::spawn(async move {
+            let earlier = match earlier {
+                Some(earlier) => earlier.await.ok().flatten(),
+                None => None,
+            };
+            let result = match earlier {
+                Some(error) => Err(error.for_later_append()),
+                None => log.append(&segment, at, records).await,
+            };
+            let _ = decided.send(result.as_ref().err().cloned());
+            result
+        });
+        Ok(Pending::new(
+            at,
+            last,
+            Box::pin(async move {
+                task.await
+                    .unwrap_or_else(|_| Err(WriteError::unknown(UnknownCause::Append)))
+            }),
+        ))
     }
 
     fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint> {

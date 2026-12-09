@@ -17,7 +17,7 @@ use bytes::Bytes;
 use logkeeper_law as law;
 
 use crate::advances::{AdvanceStream, FeedKeyRange, HeldAdvance, OwnerCursor, OwnerPage};
-use crate::api::{Appended, BoxFuture, Feed, Fresh, Page, Query, RecoveryBound, Witnessed};
+use crate::api::{Appended, BoxFuture, Feed, Fresh, Page, Pending, Query, RecoveryBound, Witnessed};
 use crate::basis::{Predecessor, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointEvidence, drop_admitted};
 use crate::error::{ReadResult, Refusal, WriteError, WriteResult};
@@ -354,10 +354,45 @@ pub fn join_bounded<'a, T: Send + 'a>(
 pub trait Writer: Send + Sync {
     fn segment(&self) -> &SegmentRef;
 
-    /// Seals payloads under `K_S` and appends at `at` (API-v1 §5.2 classifies
-    /// every outcome).
-    /// Each record carries the caller's opaque `Record::plain_commit`.
-    fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>>;
+    /// API-v1 §5.4, the ordered pipeline: claims `[at, at + records.len())`
+    /// and queues the batch for sending, in one step, before it returns.
+    /// Sends therefore claim positions in call order, and one writer may keep
+    /// several appends in flight. Each record carries the caller's opaque
+    /// `Record::plain_commit`, and its payload is sealed under `K_S`.
+    ///
+    /// A refusal here is definite, and nothing was claimed or sent. These
+    /// refusals are the pre-send ones of API-v1 §5.2:
+    /// - `Gap { accepted }` when `at` is not the next unclaimed position;
+    /// - `TooLarge`, a roll due (`Expired`), a broken or degraded writer, or
+    ///   payload sealing failed;
+    /// - `Busy` when the pipeline already holds its bound of unresolved
+    ///   appends. Wait with [`Writer::ready`] and send again.
+    ///
+    /// The batch is sent only after a fresh head read, started after this
+    /// call, names this writer's segment. One read covers every batch claimed
+    /// before it began. The returned [`Pending`] resolves to the outcome
+    /// (API-v1 §5.2), in position order. If an earlier append fails, every
+    /// later one still pending fails as
+    /// [`WriteError::for_later_append`] says, and the writer refuses new
+    /// sends until it is resealed, or, after a failure nothing of which was
+    /// sent, until the caller sends again from the failed position.
+    fn send(&self, at: Lsn, records: Vec<Record>) -> WriteResult<Pending>;
+
+    /// Resolves once [`Writer::send`] would not refuse `Busy`: the
+    /// backpressure of the bounded pipeline. A writer whose `send` never
+    /// refuses `Busy` keeps this default, which is always ready.
+    fn ready(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// `send(at, records)`, then its outcome: the one way to append, never
+    /// overridden. The position is claimed when `append` is called, not when
+    /// its future is first polled, so appends called in order claim in order
+    /// however their futures are awaited.
+    fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>> {
+        let pending = self.send(at, records);
+        Box::pin(async move { pending?.await })
+    }
 
     /// SPEC §3.3: a [`Checkpoint`] for the durable root digest `root` and
     /// `last_masking` at `through`, a committed batch end of this writer's

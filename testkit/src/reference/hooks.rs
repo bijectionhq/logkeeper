@@ -13,7 +13,7 @@ use std::{
 };
 
 use logkeeper_contract::{
-    Appended, BatchSeal, BoxFuture, Checkpoint, DbRef, Digest32, Head, Lsn,
+    BatchSeal, BoxFuture, Checkpoint, DbRef, Digest32, Head, Lsn, Pending,
     ReadResult, Record, Refusal, ResealFailed, SegmentId, SegmentRef, WriteResult,
     Writer,
 };
@@ -54,10 +54,7 @@ impl MemoryLog {
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(segment.id);
                 Ok(Box::new(HeldWriter {
-                    inner: ManuallyDrop::new(MemoryWriter {
-                        log: self.clone(),
-                        segment,
-                    }),
+                    inner: ManuallyDrop::new(MemoryWriter::new(self.clone(), segment)),
                 }))
             }
             Head::Hot { .. } | Head::Cold(_) => Err(Refusal::NotWriter),
@@ -104,8 +101,12 @@ impl Writer for HeldWriter {
         Writer::segment(&*self.inner)
     }
 
-    fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>> {
-        Writer::append(&*self.inner, at, records)
+    fn send(&self, at: Lsn, records: Vec<Record>) -> WriteResult<Pending> {
+        Writer::send(&*self.inner, at, records)
+    }
+
+    fn ready(&self) -> BoxFuture<'_, ()> {
+        Writer::ready(&*self.inner)
     }
 
     fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint> {
