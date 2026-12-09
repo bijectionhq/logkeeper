@@ -34,9 +34,10 @@ plan` or `apply`, the owner decides:
    terminating a keeper), and with `create_registers` the principals that
    may assume the control role (`role_trust.control_principals`).
 5. **The cell CA**: its ARN, signing algorithm and trust bundle (`pki`), and
-   the keeper certificate lifetime (`pki.validity_days`). A CA in
-   `SHORT_LIVED_CERTIFICATE` mode (RTDB's default cell CA) issues at most
-   7 days, which means a keeper restart every few days (below).
+   the keeper certificate lifetime (`pki.validity_days`, 3 to 7 days,
+   default 7). The cell CA runs in `SHORT_LIVED_CERTIFICATE` mode and
+   issues at most 7 days. Each keeper host renews its keeper's certificate
+   while it runs; no restart is needed (below).
 6. **Timings**: `timings.quiet_ms` (must equal the nodes' `q`) and
    `timings.segment_expiry_secs` (must equal RTDB's
    `multi.logkeeper.segment_expiry_secs`).
@@ -117,7 +118,7 @@ module "keepers" {
     ca_arn            = var.cell_ca_arn
     signing_algorithm = "SHA256WITHRSA"
     ca_certificate    = var.cell_ca_pem
-    validity_days     = 90
+    validity_days     = 7
   }
   timings               = { quiet_ms = module.rtdb.multi_logkeeper.q_ms,
                             segment_expiry_secs = module.rtdb.multi_logkeeper.segment_expiry_secs }
@@ -137,7 +138,7 @@ What the module creates:
 
 | File | Resources |
 | --- | --- |
-| `main.tf` | Keeper security group, the image parameter, the launch template (user data: `keeper.sh`, `pki.sh`, `logkeeper.service`, the CA and `deployment.json`), one Auto Scaling group per zone |
+| `main.tf` | Keeper security group, the image parameter, the launch template (user data: `keeper.sh`, `pki.sh`, `logkeeper.service`, `logkeeper-renew.service`, the CA and `deployment.json`), one Auto Scaling group per zone |
 | `identity.tf` | Keeper role and instance profile: certificate issuance from the cell CA, image pull, SSM sessions, its own instance tags, and `hint/<cell>/*` in the registers bucket |
 | `registers.tf` | With `create_registers`: the registers bucket (SSE-S3, owner-enforced, no public access) and its policy: TLS only, and no `PutObject` under `head/`, `name/`, `route/`, `due/`, `named/` or `retry/` without `If-None-Match` or `If-Match` |
 | `roles.tf` | With `create_registers`: one node role per pool and the control role, with RTDB's register grants |
@@ -183,6 +184,7 @@ deployment `deploy/tests/keeper-deployment.json` and compares it with
 `deploy/tests/keeper.example.json`, which `cargo test -p logkeeper-server
 --test deploy_config` parses with the keeper's `Config`. Change all three
 together (`keeper-config.sh --update` rewrites the example).
+`deploy/tests/certificate-renewal.sh` checks the host renewer's schedule.
 
 ## Keeper lifecycle
 
@@ -222,19 +224,40 @@ behind are those whose tag differs from the parameter.
 
 ## Renew a certificate
 
-A keeper hot-reloads `certificate`, `private_key`, and `ca` automatically
-whenever the PEM files change on disk (`identity_reload_ms`, default 1000 ms,
-`IDEAL.md` §0.3 item 2), keeping the previous valid identity active if a file
-is mid-write or invalid. Renewed certificates are served on new mTLS handshakes
-and used for subsequent `SignKind::Fenced` replies without restarting the
-keeper; previously signed `FenceCertificate`s continue to verify against the
-cell CA.
+Renewal is automatic and needs no restart (SPEC §7.3). The cell CA issues
+keeper certificates of at most 7 days (`pki.validity_days`).
 
-At each host start (or scheduled renewal timer), `pki.sh` renews the
-certificate once two thirds of its lifetime have passed (`pki.validity_days`,
-default 90: after 60 days). Alert at two thirds of the lifetime
-(`LogkeeperCertificateRenewalDue`, 30 days left of 90) and page at 3 days left
-(`LogkeeperCertificateExpiring`).
+- **The host renews.** `logkeeper-renew.service` (`logkeeper-keeper renew`)
+  runs beside the keeper. At a point drawn between two thirds and three
+  quarters of the certificate's lifetime, it has the cell CA re-issue the
+  certificate for the keeper's existing key, using the instance role. The
+  point is seeded by the certificate, so it is stable across restarts of the
+  service and spread across keepers. It writes the certificate atomically,
+  first to the instance store and then to `/run/logkeeper`. A failed attempt
+  is retried after 1 minute, doubling up to 30 minutes, with up to half of
+  each delay added at random. For a 7-day certificate, renewal starts
+  between 112 h and 126 h and has 42 to 56 h of retries before expiry.
+  `journalctl -u logkeeper-renew` shows the next renewal point and every
+  failure.
+- **The keeper reloads.** The keeper checks `certificate`, `private_key` and
+  `ca` every `identity_reload_ms` (default 1000 ms). It installs a renewal
+  for new mTLS handshakes and for the fence replies it signs from then on;
+  established connections carry on. Previously signed `FenceCertificate`s
+  keep verifying against the cell CA: a reply is judged by the keeper it
+  names and its signing time. The keeper refuses a reload that changes the
+  key, ends before the current certificate, or is not valid now, and keeps
+  the current certificate.
+- **A start never calls the CA** for an existing identity, so a keeper
+  restarted during a CA outage still serves its valid certificate. Only a
+  first boot issues a certificate before serving.
+- **When renewal keeps failing,** the keeper keeps serving until the
+  certificate expires: a CA outage is ridden out for the certificate's
+  remaining lifetime (EG2). At five sixths of the lifetime it reports
+  `Expiring` (`logkeeper_certificate_expiring`, page). Once the certificate
+  expires, the keeper refuses every handshake and signs nothing
+  (`logkeeper_certificate_invalid`), but keeps running, and the next
+  renewal restores it. To force an attempt, run
+  `systemctl restart logkeeper-renew`; never restart the keeper for it.
 
 ## Monitor
 
@@ -247,6 +270,10 @@ Each keeper serves Prometheus text at `:9448/metrics` (reachable from
 | `logkeeper_segments_live` | Live segments the keeper holds, against `timings.capacity` |
 | `logkeeper_witness_ahead_seconds` | How far the keeper's last signed witness time is ahead of its wall clock |
 | `logkeeper_witness_stuck` | 1 while that is more than `MAX_WITNESS_STEP` (10 min): the keeper keeps signing a future time (alert `LogkeeperWitnessStuckAhead`) |
+| `logkeeper_certificate_remaining_seconds` | Seconds until the keeper's certificate expires |
+| `logkeeper_certificate_lifetime_seconds` | The certificate's whole lifetime |
+| `logkeeper_certificate_expiring` | 1 past five sixths of the lifetime without a renewal: renewal keeps failing |
+| `logkeeper_certificate_invalid` | 1 while the certificate is outside its validity window: the keeper refuses every handshake and signs nothing |
 
 Scrape them as `job="logkeeper"` with a `zone` label, for example:
 
@@ -261,11 +288,6 @@ Scrape them as `job="logkeeper"` with a `zone` label, for example:
       target_label: zone
 ```
 
-For certificate expiry, probe each keeper's port 5448 with the blackbox
-exporter (a `tcp` module with `tls: true`, and a client certificate from the
-cell CA if the handshake needs one) as `job="logkeeper-tls"`; it exports
-`probe_ssl_earliest_cert_expiry`.
-
 Load `deploy/prometheus/logkeeper-alerts.yml` (tested by
 `promtool test rules deploy/prometheus/logkeeper-alerts.test.yml`) and
 `deploy/grafana/logkeeper.json`:
@@ -275,8 +297,9 @@ Load `deploy/prometheus/logkeeper-alerts.yml` (tested by
 | `LogkeeperKeeperDown` | A keeper does not answer scrapes for 2 minutes |
 | `LogkeeperKeepersDownInSeveralZones` | Keepers are down in two or more zones: segments spanning them have no majority (page) |
 | `LogkeeperNearCapacity` | A keeper holds more than 90 % of the default capacity (edit to yours) |
-| `LogkeeperCertificateRenewalDue` | A keeper certificate is past two thirds of its lifetime |
-| `LogkeeperCertificateExpiring` | A keeper certificate expires within 3 days (page) |
+| `LogkeeperCertificateRenewalOverdue` | A keeper certificate is past three quarters of its lifetime: every scheduled renewal has failed so far |
+| `LogkeeperCertificateExpiring` | A keeper certificate is past five sixths of its lifetime without a renewal (page) |
+| `LogkeeperCertificateInvalid` | A keeper certificate is outside its validity window: the keeper refuses every handshake (page) |
 
 Watch device latency and free space on the hosts: the keeper does not export
 them.

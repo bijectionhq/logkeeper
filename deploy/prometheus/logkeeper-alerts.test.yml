@@ -93,34 +93,48 @@ tests:
               description: "The keeper's last signed witness time is more than 10 minutes ahead of its wall clock (logkeeper_witness_ahead_seconds), so it keeps signing that future time. Witnesses drop its answers while it is a minority of its cell; if keepers in two zones are stuck, before-T witness claims refuse until their clocks catch up. Fix the host clock (NTP). The keeper recovers by itself once its clock passes the stuck time."
 
   - name: LogkeeperCertificates
-    interval: 10m
+    interval: 1m
     input_series:
-      # Expiry as Unix seconds; test time starts at 0.
-      - series: 'probe_ssl_earliest_cert_expiry{job="logkeeper-tls", instance="k1:5448"}'
-        values: '2000000x12'
-      - series: 'probe_ssl_earliest_cert_expiry{job="logkeeper-tls", instance="k2:5448"}'
-        values: '200000x12'
-      - series: 'probe_ssl_earliest_cert_expiry{job="logkeeper-tls", instance="k3:5448"}'
-        values: '7776000x12'
+      # A 7-day certificate (604800 s). k1 is past 3/4 of it, k2 is not; k1
+      # is also expiring and k3 is invalid.
+      - series: 'logkeeper_certificate_remaining_seconds{job="logkeeper", instance="k1"}'
+        values: '100000x60'
+      - series: 'logkeeper_certificate_remaining_seconds{job="logkeeper", instance="k2"}'
+        values: '200000x60'
+      - series: 'logkeeper_certificate_lifetime_seconds{job="logkeeper", instance="k1"}'
+        values: '604800x60'
+      - series: 'logkeeper_certificate_lifetime_seconds{job="logkeeper", instance="k2"}'
+        values: '604800x60'
+      - series: 'logkeeper_certificate_expiring{job="logkeeper", instance="k1"}'
+        values: '1x60'
+      - series: 'logkeeper_certificate_expiring{job="logkeeper", instance="k2"}'
+        values: '0x60'
+      - series: 'logkeeper_certificate_invalid{job="logkeeper", instance="k2"}'
+        values: '0x60'
+      - series: 'logkeeper_certificate_invalid{job="logkeeper", instance="k3"}'
+        values: '1x60'
     alert_rule_test:
-      - eval_time: 30m
-        alertname: LogkeeperCertificateRenewalDue
-        exp_alerts: []
-      - eval_time: 70m
-        alertname: LogkeeperCertificateRenewalDue
-        exp_alerts:
-          - exp_labels: {severity: warning, job: logkeeper-tls, instance: "k1:5448"}
-            exp_annotations:
-              summary: "Keeper k1:5448's certificate is past two thirds of its lifetime"
-              description: "Restart the keeper (one at a time per cell, README: Renew a certificate) so it renews its certificate. An expired certificate fails every call to and from the keeper."
-          - exp_labels: {severity: warning, job: logkeeper-tls, instance: "k2:5448"}
-            exp_annotations:
-              summary: "Keeper k2:5448's certificate is past two thirds of its lifetime"
-              description: "Restart the keeper (one at a time per cell, README: Renew a certificate) so it renews its certificate. An expired certificate fails every call to and from the keeper."
       - eval_time: 20m
+        alertname: LogkeeperCertificateRenewalOverdue
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: LogkeeperCertificateRenewalOverdue
+        exp_alerts:
+          - exp_labels: {severity: warning, job: logkeeper, instance: k1}
+            exp_annotations:
+              summary: "Keeper k1's certificate is past three quarters of its lifetime"
+              description: "logkeeper-renew on the keeper's host has not renewed it. Check `journalctl -u logkeeper-renew` and the cell CA. The keeper keeps serving meanwhile; do not restart it (README: Renew a certificate)."
+      - eval_time: 10m
         alertname: LogkeeperCertificateExpiring
         exp_alerts:
-          - exp_labels: {severity: critical, job: logkeeper-tls, instance: "k2:5448"}
+          - exp_labels: {severity: critical, job: logkeeper, instance: k1}
             exp_annotations:
-              summary: "Keeper k2:5448's certificate expires within 3 days"
-              description: "Restart the keeper now (README: Renew a certificate). Once it expires, nodes and other keepers refuse the keeper and its fence replies count toward no certificate."
+              summary: "Keeper k1's certificate is past five sixths of its lifetime without a renewal"
+              description: "Renewal keeps failing (`journalctl -u logkeeper-renew`). Once the certificate expires the keeper refuses every handshake and signs no fence reply until a renewal is installed. Fix the cell CA or the keeper role's acm-pca permissions, then `systemctl restart logkeeper-renew`."
+      - eval_time: 10m
+        alertname: LogkeeperCertificateInvalid
+        exp_alerts:
+          - exp_labels: {severity: critical, job: logkeeper, instance: k3}
+            exp_annotations:
+              summary: "Keeper k3's certificate is outside its validity window"
+              description: "The keeper refuses every handshake and signs nothing: writers self-seal away from it. It keeps running and recovers by itself once logkeeper-renew installs a renewal (`journalctl -u logkeeper-renew`); check the host clock too."

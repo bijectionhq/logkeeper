@@ -35,6 +35,12 @@ fields the AWS module supplies.
 - `draining: true` starts the keeper draining (see below).
 - `identity_reload_ms` controls how often the keeper checks the certificate,
   private key and CA files for changes. By default it checks every second.
+  Certificates are short-lived (at most 7 days): something outside the
+  keeper renews them for the same key and replaces the files atomically
+  (on AWS, `logkeeper-renew.service`). The keeper installs a renewal for new
+  handshakes without a restart, never presents or signs with a certificate
+  outside its validity window, and exports where it stands
+  (`logkeeper_certificate_*`, SPEC §7.3).
 - `metrics_listen` enables Prometheus text at `/metrics` over plain HTTP.
   Use loopback for a node-local scraper or restrict access to the metrics
   security group on AWS.

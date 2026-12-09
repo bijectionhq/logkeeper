@@ -226,6 +226,12 @@ cargo check --manifest-path fuzz/Cargo.toml --bin seed-corpus
 
 # Deploy config rendering check
 deploy/tests/keeper-config.sh
+
+# Host certificate renewal schedule (SPEC §7.3)
+deploy/tests/certificate-renewal.sh
+
+# Keeper alert rules
+promtool test rules deploy/prometheus/logkeeper-alerts.test.yml
 ```
 
 ---

@@ -4,6 +4,12 @@
 # own key on its instance store and requests its own certificate from the
 # cell's CA. That identity is its only signing key: it serves mTLS with it
 # and signs fence replies (SignedFenced) with it; there is no fence key.
+#
+# The CA issues at most 7 days (`pki.validity_days`), so the host renews the
+# certificate while the keeper runs (logkeeper-renew.service, SPEC §7.3):
+# re-issued for the same key, written atomically, hot-reloaded by the keeper.
+# Issuing at first boot and renewing need the same two CA permissions below,
+# and nothing else.
 
 locals {
   # Server and client authentication: keepers serve, and call each other.
@@ -42,6 +48,9 @@ resource "aws_iam_role_policy" "keeper" {
     Version = "2012-10-17"
     Statement = [
       {
+        # First boot and renewal (keeper.sh `pki_issue`): issue, then read
+        # the certificate back. Only on the cell's CA, and only with the
+        # end-entity template.
         Effect    = "Allow"
         Action    = "acm-pca:IssueCertificate"
         Resource  = var.pki.ca_arn

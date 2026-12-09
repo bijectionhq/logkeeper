@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The keeper host's launcher (SPEC r4): mounts the instance store, mints or
-# loads the keeper's identity, renews its certificate when due, writes the
-# keeper config (`transport::Config`) and runs the keeper container.
+# loads the keeper's identity, writes the keeper config (`transport::Config`)
+# and runs the keeper container. `logkeeper-keeper renew` is the host's
+# certificate renewer (SPEC §7.3), run by logkeeper-renew.service.
 set -euo pipefail
 umask 077
 
@@ -62,15 +63,131 @@ keeper_sans() {
         "$id" "$cell"
 }
 
-# Whether `certificate` is past `percent` of its lifetime. A keeper reads its
-# certificate only when it starts, so the host renews it at a start once two
-# thirds of its lifetime have passed (the alert fires at the same point).
-certificate_due() {
-    local certificate=$1 percent=$2 start end now
+# Renewal while the keeper runs (SPEC §7.3). The cell CA issues certificates
+# of at most 7 days. The host renews; the keeper hot-reloads the files and
+# never presents or signs with a certificate outside its validity window.
+
+# `certificate`'s notBefore and notAfter, in Unix seconds (GNU date).
+certificate_window() {
+    local certificate=$1 start end
     start=$(date -d "$(openssl x509 -in "$certificate" -noout -startdate | cut -d= -f2)" +%s)
     end=$(date -d "$(openssl x509 -in "$certificate" -noout -enddate | cut -d= -f2)" +%s)
-    now=$(date +%s)
-    (( (now - start) * 100 >= (end - start) * percent ))
+    printf '%s %s\n' "$start" "$end"
+}
+
+# When `certificate` is renewed, in Unix seconds: two thirds of its lifetime
+# (`RENEW_AT`), plus up to a twelfth (`RENEW_JITTER`). The draw is seeded by
+# the certificate's own bytes, so it does not move when the renewer restarts,
+# and differs between keepers. That puts it between 2/3 and 3/4, before the
+# keeper reports `Expiring` at 5/6.
+renewal_point() {
+    local certificate=$1 window start end lifetime seed
+    window=$(certificate_window "$certificate")
+    read -r start end <<< "$window"
+    lifetime=$(( end - start ))
+    seed=$(openssl x509 -in "$certificate" -outform DER | sha256sum | cut -c1-12)
+    printf '%s\n' $(( start + lifetime * 2 / 3 + 16#$seed % (lifetime / 12 + 1) ))
+}
+
+# Seconds from `now` until `certificate` is due for renewal (0 once due).
+renewal_delay() {
+    local certificate=$1 now=$2 point
+    point=$(renewal_point "$certificate")
+    printf '%s\n' $(( point > now ? point - now : 0 ))
+}
+
+# Seconds before retrying after `failures` failed renewals in a row: 1 minute,
+# doubling up to 30 minutes, plus up to half of that at random (`random`,
+# default $RANDOM, is the draw).
+retry_delay() {
+    local failures=$1 random=${2:-$RANDOM} base=60 step
+    for (( step = 1; step < failures && base < 1800; step++ )); do
+        base=$(( base * 2 ))
+    done
+    base=$(( base > 1800 ? 1800 : base ))
+    printf '%s\n' $(( base + random % (base / 2 + 1) ))
+}
+
+# Copy the persisted certificate into the runtime directory the running
+# keeper reloads from, atomically (write, then rename), if it is running.
+# Callers hold the identity lock.
+publish_certificate() {
+    local state=$1 runtime=$2
+    [[ -d $runtime ]] || return 0
+    install -m 0440 -g 10001 "$state/certificate.pem" "$runtime/.certificate.pem.new"
+    mv -f "$runtime/.certificate.pem.new" "$runtime/certificate.pem"
+}
+
+# Re-issue the keeper's certificate for its existing key (a renewal keeps the
+# key: SPEC §7.3) and install it: first on the instance store, which a
+# restart reads, then for the running keeper. The identity lock keeps a
+# concurrent start from copying an older certificate over it.
+renew_certificate() {
+    local store=$1 runtime=$2 deployment=$3 ca=$4 work=$5
+    local state="$store/keeper" id uri sans pki lock
+    read -r id < "$state/id"
+    uri="urn:logkeeper:node:$id"
+    pki=$(jq -ec '.pki' "$deployment")
+    sans=$(keeper_sans "$id" "$deployment")
+    mkdir -p "$work"
+    pki_issue "$pki" "$work" "$state/private-key.pem" "$id" "$sans" "$work/renewed.pem"
+    pki_verify "$work/renewed.pem" "$state/private-key.pem" "$ca" any "$uri"
+    exec {lock}>"$state/.lock"
+    flock "$lock"
+    cp "$work/renewed.pem" "$state/certificate.pem.new"
+    sync "$state/certificate.pem.new"
+    mv -f "$state/certificate.pem.new" "$state/certificate.pem"
+    sync "$state"
+    publish_certificate "$state" "$runtime"
+    exec {lock}>&-
+    echo "Renewed the certificate of keeper $id" >&2
+}
+
+# One renewal attempt, as its own process so that `set -e` holds whatever
+# the caller's context. Exits non-zero if the attempt failed.
+renew_once() {
+    local deployment=/etc/logkeeper/deployment.json region
+    # shellcheck source=deploy/terraform/logkeeper-cluster/pki.sh
+    source /usr/local/lib/logkeeper/pki.sh
+    region=$(jq -er '.region' "$deployment")
+    export AWS_REGION="$region" AWS_DEFAULT_REGION="$region" AWS_PAGER=""
+    renew_certificate /mnt/logkeeper /run/logkeeper "$deployment" /etc/logkeeper/ca.pem \
+        /run/logkeeper-renew
+}
+
+# The host's renewer (logkeeper-renew.service): sleep until the certificate's
+# renewal point, renew, and retry failures with backoff until one succeeds.
+# It wakes at least hourly, so a certificate replaced meanwhile (a new keeper
+# after a lost disk) is rescheduled. It never stops or restarts the keeper:
+# while renewal fails the keeper serves its current certificate, and refuses
+# handshakes and signs nothing once that expires (EG2).
+renew_loop() {
+    local certificate=/mnt/logkeeper/keeper/certificate.pem failures=0 delay point last=""
+    while :; do
+        if [[ ! -f $certificate ]]; then
+            # The keeper's first start mints its identity.
+            sleep 60
+            continue
+        fi
+        delay=$(renewal_delay "$certificate" "$(date +%s)")
+        if (( delay > 0 )); then
+            point=$(renewal_point "$certificate")
+            if [[ $point != "$last" ]]; then
+                echo "Keeper certificate renewal due at $(date -u -d "@$point" +%FT%TZ)"
+                last=$point
+            fi
+            sleep $(( delay < 3600 ? delay : 3600 ))
+            continue
+        fi
+        if "${BASH_SOURCE[0]}" renew-once; then
+            failures=0
+            continue
+        fi
+        failures=$(( failures + 1 ))
+        delay=$(retry_delay "$failures")
+        echo "Keeper certificate renewal failed ($failures in a row); retrying in ${delay}s" >&2
+        sleep "$delay"
+    done
 }
 
 # The keeper's CA-issued TLS identity is its only signing key: it serves and
@@ -79,7 +196,7 @@ certificate_due() {
 # new keeper with a new identity. Prints the keeper's UUID.
 prepare_keeper() {
     local store=$1 runtime=$2 deployment=$3 ca=$4
-    local state="$store/keeper" pending="$store/.pending" id uri pki existing sans
+    local state="$store/keeper" pending="$store/.pending" id uri pki existing sans lock
 
     pki=$(jq -ec '.pki' "$deployment")
 
@@ -105,19 +222,18 @@ prepare_keeper() {
         [[ $id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] ||
             fail "Invalid persisted keeper ID"
         uri="urn:logkeeper:node:$id"
+        # A start never calls the CA for an existing identity: the renewer
+        # does (SPEC §7.3), so a restart while the CA is down still serves a
+        # valid certificate (EG2). An expired one is served by nobody: the
+        # keeper starts, refuses handshakes, and reloads the renewal.
         pki_verify "$state/certificate.pem" "$state/private-key.pem" "$ca" any "$uri" -no_check_time >&2
-        if certificate_due "$state/certificate.pem" 66; then
-            sans=$(keeper_sans "$id" "$deployment")
-            pki_issue "$pki" "$runtime" "$state/private-key.pem" "$id" "$sans" "$runtime/renewed.pem" >&2
-            pki_verify "$runtime/renewed.pem" "$state/private-key.pem" "$ca" any "$uri" >&2
-            cp "$runtime/renewed.pem" "$state/certificate.pem.new"
-            mv -f "$state/certificate.pem.new" "$state/certificate.pem"
-            echo "Renewed the certificate of keeper $id" >&2
-        fi
     fi
+    exec {lock}>"$state/.lock"
+    flock "$lock"
     cp "$state/certificate.pem" "$runtime/certificate.pem"
     cp "$state/private-key.pem" "$runtime/private-key.pem"
     cp "$ca" "$runtime/ca.pem"
+    exec {lock}>&-
 
     # Make the identity durable before serving it.
     sync -f "$store"
@@ -218,6 +334,8 @@ start_keeper() {
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     case "${1:-}" in
         "") start_keeper ;;
-        *) fail "Usage: $0" ;;
+        renew) renew_loop ;;
+        renew-once) renew_once ;;
+        *) fail "Usage: $0 [renew | renew-once]" ;;
     esac
 fi

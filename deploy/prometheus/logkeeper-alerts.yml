@@ -5,9 +5,11 @@
 #   logkeeper_witness_ahead_seconds  how far its last signed witness time is
 #                            ahead of its wall clock
 #   logkeeper_witness_stuck  1 while that is more than MAX_WITNESS_STEP (10 min)
+#   logkeeper_certificate_remaining_seconds, logkeeper_certificate_lifetime_seconds
+#                            the certificate's remaining and whole lifetime
+#   logkeeper_certificate_expiring  1 past 5/6 of it without a renewal
+#   logkeeper_certificate_invalid   1 outside its validity window
 # Scrape keepers as job="logkeeper" with a `zone` label (README: Monitor).
-# Certificate expiry comes from a blackbox exporter TCP+TLS probe of each
-# keeper's port 5448, job="logkeeper-tls" (README: Monitor).
 #
 # Unit tests: promtool test rules deploy/prometheus/logkeeper-alerts.test.yml
 
@@ -58,24 +60,31 @@ groups:
 
   - name: logkeeper-certificates
     rules:
-      - alert: LogkeeperCertificateRenewalDue
-        # A keeper reads its certificate only at start and renews it at a
-        # start past two thirds of its lifetime. 30 days left is two thirds
-        # of the module's default 90-day `pki.validity_days`: use a third of
-        # yours.
-        expr: probe_ssl_earliest_cert_expiry{job="logkeeper-tls"} - time() < 30 * 86400
-        for: 1h
+      - alert: LogkeeperCertificateRenewalOverdue
+        # The host renews between 2/3 and 3/4 of the lifetime (SPEC §7.3):
+        # past 3/4, every scheduled attempt has failed so far.
+        expr: logkeeper_certificate_remaining_seconds{job="logkeeper"} < logkeeper_certificate_lifetime_seconds{job="logkeeper"} / 4
+        for: 30m
         labels:
           severity: warning
         annotations:
-          summary: "Keeper {{ $labels.instance }}'s certificate is past two thirds of its lifetime"
-          description: "Restart the keeper (one at a time per cell, README: Renew a certificate) so it renews its certificate. An expired certificate fails every call to and from the keeper."
+          summary: "Keeper {{ $labels.instance }}'s certificate is past three quarters of its lifetime"
+          description: "logkeeper-renew on the keeper's host has not renewed it. Check `journalctl -u logkeeper-renew` and the cell CA. The keeper keeps serving meanwhile; do not restart it (README: Renew a certificate)."
 
       - alert: LogkeeperCertificateExpiring
-        expr: probe_ssl_earliest_cert_expiry{job="logkeeper-tls"} - time() < 3 * 86400
-        for: 10m
+        expr: logkeeper_certificate_expiring{job="logkeeper"} == 1
+        for: 5m
         labels:
           severity: critical
         annotations:
-          summary: "Keeper {{ $labels.instance }}'s certificate expires within 3 days"
-          description: "Restart the keeper now (README: Renew a certificate). Once it expires, nodes and other keepers refuse the keeper and its fence replies count toward no certificate."
+          summary: "Keeper {{ $labels.instance }}'s certificate is past five sixths of its lifetime without a renewal"
+          description: "Renewal keeps failing (`journalctl -u logkeeper-renew`). Once the certificate expires the keeper refuses every handshake and signs no fence reply until a renewal is installed. Fix the cell CA or the keeper role's acm-pca permissions, then `systemctl restart logkeeper-renew`."
+
+      - alert: LogkeeperCertificateInvalid
+        expr: logkeeper_certificate_invalid{job="logkeeper"} == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Keeper {{ $labels.instance }}'s certificate is outside its validity window"
+          description: "The keeper refuses every handshake and signs nothing: writers self-seal away from it. It keeps running and recovers by itself once logkeeper-renew installs a renewal (`journalctl -u logkeeper-renew`); check the host clock too."

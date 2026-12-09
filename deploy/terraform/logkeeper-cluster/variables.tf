@@ -99,20 +99,24 @@ variable "pki" {
     The cell's AWS Private CA, which issues the keepers' TLS identities and
     which every node and keeper of the cell trusts: its ARN, signing
     algorithm and PEM trust bundle. `validity_days` is the keeper
-    certificate's lifetime; keepers renew at a start past two thirds of it,
-    so restart each keeper within that window (README). A CA in
-    SHORT_LIVED_CERTIFICATE mode issues at most 7 days.
+    certificate's lifetime, at most 7 days (the cell CA's short-lived
+    mode). Each keeper host renews its certificate while the keeper runs,
+    between two thirds and three quarters of that lifetime, and the keeper
+    hot-reloads it (SPEC §7.3, README: Renew a certificate).
   EOT
   type = object({
     ca_arn            = string
     signing_algorithm = string
     ca_certificate    = string
-    validity_days     = optional(number, 90)
+    validity_days     = optional(number, 7)
   })
 
   validation {
-    condition     = var.pki.validity_days >= 3 && floor(var.pki.validity_days) == var.pki.validity_days
-    error_message = "pki.validity_days must be a whole number of at least 3."
+    condition = (
+      var.pki.validity_days >= 3 && var.pki.validity_days <= 7 &&
+      floor(var.pki.validity_days) == var.pki.validity_days
+    )
+    error_message = "pki.validity_days must be a whole number from 3 to 7: the cell CA issues short-lived certificates of at most 7 days."
   }
 }
 

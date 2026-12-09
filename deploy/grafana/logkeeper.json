@@ -334,7 +334,7 @@
     {
       "type": "timeseries",
       "title": "Days until a keeper certificate expires",
-      "description": "From the blackbox TLS probe. Keepers renew only at a start past two thirds of their lifetime: restart one at a time (README).",
+      "description": "From the keeper's own export. The host renews between two thirds and three quarters of the lifetime without a restart (README: Renew a certificate).",
       "id": 9,
       "datasource": {
         "type": "prometheus",
@@ -353,7 +353,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(probe_ssl_earliest_cert_expiry{job=\"logkeeper-tls\"} - time()) / 86400",
+          "expr": "logkeeper_certificate_remaining_seconds{job=\"logkeeper\"} / 86400",
           "legendFormat": "{{instance}}"
         }
       ],

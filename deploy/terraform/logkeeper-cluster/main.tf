@@ -169,10 +169,12 @@ resource "aws_launch_template" "keeper" {
       { path = "/usr/local/lib/logkeeper/pki.sh", permissions = "0644", content = file("${path.module}/pki.sh") },
       { path = "/usr/local/sbin/logkeeper-keeper", permissions = "0755", content = file("${path.module}/keeper.sh") },
       { path = "/etc/systemd/system/logkeeper.service", permissions = "0644", content = file("${path.module}/logkeeper.service") },
+      # Renews the keeper's certificate while it runs (SPEC §7.3).
+      { path = "/etc/systemd/system/logkeeper-renew.service", permissions = "0644", content = file("${path.module}/logkeeper-renew.service") },
     ]
     runcmd = [
       ["systemctl", "daemon-reload"],
-      ["systemctl", "enable", "--now", "logkeeper.service"],
+      ["systemctl", "enable", "--now", "logkeeper.service", "logkeeper-renew.service"],
     ]
   })}")
 

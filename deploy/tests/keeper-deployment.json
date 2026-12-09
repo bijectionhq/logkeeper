@@ -6,7 +6,7 @@
     "ca_arn": "arn:aws:acm-pca:eu-west-1:111122223333:certificate-authority/00000000-0000-0000-0000-000000000000",
     "signing_algorithm": "SHA256WITHRSA",
     "template_arn": "arn:aws:acm-pca:::template/EndEntityCertificate/V1",
-    "validity_days": 90
+    "validity_days": 7
   },
   "port": 5448,
   "listen": "0.0.0.0:5448",
