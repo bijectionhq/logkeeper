@@ -132,7 +132,11 @@ async fn serve_streams<T: AsyncRead + AsyncWrite + Unpin>(
                 let Some(incoming) = incoming else {
                     return if ended { Err(peer_expired()) } else { Ok(()) };
                 };
-                let (request, mut response) = incoming.map_err(io::Error::other)?;
+                let (request, mut response) = match incoming {
+                    Ok(incoming) => incoming,
+                    Err(_) if ended => return Err(peer_expired()),
+                    Err(error) => return Err(io::Error::other(error)),
+                };
                 match admit_stream(&request, budget) {
                     Ok((len, permit)) => active.push(serve_stream(
                         request.into_body(), response, len, permit,

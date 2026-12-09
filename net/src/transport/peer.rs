@@ -39,6 +39,7 @@ pub(super) struct PeerExpiry {
 
 impl PeerExpiry {
     /// A peer authenticated through `valid_through_ms`.
+    #[cfg(test)]
     pub(super) const fn through(valid_through_ms: u64) -> Self {
         Self { valid_through_ms }
     }
@@ -74,6 +75,7 @@ impl PeerExpiry {
         Ok(Self { valid_through_ms })
     }
 
+    #[cfg(test)]
     pub(super) fn valid_through_ms(&self) -> u64 {
         self.valid_through_ms
     }

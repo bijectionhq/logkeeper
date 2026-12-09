@@ -98,7 +98,7 @@ fn a_connection_lives_by_the_earliest_end_on_its_verified_path() {
     let root = Issuer::new(root_params, root_key);
 
     let middle_key = KeyPair::generate().unwrap();
-    let middle_params = authority("intermediate", (2999, 1, 1));
+    let middle_params = authority("intermediate", (2060, 1, 1));
     let middle = middle_params.signed_by(&middle_key, &root).unwrap().der().clone();
     let middle_issuer = Issuer::new(middle_params, middle_key);
     let middle_end = validity(&middle).unwrap().not_after_ms;

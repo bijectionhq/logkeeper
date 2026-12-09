@@ -16,7 +16,7 @@ use webpki::KeyUsage;
 use super::{
     discovery::Discovery,
     peer::PeerExpiry,
-    pool::{Lease, PoolRef, Pools},
+    pool::{Lease, Pools},
 };
 use crate::certificate::{NodeIdentity, named};
 use crate::client::{Transport, TransportError};
@@ -234,7 +234,10 @@ async fn exchange(lease: &Lease, body: Bytes) -> Result<Reply, StreamError> {
         .expect("static keeper request headers");
     let mut sender = lease.session.sender.clone().ready().await.map_err(StreamError::H2)?;
     let (response, mut send) = sender.send_request(request, body.is_empty()).map_err(StreamError::H2)?;
-    send_body(&mut send, body).await.map_err(StreamError::H2)?;
+    if let Err(error) = send_body(&mut send, body).await {
+        drop(send);
+        return Err(StreamError::H2(response.await.err().unwrap_or(error)));
+    }
     let response = response.await.map_err(StreamError::H2)?;
     if response.status() != http::StatusCode::OK {
         return Err(StreamError::Protocol(crate::kwire::invalid("invalid keeper response status")));

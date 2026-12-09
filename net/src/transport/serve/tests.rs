@@ -240,7 +240,10 @@ async fn at_its_peers_certificate_end_a_connection_decides_nothing_more_and_clos
         let body = Bytes::from(wire::encode_request(&SegRequest::Witness { cell: caller().scope.cell, nonce: [1; 32] }));
         let head = Request::post(SEGMENT_URI).header(CONTENT_LENGTH, body.len() as u32).body(()).unwrap();
         let (response, mut send) = sender.clone().ready().await?.send_request(head, false)?;
-        send_body(&mut send, body).await?;
+        if let Err(error) = send_body(&mut send, body).await {
+            drop(send);
+            return Err(response.await.err().unwrap_or(error));
+        }
         let response = response.await?;
         let len = body_len(response.headers()).unwrap();
         Ok::<_, h2::Error>(wire::decode_reply(&receive_body(response.into_body(), len).await.unwrap()).unwrap())
