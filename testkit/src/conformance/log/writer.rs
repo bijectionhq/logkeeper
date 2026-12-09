@@ -12,6 +12,40 @@ use logkeeper_contract::{
 
 use super::support::{LogHarness, Roots, hot, hot_seal, hot_with, kept, record, resealed};
 
+/// API-v1 §5.4: sends claim their positions in call order, several are in
+/// flight at once, their outcomes complete in position order, and a send
+/// out of turn is a definite `Gap` that claims nothing. The old race: the
+/// later of two appends was refused `Gap` when its head read finished first.
+pub async fn pipelined_sends_claim_in_call_order_and_commit_in_order<H: LogHarness>(harness: &H) {
+    let log = harness.node(1);
+    let db = harness.db(181);
+    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let (head, writer) = hot_seal(&log, &db, cold.version).await;
+    // Each append claims its position when called, however its future is
+    // then awaited: the later one first here.
+    let first = writer.append(Lsn(1), vec![record(b"a")]);
+    let second = writer.append(Lsn(2), vec![record(b"b")]);
+    assert_eq!(second.await.map(|appended| appended.end), Ok(Lsn(2)));
+    assert_eq!(first.await.map(|appended| appended.end), Ok(Lsn(1)));
+    let pending: Vec<_> = (3..=6)
+        .map(|at| writer.send(Lsn(at), vec![record(b"p")]).unwrap())
+        .collect();
+    assert_eq!(
+        pending.iter().map(|pending| (pending.at(), pending.last())).collect::<Vec<_>>(),
+        (3..=6).map(|at| (Lsn(at), Lsn(at))).collect::<Vec<_>>(),
+    );
+    for (at, pending) in (3..=6).zip(pending) {
+        assert_eq!(pending.await.map(|appended| appended.end), Ok(Lsn(at)));
+    }
+    assert_eq!(
+        writer.append(Lsn(9), vec![record(b"out of turn")]).await,
+        Err(WriteError::Definite(Refusal::Gap { accepted: Lsn(6) })),
+    );
+    assert_eq!(writer.append(Lsn(7), vec![record(b"in turn")]).await.map(|appended| appended.end), Ok(Lsn(7)));
+    let query = harness.node(2).query(&hot(&head)).await.unwrap();
+    assert_eq!(query.target, Lsn(7));
+}
+
 pub async fn a_separate_handles_roll_retires_the_writer_epoch<H: LogHarness>(harness: &H) {
     let owner = harness.node(1);
     let coordinator = harness.node(1);
