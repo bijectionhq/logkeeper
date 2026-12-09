@@ -32,7 +32,7 @@ mod transport;
 
 pub use client::{Transport, TransportError};
 pub use lifetime::{EXPIRING_AT, RENEW_AT, RENEW_JITTER, Standing, Validity};
-pub use segment::{SegmentService, answer_segment, call};
+pub use segment::{Hold, SegmentService, answer_segment, call};
 
 #[cfg(feature = "tls")]
 pub use certificate::{CA_ENV, CallerError, Named, NodeIdentity, caller, named};

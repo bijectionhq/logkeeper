@@ -11,8 +11,7 @@ use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use logkeeper_contract::Caller;
-use logkeeper_contract::KeeperId;
+use logkeeper_contract::{BoxFuture, Caller, KeeperId};
 use logkeeper_proto::kwire::{Reply, Request};
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, wire};
 
@@ -33,15 +32,35 @@ pub async fn call(
 
 /// What a keeper does with one decoded segment-wire request: the hook the
 /// keeper connection ([`answer_segment`], and `transport::serve_connection`
-/// under feature `tls`) calls. `step` may block: it decides and persists the
-/// request before the reply goes out.
+/// under feature `tls`) calls. `step` and `hold` may block: they decide and
+/// persist the request before the reply goes out.
 pub trait SegmentService: Send + Sync + 'static {
+    /// Decide `request` now, without waiting.
     fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply>;
+
+    /// Decide a request the keeper may hold ([`SegRequest::hold_bound`]):
+    /// its answer, or a wake-up after which the connection decides it again
+    /// with `hold`, until the bound runs out and `step` decides it without
+    /// waiting. The wake-up must not poll: the service completes it on the
+    /// event that may change the answer. A service that holds nothing
+    /// answers with `step`.
+    fn hold(&self, caller: &Caller, request: SegRequest) -> io::Result<Hold> {
+        self.step(caller, request).map(Hold::Answer)
+    }
+}
+
+/// A held request decided now ([`SegmentService::hold`]).
+pub enum Hold {
+    Answer(SegReply),
+    /// Completes when the answer may have changed. Dropping it cancels the
+    /// hold and releases what the service keeps for it.
+    Wait(BoxFuture<'static, ()>),
 }
 
 /// One segment-wire request: decided by the service, persisted, then
 /// answered. Without a service, or on a malformed body, `Refused`. A failed
-/// step answers nothing.
+/// step answers nothing. A held request ([`SegRequest::hold_bound`]) is
+/// answered by [`answer_held`].
 pub async fn answer_segment(
     service: Option<Arc<dyn SegmentService>>,
     caller: &Caller,
@@ -58,13 +77,47 @@ pub async fn answer_segment(
         Err(refusal) => return Ok(refused(refusal)),
     };
     let caller = caller.clone();
-    match tokio::task::spawn_blocking(move || service.step(&caller, request)).await {
-        Ok(Ok(reply)) => Ok(Reply::Segment {
+    let reply = if request.hold_bound().is_some() {
+        answer_held(service, caller, request).await
+    } else {
+        decide(move || service.step(&caller, request)).await
+    };
+    match reply {
+        Ok(reply) => Ok(Reply::Segment {
             body: wire::encode_reply(&reply).into(),
         }),
-        Ok(Err(error)) => Err(TransportError::Protocol(error.to_string())),
         Err(error) => Err(TransportError::Protocol(error.to_string())),
     }
+}
+
+/// Answer a held request: hold it until the service's wake-up and decide
+/// it again, at most until its bound runs out, then decide it without
+/// waiting. Nothing polls: between decisions the call only awaits the
+/// wake-up or the deadline. Dropping the returned future (a cancelled
+/// stream, a closed connection, a stopping keeper) drops the wake-up.
+pub(crate) async fn answer_held(
+    service: Arc<dyn SegmentService>,
+    caller: Caller,
+    request: SegRequest,
+) -> io::Result<SegReply> {
+    let bound = request.hold_bound().unwrap_or_default();
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        let (held, by, asked) = (Arc::clone(&service), caller.clone(), request.clone());
+        match decide(move || held.hold(&by, asked)).await? {
+            Hold::Answer(reply) => return Ok(reply),
+            Hold::Wait(wake) => {
+                if tokio::time::timeout_at(deadline, wake).await.is_err() {
+                    return decide(move || service.step(&caller, request)).await;
+                }
+            }
+        }
+    }
+}
+
+/// Run one blocking decision off the runtime's workers.
+async fn decide<T: Send + 'static>(decision: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    tokio::task::spawn_blocking(decision).await.map_err(io::Error::other)?
 }
 
 pub(crate) fn decode_segment(body: &[u8]) -> Result<SegRequest, SegRefusal> {

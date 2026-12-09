@@ -97,6 +97,13 @@ mod tests {
         fn step(&self, caller: &Caller, request: SegRequest) -> std::io::Result<SegReply> {
             self.0.step(caller, request)
         }
+
+        fn hold(&self, caller: &Caller, request: SegRequest) -> std::io::Result<logkeeper_net::Hold> {
+            Ok(match self.0.hold(caller, request)? {
+                logkeeper_keeper::Held::Answer(reply) => logkeeper_net::Hold::Answer(reply),
+                logkeeper_keeper::Held::Wait(wake) => logkeeper_net::Hold::Wait(Box::pin(wake)),
+            })
+        }
     }
 
     struct Loopback {

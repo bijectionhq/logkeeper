@@ -7,11 +7,11 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use h2::{Reason, RecvStream, server::SendResponse};
 use http::{Method, Request, Response, header::CONTENT_LENGTH};
 use logkeeper_contract::{Caller, CellId};
-use logkeeper_proto::{SegReply, kwire::ALPN, wire};
+use logkeeper_proto::{SegRefusal, SegReply, SegRequest, kwire::ALPN, wire};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::OwnedSemaphorePermit,
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
@@ -19,11 +19,16 @@ use tokio_rustls::TlsAcceptor;
 use super::budget::{Budget, transport_budget};
 use crate::certificate::caller;
 use crate::kwire::{HEADER_LIMIT, SEGMENT_PATH, body_len, receive_body, send_body};
-use crate::segment::{SegmentService, decode_segment};
+use crate::segment::{SegmentService, answer_held, decode_segment};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most reads one connection may have held at once
+/// ([`SegRequest::hold_bound`]). A held read beyond it is answered at once
+/// with the busy refusal (`SegRefusal::Unavailable`), never queued. The
+/// keeper also caps held reads across its connections.
+pub(super) const HELD_PER_CONNECTION: usize = 256;
 
 /// The connection-level gate (IDEAL L7). Segment authorization still
 /// follows from the segment's pool and the authenticated caller.
@@ -62,7 +67,7 @@ pub async fn serve_connection(
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no peer certificate"))?;
     let caller = caller(leaf)?;
     admit(cell, &caller)?;
-    serve_streams(channel, caller, service, budget, IDLE_TIMEOUT).await
+    serve_streams(channel, caller, service, budget, IDLE_TIMEOUT, HELD_PER_CONNECTION).await
 }
 
 async fn serve_streams<T: AsyncRead + AsyncWrite + Unpin>(
@@ -71,6 +76,7 @@ async fn serve_streams<T: AsyncRead + AsyncWrite + Unpin>(
     service: Arc<dyn SegmentService>,
     budget: &Budget,
     idle_timeout: Duration,
+    held_limit: usize,
 ) -> io::Result<()> {
     let mut connection = timeout(
         HANDSHAKE_TIMEOUT,
@@ -81,6 +87,7 @@ async fn serve_streams<T: AsyncRead + AsyncWrite + Unpin>(
     .await?
     .map_err(io::Error::other)?;
     let mut active = FuturesUnordered::new();
+    let held = Arc::new(Semaphore::new(held_limit));
     let mut idle = pin!(sleep(idle_timeout));
     loop {
         tokio::select! {
@@ -90,7 +97,7 @@ async fn serve_streams<T: AsyncRead + AsyncWrite + Unpin>(
                 match admit_stream(&request, budget) {
                     Ok((len, permit)) => active.push(serve_stream(
                         request.into_body(), response, len, permit,
-                        caller.clone(), Arc::clone(&service), budget.clone(),
+                        caller.clone(), Arc::clone(&service), budget.clone(), Arc::clone(&held),
                     )),
                     Err(reason) => response.send_reset(reason),
                 }
@@ -131,6 +138,21 @@ impl AsRef<[u8]> for ChargedReply {
     }
 }
 
+/// A stream's request after its blocking decision: answered, or held.
+enum Decided {
+    Reply(Bytes),
+    Held(SegRequest),
+}
+
+fn charged(reply: &SegReply, budget: &Budget) -> Result<Bytes, Reason> {
+    let (bytes, permit) = wire::encode_reply_reserved(reply, |len| {
+        u32::try_from(len).ok()?;
+        budget.reply(len)
+    }).ok_or(Reason::ENHANCE_YOUR_CALM)?;
+    Ok(Bytes::from_owner(ChargedReply { bytes, _permit: permit }))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_stream(
     request: RecvStream,
     mut response: SendResponse<Bytes>,
@@ -139,24 +161,38 @@ async fn serve_stream(
     caller: Caller,
     service: Arc<dyn SegmentService>,
     budget: Budget,
+    held: Arc<Semaphore>,
 ) {
     let exchange = async {
         let body = receive_body(request, len).await.map_err(|_| Reason::PROTOCOL_ERROR)?;
-        let reply = tokio::task::spawn_blocking(move || {
+        let (decider, by, charge) = (Arc::clone(&service), caller.clone(), budget.clone());
+        let decided = tokio::task::spawn_blocking(move || {
             // Blocking decisions can outlive a disconnected or timed-out stream.
             let _permit = permit;
             let reply = match decode_segment(&body) {
-                Ok(request) => service.step(&caller, request).map_err(|_| Reason::INTERNAL_ERROR)?,
+                // The request is decoded: a held read keeps no body bytes.
+                Ok(request) if request.hold_bound().is_some() => return Ok(Decided::Held(request)),
+                Ok(request) => decider.step(&by, request).map_err(|_| Reason::INTERNAL_ERROR)?,
                 Err(refusal) => SegReply::Refused(refusal),
             };
-            let (bytes, permit) = wire::encode_reply_reserved(&reply, |len| {
-                u32::try_from(len).ok()?;
-                budget.reply(len)
-            }).ok_or(Reason::ENHANCE_YOUR_CALM)?;
-            Ok::<_, Reason>(Bytes::from_owner(ChargedReply { bytes, _permit: permit }))
+            Ok::<_, Reason>(Decided::Reply(charged(&reply, &charge)?))
         })
         .await
         .map_err(|_| Reason::INTERNAL_ERROR)??;
+        let reply = match decided {
+            Decided::Reply(reply) => reply,
+            Decided::Held(request) => {
+                let reply = match Arc::clone(&held).try_acquire_owned() {
+                    Ok(_slot) => tokio::select! {
+                        reply = answer_held(service, caller, request) => reply.map_err(|_| Reason::INTERNAL_ERROR)?,
+                        // The caller cancelled: dropping the hold withdraws its waiter.
+                        _ = poll_fn(|context| response.poll_reset(context)) => return Err(Reason::CANCEL),
+                    },
+                    Err(_) => SegReply::Refused(SegRefusal::Unavailable),
+                };
+                charged(&reply, &budget)?
+            }
+        };
         let head = Response::builder()
             .header(CONTENT_LENGTH, reply.len() as u32)
             .body(())

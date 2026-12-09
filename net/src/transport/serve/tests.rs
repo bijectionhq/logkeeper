@@ -50,8 +50,21 @@ async fn session(
     JoinHandle<io::Result<()>>,
     JoinHandle<Result<(), h2::Error>>,
 ) {
+    session_holding(service, budget, idle, HELD_PER_CONNECTION).await
+}
+
+async fn session_holding(
+    service: Arc<dyn SegmentService>,
+    budget: Budget,
+    idle: Duration,
+    held: usize,
+) -> (
+    h2::client::SendRequest<Bytes>,
+    JoinHandle<io::Result<()>>,
+    JoinHandle<Result<(), h2::Error>>,
+) {
     let (client, server) = tokio::io::duplex(128 * 1024);
-    let server = tokio::spawn(async move { serve_streams(server, caller(), service, &budget, idle).await });
+    let server = tokio::spawn(async move { serve_streams(server, caller(), service, &budget, idle, held).await });
     let (sender, connection) = h2::client::handshake(client).await.unwrap();
     (sender, server, tokio::spawn(connection))
 }
@@ -178,4 +191,154 @@ async fn a_flow_controlled_reply_keeps_its_byte_charge_until_the_stream_releases
     })
     .await
     .unwrap();
+}
+
+mod held {
+    //! Held reads on a connection: they wait for the service's wake-up, end
+    //! at their bound, are capped per connection, and a cancelled stream or
+    //! a closed connection drops the waiter.
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use logkeeper_contract::{AdvanceStream, FeedKeyRange, KeeperId, OwnerCursor};
+    use logkeeper_proto::AdvanceHold;
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::segment::Hold;
+
+    /// Holds position reads until its tail passes them; the tail's watch is
+    /// the wake-up, and `waiting` counts live wake-ups.
+    struct Holding {
+        tail: watch::Sender<u64>,
+        waiting: Arc<AtomicUsize>,
+    }
+
+    struct Waiting(Arc<AtomicUsize>);
+
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn at(seq: u64) -> OwnerCursor {
+        let stream = AdvanceStream { scope: caller().scope, birth: 1, range: FeedKeyRange::default() };
+        OwnerCursor { stream, owner: KeeperId(1), generation: 7, seq }
+    }
+
+    impl Holding {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { tail: watch::Sender::new(0), waiting: Arc::default() })
+        }
+
+        fn waiting(&self) -> usize {
+            self.waiting.load(Ordering::SeqCst)
+        }
+
+        fn passed(tail: u64, request: &SegRequest) -> Option<SegReply> {
+            let SegRequest::AdvancePosition { hold: Some(hold), .. } = request else {
+                panic!("expected a held position read");
+            };
+            hold.passed_by(&at(tail)).then(|| SegReply::AdvancePosition(at(tail)))
+        }
+    }
+
+    impl SegmentService for Holding {
+        fn step(&self, _: &Caller, request: SegRequest) -> io::Result<SegReply> {
+            Ok(Self::passed(*self.tail.borrow(), &request).unwrap_or(SegReply::AdvanceElapsed))
+        }
+
+        fn hold(&self, _: &Caller, request: SegRequest) -> io::Result<Hold> {
+            let mut changed = self.tail.subscribe();
+            if let Some(reply) = Self::passed(*changed.borrow_and_update(), &request) {
+                return Ok(Hold::Answer(reply));
+            }
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            let waiting = Waiting(Arc::clone(&self.waiting));
+            Ok(Hold::Wait(Box::pin(async move {
+                let _waiting = waiting;
+                let _ = changed.changed().await;
+            })))
+        }
+    }
+
+    async fn send_held(sender: &h2::client::SendRequest<Bytes>, after: u64, bound_ms: u32) -> h2::client::ResponseFuture {
+        let request = SegRequest::AdvancePosition {
+            stream: at(after).stream, view: 1, hold: Some(AdvanceHold::after(&at(after), bound_ms)),
+        };
+        let body = Bytes::from(wire::encode_request(&request));
+        let (response, mut send) = begin(sender, body.len() as u32).await;
+        send_body(&mut send, body).await.unwrap();
+        response
+    }
+
+    async fn settle(service: &Holding, waiting: usize) {
+        timeout(DEADLINE, async {
+            while service.waiting() != waiting {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_held_read_waits_for_its_wake_up_and_answers_the_new_tail() {
+        let service = Holding::new();
+        let (sender, _, _) = session(service.clone(), Budget::new(32 * 1024), IDLE_TIMEOUT).await;
+        let mut held = send_held(&sender, 0, 10_000).await;
+        settle(&service, 1).await;
+        assert!(timeout(Duration::from_millis(50), &mut held).await.is_err(), "the read is held");
+
+        service.tail.send_replace(1);
+        assert_eq!(receive(held).await, SegReply::AdvancePosition(at(1)));
+        assert_eq!(service.waiting(), 0);
+        // A cursor the tail already passed is answered at once.
+        assert_eq!(receive(send_held(&sender, 0, 10_000).await).await, SegReply::AdvancePosition(at(1)));
+        assert_eq!(service.waiting(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_held_read_answers_elapsed_when_its_bound_runs_out() {
+        let service = Holding::new();
+        let (sender, _, _) = session(service.clone(), Budget::new(32 * 1024), IDLE_TIMEOUT).await;
+        let started = Instant::now();
+        assert_eq!(receive(send_held(&sender, 0, 50).await).await, SegReply::AdvanceElapsed);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(service.waiting(), 0, "the elapsed read dropped its wake-up");
+    }
+
+    #[tokio::test]
+    async fn a_connection_refuses_held_reads_past_its_cap_and_a_cancelled_read_frees_its_place() {
+        let service = Holding::new();
+        let (sender, _, _) = session_holding(service.clone(), Budget::new(32 * 1024), IDLE_TIMEOUT, 1).await;
+        let first = send_held(&sender, 0, 10_000).await;
+        settle(&service, 1).await;
+        assert_eq!(
+            receive(send_held(&sender, 0, 10_000).await).await,
+            SegReply::Refused(SegRefusal::Unavailable),
+            "past the cap a held read is refused at once, not queued",
+        );
+
+        // Cancellation: dropping the call resets its stream, and the keeper
+        // drops the waiter and the connection's place.
+        drop(first);
+        settle(&service, 0).await;
+        let second = send_held(&sender, 0, 10_000).await;
+        settle(&service, 1).await;
+        service.tail.send_replace(1);
+        assert_eq!(receive(second).await, SegReply::AdvancePosition(at(1)));
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_drops_its_held_reads() {
+        let service = Holding::new();
+        let (sender, server, _) = session(service.clone(), Budget::new(32 * 1024), IDLE_TIMEOUT).await;
+        let held = send_held(&sender, 0, 10_000).await;
+        settle(&service, 1).await;
+        server.abort();
+        settle(&service, 0).await;
+        drop(held);
+    }
 }

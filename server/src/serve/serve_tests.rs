@@ -335,7 +335,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     assert_eq!(second.entries[0].advance.evidence.seal.last, Lsn(2));
     assert_eq!(
         reader.call(SLOW, SegRequest::AdvancePosition { stream: stream.clone(), view: 1, hold: None }).await.unwrap(),
-        SegReply::AdvancePosition(second.next),
+        SegReply::AdvancePosition(second.next.clone()),
     );
     let stop = tokio_util::sync::CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
@@ -345,7 +345,16 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     });
     let before = store.sample_source_cut(&stream.scope).unwrap();
     assert!(matches!(active.forward(SLOW, &before).await, Ok(AdvanceDelivery::WatermarkDelivered)));
-    tokio::task::spawn_blocking(move || append(3, chain)).await.unwrap();
+    // A held tail read at a replica ends on the forwarded advance, well
+    // before its bound.
+    let held = SegRequest::AdvancePosition {
+        stream: stream.clone(), view: 1, hold: Some(logkeeper_proto::AdvanceHold::after(&second.next, 20_000)),
+    };
+    let started = tokio::time::Instant::now();
+    let (held, appended) = tokio::join!(reader.call(SLOW, held), tokio::task::spawn_blocking(move || append(3, chain)));
+    appended.unwrap();
+    assert!(matches!(held.unwrap(), SegReply::AdvancePosition(cursor) if cursor.seq == 3 && cursor.owner == SLOW));
+    assert!(started.elapsed() < WAIT);
     for owner in [SOURCE, SLOW, OTHER] {
         tokio::time::timeout(WAIT, async {
             loop {

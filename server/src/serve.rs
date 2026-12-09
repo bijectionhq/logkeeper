@@ -48,6 +48,7 @@ impl Config {
         let mut background = JoinSet::new();
         start_identity(self.identity_reload_ms, &reloading, &stop, &mut background);
         start_owner_maintenance(&segments, &stop, &mut background);
+        start_hold_release(&segments, &stop, &mut background);
         start_drain_signal(&segments, &stop, &mut background)?;
         let membership = match self.advance_directory.clone() {
             Some(config) if self.hints.is_some() => {
@@ -81,6 +82,20 @@ fn start_owner_maintenance(
                 eprintln!("logkeeper keeper: owner advance maintenance failed: {error}");
             }
         }
+    });
+}
+
+/// When the keeper stops serving, end every held read at once rather than
+/// at its bound: each decides again and a later hold is refused as busy.
+fn start_hold_release(
+    segments: &Arc<SegmentStore>, stop: &CancellationToken, background: &mut JoinSet<io::Result<()>>,
+) {
+    let segments = Arc::clone(segments);
+    let stop = stop.clone();
+    background.spawn(async move {
+        stop.cancelled().await;
+        segments.end_holds();
+        Ok(())
     });
 }
 
