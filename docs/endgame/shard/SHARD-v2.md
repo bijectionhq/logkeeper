@@ -241,11 +241,21 @@ Every commit below was written without a build, per the owner's implement-first 
 
 shard.v1 additions since series-final (all additive, relayed to Bijection): `PublishShardRoot` and `XactFloor`. error.v1 gained `ConflictKind::ShardMoved` = 101.
 
+### 12.3 Completed 2026-12-11
+
+| Area | Commits | As built |
+|---|---|---|
+| Placed typed tables | 86d5840225, 3d4939b79f, 51f467c94a, 5834f1b14b, 3d47cb607d, d0cd761e9a, a91ad87554 | `data.v1 TableDef.place_by = 7` is an empty `PlaceBy{}` (column 1 reserved). Its presence places the table by the key's `_place` component. It is immutable and lowered to the single `Declaration::Place` SQL uses. One table-aware placer (`tx::typed::placer`). A single-owner typed submit goes to its owner. Typed submits across owners are Xacts. Define, drop and erase of placed tables are globals. R33 holds are decided by the source place's owner. Typed Total, ordered, spatial and feed reads run across owners at one cut; the only Total path is `owner_sections`, then partial/combine/finish. |
+| Coverage | 69005b216b, 17a4391dd9 | `ReadKey::Coverage` is answered per owner from signed sections and combined as a conjunction across every owner (`require_every_owner`). SQL declarations resolve at the cut. A placed read with `peers: None` at N > 1 refuses `rtdb.shard/incomplete`. |
+| Remote pins, time, calibration | 4d1f126474, 92bf4cf878, 863b3c45d6, b30ca473da | A read lease at home (TTL 30 s, at most 600 s) holds remote and follower retention. The cut time is the greatest batch time on the version line, so it doesn't depend on which owners are read. Calibration runs at each owner through the router port. |
+| X9 liveness | bfd60008e7, 35b8302819, ba0f43cf65 | `fail_over_stalled` and `complete_registration` are driven by a 10 s timer in `failover_driver.rs`. Seats are chosen from pool membership (`SeatCandidates`) by rendezvous hashing on (database, shard, epoch). Bound: the X9 floor advances within one failover time once the participant's seat is reassigned. |
+
+shard.v1 additions since series-final (all additive, relayed to Bijection): `PublishShardRoot`, `XactFloor`, `TakeReadLease`, `RenewReadLease`, `ReleaseReadLease`, `ReadFloor` and `CutTime`. data.v1 gained `TableDef.place_by`.
+
 **Open (queued or waiting on RTDB):**
-1. **R33 owner-shard decision.** It needs a place-owner port and an Xact once typed places can be placed off home. Until then the guard fails closed.
-2. **Typed places all live at home today.** Every cross-owner index or deadline test injects a placement.
+1. **An erase whose R33 hold's source place is on another shard** is refused `rtdb.shard/global-mixed`, because §5 forbids a global mixed with placed writes. If it is ever needed, the sound shape is two ordered steps: the hold commits at its owner first, then the erase global references that committed hold.
+2. **A read at an old cut, or after a home restart,** waits on every shard to fix its time. If that cost matters, persist grant times in home's stream.
 3. **Followers use only the newest folded Mark.** Sound but conservative.
-4. **Liveness of the X9 floor.** A dead participant holds back every trim, home's included, and with it R1's `collected_before`. Intended bound: the floor advances within one failover time once the participant's seat is reassigned, because the successor applies X6, reads C's stream and writes its copy. Lane v2-x9-live is verifying the path; this item is updated when it lands.
 5. **Test gaps, all recorded in VERIFY-DEBT:**
    - a flushed giver's files in home's catalog after merge;
    - a host-level wake test with `options.node`;
