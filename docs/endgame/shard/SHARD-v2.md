@@ -91,14 +91,75 @@ Notation: coordinator C, participant p, and v, the transaction's version.
 ## 5. Global records and the gate (V6 narrowed)
 
 - `Place` and `Stream` gate only the giving and receiving shards. A shard failover gates nobody.
-- **[ruling]** Every visible-class global gates grants to shards other than home. That covers definitions, custody revocation, `Restored`, erase and masking.
+- **[ruling]** Every visible-class global gates grants to shards other than home. That covers definitions, custody revocation and `Restored`. Erase by unit is not on this list: it is a scoped `Xact` (§5.1).
   - Globals queued in one gate window are batched at consecutive versions.
   - Gate windows are spaced at least `gate_window_gap` apart (default 10 keeper rounds, tunable) (B).
   - Home's own pipeline still speculates past a global, as V6 already allows (B).
   - B's ack-gating is rejected: it would need to void frames already written, which breaks §7.
-  - A's proposal to stop erase and masking from gating is deferred. It may come later as a relaxation, gated on an audit showing that no write decision reads masked rows.
   - The erase-campaign rate through this gate is the throughput risk to measure (A).
-- Global records mixed with placed writes stay refused in a cross-shard transaction.
+- Global records mixed with placed writes stay refused in a cross-shard transaction, except the scoped erase (§5.1).
+
+### 5.1 Scoped erase (R56, owner-approved 2026-12-11)
+
+An erase by unit, and a fork member's resolution of it, leave the gating list. An erase by unit becomes an `Xact` scoped to the owners of the unit's family: the places the unit has been written into, registered at an anchor and frozen at the erase. Review trail: `reviews/r56/` (13 rounds; the core was reviewed SOUND at rev 13).
+
+**Guarantee**
+- The erase and the transaction's writes are atomic at one version v of the erasing database. A transaction can erase and write in the same commit.
+- From the acknowledgement on, the unit is masked at every cut on every node, through the existing erase ledger and masking mark. The read path is unchanged.
+- No row of the unit can be appended after its erase has been folded.
+- A fork member resolves the erase with its own scoped `Xact`. Its rows may land up to one append round after the acknowledgement, and the existing read mask hides them.
+- Every version of the unit is physically removed from the database's data and derived files within `LEGAL_ERASURE_BOUND`. Erases are never refused.
+
+**Containment by registration**
+- **Anchor table.** `a(U)` is a system table row placed by `UnitDigest`. It holds digests and iid place prefixes (`iid[0..4]`) only: U's children, parent, registered places, `Erasing` and closure. It is exempt from registration, `EraseMask`, K13 and witness surfaces. After U's purge receipt it is compacted to the tombstone `{digest, closed, plan history}`, in the live row and every retained version.
+- **Attach.** The first write or stage of a row carrying U into place X at an owner is an `Xact` writing `(U, X)` at `a(U)` and a marker at the writing owner. A marker never exists without its registration. A `Place` copies markers to receivers; a merge takes the union.
+- **Freeze.** An attach at or above `Erasing` is refused, so the registered set `Fam` is exact at v−1.
+
+**Core rules**
+- **K1 (V6′).** Erase-by-unit globals and members' resolutions leave the gating list. Definitions, custody revocation, `Restored` and `Place` keep gating.
+- **K2 (anchors).** An attach or a re-parent writes the anchors on its path and reads them at u−1. A cycle, `Erasing` or a closed unit refuses it.
+- **K3 (registration).** `Candidate` refuses a write or stage of a row carrying U into X unless `(U, X)` is registered at u−1, by a marker at this owner or by an attach in the same `Xact`.
+- **K4 (freeze).** The coordinator writes `Erasing{UnitDigest, plan}` at each anchor in cell order. Each anchor holds at most one plan. Only its current owner clears it, after X8.
+- **K5 (grant, written ahead).** Once no `Place` on `Fam ∪ cells(T) ∪ anchors` is pending, home computes `P` (coordinator, anchor owners, `owners_at(Fam, v−1)`, owners of every cell T reads, guards, claims, writes or stages). It appends `ScopedGrant{v, P, scope}` as a control record and waits until it is durable. Only then it sends the holds and the grant reply, and lists `P` in the Mark delta.
+- **K6 (copy).** Each participant's copy at v installs its part, folds U's closure (so `admit_owner` hides U at every cut at or above v, atomically with T's writes), discards staged parts carrying U, and arms a durable report keyed `(v, participant)`, redelivered until home acknowledges the entry.
+- **K7 (entry).** Home keeps a map of owed entries keyed by v. It learns an outcome only from a report or the coordinator's stream through its installed end, never from a timeout.
+- **K8 (publication).** The mark rises to v only once every `ScopedGrant` below v is decided and every committed one has its entry written. **The acknowledgement waits until the mark is at or above v.** A successor home rebuilds the map from its installed end before it raises any mark. Publication may wait up to X8 plus one failover; this delays acknowledgements, never execution.
+- **K9 (fold-set check at append).** Each request records the fold set it was decided under. At append the shard adds the copies folded through the append position, the grant's mark and, for a forked chain, a lineage mark read once per append round. A request whose unit closed in between is refused with the retryable `unit-erased`.
+- **K10 (cascade, staged).** A refusal cascades through the speculative suffix decided over it, bumps the speculative generation and withdraws those `Decided` frames. A staged part persists its decision fold set, and Publish runs K9 against it.
+- **K11 (physical removal).** See below.
+- **K12 (members).** A sharded member resolves each family erase with a write-free scoped `Xact` (K2–K8 inside the member) and compacts its inherited reference to `a(U)` after its purge. `awaits_resolution` and R5c are deleted. An unsharded member keeps `apply_resolution`, and the flush gate stays.
+- **K13 (own writes, carry).** T writes no row of a unit in `Fam`. Write decisions read only at their own u−1. `EraseByUnit` counts as a write to every masked row. A `Place` carries folded closures, markers and `Erasing` records under `(giver, Place version)` before `Adopted`. A Publish re-validates its parts. A coordinator's merge carries its dues and plans.
+
+**K11: physical removal**
+- Each data and derived file carries a Bloom filter and an exact delta-encoded set of 64-bit fingerprints of the `UnitDigest`s it holds. Aggregate state carries none: it holds contributions, which kept totals retain by declaration and R51 subtracts by version.
+- Once per window W, the erase job reads each file's Bloom filter for every erase whose deadline falls in the next window, reads the exact set only on a hit, and rewrites true hits through the `EraseMask` predicate. Reported versions (K6) are purged first.
+- **[ruling] Enforcement is two-stage.** (1) Rewrite hits earliest deadline first, ahead of normal compaction, and alert with `erasure-behind`. (2) Only after the alert and the EDF reprioritisation have failed, while projected completion is past the deadline, throttle new writes with Busy `erasure-behind`.
+- **[ruling] The throttle applies only to the one database behind its deadline**, never to its pool or the cell. It works like the flush-debt gate (`UnpublishedGate`). Erases are never refused.
+- **[ruling] `LEGAL_ERASURE_BOUND` is a stated setting, configurable per regime.**
+- A file shared with a fork member lives until that member's own removal job rewrites its reference. A file held by a pin lives at most `READ_LEASE_MAX`.
+- Fingerprints are an exact superset that does not depend on K3, K9 and the backfill being bug-free. A sampled audit remains as a detector.
+
+**Laws**
+- **V6′ (amended):** K1.
+- **X11:** `P` is exact at grant; `ScopedGrant` is durable before its grant takes effect; the copy folds U's closure at v.
+- **X12:** registered places contain U's rows and staged parts; a marker implies its registration; the anchor table holds digests and prefixes only, and is compacted after the purge.
+- **X18:** the entry is written and the mark raised in version order before the acknowledgement; an outcome comes only from a report or the coordinator's stream.
+- **X19:** no request is appended whose decision fold set misses a fold present at append that closes a unit it writes.
+- **X20:** by `t_e + LEGAL_ERASURE_BOUND`, every version of a closed unit is removed from D's data and derived files (aggregate state excluded), enforced by throttling D's writes.
+
+**Cost and scale bounds**
+- Unrelated shards are never held or gated.
+- `|P|` ≤ 1 + anchors + owners of the registered places at v−1 + owners of T's cells.
+- Each erase grant adds one home append round, then the ledger entry and mark.
+- A forked chain does one batched lineage read per append round.
+- Each (unit, place, owner) costs one attach, once.
+- Each deadline window reads about F Bloom filters.
+
+**Seams**
+- **wr-stage:** staging registers; a staged part persists its fold set; Publish runs K9; `PublishDecision{…, scoped}` goes to the coordinator.
+- **er-mask:** the copy fold and durable reports; the owed map, in-order mark and successor rule; fingerprint sets, sidecars, the per-window pass and the `erasure-behind` throttle; the post-purge anchor compaction; the derived erase for members.
+- **Shard runtime:** the anchor table, registration and markers; `Erasing` and `ScopedGrant`; the append fold-set check, cascade and generation bump; `gate.rs` and `awaits_resolution` removed; the carries.
+- **Switch-over:** turn on K3 registration and fingerprint sets with today's gate running; scan every retained version (live, history, staged) to register and write sidecars; switch D off the gate once its scan is durable. Members switch independently.
 
 ## 6. Time
 
@@ -139,10 +200,11 @@ A TLA+ model that includes the zombie must check that no frame granted under an 
 - **Restated:** A13, A20 (for `Xact`), A21.
 - **Changed:**
   - V5′: completeness from the Mark, including owed copies (§3);
-  - V6′: the narrowed gate (§5);
+  - V6′: the narrowed gate, with erase by unit removed from it (§5, §5.1 K1);
   - V7′: cross-shard atomicity by `Xact`, X1–X10;
   - V9′: home failover (§7).
 - **New:**
+  - X11, X12, X18, X19, X20: scoped erase (§5.1);
   - V10: a shard's log bytes are independent of other shards' traffic;
   - V11: time (§6).
 - **Removed:**
@@ -172,7 +234,13 @@ Counterexample: shard A holds the leased block 100–199 and shard B holds 0–9
 - The cross-shard stall at 0.1, 1, 5 and 10% cross-shard traffic. This decides whether range holds are built.
 - `Xact` payload size.
 - The participant stall across AZs. The fallback is a Calvin-style input exchange.
-- Erase-campaign throughput through the §5 gate.
+- Erase-campaign throughput through the §5 gate (now for definitions, custody revocation and `Restored` only).
+- **[PRE] Erasure under restore, fork and history (R56).** Five scheduled, tracked items; item 1 first.
+  1. Purge breadth beyond data and derived files: log segments, seal archives, staged storage, `Xact` payloads, backups (including anchor history) and uncatalogued copies. Key puncture closes what is sealed under unit keys. Trimming meets the legal bound only if log and archive retention is shorter than `LEGAL_ERASURE_BOUND`.
+  2. Closure markers rewound by `Restored`: test at N = 1 and N = 2 (erase U, `Restored{cap < v}`, write U; expect `unit-erased`). Drop if it passes.
+  3. Versions addressed by database name across a successor that replaced a lost database.
+  4. Old-cut aggregates. No gap found; confirm and record.
+  5. A keyed unit digest against dictionary reversal. It changes every ledger, the marker rows, the shard ledgers and the anchor table's placement, so it needs a migration window with both digests.
 - Whether the sequencer needs its own process.
 - The cost of creating a database at the first split, against req 6's "no data copy".
 
@@ -194,6 +262,8 @@ Each wave lands on RTDB main commit by commit. Waves overlap only where their fi
    - TLA+ obligations for §4 and §7, filed in PROOF-TASKS and owned by Codex.
    - Shell rules rebound to the v2 law text, landed with their code.
    - The §13 as-built record.
+5. **Final build pass**
+   - R56's tests and proofs (§5.1: K1–K13, X11, X12, X18–X20) come first, as the highest-risk change.
 
 ## 12. As built (RTDB main, 2026-12-09)
 
