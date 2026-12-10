@@ -161,6 +161,12 @@ At N = 1 there is:
 
 Deleting stage 1 changes no N = 1 byte.
 
+### 9.1 Why grants are never leased to shards (owner decision, 2026-12-11)
+
+Bijection's round 52 (R54) asked for "batched or leased" version grants. Only batched grants are adopted: one grant per batch, with no home append per batch, since the Mark is coalesced and `lease_v` is only a durable bound on home's own sequencer. Per-shard leased version blocks are rejected, because they break strict serializability (requirement 2).
+
+Counterexample: shard A holds the leased block 100–199 and shard B holds 0–99. T1 commits on A at v = 100 and is acknowledged. T2 starts after that acknowledgement and commits on B at v = 50, so T2 is ordered before T1. Nothing can repair this except a clock-based commit wait, and §1 excludes those: no safety decision reads a clock.
+
 ## 10. Open: to measure, not to design
 
 - The cross-shard stall at 0.1, 1, 5 and 10% cross-shard traffic. This decides whether range holds are built.
