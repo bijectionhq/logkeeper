@@ -132,8 +132,8 @@ theorem retired_fenced_reply_is_refused (body : Nat → List Nat → Option α) 
 
 /-! ## Versioned readers -/
 
-def VERSION : Nat := 0xDF
-def EVENT_VERSION : Nat := 0xE7
+def VERSION : Nat := 0xDD
+def EVENT_VERSION : Nat := 0xE6
 
 /-- `WireReader::open`, `read_magic` and `read_header`: the header is compared
 before the body parser runs on the remaining bytes. -/

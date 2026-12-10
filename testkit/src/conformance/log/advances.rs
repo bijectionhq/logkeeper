@@ -75,9 +75,20 @@ where
     assert!(!unique.last().unwrap().links_onto(unique.first().unwrap()));
     assert!(reader.advance_position(&stream, 1, &owners).await.unwrap().seq >= cursor.seq);
 
+    // Settle any asynchronous commit-push beacon or trailing replica ack
+    // from the appends above before testing an idle hold.
+    let mut tail = reader.advance_position(&stream, 1, &owners).await.unwrap();
+    for _ in 0..8 {
+        match reader.await_advance(1, &tail, Duration::from_millis(20)).await.unwrap() {
+            HeldAdvance::Elapsed => break,
+            HeldAdvance::Advanced { tail: next } => {
+                assert!(tail.passed_by(&next));
+                tail = next;
+            }
+        }
+    }
     // A held read at the owner's tail waits out its bound; one the tail
     // passed is answered at once with the tail.
-    let tail = reader.advance_position(&stream, 1, &owners).await.unwrap();
     assert_eq!(reader.await_advance(1, &tail, Duration::from_millis(20)).await, Ok(HeldAdvance::Elapsed));
     let origin = OwnerCursor { seq: 0, ..tail.clone() };
     assert_eq!(

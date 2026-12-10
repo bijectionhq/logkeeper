@@ -1827,7 +1827,7 @@ fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
             scope: Scope { pool: PoolId::new(PoolId::KEEPERS).unwrap(), ..scope.clone() } };
         store.step(&caller, SegRequest::OwnerAdvance { stream: stream.clone(), view: 2, mutation }).unwrap()
     };
-    let old = OwnerCursor { stream: stream.clone(), owner: source.keeper, generation: 14, seq: 0 };
+    let old = OwnerCursor { stream: stream.clone(), owner: source.keeper, generation: 14, seq: 1 };
     let read = |view| store.step(&caller(), SegRequest::ReadAdvances { delivered: None,
         stream: stream.clone(), interval: stream.range.clone(), cursor: Some(old.clone()), view, limit: 1,
     }).unwrap();
@@ -1845,7 +1845,7 @@ fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
         retired_before: None,
     };
     assert_eq!(send(added, handoff.clone()), busy);
-    assert_eq!(send(source, handoff), SegReply::OwnerAdvanced { seq: 0 });
+    assert_eq!(send(source, handoff), SegReply::OwnerAdvanced { seq: 1 });
     let SegReply::OwnerPage(ready) = read(2) else { panic!("backfilled owner") };
     assert!(ready.entries.is_empty());
     assert_eq!(ready.complete_through, Some(7));
@@ -1899,4 +1899,50 @@ fn source_boundaries_partition_split_and_merge_across_reopen() {
     }
     assert!(matches!(store.source_advances(&merged, None, 2).unwrap(),
         SourcePage::Entries { entries, next } if next.sequence == 1 && entries[0].evidence.seal.last == Lsn(3)));
+}
+
+#[test]
+fn a_departed_predecessor_owner_accepts_catchup_within_grace() {
+    let directory = tempfile::tempdir().unwrap();
+    let scope = caller().scope;
+    let stream = outbox_stream();
+    let departed = SourceIncarnation { keeper: KeeperId(1), incarnation: 1 };
+    let successor = SourceIncarnation { keeper: KeeperId(2), incarnation: 2 };
+    let now = Arc::new(AtomicI64::new(WALL_US));
+    let clock = Arc::clone(&now);
+    let store = SegmentStore::open_with_clock(
+        directory.path(),
+        StoreSettings::new(
+            KeeperIdentity::unsigned(departed.keeper, Zone::new("a").unwrap(), Some(scope.cell.clone())),
+            1_000,
+        ),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    let range = logkeeper_proto::RangeId { birth: stream.birth, bounds: stream.range.clone() };
+    let before = ViewSnapshot { transitions: Vec::new(), members: vec![departed], ranges: vec![range.clone()] };
+    let after = ViewSnapshot { transitions: Vec::new(), members: vec![successor], ranges: vec![range] };
+    store.install_owner_view(scope.clone(), 1, &before);
+    store.install_owner_view(scope.clone(), 2, &after);
+
+    let owner_caller = Caller {
+        node: NodeId(successor.keeper.0),
+        key: [2; 32],
+        scope: Scope { pool: PoolId::new(PoolId::KEEPERS).unwrap(), ..scope.clone() },
+    };
+    let catchup = SegRequest::OwnerAdvance {
+        stream: stream.clone(),
+        view: 2,
+        mutation: OwnerMutation::Catchup { generation: 99 },
+    };
+    assert_eq!(store.step(&owner_caller, catchup.clone()).unwrap(), SegReply::OwnerAdvanced { seq: 0 });
+    assert_eq!(
+        store.take_owner_catchups(4),
+        vec![OwnerCatchup::Deliver { stream: stream.clone(), view: 2, owner: successor.keeper, generation: 99 }],
+    );
+
+    // Once the predecessor view grace window elapses, Catchup is refused.
+    now.store(WALL_US + 60_000_000, Ordering::SeqCst);
+    assert_eq!(store.step(&owner_caller, catchup).unwrap(), SegReply::Refused(SegRefusal::Unavailable));
+    assert!(store.take_owner_catchups(4).is_empty());
 }

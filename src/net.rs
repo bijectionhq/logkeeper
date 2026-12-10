@@ -209,7 +209,9 @@ mod tests {
             db: DbId(1),
         };
         let keys = Arc::new(MemorySegmentKeys::new());
-        let first = log(open(dir.path()), registers.clone(), keys.clone());
+        let stores = open(dir.path());
+        let handles: Vec<_> = stores.lock().values().map(Arc::downgrade).collect();
+        let first = log(stores.clone(), registers.clone(), keys.clone());
         let cold = first.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
         let woke = first
             .seal(
@@ -232,9 +234,15 @@ mod tests {
             )
             .await
             .unwrap();
-        // The writer holds the first log alive: drop both.
+        // The writer holds the first log alive: drop both and wait for
+        // cancelled writer tasks and in-flight calls to release the stores.
         drop(writer);
         drop(first);
+        stores.lock().clear();
+        drop(stores);
+        while handles.iter().any(|store| store.strong_count() > 0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         // Every keeper restarts from its file (no keys needed on keepers).
         let second = log(open(dir.path()), registers, keys);
         let query = second.query(&segment).await.unwrap();

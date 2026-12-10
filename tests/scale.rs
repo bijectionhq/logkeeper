@@ -519,14 +519,16 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
     let b_log = node_b(Arc::new(HintDiscovery::new(
         seed(), MemberLookup::new(hints, cell_id(), zones.clone()),
     )));
-    b_log.read(&segment, Lsn(1), 16).await.expect("B reads A's segment");
+    // Fence contacts every member (resolving every unknown one), then read
+    // reuses the cached hints without further hint-store GETs.
+    b_log.fence(&segment).await.expect("B fences A's segment");
     let lookup_gets = n(&a.take(), "hints.get");
     let unknown = members.difference(&known).count();
     assert!(
         lookup_gets <= unknown * zones.len() * logkeeper_law::MEMBER_LOOKUP_READS as usize,
         "{lookup_gets} GETs for {unknown} unknown members"
     );
-    b_log.fence(&segment).await.expect("B fences A's segment");
+    b_log.read(&segment, Lsn(1), 16).await.expect("B reads A's segment");
     assert_eq!(n(&a.take(), "hints.get"), 0, "cached until the hints' TTL");
 }
 

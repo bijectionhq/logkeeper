@@ -123,6 +123,14 @@ impl Views {
         Some(held.grace.range((next, 0)..).next().map_or(held.current.epoch, |((_, epoch), _)| *epoch))
     }
 
+    pub(super) fn is_recent_owner(&self, stream: &AdvanceStream, owner: KeeperId, now_us: i64) -> bool {
+        let views = self.0.read();
+        let Some(held) = views.get(&stream.scope) else { return false };
+        held.recent.values().any(|(until, routes)| {
+            now_us < *until && routes.owners.get(stream).is_some_and(|owners| owners.contains(&owner))
+        })
+    }
+
     pub(super) fn is_retiring(&self, stream: &AdvanceStream) -> bool {
         self.0.read().get(&stream.scope).is_some_and(|view| view.current.closing.contains_key(stream))
     }

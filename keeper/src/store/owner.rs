@@ -520,7 +520,7 @@ mod tests {
         assert!(journal.begin_backfill(source, 0, 0).unwrap());
         assert_eq!(journal.ingest(observation(source, 1, b"a", 1)).unwrap(), Ok(1));
 
-        let old = OwnerCursor { stream: stream.clone(), owner: KeeperId(1), generation: 7, seq: 0 };
+        let old = OwnerCursor { stream: stream.clone(), owner: KeeperId(1), generation: 7, seq: 1 };
         let first = OwnerCheckpoint { position: old.clone(), previous: None, changes: Default::default() };
         let newer = OwnerCursor { seq: 5, ..old.clone() };
         let full = OwnerCheckpoint { position: newer.clone(), previous: None, changes: [(source, 1)].into() };

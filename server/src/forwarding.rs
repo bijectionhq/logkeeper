@@ -141,7 +141,7 @@ struct Signals {
     checkpoint: Arc<Notify>,
     checkpoint_reset: Arc<AtomicBool>,
     handoff: Arc<Notify>,
-    generation: Option<u128>,
+    redelivered: Option<(u128, tokio::time::Instant)>,
 }
 
 async fn run(
@@ -287,7 +287,7 @@ async fn run(
                             }
                         }
                         OwnerCatchup::Deliver { owner, generation, .. } => {
-                            if route.redeliver(*owner, *generation)
+                            if route.redeliver(*owner, *generation, tokio::time::Instant::now())
                                 && let Some(wakeups) = boundaries.get(&(stream.clone(), *owner))
                             {
                                 for ready in wakeups { ready.notify_one(); }
@@ -343,8 +343,9 @@ impl Route {
         let catchup = is_owner.then(|| {
             let (send, receive) = mpsc::channel(1);
             let (forwarder, stop) = (forwarder.clone(), stop.clone());
+            let (targets, departed) = catchup_targets(&members, previous.map(|(_, owners)| owners));
             tokio::spawn(async move {
-                let _ = stop.run_until_cancelled(catchup_lane(&forwarder, &members, receive, &capacity)).await;
+                let _ = stop.run_until_cancelled(catchup_lane(&forwarder, &targets, &departed, receive, &capacity)).await;
             });
             send
         });
@@ -402,32 +403,52 @@ impl Route {
         for peer in &self.peers { peer.checkpoint.notify_one(); }
     }
 
-    fn redeliver(&mut self, owner: KeeperId, generation: u128) -> bool {
+    fn redeliver(&mut self, owner: KeeperId, generation: u128, now: tokio::time::Instant) -> bool {
         let Some(index) = self.forwarder.owners().iter().position(|&peer| peer == owner) else { return false };
-        let peer = &mut self.peers[index];
-        peer.source.notify_one();
-        if peer.generation == Some(generation) { return false; }
-        peer.generation = Some(generation);
-        peer.checkpoint_reset.store(true, Ordering::Release);
-        peer.checkpoint.notify_one();
-        peer.handoff.notify_one();
-        true
+        redeliver_peer(&mut self.peers[index], generation, now)
     }
 }
 
+fn redeliver_peer(peer: &mut Signals, generation: u128, now: tokio::time::Instant) -> bool {
+    peer.source.notify_one();
+    if let Some((last_gen, at)) = peer.redelivered
+        && last_gen == generation
+        && now.saturating_duration_since(at) < CATCHUP_INTERVAL
+    {
+        return false;
+    }
+    peer.redelivered = Some((generation, now));
+    peer.checkpoint_reset.store(true, Ordering::Release);
+    peer.checkpoint.notify_one();
+    peer.handoff.notify_one();
+    true
+}
+
+fn catchup_targets(members: &[KeeperId], previous: Option<&[KeeperId]>) -> (Vec<KeeperId>, Vec<KeeperId>) {
+    let departed = previous.map_or_else(Vec::new, |owners| {
+        owners.iter().copied().filter(|keeper| !members.contains(keeper)).collect()
+    });
+    (members.to_vec(), departed)
+}
+
 async fn catchup_lane(
-    forwarder: &AdvanceForwarder, members: &[KeeperId], mut requested: mpsc::Receiver<u128>, capacity: &Semaphore,
+    forwarder: &AdvanceForwarder, members: &[KeeperId], departed_owners: &[KeeperId],
+    mut requested: mpsc::Receiver<u128>, capacity: &Semaphore,
 ) {
+    let handoff_until = tokio::time::Instant::now() + HANDOFF_GRACE;
     while let Some(generation) = requested.recv().await {
-        for batch in members.chunks(CONCURRENT) {
-            let requests: Vec<BoxFuture<'_, ()>> = batch.iter().map(|&member| {
-                let request: BoxFuture<'_, ()> = Box::pin(async move {
-                    let _permit = capacity.acquire().await.expect("owner catchup capacity");
-                    let _ = tokio::time::timeout(TURN, forwarder.request_catchup(member, generation)).await;
-                });
-                request
-            }).collect();
-            join_bounded(requests, CONCURRENT).await;
+        let extra = if tokio::time::Instant::now() < handoff_until { departed_owners } else { &[] };
+        for target_list in [members, extra] {
+            for batch in target_list.chunks(CONCURRENT) {
+                let requests: Vec<BoxFuture<'_, ()>> = batch.iter().map(|&member| {
+                    let request: BoxFuture<'_, ()> = Box::pin(async move {
+                        let _permit = capacity.acquire().await.expect("owner catchup capacity");
+                        let _ = tokio::time::timeout(TURN, forwarder.request_catchup(member, generation)).await;
+                    });
+                    request
+                }).collect();
+                join_bounded(requests, CONCURRENT).await;
+            }
         }
         tokio::time::sleep(CATCHUP_INTERVAL).await;
     }
@@ -592,5 +613,39 @@ async fn handoff_lane(forwarder: &AdvanceForwarder, owner: KeeperId, previous: u
                 tokio::time::sleep(RETRY).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn redeliver_rate_limits_retries_and_allows_retry_after_interval() {
+        let mut peer = Signals::default();
+        let t0 = tokio::time::Instant::now();
+        assert!(redeliver_peer(&mut peer, 7, t0));
+        assert!(peer.checkpoint_reset.swap(false, Ordering::AcqRel));
+
+        // Duplicate catchup within CATCHUP_INTERVAL is suppressed.
+        assert!(!redeliver_peer(&mut peer, 7, t0 + CATCHUP_INTERVAL - Duration::from_millis(1)));
+        assert!(!peer.checkpoint_reset.load(Ordering::Acquire));
+
+        // Once CATCHUP_INTERVAL has elapsed, the same generation can retry.
+        assert!(redeliver_peer(&mut peer, 7, t0 + CATCHUP_INTERVAL));
+        assert!(peer.checkpoint_reset.swap(false, Ordering::AcqRel));
+
+        // A new generation bypasses the interval and triggers immediately.
+        assert!(redeliver_peer(&mut peer, 8, t0 + CATCHUP_INTERVAL + Duration::from_millis(1)));
+        assert!(peer.checkpoint_reset.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn catchup_targets_include_departed_predecessor_owners_without_duplicates() {
+        let members = [KeeperId(2), KeeperId(3)];
+        let previous = [KeeperId(1), KeeperId(2)];
+        let (targets, departed) = catchup_targets(&members, Some(&previous));
+        assert_eq!(targets, vec![KeeperId(2), KeeperId(3)]);
+        assert_eq!(departed, vec![KeeperId(1)]);
     }
 }

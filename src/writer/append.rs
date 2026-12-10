@@ -39,10 +39,8 @@ impl WriterCore {
         }
         let (last, receiver) = {
             let mut state = self.state.lock();
-            match &state.lifecycle {
-                Lifecycle::Broken(refusal, _) => return Err(refusal.clone().into()),
-                Lifecycle::Released => return Err(Refusal::NotWriter.into()),
-                Lifecycle::Live(_) | Lifecycle::Degraded(_) => {}
+            if matches!(state.lifecycle, Lifecycle::Released) {
+                return Err(Refusal::NotWriter.into());
             }
             if roll_due(
                 self.created_at.elapsed(),
@@ -55,10 +53,12 @@ impl WriterCore {
                 state.lifecycle.break_with(Refusal::Expired);
                 return Err(Refusal::Expired.into());
             }
-            let Lifecycle::Live(secrets) = &state.lifecycle else {
-                return Err(Refusal::Unreachable.into());
+            let data_key = match &state.lifecycle {
+                Lifecycle::Live(secrets) => secrets.data_key.clone(),
+                Lifecycle::Degraded(_) => return Err(Refusal::Unreachable.into()),
+                Lifecycle::Broken(refusal, _) => return Err(refusal.clone().into()),
+                Lifecycle::Released => return Err(Refusal::NotWriter.into()),
             };
-            let data_key = secrets.data_key.clone();
             if at != state.next {
                 return Err(Refusal::Gap {
                     accepted: Lsn(state.next.0 - 1),

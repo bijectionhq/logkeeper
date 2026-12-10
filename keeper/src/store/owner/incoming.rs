@@ -143,7 +143,8 @@ impl OwnerJournals {
             return Ok(SegReply::Refused(SegRefusal::Unavailable));
         };
         if let OwnerMutation::Catchup { generation } = &mutation {
-            let member = access.members.binary_search_by_key(&self.owner, |member| member.keeper).is_ok();
+            let member = access.members.binary_search_by_key(&self.owner, |member| member.keeper).is_ok()
+                || self.views.is_recent_owner(&stream, self.owner, now_us);
             if member && access.owners.contains(&peer)
                 && self.queue_catchup(OwnerCatchup::Deliver { stream, view, owner: peer, generation: *generation })
             {
