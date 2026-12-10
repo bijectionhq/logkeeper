@@ -211,9 +211,31 @@ Every commit below was written without a build, per the owner's implement-first 
 - A merge copies a tail of at most U bytes into home; data files are re-admitted by `Place` without copy (§10, req 6).
 - Home's control frames no longer count toward its flush trigger.
 
-**Known gaps (queued):**
-1. **No remote `ShardPort`.** Shards, home and followers are in-process only. Writers on separate machines need a network transport and a proto service, which will be relayed to Bijection.
-2. **§7 condition 4 has no producer.** `HomeResume::gating` is not rebuilt from home's installed end at resume. The sequencer's gate ceiling prevents the case in normal operation.
-3. **Followers use only the newest folded Mark** (sound but conservative); the full earliest-Mark scan runs only in `stream_merge`.
-4. **The shard writer commits each typed submit alone.** Group commit as in RTDB ac6fa3f4a5 is queued.
-5. **Wave 4 is still to come:** testkit model laws for V5′, V7′, V9′ and V10, and the TLA+ models for §4 and §7 (filed for Codex).
+### 12.1 Completed 2026-12-09 to 2026-12-10
+
+| Area | Commits | As built |
+|---|---|---|
+| Wave 4 model laws | 30cd204b0c, fccce72723 | `model/protocol.rs`, a seeded simulator at N ∈ {1, 2, 4}. Laws V5′, V6′ (including "no grant to a non-home shard passes an armed global"), V7′ (home may coordinate), V9′ (deposed home, strict real-time order) and V10, with 13 `ProtoBugs` mutation controls. The v1 harness is deleted. |
+| §7 condition 4 | f96369d007 | `HomeResume::gating_over` rebuilds the set from the old home's in-memory state. Ruling: production needs no durable witness, because condition 4 follows from the V6′ gate invariant, which the model checks. |
+| Group commit | d44b2468a1 | One grant and one append per shard batch. Refusals are per request. A batch waits behind an open Xact. |
+| Remote `ShardPort` | f34956e514, ba5ca69de0, c7dd391be0, 40099237a9, 2afb96671c, 6a7a39bde6, 27821a4e09 | The internal `rtdb.shard.v1` service (crate `rtdb-shard-api`, tonic) runs on the node's peer front. Only home listens and mail is pulled, so every call is keyed and safe under a lost reply. A batch is two calls, grant then submit. The role comes from the node certificate and the recorded seat. Remote split, adopt, failover, merge and peer reads are covered, with repeats judged by durable records. `adapter.v1` is unchanged. |
+| Production runtime | 6cc27b803a, 92e76d78a7, a3196a41e5, 406cc8e345, eeeaac13df, 0b1cbe8d63, 6df3da78a1 | The writer seat lives in the same `Place` record. The operator `rtdb split` / `rtdb merge` go through the admin API and the lifecycle desk, and are not in `cell.v1`. The writer's wake starts the seated shards through the one `start_shards_with`. Merge re-admits the giver's files as a durable step, keyed by the `Place` version, before the giver is disposed of. |
+| Errors | 5550c5cf8f, 2766bca675, 4d66723031 | Every shard error is a declared `Code`, and each text maps to exactly one kind. Decisions that cross a process match on Kind only. No new ErrorKinds; 101–119 are reserved for SHARD. |
+| Index model (I10) | 898d8f4ca4, 3d848c5b9a, 3d659a59df, b8c5094b36 | `owner_at(place, cut)`. `PinnedCut` at every N holds retention, and `ReadPins` feed the flush and compaction floors. `PlacementChange` feed events. A pinned cut reads index sections through `repaired_sections_at`; a missing section refuses `section-missing`. Every shard apply path prefetches its index reads. |
+| Erasure | 8fe22a78d6, e8c143b32c, a4884ed5b3, aa6b52cff9, 0896b8cc5f | `Erased{unit}`: an erase by unit is a gating global, and each shard keeps its own ledger of `UnitDigest`s. Every shard decides under the fork-family closure, read afresh before each batch on a family chain. Home resolves a family erase as a gating global, and a non-home batch before it gets `FAMILY_ERASE_UNRESOLVED`. The erase job purges every shard database of a member. |
+| History floor | 7527c663ee, 64a0bad8cd, f3a0a0e438 | Shard roots record `writer_history_floor`. RaiseFloor is a gating global, and its reply waits for every shard's keyed acknowledgement; a silent shard gets Busy `floor-unacked`. The clamp is the minimum across shards and the reply names the shard. Every shard read path refuses CutRetired below the floor. |
+| Expiring rows | 0986c44b0a | Already satisfied by `judge_at` at the granted time and `read_typed_at`; tests and a shell only. |
+
+**Open (queued or waiting on RTDB):**
+1. **Shard followers.** Their "floor in force now" check (`follower_floor_in_force`) and the erasure read gate (`FamilyClosure::require_resolved_at`) wait on RTDB's rt-raise-2 and er-forkrows-2 read-admission seam.
+2. **Exact-seal submits** still serialise in the actor loop (lane v2-exact-batch).
+3. **Flush resolution** (RTDB a6ec215f89): whether shard flushes need it (lane v2-flush-resolve).
+4. **Followers use only the newest folded Mark.** Sound but conservative.
+5. **Test gaps, all recorded in VERIFY-DEBT:**
+   - a flushed giver's files in home's catalog after merge;
+   - a host-level wake test with `options.node`;
+   - shard follower reads;
+   - an adopted-tail replay over an indexed table;
+   - an end-to-end Purged state for a sharded member.
+6. **Proofs** are filed for Codex: the TLA+ models `XactAtomic.tla` for §4 and the zombie model for §7, plus the Lean re-points.
+7. **Nothing is built yet.** Every commit above waits for the final build pass.
