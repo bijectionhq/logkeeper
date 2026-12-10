@@ -226,11 +226,26 @@ Every commit below was written without a build, per the owner's implement-first 
 | History floor | 7527c663ee, 64a0bad8cd, f3a0a0e438 | Shard roots record `writer_history_floor`. RaiseFloor is a gating global, and its reply waits for every shard's keyed acknowledgement; a silent shard gets Busy `floor-unacked`. The clamp is the minimum across shards and the reply names the shard. Every shard read path refuses CutRetired below the floor. |
 | Expiring rows | 0986c44b0a | Already satisfied by `judge_at` at the granted time and `read_typed_at`; tests and a shell only. |
 
+### 12.2 Completed 2026-12-10 to 2026-12-11
+
+| Area | Commits | As built |
+|---|---|---|
+| Exact seals, flush resolution | 16cd377a14, 7018087eae | Exact-seal submits batch, because the seal runs off the actor loop. Shard flush and park resolve family erasure first. |
+| Follower admission | fae3848e03 | Shard followers admit through RTDB's single `admit_replica_read` (live floor and family closure). Family erase dues are armed at ack (`ledger_sharded_erase`). |
+| Row deadlines | ec35630f6b, fce0ee0ca8, f7ad7dbb97, 79f15ef750, 887731f058, 9774d59db5 | Deadlines settle atomically with shard appends (R12), grouped like the unsharded writer (R16). Each shard sweeps expiry over the places it owns (R11). Dues are armed under home with a typed `DueTarget` hint, and the owner is resolved when the due fires. Slots move with their place (`carry_slots`); a missing slot is a fault. The fired-index checks resolve through the owner. Shard seats feed the capacity estimator. |
+| Visibility | 9ae89ff173 | Restricted commits decide on shards and coordinators under the caller's authenticated visibility (R18). shard.v1 is unchanged. |
+| Index | b96a6af371, 4a44dc0b5a, 8c060d950e, edef17735e, 56872b047a, c607e4bd50, f376076117, ace42feb36, e58f716142, e5d9409fda, 17f9bab81c, 9adeccd1ec | Router generations are committed under the owner's fence and move with their place (I3). `ranked_cut` routes by owner at the cut (I4). A retained cut repairs sections with the cut's definitions. R26 witnesses span owners under one cut. R28 kept totals are confirmed per owner. Typed `total` has `partial`/`combine`/`finish` (R35), and Fuse ordering stays in the typed engine (R34). R27/R36 label epoch sets move whole and are summed across owners under one cap, judged at the cut's time. The carry/epoch handoff is published durably before `Adopted`, and merge disposal waits for it. |
+| History floor | 62231caff6, ce01fd55ff, e62e048f30, f6a9889b83, 9a15b91490, b78e1ea723 | Per-shard collection evidence lies on home's line. `Gone` comes only from RTDB's settled-disposal receipt (ac09c94b32). Shard segment drops are journalled, and retired and unplaced databases are driven to the receipt. Receivers hold nothing before their `Place`, and receiver ids are unique per `Prepare`. |
+| Remote runtime | 1b95cf46c6, 76f981de37, 5681b99aa2, 52deb1a91a, 623da0e166, ce3561caf7, ae035700e7, e3b071f686 | Home opens the shard front eagerly. One level-triggered reconciler per node verifies `SeatHint`s against placement, and the seat intent is recorded before the `Place`. `admit_forwarded` answers `Moved` (ErrorKind 101) on a stale hint. A seated node adopts before serving, starts from its giver's flushed base by reference, publishes its root through `PublishShardRoot`, and trims its own log below its listed root. Every trim respects X9 (`XactFloor`). |
+| Erasure | 8fe22a78d6, a4884ed5b3, aa6b52cff9, 0896b8cc5f, 2c5df91761, 076a0525f4 | Erased units and family resolution apply on shards, and the erase plan covers every shard database. R30 paging filters before the merge. R33 holds fail closed off home until the place-owner port exists. |
+
+shard.v1 additions since series-final (all additive, relayed to Bijection): `PublishShardRoot` and `XactFloor`. error.v1 gained `ConflictKind::ShardMoved` = 101.
+
 **Open (queued or waiting on RTDB):**
-1. **Shard followers.** Their "floor in force now" check (`follower_floor_in_force`) and the erasure read gate (`FamilyClosure::require_resolved_at`) wait on RTDB's rt-raise-2 and er-forkrows-2 read-admission seam.
-2. **Exact-seal submits** still serialise in the actor loop (lane v2-exact-batch).
-3. **Flush resolution** (RTDB a6ec215f89): whether shard flushes need it (lane v2-flush-resolve).
-4. **Followers use only the newest folded Mark.** Sound but conservative.
+1. **R33 owner-shard decision.** It needs a place-owner port and an Xact once typed places can be placed off home. Until then the guard fails closed.
+2. **Typed places all live at home today.** Every cross-owner index or deadline test injects a placement.
+3. **Followers use only the newest folded Mark.** Sound but conservative.
+4. **Liveness of the X9 floor.** A dead participant holds back every trim, home's included, and with it R1's `collected_before`. Intended bound: the floor advances within one failover time once the participant's seat is reassigned, because the successor applies X6, reads C's stream and writes its copy. Lane v2-x9-live is verifying the path; this item is updated when it lands.
 5. **Test gaps, all recorded in VERIFY-DEBT:**
    - a flushed giver's files in home's catalog after merge;
    - a host-level wake test with `options.node`;
