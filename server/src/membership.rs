@@ -44,7 +44,7 @@ impl Membership {
             (Some(bucket), None) => {
                 let bucket = bucket.strip_prefix("s3://").filter(|name| !name.is_empty() && !name.contains('/'))
                     .ok_or_else(|| invalid("advance_directory.bucket must be s3://<bucket>"))?;
-                Arc::new(S3Objects::from_env(bucket.to_owned()).await)
+                Arc::new(S3Objects::from_env_default_https(bucket.to_owned()).await)
             }
             (None, Some(directory)) if directory.is_absolute() => Arc::new(FileObjects(directory)),
             _ => return Err(invalid("advance_directory requires a bucket or absolute directory")),

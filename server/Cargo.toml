@@ -23,7 +23,7 @@ doc = false
 bytes = "1"
 logkeeper-contract = { path = "../contract", features = ["serde"] }
 logkeeper-keeper = { path = "../keeper", features = ["serde"] }
-logkeeper-net = { path = "../net", features = ["s3", "tls"] }
+logkeeper-net = { path = "../net", features = ["s3", "default-https", "tls"] }
 logkeeper-proto = { path = "../proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

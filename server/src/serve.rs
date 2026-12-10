@@ -269,7 +269,7 @@ async fn start_hints(
                 let bucket = bucket.strip_prefix("s3://")
                     .filter(|bucket| !bucket.is_empty() && !bucket.contains('/'))
                     .ok_or_else(|| invalid("hints.bucket must be s3://<bucket>"))?;
-                (Destination::S3(S3Objects::from_env(bucket.to_owned()).await), address)
+                (Destination::S3(S3Objects::from_env_default_https(bucket.to_owned()).await), address)
             }
             (None, Some(directory), None) => {
                 let address = listener.local_addr()?;

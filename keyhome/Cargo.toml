@@ -14,7 +14,8 @@ aws = ["dep:aws-sdk-kms"]
 logkeeper = ["dep:logkeeper-contract"]
 
 [dependencies]
-aws-sdk-kms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+# No AWS SDK HTTP client: `AwsKms` takes clients built by the embedding process.
+aws-sdk-kms = { version = "1", default-features = false, features = ["rt-tokio"], optional = true }
 bytes = "1"
 futures = "0.3"
 logkeeper-contract = { path = "../contract", optional = true }

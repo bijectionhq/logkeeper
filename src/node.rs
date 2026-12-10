@@ -22,7 +22,7 @@ use logkeeper_proto::KeeperHint;
 use crate::net::{S3Registers, TransportPort};
 use crate::register::RegisterStore;
 use crate::log::{KeeperSet, Log, LogConfig};
-use logkeeper_net::{NodeIdentity, ReloadingIdentity, StaticDiscovery, Transport, connect};
+use logkeeper_net::{NodeIdentity, ReloadingIdentity, SharedHttpClient, StaticDiscovery, Transport, connect};
 
 /// One keeper a node may place segments on, from its configuration.
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -101,8 +101,10 @@ impl KeyHomeConfig {
         Ok((primary, secondary))
     }
 
+    /// Opens the key home. `http` is the embedding process's transport for
+    /// the KMS clients; Logkeeper links no AWS HTTP client of its own.
     #[cfg(feature = "key-home")]
-    pub async fn open(&self) -> io::Result<Arc<dyn SegmentKeys>> {
+    pub async fn open(&self, http: SharedHttpClient) -> io::Result<Arc<dyn SegmentKeys>> {
         use keyhome::{AwsKms, KeyBucket, KeyHome, ObjectStoreBucket, SegmentKeys as KhSegKeys, Versioning};
 
         let (primary_region, secondary_region) = self.regions()?;
@@ -125,9 +127,11 @@ impl KeyHomeConfig {
             .map_err(|error| invalid(format!("the key home does not open: {error}")))?;
         let client = |region: &str| {
             let region = aws_config::Region::new(region.to_owned());
+            let http = http.clone();
             async move {
                 let aws = aws_config::defaults(aws_config::BehaviorVersion::latest())
                     .region(region)
+                    .http_client(http)
                     .load()
                     .await;
                 aws_sdk_kms::Client::new(&aws)
@@ -144,7 +148,7 @@ impl KeyHomeConfig {
     }
 
     #[cfg(not(feature = "key-home"))]
-    pub async fn open(&self) -> io::Result<Arc<dyn SegmentKeys>> {
+    pub async fn open(&self, _http: SharedHttpClient) -> io::Result<Arc<dyn SegmentKeys>> {
         self.regions()?;
         Err(invalid(
             "segment_keys requires a build with the key-home feature",
@@ -317,15 +321,16 @@ impl NodeConfig {
 
     /// Opens the configured storage and keeper discovery and loads the node's
     /// TLS identity. A hint-configured node refreshes before returning.
-    pub async fn connect(&self, roots: Arc<dyn RootFetch>) -> io::Result<ConnectedLog> {
+    /// `http` is the embedding process's transport for every AWS client.
+    pub async fn connect(&self, roots: Arc<dyn RootFetch>, http: SharedHttpClient) -> io::Result<ConnectedLog> {
         let reloading = Arc::new(ReloadingIdentity::load(
             self.certificate.clone(), self.private_key.clone(), self.ca.clone(),
         )?);
         let identity = reloading.current();
         let scope = self.scope_for(&identity)?;
         let keys_cfg = self.segment_keys.as_ref().ok_or_else(|| invalid("node config requires segment_keys"))?;
-        let segment_keys = keys_cfg.open().await?;
-        let registers = Arc::new(S3Registers::from_env(self.bucket()?.to_owned()).await);
+        let segment_keys = keys_cfg.open(http.clone()).await?;
+        let registers = Arc::new(S3Registers::from_env(self.bucket()?.to_owned(), http).await);
         let directory = match &self.discovery {
             Discovery::Static => None,
             Discovery::Hints { zones, buckets } => Some(KeeperDirectory::new(

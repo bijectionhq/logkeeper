@@ -16,10 +16,14 @@ description = "Logkeeper's transport: keeper frames on sockets, certificate iden
 # Without it: the `Transport` trait, frame I/O and the segment-call glue.
 tls = ["dep:h2", "dep:http", "dep:tokio-rustls", "dep:x509-parser", "dep:webpki"]
 s3 = ["dep:aws-config", "dep:aws-sdk-s3"]
+# The AWS SDK's own HTTPS client, for a process that brings no transport of
+# its own (the keeper binary): `S3Objects::from_env_default_https`. Libraries
+# embedding Logkeeper leave it off and pass a `SharedHttpClient`.
+default-https = ["s3", "aws-config/default-https-client", "aws-sdk-s3/default-https-client"]
 
 [dependencies]
-aws-config = { version = "1", optional = true, features = ["behavior-version-latest"] }
-aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"], optional = true }
+aws-config = { version = "1", default-features = false, optional = true, features = ["behavior-version-latest", "rt-tokio", "credentials-process"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["http-1x", "rt-tokio", "sigv4a"], optional = true }
 bytes = "1"
 futures = "0.3"
 h2 = { version = "0.4", optional = true }

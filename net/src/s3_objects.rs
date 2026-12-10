@@ -1,4 +1,5 @@
 use aws_sdk_s3::Client;
+use aws_sdk_s3::config::SharedHttpClient;
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
@@ -20,8 +21,21 @@ impl S3Objects {
         }
     }
 
-    /// Use the ambient AWS configuration.
-    pub async fn from_env(bucket: impl Into<String>) -> Self {
+    /// Use the ambient AWS configuration (region, credentials) over the
+    /// embedding process's HTTP transport `http`, which also carries the
+    /// credential providers' calls. Logkeeper links no HTTP client of its own.
+    pub async fn from_env(bucket: impl Into<String>, http: SharedHttpClient) -> Self {
+        let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .http_client(http)
+            .load()
+            .await;
+        Self::new(Client::new(&config), bucket)
+    }
+
+    /// Use the ambient AWS configuration over the AWS SDK's own HTTPS client
+    /// (feature `default-https`, for the keeper binary only).
+    #[cfg(feature = "default-https")]
+    pub async fn from_env_default_https(bucket: impl Into<String>) -> Self {
         let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
         Self::new(Client::new(&config), bucket)
     }

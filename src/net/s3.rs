@@ -1,7 +1,7 @@
 use aws_sdk_s3::Client;
 use bytes::Bytes;
 use logkeeper_contract::BoxFuture;
-use logkeeper_net::S3Objects;
+use logkeeper_net::{S3Objects, SharedHttpClient};
 use logkeeper_proto::Objects;
 
 use crate::hints::HintStore;
@@ -17,8 +17,9 @@ impl S3Registers {
         Self(S3Objects::new(client, bucket))
     }
 
-    pub async fn from_env(bucket: impl Into<String>) -> Self {
-        Self(S3Objects::from_env(bucket).await)
+    /// See [`S3Objects::from_env`]: `http` is the embedding process's transport.
+    pub async fn from_env(bucket: impl Into<String>, http: SharedHttpClient) -> Self {
+        Self(S3Objects::from_env(bucket, http).await)
     }
 }
 

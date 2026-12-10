@@ -28,9 +28,11 @@ key-home = ["stream", "dep:keyhome", "dep:object_store", "dep:aws-sdk-kms", "key
 testing = []
 
 [dependencies]
-aws-config = { version = "1", optional = true, features = ["behavior-version-latest"] }
-aws-sdk-kms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
-aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"], optional = true }
+# No AWS SDK HTTP client or TLS stack: the embedding process passes its
+# transport (`SharedHttpClient`) wherever this crate builds an AWS client.
+aws-config = { version = "1", default-features = false, optional = true, features = ["behavior-version-latest", "rt-tokio", "credentials-process"] }
+aws-sdk-kms = { version = "1", default-features = false, features = ["rt-tokio"], optional = true }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["http-1x", "rt-tokio", "sigv4a"], optional = true }
 logkeeper-contract = { path = "contract" }
 logkeeper-law = { path = "law" }
 logkeeper-net = { path = "net" }

@@ -46,3 +46,6 @@ pub use transport::{
 
 #[cfg(feature = "s3")]
 pub use s3_objects::S3Objects;
+/// The HTTP transport an embedding process passes to Logkeeper's AWS clients.
+#[cfg(feature = "s3")]
+pub use aws_sdk_s3::config::SharedHttpClient;

@@ -63,7 +63,9 @@ trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves:
 - `logkeeper`: implements `logkeeper_contract::segment_keys::SegmentKeys` for
   `keyhome::SegmentKeys`.
 
-A default build pulls in no AWS SDK.
+A default build pulls in no AWS SDK. With `aws`, keyhome still links no AWS
+SDK HTTP client or TLS stack: `AwsKms` takes `aws_sdk_kms::Client`s built
+over the embedding process's own transport.
 
 ```toml
 keyhome = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>", features = ["logkeeper", "aws"] }
