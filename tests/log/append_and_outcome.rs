@@ -184,9 +184,20 @@ async fn max_segment_records_counts_unacknowledged_encryptions() {
     assert!(w1.needs_reseal());
     world.keepers.restart(m[1]);
     world.keepers.restart(m[2]);
+    // The failed append broke the writer; it keeps reporting that refusal
+    // rather than masking it as `Expired`.
     assert_eq!(
         w1.append(Lsn(1), vec![rec(b"u3")]).await,
-        Err(WriteError::Definite(Refusal::Expired))
+        Err(WriteError::Definite(Refusal::Unreachable))
+    );
+    // The roll happens on reseal: a fresh segment under a new key, based
+    // after whatever the reseal recovered, accepts the next position.
+    let w2 = w1.reseal(None).await.unwrap();
+    assert_ne!(w2.segment().id, s1.id);
+    let base = w2.segment().genesis.base;
+    assert_eq!(
+        w2.append(base, vec![rec(b"u3")]).await.map(|a| a.end),
+        Ok(base)
     );
 }
 
