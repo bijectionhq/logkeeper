@@ -400,6 +400,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
         keeper: uuid::Uuid::from_u128(10),
         listen: addr,
         metrics_listen: None,
+        metrics_bearer_token_file: None,
         data: data_dir,
         zone: Zone::new("z1").unwrap(),
         certificate: cert_path.clone(),
@@ -549,6 +550,7 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
             keeper: uuid::Uuid::from_u128(10),
             listen: addr,
             metrics_listen: None,
+            metrics_bearer_token_file: None,
             data: dir.path().join("data"),
             zone: Zone::new("z1").unwrap(),
             certificate,
@@ -675,6 +677,7 @@ async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
         keeper: uuid::Uuid::from_u128(10),
         listen: addr,
         metrics_listen: None,
+        metrics_bearer_token_file: None,
         data: dir.path().join("data"),
         zone: Zone::new("z1").unwrap(),
         certificate,
@@ -708,6 +711,7 @@ struct HoldViewWatermarks {
     owner: KeeperId,
     released: AtomicBool,
     attempts: tokio::sync::mpsc::UnboundedSender<NodeId>,
+    catchups: tokio::sync::mpsc::UnboundedSender<(KeeperId, u128)>,
 }
 
 impl Transport for ViewTestTransport {
@@ -729,6 +733,12 @@ impl Transport for ViewTestTransport {
             {
                 let _ = hold.attempts.send(self.caller.node);
                 return Err(TransportError::Unreachable);
+            }
+            if let Some(hold) = &self.hold_watermarks
+                && self.caller.node.0 == hold.owner.0
+                && let SegRequest::OwnerAdvance { mutation: OwnerMutation::Catchup { generation }, .. } = &request
+            {
+                let _ = hold.catchups.send((keeper, *generation));
             }
             let store = self.endpoints.read().unwrap().get(&keeper).cloned().ok_or(TransportError::Unreachable)?;
             let caller = self.caller.clone();
@@ -757,7 +767,8 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
     let time = logkeeper_keeper::wall_us();
     let clock = Arc::new(AtomicI64::new(time));
     let (attempts, mut attempted) = tokio::sync::mpsc::unbounded_channel();
-    let hold = Arc::new(HoldViewWatermarks { owner, released: AtomicBool::new(false), attempts });
+    let (catchups, mut caught_up) = tokio::sync::mpsc::unbounded_channel();
+    let hold = Arc::new(HoldViewWatermarks { owner, released: AtomicBool::new(false), attempts, catchups });
     let endpoints = Arc::new(RwLock::new(HashMap::new()));
     let caller = |id, pool| Caller { key: [7; 32], node: NodeId(id), scope: Scope { pool, cell: scope.cell.clone() } };
     let transport = |caller| -> Arc<dyn Transport> {
@@ -829,6 +840,37 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
     clock.store(renewed_time, Ordering::Release);
     hold.released.store(true, Ordering::Release);
     assert_eq!(tokio::time::timeout(WATERMARK_INTERVAL, ready(2)).await.unwrap(), renewed_time);
+
+    // Replace only the owner. The other sources have already certified this
+    // view and receive neither a directory update nor any new appends.
+    let clock_for_owner = clock.clone();
+    let settings = StoreSettings::new(KeeperIdentity::unsigned(owner, Zone::new("z").unwrap(), Some(scope.cell.clone())), 100);
+    let cold = Arc::new(SegmentStore::open_with_clock(&root.path().join("cold-owner"), settings,
+        Arc::new(move || clock_for_owner.load(Ordering::Acquire))).unwrap());
+    cold.install_source_lease(scope.clone(), KeeperLease {
+        member: members[0], store_generation: cold.outbox_origin(&scope).unwrap().incarnation,
+        renewed_ms: u64::try_from(time / 1_000).unwrap(), ttl_ms: 60_000, drift_ms: 1,
+        address: "127.0.0.1:5448".into(),
+    }).unwrap();
+    cold.install_owner_view(scope.clone(), 2, &after);
+    let keeper_caller = caller(owner.0, PoolId::new(PoolId::KEEPERS).unwrap());
+    let SegReply::AdvancePosition(origin) = cold.step(&keeper_caller, SegRequest::OwnerAdvance {
+        stream: stream.clone(), view: 2, mutation: OwnerMutation::Origin,
+    }).unwrap() else { panic!("cold journal origin"); };
+    assert_eq!(cold.step(&caller(90, scope.pool.clone()), SegRequest::AdvancePosition {
+        stream: stream.clone(), view: 2, hold: None,
+    }).unwrap(), SegReply::Refused(SegRefusal::Unavailable));
+    endpoints.write().unwrap().insert(owner, cold.clone());
+    let routes = crate::forwarding::start(cold, stop.clone(), &mut tasks);
+    routes.publish(crate::forwarding::RoutingUpdate {
+        scope: scope.clone(), epoch: 2, transport_revision: 0, transport: transport(keeper_caller),
+        view: after, predecessor: None,
+    });
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while caught_up.recv().await.unwrap() != (members[1].keeper, origin.generation) {}
+    }).await.expect("cold owner asked a parked remote source to redeliver");
+    assert_eq!(tokio::time::timeout(Duration::from_secs(8), ready(2)).await.unwrap(), renewed_time);
+
     stop.cancel();
     while let Some(done) = tasks.join_next().await { done.unwrap().unwrap(); }
 }

@@ -222,8 +222,12 @@ fn missing_history_is_busy_and_another_owner_can_translate() {
     let mut b = owner(B, 8);
     let c = owner(KeeperId(3), 9);
     let origin = a.checkpoint(0);
-    let cursor = origin.position.clone();
+    assert_eq!(page(&c, Some(&origin.position), 1).next.owner, KeeperId(3));
     assert!(b.replicate_checkpoint(origin, 0));
+    ingest(&mut a, X, 1);
+    let checkpoint = a.checkpoint(1);
+    let cursor = checkpoint.position.clone();
+    assert!(b.replicate_checkpoint(checkpoint, 1));
     assert_eq!(c.page(Some(&cursor), &stream().range, 1), Err(OwnerReadError::Busy));
     assert_eq!(page(&b, Some(&cursor), 1).next.owner, B);
 }
@@ -278,7 +282,7 @@ fn translated_floor_checks_the_affected_interval_and_each_source() {
 #[test]
 fn a_later_full_checkpoint_does_not_expire_an_older_cursor_during_handoff() {
     let mut b = owner(B, 8);
-    let old = OwnerCursor { stream: stream(), owner: A, generation: 7, seq: 0 };
+    let old = OwnerCursor { stream: stream(), owner: A, generation: 7, seq: 1 };
     let later = OwnerCursor { seq: 5, ..old.clone() };
     assert!(b.replicate_checkpoint(OwnerCheckpoint { position: later, previous: None, changes: Default::default() }, 1));
     assert_eq!(b.page(Some(&old), &stream().range, 1), Err(OwnerReadError::Busy));

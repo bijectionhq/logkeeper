@@ -411,7 +411,7 @@ fn head_records_and_five_root_bases_round_trip() {
         let encoded = record.bytes();
         assert_eq!(HeadRecord::decode(&encoded), Some(record.clone()));
         // L8: old HEAD_TAG and unknown LOG_FORMAT are refused.
-        let mut old_tag = b"logkeeper/head/v19\0".to_vec();
+        let mut old_tag = b"logkeeper/head/v20\0".to_vec();
         old_tag.extend_from_slice(&encoded[HEAD_TAG.len()..]);
         assert_eq!(HeadRecord::decode(&old_tag), None);
         for bad_fmt in [LOG_FORMAT - 1, LOG_FORMAT + 1] {

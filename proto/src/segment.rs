@@ -26,6 +26,8 @@ pub enum OwnerMutation {
     Origin,
     Load,
     Relay { predecessor: u64, checkpoint: OwnerCheckpoint, retired_before: Option<u64> },
+    /// Ask a view member to resume delivery to the authenticated owner.
+    Catchup { generation: u128 },
 }
 
 /// What a held [`SegRequest::AdvancePosition`] waits past, and for how long.

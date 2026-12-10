@@ -331,11 +331,13 @@ mod tests {
         flipped[0] = 0;
         assert!(open_record_payload(&key, seg, Lsn(7), false, &flipped).is_err());
         assert!(open_record_payload(&key, seg, Lsn(7), true, &flipped).is_err());
-        assert_ne!(ciphertext_leaf(&flipped), ciphertext_leaf(&three));
+        assert_ne!(ciphertext_leaf(true, &flipped), ciphertext_leaf(true, &three));
         assert_eq!(sealed_masking(&[2]), None);
         assert_eq!(sealed_masking(&[]), None);
-        assert_eq!(ciphertext_leaf(&one), Sha256::digest(&one).as_slice());
-        assert_ne!(ciphertext_leaf(&one), ciphertext_leaf(&two));
+        let expected = Sha256::digest([&[0_u8][..], one.as_slice()].concat());
+        assert_eq!(ciphertext_leaf(false, &one).as_slice(), expected.as_slice());
+        assert_ne!(ciphertext_leaf(false, &one), ciphertext_leaf(true, &one));
+        assert_ne!(ciphertext_leaf(false, &one), ciphertext_leaf(false, &two));
     }
 
     #[test]

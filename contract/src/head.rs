@@ -16,7 +16,7 @@ use crate::segment::{Digest32, EMPTY_CHAIN, LOG_FORMAT, Lsn, SegmentHeader, Segm
 use bytes::Bytes;
 
 /// The head record's format tag, its first bytes ([`HeadRecord::bytes`]).
-pub const HEAD_TAG: &[u8] = b"logkeeper/head/v20\0";
+pub const HEAD_TAG: &[u8] = b"logkeeper/head/v21\0";
 const RETIRED_UNBORN_TAG: &[u8] = b"logkeeper/retired-unborn/v1\0";
 
 /// Maximum number of opaque, host-owned bytes in a head register annex.

@@ -23,16 +23,13 @@ mod anchor;
 mod codec;
 mod verify;
 
-/// The tag of [`InclusionProof::bytes`] (bumped when the record's masking
-/// bit moved into its sealed bytes, v13, and when the seal gained
-/// `previous_last` and `previous`, HEADS-v1 v14).
-pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v19\0";
+/// The tag of [`InclusionProof::bytes`] for format 21 ciphertext chains.
+pub const PROOF_TAG: &[u8] = b"logkeeper/proof/v20\0";
 
 /// Most chain steps or walk entries one proof may carry.
 pub const MAX_PROOF_ITEMS: usize = 1 << 20;
 
-/// A record's leaf digest: plain `SHA-256` over the sealed record bytes
-/// `masking u8 ‖ nonce ‖ ct ‖ tag` (`ciphertext_leaf(&record.bytes)`).
+/// A record's leaf digest: `SHA-256(record.masking as u8 ‖ sealed)`.
 pub fn record_digest(record: &Record) -> Digest32 {
     leaf_digest(record)
 }
@@ -59,12 +56,12 @@ pub enum Anchor {
     Root,
 }
 
-/// A record's inclusion proof (format `logkeeper/proof/v19`).
+/// A record's inclusion proof (format `logkeeper/proof/v20`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InclusionProof {
     pub position: Lsn,
-    /// Ciphertext record as stored on keepers (leaf = SHA-256 over ciphertext).
+    /// Ciphertext record as stored on keepers, including the masking bit.
     /// For multi-record batches, authenticate its plaintext commitment
     /// separately with `BatchSeal::verifies_plain_commitment`.
     pub record: Record,

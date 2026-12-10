@@ -179,10 +179,16 @@ fn wal_round_trips_and_refuses_old_magic() {
         ("checkpoint".to_owned(), b"LKCUT000"),
     ] {
         let old_dir = tempfile::tempdir().unwrap();
-        std::fs::write(old_dir.path().join(name), magic).unwrap();
+        std::fs::write(old_dir.path().join(&name), magic).unwrap();
         let err = SegmentStore::open(old_dir.path(), settings()).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("unsupported"));
+        if name == "segments.wal" {
+            let legacy = err.get_ref().and_then(|error| error.downcast_ref::<LegacySegmentsWal>()).unwrap();
+            assert_eq!(legacy.path, old_dir.path().join("segments.wal"));
+            assert_eq!(legacy.magic, Some(*magic));
+            assert_eq!(std::fs::read(&legacy.path).unwrap().as_slice(), magic.as_slice());
+        }
     }
 }
 
@@ -198,6 +204,7 @@ fn old_segmented_wal_and_checkpoint_versions_are_refused() {
         ("checkpoint".into(), [b"LKCUT010".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("checkpoint".into(), [b"LKCUT009".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("advances/obsolete.snap".into(), b"LKADV002".to_vec()),
+        (wal_name(1), [b"LKSEGW27".as_slice(), &[0xE7], &1u64.to_be_bytes()].concat()),
         (wal_name(1), [b"LKSEGW26".as_slice(), &[0xE8], &1u64.to_be_bytes()].concat()),
         ("checkpoint".into(), [b"LKCUT008".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
         ("advances/obsolete.snap".into(), b"LKADV001".to_vec()),

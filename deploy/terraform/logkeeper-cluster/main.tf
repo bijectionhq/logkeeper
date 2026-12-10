@@ -121,7 +121,7 @@ locals {
     pki                 = local.keeper_pki
     port                = local.port
     listen              = "0.0.0.0:${local.port}"
-    metrics_listen      = "0.0.0.0:${local.metrics_port}"
+    metrics_listen      = "127.0.0.1:${local.metrics_port}"
     cell                = var.cell
     pool                = local.keeper_pool
     registers_bucket    = local.registers_bucket_name

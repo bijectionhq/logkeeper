@@ -169,7 +169,7 @@ unknown fields:
 | Field | Value |
 | --- | --- |
 | `keeper` | The UUID minted at first boot, also in the certificate |
-| `listen`, `metrics_listen` | `0.0.0.0:5448`, `0.0.0.0:9448` (host networking) |
+| `listen`, `metrics_listen` | `0.0.0.0:5448`, `127.0.0.1:9448` (host networking) |
 | `data` | `/var/lib/logkeeper/data`: the keeper's WAL (under `segments/`) on the instance store |
 | `zone` | The instance's availability zone |
 | `certificate`, `private_key`, `ca` | The keeper's CA-issued identity and the cell CA. Fence replies are signed with this identity; there is no fence key |
@@ -261,8 +261,10 @@ keeper certificates of at most 7 days (`pki.validity_days`).
 
 ## Monitor
 
-Each keeper serves Prometheus text at `:9448/metrics` (reachable from
-`metrics_security_group_ids`). The keeper exports:
+Each Terraform-managed keeper serves Prometheus text at
+`http://127.0.0.1:9448/metrics`. Scrape on the keeper host, or configure a TLS
+proxy for a central scraper. A keeper configured to bind outside loopback
+requires `metrics_bearer_token_file`. The keeper exports the following series.
 
 | Series | Meaning |
 | --- | --- |
@@ -275,17 +277,14 @@ Each keeper serves Prometheus text at `:9448/metrics` (reachable from
 | `logkeeper_certificate_expiring` | 1 past five sixths of the lifetime without a renewal: renewal keeps failing |
 | `logkeeper_certificate_invalid` | 1 while the certificate is outside its validity window: the keeper refuses every handshake and signs nothing |
 
-Scrape them as `job="logkeeper"` with a `zone` label, for example:
+For a node-local scraper, set `job="logkeeper"` and label the keeper's zone.
 
 ```yaml
 - job_name: logkeeper
-  ec2_sd_configs:
-    - region: eu-west-1
-      port: 9448
-      filters: [{name: "tag:LogkeeperCell", values: ["cell-a"]}]
-  relabel_configs:
-    - source_labels: [__meta_ec2_availability_zone]
-      target_label: zone
+  static_configs:
+    - targets: ["127.0.0.1:9448"]
+      labels:
+        zone: eu-west-1a
 ```
 
 Load `deploy/prometheus/logkeeper-alerts.yml` (tested by

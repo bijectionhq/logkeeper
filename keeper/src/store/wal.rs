@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +13,27 @@ use super::format::{Frame, corrupt, frame, open_append, publish, read_frame};
 
 const WAL_MAGIC: &[u8; 8] = b"LKSEGW27";
 const HEADER_BYTES: u64 = 17;
+
+/// An existing monolithic WAL needs recovery with its format's keeper.
+/// Inspect this through `io::Error::get_ref` when opening a segment store.
+#[derive(Debug)]
+pub struct LegacySegmentsWal {
+    pub path: PathBuf,
+    /// The on-disk magic, if an entire eight-byte header prefix was readable.
+    pub magic: Option<[u8; 8]>,
+}
+
+impl fmt::Display for LegacySegmentsWal {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "unsupported legacy segments.wal at {}", self.path.display())?;
+        if let Some(magic) = &self.magic {
+            write!(out, " (header {:?})", String::from_utf8_lossy(magic))?;
+        }
+        write!(out, ". Preserve the data directory and recover or export the log with the keeper release that wrote it. Initialize a separate data directory for the new format and import the recovered records.")
+    }
+}
+
+impl std::error::Error for LegacySegmentsWal {}
 
 pub(super) fn header(generation: u64) -> [u8; HEADER_BYTES as usize] {
     let mut bytes = [0; HEADER_BYTES as usize];
@@ -40,11 +62,7 @@ impl Wal {
         state: &mut Published,
         sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<Self> {
-        match fs::symlink_metadata(dir.join("segments.wal")) {
-            Ok(_) => return Err(corrupt("unsupported legacy segments.wal format; segmented WAL required")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        reject_legacy(dir)?;
 
         fs::create_dir_all(dir.join("slots"))?;
         fs::create_dir_all(dir.join("advances"))?;
@@ -137,6 +155,25 @@ impl Wal {
         self.file = file;
         Ok(())
     }
+}
+
+fn reject_legacy(dir: &Path) -> io::Result<()> {
+    let path = dir.join("segments.wal");
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut magic = None;
+    if metadata.is_file() {
+        let mut bytes = [0; 8];
+        match File::open(&path)?.read_exact(&mut bytes) {
+            Ok(()) => magic = Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidData, LegacySegmentsWal { path, magic }))
 }
 
 pub(super) fn wal_name(generation: u64) -> String {

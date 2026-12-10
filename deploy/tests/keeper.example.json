@@ -1,7 +1,7 @@
 {
   "keeper": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
   "listen": "0.0.0.0:5448",
-  "metrics_listen": "0.0.0.0:9448",
+  "metrics_listen": "127.0.0.1:9448",
   "data": "/var/lib/logkeeper/data",
   "zone": "eu-west-1a",
   "certificate": "/etc/logkeeper/certificate.pem",

@@ -35,9 +35,9 @@ pub const MAX_APPEND_RECORDS: usize = 4096;
 /// record. They own the salts and verify openings against plaintext.
 /// A record as callers append and read it holds plaintext `bytes`. A record on
 /// the log (at keepers, in a page's chain, in an inclusion proof) holds the
-/// sealed bytes `masking u8 ‖ nonce ‖ ct ‖ tag`: the bit leads the sealed bytes,
-/// so the plain leaf digest `SHA-256(sealed)` binds it, and it is in the AEAD
-/// AAD as well. There `masking` must equal `bytes[0]` ([`Record::sealed`],
+/// sealed bytes `masking u8 ‖ nonce ‖ ct ‖ tag`. The chain leaf binds
+/// `Record.masking` directly, and the ciphertext also binds the bit in its
+/// AEAD associated data. There `masking` must equal `bytes[0]` ([`Record::sealed`],
 /// [`Record::masking_matches_sealed`]); keepers, readers and proof verifiers
 /// refuse any sealed record where it does not.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -99,8 +99,8 @@ impl AsRef<[u8]> for Record {
 
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper or node refuses any format it does not know.
-/// Format 20 stores split filter digests in the head register.
-pub const LOG_FORMAT: u16 = 20;
+/// Format 21 binds `Record.masking` directly into the ciphertext chain.
+pub const LOG_FORMAT: u16 = 21;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -236,12 +236,9 @@ impl SegmentHeader {
     }
 }
 
-/// A record's leaf digest: plain `SHA-256` over the sealed record bytes
-/// `masking u8 ‖ nonce ‖ ct ‖ tag` (`ciphertext_leaf(&record.bytes)`,
-/// `IDEAL.md` §0.1). It binds `record.masking` only through `bytes[0]`: check
-/// [`Record::masking_matches_sealed`] wherever the bit is trusted.
+/// A sealed record's leaf digest, binding its masking bit and ciphertext.
 pub fn leaf_digest(record: &Record) -> Digest32 {
-    ciphertext_leaf(&record.bytes)
+    ciphertext_leaf(record.masking, &record.bytes)
 }
 
 /// A segment's chain digest at `base - 1`: `SHA-256("logkeeper/chain/v1\0" ‖
@@ -601,10 +598,11 @@ pub fn sealed_masking(sealed: &[u8]) -> Option<bool> {
     logkeeper_law::masking_of(sealed.first().copied())
 }
 
-/// Plain SHA-256 over the sealed record bytes (`masking u8 || nonce || ct ||
-/// tag`), used as the chain leaf digest (`IDEAL.md` §0.1). The leading masking
-/// byte makes the leaf, and so every seal, checkpoint and inclusion proof,
-/// bind the record's masking bit without `K_S`.
-pub fn ciphertext_leaf(sealed: &[u8]) -> Digest32 {
-    Sha256::digest(sealed).into()
+/// `SHA-256(record.masking as u8 ‖ sealed)`. The first byte commits directly
+/// to the bit used to update `last_masking`, even without the segment key.
+pub fn ciphertext_leaf(masking: bool, sealed: &[u8]) -> Digest32 {
+    let mut hasher = Sha256::new();
+    hasher.update([u8::from(masking)]);
+    hasher.update(sealed);
+    hasher.finalize().into()
 }

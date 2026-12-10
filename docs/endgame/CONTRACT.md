@@ -215,9 +215,10 @@ Daily epoch keys, `EpochCache`, `DayManifest`, `TrimFloors`, `FloorSeal`,
     WAL and proofs encode a record as its sealed bytes alone.
   - **Keepers store ciphertext only**, never see plaintext, and need no keys or
     key-home IAM permissions.
-  - **Leaf and chain digests:** `leaf_digest(record)` is `ciphertext_leaf(&record.bytes)` —
-    plain `SHA-256(sealed)` over the sealed record bytes (`masking u8 || nonce ||
-    ct || tag`), so the leaf binds the masking bit without `K_S`.
+  - **Leaf and chain digests:** `leaf_digest(record)` computes
+    `ciphertext_leaf(record.masking, &record.bytes)`, or
+    `SHA-256(record.masking as u8 ‖ sealed)`. The seal binds the bit that
+    advances `last_masking` without `K_S`.
     Because each append uses a random nonce, `Appended.chain` and `Page.chain`
     return the exact ciphertext chain digest for callers (roots, checkpoints,
     proofs).
@@ -436,13 +437,13 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 
 | Artifact | New Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 20` | `<= 19` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 21` | `<= 20` |
 | `BatchSeal` | `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature`, `BATCH_SEAL_BYTES = 184`, signed under `"logkeeper/batch/v3\0"` (HEADS-v1) | 152-byte `batch/v2`; 112-byte `batch/v1` |
 | Sealed record / payload AAD | `masking u8 ‖ nonce ‖ ct ‖ tag`, `"logkeeper/payload/v2\0"` | `nonce ‖ ct ‖ tag`, `v1` |
 | `SegmentId` hash tag | `"logkeeper/segment/v21\0"` | `<= v20` |
-| `HeadRecord` tag | `"logkeeper/head/v20\0"` | `<= v19` |
-| `InclusionProof` tag | `"logkeeper/proof/v19\0"` | `<= v18` |
-| Segment wire / WAL event version | `wire::VERSION = 0xDE` and `wire::EVENT_VERSION = 0xE7` | every other value for each format |
+| `HeadRecord` tag | `"logkeeper/head/v21\0"` | `<= v20` |
+| `InclusionProof` tag | `"logkeeper/proof/v20\0"` | `<= v19` |
+| Segment wire / WAL event version | `wire::VERSION = 0xDD` and `wire::EVENT_VERSION = 0xE6` | every other value for each format |
 | Keeper WAL and checkpoints | `LKSEGW27`, `LKCUT015`, `LKSLOT08`, `LKADV003`, `LKAFLO01`, `LKSRC004`, `LKSRP004` | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |

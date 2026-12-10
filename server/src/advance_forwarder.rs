@@ -34,6 +34,10 @@ impl AdvanceForwarder {
         &self.owners
     }
 
+    pub(crate) fn stream(&self) -> &AdvanceStream {
+        &self.stream
+    }
+
     /// Drive one owner toward a fixed cut. Retrying starts from the owner's
     /// durable source high water, including after a lost acknowledgement.
     /// The caller can drive the three owners concurrently, one turn per owner.
@@ -121,6 +125,14 @@ impl AdvanceForwarder {
 
     pub(crate) async fn finish(&self, owner: KeeperId, transition: u64, cursors: Vec<OwnerCursor>) -> Result<(), OwnerReadError> {
         self.send(owner, OwnerMutation::Starts { transition, cursors }).await.map(drop)
+    }
+
+    pub(crate) async fn request_catchup(&self, member: KeeperId, generation: u128) -> Result<(), OwnerReadError> {
+        if self.send(member, OwnerMutation::Catchup { generation }).await? == 0 {
+            Ok(())
+        } else {
+            Err(OwnerReadError::Invalid)
+        }
     }
 
     /// Replicate one local checkpoint to one other owner. Keep its returned

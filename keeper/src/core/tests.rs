@@ -238,6 +238,7 @@ fn append_fence_repair_trim_drop_and_checkpoint_predecessor() {
     };
     let mut flipped = written[0].clone();
     flipped.masking = !flipped.masking;
+    assert_ne!(chain_step(&ct1_seal.previous, &flipped), ct1_seal.chain);
     assert_eq!(k2.step(&other, 2_000, 0, repair(vec![flipped])).0, SegReply::Refused(SegRefusal::Malformed));
     // Flipped with its leading byte too, the leaf no longer meets the seal.
     let relabelled = logkeeper_testkit::sealed_fixture(true, &written[0].bytes[1..]);

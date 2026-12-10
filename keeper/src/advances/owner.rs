@@ -491,8 +491,8 @@ impl OwnerStream {
     fn translate(
         &self, from: &OwnerCursor, interval: &FeedKeyRange, limit: usize,
     ) -> Result<(Vec<OwnerAdvance>, u64), OwnerReadError> {
-        let vector = if from.seq == 0 && self.origin.stream.birth > 1 {
-            // The first position is the empty prefix for every generation.
+        let vector = if from.seq == 0 {
+            // Every generation's origin represents the same empty prefix.
             BTreeMap::new()
         } else {
             self.checkpoints.at(from)?.ok_or_else(|| self.expired(interval))?

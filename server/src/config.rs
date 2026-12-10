@@ -25,9 +25,13 @@ pub struct Config {
     /// Must match the certificate's `urn:logkeeper:node` UUID.
     pub keeper: uuid::Uuid,
     pub listen: SocketAddr,
-    /// Prometheus text at `/metrics` over plain HTTP, normally loopback.
+    /// Prometheus text at `/metrics` over plain HTTP. Omit to disable.
+    /// A non-loopback address requires `metrics_bearer_token_file`.
     #[serde(default)]
     pub metrics_listen: Option<SocketAddr>,
+    /// File containing the bearer token required by GET and HEAD scrapes.
+    #[serde(default)]
+    pub metrics_bearer_token_file: Option<PathBuf>,
     /// The data mount: the segment WAL.
     pub data: PathBuf,
     /// This keeper's zone. Geneses must name it under this zone (Q6(d)).

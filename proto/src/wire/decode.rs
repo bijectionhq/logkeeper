@@ -351,6 +351,7 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
                 7 => OwnerMutation::Starts { transition: input.u64()?, cursors: input.starts()? },
                 8 => OwnerMutation::Origin,
                 9 => OwnerMutation::Load,
+                10 => OwnerMutation::Catchup { generation: input.u128()? },
                 _ => return None,
             },
         },

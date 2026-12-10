@@ -224,8 +224,8 @@ impl Live {
         if at < self.genesis.base {
             return Err(SegRefusal::Malformed);
         }
-        // Law K4 trusts each record's `masking` only as its sealed bytes'
-        // leading byte, which the leaf digest (and so every seal) binds.
+        // For law K4 the seal commits to the bit and the sealed bytes. Require
+        // the bit to agree with its canonical wire representation as well.
         if !records.iter().all(Record::masking_matches_sealed) {
             return Err(SegRefusal::Malformed);
         }

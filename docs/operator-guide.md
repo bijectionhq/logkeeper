@@ -32,6 +32,10 @@ fields the AWS module supplies.
   is no bucket count to configure. Hosted keepers publish to the registers
   bucket. For local development a loopback listener can publish to an
   absolute `hints.directory`.
+- Owner-addressed pool feeds require `advance_directory` on the keepers,
+  with the application pools, shared drift bound, and access to the
+  Logkeeper directory store. Keepers also need mTLS connectivity to one
+  another on their segment listeners.
 - `draining: true` starts the keeper draining (see below).
 - `identity_reload_ms` controls how often the keeper checks the certificate,
   private key and CA files for changes. By default it checks every second.
@@ -42,8 +46,10 @@ fields the AWS module supplies.
   outside its validity window, and exports where it stands
   (`logkeeper_certificate_*`, SPEC §7.3).
 - `metrics_listen` enables Prometheus text at `/metrics` over plain HTTP.
-  Use loopback for a node-local scraper or restrict access to the metrics
-  security group on AWS.
+  The shipped launcher binds to loopback. A non-loopback listener requires
+  `metrics_bearer_token_file`, a readable file containing one bearer token.
+  When configured, clients must send `Authorization: Bearer <token>` for
+  both GET and HEAD. Put remote scrapes behind TLS.
 - The keeper shares an in-flight wire-byte budget across its connections.
   It defaults to a quarter of the smaller available Linux host or container
   memory limit, with a 16 MiB floor and a 256 MiB fallback when neither limit
@@ -55,6 +61,12 @@ Upgrade nodes and keepers together for transport format 3. Remove
 the new binary. The keeper refuses that retired setting.
 
 ## Run and restart
+
+Format 21 changes the ciphertext chain and requires a coordinated RTDB and
+keeper upgrade. To recover a legacy `segments.wal` or other pre-format-21
+data, retain a copy of the complete data directory and use the matching
+release to read and export the application records. Import through format
+21 writers into a fresh store. Recreate feed cursors against the new store.
 
 ```sh
 logkeeper keeper --config /etc/logkeeper/keeper.json

@@ -189,7 +189,7 @@ a `dyn Writer`.
 #### `head` (`contract/src/head.rs`)
 
 ```rust
-pub const HEAD_TAG: &[u8] = b"logkeeper/head/v20\0";
+pub const HEAD_TAG: &[u8] = b"logkeeper/head/v21\0";
 pub const MAX_HEAD_ANNEX: usize = 256;
 /// Most bytes a terminal seal's memo may carry.
 pub const MAX_TERMINAL_MEMO: usize = 64;
@@ -539,10 +539,10 @@ The role traits group the methods by operation.
 | `fence`, `trim`, `drop_segment` | `Maintenance` |
 | `witness` | `Clock` |
 
-In contract 0.5.0 and `LOG_FORMAT = 20`, `SegmentGenesis`, `SegmentHeader` and `HeadRecord`
+In `LOG_FORMAT = 21`, `SegmentGenesis`, `SegmentHeader` and `HeadRecord`
 encode the feed key immediately after the database reference as a u8 length followed by the bytes.
 Older formats are refused. Segment IDs use `logkeeper/segment/v21\0`, head records use
-`logkeeper/head/v20\0`, and inclusion proofs use `logkeeper/proof/v19\0`.
+`logkeeper/head/v21\0`, and inclusion proofs use `logkeeper/proof/v20\0`.
 
 | Boundary | Plaintext commitment contract |
 |---|---|
@@ -676,8 +676,9 @@ signatures are standard, so this changes no bytes on the wire or at rest. `Signe
   predecessor links. `verify_with` allows `2 + 2 * walk.len() + steps.len()` root fetches, using the
   proof's encoded item counts, and returns `ProofError::RootFetchBudget` before issuing any excess fetch.
   `ProofError::ForkParent` covers a parent checkpoint mismatch.
-- Keeper fence and repair requests follow §4.5. Segment wire version `0xDE` and proof tag v19 require
-  log format 20. Keeper WAL generations use `LKSEGW27` and checkpoint files use `LKCUT015`, `LKSLOT08`, `LKADV003` and `LKAFLO01`.
+- Keeper fence and repair requests follow §4.5. Segment wire version `0xDD` and proof tag v20 require
+  log format 21. Keeper WAL generations use `LKSEGW27` and event version `0xE6`.
+  Checkpoints use `LKCUT017`, `LKSLOT08`, `LKADV003` and `LKAFLO01`.
 
 ---
 

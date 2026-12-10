@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use crate::advances::RETENTION_US;
 use crate::store::{durability::sync_directory, format::ensure_dir};
 
 const MAINTENANCE_BATCH: usize = 16;
+const MAX_QUEUED_CATCHUPS: usize = 4096;
 
 #[derive(Default)]
 struct Slot {
@@ -20,24 +22,36 @@ struct Slot {
     deadline: Option<i64>,
 }
 
-#[derive(Default)]
-struct CheckpointDispatch {
-    queue: VecDeque<AdvanceStream>,
-    pending: HashSet<AdvanceStream>,
+struct Dispatch<T> {
+    queue: VecDeque<T>,
+    pending: HashSet<T>,
 }
 
-impl CheckpointDispatch {
-    fn push(&mut self, stream: AdvanceStream) {
-        if self.pending.insert(stream.clone()) { self.queue.push_back(stream); }
+impl<T> Default for Dispatch<T> {
+    fn default() -> Self {
+        Self { queue: VecDeque::new(), pending: HashSet::new() }
+    }
+}
+
+impl<T: Clone + Eq + Hash> Dispatch<T> {
+    fn push(&mut self, work: T) {
+        if self.pending.insert(work.clone()) { self.queue.push_back(work); }
     }
 
-    fn take(&mut self, limit: usize) -> Vec<AdvanceStream> {
+    fn take(&mut self, limit: usize) -> Vec<T> {
         (0..limit).map_while(|_| {
-            let stream = self.queue.pop_front()?;
-            self.pending.remove(&stream);
-            Some(stream)
+            let work = self.queue.pop_front()?;
+            self.pending.remove(&work);
+            Some(work)
         }).collect()
     }
+}
+
+/// Work requested by an authorized read or by the owner serving that read.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum OwnerCatchup {
+    Cold { stream: AdvanceStream, view: u64, generation: u128 },
+    Deliver { stream: AdvanceStream, view: u64, owner: KeeperId, generation: u128 },
 }
 
 /// A held advance-position read decided now: its answer, or the wake-up
@@ -56,7 +70,8 @@ pub(in crate::store) struct OwnerJournals {
     owner: KeeperId,
     journals: Mutex<HashMap<AdvanceStream, Arc<Mutex<Slot>>>>,
     deadlines: Mutex<BTreeMap<(i64, Digest32), AdvanceStream>>,
-    dispatch: Mutex<CheckpointDispatch>,
+    dispatch: Mutex<Dispatch<AdvanceStream>>,
+    catchups: Mutex<Dispatch<OwnerCatchup>>,
     views: Views,
     traffic: Mutex<Traffic>,
     holds: Holds,
@@ -68,7 +83,8 @@ impl OwnerJournals {
         ensure_dir(&dir)?;
         sync_directory(store)?;
         Ok(Self {
-            dir, cell, owner, journals: Mutex::default(), deadlines: Mutex::default(), dispatch: Mutex::default(),
+            dir, cell, owner, journals: Mutex::default(), deadlines: Mutex::default(),
+            dispatch: Mutex::default(), catchups: Mutex::default(),
             views: Views::default(), traffic: Mutex::default(), holds: Holds::new(MAX_HELD_ADVANCES),
         })
     }
@@ -105,7 +121,8 @@ impl OwnerJournals {
             OwnerMutation::Forward(advance) => advance.source.keeper,
             OwnerMutation::Replicate { checkpoint, .. } => checkpoint.position.owner,
             OwnerMutation::Boundary(marker) => marker.source.keeper,
-            OwnerMutation::Origin | OwnerMutation::Load | OwnerMutation::Starts { .. } | OwnerMutation::Relay { .. } => peer,
+            OwnerMutation::Origin | OwnerMutation::Load | OwnerMutation::Starts { .. }
+            | OwnerMutation::Relay { .. } | OwnerMutation::Catchup { .. } => peer,
         };
         if self.cell.as_ref() != Some(&stream.scope.cell) || caller.scope.cell != stream.scope.cell
             || !caller.scope.pool.is_keepers() || issuer != peer
@@ -125,6 +142,15 @@ impl OwnerJournals {
         let Some(access) = self.views.get(&stream, view, now_us, false) else {
             return Ok(SegReply::Refused(SegRefusal::Unavailable));
         };
+        if let OwnerMutation::Catchup { generation } = &mutation {
+            let member = access.members.binary_search_by_key(&self.owner, |member| member.keeper).is_ok();
+            if member && access.owners.contains(&peer)
+                && self.queue_catchup(OwnerCatchup::Deliver { stream, view, owner: peer, generation: *generation })
+            {
+                return Ok(SegReply::OwnerAdvanced { seq: 0 });
+            }
+            return Ok(SegReply::Refused(SegRefusal::Unavailable));
+        }
         let allowed = match &mutation {
             OwnerMutation::Backfill { source, .. } | OwnerMutation::Watermark { source, .. } => access.members.binary_search(source).is_ok(),
             OwnerMutation::Forward(advance) => access.members.binary_search(&advance.source).is_ok(),
@@ -145,6 +171,7 @@ impl OwnerJournals {
             OwnerMutation::Replicate { .. } => access.owners.contains(&peer),
             OwnerMutation::Relay { predecessor, .. } => *predecessor < view && self.views.get(&stream, *predecessor, now_us, true)
                 .is_some_and(|previous| previous.owners.contains(&peer)),
+            OwnerMutation::Catchup { .. } => false,
         };
         if !allowed || !access.owners.contains(&self.owner) {
             return Ok(SegReply::Refused(SegRefusal::Unavailable));
@@ -196,7 +223,7 @@ impl OwnerJournals {
         let Some(access) = self.views.get(&stream, view, now_us, true).filter(|access| access.owners.contains(&self.owner)) else {
             return Ok(SegReply::Refused(SegRefusal::Unavailable));
         };
-        self.with_journal(stream, |journal| {
+        self.with_journal(stream.clone(), |journal| {
             let page = (|| {
                 if journal.writable().is_err() { return Err(OwnerReadError::Busy); }
                 if access.closing.is_some() {
@@ -210,12 +237,9 @@ impl OwnerJournals {
                 let complete = journal.state.complete_view(view, &access.members)?;
                 journal.state.read_page(cursor, delivered, interval, limit, Some(complete))
             })();
-            Ok(match page {
-                Ok(page) => SegReply::OwnerPage(page),
-                Err(OwnerReadError::CursorExpired { floor }) => SegReply::Refused(SegRefusal::CursorExpired { floor }),
-                Err(OwnerReadError::Invalid) => SegReply::Refused(SegRefusal::Malformed),
-                Err(_) => SegReply::Refused(SegRefusal::Unavailable),
-            })
+            let reply = page.map_or_else(replay_refusal, SegReply::OwnerPage);
+            self.catch_up_on_busy(stream, view, journal.state.generation(), &reply);
+            Ok(reply)
         })
     }
 
@@ -262,7 +286,7 @@ impl OwnerJournals {
         let Some(access) = self.views.get(&stream, view, now_us, true).filter(|access| access.owners.contains(&self.owner)) else {
             return Ok(answer(SegReply::Refused(SegRefusal::Unavailable)));
         };
-        self.with_journal(stream, |journal| {
+        self.with_journal(stream.clone(), |journal| {
             let closed = journal.state.closed().is_some();
             let ready = journal.writable().is_ok() && if access.closing.is_some() {
                 closed
@@ -270,6 +294,7 @@ impl OwnerJournals {
                 journal.state.complete_view(view, &access.members).is_ok()
             };
             if !ready {
+                self.queue_catchup(OwnerCatchup::Cold { stream, view, generation: journal.state.generation() });
                 return Ok(answer(SegReply::Refused(SegRefusal::Unavailable)));
             }
             let tail = journal.state.tail();
@@ -309,7 +334,7 @@ impl OwnerJournals {
         let Some(access) = self.views.get(&stream, view, now_us, true).filter(|access| access.owners.contains(&self.owner)) else {
             return Ok(SegReply::Refused(SegRefusal::Unavailable));
         };
-        self.with_journal(stream, |journal| {
+        self.with_journal(stream.clone(), |journal| {
             let page = (|| {
                 if journal.writable().is_err() { return Err(OwnerReadError::Busy); }
                 if access.closing.is_some() {
@@ -327,7 +352,9 @@ impl OwnerJournals {
                 }
                 journal.state.replay_page(interval, after, through, point, limit)
             })();
-            Ok(page.map_or_else(replay_refusal, SegReply::AdvanceReplayPage))
+            let reply = page.map_or_else(replay_refusal, SegReply::AdvanceReplayPage);
+            self.catch_up_on_busy(stream, view, journal.state.generation(), &reply);
+            Ok(reply)
         })
     }
 
@@ -470,6 +497,25 @@ impl OwnerJournals {
         self.dispatch.lock().take(limit)
     }
 
+    pub(in crate::store) fn take_catchups(&self, limit: usize) -> Vec<OwnerCatchup> {
+        self.catchups.lock().take(limit)
+    }
+
+    fn queue_catchup(&self, work: OwnerCatchup) -> bool {
+        let mut catchups = self.catchups.lock();
+        if catchups.queue.len() >= MAX_QUEUED_CATCHUPS && !catchups.pending.contains(&work) {
+            return false;
+        }
+        catchups.push(work);
+        true
+    }
+
+    fn catch_up_on_busy(&self, stream: AdvanceStream, view: u64, generation: u128, reply: &SegReply) {
+        if matches!(reply, SegReply::Refused(SegRefusal::Unavailable)) {
+            self.queue_catchup(OwnerCatchup::Cold { stream, view, generation });
+        }
+    }
+
     fn retain_until(&self, stream: &AdvanceStream, journal: &OwnerJournal) -> i64 {
         if self.views.is_retiring(stream) {
             return journal.state.closed().map_or(i64::MAX, |(at, _)| at.saturating_add(RETENTION_US));
@@ -516,7 +562,7 @@ fn apply(journal: &mut OwnerJournal, mutation: OwnerMutation, now_us: i64, view:
         OwnerMutation::Watermark { source, through, at_us } => {
             if journal.watermark(source, through, at_us, view)? { ack(through) } else { busy }
         }
-        OwnerMutation::Load => SegReply::Refused(SegRefusal::Malformed),
+        OwnerMutation::Load | OwnerMutation::Catchup { .. } => SegReply::Refused(SegRefusal::Malformed),
         OwnerMutation::Origin => {
             journal.writable()?;
             SegReply::AdvancePosition(journal.state.origin())

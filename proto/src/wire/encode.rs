@@ -374,6 +374,10 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
                 }
                 OwnerMutation::Origin => out.u8(8),
                 OwnerMutation::Load => out.u8(9),
+                OwnerMutation::Catchup { generation } => {
+                    out.u8(10);
+                    out.u128(*generation);
+                }
                 OwnerMutation::Relay { predecessor, checkpoint, retired_before } => {
                     out.u8(5);
                     out.u64(*predecessor);

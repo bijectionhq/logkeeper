@@ -171,6 +171,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
             keeper: uuid::Uuid::from_u128(k),
             listen: addr,
             metrics_listen: None,
+            metrics_bearer_token_file: None,
             data: dir.path().join(format!("keeper-{k}")),
             zone,
             certificate: cert_path,

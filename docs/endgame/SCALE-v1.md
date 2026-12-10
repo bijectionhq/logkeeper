@@ -336,7 +336,7 @@ tail use the owner-addressed wire. A selection over feed-key shards calls only t
 owners. The RTDB routing and serving schedule remain separate integration work.
 
 The keeper's owner state implements indexed pages, checkpoint reconstruction and the one-page
-translation. Its `LKAOWN09` journal binds the stream, owner and generation. An atomically replaced
+translation. Its `LKAOWN10` journal binds the stream, owner and generation. An atomically replaced
 snapshot keeps the retained entries, exact floors, durable checkpoints and source progress.
 Opening a journal reads its snapshot and tail. The journal refuses earlier versions.
 The serving process uses an index of due journals to reclaim expired keys and rewrite each
@@ -353,7 +353,8 @@ journal. The signed view activates its ranges, and each target owner has indepen
 state. WAL evidence in a pool discovered at runtime starts that pool's local membership follower.
 The journal schedules local checkpoints and expires superseded runs only after
 the successor full base has been retained for the observation window. A replica
-without the issuer's history returns Busy. Shard hand-off is pending.
+translates an origin cursor from the empty prefix. A nonzero cursor whose
+issuer history has not arrived returns Busy and requests catchup.
 
 **Keeper-floor replay (R1b-2).**
 The owner journal records compact writer selections independently of live-feed and segment retention, in a bounded window of 131,072 owner positions per range.
@@ -446,6 +447,11 @@ durably accepted an advance forwards it from its own WAL outbox, and an acknowle
 quorum, so a live member forwards each of a dead keeper's acknowledged advances (MEM-COVER).
 Applying a route starts watermark delivery for that view even on an idle WAL. A failed
 delivery starts again with a fresh cut. A draining source keeps its final cut fixed.
+When a read finds the current owner cold, the owner queues a bounded catchup
+request to the view's members. The authenticated request wakes each source
+lane for that owner. A new journal generation also restarts checkpoint replay
+and replays the split or merge markers and closure messages. Reads still
+require the usual watermarks, checkpoint history and closure evidence.
 
 **Split and merge.** An owner proposes them from the advance rate it observes: split above high water
 sustained for W; merge when both siblings stay below low water for 4W; a range lives at least 4W. On

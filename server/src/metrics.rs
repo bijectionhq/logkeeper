@@ -1,11 +1,12 @@
 //! The keeper's Prometheus exporter (section 12.3): a minimal HTTP/1.1
-//! `GET /metrics` server and the text-format helpers. The kernel keeper and
-//! the repairer render their own families through it.
+//! `GET /metrics` server and the text-format helpers.
 
-use std::{fmt::Write as _, future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{fmt::Write as _, fs::File, future::Future, io, io::Read as _, net::SocketAddr,
+    path::Path, sync::Arc, time::Duration};
 
 use logkeeper_keeper::SegmentStore;
 use logkeeper_net::{ReloadingIdentity, Standing, Validity};
+use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -14,10 +15,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// One deadline for reading a scrape request and writing its answer.
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_CONNECTIONS: usize = 8;
 const HTTP_REQUEST_BYTES: usize = 8 * 1024;
+const MAX_TOKEN_BYTES: usize = 4096;
 
 pub(crate) fn family(out: &mut String, name: &str, kind: &str, help: &str) {
     let _ = writeln!(out, "# HELP {name} {help}");
@@ -29,9 +31,41 @@ pub(crate) fn gauge(out: &mut String, name: &str, help: &str, value: u64) {
     let _ = writeln!(out, "{name} {value}");
 }
 
-/// Serve `GET /metrics` over plain HTTP/1.1 on `listener` until `stop`, each
-/// answer the text `render` produces. The repairer exports through it too.
-pub(crate) async fn serve<F, Fut>(listener: TcpListener, stop: CancellationToken, render: F)
+pub(super) struct MetricsListener {
+    socket: TcpListener,
+    token: Option<Arc<[u8]>>,
+}
+
+pub(super) async fn bind(address: Option<SocketAddr>, token_file: Option<&Path>) -> io::Result<Option<MetricsListener>> {
+    let Some(address) = address else { return Ok(None); };
+    let token = token_file.map(load_token).transpose()?;
+    if !address.ip().is_loopback() && token.is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "metrics_listen requires a loopback address or metrics_bearer_token_file"));
+    }
+    let socket = TcpListener::bind(address).await?;
+    Ok(Some(MetricsListener { socket, token }))
+}
+
+fn load_token(path: &Path) -> io::Result<Arc<[u8]>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(MAX_TOKEN_BYTES as u64 + 3).read_to_end(&mut bytes)?;
+    let token = bytes.strip_suffix(b"\r\n").or_else(|| bytes.strip_suffix(b"\n")).unwrap_or(&bytes);
+    if token.len() > MAX_TOKEN_BYTES || !valid_bearer(token) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            "metrics_bearer_token_file must contain one nonempty bearer token of at most 4096 bytes"));
+    }
+    Ok(Arc::from(token))
+}
+
+fn valid_bearer(token: &[u8]) -> bool {
+    let padding = token.iter().position(|&byte| byte == b'=').unwrap_or(token.len());
+    padding > 0
+        && token[..padding].iter().all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(byte))
+        && token[padding..].iter().all(|&byte| byte == b'=')
+}
+
+async fn serve<F, Fut>(listener: MetricsListener, stop: CancellationToken, render: F)
 where
     F: Fn() -> Fut + Clone + Send + 'static,
     Fut: Future<Output = String> + Send,
@@ -41,14 +75,15 @@ where
         tokio::select! {
             _ = stop.cancelled() => break,
             _ = scrapes.join_next(), if !scrapes.is_empty() => {}
-            accepted = listener.accept(), if scrapes.len() < HTTP_CONNECTIONS => {
+            accepted = listener.socket.accept(), if scrapes.len() < HTTP_CONNECTIONS => {
                 let Ok((socket, _)) = accepted else {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 };
                 let render = render.clone();
+                let token = listener.token.clone();
                 scrapes.spawn(async move {
-                    let _ = timeout(HTTP_TIMEOUT, scrape(socket, render)).await;
+                    let _ = scrape(socket, token.as_deref(), render).await;
                 });
             }
         }
@@ -56,34 +91,67 @@ where
     scrapes.shutdown().await;
 }
 
-async fn scrape<F, Fut>(mut socket: TcpStream, render: F) -> io::Result<()>
+async fn scrape<F, Fut>(mut socket: TcpStream, token: Option<&[u8]>, render: F) -> io::Result<()>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = String>,
 {
-    let mut request = Vec::new();
-    let mut chunk = [0; 1024];
-    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-        let read = socket.read(&mut chunk).await?;
-        if read == 0 || request.len() + read > HTTP_REQUEST_BYTES {
-            return Ok(());
-        }
-        request.extend_from_slice(&chunk[..read]);
+    let request = timeout(READ_TIMEOUT, read_headers(&mut socket)).await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
+    if let Some(request) = request {
+        timeout(RESPONSE_TIMEOUT, respond(&mut socket, &request, token, render)).await
+            .map_err(|_| io::ErrorKind::TimedOut)??;
     }
-    let line = String::from_utf8_lossy(&request);
-    let mut parts = line.lines().next().unwrap_or_default().split_whitespace();
-    let (method, target, version) = (parts.next(), parts.next(), parts.next());
-    let valid = version.is_some_and(|v| v.starts_with("HTTP/1.")) && parts.next().is_none();
-    let (status, body) = match (method, target) {
-        (Some("GET" | "HEAD"), Some("/metrics")) if valid => {
-            ("200 OK", render().await.into_bytes())
+    Ok(())
+}
+
+async fn read_headers(socket: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+    let mut headers = Vec::new();
+    let mut chunk = [0; 1024];
+    loop {
+        let read = socket.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(None);
         }
-        (Some(_), Some(_)) if valid => ("404 Not Found", b"not found\n".to_vec()),
-        _ => ("400 Bad Request", b"bad request\n".to_vec()),
+        let scan_from = headers.len().saturating_sub(3);
+        headers.extend_from_slice(&chunk[..read]);
+        if let Some(end) = headers[scan_from..].windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+            let end = scan_from + end;
+            if end + 4 > HTTP_REQUEST_BYTES {
+                return Ok(None);
+            }
+            headers.truncate(end);
+            return Ok(Some(headers));
+        }
+        if headers.len() >= HTTP_REQUEST_BYTES {
+            return Ok(None);
+        }
+    }
+}
+
+async fn respond<F, Fut>(socket: &mut TcpStream, request: &[u8], token: Option<&[u8]>, render: F) -> io::Result<()>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = String>,
+{
+    let mut headers = std::str::from_utf8(request).unwrap_or_default().split("\r\n");
+    let mut parts = headers.next().unwrap_or_default().split(' ');
+    let (method, target, version) = (parts.next(), parts.next(), parts.next());
+    let valid = matches!(version, Some("HTTP/1.0" | "HTTP/1.1")) && parts.next().is_none();
+    let (status, body, challenge) = match (method, target, valid) {
+        (Some("GET" | "HEAD"), Some("/metrics"), true) => {
+            if token.is_none_or(|token| authorized(headers, token)) {
+                ("200 OK", render().await.into_bytes(), "")
+            } else {
+                ("401 Unauthorized", b"unauthorized\n".to_vec(), "WWW-Authenticate: Bearer\r\n")
+            }
+        }
+        (Some(_), Some(_), true) => ("404 Not Found", b"not found\n".to_vec(), ""),
+        _ => ("400 Bad Request", b"bad request\n".to_vec(), ""),
     };
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n",
+         {challenge}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     socket.write_all(header.as_bytes()).await?;
@@ -93,15 +161,31 @@ where
     socket.shutdown().await
 }
 
-pub(super) async fn start_metrics(
-    metrics_listen: Option<SocketAddr>,
+fn authorized<'a>(headers: impl Iterator<Item = &'a str>, token: &[u8]) -> bool {
+    let mut authenticated = false;
+    for line in headers {
+        let Some((name, value)) = line.split_once(':') else { return false; };
+        if !name.eq_ignore_ascii_case("authorization") { continue; }
+        if authenticated { return false; }
+        let Some((scheme, credentials)) = value.trim_matches([' ', '\t']).split_once(' ') else {
+            return false;
+        };
+        if !scheme.eq_ignore_ascii_case("bearer") || !bool::from(token.ct_eq(credentials.trim_start_matches(' ').as_bytes())) {
+            return false;
+        }
+        authenticated = true;
+    }
+    authenticated
+}
+
+pub(super) fn start_metrics(
+    listener: Option<MetricsListener>,
     segments: &Arc<SegmentStore>,
     identity: &Arc<ReloadingIdentity>,
     stop: &CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
-) -> io::Result<()> {
-    if let Some(address) = metrics_listen {
-        let listener = TcpListener::bind(address).await?;
+) {
+    if let Some(listener) = listener {
         let segments = Arc::clone(segments);
         let identity = Arc::clone(identity);
         let stop = stop.clone();
@@ -120,7 +204,6 @@ pub(super) async fn start_metrics(
             Ok::<_, io::Error>(())
         });
     }
-    Ok(())
 }
 
 /// Live segments and the witness clock, for the exporter.
@@ -193,7 +276,40 @@ mod metrics_tests {
     use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings, WallClock};
     use logkeeper_proto::{SegReply, SegRequest};
 
-    use super::render_metrics;
+    use super::{bind, render_metrics, serve};
+    use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream};
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn a_bearer_token_protects_get_and_head() {
+        let all_interfaces = "0.0.0.0:0".parse().unwrap();
+        assert!(bind(Some(all_interfaces), None).await.is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("token");
+        std::fs::write(&token_file, b"example.token\n").unwrap();
+        let listener = bind(Some("127.0.0.1:0".parse().unwrap()), Some(&token_file)).await.unwrap().unwrap();
+        let address = listener.socket.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(serve(listener, stop.clone(), || async { "sample 1\n".to_owned() }));
+        for (request, status, has_sample) in [
+            ("GET /metrics HTTP/1.1\r\n\r\n", "401 Unauthorized", false),
+            ("HEAD /metrics HTTP/1.1\r\nAuthorization: Bearer wrong\r\n\r\n", "401 Unauthorized", false),
+            ("GET /metrics HTTP/1.1\r\nauthorization: bearer example.token\r\n\r\n", "200 OK", true),
+            ("HEAD /metrics HTTP/1.1\r\nAuthorization: Bearer example.token\r\n\r\n", "200 OK", false),
+            ("GET /metrics HTTP/1.1\r\nAuthorization: Bearer example.token\r\nAuthorization: Bearer example.token\r\n\r\n", "401 Unauthorized", false),
+        ] {
+            let mut socket = TcpStream::connect(address).await.unwrap();
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {status}\r\n")));
+            assert_eq!(response.ends_with("sample 1\n"), has_sample);
+            assert_eq!(response.contains("WWW-Authenticate: Bearer"), status.starts_with("401"));
+        }
+        stop.cancel();
+        task.await.unwrap();
+    }
 
     /// A keeper whose persisted last witness time is more than
     /// `MAX_WITNESS_STEP` ahead of its wall clock (its clock went back an

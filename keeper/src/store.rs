@@ -42,8 +42,9 @@ use self::wal::Wal;
 use self::witness::{read_witness, write_witness};
 
 pub use self::commit::WallClock;
-pub use self::owner::{AdvanceWake, Held, MAX_HELD_ADVANCES, OwnerJournal};
+pub use self::owner::{AdvanceWake, Held, MAX_HELD_ADVANCES, OwnerCatchup, OwnerJournal};
 pub use self::source_wal::{SourceBackfill, SourceCut, SourcePage, SourcePosition, SourceWatermark};
+pub use self::wal::LegacySegmentsWal;
 
 /// What a keeper's store is configured with.
 #[derive(Clone, Debug)]
@@ -110,13 +111,14 @@ impl SegmentStore {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let durable_at = read_witness(dir)?;
         let keeper = settings.identity.keeper();
-        let owner_journals = OwnerJournals::open(dir, keeper, settings.identity.cell().cloned())?;
+        let cell = settings.identity.cell().cloned();
         let witness = Mutex::new(WitnessState {
             signer: WitnessSigner::new(settings.identity, durable_at),
             durable_at,
         });
         let mut published = Published { segments, advances: AdvanceFeed::unloaded() };
         let wal = Wal::open(dir, &mut published)?;
+        let owner_journals = OwnerJournals::open(dir, keeper, cell)?;
         published.advances.prune(clock(), usize::MAX);
         let source_wals = SourceWals::open(dir)?;
         let source_leases = SourceLeases::open(dir, keeper, published.advances.generation())?;
@@ -342,6 +344,11 @@ impl SegmentStore {
     /// Take streams whose synced local checkpoint chain has advanced.
     pub fn take_checkpoint_dispatch(&self, limit: usize) -> Vec<AdvanceStream> {
         self.owner_journals.take_dispatch(limit.min(MAX_ADVANCES as usize))
+    }
+
+    /// Take bounded recovery work for the owner forwarding worker.
+    pub fn take_owner_catchups(&self, limit: usize) -> Vec<OwnerCatchup> {
+        self.owner_journals.take_catchups(limit.min(MAX_ADVANCES as usize))
     }
 
     /// Prune and compact a bounded number of due owner journals. This work

@@ -92,9 +92,9 @@ segment compare the full `DbRef`. Its guarantees:
     (`ring`) with a fresh random 96-bit nonce. The sealed record is
     `masking u8 ‖ nonce (12) ‖ ct ‖ tag (16)`, and the masking bit is also in
     the AAD `payload_aad(segment, position, masking) = "logkeeper/payload/v2\0" ‖ segment u128 ‖ position u64 ‖ masking u8`.
-  - **Masking bit:** the leaf is the plain `ciphertext_leaf(sealed) =
-    SHA-256(sealed)`, so the leading masking byte is bound by every leaf,
-    batch seal, checkpoint and inclusion proof without `K_S`. `Record` keeps
+  - **Masking bit:** the leaf is `ciphertext_leaf(record.masking, sealed) =
+    SHA-256(record.masking as u8 ‖ sealed)`. Every batch seal, checkpoint
+    and inclusion proof binds the masking bit without `K_S`. `Record` keeps
     its `masking` field (plaintext records share the type), but on the log
     it must equal `sealed[0]` (`Record::masking_matches_sealed`); the
     segment wire, the WAL and proofs carry only the sealed bytes and derive
@@ -182,9 +182,9 @@ O(1) size across arbitrary park/wake cycles and daily `D_seg` rolls.
 
 ### 2.2 Keeper State Machine & Laws
 
-Keepers persist events to `<data>/segments/segments.wal` (`MAGIC = b"LKSEGW15"`,
-CRC-32 framed, `fsync` / `F_FULLFSYNC` before reply) and serve `SegRequest` over
-mTLS 1.3 (`kwire` v2, `wire::VERSION = 0xF1`).
+Keepers persist events to `<data>/segments/wal-<generation>` (`LKSEGW27`
+with event version `0xE6`, CRC-32 framed, synced before reply) and serve
+`SegRequest` over mTLS 1.3 (segment wire `0xDD`).
 
 **Identity (IDEAL L7).** A peer's identity is `{cell, pool, node}`, read from
 the URI SANs of its certificate; any role SAN is ignored. `keepers` and
@@ -207,7 +207,7 @@ anything beyond the writer and in-scope requests below.
   certificate of the segment's cell and pool, else `NotInScope`) may append, only while
   unfenced, starting at `accepted + 1` (after verifying any held prefix matches
   exactly, else `Conflict`), with a valid `SignKind::Batch` `BatchSeal` whose
-  chain matches the fold over the ciphertext records with `leaf = SHA-256(sealed)`
+  chain matches the fold over the ciphertext records with `leaf = SHA-256(record.masking as u8 ‖ sealed)`
   (see §1 "Masking bit" for the sealed-record layout). Every record's
   `masking` must be its sealed bytes' byte 0 (`Malformed`).
 - **K2 (Monotone fence):** `fenced` transitions only `false -> true`. `Fence`
@@ -454,7 +454,7 @@ backing off exponentially on unchanged fenced heads up to `fresh_deadline`.
 
 ## 6. History Proofs (`logkeeper-history`)
 
-`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v19\0"`):
+`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v20\0"`):
 - **Masking:** `proof.record.masking` must equal the sealed record's byte 0
   (`ProofError::Masking`); the leaf then binds it.
 - **Anchor:** `Anchor::Segment` (walk from `Head::Hot` to the record's segment)
@@ -642,14 +642,14 @@ forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#
 
 | Artifact | Current Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 20` | `<= 19` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 21` | `<= 20` |
 | `BatchSeal` | 184 bytes, `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature` (HEADS-v1) | 152-byte and 112-byte seals |
 | Payload AAD tag | `"logkeeper/payload/v2\0"` (`masking u8 ‖ nonce ‖ ct ‖ tag`) | `v1` (`nonce ‖ ct ‖ tag`) |
 | `SegmentId` hash tag | `"logkeeper/segment/v21\0"` | `<= v20` |
-| `HeadRecord` tag | `"logkeeper/head/v20\0"` | `<= v19` |
-| `InclusionProof` tag | `"logkeeper/proof/v19\0"` | `<= v18` |
+| `HeadRecord` tag | `"logkeeper/head/v21\0"` | `<= v20` |
+| `InclusionProof` tag | `"logkeeper/proof/v20\0"` | `<= v19` |
 | `kwire` frame version | `VERSION = 2` | `!= 2` |
-| Segment wire / WAL event version | `wire::VERSION = 0xDE` and `wire::EVENT_VERSION = 0xE7` | every other value for each format |
+| Segment wire / WAL event version | `wire::VERSION = 0xDD` and `wire::EVENT_VERSION = 0xE6` | every other value for each format |
 | Keeper WAL magic | `LKSEGW27` | Legacy file and older generations |
 | Keeper manifest and slot images | `LKCUT015`, `LKSLOT08`, `LKADV003`, `LKAFLO01`, `LKSRC004`, `LKSRP004` | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |

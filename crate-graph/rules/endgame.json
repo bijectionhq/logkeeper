@@ -122,6 +122,7 @@
      {"items": ["Anchor", "InclusionProof", "MAX_PROOF_ITEMS", "PROOF_TAG", "ProofError", "Step", "Verified", "leaf_steps"],
       "why": "deliberate: the offline verifier's API for auditors; inside the workspace only tests name record_digest"}],
     "logkeeper-keeper": [
+     {"items": ["LegacySegmentsWal"], "why": "deliberate: structured keeper-open error for operators recovering a monolithic WAL"},
      {"items": ["SourceBackfill", "SourceCut", "SourcePage", "SourcePosition", "SourceWatermark"],
       "why": "deliberate: the source stream WAL boundary for a keeper's forwarding worker"},
      {"items": ["OutboxAdvance", "OutboxPosition", "OutboxRead"],

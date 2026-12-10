@@ -32,6 +32,7 @@ impl Config {
     /// it stands (SPEC §7.3).
     pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
         validate_transport_budget()?;
+        let metrics = metrics::bind(self.metrics_listen, self.metrics_bearer_token_file.as_deref()).await?;
         self.sync_mode.install();
         let reloading = Arc::new(ReloadingIdentity::load(
             self.certificate.clone(),
@@ -59,7 +60,7 @@ impl Config {
             None => None,
         };
         start_hints(&self, keeper, &listener, &segments, membership, &stop, &mut background).await?;
-        metrics::start_metrics(self.metrics_listen, &segments, &reloading, &stop, &mut background).await?;
+        metrics::start_metrics(metrics, &segments, &reloading, &stop, &mut background);
 
         let service = Arc::new(KeeperService(segments)) as Arc<dyn SegmentService>;
         accept_connections(&listener, &reloading, &service, &cell, &stop, &mut background).await

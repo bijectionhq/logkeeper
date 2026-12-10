@@ -5,7 +5,7 @@ mod traffic;
 mod views;
 
 pub use holds::{AdvanceWake, MAX_HELD_ADVANCES};
-pub use incoming::Held;
+pub use incoming::{Held, OwnerCatchup};
 pub(super) use incoming::OwnerJournals;
 
 use std::fs::{File, OpenOptions};
@@ -22,7 +22,7 @@ use super::durability;
 use super::format::{Frame, corrupt, ensure_dir, frame, open_append, publish, read_frame, required_frame};
 use codec::Record;
 
-const MAGIC: &[u8; 8] = b"LKAOWN09";
+const MAGIC: &[u8; 8] = b"LKAOWN10";
 const WAL_NAME: &str = "owner.wal";
 const PRUNE_KEYS: u32 = 128;
 const MIN_COMPACTION_TAIL: u64 = 1 << 20;
@@ -375,7 +375,7 @@ mod tests {
     fn old_format_and_wrong_stream_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
-        for old in [b"LKAOWN01", b"LKAOWN02", b"LKAOWN03", b"LKAOWN04", b"LKAOWN05", b"LKAOWN06", b"LKAOWN07", b"LKAOWN08"] {
+        for old in [b"LKAOWN01", b"LKAOWN02", b"LKAOWN03", b"LKAOWN04", b"LKAOWN05", b"LKAOWN06", b"LKAOWN07", b"LKAOWN08", b"LKAOWN09"] {
             std::fs::write(path.join(WAL_NAME), old).unwrap();
             let error = OwnerJournal::open(path, stream(), KeeperId(1)).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);

@@ -36,7 +36,8 @@ mod tests;
 /// `0xDF` resumes an owner feed from the exact source vector.
 /// `0xDE` adds the held advance-position read (an optional hold after the
 /// view) and its `AdvanceElapsed` reply (`0x92`).
-pub const VERSION: u8 = 0xDE;
+/// `0xDD` adds owner catchup and admits log format 21.
+pub const VERSION: u8 = 0xDD;
 
 /// The persisted event version, also recorded in segment WAL and checkpoint headers.
-pub const EVENT_VERSION: u8 = 0xE7;
+pub const EVENT_VERSION: u8 = 0xE6;
