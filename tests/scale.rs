@@ -439,6 +439,7 @@ impl logkeeper::KeeperPort for DiscoveringPort {
 #[tokio::test(start_paused = true)]
 async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
     use logkeeper::{HintDiscovery, MemberLookup};
+    use logkeeper_contract::{Ending, Refusal};
 
     let mut a = Cell::new(1_000, 0).await;
     let read_a = node_hints(a.hints.as_ref(), "cell", &a.zones(), NodeId(1), NODE_BUCKETS, &mut BucketDepths::default(), NOW_MS)
@@ -519,16 +520,27 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
     let b_log = node_b(Arc::new(HintDiscovery::new(
         seed(), MemberLookup::new(hints, cell_id(), zones.clone()),
     )));
-    // Fence contacts every member (resolving every unknown one), then read
-    // reuses the cached hints without further hint-store GETs.
+    // Fence contacts every member and resolves their addresses.
     b_log.fence(&segment).await.expect("B fences A's segment");
     let lookup_gets = n(&a.take(), "hints.get");
     let unknown = members.difference(&known).count();
     assert!(
-        lookup_gets <= unknown * zones.len() * logkeeper_law::MEMBER_LOOKUP_READS as usize,
+        lookup_gets > 0 && lookup_gets <= unknown * zones.len() * logkeeper_law::MEMBER_LOOKUP_READS as usize,
         "{lookup_gets} GETs for {unknown} unknown members"
     );
-    b_log.read(&segment, Lsn(1), 16).await.expect("B reads A's segment");
+    // A terminal head records the recovered end and makes the fenced segment
+    // readable. Both operations reuse the addresses resolved by the fence.
+    assert_eq!(b_log.read(&segment, Lsn(1), 16).await, Err(Refusal::Fenced));
+    b_log
+        .seal(
+            &db,
+            head.version,
+            Next::End(Ending::Terminal { expected_end: Lsn(1), memo: Bytes::new() }),
+        )
+        .await
+        .expect("B records A's segment end");
+    let page = b_log.read(&segment, Lsn(1), 16).await.expect("B reads A's segment");
+    assert_eq!(page.records, vec![(Lsn(1), rec(b"x"))]);
     assert_eq!(n(&a.take(), "hints.get"), 0, "cached until the hints' TTL");
 }
 
