@@ -93,7 +93,7 @@ What the module creates:
 | Prefix | Keeper | Node of `<pool>` | Control |
 | --- | --- | --- | --- |
 | `hint/<cell>/` | list, get, put, delete | list, get | |
-| `head/<pool>/` | | get every pool's; create, swap its own | |
+| `head/<pool>/` | | get every pool's; create its own; swap its own and those of every pool of its storage domain (R88) | |
 | `name/<pool>/` | | get, create, swap its own | |
 | `member/<pool>/` | | get, create, swap, delete its own | |
 | `due/<pool>/` | | get, create, delete its own | |
@@ -102,6 +102,22 @@ What the module creates:
 
 "Create" is `PutObject` with `If-None-Match: *`, "swap" is `PutObject` with
 `If-Match`.
+
+The RTDB cell owns these grants (`rtdb iam-policy`, `rtdb-deploy`'s
+`iam.rs`); this module creates only the keeper role. Under R88 a node of pool
+`q` may swap `head/<p>/` for every pool `p` bound to the same storage domain,
+so it can end another pool's head as `Moved` to `q` (a live takeover),
+`Terminal` or `Lost`. It never creates there, and it gets nothing for pools
+of another domain. Keepers and the client still refuse every verb across
+domains, and fence certificates and record seals still have to verify, so a
+domain peer can end a head but cannot forge its history.
+
+Node certificates of a data pool must carry `urn:logkeeper:domain:<d>`
+beside `node`, `cell` and `pool`. RTDB's issuance stamps it from the pool's
+create-only domain binding (`PoolDomain`) and refuses a pool with none; a
+data-pool certificate without it is refused at the handshake. Keeper and
+control certificates carry no domain SAN. This module issues keeper
+certificates only.
 
 ## The keeper config
 
