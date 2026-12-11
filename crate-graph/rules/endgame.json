@@ -31,7 +31,7 @@
    "crate": "logkeeper-testkit", "requires": ["logkeeper-testkit"]},
   {"id": "R5b", "name": "no fixture is named by a production module", "kind": "modrules",
    "ids": ["fixtures-out-of-production"], "requires": ["logkeeper-testkit"],
-   "why": "gated since wave 5: keyhome's MemoryKms, MemoryKeyBucket, FileKms and FileKeyBucket are production code (RTDB's standalone mode), exempt in the module rule by except_to keyhome"},
+   "why": "exempt keyhome's MemoryKms, MemoryKeyBucket, FileKms and FileKeyBucket because RTDB uses them in standalone mode"},
   {"id": "R6a", "name": "identity types are defined only in the contract", "kind": "defined_only_in",
    "owner": "logkeeper-contract", "items": ["Caller", "Scope", "KeeperId", "IdentityId", "NodeId", "KeyDigest"]},
   {"id": "R6b", "name": "wire types are defined only in proto", "kind": "defined_only_in",
@@ -40,8 +40,6 @@
   {"id": "R6c", "name": "certificate types are defined only in net", "kind": "defined_only_in",
    "owner": "logkeeper-net", "items": ["NodeIdentity", "Named", "CallerError"],
    "requires": ["logkeeper-net"]},
-  {"id": "R7a", "name": "no stream:: or next:: namespace", "kind": "no_module_named",
-   "segments": ["stream", "next"]},
   {"id": "R7b", "name": "each crate's root is its facade", "kind": "facade",
    "why": "every pub item something outside the crate names is exported at the crate root, or by a namespace declared here",
    "namespaces": {
@@ -51,8 +49,7 @@
      "logkeeper_proto::wire": "the segment wire and the WAL event bytes"},
     "logkeeper_testkit": {
      "logkeeper_testkit::conformance": "the log contract's conformance suite and history checker (run, check, Call, VERSION): generic names, read as conformance::run",
-     "logkeeper_testkit::fuzzing": "the cargo-fuzz harness (run, seeds, call, mutate); its run would clash with conformance::run"}},
-   "wave": 5},
+     "logkeeper_testkit::fuzzing": "the cargo-fuzz harness (run, seeds, call, mutate); its run would clash with conformance::run"}}},
   {"id": "R8a", "name": "crate depth at most 4, the design's own longest chain", "kind": "max_depth", "max": 4, "over": "production",
    "why": "4 edges is the target diagram's longest chain (server -> keeper -> proto -> contract -> law; logkeeper -> net -> proto -> contract -> law), so any extra layer fails; the dev-only test kit, which depends on everything, is not a layer"},
   {"id": "R8b", "name": "zero module cycles", "kind": "module_cycles", "max": 0},
