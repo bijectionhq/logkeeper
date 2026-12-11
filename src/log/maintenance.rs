@@ -149,14 +149,27 @@ impl Log {
         futures::future::join_all(segment.genesis.members.iter().map(|member| async {
             let segment = segment.id;
             let keeper = member.keeper;
-            if matches!(
-                self.call(keeper, SegRequest::Drop { segment }).await,
-                Ok(SegReply::Refused(SegRefusal::NotFenced))
-            ) && matches!(
-                self.call(keeper, SegRequest::Fence { segment }).await,
-                Ok(SegReply::State(state)) if state.is_fenced()
-            ) {
-                let _ = self.call(keeper, SegRequest::Drop { segment }).await;
+            let mut outcome = self.call(keeper, SegRequest::Drop { segment }).await;
+            if matches!(outcome, Ok(SegReply::Refused(SegRefusal::NotFenced))) {
+                match self.call(keeper, SegRequest::Fence { segment }).await {
+                    Ok(SegReply::State(state)) if state.is_fenced() => {
+                        outcome = self.call(keeper, SegRequest::Drop { segment }).await;
+                    }
+                    Ok(SegReply::Refused(SegRefusal::NotFound)) => return,
+                    failure => {
+                        eprintln!(
+                            "logkeeper: post-erasure fence of {segment:?} at {keeper:?}: {failure:?}"
+                        );
+                        return;
+                    }
+                }
+            }
+            match outcome {
+                Ok(SegReply::State(state)) if state.is_fenced() => {}
+                Ok(SegReply::Refused(SegRefusal::NotFound)) => {}
+                failure => eprintln!(
+                    "logkeeper: post-erasure drop of {segment:?} at {keeper:?}: {failure:?}"
+                ),
             }
         }))
         .await;
