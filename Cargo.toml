@@ -42,7 +42,7 @@ uuid = { version = "1", features = ["v4"] }
 # measurement harness runs real keepers. Never a normal dependency (R2).
 logkeeper-keeper = { path = "keeper" }
 logkeeper-server = { path = "server" }
-logkeeper-testkit = { path = "testkit" }
+logkeeper-testkit = { path = "testkit", features = ["serde"] }
 rcgen = "0.14"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }

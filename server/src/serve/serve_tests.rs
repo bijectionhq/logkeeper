@@ -1447,7 +1447,10 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
         })
     };
     let reader = TransportPort::new(transport(caller(90, scope.pool.clone())));
-    let writer = caller(91, scope.pool.clone());
+    let writer = Caller {
+        domain: Some(logkeeper_contract::DomainId::new("domain").unwrap()),
+        ..caller(91, scope.pool.clone())
+    };
     let mut tasks = tokio::task::JoinSet::new();
     let mut workers = Workers::new();
     for source in initial.iter().copied().chain([joined]) {

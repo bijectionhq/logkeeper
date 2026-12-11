@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use logkeeper::{Objects, RegisterError, Tag, head_key};
 use logkeeper_contract::{
-    Birth, BoxFuture, CheckpointEvidence, ColdImage, Cut, DbId, DbRef, DomainId, EndCause, Ending,
+    Birth, BoxFuture, Checkpoint, CheckpointEvidence, ColdImage, Cut, DbId, DbRef, DomainId, EndCause, Ending,
     FeedKey, Head, Lsn, Next, PoolId, Refusal, RootBasis, SegmentKeys, WriteError,
     root_digest,
 };
@@ -214,7 +214,18 @@ async fn a_hot_split_parent_survives_until_every_successor_reroots() {
         .await,
     );
     assert_eq!(split.value.split_segment().map(|h| h.id()), Some(last.id));
-    let coverage = split.value.checkpoint().unwrap().clone();
+    let root = Bytes::from_static(b"parent@1");
+    let coverage = Checkpoint {
+        root: root_digest(&root),
+        ..split.value.checkpoint().unwrap().clone()
+    };
+    world.roots.put(
+        root,
+        parent.clone(),
+        coverage.through,
+        coverage.chain,
+        RootBasis::Checkpoint(Box::new(coverage.clone())),
+    );
     let kept = Err(WriteError::Definite(Refusal::Needed { through: Lsn(1) }));
 
     // Unborn successor: it may still read the parent.
