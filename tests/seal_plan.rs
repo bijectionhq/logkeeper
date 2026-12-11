@@ -59,6 +59,7 @@ fn db() -> DbRef {
 
 fn genesis() -> SegmentGenesis {
     SegmentGenesis {
+        domain: logkeeper_testkit::test_domain(),
         format: LOG_FORMAT,
         feed_key: logkeeper_contract::FeedKey::default(),
         db: db(),
