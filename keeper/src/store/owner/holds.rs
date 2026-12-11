@@ -26,7 +26,7 @@ use logkeeper_proto::AdvanceHold;
 use parking_lot::Mutex;
 
 /// Most advance-position reads one keeper holds at once. A read beyond it
-/// is answered at once with the busy refusal (`SegRefusal::Unavailable`),
+/// is answered at once with the busy refusal (`SegRefusal::Busy`),
 /// never queued.
 pub const MAX_HELD_ADVANCES: usize = 4_096;
 

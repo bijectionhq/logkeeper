@@ -18,7 +18,7 @@ const A: SourceIncarnation = SourceIncarnation { keeper: KeeperId(1), incarnatio
 const B: SourceIncarnation = SourceIncarnation { keeper: KeeperId(2), incarnation: (1 << 64) | 2 };
 const C: SourceIncarnation = SourceIncarnation { keeper: KeeperId(3), incarnation: (1 << 64) | 3 };
 const NOW: i64 = 2;
-const BUSY: SegReply = SegReply::Refused(SegRefusal::Unavailable);
+const BUSY: SegReply = SegReply::Refused(SegRefusal::Busy);
 
 /// Keeper B owning a ready stream at view 1: every member backfilled and
 /// watermarked.
@@ -33,7 +33,7 @@ impl Live {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let stream = stream();
-        let journals = OwnerJournals::open(directory.path(), B.keeper, Some(stream.scope.cell.clone())).unwrap();
+        let journals = OwnerJournals::open(directory.path(), B.keeper, Some(stream.scope.cell.clone()), Default::default()).unwrap();
         let view = ViewSnapshot {
             members: vec![A, B, C],
             ranges: vec![RangeId { birth: stream.birth, bounds: stream.range.clone() }],
@@ -175,7 +175,7 @@ fn an_owner_move_or_the_end_of_serving_ends_a_hold_with_a_definite_answer() {
     let mut ended = live.wait(1, hold);
     live.journals.end_holds();
     assert!(woken(&mut ended));
-    assert_eq!(answered(live.hold(1, hold)), BUSY);
+    assert_eq!(answered(live.hold(1, hold)), SegReply::Refused(SegRefusal::Stopping));
     assert_eq!(live.tail(1), origin, "unheld reads are still served");
     drop(ended);
     assert_eq!(live.journals.held(), 0);

@@ -107,7 +107,8 @@ impl AdvanceForwarder {
         let request = SegRequest::OwnerAdvance { stream: self.stream.clone(), view: self.view, mutation: OwnerMutation::Origin };
         match call(self.transport.as_ref(), owner, &request).await {
             Ok(SegReply::AdvancePosition(cursor)) if cursor.stream == self.stream && cursor.owner == owner && cursor.seq == 0 => Ok(cursor),
-            Ok(SegReply::Refused(SegRefusal::Unavailable)) => Err(OwnerReadError::Busy),
+            Ok(SegReply::Refused(SegRefusal::Busy)) => Err(OwnerReadError::Busy),
+            Ok(SegReply::Refused(SegRefusal::PeerExpired | SegRefusal::Stopping)) => Err(OwnerReadError::Unavailable),
             Ok(_) => Err(OwnerReadError::Invalid),
             Err(_) => Err(OwnerReadError::Unavailable),
         }
@@ -117,7 +118,8 @@ impl AdvanceForwarder {
         let request = SegRequest::OwnerAdvance { stream: self.stream.clone(), view: self.view, mutation: OwnerMutation::Load };
         match call(self.transport.as_ref(), owner, &request).await {
             Ok(SegReply::AdvanceLoad(load)) => Ok(load),
-            Ok(SegReply::Refused(SegRefusal::Unavailable)) => Err(OwnerReadError::Busy),
+            Ok(SegReply::Refused(SegRefusal::Busy)) => Err(OwnerReadError::Busy),
+            Ok(SegReply::Refused(SegRefusal::PeerExpired | SegRefusal::Stopping)) => Err(OwnerReadError::Unavailable),
             Ok(_) => Err(OwnerReadError::Invalid),
             Err(_) => Err(OwnerReadError::Unavailable),
         }
@@ -183,7 +185,8 @@ impl AdvanceForwarder {
         let request = SegRequest::OwnerAdvance { stream: self.stream.clone(), view: self.view, mutation };
         match call(self.transport.as_ref(), owner, &request).await {
             Ok(SegReply::OwnerAdvanced { seq }) => Ok(seq),
-            Ok(SegReply::Refused(SegRefusal::Unavailable)) => Err(OwnerReadError::Busy),
+            Ok(SegReply::Refused(SegRefusal::Busy)) => Err(OwnerReadError::Busy),
+            Ok(SegReply::Refused(SegRefusal::PeerExpired | SegRefusal::Stopping)) => Err(OwnerReadError::Unavailable),
             Ok(_) | Err(logkeeper_net::TransportError::Protocol(_)) => Err(OwnerReadError::Invalid),
             Err(_) => Err(OwnerReadError::Unavailable),
         }

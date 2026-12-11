@@ -138,7 +138,7 @@ pub(crate) fn predecessor_holds(genesis: &SegmentGenesis, verifier: &dyn Identit
 
 // How far past its last signed witness time a keeper's wall clock may be
 // (beyond the monotonic time elapsed since that signature) before it refuses
-// to sign a witness (`SegRefusal::Unavailable`), and how far above the median a witness
+// to sign a witness (`SegRefusal::ClockAhead`), and how far above the median a witness
 // answer may be and still count: ten minutes.
 pub(crate) use logkeeper_contract::MAX_WITNESS_STEP;
 

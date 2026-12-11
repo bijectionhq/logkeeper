@@ -7,7 +7,7 @@ use super::{observation, stream};
 const A: SourceIncarnation = SourceIncarnation { keeper: KeeperId(1), incarnation: (1 << 64) | 1 };
 const B: SourceIncarnation = SourceIncarnation { keeper: KeeperId(2), incarnation: (1 << 64) | 2 };
 const C: SourceIncarnation = SourceIncarnation { keeper: KeeperId(3), incarnation: (1 << 64) | 3 };
-const BUSY: SegReply = SegReply::Refused(SegRefusal::Unavailable);
+const BUSY: SegReply = SegReply::Refused(SegRefusal::Busy);
 
 struct Split {
     _directory: tempfile::TempDir,
@@ -20,7 +20,7 @@ impl Split {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let parent = stream();
-        let journals = OwnerJournals::open(directory.path(), B.keeper, Some(parent.scope.cell.clone())).unwrap();
+        let journals = OwnerJournals::open(directory.path(), B.keeper, Some(parent.scope.cell.clone()), Default::default()).unwrap();
         let before = RangeId { birth: parent.birth, bounds: parent.range.clone() };
         journals.install_view(parent.scope.clone(), 1, &ViewSnapshot {
             members: vec![A, B, C], ranges: vec![before.clone()], transitions: Vec::new(),

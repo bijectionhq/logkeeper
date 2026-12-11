@@ -87,7 +87,7 @@ fn start_owner_maintenance(
 }
 
 /// When the keeper stops serving, end every held read at once rather than
-/// at its bound: each decides again and a later hold is refused as busy.
+/// at its bound: each decides again and a later hold is refused as stopping.
 fn start_hold_release(
     segments: &Arc<SegmentStore>, stop: &CancellationToken, background: &mut JoinSet<io::Result<()>>,
 ) {
@@ -252,7 +252,7 @@ async fn start_hints(
     keeper: KeeperId,
     listener: &TcpListener,
     segments: &Arc<SegmentStore>,
-    mut membership: Option<Membership>,
+    membership: Option<Membership>,
     stop: &CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
 ) -> io::Result<()> {
@@ -290,22 +290,41 @@ async fn start_hints(
             capacity: config.capacity,
             depth: 0,
         };
+        let period = Duration::from_millis(advertiser.ttl_ms / 3);
+        if let Some(mut membership) = membership {
+            let segments = Arc::clone(segments);
+            let stop = stop.clone();
+            let address = advertiser.address.clone();
+            let ttl_ms = advertiser.ttl_ms;
+            background.spawn(async move {
+                loop {
+                    let now_ms = u64::try_from(logkeeper_keeper::wall_us() / 1000).unwrap_or(0);
+                    tokio::select! {
+                        () = stop.cancelled() => return Ok(()),
+                        () = membership.renew(&segments, &address, now_ms, ttl_ms) => {}
+                    }
+                    tokio::select! {
+                        () = stop.cancelled() => return Ok(()),
+                        () = tokio::time::sleep(period) => {}
+                    }
+                }
+            });
+        }
         let segments = Arc::clone(segments);
         let stop = stop.clone();
         background.spawn(async move {
-            let period = Duration::from_millis(advertiser.ttl_ms / 3);
             loop {
                 let now_ms = u64::try_from(logkeeper_keeper::wall_us() / 1000).unwrap_or(0);
-                let renewed = match &destination {
+                let result = match &destination {
                     Destination::Directory(directory) => {
                         let hint = advertiser.hint(&segments, now_ms);
-                        hints::publish_local(directory, &advertiser.cell, &hint, now_ms).await?;
-                        true
+                        hints::publish_local(directory, &advertiser.cell, &hint, now_ms).await
                     }
-                    Destination::S3(store) => advertiser.round(store, &segments, now_ms).await.is_ok(),
+                    Destination::S3(store) => advertiser.round(store, &segments, now_ms).await
+                        .map_err(|error| io::Error::other(format!("{error:?}"))),
                 };
-                if renewed && let Some(membership) = &mut membership {
-                    membership.renew(&segments, &advertiser.address, now_ms, advertiser.ttl_ms).await;
+                if let Err(error) = result {
+                    eprintln!("logkeeper keeper: hint renewal failed: {error}");
                 }
                 tokio::select! {
                     () = stop.cancelled() => return Ok::<_, io::Error>(()),

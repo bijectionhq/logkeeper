@@ -299,7 +299,13 @@ pub enum SegRefusal {
     Expired,
     /// The keeper's clock jumped more than [`MAX_WITNESS_STEP`](logkeeper_contract::MAX_WITNESS_STEP) past its last
     /// signed witness time: it signs no witness.
-    Unavailable,
+    ClockAhead,
+    /// This operation has no capacity or its owner state is not ready.
+    Busy,
+    /// The authenticated peer's certificate expired before the decision.
+    PeerExpired,
+    /// The keeper is shutting down and no longer holds reads.
+    Stopping,
     /// SCALE-v1.1 S7: the keeper is draining and takes no new segment.
     /// Definite: nothing was created, and the writer places the segment on
     /// another keeper. It still serves the segments it holds.

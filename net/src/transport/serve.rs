@@ -29,7 +29,7 @@ const STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most reads one connection may have held at once
 /// ([`SegRequest::hold_bound`]). A held read beyond it is answered at once
-/// with the busy refusal (`SegRefusal::Unavailable`), never queued. The
+/// with the busy refusal (`SegRefusal::Busy`), never queued. The
 /// keeper also caps held reads across its connections.
 pub(super) const HELD_PER_CONNECTION: usize = 256;
 
@@ -95,7 +95,7 @@ pub async fn serve_connection(
 ///
 /// - sends GOAWAY, so the peer opens no new stream on it;
 /// - answers every stream it has not decided, held reads included, with the
-///   definite busy refusal (`SegRefusal::Unavailable`): nothing was done;
+///   definite refusal `SegRefusal::PeerExpired`: nothing was done;
 /// - delivers the replies of decisions already running: they were taken
 ///   while the peer was authenticated, and dropping them would leave their
 ///   outcome unknown;
@@ -222,7 +222,7 @@ async fn serve_stream(
         if ended {
             // The peer's certificate expired (SPEC §7.4): decide nothing more.
             drop(permit);
-            let reply = charged(&SegReply::Refused(SegRefusal::Unavailable), &budget)?;
+            let reply = charged(&SegReply::Refused(SegRefusal::PeerExpired), &budget)?;
             return respond(&mut response, reply).await;
         }
         let (decider, by, charge) = (Arc::clone(&service), caller.clone(), budget.clone());
@@ -249,10 +249,10 @@ async fn serve_stream(
                         _ = poll_fn(|context| response.poll_reset(context)) => return Err(Reason::CANCEL),
                         // The peer's certificate expired (SPEC §7.4): the hold is withdrawn.
                         () = async { let _ = expired.wait_for(|expired| *expired).await; } => {
-                            SegReply::Refused(SegRefusal::Unavailable)
+                            SegReply::Refused(SegRefusal::PeerExpired)
                         }
                     },
-                    Err(_) => SegReply::Refused(SegRefusal::Unavailable),
+                    Err(_) => SegReply::Refused(SegRefusal::Busy),
                 };
                 charged(&reply, &budget)?
             }

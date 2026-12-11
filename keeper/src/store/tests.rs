@@ -692,7 +692,7 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     };
     let send = |store: &SegmentStore, mutation| receive(store, &peer, mutation);
     let refused = SegReply::Refused(SegRefusal::NotInScope);
-    let busy = SegReply::Refused(SegRefusal::Unavailable);
+    let busy = SegReply::Refused(SegRefusal::Busy);
     let ack = |seq| SegReply::OwnerAdvanced { seq };
     let read = |store: &SegmentStore, reader: &Caller, cursor| {
         let request = SegRequest::ReadAdvances { delivered: None,
@@ -1831,7 +1831,7 @@ fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
     let read = |view| store.step(&caller(), SegRequest::ReadAdvances { delivered: None,
         stream: stream.clone(), interval: stream.range.clone(), cursor: Some(old.clone()), view, limit: 1,
     }).unwrap();
-    let busy = SegReply::Refused(SegRefusal::Unavailable);
+    let busy = SegReply::Refused(SegRefusal::Busy);
     assert_eq!(read(1), busy);
     for (member, at_us) in [(source, 11), (added, 7)] {
         assert_eq!(read(2), busy);
@@ -1943,6 +1943,6 @@ fn a_departed_predecessor_owner_accepts_catchup_within_grace() {
 
     // Once the predecessor view grace window elapses, Catchup is refused.
     now.store(WALL_US + 60_000_000, Ordering::SeqCst);
-    assert_eq!(store.step(&owner_caller, catchup).unwrap(), SegReply::Refused(SegRefusal::Unavailable));
+    assert_eq!(store.step(&owner_caller, catchup).unwrap(), SegReply::Refused(SegRefusal::Busy));
     assert!(store.take_owner_catchups(4).is_empty());
 }

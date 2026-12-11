@@ -383,13 +383,16 @@ fn decode_refusal(input: &mut WireReader<'_>) -> Option<SegRefusal> {
         },
         14 => SegRefusal::Forged,
         15 => SegRefusal::Expired,
-        16 => SegRefusal::Unavailable,
+        16 => SegRefusal::ClockAhead,
         17 => SegRefusal::Draining,
         18 => SegRefusal::Equivocated {
             held: input.option_seal()?,
         },
         20 => SegRefusal::PlainRootMismatch { seal: input.seal()? },
         21 => SegRefusal::CursorExpired { floor: input.cursor()? },
+        22 => SegRefusal::Busy,
+        23 => SegRefusal::PeerExpired,
+        24 => SegRefusal::Stopping,
         _ => return None,
     })
 }

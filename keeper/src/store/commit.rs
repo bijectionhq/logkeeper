@@ -79,6 +79,7 @@ struct Shared {
     queue: Mutex<Queue>,
     changed: Condvar,
     published: RwLock<Published>,
+    advance_work: Arc<tokio::sync::Notify>,
     started_at: Instant,
     clock: WallClock,
     #[cfg(test)]
@@ -95,6 +96,7 @@ impl Committer {
         initial: Published,
         wal: Wal,
         clock: WallClock,
+        advance_work: Arc<tokio::sync::Notify>,
         hooks: CommitHooks,
     ) -> io::Result<Self> {
         #[cfg(not(test))]
@@ -114,6 +116,7 @@ impl Committer {
             }),
             changed: Condvar::new(),
             published: RwLock::new(initial),
+            advance_work,
             started_at: Instant::now(),
             clock,
             #[cfg(test)]
@@ -371,8 +374,12 @@ fn flush(
         if let Change::Forget { id, issued_ms } = &change {
             forgotten.push((*id, *issued_ms));
         }
+        let advances = matches!(&change, Change::Advance { .. });
         change.apply(&mut shared.published.write(), now_ms, Replay::All, false)
             .map_err(|refusal| super::format::corrupt(&format!("durable event refused: {refusal:?}")))?;
+        if advances {
+            shared.advance_work.notify_one();
+        }
     }
     let mut queue = shared.queue.lock();
     // Only advance admission's floor after the retirement is durable. While

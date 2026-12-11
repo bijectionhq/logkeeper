@@ -249,7 +249,7 @@ async fn at_its_peers_certificate_end_a_connection_decides_nothing_more_and_clos
         Ok::<_, h2::Error>(wire::decode_reply(&receive_body(response.into_body(), len).await.unwrap()).unwrap())
     };
     match timeout(DEADLINE, late).await.unwrap() {
-        Ok(reply) => assert_eq!(reply, SegReply::Refused(SegRefusal::Unavailable)),
+        Ok(reply) => assert_eq!(reply, SegReply::Refused(SegRefusal::PeerExpired)),
         Err(error) => assert!(error.is_go_away() || error.reason() == Some(Reason::REFUSED_STREAM), "{error}"),
     }
 
@@ -398,7 +398,7 @@ mod held {
         settle(&service, 1).await;
         assert_eq!(
             receive(send_held(&sender, 0, 10_000).await).await,
-            SegReply::Refused(SegRefusal::Unavailable),
+            SegReply::Refused(SegRefusal::Busy),
             "past the cap a held read is refused at once, not queued",
         );
 
@@ -423,7 +423,7 @@ mod held {
         ).await;
         let held = send_held(&sender, 0, 10_000).await;
         settle(&service, 1).await;
-        assert_eq!(receive(held).await, SegReply::Refused(SegRefusal::Unavailable));
+        assert_eq!(receive(held).await, SegReply::Refused(SegRefusal::PeerExpired));
         assert!(wall_ms() > through);
         settle(&service, 0).await;
         let error = timeout(DEADLINE, server).await.unwrap().unwrap().unwrap_err();

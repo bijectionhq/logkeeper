@@ -25,6 +25,7 @@ logkeeper-law = { path = "../law" }
 logkeeper-proto = { path = "../proto" }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"], optional = true }
+tokio = { version = "1", features = ["sync"] }
 
 [target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
 libc = "0.2"

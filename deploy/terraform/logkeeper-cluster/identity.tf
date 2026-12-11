@@ -115,7 +115,7 @@ resource "aws_iam_role_policy" "keeper_registers" {
   role = aws_iam_role.keeper.name
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       {
         Sid       = "KeeperRegistersList"
         Effect    = "Allow"
@@ -129,6 +129,13 @@ resource "aws_iam_role_policy" "keeper_registers" {
         Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
         Resource = "${local.registers_arn}/${local.keeper_prefix}*"
       },
-    ]
+      ], var.advance_directory == null ? [] : [{
+        Sid    = "KeeperAdvanceDirectory"
+        Effect = "Allow"
+        Action = ["s3:GetObject", "s3:PutObject"]
+        Resource = [for pool in var.advance_directory.pools :
+          "${local.registers_arn}/dir/${var.cell}/${pool}/*"
+        ]
+    }])
   })
 }

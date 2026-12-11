@@ -25,6 +25,10 @@ pub(crate) struct RateWork {
 }
 
 impl RateWork {
+    pub(crate) fn deadline(&self) -> Option<i64> {
+        self.queue.first_key_value().map(|(&(at, _), _)| at)
+    }
+
     pub(crate) fn at(&mut self, stream: AdvanceStream, at: i64) {
         if let Some(key) = self.pending.get(&stream).copied() {
             if key.0 <= at { return; }

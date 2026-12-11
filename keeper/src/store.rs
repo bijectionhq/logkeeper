@@ -73,6 +73,7 @@ pub struct SegmentStore {
     source_wals: SourceWals,
     source_leases: SourceLeases,
     owner_journals: OwnerJournals,
+    advance_work: Arc<tokio::sync::Notify>,
     // Retain the directory lock until the commit worker has stopped.
     _lock: File,
     witness: Mutex<WitnessState>,
@@ -118,17 +119,21 @@ impl SegmentStore {
         });
         let mut published = Published { segments, advances: AdvanceFeed::unloaded() };
         let wal = Wal::open(dir, &mut published)?;
-        let owner_journals = OwnerJournals::open(dir, keeper, cell)?;
+        let advance_work = Arc::new(tokio::sync::Notify::new());
+        let owner_journals = OwnerJournals::open(dir, keeper, cell, Arc::clone(&advance_work))?;
         published.advances.prune(clock(), usize::MAX);
         let source_wals = SourceWals::open(dir)?;
         let source_leases = SourceLeases::open(dir, keeper, published.advances.generation())?;
-        let commit = Committer::start(published, wal, Arc::clone(&clock), hooks)?;
+        let commit = Committer::start(published, wal, Arc::clone(&clock), Arc::clone(&advance_work), hooks)?;
+        // A replayed WAL can already have delivery work.
+        advance_work.notify_one();
         let store = Self {
             dir: dir.to_path_buf(),
             commit,
             source_wals,
             source_leases,
             owner_journals,
+            advance_work,
             _lock: lock,
             witness,
             started_at: Instant::now(),
@@ -178,7 +183,7 @@ impl SegmentStore {
     }
 
     /// Stop holding reads, when the keeper stops serving: every held read
-    /// decides again at once, and a later hold is refused as busy.
+    /// decides again at once, and a later hold is refused as stopping.
     pub fn end_holds(&self) {
         self.owner_journals.end_holds();
     }
@@ -191,6 +196,11 @@ impl SegmentStore {
         &self, stream: &AdvanceStream, after: Option<&OutboxPosition>, limit: usize,
     ) -> io::Result<OutboxRead> {
         self.commit.advance_outbox(stream, after, limit)
+    }
+
+    /// The keeper-wide wake for durable dispatch, owner catch-up, and range activity.
+    pub fn advance_work(&self) -> &tokio::sync::Notify {
+        &self.advance_work
     }
 
     /// Take a bounded batch of feed keys whose retained WAL evidence may need
@@ -372,7 +382,7 @@ impl SegmentStore {
                 }
                 self.note_witness_ahead(signed.at_us, wall);
             }
-            SegReply::Refused(SegRefusal::Unavailable) => eprintln!(
+            SegReply::Refused(SegRefusal::ClockAhead) => eprintln!(
                 "logkeeper keeper: refusing to sign a witness: wall clock {wall} µs jumped more \
                  than {:?} past the last signed time {before:?} µs",
                 crate::core::MAX_WITNESS_STEP,

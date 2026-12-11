@@ -1,6 +1,6 @@
 //! WAL and checkpoint work are delivered by independent owner lanes.
 
-use std::{collections::{BTreeMap, HashMap, HashSet}, io, sync::Arc, time::Duration};
+use std::{collections::{BTreeMap, HashMap}, io, sync::Arc, time::Duration};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use logkeeper_contract::{AdvanceStream, BoxFuture, FeedKey, IdentityVerifier, KeeperId, OwnerReadError, Scope, SourceIncarnation, join_bounded};
@@ -14,7 +14,7 @@ use crate::{AdvanceDelivery, AdvanceForwarder, range_policy::{self, RangeProposa
 
 const TURN: Duration = Duration::from_secs(3);
 const RETRY: Duration = Duration::from_millis(250);
-const DISPATCH: Duration = Duration::from_millis(50);
+const MAX_RETRY: Duration = Duration::from_secs(30);
 const CATCHUP_INTERVAL: Duration = Duration::from_secs(2);
 const HANDOFF_GRACE: Duration = Duration::from_secs(60);
 const BATCH: usize = 128;
@@ -74,7 +74,6 @@ struct Drain {
 
 pub(crate) struct RoutingPublisher {
     updates: mpsc::UnboundedSender<RoutingUpdate>,
-    discovered: mpsc::UnboundedReceiver<Scope>,
     proposals: mpsc::UnboundedReceiver<RangeProposal>,
     drains: mpsc::UnboundedSender<Drain>,
 }
@@ -88,9 +87,7 @@ impl RoutingPublisher {
         receiver
     }
 
-    pub(crate) fn discovered(&mut self) -> Vec<Scope> {
-        (0..BATCH).map_while(|_| self.discovered.try_recv().ok()).collect()
-    }    pub(crate) fn proposals(&mut self) -> Vec<RangeProposal> {
+    pub(crate) fn proposals(&mut self) -> Vec<RangeProposal> {
         (0..BATCH).map_while(|_| self.proposals.try_recv().ok()).collect()
     }
 
@@ -100,14 +97,13 @@ pub(crate) fn start(
     store: Arc<SegmentStore>, stop: CancellationToken, background: &mut JoinSet<io::Result<()>>,
 ) -> RoutingPublisher {
     let (updates, receive) = mpsc::unbounded_channel();
-    let (discovered, events) = mpsc::unbounded_channel();
     let (proposals, proposals_read) = mpsc::unbounded_channel();
     let (drains, drain_requests) = mpsc::unbounded_channel();
     background.spawn(async move {
-        let _ = stop.run_until_cancelled(run(store, receive, discovered, proposals, drain_requests)).await;
+        let _ = stop.run_until_cancelled(run(store, receive, proposals, drain_requests)).await;
         Ok(())
     });
-    RoutingPublisher { updates, discovered: events, proposals: proposals_read, drains }
+    RoutingPublisher { updates, proposals: proposals_read, drains }
 }
 
 struct ActiveView {
@@ -146,24 +142,21 @@ struct Signals {
 
 async fn run(
     store: Arc<SegmentStore>, mut updates: mpsc::UnboundedReceiver<RoutingUpdate>,
-    discovered: mpsc::UnboundedSender<Scope>, proposals: mpsc::UnboundedSender<RangeProposal>,
+    proposals: mpsc::UnboundedSender<RangeProposal>,
     mut drains: mpsc::UnboundedReceiver<Drain>,
 ) {
     let mut views = HashMap::<Scope, ActiveView>::new();
-    let mut waiting = HashSet::new();
     let (retry, mut retries) = mpsc::unbounded_channel::<(u64, AdvanceStream)>();
     let mut rate_work = RateWork::default();
     let capacity = Arc::new(Semaphore::new(CONCURRENT));
-    let mut tick = tokio::time::interval(DISPATCH);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        let deadline = rate_work.deadline();
         tokio::select! {
             update = updates.recv() => {
                 let Some(update) = update else { return };
                 if views.get(&update.scope).is_some_and(|prior| {
                     (update.epoch, update.transport_revision) <= (prior.epoch, prior.transport_revision)
                 }) { continue; }
-                waiting.remove(&update.scope);
                 let members: Arc<[KeeperId]> = update.view.members.iter().map(|member| member.keeper).collect();
                 let streams: BTreeMap<_, _> = update.view.ranges.into_iter().map(|range| {
                     let stream = AdvanceStream { scope: update.scope.clone(), range: range.bounds, birth: range.birth };
@@ -232,16 +225,18 @@ async fn run(
                     rate_work.at(stream, logkeeper_keeper::wall_us().saturating_add(5_000_000));
                 }
             }
-            _ = tick.tick() => {
-                for (scope, key) in store.take_advance_dispatch(BATCH) {
+            () = dispatch_due(&store, deadline) => {
+                let dispatched = store.take_advance_dispatch(BATCH);
+                if dispatched.len() == BATCH { store.advance_work().notify_one(); }
+                for (scope, key) in dispatched {
                     if let Some(view) = views.get(&scope) {
                         if let Some((_, route)) = view.streams.range(..=key).next_back() { route.source(); }
-                    } else if waiting.insert(scope.clone()) {
-                        let _ = discovered.send(scope);
                     }
                 }
                 let now = logkeeper_keeper::wall_us();
-                for stream in store.take_range_activity(BATCH) {
+                let traffic = store.take_range_activity(BATCH);
+                if traffic.len() == BATCH { store.advance_work().notify_one(); }
+                for stream in traffic {
                     rate_work.at(stream, now);
                 }
                 for stream in rate_work.take(now, BATCH) {
@@ -264,14 +259,18 @@ async fn run(
                     }
                     if let Some(at) = load.reconsider_at_us { rate_work.at(stream, at); }
                 }
-                for stream in store.take_checkpoint_dispatch(BATCH) {
+                let checkpoints = store.take_checkpoint_dispatch(BATCH);
+                if checkpoints.len() == BATCH { store.advance_work().notify_one(); }
+                for stream in checkpoints {
                     if let Some(route) = views.get(&stream.scope).and_then(|view| {
                         view.streams.get(&stream.range.start).filter(|route| route.stream == stream).or_else(|| view.closed.get(&stream))
                     }) {
                         route.checkpoint();
                     }
                 }
-                for work in store.take_owner_catchups(BATCH) {
+                let catchups = store.take_owner_catchups(BATCH);
+                if catchups.len() == BATCH { store.advance_work().notify_one(); }
+                for work in catchups {
                     let (stream, epoch) = match &work {
                         OwnerCatchup::Cold { stream, view, .. } | OwnerCatchup::Deliver { stream, view, .. } => (stream, *view),
                     };
@@ -298,6 +297,24 @@ async fn run(
             }
         }
     }
+}
+
+async fn dispatch_due(store: &SegmentStore, deadline: Option<i64>) {
+    match deadline {
+        Some(at) => {
+            let delay_us = at.saturating_sub(logkeeper_keeper::wall_us()).max(0) as u64;
+            tokio::select! {
+                () = store.advance_work().notified() => {}
+                () = tokio::time::sleep(Duration::from_micros(delay_us)) => {}
+            }
+        }
+        None => store.advance_work().notified().await,
+    }
+}
+
+async fn backoff(delay: &mut Duration) {
+    tokio::time::sleep(*delay).await;
+    *delay = delay.saturating_mul(2).min(MAX_RETRY);
 }
 
 impl Route {
@@ -466,8 +483,9 @@ async fn drain_routes(
             let (forwarder, route, cut, capacity) = (forwarder.clone(), route.clone(), cut.clone(), capacity.clone());
             tasks.spawn(async move {
                 let deliver = async {
+                    let mut delay = RETRY;
                     while !try_deliver_cut(&forwarder, owner, &cut, &capacity).await {
-                        tokio::time::sleep(RETRY).await;
+                        backoff(&mut delay).await;
                     }
                 };
                 route.run_until_cancelled(deliver).await.is_some()
@@ -506,6 +524,7 @@ async fn source_lane(
     // Every newly applied route certifies its own view, including if its local
     // WAL is idle. After a successful cut, wait for WAL work without a sweep.
     loop {
+        let mut delay = RETRY;
         loop {
             let store = store.clone();
             let scope = scope.clone();
@@ -516,7 +535,7 @@ async fn source_lane(
             }
             // A view change can reach this source before the owner. Refresh
             // the promise after a failed delivery even without any new WAL.
-            tokio::time::sleep(RETRY).await;
+            backoff(&mut delay).await;
         }
         ready.notified().await;
     }
@@ -525,6 +544,7 @@ async fn source_lane(
 async fn forward_boundary(
     store: &Arc<SegmentStore>, predecessor: &AdvanceStream, successor: &AdvanceForwarder, owner: KeeperId, capacity: &Semaphore,
 ) {
+    let mut delay = RETRY;
     let marker = loop {
         let permit = capacity.acquire().await.expect("boundary numbering capacity");
         let (store, stream) = (store.clone(), (*predecessor).clone());
@@ -536,14 +556,15 @@ async fn forward_boundary(
         if let Ok(Ok(Some(backfill))) = result && let Some(marker) = backfill.marker {
             break marker;
         }
-        tokio::time::sleep(RETRY).await;
+        backoff(&mut delay).await;
     };
+    let mut delay = RETRY;
     loop {
         let permit = capacity.acquire().await.expect("boundary forwarding capacity");
         let result = tokio::time::timeout(TURN, successor.send_boundary(owner, marker.clone())).await;
         drop(permit);
         if matches!(result, Ok(Ok(()))) { return; }
-        tokio::time::sleep(RETRY).await;
+        backoff(&mut delay).await;
     }
 }
 
@@ -553,6 +574,7 @@ async fn finish_range(
 ) {
     let mut cursors = Vec::with_capacity(successors.len());
     for successor in successors {
+        let mut delay = RETRY;
         let cursor = loop {
             let mut found = None;
             for &candidate in successor.owners() {
@@ -565,16 +587,17 @@ async fn finish_range(
                 }
             }
             if let Some(cursor) = found { break cursor; }
-            tokio::time::sleep(RETRY).await;
+            backoff(&mut delay).await;
         };
         cursors.push(cursor);
     }
+    let mut delay = RETRY;
     loop {
         let permit = capacity.acquire().await.expect("range closure capacity");
         let result = tokio::time::timeout(TURN, predecessor.finish(owner, transition, cursors.clone())).await;
         drop(permit);
         if matches!(result, Ok(Ok(()))) { return; }
-        tokio::time::sleep(RETRY).await;
+        backoff(&mut delay).await;
     }
 }
 
@@ -582,17 +605,18 @@ async fn checkpoint_lane(forwarder: &AdvanceForwarder, owner: KeeperId, ready: &
     let mut after = None;
     loop {
         ready.notified().await;
+        let mut delay = RETRY;
         loop {
             if reset.swap(false, Ordering::AcqRel) { after = None; }
             let permit = capacity.acquire().await.expect("checkpoint capacity");
             let result = tokio::time::timeout(TURN, forwarder.replicate_checkpoint(owner, after.as_ref())).await;
             drop(permit);
             match result {
-                Ok(Ok(Some(position))) => after = Some(position),
+                Ok(Ok(Some(position))) => { after = Some(position); delay = RETRY; }
                 Ok(Ok(None)) => break,
                 result => {
                     if matches!(result, Ok(Err(OwnerReadError::Busy))) { after = None; }
-                    tokio::time::sleep(RETRY).await;
+                    backoff(&mut delay).await;
                 }
             }
         }
@@ -601,16 +625,17 @@ async fn checkpoint_lane(forwarder: &AdvanceForwarder, owner: KeeperId, ready: &
 
 async fn handoff_lane(forwarder: &AdvanceForwarder, owner: KeeperId, previous: u64, capacity: &Semaphore) {
     let mut after = None;
+    let mut delay = RETRY;
     loop {
         let permit = capacity.acquire().await.expect("checkpoint hand-off capacity");
         let result = tokio::time::timeout(TURN, forwarder.hand_off_checkpoint(owner, previous, after.as_ref())).await;
         drop(permit);
         match result {
-            Ok(Ok(Some(position))) => after = Some(position),
+            Ok(Ok(Some(position))) => { after = Some(position); delay = RETRY; }
             Ok(Ok(None)) => return,
             result => {
                 if matches!(result, Ok(Err(OwnerReadError::Busy))) { after = None; }
-                tokio::time::sleep(RETRY).await;
+                backoff(&mut delay).await;
             }
         }
     }

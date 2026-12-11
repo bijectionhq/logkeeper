@@ -75,10 +75,11 @@ pub(in crate::store) struct OwnerJournals {
     views: Views,
     traffic: Mutex<Traffic>,
     holds: Holds,
+    advance_work: Arc<tokio::sync::Notify>,
 }
 
 impl OwnerJournals {
-    pub(in crate::store) fn open(store: &Path, owner: KeeperId, cell: Option<CellId>) -> io::Result<Self> {
+    pub(in crate::store) fn open(store: &Path, owner: KeeperId, cell: Option<CellId>, advance_work: Arc<tokio::sync::Notify>) -> io::Result<Self> {
         let dir = store.join("advance-owner");
         ensure_dir(&dir)?;
         sync_directory(store)?;
@@ -86,6 +87,7 @@ impl OwnerJournals {
             dir, cell, owner, journals: Mutex::default(), deadlines: Mutex::default(),
             dispatch: Mutex::default(), catchups: Mutex::default(),
             views: Views::default(), traffic: Mutex::default(), holds: Holds::new(MAX_HELD_ADVANCES),
+            advance_work,
         })
     }
 
@@ -140,7 +142,7 @@ impl OwnerJournals {
         }
 
         let Some(access) = self.views.get(&stream, view, now_us, false) else {
-            return Ok(SegReply::Refused(SegRefusal::Unavailable));
+            return Ok(SegReply::Refused(SegRefusal::Busy));
         };
         if let OwnerMutation::Catchup { generation } = &mutation {
             let member = access.members.binary_search_by_key(&self.owner, |member| member.keeper).is_ok()
@@ -150,7 +152,7 @@ impl OwnerJournals {
             {
                 return Ok(SegReply::OwnerAdvanced { seq: 0 });
             }
-            return Ok(SegReply::Refused(SegRefusal::Unavailable));
+            return Ok(SegReply::Refused(SegRefusal::Busy));
         }
         let allowed = match &mutation {
             OwnerMutation::Backfill { source, .. } | OwnerMutation::Watermark { source, .. } => access.members.binary_search(source).is_ok(),
@@ -175,7 +177,7 @@ impl OwnerJournals {
             OwnerMutation::Catchup { .. } => false,
         };
         if !allowed || !access.owners.contains(&self.owner) {
-            return Ok(SegReply::Refused(SegRefusal::Unavailable));
+            return Ok(SegReply::Refused(SegRefusal::Busy));
         }
         if matches!(mutation, OwnerMutation::Load) {
             return Ok(SegReply::AdvanceLoad(self.traffic.lock().read(&stream, now_us)));
@@ -196,7 +198,7 @@ impl OwnerJournals {
                     || journal.state.has_predecessor_marks(view, *transition, &access.members, MAINTENANCE_BATCH),
                 _ => true,
             };
-            if !ready { return Ok(SegReply::Refused(SegRefusal::Unavailable)); }
+            if !ready { return Ok(SegReply::Refused(SegRefusal::Busy)); }
             let high = journal.state.high();
             let key = match &mutation {
                 OwnerMutation::Forward(advance) if access.closing.is_none() => Some(advance.evidence.feed_key.clone()),
@@ -209,6 +211,7 @@ impl OwnerJournals {
             }
             if let Some(key) = key && journal.state.high() > high {
                 self.traffic.lock().record(&stream, key, now_us);
+                self.advance_work.notify_one();
             }
             Ok(reply)
         })
@@ -222,7 +225,7 @@ impl OwnerJournals {
             return Ok(SegReply::Refused(refusal));
         }
         let Some(access) = self.views.get(&stream, view, now_us, true).filter(|access| access.owners.contains(&self.owner)) else {
-            return Ok(SegReply::Refused(SegRefusal::Unavailable));
+            return Ok(SegReply::Refused(SegRefusal::Busy));
         };
         self.with_journal(stream.clone(), |journal| {
             let page = (|| {
@@ -255,7 +258,7 @@ impl OwnerJournals {
 
     /// A held position read: its answer now, or a wake-up admitted under
     /// the stream's journal lock once the tail was seen not to pass `hold`.
-    /// Past the cap, or once holds ended, it is refused as busy at once.
+    /// The cap and the end of serving each give a definite refusal.
     pub(in crate::store) fn hold(
         &self, caller: &Caller, stream: AdvanceStream, view: u64, hold: &AdvanceHold, now_us: i64,
     ) -> io::Result<Held> {
@@ -265,7 +268,8 @@ impl OwnerJournals {
             }
             match self.holds.admit(&stream, hold) {
                 Ok(wake) => Held::Wait(wake),
-                Err(Refused::Full | Refused::Ended) => Held::Answer(SegReply::Refused(SegRefusal::Unavailable)),
+                Err(Refused::Full) => Held::Answer(SegReply::Refused(SegRefusal::Busy)),
+                Err(Refused::Ended) => Held::Answer(SegReply::Refused(SegRefusal::Stopping)),
             }
         };
         self.decide_position(caller, stream.clone(), view, Some(hold), now_us, admitted, Held::Answer)
@@ -285,7 +289,7 @@ impl OwnerJournals {
             return Ok(answer(SegReply::Refused(SegRefusal::Malformed)));
         }
         let Some(access) = self.views.get(&stream, view, now_us, true).filter(|access| access.owners.contains(&self.owner)) else {
-            return Ok(answer(SegReply::Refused(SegRefusal::Unavailable)));
+            return Ok(answer(SegReply::Refused(SegRefusal::Busy)));
         };
         self.with_journal(stream.clone(), |journal| {
             let closed = journal.state.closed().is_some();
@@ -296,7 +300,7 @@ impl OwnerJournals {
             };
             if !ready {
                 self.queue_catchup(OwnerCatchup::Cold { stream, view, generation: journal.state.generation() });
-                return Ok(answer(SegReply::Refused(SegRefusal::Unavailable)));
+                return Ok(answer(SegReply::Refused(SegRefusal::Busy)));
             }
             let tail = journal.state.tail();
             Ok(match hold {
@@ -320,7 +324,7 @@ impl OwnerJournals {
         }
         self.with_journal(cursor.stream.clone(), |journal| Ok(match journal.writable() {
             Ok(()) => journal.state.replay_vector(&cursor).map_or_else(replay_refusal, SegReply::AdvanceReplayVector),
-            Err(_) => SegReply::Refused(SegRefusal::Unavailable),
+            Err(_) => SegReply::Refused(SegRefusal::Busy),
         }))
     }
 
@@ -333,7 +337,7 @@ impl OwnerJournals {
             return Ok(SegReply::Refused(refusal));
         }
         let Some(access) = self.views.get(&stream, view, now_us, true).filter(|access| access.owners.contains(&self.owner)) else {
-            return Ok(SegReply::Refused(SegRefusal::Unavailable));
+            return Ok(SegReply::Refused(SegRefusal::Busy));
         };
         self.with_journal(stream.clone(), |journal| {
             let page = (|| {
@@ -369,7 +373,7 @@ impl OwnerJournals {
             return SegReply::Refused(SegRefusal::Malformed);
         }
         self.views.routing(scope, interval, held).map(SegReply::AdvanceRoutes)
-            .unwrap_or(SegReply::Refused(SegRefusal::Unavailable))
+            .unwrap_or(SegReply::Refused(SegRefusal::Busy))
     }
 
     fn authorize_read(&self, caller: &Caller, stream: &AdvanceStream) -> Option<SegRefusal> {
@@ -437,6 +441,7 @@ impl OwnerJournals {
         let outcome = operation(journal);
         if outcome.is_ok() && journal.state.last_checkpoint() > before {
             self.dispatch.lock().push(stream.clone());
+            self.advance_work.notify_one();
         }
         self.publish(&stream, slot.journal.as_ref(), outcome.is_ok());
         self.reschedule(&mut slot, &stream, digest);
@@ -476,6 +481,7 @@ impl OwnerJournals {
             let result = journal.maintain(now_us, now_us >= keep_until);
             if result.is_ok() && journal.state.last_checkpoint() > before {
                 self.dispatch.lock().push(stream.clone());
+            self.advance_work.notify_one();
             }
             self.publish(&stream, slot.journal.as_ref(), result.is_ok());
             self.reschedule(&mut slot, &stream, digest);
@@ -508,11 +514,12 @@ impl OwnerJournals {
             return false;
         }
         catchups.push(work);
+        self.advance_work.notify_one();
         true
     }
 
     fn catch_up_on_busy(&self, stream: AdvanceStream, view: u64, generation: u128, reply: &SegReply) {
-        if matches!(reply, SegReply::Refused(SegRefusal::Unavailable)) {
+        if matches!(reply, SegReply::Refused(SegRefusal::Busy)) {
             self.queue_catchup(OwnerCatchup::Cold { stream, view, generation });
         }
     }
@@ -542,7 +549,7 @@ impl OwnerJournals {
 
 fn apply(journal: &mut OwnerJournal, mutation: OwnerMutation, now_us: i64, view: u64) -> io::Result<SegReply> {
     let ack = |seq| SegReply::OwnerAdvanced { seq };
-    let busy = SegReply::Refused(SegRefusal::Unavailable);
+    let busy = SegReply::Refused(SegRefusal::Busy);
     Ok(match mutation {
         OwnerMutation::Backfill { source, floor, through } => {
             journal.writable()?;
@@ -599,6 +606,6 @@ fn replay_refusal(error: OwnerReadError) -> SegReply {
     SegReply::Refused(match error {
         OwnerReadError::CursorExpired { floor } => SegRefusal::CursorExpired { floor },
         OwnerReadError::Invalid => SegRefusal::Malformed,
-        OwnerReadError::Busy | OwnerReadError::Unavailable => SegRefusal::Unavailable,
+        OwnerReadError::Busy | OwnerReadError::Unavailable => SegRefusal::Busy,
     })
 }

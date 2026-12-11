@@ -125,6 +125,7 @@ locals {
     cell                = var.cell
     pool                = local.keeper_pool
     registers_bucket    = local.registers_bucket_name
+    advance_directory   = var.advance_directory
     quiet_ms            = var.timings.quiet_ms
     segment_expiry_secs = var.timings.segment_expiry_secs
     hint_ttl_secs       = var.timings.hint_ttl_secs

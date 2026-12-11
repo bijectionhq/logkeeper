@@ -18,8 +18,8 @@ mod tests;
 /// to IDEAL §0 (`0xFF`); the byte now counts down. `0xF1` carried a record as
 /// its sealed bytes alone (`masking u8 ‖ nonce ‖ ct ‖ tag`, the masking bit
 /// derived from the leading byte, not encoded apart); `0xF0` adds the
-/// segment-free `Witness` request and its `Witnessed` reply; `0xEF` adds the
-/// [`SegRefusal::Unavailable`](crate::SegRefusal::Unavailable) refusal
+/// segment-free `Witness` request and its `Witnessed` reply; `0xEF` adds
+/// the witness clock-jump refusal
 /// (a keeper clock that jumped past its last witness); `0xEE` (HEADS-v1)
 /// carries the 152-byte seal (`previous_last`, `previous`) and adds
 /// [`SegRefusal::Equivocated`](crate::SegRefusal::Equivocated).
@@ -37,7 +37,8 @@ mod tests;
 /// `0xDE` adds the held advance-position read (an optional hold after the
 /// view) and its `AdvanceElapsed` reply (`0x92`).
 /// `0xDD` adds owner catchup and admits log format 21.
-pub const VERSION: u8 = 0xDD;
+/// `0xDC` distinguishes clock jumps, busy decisions, expired peers and shutdown.
+pub const VERSION: u8 = 0xDC;
 
 /// The persisted event version, also recorded in segment WAL and checkpoint headers.
 pub const EVENT_VERSION: u8 = 0xE6;

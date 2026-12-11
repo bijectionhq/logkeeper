@@ -53,7 +53,7 @@ fn a_witness_is_signed_for_the_keepers_own_cell_only_and_touches_nothing() {
 /// The signed witness time is monotone per keeper: a clock that goes
 /// backwards signs the last value; one that jumps more than
 /// `MAX_WITNESS_STEP` past it (beyond the monotonic time elapsed)
-/// refuses `SegRefusal::Unavailable`; the restored last value bounds a restart.
+/// refuses `SegRefusal::ClockAhead`; the restored last value bounds a restart.
 #[test]
 fn witness_time_never_goes_backwards_and_refuses_a_wild_jump() {
     let ids = Arc::new(TestIdentities::new());
@@ -80,7 +80,7 @@ fn witness_time_never_goes_backwards_and_refuses_a_wild_jump() {
     assert_eq!(ask(&mut k, 2, base + step_us), Ok(base + step_us));
     // A jump beyond it refuses and changes nothing.
     let wild = base + step_us + 2 * step_us;
-    assert_eq!(ask(&mut k, 3, wild), Err(SegRefusal::Unavailable));
+    assert_eq!(ask(&mut k, 3, wild), Err(SegRefusal::ClockAhead));
     assert_eq!(k.last(), Some(base + step_us));
     // Monotonic time elapsed widens the bound: an idle keeper is not stuck.
     let idle_ms = u64::try_from(2 * step_us / 1000).unwrap();
@@ -92,6 +92,6 @@ fn witness_time_never_goes_backwards_and_refuses_a_wild_jump() {
     // The bound then applies from the restarted keeper's first signature.
     assert_eq!(
         ask(&mut restarted, 1, wild + 2 * step_us),
-        Err(SegRefusal::Unavailable)
+        Err(SegRefusal::ClockAhead)
     );
 }

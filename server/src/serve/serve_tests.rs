@@ -787,7 +787,7 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
                         assert!(page.entries.is_empty());
                         return page.complete_through.unwrap();
                     }
-                    SegReply::Refused(SegRefusal::Unavailable) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    SegReply::Refused(SegRefusal::Busy) => tokio::time::sleep(Duration::from_millis(10)).await,
                     other => panic!("unexpected idle owner response {other:?}"),
                 }
             }
@@ -859,7 +859,7 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
     }).unwrap() else { panic!("cold journal origin"); };
     assert_eq!(cold.step(&caller(90, scope.pool.clone()), SegRequest::AdvancePosition {
         stream: stream.clone(), view: 2, hold: None,
-    }).unwrap(), SegReply::Refused(SegRefusal::Unavailable));
+    }).unwrap(), SegReply::Refused(SegRefusal::Busy));
     endpoints.write().unwrap().insert(owner, cold.clone());
     let routes = crate::forwarding::start(cold, stop.clone(), &mut tasks);
     routes.publish(crate::forwarding::RoutingUpdate {
@@ -983,7 +983,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
             loop {
                 match reader.call(owner, request.clone()).await.unwrap() {
                     SegReply::OwnerPage(page) if until(&page) => return page,
-                    SegReply::OwnerPage(_) | SegReply::Refused(SegRefusal::Unavailable) => {}
+                    SegReply::OwnerPage(_) | SegReply::Refused(SegRefusal::Busy) => {}
                     other => panic!("unexpected pool feed reply {other:?}"),
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1003,7 +1003,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
     install(2, &after_join, &workers);
     let join_owner = parent.owners(&ids(&after_join.members))[0];
     assert_eq!(reader.call(join_owner, read(2, &parent, Some(saved.clone()), 10)).await.unwrap(),
-        SegReply::Refused(SegRefusal::Unavailable), "a missing member cannot certify a new view");
+        SegReply::Refused(SegRefusal::Busy), "a missing member cannot certify a new view");
     publish(2, &after_join, Some((1, before.clone())), &workers);
     let ready = page(&reader, join_owner, read(2, &parent, Some(saved.clone()), 10), |page| page.complete_through.is_some()).await;
     assert_eq!(ends(&ready), [1].into());
@@ -1033,7 +1033,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
     publish(4, &split, Some((3, after_leave)), &workers);
     let chain = append(3, chain, &[backup, non_owner]);
     let left_owner = left.owners(&ids(&split.members))[0];
-    assert_eq!(reader.call(left_owner, read(4, &left, None, 10)).await.unwrap(), SegReply::Refused(SegRefusal::Unavailable));
+    assert_eq!(reader.call(left_owner, read(4, &left, None, 10)).await.unwrap(), SegReply::Refused(SegRefusal::Busy));
     block_markers.store(false, Ordering::Release);
     let terminal = page(&reader, owner, read(4, &parent, Some(leaf_cursor), 10), |page| !page.successors.is_empty()).await;
     assert!(terminal.entries.is_empty(), "the post-cut append must not reach the predecessor");

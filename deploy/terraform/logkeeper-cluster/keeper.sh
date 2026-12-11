@@ -268,7 +268,9 @@ render_config() {
             advertise: $address,
             ttl_secs: .hint_ttl_secs
         }
-    }' "$deployment"
+    } + (if .advance_directory == null then {} else {
+        advance_directory: (.advance_directory + {bucket: ("s3://" + .registers_bucket)})
+    } end)' "$deployment"
 }
 
 ssm_value() {

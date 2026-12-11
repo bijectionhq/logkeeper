@@ -62,11 +62,6 @@ impl Membership {
     pub(crate) async fn renew(
         &mut self, store: &SegmentStore, address: &str, renewed_ms: u64, ttl_ms: u64,
     ) {
-        for scope in self.routing.discovered() {
-            if !self.views.iter().any(|view| view.scope == scope) {
-                self.views.push(PoolView::new(scope, &self.objects, &self.identity));
-            }
-        }
         let identity = self.identity.as_ref();
         let mut changes = std::collections::HashMap::new();
         for proposal in self.routing.proposals() {

@@ -42,7 +42,7 @@ pub struct Config {
     #[serde(default)]
     pub sync_mode: SyncMode,
     /// `q`: writer silence before a non-writer fence is admitted. A cell
-    /// constant; writers use the same value (`NodeConfig::quiet_ms`).
+    /// constant; writers use the same value (`LogConfig::quiet`).
     pub quiet_ms: u64,
     /// Most live segments held (`Full` beyond).
     #[serde(default = "default_capacity")]
