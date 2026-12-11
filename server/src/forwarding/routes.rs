@@ -7,7 +7,7 @@ use logkeeper_contract::{AdvanceStream, KeeperId, OwnerReadError, Scope, SourceI
 use logkeeper_keeper::{SegmentStore, SourceCut};
 use logkeeper_net::Transport;
 use tokio::{
-    sync::{Notify, Semaphore, mpsc, oneshot},
+    sync::{Notify, Semaphore, oneshot, watch},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -25,7 +25,7 @@ pub(super) struct Route {
     pub(super) forwarder: Arc<AdvanceForwarder>,
     pub(super) local_owner: bool,
     pub(super) forward_source: bool,
-    pub(super) catchup: Option<mpsc::Sender<u128>>,
+    pub(super) catchup: Option<watch::Sender<Option<u128>>>,
 }
 
 impl Drop for Route {
@@ -139,7 +139,7 @@ impl Route {
             })
             .collect();
         let catchup = is_owner.then(|| {
-            let (send, receive) = mpsc::channel(1);
+            let (send, receive) = watch::channel(None);
             let (forwarder, stop) = (forwarder.clone(), stop.clone());
             let (targets, departed) = catchup_targets(&members, previous.map(|(_, owners)| owners));
             tokio::spawn(async move {
@@ -304,11 +304,16 @@ async fn catchup_lane(
     forwarder: Arc<AdvanceForwarder>,
     members: &[KeeperId],
     departed_owners: &[KeeperId],
-    mut requested: mpsc::Receiver<u128>,
+    mut requested: watch::Receiver<Option<u128>>,
     capacity: Arc<Semaphore>,
 ) {
     let handoff_until = tokio::time::Instant::now() + HANDOFF_GRACE;
-    while let Some(generation) = requested.recv().await {
+    while requested.changed().await.is_ok() {
+        // A stream needs recovery only for its most recently observed
+        // journal generation. Coalesce arrivals during a turn or its cooldown.
+        let Some(generation) = *requested.borrow_and_update() else {
+            continue;
+        };
         let extra = if tokio::time::Instant::now() < handoff_until {
             departed_owners
         } else {

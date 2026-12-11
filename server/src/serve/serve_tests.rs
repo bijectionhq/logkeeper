@@ -557,14 +557,14 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     let mut tasks = tokio::task::JoinSet::new();
     let routes =
         crate::forwarding::start(store.clone(), Default::default(), stop.clone(), &mut tasks);
-    routes.publish(crate::forwarding::RoutingUpdate {
+    assert!(routes.publish(crate::forwarding::RoutingUpdate {
         scope: stream.scope.clone(),
         epoch: 1,
         transport_revision: 0,
         transport: gate,
         view,
         predecessor: None,
-    });
+    }).await);
     let before = store.sample_source_cut(&stream.scope).unwrap();
     assert!(matches!(
         active.forward(SLOW, &before).await,
@@ -1178,22 +1178,22 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
             bounds: stream.range.clone(),
         }],
     };
-    let publish = |epoch, view: &ViewSnapshot, predecessor: Option<(u64, ViewSnapshot)>| {
+    let publish = async |epoch, view: &ViewSnapshot, predecessor: Option<(u64, ViewSnapshot)>| {
         for (store, _, _) in &sources[..view.members.len()] {
             store.install_owner_view(scope.clone(), epoch, view);
         }
         for (_, routes, transport) in &sources[..view.members.len()] {
-            routes.publish(crate::forwarding::RoutingUpdate {
+            assert!(routes.publish(crate::forwarding::RoutingUpdate {
                 scope: scope.clone(),
                 epoch,
                 transport_revision: 0,
                 transport: transport.clone(),
                 view: view.clone(),
                 predecessor: predecessor.clone(),
-            });
+            }).await);
         }
     };
-    publish(1, &initial, None::<(u64, ViewSnapshot)>);
+    publish(1, &initial, None::<(u64, ViewSnapshot)>).await;
     assert_eq!(
         tokio::time::timeout(WATERMARK_INTERVAL, ready(1))
             .await
@@ -1204,7 +1204,7 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
         members: members.to_vec(),
         ..initial.clone()
     };
-    publish(2, &after, Some((1, initial)));
+    publish(2, &after, Some((1, initial))).await;
     tokio::time::timeout(WATERMARK_INTERVAL, async {
         let mut sources = HashSet::new();
         while sources.len() < members.len() {
@@ -1280,14 +1280,14 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
     );
     endpoints.write().unwrap().insert(owner, cold.clone());
     let routes = crate::forwarding::start(cold, Default::default(), stop.clone(), &mut tasks);
-    routes.publish(crate::forwarding::RoutingUpdate {
+    assert!(routes.publish(crate::forwarding::RoutingUpdate {
         scope: scope.clone(),
         epoch: 2,
         transport_revision: 0,
         transport: transport(keeper_caller),
         view: after,
         predecessor: None,
-    });
+    }).await);
     tokio::time::timeout(Duration::from_secs(8), async {
         while caught_up.recv().await.unwrap() != (members[1].keeper, origin.generation) {}
     })
@@ -1435,20 +1435,20 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
             store.install_owner_view(scope.clone(), view, snapshot);
         }
     };
-    let publish = |view,
+    let publish = async |view,
                    snapshot: &ViewSnapshot,
                    predecessor: Option<(u64, ViewSnapshot)>,
                    workers: &Workers| {
         for source in &snapshot.members {
             let (_, _, routes, transport) = &workers[&source.keeper];
-            routes.publish(crate::forwarding::RoutingUpdate {
+            assert!(routes.publish(crate::forwarding::RoutingUpdate {
                 scope: scope.clone(),
                 epoch: view,
                 transport_revision: 0,
                 transport: transport.clone(),
                 view: snapshot.clone(),
                 predecessor: predecessor.clone(),
-            });
+            }).await);
         }
     };
     let range = |stream: &AdvanceStream| RangeId {
@@ -1461,7 +1461,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
         transitions: Vec::new(),
     };
     install(1, &before, &workers);
-    publish(1, &before, None, &workers);
+    publish(1, &before, None, &workers).await;
 
     let signer = Signer::generate().unwrap();
     let genesis = SegmentGenesis {
@@ -1597,7 +1597,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
         SegReply::Refused(SegRefusal::Busy),
         "a missing member cannot certify a new view"
     );
-    publish(2, &after_join, Some((1, before.clone())), &workers);
+    publish(2, &after_join, Some((1, before.clone())), &workers).await;
     let ready = page(
         &reader,
         join_owner,
@@ -1619,7 +1619,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
     let mut after_leave = after_join.clone();
     after_leave.members.retain(|source| source.keeper != issued);
     install(3, &after_leave, &workers);
-    publish(3, &after_leave, Some((2, after_join)), &workers);
+    publish(3, &after_leave, Some((2, after_join)), &workers).await;
     let chain = append(2, chain, &[backup, non_owner]);
     let owner = parent.owners(&ids(&after_leave.members))[0];
     let continued = page(&reader, owner, read(3, &parent, Some(saved), 10), |page| {
@@ -1655,7 +1655,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
     });
     block_markers.store(true, Ordering::Release);
     install(4, &split, &workers);
-    publish(4, &split, Some((3, after_leave)), &workers);
+    publish(4, &split, Some((3, after_leave)), &workers).await;
     let chain = append(3, chain, &[backup, non_owner]);
     let left_owner = left.owners(&ids(&split.members))[0];
     assert_eq!(
@@ -1706,7 +1706,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
         after: merge.ranges.clone(),
     });
     install(5, &merge, &workers);
-    publish(5, &merge, Some((4, split)), &workers);
+    publish(5, &merge, Some((4, split)), &workers).await;
     append(4, chain, &[backup, non_owner]);
     let terminal_of = |saved: OwnerCursor| {
         let old_owner = saved.owner;
@@ -1811,27 +1811,21 @@ async fn graceful_directory_drain_waits_for_every_owner_acknowledgement() {
     let stop = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
     let routes = crate::forwarding::start(local, Default::default(), stop.clone(), &mut tasks);
-    routes.publish(crate::forwarding::RoutingUpdate {
+    assert!(routes.publish(crate::forwarding::RoutingUpdate {
         scope: scope.clone(),
         epoch: 1,
         transport_revision: 0,
         transport,
         view,
         predecessor: None,
-    });
-    // Publication and drain requests use separate channels. A drain request
-    // racing an unapplied view is retried by membership.
-    let mut drained = {
-        let until = tokio::time::Instant::now() + Duration::from_secs(8);
-        loop {
-            let mut attempt = routes.drain(scope.clone(), 1, cut.clone());
-            match tokio::time::timeout(Duration::from_millis(100), &mut attempt).await {
-                Err(_) => break attempt,
-                Ok(Err(_)) => assert!(tokio::time::Instant::now() < until),
-                Ok(Ok(())) => panic!("missing owner acknowledged a drain"),
-            }
-        }
-    };
+    }).await);
+    let mut drained = routes.drain(scope.clone(), 1, cut).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut drained)
+            .await
+            .is_err(),
+        "missing owner acknowledged a drain",
+    );
     endpoints.write().unwrap().insert(replica.keeper, remote);
     tokio::time::timeout(Duration::from_secs(8), &mut drained)
         .await

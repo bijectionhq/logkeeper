@@ -9,8 +9,8 @@ use logkeeper_contract::{
 use logkeeper_keeper::SegmentStore;
 use logkeeper_net::{ReloadingIdentity, S3Objects, Transport, connect};
 use logkeeper_proto::{
-    KeeperLease, LeaseDirectory, RangeId, RegisterError, ViewChanges, ViewFollower, ViewSnapshot,
-    ViewUpdate,
+    KeeperLease, LeaseDirectory, Objects, RangeId, RegisterError, ViewChanges, ViewFollower,
+    ViewSnapshot, ViewUpdate,
 };
 
 use crate::{
@@ -245,10 +245,6 @@ impl PoolView {
                 }
             }
             let predecessor = self.chain.predecessor().filter(|(link, _)| link.epoch != 0);
-            if let Some((link, before)) = predecessor {
-                store.install_owner_view(self.scope.clone(), link.epoch, before);
-            }
-            store.install_owner_view(self.scope.clone(), epoch, &view);
             self.discovery.set_members(&view.members);
             let published = routing
                 .publish(RoutingUpdate {

@@ -13,7 +13,7 @@ use logkeeper_contract::{
 };
 use logkeeper_keeper::{OwnerCatchup, SegmentStore, SourceCut};
 use logkeeper_net::{Discovery, Transport};
-use logkeeper_proto::{LeaseDirectory, ViewSnapshot};
+use logkeeper_proto::{LeaseDirectory, Objects, ViewSnapshot};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
@@ -106,18 +106,20 @@ struct Drain {
 
 pub(crate) struct RoutingPublisher {
     pub(crate) metrics: Arc<ForwardingMetrics>,
-    updates: mpsc::Sender<RoutingUpdate>,
+    updates: mpsc::Sender<(RoutingUpdate, oneshot::Sender<()>)>,
     proposals: Arc<Mutex<HashMap<Scope, RangeProposal>>>,
     drains: mpsc::Sender<Drain>,
 }
 
 impl RoutingPublisher {
     pub(crate) async fn publish(&self, update: RoutingUpdate) -> bool {
-        let sent = self.updates.send(update).await.is_ok();
-        if !sent {
+        let (installed, result) = oneshot::channel();
+        let applied = self.updates.send((update, installed)).await.is_ok()
+            && result.await.is_ok();
+        if !applied {
             self.metrics.lane_failed(ForwardingLane::Dispatch);
         }
-        sent
+        applied
     }
 
     pub(crate) async fn drain(
@@ -157,7 +159,9 @@ pub(crate) fn start(
     stop: CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
 ) -> RoutingPublisher {
-    let (updates, receive) = mpsc::channel(BATCH);
+    // Membership submits the next update only after forwarding installs this
+    // one. Each preceding view's handoff is installed in order.
+    let (updates, receive) = mpsc::channel(1);
     let proposals = Arc::new(Mutex::new(HashMap::new()));
     let proposals_read = proposals.clone();
     let metrics_read = metrics.clone();
@@ -188,7 +192,7 @@ struct ActiveView {
 async fn run(
     store: Arc<SegmentStore>,
     metrics: Arc<ForwardingMetrics>,
-    mut updates: mpsc::Receiver<RoutingUpdate>,
+    mut updates: mpsc::Receiver<(RoutingUpdate, oneshot::Sender<()>)>,
     proposals: Arc<Mutex<HashMap<Scope, RangeProposal>>>,
     mut drains: mpsc::Receiver<Drain>,
 ) {
@@ -200,10 +204,19 @@ async fn run(
         let deadline = rate_work.deadline();
         tokio::select! {
             update = updates.recv() => {
-                let Some(update) = update else { return };
+                let Some((update, installed)) = update else { return };
                 if views.get(&update.scope).is_some_and(|prior| {
                     (update.epoch, update.transport_revision) <= (prior.epoch, prior.transport_revision)
-                }) { continue; }
+                }) {
+                    let _ = installed.send(());
+                    continue;
+                }
+                if let Some((epoch, before)) = &update.predecessor {
+                    store.install_owner_view(update.scope.clone(), *epoch, before);
+                }
+                // This worker cannot drain the store's wakes until the
+                // matching routes have been installed below.
+                store.install_owner_view(update.scope.clone(), update.epoch, &update.view);
                 let members: Arc<[KeeperId]> = update.view.members.iter().map(|member| member.keeper).collect();
                 let streams: BTreeMap<_, _> = update.view.ranges.into_iter().map(|range| {
                     let stream = AdvanceStream { scope: update.scope.clone(), range: range.bounds, birth: range.birth };
@@ -259,6 +272,7 @@ async fn run(
                 }
                 views.insert(update.scope, ActiveView { epoch: update.epoch, transport_revision: update.transport_revision,
                     streams, closed, siblings, boundaries });
+                let _ = installed.send(());
             }
             Some(drain) = drains.recv() => {
                 if let Some(view) = views.get(&drain.scope).filter(|view| view.epoch == drain.epoch) {
@@ -329,7 +343,7 @@ async fn run(
                     match &work {
                         OwnerCatchup::Cold { generation, .. } => {
                             if let Some(catchup) = &route.catchup
-                                && catchup.try_send(*generation).is_err()
+                                && catchup.send(Some(*generation)).is_err()
                             {
                                 metrics.lane_failed(ForwardingLane::Dispatch);
                             }

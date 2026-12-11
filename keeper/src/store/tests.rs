@@ -3142,29 +3142,33 @@ fn a_departed_predecessor_owner_accepts_catchup_within_grace() {
             ..scope.clone()
         },
     };
-    let catchup = SegRequest::Owner(OwnerRequest::Apply {
-        stream: stream.clone(),
-        epoch: 2,
-        mutation: OwnerMutation::Catchup { generation: 99 },
-    });
-    assert_eq!(
-        store.step(&owner_caller, catchup.clone()).unwrap(),
-        SegReply::Owner(OwnerReply::Applied { seq: 0 })
-    );
+    let catchup = |generation| {
+        SegRequest::Owner(OwnerRequest::Apply {
+            stream: stream.clone(),
+            epoch: 2,
+            mutation: OwnerMutation::Catchup { generation },
+        })
+    };
+    for generation in [99, 7] {
+        assert_eq!(
+            store.step(&owner_caller, catchup(generation)).unwrap(),
+            SegReply::Owner(OwnerReply::Applied { seq: 0 })
+        );
+    }
     assert_eq!(
         store.take_owner_catchups(4),
         vec![OwnerCatchup::Deliver {
             stream: stream.clone(),
             view: 2,
             owner: successor.keeper,
-            generation: 99
+            generation: 7
         }],
     );
 
     // Once the predecessor view grace window elapses, Catchup is refused.
     now.store(WALL_US + 60_000_000, Ordering::SeqCst);
     assert_eq!(
-        store.step(&owner_caller, catchup).unwrap(),
+        store.step(&owner_caller, catchup(7)).unwrap(),
         SegReply::Refused(SegRefusal::Busy)
     );
     assert!(store.take_owner_catchups(4).is_empty());

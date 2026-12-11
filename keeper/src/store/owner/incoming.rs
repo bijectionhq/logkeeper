@@ -75,6 +75,56 @@ pub enum OwnerCatchup {
     },
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CatchupTarget {
+    stream: AdvanceStream,
+    view: u64,
+    owner: Option<KeeperId>,
+}
+
+#[derive(Default)]
+struct Catchups {
+    queue: VecDeque<CatchupTarget>,
+    generations: HashMap<CatchupTarget, u128>,
+}
+
+impl Catchups {
+    fn offer(&mut self, work: OwnerCatchup) -> bool {
+        let (target, generation) = match work {
+            OwnerCatchup::Cold { stream, view, generation } => {
+                (CatchupTarget { stream, view, owner: None }, generation)
+            }
+            OwnerCatchup::Deliver { stream, view, owner, generation } => {
+                (CatchupTarget { stream, view, owner: Some(owner) }, generation)
+            }
+        };
+        if let Some(pending) = self.generations.get_mut(&target) {
+            *pending = generation;
+            return true;
+        }
+        if self.queue.len() == MAX_QUEUED_CATCHUPS {
+            return false;
+        }
+        self.queue.push_back(target.clone());
+        self.generations.insert(target, generation);
+        true
+    }
+
+    fn take(&mut self, limit: usize) -> Vec<OwnerCatchup> {
+        (0..limit)
+            .map_while(|_| {
+                let target = self.queue.pop_front()?;
+                let generation = self.generations.remove(&target).expect("queued catch-up");
+                let CatchupTarget { stream, view, owner } = target;
+                Some(match owner {
+                    Some(owner) => OwnerCatchup::Deliver { stream, view, owner, generation },
+                    None => OwnerCatchup::Cold { stream, view, generation },
+                })
+            })
+            .collect()
+    }
+}
+
 /// A held advance-position read decided now: its answer, or the wake-up
 /// after which the keeper decides it again (`SegmentStore::hold`).
 #[derive(Debug)]
@@ -92,7 +142,7 @@ pub(in crate::store) struct OwnerJournals {
     journals: Mutex<HashMap<AdvanceStream, Arc<Mutex<Slot>>>>,
     deadlines: Mutex<BTreeMap<(i64, Digest32), AdvanceStream>>,
     dispatch: Mutex<Dispatch<AdvanceStream>>,
-    catchups: Mutex<Dispatch<OwnerCatchup>>,
+    catchups: Mutex<Catchups>,
     views: Views,
     traffic: Mutex<Traffic>,
     holds: Holds,
@@ -781,11 +831,9 @@ impl OwnerJournals {
     }
 
     fn queue_catchup(&self, work: OwnerCatchup) -> bool {
-        let mut catchups = self.catchups.lock();
-        if catchups.queue.len() >= MAX_QUEUED_CATCHUPS && !catchups.pending.contains(&work) {
+        if !self.catchups.lock().offer(work) {
             return false;
         }
-        catchups.push(work);
         self.advance_work.notify_one();
         true
     }
