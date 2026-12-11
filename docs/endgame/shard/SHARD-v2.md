@@ -111,9 +111,12 @@ An erase by unit, and a fork member's resolution of it, leave the gating list. A
 - Every version of the unit is physically removed from the database's data and derived files within `LEGAL_ERASURE_BOUND`. Erases are never refused.
 
 **Containment by registration**
-- **Anchor table.** `a(U)` is a system table row placed by `UnitDigest`. It holds digests and iid place prefixes (`iid[0..4]`) only: U's children, parent, registered places, `Erasing` and closure. It is exempt from registration, `EraseMask`, K13 and witness surfaces. After U's purge receipt it is compacted to the tombstone `{digest, closed, plan history}`, in the live row and every retained version.
+- **Anchor table.** `a(U)` is a system table row placed by `UnitDigest`. It holds digests and iid place prefixes (`iid[0..4]`) only: U's children, parent, registered places, `Erasing` and closure. It is exempt from registration, `EraseMask`, K13 and witness surfaces. Anchors live in catalog-named anchor-table files. After U's purge receipt, K11 rewrites them to the tombstone `{digest, closed, plan history}`, in the live row and every retained version.
 - **Attach.** The first write or stage of a row carrying U into place X at an owner is an `Xact` writing `(U, X)` at `a(U)` and a marker at the writing owner. A marker never exists without its registration. A `Place` copies markers to receivers; a merge takes the union.
 - **Freeze.** An attach at or above `Erasing` is refused, so the registered set `Fam` is exact at v−1.
+- **Scoped means placed (hard cutover).** There is no unscoped mode and no operator verb. A database scopes from its first `Place`. A database that never splits (N = 1) registers nothing, so §9's N = 1 bytes rule holds for every database that is never placed.
+- **First-split registration scan.** The first split (1 → 2) runs a one-time, durable, restartable registration scan of home's files and staged parts, between `Prepare` and `Place`. The scan registers every unit found, writes the anchors and markers, and writes the fingerprint sidecars. The `Place` never appends before the scan completes.
+- **Registration is one-way.** A database merged back to N = 1 keeps registering; it never returns to the unscoped state.
 
 **Core rules**
 - **K1 (V6′).** Erase-by-unit globals and members' resolutions leave the gating list. Definitions, custody revocation, `Restored` and `Place` keep gating.
@@ -126,7 +129,7 @@ An erase by unit, and a fork member's resolution of it, leave the gating list. A
 - **K8 (publication).** The mark rises to v only once every `ScopedGrant` below v is decided and every committed one has its entry written. **The acknowledgement waits until the mark is at or above v.** A successor home rebuilds the map from its installed end before it raises any mark. Publication may wait up to X8 plus one failover; this delays acknowledgements, never execution.
 - **K9 (fold-set check at append).** Each request records the fold set it was decided under. At append the shard adds the copies folded through the append position, the grant's mark and, for a forked chain, a lineage mark read once per append round. A request whose unit closed in between is refused with the retryable `unit-erased`.
 - **K10 (cascade, staged).** A refusal cascades through the speculative suffix decided over it, bumps the speculative generation and withdraws those `Decided` frames. A staged part persists its decision fold set, and Publish runs K9 against it.
-- **K11 (physical removal).** See below.
+- **K11 (physical removal).** See below. It also rewrites the anchor-table files to tombstones after purge.
 - **K12 (members).** A sharded member resolves each family erase with a write-free scoped `Xact` (K2–K8 inside the member) and compacts its inherited reference to `a(U)` after its purge. `awaits_resolution` and R5c are deleted. An unsharded member keeps `apply_resolution`, and the flush gate stays.
 - **K13 (own writes, carry).** T writes no row of a unit in `Fam`. Write decisions read only at their own u−1. `EraseByUnit` counts as a write to every masked row. A `Place` carries folded closures, markers and `Erasing` records under `(giver, Place version)` before `Adopted`. A Publish re-validates its parts. A coordinator's merge carries its dues and plans.
 
@@ -137,6 +140,7 @@ An erase by unit, and a fork member's resolution of it, leave the gating list. A
 - **[ruling] The throttle applies only to the one database behind its deadline**, never to its pool or the cell. It works like the flush-debt gate (`UnpublishedGate`). Erases are never refused.
 - **[ruling] `LEGAL_ERASURE_BOUND` is a stated setting, configurable per regime.**
 - A file shared with a fork member lives until that member's own removal job rewrites its reference. A file held by a pin lives at most `READ_LEASE_MAX`.
+- **R53 receipt.** The purge receipt is independent of wake dues and peer replies. It covers staged payloads, matched by unit.
 - Fingerprints are an exact superset that does not depend on K3, K9 and the backfill being bug-free. A sampled audit remains as a detector.
 
 **Laws**
@@ -159,7 +163,7 @@ An erase by unit, and a fork member's resolution of it, leave the gating list. A
 - **wr-stage:** staging registers; a staged part persists its fold set; Publish runs K9; `PublishDecision{…, scoped}` goes to the coordinator.
 - **er-mask:** the copy fold and durable reports; the owed map, in-order mark and successor rule; fingerprint sets, sidecars, the per-window pass and the `erasure-behind` throttle; the post-purge anchor compaction; the derived erase for members.
 - **Shard runtime:** the anchor table, registration and markers; `Erasing` and `ScopedGrant`; the append fold-set check, cascade and generation bump; `gate.rs` and `awaits_resolution` removed; the carries.
-- **Switch-over:** turn on K3 registration and fingerprint sets with today's gate running; scan every retained version (live, history, staged) to register and write sidecars; switch D off the gate once its scan is durable. Members switch independently.
+- **Registration scan:** the first split runs the one-time durable scan of home's files and staged parts between `Prepare` and `Place`; after it, registration is permanent (see Containment).
 
 ## 6. Time
 
@@ -240,7 +244,7 @@ Counterexample: shard A holds the leased block 100–199 and shard B holds 0–9
   2. Closure markers rewound by `Restored`: test at N = 1 and N = 2 (erase U, `Restored{cap < v}`, write U; expect `unit-erased`). Drop if it passes.
   3. Versions addressed by database name across a successor that replaced a lost database.
   4. Old-cut aggregates. No gap found; confirm and record.
-  5. A keyed unit digest against dictionary reversal. It changes every ledger, the marker rows, the shard ledgers and the anchor table's placement, so it needs a migration window with both digests.
+  5. A keyed unit digest against dictionary reversal. It changes every ledger, the marker rows, the shard ledgers and the anchor table's placement, so it needs both digests live while the change runs.
 - Whether the sequencer needs its own process.
 - The cost of creating a database at the first split, against req 6's "no data copy".
 
@@ -325,6 +329,7 @@ shard.v1 additions since series-final (all additive, relayed to Bijection): `Pub
 | Coverage | 69005b216b, 17a4391dd9 | `ReadKey::Coverage` is answered per owner from signed sections and combined as a conjunction across every owner (`require_every_owner`). SQL declarations resolve at the cut. A placed read with `peers: None` at N > 1 refuses `rtdb.shard/incomplete`. |
 | Remote pins, time, calibration | 4d1f126474, 92bf4cf878, 863b3c45d6, b30ca473da | A read lease at home (TTL 30 s, at most 600 s) holds remote and follower retention. The cut time is the greatest batch time on the version line, so it doesn't depend on which owners are read. Calibration runs at each owner through the router port. |
 | X9 liveness | bfd60008e7, 35b8302819, ba0f43cf65 | `fail_over_stalled` and `complete_registration` are driven by a 10 s timer in `failover_driver.rs`. Seats are chosen from pool membership (`SeatCandidates`) by rendezvous hashing on (database, shard, epoch). Bound: the X9 floor advances within one failover time once the participant's seat is reassigned. |
+| R56 scoped erase | f727688379, deebd62ea9, 48dc99f3d8, afaa1f1e4a, 9359480124, fefb2e77d9, 8c6d6cca13 | Hard cutover to §5.1: scoped means placed, so a database registers from its first `Place` and an unplaced N = 1 database registers nothing. The first split runs a durable, restartable registration scan of home's files and staged parts between `Prepare` and `Place`, and registration is one-way. Anchors live in catalog-named anchor-table files, rewritten to tombstones by K11 after purge. The R53 receipt is independent of wake dues and peer replies and covers staged payloads matched by unit. |
 
 shard.v1 additions since series-final (all additive, relayed to Bijection): `PublishShardRoot`, `XactFloor`, `TakeReadLease`, `RenewReadLease`, `ReleaseReadLease`, `ReadFloor` and `CutTime`. data.v1 gained `TableDef.place_by`.
 
