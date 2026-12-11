@@ -61,7 +61,6 @@ trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves:
 
 ## Features
 
-- `object-store`: enables `ObjectStoreBucket` (S3 / `object_store`).
 - `aws`: enables `AwsKms` (AWS SDK for KMS).
 - `logkeeper`: implements `logkeeper_contract::segment_keys::SegmentKeys` for
   `keyhome::SegmentKeys`.

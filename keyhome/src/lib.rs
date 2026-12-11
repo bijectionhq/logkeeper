@@ -30,8 +30,6 @@ mod home;
 mod keyring;
 mod leases;
 mod lineage;
-#[cfg(feature = "object-store")]
-mod object_store_bucket;
 mod page;
 mod segment;
 
@@ -47,7 +45,5 @@ pub use home::KeyHome;
 pub use keyring::{KEYRING_FORMAT, Keyring, KeyringName, Keyrings, Settled, Successor};
 pub use lineage::{Kms, LineageId, LineageSecrets, MemoryKms};
 pub use logkeeper_contract::{Key32, L_KEY};
-#[cfg(feature = "object-store")]
-pub use object_store_bucket::ObjectStoreBucket;
 pub use page::{PageKey, open, seal};
 pub use segment::SegmentKeys;

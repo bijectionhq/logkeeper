@@ -13,7 +13,7 @@ lists the checks for those laws.
 | `logkeeper-contract` | `genesis`, `segment`, `plain`, `keys`, `codec` | [Data keys](SPEC.md#1-per-segment-data-keys-k_s--payload-sealing), [segment genesis](SPEC.md#21-segment-genesis--fixed-size-segmentheader), [batch seals](SPEC.md#10-heads-v1-built-unverified) |
 | `logkeeper-contract` | `identity`, `sign` | [Identity](SPEC.md#7-identity-signkind-and-hot-reload-idealmd-03-item-2) |
 | `logkeeper-contract` | `advances`, `feed_key`, `range_transition` | [Pool change feed](SPEC.md#11-pool-change-feed) |
-| `keyhome` | `home`, `bucket`, `error`, `segment`, `clock`, `files`, `aws_kms`, `object_store_bucket` | [Data keys and erasure](SPEC.md#1-per-segment-data-keys-k_s--payload-sealing) |
+| `keyhome` | `home`, `bucket`, `error`, `segment`, `clock`, `files`, `aws_kms` | [Data keys and erasure](SPEC.md#1-per-segment-data-keys-k_s--payload-sealing) |
 | `keyhome` | `lineage`, `custody`, `ggm`, `keyring` and its `format` and `rotation`, `page` | RTDB storage ownership, used for publication keys and fork-family destruction |
 | `logkeeper-proto` | `segment`, `wire` and its `encode` and `decode` | [Format and wire versions](CONTRACT.md#8-format--wire-versions-hard-cutover) |
 | `logkeeper-proto` | `objects`, `hint`, `hint_trie`, `directory` with `view` and its `codec`, `view_chain`, and `view_lease` | [Hints](SPEC.md#23-liveness-hints), [pool change feed](SPEC.md#11-pool-change-feed) |
