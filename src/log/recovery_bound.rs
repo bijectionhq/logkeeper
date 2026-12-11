@@ -15,7 +15,7 @@ impl SegmentReader {
         segment: &SegmentRef,
         held: &BatchSeal,
     ) -> ReadResult<RecoveryBound> {
-        self.heads.scoped(segment.db())?;
+        self.heads.scoped_segment(segment)?;
         let genesis = segment.genesis.header();
         if segment.id != genesis.id()
             || !genesis.well_formed()

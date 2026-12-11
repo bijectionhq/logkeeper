@@ -25,7 +25,7 @@ impl MemoryLog {
     ) -> BoxFuture<'a, WriteResult<Sealed>> {
         // API-v1 §4.1, in `Log::seal`'s order; `law::transition` decides.
         Box::pin(async move {
-            self.scoped(db)?;
+            self.scoped_own(db)?;
             let roots = self.roots();
             let (segment_keys, verifier) = {
                 let w = self.lock();
@@ -193,7 +193,7 @@ fn birth_durable_point(world: &MemoryLogWorld, segment: &SegmentRef) -> DurableP
 impl Heads for MemoryLog {
     fn birth<'a>(&'a self, db: &'a DbRef, birth: Birth) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
         Box::pin(async move {
-            self.scoped(db)?;
+            self.scoped_own(db)?;
             let (head, feed_key) = birth.initial_head()?;
             let verifier = self.lock().identities.clone();
             let roots = self.roots();
@@ -212,7 +212,7 @@ impl Heads for MemoryLog {
 
     fn retire_unborn(&self, order: RetireUnborn) -> BoxFuture<'_, WriteResult<RetireUnbornOutcome>> {
         Box::pin(async move {
-            self.scoped(&order.child)?;
+            self.scoped_own(&order.child)?;
             let receipt = order.receipt();
             let mut world = self.lock();
             match world.heads.entry(order.child) {
@@ -245,7 +245,7 @@ impl Heads for MemoryLog {
         annex: Bytes,
     ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
         Box::pin(async move {
-            self.scoped(db)?;
+            self.scoped_own(db)?;
             let mut world = self.lock();
             let record = match world.heads.get_mut(db).ok_or(Refusal::NotFound)? {
                 HeadSlot::Head(record) => record,

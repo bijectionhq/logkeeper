@@ -20,7 +20,7 @@ impl Log {
         next: Next,
         sent: &mut bool,
     ) -> WriteResult<Sealed> {
-        self.scoped(db)?;
+        self.scoped_own(db)?;
         let (mut current, mut tag) = self.heads.read_head(db).await?.ok_or(Refusal::NotFound)?;
         // A writer's reseal already read its head. Accept an annex-only
         // update between that observation and this one.

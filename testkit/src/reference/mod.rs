@@ -87,8 +87,21 @@ impl MemoryLog {
         }
     }
 
-    fn scoped(&self, db: &DbRef) -> ReadResult<()> {
+    /// R88 `Own`: births, annexes, unborn retirements, prefix trims, seals
+    /// and writers act on this pool's databases only.
+    fn scoped_own(&self, db: &DbRef) -> ReadResult<()> {
         if db.cell == self.cell && db.pool == self.pool {
+            Ok(())
+        } else {
+            Err(Refusal::NotInScope)
+        }
+    }
+
+    /// R88 `Domain`: reads, fences and drops act on any data pool of this
+    /// cell. The reference world is one storage domain (`TEST_DOMAIN`): every
+    /// genesis it creates names it.
+    fn scoped_domain(&self, db: &DbRef) -> ReadResult<()> {
+        if db.cell == self.cell && !db.pool.is_reserved() {
             Ok(())
         } else {
             Err(Refusal::NotInScope)

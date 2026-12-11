@@ -25,7 +25,7 @@ impl SegmentReader {
 
     /// One query round: the combined answer and the quorum's states.
     async fn query_states(&self, segment: &SegmentRef) -> ReadResult<(Query, Vec<SegState>)> {
-        self.heads.scoped(segment.db())?;
+        self.heads.scoped_segment(segment)?;
         let mut pending: FuturesUnordered<_> = segment
             .genesis
             .members
@@ -81,7 +81,7 @@ impl SegmentReader {
     }
 
     pub async fn predecessor(&self, segment: &SegmentRef) -> ReadResult<Option<SegmentRef>> {
-        self.heads.scoped(segment.db())?;
+        self.heads.scoped_segment(segment)?;
         match &segment.genesis.predecessor {
             Predecessor::Segment { id, members, .. } => Ok(Some(self.genesis(*id, members).await?)),
             _ => Ok(None),
@@ -177,7 +177,7 @@ impl SegmentReader {
     /// seals, fetches `K_S` from the key home (cached <= `L_key`), opens
     /// payloads, and returns plaintext records plus the ciphertext chain digest.
     pub async fn read(&self, segment: &SegmentRef, from: Lsn, max: usize) -> ReadResult<Page> {
-        self.heads.scoped(segment.db())?;
+        self.heads.scoped_segment(segment)?;
         let (committed, sealed) = match self.recorded_end(segment).await? {
             Some(end) => (end, true),
             None => {
@@ -336,7 +336,7 @@ impl SegmentReader {
         after: Lsn,
         max: usize,
     ) -> ReadResult<Vec<BatchSeal>> {
-        self.heads.scoped(segment.db())?;
+        self.heads.scoped_segment(segment)?;
         let committed = self.committed_bound(segment).await?;
         let from = Lsn(after.0.saturating_add(1)).max(segment.genesis.base);
         if max == 0 || from > committed {
@@ -374,7 +374,7 @@ impl SegmentReader {
     /// HEADS-v1 H9: the writer's seal of the batch holding `at`, read from
     /// the keepers, of a live or fenced segment not yet dropped.
     pub async fn seal_holding(&self, segment: &SegmentRef, at: Lsn) -> ReadResult<BatchSeal> {
-        self.heads.scoped(segment.db())?;
+        self.heads.scoped_segment(segment)?;
         if at < segment.genesis.base {
             return Err(Refusal::NotFound);
         }
@@ -418,7 +418,7 @@ impl SegmentReader {
 
     /// Reads all commitments of the committed batch holding `at`, without `K_S`.
     pub async fn plain_batch(&self, segment: &SegmentRef, at: Lsn) -> ReadResult<PlainBatch> {
-        self.heads.scoped(segment.db())?;
+        self.heads.scoped_segment(segment)?;
         let committed = self.committed_bound(segment).await?;
         if at < segment.genesis.base || at > committed {
             return Err(Refusal::NotFound);
@@ -632,8 +632,14 @@ fn combine(states: &[SegState]) -> Query {
 impl HeadAuthority {
     /// The head, by a strongly consistent read. Never caches.
     pub async fn head(&self, db: &DbRef) -> ReadResult<Option<Versioned<Head>>> {
-        self.scoped(db)?;
-        Ok(self.read_head(db).await?.map(|(record, _)| record.into()))
+        self.scoped_cell(db)?;
+        match self.read_head(db).await? {
+            Some((record, _)) => {
+                self.scoped_head(&record)?;
+                Ok(Some(record.into()))
+            }
+            None => Ok(None),
+        }
     }
 }
 

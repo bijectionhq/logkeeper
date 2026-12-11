@@ -11,14 +11,14 @@ use super::MemoryLog;
 impl MemoryLog {
     pub(super) fn head<'a>(&'a self, db: &'a DbRef) -> BoxFuture<'a, ReadResult<Option<Versioned<Head>>>> {
         Box::pin(async move {
-            self.scoped(db)?;
+            self.scoped_domain(db)?;
             Ok(self.lock().head_record(db)?.cloned().map(Versioned::from))
         })
     }
 
     fn query<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Query>> {
         Box::pin(async move {
-            self.scoped(segment.db())?;
+            self.scoped_domain(segment.db())?;
             let world = self.lock();
             let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
             let end = state.end();
@@ -38,7 +38,7 @@ impl MemoryLog {
         segment: &'a SegmentRef,
     ) -> BoxFuture<'a, ReadResult<Option<SegmentRef>>> {
         Box::pin(async move {
-            self.scoped(segment.db())?;
+            self.scoped_domain(segment.db())?;
             let Predecessor::Segment { id, .. } = &segment.genesis.predecessor else {
                 return Ok(None);
             };
@@ -55,7 +55,7 @@ impl MemoryLog {
         max: usize,
     ) -> BoxFuture<'a, ReadResult<Page>> {
         Box::pin(async move {
-            self.scoped(segment.db())?;
+            self.scoped_domain(segment.db())?;
             let segment_keys = self.lock().segment_keys.clone();
             let (raw_records, committed, sealed, chain) = {
                 let world = self.lock();
@@ -166,7 +166,7 @@ impl MemoryLog {
                 .get(&segment)
                 .filter(|state| !state.dropped)
                 .ok_or(Refusal::NotFound)?;
-            self.scoped(&state.genesis.db)?;
+            self.scoped_domain(&state.genesis.db)?;
             Ok(SegmentRef::new(state.genesis.clone()))
         })
     }
@@ -178,7 +178,7 @@ impl MemoryLog {
     /// no batch is.
     fn latest_seal<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<BatchSeal>>> {
         Box::pin(async move {
-            self.scoped(segment.db())?;
+            self.scoped_domain(segment.db())?;
             let world = self.lock();
             let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
             let commit = state.end();
@@ -198,7 +198,7 @@ impl MemoryLog {
         max: usize,
     ) -> BoxFuture<'a, ReadResult<Vec<BatchSeal>>> {
         Box::pin(async move {
-            self.scoped(segment.db())?;
+            self.scoped_domain(segment.db())?;
             let world = self.lock();
             let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
             if state.dropped {
@@ -229,7 +229,7 @@ impl MemoryLog {
     /// HEADS-v1 H9: the seal of the batch holding `at`.
     fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>> {
         Box::pin(async move {
-            self.scoped(segment.db())?;
+            self.scoped_domain(segment.db())?;
             let world = self.lock();
             let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
             if state.dropped {
@@ -292,7 +292,7 @@ impl SegmentReads for MemoryLog {
 
     fn plain_batch<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<PlainBatch>> {
         Box::pin(async move {
-            self.scoped(segment.db())?;
+            self.scoped_domain(segment.db())?;
             let world = self.lock();
             let state = world.segments.get(&segment.id).ok_or(Refusal::NotFound)?;
             if state.dropped {
@@ -314,7 +314,7 @@ impl SegmentReads for MemoryLog {
         held: &'a BatchSeal,
     ) -> BoxFuture<'a, ReadResult<RecoveryBound>> {
         Box::pin(async move {
-            self.scoped(segment.db())?;
+            self.scoped_domain(segment.db())?;
             let genesis = segment.genesis.header();
             if segment.id != genesis.id()
                 || !genesis.well_formed()

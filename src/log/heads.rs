@@ -68,7 +68,7 @@ impl HeadAuthority {
 
     /// Publishes the initial cold head by a create-only register write.
     pub async fn birth(&self, db: &DbRef, birth: Birth) -> WriteResult<Versioned<Head>> {
-        self.scoped(db)?;
+        self.scoped_own(db)?;
         let (
             Versioned {
                 value,
@@ -99,7 +99,7 @@ impl HeadAuthority {
 
     async fn retire_unborn(&self, order: RetireUnborn) -> WriteResult<RetireUnbornOutcome> {
         let db = &order.child;
-        self.scoped(db)?;
+        self.scoped_own(db)?;
         let receipt = order.receipt();
         match self
             .registers
@@ -130,7 +130,7 @@ impl HeadAuthority {
     ) -> WriteResult<Versioned<Head>> {
         use logkeeper_law as law;
 
-        self.scoped(db)?;
+        self.scoped_own(db)?;
         let (mut current, tag) = self.read_head(db).await?.ok_or(Refusal::NotFound)?;
         match law::transition(
             current.head.shape(),

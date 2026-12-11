@@ -35,7 +35,7 @@ impl Log {
     /// Trims a covered prefix of `segment` (K6). Idempotent: a trim sent and
     /// acknowledged by no member is `Unknown(Keepers)`; retry.
     pub async fn trim(&self, segment: &SegmentRef, coverage: &Checkpoint) -> WriteResult<()> {
-        self.scoped(segment.db())?;
+        self.scoped_own(segment.db())?;
         if segment.genesis.writer != self.key() {
             return Err(Refusal::NotWriter.into());
         }
@@ -121,7 +121,7 @@ impl Log {
         segment: &SegmentRef,
         coverage: &Checkpoint,
     ) -> WriteResult<()> {
-        self.scoped(segment.db())?;
+        self.scoped_segment(segment)?;
         let roots = self.roots();
         admit_drop(
             self,
@@ -270,7 +270,7 @@ impl Log {
     /// deletes `K_S` (failing closed on key-home error).
     pub async fn drop_orphan_key(&self, orphan: &SegmentRef) -> WriteResult<()> {
         let db = orphan.db();
-        self.scoped(db)?;
+        self.scoped_segment(orphan)?;
         let head = self.head(db).await?.ok_or(Refusal::NotFound)?;
         let Head::Hot { genesis, .. } = head.value else {
             return Err(Refusal::Needed {

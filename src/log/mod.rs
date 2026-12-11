@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use logkeeper_contract::{
-    CellId, D_SEG, DbRef, DomainId, HeadRecord, HeadSlot, IdentityVerifier, KeeperId, KeyDigest, Lsn,
+    CellId, D_SEG, DbRef, DomainId, EndCause, Head, HeadRecord, HeadSlot, IdentityVerifier, KeeperId, KeyDigest, Lsn,
     MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, ReadResult, Refusal, RootFetch, SegmentId,
     SegmentKeyError, SegmentKeys, SegmentRef, UnknownCause, WITNESS_REUSE, Witnessed, WriteError,
 };
@@ -459,8 +459,12 @@ impl Log {
         *self.segments.io.keepers.lock() = keepers;
     }
 
-    fn scoped(&self, db: &DbRef) -> ReadResult<()> {
-        self.heads.scoped(db)
+    fn scoped_own(&self, db: &DbRef) -> ReadResult<()> {
+        self.heads.scoped_own(db)
+    }
+
+    fn scoped_segment(&self, segment: &SegmentRef) -> ReadResult<()> {
+        self.heads.scoped_segment(segment)
     }
 
     async fn call(&self, keeper: KeeperId, request: SegRequest) -> Result<SegReply, PortError> {
@@ -503,11 +507,57 @@ impl KeeperIo {
 }
 
 impl HeadAuthority {
-    fn scoped(&self, db: &DbRef) -> ReadResult<()> {
+    /// R88 `Own`: a database of this node's own pool. Births, annexes, unborn
+    /// retirements, prefix trims and seals (other than the foreign endings
+    /// [`Self::foreign_ending`] admits) act only here.
+    fn scoped_own(&self, db: &DbRef) -> ReadResult<()> {
         if db.cell == self.cell && db.pool == self.pool {
             Ok(())
         } else {
             Err(Refusal::NotInScope)
+        }
+    }
+
+    /// R88 `Domain`: a database of any data pool of this cell whose segment
+    /// names this node's storage domain (`domain` is the segment genesis's,
+    /// CA-attested by its creator's certificate). Reads, fences, repair and
+    /// drops act here; keepers check the same rule from the certificate.
+    fn scoped_domain(&self, db: &DbRef, domain: &DomainId) -> ReadResult<()> {
+        if db.cell == self.cell && !db.pool.is_reserved() && *domain == self.domain {
+            Ok(())
+        } else {
+            Err(Refusal::NotInScope)
+        }
+    }
+
+    /// [`Self::scoped_domain`] for a segment, by its own genesis.
+    fn scoped_segment(&self, segment: &SegmentRef) -> ReadResult<()> {
+        self.scoped_domain(segment.db(), &segment.genesis.domain)
+    }
+
+    /// A head register read: this cell's data pools before any I/O, then
+    /// [`Self::scoped_head`] over what the register holds.
+    fn scoped_cell(&self, db: &DbRef) -> ReadResult<()> {
+        if db.cell == self.cell && !db.pool.is_reserved() {
+            Ok(())
+        } else {
+            Err(Refusal::NotInScope)
+        }
+    }
+
+    /// A head of another pool is readable only within this node's storage
+    /// domain: refused `NotInScope` when it names a segment (hot genesis,
+    /// final segment, or a sealed checkpoint's segment header) of another
+    /// domain. A head naming none (a cold birth, a cold move) carries no
+    /// domain to compare; its root is opened only through keys the key home
+    /// grants per domain.
+    fn scoped_head(&self, record: &HeadRecord) -> ReadResult<()> {
+        if record.db.pool == self.pool {
+            return Ok(());
+        }
+        match head_domain(&record.head) {
+            Some(domain) if *domain != self.domain => Err(Refusal::NotInScope),
+            _ => Ok(()),
         }
     }
 
@@ -718,5 +768,14 @@ mod tests {
         }
         let exclude = HashSet::from([KeeperId(1), KeeperId(2)]);
         assert_eq!(set.choose(0, &exclude), None);
+    }
+}
+
+/// The storage domain a head names, if it names a segment (R88).
+fn head_domain(head: &Head) -> Option<&DomainId> {
+    match head {
+        Head::Hot { genesis, .. } => Some(&genesis.domain),
+        Head::End { cause: EndCause::Terminal { last: Some(last), .. }, .. } => Some(&last.domain),
+        _ => head.checkpoint().map(|checkpoint| &checkpoint.genesis().domain),
     }
 }
