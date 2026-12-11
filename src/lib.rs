@@ -44,7 +44,7 @@ mod writer;
 pub use hints::{
     BucketDepths, MemberLookup, NODE_BUCKETS, RankedHint, keeper_set, keeper_set_ranked, node_hints,
 };
-pub use log::{Candidate, KeeperSet, Log, LogConfig};
+pub use log::{Candidate, FencedPrefix, KeeperSet, Log, LogConfig};
 pub use logkeeper_net::{KeeperPort, PortError};
 pub use net::TransportPort;
 #[cfg(feature = "stream")]

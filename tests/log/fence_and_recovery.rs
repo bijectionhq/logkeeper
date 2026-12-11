@@ -61,6 +61,32 @@ async fn a_fence_on_a_surviving_minority_refuses() {
     ));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_certified_fence_opens_its_recovered_tail_before_head_publication() {
+    let world = World::new(Q);
+    let db = world.db(26);
+    let writer = world.log(1);
+    let (head, w) = wake(&writer, &db, 1).await;
+    let segment = hot(&head);
+    w.send(Lsn(1), vec![rec(b"a"), rec(b"b")]).unwrap().await.unwrap();
+    let fence = writer.fence(&segment).await.unwrap();
+    let (end, chain) = fence.end().unwrap();
+    assert_eq!(end, Lsn(2));
+    assert_eq!(writer.read(&segment, Lsn(1), 2).await, Err(Refusal::Fenced));
+    assert!(matches!(writer.fenced_prefix(&segment, Lsn(1), chain, &fence), Err(Refusal::InvalidFence)));
+    assert!(matches!(writer.fenced_prefix(&segment, end, [0; 32], &fence), Err(Refusal::InvalidFence)));
+
+    let prefix = writer.fenced_prefix(&segment, end, chain, &fence).unwrap();
+    let page = prefix.read(Lsn(1), 2).await.unwrap();
+    assert_eq!(page.records.iter().map(|(_, record)| record.bytes.as_ref()).collect::<Vec<_>>(), [b"a", b"b"]);
+    assert_eq!(page.committed, end);
+    assert_eq!(page.chain, chain);
+    assert_eq!(prefix.plain_batch(end).await.unwrap().seal.last, end);
+    assert!(prefix.read(Lsn(3), 1).await.unwrap().records.is_empty());
+    assert_eq!(prefix.plain_batch(Lsn(3)).await, Err(Refusal::NotFound));
+    assert_eq!(writer.head(&db).await.unwrap().unwrap(), head);
+}
+
 /// Q1: a fencer fences one of three keepers and dies. Readers answer from
 /// the all-unfenced quorum; the writer's next append sees `Fenced`, it
 /// self-seals, and both writes and reads go on.

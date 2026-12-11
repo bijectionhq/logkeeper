@@ -17,6 +17,7 @@ mod heads;
 mod local;
 mod maintenance;
 mod reads;
+pub use reads::FencedPrefix;
 mod recovery_bound;
 mod segment_io;
 

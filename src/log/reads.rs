@@ -4,7 +4,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use logkeeper_contract::{
-    BatchSeal, BoxFuture, DbRef, Digest32, EndCause, Feed, Fresh, Head, HeadReads, KeeperId, Lsn, Member,
+    Admit, BatchSeal, BoxFuture, DbRef, Digest32, EndCause, Feed, FenceCertificate, Fresh, Head, HeadReads, KeeperId, Lsn, Member,
     Page, PlainBatch, Predecessor, QUORUM, Query, ReadResult, SegmentReads, Record, RecoveryBound, Refusal, SegmentId,
     SegmentKeyError, SegmentRef, Versioned, chain_base, chain_step, feed_via, open_record_payload,
 };
@@ -13,6 +13,34 @@ use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies}
 use tokio::time::Instant;
 
 use super::{HeadAuthority, Log, SegmentReader, local::writer_epoch, segment_key_error};
+
+/// A recovered segment prefix whose end is proved by a quorum fence.
+/// Head publication can use it to inspect the proposed cut before the
+/// new head is visible to ordinary readers.
+pub struct FencedPrefix<'a> {
+    reader: &'a SegmentReader,
+    segment: &'a SegmentRef,
+    end: Lsn,
+    chain: Digest32,
+}
+
+impl FencedPrefix<'_> {
+    pub async fn read(&self, from: Lsn, max: usize) -> ReadResult<Page> {
+        let page = self.reader.read_through(self.segment, from, max, self.end, true).await?;
+        if page.records.last().is_some_and(|(at, _)| *at == self.end) && page.chain != self.chain {
+            return Err(Refusal::Corrupted);
+        }
+        Ok(page)
+    }
+
+    pub async fn plain_batch(&self, at: Lsn) -> ReadResult<PlainBatch> {
+        let batch = self.reader.plain_batch_through(self.segment, at, self.end).await?;
+        if batch.seal.last == self.end && batch.seal.chain != self.chain {
+            return Err(Refusal::Corrupted);
+        }
+        Ok(batch)
+    }
+}
 
 impl SegmentReader {
     /// One fresh-read query (`IDEAL.md` §0.3 item 1, single reader rule):
@@ -204,6 +232,12 @@ impl SegmentReader {
                 }
             }
         };
+        self.read_through(segment, from, max, committed, sealed).await
+    }
+
+    async fn read_through(
+        &self, segment: &SegmentRef, from: Lsn, max: usize, committed: Lsn, sealed: bool,
+    ) -> ReadResult<Page> {
         let from = from.max(segment.genesis.base);
         if from > committed || max == 0 {
             return Ok(Page {
@@ -424,6 +458,10 @@ impl SegmentReader {
     pub async fn plain_batch(&self, segment: &SegmentRef, at: Lsn) -> ReadResult<PlainBatch> {
         self.heads.scoped_segment(segment)?;
         let committed = self.committed_bound(segment).await?;
+        self.plain_batch_through(segment, at, committed).await
+    }
+
+    async fn plain_batch_through(&self, segment: &SegmentRef, at: Lsn, committed: Lsn) -> ReadResult<PlainBatch> {
         if at < segment.genesis.base || at > committed {
             return Err(Refusal::NotFound);
         }
@@ -711,6 +749,16 @@ impl Log {
 
     pub async fn read(&self, segment: &SegmentRef, from: Lsn, max: usize) -> ReadResult<Page> {
         self.segments.read(segment, from, max).await
+    }
+
+    /// Opens the predecessor evidence named by a prospective head.
+    /// A valid certificate must cover this exact segment, end and chain.
+    pub fn fenced_prefix<'a>(
+        &'a self, segment: &'a SegmentRef, end: Lsn, chain: Digest32, certificate: &FenceCertificate,
+    ) -> ReadResult<FencedPrefix<'a>> {
+        self.scoped_segment(segment)?;
+        certificate.admits(segment, end, &chain, Admit::Fenced, self.verifier())?;
+        Ok(FencedPrefix { reader: &self.segments, segment, end, chain })
     }
 
     pub async fn predecessor(&self, segment: &SegmentRef) -> ReadResult<Option<SegmentRef>> {

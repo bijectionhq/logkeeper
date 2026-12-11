@@ -1425,6 +1425,7 @@ dependencies = [
  "futures",
  "libc",
  "logkeeper-contract",
+ "logkeeper-proto",
  "parking_lot",
  "ring",
  "tokio",
