@@ -22,7 +22,9 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 
-use crate::{Error, Key32, Kms, MemoryKms, Precondition, Result, Tag, Versioning, bucket::KeyBucket};
+use logkeeper_proto::{Bucket, Condition, Objects, RegisterError, Tag, Versioning};
+
+use crate::{Error, Key32, Kms, MemoryKms, Result};
 
 fn io_error(what: &str, error: std::io::Error) -> Error {
     Error::Unavailable(format!("{what}: {error}"))
@@ -99,14 +101,13 @@ impl FileKeyBucket {
         }
     }
 
-    fn write(&self, path: &str, bytes: &[u8], condition: Option<&Precondition>) -> Result<Tag> {
+    fn write(&self, path: &str, bytes: &[u8], condition: &Condition) -> Result<Tag> {
         let file = self.file(path)?;
         let _write = self.writes.lock();
         let current = Self::read(&file)?.map(|(_, tag)| tag);
         let holds = match condition {
-            None => true,
-            Some(Precondition::Absent) => current.is_none(),
-            Some(Precondition::Matches(tag)) => current.as_ref() == Some(tag),
+            Condition::Absent => current.is_none(),
+            Condition::Matches(tag) => current.as_ref() == Some(tag),
         };
         if !holds {
             return Err(Error::Conflict);
@@ -120,31 +121,46 @@ impl FileKeyBucket {
     }
 }
 
-impl KeyBucket for FileKeyBucket {
+fn register_error(error: Error) -> RegisterError {
+    match error {
+        Error::Conflict => RegisterError::Lost,
+        error => RegisterError::Failed(error.to_string()),
+    }
+}
+
+impl Objects for FileKeyBucket {
+    fn get<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<Option<(Bytes, Tag)>, RegisterError>> {
+        let found = self.file(path).and_then(|file| Self::read(&file));
+        Box::pin(async move { found.map_err(register_error) })
+    }
+
+    fn put_if<'a>(
+        &'a self,
+        path: &'a str,
+        bytes: Bytes,
+        condition: Condition,
+    ) -> BoxFuture<'a, std::result::Result<Tag, RegisterError>> {
+        let written = self.write(path, &bytes, &condition);
+        Box::pin(async move { written.map_err(register_error) })
+    }
+}
+
+impl Bucket for FileKeyBucket {
     fn name(&self) -> &str {
         &self.name
     }
 
-    fn versioning(&self) -> BoxFuture<'_, Result<Versioning>> {
+    fn versioning(&self) -> BoxFuture<'_, std::result::Result<Versioning, RegisterError>> {
         Box::pin(async move { Ok(Versioning::Unversioned) })
     }
 
-    fn get<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<(Bytes, Tag)>>> {
-        let found = self.file(path).and_then(|file| Self::read(&file));
-        Box::pin(async move { found })
-    }
-
-    fn put<'a>(
+    fn delete<'a>(
         &'a self,
         path: &'a str,
-        bytes: Bytes,
-        condition: Option<Precondition>,
-    ) -> BoxFuture<'a, Result<Tag>> {
-        let written = self.write(path, &bytes, condition.as_ref());
-        Box::pin(async move { written })
-    }
-
-    fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<()>> {
+    ) -> BoxFuture<'a, std::result::Result<(), RegisterError>> {
         let deleted = self.file(path).and_then(|file| {
             let _write = self.writes.lock();
             match std::fs::remove_file(&file) {
@@ -153,43 +169,46 @@ impl KeyBucket for FileKeyBucket {
                 Err(error) => Err(io_error("deleting a key object", error)),
             }
         });
-        Box::pin(async move { deleted })
+        Box::pin(async move { deleted.map_err(register_error) })
     }
 
-    /// The objects directly under `prefix`'s directory (the per-database segment-key prefix has no deeper level).
-    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<Vec<String>, RegisterError>> {
         let listed = (|| {
-            let trimmed = prefix.trim_end_matches('/');
-            let inside = !trimmed.is_empty()
-                && Path::new(trimmed)
-                    .components()
-                    .all(|component| match component {
-                        Component::Normal(name) => !name.to_string_lossy().ends_with(LEAF_SUFFIX),
-                        _ => false,
-                    });
-            if !inside {
-                return Err(Error::Invalid(format!("key prefix {prefix:?}")));
-            }
-            let entries = match std::fs::read_dir(self.root.join(trimmed)) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(error) => return Err(io_error("listing key objects", error)),
-            };
+            let directory = prefix
+                .strip_suffix('/')
+                .ok_or_else(|| Error::Invalid(format!("key prefix {prefix:?}")))?;
+            self.file(directory)?;
             let mut found = Vec::new();
-            for entry in entries {
-                let entry = entry.map_err(|error| io_error("listing key objects", error))?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                // Staged temporaries start with `.`; directories carry no suffix.
-                if let Some(object) = name
-                    .strip_suffix(LEAF_SUFFIX)
-                    .filter(|object| !object.starts_with('.'))
-                {
-                    found.push(format!("{trimmed}/{object}"));
+            let mut pending = vec![directory.to_owned()];
+            while let Some(directory) = pending.pop() {
+                let entries = match std::fs::read_dir(self.root.join(&directory)) {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(io_error("listing key objects", error)),
+                };
+                for entry in entries {
+                    let entry = entry.map_err(|error| io_error("listing key objects", error))?;
+                    let kind = entry
+                        .file_type()
+                        .map_err(|error| io_error("listing key objects", error))?;
+                    let name = entry.file_name().into_string().map_err(|_| {
+                        Error::Corrupt("key object has a non-UTF-8 filename".into())
+                    })?;
+                    if kind.is_dir() {
+                        pending.push(format!("{directory}/{name}"));
+                    } else if kind.is_file()
+                        && let Some(object) = name.strip_suffix(LEAF_SUFFIX)
+                    {
+                        found.push(format!("{directory}/{object}"));
+                    }
                 }
             }
             Ok(found)
         })();
-        Box::pin(async move { listed })
+        Box::pin(async move { listed.map_err(register_error) })
     }
 }
 
@@ -253,18 +272,59 @@ mod tests {
     async fn a_file_bucket_writes_create_only_and_by_compare_and_swap_on_its_content_tag() {
         let root = directory();
         let bucket = FileKeyBucket::new("primary", &root);
-        let first = bucket.put("keys/d/a", Bytes::from_static(b"one"), Some(Precondition::Absent)).await.unwrap();
-        assert_eq!(bucket.put("keys/d/a", Bytes::from_static(b"two"), Some(Precondition::Absent)).await, Err(Error::Conflict));
-        assert_eq!(bucket.get("keys/d/a").await.unwrap(), Some((Bytes::from_static(b"one"), first.clone())));
+        let first = bucket
+            .put_if("keys/d/a", Bytes::from_static(b"one"), Condition::Absent)
+            .await
+            .unwrap();
+        assert_eq!(
+            bucket
+                .put_if("keys/d/a", Bytes::from_static(b"two"), Condition::Absent)
+                .await,
+            Err(RegisterError::Lost)
+        );
+        assert_eq!(
+            bucket.get("keys/d/a").await.unwrap(),
+            Some((Bytes::from_static(b"one"), first.clone()))
+        );
 
-        let second = bucket.put("keys/d/a", Bytes::from_static(b"two"), Some(Precondition::Matches(first.clone()))).await.unwrap();
-        assert_eq!(bucket.put("keys/d/a", Bytes::from_static(b"three"), Some(Precondition::Matches(first))).await, Err(Error::Conflict),
-            "a stale tag loses");
-        assert_eq!(FileKeyBucket::new("primary", &root).get("keys/d/a").await.unwrap(), Some((Bytes::from_static(b"two"), second)),
-            "another handle on the same directory reads what was written");
+        let second = bucket
+            .put_if(
+                "keys/d/a",
+                Bytes::from_static(b"two"),
+                Condition::Matches(first.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bucket
+                .put_if(
+                    "keys/d/a",
+                    Bytes::from_static(b"three"),
+                    Condition::Matches(first)
+                )
+                .await,
+            Err(RegisterError::Lost),
+            "a stale tag loses"
+        );
+        assert_eq!(
+            FileKeyBucket::new("primary", &root)
+                .get("keys/d/a")
+                .await
+                .unwrap(),
+            Some((Bytes::from_static(b"two"), second)),
+            "another handle on the same directory reads what was written"
+        );
         assert_eq!(bucket.get("keys/d/absent").await.unwrap(), None);
-        assert!(matches!(bucket.get("../outside").await, Err(Error::Invalid(_))));
-        assert!(matches!(bucket.put("/etc/x", Bytes::new(), None).await, Err(Error::Invalid(_))));
+        assert!(matches!(
+            bucket.get("../outside").await,
+            Err(RegisterError::Failed(_))
+        ));
+        assert!(matches!(
+            bucket
+                .put_if("/etc/x", Bytes::new(), Condition::Absent)
+                .await,
+            Err(RegisterError::Failed(_))
+        ));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -272,15 +332,69 @@ mod tests {
     async fn an_object_and_objects_beneath_its_path_coexist_as_they_do_in_an_object_store() {
         let root = directory();
         let bucket = FileKeyBucket::new("primary", &root);
-        bucket.put("keys/d/lineage/ab", Bytes::from_static(b"secret"), Some(Precondition::Absent)).await.unwrap();
-        bucket.put("keys/d/lineage/ab/destroyed", Bytes::from_static(b"marker"), Some(Precondition::Absent)).await.unwrap();
-        bucket.put("keys/d/lineage/ab/custody/g", Bytes::from_static(b"group"), Some(Precondition::Absent)).await.unwrap();
-        assert_eq!(bucket.get("keys/d/lineage/ab").await.unwrap().map(|(bytes, _)| bytes), Some(Bytes::from_static(b"secret")));
-        assert_eq!(bucket.get("keys/d/lineage/ab/destroyed").await.unwrap().map(|(bytes, _)| bytes), Some(Bytes::from_static(b"marker")));
+        bucket
+            .put_if(
+                "keys/d/lineage/ab",
+                Bytes::from_static(b"secret"),
+                Condition::Absent,
+            )
+            .await
+            .unwrap();
+        bucket
+            .put_if(
+                "keys/d/lineage/ab/destroyed",
+                Bytes::from_static(b"marker"),
+                Condition::Absent,
+            )
+            .await
+            .unwrap();
+        bucket
+            .put_if(
+                "keys/d/lineage/ab/custody/g",
+                Bytes::from_static(b"group"),
+                Condition::Absent,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bucket
+                .get("keys/d/lineage/ab")
+                .await
+                .unwrap()
+                .map(|(bytes, _)| bytes),
+            Some(Bytes::from_static(b"secret"))
+        );
+        assert_eq!(
+            bucket
+                .get("keys/d/lineage/ab/destroyed")
+                .await
+                .unwrap()
+                .map(|(bytes, _)| bytes),
+            Some(Bytes::from_static(b"marker"))
+        );
         bucket.delete("keys/d/lineage/ab").await.unwrap();
         assert_eq!(bucket.get("keys/d/lineage/ab").await.unwrap(), None);
-        assert!(bucket.get("keys/d/lineage/ab/custody/g").await.unwrap().is_some(), "deleting a leaf keeps what is beneath its path");
-        assert!(matches!(bucket.get("keys/d/a.obj/b").await, Err(Error::Invalid(_))), "no component takes the reserved suffix");
+        let mut keys = bucket.list("keys/d/lineage/").await.unwrap();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["keys/d/lineage/ab/custody/g", "keys/d/lineage/ab/destroyed"]
+        );
+        assert!(
+            bucket
+                .get("keys/d/lineage/ab/custody/g")
+                .await
+                .unwrap()
+                .is_some(),
+            "deleting a leaf keeps what is beneath its path"
+        );
+        assert!(
+            matches!(
+                bucket.get("keys/d/a.obj/b").await,
+                Err(RegisterError::Failed(_))
+            ),
+            "no component takes the reserved suffix"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

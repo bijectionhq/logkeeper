@@ -236,7 +236,7 @@ impl SegmentKeys {
     }
 
     /// The stored KEK at `path`: brought into the secondary first where `settle`, else as any bucket serves it.
-    async fn fetch_kek(&self, path: &str, settle: bool) -> Result<Option<crate::home::Stored>> {
+    async fn fetch_kek(&self, path: &str, settle: bool) -> Result<Option<crate::StoredKey<'_>>> {
         if settle {
             self.home.settle(path).await
         } else {

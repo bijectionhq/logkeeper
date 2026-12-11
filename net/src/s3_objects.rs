@@ -5,7 +5,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use logkeeper_contract::BoxFuture;
 
-use logkeeper_proto::{Condition, Objects, RegisterError, Tag, TaggedObject};
+use logkeeper_proto::{Bucket, Condition, Objects, RegisterError, Tag, TaggedObject, Versioning};
 
 #[derive(Clone, Debug)]
 pub struct S3Objects {
@@ -142,6 +142,91 @@ impl Objects for S3Objects {
                     RegisterError::Ambiguous => RegisterError::Busy,
                     other => other,
                 }),
+            }
+        })
+    }
+}
+
+impl Bucket for S3Objects {
+    fn name(&self) -> &str {
+        &self.bucket
+    }
+
+    fn versioning(&self) -> BoxFuture<'_, Result<Versioning, RegisterError>> {
+        Box::pin(async move {
+            let versioning = self
+                .client
+                .get_bucket_versioning()
+                .bucket(&self.bucket)
+                .send()
+                .await
+                .map_err(classify)?;
+            // A suspended bucket still retains old object versions.
+            Ok(
+                if versioning.status().is_some() || versioning.mfa_delete().is_some() {
+                    Versioning::Versioned
+                } else {
+                    Versioning::Unversioned
+                },
+            )
+        })
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), RegisterError>> {
+        Box::pin(async move {
+            // S3 treats deleting a missing key as success. A missing bucket
+            // must still fail because custody depends on both media.
+            self.client
+                .delete_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .send()
+                .await
+                .map_err(classify)?;
+            Ok(())
+        })
+    }
+
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>, RegisterError>> {
+        Box::pin(async move {
+            if !prefix.ends_with('/') {
+                return Err(RegisterError::Failed(format!(
+                    "invalid object prefix {prefix:?}"
+                )));
+            }
+            let mut keys = Vec::new();
+            let mut continuation = None;
+            loop {
+                let page = self
+                    .client
+                    .list_objects_v2()
+                    .bucket(&self.bucket)
+                    .prefix(prefix)
+                    .set_continuation_token(continuation.clone())
+                    .send()
+                    .await
+                    .map_err(classify)?;
+                for object in page.contents() {
+                    let key = object
+                        .key()
+                        .filter(|key| key.starts_with(prefix))
+                        .ok_or_else(|| {
+                            RegisterError::Failed(format!(
+                                "invalid object while listing {prefix:?}"
+                            ))
+                        })?;
+                    keys.push(key.to_owned());
+                }
+                if page.is_truncated() != Some(true) {
+                    return Ok(keys);
+                }
+                let next = page
+                    .next_continuation_token()
+                    .filter(|next| !next.is_empty() && Some(*next) != continuation.as_deref())
+                    .ok_or_else(|| {
+                        RegisterError::Failed(format!("listing {prefix:?} did not advance"))
+                    })?;
+                continuation = Some(next.to_owned());
             }
         })
     }

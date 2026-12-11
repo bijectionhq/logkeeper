@@ -5,7 +5,7 @@
   {"crate": "logkeeper-contract", "job": "vocabulary: head, segment, checkpoint, basis, sign, identity, keys, api, error", "depends_on": ["logkeeper-law"]},
   {"crate": "logkeeper-proto", "job": "segment and WAL bodies, hints and directory", "depends_on": ["logkeeper-contract", "logkeeper-law"]},
   {"crate": "logkeeper-net", "job": "TLS, certificate, connections, Transport trait", "depends_on": ["logkeeper-proto"]},
-  {"crate": "keyhome", "job": "K_S, pool KEK, lineage, custody, KMS and bucket adapters", "depends_on": ["logkeeper-contract"]},
+  {"crate": "keyhome", "job": "K_S, pool KEK, lineage, custody, KMS and bucket adapters", "depends_on": ["logkeeper-contract", "logkeeper-proto"]},
   {"crate": "logkeeper-keeper", "job": "server core: segments, store and WAL, durability, witness signing", "depends_on": ["logkeeper-law", "logkeeper-contract", "logkeeper-proto"]},
   {"crate": "logkeeper", "job": "client: Log, head register, hints and placement", "depends_on": ["logkeeper-law", "logkeeper-contract", "logkeeper-proto", "logkeeper-net"]},
   {"crate": "logkeeper-server", "job": "binary: config, env, metrics, wiring", "depends_on": ["logkeeper-keeper", "logkeeper-net"]},

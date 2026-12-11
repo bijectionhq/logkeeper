@@ -191,8 +191,8 @@ async fn run_suite(label: &str, file_keyhome: bool) {
     }
 
     let (primary, secondary, kms): (
-        Arc<dyn keyhome::KeyBucket>,
-        Arc<dyn keyhome::KeyBucket>,
+        Arc<dyn logkeeper_proto::Bucket>,
+        Arc<dyn logkeeper_proto::Bucket>,
         Arc<dyn keyhome::Kms>,
     ) = if file_keyhome {
         (

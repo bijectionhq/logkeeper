@@ -423,9 +423,11 @@ mod keyhome_backend {
 
     use super::*;
     use keyhome::{
-        Error as KhError, Key32 as KhKey32, KeyBucket, KeyHome, Kms, MemoryKeyBucket, MemoryKms,
-        Precondition, SegmentKeys as KhSegmentKeys, Tag as KhTag, Versioning,
+        Error as KhError, Key32 as KhKey32, KeyHome, Kms, MemoryKeyBucket, MemoryKms,
+        SegmentKeys as KhSegmentKeys,
     };
+
+    use logkeeper_proto::{Bucket, Condition, Objects, RegisterError, Tag, Versioning};
 
     pub struct FaultyKeyBucket {
         inner: MemoryKeyBucket,
@@ -445,47 +447,55 @@ mod keyhome_backend {
         }
     }
 
-    impl KeyBucket for FaultyKeyBucket {
-        fn name(&self) -> &str {
-            self.inner.name()
-        }
-
-        fn versioning(&self) -> BoxFuture<'_, keyhome::Result<Versioning>> {
-            self.inner.versioning()
-        }
-
+    impl Objects for FaultyKeyBucket {
         fn get<'a>(
             &'a self,
             path: &'a str,
-        ) -> BoxFuture<'a, keyhome::Result<Option<(Bytes, KhTag)>>> {
+        ) -> BoxFuture<'a, std::result::Result<Option<(Bytes, Tag)>, RegisterError>> {
             if self.fail.load(Ordering::Relaxed) {
-                return Box::pin(async { Err(KhError::Unavailable("bucket down".into())) });
+                return Box::pin(async { Err(RegisterError::Busy) });
             }
             self.inner.get(path)
         }
 
-        fn put<'a>(
+        fn put_if<'a>(
             &'a self,
             path: &'a str,
             bytes: Bytes,
-            condition: Option<Precondition>,
-        ) -> BoxFuture<'a, keyhome::Result<KhTag>> {
+            condition: Condition,
+        ) -> BoxFuture<'a, std::result::Result<Tag, RegisterError>> {
             if self.fail.load(Ordering::Relaxed) {
-                return Box::pin(async { Err(KhError::Unavailable("bucket down".into())) });
+                return Box::pin(async { Err(RegisterError::Busy) });
             }
-            self.inner.put(path, bytes, condition)
+            self.inner.put_if(path, bytes, condition)
+        }
+    }
+
+    impl Bucket for FaultyKeyBucket {
+        fn name(&self) -> &str {
+            self.inner.name()
         }
 
-        fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, keyhome::Result<()>> {
+        fn versioning(&self) -> BoxFuture<'_, std::result::Result<Versioning, RegisterError>> {
+            self.inner.versioning()
+        }
+
+        fn delete<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<(), RegisterError>> {
             if self.fail.load(Ordering::Relaxed) {
-                return Box::pin(async { Err(KhError::Unavailable("bucket down".into())) });
+                return Box::pin(async { Err(RegisterError::Busy) });
             }
             self.inner.delete(path)
         }
 
-        fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, keyhome::Result<Vec<String>>> {
+        fn list<'a>(
+            &'a self,
+            prefix: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<Vec<String>, RegisterError>> {
             if self.fail.load(Ordering::Relaxed) {
-                return Box::pin(async { Err(KhError::Unavailable("bucket down".into())) });
+                return Box::pin(async { Err(RegisterError::Busy) });
             }
             self.inner.list(prefix)
         }

@@ -3,52 +3,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 
-use crate::{Error, Result};
-
-/// An object's entity tag, which a conditional write names.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Tag(pub String);
-
-/// What a conditional write requires of the object it replaces.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Precondition {
-    Absent,
-    Matches(Tag),
-}
-
-/// Whether a bucket keeps the versions an overwrite leaves behind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Versioning {
-    Unversioned,
-    Versioned,
-    /// Neither the client nor the deployment can guarantee it is unversioned.
-    Unknown,
-}
-
-/// One of the key home's two buckets.
-pub trait KeyBucket: Send + Sync {
-    /// The bucket's name, which two key-home buckets never share.
-    fn name(&self) -> &str;
-
-    fn versioning(&self) -> BoxFuture<'_, Result<Versioning>>;
-
-    fn get<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<(Bytes, Tag)>>>;
-
-    /// Writes `bytes` at `path`, refusing [`Error::Conflict`] where `condition` does not hold.
-    fn put<'a>(
-        &'a self,
-        path: &'a str,
-        bytes: Bytes,
-        condition: Option<Precondition>,
-    ) -> BoxFuture<'a, Result<Tag>>;
-
-    /// Deletes the object at `path`, unconditionally; a missing object is deleted already.
-    fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<()>>;
-
-    /// The paths of the objects under `prefix` (a path ending in `/`), in any order. It reads that prefix only, never
-    /// the rest of the bucket: a per-database listing costs what that database holds (SCALE-v1 S4).
-    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>>>;
-}
+use logkeeper_proto::{Bucket, Condition, Objects, RegisterError, Tag, Versioning};
 
 /// An in-memory bucket, for tests and single-process tools.
 pub struct MemoryKeyBucket {
@@ -76,16 +31,11 @@ impl MemoryKeyBucket {
     }
 }
 
-impl KeyBucket for MemoryKeyBucket {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn versioning(&self) -> BoxFuture<'_, Result<Versioning>> {
-        Box::pin(async move { Ok(self.versioning) })
-    }
-
-    fn get<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<(Bytes, Tag)>>> {
+impl Objects for MemoryKeyBucket {
+    fn get<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(Bytes, Tag)>, RegisterError>> {
         let found = self
             .state
             .lock()
@@ -95,19 +45,18 @@ impl KeyBucket for MemoryKeyBucket {
         Box::pin(async move { Ok(found) })
     }
 
-    fn put<'a>(
+    fn put_if<'a>(
         &'a self,
         path: &'a str,
         bytes: Bytes,
-        condition: Option<Precondition>,
-    ) -> BoxFuture<'a, Result<Tag>> {
+        condition: Condition,
+    ) -> BoxFuture<'a, Result<Tag, RegisterError>> {
         let written = {
             let mut state = self.state.lock();
             let current = state.0.get(path).map(|(_, tag)| Tag(tag.to_string()));
             let holds = match &condition {
-                None => true,
-                Some(Precondition::Absent) => current.is_none(),
-                Some(Precondition::Matches(tag)) => current.as_ref() == Some(tag),
+                Condition::Absent => current.is_none(),
+                Condition::Matches(tag) => current.as_ref() == Some(tag),
             };
             if holds {
                 state.1 += 1;
@@ -115,18 +64,28 @@ impl KeyBucket for MemoryKeyBucket {
                 state.0.insert(path.to_owned(), (bytes, tag));
                 Ok(Tag(tag.to_string()))
             } else {
-                Err(Error::Conflict)
+                Err(RegisterError::Lost)
             }
         };
         Box::pin(async move { written })
     }
+}
 
-    fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<()>> {
+impl Bucket for MemoryKeyBucket {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn versioning(&self) -> BoxFuture<'_, Result<Versioning, RegisterError>> {
+        Box::pin(async move { Ok(self.versioning) })
+    }
+
+    fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), RegisterError>> {
         self.state.lock().0.remove(path);
         Box::pin(async { Ok(()) })
     }
 
-    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>, RegisterError>> {
         // A range over the ordered map: only the prefix's own entries are visited.
         let found = self
             .state
@@ -148,9 +107,9 @@ impl KeyBucket for MemoryKeyBucket {
 #[cfg(test)]
 pub(crate) struct FlakyBucket {
     pub(crate) inner: MemoryKeyBucket,
-    /// Every call refuses [`Error::Unavailable`].
+    /// Every call refuses [`RegisterError::Busy`].
     pub(crate) down: std::sync::atomic::AtomicBool,
-    /// Every write refuses [`Error::Unavailable`] without taking effect.
+    /// Every write refuses [`RegisterError::Busy`] without taking effect.
     pub(crate) refuse_puts: std::sync::atomic::AtomicBool,
     /// The writes asked of it, refused ones included.
     pub(crate) puts: std::sync::atomic::AtomicU64,
@@ -186,47 +145,51 @@ impl FlakyBucket {
 }
 
 #[cfg(test)]
-impl KeyBucket for FlakyBucket {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn versioning(&self) -> BoxFuture<'_, Result<Versioning>> {
-        self.inner.versioning()
-    }
-
-    fn get<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<(Bytes, Tag)>>> {
+impl Objects for FlakyBucket {
+    fn get<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(Bytes, Tag)>, RegisterError>> {
         if self.is_down() {
-            return Box::pin(async { Err(Error::Unavailable("the bucket is down".into())) });
+            return Box::pin(async { Err(RegisterError::Busy) });
         }
         self.inner.get(path)
     }
 
-    fn put<'a>(
+    fn put_if<'a>(
         &'a self,
         path: &'a str,
         bytes: Bytes,
-        condition: Option<Precondition>,
-    ) -> BoxFuture<'a, Result<Tag>> {
+        condition: Condition,
+    ) -> BoxFuture<'a, Result<Tag, RegisterError>> {
         self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.is_down() || self.refuse_puts.load(std::sync::atomic::Ordering::SeqCst) {
-            return Box::pin(async {
-                Err(Error::Unavailable("the bucket refused the write".into()))
-            });
+            return Box::pin(async { Err(RegisterError::Busy) });
         }
-        self.inner.put(path, bytes, condition)
+        self.inner.put_if(path, bytes, condition)
+    }
+}
+
+#[cfg(test)]
+impl Bucket for FlakyBucket {
+    fn name(&self) -> &str {
+        self.inner.name()
     }
 
-    fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<()>> {
+    fn versioning(&self) -> BoxFuture<'_, Result<Versioning, RegisterError>> {
+        self.inner.versioning()
+    }
+
+    fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), RegisterError>> {
         if self.is_down() {
-            return Box::pin(async { Err(Error::Unavailable("the bucket is down".into())) });
+            return Box::pin(async { Err(RegisterError::Busy) });
         }
         self.inner.delete(path)
     }
 
-    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>, RegisterError>> {
         if self.is_down() {
-            return Box::pin(async { Err(Error::Unavailable("the bucket is down".into())) });
+            return Box::pin(async { Err(RegisterError::Busy) });
         }
         self.inner.list(prefix)
     }

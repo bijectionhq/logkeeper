@@ -35,13 +35,13 @@ mod segment;
 
 #[cfg(feature = "aws")]
 pub use aws_kms::AwsKms;
-pub use bucket::{KeyBucket, MemoryKeyBucket, Precondition, Tag, Versioning};
+pub use bucket::MemoryKeyBucket;
 pub use clock::{BootClock, LeaseClock};
 pub use error::{Error, Result};
 #[cfg(feature = "local")]
 pub use files::{FileKeyBucket, FileKms};
 pub use ggm::{Leaf, OBJECT_BITS, PAGE_BITS};
-pub use home::KeyHome;
+pub use home::{KeyHome, StoredKey};
 pub use keyring::{KEYRING_FORMAT, Keyring, KeyringName, Keyrings, Settled, Successor};
 pub use lineage::{Kms, LineageId, LineageSecrets, MemoryKms};
 pub use logkeeper_contract::{Key32, L_KEY};

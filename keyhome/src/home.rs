@@ -8,8 +8,8 @@
 //!   nothing or a create that finds the object stored, follows what the primary holds (`KeyHome::settle`). So an
 //!   operation whose follow failed is not acknowledged, and its retry finishes it, although the primary already holds
 //!   its change.
-//! - Nothing is ever deleted: a tombstone overwrites the key material and stays, so a name once retired is never
-//!   created again. It carries the highest revision, so no write can follow it into the secondary.
+//! - A tombstone overwrites the key material and stays, so a name once retired is never created again. It carries
+//!   the highest revision, so no write can follow it into the secondary.
 //! - A read prefers the primary and falls back to the secondary only while the primary is unreachable. It never
 //!   repairs the secondary, so a valid primary copy is served whatever the secondary holds. A fallback read serves a
 //!   revision at or past every one an acknowledged operation wrote, so it never brings back a key whose puncture or
@@ -26,7 +26,9 @@ use std::sync::{
 
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::{Error, KeyBucket, Precondition, Result, Tag, Versioning};
+use logkeeper_proto::{Bucket, Condition, RegisterError, Tag, Versioning};
+
+use crate::{Error, Result};
 
 /// How many times a key-home write re-reads and retries before refusing [`Error::Busy`]: a keyring write
 /// (`Keyrings`), and a secondary copy's repair here. It lives with the home, the lower module, so the keyring
@@ -40,20 +42,26 @@ const HEADER: usize = MAGIC.len() + 8;
 pub struct KeyHome {
     domain: String,
     prefix: String,
-    primary: Arc<dyn KeyBucket>,
-    secondary: Arc<dyn KeyBucket>,
+    primary: Arc<dyn Bucket>,
+    secondary: Arc<dyn Bucket>,
     /// How many repairs of a corrupt secondary copy the secondary refused.
     stuck_repairs: AtomicU64,
 }
 
-/// A key object as a read found it: its payload, its revision, the tag a conditional write names, and whether the
-/// primary served it (the secondary serves a read only while the primary is unreachable).
-#[derive(Clone, Debug)]
-pub(crate) struct Stored {
+/// A key object as read and the evidence required to conditionally replace it.
+pub struct StoredKey<'a> {
+    home: &'a KeyHome,
+    path: String,
     pub(crate) payload: Bytes,
-    pub(crate) revision: u64,
-    pub(crate) tag: Tag,
-    pub(crate) primary: bool,
+    revision: u64,
+    tag: Tag,
+    primary: bool,
+}
+
+impl StoredKey<'_> {
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
 }
 
 fn envelope(revision: u64, payload: &[u8]) -> Bytes {
@@ -92,10 +100,10 @@ impl KeyHome {
     /// The key home of `domain` over `primary` and `secondary`, two distinct buckets that keep no versions.
     pub async fn open(
         domain: &str,
-        primary: Arc<dyn KeyBucket>,
-        secondary: Arc<dyn KeyBucket>,
+        primary: Arc<dyn Bucket>,
+        secondary: Arc<dyn Bucket>,
     ) -> Result<Self> {
-        if domain.is_empty() || domain.contains('/') {
+        if !valid_path(domain) || domain.contains('/') {
             return Err(Error::Invalid(format!(
                 "the key-home domain {domain:?} is not one path segment"
             )));
@@ -136,14 +144,17 @@ impl KeyHome {
         self.stuck_repairs.load(Ordering::Relaxed)
     }
 
-    fn path(&self, relative: &str) -> String {
-        format!("{}{relative}", self.prefix)
+    fn path(&self, relative: &str) -> Result<String> {
+        if !valid_path(relative) {
+            return Err(Error::Invalid(format!("key-home path {relative:?}")));
+        }
+        Ok(format!("{}{relative}", self.prefix))
     }
 
     /// The object at `relative`, or [`Error::Punctured`] where a tombstone retired it.
-    pub(crate) async fn read(&self, relative: &str) -> Result<Option<Stored>> {
-        let path = self.path(relative);
-        let (found, primary) = match self.primary.get(&path).await {
+    pub async fn read(&self, relative: &str) -> Result<Option<StoredKey<'_>>> {
+        let path = self.path(relative)?;
+        let (found, primary) = match self.primary.get(&path).await.map_err(Error::from) {
             Ok(found) => (found, true),
             Err(Error::Unavailable(_)) => (self.secondary.get(&path).await?, false),
             Err(error) => return Err(error),
@@ -152,7 +163,9 @@ impl KeyHome {
             return Ok(None);
         };
         match unwrap_envelope(&bytes)? {
-            (revision, Some(payload)) => Ok(Some(Stored {
+            (revision, Some(payload)) => Ok(Some(StoredKey {
+                home: self,
+                path,
                 payload,
                 revision,
                 tag,
@@ -166,16 +179,18 @@ impl KeyHome {
     /// tombstone is followed and then refused [`Error::Punctured`]. Success means the secondary holds the primary's
     /// revision, as read here, or a later one. It reads the primary only: while the primary is unreachable nothing can
     /// be confirmed, and it refuses [`Error::Unavailable`]. Where the primary holds nothing it follows nothing and
-    /// returns `None`; a copy a plain [`Self::delete`] left in the secondary is that delete's to remove on its retry.
-    pub(crate) async fn settle(&self, relative: &str) -> Result<Option<Stored>> {
-        let path = self.path(relative);
+    /// returns `None`.
+    pub async fn settle(&self, relative: &str) -> Result<Option<StoredKey<'_>>> {
+        let path = self.path(relative)?;
         let Some((bytes, tag)) = self.primary.get(&path).await? else {
             return Ok(None);
         };
         let (revision, payload) = unwrap_envelope(&bytes)?;
         self.follow(&path, revision, bytes).await?;
         match payload {
-            Some(payload) => Ok(Some(Stored {
+            Some(payload) => Ok(Some(StoredKey {
+                home: self,
+                path,
                 payload,
                 revision,
                 tag,
@@ -188,12 +203,12 @@ impl KeyHome {
     /// Brings the secondary up to `stored`, which [`Self::read`] returned for `relative`, where the caller acknowledges
     /// that state without writing it. Only the primary's revision confirms anything, so a copy the secondary served is
     /// settled from the primary instead ([`Self::settle`]).
-    pub(crate) async fn follow_stored(&self, relative: &str, stored: &Stored) -> Result<()> {
+    pub(crate) async fn follow_stored(&self, relative: &str, stored: &StoredKey<'_>) -> Result<()> {
         if !stored.primary {
             return self.settle(relative).await.map(drop);
         }
         self.follow(
-            &self.path(relative),
+            &self.path(relative)?,
             stored.revision,
             envelope(stored.revision, &stored.payload),
         )
@@ -203,38 +218,42 @@ impl KeyHome {
     /// Writes `payload` over `current` (`None`: only where nothing is stored), in both buckets: success means the
     /// secondary holds this revision or a later one. A write that loses to a tombstone refuses [`Error::Punctured`].
     /// One that fails after the primary took it leaves the change there: whoever retries finds it made, and settles it
-    /// (`settle`, `follow_stored`) rather than writing it again. `current` must be the primary's: a copy the secondary
-    /// served may lag the primary, and its tag is the secondary's, so it is refused [`Error::Unavailable`] as the
-    /// primary was when it was read.
-    pub(crate) async fn write(
+    /// with [`Self::settle`] rather than writing it again. `current` must be from this object's primary copy.
+    /// A secondary copy may lag and its tag belongs to the secondary, so it is refused [`Error::Unavailable`].
+    pub async fn write(
         &self,
         relative: &str,
-        current: Option<&Stored>,
+        current: Option<&StoredKey<'_>>,
         payload: &[u8],
     ) -> Result<()> {
-        let path = self.path(relative);
+        let path = self.path(relative)?;
+        if current.is_some_and(|current| !std::ptr::eq(self, current.home) || current.path != path)
+        {
+            return Err(Error::Invalid(
+                "key revision belongs to another object".into(),
+            ));
+        }
         if current.is_some_and(|current| !current.primary) {
             return Err(Error::Unavailable(format!(
                 "{path} was read from the secondary, which decides no write"
             )));
         }
         let revision = current.map_or(1, |current| current.revision + 1);
+        if revision == u64::MAX {
+            return Err(Error::Invalid("key revision exhausted".into()));
+        }
         let condition = match current {
-            None => Precondition::Absent,
-            Some(current) => Precondition::Matches(current.tag.clone()),
+            None => Condition::Absent,
+            Some(current) => Condition::Matches(current.tag.clone()),
         };
         let bytes = envelope(revision, payload);
-        match self
-            .primary
-            .put(&path, bytes.clone(), Some(condition))
-            .await
-        {
+        match self.primary.put_if(&path, bytes.clone(), condition).await {
             Ok(_) => {}
-            Err(Error::Conflict) => {
+            Err(RegisterError::Lost) => {
                 self.read(relative).await?;
                 return Err(Error::Conflict);
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
         self.follow(&path, revision, bytes).await
     }
@@ -243,22 +262,19 @@ impl KeyHome {
     async fn follow(&self, path: &str, revision: u64, bytes: Bytes) -> Result<()> {
         for _ in 0..RETRIES {
             let (condition, corrupt) = match self.secondary.get(path).await? {
-                None => (Precondition::Absent, false),
+                None => (Condition::Absent, false),
                 Some((held, tag)) => match unwrap_envelope(&held) {
                     Ok((held, _)) if held >= revision => return Ok(()),
-                    Ok(_) => (Precondition::Matches(tag), false),
+                    Ok(_) => (Condition::Matches(tag), false),
                     // A corrupt secondary copy is replaced rather than trusted.
-                    Err(_) => (Precondition::Matches(tag), true),
+                    Err(_) => (Condition::Matches(tag), true),
                 },
             };
-            match self
-                .secondary
-                .put(path, bytes.clone(), Some(condition))
-                .await
-            {
+            match self.secondary.put_if(path, bytes.clone(), condition).await {
                 Ok(_) => return Ok(()),
-                Err(Error::Conflict) => continue,
+                Err(RegisterError::Lost) => continue,
                 Err(error) => {
+                    let error = Error::from(error);
                     if corrupt {
                         self.stuck_repairs.fetch_add(1, Ordering::Relaxed);
                         tracing::error!(metric = "keyhome_secondary_repair_stuck_total", path, %error,
@@ -275,9 +291,14 @@ impl KeyHome {
 
     /// The paths, relative to the home and under `relative_prefix`, of the objects the primary holds there (the
     /// secondary while the primary is unreachable), tombstones included. Lists that prefix only.
-    pub(crate) async fn list(&self, relative_prefix: &str) -> Result<Vec<String>> {
-        let prefix = self.path(relative_prefix);
-        let paths = match self.primary.list(&prefix).await {
+    pub async fn list(&self, relative_prefix: &str) -> Result<Vec<String>> {
+        let relative = relative_prefix.strip_suffix('/').ok_or_else(|| {
+            Error::Invalid(format!(
+                "key-home prefix {relative_prefix:?} requires a trailing slash"
+            ))
+        })?;
+        let prefix = format!("{}/", self.path(relative)?);
+        let paths = match self.primary.list(&prefix).await.map_err(Error::from) {
             Ok(paths) => paths,
             Err(Error::Unavailable(_)) => self.secondary.list(&prefix).await?,
             Err(error) => return Err(error),
@@ -291,28 +312,28 @@ impl KeyHome {
     /// Destroys `relative` in both buckets by a plain delete, primary first; a missing object is destroyed already.
     /// Unlike a tombstone it leaves nothing that keeps the name from being created again, so its caller guards that.
     pub(crate) async fn delete(&self, relative: &str) -> Result<()> {
-        let path = self.path(relative);
+        let path = self.path(relative)?;
         self.primary.delete(&path).await?;
-        self.secondary.delete(&path).await
+        Ok(self.secondary.delete(&path).await?)
     }
 
     /// Retires `relative` in both buckets: its key material is overwritten, and no later write or create succeeds.
     /// Retiring a retired object succeeds once the secondary holds the tombstone too, so a retry finishes a retirement
     /// whose follow failed.
-    pub(crate) async fn tombstone(&self, relative: &str) -> Result<()> {
-        let path = self.path(relative);
+    pub async fn tombstone(&self, relative: &str) -> Result<()> {
+        let path = self.path(relative)?;
         for _ in 0..RETRIES {
             let condition = match self.primary.get(&path).await? {
-                None => Precondition::Absent,
+                None => Condition::Absent,
                 Some((held, tag)) => match unwrap_envelope(&held) {
                     Ok((_, None)) => return self.follow(&path, u64::MAX, tombstone()).await,
-                    _ => Precondition::Matches(tag),
+                    _ => Condition::Matches(tag),
                 },
             };
-            match self.primary.put(&path, tombstone(), Some(condition)).await {
+            match self.primary.put_if(&path, tombstone(), condition).await {
                 Ok(_) => return self.follow(&path, u64::MAX, tombstone()).await,
-                Err(Error::Conflict) => continue,
-                Err(error) => return Err(error),
+                Err(RegisterError::Lost) => continue,
+                Err(error) => return Err(error.into()),
             }
         }
         Err(Error::Busy(format!(
@@ -321,20 +342,25 @@ impl KeyHome {
     }
 }
 
+fn valid_path(path: &str) -> bool {
+    !path.contains(['\\', '\0']) && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{MemoryKeyBucket, bucket::FlakyBucket};
+    use logkeeper_proto::Objects;
 
     #[tokio::test]
     async fn the_key_home_requires_two_distinct_unversioned_buckets() {
-        let versioned: Arc<dyn KeyBucket> =
+        let versioned: Arc<dyn Bucket> =
             Arc::new(MemoryKeyBucket::with_versioning("b", Versioning::Versioned));
-        let unknown: Arc<dyn KeyBucket> = Arc::new(MemoryKeyBucket::with_versioning(
+        let unknown: Arc<dyn Bucket> = Arc::new(MemoryKeyBucket::with_versioning(
             "unknown",
             Versioning::Unknown,
         ));
-        let plain: Arc<dyn KeyBucket> = Arc::new(MemoryKeyBucket::new("a"));
+        let plain: Arc<dyn Bucket> = Arc::new(MemoryKeyBucket::new("a"));
         assert!(
             matches!(KeyHome::open("d", Arc::clone(&plain), versioned).await, Err(Error::Versioned(name)) if name == "b")
         );
@@ -359,6 +385,10 @@ mod tests {
             .unwrap();
         home.write("k", None, b"one").await.unwrap();
         let first = home.read("k").await.unwrap().unwrap();
+        assert!(matches!(
+            home.write("other", Some(&first), b"wrong path").await,
+            Err(Error::Invalid(_))
+        ));
         home.write("k", Some(&first), b"two").await.unwrap();
         assert_eq!(secondary.paths(), ["keys/d/k"]);
         home.follow("keys/d/k", first.revision, envelope(first.revision, b"one"))
@@ -379,40 +409,51 @@ mod tests {
     /// A secondary that refuses every overwrite, as IAM refuses If-Match outside the paths it grants it on.
     struct NoOverwrite(MemoryKeyBucket);
 
-    impl KeyBucket for NoOverwrite {
-        fn name(&self) -> &str {
-            self.0.name()
-        }
-        fn versioning(&self) -> futures::future::BoxFuture<'_, Result<Versioning>> {
-            self.0.versioning()
-        }
+    impl Objects for NoOverwrite {
         fn get<'a>(
             &'a self,
             path: &'a str,
-        ) -> futures::future::BoxFuture<'a, Result<Option<(Bytes, Tag)>>> {
+        ) -> futures::future::BoxFuture<'a, std::result::Result<Option<(Bytes, Tag)>, RegisterError>>
+        {
             self.0.get(path)
         }
-        fn put<'a>(
+        fn put_if<'a>(
             &'a self,
             path: &'a str,
             bytes: Bytes,
-            condition: Option<Precondition>,
-        ) -> futures::future::BoxFuture<'a, Result<Tag>> {
+            condition: Condition,
+        ) -> futures::future::BoxFuture<'a, std::result::Result<Tag, RegisterError>> {
             match condition {
-                Some(Precondition::Matches(_)) => {
-                    Box::pin(async { Err(Error::Unavailable("AccessDenied".into())) })
+                Condition::Matches(_) => {
+                    Box::pin(async { Err(RegisterError::Failed("AccessDenied".into())) })
                 }
-                condition => self.0.put(path, bytes, condition),
+                condition => self.0.put_if(path, bytes, condition),
             }
         }
-        fn delete<'a>(&'a self, path: &'a str) -> futures::future::BoxFuture<'a, Result<()>> {
+    }
+
+    impl Bucket for NoOverwrite {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn versioning(
+            &self,
+        ) -> futures::future::BoxFuture<'_, std::result::Result<Versioning, RegisterError>>
+        {
+            self.0.versioning()
+        }
+        fn delete<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> futures::future::BoxFuture<'a, std::result::Result<(), RegisterError>> {
             self.0.delete(path)
         }
 
         fn list<'a>(
             &'a self,
             prefix: &'a str,
-        ) -> futures::future::BoxFuture<'a, Result<Vec<String>>> {
+        ) -> futures::future::BoxFuture<'a, std::result::Result<Vec<String>, RegisterError>>
+        {
             self.0.list(prefix)
         }
     }
@@ -424,7 +465,11 @@ mod tests {
         let secondary = Arc::new(NoOverwrite(MemoryKeyBucket::new("b")));
         secondary
             .0
-            .put("keys/d/k", Bytes::from_static(b"garbage"), None)
+            .put_if(
+                "keys/d/k",
+                Bytes::from_static(b"garbage"),
+                Condition::Absent,
+            )
             .await
             .unwrap();
         let home = KeyHome::open("d", primary.clone(), secondary.clone())
@@ -502,17 +547,22 @@ mod tests {
         let home = KeyHome::open("d", primary.clone(), secondary.clone())
             .await
             .unwrap();
-        for magic in [b"RKH0", b"RKH2", b"RKX2"] {
+        for (index, magic) in [b"RKH0", b"RKH2", b"RKX2"].into_iter().enumerate() {
+            let relative = format!("bad/{index}");
             let mut bad = Vec::with_capacity(HEADER + 4);
             bad.extend_from_slice(magic);
             bad.extend_from_slice(&1u64.to_be_bytes());
             bad.extend_from_slice(b"data");
             primary
-                .put("keys/d/bad", Bytes::from(bad), None)
+                .put_if(
+                    &home.path(&relative).unwrap(),
+                    Bytes::from(bad),
+                    Condition::Absent,
+                )
                 .await
                 .unwrap();
             assert!(
-                matches!(home.read("bad").await, Err(Error::Corrupt(_))),
+                matches!(home.read(&relative).await, Err(Error::Corrupt(_))),
                 "magic {magic:?} must be refused"
             );
         }

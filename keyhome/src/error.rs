@@ -46,6 +46,18 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl From<logkeeper_proto::RegisterError> for Error {
+    fn from(error: logkeeper_proto::RegisterError) -> Self {
+        use logkeeper_proto::RegisterError;
+        match error {
+            RegisterError::Lost => Self::Conflict,
+            RegisterError::Busy => Self::Unavailable("key bucket is busy".into()),
+            RegisterError::Ambiguous => Self::Unavailable("key bucket outcome is unknown".into()),
+            RegisterError::Failed(message) => Self::Unavailable(message),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl From<logkeeper_contract::SegmentKeyError> for Error {

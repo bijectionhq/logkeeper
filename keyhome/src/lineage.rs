@@ -255,11 +255,13 @@ impl Kms for MemoryKms {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{KeyBucket, MemoryKeyBucket};
+    use logkeeper_proto::Bucket;
+
+    use crate::MemoryKeyBucket;
 
     #[tokio::test]
     async fn the_lineage_secret_is_stable_per_lineage_and_is_not_the_lineage_key() {
-        let (a, b): (Arc<dyn KeyBucket>, Arc<dyn KeyBucket>) = (
+        let (a, b): (Arc<dyn Bucket>, Arc<dyn Bucket>) = (
             Arc::new(MemoryKeyBucket::new("a")),
             Arc::new(MemoryKeyBucket::new("b")),
         );

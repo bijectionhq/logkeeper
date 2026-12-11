@@ -16,7 +16,7 @@ pub use hint::{
     hint_members_key, hint_object_key, hint_prefix, hint_zone_prefix,
 };
 pub use hint_trie::{join_leaf, publish_hint, walk_leaf};
-pub use objects::{Condition, Objects, RegisterError, Tag, TaggedObject};
+pub use objects::{Bucket, Condition, Objects, RegisterError, Tag, TaggedObject, Versioning};
 pub use owner::{OwnerHold, OwnerMutation, OwnerRefusal, OwnerReply, OwnerRequest};
 pub use segment::{
     Event, Fencing, MAX_RECORDS, SegRefusal, SegReply, SegRequest, SegState, seal_verifies,

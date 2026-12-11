@@ -59,6 +59,28 @@ pub trait Objects: Send + Sync {
     }
 }
 
+/// Whether overwritten or deleted bytes can survive in the bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Versioning {
+    Unversioned,
+    Versioned,
+    Unknown,
+}
+
+/// Object storage with the additional bucket operations needed for key custody.
+pub trait Bucket: Objects {
+    /// The bucket's identity, distinct for the two copies of a key home.
+    fn name(&self) -> &str;
+
+    fn versioning(&self) -> BoxFuture<'_, Result<Versioning, RegisterError>>;
+
+    /// Deletes the object. A missing object is already deleted.
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), RegisterError>>;
+
+    /// Lists only the objects at the given slash-terminated prefix.
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>, RegisterError>>;
+}
+
 /// The result of a conditional object read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaggedObject {

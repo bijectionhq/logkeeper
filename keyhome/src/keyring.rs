@@ -272,14 +272,13 @@ mod tests {
     use futures::future::BoxFuture;
 
     use super::*;
-    use crate::{
-        KeyBucket, KeyHome, MemoryKeyBucket, MemoryKms, Precondition, Tag, Versioning,
-        bucket::FlakyBucket,
-    };
+    use logkeeper_proto::{Bucket, Condition, Objects, RegisterError, Tag, Versioning};
+
+    use crate::{KeyHome, MemoryKeyBucket, MemoryKms, bucket::FlakyBucket};
 
     const LINEAGE: LineageId = LineageId([4; 16]);
 
-    async fn keyrings(primary: Arc<dyn KeyBucket>, secondary: Arc<dyn KeyBucket>) -> Keyrings {
+    async fn keyrings(primary: Arc<dyn Bucket>, secondary: Arc<dyn Bucket>) -> Keyrings {
         let home = Arc::new(KeyHome::open("d", primary, secondary).await.unwrap());
         let lineages = Arc::new(LineageSecrets::new(
             home,
@@ -362,37 +361,50 @@ mod tests {
         before: parking_lot::Mutex<Option<BoxFuture<'static, ()>>>,
     }
 
-    impl KeyBucket for Interleave {
-        fn name(&self) -> &str {
-            self.inner.name()
-        }
-        fn versioning(&self) -> BoxFuture<'_, Result<Versioning>> {
-            self.inner.versioning()
-        }
-        fn get<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<(bytes::Bytes, Tag)>>> {
+    impl Objects for Interleave {
+        fn get<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<Option<(bytes::Bytes, Tag)>, RegisterError>>
+        {
             self.inner.get(path)
         }
-        fn put<'a>(
+        fn put_if<'a>(
             &'a self,
             path: &'a str,
             bytes: bytes::Bytes,
-            condition: Option<Precondition>,
-        ) -> BoxFuture<'a, Result<Tag>> {
+            condition: Condition,
+        ) -> BoxFuture<'a, std::result::Result<Tag, RegisterError>> {
             Box::pin(async move {
-                let before = matches!(condition, Some(Precondition::Matches(_)))
+                let before = matches!(condition, Condition::Matches(_))
                     .then(|| self.before.lock().take())
                     .flatten();
                 if let Some(before) = before {
                     before.await;
                 }
-                self.inner.put(path, bytes, condition).await
+                self.inner.put_if(path, bytes, condition).await
             })
         }
-        fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<()>> {
+    }
+
+    impl Bucket for Interleave {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn versioning(&self) -> BoxFuture<'_, std::result::Result<Versioning, RegisterError>> {
+            self.inner.versioning()
+        }
+        fn delete<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<(), RegisterError>> {
             self.inner.delete(path)
         }
 
-        fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        fn list<'a>(
+            &'a self,
+            prefix: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<Vec<String>, RegisterError>> {
             self.inner.list(prefix)
         }
     }

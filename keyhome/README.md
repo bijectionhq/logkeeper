@@ -18,7 +18,7 @@ trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves:
   - Each `K_S` envelope (v3, R88) records the pool whose KEK wraps it; the
     AAD binds it. Envelopes before v3 are refused `Unsupported` (hard cutover).
   - `SegmentKeys::list_segment_keys(db)` takes no pool and lists one database's prefix
-    only (`KeyBucket::list`), leaves out tombstoned keys and reports each live
+    only (`Bucket::list`), leaves out tombstoned keys and reports each live
     key's wrapping pool and recorded version, each authenticated under the KEK
     of the pool its envelope names, for orphan collection across a live move.
   - Deleting `K_S` overwrites the object with a permanent tombstone in both
@@ -32,6 +32,12 @@ trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves:
 
 ## Durability & multi-Region KMS
 
+- `KeyHome` exposes `read`, conditional `write`, `settle`, and `tombstone`
+  for callers that own their key format. A `StoredKey` used to replace an
+  object must come from the same home and path. Both buckets implement
+  `logkeeper_proto::Bucket`, which uses the same conditional `Objects` API
+  as the head register and keeper directory. Hosted callers use
+  `logkeeper_net::S3Objects` with their regional S3 clients.
 - The primary bucket decides every conditional write; the secondary follows by
   monotone revision so a slow writer never rolls back a puncture.
 - An operation succeeds only once the secondary holds the primary's revision of

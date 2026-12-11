@@ -17,6 +17,7 @@ aws-sdk-kms = { version = "1", default-features = false, features = ["rt-tokio"]
 bytes = "1"
 futures = "0.3"
 logkeeper-contract = { path = "../contract" }
+logkeeper-proto = { path = "../proto" }
 parking_lot = "0.12"
 ring = "0.17"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
