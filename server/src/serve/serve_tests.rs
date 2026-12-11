@@ -1333,6 +1333,16 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
     else {
         panic!("cold journal origin");
     };
+    endpoints.write().unwrap().insert(owner, cold.clone());
+    let routes = crate::forwarding::start(cold.clone(), Default::default(), stop.clone(), &mut tasks);
+    assert!(routes.publish(crate::forwarding::RoutingUpdate {
+        scope: scope.clone(),
+        epoch: 2,
+        transport_revision: 0,
+        transport: transport(keeper_caller),
+        view: after,
+        predecessor: None,
+    }).await);
     assert_eq!(
         cold.step(
             &caller(90, scope.pool.clone()),
@@ -1345,16 +1355,6 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
         .unwrap(),
         SegReply::Refused(SegRefusal::Busy)
     );
-    endpoints.write().unwrap().insert(owner, cold.clone());
-    let routes = crate::forwarding::start(cold, Default::default(), stop.clone(), &mut tasks);
-    assert!(routes.publish(crate::forwarding::RoutingUpdate {
-        scope: scope.clone(),
-        epoch: 2,
-        transport_revision: 0,
-        transport: transport(keeper_caller),
-        view: after,
-        predecessor: None,
-    }).await);
     tokio::time::timeout(Duration::from_secs(8), async {
         while caught_up.recv().await.unwrap() != (members[1].keeper, origin.generation) {}
     })
@@ -1607,24 +1607,28 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
             limit,
         })
     };
-    async fn page(
+    #[track_caller]
+    fn page(
         reader: &TransportPort,
         owner: KeeperId,
         request: SegRequest,
         until: impl Fn(&OwnerPage) -> bool,
-    ) -> OwnerPage {
-        tokio::time::timeout(WAIT, async {
-            loop {
-                match reader.call(owner, request.clone()).await.unwrap() {
-                    SegReply::Owner(OwnerReply::Page(page)) if until(&page) => return page,
-                    SegReply::Owner(OwnerReply::Page(_)) | SegReply::Refused(SegRefusal::Busy) => {}
-                    other => panic!("unexpected pool feed reply {other:?}"),
+    ) -> impl Future<Output = OwnerPage> {
+        let caller = std::panic::Location::caller();
+        async move {
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    match reader.call(owner, request.clone()).await.unwrap() {
+                        SegReply::Owner(OwnerReply::Page(page)) if until(&page) => return page,
+                        SegReply::Owner(OwnerReply::Page(_)) | SegReply::Refused(SegRefusal::Busy) => {}
+                        other => panic!("unexpected pool feed reply from {owner:?} at {caller}: {other:?}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("owner advances from production workers")
+            })
+            .await
+            .unwrap_or_else(|_| panic!("owner {owner:?} did not advance at {caller} for {request:?}"))
+        }
     }
     let ends = |page: &OwnerPage| {
         page.entries
@@ -1695,7 +1699,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
     let chain = append(2, chain, &[backup, non_owner]);
     let owner = parent.owners(&ids(&after_leave.members))[0];
     let continued = page(&reader, owner, read(3, &parent, Some(saved), 10), |page| {
-        ends(page).contains(&2)
+        page.entries.iter().filter(|entry| entry.advance.evidence.seal.last == Lsn(2)).count() == 2
     })
     .await;
     assert_eq!(continued.next.owner, owner);
@@ -1764,7 +1768,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
         &reader,
         left_owner,
         read(4, &left, Some(left_origin), 10),
-        |page| !page.entries.is_empty(),
+        |page| page.entries.iter().filter(|entry| entry.advance.evidence.seal.last == Lsn(3)).count() == 2,
     )
     .await;
     assert_eq!(ends(&resumed), [3].into());
