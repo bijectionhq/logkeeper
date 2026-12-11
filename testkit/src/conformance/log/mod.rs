@@ -70,11 +70,13 @@ pub async fn run<H: LogHarness>(harness: &H) {
     seals::seals_after_pages_links_and_refuses_trimmed(harness).await;
     seals::the_seal_chain_restarts_in_each_segment(harness).await;
     seals::seal_holding_of_a_dropped_segment_is_punctured(harness).await;
-    seals::heads_answer_in_input_order(harness).await;
 }
 
 /// Exercises equivocation against a segment whose signer belongs to the test.
-pub async fn run_equivocation<H: LogHarness>(harness: &H, forge: impl Fn(&logkeeper_contract::SegmentRef)) {
+pub async fn run_equivocation<H: LogHarness>(
+    harness: &H,
+    forge: impl Fn(&logkeeper_contract::SegmentRef),
+) {
     writer::a_forged_resign_is_a_definite_equivocation(harness, &forge).await;
     seals::recovery_is_bounded_by_the_held_seal(harness, &forge).await;
 }
@@ -136,18 +138,23 @@ mod tests {
     #[test]
     fn the_reference_pool_feed_conforms() {
         let world = MemoryLog::world(Duration::from_secs(60));
-        let reference = Reference { world: Arc::clone(&world) };
+        let reference = Reference {
+            world: Arc::clone(&world),
+        };
         crate::test_support::block_on(run_advances(&reference));
     }
 
     #[test]
     fn the_reference_log_conforms() {
-        let reference = Reference { world: MemoryLog::world(Duration::from_secs(60)) };
+        let reference = Reference {
+            world: MemoryLog::world(Duration::from_secs(60)),
+        };
         crate::test_support::block_on(async {
             run(&reference).await;
             run_equivocation(&reference, |segment| {
                 reference.world.lock().unwrap().forge_resign(segment.id);
-            }).await;
+            })
+            .await;
         });
     }
 }

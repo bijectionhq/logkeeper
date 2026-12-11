@@ -212,18 +212,6 @@ pub trait HeadReads: Send + Sync {
 
     /// Read a page from the database's current lineage.
     fn feed<'a>(&'a self, db: &'a DbRef, from: Lsn, max: usize) -> BoxFuture<'a, ReadResult<Feed>>;
-
-    /// HEADS-v1 H5: `head` of each of `dbs`, at most
-    /// [`HEADS_CONCURRENCY`] at once, answers in input order.
-    fn heads<'a>(
-        &'a self,
-        dbs: &'a [DbRef],
-    ) -> BoxFuture<'a, Vec<ReadResult<Option<Versioned<Head>>>>> {
-        join_bounded(
-            dbs.iter().map(|db| self.head(db)).collect(),
-            HEADS_CONCURRENCY,
-        )
-    }
 }
 
 /// Reads addressed to a segment and its keepers.
@@ -305,57 +293,6 @@ pub trait SegmentReads: Send + Sync {
         segment: &'a SegmentRef,
         held: &'a BatchSeal,
     ) -> BoxFuture<'a, ReadResult<RecoveryBound>>;
-}
-
-/// HEADS-v1 H5: most `head` reads [`HeadReads::heads`] runs at once.
-pub const HEADS_CONCURRENCY: usize = 32;
-
-/// Runs `futures` at most `bound` at once (at least one) and returns their
-/// outputs in input order. Executor-free: it polls the running futures
-/// itself, so the contract needs no runtime.
-pub fn join_bounded<'a, T: Send + 'a>(
-    futures: Vec<BoxFuture<'a, T>>,
-    bound: usize,
-) -> BoxFuture<'a, Vec<T>> {
-    use std::task::Poll;
-    let total = futures.len();
-    let bound = bound.max(1);
-    let mut queue = futures.into_iter().enumerate();
-    let mut running: Vec<(usize, BoxFuture<'a, T>)> = Vec::new();
-    let mut out: Vec<Option<T>> = (0..total).map(|_| None).collect();
-    let mut done = 0;
-    Box::pin(std::future::poll_fn(move |cx| {
-        loop {
-            while running.len() < bound {
-                match queue.next() {
-                    Some(next) => running.push(next),
-                    None => break,
-                }
-            }
-            let mut progressed = false;
-            let mut i = 0;
-            while i < running.len() {
-                if let Poll::Ready(value) = running[i].1.as_mut().poll(cx) {
-                    let (index, _) = running.swap_remove(i);
-                    out[index] = Some(value);
-                    done += 1;
-                    progressed = true;
-                } else {
-                    i += 1;
-                }
-            }
-            if done == total {
-                return Poll::Ready(
-                    out.iter_mut()
-                        .map(|value| value.take().expect("every future finished"))
-                        .collect(),
-                );
-            }
-            if !progressed {
-                return Poll::Pending;
-            }
-        }
-    }))
 }
 
 /// The capability to write one segment, returned only by

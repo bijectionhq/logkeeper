@@ -739,7 +739,6 @@ format before admitting evidence.
   - `SegmentReads::seals_after`: one keeper read, verified and linked;
   - `SegmentReads::seal_holding`: the stored seal of the batch holding a position;
   - `Writer::committed_seal_holding`: a fresh seal of the batch holding a position;
-  - `HeadReads::heads`: a default method, at most 32 at once, answers in input order.
 - **H6.** Custody consequences carry the exact batch's seal.
 - **H7.** `law::seals_equivocate` decides equivocation from two seals.
 - **SEALREC-v1.** After a drop, an auditor can anchor only at `E(S)`, through the fence certificate, and at a

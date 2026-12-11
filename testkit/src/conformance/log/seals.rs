@@ -1,16 +1,15 @@
 //! HEADS-v1 (`docs/endgame/HEADS-v1.md`): the writer seals of a segment form
 //! a hash chain (`previous_last`, `previous`), and the seal reads
-//! (`latest_seal`, `seals_after`, `seal_holding`, `committed_seal_holding`,
-//! `heads`) answer from it.
+//! (`latest_seal`, `seals_after`, `seal_holding`, `committed_seal_holding`) answer from it.
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    Birth,
-    BatchSeal, DbRef, FetchedRoot, Heads, Lsn, Maintenance, Predecessor, HeadReads, SegmentReads, Refusal,
-    RecoveryBound, RootBasis, SegmentRef, WriteError, chain_base, root_digest,
+    BatchSeal, Birth, DbRef, FetchedRoot, HeadReads, Heads, Lsn, Maintenance, Predecessor,
+    RecoveryBound, Refusal, RootBasis, SegmentReads, SegmentRef, WriteError, chain_base,
+    root_digest,
 };
 
 use super::support::{LogHarness, Roots, hot, hot_seal, hot_with, record, resealed};
@@ -25,24 +24,43 @@ fn batch(seal: &BatchSeal) -> (Lsn, Lsn, [u8; 32], [u8; 32]) {
     (seal.last, seal.previous_last, seal.previous, seal.chain)
 }
 
-pub async fn recovery_is_bounded_by_the_held_seal<H: LogHarness>(harness: &H, forge: impl FnOnce(&SegmentRef)) {
+pub async fn recovery_is_bounded_by_the_held_seal<H: LogHarness>(
+    harness: &H,
+    forge: impl FnOnce(&SegmentRef),
+) {
     let log = harness.node(1);
     let reader = FaultLog::new(harness.node(2));
     let db = harness.db(421);
     let (_, writer, segment, _) = hot_with(&log, &db, vec![record(b"a")]).await;
     forge(&segment);
-    let error = writer.append(Lsn(2), vec![record(b"b"), record(b"c")]).await.unwrap_err();
-    let WriteError::Definite(Refusal::Equivocated { held: Some(held), sent }) = error else {
+    let error = writer
+        .append(Lsn(2), vec![record(b"b"), record(b"c")])
+        .await
+        .unwrap_err();
+    let WriteError::Definite(Refusal::Equivocated {
+        held: Some(held),
+        sent,
+    }) = error
+    else {
         panic!("expected a definite equivocation with evidence, got {error:?}");
     };
     assert!(held.equivocates(&sent));
     reader.inject(LogCall::Read, Refusal::Unreachable.into());
-    assert_eq!(reader.recovery_bound(&segment, &held).await, Err(Refusal::Unreachable));
     assert_eq!(
         reader.recovery_bound(&segment, &held).await,
-        Ok(RecoveryBound { through: Lsn(3), seal: *held }),
+        Err(Refusal::Unreachable)
     );
-    assert_eq!(reader.recovery_bound(&segment, &sent).await, Err(Refusal::Corrupted));
+    assert_eq!(
+        reader.recovery_bound(&segment, &held).await,
+        Ok(RecoveryBound {
+            through: Lsn(3),
+            seal: *held
+        }),
+    );
+    assert_eq!(
+        reader.recovery_bound(&segment, &sent).await,
+        Err(Refusal::Corrupted)
+    );
 
     // The quorum also holds the earlier split batch. Selecting that seal
     // must stop there even though the next record is already held.
@@ -50,18 +68,29 @@ pub async fn recovery_is_bounded_by_the_held_seal<H: LogHarness>(harness: &H, fo
     assert!(held.links_onto(&earlier));
     assert_eq!(
         reader.recovery_bound(&segment, &earlier).await,
-        Ok(RecoveryBound { through: Lsn(2), seal: earlier }),
+        Ok(RecoveryBound {
+            through: Lsn(2),
+            seal: earlier
+        }),
     );
 }
 
 /// `latest_seal` until it reaches `last` (a lagging member or a commit index
 /// not yet beaconed may answer an earlier committed batch first; never a
 /// later one).
-async fn latest_at<L: HeadReads + SegmentReads + ?Sized>(log: &L, db: &DbRef, segment: &SegmentRef, last: Lsn) -> BatchSeal {
+async fn latest_at<L: HeadReads + SegmentReads + ?Sized>(
+    log: &L,
+    db: &DbRef,
+    segment: &SegmentRef,
+    last: Lsn,
+) -> BatchSeal {
     for _ in 0..1_000 {
         let seal = log.latest_seal(segment).await.unwrap();
         if let Some(seal) = seal {
-            assert!(seal.last <= last, "latest_seal past the last batch: {seal:?}");
+            assert!(
+                seal.last <= last,
+                "latest_seal past the last batch: {seal:?}"
+            );
             assert!(verified(segment, &seal));
             if seal.last == last {
                 return seal;
@@ -78,7 +107,10 @@ pub async fn latest_seal_on_empty_and_non_empty_segments<H: LogHarness>(harness:
     let log = harness.node(1);
     let reader = harness.node(2);
     let db = harness.db(400);
-    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let cold = log
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+        .await
+        .unwrap();
     let (head, writer) = hot_seal(&log, &db, cold.version).await;
     let segment = hot(&head);
     assert_eq!(log.latest_seal(&segment).await, Ok(None));
@@ -179,12 +211,27 @@ pub async fn seals_after_pages_links_and_refuses_trimmed<H: LogHarness>(harness:
     }
     // Paging: `max`, then from the last seal's `last`.
     let page1 = reader.seals_after(&segment, Lsn(0), 2).await.unwrap();
-    assert_eq!(page1.iter().map(|s| s.last).collect::<Vec<_>>(), vec![Lsn(2), Lsn(3)]);
-    let page2 = reader.seals_after(&segment, page1[1].last, 2).await.unwrap();
-    assert_eq!(page2.iter().map(|s| s.last).collect::<Vec<_>>(), vec![Lsn(5)]);
+    assert_eq!(
+        page1.iter().map(|s| s.last).collect::<Vec<_>>(),
+        vec![Lsn(2), Lsn(3)]
+    );
+    let page2 = reader
+        .seals_after(&segment, page1[1].last, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        page2.iter().map(|s| s.last).collect::<Vec<_>>(),
+        vec![Lsn(5)]
+    );
     assert!(page2[0].links_onto(&page1[1]));
-    assert_eq!(reader.seals_after(&segment, Lsn(5), 10).await, Ok(Vec::new()));
-    assert_eq!(reader.seals_after(&segment, Lsn(0), 0).await, Ok(Vec::new()));
+    assert_eq!(
+        reader.seals_after(&segment, Lsn(5), 10).await,
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        reader.seals_after(&segment, Lsn(0), 0).await,
+        Ok(Vec::new())
+    );
     // From inside a batch: the batch holding the next position.
     let inside = reader.seals_after(&segment, Lsn(3), 1).await.unwrap();
     assert_eq!(inside[0].last, Lsn(5));
@@ -193,15 +240,30 @@ pub async fn seals_after_pages_links_and_refuses_trimmed<H: LogHarness>(harness:
     let served = reader.seals_after(&segment, Lsn(2), 1).await.unwrap()[0];
     let captured = writer.committed_seal(Lsn(3)).unwrap();
     assert_eq!(batch(&served), batch(&captured));
-    assert_eq!(batch(&writer.committed_seal_holding(Lsn(3)).unwrap()), batch(&captured));
-    assert_eq!(batch(&reader.seal_holding(&segment, Lsn(3)).await.unwrap()), batch(&captured));
+    assert_eq!(
+        batch(&writer.committed_seal_holding(Lsn(3)).unwrap()),
+        batch(&captured)
+    );
+    assert_eq!(
+        batch(&reader.seal_holding(&segment, Lsn(3)).await.unwrap()),
+        batch(&captured)
+    );
     // H8, H9: a position inside a batch gets that batch's seal.
     let holding = reader.seal_holding(&segment, Lsn(4)).await.unwrap();
     assert_eq!(batch(&holding), (Lsn(5), Lsn(3), a3.chain, a5.chain));
     assert!(holding.holds(Lsn(4)) && !holding.holds(Lsn(3)));
-    assert_eq!(batch(&writer.committed_seal_holding(Lsn(4)).unwrap()), batch(&holding));
-    assert_eq!(reader.seal_holding(&segment, Lsn(6)).await, Err(Refusal::NotFound));
-    assert_eq!(writer.committed_seal_holding(Lsn(6)), Err(Refusal::NotFound));
+    assert_eq!(
+        batch(&writer.committed_seal_holding(Lsn(4)).unwrap()),
+        batch(&holding)
+    );
+    assert_eq!(
+        reader.seal_holding(&segment, Lsn(6)).await,
+        Err(Refusal::NotFound)
+    );
+    assert_eq!(
+        writer.committed_seal_holding(Lsn(6)),
+        Err(Refusal::NotFound)
+    );
 
     // A forged chain: another `previous` at 3 breaks the writer signature,
     // and the two seals of position 3 equivocate.
@@ -212,7 +274,9 @@ pub async fn seals_after_pages_links_and_refuses_trimmed<H: LogHarness>(harness:
 
     // Trim through 3: the base is 4.
     let root = Bytes::from_static(b"r@3");
-    let cp = writer.checkpoint(Lsn(3), root_digest(&root), Lsn(0)).unwrap();
+    let cp = writer
+        .checkpoint(Lsn(3), root_digest(&root), Lsn(0))
+        .unwrap();
     roots.put(FetchedRoot {
         bytes: root,
         db: db.clone(),
@@ -234,8 +298,14 @@ pub async fn seals_after_pages_links_and_refuses_trimmed<H: LogHarness>(harness:
         Err(Refusal::Trimmed { base: Lsn(4) }),
     );
     let rest = reader.seals_after(&segment, Lsn(3), 10).await.unwrap();
-    assert_eq!(rest.iter().map(batch).collect::<Vec<_>>(), vec![batch(&all[2])]);
-    assert_eq!(batch(&reader.seal_holding(&segment, Lsn(5)).await.unwrap()), batch(&all[2]));
+    assert_eq!(
+        rest.iter().map(batch).collect::<Vec<_>>(),
+        vec![batch(&all[2])]
+    );
+    assert_eq!(
+        batch(&reader.seal_holding(&segment, Lsn(5)).await.unwrap()),
+        batch(&all[2])
+    );
 }
 
 /// H1 across segments: a successor's first batch starts its own chain at
@@ -262,15 +332,24 @@ pub async fn the_seal_chain_restarts_in_each_segment<H: LogHarness>(harness: &H)
         panic!("a reseal links its predecessor with its seal at E");
     };
     assert_eq!((*end, *chain), (Lsn(1), a1.chain));
-    assert_eq!(batch(link), (Lsn(1), Lsn(0), chain_base(first.id), a1.chain));
+    assert_eq!(
+        batch(link),
+        (Lsn(1), Lsn(0), chain_base(first.id), a1.chain)
+    );
     assert!(verified(&first, link));
     let served = log.seals_after(&first, Lsn(0), 1).await.unwrap();
     assert_eq!(batch(&served[0]), batch(link));
 
     let a2 = second_w.append(Lsn(2), vec![record(b"b")]).await.unwrap();
     let own = latest_at(&log, &db, &second, Lsn(2)).await;
-    assert_eq!(batch(&own), (Lsn(2), Lsn(1), chain_base(second.id), a2.chain));
-    assert!(!own.verifies_batch(&first.genesis.header()), "each segment has its own key");
+    assert_eq!(
+        batch(&own),
+        (Lsn(2), Lsn(1), chain_base(second.id), a2.chain)
+    );
+    assert!(
+        !own.verifies_batch(&first.genesis.header()),
+        "each segment has its own key"
+    );
 
     // The predecessor's batch, re-signed by its own writer key at E.
     let held = second_w.committed_seal_holding(Lsn(1)).unwrap();
@@ -291,7 +370,9 @@ pub async fn seal_holding_of_a_dropped_segment_is_punctured<H: LogHarness>(harne
     let held = log.seal_holding(&first, Lsn(1)).await.unwrap();
     assert_eq!(held.last, Lsn(1));
     let root = Bytes::from_static(b"r@2");
-    let cp = second_w.checkpoint(Lsn(2), root_digest(&root), Lsn(0)).unwrap();
+    let cp = second_w
+        .checkpoint(Lsn(2), root_digest(&root), Lsn(0))
+        .unwrap();
     roots.put(FetchedRoot {
         bytes: root,
         db: db.clone(),
@@ -300,36 +381,16 @@ pub async fn seal_holding_of_a_dropped_segment_is_punctured<H: LogHarness>(harne
         basis: RootBasis::Checkpoint(Box::new(cp.clone())),
     });
     assert_eq!(log.drop_segment(&first, &cp).await, Ok(()));
-    assert_eq!(log.seal_holding(&first, Lsn(1)).await, Err(Refusal::Punctured));
-    assert_eq!(log.seals_after(&first, Lsn(0), 1).await, Err(Refusal::Punctured));
-    assert_eq!(log.recovery_bound(&first, &held).await, Err(Refusal::Punctured));
-}
-
-/// H5: `heads` answers each database in input order, `None` for an absent
-/// one, as `head` does one by one; an empty input answers nothing.
-pub async fn heads_answer_in_input_order<H: LogHarness>(harness: &H) {
-    let log = harness.node(1);
-    let (a, b, absent) = (harness.db(405), harness.db(406), harness.db(407));
-    let made_a = log.birth(&a, Birth::empty(a.db, Bytes::from_static(b"ra"))).await.unwrap();
-    let cold_b = log.birth(&b, Birth::empty(b.db, Bytes::from_static(b"rb"))).await.unwrap();
-    let (made_b, _writer) = hot_seal(&log, &b, cold_b.version).await;
-    let answers = log.heads(&[b.clone(), absent.clone(), a.clone(), b.clone()]).await;
     assert_eq!(
-        answers,
-        vec![
-            Ok(Some(made_b.clone())),
-            Ok(None),
-            Ok(Some(made_a.clone())),
-            Ok(Some(made_b)),
-        ]
+        log.seal_holding(&first, Lsn(1)).await,
+        Err(Refusal::Punctured)
     );
-    for (db, answer) in [a, absent].iter().zip(log.heads(&[harness.db(405), harness.db(407)]).await) {
-        assert_eq!(answer, log.head(db).await);
-    }
-    assert!(log.heads(&[]).await.is_empty());
-    // More databases than the concurrency bound, in order.
-    let many: Vec<DbRef> = (500..540).map(|n| harness.db(n)).collect();
-    let answers = log.heads(&many).await;
-    assert_eq!(answers.len(), many.len());
-    assert!(answers.iter().all(|answer| answer == &Ok(None)));
+    assert_eq!(
+        log.seals_after(&first, Lsn(0), 1).await,
+        Err(Refusal::Punctured)
+    );
+    assert_eq!(
+        log.recovery_bound(&first, &held).await,
+        Err(Refusal::Punctured)
+    );
 }

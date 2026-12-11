@@ -156,12 +156,6 @@ else the query's `commit`. `SegReply::Records` already carries the seals of batc
 - The exact seal at a committed batch end `T` is `seals_after(segment, T - 1, 1)` (or `seal_holding(segment, T)`), available while
   `T >= base` (H6).
 
-## H5. `HeadReads::heads`
-
-`fn heads(&self, dbs: &[DbRef]) -> BoxFuture<Vec<ReadResult<Option<Versioned<Head>>>>>`: a default
-method that calls `head` for each database, at most `HEADS_CONCURRENCY = 32` at once, with answers in input order.
-It is additive: no implementation must override it.
-
 ## H6. Exact-batch anchoring (design partner's condition 2)
 
 Custody consequences carry the seal of the exact batch they cut, never a covering tip seal: erase and revocation
@@ -457,7 +451,7 @@ See [API-v1](API-v1.md#3-the-transition-table-lawtransition) for transition and 
 
 ## Head annex
 
-`HeadReads::head` and `HeadReads::heads` return `Versioned<Head> { value, version, annex }`.
+`HeadReads::head` returns `Versioned<Head> { value, version, annex }`.
 The annex is an opaque `Bytes` value owned by the host. Logkeeper stores and compares the
 bytes without interpreting them. Create and adopt start a new register with an empty annex.
 Every seal carries forward the annex of the exact register version it replaces, including

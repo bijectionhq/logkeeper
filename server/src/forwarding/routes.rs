@@ -3,9 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{sync::Arc, time::Duration};
 
-use logkeeper_contract::{
-    AdvanceStream, BoxFuture, KeeperId, OwnerReadError, Scope, SourceIncarnation, join_bounded,
-};
+use logkeeper_contract::{AdvanceStream, KeeperId, OwnerReadError, Scope, SourceIncarnation};
 use logkeeper_keeper::{SegmentStore, SourceCut};
 use logkeeper_net::Transport;
 use tokio::{
@@ -147,7 +145,7 @@ impl Route {
             tokio::spawn(async move {
                 let _ = stop
                     .run_until_cancelled(catchup_lane(
-                        &forwarder, &targets, &departed, receive, &capacity,
+                        forwarder, &targets, &departed, receive, capacity,
                     ))
                     .await;
             });
@@ -303,11 +301,11 @@ fn catchup_targets(
 }
 
 async fn catchup_lane(
-    forwarder: &AdvanceForwarder,
+    forwarder: Arc<AdvanceForwarder>,
     members: &[KeeperId],
     departed_owners: &[KeeperId],
     mut requested: mpsc::Receiver<u128>,
-    capacity: &Semaphore,
+    capacity: Arc<Semaphore>,
 ) {
     let handoff_until = tokio::time::Instant::now() + HANDOFF_GRACE;
     while let Some(generation) = requested.recv().await {
@@ -318,27 +316,31 @@ async fn catchup_lane(
         };
         for target_list in [members, extra] {
             for batch in target_list.chunks(CONCURRENT) {
-                let requests: Vec<BoxFuture<'_, ()>> = batch
-                    .iter()
-                    .map(|&member| {
-                        let request: BoxFuture<'_, ()> = Box::pin(async move {
-                            let _permit = capacity.acquire().await.expect("owner catchup capacity");
-                            if let failure @ (Ok(Err(_)) | Err(_)) = tokio::time::timeout(
-                                TURN,
-                                forwarder.request_catchup(member, generation),
-                            )
-                            .await
-                            {
-                                forwarder.metrics.lane_failed(ForwardingLane::Catchup);
-                                eprintln!(
-                                    "logkeeper keeper: catch-up request at {member:?}: {failure:?}"
-                                );
-                            }
-                        });
-                        request
-                    })
-                    .collect();
-                join_bounded(requests, CONCURRENT).await;
+                let mut requests = JoinSet::new();
+                for &member in batch {
+                    let forwarder = forwarder.clone();
+                    let capacity = capacity.clone();
+                    requests.spawn(async move {
+                        let _permit = capacity.acquire().await.expect("owner catchup capacity");
+                        if let failure @ (Ok(Err(_)) | Err(_)) = tokio::time::timeout(
+                            TURN,
+                            forwarder.request_catchup(member, generation),
+                        )
+                        .await
+                        {
+                            forwarder.metrics.lane_failed(ForwardingLane::Catchup);
+                            eprintln!(
+                                "logkeeper keeper: catch-up request at {member:?}: {failure:?}"
+                            );
+                        }
+                    });
+                }
+                while let Some(result) = requests.join_next().await {
+                    if let Err(error) = result {
+                        forwarder.metrics.lane_failed(ForwardingLane::Catchup);
+                        eprintln!("logkeeper keeper: catch-up task failed: {error}");
+                    }
+                }
             }
         }
         tokio::time::sleep(CATCHUP_INTERVAL).await;

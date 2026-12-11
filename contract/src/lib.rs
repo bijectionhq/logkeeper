@@ -115,8 +115,8 @@ pub use keys::{
 };
 pub use plain::{EMPTY_PLAIN_ROOT, PlainBatch, PlainCommitmentPath, plain_root};
 pub use roles::{
-    Clock, HEADS_CONCURRENCY, HeadReads, Heads, Maintenance, PoolFeed, ResealFailed, Sealed,
-    SegmentReads, Writer, admit_drop, feed_via, join_bounded,
+    Clock, HeadReads, Heads, Maintenance, PoolFeed, ResealFailed, Sealed, SegmentReads, Writer,
+    admit_drop, feed_via,
 };
 pub use segment::{
     Admit, BATCH_SEAL_BYTES, BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, LOG_FORMAT, Lsn,

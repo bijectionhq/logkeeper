@@ -76,10 +76,8 @@ async fn an_ambiguous_retirement_replays_the_receipt_and_fences_writes() {
     let retired = Refusal::RetiredUnborn {
         receipt: Box::new(receipt),
     };
-    assert_eq!(
-        log.heads(&[unused, child.clone()]).await,
-        vec![Ok(None), Err(retired.clone())]
-    );
+    assert_eq!(log.head(&unused).await, Ok(None));
+    assert_eq!(log.head(&child).await, Err(retired.clone()));
     assert_eq!(
         log.birth(&child, Birth::empty(child.db, Bytes::new()))
             .await,

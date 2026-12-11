@@ -1,11 +1,12 @@
 //! [`Log`]: one node's handle on its databases' logs (`IDEAL.md` §0,
-//! API-v1): the role traits `Heads` (`create`, `adopt`, `seal`), `HeadReads`
+//! API-v1): the role traits `Heads` (`birth`, `adopt`, `seal`), `HeadReads`
 //! (`head`, `fresh`, `feed`), `SegmentReads` (`query`, `read`, `predecessor`, `genesis`),
 //! `Maintenance` (`fence`, `trim`, `drop_segment`) and `Clock` (`witness`:
 //! keeper-signed time, no segment, no write). `seal(Next::Hot)` returns the
 //! segment's only `Writer` (`crate::writer`), through which every append,
 //! checkpoint and self-seal goes. Also its [`LogConfig`] and the
-//! [`KeeperSet`] it chooses members from.//!
+//! [`KeeperSet`] it chooses members from.
+//!
 //! **Safety needs no clock.** Silence (`q`), beacons, `D_seg`, and timeouts
 //! only decide how fast things happen.
 
@@ -41,7 +42,6 @@ use crate::register::{self, Objects, RegisterError, head_key};
 use crate::{KeeperPort, PortError};
 use tokio::time::Instant;
 
-/// Default maximum lifetime of one segment key (`D_seg = 24 h`, `IDEAL.md` §0.1).
 /// Default `LogConfig::pipeline_depth`: appends one writer keeps claimed
 /// and undelivered (API-v1 §5.4, EG5.1).
 pub(crate) const DEFAULT_PIPELINE_DEPTH: usize = 16;
