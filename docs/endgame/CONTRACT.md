@@ -1,4 +1,4 @@
-# The Logkeeper ↔ RTDB Contract (IDEAL §0)
+# The Logkeeper ↔ RTDB Contract
 
 The [specification](SPEC.md) states the storage laws and guarantees.
 There is no backward compatibility with earlier revisions: all format numbers
@@ -156,7 +156,7 @@ with the design partner's conditions:
 
 ---
 
-## 3. Per-Segment Data Keys (`IDEAL.md` §0.1)
+## 3. Per-Segment Data Keys
 
 Daily epoch keys, `EpochCache`, `DayManifest`, `TrimFloors`, `FloorSeal`,
 `TrimSeal`, `forget_admitted`, `seal_floor`, `oldest_epoch_held`, `retire/`,
@@ -254,7 +254,7 @@ Daily epoch keys, `EpochCache`, `DayManifest`, `TrimFloors`, `FloorSeal`,
 
 ---
 
-## 4. One `Checkpoint` and Five `RootBasis` Variants (`IDEAL.md` §0.2)
+## 4. One `Checkpoint` and Five `RootBasis` Variants
 
 Everything that attests "history of `db` through `through` is durable in root
 `root`" is a single `Checkpoint`:
@@ -381,7 +381,7 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 
 ---
 
-## 6. Three Cuts (`IDEAL.md` §0.3)
+## 6. Three Cuts
 
 1. **One reader rule:** a fresh read (`Log::fresh`) answers only from a
    response, received after it was invoked, from an all-unfenced quorum showing
@@ -419,4 +419,3 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 | Keeper store and WAL events | Version byte `wire::STORE_VERSION = 1` follows every seven-byte keeper file kind and prefixes each event body | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v7\0"` | Every other tag |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
-| Conformance history export | `log_history::VERSION = 20` | `<= 19` |

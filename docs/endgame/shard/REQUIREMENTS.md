@@ -1,6 +1,6 @@
 # Sharding one database: requirements for the design pass
 
-2026-12-05. This is the only design input for the blind designers. It states **what** the system must do, never **how**. It adds to the Logkeeper [specification](../SPEC.md) (`/Users/sachaichbiah/endgame-ideal/REQUIREMENTS.md`), which still holds in full.
+2026-12-05. This is the only design input for the blind designers. It states **what** the system must do, never **how**. It adds to the Logkeeper [specification](../SPEC.md), which still holds in full.
 
 ## The question
 
@@ -36,8 +36,8 @@ The owner intends to build the design's foundations now, during a hard cutover w
 
 ## The current system (read it; it is the baseline you design from)
 
-- Logkeeper's adopted specification: `docs/endgame/SPEC.md` (one head register per database decided by compare-and-set, hot segments on three keepers, a `Writer` capability, batch seals with a hash chain, `Checkpoint`, `RootBasis`, one reader rule), with `HEADS-v1.md`, `SCALE-v1.md`, `API-v1.md` and `CONTRACT.md` in the same folder. Paths are under `/Users/sachaichbiah/code/logkeeper/.claude/worktrees/shard-v1-design/`.
+- Logkeeper's adopted specification: `docs/endgame/SPEC.md` (one head register per database decided by compare-and-set, hot segments on three keepers, a `Writer` capability, batch seals with a hash chain, `Checkpoint`, `RootBasis`, one reader rule), with `HEADS-v1.md`, `SCALE-v1.md`, `API-v1.md` and `CONTRACT.md` in the same folder.
 - RTDB, the database engine: the RTDB repository. Start with `dev/doc/bounded-writer-design.md`, `dev/doc/ideal-cutover.md`, `dev/doc/crate-graph-target.md`, and the write path in `rust/crates/writer/src/multi/pipeline.rs`, `rust/crates/tx`, `rust/crates/resolve`, `rust/crates/fold`.
-- Prior notes on scaling one database: `docs/design-issues-2026-12-02.md` §D11 (in the Logkeeper tree above).
+- Prior notes on scaling one database: `docs/design-issues-2026-12-02.md` §D11 in this repository.
 
 Ground your design in what exists: cite files and line numbers where your design depends on today's code, and say what it reuses, changes or deletes.

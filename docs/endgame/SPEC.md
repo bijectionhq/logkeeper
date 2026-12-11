@@ -29,13 +29,13 @@ segment compare the full `DbRef`. Its guarantees:
 - **T2 (Linearizable fresh reads — one reader rule).** A fresh read answers only
   from a response, received after the read was invoked, from a quorum of the
   head segment's members that is **all unfenced** and shows `commit >= target`.
-- **Cryptographic erasure (`IDEAL.md` §0.1).** Every segment has its own data
+- **Cryptographic erasure.** Every segment has its own data
   key `K_S` in `keyhome` (`keys/<domain>/db/<db>/seg/<segment>`). `Log` seals every
   record payload under `K_S` before append; keepers store ciphertext only and
   hold no keys. Dropping a fenced segment requires a verified covering
   `Checkpoint` (`through >= E(S)`) and deletes `K_S` before asking keepers to
   drop bytes.
-- **Verifiable history (`IDEAL.md` §0.2).** Every durable claim ("history of
+- **Verifiable history.** Every durable claim ("history of
   `db` through `through` is in `root`") is one `Checkpoint` verified by one
   rule (`Checkpoint::verify`). Inclusion proofs anchor on the newest checkpoint
   reachable from the head. The supplied walk and the proof's root-fetch budget
@@ -142,7 +142,7 @@ Each segment is named by `SegmentId` = first 16 bytes of
 `SHA-256("logkeeper/segment/v21\0" ‖ header.bytes())`, where `SegmentHeader`
 carries:
 
-- `format: u16` (`LOG_FORMAT = 20`; older formats are refused)
+- `format: u16` (`LOG_FORMAT` from [the contract](CONTRACT.md#8-format--wire-versions-hard-cutover); older formats are refused)
 - `db: DbRef` (`cell`, `pool`, `db`)
 - `feed_key: FeedKey`, the immutable birth key bound to the segment id
 - `writer: KeyDigest` (writer mTLS SPKI SHA-256)
@@ -378,7 +378,7 @@ Every `Cold` or `End` head carries a non-optional `RootBasis`:
 ## 4. Head Register & Lifecycle (`seal`)
 
 One register object per database at `head/<pool>/<hh>/<db>` holds a
-`HeadRecord` (`"logkeeper/head/v20\0"`). Its lifecycle state is one of:
+`HeadRecord` using the [contract format](CONTRACT.md#8-format--wire-versions-hard-cutover). Its lifecycle state is one of:
 
 - `Head::Hot { segment, writer, genesis }`
 - `Head::Cold { root, through, chain, basis, last_masking }`
@@ -435,7 +435,7 @@ quorum. Once a quorum has it, every later query quorum can observe the
 commit. A future append must still check the head and be admitted by a
 keeper quorum.
 
-## 5. One Reader Rule (`IDEAL.md` §0.3 item 1)
+## 5. One Reader Rule
 
 `Log::query` queries all three members of the head segment in parallel and
 returns as soon as `QUORUM` (2) members answer:
@@ -459,7 +459,7 @@ backing off exponentially on unchanged fenced heads up to `fresh_deadline`.
 
 ---
 
-## 7. Identity, `SignKind`, and Hot Reload (`IDEAL.md` §0.3 item 2)
+## 7. Identity, `SignKind`, and Hot Reload
 
 ### 7.1 Single Signing Operation (`SignKind`)
 

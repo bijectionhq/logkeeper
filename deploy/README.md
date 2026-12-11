@@ -8,7 +8,7 @@ each keeper advertises itself under `hint/<cell>/` in the cell's registers
 bucket, and a node picks a new segment's members from those hints, the first
 keeper of each of three zones by rendezvous hash. A stale hint costs a failed
 genesis and a retry, never safety. Keepers store ciphertext only and hold no
-keys or key-home IAM grants (`IDEAL.md` §0.1).
+keys or key-home IAM grants ([segment key contract](../docs/endgame/CONTRACT.md#3-per-segment-data-keys)).
 
 ## Build the image
 
