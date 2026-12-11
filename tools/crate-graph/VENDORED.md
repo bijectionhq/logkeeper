@@ -6,8 +6,8 @@ This directory is a squashed `git subtree` of
 | | |
 |---|---|
 | Source | `https://github.com/bijectionhq/crate-graph.git` |
-| Tag | `v0.2.0` |
-| Commit | `b510bded24fdf5deb8ae18f5dcfd0dcdb22cc46f` |
+| Tag | `v0.2.1` |
+| Commit | `33fb74b1fca2ca97289ac4855d21d19bd2e12850` |
 
 Do not edit files here, except this note. Change the tool upstream, tag a release, then re-vendor from the
 root of the Logkeeper checkout (with a clean worktree) and update the tag and commit above in the same
