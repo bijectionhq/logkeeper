@@ -6,16 +6,22 @@
 //!   creating or reading a segment key makes **zero KMS calls per segment**.
 //! - Each segment key `K_S` is written create-only under
 //!   `db/<db:032x>/seg/<segment:032x>`, sealed under the pool KEK with
-//!   AES-256-GCM. Its envelope records `expected`, the head version the
-//!   creating genesis attempt's CAS expects (KS-ORPHAN-v1), and the AAD binds
-//!   `(pool, db, segment, expected)`.
+//!   AES-256-GCM. Its v3 envelope records `expected`, the head version the
+//!   creating genesis attempt's CAS expects (KS-ORPHAN-v1), and the pool whose
+//!   KEK wraps it (R88); the AAD binds `(pool, db, segment, expected)`. The
+//!   path names the database, not the pool: after a live move to another pool
+//!   of the domain one prefix holds keys wrapped under both pools' KEKs.
+//!   Envelopes before v3 (no recorded pool) are refused `Unsupported`, the hard
+//!   cutover that comes with `LOG_FORMAT` 22.
 //! - Readers fetch `K_S` and cache it for at most [`L_KEY`] on the monotonic
 //!   lease clock.
 //! - Deleting `K_S` evicts the local cache slot and tombstones its object in
 //!   both buckets, so subsequent reads refuse [`Error::Punctured`] once any live
 //!   lease lapses (at most [`L_KEY`]).
 //! - [`SegmentKeys::list_segment_keys`] lists one database's prefix only, so
-//!   orphan collection costs what that database holds, never the cell.
+//!   orphan collection costs what that database holds, never the cell. It
+//!   takes no pool: each listed key is authenticated under the KEK of the pool
+//!   its envelope names.
 //! - A segment key is sealed only under a KEK the secondary bucket holds: a
 //!   KEK found already stored is followed into the secondary, once per node,
 //!   before the first segment key this node seals under it.
@@ -41,12 +47,12 @@ enum KekUse {
     /// the secondary before the key is written.
     Seal,
 }
-/// The leading byte of a segment-key payload that records its `expected` head version.
-const SEG_PAYLOAD_TAG: u8 = 2;
+/// The leading byte of a v3 segment-key payload: it records `expected` and its wrapping pool (R88).
+const SEG_PAYLOAD_TAG: u8 = 3;
 /// AES-256-GCM over a 32-byte key: nonce, key and tag.
 const SEALED_KEY_LEN: usize = 12 + 32 + 16;
-/// A v2 payload: its version byte, `expected` (big-endian), and the sealed key.
-const SEG_PAYLOAD_LEN: usize = 1 + 8 + SEALED_KEY_LEN;
+/// The longest pool name an envelope records (one length byte).
+const MAX_POOL_LEN: usize = u8::MAX as usize;
 
 pub struct SegmentKeys {
     home: Arc<KeyHome>,
@@ -92,10 +98,10 @@ fn seg_path(db: u128, segment: u128) -> String {
     format!("{}{segment:032x}", seg_prefix(db))
 }
 
-/// The AAD of a v2 payload: it binds the pool, the database, the segment and `expected`.
+/// The AAD of a v3 payload: it binds the pool, the database, the segment and `expected`.
 fn seg_aad(pool: &str, db: u128, segment: u128, expected: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24 + 2 + pool.len() + 16 + 16 + 8);
-    out.extend_from_slice(b"logkeeper/keyhome/seg/v2\0");
+    let mut out = Vec::with_capacity(25 + 2 + pool.len() + 16 + 16 + 8);
+    out.extend_from_slice(b"logkeeper/keyhome/seg/v3\0");
     out.extend_from_slice(&u16::try_from(pool.len()).unwrap_or(u16::MAX).to_be_bytes());
     out.extend_from_slice(pool.as_bytes());
     out.extend_from_slice(&db.to_be_bytes());
@@ -104,23 +110,61 @@ fn seg_aad(pool: &str, db: u128, segment: u128, expected: u64) -> Vec<u8> {
     out
 }
 
-/// Opens a database-bound key and the head version its envelope records.
-fn open_payload(
-    kek: &Key32,
-    pool: &str,
-    db: u128,
-    segment: u128,
-    payload: &[u8],
-) -> Result<(Key32, u64)> {
-    if payload.len() != SEG_PAYLOAD_LEN || payload[0] != SEG_PAYLOAD_TAG {
-        return Err(Error::Corrupt("invalid segment key envelope".into()));
+/// A v3 payload: its version byte, `expected` (big-endian), the wrapping pool
+/// (one length byte, then its name), and the sealed key.
+fn seg_payload(pool: &str, expected: u64, sealed: &[u8]) -> Result<Vec<u8>> {
+    let len = u8::try_from(pool.len())
+        .map_err(|_| Error::Invalid(format!("pool {pool:?} is longer than {MAX_POOL_LEN} bytes")))?;
+    let mut payload = Vec::with_capacity(1 + 8 + 1 + pool.len() + sealed.len());
+    payload.push(SEG_PAYLOAD_TAG);
+    payload.extend_from_slice(&expected.to_be_bytes());
+    payload.push(len);
+    payload.extend_from_slice(pool.as_bytes());
+    payload.extend_from_slice(sealed);
+    Ok(payload)
+}
+
+/// A v3 envelope before it is opened: the pool whose KEK wraps it, the
+/// `expected` head version it records, and the sealed key. Neither field is
+/// trusted until [`open_payload`] authenticates them under that pool's KEK.
+struct Envelope<'a> {
+    pool: &'a str,
+    expected: u64,
+    sealed: &'a [u8],
+}
+
+/// Parses a v3 envelope. An earlier envelope is refused `Unsupported`.
+fn envelope(payload: &[u8]) -> Result<Envelope<'_>> {
+    match payload.first() {
+        Some(&SEG_PAYLOAD_TAG) => {}
+        Some(&tag) if tag < SEG_PAYLOAD_TAG => {
+            return Err(Error::Unsupported(format!(
+                "segment key envelope v{tag} records no pool; v{SEG_PAYLOAD_TAG} is required"
+            )));
+        }
+        _ => return Err(Error::Corrupt("invalid segment key envelope".into())),
     }
-    let expected = u64::from_be_bytes(payload[1..9].try_into().expect("eight bytes"));
-    let bytes = crate::open(kek, &seg_aad(pool, db, segment, expected), &payload[9..])?;
+    let corrupt = || Error::Corrupt("invalid segment key envelope".into());
+    let expected = u64::from_be_bytes(payload.get(1..9).ok_or_else(corrupt)?.try_into().expect("eight bytes"));
+    let len = usize::from(*payload.get(9).ok_or_else(corrupt)?);
+    let pool = payload.get(10..10 + len).ok_or_else(corrupt)?;
+    let pool = std::str::from_utf8(pool).map_err(|_| corrupt())?;
+    check_segment_name(pool, "pool").map_err(|_| corrupt())?;
+    let sealed = &payload[10 + len..];
+    if sealed.len() != SEALED_KEY_LEN {
+        return Err(corrupt());
+    }
+    Ok(Envelope { pool, expected, sealed })
+}
+
+/// Opens a database-bound key under `kek`, the KEK of the envelope's pool.
+fn open_payload(kek: &Key32, db: u128, segment: u128, envelope: &Envelope<'_>) -> Result<Key32> {
+    let aad = seg_aad(envelope.pool, db, segment, envelope.expected);
+    let bytes = crate::open(kek, &aad, envelope.sealed)?;
     let array: [u8; 32] = bytes
         .try_into()
         .map_err(|_| Error::Corrupt("a segment key is 32 bytes".into()))?;
-    Ok((Key32::new(array), expected))
+    Ok(Key32::new(array))
 }
 
 impl SegmentKeys {
@@ -216,10 +260,7 @@ impl SegmentKeys {
         let kek = self.pool_kek(pool, KekUse::Seal).await?;
         let aad = seg_aad(pool, db, segment, expected);
         let sealed = crate::seal(&kek, &aad, key.as_bytes())?;
-        let mut payload = Vec::with_capacity(SEG_PAYLOAD_LEN);
-        payload.push(SEG_PAYLOAD_TAG);
-        payload.extend_from_slice(&expected.to_be_bytes());
-        payload.extend_from_slice(&sealed);
+        let payload = seg_payload(pool, expected, &sealed)?;
         let slot = self.leases.slot((db, segment));
         let _guard = slot.lock().await;
         let started = self.leases.now();
@@ -230,7 +271,11 @@ impl SegmentKeys {
         Ok(())
     }
 
-    /// Reads `K_S` for `segment` of `db` in `pool`, cached for at most [`L_KEY`].
+    /// Reads `K_S` for `segment` of `db` wrapped under `pool`'s KEK, cached
+    /// for at most [`L_KEY`]. `pool` is the pool of the segment's genesis
+    /// (`genesis.db.pool`), never the caller's own: after a live move a node of
+    /// pool `q` reads its predecessor's keys under KEK `p` (R88). A key whose
+    /// envelope names another pool is refused `Corrupt`.
     pub async fn segment_key(&self, pool: &str, db: u128, segment: u128) -> Result<Key32> {
         Ok(self.leased_segment_key(pool, db, segment).await?.0)
     }
@@ -255,8 +300,15 @@ impl SegmentKeys {
         let Some(stored) = self.home.read(&path).await? else {
             return Err(Error::NotFound(path));
         };
+        let parsed = envelope(&stored.payload)?;
+        if parsed.pool != pool {
+            return Err(Error::Corrupt(format!(
+                "segment key {path} is wrapped under pool {:?}, not {pool:?}",
+                parsed.pool
+            )));
+        }
         let kek = self.pool_kek(pool, KekUse::Open).await?;
-        let (key, _) = open_payload(&kek, pool, db, segment, &stored.payload)?;
+        let key = open_payload(&kek, db, segment, &parsed)?;
         let remaining = slot
             .store((pool.to_owned(), key.clone()), started + L_KEY)
             .ok_or_else(|| Error::Busy("segment key lease elapsed during read".into()))?;
@@ -273,13 +325,14 @@ impl SegmentKeys {
         Ok(())
     }
 
-    /// The live data keys of `db` in `pool` with the `expected` head version
-    /// each records, found by
-    /// listing `keys/<domain>/db/<db>/seg/` only. Tombstoned keys are left
-    /// out; each listed key is authenticated under the cached pool KEK, so a
-    /// recorded `expected` is the one its creator bound.
-    pub async fn list_segment_keys(&self, pool: &str, db: u128) -> Result<Vec<(u128, u64)>> {
-        check_segment_name(pool, "pool")?;
+    /// The live data keys of `db` as `(segment, pool, expected)`: the pool
+    /// whose KEK wraps each and the head version its envelope records, found
+    /// by listing `keys/<domain>/db/<db>/seg/` only. Tombstoned keys are left
+    /// out. It takes no pool (R88): after a live move the prefix holds keys
+    /// wrapped under several pools of the domain, and each listed key is
+    /// authenticated under the cached KEK of the pool its envelope names, so a
+    /// recorded pool and `expected` are the ones its creator bound.
+    pub async fn list_segment_keys(&self, db: u128) -> Result<Vec<(u128, String, u64)>> {
         let prefix = seg_prefix(db);
         let mut out = Vec::new();
         for relative in self.home.list(&prefix).await? {
@@ -303,9 +356,10 @@ impl SegmentKeys {
                 Ok(None) | Err(Error::Punctured) => continue,
                 Err(error) => return Err(error),
             };
-            let kek = self.pool_kek(pool, KekUse::Open).await?;
-            let (_, expected) = open_payload(&kek, pool, db, segment, &stored.payload)?;
-            out.push((segment, expected));
+            let parsed = envelope(&stored.payload)?;
+            let kek = self.pool_kek(parsed.pool, KekUse::Open).await?;
+            open_payload(&kek, db, segment, &parsed)?;
+            out.push((segment, parsed.pool.to_owned(), parsed.expected));
         }
         Ok(out)
     }
@@ -314,8 +368,8 @@ impl SegmentKeys {
 mod logkeeper_keys {
     use futures::future::BoxFuture;
     use logkeeper_contract::{
-        DbRef, HeadVersion, Key32, ListedSegmentKey, SegmentId, SegmentKey, SegmentKeyError,
-        SegmentKeys as ContractSegmentKeys,
+        DbId, DbRef, HeadVersion, Key32, ListedSegmentKey, PoolId, SegmentId, SegmentKey,
+        SegmentKeyError, SegmentKeys as ContractSegmentKeys,
     };
 
     use super::SegmentKeys;
@@ -382,20 +436,24 @@ mod logkeeper_keys {
 
         fn list<'a>(
             &'a self,
-            db: &'a DbRef,
+            db: DbId,
         ) -> BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>> {
             Box::pin(async move {
-                let listed = self
-                    .list_segment_keys(db.pool.as_str(), db.db.0)
-                    .await
-                    .map_err(map_error)?;
-                Ok(listed
+                let listed = self.list_segment_keys(db.0).await.map_err(map_error)?;
+                listed
                     .into_iter()
-                    .map(|(segment, expected)| ListedSegmentKey {
-                        segment: SegmentId(segment),
-                        expected: HeadVersion(expected),
+                    .map(|(segment, pool, expected)| {
+                        // The envelope's pool was authenticated and checked as one path segment.
+                        let pool = PoolId::new(pool.as_str()).ok_or_else(|| {
+                            SegmentKeyError::Corrupt(format!("segment key pool {pool:?} is not a pool name"))
+                        })?;
+                        Ok(ListedSegmentKey {
+                            segment: SegmentId(segment),
+                            pool,
+                            expected: HeadVersion(expected),
+                        })
                     })
-                    .collect())
+                    .collect()
             })
         }
     }
@@ -553,14 +611,66 @@ mod tests {
             .await
             .unwrap();
         keys.delete_segment_key(7, 2).await.unwrap();
-        let mut listed = keys.list_segment_keys("p1", 7).await.unwrap();
+        let mut listed = keys.list_segment_keys(7).await.unwrap();
         listed.sort();
-        assert_eq!(listed, vec![(1, 10), (3, 12)]);
         assert_eq!(
-            keys.list_segment_keys("p1", 8).await.unwrap(),
-            vec![(4, 99)]
+            listed,
+            vec![(1, "p1".to_owned(), 10), (3, "p1".to_owned(), 12)]
         );
-        assert_eq!(keys.list_segment_keys("p1", 9).await.unwrap(), Vec::new());
+        assert_eq!(
+            keys.list_segment_keys(8).await.unwrap(),
+            vec![(4, "p1".to_owned(), 99)]
+        );
+        assert_eq!(keys.list_segment_keys(9).await.unwrap(), Vec::new());
+    }
+
+    /// R88 test 12 (key home): after a live move from `p1` to `p2`, one
+    /// database prefix holds keys wrapped under both pools' KEKs. The listing
+    /// takes no pool, authenticates each key under the KEK its envelope names,
+    /// and reports that pool; a reader opens each key under its genesis pool
+    /// only. A forged envelope pool fails authentication.
+    #[tokio::test]
+    async fn a_listing_after_a_move_authenticates_keys_of_both_pools() {
+        let (a, b) = (
+            Arc::new(MemoryKeyBucket::new("a")),
+            Arc::new(MemoryKeyBucket::new("b")),
+        );
+        let home = Arc::new(KeyHome::open("dom", a.clone(), b.clone()).await.unwrap());
+        let kms = Arc::new(MemoryKms::new(Key32::new([5; 32])));
+        let p1 = SegmentKeys::new(Arc::clone(&home), kms.clone());
+        let p2 = SegmentKeys::new(Arc::clone(&home), kms.clone());
+        let (k1, k2) = (Key32::random().unwrap(), Key32::random().unwrap());
+        p1.create_segment_key("p1", 7, 1, 4, &k1).await.unwrap();
+        // The live move's successor segment, created by a node of `p2` at `v+1`.
+        p2.create_segment_key("p2", 7, 2, 5, &k2).await.unwrap();
+
+        // Any node of the domain lists both, under the pools that wrap them.
+        for node in [&p1, &p2] {
+            let mut listed = node.list_segment_keys(7).await.unwrap();
+            listed.sort();
+            assert_eq!(listed, vec![(1, "p1".to_owned(), 4), (2, "p2".to_owned(), 5)]);
+        }
+        // A node of `p2` reads its predecessor's key under KEK `p1`, the
+        // predecessor genesis's pool, and never under its own.
+        assert_eq!(p2.segment_key("p1", 7, 1).await.unwrap(), k1);
+        assert!(matches!(p2.segment_key("p2", 7, 1).await, Err(Error::Corrupt(_))));
+        assert_eq!(p1.segment_key("p2", 7, 2).await.unwrap(), k2);
+
+        // An envelope rewritten to name another pool does not authenticate:
+        // the AAD binds the pool the creator wrapped it under.
+        let path = seg_path(7, 1);
+        let stored = home.read(&path).await.unwrap().unwrap();
+        let parsed = envelope(&stored.payload).unwrap();
+        let forged = seg_payload("p2", parsed.expected, parsed.sealed).unwrap();
+        let fresh = SegmentKeys::new(Arc::clone(&home), kms.clone());
+        let forged_open = fresh.pool_kek("p2", KekUse::Open).await.unwrap();
+        assert!(open_payload(&forged_open, 7, 1, &envelope(&forged).unwrap()).is_err());
+
+        // A v2 envelope (no recorded pool) is refused: the hard cutover.
+        let mut v2 = vec![2u8];
+        v2.extend_from_slice(&4u64.to_be_bytes());
+        v2.extend_from_slice(parsed.sealed);
+        assert!(matches!(envelope(&v2), Err(Error::Unsupported(_))));
     }
 
     #[tokio::test]

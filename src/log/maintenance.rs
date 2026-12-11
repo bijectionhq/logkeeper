@@ -183,7 +183,7 @@ impl Log {
         installed: &SegmentRef,
         expected: HeadVersion,
     ) {
-        let Ok(listed) = self.segments.segment_keys.list(db).await else {
+        let Ok(listed) = self.segments.segment_keys.list(db.db).await else {
             return;
         };
         let head = expected.0.saturating_add(1);

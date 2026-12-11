@@ -15,7 +15,7 @@ use bytes::Bytes;
 use logkeeper::{Condition, KeeperPort, Objects, PortError, RegisterError, Tag};
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
-    DbRef, HeadVersion, KeeperId, Key32, KeyDigest, ListedSegmentKey, NodeId, SegmentId,
+    DbId, DbRef, HeadVersion, KeeperId, Key32, KeyDigest, ListedSegmentKey, NodeId, SegmentId,
     SegmentKey, SegmentKeyError, SegmentKeys,
 };
 use logkeeper_proto::{SegReply, SegRequest};
@@ -194,7 +194,7 @@ impl SegmentKeys for CountingSegmentKeys {
 
     fn list<'a>(
         &'a self,
-        db: &'a DbRef,
+        db: DbId,
     ) -> BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>> {
         self.counts.add("list");
         self.inner.list(db)

@@ -286,7 +286,7 @@ async fn failed_k_s_create_never_installs_segment_as_head() {
 
         fn list<'a>(
             &'a self,
-            db: &'a DbRef,
+            db: logkeeper_contract::DbId,
         ) -> logkeeper_contract::BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>>
         {
             self.0.list(db)

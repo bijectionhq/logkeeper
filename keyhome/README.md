@@ -15,9 +15,12 @@ trait: `AwsKms` with the `aws` feature, `FileKms`, `MemoryKms`), and serves:
     `(pool, db, segment, expected)`.
   - Readers cache unwrapped `K_S` keyed by `(pool, db, segment)` for at most
     `L_KEY` (30 s).
-  - `SegmentKeys::list_segment_keys(pool, db)` lists one database's prefix
+  - Each `K_S` envelope (v3, R88) records the pool whose KEK wraps it; the
+    AAD binds it. Envelopes before v3 are refused `Unsupported` (hard cutover).
+  - `SegmentKeys::list_segment_keys(db)` takes no pool and lists one database's prefix
     only (`KeyBucket::list`), leaves out tombstoned keys and reports each live
-    key's recorded version, for orphan collection.
+    key's wrapping pool and recorded version, each authenticated under the KEK
+    of the pool its envelope names, for orphan collection across a live move.
   - Deleting `K_S` overwrites the object with a permanent tombstone in both
     buckets; subsequent reads refuse `SegmentKeyError::Punctured` once any
     cached `K_S` expires after `L_KEY`, and no future `create` can reuse the

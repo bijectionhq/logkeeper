@@ -202,23 +202,25 @@ impl SegmentKeys for MemorySegmentKeys {
 
     fn list<'a>(
         &'a self,
-        db: &'a DbRef,
+        db: DbId,
     ) -> BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>> {
         self.lists.fetch_add(1, Ordering::SeqCst);
         let listed = {
             let entries = self.entries.lock();
-            // The database's own range only, as a prefix listing.
+            // The database's own range only, as a prefix listing: keys of
+            // every pool that wrapped one (R88), each with its pool.
             let range = entries.range((
-                Bound::Included((db.db, SegmentId(0))),
-                Bound::Included((db.db, SegmentId(u128::MAX))),
+                Bound::Included((db, SegmentId(0))),
+                Bound::Included((db, SegmentId(u128::MAX))),
             ));
             let mut visited = 0;
             let mut listed = Vec::new();
             for ((_, segment), entry) in range {
                 visited += 1;
-                if let Entry::Live { expected, .. } = entry {
+                if let Entry::Live { pool, expected, .. } = entry {
                     listed.push(ListedSegmentKey {
                         segment: *segment,
+                        pool: pool.clone(),
                         expected: *expected,
                     });
                 }

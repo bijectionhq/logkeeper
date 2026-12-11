@@ -19,7 +19,7 @@ use zeroize::Zeroize;
 
 use crate::api::BoxFuture;
 use crate::head::HeadVersion;
-use crate::identity::DbRef;
+use crate::identity::{DbId, DbRef, PoolId};
 use crate::segment::{Lsn, SegmentId, sealed_masking};
 
 /// How long a reader may cache a segment key before re-reading the key home.
@@ -117,9 +117,13 @@ impl fmt::Display for SegmentKeyError {
 impl std::error::Error for SegmentKeyError {}
 
 /// One live data key of a database, as [`SegmentKeys::list`] reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedSegmentKey {
     pub segment: SegmentId,
+    /// The pool whose key-encryption key wraps it: the pool of the segment's
+    /// genesis, recorded in the envelope and authenticated under that pool's
+    /// KEK (R88). After a live move one database lists keys of several pools.
+    pub pool: PoolId,
     /// The head version the creating genesis attempt's CAS expected
     /// (KS-ORPHAN-v1), recorded in the key's envelope at `create`.
     pub expected: HeadVersion,
@@ -130,9 +134,12 @@ pub struct ListedSegmentKey {
 /// `keyhome::SegmentKeys` (with the `logkeeper` feature) and by
 /// `logkeeper_testkit::MemorySegmentKeys` for tests.
 ///
-/// Every method names the database (`DbRef`): the key path is per database
-/// (SCALE-v1 S4), and the pool whose key-encryption key wraps `K_S` is
-/// `db.pool`.
+/// `create`, `get` and `delete` name the database (`DbRef`): the key path is
+/// per database (SCALE-v1 S4), and the pool whose key-encryption key wraps
+/// `K_S` is `db.pool`. Callers pass the segment's own `genesis.db`, never the
+/// caller's pool: a node of pool `q` reads a moved predecessor's keys under
+/// KEK `p` (R88). `list` names the database id only: its prefix spans every
+/// pool of the storage domain that wrapped a key of it.
 pub trait SegmentKeys: Send + Sync {
     /// Writes `key` create-only for `segment` of `db`, wrapped under the
     /// cached key-encryption key of `db.pool`, recording `expected`: the head
@@ -148,7 +155,9 @@ pub trait SegmentKeys: Send + Sync {
     ) -> BoxFuture<'a, Result<(), SegmentKeyError>>;
 
     /// Reads `K_S` for `segment` of `db`, cached for at most `L_key`.
-    /// Refuses [`SegmentKeyError::Punctured`] once deleted.
+    /// `db` is the segment's genesis database, so `db.pool` names the KEK
+    /// that wraps it. Refuses [`SegmentKeyError::Punctured`] once deleted,
+    /// and [`SegmentKeyError::Corrupt`] for a key wrapped under another pool.
     fn get<'a>(
         &'a self,
         db: &'a DbRef,
@@ -163,14 +172,14 @@ pub trait SegmentKeys: Send + Sync {
         segment: SegmentId,
     ) -> BoxFuture<'a, Result<(), SegmentKeyError>>;
 
-    /// The live (not deleted) data keys of `db`, found by listing
-    /// `keys/<domain>/db/<db>/seg/` only: never another database's prefix.
-    /// A listing alone never licenses a delete (KS-ORPHAN-v1): the caller
-    /// decides each key from the head chain and its `expected`.
-    fn list<'a>(
-        &'a self,
-        db: &'a DbRef,
-    ) -> BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>>;
+    /// The live (not deleted) data keys of database `db`, in every pool of
+    /// the storage domain, found by listing `keys/<domain>/db/<db>/seg/` only:
+    /// never another database's prefix. Each key reports the pool that wraps
+    /// it, authenticated under that pool's KEK. A listing alone never licenses
+    /// a delete (KS-ORPHAN-v1): the caller decides each key from the head
+    /// chain, across pools along a recorded `Moved` edge, and its `expected`.
+    fn list<'a>(&'a self, db: DbId)
+    -> BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>>;
 }
 
 /// The AAD binding a sealed record payload to its segment, position, and masking bit.

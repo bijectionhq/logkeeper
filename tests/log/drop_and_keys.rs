@@ -366,7 +366,7 @@ async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
 
         fn list<'a>(
             &'a self,
-            db: &'a DbRef,
+            db: logkeeper_contract::DbId,
         ) -> logkeeper_contract::BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>>
         {
             self.inner.list(db)

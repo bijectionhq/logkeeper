@@ -807,7 +807,7 @@ impl SegmentKeys for ChaosSegmentKeys {
 
     fn list<'a>(
         &'a self,
-        db: &'a DbRef,
+        db: logkeeper_contract::DbId,
     ) -> BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>> {
         // A listing reads the primary (the secondary while it is down), so
         // the injected secondary outage fails no listing.
