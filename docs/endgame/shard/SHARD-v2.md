@@ -198,6 +198,59 @@ A frame granted by the old home stays valid across failover iff:
 
 A TLA+ model that includes the zombie must check that no frame granted under an old epoch lands above the successor's first beacon version, and that strict serializability holds across failover.
 
+### 7.1 Fork, restore and declared loss at N > 1 (R60, owner-approved 2026-12-11)
+
+Until R60 lands, restore, fork and declared loss of a sharded database are refused (`rtdb.shard/restore-unsupported-sharded`). `rtdb-shard/src/fork.rs` already holds the machinery (`roots_for_fork`, `child_catalog`, `restore`, `apply_restored`) but nothing calls it. The full note, with three review rounds and every finding mapped, is `reviews/r60/NOTE-final.md`. Nothing here is built.
+
+**The cut.** An incarnation boundary is one version C on home's line, and the new state is the **whole database's** state at C.
+- RC1: the new state equals the state at some C.
+- RC2: each `Xact(v)` is applied whole or not at all. For v ≤ C every share is durable; for v > C every share is undone at every owner.
+- RC3: an `Xact(v > C)` that names a lost owner is decided **undone by cut**, never `Void` over a `Commit`.
+- RC4: every owner is complete through C (V5′) from durable state alone.
+- RC5: C is at or above the history floor. The floor raise is clamped to the minimum owner durable frontier.
+- RC6: C := `batch_at(t(C+1) − 1µs)`, so the time cap never keeps a frame above C (V11).
+- Restore to T uses `batch_at(T)`. A fork at c uses c. A loss of owners L with home alive uses min over s ∈ L of c_s, where c_s is the head if `issued_s` ≤ f_s, else f_s (the frontier of s's Logkeeper `DurablePoint`).
+- **F1: `issued_s`** is a durable, monotone upper bound on every version at which s owes or receives a record. It rides home's Mark with `lease_v`'s discipline and is never retracted. A giver trims a handed-over tail only after the receiver's checkpoint covers `Adopted`.
+- **F2: age-bounded flush.** At each full Mark, home sends `FlushThrough{w_prev}` to every owner whose root lags and holds issued versions, which bounds the lag at about 2·`MARK_FULL_EVERY` Marks. No decision reads a clock.
+
+**In place while home survives** (restore, or loss of owners). The database keeps its name, id and layout. Restoring only the lost cells is rejected: it can keep an effect whose cause was lost, because a read-only shard is never a participant.
+- **L1, `ShardLossDeclared{shard, lost_db, successor_db, c0}`.** Logkeeper seals `End{Lost{successor}}` and the successor is born by `fork_lost`. The record gates grants but skips A20. From it on, *Restoring* is derived: client commits are refused Busy `rtdb.shard/restoring`, V9′ counts s as failed over, and coordinators `Refuse` any `Xact` naming s. L1 completes only when **every surviving owner has acknowledged with a keyed reply**, holding every acknowledgement above c0. From then on, no acknowledged version is undone.
+- **L2, `ShardSuccession{shard, db, epoch: e+1, cut: C}`.** At its version it decides every `Xact(v > C)` naming s as undone by cut, discharges grants to s, releases the X9 floor, and invalidates s's items above f_s. It does not take the `Place` path.
+- **L3.** The successor issues no X6/X7 decision above C and re-sends decisions only for v ≤ C.
+- **L5.** Identity is (shard, v) or (shard, item). Authority is (database, epoch), and home rejects a zombie seat.
+- **L6.** Once A20 holds, home appends `Restored{cap: t(C), position: C, cause: OwnersLost{…}}`. **L7:** a later declaration before `Restored` joins the procedure and lowers C.
+- **M2.** Once X8 has expired for an unreachable owner, home refuses gating globals that would wait on `Xact`s naming it (Busy `rtdb.shard/owner-unreachable`) and withdraws armed ones through `PendingGlobal::drop`. Only work naming that owner stalls.
+- **L8.** A `Place` involving s: a lost receiver re-adopts from the giver's retained tail, and a lost giver gives `AdoptedTail::Lost`.
+
+**Home lost: a new database D′ at N = 1.** H1: the desk declares D lost. H2: each surviving shard database gets a transient seat that fences the orphan writer, runs X6 and flushes to C. H3: D′'s root is `child_catalog(home's durable root, roots, P*)`, born by `fork_lost`. H4: D′'s first version is F′. H5: every database a `Prepare` created is retired, disposed only after `ForkMaterialized` and every carried R62 hold passes C or lapses. A fork child is built the same way at N = 1 and is re-split by policy with no copy. P* is the current placement for a fork and `owner_at(·, C)` from the placement trail for D′.
+
+**Guarantees.**
+- The new state is exactly the state at C, and no `Xact` is half applied.
+- No version is reused. In place, vr comes from home's sequencer and (C, vr) stays named and undone. For D′, F′ = max(`version_ceiling` of D's ended head, highest surviving shard version) + 1 (RV2). `version_ceiling` is a v5 `HeadAnnex` field raised by CAS in strides of 2^32, and a resumed home grants nothing above it (RV3).
+- **Erasure is never rewound** (RE1 to RE5). The ledger and mask live outside every log. Every owner folds the ledger above an inherited root before it serves (RE2). Successors re-register their anchor cells (RE4). A purge receipt at N > 1 lands only after a checkpoint covers its K11 rewrite, and an inherited file is re-purged against the purge frontier before it is served (RE5).
+- After a home loss, survivors' acknowledgements above C made before H2 fall into the undone interval, the same contract as N = 1 declared loss today.
+
+**Inheritance.** In place, `Restored` lapses every live reservation turn in the same batch (`Lapsed{reason: Restored}`), the incarnation rule refuses old tickets (`rtdb/reservation-restored`), receipts are `rtdb$receipts` rows and rewind with the data, held answers are retired, R59 headroom is folded by `fold_own_headroom` at every owner, and R62 holds are kept. A new database carries holds as ancestor holds, refuses cursors in (C, F′) with `feed-restored`, and runs `fold_absent_owners`.
+
+**Cost.** No data is copied.
+- Restore and loss cost a write pause: one keyed-reply round, one flush round of the owners holding rows, and the A20 wait (≤ X8).
+- A loss undoes at most the lost owner's lag (F2); nothing is undone if `issued_s` ≤ f_s.
+- Steady state is one annex CAS per 2^32 versions. `issued_s` rides the lease Mark, and a purge receipt at N > 1 waits for one checkpoint.
+- An undeclared lost owner stalls only work naming it (M2).
+
+**The receipt.** `RestoreReceipt` and the `Lost` outcome gain optional `cut`, `undone` (the undone interval and the owners with writes in it) and `cause` (restore, named lost shards with durable frontier and successor, or lost home with successor and first version). Change feeds report one restore marker.
+
+**N = 1 is unchanged byte for byte.** No Mark, `ShardLossDeclared`, `issued_s`, ceiling or *Restoring* exists. `HeadAnnex` writes v4 while `version_ceiling` is absent, and the v5 decoder ships first. The new receipt fields are optional. RC6 is the identity, and a byte-identity test covers N = 1 restore, fork and loss.
+
+**Seams.**
+- S1: `Forks::{restore_to, fork_root, fork_point, cold_fork_point, fork_lost, retained_root}` route to new `Plane` hooks served by `ShardedCore::{restore_shards, shard_fork_roots}`.
+- S2: `apply_restored` checks the live index is empty (`RESTORE_UNFLUSHED` otherwise), folds headroom, reconciles deadlines and retires held answers. A2: home sends `FlushThrough{vr−1}` and awaits each `PublishShardRoot` before the record commits.
+- S3: `FlushThrough{c}` mail, additive in `rtdb.shard.v1`.
+- S4: desk `DeclareLost` takes a shard target. `ShardLossDeclared` and `ShardSuccession` are additive `ShardRecord` tags exempt from `decided_below`. The successor opens through `fail_over_own` and `adopt_received` accepts `AdoptedTail::Lost`.
+- S5: home loss uses `loss_successor_root` with transient seats, `child_catalog(…, P*)`, the offset to F′ and carried holds.
+- S6: `Mark.issued`, the giver-trim rule, F2 mail, the RC5 floor clamp, and the v5 annex with RV3 in `Home::resuming`.
+- S7: the receipt fields. S8: RE2, RE4, RE5, a per-unit purge frontier in roots, and `Lapsed{Restored}` in `Reservations`.
+
 ## 8. Laws
 
 - **Unchanged:** V1–V4, V8.
@@ -210,7 +263,11 @@ A TLA+ model that includes the zombie must check that no frame granted under an 
 - **New:**
   - X11, X12, X18, X19, X20: scoped erase (§5.1);
   - V10: a shard's log bytes are independent of other shards' traffic;
-  - V11: time (§6).
+  - V11: time (§6);
+  - RC1 to RC6: the cut C is a prefix, each `Xact` is whole or undone, every `Xact` is decided, every owner is complete through C, C is at or above the floor, and ties snap down (§7.1);
+  - RE1 to RE5: erasure is never rewound, and no pre-purge file is served (§7.1);
+  - RV1 to RV3: no version is reused across an incarnation (§7.1);
+  - L1 to L8, M2: declared loss in place, with a keyed completion and an unreachable-owner rule (§7.1).
 - **Removed:**
   - A1;
   - A2 (replaced by the stated X cost);
@@ -245,6 +302,12 @@ Counterexample: shard A holds the leased block 100–199 and shard B holds 0–9
   3. Versions addressed by database name across a successor that replaced a lost database.
   4. Old-cut aggregates. No gap found; confirm and record.
   5. A keyed unit digest against dictionary reversal. It changes every ledger, the marker rows, the shard ledgers and the anchor table's placement, so it needs both digests live while the change runs.
+- **[PRE] R60 open items (§7.1).**
+  - Erasure [PRE] 1 at N = 1: bare cursor positions across a successor.
+  - Erasure [PRE] 3: purge breadth on the destroyed disks of lost keepers.
+  - A tracked check that every unit byte, derived files included (index sections, witness files, held copies), is sealed under the unit key, so keyring puncture alone meets the legal bound. RE5 at N > 1 and the N = 1 position both rest on it.
+  - N = 2 tests: owner-loss and home-loss variants of restore-then-write (4c9f471c56 covers the base case), X7 under a loss with no `Void` over a `Commit`, L1's keyed completion, an undeclared owner past X8 (M2), and the receipt fields.
+  - TLA+ for Codex: L1 to L6 with a zombie seat and a home failover at every step, RC2 under a loss, and M2's withdrawal keeping V6′.
 - Whether the sequencer needs its own process.
 - The cost of creating a database at the first split, against req 6's "no data copy".
 
@@ -345,3 +408,9 @@ shard.v1 additions since series-final (all additive, relayed to Bijection): `Pub
    - an end-to-end Purged state for a sharded member.
 6. **Proofs** are filed for Codex: the TLA+ models `XactAtomic.tla` for §4 and the zombie model for §7, plus the Lean re-points.
 7. **Nothing is built yet.** Every commit above waits for the final build pass.
+
+### 12.4 R60 guard (2026-12-11)
+
+| Area | Commits | As built |
+|---|---|---|
+| Sharded lifecycle guard | 32727d2bfe, 1e16928f76, a79b2ea41f | Every lifecycle path that would reach the unwired `fork.rs` machinery is refused for a sharded database (`rtdb.shard/restore-unsupported-sharded`) until R60 (§7.1) lands. The design is `reviews/r60/NOTE-final.md`. |
