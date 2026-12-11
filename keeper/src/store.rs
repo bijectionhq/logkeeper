@@ -3,6 +3,7 @@
 //! carries the last signed time across a restart.
 
 mod advance_checkpoint;
+mod advance_error;
 mod change;
 mod checkpoint;
 mod commit;
@@ -45,43 +46,12 @@ use self::source_wal::SourceWals;
 use self::wal::Wal;
 use self::witness::{read_witness, write_witness};
 
+pub use self::advance_error::AdvanceStoreError;
 pub use self::commit::WallClock;
 pub use self::owner::{AdvanceWake, Held, MAX_HELD_ADVANCES, OwnerCatchup, OwnerJournal};
 pub use self::source_wal::{
     SourceBackfill, SourceCut, SourcePage, SourcePosition, SourceWatermark,
 };
-
-/// A refusal of source or owner work, or an I/O failure during that work.
-#[derive(Debug)]
-pub enum AdvanceStoreError {
-    Busy(&'static str),
-    Invalid(&'static str),
-    Io(io::Error),
-}
-
-impl std::fmt::Display for AdvanceStoreError {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Busy(message) | Self::Invalid(message) => out.write_str(message),
-            Self::Io(error) => std::fmt::Display::fmt(error, out),
-        }
-    }
-}
-
-impl std::error::Error for AdvanceStoreError {}
-
-impl From<io::Error> for AdvanceStoreError {
-    fn from(error: io::Error) -> Self {
-        match error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<Self>())
-        {
-            Some(Self::Busy(message)) => Self::Busy(*message),
-            Some(Self::Invalid(message)) => Self::Invalid(*message),
-            _ => Self::Io(error),
-        }
-    }
-}
 
 /// What a keeper's store is configured with.
 #[derive(Clone, Debug)]

@@ -211,7 +211,7 @@ impl SourceWals {
             OutboxRead::Gap { floor } => floor,
         };
         if source.keeper != origin.source || after.is_some_and(|after| after.stream != *stream) {
-            return Err(io::Error::other(crate::store::AdvanceStoreError::Invalid(
+            return Err(io::Error::other(crate::store::advance_error::AdvanceStoreError::Invalid(
                 "source position belongs to another stream",
             )));
         }
@@ -718,7 +718,7 @@ fn assignment(bytes: &[u8], index: u64) -> io::Result<Assignment> {
 }
 
 fn outbox_moved() -> io::Error {
-    io::Error::other(crate::store::AdvanceStoreError::Busy(
+    io::Error::other(crate::store::advance_error::AdvanceStoreError::Busy(
         "source WAL retention advanced during read",
     ))
 }

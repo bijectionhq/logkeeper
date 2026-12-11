@@ -13,7 +13,7 @@ use logkeeper_contract::{
 };
 use parking_lot::Mutex;
 
-use super::AdvanceStoreError;
+use super::advance_error::AdvanceStoreError;
 use super::format::{corrupt, publish};
 
 const MAGIC: &[u8] = &super::format::store_magic(b"LKBOUND");

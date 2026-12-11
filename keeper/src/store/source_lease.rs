@@ -91,7 +91,7 @@ impl SourceLeases {
 
     pub(super) fn install(&self, scope: Scope, lease: KeeperLease, now_us: i64) -> io::Result<()> {
         if lease.member.incarnation == 0 {
-            return Err(io::Error::other(crate::store::AdvanceStoreError::Invalid(
+            return Err(io::Error::other(crate::store::advance_error::AdvanceStoreError::Invalid(
                 "source incarnation must be nonzero",
             )));
         }
@@ -287,7 +287,7 @@ fn to_ms(at_us: i64) -> u64 {
 }
 
 fn expired() -> io::Error {
-    io::Error::other(crate::store::AdvanceStoreError::Busy(
+    io::Error::other(crate::store::advance_error::AdvanceStoreError::Busy(
         "source incarnation has no current numbering lease",
     ))
 }

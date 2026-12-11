@@ -620,7 +620,7 @@ impl OwnerJournals {
             || !stream.valid()
             || after.is_some_and(|cursor| cursor.stream != stream || cursor.owner != self.owner)
         {
-            return Err(io::Error::other(crate::store::AdvanceStoreError::Invalid(
+            return Err(io::Error::other(crate::store::advance_error::AdvanceStoreError::Invalid(
                 "checkpoint cursor belongs to another stream or owner",
             )));
         }
@@ -641,7 +641,7 @@ impl OwnerJournals {
             || self.cell.as_ref() != Some(&stream.scope.cell)
             || after.is_some_and(|after| after.stream != stream)
         {
-            return Err(io::Error::other(crate::store::AdvanceStoreError::Invalid(
+            return Err(io::Error::other(crate::store::advance_error::AdvanceStoreError::Invalid(
                 "checkpoint cursor belongs to another stream",
             )));
         }
