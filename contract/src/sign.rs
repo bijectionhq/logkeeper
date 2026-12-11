@@ -13,11 +13,11 @@ use std::fmt;
 
 use ed25519_dalek::Signer as _;
 use ed25519_dalek::pkcs8::DecodePrivateKey;
-use ring::{
-    rand::{SecureRandom, SystemRandom},
-    signature::{ED25519, UnparsedPublicKey},
-};
-use zeroize::Zeroize;
+use ring::signature::{ED25519, UnparsedPublicKey};
+
+// `Signer::generate` lives in a child module: it returns a contract refusal,
+// and `sign` itself names nothing above it (crate-graph R8b, no module cycles).
+mod fresh;
 
 /// Closed enum of every signature kind in Logkeeper (`IDEAL.md` §0.3 item 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -97,18 +97,6 @@ impl Signer {
         Self(ed25519_dalek::SigningKey::from_bytes(seed))
     }
 
-    /// A fresh key from the system random source. Its seed is zeroized
-    /// once the key holds it; no PKCS#8 copy is made.
-    pub fn generate() -> crate::ReadResult<Self> {
-        let mut seed = [0u8; 32];
-        SystemRandom::new()
-            .fill(&mut seed)
-            .map_err(|_| crate::Refusal::Unreachable)?;
-        let signer = Self::from_seed(&seed);
-        seed.zeroize();
-        Ok(signer)
-    }
-
     pub fn public_key(&self) -> [u8; 32] {
         self.0.verifying_key().to_bytes()
     }
@@ -160,6 +148,7 @@ impl<'de> serde::Deserialize<'de> for Signature {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::rand::SystemRandom;
 
     const KINDS: [SignKind; 6] = [
         SignKind::Batch,
