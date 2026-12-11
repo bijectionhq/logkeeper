@@ -370,10 +370,9 @@ async fn start_hints(
             let ttl_ms = advertiser.ttl_ms;
             background.spawn(async move {
                 loop {
-                    let now_ms = u64::try_from(logkeeper_keeper::wall_us() / 1000).unwrap_or(0);
                     tokio::select! {
                         () = stop.cancelled() => return Ok(()),
-                        () = membership.renew(&segments, &address, now_ms, ttl_ms) => {}
+                        () = membership.renew(&segments, &address, ttl_ms) => {}
                     }
                     tokio::select! {
                         () = stop.cancelled() => return Ok(()),

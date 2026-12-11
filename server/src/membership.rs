@@ -1,5 +1,5 @@
-//! Pool membership follows the signed directory. Hint renewals and source
-//! advancement share an incarnation, while append admission stays independent.
+//! Pool membership follows the signed directory. Pool leases fence source
+//! advancement independently of placement hints and append admission.
 
 use std::{io, sync::Arc};
 
@@ -96,7 +96,6 @@ impl Membership {
         &mut self,
         store: &SegmentStore,
         address: &str,
-        renewed_ms: u64,
         ttl_ms: u64,
     ) {
         let identity = self.identity.as_ref();
@@ -111,7 +110,7 @@ impl Membership {
                     incarnation: 0,
                 },
                 store_generation: 0,
-                renewed_ms,
+                renewed_ms: 0,
                 ttl_ms,
                 drift_ms: self.drift_ms,
                 address: address.to_owned(),
@@ -140,7 +139,7 @@ impl Membership {
                 && view.chain.position().epoch == epoch
             {
                 match view
-                    .propose(self.objects.as_ref(), identity, store, renewed_ms, change)
+                    .propose(self.objects.as_ref(), identity, store, wall_ms(), change)
                     .await
                 {
                     Ok(_) => {}
@@ -160,7 +159,7 @@ impl Membership {
                     identity,
                     store,
                     &self.routing,
-                    renewed_ms,
+                    wall_ms(),
                 )
                 .await
             {
@@ -353,6 +352,9 @@ impl PoolView {
             .outbox_origin(&self.scope)
             .map_err(register_error)?
             .incarnation;
+        // A slow view fetch or renewal of another configured pool must not
+        // consume this pool's numbering interval before it is issued.
+        lease.renewed_ms = wall_ms();
         if let Some(member) = current {
             lease.member = member;
             match self
@@ -562,6 +564,10 @@ fn fence_departed<'a>(
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn wall_ms() -> u64 {
+    u64::try_from(logkeeper_keeper::wall_us() / 1000).unwrap_or(0)
 }
 
 fn register_error(error: io::Error) -> RegisterError {
