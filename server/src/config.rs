@@ -46,7 +46,7 @@ pub struct Config {
     /// Most live segments held (`Full` beyond).
     #[serde(default = "default_capacity")]
     pub capacity: usize,
-    /// SCALE-v1.1 S7: start draining. A draining keeper refuses every new
+    /// Start draining (SPEC §2.3). A draining keeper refuses every new
     /// segment's genesis (`SegRefusal::Draining`), advertises `Draining` in
     /// its hint so placement skips it, and keeps serving the segments it
     /// holds until they roll away. `SIGUSR1` enters draining at run time
@@ -58,7 +58,7 @@ pub struct Config {
     #[serde(default = "default_expiry_secs")]
     pub segment_expiry_secs: u64,
     /// Advertise this keeper in its leaf `hint/<cell>/<zone>/b<p>/` of its
-    /// zone's bucket trie (liveness hints only, SCALE-v1 S1, v1.1 S6). The
+    /// zone's bucket trie (SPEC §2.3, Liveness Hints). The
     /// trie splits itself; there is no bucket count to configure.
     #[serde(default)]
     pub hints: Option<HintConfig>,

@@ -1,8 +1,8 @@
-//! Keeper hints (SPEC r4 §2, SCALE-v1 S1, v1.1 S6–S8): the record each
+//! Keeper hints (SPEC §2.3, Liveness Hints): the record each
 //! keeper publishes about itself, the per-bucket summary
 //! `hint/<cell>/<zone>/b<p>/_members` ([`BucketSummary`]), and the keys both
 //! are published under. Nothing lists keepers: there is no central roster,
-//! and no reader lists any prefix (S8).
+//! and no reader lists any prefix.
 //!
 //! A zone's buckets form a binary trie over `h(keeper)` ([`hint_hash`]),
 //! extendible hashing: a bucket is named by its bit prefix `p`
@@ -22,7 +22,7 @@ use logkeeper_contract::{KeeperId, LOG_FORMAT, Zone};
 use logkeeper_law as law;
 use sha2::{Digest, Sha256};
 
-/// Whether a keeper takes new segments (SCALE-v1.1 S7).
+/// Whether a keeper takes new segments.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HintState {
     #[default]
@@ -33,7 +33,7 @@ pub enum HintState {
     Draining,
 }
 
-/// One keeper's self-advertised record (`logkeeper/keeper-hint/v7\0`).
+/// One keeper's self-advertised record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeeperHint {
     pub keeper: KeeperId,
@@ -43,17 +43,17 @@ pub struct KeeperHint {
     pub address: String,
     /// Genesis formats it reads.
     pub formats: Vec<u16>,
-    /// `Active`, or `Draining` (S7): `Active` when a hint omits it.
+    /// Whether placement may select the keeper.
     pub state: HintState,
     /// The writer's wall clock, ms since the Unix epoch, past which a reader
     /// ignores the hint.
     pub expires_at_ms: u64,
     /// Live segments it can still take (`Full` at zero).
     pub free: u64,
-    /// Open segments it holds (SCALE-v1 S2); 0 when an older hint omits it.
+    /// Open segments it holds.
     pub load: u64,
-    /// Segments it is sized for (S2): placement compares `load / capacity`.
-    /// 1 when an older hint omits it; 0 counts as fully loaded.
+    /// Segments it is sized for. Placement compares `load / capacity` and
+    /// treats zero capacity as fully loaded.
     pub capacity: u64,
 }
 

@@ -11,7 +11,7 @@ crate (`law/`, no dependencies), as they ship, not a copy:
 - [`law/src/segment.rs`](../../../law/src/segment.rs): pure
   functions over scalars through which the keeper's step function
   (`keeper/src/core/mod.rs`, `Segments::step`), and the client calls through
-  `Log::writer_append` (`src/log/writer_host.rs`), `Log::seal_steps`
+  `WriterCore::send` (`src/writer/append.rs`), `Log::seal_steps`
   (`src/log/heads/seal.rs`) and `Log::query` (`src/log/reads.rs`)
   decide;
 - [`law/src/acceptance.rs`](../../../law/src/acceptance.rs): the contract's

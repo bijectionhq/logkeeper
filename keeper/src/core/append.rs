@@ -27,7 +27,7 @@ impl Segments {
         {
             return refused(SegRefusal::Malformed);
         }
-        // HEADS-v1 H1: the seal's own span is this request's batch.
+        // The seal's own span is this request's batch (SPEC §10).
         if seal.previous_last.0.checked_add(1) != Some(at.0) {
             return refused(SegRefusal::Malformed);
         }
@@ -61,7 +61,7 @@ impl Segments {
             if !verifies {
                 return accepted;
             }
-            // HEADS-v1 H2: note a duplicate only if both chains match.
+            // Note a duplicate only if both chains match (SPEC §10).
             match live.admit_previous(&seal, &[]) {
                 law::PreviousAdmission::Equivocation => {
                     return refused(live.evidence(&seal, seal.previous_last, seal.previous));
@@ -88,7 +88,7 @@ impl Segments {
         ) {
             return refused(SegRefusal::Forged);
         }
-        // HEADS-v1 H2: `previous` is the chain at `at - 1`, which a
+        // The seal's `previous` is the chain at `at - 1`, which a
         // contiguous append holds (`law::previous_held`); a batch reaching
         // past `accepted` from below the trim base cannot be checked and is
         // answered the retryable `Gap`, never a definite refusal.

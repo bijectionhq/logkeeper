@@ -1,12 +1,12 @@
-//! Keeper hints, the keeper's side (SPEC r4 §2, SPEC §2.3):
+//! Keeper hints, the keeper's side (SPEC §2.3, Liveness Hints):
 //! each keeper keeps its leaf of its zone's bucket trie current,
 //! `hint/<cell>/<zone>/b<p>/_members`, by compare-and-set, in the cell's
 //! registers bucket or, for a loopback keeper, in the cell's local register
 //! directory, and writes its own hint at `hint/<cell>/_keepers/<keeper>`. A
 //! keeper that would put more than `MAX_BUCKET_MEMBERS` (64) members in its
 //! leaf splits it: it writes both children first, then compare-and-sets the
-//! parent to `Split` (S6). Summaries are always written, an empty leaf too
-//! (S8). Best effort: a lost race or a failed write leaves a summary
+//! parent to `Split`. Summaries are always written, including empty leaves.
+//! Best effort: a lost race or a failed write leaves a summary
 //! stale, and the next writer of the leaf repairs it. The pool directory
 //! authenticates the forwarding endpoint against its signed lease.
 //!
@@ -31,7 +31,7 @@ pub struct Advertiser {
     pub address: String,
     pub ttl_ms: u64,
     pub capacity: usize,
-    /// The depth of this keeper's leaf as its last round found it (S6),
+    /// The depth of this keeper's leaf as its last round found it,
     /// where its next walk starts. Start at 0, the root.
     pub depth: u32,
 }
@@ -291,7 +291,7 @@ mod tests {
         );
     }
 
-    /// S6: the keeper that would put a 65th member in a leaf writes both
+    /// The keeper that would put a 65th member in a leaf writes both
     /// children, then splits the parent; every member is in exactly one
     /// child, no leaf holds more than 64, and a keeper's next renew writes
     /// its hint in its child.
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(KeeperHint::decode(&stored), Some(hint));
     }
 
-    /// S7: a draining keeper's round advertises `Draining`, which no node
+    /// A draining keeper's round advertises `Draining`, which no node
     /// places on.
     #[tokio::test]
     async fn a_draining_keeper_advertises_draining() {
