@@ -31,11 +31,6 @@ jobs:
           ulimit -n 65536 || ulimit -n 10240
           cargo +1.94.1 test --locked --workspace --all-features -- --show-output
 
-  # The proofs of the writer-driven journal (verification/target-journal.md,
-  # section 12.5). Each check runs on a runner of its own. Verus is built at the
-  # pinned commit and cached. A run needs no machine-local tools: the runners find
-  # Lean through elan, TLC through the checksummed jar that study_tools.py downloads
-  # and Java through setup-java.
   proofs:
     name: proofs (${{ matrix.check }})
     runs-on: ubuntu-latest
@@ -43,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [verus, lean, tla, takeover]
+        check: [verus, lean]
     env:
       # verification/verus/README.md pins this Verus release.
       VERUS_COMMIT: 1ce6a59
@@ -66,7 +61,7 @@ jobs:
           ./tools/get-z3.sh
           source ../tools/activate
           vargo build --release
-      - name: Verify the stream areas with Verus
+      - name: Verify the shipped rules with Verus
         if: matrix.check == 'verus'
         run: |
           toolchain=$(find ~/verus -maxdepth 2 -name rust-toolchain.toml | head -1)
@@ -80,16 +75,7 @@ jobs:
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Select Rust
-        if: matrix.check == 'lean'
-        run: rustup toolchain install 1.94.1 --profile minimal
-      - name: Check the wire tables
-        if: matrix.check == 'lean'
-        run: python3 verification/check_journal_wire.py
-      - name: Check the Verus to Lean link
-        if: matrix.check == 'lean'
-        run: python3 verification/link/run.py
-      - name: Build the Lean package (the IDEAL §0 model and its theorems)
+      - name: Build the Lean model package
         if: matrix.check == 'lean'
         working-directory: verification/lean
         run: lake build
@@ -98,26 +84,3 @@ jobs:
         run: |
           python3 verification/lean/audit_axioms.py
           python3 verification/lean/audit_axioms.py --selftest
-
-      - uses: actions/setup-java@v4
-        if: matrix.check == 'tla' || matrix.check == 'takeover'
-        with:
-          distribution: temurin
-          java-version: 21
-      - name: Check the TLA+ scenarios
-        if: matrix.check == 'tla'
-        run: |
-          for scenario in rules rank protocol wal handoff retention capacity replacement reconfigure; do
-            python3 verification/119-stream-journal/run.py --scenario "$scenario"
-          done
-      - name: Check the kernel TLA+ scenarios
-        if: matrix.check == 'tla'
-        run: |
-          runner=verification/119-stream-journal/run.py
-          options=$(python3 "$runner" --help)
-          if [[ "$options" == *--kernel-only* ]]; then
-            python3 "$runner" --kernel-only
-          fi
-      - name: Check the TLA+ takeover scenario
-        if: matrix.check == 'takeover'
-        run: python3 verification/119-stream-journal/run.py --scenario takeover

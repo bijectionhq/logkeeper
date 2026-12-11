@@ -55,7 +55,7 @@ def area(controls=None):
 
 
 class CheckBindings(unittest.TestCase):
-    def checkout(self, files=None, manifest=None, link=None):
+    def checkout(self, files=None, manifest=None):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="check-bindings-")))
         files = {
             "src/rules.rs": RULES,
@@ -68,10 +68,6 @@ class CheckBindings(unittest.TestCase):
             if text is not None:
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text(text)
-        for name, data in (link or {}).items():
-            path = root / "verification/link/areas/demo" / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(data if isinstance(data, str) else json.dumps(data))
         return check(root)
 
     def assertFails(self, errors, *fragments):
@@ -82,14 +78,6 @@ class CheckBindings(unittest.TestCase):
 
     def test_clean(self):
         self.assertEqual(self.checkout(), [])
-
-    def test_clean_link_registry(self):
-        link = {
-            "specs.json": {"types": {"src/rules.rs": ["Verdict"]}, "src/rules.rs": {"admits": "Demo.admits"}},
-            "controls.json": [{"name": "c", "theorem": "link_admits", "file": "src/rules.rs",
-                               "find": "writer && !fenced", "replace": "writer"}],
-        }
-        self.assertEqual(self.checkout(link=link), [])
 
     def test_missing_file(self):
         # A move of the shipped source leaves proof.rs's #[path] dangling.
@@ -128,16 +116,6 @@ class CheckBindings(unittest.TestCase):
     def test_missing_include(self):
         errors = self.checkout({"verification/verus/demo/proof.rs": PROOF + 'include!("gone.rs");\n'})
         self.assertFails(errors, 'include of "gone.rs" points at a missing file verification/verus/demo/gone.rs')
-
-    def test_link_missing_function_and_file(self):
-        link = {
-            "specs.json": {"src/rules.rs": {"gone": "Demo.gone"}, "src/moved.rs": {"admits": "Demo.admits"}},
-            "controls.json": [],
-        }
-        self.assertFails(self.checkout(link=link),
-                         "specs.json: fn `gone` is not defined in src/rules.rs",
-                         "missing file src/moved.rs")
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

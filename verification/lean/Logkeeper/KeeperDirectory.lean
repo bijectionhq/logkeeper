@@ -1,8 +1,7 @@
 import Std
 
 /-!
-W4d-keeper-directory: `src/node.rs` (`Discovery`, `NodeConfig::connect`,
-`HintDiscovery::locate`, `KeeperDirectory::{new,refresh}`), `src/hints.rs`
+W4d-keeper-directory: `src/node.rs` (`HintDiscovery::locate`, `KeeperDirectory::{new,refresh}`), `src/hints.rs`
 (`MemberLookup::{new,keep_hint,learn,cached,hint}`, `node_hints`) and
 `net/src/transport/discovery.rs` (`StaticDiscovery::locate`).
 
@@ -254,17 +253,10 @@ structure Directory where
 def Directory.new (zones : List Nat) (buckets : Nat) : Option Directory :=
   if zones = [] then none else some ⟨zones.eraseDups, buckets, fun _ => none⟩
 
-/-- `NodeConfig::connect`: only hint mode builds a directory. -/
-def connectDirectory : Discovery → Option Directory
-  | .static => none
-  | .hints zones buckets _ => Directory.new zones buckets
-
-theorem static_builds_no_directory : connectDirectory .static = none := rfl
-
-theorem directory_budget_is_configured {zones : List Nat} {buckets : Nat} {positive : 0 < buckets}
-    {d : Directory} (built : connectDirectory (.hints zones buckets positive) = some d) :
+theorem directory_budget_is_configured {zones : List Nat} {buckets : Nat} (positive : 0 < buckets)
+    {d : Directory} (built : Directory.new zones buckets = some d) :
     d.buckets = buckets ∧ 0 < d.buckets ∧ zones ≠ [] := by
-  simp only [connectDirectory, Directory.new] at built
+  simp only [Directory.new] at built
   split at built
   next => cases built
   next nonempty =>

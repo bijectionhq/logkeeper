@@ -39,7 +39,6 @@ import Logkeeper.Feed.ReplayCover
 import Logkeeper.Feed.Outbox
 import Logkeeper.Feed.OwnerIndex
 import Logkeeper.Feed.OwnerWal
-import Logkeeper.History.ForkDescent
 import Logkeeper.ColdImage
 import Logkeeper.HeadAnnex
 import Logkeeper.UnbornFence

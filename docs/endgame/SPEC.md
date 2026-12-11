@@ -1,7 +1,6 @@
 # Logkeeper Specification (IDEAL §0)
 
 > **Authoritative specification for Logkeeper.** Replaces all prior revisions
-> (`SPEC-r4-authority.md`, rev-3, and rev-2 design records are historical).
 > The Rust consumer interface is documented in [CONTRACT.md](CONTRACT.md) and
 > the code layout in [IMPLEMENTATION.md](IMPLEMENTATION.md).
 
@@ -428,6 +427,14 @@ Transitions (§9 states the rules; API-v1.md §3 the full table):
 
 ---
 
+A non-writer may fence after the keeper observes the configured silence
+bound. A holder with no ongoing write or unresolved commit publication
+sends no heartbeat. The writer sends signed commit evidence after an
+acknowledged append and retries while that evidence still lacks a durable
+quorum. Once a quorum has it, every later query quorum can observe the
+commit. A future append must still check the head and be admitted by a
+keeper quorum.
+
 ## 5. One Reader Rule (`IDEAL.md` §0.3 item 1)
 
 `Log::query` queries all three members of the head segment in parallel and
@@ -449,27 +456,6 @@ returns as soon as `QUORUM` (2) members answer:
 `Fresh::Settled(head)` for `Cold`/`End`, or loops on `query` until one
 post-invocation all-unfenced quorum shows `commit >= target` (`Fresh::Hot`),
 backing off exponentially on unchanged fenced heads up to `fresh_deadline`.
-
----
-
-## 6. History Proofs (`logkeeper-history`)
-
-`InclusionProof` (`PROOF_TAG = b"logkeeper/proof/v20\0"`):
-- **Masking:** `proof.record.masking` must equal the sealed record's byte 0
-  (`ProofError::Masking`); the leaf then binds it.
-- **Anchor:** `Anchor::Segment` (walk from `Head::Hot` to the record's segment)
-  or `Anchor::Root` (newest verified `Checkpoint` / root reachable from the
-  head).
-- **Own records (`segment.db.same_database(db)`, any pool):** Chain steps (`Step::Leaf` and
-  `Step::Genesis`) extend from `position` through `seal` to the anchor's
-  `(through, chain)`.
-- **Inherited records (another cell or database id).** Verify each fork parent
-  via `Checkpoint::verify(verifier, roots)` with `position <= cap`, including
-  declared-loss fork bases. After the initial anchor, each further fork needs
-  authenticated predecessor geneses from `walk`. Verification allows
-  `2 + 2 * walk.len() + steps.len()` root fetches and refuses an excess attempt
-  with `ProofError::RootFetchBudget`. The record's chain must reach the ancestor
-  checkpoint.
 
 ---
 
@@ -777,3 +763,72 @@ forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#
 - **SEALREC-v1.** After a drop, an auditor can anchor only at `E(S)`, through the fence certificate, and at a
   `Committed` checkpoint's `through`, through the writer seal. It can never anchor at an arbitrary cut, so
   receipts carry the exact seal, captured before the reply.
+
+## 11. Pool change feed
+
+The feed exports authenticated observations of writer-signed seals to the
+consumer in the same pool. RTDB orders those observations with lifecycle
+entries and owns the transaction version line. Each RTDB shard uses a
+distinct Logkeeper database. A Logkeeper LSN is local to that database.
+
+### 11.1 Feed key and evidence
+
+Birth fixes the database's `FeedKey`. The head register and every segment
+genesis carry it through succession. A fork has its own key and a pool
+move carries the source database's key. The genesis id binds the key and
+the writer's seals bind the genesis id. An owner page reports write
+advances inside a lexicographic interval `[start, end)`. Scope comes from
+the caller's certificate. A feed read uses retained seal evidence and
+reads no record bodies or segment keys.
+
+### 11.2 Directory and ownership
+
+A pool directory holds an authenticated chain of conditional view
+transitions. A transition names its previous epoch and digest. A follower
+validates each transition before installing it and resolves an ambiguous
+CAS from the winner read back at that position. Each range has a birth
+epoch and interval. The current view ranks its owners by rendezvous
+hash over the scope, range and birth identity and the admitted keeper
+membership. Retained directory state authorizes closed-range service
+through its retention and grace rules.
+
+A keeper incarnation names its durable source generation and the view
+which admitted it. It may number new records only while its source lease
+is confirmed, within the drift and validity bound. Learning a removal
+fences that incarnation before publishing the new routing, while
+earlier numbered observations remain replayable.
+
+### 11.3 Durable sources and owner cursors
+
+The segment WAL records advancing observations alongside the durable
+segment change. The source outbox assigns a monotone scope position and
+retains a bounded, seekable index of evidence. A sampled source cut
+includes the decided prefix, and a watermark covering it waits for those
+decisions to become durable. Each numbered source stream records its
+lease and order in its source WAL. A redeployment with the same store
+continues the same durable generation.
+
+Owners append accepted mutations and checkpoint links to their own WAL
+before acknowledging. An owner certifies a cut only from the required
+source frontiers. Retained checkpoints record replay vectors and floors.
+Requests can resume from owner cursors or from the source vector carried
+by a compatible checkpoint. When stated floors prove that necessary
+evidence has expired, the consumer reconciles through its head feed
+before resuming. An owner whose journal is cold first catches up. Held
+position reads await a passing cursor, a relevant view or journal change,
+or the bounded deadline.
+
+### 11.4 Range transitions
+
+When a directory transition splits or merges ranges, each predecessor
+provides a persisted source boundary. Predecessor completion waits for
+the successor origins and carries their cursors. The consumer may finish
+reading a predecessor and follow those cursors without jumping to an
+unrelated coverage position. For RTDB shard retirement, a split source
+head remains at its certified final cut with its successor anchors.
+
+### 11.5 Deployment
+
+[The operator guide](../operator-guide.md#build-and-configure) describes
+the keeper launch and directory configuration. A deployed directory
+uses explicit application pool names and a common cell drift bound.

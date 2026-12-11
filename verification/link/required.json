@@ -1,9 +1,0 @@
-{
-  "required": {
-    "spike": [
-      "link_scored_requests",
-      "link_step"
-    ]
-  },
-  "pending": {}
-}

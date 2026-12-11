@@ -309,7 +309,7 @@ Before a production rollout, qualify the default `i8g.large` on arm64 and every 
 
 Run a crash-and-recovery test with an independent observer that durably records each acknowledged append. Exercise process kill, abrupt host reset on the same disk, and torn writes around record and segment boundaries. After every recovery reconcile acknowledged records, their bytes and the reported floor with the observer. A graceful shutdown or a throughput benchmark cannot qualify power-loss behavior. Use AWS's documented persistence behavior as part of the evidence and obtain a failure-injection test or platform evidence covering device flush and abrupt power loss. Record any untested condition with the qualification result.
 
-Apply the [storage qualification matrix](../verification/target-journal.md#151-storage-premises-and-deployment-qualification)
+Apply the power-cut qualification procedure below
 at its named file sync, directory sync, and rename cut points. Capture the
 keeper's directory listing and compare every selected file against the
 observer before allowing background cleanup to run.

@@ -1,10 +1,9 @@
 # Segment keeper, writer and contract rules (IDEAL §0)
 
-**Shipped-verified.** Verus `0.2026.11.22.1ce6a59` with Z3 `4.16.0`
-verifies 92 functions (the shipped rules and the laws over them), and each
-of the 50 controls below fails at exactly its declared diagnostic in the
-mutated function (91 verified each). Nothing under proof uses `assume`, `admit` or
-`external_body`.
+**Unverified at the current source revision.** The [area manifest](area.json)
+defines the baseline verification floor and lists the required controls with
+their exact diagnostics. The previous run predates head annexes and split
+admission.
 
 The harness imports the two source files of the shipped `logkeeper-law`
 crate (`law/`, no dependencies), as they ship, not a copy:

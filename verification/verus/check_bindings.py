@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Check statically that every Verus and link binding still resolves.
+"""Check statically that every Verus binding still resolves.
 
 A rename or move must not silently break a proof: this check reads the area
-manifests, the proof roots and the link registries, and fails with a precise
+manifests and the proof roots, and fails with a precise
 message when any of them names a file, module, item or mutation text that no
 longer exists. It runs neither Verus, Lean nor cargo and takes well under a
 second. `run.py` runs it first; `.githooks/pre-push` runs it before a push.
@@ -198,71 +198,12 @@ class Checker:
                     self.fail(f"{expect_context}: file is not part of the harness (not reached from {proof})")
                 self.defined_once(file, function, expect_context, "fn")
 
-    # ---- Link registries ---------------------------------------------------------------------
-
-    def link(self, link):
-        resolver = str(AREAS.parent / "link")
-        sys.path.insert(0, resolver)
-        try:
-            from translate import declarations  # the link runner's own Rust resolver
-        finally:
-            sys.path.remove(resolver)
-        rows = re.compile(r"^\| `([^ `]+\.rs)` \| `(\w+)` \| (.+) \| (.+) \|$", re.M)
-
-        def functions(relative, context):
-            text = self.read(relative, context)
-            return None if text is None else declarations(text)[1]
-
-        for inventory in [link / "inventory.md", *sorted((link / "areas").glob("*/inventory.md"))]:
-            if not inventory.is_file():
-                continue
-            for path, symbol, _, _ in rows.findall(inventory.read_text(encoding="utf-8")):
-                context = f"{self.rel(inventory)}: row {symbol}"
-                found = functions(path, context)
-                if found is not None and symbol not in found:
-                    self.fail(f"{context}: fn `{symbol}` is not defined in {path}")
-        for area in sorted({p.parent for p in (link / "areas").glob("*/specs.json")}):
-            name = f"link area {area.name}"
-            try:
-                specs = json.loads((area / "specs.json").read_text(encoding="utf-8"))
-                controls = json.loads((area / "controls.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError) as error:
-                self.fail(f"{name}: cannot read its registry: {error}")
-                continue
-            for path, types in specs.pop("types", {}).items():
-                for type_name in types:
-                    context = f"{name}: specs.json type {type_name}"
-                    text = self.read(path, context)
-                    if text is not None and not definitions(text, type_name, r"(?:struct|enum|type|union)"):
-                        self.fail(f"{context}: type `{type_name}` is not defined in {path}")
-            for path, names in specs.items():
-                found = functions(path, f"{name}: specs.json")
-                for function in names if found is not None else ():
-                    if function not in found:
-                        self.fail(f"{name}: specs.json: fn `{function}` is not defined in {path}")
-            for control in controls:
-                context = f"{name}: control {control.get('name')}"
-                text = self.read(control.get("file", ""), context)
-                if text is None:
-                    continue
-                if "isolate" in control:
-                    # An isolated control edits one Lean declaration; the find text must at least exist.
-                    if control.get("find", "") not in text or not control.get("find"):
-                        self.fail(f"{context}: find text does not occur in {control['file']}")
-                    continue
-                for edit in control.get("edits", [control]):
-                    if self.exactly_once(text, edit.get("find", ""), f"{context} on {control['file']}"):
-                        text = text.replace(edit["find"], edit.get("replace", ""), 1)
-
     def run(self):
         manifests = sorted((self.root / "verification/verus").glob("*/area.json"))
         if not manifests:
             self.fail("no Verus areas found under verification/verus")
         for manifest in manifests:
             self.area(manifest)
-        link = self.root / "verification/link"
-        if (link / "areas").is_dir():
-            self.link(link)
         return self.errors
 
 
@@ -281,7 +222,7 @@ def main(argv=None):
             print(f"  {error}", file=sys.stderr)
         return 1
     areas = len(list((args.root / "verification/verus").glob("*/area.json")))
-    print(f"Verus static binding check: {areas} areas and the link registry resolve")
+    print(f"Verus static binding check: {areas} areas resolve")
     return 0
 
 

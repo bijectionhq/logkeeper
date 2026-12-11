@@ -5,7 +5,6 @@ There is no backward compatibility with earlier revisions: all format numbers
 and wire tags are bumped and older encodings are refused.
 
 - **Contract crate:** `logkeeper-contract` (every item at the root: `logkeeper_contract::X`)
-- **History proofs crate:** `logkeeper-history` (`logkeeper_history`)
 - **Key home crate:** `keyhome` (`keyhome::SegmentKeys`, lineage keys, keyrings, custody groups)
 - **Implementation:** `logkeeper::Log` (reference: `logkeeper_testkit::MemoryLog`)
 
@@ -348,7 +347,7 @@ pub enum RootBasis {
 
 The interface is five object-safe traits (API-v1 §2.2; `logkeeper::Log` and `logkeeper_testkit::MemoryLog`
 implement `Heads`, `HeadReads`, `SegmentReads`, `Maintenance` and `Clock`; `seal(Next::Hot)` returns their `Writer`). The root
-store (`Arc<dyn RootFetch>`) is a constructor argument (`Log::new(.., roots)`, `NodeConfig::connect(roots)`,
+store (`Arc<dyn RootFetch>`) is a constructor argument (`Log::new(.., roots)`,
 `MemoryLog::handle(.., roots)`); `NoRoots` fails closed (`RootUnavailable`). Reads return
 `ReadResult<T> = Result<T, Refusal>`; writes return `WriteResult<T> = Result<T, WriteError>`, where
 `WriteError = Definite(Refusal) | Unknown(Unknown { cause: Append | Register | Keepers })`. `Definite` means
@@ -403,33 +402,6 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
    `Announce`, `stamp`, `custody` (except custody groups), and `steward` are
    removed in favor of `log`, `writer`, `database id`, `segment`, `Publish`,
    `witness`, and custody-group names.
-
----
-
-## 7. History Proofs (`logkeeper_history`)
-
-- `InclusionProof::verify_with(&db, &head, verifier, roots, min_position)` (`PROOF_TAG = "logkeeper/proof/v16\0"`):
-  - Refuses a record whose `masking` is not its sealed bytes' leading byte
-    (`ProofError::Masking`); the leaf then binds the bit.
-  - Verifies the record's ciphertext leaf digest and `BatchSeal` (`SignKind::Batch`) under `segment.segment_key`.
-  - Refuses any `position < min_position` with `ProofError::HistoryWindow`.
-  - **Own records (`segment.db.same_database(db)`, any pool):** anchors on the newest verified
-    `Checkpoint` reachable from `head` (for `Anchor::Root`) or a segment along
-    the predecessor walk (for `Anchor::Segment`), extending the ciphertext chain
-    to `(through, chain)`.
-  - **Inherited records (another cell or database id, Ruling 1).** The verified start can
-    carry a fork directly. Each later fork boundary is reached by consuming at least one
-    full `SegmentGenesis` from `walk`, starting at the verified checkpoint's segment ID
-    and following authenticated predecessors. A missing or mismatched entry returns
-    `Unreachable`. Ordinary and declared-loss fork boundaries both check `position <= cap`
-    (`BeyondEnd` above cap) and verify the parent `Checkpoint` (`ForkParent` for a parent
-    root mismatch). The record's chain must reach the ancestor checkpoint.
-  - **Verification budget.** With `W = walk.len()` and `S = steps.len()` from the proof's
-    encoding, each at most `MAX_PROOF_ITEMS`, the verifier allows `2 + 2W + S` calls to
-    `RootFetch::fetch_root`. This gives two credits for the initial anchor and a direct
-    parent, two per length-prefixed walk entry, and one per encoded chain step. The
-    call count grows at most linearly with encoded proof size. An attempted fetch
-    beyond that budget returns `RootFetchBudget` without calling the root source.
 
 ---
 

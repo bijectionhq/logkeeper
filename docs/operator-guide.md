@@ -34,8 +34,11 @@ fields the AWS module supplies.
   absolute `hints.directory`.
 - Owner-addressed pool feeds require `advance_directory` on the keepers,
   with the application pools, shared drift bound, and access to the
-  Logkeeper directory store. Keepers also need mTLS connectivity to one
-  another on their segment listeners.
+  Logkeeper directory store. For Terraform pass `advance_directory.pools`
+  and `advance_directory.drift_ms` to `logkeeper-cluster`. The launcher uses
+  the registers bucket and grants the keeper access to the named pools under
+  `dir/<cell>/<pool>/`. Keepers also need mTLS connectivity to one another on
+  their segment listeners.
 - `draining: true` starts the keeper draining (see below).
 - `identity_reload_ms` controls how often the keeper checks the certificate,
   private key and CA files for changes. By default it checks every second.
@@ -131,3 +134,17 @@ The [Terraform module](../deploy/README.md#inputs) provisions a cell's keepers o
 EC2 NVMe instance store, with one Auto Scaling group per zone and a CA-issued TLS
 identity per keeper. Use the [release rollout](../deploy/README.md#roll-a-release)
 and [certificate renewal](../deploy/README.md#renew-a-certificate) procedures.
+
+
+## Cell infrastructure and verification status
+
+The keeper module runs one Auto Scaling group per availability zone on NVMe
+instance-store hosts. The cell supplies the CA, keeper image and registers
+bucket. The keeper role needs access to its scoped registers and image
+credentials. The data and key buckets and multi-Region KMS keys belong to
+RTDB. Keeper processes hold a CA-issued identity and ciphertext.
+
+Keep runtime, infrastructure and formal dependencies at the same Logkeeper
+revision for a composed release. [The implementation map](endgame/IMPLEMENTATION.md)
+names the current owners and the [formal inventory](../verification/formal-inventory.md)
+records the verification status for each model.
