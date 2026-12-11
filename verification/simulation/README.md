@@ -21,6 +21,5 @@ cargo test --locked -p logkeeper --all-features --test log the_log_conforms_to_t
 cargo test --locked -p logkeeper-testkit the_reference_log_conforms
 ```
 
-[Study 119](../119-stream-journal/README.md) covers the earlier rev-3 journal
 model. The retired Rust scheduler and controls are recorded in the
 [pre-cutover guide](https://github.com/bijectionhq/logkeeper/blob/d2a04b274b53a0eda5890597c9f2364bb955283e/verification/simulation/README.md).

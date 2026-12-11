@@ -24,8 +24,8 @@ tasks rather than editing old ones.
     stay at 15/15.
   - `sh .githooks/pre-push`.
 - **How to land (MANDATORY; never stop because a push was rejected):** after each commit run
-  `sh /Users/sachaichbiah/code/logkeeper/tools/land.sh sh .githooks/pre-push` (RTDB lanes:
-  `sh /Users/sachaichbiah/code/logkeeper/tools/land.sh dev/lint-vocabulary.sh`). It fetches, rebases, merges the
+  `sh tools/land.sh sh .githooks/pre-push` (RTDB lanes:
+  `sh tools/land.sh dev/lint-vocabulary.sh`). It fetches, rebases, merges the
   append-only VERIFY-DEBT.md automatically by keeping both sides (a conflict in PROOF-TASKS.md or CODEX-TASKS.md, whose
   status lines are edited in place, stops with exit 2 for you to resolve by hand), refuses
   conflict markers, runs the gate, pushes, and retries until it lands. Exit 0 = landed. Exit 2 = a real code conflict:
@@ -226,7 +226,7 @@ files: every `*.md` and Rust doc/comment in the repo, except dated historical re
 is vendored)
 today: ~330 hits for retired paths and names: `stream::`, `next::log`, `src/stream/…`, `contract/src/next/…`,
 `LogError`, `LogResult`, `LogApi`, `set_root_fetch`, `Unavailable` (as a log error), `Next::Cold`, `End{successor,
-lost}`, plus pre-split file paths (`src/stream/log/keeper.rs`, `transport.rs`, `kwire/`, `tests/log.rs` before G8,
+lost}`, plus pre-split file paths (keeper modules from the old layout, `transport.rs`, `kwire/`, `tests/log.rs` before G8,
 `reference.rs` before G9, `keeper/src/core.rs` before G6, `src/log.rs` before G7).
 target: each live reference points at today's path or name (use `docs/CRATE-GRAPH.md` §10.9 and
 `docs/endgame/API-v1.md` for the mapping); TRACE.md / IMPLEMENTATION.md / CONTRACT.md / SPEC.md / READMEs / operator
@@ -248,7 +248,7 @@ range so a failure can be bisected to the commits that owe it. Output: a markdow
 writes a shell script that runs the plan with per-step logs and stops at the first failure. It must RUN NOTHING
 itself (no cargo, no provers). Unit tests with fixture ledgers for all three formats (copy small real samples from
 RTDB `VERIFY-DEBT.md` and Bijection's, read-only, via `git show origin/main:VERIFY-DEBT.md` in those repos at
-/Users/sachaichbiah/code/rtdb and /Users/sachaichbiah/code/bijection).
+../rtdb and ../bijection).
 done-when: plan.py produces a plan for Logkeeper since 8b0f5fa7 and for RTDB since 155dd9f37d with no unparsed rows
 (or an explicit "unparsed" section listing them); its tests pass with `python3 -I -m unittest`; gates pass.
 
@@ -268,14 +268,14 @@ done-when: four targets with seeds; gates pass.
 status: landed 7770eb2b
 files: `tools/verify-debt/` (`plan.py`, `sources.py`, `commands.py`, their tests and fixtures)
 today: `plan.py` leaves entries unparsed: 56 for Logkeeper (`--since 8b0f5fa7`) and 347 for RTDB
-(`--repo /Users/sachaichbiah/code/rtdb --head origin/main --since 155dd9f37d --format rtdb`). Each unparsed entry is
+(`--repo ../rtdb --head origin/main --since 155dd9f37d --format rtdb`). Each unparsed entry is
 a deferred check the final pass would silently skip.
 target: run both commands (python only), read the "unparsed" sections, and extend the normaliser so every entry maps
 to concrete commands (cargo check/test/clippy with package and test filters, Verus areas, Lean, link, TLC cfgs,
 e2e scenarios, wiki/lint steps, crate-graph/stale-refs/persisted checks, terraform fmt/validate). Entries that are
 genuinely not commands ("none (documentation)", "built: no" alone) are classified as "no check owed" explicitly,
 not left unparsed. Add a fixture test per new pattern, using small real samples. Also run it on Bijection
-(`--repo /Users/sachaichbiah/code/bijection --head origin/main --format bijection`, pick `--since` as the first
+(`--repo ../bijection --head origin/main --format bijection`, pick `--since` as the first
 VERIFY-DEBT commit there) and include its patterns.
 done-when: 0 unparsed entries for all three repos (or each remaining one listed in the README as a known gap with a
 reason); `python3 -I -m unittest discover -s tools/verify-debt` passes; gates pass.

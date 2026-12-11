@@ -20,8 +20,7 @@ fields the AWS module supplies.
   serves. Callers present mutual TLS 1.3 identities over ALPN
   `logkeeper/kernel/3`. The connection is restricted to that cell, and the
   segment's genesis and writer key govern request authorization.
-- `data` holds the segment WAL under `segments/`. Use `sync_mode: "full"`
-  and [qualify file sync](../deploy/README.md#qualify-fsync) for the storage stack.
+- `data` holds the segment WAL under `segments/` with full durability.
 - `quiet_ms` is the minimum writer silence for a non-writer fence. Use the
   same value on the nodes. An empty segment can expire after
   `segment_expiry_secs`, which must be at least 60 times the quiet interval.
@@ -40,8 +39,8 @@ fields the AWS module supplies.
   `dir/<cell>/<pool>/`. Keepers also need mTLS connectivity to one another on
   their segment listeners.
 - `draining: true` starts the keeper draining (see below).
-- `identity_reload_ms` controls how often the keeper checks the certificate,
-  private key and CA files for changes. By default it checks every second.
+- The keeper checks the certificate, private key and CA files at the renewal
+  point. `identity_reload_ms` sets the retry interval after that point.
   Certificates are short-lived (at most 7 days): something outside the
   keeper renews them for the same key and replaces the files atomically
   (on AWS, `logkeeper-renew.service`). The keeper installs a renewal for new
@@ -56,7 +55,7 @@ fields the AWS module supplies.
 - The keeper shares an in-flight wire-byte budget across its connections.
   It defaults to a quarter of the smaller available Linux host or container
   memory limit, with a 16 MiB floor and a 256 MiB fallback when neither limit
-  is available. Set `LOGKEEPER_IN_FLIGHT_MEMORY_MIB` to override the budget.
+  is available. Set `in_flight_memory_mib` to override the budget.
   Requests and replies each have half of it. An idle socket closes after 30 seconds.
 
 Upgrade nodes and keepers together for transport format 3. Remove

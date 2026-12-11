@@ -8,9 +8,7 @@
   "ignore_reexports": true},
  {"id": "log-core-not-transport", "why": "the log protocol runs over a port; only the client's adapters (net, node) may know the wire and TLS shells",
   "from": ["logkeeper"], "except_from": ["logkeeper::net", "logkeeper::node"],
-  "to": ["logkeeper_net", "logkeeper_proto::kwire"]},
- {"id": "kwire-not-transport", "why": "the frame layer sits under the TLS transport, not beside it",
-  "from": ["logkeeper_net::kwire", "logkeeper_proto::kwire"], "to": ["logkeeper_net::transport", "logkeeper_net::certificate"]},
+  "to": ["logkeeper_net"]},
  {"id": "keeper-not-codec", "why": "the keeper state machine should not depend on the segment-wire codec",
   "from": ["logkeeper_keeper::core"], "to": ["logkeeper_proto::wire"]}
 ]

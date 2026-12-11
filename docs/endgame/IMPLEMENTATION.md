@@ -12,10 +12,10 @@ lists the checks for those laws.
 | `logkeeper-contract` | `genesis`, `segment`, `plain`, `keys`, `codec` | [Data keys](SPEC.md#1-per-segment-data-keys-k_s--payload-sealing), [segment genesis](SPEC.md#21-segment-genesis--fixed-size-segmentheader), [batch seals](SPEC.md#10-heads-v1-built-unverified) |
 | `logkeeper-contract` | `identity`, `sign` | [Identity](SPEC.md#7-identity-signkind-and-hot-reload-idealmd-03-item-2) |
 | `logkeeper-contract` | `advances`, `feed_key`, `range_transition` | [Pool change feed](SPEC.md#11-pool-change-feed) |
-| `keyhome` | `home`, `bucket`, `error`, `segment`, `clock`, `metrics`, `files`, `aws_kms`, `object_store_bucket`, `key` | [Data keys and erasure](SPEC.md#1-per-segment-data-keys-k_s--payload-sealing) |
+| `keyhome` | `home`, `bucket`, `error`, `segment`, `clock`, `files`, `aws_kms`, `object_store_bucket` | [Data keys and erasure](SPEC.md#1-per-segment-data-keys-k_s--payload-sealing) |
 | `keyhome` | `lineage`, `custody`, `ggm`, `keyring` and its `format` and `rotation`, `page` | RTDB storage ownership, used for publication keys and fork-family destruction |
-| `logkeeper-proto` | `segment`, `wire` and its `encode` and `decode`, `kwire` and its `codec`, `frame` and `layout` | [Format and wire versions](CONTRACT.md#8-format--wire-versions-hard-cutover) |
-| `logkeeper-proto` | `objects`, `hint`, `hint_trie`, `view` and its `codec`, `view_chain`, `view_lease` | [Hints](SPEC.md#23-liveness-hints), [pool change feed](SPEC.md#11-pool-change-feed) |
+| `logkeeper-proto` | `segment`, `wire` and its `encode` and `decode` | [Format and wire versions](CONTRACT.md#8-format--wire-versions-hard-cutover) |
+| `logkeeper-proto` | `objects`, `hint`, `hint_trie`, `directory` with `view` and its `codec`, `view_chain`, and `view_lease` | [Hints](SPEC.md#23-liveness-hints), [pool change feed](SPEC.md#11-pool-change-feed) |
 | `logkeeper-net` | `certificate`, `client`, `kwire`, `lifetime`, `port`, `s3_objects`, `segment`, `transport` and its `budget`, `client`, `discovery`, `identity`, `peer`, `pool`, `resolver`, `serve` and `verify` | [Identity and connections](SPEC.md#7-identity-signkind-and-hot-reload-idealmd-03-item-2), [format and wire versions](CONTRACT.md#8-format--wire-versions-hard-cutover) |
 | `logkeeper` | `log::heads` and its `seal`, `log::genesis`, `log::local`, `register` | [Head authority and lifecycle](SPEC.md#4-head-register--lifecycle-seal) |
 | `logkeeper` | `writer` and its `append`, `checkpoint`, `lanes` and `pipeline`, `log::segment_io` | [Batch seals](SPEC.md#10-heads-v1-built-unverified), [operations](CONTRACT.md#5-operations-role-traits-api-v1) |
@@ -26,7 +26,7 @@ lists the checks for those laws.
 | `logkeeper-keeper` | `advances` and its `index`, `outbox`, `shard`, and `owner` with `checkpoints`, `replay`, `retention`, `snapshot`, and `watermarks` | [Pool change feed](SPEC.md#11-pool-change-feed) |
 | `logkeeper-keeper` | `store::source_lease`, `store::source_routes`, `store::source_wal`, `store::owner` and its `codec`, `holds`, `incoming`, `traffic` and `views` | [Pool change feed](SPEC.md#11-pool-change-feed) |
 | `logkeeper-server` | `config`, `main`, `serve`, `service`, `metrics`, `hints` and its `local` | [Operator guide](../operator-guide.md), [hints](SPEC.md#23-liveness-hints), [identity](SPEC.md#7-identity-signkind-and-hot-reload-idealmd-03-item-2) |
-| `logkeeper-server` | `advance_forwarder`, `forwarding`, `membership`, `range_policy` | [Pool change feed](SPEC.md#11-pool-change-feed) |
+| `logkeeper-server` | `advance_forwarder`, `forwarding` with its `routes`, `membership`, `range_policy` | [Pool change feed](SPEC.md#11-pool-change-feed) |
 | `logkeeper-testkit` | `reference` and its `advances`, `clock`, `fault_state`, `faults`, `heads`, `hooks`, `maintenance`, `reads`, `world` and `writer`; `advance_feeds`, `counting`, `fault`, `fuzzing`, `identity`, `memory`, `memory_hints`, `segment_keys`, `test_support` | [Verification](../../verification/README.md), [pool change feed](SPEC.md#11-pool-change-feed) |
 | `logkeeper-testkit` | `conformance::log_history`, `conformance::log` and its `advances`, `annex`, `checkpoint`, `drop`, `heads`, `reads`, `seals`, `split`, `support`, `terminal`, `witness` and `writer` | [Operations](CONTRACT.md#5-operations-role-traits-api-v1) |
 

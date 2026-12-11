@@ -1,6 +1,6 @@
 # The Logkeeper ↔ RTDB Contract (IDEAL §0)
 
-2026-12-03, hard cutover to `IDEAL.md` §0 ("two collapses and three cuts").
+The [specification](SPEC.md) states the storage laws and guarantees.
 There is no backward compatibility with earlier revisions: all format numbers
 and wire tags are bumped and older encodings are refused.
 
@@ -82,7 +82,7 @@ with the design partner's conditions:
 - **Segment** has a fixed writer key digest (`writer`), a fresh Ed25519
   `segment_key`, a fresh 256-bit data key `K_S` stored in the key home, and
   `MEMBERS = 3` keepers across three distinct zones (`QUORUM = 2`).
-  - `SegmentGenesis` carries `format = LOG_FORMAT (20)`, `db`, `feed_key`, `writer`,
+  - `SegmentGenesis` carries `format = LOG_FORMAT`, `db`, `feed_key`, `writer`,
     `writer_node`, `segment_key`, `base` (`E + 1`), `predecessor`, `members`,
     `masking_base`, and `nonce`.
   - `SegmentHeader` is the fixed-size commitment to every field of
@@ -414,9 +414,9 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 | Sealed record / payload AAD | `masking u8 ‖ nonce ‖ ct ‖ tag`, `"logkeeper/payload/v2\0"` | `nonce ‖ ct ‖ tag`, `v1` |
 | `SegmentId` hash tag | `"logkeeper/segment/v21\0"` | `<= v20` |
 | `HeadRecord` tag | `"logkeeper/head/v21\0"` | `<= v20` |
-| `InclusionProof` tag | `"logkeeper/proof/v20\0"` | `<= v19` |
-| Segment wire / WAL event version | `wire::VERSION = 0xDD` and `wire::EVENT_VERSION = 0xE6` | every other value for each format |
-| Keeper WAL and checkpoints | `LKSEGW27`, `LKCUT015`, `LKSLOT08`, `LKADV003`, `LKAFLO01`, `LKSRC004`, `LKSRP004` | Every earlier tag |
-| `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
+| TLS ALPN | `logkeeper/kernel/3` | Every other identifier |
+| Segment request and reply bodies | `wire::VERSION = 0xDC` | Every other value |
+| Keeper store and WAL events | Version byte `wire::STORE_VERSION = 1` follows every seven-byte keeper file kind and prefixes each event body | Every earlier tag |
+| `KeeperHint` tag | `"logkeeper/keeper-hint/v7\0"` | Every other tag |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
 | Conformance history export | `log_history::VERSION = 20` | `<= 19` |

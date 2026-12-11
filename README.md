@@ -41,8 +41,9 @@ cargo run -p logkeeper-server -- keeper --config keeper.json
 ```
 
 Keepers need no key-home configuration or KMS permissions: they store
-ciphertext only in `<data>/segments/segments.wal` and serve the segment wire
-over mutual TLS 1.3 (ALPN `logkeeper/kernel/2`).
+ciphertext only under `<data>/segments/` and serve the segment wire over
+mutual TLS. [CONTRACT §8](docs/endgame/CONTRACT.md#8-format--wire-versions-hard-cutover)
+owns the formats and protocol identifiers.
 
 ## Workspace crates
 
@@ -74,7 +75,7 @@ Pin a commit of this repository and depend on `logkeeper-contract`,
 
 ```toml
 logkeeper-contract = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>" }
-keyhome            = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>", features = ["logkeeper", "aws"] }
+keyhome            = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>", features = ["aws"] }
 logkeeper          = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>", features = ["stream"] }
 ```
 

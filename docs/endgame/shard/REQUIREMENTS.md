@@ -1,6 +1,6 @@
 # Sharding one database: requirements for the design pass
 
-2026-12-05. This is the only design input for the blind designers. It states **what** the system must do, never **how**. It adds to `endgame-ideal/REQUIREMENTS.md` (`/Users/sachaichbiah/endgame-ideal/REQUIREMENTS.md`), which still holds in full.
+2026-12-05. This is the only design input for the blind designers. It states **what** the system must do, never **how**. It adds to the Logkeeper [specification](../SPEC.md) (`/Users/sachaichbiah/endgame-ideal/REQUIREMENTS.md`), which still holds in full.
 
 ## The question
 
@@ -13,7 +13,7 @@ The owner intends to build the design's foundations now, during a hard cutover w
 
 ## Requirements
 
-1. **One database, one history.** For every N, a database keeps one totally ordered history. Every guarantee in `endgame-ideal/REQUIREMENTS.md` holds unchanged:
+1. **One database, one history.** For every N, a database keeps one totally ordered history. Every guarantee in the Logkeeper [specification](../SPEC.md) holds unchanged:
    - linearizable fresh reads;
    - exact reads at any past point inside the history window, from any node of the pool;
    - ordered, resumable change feeds;
@@ -37,8 +37,7 @@ The owner intends to build the design's foundations now, during a hard cutover w
 ## The current system (read it; it is the baseline you design from)
 
 - Logkeeper's adopted specification: `docs/endgame/SPEC.md` (one head register per database decided by compare-and-set, hot segments on three keepers, a `Writer` capability, batch seals with a hash chain, `Checkpoint`, `RootBasis`, one reader rule), with `HEADS-v1.md`, `SCALE-v1.md`, `API-v1.md` and `CONTRACT.md` in the same folder. Paths are under `/Users/sachaichbiah/code/logkeeper/.claude/worktrees/shard-v1-design/`.
-- The IDEAL design it implements: `/Users/sachaichbiah/endgame-ideal/IDEAL.md` and `REQUIREMENTS.md`.
-- RTDB, the database engine: `/Users/sachaichbiah/code/rtdb`. Start with `dev/doc/bounded-writer-design.md`, `dev/doc/ideal-cutover.md`, `dev/doc/crate-graph-target.md`, and the write path in `rust/crates/writer/src/multi/pipeline.rs`, `rust/crates/tx`, `rust/crates/resolve`, `rust/crates/fold`.
+- RTDB, the database engine: the RTDB repository. Start with `dev/doc/bounded-writer-design.md`, `dev/doc/ideal-cutover.md`, `dev/doc/crate-graph-target.md`, and the write path in `rust/crates/writer/src/multi/pipeline.rs`, `rust/crates/tx`, `rust/crates/resolve`, `rust/crates/fold`.
 - Prior notes on scaling one database: `docs/design-issues-2026-12-02.md` §D11 (in the Logkeeper tree above).
 
 Ground your design in what exists: cite files and line numbers where your design depends on today's code, and say what it reuses, changes or deletes.

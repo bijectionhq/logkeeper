@@ -624,28 +624,11 @@ affected database of an Append or advancing Beacon, and seeks only the requested
 intervals. A watcher checks the returned evidence against its database cut. A retired cursor
 forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#pool-change-feed-keeper-side).
 
-## 8. Format Versions (Hard Cutover) & Vocabulary
+## 8. Canonical formats
 
-| Artifact | Current Tag / Version | Older Refused |
-| --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 21` | `<= 20` |
-| `BatchSeal` | 184 bytes, `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature` (HEADS-v1) | 152-byte and 112-byte seals |
-| Payload AAD tag | `"logkeeper/payload/v2\0"` (`masking u8 ‖ nonce ‖ ct ‖ tag`) | `v1` (`nonce ‖ ct ‖ tag`) |
-| `SegmentId` hash tag | `"logkeeper/segment/v21\0"` | `<= v20` |
-| `HeadRecord` tag | `"logkeeper/head/v21\0"` | `<= v20` |
-| `InclusionProof` tag | `"logkeeper/proof/v20\0"` | `<= v19` |
-| `kwire` frame version | `VERSION = 2` | `!= 2` |
-| Segment wire / WAL event version | `wire::VERSION = 0xDD` and `wire::EVENT_VERSION = 0xE6` | every other value for each format |
-| Keeper WAL magic | `LKSEGW27` | Legacy file and older generations |
-| Keeper manifest and slot images | `LKCUT015`, `LKSLOT08`, `LKADV003`, `LKAFLO01`, `LKSRC004`, `LKSRP004` | Every earlier tag |
-| `KeeperHint` tag | `"logkeeper/keeper-hint/v5\0"` | `<= v4` |
-| `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |
-| Conformance history export | `logkeeper_testkit::conformance::VERSION = 20` | `<= 19` |
-
-**Vocabulary (§0.3 item 3 & §12):** `log`, `writer`, `database id`, `segment`,
-`Publish`, `witness`, and custody-group names replace all banned legacy terms.
-
----
+[CONTRACT §8](CONTRACT.md#8-format--wire-versions-hard-cutover) lists the
+wire identifiers and storage versions. Every decoder checks the current
+format before admitting evidence.
 
 ## 9. TERM-v1 and API-v1 (built, unverified)
 
@@ -749,8 +732,7 @@ forces reconciliation through per-database evidence. See [SCALE-v1](SCALE-v1.md#
 
 [HEADS-v1](HEADS-v1.md) makes a segment's writer seals a hash chain, so that equivocation is evident from two seals:
 
-- **H1.** A seal is `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature` (184 bytes), signed under
-  `logkeeper/batch/v3`. A re-signature keeps `previous_last`, `previous`, `chain` and `plain_root`.
+- **H1.** A seal is `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature` with the scheme defined in CONTRACT §8. A re-signature keeps `previous_last`, `previous`, `chain` and `plain_root`.
 - **H2.** Keeper admission of `previous`: K8 in §2.2.
 - **H3 to H5, H8, H9.** Seal reads:
   - `SegmentReads::latest_seal`: one query round;

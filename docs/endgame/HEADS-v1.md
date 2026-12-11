@@ -379,7 +379,7 @@ incident. Nothing folds it into `Corrupted`.
   way. The conformance check `a_forged_resign_is_a_definite_equivocation` runs over both logs, through the new
   required `LogHarness::forge_resign`.
 
-Proof task: `HEADS-equivocation-reaches-writer` (`docs/endgame/PROOF-TASKS.md`).
+Proof task: `HEADS-equivocation-reaches-writer` (`verification/PROOF-TASKS.md`).
 
 ## Recovery bound after equivocation
 
@@ -528,7 +528,7 @@ values and out-of-bounds annex fields are refused as
 
 Proof tasks: `HEADS-H2-previous-admission`, `HEADS-H4-seal-link`, `HEADS-H7-equivocation`, `HEADS-lean-batch-payload`,
 `HEADS-reverify-seal-areas`, `HEADS-H8-reseal-keeps-previous`, `HEADS-recovery-bound` and `HEAD-ANNEX-transition`
-(`docs/endgame/PROOF-TASKS.md`).
+(`verification/PROOF-TASKS.md`).
 
 ## RTDB delta
 

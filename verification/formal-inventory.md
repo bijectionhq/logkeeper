@@ -17,15 +17,14 @@ The convergence pass must record its exact source revision and results.
 
 | Area | Status | Production code |
 | --- | --- | --- |
-| [`stream_frame`](verus/stream_frame/README.md) | Unverified | `proto/src/kwire/layout.rs` (`logkeeper-proto`): frame fields, length and checksum |
 | [`log_rules`](verus/log_rules/README.md) | Unverified. See [the area manifest](verus/log_rules/area.json) for the function floor and controls. | `law/src/segment.rs` (the keeper step's and writer's rules, the trim gate, the `K_S` genesis ordering, the witness time) and `law/src/acceptance.rs` (checkpoint, fence certificate, drop, roll, masking binding, witness inliers) |
 
 ## IDEAL §0 segment keeper, writer and contract laws (`log_rules`)
 
 Each law is a pure function that the shipped code decides through: in `law/src/segment.rs`
 for the keeper's step function (`Segments::step`, `keeper/src/core/mod.rs`) and the client's writer host
-(`Log::writer_append`, `src/log/writer_host.rs`), in `law/src/acceptance.rs` for `Checkpoint::verify_evidence`,
-`FenceCertificate::admits_for`, `drop_admitted`, `roll_due` and the masking binding
+(`Log::writer_append`, `src/writer/pipeline.rs`), in `law/src/acceptance.rs` for `Checkpoint::verify_evidence`,
+`FenceCertificate::admits_for`, `admit_drop`, `roll_due` and the masking binding
 (`sealed_masking`, `Record::masking_matches_sealed`). Each carries a Verus spec, a law in
 `verification/verus/log_rules/laws.rs`, controls in `area.json` that mutate it and must fail at
 its postcondition, and Rust tests. `law_tests` is `keeper/src/core/law_tests.rs`: 300 random runs
@@ -48,7 +47,7 @@ is pending a run of the current identity.
 | K4 binding | A record's masking bit is accepted (keeper `Append`/`Repair`, reader open, proof) only if `masking == sealed[0]`; an empty record or a leading byte other than 0 or 1 binds no bit | `masking_of`, `masking_bound` (contract) | **Unverified** | `masking-bit-unbound`, `masking-from-any-byte` | `logkeeper_law::acceptance::tests::drop_roll_and_masking_rules`, `segment_keys` tests, `keeper::tests` (flipped bit refused `Malformed`) |
 | K5 | Repair is accepted only as a chain-consistent continuation covered by a valid writer seal, never diverging from the keeper's prefix | `seal_covers`, `repair_keeps` | **Unverified** | `repair-unfenced`, `cover-without-a-seal` | `logkeeper_law::segment::tests::k5_*`, `keeper::tests::repair_*`, `law_tests` |
 | K6 | Trim is gated on a covering checkpoint of the segment's database that verified (`Log::trim`, through `trim_through`), and the keeper reclaims only positions ≤ its `through` and ≤ `accepted`: the retained base becomes `min(through, accepted) + 1` and never decreases; expiry applies only to an empty, never-appended segment; tombstones are permanent | `trim_through`, `trim_base`, `expires`; `Checkpoint::verify` itself (crypto, root fetch) and tombstones Rust only | **Unverified** (gate, trim rule, expiry), Rust test pending (tombstones) | `trim-ungated`, `trim-past-coverage`, `trim-gate-passes-max`, `trim-past-through`, `trim-saturates-at-max`, `expire-a-written-segment` | `logkeeper_law::segment::tests::k6_*`, `keeper::tests::expiry_*`, `keeper::tests::a_dropped_segment_leaves_a_tombstone`, `law_tests` |
-| K7 | Within a keeper incarnation, `commit_seen` never decreases (a drop keeps it); after a restart it restarts at ≥ the max commit over replayed seals. Beacon commits are not persisted | `commit_after` | **Unverified** (step rule), Rust tests pending (restart, drop) | `commit-regresses` | `logkeeper_law::segment::tests::k7_*`, `law_tests`, `tests::a_keeper_restart_lowers_beacon_commit_and_readers_wait` |
+| K7 | Within a keeper incarnation, `commit_seen` never decreases (a drop keeps it); after a restart it restarts at ≥ the max commit over replayed seals. Raised commit notes are persisted in the keeper store | `commit_after` | **Unverified** (step rule), Rust tests pending (restart, drop) | `commit-regresses` | `logkeeper_law::segment::tests::k7_*`, `law_tests` |
 | T | A keeper's signed witness time never goes backwards: it signs `max(now, last)` with `last` kept in memory and persisted (`<dir>/witness`, synced before the reply), and answers `SegRefusal::ClockAhead` iff `now > last + max_step`, `max_step` being `MAX_WITNESS_STEP` (10 min) plus the monotonic time since the incarnation's last signature (unbounded for its first) | `witness_time`; the persistence and the step bound's inputs Rust only | **Unverified** (rule), Rust tests pending (persistence, restart) | `witness-signs-backwards`, `witness-signs-a-jump` | `logkeeper_law::segment::tests::t_witness_time_is_monotone_and_bounded`, `keeper/src/core/tests/witness.rs::witness_time_never_goes_backwards_and_refuses_a_wild_jump`, `store::tests::the_last_witness_time_survives_a_restart`, `tests::a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothing` |
 | T inliers | A witness (`Witnessed::of`, `Witnessed::check`, `Log::witness`) drops the answers more than `MAX_WITNESS_STEP` above the lower median of their times before `lo`/`hi`, keeps every signed answer as evidence, and requires the inliers to span `QUORUM` zones and otherwise returns a read refusal (`Refusal::Unreachable`, or `Refusal::NotInScope` if a keeper refused the scope); no kept answer exceeds `median + max_step` and the least time is always kept (`lo` unchanged). A keeper stuck ahead (persisted `last` more than `MAX_WITNESS_STEP` past its wall clock) logs an incident and exports `logkeeper_witness_ahead_seconds` and `logkeeper_witness_stuck` (alert `LogkeeperWitnessStuckAhead`). A stuck majority is the median and is not dropped | `count_at_most`, `witness_median`, `witness_inliers` (contract); the zone quorum, the evidence kept and the exporter Rust only | **Unverified** (rule), Rust tests pending (witness, check, exporter) | `witness-keeps-a-wild-answer`, `witness-drops-the-least`, `witness-bound-ignores-the-median`, `witness-median-is-the-highest` | `logkeeper_law::acceptance::tests::witness_inliers_keep_the_median_neighbourhood`, `tests::a_witness_drops_one_keeper_stuck_in_the_future`, `tests::a_witness_refuses_when_no_quorum_survives_the_drop`, `server/src/metrics.rs::metrics_tests::the_exporter_shows_a_last_witness_time_ahead_of_the_clock` |
 | Q | The query combination is a pure function of the quorum (SPEC §5): `fenced` = any; `target` = max `accepted`; `commit` = max(min `accepted`, max `commit_seen`), capped at `target`; `last_masking` = max, capped at `target` | `summary_of`, `summary_join`, `answer` (used by `combine`) | **Unverified** (quorums of two and three) | `query-fenced-needs-all`, `query-commit-uncapped` | `logkeeper_law::segment::tests::q_combination_is_the_spec_table` |
@@ -99,7 +98,6 @@ Notes on the statements as shipped:
 | ID | Property | Status | Evidence |
 | --- | --- | --- | --- |
 | P1 | r4 proof-walk model: a verified proof implies the record is in history | **Unverified** | `p1_proof_walk_sound` (below) |
-| F1 | Keeper wire frames reject torn or corrupt input | Unverified | `stream_frame` |
 | T1, T2 | One writer at a time; fresh reads are linearizable (SPEC r4 §7) | **Unverified**: T1(a), T1(b), T1(c), T2(i), T2(iii) | The theorems below; the TLA+ findings in SPEC r4 §7.2 |
 
 ## Lean abstract §0 model
@@ -240,15 +238,15 @@ Rust implementations.
 | `Logkeeper.Feed.Retention` | Advance retention and replay floors in `keeper/src/advances/shard.rs` and `keeper/src/advances/owner/retention.rs` | Unverified |
 | `Logkeeper.Feed.SampledCut` | Sampled source cut through the durable prefix in `keeper/src/store/commit.rs` | Unverified |
 | `Logkeeper.Feed.SourceDrain` | Drain through a closed source cut in `keeper/src/store/commit.rs` and `server/src/membership.rs` | Unverified |
-| `Logkeeper.Feed.SourceLease` | Source lease admission and local expiry in `proto/src/view_lease.rs` and `keeper/src/store/source_lease.rs` | Unverified |
+| `Logkeeper.Feed.SourceLease` | Source lease admission and local expiry in `proto/src/directory/view_lease.rs` and `keeper/src/store/source_lease.rs` | Unverified |
 | `Logkeeper.Feed.SourceSend` | Source batch and watermark order in `server/src/advance_forwarder.rs` | Unverified |
 | `Logkeeper.Feed.SourceTime` | Sampled time and sequence order in `keeper/src/store/source_wal.rs` and `keeper/src/store/commit.rs` | Unverified |
 | `Logkeeper.Feed.SourceWal` | Numbering, prefix retention, and WAL publication in `keeper/src/store/source_wal.rs` | Unverified |
-| `Logkeeper.Feed.ViewCasRecovery` | Recover ambiguous directory CAS in `proto/src/view_chain.rs` | Unverified |
-| `Logkeeper.Feed.ViewChain` | Verify signed, adjacent directory epochs in `proto/src/view_chain.rs` and `proto/src/view/codec.rs` | Unverified |
+| `Logkeeper.Feed.ViewCasRecovery` | Recover ambiguous directory CAS in `proto/src/directory/view_chain.rs` | Unverified |
+| `Logkeeper.Feed.ViewChain` | Verify signed, adjacent directory epochs in `proto/src/directory/view_chain.rs` and `proto/src/directory/view/codec.rs` | Unverified |
 | `Logkeeper.Feed.ViewDispatch` | Route work according to the installed view in `server/src/forwarding.rs` | Unverified |
 | `Logkeeper.Feed.ViewGrace` | Previous view grace and current ownership in `keeper/src/store/owner/views.rs` | Unverified |
-| `Logkeeper.Feed.ViewPropose` | Conditional proposal from a shared predecessor in `proto/src/view_chain.rs` and `server/src/membership.rs` | Unverified |
+| `Logkeeper.Feed.ViewPropose` | Conditional proposal from a shared predecessor in `proto/src/directory/view_chain.rs` and `server/src/membership.rs` | Unverified |
 | `Logkeeper.Feed.ViewRouting` | Current and retained range routing in `keeper/src/store/owner/views.rs` and `src/log/advances.rs` | Unverified |
 | `Logkeeper.FenceEviction` | Tombstone retirement preserves the genesis floor in `keeper/src/core/genesis.rs` and `keeper/src/store/commit.rs` | Unverified |
 | `Logkeeper.HeadAnnex` | Annex CAS and successor preservation in `contract/src/head.rs` and `src/log/heads/seal.rs` | Unverified |
