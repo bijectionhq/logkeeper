@@ -35,14 +35,14 @@ pub(super) async fn annex_survives_seals_and_keeps_the_writer<H: LogHarness>(har
     assert_eq!(updated.value, hot.value);
     assert_eq!(updated.version, HeadVersion(hot.version.0 + 1));
     assert_eq!(updated.annex, annex);
-    assert_eq!(writer.append(Lsn(1), vec![record(b"a")]).await.unwrap().end, Lsn(1));
+    assert_eq!(writer.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap().end, Lsn(1));
     let old_segment = writer.segment().id;
     let writer = writer.reseal(None).await.unwrap();
     let rolled = log.head(&db).await.unwrap().unwrap();
     assert_eq!(rolled.annex, annex);
     assert_ne!(writer.segment().id, old_segment);
 
-    let app = writer.append(Lsn(2), vec![record(b"b")]).await.unwrap();
+    let app = writer.send(Lsn(2), vec![record(b"b")]).unwrap().await.unwrap();
     let parked = log.seal(&db, rolled.version, Next::Park {
         root: Bytes::from_static(b"root@2"),
         through: app.end,

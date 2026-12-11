@@ -254,7 +254,7 @@ async fn workload(keepers: u128, other_dbs: u128) -> BTreeMap<&'static str, Cost
     // Appends: one batch each to the three members.
     let mut append = Cost::new();
     for at in 1..=3u64 {
-        writer.append(Lsn(at), vec![rec(b"x")]).await.unwrap();
+        writer.send(Lsn(at), vec![rec(b"x")]).unwrap().await.unwrap();
         cell.settle().await;
         let cost = cell.take();
         for kind in ["register.get", "keeper.append"] {
@@ -538,7 +538,7 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
         .unwrap()
         .into_parts();
     let writer = writer.expect("a hot seal");
-    writer.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
+    writer.send(Lsn(1), vec![rec(b"x")]).unwrap().await.unwrap();
     let segment = head.value.segment().expect("hot");
     drop(writer);
     tokio::time::sleep(Q * 2).await;
@@ -1002,7 +1002,7 @@ async fn a_directory_built_with_its_constructor_refreshes_and_places() {
             .expect("placed on the refreshed keepers")
             .into_parts();
         let writer = writer.expect("a hot seal");
-        writer.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
+        writer.send(Lsn(1), vec![rec(b"x")]).unwrap().await.unwrap();
         let segment = head.value.segment().expect("hot");
         for member in &segment.genesis.members {
             logkeeper_net::Discovery::locate(discovery.as_ref(), member.keeper)

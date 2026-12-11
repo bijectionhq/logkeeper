@@ -67,7 +67,7 @@ fn a_lost_quorum_fails_fences_and_seals_and_declares_a_covered_loss() {
 
         // Before any fence, an append reaches no quorum.
         assert_eq!(
-            writer.append(Lsn(1), vec![record(b"a")]).await.err(),
+            async { writer.send(Lsn(1), vec![record(b"a")])?.await }.await.err(),
             Some(WriteError::unknown(UnknownCause::Append))
         );
         assert_eq!(SegmentReads::query(&log, &segment).await.unwrap().commit, Lsn(0));
@@ -78,7 +78,7 @@ fn a_lost_quorum_fails_fences_and_seals_and_declares_a_covered_loss() {
         );
         // The surviving member fenced.
         assert_eq!(
-            writer.append(Lsn(1), vec![record(b"a")]).await.err(),
+            async { writer.send(Lsn(1), vec![record(b"a")])?.await }.await.err(),
             Some(WriteError::Definite(Refusal::Fenced))
         );
 
@@ -127,7 +127,7 @@ fn a_minority_record_counts_in_the_target_and_a_fence_adopts_it() {
     block_on(async {
         let (world, log, _, writer) = hot().await;
         let segment = writer.segment().clone();
-        writer.append(Lsn(1), vec![record(b"a")]).await.unwrap();
+        writer.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap();
         hooks(&world).accept_on_minority(segment.id, record(b"b"));
 
         let query = SegmentReads::query(&log, &segment).await.unwrap();
@@ -154,7 +154,7 @@ fn a_committed_append_supersedes_a_minority_record() {
         let (world, log, _, writer) = hot().await;
         let segment = writer.segment().clone();
         hooks(&world).accept_on_minority(segment.id, record(b"minority"));
-        writer.append(Lsn(1), vec![record(b"quorum")]).await.unwrap();
+        writer.send(Lsn(1), vec![record(b"quorum")]).unwrap().await.unwrap();
         let query = SegmentReads::query(&log, &segment).await.unwrap();
         assert_eq!((query.target, query.commit), (Lsn(1), Lsn(1)));
     });
@@ -210,7 +210,7 @@ fn the_set_clock_and_skew_drive_acks_witness_and_fence_times() {
             .into_parts()
             .1
             .unwrap();
-        let appended = writer.append(Lsn(1), vec![record(b"a")]).await.unwrap();
+        let appended = writer.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap();
         assert_eq!(
             appended.witnessed.acks,
             vec![(KeeperId(1), T), (KeeperId(2), T + 5_000)]
@@ -252,13 +252,13 @@ fn the_set_clock_ages_a_segment_past_d_seg() {
             .into_parts()
             .1
             .unwrap();
-        writer.append(Lsn(1), vec![record(b"a")]).await.unwrap();
+        writer.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap();
         assert!(!writer.needs_reseal());
 
         hooks(&world).set_time(T + 11_000_000);
         assert!(writer.needs_reseal());
         assert_eq!(
-            writer.append(Lsn(2), vec![record(b"b")]).await.err(),
+            async { writer.send(Lsn(2), vec![record(b"b")])?.await }.await.err(),
             Some(WriteError::Definite(Refusal::Expired))
         );
     });
@@ -270,9 +270,9 @@ fn a_spent_append_budget_is_unknown_and_a_reseal_recovers_below_it() {
         let (world, log, _, writer) = hot().await;
         let segment = writer.segment().clone();
         hooks(&world).limit_appends(KEY, 1);
-        writer.append(Lsn(1), vec![record(b"a")]).await.unwrap();
+        writer.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap();
         assert_eq!(
-            writer.append(Lsn(2), vec![record(b"b")]).await.err(),
+            async { writer.send(Lsn(2), vec![record(b"b")])?.await }.await.err(),
             Some(WriteError::unknown(UnknownCause::Append))
         );
         assert_eq!(SegmentReads::query(&log, &segment).await.unwrap().commit, Lsn(1));
@@ -283,11 +283,11 @@ fn a_spent_append_budget_is_unknown_and_a_reseal_recovers_below_it() {
         // The budget is the writer key's, so it still holds; lifting it
         // lets appends commit again.
         assert_eq!(
-            writer.append(Lsn(2), vec![record(b"b")]).await.err(),
+            async { writer.send(Lsn(2), vec![record(b"b")])?.await }.await.err(),
             Some(WriteError::unknown(UnknownCause::Append))
         );
         hooks(&world).limit_appends(KEY, usize::MAX);
-        assert_eq!(writer.append(Lsn(2), vec![record(b"b")]).await.unwrap().end, Lsn(2));
+        assert_eq!(writer.send(Lsn(2), vec![record(b"b")]).unwrap().await.unwrap().end, Lsn(2));
     });
 }
 
@@ -298,7 +298,7 @@ fn a_lost_member_degrades_the_segment_while_appends_commit() {
         assert!(!writer.needs_reseal());
         hooks(&world).lose_member(writer.segment().id);
         assert!(writer.needs_reseal());
-        assert_eq!(writer.append(Lsn(1), vec![record(b"a")]).await.unwrap().end, Lsn(1));
+        assert_eq!(writer.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap().end, Lsn(1));
     });
 }
 
@@ -310,7 +310,7 @@ fn an_expired_empty_segment_is_a_fenced_tombstone() {
         hooks(&world).expire(segment.id);
         assert!(writer.needs_reseal());
         assert_eq!(
-            writer.append(Lsn(1), vec![record(b"a")]).await.err(),
+            async { writer.send(Lsn(1), vec![record(b"a")])?.await }.await.err(),
             Some(WriteError::Definite(Refusal::Expired))
         );
         let query = SegmentReads::query(&log, &segment).await.unwrap();
@@ -324,7 +324,7 @@ fn an_expired_empty_segment_is_a_fenced_tombstone() {
 fn expire_refuses_a_segment_with_records() {
     block_on(async {
         let (world, _, _, writer) = hot().await;
-        writer.append(Lsn(1), vec![record(b"a")]).await.unwrap();
+        writer.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap();
         hooks(&world).expire(writer.segment().id);
     });
 }
@@ -334,7 +334,7 @@ fn untouched_hooks_leave_a_sealed_writer_alone() {
     block_on(async {
         let (_, _, _, writer) = hot().await;
         assert!(!writer.needs_reseal());
-        let appended = writer.append(Lsn(1), vec![record(b"a")]).await.unwrap();
+        let appended = writer.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap();
         assert_eq!(appended.end, Lsn(1));
         assert_eq!(appended.witnessed.acks.len(), 2);
     });
@@ -346,7 +346,7 @@ fn the_writer_fences_its_own_segment_at_once_and_again() {
         // `quiet` is 60 s: only the writer's own key is admitted at once.
         let (_, log, _, writer) = hot().await;
         let segment = writer.segment().clone();
-        writer.append(Lsn(1), vec![record(b"a")]).await.unwrap();
+        writer.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap();
         let first = Maintenance::fence(&log, &segment).await.unwrap();
         let again = Maintenance::fence(&log, &segment).await.unwrap();
         assert_eq!(first.replies[0].accepted, Lsn(1));
@@ -364,7 +364,7 @@ fn a_writer_opens_on_an_expired_segment_and_its_first_append_is_expired() {
         let writer = log.writer_of(&db()).unwrap();
         assert_eq!(writer.segment().id, segment);
         assert_eq!(
-            writer.append(Lsn(1), vec![record(b"a")]).await.err(),
+            async { writer.send(Lsn(1), vec![record(b"a")])?.await }.await.err(),
             Some(WriteError::Definite(Refusal::Expired))
         );
     });
@@ -411,7 +411,7 @@ fn a_loss_after_waking_from_a_parked_head_settles_on_its_root_or_the_birth_basis
                 .unwrap()
                 .into_parts();
             let first = first.unwrap();
-            let appended = first.append(Lsn(1), vec![record(b"a"), record(b"b")]).await.unwrap();
+            let appended = first.send(Lsn(1), vec![record(b"a"), record(b"b")]).unwrap().await.unwrap();
             let root = Bytes::from_static(b"parked@2");
             let parked = Heads::seal(
                 &log,

@@ -279,7 +279,8 @@ async fn run_suite(label: &str, file_keyhome: bool) {
     // Warmup connections and pool KEK cache.
     for _ in 0..20 {
         seg_writer
-            .append(next_lsn, vec![Record::plain(vec![0xAA; 256], PLAIN_COMMIT)])
+            .send(next_lsn, vec![Record::plain(vec![0xAA; 256], PLAIN_COMMIT)])
+            .unwrap()
             .await
             .expect("warmup append");
         next_lsn.0 += 1;
@@ -297,7 +298,8 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         for _ in 0..iters {
             let s = Instant::now();
             seg_writer
-                .append(next_lsn, vec![Record::plain(payload.clone(), PLAIN_COMMIT)])
+                .send(next_lsn, vec![Record::plain(payload.clone(), PLAIN_COMMIT)])
+                .unwrap()
                 .await
                 .expect("append 1x256B");
             samples.push(s.elapsed());
@@ -318,7 +320,8 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         for _ in 0..iters {
             let s = Instant::now();
             seg_writer
-                .append(next_lsn, vec![Record::plain(payload.clone(), PLAIN_COMMIT)])
+                .send(next_lsn, vec![Record::plain(payload.clone(), PLAIN_COMMIT)])
+                .unwrap()
                 .await
                 .expect("append 1x4KiB");
             samples.push(s.elapsed());
@@ -342,7 +345,8 @@ async fn run_suite(label: &str, file_keyhome: bool) {
                 .collect();
             let s = Instant::now();
             seg_writer
-                .append(next_lsn, batch)
+                .send(next_lsn, batch)
+                .unwrap()
                 .await
                 .expect("append 32x256B");
             samples.push(s.elapsed());
@@ -381,7 +385,8 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         for i in 0..iters {
             // Write one record on the current segment so checkpoint covers E(S).
             let app = seg_writer
-                .append(next_lsn, vec![Record::plain(vec![0x44; 256], PLAIN_COMMIT)])
+                .send(next_lsn, vec![Record::plain(vec![0x44; 256], PLAIN_COMMIT)])
+                .unwrap()
                 .await
                 .expect("pre-roll append");
             let end_lsn = next_lsn;

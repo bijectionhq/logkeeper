@@ -22,16 +22,18 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
     assert_eq!(segment.genesis.base, Lsn(1));
     assert!(matches!(segment.genesis.predecessor, Predecessor::Empty));
     let app1 = head_w
-        .append(Lsn(1), vec![record(b"a"), record(b"b")])
+        .send(Lsn(1), vec![record(b"a"), record(b"b")])
+        .unwrap()
         .await
         .unwrap();
     assert_eq!(app1.end, Lsn(2));
     assert_eq!(
-        head_w.append(Lsn(5), vec![record(b"x")]).await,
+        async { head_w.send(Lsn(5), vec![record(b"x")])?.await }.await,
         Err(WriteError::Definite(Refusal::Gap { accepted: Lsn(2) }))
     );
     let app2 = head_w
-        .append(Lsn(3), vec![record(b"c")])
+        .send(Lsn(3), vec![record(b"c")])
+        .unwrap()
         .await
         .unwrap();
     assert_eq!(app2.end, Lsn(3));
@@ -57,13 +59,13 @@ pub async fn wake_append_query_read<H: LogHarness>(harness: &H) {
         Predecessor::Segment { end: Lsn(3), .. }
     ));
     assert_eq!(
-        head_w.append(Lsn(4), vec![record(b"late")])
-            .await
+        async { head_w.send(Lsn(4), vec![record(b"late")])?.await }.await
             .ok(),
         None
     );
     assert_eq!(
-        next_w.append(Lsn(4), vec![record(b"d")])
+        next_w.send(Lsn(4), vec![record(b"d")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(4))
@@ -87,7 +89,7 @@ pub async fn masking_survives_parking<H: LogHarness>(harness: &H) {
         Record::masking(Bytes::from_static(b"erase"), [0; 32]),
         record(b"c"),
     ];
-    let app = head_w.append(Lsn(1), records.clone()).await.unwrap();
+    let app = head_w.send(Lsn(1), records.clone()).unwrap().await.unwrap();
     assert_eq!(log.query(&segment).await.unwrap().last_masking, Lsn(2));
     // Each record reads back with its own masking bit, which the log carries
     // as its sealed bytes' leading byte (bound by the leaf digest) and in the
@@ -136,7 +138,7 @@ pub async fn predecessors_are_walkable<H: LogHarness>(harness: &H) {
     let (first, first_w) = hot_seal(&log, &db, cold.version).await;
     let s1 = hot(&first);
     assert_eq!(log.predecessor(&s1).await, Ok(None));
-    first_w.append(Lsn(1), vec![record(b"a")]).await.unwrap();
+    first_w.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap();
     let (second, _second_w) = hot_seal(&log, &db, first.version).await;
     let s2 = hot(&second);
     assert_eq!(log.predecessor(&s2).await, Ok(Some(s1)));
@@ -161,7 +163,8 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
     let (first, first_w) = hot_seal(&log, &db, cold.version).await;
     let s1 = hot(&first);
     let app2 = first_w
-        .append(Lsn(1), vec![record(b"a"), record(b"b")])
+        .send(Lsn(1), vec![record(b"a"), record(b"b")])
+        .unwrap()
         .await
         .unwrap();
     let root2 = Bytes::from_static(b"r2");
@@ -181,7 +184,7 @@ pub async fn a_feed_walks_down_to_the_history<H: LogHarness>(harness: &H) {
     let second = log.head(&db).await.unwrap().unwrap();
     let s2 = hot(&second);
     assert_eq!(second_w.segment(), &s2);
-    let app3 = second_w.append(Lsn(3), vec![record(b"c")]).await.unwrap();
+    let app3 = second_w.send(Lsn(3), vec![record(b"c")]).unwrap().await.unwrap();
     let records = |feed: ReadResult<Feed>| match feed {
         Ok(Feed::Records { records, .. }) => records,
         other => panic!("expected records, got {other:?}"),
@@ -244,7 +247,7 @@ pub async fn reads_and_feeds_answer_at_the_final_cut<H: LogHarness>(harness: &H)
     let last = hot(&resealed);
     assert_eq!(last_w.segment(), &last);
     assert_eq!(last.genesis.base, Lsn(3));
-    last_w.append(Lsn(3), vec![record(b"c")]).await.unwrap();
+    last_w.send(Lsn(3), vec![record(b"c")]).unwrap().await.unwrap();
     let ended = log.seal(&db, resealed.version, terminal(3, b"")).await.unwrap().into_head();
     let rec = |at: u64, bytes: &'static [u8]| (Lsn(at), record(bytes));
     for reader in [harness.node(1), harness.node(2)] {

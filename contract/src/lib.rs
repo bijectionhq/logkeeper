@@ -13,7 +13,7 @@
 //! - [`Heads::seal`]: `logkeeper_law::transition` decides; fence and recover,
 //!   prepare `next`, CAS the head. `Next::Hot` returns the only [`Writer`].
 //! - [`Heads::set_annex`]: replace the host-owned bytes without changing lifecycle state.
-//! - [`Writer::append`]: seals record payloads under `K_S` (random nonce) and
+//! - [`Writer::send`]: seals record payloads under `K_S` (random nonce) and
 //!   appends ciphertext in one keeper round trip. Returns [`Appended`] with the
 //!   ciphertext chain digest at `end`. Each record supplies its opaque plaintext commitment.
 //! - [`SegmentReads::plain_batch`]: fetches a batch seal and its commitments without the data key.

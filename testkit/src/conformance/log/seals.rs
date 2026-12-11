@@ -33,9 +33,10 @@ pub async fn recovery_is_bounded_by_the_held_seal<H: LogHarness>(
     let db = harness.db(421);
     let (_, writer, segment, _) = hot_with(&log, &db, vec![record(b"a")]).await;
     forge(&segment);
-    let error = writer
-        .append(Lsn(2), vec![record(b"b"), record(b"c")])
-        .await
+    let error = async {
+        writer
+            .send(Lsn(2), vec![record(b"b"), record(b"c")])?.await
+    }.await
         .unwrap_err();
     let WriteError::Definite(Refusal::Equivocated {
         held: Some(held),
@@ -117,7 +118,8 @@ pub async fn latest_seal_on_empty_and_non_empty_segments<H: LogHarness>(harness:
     assert_eq!(reader.latest_seal(&segment).await, Ok(None));
 
     let first = writer
-        .append(Lsn(1), vec![record(b"a"), record(b"b")])
+        .send(Lsn(1), vec![record(b"a"), record(b"b")])
+        .unwrap()
         .await
         .unwrap();
     let one = latest_at(&reader, &db, &segment, Lsn(2)).await;
@@ -127,7 +129,7 @@ pub async fn latest_seal_on_empty_and_non_empty_segments<H: LogHarness>(harness:
     );
     assert!(one.span_valid(segment.genesis.base));
 
-    let second = writer.append(Lsn(3), vec![record(b"c")]).await.unwrap();
+    let second = writer.send(Lsn(3), vec![record(b"c")]).unwrap().await.unwrap();
     let two = latest_at(&log, &db, &segment, Lsn(3)).await;
     assert_eq!(batch(&two), (Lsn(3), Lsn(2), first.chain, second.chain));
     assert!(two.links_onto(&one));
@@ -184,9 +186,10 @@ pub async fn seals_after_pages_links_and_refuses_trimmed<H: LogHarness>(harness:
     let db = harness.db(401);
     // Batches (0, 2], (2, 3], (3, 5].
     let (_, writer, segment, a2) = hot_with(&log, &db, vec![record(b"a"), record(b"b")]).await;
-    let a3 = writer.append(Lsn(3), vec![record(b"c")]).await.unwrap();
+    let a3 = writer.send(Lsn(3), vec![record(b"c")]).unwrap().await.unwrap();
     let a5 = writer
-        .append(Lsn(4), vec![record(b"d"), record(b"e")])
+        .send(Lsn(4), vec![record(b"d"), record(b"e")])
+        .unwrap()
         .await
         .unwrap();
     latest_at(&log, &db, &segment, Lsn(5)).await;
@@ -340,7 +343,7 @@ pub async fn the_seal_chain_restarts_in_each_segment<H: LogHarness>(harness: &H)
     let served = log.seals_after(&first, Lsn(0), 1).await.unwrap();
     assert_eq!(batch(&served[0]), batch(link));
 
-    let a2 = second_w.append(Lsn(2), vec![record(b"b")]).await.unwrap();
+    let a2 = second_w.send(Lsn(2), vec![record(b"b")]).unwrap().await.unwrap();
     let own = latest_at(&log, &db, &second, Lsn(2)).await;
     assert_eq!(
         batch(&own),
@@ -366,7 +369,7 @@ pub async fn seal_holding_of_a_dropped_segment_is_punctured<H: LogHarness>(harne
     let db = harness.db(404);
     let (_, first_w, first, _) = hot_with(&log, &db, vec![record(b"a")]).await;
     let second_w = resealed(first_w.reseal(None).await);
-    let a2 = second_w.append(Lsn(2), vec![record(b"b")]).await.unwrap();
+    let a2 = second_w.send(Lsn(2), vec![record(b"b")]).unwrap().await.unwrap();
     let held = log.seal_holding(&first, Lsn(1)).await.unwrap();
     assert_eq!(held.last, Lsn(1));
     let root = Bytes::from_static(b"r@2");

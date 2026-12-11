@@ -490,8 +490,6 @@ pub trait Writer: Send + Sync {
     fn send(&self, at: Lsn, records: Vec<Record>) -> WriteResult<Pending>;
     /// §5.4: resolves once `send` would not refuse `Busy` (default: always ready).
     fn ready(&self) -> BoxFuture<'_, ()>;
-    /// Provided, never overridden: `send(at, records)?.await`, claimed when called.
-    fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>>;
     /// SPEC §3.3, unchanged except that `segment` is this writer's.
     fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint>;
     /// SPEC §3.3 "Capturing a cut's evidence", for this writer's segment.
@@ -547,7 +545,7 @@ bytes; `HeadRecord` encodes the feed key there. Older formats are refused. Segme
 
 | Boundary | Plaintext commitment contract |
 |---|---|
-| `Writer::append` | Each `Record` carries a mandatory `plain_commit: Digest32`. Construct it with `Record::plain(bytes, plain_commit)` or `Record::masking(bytes, plain_commit)`. Callers own salts, semantics and the check that decrypted evidence opens the commitment. |
+| `Writer::send` | Each `Record` carries a mandatory `plain_commit: Digest32`. Construct it with `Record::plain(bytes, plain_commit)` or `Record::masking(bytes, plain_commit)`. Callers own salts, semantics and the check that decrypted evidence opens the commitment. |
 | `BatchSeal` | `plain_root: Digest32` is signed in `logkeeper/batch/v3\0`. The 184-byte encoding places the root after `chain`. A re-signature preserves the root. |
 | `SegmentReads::plain_batch` | Required on wrappers. Returns `PlainBatch { seal, commits }` for the committed batch holding the position, including after ciphertext trim. Neither this read nor offline verification fetches `K_S`. |
 | Verification | `PlainBatch::path(at) -> Option<PlainCommitmentPath>` and `BatchSeal::verifies_plain_commitment(&SegmentHeader, at, &Digest32, &PlainCommitmentPath) -> bool`. The authorized genesis supplies the writer’s public signing key. |
@@ -981,13 +979,13 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 
 | `LogError` variant → API-v1 | APIs that return it | Class | "Nothing happened" test | Unknown replay safety |
 | --- | --- | --- | --- | --- |
-| `Fenced` → `Fenced` | `Writer::append`: the writer is already broken by a fence, or every member definitely refused and a member or the database's head chain established the fence | D | *`tests/log/append_and_outcome.rs::a_fenced_writer_refuses_definitely_before_sending`* (c5): no keeper's `accepted` moves | — |
-| | `Writer::append`: a member answered `Fenced` while another may hold the batch | **U** (was `Fenced`) | *`tests/log/append_and_outcome.rs::a_fenced_reply_with_a_minority_accept_is_unknown`* (c5) | Resolve by `reseal`: the batch landed iff the recovered `E >= last`. Re-append at `E + 1` only if `E < at` (§5.3) |
+| `Fenced` → `Fenced` | `Writer::send`: the writer is already broken by a fence, or every member definitely refused and a member or the database's head chain established the fence | D | *`tests/log/append_and_outcome.rs::a_fenced_writer_refuses_definitely_before_sending`* (c5): no keeper's `accepted` moves | — |
+| | `Writer::send`: a member answered `Fenced` while another may hold the batch | **U** (was `Fenced`) | *`tests/log/append_and_outcome.rs::a_fenced_reply_with_a_minority_accept_is_unknown`* (c5) | Resolve by `reseal`: the batch landed iff the recovered `E >= last`. Re-append at `E + 1` only if `E < at` (§5.3) |
 | | `SegmentReads::read` (fenced, no recorded end) | R | — | — |
 | `NotWriter` → `NotWriter` | `Maintenance::trim` (not this node's segment); a keeper's append refusal (internal: degrades) | C | `testkit/src/conformance/log/heads.rs::outsiders_are_refused` | — |
 | `NotSilent{remaining_ms}` → same | `Heads::seal` (fence before quiet `q`); `Maintenance::fence` | D | `testkit/src/conformance/log/writer.rs::non_writer_fence_waits_for_silence` (c5 extends it: head version unchanged) | — |
 | `NotInScope` → same | every call (`scoped`, before any I/O); a keeper's genesis refusal in `seal` (before the CAS); `Clock::witness` | C | `testkit/src/conformance/log/heads.rs::outsiders_are_refused`; `tests/log/witness.rs::a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothing` | — |
-| `Gap{accepted}` → same | `Writer::append` (`at != next`, before sending) | C | *`tests/log/append_and_outcome.rs::append_out_of_turn_is_a_gap_and_sends_nothing`* (c5) | — |
+| `Gap{accepted}` → same | `Writer::send` (`at != next`, before sending) | C | *`tests/log/append_and_outcome.rs::append_out_of_turn_is_a_gap_and_sends_nothing`* (c5) | — |
 | `Full` → same | `Heads::seal` (every genesis candidate refused `Full`; the CAS is never attempted) | D | *`tests/log/genesis.rs::genesis_refused_full_leaves_the_head_unchanged`* (c5) | — |
 | `NotFound` → same | `Heads::seal` and `Writer::reseal` (no head) | D | *`testkit/src/conformance/log/heads.rs::seal_of_an_absent_head_writes_nothing`* (c5) | — |
 | | `Writer::checkpoint`, `Writer::committed_seal` (not a batch end, outside the chain) | C | `tests/log/checkpoint.rs::checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor` | — |
@@ -1012,8 +1010,8 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `NotFenced` → same | `Maintenance::drop_segment` | D | `testkit/src/conformance/log/drop.rs::drop_segment_requires_verified_covering_checkpoint` | — |
 | `Needed{through}` → same | `Maintenance::drop_segment` | D | `tests/log/drop_and_keys.rs::drop_requires_covering_checkpoint_and_deletes_segment_key` | — |
 | | `Writer::checkpoint` (a failover predecessor below `E`) | C | `tests/log/checkpoint.rs::after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end` | — |
-| `Expired` → same | `Writer::append` (roll due before sending, or every member definitely refused with an expiry among them) | D | `tests/log/append_and_outcome.rs::a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch`; `tests/log/append_and_outcome.rs::every_member_expiring_is_expired` | — |
-| `TooLarge{max}` → same | `Writer::append` (more than `MAX_APPEND_RECORDS`, before sending) | C | *`tests/log/append_and_outcome.rs::an_oversized_batch_is_too_large_and_sends_nothing`* (c5) | — |
+| `Expired` → same | `Writer::send` (roll due before sending, or every member definitely refused with an expiry among them) | D | `tests/log/append_and_outcome.rs::a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch`; `tests/log/append_and_outcome.rs::every_member_expiring_is_expired` | — |
+| `TooLarge{max}` → same | `Writer::send` (more than `MAX_APPEND_RECORDS`, before sending) | C | *`tests/log/append_and_outcome.rs::an_oversized_batch_is_too_large_and_sends_nothing`* (c5) | — |
 | `TooLarge { max }` (split) | `Heads::seal` (list over `MAX_SPLIT_SUCCESSORS`) | D | `testkit/src/conformance/log/split.rs::invalid_split_successors_are_refused_before_any_fence` | — |
 | `TooLarge { max: MAX_HEAD_ANNEX }` | `Heads::set_annex` (annex over its bound) | D | `testkit/src/conformance/log/annex.rs::annex_survives_seals_and_keeps_the_writer` | — |
 | `HeadMoved { current }`, `Ended { current }` | `Heads::set_annex` (stale version or observed End) | D | `testkit/src/conformance/log/annex.rs::an_annex_write_retries_after_a_seal` and the bound case above | Use the returned open head to reconsider the write. |
@@ -1024,8 +1022,8 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | `Busy` → same | `Heads::*` (register put `409`/`429`/`503`: "nothing happened", `register.rs`; key-home `Busy` at genesis, before the CAS) | D | `tests/log/register.rs::register_throttling_is_busy_and_ambiguity_is_settled` | — |
 | | `Writer::send` (§5.4): `pipeline_depth` appends already claimed and undelivered; nothing claimed or sent | D | `tests/log/pipeline.rs::send_refuses_busy_at_the_depth_bound_and_ready_waits_for_room` | `Writer::ready`, then send again |
 | | `HeadReads::head` | R | — | — |
-| `Unavailable` → **split** | `Writer::append` after sending, no quorum ack, and a member accepted or never answered | **U** | `tests/log/append_and_outcome.rs::a_minority_accept_among_expiries_is_unknown` (renamed from `a_minority_accept_among_expiries_is_unavailable` in c5) | Same as `Fenced`/U: the position `at` is the idempotency key, and `reseal`'s recovered `E` decides exactly |
-| | `Writer::append` before sending (the writer is degraded, or payload sealing failed) → `Unreachable` | D | *`tests/log/append_and_outcome.rs::a_degraded_writer_refuses_definitely_before_sending`* (c5) | — |
+| `Unavailable` → **split** | `Writer::send` after sending, no quorum ack, and a member accepted or never answered | **U** | `tests/log/append_and_outcome.rs::a_minority_accept_among_expiries_is_unknown` (renamed from `a_minority_accept_among_expiries_is_unavailable` in c5) | Same as `Fenced`/U: the position `at` is the idempotency key, and `reseal`'s recovered `E` decides exactly |
+| | `Writer::send` before sending (the writer is degraded, or payload sealing failed) → `Unreachable` | D | *`tests/log/append_and_outcome.rs::a_degraded_writer_refuses_definitely_before_sending`* (c5) | — |
 | | `Heads::seal` (fence or genesis was sent and did not reach quorum) → `Unknown(Keepers)` | **U** | *`tests/log/fence_and_recovery.rs::a_seal_whose_fence_reaches_no_quorum_is_unknown_and_writes_nothing`* (c5) | — |
 | | `Heads::{seal, birth}` (CAS `Ambiguous` and the nonce re-read did not settle it) | **U** | *`tests/log/register.rs::an_ambiguous_cas_that_never_settles_is_unknown`* (c5) | `HeadReads::head`: a version still at `expected` makes a retry safe (the CAS admits one winner); a moved head is settled by `Ending::settled_by` or by comparing the head. An unknown `seal(Hot)` never yields a writer, so re-seal `Hot` from the observed version (§5.3) |
 | | `Maintenance::{fence, trim, drop_segment}` (no keeper quorum) | **U** | `tests/log/drop_and_keys.rs::drop_segment_fails_closed_when_key_delete_fails_and_retries` | Idempotent: retry. `K_S` tombstones are permanent, fence is monotone (K2), trim is monotone (K6) |
@@ -1036,15 +1034,15 @@ test asserts both the refusal and the unchanged head version (or that no keeper 
 | *(new)* `EndMismatch{actual}` | `Heads::seal` (`Terminal` or `Split`) | D | *`testkit/src/conformance/log/terminal.rs::a_terminal_seal_with_another_end_is_refused_end_mismatch`* (c2) | — |
 | *(new)* `MemoTooLarge { len }` | `Heads::seal` (memo over `MAX_TERMINAL_MEMO`, before fencing) | D | `testkit/src/conformance/log/terminal.rs::a_terminal_memo_over_the_limit_is_too_large` | — |
 | *(new)* `Exhausted` | `Heads::seal` (`Install` at `u64::MAX`) | D | *`law/src/head.rs::tests::position_space_exhaustion_is_refused_not_overflowed`* (c1) | — |
-| *(new, HEADS-v1)* `Equivocated { held, sent }` | `Writer::append`: no quorum acknowledged, every member refused the sent batch, and some refused `Equivocated` (`law::append_equivocation` is `Definite`). Later appends on that writer refuse `Fenced` | D | Every member refused, so no member stored anything of this call: *`testkit/src/conformance/log/writer.rs::a_forged_resign_is_a_definite_equivocation`* (each member refuses, `held.equivocates(&sent)`, then `Fenced`); *`tests/log/append_and_outcome.rs::every_member_equivocating_is_definite_and_later_appends_refuse`* (no member's WAL gains an event from the call). The positions may hold the other key holder's records (HEADS-v1, "Equivocation reaches the writer") | — |
-| *(new, HEADS-v1)* `Unknown(Equivocated { held, sent })` | `Writer::append`: no quorum acknowledged, some member refused `Equivocated`, and another accepted or never answered | **U** | None, because the outcome is unknown: the member that accepted may hold the batch. *`tests/log/append_and_outcome.rs::one_member_equivocating_and_one_accepting_is_unknown_equivocated`* asserts that the accepting member holds it | Raise the key-compromise incident from `held`/`sent`, then resolve as `Unknown(Append)`: `reseal`, and the batch landed iff the recovered `E >= last` (§5.3). The old writer only refuses `Fenced` from then on |
+| *(new, HEADS-v1)* `Equivocated { held, sent }` | `Writer::send`: no quorum acknowledged, every member refused the sent batch, and some refused `Equivocated` (`law::append_equivocation` is `Definite`). Later appends on that writer refuse `Fenced` | D | Every member refused, so no member stored anything of this call: *`testkit/src/conformance/log/writer.rs::a_forged_resign_is_a_definite_equivocation`* (each member refuses, `held.equivocates(&sent)`, then `Fenced`); *`tests/log/append_and_outcome.rs::every_member_equivocating_is_definite_and_later_appends_refuse`* (no member's WAL gains an event from the call). The positions may hold the other key holder's records (HEADS-v1, "Equivocation reaches the writer") | — |
+| *(new, HEADS-v1)* `Unknown(Equivocated { held, sent })` | `Writer::send`: no quorum acknowledged, some member refused `Equivocated`, and another accepted or never answered | **U** | None, because the outcome is unknown: the member that accepted may hold the batch. *`tests/log/append_and_outcome.rs::one_member_equivocating_and_one_accepting_is_unknown_equivocated`* asserts that the accepting member holds it | Raise the key-compromise incident from `held`/`sent`, then resolve as `Unknown(Append)`: `reseal`, and the batch landed iff the recovered `E >= last` (§5.3). The old writer only refuses `Fenced` from then on |
 
 The named tests record the basis for each definite refusal. The outcome of a sent
 fence or genesis without quorum is unknown even when the head is unchanged.
 
 ### 5.2 Append outcome rule (normative, replaces CONTRACT §3 "`Expired`")
 
-`Writer::append` is **Definite** in exactly two cases:
+An append outcome is **Definite** in exactly two cases:
 - it sent nothing (`Ended` for a split, `Gap`, `TooLarge`, a roll due, the writer already broken or degraded,
   a head read failure, or payload sealing failed);
 - every member answered a refusal, so none can hold the batch, AND that refusal is `Fenced` or `Expired`: the
@@ -1108,8 +1106,7 @@ One writer may keep several appends in flight. The writer contract:
 - **One way to append.** `Writer::send(at, records) -> WriteResult<Pending>` claims `[at, at + n)`, seals the
   payloads and queues the batch, in one step, before it returns. Sends therefore claim positions in call order.
   `Pending` is a `Future<Output = WriteResult<Appended>>` that carries `at()` and `last()` (`at - 1` for an empty
-  batch). `Writer::append` is provided as `send(at, records)?.await` and is never overridden. It claims when it
-  is called, not when its future is first polled. Dropping a `Pending` does not withdraw its append.
+  batch). Dropping a `Pending` does not withdraw its append.
 - **Pre-send refusals.** Every refusal from `send` is definite and claims nothing. They are §5.2's pre-send
   refusals:
   - `Gap { accepted }` when `at` is not the next unclaimed position;
@@ -1337,8 +1334,8 @@ The RTDB split filter digest integration is listed under [Split ending](HEADS-v1
 [the crate graph delta](../CRATE-GRAPH.md#split-ending-delta).
 
 **Pipelined appends (§5.4, contract 0.6.0).** This change breaks every `impl Writer`. An implementation
-provides `send(at, records) -> WriteResult<Pending>` in place of `append`, and keeps `ready` unless its `send`
-can refuse `Busy`. `append` is provided and must not be overridden. A forwarding writer forwards `send` and
+provides `send(at, records) -> WriteResult<Pending>` and keeps `ready` unless its `send`
+can refuse `Busy`. A forwarding writer forwards `send` and
 `ready`. A fake that resolves an append at once returns `Pending::new(at, last, Box::pin(async { .. }))`. The
 group commit holds each batch's `Pending` and keeps up to `pipeline_depth` in flight: `ready().await`, then
 `send(at, records)?`. It handles these refusals:

@@ -61,7 +61,7 @@ async fn a_definite_failure_fails_every_later_append_definitely() {
     let log = world.log(1);
     let (head, writer) = wake(&log, &db, 1).await;
     let segment = hot(&head);
-    writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    writer.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     // The writer's own key fences at once. The head still names the
     // segment, so the head read passes and the batches are sent.
     world.log(1).fence(&segment).await.unwrap();
@@ -90,7 +90,7 @@ async fn a_timeout_is_unknown_and_so_is_every_later_sent_append() {
     let log = world.log(1);
     let (head, writer) = wake(&log, &db, 1).await;
     let segment = hot(&head);
-    writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    writer.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let m = members(&segment);
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);
@@ -121,7 +121,7 @@ async fn a_fence_mid_pipeline_fails_the_rest_and_sends_nothing_after_it() {
     let log = world.log(1);
     let (head, writer) = wake(&log, &db, 1).await;
     let segment = hot(&head);
-    writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    writer.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     for keeper in members(&segment) {
         world.keepers.delay(keeper, Duration::from_millis(20));
     }
@@ -240,8 +240,8 @@ async fn two_concurrent_appends_never_race_into_a_gap() {
     let segment = hot(&head);
     for round in 0..4u64 {
         let at = 1 + 2 * round;
-        let first = writer.append(Lsn(at), vec![rec(b"first")]);
-        let second = writer.append(Lsn(at + 1), vec![rec(b"second")]);
+        let first = writer.send(Lsn(at), vec![rec(b"first")]).unwrap();
+        let second = writer.send(Lsn(at + 1), vec![rec(b"second")]).unwrap();
         let (second, first) = tokio::join!(second, first);
         assert_eq!(first.map(|appended| appended.end), Ok(Lsn(at)));
         assert_eq!(second.map(|appended| appended.end), Ok(Lsn(at + 1)));

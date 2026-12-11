@@ -81,12 +81,13 @@ fn retained_bytes_count_the_open_segment_and_fall_by_each_dropped_segment() {
         assert_eq!(retained(&world), 0, "a new open segment holds no bytes");
 
         // The open segment counts: each append grows the sum by exactly the sealed bytes it added.
-        first_writer.append(Lsn(1), vec![record(b"a")]).await.unwrap();
+        first_writer.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap();
         let after_one = retained(&world);
         assert!(after_one > 0);
         assert_eq!(after_one, held(&world, &s1));
         first_writer
-            .append(Lsn(2), vec![record(b"bb"), record(b"ccc")])
+            .send(Lsn(2), vec![record(b"bb"), record(b"ccc")])
+            .unwrap()
             .await
             .unwrap();
         let s1_bytes = retained(&world);
@@ -102,7 +103,7 @@ fn retained_bytes_count_the_open_segment_and_fall_by_each_dropped_segment() {
         let s2 = second_writer.segment().clone();
         assert_ne!(s1.id, s2.id);
         assert_eq!(retained(&world), s1_bytes);
-        let appended = second_writer.append(Lsn(4), vec![record(b"dddd")]).await.unwrap();
+        let appended = second_writer.send(Lsn(4), vec![record(b"dddd")]).unwrap().await.unwrap();
         let s2_bytes = held(&world, &s2);
         assert!(s2_bytes > 0);
         assert_eq!(retained(&world), s1_bytes + s2_bytes);

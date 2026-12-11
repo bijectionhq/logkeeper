@@ -112,7 +112,7 @@ segment compare the full `DbRef`. Its guarantees:
        under `K_S` including retried and unacknowledged appends — not just
        accepted positions.
   - Once either bound is reached (`roll_due`), `Writer::needs_reseal()` returns
-    `true` and `Writer::append` returns `WriteError::Definite(Refusal::Expired)` (including any batch that
+    `true` and `Writer::send` returns `WriteError::Definite(Refusal::Expired)` (including any batch that
     would push total encryptions under `K_S` past `max_segment_records`).
 - **Guarded drop:**
   - **Who may drop:** the successor writer, the parker, or the drop timer, each
@@ -700,11 +700,11 @@ format before admitting evidence.
 - **A1 (Writer capability).** Only `seal(Next::Hot)` and `Writer::reseal` produce a writer. The writer is a
   `Box<dyn Writer>`:
   - it is neither `Clone` nor `Copy`;
-  - its methods are `send`, `ready`, `append` (provided as `send(..)?.await`), `checkpoint`,
+  - its methods are `send`, `ready`, `checkpoint`,
     `committed_seal`, `committed_seal_holding` (HEADS-v1), `needs_reseal` and `reseal(self)`, and `reseal`
     consumes it;
   - dropping it zeroizes its signer and `K_S` and stops its beacons;
-  - once the segment is known fenced, `append` refuses a definite `Fenced` without sending anything;
+  - once the segment is known fenced, `send` refuses a definite `Fenced` without sending anything;
   - holding it never implies liveness.
 - **A2 (Roles).** The log interface is five object-safe traits:
   - `Heads` (`create`, `adopt`, `seal`);

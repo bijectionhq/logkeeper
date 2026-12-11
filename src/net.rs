@@ -227,13 +227,14 @@ mod tests {
         let writer = writer.expect("a wake installs a writer");
         let segment = woke.value.segment().unwrap();
         let appended = writer
-            .append(
+            .send(
                 Lsn(1),
                 vec![
                     Record::plain(Bytes::from_static(b"a"), [0; 32]),
                     Record::masking(Bytes::from_static(b"m"), [0; 32]),
                 ],
             )
+            .unwrap()
             .await
             .unwrap();
         // The writer holds the first log alive: drop both and wait for

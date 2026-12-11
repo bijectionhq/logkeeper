@@ -18,7 +18,8 @@ async fn losing_two_keepers_is_a_declared_loss() {
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     w
-        .append(Lsn(1), vec![rec(b"a")])
+        .send(Lsn(1), vec![rec(b"a")])
+        .unwrap()
         .await
         .unwrap();
     let m = members(&segment);
@@ -121,11 +122,13 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     let segment = hot(&head);
     let records = [rec(b"a"), rec(b"b"), rec(b"c"), rec(b"d")];
     let a1 = w
-        .append(Lsn(1), records[..2].to_vec())
+        .send(Lsn(1), records[..2].to_vec())
+        .unwrap()
         .await
         .unwrap();
     let a2 = w
-        .append(Lsn(3), records[2..3].to_vec())
+        .send(Lsn(3), records[2..3].to_vec())
+        .unwrap()
         .await
         .unwrap();
     let r = Lsn(3);
@@ -149,7 +152,8 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     );
     // Acknowledged above the root, then two keepers are lost.
     w
-        .append(Lsn(4), records[3..].to_vec())
+        .send(Lsn(4), records[3..].to_vec())
+        .unwrap()
         .await
         .unwrap();
     let m = members(&segment);
@@ -275,7 +279,8 @@ async fn a_declared_loss_keeps_the_newest_durable_checkpoint_or_fork_birth() {
     );
     let child_seg = hot(&child_hot);
     child_w
-        .append(Lsn(3), vec![rec(b"unflushed")])
+        .send(Lsn(3), vec![rec(b"unflushed")])
+        .unwrap()
         .await
         .unwrap();
     let cm = members(&child_seg);
@@ -337,7 +342,8 @@ async fn a_loss_after_waking_from_a_parked_head_keeps_its_fetched_root_or_falls_
         let log = world.log(1);
         let (head, first) = wake(&log, &db, 1).await;
         let appended = first
-            .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
+            .send(Lsn(1), vec![rec(b"a"), rec(b"b")])
+            .unwrap()
             .await
             .unwrap();
         let root = Bytes::from_static(b"parked@2");
@@ -371,7 +377,7 @@ async fn a_loss_after_waking_from_a_parked_head_keeps_its_fetched_root_or_falls_
         );
         let segment = hot(&woke);
         assert!(matches!(&segment.genesis.predecessor, Predecessor::Checkpoint(_)));
-        writer.append(Lsn(3), vec![rec(b"c")]).await.unwrap();
+        writer.send(Lsn(3), vec![rec(b"c")]).unwrap().await.unwrap();
         if !fetchable {
             world.roots.forget_all();
         }

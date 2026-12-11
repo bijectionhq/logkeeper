@@ -18,7 +18,8 @@ async fn appends_report_keeper_witnessed_time_and_skew_changes_nothing() {
     let segment = hot(&head);
     let m = members(&segment);
     let appended = w
-        .append(Lsn(1), vec![rec(b"a")])
+        .send(Lsn(1), vec![rec(b"a")])
+        .unwrap()
         .await
         .unwrap();
     assert_eq!(appended.end, Lsn(1));
@@ -35,7 +36,8 @@ async fn appends_report_keeper_witnessed_time_and_skew_changes_nothing() {
     world.keepers.skew(m[1], -3_600_000_000);
     for at in 2..=4u64 {
         let appended = w
-            .append(Lsn(at), vec![rec(b"x")])
+            .send(Lsn(at), vec![rec(b"x")])
+            .unwrap()
             .await
             .unwrap();
         assert_eq!(appended.end, Lsn(at));
@@ -244,7 +246,7 @@ async fn append_acks_seed_bounded_time() {
     let db = world.db(42);
     let log = world.log(1);
     let (_, w) = wake(&log, &db, 1).await;
-    let appended = w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let appended = w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     for member in world.keepers.members() {
         world.keepers.stop(member.keeper);
     }

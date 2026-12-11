@@ -64,7 +64,7 @@ async fn the_pool_feed_rejects_bad_evidence_and_cursor_progress() {
         .into_parts()
         .1
         .unwrap();
-    writer.append(Lsn(1), vec![rec(b"first")]).await.unwrap();
+    writer.send(Lsn(1), vec![rec(b"first")]).unwrap().await.unwrap();
     let members: Vec<_> = world
         .keepers
         .members()

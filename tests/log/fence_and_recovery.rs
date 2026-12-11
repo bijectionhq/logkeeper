@@ -16,7 +16,8 @@ async fn a_fence_on_a_surviving_minority_refuses() {
     let writer = world.log(1);
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    w.append(Lsn(1), vec![rec(b"a"), rec(b"b"), rec(b"c")])
+    w.send(Lsn(1), vec![rec(b"a"), rec(b"b"), rec(b"c")])
+        .unwrap()
         .await
         .unwrap();
     let m = members(&segment);
@@ -71,7 +72,8 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     w
-        .append(Lsn(1), vec![rec(b"a")])
+        .send(Lsn(1), vec![rec(b"a")])
+        .unwrap()
         .await
         .unwrap();
     let m = members(&segment);
@@ -99,7 +101,8 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
     let reader = world.log(3);
     assert_eq!(
         w
-            .append(Lsn(2), vec![rec(b"b")])
+            .send(Lsn(2), vec![rec(b"b")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(2))
@@ -109,7 +112,7 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
     }
     assert!(w.needs_reseal());
     assert_eq!(
-        w.append(Lsn(3), vec![rec(b"c")]).await,
+        async { w.send(Lsn(3), vec![rec(b"c")])?.await }.await,
         Err(WriteError::Definite(Refusal::Fenced))
     );
     // Self-seal: fence as writer, recover, new members, CAS.
@@ -118,7 +121,8 @@ async fn partial_fence_liveness_writer_self_seals_and_readers_answer() {
     assert_eq!(successor.genesis.base, Lsn(3));
     assert_eq!(
         w_next
-            .append(Lsn(3), vec![rec(b"c")])
+            .send(Lsn(3), vec![rec(b"c")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(3))
@@ -144,13 +148,15 @@ async fn a_malicious_repairer_cannot_inject_records() {
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     w
-        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .send(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .unwrap()
         .await
         .unwrap();
     let m = members(&segment);
     world.keepers.stop(m[2]);
     w
-        .append(Lsn(3), vec![rec(b"c")])
+        .send(Lsn(3), vec![rec(b"c")])
+        .unwrap()
         .await
         .unwrap();
     drop(w);
@@ -247,7 +253,7 @@ async fn a_seal_whose_fence_reaches_no_quorum_is_unknown_and_writes_nothing() {
     let writer = world.log(1);
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let m = members(&segment);
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);

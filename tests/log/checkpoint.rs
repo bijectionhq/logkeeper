@@ -25,12 +25,13 @@ async fn trim_does_not_strand_lagging_keeper_on_single_keeper_wal_loss() {
     let k1 = seg.genesis.members[1].keeper;
 
     // Append LSN 1 to all three keepers.
-    w.append(Lsn(1), vec![rec(b"one")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"one")]).unwrap().await.unwrap();
     // Isolate k0 while appending LSNs 2..=3 to {k1, k2}, then flush a
     // checkpoint at LSN 3 and call `trim`.
     world.keepers.stop(k0);
     let a2 = w
-        .append(Lsn(2), vec![rec(b"two"), rec(b"three")])
+        .send(Lsn(2), vec![rec(b"two"), rec(b"three")])
+        .unwrap()
         .await
         .unwrap();
     let root = Bytes::from_static(b"root@3");
@@ -92,9 +93,10 @@ async fn checkpoint_covers_a_cut_at_the_end_of_a_sealed_predecessor() {
     let writer = world.log(1);
     let (woke, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&woke);
-    w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w1.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let end = w1
-        .append(Lsn(2), vec![rec(b"b"), rec(b"c")])
+        .send(Lsn(2), vec![rec(b"b"), rec(b"c")])
+        .unwrap()
         .await
         .unwrap();
     // The cut is taken at 3; the writer then rolls before checkpointing it.
@@ -138,11 +140,13 @@ async fn checkpoint_covers_a_batch_end_below_the_end_of_a_self_sealed_predecesso
     let (woke, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&woke);
     let cut = w1
-        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .send(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .unwrap()
         .await
         .unwrap();
     w1
-        .append(Lsn(3), vec![rec(b"c"), rec(b"d")])
+        .send(Lsn(3), vec![rec(b"c"), rec(b"d")])
+        .unwrap()
         .await
         .unwrap();
     let w2 = w1.reseal(None).await.unwrap();
@@ -206,8 +210,8 @@ async fn after_failover_a_predecessor_cut_below_its_end_is_needed_at_the_end() {
     let writer = world.log(1);
     let (woke, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&woke);
-    w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
-    w1.append(Lsn(2), vec![rec(b"b")]).await.unwrap();
+    w1.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
+    w1.send(Lsn(2), vec![rec(b"b")]).unwrap().await.unwrap();
     // Every keeper stores the seal of every batch end, each with commit < last.
     for keeper in members(&s1) {
         let Ok(SegReply::Records { seals, .. }) = world
@@ -307,7 +311,8 @@ async fn empty_self_sealed_segments_do_not_block_coverage() {
     let (woke, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&woke);
     w1
-        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .send(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .unwrap()
         .await
         .unwrap();
     let mut chain = vec![s1.clone()];
@@ -337,9 +342,9 @@ async fn a_trim_below_a_pending_cut_keeps_its_seal_readable() {
     let writer = world.log(1);
     let (woke, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&woke);
-    let first = w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
-    w1.append(Lsn(2), vec![rec(b"b")]).await.unwrap();
-    w1.append(Lsn(3), vec![rec(b"c")]).await.unwrap();
+    let first = w1.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
+    w1.send(Lsn(2), vec![rec(b"b")]).unwrap().await.unwrap();
+    w1.send(Lsn(3), vec![rec(b"c")]).unwrap().await.unwrap();
     let cp = w1
         .checkpoint(Lsn(1), root_digest(b"root@1"), Lsn(0))
         .unwrap();
@@ -382,7 +387,7 @@ async fn a_trim_below_a_pending_cut_keeps_its_seal_readable() {
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);
     assert_eq!(
-        w2.append(Lsn(4), vec![rec(b"d")]).await,
+        async { w2.send(Lsn(4), vec![rec(b"d")])?.await }.await,
         Err(WriteError::Unknown(Unknown {
             cause: UnknownCause::Append
         }))

@@ -40,7 +40,7 @@ where
     );
 
     for last in 1..=3 {
-        writer.append(Lsn(last), vec![record(b"record")]).await.unwrap();
+        writer.send(Lsn(last), vec![record(b"record")]).unwrap().await.unwrap();
     }
     let mut unique: Vec<SealAdvance> = Vec::new();
     for _ in 0..64 {
@@ -97,7 +97,7 @@ where
     );
     // A held read is woken by the next append, well before its bound.
     let held = reader.await_advance(1, &tail, Duration::from_secs(10));
-    let (held, appended) = tokio::join!(held, writer.append(Lsn(4), vec![record(b"record")]));
+    let (held, appended) = tokio::join!(held, writer.send(Lsn(4), vec![record(b"record")]).unwrap());
     appended.unwrap();
     let next = match held {
         Ok(HeldAdvance::Advanced { tail }) => tail,

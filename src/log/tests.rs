@@ -165,14 +165,15 @@ async fn one_member_equivocating_and_one_accepting_is_unknown_equivocated() {
     let writer = world.log(1);
     let (woke, w) = wake(&writer, &db).await;
     let segment = hot(&woke);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let m = members(&segment);
     let stolen = signer();
     world.keepers.forge_appends(segment.id, stolen, &[m[1]]);
     world.keepers.stop(m[2]);
-    let error = w
-        .append(Lsn(2), vec![rec(b"b"), rec(b"c")])
-        .await
+    let error = async {
+        w
+            .send(Lsn(2), vec![rec(b"b"), rec(b"c")])?.await
+    }.await
         .unwrap_err();
     let WriteError::Unknown(Unknown {
         cause: UnknownCause::Equivocated {
@@ -194,7 +195,7 @@ async fn one_member_equivocating_and_one_accepting_is_unknown_equivocated() {
     assert!(w.needs_reseal());
     world.keepers.restart(m[2]);
     assert_eq!(
-        w.append(Lsn(4), vec![rec(b"d")]).await,
+        async { w.send(Lsn(4), vec![rec(b"d")])?.await }.await,
         Err(WriteError::Definite(Refusal::Fenced))
     );
     world.assert_none_above(&segment, Lsn(3));
@@ -212,7 +213,7 @@ async fn every_member_equivocating_is_definite_and_later_appends_refuse() {
     let writer = world.log(1);
     let (woke, w) = wake(&writer, &db).await;
     let segment = hot(&woke);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let stolen = signer();
     world
         .keepers
@@ -226,9 +227,10 @@ async fn every_member_equivocating_is_definite_and_later_appends_refuse() {
             .count()
     };
     let wal: Vec<_> = members(&segment).into_iter().map(accepted).collect();
-    let error = w
-        .append(Lsn(2), vec![rec(b"b"), rec(b"c")])
-        .await
+    let error = async {
+        w
+            .send(Lsn(2), vec![rec(b"b"), rec(b"c")])?.await
+    }.await
         .unwrap_err();
     let WriteError::Definite(Refusal::Equivocated {
         held: Some(held),
@@ -246,7 +248,7 @@ async fn every_member_equivocating_is_definite_and_later_appends_refuse() {
     assert!(w.needs_reseal());
     for at in [Lsn(4), Lsn(2)] {
         assert_eq!(
-            w.append(at, vec![rec(b"d")]).await,
+            async { w.send(at, vec![rec(b"d")])?.await }.await,
             Err(WriteError::Definite(Refusal::Fenced))
         );
     }
@@ -264,12 +266,13 @@ async fn an_equivocation_beside_a_quorum_still_compromises_the_writer() {
     let writer = world.log(1);
     let (woke, w) = wake(&writer, &db).await;
     let segment = hot(&woke);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let m = members(&segment);
     let stolen = signer();
     world.keepers.forge_appends(segment.id, stolen, &[m[2]]);
     assert_eq!(
-        w.append(Lsn(2), vec![rec(b"b"), rec(b"c")])
+        w.send(Lsn(2), vec![rec(b"b"), rec(b"c")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(3))
@@ -278,7 +281,7 @@ async fn an_equivocation_beside_a_quorum_still_compromises_the_writer() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(w.needs_reseal());
     assert_eq!(
-        w.append(Lsn(4), vec![rec(b"d")]).await,
+        async { w.send(Lsn(4), vec![rec(b"d")])?.await }.await,
         Err(WriteError::Definite(Refusal::Fenced))
     );
     world.assert_none_above(&segment, Lsn(3));
@@ -291,14 +294,15 @@ async fn recovery_bound_requires_a_matching_quorum() {
     let log = world.log(1);
     let (head, writer) = wake(&log, &db).await;
     let segment = hot(&head);
-    writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    writer.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let m = members(&segment);
     let signer = signer();
     world.keepers.forge_appends(segment.id, signer, &m[..2]);
 
-    let error = writer
-        .append(Lsn(2), vec![rec(b"b"), rec(b"c")])
-        .await
+    let error = async {
+        writer
+            .send(Lsn(2), vec![rec(b"b"), rec(b"c")])?.await
+    }.await
         .unwrap_err();
     let WriteError::Unknown(Unknown {
         cause: UnknownCause::Equivocated {
@@ -338,8 +342,8 @@ async fn recovery_bound_refuses_the_wrong_key_and_a_signed_bad_link() {
     let log = world.log(1);
     let (head, writer) = wake(&log, &db).await;
     let segment = hot(&head);
-    writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
-    writer.append(Lsn(2), vec![rec(b"b")]).await.unwrap();
+    writer.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
+    writer.send(Lsn(2), vec![rec(b"b")]).unwrap().await.unwrap();
     let held = writer.committed_seal(Lsn(2)).unwrap();
     let signer = signer();
     let wrong_key = Signer::generate().unwrap();
@@ -389,7 +393,7 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     let (head, w) = wake(&writer, &db).await;
     let segment = hot(&head);
     for (at, bytes) in [(1, b"a"), (2, b"b"), (3, b"c")] {
-        w.append(Lsn(at), vec![rec(bytes)]).await.unwrap();
+        w.send(Lsn(at), vec![rec(bytes)]).unwrap().await.unwrap();
     }
     // A beacon carries the signed commit index 3.
     tokio::time::sleep(Duration::from_millis(50)).await;

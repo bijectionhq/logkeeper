@@ -80,7 +80,7 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
         if first.iter().any(|m| dead.contains(&m.keeper)) {
             picked_dead_first += 1;
         }
-        w.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
+        w.send(Lsn(1), vec![rec(b"x")]).unwrap().await.unwrap();
     }
     assert!(
         picked_dead_first > 0,
@@ -197,7 +197,7 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
         if first.iter().any(|m| withdrawn.contains(&m.keeper)) {
             picked_withdrawn_first += 1;
         }
-        w.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
+        w.send(Lsn(1), vec![rec(b"x")]).unwrap().await.unwrap();
     }
     assert!(
         picked_withdrawn_first > 0,
@@ -333,7 +333,7 @@ async fn a_draining_keeper_is_never_installed() {
             members.is_disjoint(&draining),
             "a draining keeper is never installed"
         );
-        w.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
+        w.send(Lsn(1), vec![rec(b"x")]).unwrap().await.unwrap();
     }
     // `choose` never returns them for any nonce.
     let set = keeper_set(&hints, 1_000);
@@ -410,7 +410,7 @@ async fn a_stale_active_summary_for_a_draining_keeper_retries_elsewhere() {
                 world.keepers.state(*keeper, segment.id).map(|_| segment.id);
             assert_eq!(none, None);
         }
-        w.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
+        w.send(Lsn(1), vec![rec(b"x")]).unwrap().await.unwrap();
     }
     assert!(
         picked_draining_first > 0,

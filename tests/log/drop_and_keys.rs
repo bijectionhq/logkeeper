@@ -24,13 +24,14 @@ async fn keepers_store_ciphertext_only_and_never_see_plaintext() {
     let segment = hot(&head);
     let secret = b"TOP-SECRET-CUSTOMER-PII-1234567890";
     let a1 = w
-        .append(
+        .send(
             Lsn(1),
             vec![
                 Record::plain(Bytes::from_static(secret), [0; 32]),
                 Record::plain(Bytes::from_static(secret), [0; 32]),
             ],
         )
+        .unwrap()
         .await
         .unwrap();
 
@@ -78,8 +79,8 @@ async fn drop_requires_covering_checkpoint_and_deletes_segment_key() {
     let writer = world.log(1);
     let (head, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&head);
-    let a1 = w1.append(Lsn(1), vec![rec(b"one")]).await.unwrap();
-    let _a2 = w1.append(Lsn(2), vec![rec(b"two")]).await.unwrap();
+    let a1 = w1.send(Lsn(1), vec![rec(b"one")]).unwrap().await.unwrap();
+    let _a2 = w1.send(Lsn(2), vec![rec(b"two")]).unwrap().await.unwrap();
 
     // Flush checkpoint at 1 (below E(s1) = 2).
     let root1 = Bytes::from_static(b"root@1");
@@ -394,7 +395,7 @@ async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
     let db = world.db(67);
     let (head, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&head);
-    let a1 = w1.append(Lsn(1), vec![rec(b"keep-me")]).await.unwrap();
+    let a1 = w1.send(Lsn(1), vec![rec(b"keep-me")]).unwrap().await.unwrap();
     let root = Bytes::from_static(b"root@1");
     let cp = w1.checkpoint(Lsn(1), root_digest(&root), Lsn(0)).unwrap();
     world.roots.put(
@@ -436,11 +437,11 @@ async fn reading_dropped_segment_after_successor_drop_returns_punctured() {
 
     let (h1, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&h1);
-    w1.append(Lsn(1), vec![rec(b"s1")]).await.unwrap();
+    w1.send(Lsn(1), vec![rec(b"s1")]).unwrap().await.unwrap();
 
     let w2 = w1.reseal(None).await.unwrap();
     let s2 = w2.segment().clone();
-    let a2 = w2.append(Lsn(2), vec![rec(b"s2")]).await.unwrap();
+    let a2 = w2.send(Lsn(2), vec![rec(b"s2")]).unwrap().await.unwrap();
     let root = Bytes::from_static(b"root@2");
     let cp2 = w2.checkpoint(Lsn(2), root_digest(&root), Lsn(0)).unwrap();
     world.roots.put(
@@ -473,7 +474,7 @@ async fn drop_segment_succeeds_and_fences_lagging_minority_keeper() {
 
     let (h1, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&h1);
-    let a1 = w1.append(Lsn(1), vec![rec(b"s1")]).await.unwrap();
+    let a1 = w1.send(Lsn(1), vec![rec(b"s1")]).unwrap().await.unwrap();
     let root = Bytes::from_static(b"root@1");
     let cp1 = w1.checkpoint(Lsn(1), root_digest(&root), Lsn(0)).unwrap();
     world.roots.put(

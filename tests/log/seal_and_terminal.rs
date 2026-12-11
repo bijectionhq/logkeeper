@@ -58,7 +58,8 @@ async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
         }
         assert_eq!(
             winner_writer
-                .append(Lsn(1), vec![rec(b"y")])
+                .send(Lsn(1), vec![rec(b"y")])
+                .unwrap()
                 .await
                 .map(|a| a.end),
             Ok(Lsn(1))
@@ -77,7 +78,7 @@ async fn a_head_of_another_format_is_refused_before_any_fence() {
     let writer = world.log(1);
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     // Rewrite the register under the previous head format's tag.
     let key = head_key(&db);
     let (bytes, tag) = world.registers.get(&key).await.unwrap().unwrap();
@@ -118,12 +119,12 @@ async fn park_refuses_a_root_below_the_adopted_tail() {
     let writer = world.log(1);
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let m = members(&segment);
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);
     assert_eq!(
-        w.append(Lsn(2), vec![rec(b"timed-out")]).await,
+        async { w.send(Lsn(2), vec![rec(b"timed-out")])?.await }.await,
         Err(WriteError::Unknown(Unknown {
             cause: UnknownCause::Append
         }))
@@ -179,11 +180,11 @@ async fn a_terminal_seal_ignores_a_minority_record_above_the_end() {
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     let m = members(&segment);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     // Position 2 reaches m0 only: no quorum acknowledges it.
     world.keepers.cut(key(1), m[1], true);
     world.keepers.cut(key(1), m[2], true);
-    assert!(w.append(Lsn(2), vec![rec(b"minority")]).await.is_err());
+    assert!(async { w.send(Lsn(2), vec![rec(b"minority")])?.await }.await.is_err());
     assert_eq!(
         world.keepers.state(m[0], segment.id).unwrap().accepted,
         Lsn(2)
@@ -242,7 +243,7 @@ async fn a_terminal_log_stays_readable_until_dropped() {
     let writer = world.log(1);
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    let app = w.append(Lsn(1), vec![rec(b"a"), rec(b"b")]).await.unwrap();
+    let app = w.send(Lsn(1), vec![rec(b"a"), rec(b"b")]).unwrap().await.unwrap();
     let ended = writer
         .seal(
             &db,
@@ -341,7 +342,8 @@ async fn seal_hot_returns_the_only_writer() {
     assert_eq!(writer.segment(), &segment);
     assert_eq!(log.head(&db).await.unwrap(), Some(head.clone()));
     let appended = writer
-        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .send(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .unwrap()
         .await
         .unwrap();
     assert_eq!(appended.end, Lsn(2));
@@ -369,7 +371,7 @@ async fn seal_hot_returns_the_only_writer() {
     );
     // The park fenced the writer's segment: its handle refuses definitely.
     assert_eq!(
-        writer.append(Lsn(3), vec![rec(b"c")]).await,
+        async { writer.send(Lsn(3), vec![rec(b"c")])?.await }.await,
         Err(WriteError::Definite(Refusal::Fenced))
     );
     let parked = parked.into_head();
@@ -407,21 +409,22 @@ async fn a_seal_over_a_held_writer_makes_its_appends_definitely_fenced() {
     let log = world.log(1);
     let (head, held) = wake(&log, &db, 1).await;
     let segment = hot(&head);
-    held.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    held.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let (_next, successor) = hot_parts(
         log.seal(&db, head.version, Next::Hot { checkpoint: None })
             .await
             .unwrap(),
     );
     assert_eq!(
-        held.append(Lsn(2), vec![rec(b"late")]).await,
+        async { held.send(Lsn(2), vec![rec(b"late")])?.await }.await,
         Err(WriteError::Definite(Refusal::Fenced))
     );
     world.assert_none_above(&segment, Lsn(1));
     assert!(held.needs_reseal());
     assert_eq!(
         successor
-            .append(Lsn(2), vec![rec(b"b")])
+            .send(Lsn(2), vec![rec(b"b")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(2))
@@ -441,7 +444,7 @@ async fn a_dropped_writer_zeroizes_its_keys_and_stops_beaconing() {
     let log = world.log(1);
     let (head, writer) = wake(&log, &db, 1).await;
     let segment = hot(&head);
-    writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    writer.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     drop(writer);
     let reader = world.log(3);
     assert!(
@@ -473,7 +476,7 @@ async fn a_refused_reseal_before_the_fence_returns_the_writer() {
     let log = world.log(1);
     let (head, writer) = wake(&log, &db, 1).await;
     let segment = hot(&head);
-    writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    writer.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     // Its root was never flushed: the handover cannot verify.
     let cp = writer
         .checkpoint(Lsn(1), root_digest(b"never-flushed"), Lsn(0))
@@ -494,7 +497,7 @@ async fn a_refused_reseal_before_the_fence_returns_the_writer() {
     }
     assert_eq!(log.head(&db).await.unwrap(), Some(head));
     assert_eq!(
-        writer.append(Lsn(2), vec![rec(b"b")]).await.map(|a| a.end),
+        async { writer.send(Lsn(2), vec![rec(b"b")])?.await }.await.map(|a| a.end),
         Ok(Lsn(2))
     );
 }
@@ -508,7 +511,7 @@ async fn a_reseal_of_a_terminal_head_is_ended_and_returns_no_writer() {
     let db = world.db(103);
     let log = world.log(1);
     let (head, writer) = wake(&log, &db, 1).await;
-    writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    writer.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let ended = log
         .seal(
             &db,

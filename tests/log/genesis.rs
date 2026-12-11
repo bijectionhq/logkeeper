@@ -23,7 +23,7 @@ async fn genesis_uses_the_nodes_wall_clock() {
         hot(&head).genesis.nonce >> 64,
         issued.duration_since(UNIX_EPOCH).unwrap().as_millis()
     );
-    writer.append(Lsn(1), vec![rec(b"record")]).await.unwrap();
+    writer.send(Lsn(1), vec![rec(b"record")]).unwrap().await.unwrap();
 }
 
 #[tokio::test]
@@ -59,7 +59,7 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
     let db = world.db(40);
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    let a1 = w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let a1 = w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let chain = a1.chain;
     let parked = writer
         .seal(
@@ -183,7 +183,7 @@ async fn the_root_fetch_is_fixed_at_construction() {
     let db = world.db(49);
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    let app = w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    let app = w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let root = Bytes::from_static(b"r@1");
     let cp = w.checkpoint(Lsn(1), root_digest(&root), Lsn(0)).unwrap();
     world.roots.put(

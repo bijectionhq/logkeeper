@@ -20,11 +20,13 @@ pub async fn drop_segment_requires_verified_covering_checkpoint<H: LogHarness>(h
     let (first, first_w) = hot_seal(&log, &db, cold.version).await;
     let s1 = hot(&first);
     let app1 = first_w
-        .append(Lsn(1), vec![record(b"a")])
+        .send(Lsn(1), vec![record(b"a")])
+        .unwrap()
         .await
         .unwrap();
     let app2 = first_w
-        .append(Lsn(2), vec![record(b"b")])
+        .send(Lsn(2), vec![record(b"b")])
+        .unwrap()
         .await
         .unwrap();
     let root1_bytes = Bytes::from_static(b"r@1");
@@ -57,7 +59,8 @@ pub async fn drop_segment_requires_verified_covering_checkpoint<H: LogHarness>(h
     assert_eq!(log.read(&s1, Lsn(1), 10).await.unwrap().records.len(), 2);
 
     let app3 = second_w
-        .append(Lsn(3), vec![record(b"c")])
+        .send(Lsn(3), vec![record(b"c")])
+        .unwrap()
         .await
         .unwrap();
     let parked = log

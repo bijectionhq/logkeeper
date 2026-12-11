@@ -24,7 +24,8 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
     let old = world.log(1);
     let (head, w) = wake(&old, &db, 1).await;
     let app = w
-        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .send(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .unwrap()
         .await
         .unwrap();
     // RTDB parks before it moves: park at `E`, then end the cold head as a
@@ -173,5 +174,5 @@ async fn a_database_moved_to_another_pool_is_adopted_with_its_checkpoint() {
         &segment.genesis.predecessor,
         Predecessor::Checkpoint(cp) if cp.db == db
     ));
-    moved_writer.append(Lsn(3), vec![rec(b"c")]).await.unwrap();
+    moved_writer.send(Lsn(3), vec![rec(b"c")]).unwrap().await.unwrap();
 }

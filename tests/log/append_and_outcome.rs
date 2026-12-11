@@ -15,7 +15,7 @@ async fn the_last_commit_retries_then_an_idle_writer_can_be_fenced() {
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     world.keepers.drop_beacons(3);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
 
     let other = world.log(2);
     assert!(matches!(other.fence(&segment).await, Err(WriteError::Definite(Refusal::NotSilent { .. }))));
@@ -54,7 +54,8 @@ async fn no_append_before_the_writers_own_cas() {
     }
     assert_eq!(
         w
-            .append(Lsn(1), vec![rec(b"a")])
+            .send(Lsn(1), vec![rec(b"a")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(1))
@@ -73,13 +74,13 @@ async fn writer_rolls_segment_and_key_every_d_seg() {
     let writer = world.log(1);
     let (head, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&head);
-    w1.append(Lsn(1), vec![rec(b"before")]).await.unwrap();
+    w1.send(Lsn(1), vec![rec(b"before")]).unwrap().await.unwrap();
     assert!(!w1.needs_reseal());
 
     tokio::time::sleep(Duration::from_secs(3600)).await;
     assert!(w1.needs_reseal());
     assert_eq!(
-        w1.append(Lsn(2), vec![rec(b"too-late")]).await,
+        async { w1.send(Lsn(2), vec![rec(b"too-late")])?.await }.await,
         Err(WriteError::Definite(Refusal::Expired))
     );
 
@@ -88,7 +89,7 @@ async fn writer_rolls_segment_and_key_every_d_seg() {
     assert_ne!(s2.id, s1.id);
     assert_eq!(s2.genesis.base, Lsn(2));
     assert!(!w2.needs_reseal());
-    let a2 = w2.append(Lsn(2), vec![rec(b"after")]).await.unwrap();
+    let a2 = w2.send(Lsn(2), vec![rec(b"after")]).unwrap().await.unwrap();
     assert_eq!(a2.end, Lsn(2));
 }
 
@@ -105,15 +106,17 @@ async fn writer_rolls_segment_and_key_at_max_segment_records() {
 
     assert!(!w1.needs_reseal());
     w1
-        .append(Lsn(1), vec![rec(b"r1"), rec(b"r2")])
+        .send(Lsn(1), vec![rec(b"r1"), rec(b"r2")])
+        .unwrap()
         .await
         .unwrap();
     assert!(!w1.needs_reseal());
     // A batch that would exceed max_segment_records is refused before sealing.
     assert_eq!(
-        w1
-            .append(Lsn(3), vec![rec(b"r3"), rec(b"r4")])
-            .await,
+        async {
+            w1
+                .send(Lsn(3), vec![rec(b"r3"), rec(b"r4")])?.await
+        }.await,
         Err(WriteError::Definite(Refusal::Expired))
     );
     assert!(w1.needs_reseal());
@@ -124,12 +127,13 @@ async fn writer_rolls_segment_and_key_at_max_segment_records() {
     assert_ne!(s1.id, s2.id);
     assert!(!w2.needs_reseal());
     w2
-        .append(Lsn(3), vec![rec(b"r3"), rec(b"r4"), rec(b"r5")])
+        .send(Lsn(3), vec![rec(b"r3"), rec(b"r4"), rec(b"r5")])
+        .unwrap()
         .await
         .unwrap();
     assert!(w2.needs_reseal());
     assert_eq!(
-        w2.append(Lsn(6), vec![rec(b"r6")]).await,
+        async { w2.send(Lsn(6), vec![rec(b"r6")])?.await }.await,
         Err(WriteError::Definite(Refusal::Expired))
     );
     let page = writer.read(&s2, Lsn(3), 10).await.unwrap();
@@ -156,9 +160,10 @@ async fn max_segment_records_counts_unacknowledged_encryptions() {
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);
     assert_eq!(
-        w1
-            .append(Lsn(1), vec![rec(b"u1"), rec(b"u2")])
-            .await,
+        async {
+            w1
+                .send(Lsn(1), vec![rec(b"u1"), rec(b"u2")])?.await
+        }.await,
         Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append }))
     );
     // Zero positions were committed, yet 2 encryptions occurred under K_S -> must roll!
@@ -168,7 +173,7 @@ async fn max_segment_records_counts_unacknowledged_encryptions() {
     // The failed append broke the writer; it keeps reporting that refusal
     // rather than masking it as `Expired`.
     assert_eq!(
-        w1.append(Lsn(1), vec![rec(b"u3")]).await,
+        async { w1.send(Lsn(1), vec![rec(b"u3")])?.await }.await,
         Err(WriteError::Definite(Refusal::Unreachable))
     );
     // The roll happens on reseal: a fresh segment under a new key, based
@@ -177,7 +182,7 @@ async fn max_segment_records_counts_unacknowledged_encryptions() {
     assert_ne!(w2.segment().id, s1.id);
     let base = w2.segment().genesis.base;
     assert_eq!(
-        w2.append(base, vec![rec(b"u3")]).await.map(|a| a.end),
+        async { w2.send(base, vec![rec(b"u3")])?.await }.await.map(|a| a.end),
         Ok(base)
     );
 }
@@ -192,11 +197,12 @@ async fn a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch() {
     let writer = world.log(1);
     let (woke, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&woke);
-    w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w1.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     assert_eq!(
-        w1
-            .append(Lsn(2), vec![rec(b"b"), rec(b"c")])
-            .await,
+        async {
+            w1
+                .send(Lsn(2), vec![rec(b"b"), rec(b"c")])?.await
+        }.await,
         Err(WriteError::Definite(Refusal::Expired))
     );
     for keeper in members(&s1) {
@@ -208,7 +214,8 @@ async fn a_pre_send_roll_is_expired_and_no_keeper_holds_the_batch() {
     assert_eq!(s2.genesis.base, Lsn(2));
     assert_eq!(
         w2
-            .append(Lsn(2), vec![rec(b"b"), rec(b"c")])
+            .send(Lsn(2), vec![rec(b"b"), rec(b"c")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(3))
@@ -224,10 +231,10 @@ async fn every_member_expiring_is_expired() {
     let (writer, port) = world.expiring_log(1);
     let (woke, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&woke);
-    w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w1.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     port.expire.lock().extend(members(&s1));
     assert_eq!(
-        w1.append(Lsn(2), vec![rec(b"b")]).await,
+        async { w1.send(Lsn(2), vec![rec(b"b")])?.await }.await,
         Err(WriteError::Definite(Refusal::Expired))
     );
     for keeper in members(&s1) {
@@ -240,7 +247,8 @@ async fn every_member_expiring_is_expired() {
     assert_eq!(s2.genesis.base, Lsn(2));
     assert_eq!(
         w2
-            .append(Lsn(2), vec![rec(b"b")])
+            .send(Lsn(2), vec![rec(b"b")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(2))
@@ -257,11 +265,11 @@ async fn a_minority_accept_among_expiries_is_unknown() {
     let (writer, port) = world.expiring_log(1);
     let (woke, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&woke);
-    w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w1.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let m = members(&s1);
     port.expire.lock().extend([m[1], m[2]]);
     assert_eq!(
-        w1.append(Lsn(2), vec![rec(b"b")]).await,
+        async { w1.send(Lsn(2), vec![rec(b"b")])?.await }.await,
         Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append }))
     );
     assert_eq!(world.keepers.state(m[0], s1.id).unwrap().accepted, Lsn(2));
@@ -276,14 +284,15 @@ async fn a_minority_accept_among_expiries_is_unknown() {
     if landed {
         assert_eq!(held, vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")]);
         assert_eq!(
-            w2.append(Lsn(2), vec![rec(b"b")]).await,
+            async { w2.send(Lsn(2), vec![rec(b"b")])?.await }.await,
             Err(WriteError::Definite(Refusal::Gap { accepted: Lsn(2) }))
         );
     } else {
         assert_eq!(held, vec![Bytes::from_static(b"a")]);
         assert_eq!(
             w2
-                .append(Lsn(2), vec![rec(b"b")])
+                .send(Lsn(2), vec![rec(b"b")])
+                .unwrap()
                 .await
                 .map(|a| a.end),
             Ok(Lsn(2))
@@ -301,10 +310,10 @@ async fn a_fenced_writer_refuses_definitely_before_sending() {
     let writer = world.log(1);
     let (woke, w) = wake(&writer, &db, 1).await;
     let segment = hot(&woke);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     writer.fence(&segment).await.unwrap();
     assert_eq!(
-        w.append(Lsn(2), vec![rec(b"b")]).await,
+        async { w.send(Lsn(2), vec![rec(b"b")])?.await }.await,
         Err(WriteError::Definite(Refusal::Fenced))
     );
     world.assert_none_above(&segment, Lsn(1));
@@ -321,12 +330,12 @@ async fn a_fenced_reply_with_a_minority_accept_is_unknown() {
     let (writer, port) = world.expiring_log(1);
     let (woke, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&woke);
-    w1.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w1.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let m = members(&s1);
     port.fence.lock().insert(m[1]);
     port.expire.lock().insert(m[2]);
     assert_eq!(
-        w1.append(Lsn(2), vec![rec(b"b")]).await,
+        async { w1.send(Lsn(2), vec![rec(b"b")])?.await }.await,
         Err(WriteError::Unknown(Unknown {
             cause: UnknownCause::Append
         }))
@@ -353,10 +362,10 @@ async fn append_out_of_turn_is_a_gap_and_sends_nothing() {
     let writer = world.log(1);
     let (woke, w) = wake(&writer, &db, 1).await;
     let segment = hot(&woke);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     for at in [Lsn(1), Lsn(3), Lsn(9)] {
         assert_eq!(
-            w.append(at, vec![rec(b"x")]).await,
+            async { w.send(at, vec![rec(b"x")])?.await }.await,
             Err(WriteError::Definite(Refusal::Gap { accepted: Lsn(1) }))
         );
     }
@@ -364,7 +373,8 @@ async fn append_out_of_turn_is_a_gap_and_sends_nothing() {
     assert!(!w.needs_reseal());
     assert_eq!(
         w
-            .append(Lsn(2), vec![rec(b"b")])
+            .send(Lsn(2), vec![rec(b"b")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(2))
@@ -380,12 +390,13 @@ async fn an_oversized_batch_is_too_large_and_sends_nothing() {
     let writer = world.log(1);
     let (woke, w) = wake(&writer, &db, 1).await;
     let segment = hot(&woke);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let max = logkeeper_contract::MAX_APPEND_RECORDS;
     assert_eq!(
-        w
-            .append(Lsn(2), vec![rec(b"x"); max + 1])
-            .await,
+        async {
+            w
+                .send(Lsn(2), vec![rec(b"x"); max + 1])?.await
+        }.await,
         Err(WriteError::Definite(Refusal::TooLarge { max }))
     );
     world.assert_none_above(&segment, Lsn(1));
@@ -402,12 +413,12 @@ async fn a_degraded_writer_refuses_definitely_before_sending() {
     let writer = world.log(1);
     let (woke, w) = wake(&writer, &db, 1).await;
     let segment = hot(&woke);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let m = members(&segment);
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);
     assert_eq!(
-        w.append(Lsn(2), vec![rec(b"b")]).await,
+        async { w.send(Lsn(2), vec![rec(b"b")])?.await }.await,
         Err(WriteError::Unknown(Unknown {
             cause: UnknownCause::Append
         }))
@@ -416,7 +427,7 @@ async fn a_degraded_writer_refuses_definitely_before_sending() {
     world.keepers.restart(m[2]);
     assert!(w.needs_reseal());
     assert_eq!(
-        w.append(Lsn(3), vec![rec(b"c")]).await,
+        async { w.send(Lsn(3), vec![rec(b"c")])?.await }.await,
         Err(WriteError::Definite(Refusal::Unreachable))
     );
     world.assert_none_above(&segment, Lsn(2));
@@ -439,7 +450,7 @@ async fn missing_slots_use_the_head_chain_to_distinguish_a_fence() {
     let next = hot(&new_head);
     port.missing.lock().extend(members(&segment));
     assert_eq!(
-        old_writer.append(Lsn(1), vec![rec(b"late")]).await,
+        async { old_writer.send(Lsn(1), vec![rec(b"late")])?.await }.await,
         Err(WriteError::Definite(Refusal::Fenced)),
     );
 
@@ -448,7 +459,7 @@ async fn missing_slots_use_the_head_chain_to_distinguish_a_fence() {
     let (head, current) = wake(&writer, &db, 1).await;
     port.missing.lock().extend(members(&hot(&head)));
     assert_eq!(
-        current.append(Lsn(1), vec![rec(b"unresolved")]).await,
+        async { current.send(Lsn(1), vec![rec(b"unresolved")])?.await }.await,
         Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append })),
     );
     assert_ne!(segment.id, next.id);

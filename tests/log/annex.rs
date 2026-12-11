@@ -117,7 +117,7 @@ async fn a_displaced_seal_retries_both_definite_and_ambiguous_register_losses() 
         assert_eq!(hot.annex, annex);
         assert_eq!(host.head(&db).await.unwrap(), Some(hot));
         assert_eq!(
-            writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap().end,
+            writer.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap().end,
             Lsn(1)
         );
     }
@@ -153,7 +153,7 @@ async fn a_displaced_seal_refuses_a_lifecycle_change() {
     assert_eq!(*current, hot);
     assert_eq!(owner.head(&db).await.unwrap(), Some(hot));
     assert_eq!(
-        writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap().end,
+        writer.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap().end,
         Lsn(1)
     );
 }
@@ -190,7 +190,7 @@ async fn an_ambiguous_winning_seal_keeps_its_installation_version_after_an_annex
     assert_eq!(updated.annex, annex);
     assert_eq!(host.head(&db).await.unwrap(), Some(updated));
     assert_eq!(
-        writer.append(Lsn(1), vec![rec(b"a")]).await.unwrap().end,
+        writer.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap().end,
         Lsn(1)
     );
 }

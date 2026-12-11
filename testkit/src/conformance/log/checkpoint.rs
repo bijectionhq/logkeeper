@@ -21,8 +21,8 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
     let (head, head_w) = hot_seal(&log, &db, cold.version).await;
     let segment = hot(&head);
     assert_eq!(head_w.segment(), &segment);
-    let app1 = head_w.append(Lsn(1), vec![record(b"a")]).await.unwrap();
-    let app2 = head_w.append(Lsn(2), vec![record(b"b")]).await.unwrap();
+    let app1 = head_w.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap();
+    let app2 = head_w.send(Lsn(2), vec![record(b"b")]).unwrap().await.unwrap();
     let chain = app2.chain;
     let park = |through| Next::Park {
         root: Bytes::from_static(b"r1"),
@@ -89,7 +89,8 @@ pub async fn cold_reroots_move_strictly_forward_and_collapse<H: LogHarness>(harn
         .unwrap();
     let (woke, woke_w) = hot_seal(&log, &db, cold.version).await;
     let app = woke_w
-        .append(Lsn(1), vec![record(b"a"), record(b"b")])
+        .send(Lsn(1), vec![record(b"a"), record(b"b")])
+        .unwrap()
         .await
         .unwrap();
     let parked_chain = app.chain;
@@ -198,7 +199,7 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
     let (woke, woke_w) = hot_seal(&log, &db, cold.version).await;
     assert_eq!(woke_w.segment(), &hot(&woke));
     let app = woke_w
-        .append(
+        .send(
             Lsn(1),
             vec![
                 Record::masking(Bytes::from_static(b"a"), [0; 32]),
@@ -206,6 +207,7 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
                 record(b"c"),
             ],
         )
+        .unwrap()
         .await
         .unwrap();
     assert_eq!(app.end, Lsn(3));
@@ -473,7 +475,7 @@ pub async fn a_move_from_hot_needs_a_checkpoint_at_the_end<H: LogHarness>(harnes
         Err(WriteError::Definite(Refusal::InvalidBasis))
     );
     assert!(!log.query(&segment).await.unwrap().fenced);
-    let app2 = writer.append(Lsn(2), vec![record(b"b")]).await.unwrap();
+    let app2 = writer.send(Lsn(2), vec![record(b"b")]).unwrap().await.unwrap();
     assert_eq!(app2.end, Lsn(2));
     let root = Bytes::from_static(b"r@1");
     let cp = writer

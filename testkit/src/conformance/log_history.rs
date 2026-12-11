@@ -301,7 +301,7 @@ impl Recorder {
             count: records.len() as u64,
         };
         let invoked = self.tick();
-        let result = writer.append(at, records).await;
+        let result = async { writer.send(at, records)?.await }.await;
         let outcome = match &result {
             Ok(appended) => Outcome::Appended(appended.end),
             Err(error) => Outcome::Failed(error.clone()),

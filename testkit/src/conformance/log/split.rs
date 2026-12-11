@@ -88,7 +88,7 @@ pub(super) async fn a_hot_split_settles_and_closes_the_source<H: LogHarness>(har
     );
     assert_eq!(owner.fence(&segment).await, Err(ended.clone()));
     assert_eq!(
-        writer.append(Lsn(2), vec![record(b"b")]).await,
+        async { writer.send(Lsn(2), vec![record(b"b")])?.await }.await,
         Err(ended.clone())
     );
     assert!(
@@ -173,7 +173,7 @@ pub(super) async fn invalid_split_successors_are_refused_before_any_fence<H: Log
         assert!(!log.query(&segment).await.unwrap().fenced);
     }
     assert_eq!(
-        writer.append(Lsn(2), vec![record(b"b")]).await.unwrap().end,
+        writer.send(Lsn(2), vec![record(b"b")]).unwrap().await.unwrap().end,
         Lsn(2)
     );
 }

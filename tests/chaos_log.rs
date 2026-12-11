@@ -2546,9 +2546,10 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         && let Some(seg) = active_seg.clone()
     {
         if let Some(writer) = writers.get(&seg.id) {
-            let _ = writer
-                .append(Lsn(1), vec![Record::plain(b"unflushed".to_vec(), [0; 32])])
-                .await;
+            let _ = async {
+                writer
+                    .send(Lsn(1), vec![Record::plain(b"unflushed".to_vec(), [0; 32])])?.await
+            }.await;
         }
         let k0 = seg.genesis.members[0].keeper;
         let k1 = seg.genesis.members[1].keeper;
@@ -2636,7 +2637,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 }
                 let at = active_next_lsn;
                 let inv = next_tick();
-                let res = writers[&seg.id].append(at, batch.clone()).await;
+                let res = async { writers[&seg.id].send(at, batch.clone())?.await }.await;
                 let ret = next_tick();
                 match res {
                     Ok(app) => {
@@ -2832,9 +2833,10 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     let inv = next_tick();
                     let res = match writers.get(&old_seg.id) {
                         Some(writer) => {
-                            writer
-                                .append(old_lsn, vec![Record::plain(b"stale".to_vec(), [0; 32])])
-                                .await
+                            async {
+                                writer
+                                    .send(old_lsn, vec![Record::plain(b"stale".to_vec(), [0; 32])])?.await
+                            }.await
                         }
                         // Never held (an ambiguous install): nothing can append.
                         None => Err(WriteError::Definite(Refusal::NotWriter)),
@@ -3259,12 +3261,13 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 counts.stale_writer_attempts += 1;
                 if let Some(writer) = writers.get(&pre_park_seg.id) {
                     assert!(
-                        writer
-                            .append(
-                                pre_park_lsn,
-                                vec![Record::plain(b"pre-park".to_vec(), [0; 32])]
-                            )
-                            .await
+                        async {
+                            writer
+                                .send(
+                                    pre_park_lsn,
+                                    vec![Record::plain(b"pre-park".to_vec(), [0; 32])]
+                                )?.await
+                        }.await
                             .is_err(),
                         "seed {seed}: stale pre-park writer append succeeded!"
                     );
@@ -3371,10 +3374,11 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 assert_eq!(c_seg.genesis.base, Lsn(cap.0 + 1));
                 assert_eq!(c_seg.genesis.masking_base, f_mask);
                 let _ = writers[&c_seg.id]
-                    .append(
+                    .send(
                         Lsn(cap.0 + 1),
                         vec![Record::plain(b"child".to_vec(), [0; 32])],
                     )
+                    .unwrap()
                     .await
                     .expect("child append");
 

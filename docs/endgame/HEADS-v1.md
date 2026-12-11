@@ -430,7 +430,7 @@ its members. An inclusion proof for an earlier segment starts its walk with the 
 genesis, and records past the sealed end are refused. A parked split follows its existing root basis.
 
 A split is irrevocable. Once observed, `Heads::seal` returns `Definite(Ended { current })` even with
-a stale expected version. `Writer::append` and `Maintenance::fence` check the source head before
+a stale expected version. `Writer::send` and `Maintenance::fence` check the source head before
 sending to keepers, including on a node that did not seal it. `Writer::reseal` returns `Ended` without
 a writer. Failure to read the head refuses the write before any keeper request. A call already in
 flight can overlap the split. Quorum fencing bounds its effects and existing ambiguous append

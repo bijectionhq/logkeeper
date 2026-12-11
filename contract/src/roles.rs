@@ -18,7 +18,7 @@ use logkeeper_law as law;
 
 use crate::advances::{AdvanceStream, FeedKeyRange, HeldAdvance, OwnerCursor, OwnerPage};
 use crate::api::{
-    Appended, BoxFuture, Feed, Fresh, Page, Pending, Query, RecoveryBound, Witnessed,
+    BoxFuture, Feed, Fresh, Page, Pending, Query, RecoveryBound, Witnessed,
 };
 use crate::basis::{Predecessor, RootFetch};
 use crate::checkpoint::{Checkpoint, CheckpointEvidence};
@@ -300,7 +300,7 @@ pub trait SegmentReads: Send + Sync {
 /// `Copy`. Dropping it zeroizes its signer, its data key `K_S` and the
 /// signers of its own sealed predecessors, and stops its beacons. Dropping
 /// it does not fence the segment. Holding it never implies liveness: any
-/// member may have fenced the segment, and only an `append` or
+/// member may have fenced the segment, and only a `send` or
 /// `needs_reseal` tells.
 ///
 /// A writer cannot be cloned:
@@ -342,15 +342,6 @@ pub trait Writer: Send + Sync {
     /// refuses `Busy` keeps this default, which is always ready.
     fn ready(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
-    }
-
-    /// `send(at, records)`, then its outcome: the one way to append, never
-    /// overridden. The position is claimed when `append` is called, not when
-    /// its future is first polled, so appends called in order claim in order
-    /// however their futures are awaited.
-    fn append<'a>(&'a self, at: Lsn, records: Vec<Record>) -> BoxFuture<'a, WriteResult<Appended>> {
-        let pending = self.send(at, records);
-        Box::pin(async move { pending?.await })
     }
 
     /// SPEC §3.3: a [`Checkpoint`] for the durable root digest `root` and

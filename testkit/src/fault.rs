@@ -723,11 +723,11 @@ mod tests {
             let writer = writer.unwrap();
             log.inject(LogCall::Append, WriteError::unknown(UnknownCause::Append));
             assert_eq!(
-                writer.append(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).await.err(),
+                async { writer.send(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])])?.await }.await.err(),
                 Some(WriteError::unknown(UnknownCause::Append))
             );
             // The faulted batch committed nothing: the next append is at 1.
-            let appended = writer.append(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).await.unwrap();
+            let appended = writer.send(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).unwrap().await.unwrap();
             assert_eq!(appended.end, Lsn(1));
 
             log.inject(LogCall::CommittedSeal, Refusal::Uncommitted { commit: Lsn(0) }.into());
@@ -766,19 +766,19 @@ mod tests {
             assert_eq!(faulted.await.err(), Some(WriteError::unknown(UnknownCause::Append)));
             assert_eq!(later.await.err(), Some(WriteError::unknown(UnknownCause::Append)));
             assert_eq!(log.query(writer.segment()).await.unwrap().target, Lsn(0));
-            let appended = writer.append(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).await.unwrap();
+            let appended = writer.send(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).unwrap().await.unwrap();
             assert_eq!(appended.end, Lsn(1));
 
             log.inject(LogCall::Append, Refusal::Unreachable.into());
             assert_eq!(
-                writer.append(Lsn(2), vec![Record::plain(&b"b"[..], [0; 32])]).await.err(),
+                async { writer.send(Lsn(2), vec![Record::plain(&b"b"[..], [0; 32])])?.await }.await.err(),
                 Some(Refusal::Unreachable.into())
             );
             assert_eq!(
-                writer.append(Lsn(3), vec![Record::plain(&b"c"[..], [0; 32])]).await.err(),
+                async { writer.send(Lsn(3), vec![Record::plain(&b"c"[..], [0; 32])])?.await }.await.err(),
                 Some(Refusal::Unreachable.into())
             );
-            assert_eq!(writer.append(Lsn(2), vec![Record::plain(&b"b"[..], [0; 32])]).await.map(|a| a.end), Ok(Lsn(2)));
+            assert_eq!(async { writer.send(Lsn(2), vec![Record::plain(&b"b"[..], [0; 32])])?.await }.await.map(|a| a.end), Ok(Lsn(2)));
         });
     }
 
@@ -798,7 +798,7 @@ mod tests {
                 .unwrap()
                 .into_parts();
             let writer = writer.unwrap();
-            let appended = writer.append(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).await.unwrap();
+            let appended = writer.send(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).unwrap().await.unwrap();
             let sent = writer.committed_seal(appended.end).unwrap();
             let equivocated = WriteError::unknown(UnknownCause::Equivocated {
                 held: None,
@@ -807,7 +807,7 @@ mod tests {
             log.inject(LogCall::Append, equivocated.clone());
             assert!(!writer.needs_reseal());
             assert_eq!(
-                writer.append(Lsn(2), vec![Record::plain(&b"b"[..], [0; 32])]).await.err(),
+                async { writer.send(Lsn(2), vec![Record::plain(&b"b"[..], [0; 32])])?.await }.await.err(),
                 Some(equivocated)
             );
             assert!(writer.needs_reseal());
@@ -815,7 +815,7 @@ mod tests {
             // appended.
             log.inject(LogCall::Append, WriteError::unknown(UnknownCause::Append));
             assert_eq!(
-                writer.append(Lsn(2), vec![Record::plain(&b"b"[..], [0; 32])]).await.err(),
+                async { writer.send(Lsn(2), vec![Record::plain(&b"b"[..], [0; 32])])?.await }.await.err(),
                 Some(Refusal::Fenced.into())
             );
             assert_eq!(log.pending(LogCall::Append), 1);
@@ -838,11 +838,11 @@ mod tests {
             .into();
             log.inject(LogCall::Append, definite.clone());
             assert_eq!(
-                writer.append(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).await.err(),
+                async { writer.send(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])])?.await }.await.err(),
                 Some(definite)
             );
             assert_eq!(
-                writer.append(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).await.err(),
+                async { writer.send(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])])?.await }.await.err(),
                 Some(Refusal::Fenced.into())
             );
         });
@@ -875,7 +875,7 @@ mod tests {
             assert_ne!(writer.segment().id, segment);
             log.inject(LogCall::Append, Refusal::Fenced.into());
             assert_eq!(
-                writer.append(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).await.err(),
+                async { writer.send(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])])?.await }.await.err(),
                 Some(WriteError::Definite(Refusal::Fenced))
             );
 

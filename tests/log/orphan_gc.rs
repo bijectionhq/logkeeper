@@ -289,7 +289,8 @@ async fn an_orphan_named_by_a_checkpoint_or_root_is_kept() {
     let (head, writer) = wake(&log, &db, 1).await;
     let s1 = hot(&head);
     let app = writer
-        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .send(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .unwrap()
         .await
         .unwrap();
     let parked = sealed_head(

@@ -283,7 +283,8 @@ pub async fn a_terminal_memo_over_the_limit_is_too_large<H: LogHarness>(harness:
     assert_eq!(log.head(&db).await.unwrap(), Some(woke.clone()));
     assert!(!log.query(&segment).await.unwrap().fenced);
     assert_eq!(
-        writer.append(Lsn(2), vec![record(b"b")])
+        writer.send(Lsn(2), vec![record(b"b")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(2))

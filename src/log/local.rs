@@ -325,9 +325,10 @@ mod tests {
 
         assert!(!writer.needs_reseal());
         assert_eq!(
-            writer
-                .append(Lsn(1), vec![Record::plain(Bytes::new(), [0; 32])])
-                .await,
+            async {
+                writer
+                    .send(Lsn(1), vec![Record::plain(Bytes::new(), [0; 32])])?.await
+            }.await,
             Err(WriteError::Definite(Refusal::Fenced)),
         );
         assert!(writer.needs_reseal());

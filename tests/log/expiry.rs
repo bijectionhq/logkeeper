@@ -26,7 +26,7 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
         assert!(state.is_fenced() && state.accepted == segment.genesis.predecessor_end());
     }
     assert_eq!(
-        w.append(Lsn(1), vec![rec(b"a")]).await,
+        async { w.send(Lsn(1), vec![rec(b"a")])?.await }.await,
         Err(WriteError::Definite(Refusal::Expired))
     );
     assert!(w.needs_reseal());
@@ -36,7 +36,8 @@ async fn an_expired_empty_segment_makes_the_writer_self_seal() {
     assert_eq!(fresh.genesis.base, Lsn(1));
     assert_eq!(
         w_fresh
-            .append(Lsn(1), vec![rec(b"a")])
+            .send(Lsn(1), vec![rec(b"a")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(1))
@@ -64,7 +65,8 @@ async fn a_segment_with_a_record_is_never_expired() {
     let (woke, w) = wake(&writer, &db, 1).await;
     let segment = hot(&woke);
     w
-        .append(Lsn(1), vec![rec(b"a")])
+        .send(Lsn(1), vec![rec(b"a")])
+        .unwrap()
         .await
         .unwrap();
     tokio::time::sleep(EXPIRY * 3).await;
@@ -74,7 +76,8 @@ async fn a_segment_with_a_record_is_never_expired() {
     }
     assert_eq!(
         w
-            .append(Lsn(2), vec![rec(b"b")])
+            .send(Lsn(2), vec![rec(b"b")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(2))
@@ -95,7 +98,8 @@ async fn a_segment_younger_than_the_expiry_is_kept() {
     }
     assert_eq!(
         w
-            .append(Lsn(1), vec![rec(b"a")])
+            .send(Lsn(1), vec![rec(b"a")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(1))
@@ -126,11 +130,12 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
     let s1 = hot(&first);
     let masking = Record::masking(Bytes::from_static(b"m"), [0; 32]);
     w1
-        .append(Lsn(1), vec![rec(b"a"), masking, rec(b"b")])
+        .send(Lsn(1), vec![rec(b"a"), masking, rec(b"b")])
+        .unwrap()
         .await
         .unwrap();
     // Piggybacks commit 3.
-    w1.append(Lsn(4), vec![rec(b"c")]).await.unwrap();
+    w1.send(Lsn(4), vec![rec(b"c")]).unwrap().await.unwrap();
     let (second, w2) = hot_parts(
         writer
             .seal(&db, first.version, Next::Hot { checkpoint: None })
@@ -138,7 +143,7 @@ async fn a_tombstone_reports_no_scalar_below_its_live_segment() {
             .unwrap(),
     );
     let s2 = hot(&second);
-    w2.append(Lsn(5), vec![rec(b"d")]).await.unwrap();
+    w2.send(Lsn(5), vec![rec(b"d")]).unwrap().await.unwrap();
     let chain = members(&s2)
         .into_iter()
         .find_map(|k| world.keepers.state(k, s2.id)?.tip)

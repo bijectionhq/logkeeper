@@ -22,16 +22,18 @@ async fn t2_a_reader_never_answers_an_uncommitted_target() {
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     w
-        .append(Lsn(1), vec![rec(b"a")])
+        .send(Lsn(1), vec![rec(b"a")])
+        .unwrap()
         .await
         .unwrap();
     let m = members(&segment);
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);
     assert_eq!(
-        w
-            .append(Lsn(2), vec![rec(b"only-one")])
-            .await,
+        async {
+            w
+                .send(Lsn(2), vec![rec(b"only-one")])?.await
+        }.await,
         Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append }))
     );
     assert_eq!(
@@ -107,7 +109,7 @@ async fn t2_a_read_after_an_ack_sees_it() {
     let writer = world.log(1);
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     let reader = world.log(2);
     let target = |fresh: ReadResult<Fresh>| match fresh {
         Ok(Fresh::Hot { query, .. }) => query.target,
@@ -115,10 +117,10 @@ async fn t2_a_read_after_an_ack_sees_it() {
     };
     assert_eq!(target(reader.fresh(&db).await), Lsn(1));
     // The ack lands between the two reads.
-    w.append(Lsn(2), vec![rec(b"b")]).await.unwrap();
+    w.send(Lsn(2), vec![rec(b"b")]).unwrap().await.unwrap();
     assert_eq!(target(reader.fresh(&db).await), Lsn(2));
     // Concurrent reads invoked after the ack all see it.
-    w.append(Lsn(3), vec![rec(b"c")]).await.unwrap();
+    w.send(Lsn(3), vec![rec(b"c")]).unwrap().await.unwrap();
     let (x, y) = tokio::join!(reader.fresh(&db), reader.fresh(&db));
     assert!(target(x) >= Lsn(3) && target(y) >= Lsn(3));
 }
@@ -133,7 +135,8 @@ async fn t2_a_fenced_quorum_sends_the_reader_back_to_the_head() {
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
     w
-        .append(Lsn(1), vec![rec(b"a")])
+        .send(Lsn(1), vec![rec(b"a")])
+        .unwrap()
         .await
         .unwrap();
     let reader = world.log(3);
@@ -152,7 +155,8 @@ async fn t2_a_fenced_quorum_sends_the_reader_back_to_the_head() {
     assert_eq!(query.answerable(Lsn(1)), Answer::Reread);
     let successor = hot(&moved);
     w_next
-        .append(Lsn(2), vec![rec(b"b")])
+        .send(Lsn(2), vec![rec(b"b")])
+        .unwrap()
         .await
         .unwrap();
     match reader.fresh(&db).await.unwrap() {
@@ -174,7 +178,8 @@ async fn reads_of_old_segments_stop_at_the_recorded_end() {
     let (first, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&first);
     w1
-        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .send(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .unwrap()
         .await
         .unwrap();
     let (second, w2) = hot_parts(
@@ -184,7 +189,7 @@ async fn reads_of_old_segments_stop_at_the_recorded_end() {
             .unwrap(),
     );
     let s2 = hot(&second);
-    w2.append(Lsn(3), vec![rec(b"c")]).await.unwrap();
+    w2.send(Lsn(3), vec![rec(b"c")]).unwrap().await.unwrap();
     let (third, _w3) = hot_parts(
         writer
             .seal(&db, second.version, Next::Hot { checkpoint: None })
@@ -211,7 +216,8 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
     let (head, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&head);
     let a2 = w1
-        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .send(Lsn(1), vec![rec(b"a"), rec(b"b")])
+        .unwrap()
         .await
         .unwrap();
     let root2 = Bytes::from_static(b"r2");
@@ -229,7 +235,7 @@ async fn a_change_feed_walks_the_segment_chain_down_to_the_history() {
     let moved = writer.head(&db).await.unwrap().unwrap();
     let s2 = hot(&moved);
     assert_eq!(w2.segment(), &s2);
-    let a3 = w2.append(Lsn(3), vec![rec(b"c")]).await.unwrap();
+    let a3 = w2.send(Lsn(3), vec![rec(b"c")]).unwrap().await.unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     let reader = world.log(2);
@@ -368,7 +374,7 @@ async fn a_keeper_restart_keeps_beacon_commit_for_fresh_reads() {
     let segment = hot(&woke);
     let m = members(&segment);
     world.keepers.cut(key(1), m[2], true);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
 
     tokio::time::sleep(Duration::from_millis(50)).await;
     for keeper in [m[0], m[1]] {
@@ -405,7 +411,7 @@ async fn single_reader_rule_one_fenced_plus_one_unfenced_is_fenced_at_once() {
     let writer = world.log(1);
     let (head, w1) = wake(&writer, &db, 1).await;
     let s1 = hot(&head);
-    w1.append(Lsn(1), vec![rec(b"one")]).await.unwrap();
+    w1.send(Lsn(1), vec![rec(b"one")]).unwrap().await.unwrap();
     let m = members(&s1);
 
     // Fence m[0] only (partial fence). Delay m[2] (unfenced) by 10s so m[0]
@@ -438,7 +444,7 @@ async fn single_reader_rule_one_fenced_plus_one_unfenced_is_fenced_at_once() {
     world.keepers.delay(m[2], Duration::ZERO);
     let w2 = w1.reseal(None).await.unwrap();
     let s2 = w2.segment().clone();
-    w2.append(Lsn(2), vec![rec(b"two")]).await.unwrap();
+    w2.send(Lsn(2), vec![rec(b"two")]).unwrap().await.unwrap();
     match reader.fresh(&db).await.unwrap() {
         Fresh::Hot { segment, query, .. } => {
             assert_eq!(segment, s2);
@@ -476,7 +482,7 @@ async fn fresh_never_trusts_a_cached_cold_head() {
             .unwrap(),
     );
     let seg = hot(&hot_head);
-    w.append(Lsn(1), vec![rec(b"woke")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"woke")]).unwrap().await.unwrap();
 
     // Reader's next fresh read re-reads the head register and sees Hot @ Lsn(1).
     match reader.fresh(&db).await.unwrap() {
@@ -503,7 +509,7 @@ async fn live_reader_refuses_mismatching_plaintext_commitments() {
     let mut second = rec(b"b");
     first.plain_commit = [1; 32];
     second.plain_commit = [2; 32];
-    writer.append(Lsn(1), vec![first, second]).await.unwrap();
+    writer.send(Lsn(1), vec![first, second]).unwrap().await.unwrap();
     for _ in 0..8 {
         if reader.query(&segment).await.unwrap().commit == Lsn(2) {
             break;

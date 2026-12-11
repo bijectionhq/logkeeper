@@ -23,8 +23,8 @@ pub async fn pipelined_sends_claim_in_call_order_and_commit_in_order<H: LogHarne
     let (head, writer) = hot_seal(&log, &db, cold.version).await;
     // Each append claims its position when called, however its future is
     // then awaited: the later one first here.
-    let first = writer.append(Lsn(1), vec![record(b"a")]);
-    let second = writer.append(Lsn(2), vec![record(b"b")]);
+    let first = writer.send(Lsn(1), vec![record(b"a")]).unwrap();
+    let second = writer.send(Lsn(2), vec![record(b"b")]).unwrap();
     assert_eq!(second.await.map(|appended| appended.end), Ok(Lsn(2)));
     assert_eq!(first.await.map(|appended| appended.end), Ok(Lsn(1)));
     let pending: Vec<_> = (3..=6)
@@ -38,10 +38,10 @@ pub async fn pipelined_sends_claim_in_call_order_and_commit_in_order<H: LogHarne
         assert_eq!(pending.await.map(|appended| appended.end), Ok(Lsn(at)));
     }
     assert_eq!(
-        writer.append(Lsn(9), vec![record(b"out of turn")]).await,
+        async { writer.send(Lsn(9), vec![record(b"out of turn")])?.await }.await,
         Err(WriteError::Definite(Refusal::Gap { accepted: Lsn(6) })),
     );
-    assert_eq!(writer.append(Lsn(7), vec![record(b"in turn")]).await.map(|appended| appended.end), Ok(Lsn(7)));
+    assert_eq!(async { writer.send(Lsn(7), vec![record(b"in turn")])?.await }.await.map(|appended| appended.end), Ok(Lsn(7)));
     let query = harness.node(2).query(&hot(&head)).await.unwrap();
     assert_eq!(query.target, Lsn(7));
 }
@@ -55,7 +55,7 @@ pub async fn a_separate_handles_roll_retires_the_writer_epoch<H: LogHarness>(har
     let (current, _writer) = hot_seal(&coordinator, &db, installed.version).await;
     assert_ne!(hot(&installed).id, hot(&current).id);
     assert_eq!(
-        old.append(Lsn(1), vec![record(b"late")]).await,
+        async { old.send(Lsn(1), vec![record(b"late")])?.await }.await,
         Err(WriteError::Definite(Refusal::Fenced)),
     );
 }
@@ -68,7 +68,8 @@ pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
     let (head, head_w) = hot_seal(&log, &db, cold.version).await;
     let segment = hot(&head);
     head_w
-        .append(Lsn(1), vec![record(b"a")])
+        .send(Lsn(1), vec![record(b"a")])
+        .unwrap()
         .await
         .unwrap();
     let certificate = log.fence(&segment).await.unwrap();
@@ -82,7 +83,7 @@ pub async fn fence_is_seen_by_query<H: LogHarness>(harness: &H) {
     assert!(query.fenced);
     assert!(!query.committed());
     assert!(matches!(
-        head_w.append(Lsn(2), vec![record(b"b")]).await,
+        async { head_w.send(Lsn(2), vec![record(b"b")])?.await }.await,
         Err(WriteError::Definite(Refusal::Fenced)) | Err(WriteError::Unknown(_))
     ));
 }
@@ -94,7 +95,8 @@ pub async fn non_writer_fence_waits_for_silence<H: LogHarness>(harness: &H) {
     let (head, head_w) = hot_seal(&writer, &db, cold.version).await;
     assert_eq!(head_w.segment(), &hot(&head));
     head_w
-        .append(Lsn(1), vec![record(b"a")])
+        .send(Lsn(1), vec![record(b"a")])
+        .unwrap()
         .await
         .unwrap();
     if harness.quiet() > Duration::from_millis(200) {
@@ -117,7 +119,8 @@ pub async fn non_writer_fence_waits_for_silence<H: LogHarness>(harness: &H) {
         if matches!(refused, Err(WriteError::Definite(Refusal::NotSilent { .. }))) {
             assert_eq!(
                 head_w
-                    .append(Lsn(2), vec![record(b"b")])
+                    .send(Lsn(2), vec![record(b"b")])
+                    .unwrap()
                     .await
                     .map(|a| a.end),
                 Ok(Lsn(2))
@@ -134,7 +137,8 @@ pub async fn handover_checkpoints_verify_before_fencing<H: LogHarness>(harness: 
     let (head, head_w) = hot_seal(&log, &db, cold.version).await;
     let seg = hot(&head);
     let app = head_w
-        .append(Lsn(1), vec![record(b"a"), record(b"b")])
+        .send(Lsn(1), vec![record(b"a"), record(b"b")])
+        .unwrap()
         .await
         .unwrap();
     let root_bytes = Bytes::from_static(b"flush-0");
@@ -230,7 +234,8 @@ pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H
     let s1 = hot(&woke);
     assert_eq!(log.genesis(s1.id, &s1.genesis.members).await, Ok(s1.clone()));
     woke_w
-        .append(Lsn(1), vec![record(b"a"), record(b"b")])
+        .send(Lsn(1), vec![record(b"a"), record(b"b")])
+        .unwrap()
         .await
         .unwrap();
     match log.fresh(&db).await.unwrap() {
@@ -260,7 +265,7 @@ pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H
         Ok(Some(Lsn(2)))
     );
     assert_eq!(
-        woke_w.append(Lsn(3), vec![record(b"c")]).await,
+        async { woke_w.send(Lsn(3), vec![record(b"c")])?.await }.await,
         Err(WriteError::Definite(Refusal::Fenced))
     );
     assert!(woke_w.needs_reseal());
@@ -269,7 +274,7 @@ pub async fn fresh_genesis_and_reseal_through_the_api<H: LogHarness>(harness: &H
     let s2 = hot(&resealed);
     assert_eq!(next_w.segment(), &s2);
     assert_eq!(s2.genesis.base, Lsn(3));
-    let app = next_w.append(Lsn(3), vec![record(b"c")]).await.unwrap();
+    let app = next_w.send(Lsn(3), vec![record(b"c")]).unwrap().await.unwrap();
     assert_eq!(app.end, Lsn(3));
     let parked = log
         .seal(
@@ -301,9 +306,10 @@ pub async fn a_writer_checkpoints_a_cut_in_its_sealed_predecessor<H: LogHarness>
     let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (first, first_w) = hot_seal(&log, &db, cold.version).await;
     let s1 = hot(&first);
-    let cut = first_w.append(Lsn(1), vec![record(b"a")]).await.unwrap();
+    let cut = first_w.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap();
     let end = first_w
-        .append(Lsn(2), vec![record(b"b"), record(b"c")])
+        .send(Lsn(2), vec![record(b"b"), record(b"c")])
+        .unwrap()
         .await
         .unwrap();
     // The self-seal consumes S1's writer; S2's writer remembers S1.
@@ -352,10 +358,11 @@ pub async fn a_writer_checkpoints_a_cut_in_its_sealed_predecessor<H: LogHarness>
     let third_w = resealed(second_w.reseal(None).await);
     let s3 = third_w.segment().clone();
     let cut3 = third_w
-        .append(Lsn(4), vec![record(b"d")])
+        .send(Lsn(4), vec![record(b"d")])
+        .unwrap()
         .await
         .unwrap();
-    third_w.append(Lsn(5), vec![record(b"e")]).await.unwrap();
+    third_w.send(Lsn(5), vec![record(b"e")]).unwrap().await.unwrap();
     assert_eq!(third_w.committed_seal(Lsn(3)), Err(Refusal::NotFound));
     let seal = third_w.committed_seal(Lsn(4)).unwrap();
     assert_eq!((seal.last, seal.chain), (Lsn(4), cut3.chain));
@@ -394,7 +401,8 @@ pub async fn a_handover_whose_root_does_not_fetch_is_refused_before_fencing<H: L
     assert_eq!(log.head(&db).await.unwrap(), Some(woke));
     assert!(!log.query(&segment).await.unwrap().fenced);
     assert_eq!(
-        writer.append(Lsn(2), vec![record(b"b")])
+        writer.send(Lsn(2), vec![record(b"b")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(2))
@@ -418,9 +426,10 @@ pub async fn a_forged_resign_is_a_definite_equivocation<H: LogHarness>(harness: 
     let (_, writer, segment, _) = hot_with(&log, &db, vec![record(b"a")]).await;
     forge(&segment);
     assert!(!writer.needs_reseal());
-    let error = writer
-        .append(Lsn(2), vec![record(b"b"), record(b"c")])
-        .await
+    let error = async {
+        writer
+            .send(Lsn(2), vec![record(b"b"), record(b"c")])?.await
+    }.await
         .unwrap_err();
     let WriteError::Definite(Refusal::Equivocated {
         held: Some(held),
@@ -436,11 +445,11 @@ pub async fn a_forged_resign_is_a_definite_equivocation<H: LogHarness>(harness: 
     // Compromised: refused before sending, at the next position or any.
     assert!(writer.needs_reseal());
     assert_eq!(
-        writer.append(Lsn(4), vec![record(b"d")]).await.err(),
+        async { writer.send(Lsn(4), vec![record(b"d")])?.await }.await.err(),
         Some(Refusal::Fenced.into())
     );
     assert_eq!(
-        writer.append(Lsn(2), vec![record(b"b"), record(b"c")]).await.err(),
+        async { writer.send(Lsn(2), vec![record(b"b"), record(b"c")])?.await }.await.err(),
         Some(Refusal::Fenced.into())
     );
 }

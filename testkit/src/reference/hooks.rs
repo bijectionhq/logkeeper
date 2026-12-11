@@ -191,16 +191,16 @@ mod tests {
             // writer armed.
             let held = log.writer_of(&db).unwrap();
             assert_eq!(held.segment().id, sealed.segment().id);
-            held.append(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).await.unwrap();
+            held.send(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).unwrap().await.unwrap();
             drop(held);
-            let appended = sealed.append(Lsn(2), vec![Record::plain(&b"b"[..], [0; 32])]).await.unwrap();
+            let appended = sealed.send(Lsn(2), vec![Record::plain(&b"b"[..], [0; 32])]).unwrap().await.unwrap();
             assert_eq!(appended.end, Lsn(2));
 
             // After the seal's writer is dropped, writer_of re-arms.
             drop(sealed);
             let held = log.writer_of(&db).unwrap();
             assert_eq!(
-                held.append(Lsn(3), vec![Record::plain(&b"c"[..], [0; 32])]).await.unwrap().end,
+                held.send(Lsn(3), vec![Record::plain(&b"c"[..], [0; 32])]).unwrap().await.unwrap().end,
                 Lsn(3)
             );
 
@@ -225,7 +225,7 @@ mod tests {
             );
             // And the held writer's segment is fenced.
             assert_eq!(
-                held.append(Lsn(4), vec![Record::plain(&b"d"[..], [0; 32])]).await.err(),
+                async { held.send(Lsn(4), vec![Record::plain(&b"d"[..], [0; 32])])?.await }.await.err(),
                 Some(WriteError::Definite(Refusal::Fenced))
             );
         });
@@ -304,7 +304,7 @@ mod tests {
                 .into_parts()
                 .1
                 .unwrap();
-            let appended = writer.append(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).await.unwrap();
+            let appended = writer.send(Lsn(1), vec![Record::plain(&b"a"[..], [0; 32])]).unwrap().await.unwrap();
             let segment = writer.segment().clone();
             let certificate = Maintenance::fence(&log, &segment).await.unwrap();
 

@@ -301,7 +301,7 @@ async fn a_seal_whose_register_is_unreachable_sends_nothing() {
     let writer = world.log(1);
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
+    w.send(Lsn(1), vec![rec(b"a")]).unwrap().await.unwrap();
     tokio::time::sleep(Q * 2).await;
     let registers = FaultyRegisters::over(world.registers.clone());
     registers

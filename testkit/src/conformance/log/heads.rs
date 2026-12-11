@@ -100,7 +100,8 @@ pub async fn concurrent_seals_one_wins<H: LogHarness>(harness: &H) {
     assert_eq!(writer.segment(), &segment);
     assert_eq!(
         writer
-            .append(Lsn(1), vec![record(b"yes")])
+            .send(Lsn(1), vec![record(b"yes")])
+            .unwrap()
             .await
             .map(|a| a.end),
         Ok(Lsn(1))
@@ -156,7 +157,8 @@ pub async fn head_versions_rise_by_one_per_cas<H: LogHarness>(harness: &H) {
     let (woke, woke_w) = hot_seal(&log, &db, cold.version).await;
     assert_eq!(woke.version, HeadVersion(2));
     let app = woke_w
-        .append(Lsn(1), vec![record(b"a")])
+        .send(Lsn(1), vec![record(b"a")])
+        .unwrap()
         .await
         .unwrap();
     assert_eq!(log.head(&db).await.unwrap().unwrap().version, HeadVersion(2));
