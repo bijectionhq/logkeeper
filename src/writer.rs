@@ -4,15 +4,15 @@
 //! `Writer::reseal` return as `Box<dyn Writer>`.
 //!
 //! Appends go through one ordered pipeline (API-v1 §5.4): `send` claims a
-//! span and stages its sealed batch (`append`), and one task per writer
-//! (`pipeline`) reads the head once per dispatch round, hands the round's
+//! span and stages its sealed batch (`append`). While work is outstanding,
+//! the pipeline reads the head once per dispatch round, hands the round's
 //! batches to the member lanes in position order, and decides and delivers
 //! each outcome in position order.
 //!
-//! Dropping the handle stops the core's beacons and lanes and takes its
-//! secrets (the segment signer, `K_S`, and the signers of its own sealed
-//! predecessors), which zeroize on drop. The core may outlive the handle
-//! only until those tasks exit, and by then it holds no key.
+//! Dropping the handle stops the core's pipeline, publication and lanes.
+//! It takes the secrets (the segment signer, `K_S`, and the signers of its
+//! own sealed predecessors), which zeroize on drop. The tasks that still
+//! hold the core cannot read those keys after release.
 //!
 //! This module names nothing of `crate::log` (CRATE-GRAPH R8b): the log
 //! supplies register, witness and keeper access through [`SegmentIo`].
@@ -33,7 +33,7 @@ use logkeeper_contract::{
 };
 use logkeeper_proto::{SegReply, SegRequest};
 use parking_lot::Mutex;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -83,6 +83,8 @@ struct WriterState {
     ends: Arc<BatchEnds>,
     /// The appends claimed and not yet delivered, in position order.
     pipeline: Pipeline,
+    /// A queue exists only while a worker is serving that member.
+    lanes: Vec<Option<VecDeque<Job>>>,
     /// Total AES-256-GCM record encryptions performed under this segment's `K_S`,
     /// including unacknowledged or failed appends (`IDEAL.md` §0.1, `2^30` bound).
     encryptions: u64,
@@ -159,6 +161,8 @@ struct Pipeline {
     /// The first sent append that failed: every later sent one reports
     /// `for_later_append` of it. The writer is broken from then on.
     failed: Option<WriteError>,
+    /// Set from the first claim until the worker has handled every reply.
+    running: bool,
     /// How many members each batch is sent to.
     members: usize,
 }
@@ -266,8 +270,9 @@ pub(crate) struct WriterCore {
     segment: SegmentRef,
     created_at: Instant,
     state: Mutex<WriterState>,
-    lanes: Vec<mpsc::UnboundedSender<Job>>,
-    /// Wakes the pipeline task after a claim.
+    port: Arc<dyn crate::KeeperPort>,
+    runtime: tokio::runtime::Handle,
+    /// Wakes an active pipeline after a claim.
     staged: Notify,
     /// One permit per claimed, undelivered append (`pipeline_depth`).
     capacity: Arc<Semaphore>,
@@ -283,18 +288,6 @@ impl WriterCore {
     pub(crate) fn halt(&self) {
         self.stop.cancel();
         self.capacity.close();
-    }
-
-    /// Queues `request` on every member's lane, in member order.
-    fn post(&self, request: &SegRequest) -> Vec<oneshot::Receiver<Result<SegReply, PortError>>> {
-        self.lanes
-            .iter()
-            .map(|lane| {
-                let (tx, rx) = oneshot::channel();
-                let _ = lane.send((request.clone(), tx));
-                rx
-            })
-            .collect()
     }
 
     pub(crate) fn released(&self) -> bool {
@@ -363,10 +356,7 @@ pub(crate) struct WriterHandle {
 }
 
 impl WriterHandle {
-    /// The handle, and the writer's pipeline task, which runs until the
-    /// handle is dropped (or the core halted).
     pub(crate) fn new(core: Arc<WriterCore>, io: Arc<dyn SegmentIo>) -> Self {
-        tokio::spawn(core.clone().run(io.clone()));
         Self { core, io }
     }
 }
@@ -377,7 +367,7 @@ impl Writer for WriterHandle {
     }
 
     fn send(&self, at: Lsn, records: Vec<Record>) -> WriteResult<Pending> {
-        self.core.send(at, records)
+        self.core.send(&self.io, at, records)
     }
 
     fn ready(&self) -> BoxFuture<'_, ()> {

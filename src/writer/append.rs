@@ -2,6 +2,8 @@
 //! one sent batch (API-v1 §5.2). The pipeline task (`super::pipeline`)
 //! sends the claimed batches and decides their outcomes in position order.
 
+use std::sync::Arc;
+
 use logkeeper_contract::{
     BatchSeal, Lsn, Pending, Record, Refusal, UnknownCause, WriteError, WriteResult, chain_step,
     plain_root, seal_record_payload,
@@ -28,7 +30,12 @@ impl WriterCore {
     /// The batch leaves only after a head read that began after this claim
     /// names this segment (W4d-fence-eviction). The pipeline delivers the
     /// outcome to the returned [`Pending`].
-    pub(super) fn send(&self, at: Lsn, records: Vec<Record>) -> WriteResult<Pending> {
+    pub(super) fn send(
+        self: &Arc<Self>,
+        io: &Arc<dyn SegmentIo>,
+        at: Lsn,
+        records: Vec<Record>,
+    ) -> WriteResult<Pending> {
         let segment = &self.segment;
         if records.len() > logkeeper_contract::MAX_APPEND_RECORDS {
             return Err(Refusal::TooLarge {
@@ -36,7 +43,7 @@ impl WriterCore {
             }
             .into());
         }
-        let (last, receiver) = {
+        let (last, receiver, start) = {
             let mut state = self.state.lock();
             match &state.lifecycle {
                 Lifecycle::Broken(refusal, _) => return Err(refusal.clone().into()),
@@ -124,12 +131,16 @@ impl WriterCore {
             state.chain = chain;
             state.next = Lsn(next);
             let (reply, receiver) = oneshot::channel();
-            state
+            let start = state
                 .pipeline
                 .stage(Entry::new(at, last, previous, chain, batch, reply, permit));
-            (last, receiver)
+            (last, receiver, start)
         };
-        self.staged.notify_one();
+        if start {
+            self.runtime.spawn(self.clone().run(io.clone()));
+        } else {
+            self.staged.notify_one();
+        }
         Ok(Pending::new(
             at,
             last,

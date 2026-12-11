@@ -1,4 +1,4 @@
-//! The ordered append pipeline (API-v1 §5.4): one task per writer that
+//! The ordered append pipeline (API-v1 §5.4): one task per active writer that
 //! takes the batches `WriterCore::send` claimed, sends them in position
 //! order after a head read, and decides and delivers each outcome in
 //! position order.
@@ -38,8 +38,8 @@ use std::sync::Arc;
 use futures::future::{Fuse, FutureExt};
 use futures::stream::{FuturesUnordered, StreamExt};
 use logkeeper_contract::{
-    Appended, BatchSeal, BoxFuture, Digest32, KeeperId, Lsn, QUORUM, ReadResult, Refusal, TimeWitness,
-    UnknownCause, WriteError, WriteResult,
+    Appended, BatchSeal, BoxFuture, Digest32, KeeperId, Lsn, QUORUM, ReadResult, Refusal,
+    TimeWitness, UnknownCause, WriteError, WriteResult,
 };
 use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
@@ -49,7 +49,8 @@ use tokio::time::Instant;
 use crate::PortError;
 
 use super::{
-    Answer, Batch, Entry, Lifecycle, MAX_BATCH_ENDS, Pipeline, SegmentIo, Sent, Stage, WriterCore, WriterState,
+    Answer, Batch, Entry, Lifecycle, MAX_BATCH_ENDS, Pipeline, SegmentIo, Sent, Stage, WriterCore,
+    WriterState,
 };
 
 /// A member's answer, tagged with the append it answers and the member's
@@ -85,15 +86,17 @@ impl Pipeline {
             entries: VecDeque::new(),
             next_id: 0,
             failed: None,
+            running: false,
             members,
         }
     }
 
-    /// Queues a claimed append behind every earlier one.
-    pub(super) fn stage(&mut self, mut entry: Entry) {
+    /// Queues a claimed append and returns whether it starts a worker.
+    pub(super) fn stage(&mut self, mut entry: Entry) -> bool {
         entry.id = self.next_id;
         self.next_id += 1;
         self.entries.push_back(entry);
+        !std::mem::replace(&mut self.running, true)
     }
 
     /// Starts a dispatch round: every staged entry now waits on the head
@@ -125,7 +128,9 @@ impl Pipeline {
     /// The undecided sent batch with `id`, and its last position.
     fn open(&mut self, id: u64) -> Option<(&mut Sent, Lsn)> {
         let front = self.entries.front()?.id;
-        let entry = self.entries.get_mut(usize::try_from(id.checked_sub(front)?).ok()?)?;
+        let entry = self
+            .entries
+            .get_mut(usize::try_from(id.checked_sub(front)?).ok()?)?;
         match &mut entry.stage {
             Stage::Sent(Some(sent)) => Some((sent, entry.last)),
             _ => None,
@@ -147,14 +152,24 @@ impl Pipeline {
 }
 
 impl WriterCore {
-    /// The writer's pipeline task: runs until the core stops, then fails or
-    /// settles every undelivered append (`WriterCore::abandon`).
+    /// Runs until all appends and replies are handled or the core stops.
     pub(super) async fn run(self: Arc<Self>, io: Arc<dyn SegmentIo>) {
         let mut replies: FuturesUnordered<Reply> = FuturesUnordered::new();
         let mut check: Fuse<BoxFuture<'static, ReadResult<()>>> = Fuse::terminated();
         let mut checking = false;
         loop {
-            if !checking && self.state.lock().pipeline.begin_round() {
+            let begin_round = {
+                let mut state = self.state.lock();
+                let pipeline = &mut state.pipeline;
+                if pipeline.entries.is_empty() && replies.is_empty() {
+                    // Clearing this under the claim lock gives the next
+                    // claim sole responsibility for starting a new worker.
+                    pipeline.running = false;
+                    return;
+                }
+                !checking && pipeline.begin_round()
+            };
+            if begin_round {
                 checking = true;
                 let (core, io) = (self.clone(), io.clone());
                 let read: BoxFuture<'static, ReadResult<()>> =
@@ -181,7 +196,7 @@ impl WriterCore {
     /// The head read of a round answered `result`. If it named this segment
     /// and the writer is still live or degraded, sends the round's batches
     /// in position order; else fails every unsent batch definitely.
-    fn dispatch(&self, result: ReadResult<()>, replies: &mut FuturesUnordered<Reply>) {
+    fn dispatch(self: &Arc<Self>, result: ReadResult<()>, replies: &mut FuturesUnordered<Reply>) {
         let mut state = self.state.lock();
         let WriterState {
             next,
@@ -190,6 +205,7 @@ impl WriterCore {
             lifecycle,
             ends,
             pipeline,
+            lanes,
             ..
         } = &mut *state;
         if result == Err(Refusal::Fenced) {
@@ -207,7 +223,9 @@ impl WriterCore {
                 // Nothing of this round, nor of any batch claimed after it,
                 // left the process: each fails definitely, and the claim
                 // frontier rewinds to the first of them.
-                if let Some((at, previous)) = pipeline.fail_unsent(&refusal.unwrap_or(Refusal::NotWriter)) {
+                if let Some((at, previous)) =
+                    pipeline.fail_unsent(&refusal.unwrap_or(Refusal::NotWriter))
+                {
                     *next = at;
                     *chain = previous;
                 }
@@ -236,9 +254,13 @@ impl WriterCore {
                 seal,
             };
             let id = entry.id;
-            for (member, receiver) in self.post(&request).into_iter().enumerate() {
+            for (member, receiver) in self.post(lanes, &request).into_iter().enumerate() {
                 replies.push(Box::pin(async move {
-                    (id, member, receiver.await.unwrap_or(Err(PortError::Unreachable)))
+                    (
+                        id,
+                        member,
+                        receiver.await.unwrap_or(Err(PortError::Unreachable)),
+                    )
                 }));
             }
             entry.stage = Stage::Sent(Some(Sent {
@@ -254,7 +276,11 @@ impl WriterCore {
     fn answer(&self, id: u64, member: usize, answer: Answer) {
         let keeper = self.segment.genesis.members[member].keeper;
         let mut state = self.state.lock();
-        let WriterState { lifecycle, pipeline, .. } = &mut *state;
+        let WriterState {
+            lifecycle,
+            pipeline,
+            ..
+        } = &mut *state;
         let open = pipeline.open(id).map(|(_, last)| last);
         let Some(last) = open else {
             // Decided already (committed, or failed after an earlier one):
@@ -266,7 +292,11 @@ impl WriterCore {
         if let Some(law::Break::Degraded) = law::break_on(member_answer(&answer, last)) {
             lifecycle.degrade();
         }
-        if let Ok(SegReply::Accepted { accepted, witnessed_us }) = &answer {
+        if let Ok(SegReply::Accepted {
+            accepted,
+            witnessed_us,
+        }) = &answer
+        {
             pipeline.ack(keeper, *accepted, *witnessed_us);
         }
         if let Some((sent, _)) = pipeline.open(id) {
@@ -304,7 +334,9 @@ impl WriterCore {
             ..
         } = &mut *state;
         loop {
-            let Pipeline { entries, failed, .. } = &mut *pipeline;
+            let Pipeline {
+                entries, failed, ..
+            } = &mut *pipeline;
             if matches!(entries.front()?.stage, Stage::Decided(_)) {
                 if let Some(Entry {
                     stage: Stage::Decided(outcome),
@@ -341,7 +373,9 @@ impl WriterCore {
                     } else if answered().any(|answer| {
                         matches!(
                             answer,
-                            Ok(SegReply::Refused(SegRefusal::Expired | SegRefusal::NotFound))
+                            Ok(SegReply::Refused(
+                                SegRefusal::Expired | SegRefusal::NotFound
+                            ))
                         )
                     }) {
                         lifecycle.break_with(Refusal::Expired);
@@ -378,9 +412,9 @@ impl WriterCore {
             let outcome = match &entry.stage {
                 Stage::Decided(_) => continue,
                 Stage::Staged(_) | Stage::Checking(_) => Err(refusal.clone().into()),
-                Stage::Sent(_) if failed.is_some() => {
-                    Err(failed.as_ref().map_or_else(|| refusal.clone().into(), WriteError::for_later_append))
-                }
+                Stage::Sent(_) if failed.is_some() => Err(failed
+                    .as_ref()
+                    .map_or_else(|| refusal.clone().into(), WriteError::for_later_append)),
                 Stage::Sent(None) => Ok(Appended {
                     end: entry.last,
                     chain: entry.chain,
@@ -437,7 +471,15 @@ mod tests {
     fn entry(at: u64, len: u64) -> (Entry, oneshot::Receiver<WriteResult<Appended>>) {
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
         let (reply, receiver) = oneshot::channel();
-        let entry = Entry::new(Lsn(at), Lsn(at + len - 1), [at as u8; 32], [(at + len) as u8; 32], None, reply, permit);
+        let entry = Entry::new(
+            Lsn(at),
+            Lsn(at + len - 1),
+            [at as u8; 32],
+            [(at + len) as u8; 32],
+            None,
+            reply,
+            permit,
+        );
         (entry, receiver)
     }
 
@@ -454,7 +496,10 @@ mod tests {
             receivers.push(receiver);
         }
         assert!(pipeline.begin_round());
-        assert!(!pipeline.begin_round(), "a round takes each staged entry once");
+        assert!(
+            !pipeline.begin_round(),
+            "a round takes each staged entry once"
+        );
         let seal = super::super::sign_seal(
             &Signer::from_seed(&[1; 32]),
             SegmentId(1),
@@ -476,16 +521,31 @@ mod tests {
         pipeline.ack(KeeperId(7), Lsn(2), 11);
         pipeline.ack(KeeperId(8), Lsn(4), 12);
         pipeline.ack(KeeperId(8), Lsn(4), 13);
-        let acked = |pipeline: &mut Pipeline, id| pipeline.open(id).map(|(sent, _)| sent.acks.clone());
-        assert_eq!(acked(&mut pipeline, 0), Some(vec![(KeeperId(7), 11), (KeeperId(8), 12)]));
+        let acked =
+            |pipeline: &mut Pipeline, id| pipeline.open(id).map(|(sent, _)| sent.acks.clone());
+        assert_eq!(
+            acked(&mut pipeline, 0),
+            Some(vec![(KeeperId(7), 11), (KeeperId(8), 12)])
+        );
         assert_eq!(acked(&mut pipeline, 1), Some(vec![(KeeperId(8), 12)]));
-        assert_eq!(acked(&mut pipeline, 2), None, "the third entry was not sent");
-        assert_eq!(pipeline.fail_unsent(&Refusal::Unreachable), Some((Lsn(5), [5; 32])));
+        assert_eq!(
+            acked(&mut pipeline, 2),
+            None,
+            "the third entry was not sent"
+        );
+        assert_eq!(
+            pipeline.fail_unsent(&Refusal::Unreachable),
+            Some((Lsn(5), [5; 32]))
+        );
         assert!(matches!(
             pipeline.entries[2].stage,
             Stage::Decided(Err(WriteError::Definite(Refusal::Unreachable)))
         ));
         assert!(pipeline.open(0).is_some() && pipeline.open(1).is_some());
-        assert_eq!(pipeline.fail_unsent(&Refusal::Unreachable), None, "sent entries are never failed unsent");
+        assert_eq!(
+            pipeline.fail_unsent(&Refusal::Unreachable),
+            None,
+            "sent entries are never failed unsent"
+        );
     }
 }
