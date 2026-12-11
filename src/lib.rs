@@ -13,7 +13,7 @@
 //! successor segment. Cold heads carry an opaque root and hold no keeper
 //! state.
 //!
-//! The modules are private; this root is the API:
+//! This root is the client API:
 //!
 //! - [`Log`]: one node's handle ([`LogConfig`], [`KeeperSet`], [`sign_seal`]);
 //! - the head register on an object store, CAS by conditional put

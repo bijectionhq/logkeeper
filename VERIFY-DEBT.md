@@ -3,8 +3,8 @@
 **DEPLOY BLOCKER (audit-4 B4, unverified):** The owner-addressed pool feed now
 requests source, checkpoint and split-boundary redelivery when an owner is
 cold. The coordinated RTDB and keeper rollout still requires verification of
-idle-source recovery, split and membership hand-off, and the format 21
-ciphertext chain and on-disk cutover. No builds, tests or proofs ran for this change.
+idle-source recovery, split and membership hand-off, and the ciphertext
+chain and on-disk cutover in the [active contract](docs/endgame/CONTRACT.md#8-format--wire-versions-hard-cutover).
 
 The owner deferred building, testing and proving to one final pass (2026-12-04). Until that pass, a commit
 may land with only the static gates run:
@@ -20,6 +20,13 @@ passed.
 
 | SHA | Change | Checks run | Checks owed |
 |---|---|---|---|
+| `740e6713` | DS-089. Bind each keeper image to the launch template version. | Source and whitespace review | Render and validate deployment configuration. Confirm restarts use the launched digest and a replacement uses the selected revision. |
+| `73da9fd8` | DS-1270. Share client-side seal planning with the reference implementation. | Source and whitespace review | Compile contract, client and reference targets. Run the moved seal plan cases and recheck the successor admission and effect bindings. |
+| `6aadde58`, `d0e8f5b9`, `7d490dcd` | DS-1194, DS-1195, DS-1295. Timestamp leases after view catch-up, share the keeper advertisement, serialize view admission with route installation and coalesce catch-up. | Source and whitespace review | Compile server and keeper tests. Exercise authenticated endpoint changes, lease expiry and drain, route publication, and cold-owner catch-up across a view transition. Check the directory and lease codecs. |
+| `f1cb2bc6` | DS-1280. Wire release binaries into the multi-platform image workflow. | Source and whitespace review | Run the image workflow over the selected source revision on both Linux architectures. |
+| `12bb3945`, `d43c21a7` | DS-1299, DS-1308. Use the send operation directly and split the interleaved fault driver. | Source and whitespace review | Compile and run the writer, pipeline and chaos targets with and without key home. Compile the matched RTDB consumers against the new pin. |
+| `07096752` | DS-1199. Remove the unused object-store key bucket adapter. | Source and whitespace review | Confirm locked workspace resolution and compile the remaining key-home adapters. |
+| `a364bd7c` | DS-1258. Re-vendor the refreshed upstream crate-graph example. | Source and whitespace review | Run the vendored crate-graph gates against the current tree. |
 | `d7c84aeb` | refactor(stream): node certificate identity below kwire and transport | none recorded in the commit; the full gates of waves 1–4 ran over this code | nothing |
 | `ec241d43` | docs(crate-graph): boundary fixes 1, 3 and 4 done, new metrics | crate-graph docs, rules and tests | nothing |
 | `c8f23f46` | docs(crate-graph): the endgame crate graph as a measured target | crate-graph docs, rules and tests | nothing |

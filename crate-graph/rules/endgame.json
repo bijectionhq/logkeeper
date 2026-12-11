@@ -45,6 +45,8 @@
   {"id": "R7b", "name": "each crate's root is its facade", "kind": "facade",
    "why": "every pub item something outside the crate names is exported at the crate root, or by a namespace declared here",
    "namespaces": {
+    "logkeeper": {
+     "logkeeper::seal_plan": "the client and reference implementation use the same effect planner"},
     "logkeeper_proto": {
      "logkeeper_proto::wire": "the segment wire and the WAL event bytes"},
     "logkeeper_testkit": {
