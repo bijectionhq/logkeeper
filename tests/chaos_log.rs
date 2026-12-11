@@ -2164,6 +2164,210 @@ fn run_seed(seed: u64) -> LocalCounts {
     rt.block_on(async move { run_seed_async(seed).await })
 }
 
+struct ChaosCluster {
+    seed: u64,
+    keepers: MemoryKeepers,
+    ports: Vec<Arc<CountingPort>>,
+    nodes: Vec<Log>,
+    verifier: Arc<logkeeper_testkit::TestIdentities>,
+    scope: Scope,
+}
+
+impl ChaosCluster {
+    fn partition(&self, rng: &mut Rng, counts: &mut LocalCounts) {
+        let Self { keepers, nodes, .. } = self;
+        let members = keepers.members();
+        let k = members[rng.below(members.len())].keeper;
+        let node_num = (1 + rng.below(nodes.len())) as u8;
+        let cut = rng.chance(1, 2);
+        keepers.cut(key_of(node_num), k, cut);
+        if cut {
+            counts.partitions += 1;
+        }
+        if rng.chance(1, 4) {
+            keepers.delay(k, Duration::from_millis(rng.below(12) as u64));
+        }
+        if rng.chance(1, 6) {
+            keepers.drop_beacons(1);
+        }
+    }
+}
+
+#[derive(Default)]
+struct KeeperFaults {
+    down_keepers: HashSet<KeeperId>,
+    wal_wiped_keeper: Option<KeeperId>,
+    wal_archive: HashMap<(SegmentId, Lsn), Record>,
+    wal_writers: HashMap<SegmentId, KeyDigest>,
+    prev_witness_by_keeper: HashMap<KeeperId, i64>,
+}
+
+impl KeeperFaults {
+    fn snapshot(&mut self, cluster: &ChaosCluster) {
+        snapshot_keeper_wals(
+            cluster.seed,
+            &cluster.keepers,
+            &mut self.wal_archive,
+            &mut self.wal_writers,
+        );
+    }
+
+    fn crash_or_restart(
+        &mut self,
+        cluster: &ChaosCluster,
+        rng: &mut Rng,
+        counts: &mut LocalCounts,
+    ) {
+        let keepers = &cluster.keepers;
+        let members = keepers.members();
+        let pick = members[rng.below(members.len())].keeper;
+        if self.down_keepers.contains(&pick) {
+            let can_wipe_wal = self.wal_wiped_keeper.is_none() && rng.chance(1, 3);
+            if can_wipe_wal {
+                self.snapshot(cluster);
+                keepers.restart_without_wal(pick);
+                self.wal_wiped_keeper = Some(pick);
+                counts.wal_wipes += 1;
+            } else {
+                keepers.restart(pick);
+            }
+            self.down_keepers.remove(&pick);
+        } else if self.down_keepers.len() < 2 {
+            keepers.stop(pick);
+            self.down_keepers.insert(pick);
+            counts.crashes += 1;
+        }
+    }
+
+    fn heal(&mut self, cluster: &ChaosCluster) {
+        let keepers = &cluster.keepers;
+        for member in keepers.members() {
+            for node in 1u8..=3 {
+                keepers.cut(key_of(node), member.keeper, false);
+            }
+            keepers.delay(member.keeper, Duration::ZERO);
+            keepers.skew(member.keeper, 0);
+            if self.down_keepers.contains(&member.keeper) {
+                keepers.restart(member.keeper);
+            }
+        }
+        self.down_keepers.clear();
+    }
+
+    async fn skew_clock(
+        &mut self,
+        cluster: &ChaosCluster,
+        rng: &mut Rng,
+        counts: &mut LocalCounts,
+    ) {
+        let ChaosCluster {
+            seed,
+            keepers,
+            ports,
+            nodes,
+            verifier,
+            scope,
+        } = cluster;
+        let seed = *seed;
+        let members = keepers.members();
+        let k = members[rng.below(members.len())].keeper;
+        let max_step_us = MAX_WITNESS_STEP.as_micros() as i64;
+        let delta_us: i64 = match rng.below(4) {
+            0 => -((1 + rng.below(30)) as i64) * 1_000_000,
+            1 => ((1 + rng.below(5)) as i64) * 1_000_000,
+            2 => 0,
+            _ => max_step_us + 60_000_000,
+        };
+        keepers.skew(k, delta_us);
+        let n_idx = rng.below(nodes.len());
+        let nonce = rng.nonce32();
+        let asked_before = ports[n_idx].counts.get("witness");
+        let witness_res = nodes[n_idx].witness(scope, nonce).await;
+        check_witness_fanout(seed, ports[n_idx].counts.get("witness") - asked_before);
+        if let Ok(witnessed) = witness_res {
+            counts.witnesses_ok += 1;
+            assert_eq!(
+                witnessed.check(&cell(), &nonce, verifier.as_ref()),
+                Ok(witnessed.time.clone()),
+            );
+            let min_ans = witnessed
+                .answers
+                .iter()
+                .map(|a| a.at_us)
+                .min()
+                .expect("non-empty answers");
+            assert_eq!(witnessed.time.lo, min_ans);
+            for ans in &witnessed.answers {
+                if let Some(&prev) = self.prev_witness_by_keeper.get(&ans.keeper) {
+                    assert!(
+                        ans.at_us >= prev,
+                        "seed {seed}: I6 violation — keeper {:?} witness regressed: {} < {}",
+                        ans.keeper,
+                        ans.at_us,
+                        prev
+                    );
+                }
+                self.prev_witness_by_keeper.insert(ans.keeper, ans.at_us);
+            }
+        }
+        if delta_us > max_step_us {
+            keepers.skew(k, 0);
+        }
+    }
+}
+
+async fn exercise_key_home_outages(
+    seed: u64,
+    segment_keys: &ChaosSegmentKeys,
+    active: Option<&SegmentRef>,
+    rng: &mut Rng,
+    counts: &mut LocalCounts,
+) {
+    // Sub-fault 1: KMS unavailable — cached KEK keeps serving; uncached refuses!
+    if rng.chance(1, 3)
+        && let Some(seg) = active
+    {
+        segment_keys.set_kms_down(true);
+        counts.kms_outages += 1;
+        // Cached KEK must still allow `get` on existing segment!
+        let cached_get = segment_keys.get(seg.db(), seg.id).await;
+        assert!(
+            cached_get.is_ok(),
+            "seed {seed}: cached pool KEK failed while KMS down: {cached_get:?}"
+        );
+        // Fresh uncached SegmentKeys instance MUST refuse while KMS is down!
+        segment_keys
+            .assert_uncached_refuses_when_kms_down(seg.db(), seg.id)
+            .await;
+        segment_keys.set_kms_down(false);
+    }
+
+    // Sub-fault 2: Secondary key bucket down — reads fall back to primary & succeed,
+    // writes/deletes fail closed!
+    if rng.chance(1, 3)
+        && let Some(seg) = active
+    {
+        segment_keys.set_secondary_down(true);
+        counts.secondary_outages += 1;
+        // Read via primary must still succeed (even uncached!).
+        assert!(
+            segment_keys.get(seg.db(), seg.id).await.is_ok(),
+            "seed {seed}: key home read failed when only secondary bucket was down"
+        );
+        // Create must fail closed while secondary is down!
+        let dummy_key = Key32::random().unwrap();
+        let dummy_id = SegmentId(rng.next_u64() as u128 | (1u128 << 127));
+        assert!(
+            segment_keys
+                .create(seg.db(), dummy_id, HeadVersion(0), &dummy_key)
+                .await
+                .is_err(),
+            "seed {seed}: key home create succeeded with secondary bucket down!"
+        );
+        segment_keys.set_secondary_down(false);
+    }
+}
+
 async fn run_seed_async(seed: u64) -> LocalCounts {
     let mut rng = Rng::new(seed);
     let mut counts = LocalCounts::default();
@@ -2215,6 +2419,24 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         cell: cell(),
         pool: pool(),
     };
+
+    let cluster = ChaosCluster {
+        seed,
+        keepers,
+        ports,
+        nodes,
+        verifier,
+        scope,
+    };
+    let ChaosCluster {
+        keepers,
+        ports,
+        nodes,
+        verifier,
+        scope,
+        ..
+    } = &cluster;
+    let mut faults = KeeperFaults::default();
 
     let mut clock_tick: u64 = 0;
     let mut next_tick = || {
@@ -2285,8 +2507,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     let mut high_water_acked = Lsn(0);
     let mut prev_fresh_target = Lsn(0);
     let mut segment_writers: HashMap<SegmentId, KeyDigest> = HashMap::new();
-    let mut wal_writers: HashMap<SegmentId, KeyDigest> = HashMap::new();
-    let mut wal_archive: HashMap<(SegmentId, Lsn), Record> = HashMap::new();
 
     let mut active_writer_idx: usize = 0;
     let mut active_seg: Option<SegmentRef> = hot_seg(&initial_hot.value);
@@ -2308,9 +2528,6 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     let mut verified_checkpoints: Vec<Checkpoint> = Vec::new();
     let mut covered_by_checkpoint = Lsn(0);
 
-    let mut down_keepers: HashSet<KeeperId> = HashSet::new();
-    let mut wal_wiped_keeper: Option<KeeperId> = None;
-    let mut prev_witness_by_keeper: HashMap<KeeperId, i64> = HashMap::new();
     let mut declared_loss_durable: Option<Lsn> = None;
     let mut root_seq: u64 = 0;
     let mut forked_child_checked = false;
@@ -2334,8 +2551,8 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         let k1 = seg.genesis.members[1].keeper;
         keepers.stop(k0);
         keepers.stop(k1);
-        down_keepers.insert(k0);
-        down_keepers.insert(k1);
+        faults.down_keepers.insert(k0);
+        faults.down_keepers.insert(k1);
         let head = nodes[0].head(&db).await.unwrap().unwrap();
         let lost = nodes[0]
             .seal(
@@ -2380,7 +2597,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
             break;
         }
         if rogue_step == Some(step) {
-            inject_equivocation(seed, &keepers, &mut seal_ledger, &mut hrng, &mut counts).await;
+            inject_equivocation(seed, keepers, &mut seal_ledger, &mut hrng, &mut counts).await;
             rogue_done = true;
         }
         let action = rng.below(100);
@@ -2487,9 +2704,9 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                 }
                                 verify_checkpoint_matches_keeper_bytes(
                                     seed,
-                                    &keepers,
+                                    keepers,
                                     &cp,
-                                    &wal_archive,
+                                    &faults.wal_archive,
                                 );
                                 ledger.lock().note_verified_checkpoint(&db, cp.through);
                                 counts.checkpoints_verified += 1;
@@ -2818,7 +3035,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
 
             // 56..64: (c) Park -> Cold (optional Reroot!) -> Wake on another node + stale pre-park writer!
             56..64 => {
-                if parked_once || !down_keepers.is_empty() {
+                if parked_once || !faults.down_keepers.is_empty() {
                     continue;
                 }
                 let Some(seg) = active_seg.clone() else {
@@ -2918,7 +3135,12 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             .unwrap_or_else(|e| {
                                 panic!("seed {seed}: parked Sealed checkpoint failed verify: {e:?}")
                             });
-                        verify_checkpoint_matches_keeper_bytes(seed, &keepers, cp, &wal_archive);
+                        verify_checkpoint_matches_keeper_bytes(
+                            seed,
+                            &keepers,
+                            cp,
+                            &faults.wal_archive,
+                        );
                         ledger.lock().note_verified_checkpoint(&db, cp.through);
                         counts.checkpoints_verified += 1;
                         covered_by_checkpoint = covered_by_checkpoint.max(cp.through);
@@ -3055,7 +3277,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
 
             // 64..71: (d) Fork child (`RootBasis::Fork { parent, cap }`) + Lost(Fork) birth basis!
             64..71 => {
-                if forked_child_checked || !down_keepers.is_empty() {
+                if forked_child_checked || !faults.down_keepers.is_empty() {
                     continue;
                 }
                 let Some(parent_cp) = latest_cp.clone() else {
@@ -3201,91 +3423,19 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 }
             }
 
-            // 71..78: Keeper crash / restart (with or without single-keeper WAL loss).
-            71..78 => {
-                let members = keepers.members();
-                let pick = members[rng.below(members.len())].keeper;
-                if down_keepers.contains(&pick) {
-                    let can_wipe_wal = wal_wiped_keeper.is_none() && rng.chance(1, 3);
-                    if can_wipe_wal {
-                        snapshot_keeper_wals(seed, &keepers, &mut wal_archive, &mut wal_writers);
-                        keepers.restart_without_wal(pick);
-                        wal_wiped_keeper = Some(pick);
-                        counts.wal_wipes += 1;
-                    } else {
-                        keepers.restart(pick);
-                    }
-                    down_keepers.remove(&pick);
-                } else if down_keepers.len() < 2 {
-                    keepers.stop(pick);
-                    down_keepers.insert(pick);
-                    counts.crashes += 1;
-                }
-            }
-
-            // 78..84: Asymmetric network partition / delay / beacon drop.
-            78..84 => {
-                let members = keepers.members();
-                let k = members[rng.below(members.len())].keeper;
-                let node_num = (1 + rng.below(nodes.len())) as u8;
-                let cut = rng.chance(1, 2);
-                keepers.cut(key_of(node_num), k, cut);
-                if cut {
-                    counts.partitions += 1;
-                }
-                if rng.chance(1, 4) {
-                    keepers.delay(k, Duration::from_millis(rng.below(12) as u64));
-                }
-                if rng.chance(1, 6) {
-                    keepers.drop_beacons(1);
-                }
-            }
+            71..78 => faults.crash_or_restart(&cluster, &mut rng, &mut counts),
+            78..84 => cluster.partition(&mut rng, &mut counts),
 
             // 84..90: (b) Key-home KMS outage & secondary bucket failure + trim/drop fail-closed!
             84..90 => {
-                // Sub-fault 1: KMS unavailable — cached KEK keeps serving; uncached refuses!
-                if rng.chance(1, 3)
-                    && let Some(seg) = active_seg.clone()
-                {
-                    segment_keys.set_kms_down(true);
-                    counts.kms_outages += 1;
-                    // Cached KEK must still allow `get` on existing segment!
-                    let cached_get = segment_keys.get(seg.db(), seg.id).await;
-                    assert!(
-                        cached_get.is_ok(),
-                        "seed {seed}: cached pool KEK failed while KMS down: {cached_get:?}"
-                    );
-                    // Fresh uncached SegmentKeys instance MUST refuse while KMS is down!
-                    segment_keys
-                        .assert_uncached_refuses_when_kms_down(seg.db(), seg.id)
-                        .await;
-                    segment_keys.set_kms_down(false);
-                }
-
-                // Sub-fault 2: Secondary key bucket down — reads fall back to primary & succeed,
-                // writes/deletes fail closed!
-                if rng.chance(1, 3)
-                    && let Some(seg) = active_seg.clone()
-                {
-                    segment_keys.set_secondary_down(true);
-                    counts.secondary_outages += 1;
-                    // Read via primary must still succeed (even uncached!).
-                    assert!(
-                        segment_keys.get(seg.db(), seg.id).await.is_ok(),
-                        "seed {seed}: key home read failed when only secondary bucket was down"
-                    );
-                    // Create must fail closed while secondary is down!
-                    let dummy_key = Key32::random().unwrap();
-                    let dummy_id = SegmentId(rng.next_u64() as u128 | (1u128 << 127));
-                    assert!(
-                        segment_keys
-                            .create(seg.db(), dummy_id, HeadVersion(0), &dummy_key)
-                            .await
-                            .is_err(),
-                        "seed {seed}: key home create succeeded with secondary bucket down!"
-                    );
-                    segment_keys.set_secondary_down(false);
-                }
+                exercise_key_home_outages(
+                    seed,
+                    segment_keys.as_ref(),
+                    active_seg.as_ref(),
+                    &mut rng,
+                    &mut counts,
+                )
+                .await;
 
                 // Trim & Drop (with fail-closed K_S delete fault + retry!).
                 if let Some(cp) = latest_cp.clone() {
@@ -3363,54 +3513,9 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 }
             }
 
-            // 90..96: Clock skew + write-free witness (Invariant 6).
             90..96 => {
-                let members = keepers.members();
-                let k = members[rng.below(members.len())].keeper;
-                let max_step_us = MAX_WITNESS_STEP.as_micros() as i64;
-                let delta_us: i64 = match rng.below(4) {
-                    0 => -((1 + rng.below(30)) as i64) * 1_000_000,
-                    1 => ((1 + rng.below(5)) as i64) * 1_000_000,
-                    2 => 0,
-                    _ => max_step_us + 60_000_000,
-                };
-                keepers.skew(k, delta_us);
-                let n_idx = rng.below(nodes.len());
-                let nonce = rng.nonce32();
-                let asked_before = ports[n_idx].counts.get("witness");
-                let witness_res = nodes[n_idx].witness(&scope, nonce).await;
-                check_witness_fanout(seed, ports[n_idx].counts.get("witness") - asked_before);
-                if let Ok(witnessed) = witness_res {
-                    counts.witnesses_ok += 1;
-                    assert_eq!(
-                        witnessed.check(&cell(), &nonce, verifier.as_ref()),
-                        Ok(witnessed.time.clone()),
-                    );
-                    let min_ans = witnessed
-                        .answers
-                        .iter()
-                        .map(|a| a.at_us)
-                        .min()
-                        .expect("non-empty answers");
-                    assert_eq!(witnessed.time.lo, min_ans);
-                    for ans in &witnessed.answers {
-                        if let Some(&prev) = prev_witness_by_keeper.get(&ans.keeper) {
-                            assert!(
-                                ans.at_us >= prev,
-                                "seed {seed}: I6 violation — keeper {:?} witness regressed: {} < {}",
-                                ans.keeper,
-                                ans.at_us,
-                                prev
-                            );
-                        }
-                        prev_witness_by_keeper.insert(ans.keeper, ans.at_us);
-                    }
-                }
-                if delta_us > max_step_us {
-                    keepers.skew(k, 0);
-                }
+                faults.skew_clock(&cluster, &mut rng, &mut counts).await;
             }
-
             // 96..100: Declared loss on ~8% of seeds.
             _ => {
                 if seed % 12 == 11
@@ -3421,8 +3526,8 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     let lost_k2 = seg.genesis.members[1].keeper;
                     keepers.stop(lost_k1);
                     keepers.stop(lost_k2);
-                    down_keepers.insert(lost_k1);
-                    down_keepers.insert(lost_k2);
+                    faults.down_keepers.insert(lost_k1);
+                    faults.down_keepers.insert(lost_k2);
                     let Ok(Some(head)) = nodes[0].head(&db).await else {
                         continue;
                     };
@@ -3487,27 +3592,16 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     }
 
     // ---- End-of-run healing & full 8-invariant convergence verification ----
-    snapshot_keeper_wals(seed, &keepers, &mut wal_archive, &mut wal_writers);
+    faults.snapshot(&cluster);
     registers.clear_faults();
     segment_keys.clear_faults();
-
-    for m in keepers.members() {
-        for n in 1u8..=3 {
-            keepers.cut(key_of(n), m.keeper, false);
-        }
-        keepers.delay(m.keeper, Duration::ZERO);
-        keepers.skew(m.keeper, 0);
-        if down_keepers.contains(&m.keeper) {
-            keepers.restart(m.keeper);
-        }
-    }
-    down_keepers.clear();
+    faults.heal(&cluster);
 
     // Final witness monotonicity check.
     {
         let nonce = rng.nonce32();
         let asked_before = ports[0].counts.get("witness");
-        let w = nodes[0].witness(&scope, nonce).await;
+        let w = nodes[0].witness(scope, nonce).await;
         check_witness_fanout(seed, ports[0].counts.get("witness") - asked_before);
         let w = w.unwrap_or_else(|e| panic!("seed {seed}: healed witness failed: {e:?}"));
         assert_eq!(
@@ -3515,7 +3609,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
             Ok(w.time.clone())
         );
         for ans in &w.answers {
-            if let Some(&prev) = prev_witness_by_keeper.get(&ans.keeper) {
+            if let Some(&prev) = faults.prev_witness_by_keeper.get(&ans.keeper) {
                 assert!(
                     ans.at_us >= prev,
                     "seed {seed}: final witness regressed for {:?}: {} < {}",
@@ -3532,7 +3626,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     for cp in &verified_checkpoints {
         cp.verify(verifier.as_ref(), roots.as_ref())
             .unwrap_or_else(|e| panic!("seed {seed}: checkpoint failed re-verify: {e:?}"));
-        verify_checkpoint_matches_keeper_bytes(seed, &keepers, cp, &wal_archive);
+        verify_checkpoint_matches_keeper_bytes(seed, keepers, cp, &faults.wal_archive);
     }
 
     // Re-verify all dropped segments still have K_S deleted and refuse Punctured (I5).
@@ -3553,7 +3647,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
 
     // H-b: a rogue writer that the loop never reached equivocates now.
     if rogue_step.is_some() && !rogue_done {
-        inject_equivocation(seed, &keepers, &mut seal_ledger, &mut hrng, &mut counts).await;
+        inject_equivocation(seed, keepers, &mut seal_ledger, &mut hrng, &mut counts).await;
     }
 
     // H-a and H-c after healing, on the active segment while its writer is held.
