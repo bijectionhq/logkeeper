@@ -33,12 +33,9 @@
 //! DNS deployments) and check that the answering certificate names the
 //! keeper they asked for in the `keepers` pool.
 
-use std::sync::Arc;
-
-use tokio_rustls::rustls::crypto::{CryptoProvider, ring};
-
 mod budget;
 mod client;
+mod crypto;
 mod discovery;
 mod identity;
 #[cfg(test)]
@@ -63,7 +60,3 @@ const _: () = {
     assert!(hold < client::CALL_TIMEOUT.as_millis());
     assert!(client::CALL_TIMEOUT.as_millis() < serve::STREAM_TIMEOUT.as_millis());
 };
-
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(ring::default_provider())
-}

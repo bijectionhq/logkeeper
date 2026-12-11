@@ -12,7 +12,7 @@ use tokio_rustls::rustls::{
     pki_types::{PrivateKeyDer, ServerName, UnixTime},
 };
 
-use super::{identity::ReloadingIdentity, provider, verify::KeeperVerifier};
+use super::{crypto::provider, identity::ReloadingIdentity, verify::KeeperVerifier};
 use crate::certificate::NodeIdentity;
 use crate::lifetime::Standing;
 

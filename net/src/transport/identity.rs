@@ -33,7 +33,7 @@ use tokio_rustls::{
 use x509_parser::parse_x509_certificate;
 
 use super::{
-    provider,
+    crypto::provider,
     resolver::{Leaf, LeafResolver},
     serve::KeeperAcceptor,
     verify::{CaIdentityVerifier, KeeperVerifier},

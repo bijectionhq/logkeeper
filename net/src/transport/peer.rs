@@ -17,7 +17,7 @@ use tokio_rustls::rustls::{
 };
 use webpki::{EndEntityCert, KeyUsage};
 
-use super::provider;
+use super::crypto::provider;
 use crate::certificate::validity;
 use crate::lifetime::wall_ms;
 

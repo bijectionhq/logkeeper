@@ -14,7 +14,7 @@ use tokio_rustls::rustls::{
     server::ParsedCertificate,
 };
 
-use super::provider;
+use super::crypto::provider;
 use crate::certificate::{Named, named};
 
 /// [`IdentityVerifier`]
