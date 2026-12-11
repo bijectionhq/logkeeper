@@ -131,30 +131,6 @@ done-when:
 - rotation logic is in pure functions;
 - the gates pass.
 
-## G5 history: make `InclusionProof` reviewable
-status: landed 7a973752
-files: `history/src/proof.rs` (874 lines), `history/src/lib.rs`
-today:
-- One `impl InclusionProof` block holds `verify` (`:347`), `verify_with` (`:358`, about 210 lines),
-  `resolve_anchor` (`:571`, about 160 lines), `bytes` (`:731`), `decode` (`:769`) and `read` (`:779`).
-- `Input` (`:848`) is the byte reader.
-- This is the code auditors trust, so it should be the easiest to read.
-- `resolve_anchor` and `verify_with` are named by TRACE.md and possibly by the link checker, so
-  `run.py --static` will tell you if a binding moves.
-target: private modules behind history's unchanged root facade:
-- `proof/codec.rs`: `bytes`, `decode`, `read` and `Input`;
-- `proof/verify.rs`: `verify` and `verify_with`, with `verify_with` broken into named private step
-  functions (anchor check, step walk, digest fold). Each step is an exact move of existing statements,
-  and the order and early returns are unchanged.
-- `proof/anchor.rs`: `resolve_anchor`.
-
-Keep the method names and signatures. If a binding names `proof.rs` by path, update it in the same
-commit.
-done-when:
-- no history function is over about 80 lines;
-- `history/src/proof/tests.rs` still resolves its imports by reading;
-- the gates pass.
-
 ## Later (do not start yet)
 
 - **`keeper::Segments`** (`keeper/src/core.rs`, a 656-line `decide`): one handler module per

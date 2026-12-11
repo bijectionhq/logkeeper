@@ -122,7 +122,7 @@ obligation: Verify, as shipped, `pub fn append_outcome(sent: bool, any_held: boo
   name) `append_outcome_definite_only_if_nothing_held(sent, any_held, any_fenced, any_expired)`: for every
   input, `append_outcome(..)` is not `Unknown` implies `!sent || !any_held`, and is `DefiniteUnreachable`
   implies `!sent`. Raise `min_verified_functions` by 2 (the function and the law), counted on the run.
-maps-to: logkeeper_law::append_outcome (law/src/segment.rs); its caller `WriterCore::append` (src/writer/append.rs)
+maps-to: logkeeper_law::append_outcome (law/src/segment.rs); its caller `WriterCore::classify` (src/writer/append.rs)
 mutation-controls: append-unknown-as-definite: file law/src/segment.rs, find `    } else if any_held {\n
   AppendOutcome::Unknown\n    } else if any_fenced {` replace `    } else if any_fenced {` (ignores `any_held`),
   expect `{file: law/src/segment.rs, function: append_outcome, category: postcondition not satisfied}`;
@@ -479,7 +479,7 @@ status: fixed a5feb0d3, unrun
 answer (coordinator, 2026-12-04): duplicate Append must check the held end immediately after signature verification, exactly as Beacon does: a validly signed duplicate whose seal differs from the held seal at that end in `previous_last`, `previous` OR `chain` is refused `Equivocated{held: original}` and its seal is not noted. A source fix is landing (keeper/src/core/append.rs); prove the obligation with that precedence.
 files: law/src/segment.rs (`ResealAdmission`, `reseal_admission`, `seals_equivocate`); contract/src/segment.rs
   (`BatchSeal::reseals`); keeper/src/core/{append.rs, live.rs} (`Segments::{append, beacon}`,
-  `Live::reseal_conflict`); src/writer.rs (`BatchEnd::keeps`, `WriterState::beacon_end`);
+  `Live::reseal_conflict`); src/writer.rs (`BatchEnd::seal`); src/writer/lanes.rs (`WriterCore::deliver_commits`);
   verification/verus/log_rules/{proof.rs, area.json}; docs/endgame/HEADS-v1.md H1, H2
 obligation: (1) Verify, as shipped, `reseal_admission`'s `ensures` (`Admit` iff `sent_previous_last ==
   held_previous_last && same_previous && same_chain`, `Equivocation` iff any differs). (2) Prove
@@ -511,7 +511,7 @@ answer: (c7, 2026-12-04) FIX: duplicate Append checks the held seal at the end i
 ## HEADS-equivocation-reaches-writer An append reports equivocation, and definitely only when no member can hold the batch
 status: written c0b5839ee53a53ea279c5707bd7a8ad1f5c82a74
 files: law/src/segment.rs (`EquivocationReport`, `append_equivocation`, its `ensures`; `append_outcome` unchanged);
-  verification/verus/log_rules/{laws.rs, area.json}; src/writer/append.rs (`WriterCore::append`);
+  verification/verus/log_rules/{laws.rs, area.json}; src/writer/append.rs (`WriterCore::classify`);
   docs/endgame/HEADS-v1.md "Equivocation reaches the writer", API-v1.md §5.2
 obligation: (1) Verify, as shipped, `pub fn append_equivocation(sent: bool, any_held: bool, any_equivocated:
   bool) -> EquivocationReport` (module `segment`, already in the harness) and its `ensures`: `!(sent &&
@@ -523,7 +523,7 @@ obligation: (1) Verify, as shipped, `pub fn append_equivocation(sent: bool, any_
   `append_equivocation(..) != NotSeen` (an equivocation after a send is always reported). Raise
   `min_verified_functions` by 2, counted on the run. The caller passes `any_held` exactly as for `append_outcome`
   (a member that accepted, even short, or never answered); an `Equivocated` member is a refusal, so not held.
-maps-to: logkeeper_law::append_equivocation (law/src/segment.rs); its caller `WriterCore::append`
+maps-to: logkeeper_law::append_equivocation (law/src/segment.rs); its caller `WriterCore::classify`
   (src/writer/append.rs), which returns `WriteError::Definite(Refusal::Equivocated { held, sent })` on
   `Definite` and `WriteError::Unknown(Unknown { cause: UnknownCause::Equivocated { held, sent } })` on `Unknown`
 mutation-controls: equivocation-unknown-as-definite: file law/src/segment.rs, find `    } else if any_held {\n
@@ -565,7 +565,7 @@ refuses startup. Move generation unlink ahead of cut publication as a negative c
 status: written a33d0196df960e245bb3fbd5bb66e72da4c2488a
 
 Files: `keeper/src/core/retention.rs`, `keeper/src/store/{change,commit,checkpoint,wal}.rs`,
-`src/log/{genesis,reads,writer_host}.rs`, HEADS-v1 "Keeper tombstone retirement".
+`src/log/{genesis,reads}.rs`, `src/writer/{append,pipeline}.rs`, HEADS-v1 "Keeper tombstone retirement".
 
 For each absent slot admitted by Genesis, prove that its time is inside the admission window
 and greater than the durable retirement floor. Dropping the tombstone durably includes its
@@ -607,28 +607,29 @@ mutation-controls: Release the queue mutex before setting `queue.failed` and def
 
 ## S2-advance-continuity Verified feed evidence links to a database cut
 status: written baa5c23dd52d42d02686b8042283dfd0bab91d45
-files: contract/src/advances.rs; src/log/advances.rs; keeper/src/core/advances.rs; docs/endgame/HEADS-v1.md
+files: contract/src/advances.rs; src/log/advances.rs; keeper/src/advances/owner.rs; docs/endgame/SPEC.md §11
 obligation: Every entry returned by `PoolFeed::advances` is bound to the requested scope and feed-key interval and its
   genesis-derived segment id and verifies under that genesis's segment key. For entries verified for
   the same segment, `links_onto` implies either that the supplied predecessor position and digest
   equal the cursor's end and digest, or that the two seals bind an identical span and end and the
   second commit is strictly greater. Transport order and a valid signature cannot replace the
   database's continuity or authority check.
-maps-to: `SealAdvance::{verifies, links_onto}`, `Log::advances`
+maps-to: `SealAdvance::{verifies, links_onto}`, `PoolFeed::advances`, `Log::advances_from`
 mutation-controls: Drop the genesis-id or signature check, or compare the previous position without the
   previous digest. Each mutation must break its corresponding statement.
 
 ## S2-advance-retirement No silent keeper feed gap
 status: written 7da9771431ddde0e9c0c0792d4bcccf0d2079a9d
-files: keeper/src/core/advances.rs; keeper/src/store/{advance_checkpoint,checkpoint,change,commit,wal}.rs; docs/endgame/SCALE-v1.md
+files: keeper/src/core/apply.rs; keeper/src/advances.rs; keeper/src/advances/outbox.rs; keeper/src/store/{advance_checkpoint,checkpoint,change,commit,wal}.rs; docs/endgame/SPEC.md §11
 obligation: Each published live Append that advances the held end, or admitted seal note that raises
   commit, contributes exactly one sequence entry. The ordered retention index is the suffix above
   the floor. A successful read contains the first requested scope entries after its input cursor,
-  up to the limit. Its next cursor cannot move past an omitted entry of that scope. A foreign
-  incarnation or out-of-range sequence returns `CursorExpired`. A contained child range can inherit its parent cursor. Checkpoint publication and WAL
-  replay, including when a per-slot image is ahead of the global cut, preserve the bounded stream
-  and floor. A fresh store incarnation retires every cursor from the previous one.
-maps-to: `Segments::event_advance`, `AdvanceFeed::{record, evict, page}`, `Checkpoint::{save, load}`, WAL replay
+  up to the limit. Its next cursor cannot move past an omitted entry of the requested range.
+  A foreign store incarnation or out-of-range offset returns `OutboxRead::Gap` with the
+  floor. A different stream or source is invalid input. Checkpoint publication and WAL replay,
+  including when a per-slot image is ahead of the global cut, preserve the bounded stream and
+  floor. A fresh store incarnation retires every outbox position from the previous one.
+maps-to: `Segments::event_advance`, `AdvanceFeed::{record_at, evict_shard, select_outbox}`, `Checkpoint::{save, load}`, WAL replay
 mutation-controls: Ignore the floor, advance to the high-water mark after a full nonempty page, or
   skip feed replay along with a covered slot event. Each mutation must break the no-gap statement.
 
@@ -672,58 +673,25 @@ mutation-controls: Drop the pool-independent identity check, admit the v19 head 
 ## SPLIT-source A settled split refuses source operations before sending
 
 status: written f6ca19973f4de368d1c0b4c984b532d7f3b8b0b1
-files: src/log/{mod,heads/seal,writer_host,maintenance}.rs; testkit/src/reference/{heads,writer,maintenance,world}.rs
+files: src/log/{mod,heads/seal,segment_io,maintenance}.rs; src/writer/{append,pipeline}.rs; testkit/src/reference/{heads,writer,maintenance,world}.rs
 obligation: A source call invoked after a committed split observes the irreversible split or
   refuses before sending if the authority read fails. Appends, fences and seals that observe
   the split return definite Ended with the current head. Reseal yields no writer. For calls
   that overlap the split, fencing and quorum intersection preserve the cut and an ambiguous
   keeper outcome remains Unknown when a keeper may hold what was sent.
-maps-to: `HeadAuthority::check_split_open`, `WriterCore::append`, `Log::{fence, seal_steps, reseal_segment}`
+maps-to: `HeadAuthority::check_split_open`, `WriterCore::{send, dispatch}`, `Log::{fence, seal_steps, reseal_segment}`
 mutation-controls: Remove the append authority check or let an ended reseal return its writer.
 
 ## SPLIT-anchor The fenced split header anchors its final segment
 
 status: written 18640399581abd0d0595ba039a02b771b1b4f7aa
-files: contract/src/{head,roles}.rs; src/log/reads.rs; history/src/proof/anchor.rs
-obligation: A rootless split anchors only at the genesis whose id is bound by the sealed checkpoint.
-  Feed and proof walks use valid predecessor links. The final segment's committed cut is capped at
-  the split end, and a parked split admits proofs through its carried root basis.
-maps-to: `Head::split_segment`, `feed_via`, `SegmentReader::find_recorded_end`, `InclusionProof::resolve_anchor`
-mutation-controls: Ignore the genesis id at the proof's first walk entry or the split end cap.
-
-## FORK-DESCENT proof-sized termination and cost
-
-status: written 095dbcf602d53351ecef7d0e85e8dbe389bd1af7
-termination and cost proof: written 1bcfacd1a977c919ad3aa7934c025b83611f7752
-files: history/src/proof.rs; history/src/proof/{anchor,verify,codec,tests}.rs; docs/endgame/CONTRACT.md §7
-obligation: Given a proof with `W` walk entries and `S` chain steps, each at most
-  `MAX_PROOF_ITEMS`, verification terminates for returning root fetches. The initial
-  verified anchor can supply a fork. Every further ordinary or declared-loss fork
-  advances the walk cursor through at least one authenticated genesis before checking
-  the parent. Every descent iteration either returns, advances that cursor or charges
-  a root fetch. Verification issues at most `2 + 2W + S` fetches and refuses an excess
-  attempt. Work on the supplied proof and the number of root fetches are linear in
-  its encoded size. Account separately for fetch latency and hashing fetched bytes.
-completeness: For every proof produced by the honest prover (`leaf_steps` plus the
-  walk builder) against a head whose anchor reaches the leaf, with authentic roots
-  available and the leaf within the history window, verification succeeds within
-  `M = 2 + W` fetches and never returns `RootFetchBudget`. An initial fork basis
-  check fetches the parent, and `descend_forks` fetches that same checkpoint again.
-  An initial reroot can likewise fetch its previous checkpoint twice. After that,
-  `verify_checkpoint_anchor` turns fetched fork bases into checkpoint anchors that
-  require a walk. Genuine checkpoint roots are at certified cuts, while a cold
-  reroot has no checkpoint at its folded cut. From a checkpoint anchor, each walk
-  consumes at least one genesis and leads to at most one fetch of an older
-  checkpoint, a fork parent or a reroot's previous checkpoint. `leaf_steps`
-  produces only leaves, which use no fetches. This gives at most `W + 1` fork
-  boundaries. An initial `Lost { durable: Fork }` basis and one further such fork
-  per walk entry attain the fetch bound.
-maps-to: `InclusionProof::verify_with`, `BudgetedRoots::fetch_root`, `descend_forks`,
-  `walk_checkpoint_predecessors`, `verify_checkpoint_anchor`, `leaf_steps`
-mutation-controls: Let a fetched fork basis supply a fork without advancing the walk,
-  or forward a fetch after the budget runs out. The corresponding bounds must fail.
-  Tighten the verifier budget to `1 + W` and the Rust test
-  `an_honest_declared_loss_descent_reaches_the_fetch_bound` must fail.
+files: contract/src/{head,roles}.rs; src/log/reads.rs; verification/lean/Logkeeper/Split/Anchor.lean
+obligation: A rootless split anchors only at the genesis whose id the sealed checkpoint binds.
+  The feed follows predecessor links from that genesis. Reads of the final segment use the
+  verified split end as the committed cap. A parked split reports its carried cut as history.
+maps-to: `Head::split_segment`, `feed_via`, `SegmentReader::{genesis, find_recorded_end, read}`;
+  `rootless_split_start_binds_genesis`, `feed_fetch_preserves_checked_link`, `split_read_never_yields_above_end`.
+mutation-controls: Accept a keeper Describe with a different genesis id, or return a record above the split end.
 
 ## PLAIN-H1 Honest append signs the ciphertext chain and the plaintext root of one batch
 status: written 1341a6e47cc59de6e47249b3e82523bc6f352c84
@@ -731,10 +699,10 @@ files: contract/src/{segment,plain}.rs; src/writer/append.rs; src/writer.rs; doc
 obligation: An honest append starting at `at` signs v3 at exactly its span `(at - 1, last]`. Its
   root equals the RFC 6962-shaped root recomputed from the identical ordered caller commitments
   stored beside the encrypted records, at the same LSNs. Re-signing maintains span, `previous`,
-  `chain` and `plain_root`. The empty beacon signs the specified empty root and holds no LSN.
-maps-to: `WriterCore::append`, `BatchEnd::seal`, `WriterState::beacon_end`, `BatchSeal::reseals`
-mutation-controls: replace the appended root by the empty root, or replace a nonempty beacon's
-  stored root during re-signing. Each mutation violates the signed batch invariant.
+  `chain` and `plain_root`. Commit publication re-signs an acknowledged batch end.
+maps-to: `WriterCore::{send, dispatch, deliver_commits}`, `BatchEnd::seal`, `BatchSeal::reseals`
+mutation-controls: replace the appended root by the empty root, or replace the acknowledged
+  batch's stored root during re-signing. Each mutation violates the signed batch invariant.
 
 ## PLAIN-H7 Equivocation over the signed v3 payload
 status: written 575487d5eb90d18cf4b657c514614afaab135751
@@ -922,20 +890,20 @@ mutation-controls: Let a read overwrite Writing, let release erase Fenced,
 status: written 7137cfcd20db563fe8f4d32f3fff54b8a03b3655
 files: src/writer.rs; src/writer/append.rs; src/writer/lanes.rs; src/log/segment_io.rs
 obligation: A writer starts only after its own successful installation. In
-  the live state it may enqueue an append. A degraded writer can beacon to
-  preserve the ability to self-seal. A broken writer keeps evidence keys
+  the live state it may enqueue an append. A degraded writer can finish
+  publishing an acknowledged commit. A broken writer keeps evidence keys
   and refuses new appends, retaining Fenced even after expiration. Release
   cancels its tasks, discards its keys and is absorbing under late replies.
   A head-directed reseal returns the original capability only on a refusal
   that permits retaining it before a fence leaves the process.
-maps-to: `WriterCore::{start,append}`, `Lifecycle::{break_with,degrade}`,
+maps-to: `WriterCore::{start,send,deliver_commits}`, `Lifecycle::{break_with,degrade}`,
   `WriterHandle::drop`, `Log::reseal_segment`
 mutation-controls: Let a late response make a released writer live or let
   expiration override a Fenced refusal. Each mutation must fail the obligation.
 
 ## W4d-fence-eviction Eviction requires durable writer retirement
 status: written b874e1ec0ed81bb3e39fab964f8bfdbffbfd071b
-files: src/log/local.rs; src/log/heads/seal.rs; src/log/reads.rs; src/log/segment_io.rs; src/writer/append.rs
+files: src/log/local.rs; src/log/heads/seal.rs; src/log/reads.rs; src/log/segment_io.rs; src/writer/{append,pipeline}.rs
 obligation: A fence end can enter the eviction queue only once a successful
   head CAS or the observed durable head chain excludes that writer epoch.
   Every new append first reads the head and can send only for its exact Hot
@@ -945,7 +913,7 @@ obligation: A fence end can enter the eviction queue only once a successful
   recreate the old ID because their durable Genesis floor survives restart
   and clock rollback.
 maps-to: `LocalSegments::{settle,remember_retired_end}`,
-  `HeadAuthority::check_writer_epoch`, `WriterCore::append`
+  `HeadAuthority::check_writer_epoch`, `WriterCore::{send, dispatch}`
 mutation-controls: Evict an end while the head still names that writer epoch
   by bypassing the current-epoch check in `remember_retired_end`. The
   protected-epoch assertions in `evicted_fence_end_cannot_reopen_the_writer_epoch`
@@ -1664,7 +1632,7 @@ mutation-controls: Become ready with one member's watermark missing; remove a me
 ## LKVIEW-CHAIN Signed directory publication and following
 
 status: written 1ee9ccd4f7e67fb403115cebff76613908c0c691
-files: proto/src/{view,view_chain}.rs; proto/src/view/codec.rs; net/src/s3_objects.rs
+files: proto/src/directory/{view,view_chain}.rs; proto/src/directory/view/codec.rs; net/src/s3_objects.rs
 obligation: A view delta binds one scope, a strictly succeeding epoch and the digest of its immediate predecessor. A conditional create fixes the only candidate for that epoch. A CAS publishes it, and any proposer can complete publication of a verified winning candidate after a crash. A new follower opens the published signed snapshot and ordered deltas. A live follower applies each intervening epoch in order in bounded turns. A failed verification publishes no state. An unchanged head requires only a conditional read.
 maps-to: `ViewFollower::{propose,refresh}`; `SignedView::{sign,verify,decode}`.
 mutation-controls: overwrite a staged delta after losing a create, publish before creating the signed delta, accept another scope's keeper certificate, accept a delta naming the wrong predecessor, follow a live view by skipping to a snapshot, or fetch a delta on an unchanged head.
@@ -1672,7 +1640,7 @@ mutation-controls: overwrite a staged delta after losing a create, publish befor
 ## LKVIEW-LEASE Incarnation leases fence source numbering
 
 status: written 5d3589e602f8ef01efb75672de96e725188b08d1
-files: proto/src/{view,view_chain,view_lease}.rs; keeper/src/store/{source_lease,source_wal}.rs; server/src/membership.rs
+files: proto/src/directory/{view,view_chain,view_lease}.rs; keeper/src/store/{source_lease,source_wal}.rs; server/src/membership.rs
 obligation: A lease binds one scope, source incarnation, and durable store generation. Renewal and fencing compete on one conditional write. A completed drain supplies the source's signature. An absence fence waits for deadline plus drift plus three times TTL. Every removal references a prior fence, and every join uses its own epoch in a new incarnation. Assigning a sequence, including a retention gap position, requires the current incarnation's unexpired local lease. A stale renewal or wall rollback cannot restore an ended numbering window. Numbered entries remain replayable after expiry while reserved evidence is retained.
 maps-to: `LeaseDirectory`, `Membership::renew`, `SourceLeases`, `StreamWal::{stage,advance_floor}`.
 mutation-controls: renew through a successful fence, omit the drift or flap window, reuse a removed incarnation, change the store generation in a renewal, reassign a position after expiry, or delay Append on a lease lookup.
@@ -1680,9 +1648,9 @@ mutation-controls: renew through a successful fence, omit the drift or flap wind
 ## LKVIEW-PROPOSE Settle a view proposal at its explicit base
 
 status: written 9bbd91d97b6d220f146625c151d9c2ee3438afb2
-files: proto/src/view_chain.rs; server/src/membership.rs; keeper/src/store/source_lease.rs
+files: proto/src/directory/view_chain.rs; server/src/membership.rs; keeper/src/store/source_lease.rs
 obligation: A proposal is identified by its base, proposing keeper and changes. Losing the head CAS to a helper succeeds when that proposal won at its target epoch. Repeating it preserves the epoch. Observing the departure of the installed incarnation revokes that local numbering lease before the follower uses the new directory view.
-maps-to: `ViewFollower::propose`; `PoolView::fence_departed`; `SourceLeases::revoke`.
+maps-to: `ViewFollower::propose_observing`; `fence_departed`; `SourceLeases::revoke`.
 mutation-controls: rebase a retry onto the current tip, report a fixed-epoch winner as failed after a helper CAS, or keep the local lease active after its incarnation leaves the applied view.
 verify (LK-A audit, 2026-12-07): the `Verify:` trailer of 9bbd91d97b passes two test filters to one
   `cargo test`, which accepts one. Run instead: `cargo test -p logkeeper-proto a_helper_winning_the_head_cas_still_acknowledges_the_original_proposal` && `cargo test -p logkeeper-proto losing_the_head_cas_follows_a_helpers_later_view_and_settles_the_original_join`.
@@ -1690,7 +1658,7 @@ verify (LK-A audit, 2026-12-07): the `Verify:` trailer of 9bbd91d97b passes two 
 ## LKVIEW-DISPATCH WAL and checkpoint delivery follow the signed view
 
 status: written cb10d217869c77a9de2e49b8ede9e275e02a39a6
-files: server/src/{forwarding,membership,serve}.rs; keeper/src/advances.rs; keeper/src/store/owner/incoming.rs
+files: server/src/{forwarding,membership,serve}.rs; server/src/forwarding/{dispatch,routes,views}.rs; keeper/src/advances.rs; keeper/src/store/owner/incoming.rs
 obligation: Each acceptor queues its own synced WAL evidence. The queue coalesces keys and reopens from checkpoint metadata without loading evidence payloads. A serving keeper uses the active view's range birth and rendezvous owners, independently delivers to every ranked owner, and replicates a synced local checkpoint to each peer. No forwarding request can delay an Append acknowledgement. An idle scheduling turn takes only bounded local work.
 maps-to: `AdvanceFeed::take_dispatch`; `Route::start`; `source_lane`; `checkpoint_lane`; `AdvanceStream::owners`.
 mutation-controls: queue before sync, ignore a recovered key or non-owner acceptor, reuse a retired range identity, wait on a stalled owner before driving another, or require forwarding before Append acknowledges.
@@ -1706,7 +1674,7 @@ mutation-controls: count a watermark from the wrong view, take the maximum time,
 ## LKVIEW-RANGE Durable boundaries and terminal pages
 
 status: written 411c1641d5062cc21ff0524d69a0fc2cd1530241
-files: proto/src/{view,view_chain}.rs; keeper/src/store/{source_routes,source_wal}.rs; keeper/src/store/owner/{incoming,views,traffic}.rs; server/src/{forwarding,range_policy}.rs
+files: proto/src/directory/{view,view_chain}.rs; keeper/src/store/{source_routes,source_wal}.rs; keeper/src/store/owner/{incoming,views,traffic}.rs; server/src/forwarding/{dispatch,routes,views}.rs; server/src/range_policy.rs
 obligation: Each signed split or merge replaces exactly the same interval. A source durably records one published WAL cut for all of that transition's predecessor and successor streams. Its predecessor marker consumes the next source sequence after its retained prefix. A successor starts numbering above the cut and each owner refuses its source mutations until the predecessor markers are durable. A predecessor returns terminal successor starts only after all unfenced participating sources have marked in its current view. An earlier cursor cannot jump to a successor before the matching predecessor is drained. Compaction and reopen preserve the marker, terminal and retention decisions.
 maps-to: `RangeChange`; `SourceRoutes::apply`; `StreamWal::prepare_backfill`; `OwnerStream::mark`; `OwnerJournals::{receive,page}`; `finish_range`.
 mutation-controls: publish the cut before syncing it, sample a separate cut for each child, admit successor entries before a marker, close with a missing current marker, skip a merge parent, forget boundaries on reopen, or expire the predecessor before the post-closure retention window.
@@ -1722,7 +1690,7 @@ mutation-controls: look up another scope, scan every range for one bounded inter
 ## LKVIEW-DRAIN Completed source drain
 
 status: written 21efc7b949d0cff787d71d98c74671050ffc8dd3
-files: keeper/src/store/{commit,source_wal}.rs; server/src/{forwarding,membership}.rs
+files: keeper/src/store/{commit,source_wal}.rs; server/src/membership.rs; server/src/forwarding/{routes,views}.rs
 obligation: A completed drain samples the final WAL cut after local admission for segments ends and every live segment has left the store. Every ranked owner acknowledges that cut, including required predecessor markers, before the keeper signs its drain fence. Losing the publication of a removal retries from the signed fence. A draining empty keeper never rejoins itself.
 maps-to: `Committer::drain_cut`; `drain_routes`; `PoolView::finish_drain`; `LeaseDirectory::complete_drain`.
 mutation-controls: fence while the keeper still accepts an append, complete with one ranked owner missing, use a completion from a different view, or rejoin an empty drained keeper.
@@ -1730,7 +1698,7 @@ mutation-controls: fence while the keeper still accepts an append, complete with
 ## LKVIEW-GRACE Separate watermarks for overlapping owner views
 
 status: written 3e461eb23a740c11f5031642c41e659d5dd1e506
-files: keeper/src/advances/owner/{snapshot.rs,../owner.rs}; keeper/src/store/owner/{incoming,views,codec}.rs
+files: keeper/src/advances/{owner.rs,owner/snapshot.rs}; keeper/src/store/owner/{incoming,views,codec}.rs
 obligation: Installing a newer view does not erase the previous view's already certified completeness while the prior ranked owner can still serve it. Each view retains its own minimum across exactly its members. A real source gap invalidates that source's certificates before returning any page in the affected view. Expired grace views are reclaimed with a bounded journal turn.
 maps-to: `OwnerStream::{watermark,begin_backfill,complete_view,release_views_before}`; `Views::{get,oldest_readable}`.
 mutation-controls: replace instead of preserving the older view watermark, copy a watermark into a new view without a new source delivery, compact away a live view's watermark, or let a source gap leave prior readiness intact.
@@ -1738,7 +1706,7 @@ mutation-controls: replace instead of preserving the older view watermark, copy 
 ## LKVIEW-CAS-RECOVERY Follow the published head after a lost CAS
 
 status: written 17e7cef7b01e012e6d3e80be8b767c09d1644eda
-files: proto/src/view_chain.rs; proto/src/view_chain/tests.rs
+files: proto/src/directory/view_chain.rs; proto/src/directory/view_chain/tests.rs
 obligation: Losing the head CAS refreshes the signed applied view before settling the proposal. Success names the immutable record at the proposed epoch even when the head has already advanced farther. Repeating the same proposal at the same base creates no record and changes no epoch.
 maps-to: `ViewFollower::{propose,refresh}`, `same_proposal`.
 mutation-controls: return success from an unverified head, acknowledge a different proposal's record, leave the follower behind when a helper advances the head, or advance another epoch on retry.
@@ -1746,7 +1714,7 @@ mutation-controls: return success from an unverified head, acknowledge a differe
 ## LKVIEW-APPLY-FENCE Apply a view only after fencing a departed source
 
 status: written b22636cbf253903adce7750c039bbe55a3c3dee6
-files: proto/src/view_chain.rs; server/src/membership.rs; keeper/src/store/{source_routes,source_wal}.rs
+files: proto/src/directory/view_chain.rs; server/src/membership.rs; keeper/src/store/{source_routes,source_wal}.rs
 obligation: Before a verified view prefix becomes current, locally revoke any installed incarnation it removed, even while its lease remains valid. The revocation serializes with the source WAL commit point for entries, retention gaps and split markers. An overlapping assignment either commits before removal applies or fails the revoked lease. A catch-up prefix can remove the keeper and rejoin it with a fresh incarnation, so matching only the keeper id is insufficient. One delta cannot remove and re-add the same keeper.
 maps-to: `ViewFollower::{refresh_observing,propose_observing}`; `fence_departed`; `SegmentStore::fence_source_lease`; `SourceRoutes::synchronize`.
 mutation-controls: keep assigning after observing own removal, match the replacement by keeper id alone, publish the view before the local fence, or admit removal and rejoin in one delta.
@@ -1853,14 +1821,14 @@ mutation-controls: Restore the `if next == current { return Ok(next); }` early r
 ## PIPELINE-APPEND An ordered, bounded append pipeline: no gap, prefix-closed commit, definite-failure propagation
 status: todo
 files: src/writer/{append,pipeline}.rs; src/writer.rs; src/writer/lanes.rs; contract/src/{roles,api,error}.rs; keeper/src/core/{append,live}.rs; law/src/segment.rs (`admits_append`, `held_prefix`, `append_outcome`, `append_equivocation`); verification/lean/Logkeeper/{FenceEviction,WriterLifecycle}.lean; docs/endgame/API-v1.md §5.4
-spec: API-v1 §5.4 (normative); SPEC §9.3 A4. Model one writer, three members with QUORUM = 2, per-member FIFO lanes that carry one request at a time, lossy and duplicating keeper calls, a keeper `step` that accepts only at `accepted + 1` chained onto what it holds (K1, K8), fences at any time, and a head register that may move between any two steps. Prove for every interleaving:
-obligation: (1) **No gap.** For every member k and every batch N of this writer, if k holds batch N + 1 then k holds batch N, with this writer's chain. A quorum that holds N + 1 holds N. This follows from K1 (`law::admits_append`, `held_prefix`), the per-member position-order dispatch in `WriterCore::dispatch`, and the one-request-at-a-time lane (`lanes::lane`).
+spec: SPEC §9.3 A4. Model one writer, three members with QUORUM = 2, per-member FIFO lanes that carry one request at a time, lossy and duplicating keeper calls, a keeper `step` that accepts only at `accepted + 1` chained onto what it holds (K1, K8), fences at any time, and a head register that may move between any two steps. Prove for every interleaving:
+obligation: (1) **No gap.** For every member k and every batch N of this writer, if k holds batch N + 1 then k holds batch N, with this writer's chain. A quorum that holds N + 1 holds N. This follows from K1 (`law::admits_append`, `held_prefix`), the per-member position-order dispatch in `WriterCore::dispatch`, and the one-request-at-a-time lane (`WriterCore::lane`).
   (2) **Prefix-closed durability and reporting.** `WriterCore::advance` decides and delivers outcomes strictly front to back. A `Pending` is resolved `Ok` only if a quorum holds its batch, shown by member acks with accepted >= last, possibly from answers to later batches. The writer's `commit` advances only over batches delivered `Ok`, in position order. So the set of sends reported committed is a prefix of the sends, `commit` never names a position some quorum does not hold, and no batch is reported committed after an earlier one was reported failed.
   (3) **Definite-failure propagation.** If batch N is decided `Definite` after sending (every member refused it, and `law::append_outcome` or `law::append_equivocation` is definite), no member holds N in any future state. Therefore no member holds any later batch of the writer in any future state, and reporting every later sent batch `WriteError::for_later_append` (definite) is sound. Every batch never handed to a lane (`fail_unsent`, `abandon`) is held by no member. If N is decided `Unknown`, every later sent batch is reported `Unknown(Append)`, never `Definite` and never `Ok`. The §5.3 reseal settles them: the recovered `E` is a batch end, and batch M landed iff `E >= M.last`. The writer is broken after any failure, so `send` refuses before claiming.
-  (4) **The head gate still holds (W4d-fence-eviction, re-stated).** Every batch handed to the lanes was claimed before a `check_writer_epoch` read began, and that read returned `Ok` for its segment, so per-append authority is unchanged. One read now serves a whole dispatch round. A failed read, or a broken or released writer at dispatch, fails every unsent batch definitely and rewinds `next`/`chain` to the first of them. No batch end, seal or beacon of a rewound batch has left the process: `ends` gains a batch only at dispatch, and `beacon_end` re-signs only `ends`.
+  (4) **The head gate still holds (W4d-fence-eviction, re-stated).** Every batch handed to the lanes was claimed before a `check_writer_epoch` read began, and that read returned `Ok` for its segment, so per-append authority is unchanged. One read now serves a whole dispatch round. A failed read, or a broken or released writer at dispatch, fails every unsent batch definitely and rewinds `next`/`chain` to the first of them. No batch end, seal or beacon of a rewound batch has left the process: `ends` gains a batch only at dispatch, and `deliver_commits` re-signs only acknowledged ends.
   (5) **Bounded depth.** The number of claimed, undelivered entries never exceeds `tuning.pipeline_depth`. Each holds one semaphore permit, released only when it is delivered or abandoned. At the bound, `send` refuses `Definite(Busy)` with no state change: `next`, `chain`, `encryptions` and `ends` are unchanged. `ready()` resolves once a permit is free, or once the writer is halted.
-  (6) **Liveness of delivery.** Every `Pending` resolves. Every entry is decided by a quorum, by its members' answers (each lane answers or times out after at most `retries + 1` calls), by propagation, or by `abandon` when the core stops.
-maps-to: `WriterCore::{send, classify, heed}` (src/writer/append.rs); `pipeline::run`, `WriterCore::{dispatch, answer, settle, advance, abandon}`, `Pipeline::{stage, begin_round, fail_unsent, open, ack}` (src/writer/pipeline.rs); `WriterState::beacon_end` (src/writer.rs); `WriteError::for_later_append` (contract/src/error.rs); `Writer::{send, ready, append}` (contract/src/roles.rs). `WriterCore::append`, named by W4d-writer-lifecycle, W4d-fence-eviction, HEADS-v1 entries and FenceEviction.lean, is now `WriterCore::send` (the claim) plus `WriterCore::dispatch` (the head gate and the send).
+  (6) **Liveness of delivery.** Every `Pending` resolves. Every entry is decided by a quorum, by its members' answers (each lane answers or times out after at most `retries + 1` calls), by propagation, or by `abandon` when the core stops. A claim racing the pipeline's exit either wakes its worker or starts the next one. Enqueuing a request racing a member lane's exit leaves exactly one worker responsible for it.
+maps-to: `WriterCore::{send, classify, heed}` (src/writer/append.rs); `WriterCore::{run, dispatch, answer, settle, advance, abandon}`, `Pipeline::{stage, begin_round, fail_unsent, open, ack}` (src/writer/pipeline.rs); `WriterCore::{post, lane, deliver_commits}` (src/writer/lanes.rs); `WriteError::for_later_append` (contract/src/error.rs); `Writer::{send, ready}` (contract/src/roles.rs).
 mutation-controls: Each mutation must fail the named obligation and its regression. (a) Dispatch a round in reverse order: (1), `tests/log/pipeline.rs::pipelined_appends_commit_in_send_order`. (b) In `Pipeline::ack`, count an ack for an entry whose `last` is above `accepted`: (2). (c) In `advance`, skip the `failed.is_some()` arm, so later batches report their own quorum: (2) and (3), `a_timeout_is_unknown_and_so_is_every_later_sent_append`. (d) Make `for_later_append` map `Unknown` to `Definite(Unreachable)`: (3), the same test. (e) Push the batch end to `ends` at claim time instead of dispatch: (4), where a beacon can re-sign a rewound batch. (f) Skip the head read when the previous round's read succeeded ("once per epoch"): (4), `src/log/local.rs::evicted_fence_end_cannot_reopen_the_writer_epoch` and `a_fence_mid_pipeline_fails_the_rest_and_sends_nothing_after_it`. (g) Use `acquire` (unbounded wait) in place of `try_acquire_owned`, or skip the permit: (5), `send_refuses_busy_at_the_depth_bound_and_ready_waits_for_room`. (h) In `advance`, return after the first delivery instead of continuing: (6), and `pipelined_appends_commit_in_send_order` never completes.
 
 ## R88-SCOPE Domain-wide reads, fences, repair and drop; writes stay in their own pool
