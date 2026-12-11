@@ -3,7 +3,7 @@ import Std
 /-!
 W4d-cold-image: `contract/src/head.rs` (`Cut`, `ColdImage`,
 `HeadRecord::{bytes,decode}`), `contract/src/verify.rs` (`Birth::initial_head`)
-and `contract/src/seal_plan.rs` (`fenced_successor`).
+and `src/seal_plan.rs` (`fenced_successor`).
 
 `Cut` groups a position, its chain digest and its last masking position. A
 birth, a parked head and a recovered fence share it. The register encoding of

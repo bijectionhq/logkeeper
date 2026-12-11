@@ -4,12 +4,15 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    Birth, BirthLoss, BirthStep, BoxFuture, DbRef, DurablePoint, EMPTY_CHAIN, Head, HeadRecord,
+    Birth, BoxFuture, DbRef, DurablePoint, EMPTY_CHAIN, Head, HeadRecord,
     HeadSlot, HeadVersion, Heads, MAX_HEAD_ANNEX, Next, Refusal, RetireUnborn, RetireUnbornOutcome,
     Sealed, SegmentRef, UnknownCause, Versioned, WriteError, WriteResult,
 };
 
-use crate::register::{Condition, RegisterError, Tag, head_key};
+use crate::{
+    register::{Condition, RegisterError, Tag, head_key},
+    seal_plan::{BirthLoss, BirthStep},
+};
 
 use super::{HeadAuthority, Log, after_send, random_nonce, register_error};
 

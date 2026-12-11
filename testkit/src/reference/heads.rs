@@ -2,11 +2,14 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
+use logkeeper::seal_plan::{
+    BirthLoss, BirthStep, FenceOutcome, Planned, Recovered, check_planned, check_seal_inputs, successor,
+};
 use logkeeper_contract::{
-    Birth, BirthLoss, BirthStep, BoxFuture, DbRef, DurablePoint, EMPTY_CHAIN, FenceOutcome, Head,
-    HeadRecord, HeadSlot, HeadVersion, Heads, Key32, LOG_FORMAT, MAX_HEAD_ANNEX, Next, Planned,
-    Recovered, Refusal, RetireUnborn, RetireUnbornOutcome, Sealed, SegmentGenesis, SegmentId, SegmentKeys, SegmentRef,
-    UnknownCause, Versioned, WriteError, WriteResult, check_planned, check_seal_inputs, successor,
+    Birth, BoxFuture, DbRef, DurablePoint, EMPTY_CHAIN, Head,
+    HeadRecord, HeadSlot, HeadVersion, Heads, Key32, LOG_FORMAT, MAX_HEAD_ANNEX, Next,
+    Refusal, RetireUnborn, RetireUnbornOutcome, Sealed, SegmentGenesis, SegmentId, SegmentKeys, SegmentRef,
+    UnknownCause, Versioned, WriteError, WriteResult,
 };
 use logkeeper_law as law;
 

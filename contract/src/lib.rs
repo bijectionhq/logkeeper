@@ -75,7 +75,6 @@ mod keys;
 mod plain;
 mod range_transition;
 mod roles;
-mod seal_plan;
 mod segment;
 mod sign;
 mod verify;
@@ -126,9 +125,5 @@ pub use segment::{
 };
 pub use sign::{SignKind, Signature, Signer, signed_bytes, verify_signature};
 
-pub use seal_plan::{
-    BirthLoss, BirthStep, FenceOutcome, FenceRecovery, Planned, Recovered, check_planned,
-    check_seal_inputs, successor,
-};
 
 pub use range_transition::RangeTransition;

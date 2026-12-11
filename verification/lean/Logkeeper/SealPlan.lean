@@ -3,7 +3,7 @@ import Std
 /-!
 # W2d-successor-effects: a seal plan carries the cut into the committed head
 
-A projection of `contract/src/seal_plan.rs` with the 42eb98ff and eeb6b497
+A projection of `src/seal_plan.rs` with the 42eb98ff and eeb6b497
 fixes. Digests, roots, certificates, seals and evidence are opaque numbers;
 `Fns` supplies the hash folds. `successor` takes the transition that
 `admission` (`law::transition`, proved in the `log_rules` Verus area)

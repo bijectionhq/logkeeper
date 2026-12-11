@@ -1,7 +1,9 @@
+//! Shared client-side seal planning over the contract and the transition law.
+
 use bytes::Bytes;
 use logkeeper_law as law;
 
-use crate::{
+use logkeeper_contract::{
     BatchSeal, Checkpoint, ColdImage, Cut, DbRef, DurablePoint, EMPTY_CHAIN, EndCause, Ending,
     FenceCertificate, Head, IdentityVerifier, LossEvidence, Lsn, Member, NO_ROOT, Next,
     Predecessor, Refusal, RootBasis, RootFetch, SegmentId, SegmentRef, Versioned,

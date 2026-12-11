@@ -838,7 +838,7 @@ mutation-controls: In law/src/head.rs change the Hot `SetAnnex` arm for `Recover
 
 ## W2d-successor-admission A seal plan refines the admission table
 status: written 48500897fcb4d22fd6c66dd6f3615309a602a03d
-files: contract/src/seal_plan.rs; law/src/head.rs
+files: src/seal_plan.rs; law/src/head.rs
 obligation: For checked inputs, prove that each refusal and effect of `successor`
   agrees with `law::transition`. A fence is requested only for a Hot head before
   it recovers. NoQuorum permits declared loss only with covering evidence. An
@@ -849,7 +849,7 @@ mutation-controls: Admit loss after a successful fence or substitute a fresh
 
 ## W2d-successor-effects A seal plan carries the cut into the committed head
 status: written 1f2f8367a56d7115ee069d3cea77809ec218b8da
-files: contract/src/seal_plan.rs; src/log/heads/seal.rs; testkit/src/reference/heads.rs
+files: src/seal_plan.rs; src/log/heads/seal.rs; testkit/src/reference/heads.rs
 obligation: Prove that a plan either supplies the complete settled head or
   requests exactly the genesis or birth lookup needed to complete it. A hot
   install inherits the recovered predecessor cut, certificate and seal. Park,
@@ -1009,7 +1009,7 @@ mutation-controls: Let an earlier-expiring observation replace a later one
 
 ## W4d-cold-image One cut in a cold head
 status: written 14f0471cd79bad6aa3ec16999e1f3d57fd4eb764
-files: contract/src/{head,verify,seal_plan}.rs; contract/tests/log.rs
+files: contract/src/{head,verify}.rs; src/seal_plan.rs; contract/tests/log.rs; tests/seal_plan.rs
 obligation: Birth, a parked head and a recovered fence share the Cut value
   without changing which position, chain or masking point their transition
   admits. A cold head's canonical register encoding retains the root, cut

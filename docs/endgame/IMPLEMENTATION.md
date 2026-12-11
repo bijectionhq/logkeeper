@@ -7,7 +7,8 @@ lists the checks for those laws.
 | Crate | Modules | Owning section |
 | --- | --- | --- |
 | `logkeeper-law` | `segment`, `acceptance`, `head`, `scale` | [Keeper laws](SPEC.md#22-keeper-state-machine--laws), [head lifecycle](SPEC.md#4-head-register--lifecycle-seal), [hints](SPEC.md#23-liveness-hints) |
-| `logkeeper-contract` | `api`, `head`, `roles`, `error`, `seal_plan` | [Operations](CONTRACT.md#5-operations-role-traits-api-v1) |
+| `logkeeper-contract` | `api`, `head`, `roles`, `error` | [Operations](CONTRACT.md#5-operations-role-traits-api-v1) |
+| `logkeeper` | `seal_plan` | [Seal table and effects](SPEC.md#91-one-seal-table) |
 | `logkeeper-contract` | `basis`, `checkpoint`, `verify` | [Checkpoint and root basis](SPEC.md#3-one-checkpoint-and-five-rootbasis-variants) |
 | `logkeeper-contract` | `genesis`, `segment`, `plain`, `keys`, `codec` | [Data keys](SPEC.md#1-per-segment-data-keys-k_s--payload-sealing), [segment genesis](SPEC.md#21-segment-genesis--fixed-size-segmentheader), [batch seals](SPEC.md#10-heads-v1-built-unverified) |
 | `logkeeper-contract` | `identity`, `sign` | [Identity](SPEC.md#7-identity-signkind-and-hot-reload-idealmd-03-item-2) |

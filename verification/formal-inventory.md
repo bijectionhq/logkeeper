@@ -207,7 +207,7 @@ Rust implementations.
 | Module | Law and source binding | Status |
 | --- | --- | --- |
 | `Logkeeper` | Package import root in `verification/lean/Logkeeper.lean` | Unverified |
-| `Logkeeper.ColdImage` | Cold head payload and admission in `contract/src/head.rs` and `contract/src/seal_plan.rs` | Unverified |
+| `Logkeeper.ColdImage` | Cold head payload and admission in `contract/src/head.rs` and `src/seal_plan.rs` | Unverified |
 | `Logkeeper.Feed.ApplyFence` | Source removal fences numbering in `server/src/membership.rs` and `keeper/src/store/source_routes.rs` | Unverified |
 | `Logkeeper.Feed.BirthKey` | Stable feed key from birth through a successor in `contract/src/feed_key.rs` and `src/log/genesis.rs` | Unverified |
 | `Logkeeper.Feed.CheckpointRetention` | Retained checkpoint ancestry in `keeper/src/advances/owner/checkpoints.rs` | Unverified |
@@ -258,7 +258,7 @@ Rust implementations.
 | `Logkeeper.Ideal.Quorum` | Strict majority intersection for the admission rules in `law/src/acceptance.rs` | Unverified |
 | `Logkeeper.Ideal.Roots` | Root basis checks in `contract/src/basis.rs` and `contract/src/verify.rs` | Unverified |
 | `Logkeeper.Ideal.System` | Abstract append, fence, seal, repair and read steps in `keeper/src/core/mod.rs` and `src/log` | Unverified |
-| `Logkeeper.Ideal.Term` | Absorbing terminal head in `contract/src/seal_plan.rs` and `law/src/segment.rs` | Unverified |
+| `Logkeeper.Ideal.Term` | Absorbing terminal head in `src/seal_plan.rs` and `law/src/segment.rs` | Unverified |
 | `Logkeeper.Ideal.Theorems` | Writer safety, fresh reads and erasure over `Logkeeper.Ideal.Invariant` | Unverified |
 | `Logkeeper.Keeper.Checkpoint` | Checkpoint directory sync and covered WAL deletion in `keeper/src/store/checkpoint.rs` | Unverified |
 | `Logkeeper.Keeper.DoubleBuffer` | Decide while syncing in `keeper/src/store/commit.rs` | Unverified |
@@ -277,8 +277,8 @@ Rust implementations.
 | `Logkeeper.Plain.Payload` | Per-position payload binding in `contract/src/keys.rs` | Unverified |
 | `Logkeeper.Plain.Reader` | Keyless evidence and reader checks in `src/log/reads.rs` | Unverified |
 | `Logkeeper.Plain.Writer` | Append signs the plaintext commitment in `src/writer/pipeline.rs` | Unverified |
-| `Logkeeper.SealPlan` | Seal table projection and effects in `contract/src/seal_plan.rs` | Unverified |
-| `Logkeeper.Split` | Split settlement is terminal at the certified cut in `contract/src/seal_plan.rs` | Unverified |
+| `Logkeeper.SealPlan` | Seal table projection and effects in `src/seal_plan.rs` | Unverified |
+| `Logkeeper.Split` | Split settlement is terminal at the certified cut in `src/seal_plan.rs` | Unverified |
 | `Logkeeper.Split.Anchor` | Resolve observed split ancestry in `src/log/reads.rs` | Unverified |
 | `Logkeeper.Split.Metadata` | Split metadata governs successor identity in `contract/src/head.rs` | Unverified |
 | `Logkeeper.Split.Source` | Source closes after successor establishment in `server/src/forwarding.rs` | Unverified |

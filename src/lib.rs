@@ -37,6 +37,8 @@ mod net;
 mod node;
 mod owner_feed;
 mod register;
+#[doc(hidden)]
+pub mod seal_plan;
 mod writer;
 
 pub use hints::{

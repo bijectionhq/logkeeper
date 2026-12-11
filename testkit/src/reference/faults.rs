@@ -9,8 +9,9 @@
 
 use bytes::Bytes;
 
+use logkeeper::seal_plan::{FenceOutcome, FenceRecovery};
 use logkeeper_contract::{
-    Cut, FenceOutcome, FenceRecovery, KeeperId, KeyDigest, Lsn, ReadResult, Record, Refusal, SegmentId, SegmentRef,
+    Cut, KeeperId, KeyDigest, Lsn, ReadResult, Record, Refusal, SegmentId, SegmentRef,
     seal_record_payload,
 };
 

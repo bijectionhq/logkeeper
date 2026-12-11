@@ -1,10 +1,12 @@
 use logkeeper_contract::{
-    DbRef, FenceOutcome, Head, HeadRecord, HeadVersion, Next, Planned, Recovered, Refusal,
-    Sealed, Versioned, WriteResult, check_planned, check_seal_inputs, successor,
+    DbRef, Head, HeadRecord, HeadVersion, Next, Refusal, Sealed, Versioned, WriteResult,
 };
 use logkeeper_law as law;
 
-use crate::register::{Condition, Tag};
+use crate::{
+    register::{Condition, Tag},
+    seal_plan::{FenceOutcome, Planned, Recovered, check_planned, check_seal_inputs, successor},
+};
 
 use super::super::{Log, local::writer_epoch, random_nonce};
 
