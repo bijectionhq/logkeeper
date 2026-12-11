@@ -21,7 +21,7 @@ logkeeper-contract = { path = "../contract" }
 object_store = { version = "0.13.2", default-features = false, optional = true }
 parking_lot = "0.12"
 ring = "0.17"
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1.44"
 
 [target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]

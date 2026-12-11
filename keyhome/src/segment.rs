@@ -22,7 +22,7 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use crate::{BootClock, Error, Key32, KeyHome, Kms, L_KEY, LeaseClock, Result, clock::Leased};
+use crate::{BootClock, Error, Key32, KeyHome, Kms, L_KEY, LeaseClock, Result, leases::Leases};
 
 type KekSlot = Arc<tokio::sync::Mutex<Option<Kek>>>;
 
@@ -41,8 +41,6 @@ enum KekUse {
     /// the secondary before the key is written.
     Seal,
 }
-type SegSlot = Arc<tokio::sync::Mutex<Option<Leased<Key32>>>>;
-
 /// The leading byte of a segment-key payload that records its `expected` head version.
 const SEG_PAYLOAD_TAG: u8 = 2;
 /// AES-256-GCM over a 32-byte key: nonce, key and tag.
@@ -53,11 +51,10 @@ const SEG_PAYLOAD_LEN: usize = 1 + 8 + SEALED_KEY_LEN;
 pub struct SegmentKeys {
     home: Arc<KeyHome>,
     kms: Arc<dyn Kms>,
-    clock: Arc<dyn LeaseClock>,
     /// Cached pool KEKs, one per pool: zero KMS calls per segment.
     keks: parking_lot::Mutex<HashMap<String, KekSlot>>,
-    /// Leased per-segment data keys, keyed by `(pool, db, segment)`, cached for at most `L_KEY`.
-    slots: parking_lot::Mutex<HashMap<(String, u128, u128), SegSlot>>,
+    /// The bucket object is keyed by database and segment. The cached key also records its authenticated pool.
+    leases: Leases<(u128, u128), (String, Key32)>,
 }
 
 fn check_segment_name(name: &str, what: &str) -> Result<()> {
@@ -135,23 +132,13 @@ impl SegmentKeys {
         Self {
             home,
             kms,
-            clock,
             keks: parking_lot::Mutex::default(),
-            slots: parking_lot::Mutex::default(),
+            leases: Leases::new(clock),
         }
     }
 
     fn kek_slot(&self, pool: &str) -> KekSlot {
         Arc::clone(self.keks.lock().entry(pool.to_owned()).or_default())
-    }
-
-    fn seg_slot(&self, pool: &str, db: u128, segment: u128) -> SegSlot {
-        Arc::clone(
-            self.slots
-                .lock()
-                .entry((pool.to_owned(), db, segment))
-                .or_default(),
-        )
     }
 
     /// The pool's key-encryption key, created create-only if absent and cached
@@ -233,16 +220,13 @@ impl SegmentKeys {
         payload.push(SEG_PAYLOAD_TAG);
         payload.extend_from_slice(&expected.to_be_bytes());
         payload.extend_from_slice(&sealed);
-        let started = self.clock.now();
+        let slot = self.leases.slot((db, segment));
+        let _guard = slot.lock().await;
+        let started = self.leases.now();
         self.home
             .write(&seg_path(db, segment), None, &payload)
             .await?;
-        let slot = self.seg_slot(pool, db, segment);
-        let mut held = slot.lock().await;
-        *held = Some(Leased {
-            value: key.clone(),
-            until: started + L_KEY,
-        });
+        let _ = slot.store((pool.to_owned(), key.clone()), started + L_KEY);
         Ok(())
     }
 
@@ -259,44 +243,32 @@ impl SegmentKeys {
         segment: u128,
     ) -> Result<(Key32, Duration)> {
         check_segment_name(pool, "pool")?;
-        let slot = self.seg_slot(pool, db, segment);
-        let mut held = slot.lock().await;
-        if let Some(leased) = held.as_ref() {
-            let now = self.clock.now();
-            if let Some(key) = leased.live(self.clock.as_ref()) {
-                return Ok((key, leased.until.saturating_sub(now)));
-            }
+        let slot = self.leases.slot((db, segment));
+        let _guard = slot.lock().await;
+        if let Some(((cached_pool, key), remaining)) = slot.live()
+            && cached_pool == pool
+        {
+            return Ok((key, remaining));
         }
-        let started = self.clock.now();
+        let started = self.leases.now();
         let path = seg_path(db, segment);
         let Some(stored) = self.home.read(&path).await? else {
             return Err(Error::NotFound(path));
         };
         let kek = self.pool_kek(pool, KekUse::Open).await?;
         let (key, _) = open_payload(&kek, pool, db, segment, &stored.payload)?;
-        let until = started + L_KEY;
-        *held = Some(Leased {
-            value: key.clone(),
-            until,
-        });
-        Ok((key, until.saturating_sub(self.clock.now())))
+        let remaining = slot
+            .store((pool.to_owned(), key.clone()), started + L_KEY)
+            .ok_or_else(|| Error::Busy("segment key lease elapsed during read".into()))?;
+        Ok((key, remaining))
     }
 
     /// Overwrites `keys/<domain>/db/<db>/seg/<segment>` with a tombstone in
     /// both buckets and evicts any local cached lease. Idempotent.
     pub async fn delete_segment_key(&self, db: u128, segment: u128) -> Result<()> {
-        let matching: Vec<SegSlot> = {
-            let mut slots = self.slots.lock();
-            let keys: Vec<(String, u128, u128)> = slots
-                .keys()
-                .filter(|(_, d, s)| *d == db && *s == segment)
-                .cloned()
-                .collect();
-            keys.into_iter().filter_map(|k| slots.remove(&k)).collect()
-        };
-        for slot in matching {
-            *slot.lock().await = None;
-        }
+        let slot = self.leases.slot((db, segment));
+        let _guard = slot.lock().await;
+        slot.clear();
         self.home.tombstone(&seg_path(db, segment)).await?;
         Ok(())
     }

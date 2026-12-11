@@ -18,27 +18,21 @@ impl LeaseClock for BootClock {
         let clock = libc::CLOCK_BOOTTIME;
         #[cfg(target_vendor = "apple")]
         let clock = libc::CLOCK_MONOTONIC;
-        let mut spec = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut spec = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
         // SAFETY: `spec` is a valid, writable timespec.
         let status = unsafe { libc::clock_gettime(clock, &mut spec) };
         assert_eq!(status, 0, "the boot-time clock is always available");
-        Duration::new(u64::try_from(spec.tv_sec).unwrap_or(0), u32::try_from(spec.tv_nsec).unwrap_or(0))
+        Duration::new(
+            u64::try_from(spec.tv_sec).unwrap_or(0),
+            u32::try_from(spec.tv_nsec).unwrap_or(0),
+        )
     }
 
     #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     fn now(&self) -> Duration {
         compile_error!("the key home needs a clock that counts through suspend on this platform");
-    }
-}
-
-/// A cached value usable until `until` on a [`LeaseClock`].
-pub(crate) struct Leased<T> {
-    pub(crate) value: T,
-    pub(crate) until: Duration,
-}
-
-impl<T: Clone> Leased<T> {
-    pub(crate) fn live(&self, clock: &dyn LeaseClock) -> Option<T> {
-        (clock.now() < self.until).then(|| self.value.clone())
     }
 }

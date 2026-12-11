@@ -28,6 +28,7 @@ mod files;
 mod ggm;
 mod home;
 mod keyring;
+mod leases;
 mod lineage;
 #[cfg(feature = "object-store")]
 mod object_store_bucket;
