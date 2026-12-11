@@ -121,16 +121,25 @@ impl FileKeyBucket {
 }
 
 impl KeyBucket for FileKeyBucket {
-    fn name(&self) -> &str { &self.name }
+    fn name(&self) -> &str {
+        &self.name
+    }
 
-    fn versioning(&self) -> BoxFuture<'_, Result<Versioning>> { Box::pin(async move { Ok(Versioning::Unversioned) }) }
+    fn versioning(&self) -> BoxFuture<'_, Result<Versioning>> {
+        Box::pin(async move { Ok(Versioning::Unversioned) })
+    }
 
     fn get<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<(Bytes, Tag)>>> {
         let found = self.file(path).and_then(|file| Self::read(&file));
         Box::pin(async move { found })
     }
 
-    fn put<'a>(&'a self, path: &'a str, bytes: Bytes, condition: Option<Precondition>) -> BoxFuture<'a, Result<Tag>> {
+    fn put<'a>(
+        &'a self,
+        path: &'a str,
+        bytes: Bytes,
+        condition: Option<Precondition>,
+    ) -> BoxFuture<'a, Result<Tag>> {
         let written = self.write(path, &bytes, condition.as_ref());
         Box::pin(async move { written })
     }
@@ -151,10 +160,13 @@ impl KeyBucket for FileKeyBucket {
     fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
         let listed = (|| {
             let trimmed = prefix.trim_end_matches('/');
-            let inside = !trimmed.is_empty() && Path::new(trimmed).components().all(|component| match component {
-                Component::Normal(name) => !name.to_string_lossy().ends_with(LEAF_SUFFIX),
-                _ => false,
-            });
+            let inside = !trimmed.is_empty()
+                && Path::new(trimmed)
+                    .components()
+                    .all(|component| match component {
+                        Component::Normal(name) => !name.to_string_lossy().ends_with(LEAF_SUFFIX),
+                        _ => false,
+                    });
             if !inside {
                 return Err(Error::Invalid(format!("key prefix {prefix:?}")));
             }
@@ -168,7 +180,10 @@ impl KeyBucket for FileKeyBucket {
                 let entry = entry.map_err(|error| io_error("listing key objects", error))?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 // Staged temporaries start with `.`; directories carry no suffix.
-                if let Some(object) = name.strip_suffix(LEAF_SUFFIX).filter(|object| !object.starts_with('.')) {
+                if let Some(object) = name
+                    .strip_suffix(LEAF_SUFFIX)
+                    .filter(|object| !object.starts_with('.'))
+                {
                     found.push(format!("{trimmed}/{object}"));
                 }
             }

@@ -12,7 +12,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::pacing::{BoundaryWakeups, CATCHUP_INTERVAL, CONCURRENT, HANDOFF_GRACE, MAX_RETRY, RETRY, TURN};
+use super::pacing::{
+    BoundaryWakeups, CATCHUP_INTERVAL, CONCURRENT, HANDOFF_GRACE, MAX_RETRY, RETRY, TURN,
+};
 use crate::{
     AdvanceDelivery, AdvanceForwarder,
     metrics::{ForwardingLane, ForwardingMetrics},
@@ -383,10 +385,15 @@ pub(super) async fn drain_routes(
     loop {
         tokio::select! {
             _ = done.closed() => return,
-            result = tasks.join_next() => match result {
-                Some(Ok(true)) => {}
-                None => { let _ = done.send(()); return; }
-                _ => return,
+            result = tasks.join_next() => {
+                match result {
+                    Some(Ok(true)) => {}
+                    None => {
+                        let _ = done.send(());
+                        return;
+                    }
+                    _ => return,
+                }
             }
         }
     }
