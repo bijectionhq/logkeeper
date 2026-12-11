@@ -2,7 +2,8 @@
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    IdentitySignature, IdentitySigner, IdentityVerifier, PoolId, Scope, SignKind, SourceIncarnation,
+    IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, PoolId, Scope, SignKind,
+    SourceIncarnation,
 };
 
 use crate::directory::view::directory_prefix;

@@ -13,6 +13,7 @@ use logkeeper_contract::{
 };
 use parking_lot::Mutex;
 
+use super::AdvanceStoreError;
 use super::format::{corrupt, publish};
 
 const MAGIC: &[u8] = &super::format::store_magic(b"LKBOUND");
@@ -86,10 +87,9 @@ impl SourceRoutes {
         sample: impl FnOnce() -> io::Result<(u64, i64)>,
     ) -> io::Result<()> {
         if !transition.valid() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(io::Error::other(AdvanceStoreError::Invalid(
                 "invalid range transition",
-            ));
+            )));
         }
         let (slot, path) = self.slot(directory, &transition.scope, source);
         let mut slot = slot.lock();

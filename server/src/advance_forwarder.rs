@@ -110,7 +110,7 @@ impl AdvanceForwarder {
             })
             .await
             .map_err(|_| OwnerReadError::Unavailable)?
-            .map_err(|_| OwnerReadError::Unavailable)?;
+            .map_err(store_refusal)?;
             let SourcePage::Entries { entries, next } = page else {
                 return Err(OwnerReadError::Busy);
             };
@@ -286,7 +286,7 @@ impl AdvanceForwarder {
         })
         .await
         .map_err(|_| OwnerReadError::Unavailable)?
-        .map_err(|_| OwnerReadError::Unavailable)?;
+        .map_err(store_refusal)?;
         let Some((checkpoint, retired_before)) = checkpoint else {
             return Ok(None);
         };
