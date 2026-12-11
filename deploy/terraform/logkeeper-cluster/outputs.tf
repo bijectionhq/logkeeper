@@ -18,9 +18,9 @@ output "keeper_groups" {
   value       = { for zone, group in aws_autoscaling_group.keeper : zone => group.name }
 }
 
-output "keeper_image_parameter" {
-  description = "The SSM parameter holding the keeper image keepers start."
-  value       = aws_ssm_parameter.keeper_image.name
+output "keeper_image" {
+  description = "The digest-pinned image embedded in the keeper launch template."
+  value       = local.keeper_image
 }
 
 output "registers" {

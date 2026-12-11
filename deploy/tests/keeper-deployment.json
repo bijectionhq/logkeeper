@@ -1,7 +1,7 @@
 {
   "region": "eu-west-1",
   "registry": "111122223333.dkr.ecr.eu-west-1.amazonaws.com",
-  "image_target": "/logkeeper/eu-west-1/cell-a-keepers/keeper-image",
+  "image": "111122223333.dkr.ecr.eu-west-1.amazonaws.com/logkeeper@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   "pki": {
     "ca_arn": "arn:aws:acm-pca:eu-west-1:111122223333:certificate-authority/00000000-0000-0000-0000-000000000000",
     "signing_algorithm": "SHA256WITHRSA",

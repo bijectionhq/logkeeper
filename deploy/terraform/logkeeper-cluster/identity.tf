@@ -73,15 +73,9 @@ resource "aws_iam_role_policy" "keeper" {
         }
       },
       {
-        # The host reads the target binary; it never writes it.
-        Effect   = "Allow"
-        Action   = "ssm:GetParameter"
-        Resource = aws_ssm_parameter.keeper_image.arn
-      },
-      {
         Effect = "Allow"
         Action = [
-          # SSM sessions and Run Command (operators restart keepers with it).
+          # SSM sessions and Run Command for operator access.
           "ssm:UpdateInstanceInformation",
           "ssmmessages:CreateControlChannel", "ssmmessages:CreateDataChannel",
           "ssmmessages:OpenControlChannel", "ssmmessages:OpenDataChannel",

@@ -79,7 +79,7 @@ variable "image_repository_name" {
 }
 
 variable "image_digest" {
-  description = "Immutable Logkeeper multi-platform image index digest. Keepers read it at each start; a change restarts nothing (README: roll a release)."
+  description = "Immutable Logkeeper multi-platform image index digest embedded in the keeper launch template."
   type        = string
 
   validation {

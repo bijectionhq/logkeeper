@@ -84,9 +84,9 @@ What the module creates:
 
 | File | Resources |
 | --- | --- |
-| `main.tf` | Keeper security group, the image parameter, the launch template (user data: `keeper.sh`, `pki.sh`, `logkeeper.service`, `logkeeper-renew.service`, the CA and `deployment.json`), one Auto Scaling group per zone |
+| `main.tf` | Keeper security group, the versioned launch template with the image digest, and one Auto Scaling group per zone |
 | `identity.tf` | Keeper role and instance profile: certificate issuance from the cell CA, image pull, SSM sessions, its own instance tags, and `hint/<cell>/*` in the registers bucket |
-| `outputs.tf` | Keeper role, security group, groups, image parameter, registers bucket and prefix, roles, timings, CA |
+| `outputs.tf` | Keeper role, security group, groups, image reference, registers bucket and prefix, timings, CA |
 
 ### Registers grants
 
@@ -154,18 +154,15 @@ together (`keeper-config.sh --update` rewrites the example).
 
 ## Roll a release
 
-Publish the new image digest as `image_digest` and apply. Only the SSM
-parameter `keeper_image_parameter` changes; no instance is replaced and no
-keeper restarts. Each keeper runs the new image from its next start: restart
-the keepers one at a time as above, for example with SSM Run Command:
+Publish the new `image_digest` and apply. Each Auto Scaling group points to
+the new launch template version. A keeper runs the digest from the template
+it was launched with, including after a restart. Replace one keeper at a
+time with `aws autoscaling terminate-instance-in-auto-scaling-group
+--no-should-decrement-desired-capacity`. Wait for the replacement's endpoint
+and hint before proceeding. Each replacement has a fresh identity and WAL.
 
-```sh
-aws ssm send-command --instance-ids "$instance" \
-  --document-name AWS-RunShellScript --parameters 'commands=["systemctl restart logkeeper"]'
-```
-
-The host tags each instance `LogkeeperRunning=<image>`, so the instances still
-behind are those whose tag differs from the parameter.
+Compare the `LogkeeperRunning` instance tags with the module's `keeper_image`
+output to see which keepers have started the selected digest.
 
 ## Renew a certificate
 

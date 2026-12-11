@@ -80,17 +80,6 @@ resource "aws_vpc_security_group_egress_rule" "https" {
   to_port           = 443
 }
 
-# The keeper binary of the pool. Changing `image_digest` changes only this
-# parameter: the launch template stays the same, no instance is replaced
-# and no keeper restarts. Each keeper runs the target from its next start;
-# an operator restarts them one at a time (README).
-resource "aws_ssm_parameter" "keeper_image" {
-  name           = "/logkeeper/${local.region}/${var.name}/keeper-image"
-  description    = "The digest-pinned keeper image keepers of ${var.name} start"
-  type           = "String"
-  insecure_value = local.keeper_image
-}
-
 locals {
   # Common to every keeper of the pool, the input of keeper.sh's
   # `render_config` (deploy/tests/keeper-deployment.json is an example). The
@@ -101,7 +90,7 @@ locals {
   keeper_deployment = {
     region              = local.region
     registry            = local.registry
-    image_target        = aws_ssm_parameter.keeper_image.name
+    image               = local.keeper_image
     pki                 = local.keeper_pki
     port                = local.port
     listen              = "0.0.0.0:${local.port}"
@@ -216,7 +205,7 @@ resource "aws_autoscaling_group" "keeper" {
 
   launch_template {
     id      = aws_launch_template.keeper.id
-    version = "$Latest"
+    version = aws_launch_template.keeper.latest_version
   }
 
   tag {

@@ -273,12 +273,6 @@ render_config() {
     } end)' "$deployment"
 }
 
-ssm_value() {
-    local value
-    value=$(aws ssm get-parameter --name "$1" --query Parameter.Value --output text) || return
-    [[ -n $value && $value != None ]] && printf '%s\n' "$value"
-}
-
 pull_image() {
     local deployment=$1 image=$2 scratch=$3 registry auth
     registry=$(jq -er '.registry' "$deployment")
@@ -300,9 +294,7 @@ start_keeper() {
 
     region=$(jq -er '.region' "$deployment")
     export AWS_REGION="$region" AWS_DEFAULT_REGION="$region" AWS_PAGER=""
-    # The pool's target binary, read at every start: changing it restarts
-    # nothing; an operator rolls the keepers one at a time (README).
-    image=$(ssm_value "$(jq -er '.image_target' "$deployment")") || fail "No target keeper image"
+    image=$(jq -er '.image' "$deployment") || fail "Missing keeper image in launch configuration"
     pull_image "$deployment" "$image" "$runtime"
 
     mount_instance_store "$store"
