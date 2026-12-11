@@ -10,49 +10,6 @@ keeper of each of three zones by rendezvous hash. A stale hint costs a failed
 genesis and a retry, never safety. Keepers store ciphertext only and hold no
 keys or key-home IAM grants (`IDEAL.md` §0.1).
 
-The registers bucket is either RTDB's (rtdb-cluster `multi_registers.tf`,
-the default) or created here (`create_registers`, standalone), with the same
-prefixes, bucket policy and per-role grants.
-
-## Decisions needed from the owner/operator
-
-Nothing here has been planned or applied. Before anyone runs `terraform
-plan` or `apply`, the owner decides:
-
-1. **Account and region**: the AWS account and region of the cell, and the
-   ECR repository (`image_repository_name`) keepers pull from.
-2. **Cell and domain names**: `cell` (it becomes the keepers'
-   `urn:logkeeper:cell:<cell>` and the `hint/<cell>/` prefix and must equal
-   RTDB's `multi.cell`), the module `name`, and the storage domain the cell
-   belongs to.
-3. **Which module owns the registers bucket**: RTDB's rtdb-cluster module
-   (pass `registers_bucket_name` from its `multi_logkeeper` output) or this
-   one (`create_registers = true`, with `node_pools` and `role_trust`).
-   Exactly one may own it.
-4. **Operator principals**: the IAM roles allowed to operate keepers (SSM
-   sessions and commands on keeper instances, setting the image parameter,
-   terminating a keeper), and with `create_registers` the principals that
-   may assume the control role (`role_trust.control_principals`).
-5. **The cell CA**: its ARN, signing algorithm and trust bundle (`pki`), and
-   the keeper certificate lifetime (`pki.validity_days`, 3 to 7 days,
-   default 7). The cell CA runs in `SHORT_LIVED_CERTIFICATE` mode and
-   issues at most 7 days. Each keeper host renews its keeper's certificate
-   while it runs; no restart is needed (below).
-6. **Timings**: `timings.quiet_ms` (must equal the nodes' `q`) and
-   `timings.segment_expiry_secs` (must equal RTDB's
-   `multi.logkeeper.segment_expiry_secs`).
-7. **Apply sign-off**: who reviews the plan and signs off on the first
-   apply, and on every later one that changes the registers bucket policy or
-   IAM.
-
-## Status
-
-Keepers store ciphertext only (`IDEAL.md` §0.1): the keeper config has no key
-section, and keepers require no key-home or KMS IAM permissions. Nodes encrypt
-record payloads under per-segment keys `K_S` in `keyhome` before calling
-keepers. Keepers hot-reload `certificate`, `private_key`, and `ca` on disk
-automatically without restart (`IDEAL.md` §0.3 item 2).
-
 ## Build the image
 
 Build the release with Rust's `aarch64-unknown-linux-musl` and
@@ -99,8 +56,6 @@ GID 10001 with its config at `/etc/logkeeper/keeper.json` and its data at
 
 ## Inputs
 
-With RTDB's rtdb-cluster module owning the registers bucket:
-
 ```hcl
 module "keepers" {
   source                    = "./deploy/terraform/logkeeper-cluster"
@@ -110,7 +65,6 @@ module "keepers" {
   private_subnet_ids        = var.keeper_subnets      # one per AZ, at least three
   keepers_per_zone          = 2
   client_security_group_ids = [var.node_sg]
-  metrics_security_group_ids = [var.prometheus_sg]
   ami_id                    = var.al2023_ami
   image_repository_name     = "logkeeper"
   image_digest              = var.keeper_digest
@@ -120,18 +74,10 @@ module "keepers" {
     ca_certificate    = var.cell_ca_pem
     validity_days     = 7
   }
-  timings               = { quiet_ms = module.rtdb.multi_logkeeper.q_ms,
-                            segment_expiry_secs = module.rtdb.multi_logkeeper.segment_expiry_secs }
-  registers_bucket_name = module.rtdb.multi_logkeeper.registers_bucket_name
+  timings               = { quiet_ms = module.cell.keepers.q_ms,
+                            segment_expiry_secs = module.cell.keepers.segment_expiry_secs }
+  registers_bucket_name = module.cell.registers.bucket_name
 }
-```
-
-Standalone, the module creates the registers bucket and its roles instead:
-
-```hcl
-  create_registers = true
-  node_pools       = ["p1", "p2"]                       # one node role per pool
-  role_trust       = { control_principals = [var.control_operator_role] }
 ```
 
 What the module creates:
@@ -140,8 +86,6 @@ What the module creates:
 | --- | --- |
 | `main.tf` | Keeper security group, the image parameter, the launch template (user data: `keeper.sh`, `pki.sh`, `logkeeper.service`, `logkeeper-renew.service`, the CA and `deployment.json`), one Auto Scaling group per zone |
 | `identity.tf` | Keeper role and instance profile: certificate issuance from the cell CA, image pull, SSM sessions, its own instance tags, and `hint/<cell>/*` in the registers bucket |
-| `registers.tf` | With `create_registers`: the registers bucket (SSE-S3, owner-enforced, no public access) and its policy: TLS only, and no `PutObject` under `head/`, `name/`, `route/`, `due/`, `named/` or `retry/` without `If-None-Match` or `If-Match` |
-| `roles.tf` | With `create_registers`: one node role per pool and the control role, with RTDB's register grants |
 | `outputs.tf` | Keeper role, security group, groups, image parameter, registers bucket and prefix, roles, timings, CA |
 
 ### Registers grants
@@ -163,7 +107,7 @@ What the module creates:
 
 `keeper.sh` (the host's `logkeeper-keeper`) writes `/run/logkeeper/keeper.json`
 at every start from `/etc/logkeeper/deployment.json` and the keeper's UUID,
-zone and address. It is the keeper's `transport::Config`, which refuses
+zone and address. It is the keeper's JSON `Config`, which refuses
 unknown fields:
 
 | Field | Value |
@@ -176,8 +120,9 @@ unknown fields:
 | `quiet_ms`, `segment_expiry_secs`, `capacity` | From `timings` |
 | `hints` | `cell`, `bucket` (`s3://<registers bucket>`), `advertise` (`<private IP>:5448`), `ttl_secs` (`timings.hint_ttl_secs`) |
 
-`sync_mode` is left at its default (`full`) and `identity_reload_ms` defaults
-to `1000` ms. Keepers take no key-home configuration.
+The runtime always uses full durability. `in_flight_memory_mib` configures a
+shared request and reply budget across all connections. Identity reloads
+start at the certificate renewal point.
 
 `deploy/tests/keeper-config.sh` renders the config from the example
 deployment `deploy/tests/keeper-deployment.json` and compares it with

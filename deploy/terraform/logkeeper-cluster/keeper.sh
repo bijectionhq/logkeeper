@@ -275,7 +275,7 @@ render_config() {
 
 ssm_value() {
     local value
-    value=$(aws ssm get-parameter --name "$1" --query Parameter.Value --output text 2>/dev/null || true)
+    value=$(aws ssm get-parameter --name "$1" --query Parameter.Value --output text) || return
     [[ -n $value && $value != None ]] && printf '%s\n' "$value"
 }
 

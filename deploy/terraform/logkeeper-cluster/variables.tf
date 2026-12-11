@@ -62,12 +62,6 @@ variable "client_security_group_ids" {
   }
 }
 
-variable "metrics_security_group_ids" {
-  description = "Security groups permitted to scrape the keepers' Prometheus endpoint (TCP 9448). Empty: no scrape from outside the host."
-  type        = set(string)
-  default     = []
-}
-
 variable "instance_type" {
   description = "Qualified arm64 or x86_64 Nitro EC2 type with exactly one local NVMe SSD."
   type        = string
@@ -124,10 +118,10 @@ variable "timings" {
   description = <<-EOT
     Keeper timings (IMPLEMENTATION §2, SPEC r4 §5.5):
     - `quiet_ms`: the cell's writer silence `q`. Must equal the nodes' `q`
-      (RTDB's `multi_logkeeper.q_ms`, the nodes' `--q-cell-ms`).
+      (the RTDB cell's `keepers.q_ms` output).
     - `segment_expiry_secs`: an empty segment with no append for this long
-      becomes a tombstone. At least 60 × q; default 6 h. RTDB's
-      `multi_logkeeper.segment_expiry_secs` must be the same.
+      becomes a tombstone. At least 60 × q; default 6 h. RTDB publishes this value as
+      `keepers.segment_expiry_secs`.
     - `hint_ttl_secs`: how long a keeper hint stays live; republished every
       third of it.
     - `capacity`: most live segments a keeper holds (`Full` beyond).
@@ -151,44 +145,11 @@ variable "timings" {
 }
 
 # ---------------------------------------------------------------------------
-# The cell's registers bucket: consumed, or created here (`create_registers`)
-# ---------------------------------------------------------------------------
-
-variable "create_registers" {
-  description = "Create the cell's registers bucket, its policy, and the node and control roles here (standalone). Leave false when RTDB's rtdb-cluster module owns them (its `multi_registers` output) and pass `registers_bucket_name`."
-  type        = bool
-  default     = false
-}
-
+# The registers bucket belongs to the RTDB cell.
 variable "registers_bucket_name" {
-  description = "The cell's registers bucket (RTDB output `multi_logkeeper.registers_bucket_name`). Required unless `create_registers`."
+  description = "The registers.bucket_name output of RTDB's rtdb-cell module."
   type        = string
-  default     = null
-}
-
-variable "node_pools" {
-  description = "With `create_registers`: the cell's pools. One node role per pool, with RTDB's node grants on the registers."
-  type        = list(string)
-  default     = []
-
-  validation {
-    condition     = alltrue([for pool in var.node_pools : can(regex("^[a-z0-9][a-z0-9-]{0,62}$", pool))])
-    error_message = "Pools are 1–63 lowercase letters, digits or hyphens."
-  }
-
-  validation {
-    condition     = length(setintersection(var.node_pools, ["keepers", "control"])) == 0
-    error_message = "`keepers` and `control` are reserved pools and name no database."
-  }
-}
-
-variable "role_trust" {
-  description = "With `create_registers`: the services that assume the node and control roles (default ECS tasks), and `control_principals`, other IAM principals that may assume the control role, the only writer of `route/<cell>/`."
-  type = object({
-    services           = optional(list(string), ["ecs-tasks.amazonaws.com"])
-    control_principals = optional(list(string), [])
-  })
-  default = {}
+  nullable    = false
 }
 
 variable "advance_directory" {

@@ -14,7 +14,6 @@ data "aws_ec2_instance_type" "keeper" {
 }
 
 data "aws_ami" "keeper" {
-  include_deprecated = true
 
   filter {
     name   = "image-id"
@@ -60,14 +59,6 @@ resource "aws_security_group" "keeper" {
       condition     = length(distinct([for subnet in data.aws_subnet.keeper : subnet.availability_zone_id])) == length(var.private_subnet_ids)
       error_message = "Supply one subnet per availability zone."
     }
-    precondition {
-      condition     = var.create_registers == (var.registers_bucket_name == null)
-      error_message = "Either create the registers bucket (create_registers) or name RTDB's (registers_bucket_name), not both."
-    }
-    precondition {
-      condition     = var.create_registers || length(var.node_pools) == 0
-      error_message = "node_pools creates node roles only with create_registers; RTDB's module owns them otherwise."
-    }
   }
 }
 
@@ -78,15 +69,6 @@ resource "aws_vpc_security_group_ingress_rule" "client" {
   ip_protocol                  = "tcp"
   from_port                    = local.port
   to_port                      = local.port
-}
-
-resource "aws_vpc_security_group_ingress_rule" "metrics" {
-  for_each                     = var.metrics_security_group_ids
-  security_group_id            = aws_security_group.keeper.id
-  referenced_security_group_id = each.key
-  ip_protocol                  = "tcp"
-  from_port                    = local.metrics_port
-  to_port                      = local.metrics_port
 }
 
 # S3 (registers bucket hints), ACM PCA, ECR and SSM over HTTPS (or their VPC endpoints).
@@ -114,6 +96,8 @@ locals {
   # `render_config` (deploy/tests/keeper-deployment.json is an example). The
   # keeper's UUID, zone and address come from its own disk and instance
   # metadata.
+  registers_arn = "arn:${local.partition}:s3:::${var.registers_bucket_name}"
+
   keeper_deployment = {
     region              = local.region
     registry            = local.registry
@@ -124,7 +108,7 @@ locals {
     metrics_listen      = "127.0.0.1:${local.metrics_port}"
     cell                = var.cell
     pool                = local.keeper_pool
-    registers_bucket    = local.registers_bucket_name
+    registers_bucket    = var.registers_bucket_name
     advance_directory   = var.advance_directory
     quiet_ms            = var.timings.quiet_ms
     segment_expiry_secs = var.timings.segment_expiry_secs

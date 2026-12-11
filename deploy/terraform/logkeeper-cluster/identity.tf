@@ -106,10 +106,7 @@ resource "aws_iam_role_policy" "keeper" {
   })
 }
 
-# The keeper's registers (SPEC r4 §5.1, §5.2): it lists, reads, writes and
-# deletes its own hint under `hint/<cell>/` and writes leaf summaries with
-# conditional puts. RTDB's keeper role
-# (rtdb-cluster `multi_keeper.tf`) grants the same on `hint/<cell>/`.
+# Keepers read and conditionally write their zone trie and configured pool directories.
 resource "aws_iam_role_policy" "keeper_registers" {
   name = "logkeeper-registers"
   role = aws_iam_role.keeper.name
@@ -117,16 +114,9 @@ resource "aws_iam_role_policy" "keeper_registers" {
     Version = "2012-10-17"
     Statement = concat([
       {
-        Sid       = "KeeperRegistersList"
-        Effect    = "Allow"
-        Action    = "s3:ListBucket"
-        Resource  = local.registers_arn
-        Condition = { StringLike = { "s3:prefix" = ["${local.keeper_prefix}*"] } }
-      },
-      {
         Sid      = "KeeperHints"
         Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+        Action   = ["s3:GetObject", "s3:PutObject"]
         Resource = "${local.registers_arn}/${local.keeper_prefix}*"
       },
       ], var.advance_directory == null ? [] : [{

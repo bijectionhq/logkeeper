@@ -9,7 +9,7 @@ output "keeper_role_arn" {
 }
 
 output "keeper_security_group_id" {
-  description = "The keepers' security group (TCP 5448 from clients, 9448 for scrapes)."
+  description = "The keepers' security group (TCP 5448 from clients)."
   value       = aws_security_group.keeper.id
 }
 
@@ -26,23 +26,14 @@ output "keeper_image_parameter" {
 output "registers" {
   description = "The cell's registers bucket and the keepers' prefix in it. Nodes read keeper hint buckets under `keeper_prefix` (`hint/<cell>/`, SCALE-v1 S1) to choose segment members."
   value = {
-    bucket_name   = local.registers_bucket_name
+    bucket_name   = var.registers_bucket_name
     bucket_arn    = local.registers_arn
     keeper_prefix = local.keeper_prefix
-    created       = var.create_registers
-  }
-}
-
-output "roles" {
-  description = "With `create_registers`: the node role of each pool and the control role, the only writer of `route/<cell>/`."
-  value = {
-    node    = { for pool, role in aws_iam_role.node : pool => role.arn }
-    control = one(aws_iam_role.control[*].arn)
   }
 }
 
 output "timings" {
-  description = "The keepers' timings. Nodes must use the same `quiet_ms` (`q`); RTDB's `multi.logkeeper.q_ms` and `segment_expiry_secs` must equal these."
+  description = "The keepers' timings. Nodes must use the same `quiet_ms` (`q`); RTDB publishes them in its `keepers` output."
   value       = var.timings
 }
 

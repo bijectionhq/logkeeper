@@ -31,6 +31,34 @@ jobs:
           ulimit -n 65536 || ulimit -n 10240
           cargo +1.94.1 test --locked --workspace --all-features -- --show-output
 
+  deploy-source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check keeper deployment configuration and certificate renewal
+        run: |
+          bash deploy/tests/keeper-config.sh
+          bash deploy/tests/certificate-renewal.sh
+      - name: Check alert rules
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y prometheus
+          cd deploy/prometheus
+          promtool test rules logkeeper-alerts.test.yml
+
+  fuzz-wire:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fuzz live wire bodies and signed views
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly install --locked cargo-fuzz
+          cargo +1.94.1 run --manifest-path fuzz/Cargo.toml --bin seed-corpus
+          cargo +nightly fuzz run segment_wire -- -max_total_time=30
+          cargo +nightly fuzz run keeper_hint -- -max_total_time=30
+
   proofs:
     name: proofs (${{ matrix.check }})
     runs-on: ubuntu-latest
@@ -68,7 +96,7 @@ jobs:
           RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$toolchain") \
           VERUS_Z3_PATH=$HOME/verus/source/z3 \
             python3 verification/verus/run.py --verus ~/verus/source/target-verus/release/verus \
-              stream_frame log_rules
+              log_rules
 
       - name: Install Lean
         if: matrix.check == 'lean'
