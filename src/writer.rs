@@ -27,9 +27,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use logkeeper_contract::{
-    Appended, BatchSeal, BoxFuture, Checkpoint, Digest32, FenceCertificate, IdentityVerifier, KeeperId, Key32, Lsn,
-    Pending, ReadResult, Record, Refusal, ResealFailed, SegmentId, SegmentRef, Signer, WriteError, WriteResult, Writer,
-    roll_due,
+    Appended, BatchSeal, BoxFuture, Checkpoint, Digest32, FenceCertificate, IdentityVerifier,
+    KeeperId, Key32, Lsn, Pending, ReadResult, Record, Refusal, ResealFailed, SegmentId,
+    SegmentRef, Signer, WriteError, WriteResult, Writer,
 };
 use logkeeper_proto::{SegReply, SegRequest};
 use parking_lot::Mutex;
@@ -56,7 +56,16 @@ pub fn sign_seal(
     plain_root: Digest32,
     commit: Lsn,
 ) -> BatchSeal {
-    BatchSeal::sign_batch(signer, segment, last, previous_last, previous, chain, plain_root, commit)
+    BatchSeal::sign_batch(
+        signer,
+        segment,
+        last,
+        previous_last,
+        previous,
+        chain,
+        plain_root,
+        commit,
+    )
 }
 
 struct WriterState {
@@ -95,7 +104,16 @@ pub(crate) struct BatchEnd {
 impl BatchEnd {
     /// Its seal under `signer` for `segment` with `commit`.
     fn seal(&self, signer: &Signer, segment: SegmentId, commit: Lsn) -> BatchSeal {
-        sign_seal(signer, segment, self.last, self.previous_last, self.previous, self.chain, self.plain_root, commit)
+        sign_seal(
+            signer,
+            segment,
+            self.last,
+            self.previous_last,
+            self.previous,
+            self.chain,
+            self.plain_root,
+            commit,
+        )
     }
 
     /// Whether its batch holds `at`.
@@ -207,7 +225,9 @@ enum Lifecycle {
 impl Lifecycle {
     fn secrets(&self) -> Option<&Secrets> {
         match self {
-            Self::Live(secrets) | Self::Degraded(secrets) | Self::Broken(_, secrets) => Some(secrets),
+            Self::Live(secrets) | Self::Degraded(secrets) | Self::Broken(_, secrets) => {
+                Some(secrets)
+            }
             Self::Released => None,
         }
     }
@@ -294,17 +314,22 @@ impl WriterCore {
     ) -> Option<(Arc<Signer>, Arc<BatchEnds>, Vec<SealedPredecessor>)> {
         let state = self.state.lock();
         let secrets = state.lifecycle.secrets()?;
-        Some((secrets.signer.clone(), state.ends.clone(), secrets.predecessors.clone()))
+        Some((
+            secrets.signer.clone(),
+            state.ends.clone(),
+            secrets.predecessors.clone(),
+        ))
     }
 
     fn needs_reseal(&self) -> bool {
         let state = self.state.lock();
-        !matches!(state.lifecycle, Lifecycle::Live(_)) || roll_due(
-            self.created_at.elapsed(),
-            state.encryptions,
-            self.tuning.segment_lifetime,
-            self.tuning.max_segment_records,
-        )
+        !matches!(state.lifecycle, Lifecycle::Live(_))
+            || logkeeper_law::roll_due(
+                self.created_at.elapsed().as_nanos(),
+                state.encryptions,
+                self.tuning.segment_lifetime.as_nanos(),
+                self.tuning.max_segment_records,
+            )
     }
 }
 
@@ -317,7 +342,10 @@ pub(crate) enum ResealRefusal {
 /// Effects a writer needs from the node that installed it.
 pub(crate) trait SegmentIo: Send + Sync {
     fn check_writer_epoch<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<()>>;
-    fn recorded_end<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<Lsn>>>;
+    fn recorded_end<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+    ) -> BoxFuture<'a, ReadResult<Option<Lsn>>>;
     fn note_acks(&self, acks: &[(KeeperId, i64)], sent_at: Instant);
     fn verifier(&self) -> &dyn IdentityVerifier;
     fn reseal<'a>(
@@ -361,8 +389,14 @@ impl Writer for WriterHandle {
         })
     }
 
-    fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint> {
-        self.core.checkpoint(through, root, last_masking, self.io.verifier())
+    fn checkpoint(
+        &self,
+        through: Lsn,
+        root: Digest32,
+        last_masking: Lsn,
+    ) -> ReadResult<Checkpoint> {
+        self.core
+            .checkpoint(through, root, last_masking, self.io.verifier())
     }
 
     fn committed_seal(&self, through: Lsn) -> ReadResult<BatchSeal> {
@@ -384,8 +418,14 @@ impl Writer for WriterHandle {
         Box::pin(async move {
             match self.io.reseal(&self.core.segment, checkpoint).await {
                 Ok(writer) => Ok(writer),
-                Err(ResealRefusal::Retain(error)) => Err(ResealFailed { error, writer: Some(self) }),
-                Err(ResealRefusal::Consume(error)) => Err(ResealFailed { error, writer: None }),
+                Err(ResealRefusal::Retain(error)) => Err(ResealFailed {
+                    error,
+                    writer: Some(self),
+                }),
+                Err(ResealRefusal::Consume(error)) => Err(ResealFailed {
+                    error,
+                    writer: None,
+                }),
             }
         })
     }

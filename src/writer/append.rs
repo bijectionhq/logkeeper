@@ -3,8 +3,8 @@
 //! sends the claimed batches and decides their outcomes in position order.
 
 use logkeeper_contract::{
-    BatchSeal, Lsn, Pending, Record, Refusal, UnknownCause, WriteError, WriteResult, chain_step, plain_root,
-    roll_due, seal_record_payload,
+    BatchSeal, Lsn, Pending, Record, Refusal, UnknownCause, WriteError, WriteResult, chain_step,
+    plain_root, seal_record_payload,
 };
 use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, seal_verifies};
@@ -43,10 +43,10 @@ impl WriterCore {
                 Lifecycle::Released => return Err(Refusal::NotWriter.into()),
                 Lifecycle::Live(_) | Lifecycle::Degraded(_) => {}
             }
-            if roll_due(
-                self.created_at.elapsed(),
+            if law::roll_due(
+                self.created_at.elapsed().as_nanos(),
                 state.encryptions,
-                self.tuning.segment_lifetime,
+                self.tuning.segment_lifetime.as_nanos(),
                 self.tuning.max_segment_records,
             ) || state.encryptions.saturating_add(records.len() as u64)
                 > self.tuning.max_segment_records
@@ -64,7 +64,9 @@ impl WriterCore {
                 }
                 .into());
             }
-            let next = at.0.checked_add(records.len() as u64).ok_or(Refusal::Exhausted)?;
+            let next =
+                at.0.checked_add(records.len() as u64)
+                    .ok_or(Refusal::Exhausted)?;
             let permit = match self.capacity.clone().try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(TryAcquireError::NoPermits) => return Err(Refusal::Busy.into()),
@@ -83,8 +85,14 @@ impl WriterCore {
                 for (i, record) in records.into_iter().enumerate() {
                     state.encryptions = state.encryptions.saturating_add(1);
                     let pos = Lsn(at.0 + i as u64);
-                    let ct = seal_record_payload(&data_key, segment.id, pos, record.masking, &record.bytes)
-                        .map_err(|_| Refusal::Unreachable)?;
+                    let ct = seal_record_payload(
+                        &data_key,
+                        segment.id,
+                        pos,
+                        record.masking,
+                        &record.bytes,
+                    )
+                    .map_err(|_| Refusal::Unreachable)?;
                     sealed_records.push(Record {
                         bytes: ct.into(),
                         masking: record.masking,
@@ -101,8 +109,11 @@ impl WriterCore {
                     previous_last: Lsn(at.0 - 1),
                     previous,
                     chain,
-                    plain_root: plain_root(at, sealed_records.iter().map(|record| record.plain_commit))
-                        .ok_or(Refusal::Corrupted)?,
+                    plain_root: plain_root(
+                        at,
+                        sealed_records.iter().map(|record| record.plain_commit),
+                    )
+                    .ok_or(Refusal::Corrupted)?,
                 };
                 Some(Batch {
                     records: sealed_records,
@@ -113,7 +124,9 @@ impl WriterCore {
             state.chain = chain;
             state.next = Lsn(next);
             let (reply, receiver) = oneshot::channel();
-            state.pipeline.stage(Entry::new(at, last, previous, chain, batch, reply, permit));
+            state
+                .pipeline
+                .stage(Entry::new(at, last, previous, chain, batch, reply, permit));
             (last, receiver)
         };
         self.staged.notify_one();

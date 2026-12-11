@@ -3,9 +3,10 @@ use std::time::Instant;
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    Appended, BatchSeal, BoxFuture, Checkpoint, Digest32, Head, KeeperId, Lsn, Next, Pending, Predecessor,
-    ReadResult, Record, Refusal, ResealFailed, Sealed, SegmentId, SegmentKeyError, SegmentKeys,
-    SegmentRef, TimeWitness, UnknownCause, WriteError, WriteResult, Writer, roll_due, seal_record_payload,
+    Appended, BatchSeal, BoxFuture, Checkpoint, Digest32, Head, KeeperId, Lsn, Next, Pending,
+    Predecessor, ReadResult, Record, Refusal, ResealFailed, Sealed, SegmentId, SegmentKeyError,
+    SegmentKeys, SegmentRef, TimeWitness, UnknownCause, WriteError, WriteResult, Writer,
+    seal_record_payload,
 };
 
 use super::{MemoryLog, MemoryLogWorld, MemoryWriter};
@@ -13,7 +14,9 @@ use super::{MemoryLog, MemoryLogWorld, MemoryWriter};
 fn check_writer_epoch(world: &MemoryLogWorld, segment: &SegmentRef) -> ReadResult<()> {
     world.check_split_open(segment.db())?;
     match world.head_record(segment.db())?.map(|record| &record.head) {
-        Some(Head::Hot { segment: current, .. }) if *current == segment.id => Ok(()),
+        Some(Head::Hot {
+            segment: current, ..
+        }) if *current == segment.id => Ok(()),
         _ => Err(Refusal::Fenced),
     }
 }
@@ -104,7 +107,11 @@ impl MemoryLog {
             // A seal over a held writer fences its segment: its appends are
             // definitely `Fenced`, before anything else.
             if segment.genesis.writer == self.key
-                && self.lock().segments.get(&segment.id).is_some_and(|state| state.fenced)
+                && self
+                    .lock()
+                    .segments
+                    .get(&segment.id)
+                    .is_some_and(|state| state.fenced)
             {
                 return Err(Refusal::Fenced.into());
             }
@@ -123,13 +130,14 @@ impl MemoryLog {
                 return Err(Refusal::NotWriter.into());
             }
             let segment_keys = self.lock().segment_keys.clone();
-            let seg_key = segment_keys
-                .get(segment.db(), segment.id)
-                .await
-                .map_err(|e| match e {
-                    SegmentKeyError::Punctured => Refusal::Punctured,
-                    _ => Refusal::Unreachable,
-                })?;
+            let seg_key =
+                segment_keys
+                    .get(segment.db(), segment.id)
+                    .await
+                    .map_err(|e| match e {
+                        SegmentKeyError::Punctured => Refusal::Punctured,
+                        _ => Refusal::Unreachable,
+                    })?;
             let mut world = self.lock();
             check_writer_epoch(&world, segment)?;
             let lifetime = world.segment_lifetime;
@@ -139,16 +147,17 @@ impl MemoryLog {
             let age = world.hooks.age(segment.id);
             let unacknowledged = world.hooks.append_fault(segment.id, &self.key);
             let forged = world.hooks.forged.contains(&segment.id);
-            let acks = [KeeperId(1), KeeperId(2)].map(|keeper| (keeper, world.hooks.keeper_micros(keeper)));
+            let acks = [KeeperId(1), KeeperId(2)]
+                .map(|keeper| (keeper, world.hooks.keeper_micros(keeper)));
             let state = world
                 .segments
                 .get_mut(&segment.id)
                 .ok_or(Refusal::NotFound)?;
             if state.dropped
-                || roll_due(
-                    age.unwrap_or_else(|| state.created_at.elapsed()),
+                || logkeeper_law::roll_due(
+                    age.unwrap_or_else(|| state.created_at.elapsed()).as_nanos(),
                     state.encryptions,
-                    lifetime,
+                    lifetime.as_nanos(),
                     max_records,
                 )
                 || state.encryptions.saturating_add(records.len() as u64) > max_records
@@ -162,7 +171,8 @@ impl MemoryLog {
             if at != next {
                 return Err(Refusal::Gap {
                     accepted: state.end(),
-                }.into());
+                }
+                .into());
             }
             if records.is_empty() {
                 return Ok(Appended {
@@ -174,7 +184,8 @@ impl MemoryLog {
             if let Some(error) = unacknowledged {
                 return Err(error);
             }
-            at.0.checked_add(records.len() as u64).ok_or(Refusal::Exhausted)?;
+            at.0.checked_add(records.len() as u64)
+                .ok_or(Refusal::Exhausted)?;
             let mut sealed = Vec::with_capacity(records.len());
             for (i, record) in records.into_iter().enumerate() {
                 state.encryptions = state.encryptions.saturating_add(1);
@@ -198,8 +209,9 @@ impl MemoryLog {
                 // impostor's split seals and refuse the writer's seal.
                 let commit = state.end();
                 let previous = state.chain(segment.id);
-                let root = logkeeper_contract::plain_root(at, sealed.iter().map(|r| r.plain_commit))
-                    .expect("bounded batch");
+                let root =
+                    logkeeper_contract::plain_root(at, sealed.iter().map(|r| r.plain_commit))
+                        .expect("bounded batch");
                 let mut sealed = sealed.into_iter();
                 state.append_batch(sealed.by_ref().take(1));
                 state.append_batch(sealed);
@@ -357,13 +369,14 @@ impl MemoryLog {
                         || state.dropped
                         || world.hooks.degraded(segment)
                         || world.hooks.compromised(segment)
-                        || roll_due(
+                        || logkeeper_law::roll_due(
                             world
                                 .hooks
                                 .age(segment)
-                                .unwrap_or_else(|| state.created_at.elapsed()),
+                                .unwrap_or_else(|| state.created_at.elapsed())
+                                .as_nanos(),
                             state.encryptions,
-                            world.segment_lifetime,
+                            world.segment_lifetime.as_nanos(),
                             world.max_segment_records,
                         )
                 })
@@ -389,10 +402,12 @@ impl Writer for MemoryWriter {
         let (decided, outcome) = tokio::sync::oneshot::channel();
         let earlier = {
             let mut tail = self.tail.lock().unwrap_or_else(|p| p.into_inner());
-            let earlier = tail.take().and_then(|mut earlier| match earlier.try_recv() {
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Some(earlier),
-                _ => None,
-            });
+            let earlier = tail
+                .take()
+                .and_then(|mut earlier| match earlier.try_recv() {
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Some(earlier),
+                    _ => None,
+                });
             *tail = Some(outcome);
             earlier
         };
@@ -419,8 +434,14 @@ impl Writer for MemoryWriter {
         ))
     }
 
-    fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint> {
-        self.log.checkpoint(&self.segment, through, root, last_masking)
+    fn checkpoint(
+        &self,
+        through: Lsn,
+        root: Digest32,
+        last_masking: Lsn,
+    ) -> ReadResult<Checkpoint> {
+        self.log
+            .checkpoint(&self.segment, through, root, last_masking)
     }
 
     fn committed_seal(&self, through: Lsn) -> ReadResult<BatchSeal> {
@@ -467,7 +488,10 @@ impl Writer for MemoryWriter {
                     writer: None,
                 }),
                 Head::Hot { segment, .. } if *segment == self.segment.id => {
-                    match log.seal(&db, head.version, Some(&head), Next::Hot { checkpoint }).await {
+                    match log
+                        .seal(&db, head.version, Some(&head), Next::Hot { checkpoint })
+                        .await
+                    {
                         Ok(Sealed::Hot { writer, .. }) => Ok(writer),
                         Ok(Sealed::Settled(_)) => Err(ResealFailed {
                             error: Refusal::Corrupted.into(),

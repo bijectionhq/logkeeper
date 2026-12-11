@@ -29,7 +29,16 @@ impl MemoryLog {
 }
 
 impl Clock for MemoryLog {
-    fn witness<'a>(&'a self, scope: &'a Scope, nonce: [u8; 32]) -> BoxFuture<'a, ReadResult<Witnessed>> {
+    fn witness<'a>(
+        &'a self,
+        scope: &'a Scope,
+        nonce: [u8; 32],
+    ) -> BoxFuture<'a, ReadResult<Witnessed>> {
         MemoryLog::witness(self, scope, nonce)
+    }
+
+    fn bounded_time<'a>(&'a self, scope: &'a Scope) -> BoxFuture<'a, ReadResult<Witnessed>> {
+        // The reference answers this operation with a fresh round.
+        MemoryLog::witness(self, scope, [0; 32])
     }
 }

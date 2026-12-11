@@ -492,11 +492,8 @@ pub trait Clock: Send + Sync {
     /// the keepers again. Its `answers` are the anchoring round's (if any),
     /// signed over that round's nonce, so the result is not
     /// [`Witnessed::check`]-able against any nonce of the caller's: use
-    /// `witness` when freshness must be proved. The default is a fresh
-    /// `witness` under an all-zero nonce.
-    fn bounded_time<'a>(&'a self, scope: &'a Scope) -> BoxFuture<'a, ReadResult<Witnessed>> {
-        self.witness(scope, [0; 32])
-    }
+    /// `witness` when freshness must be proved.
+    fn bounded_time<'a>(&'a self, scope: &'a Scope) -> BoxFuture<'a, ReadResult<Witnessed>>;
 }
 
 // ---- Helpers generic over a log ---------------------------------------------

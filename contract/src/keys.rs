@@ -36,14 +36,6 @@ pub const MAX_SEGMENT_RECORDS: u64 = 1 << 30;
 /// Domain-separation prefix for record payload AAD.
 pub const PAYLOAD_TAG: &[u8] = b"logkeeper/payload/v2\0";
 
-/// Whether a segment open for `age` with `records` sealed under `K_S` must
-/// roll onto a fresh segment: `age >= d_seg` (`D_SEG` default) or
-/// `records >= max_records` (`MAX_SEGMENT_RECORDS` default, `2^30`).
-pub fn roll_due(age: Duration, records: u64, d_seg: Duration, max_records: u64) -> bool {
-    // `Duration` orders exactly as its whole nanoseconds.
-    logkeeper_law::roll_due(age.as_nanos(), records, d_seg.as_nanos(), max_records)
-}
-
 /// Length of the sealed record's leading masking byte.
 pub const MASKING_LEN: usize = 1;
 
@@ -317,28 +309,5 @@ mod tests {
         assert_eq!(ciphertext_leaf(false, &one).as_slice(), expected.as_slice());
         assert_ne!(ciphertext_leaf(false, &one), ciphertext_leaf(true, &one));
         assert_ne!(ciphertext_leaf(false, &one), ciphertext_leaf(false, &two));
-    }
-
-    #[test]
-    fn roll_due_fires_on_age_or_record_bound() {
-        assert!(!roll_due(
-            Duration::from_secs(10),
-            0,
-            D_SEG,
-            MAX_SEGMENT_RECORDS
-        ));
-        assert!(roll_due(D_SEG, 0, D_SEG, MAX_SEGMENT_RECORDS));
-        assert!(!roll_due(
-            Duration::from_secs(1),
-            MAX_SEGMENT_RECORDS - 1,
-            D_SEG,
-            MAX_SEGMENT_RECORDS
-        ));
-        assert!(roll_due(
-            Duration::from_secs(1),
-            MAX_SEGMENT_RECORDS,
-            D_SEG,
-            MAX_SEGMENT_RECORDS
-        ));
     }
 }
