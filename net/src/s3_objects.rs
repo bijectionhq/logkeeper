@@ -5,7 +5,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use logkeeper_contract::BoxFuture;
 
-use logkeeper_proto::{Condition, ConditionalObjects, Objects, RegisterError, Tag, TaggedObject};
+use logkeeper_proto::{Condition, Objects, RegisterError, Tag, TaggedObject};
 
 #[derive(Clone, Debug)]
 pub struct S3Objects {
@@ -101,9 +101,6 @@ impl Objects for S3Objects {
             }
         })
     }
-}
-
-impl ConditionalObjects for S3Objects {
     fn get_if_changed<'a>(
         &'a self,
         key: &'a str,

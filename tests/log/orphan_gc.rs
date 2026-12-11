@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
-use logkeeper::{Condition, KeeperSet, Log, MemoryRegisters, RegisterError, RegisterStore, Tag};
+use logkeeper::{Condition, KeeperSet, Log, Objects, RegisterError, Tag};
 use logkeeper_contract::{
-    Birth,
-    Head, HeadVersion, Key32, Lsn, Next, NodeId, SegmentId, Unknown, UnknownCause, WriteError,
+    Birth, Head, HeadVersion, Key32, Lsn, Next, NodeId, SegmentId, Unknown, UnknownCause,
+    WriteError,
 };
 
 use super::support::{Q, World, cell, hot, hot_parts, key, pool, rec, sealed_head, wake};
@@ -58,18 +58,21 @@ async fn an_orphan_from_a_crashed_process_is_collected_by_the_next_winning_seal(
         "the next winning seal collects the crashed process's orphan K_S"
     );
     assert!(world.segment_keys.has_live(s1.id), "the chain's keys stay");
-    assert!(world.segment_keys.has_live(s2.id), "the installed key stays");
+    assert!(
+        world.segment_keys.has_live(s2.id),
+        "the installed key stays"
+    );
     assert_eq!(world.segment_keys.shared_data_key(), None, "KEYREUSE-v1");
 }
 
 /// A register that takes the CAS, reports it ambiguous, and loses the subsequent reads.
 struct AmbiguousRegisters {
-    inner: Arc<MemoryRegisters>,
+    inner: Arc<dyn Objects>,
     ambiguous: AtomicBool,
     awaiting_recall: AtomicBool,
 }
 
-impl RegisterStore for AmbiguousRegisters {
+impl Objects for AmbiguousRegisters {
     fn get<'a>(
         &'a self,
         key: &'a str,
@@ -80,14 +83,14 @@ impl RegisterStore for AmbiguousRegisters {
         self.inner.get(key)
     }
 
-    fn put<'a>(
+    fn put_if<'a>(
         &'a self,
         key: &'a str,
         body: Bytes,
         condition: Condition,
     ) -> logkeeper_contract::BoxFuture<'a, Result<Tag, RegisterError>> {
         Box::pin(async move {
-            let tag = self.inner.put(key, body, condition).await?;
+            let tag = self.inner.put_if(key, body, condition).await?;
             if self.ambiguous.load(Ordering::Relaxed) {
                 self.awaiting_recall.store(true, Ordering::Relaxed);
                 return Err(RegisterError::Ambiguous);
@@ -120,7 +123,10 @@ async fn an_ambiguous_cas_deletes_nothing() {
     )
     .unwrap();
     let db = world.db(901);
-    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let cold = log
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+        .await
+        .unwrap();
     // An orphan a won CAS from `cold.version` would collect.
     let orphan = leftover(2);
     world
@@ -130,14 +136,22 @@ async fn an_ambiguous_cas_deletes_nothing() {
     let deletes = world.segment_keys.deletes();
     regs.ambiguous.store(true, Ordering::Relaxed);
     assert_eq!(
-        log.seal(&db, cold.version, Next::Hot { checkpoint: None }).await,
+        log.seal(&db, cold.version, Next::Hot { checkpoint: None })
+            .await,
         Err(WriteError::Unknown(Unknown {
             cause: UnknownCause::Register
         }))
     );
-    assert_eq!(world.segment_keys.deletes(), deletes, "an ambiguous CAS deletes no K_S");
+    assert_eq!(
+        world.segment_keys.deletes(),
+        deletes,
+        "an ambiguous CAS deletes no K_S"
+    );
     assert!(world.segment_keys.has_live(orphan));
-    assert!(regs.awaiting_recall.load(Ordering::Relaxed), "the CAS landed");
+    assert!(
+        regs.awaiting_recall.load(Ordering::Relaxed),
+        "the CAS landed"
+    );
     regs.ambiguous.store(false, Ordering::Relaxed);
     let landed = hot(&log.head(&db).await.unwrap().unwrap());
     assert!(world.segment_keys.has_live(landed.id), "its own K_S stays");
@@ -175,7 +189,10 @@ async fn the_chain_keys_of_the_database_are_never_deleted() {
         }
     }
     for orphan in orphans {
-        assert!(world.segment_keys.is_deleted(orphan), "orphan {orphan:?} kept");
+        assert!(
+            world.segment_keys.is_deleted(orphan),
+            "orphan {orphan:?} kept"
+        );
     }
 }
 
@@ -190,10 +207,7 @@ async fn an_orphan_that_expected_the_new_head_or_later_is_kept() {
     let new_head = HeadVersion(head.version.0 + 1);
     let at_head = leftover(20);
     let above = leftover(21);
-    for (id, expected) in [
-        (at_head, new_head),
-        (above, HeadVersion(new_head.0 + 5)),
-    ] {
+    for (id, expected) in [(at_head, new_head), (above, HeadVersion(new_head.0 + 5))] {
         world
             .segment_keys
             .plant(&db, id, expected, &Key32::random().unwrap())
@@ -209,8 +223,14 @@ async fn an_orphan_that_expected_the_new_head_or_later_is_kept() {
             .unwrap(),
     );
     assert_eq!(next.version, new_head);
-    assert!(world.segment_keys.has_live(at_head), "expected == head: a successor's");
-    assert!(world.segment_keys.has_live(above), "expected > head: a successor's");
+    assert!(
+        world.segment_keys.has_live(at_head),
+        "expected == head: a successor's"
+    );
+    assert!(
+        world.segment_keys.has_live(above),
+        "expected > head: a successor's"
+    );
 }
 
 /// A crash leftover is deleted only once the head has advanced past the
@@ -313,7 +333,10 @@ async fn an_orphan_named_by_a_checkpoint_or_root_is_kept() {
         "the segment the wake's checkpoint names keeps its K_S"
     );
     assert!(world.segment_keys.has_live(s2.id));
-    assert!(world.segment_keys.is_deleted(orphan), "the unnamed orphan is collected");
+    assert!(
+        world.segment_keys.is_deleted(orphan),
+        "the unnamed orphan is collected"
+    );
 }
 
 /// SCALE-v1 S4: orphan collection lists its own database's prefix only. A
@@ -335,10 +358,16 @@ async fn orphan_listing_touches_only_that_databases_prefix() {
             )
             .unwrap();
     }
-    let (lists, visited) = (world.segment_keys.lists(), world.segment_keys.listed_entries());
+    let (lists, visited) = (
+        world.segment_keys.lists(),
+        world.segment_keys.listed_entries(),
+    );
     let (_head, _w) = wake(&log, &db, 1).await;
     let own = world.segment_keys.entries_of(&db);
-    assert!(world.segment_keys.lists() > lists, "the winning seal listed its prefix");
+    assert!(
+        world.segment_keys.lists() > lists,
+        "the winning seal listed its prefix"
+    );
     let seen = world.segment_keys.listed_entries() - visited;
     assert!(
         seen <= own * (world.segment_keys.lists() - lists),

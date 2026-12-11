@@ -17,47 +17,36 @@
 //!
 //! - [`Log`]: one node's handle ([`LogConfig`], [`KeeperSet`], [`sign_seal`]);
 //! - the head register on an object store, CAS by conditional put
-//!   ([`RegisterStore`], [`MemoryRegisters`], `S3Registers`);
+//!   ([`Objects`], [`MemoryRegisters`]);
 //! - how a [`Log`] reaches a keeper ([`KeeperPort`], [`PortError`]), over
 //!   `logkeeper-net` ([`TransportPort`]); `logkeeper_testkit::MemoryKeepers`
 //!   provides in-process keepers with scripted faults;
 //! - keeper hints, the client's side: walking a zone's bucket trie to the
-//!   leaves of a node's hash points and choosing members ([`HintStore`],
+//!   leaves of a node's hash points and choosing members (
 //!   [`node_hints`], [`keeper_set`]);
-//! - recovery pacing after a zone loss ([`ResealQueue`], paced by
-//!   [`Pacing`]);
 //! - feature `stream`: TLS discovery ([`KeeperDirectory`]).
 //!
 //! The keepers themselves (the segment state machine and its store,
 //! ciphertext only, zero keys) are `logkeeper-keeper`'s; this crate never
 //! links them.
 
-mod admission;
 mod hints;
 mod log;
 mod net;
 #[cfg(feature = "stream")]
 mod node;
 mod owner_feed;
-mod recovery;
 mod register;
 mod writer;
 
-pub use admission::Pacing;
 pub use hints::{
-    BucketDepths, HintStore, MemberLookup, NODE_BUCKETS, RankedHint, keeper_set, keeper_set_ranked,
-    node_hints, node_target, read_leaf, resolve_member,
+    BucketDepths, MemberLookup, NODE_BUCKETS, RankedHint, keeper_set, keeper_set_ranked, node_hints,
 };
 pub use log::{Candidate, KeeperSet, Log, LogConfig};
 pub use logkeeper_net::{KeeperPort, PortError};
-#[cfg(feature = "s3")]
-pub use net::S3Registers;
 pub use net::TransportPort;
 #[cfg(feature = "stream")]
 pub use node::{HintDiscovery, KeeperDirectory};
 pub use owner_feed::read_advance_owners;
-pub use recovery::ResealQueue;
-pub use register::{
-    Condition, MemoryRegisters, RegisterError, RegisterFaults, RegisterStore, Tag, head_key,
-};
+pub use register::{Condition, MemoryRegisters, Objects, RegisterError, Tag, head_key};
 pub use writer::sign_seal;

@@ -13,7 +13,7 @@ use logkeeper_contract::{
 };
 use logkeeper_keeper::{OwnerCatchup, SegmentStore, SourceCut};
 use logkeeper_net::{Discovery, Transport};
-use logkeeper_proto::{ConditionalObjects, LeaseDirectory, ViewSnapshot};
+use logkeeper_proto::{LeaseDirectory, ViewSnapshot};
 use tokio::{
     sync::{Notify, Semaphore, mpsc, oneshot},
     task::JoinSet,
@@ -39,7 +39,7 @@ const BATCH: usize = 128;
 const CONCURRENT: usize = 32;
 
 pub(crate) struct DirectoryDiscovery {
-    objects: Arc<dyn ConditionalObjects>,
+    objects: Arc<dyn Objects>,
     verifier: Arc<dyn IdentityVerifier>,
     leases: LeaseDirectory,
     members: std::sync::RwLock<Arc<[SourceIncarnation]>>,
@@ -48,7 +48,7 @@ pub(crate) struct DirectoryDiscovery {
 impl DirectoryDiscovery {
     pub(crate) fn new(
         scope: Scope,
-        objects: Arc<dyn ConditionalObjects>,
+        objects: Arc<dyn Objects>,
         verifier: Arc<dyn IdentityVerifier>,
     ) -> Self {
         Self {

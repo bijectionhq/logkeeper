@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 use bytes::Bytes;
 use logkeeper_contract::{BoxFuture, root_digest};
 use logkeeper_proto::{
-    Condition, ConditionalObjects, KeeperHint, Objects, RegisterError, Tag, TaggedObject,
-    publish_hint,
+    Condition, KeeperHint, Objects, RegisterError, Tag, TaggedObject, publish_hint,
 };
 
 /// The loopback keeper writes the same object paths the node's file
@@ -118,9 +117,6 @@ impl Objects for FileObjects {
             Ok(Self::tag(&bytes))
         })
     }
-}
-
-impl ConditionalObjects for FileObjects {
     fn get_if_changed<'a>(
         &'a self,
         key: &'a str,

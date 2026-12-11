@@ -19,25 +19,7 @@ use logkeeper_contract::DbRef;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
-pub use logkeeper_proto::{Condition, RegisterError, Tag};
-
-/// A store of CAS head registers. Its operations have the same semantics
-/// as proto's `Objects`; the head port keeps its own host implementations.
-pub trait RegisterStore: Send + Sync {
-    /// The object's bytes and tag, by a strongly consistent read.
-    fn get<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<(Bytes, Tag)>, RegisterError>>;
-
-    /// Writes `bytes` under `key` if `condition` holds; returns the new tag.
-    fn put<'a>(
-        &'a self,
-        key: &'a str,
-        bytes: Bytes,
-        condition: Condition,
-    ) -> BoxFuture<'a, Result<Tag, RegisterError>>;
-}
+pub use logkeeper_proto::{Condition, Objects, RegisterError, Tag};
 
 /// The key of a database's head: `head/<pool>/<hh>/<db:032x>`.
 pub fn head_key(db: &DbRef) -> String {
@@ -45,16 +27,7 @@ pub fn head_key(db: &DbRef) -> String {
     format!("head/{}/{:02x}/{:032x}", db.pool, digest[0], db.db.0)
 }
 
-/// Faults a [`MemoryRegisters`] injects into its next puts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RegisterFaults {
-    /// Refuse this many puts with `Busy` (nothing written).
-    pub busy: u32,
-    /// Apply this many puts but answer `Ambiguous`.
-    pub ambiguous: u32,
-}
-
-type RegisterState = (HashMap<String, (Bytes, Tag)>, u64, RegisterFaults);
+type RegisterState = (HashMap<String, (Bytes, Tag)>, u64);
 
 /// In-memory registers: tags are a counter, so every write has a fresh tag.
 #[derive(Default)]
@@ -67,11 +40,6 @@ impl MemoryRegisters {
         Self::default()
     }
 
-    /// Arms faults for the next puts.
-    pub fn fault(&self, faults: RegisterFaults) {
-        self.state.lock().2 = faults;
-    }
-
     /// Every key held.
     pub fn keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = self.state.lock().0.keys().cloned().collect();
@@ -80,7 +48,7 @@ impl MemoryRegisters {
     }
 }
 
-impl RegisterStore for MemoryRegisters {
+impl Objects for MemoryRegisters {
     fn get<'a>(
         &'a self,
         key: &'a str,
@@ -91,7 +59,7 @@ impl RegisterStore for MemoryRegisters {
         })
     }
 
-    fn put<'a>(
+    fn put_if<'a>(
         &'a self,
         key: &'a str,
         bytes: Bytes,
@@ -100,11 +68,7 @@ impl RegisterStore for MemoryRegisters {
         Box::pin(async move {
             tokio::task::yield_now().await;
             let mut state = self.state.lock();
-            let (objects, counter, faults) = &mut *state;
-            if faults.busy > 0 {
-                faults.busy -= 1;
-                return Err(RegisterError::Busy);
-            }
+            let (objects, counter) = &mut *state;
             let holds = match (&condition, objects.get(key)) {
                 (Condition::Absent, None) => true,
                 (Condition::Matches(tag), Some((_, current))) => tag == current,
@@ -116,10 +80,6 @@ impl RegisterStore for MemoryRegisters {
             *counter += 1;
             let tag = Tag(format!("\"{counter}\""));
             objects.insert(key.to_owned(), (bytes, tag.clone()));
-            if faults.ambiguous > 0 {
-                faults.ambiguous -= 1;
-                return Err(RegisterError::Ambiguous);
-            }
             Ok(tag)
         })
     }
@@ -151,17 +111,17 @@ mod tests {
     async fn memory_registers_compare_and_set() {
         let store = MemoryRegisters::new();
         let tag = store
-            .put("k", Bytes::from_static(b"a"), Condition::Absent)
+            .put_if("k", Bytes::from_static(b"a"), Condition::Absent)
             .await
             .unwrap();
         assert_eq!(
             store
-                .put("k", Bytes::from_static(b"b"), Condition::Absent)
+                .put_if("k", Bytes::from_static(b"b"), Condition::Absent)
                 .await,
             Err(RegisterError::Lost)
         );
         let next = store
-            .put(
+            .put_if(
                 "k",
                 Bytes::from_static(b"b"),
                 Condition::Matches(tag.clone()),
@@ -171,23 +131,9 @@ mod tests {
         assert_ne!(next, tag);
         assert_eq!(
             store
-                .put("k", Bytes::from_static(b"c"), Condition::Matches(tag))
+                .put_if("k", Bytes::from_static(b"c"), Condition::Matches(tag))
                 .await,
             Err(RegisterError::Lost)
-        );
-        store.fault(RegisterFaults {
-            busy: 1,
-            ambiguous: 0,
-        });
-        assert_eq!(
-            store
-                .put(
-                    "k",
-                    Bytes::from_static(b"c"),
-                    Condition::Matches(next.clone())
-                )
-                .await,
-            Err(RegisterError::Busy)
         );
         assert_eq!(
             store.get("k").await.unwrap().map(|(b, _)| b),

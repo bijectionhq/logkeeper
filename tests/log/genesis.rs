@@ -4,9 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use logkeeper::{KeeperPort, KeeperSet, Log};
 use logkeeper_contract::{
-    Birth, ColdImage, Cut, FeedKey,
-    DbRef, EndCause, Head, HeadVersion, Lsn, Next, NoRoots, NodeId, Predecessor,
-    Refusal, RootBasis, Unknown, UnknownCause, WriteError, fork_chain, root_digest,
+    Birth, ColdImage, Cut, DbRef, EndCause, FeedKey, Head, HeadVersion, Lsn, Next, NoRoots, NodeId,
+    Predecessor, Refusal, RootBasis, Unknown, UnknownCause, WriteError, fork_chain, root_digest,
 };
 use logkeeper_proto::{SegReply, SegRequest};
 use logkeeper_testkit::MemorySegmentKeys;
@@ -20,13 +19,16 @@ async fn genesis_uses_the_nodes_wall_clock() {
     let log = world.log(1).with_wall_clock(move || issued);
 
     let (head, writer) = wake(&log, &world.db(1), 1).await;
-    assert_eq!(hot(&head).genesis.nonce >> 64, issued.duration_since(UNIX_EPOCH).unwrap().as_millis());
+    assert_eq!(
+        hot(&head).genesis.nonce >> 64,
+        issued.duration_since(UNIX_EPOCH).unwrap().as_millis()
+    );
     writer.append(Lsn(1), vec![rec(b"record")]).await.unwrap();
 }
 
 #[tokio::test]
 async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
-    use logkeeper::{Condition, RegisterStore, head_key};
+    use logkeeper::{Condition, Objects, head_key};
     use logkeeper_contract::{CheckpointEvidence, HeadRecord, HeadVersion};
     let world = World::new(Q);
     let writer = world.log(1);
@@ -45,7 +47,7 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
         let registers = world.registers.clone();
         async move {
             registers
-                .put(
+                .put_if(
                     &head_key(&record.db),
                     Bytes::from(record.bytes()),
                     Condition::Absent,
@@ -101,21 +103,23 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
         }
         RootBasis::Checkpoint(Box::new(c))
     };
-    let cold = |basis| Head::Cold(ColdImage {
-        root: Bytes::from_static(b"r@1"),
-        basis,
-        cut: Cut { through: Lsn(1), chain, last_masking: Lsn(0) },
-    });
+    let cold = |basis| {
+        Head::Cold(ColdImage {
+            root: Bytes::from_static(b"r@1"),
+            basis,
+            cut: Cut {
+                through: Lsn(1),
+                chain,
+                last_masking: Lsn(0),
+            },
+        })
+    };
     let target0 = world.db(41);
     plant(&target0, cold(RootBasis::Empty)).await;
     let cur0 = writer.head(&target0).await.unwrap().unwrap();
     assert_eq!(
         writer
-            .seal(
-                &target0,
-                cur0.version,
-                Next::Hot { checkpoint: None }
-            )
+            .seal(&target0, cur0.version, Next::Hot { checkpoint: None })
             .await,
         Err(WriteError::Definite(Refusal::InvalidBasis))
     );
@@ -124,11 +128,7 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
     let cur1 = writer.head(&target1).await.unwrap().unwrap();
     assert_eq!(
         writer
-            .seal(
-                &target1,
-                cur1.version,
-                Next::Hot { checkpoint: None }
-            )
+            .seal(&target1, cur1.version, Next::Hot { checkpoint: None })
             .await,
         Err(WriteError::Definite(Refusal::InvalidFence))
     );
@@ -151,8 +151,11 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
     );
     // A `Lost` cause over a basis that is not `Lost`.
     assert_eq!(
-        end(basis.clone(), EndCause::Lost { successor: None })
-            .check_basis(&db, &*world.keepers.identities(), None),
+        end(basis.clone(), EndCause::Lost { successor: None }).check_basis(
+            &db,
+            &*world.keepers.identities(),
+            None
+        ),
         Err(Refusal::UnprovenLoss)
     );
     assert_eq!(
@@ -182,9 +185,7 @@ async fn the_root_fetch_is_fixed_at_construction() {
     let segment = hot(&head);
     let app = w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     let root = Bytes::from_static(b"r@1");
-    let cp = w
-        .checkpoint(Lsn(1), root_digest(&root), Lsn(0))
-        .unwrap();
+    let cp = w.checkpoint(Lsn(1), root_digest(&root), Lsn(0)).unwrap();
     world.roots.put(
         root,
         db.clone(),
@@ -286,7 +287,8 @@ async fn failed_k_s_create_never_installs_segment_as_head() {
         fn list<'a>(
             &'a self,
             db: &'a DbRef,
-        ) -> logkeeper_contract::BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>> {
+        ) -> logkeeper_contract::BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>>
+        {
             self.0.list(db)
         }
     }
@@ -315,7 +317,12 @@ async fn failed_k_s_create_never_installs_segment_as_head() {
         .seal(&db, cold.version, Next::Hot { checkpoint: None })
         .await
         .unwrap_err();
-    assert_eq!(err, WriteError::Unknown(Unknown { cause: UnknownCause::Keepers }));
+    assert_eq!(
+        err,
+        WriteError::Unknown(Unknown {
+            cause: UnknownCause::Keepers
+        })
+    );
     // Head register was never advanced to Hot without K_S.
     let after = writer.head(&db).await.unwrap().unwrap();
     assert_eq!(after.version, cold.version);
@@ -324,7 +331,10 @@ async fn failed_k_s_create_never_installs_segment_as_head() {
     let created = world.keepers.all();
     assert!(!created.is_empty(), "parallel keeper genesis ran");
     for (_, _, state) in created {
-        assert!(state.is_fenced(), "unused genesis without K_S must be fenced");
+        assert!(
+            state.is_fenced(),
+            "unused genesis without K_S must be fenced"
+        );
     }
 }
 
@@ -387,7 +397,10 @@ async fn genesis_refused_full_leaves_the_head_unchanged() {
     let world = World::new(Q);
     let db = world.db(93);
     let (writer, port) = world.expiring_log(1);
-    let cold = writer.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let cold = writer
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+        .await
+        .unwrap();
     port.full.store(true, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(
         writer

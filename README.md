@@ -56,7 +56,7 @@ owns the formats and protocol identifiers.
   per-segment data keys (`keys/<domain>/db/<db>/seg/<segment>` wrapped under cached pool
   KEKs), lineage keys, keyrings, and custody-group keys.
 - `logkeeper` (root crate) — the client: the `Log` implementation, keeper-hint
-  listing and placement, S3 head registers, recovery pacing. It never links the
+  reads and placement, and head registers over a conditional object store. It never links the
   keeper or the server.
 - `logkeeper-keeper` ([keeper/](keeper/)) — the keeper core: the ciphertext-only
   `Segments` state machine and its WAL `SegmentStore`.

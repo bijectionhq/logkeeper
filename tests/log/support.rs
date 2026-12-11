@@ -3,14 +3,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use logkeeper::MemoryRegisters;
 use logkeeper::{KeeperPort, KeeperSet, Log, LogConfig};
 use logkeeper_contract::{
-    Birth,
-    CellId, DbId, DbRef, FetchedRoot, Head, KeeperId, Lsn, Next, NodeId, PoolId, Record,
+    Birth, CellId, DbId, DbRef, FetchedRoot, Head, KeeperId, Lsn, Next, NodeId, PoolId, Record,
     RootBasis, RootFetch, Sealed, SegmentRef, Versioned, Writer, root_digest,
 };
 use logkeeper_proto::{SegReply, SegRequest};
+use logkeeper_testkit::FaultRegisters;
 use logkeeper_testkit::conformance::LogHarness;
 use logkeeper_testkit::{MemoryKeepers, MemorySegmentKeys};
 use parking_lot::Mutex;
@@ -21,7 +20,14 @@ pub(super) const Q: Duration = Duration::from_millis(1000);
 pub(super) struct TestRoots(Mutex<HashMap<(DbRef, [u8; 32]), FetchedRoot>>);
 
 impl TestRoots {
-    pub(super) fn put(&self, bytes: Bytes, db: DbRef, through: Lsn, chain: [u8; 32], basis: RootBasis) {
+    pub(super) fn put(
+        &self,
+        bytes: Bytes,
+        db: DbRef,
+        through: Lsn,
+        chain: [u8; 32],
+        basis: RootBasis,
+    ) {
         self.0.lock().insert(
             (db.clone(), root_digest(&bytes)),
             FetchedRoot {
@@ -48,7 +54,7 @@ impl RootFetch for TestRoots {
 
 pub(super) struct World {
     pub(super) keepers: MemoryKeepers,
-    pub(super) registers: Arc<MemoryRegisters>,
+    pub(super) registers: Arc<FaultRegisters>,
     pub(super) segment_keys: Arc<MemorySegmentKeys>,
     pub(super) roots: Arc<TestRoots>,
     pub(super) config: LogConfig,
@@ -77,7 +83,7 @@ impl World {
         config.fresh_deadline = Duration::from_secs(3);
         Self {
             keepers,
-            registers: Arc::new(MemoryRegisters::new()),
+            registers: Arc::new(FaultRegisters::default()),
             segment_keys: Arc::new(MemorySegmentKeys::new()),
             roots: Arc::new(TestRoots::default()),
             config,
@@ -181,7 +187,10 @@ pub(super) fn hot_parts(sealed: Sealed) -> (Versioned<Head>, Box<dyn Writer>) {
 /// Creates `db` and wakes it on `log`: the hot head and its only writer.
 /// Keep the writer bound for as long as the segment must beacon.
 pub(super) async fn wake(log: &Log, db: &DbRef, _n: u8) -> (Versioned<Head>, Box<dyn Writer>) {
-    let cold = log.birth(db, Birth::empty(db.db, Bytes::from_static(b"root"))).await.unwrap();
+    let cold = log
+        .birth(db, Birth::empty(db.db, Bytes::from_static(b"root")))
+        .await
+        .unwrap();
     hot_parts(
         log.seal(db, cold.version, Next::Hot { checkpoint: None })
             .await
@@ -227,14 +236,10 @@ impl KeeperPort for ExpiringPort {
         request: SegRequest,
     ) -> logkeeper_contract::BoxFuture<'_, Result<SegReply, logkeeper::PortError>> {
         if matches!(request, SegRequest::Append { .. }) && self.expire.lock().contains(&keeper) {
-            return Box::pin(async {
-                Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Expired))
-            });
+            return Box::pin(async { Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Expired)) });
         }
         if matches!(request, SegRequest::Append { .. }) && self.fence.lock().contains(&keeper) {
-            return Box::pin(async {
-                Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Fenced))
-            });
+            return Box::pin(async { Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Fenced)) });
         }
         if matches!(request, SegRequest::Append { .. }) && self.missing.lock().contains(&keeper) {
             return Box::pin(async {
@@ -246,7 +251,10 @@ impl KeeperPort for ExpiringPort {
         {
             return Box::pin(async { Ok(SegReply::Refused(logkeeper_proto::SegRefusal::Full)) });
         }
-        if self.corrupt_commit.load(std::sync::atomic::Ordering::Relaxed) {
+        if self
+            .corrupt_commit
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
             return Box::pin(async move {
                 let mut reply = self.inner.call(keeper, request).await?;
                 match &mut reply {
@@ -295,7 +303,7 @@ impl World {
 
 impl World {
     /// Node `n`'s log with its heads in `registers`.
-    pub(super) fn log_over(&self, n: u8, registers: Arc<dyn logkeeper::RegisterStore>) -> Log {
+    pub(super) fn log_over(&self, n: u8, registers: Arc<dyn logkeeper::Objects>) -> Log {
         Log::new(
             self.keepers
                 .port(key(n), NodeId(u128::from(n)), cell(), pool()),
@@ -316,7 +324,10 @@ impl World {
     pub(super) fn assert_none_above(&self, segment: &SegmentRef, end: Lsn) {
         for keeper in members(segment) {
             let accepted = self.keepers.state(keeper, segment.id).unwrap().accepted;
-            assert!(accepted <= end, "{keeper:?} accepted {accepted:?} > {end:?}");
+            assert!(
+                accepted <= end,
+                "{keeper:?} accepted {accepted:?} > {end:?}"
+            );
         }
     }
 }

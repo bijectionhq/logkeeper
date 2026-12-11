@@ -1,10 +1,9 @@
-use logkeeper_contract::{ColdImage, Cut};
 use bytes::Bytes;
 use logkeeper_contract::{
-    Birth,
-    NO_ROOT, Checkpoint, Ending, Feed, Head, Lsn, Next, Refusal, ResealFailed, RootBasis, Sealed,
-    Unknown, UnknownCause, WriteError, root_digest,
+    Birth, Checkpoint, Ending, Feed, Head, Lsn, NO_ROOT, Next, Refusal, ResealFailed, RootBasis,
+    Sealed, Unknown, UnknownCause, WriteError, root_digest,
 };
+use logkeeper_contract::{ColdImage, Cut};
 
 use super::support::{Q, World, hot, hot_parts, key, members, rec, wake};
 
@@ -17,7 +16,10 @@ async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
     for round in 0..16u128 {
         let db = world.db(1000 + round);
         let (a, b) = (world.log(1), world.log(2));
-        let cold = a.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+        let cold = a
+            .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+            .await
+            .unwrap();
         let (ra, rb) = tokio::join!(
             a.seal(&db, cold.version, Next::Hot { checkpoint: None }),
             b.seal(&db, cold.version, Next::Hot { checkpoint: None }),
@@ -69,16 +71,13 @@ async fn t1_exactly_one_of_two_concurrent_seals_wins_and_the_loser_is_empty() {
 /// fenced and the register keeps its bytes.
 #[tokio::test(start_paused = true)]
 async fn a_head_of_another_format_is_refused_before_any_fence() {
-    use logkeeper::{Condition, RegisterStore, head_key};
+    use logkeeper::{Condition, Objects, head_key};
     let world = World::new(Q);
     let db = world.db(46);
     let writer = world.log(1);
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    w
-        .append(Lsn(1), vec![rec(b"a")])
-        .await
-        .unwrap();
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     // Rewrite the register under the previous head format's tag.
     let key = head_key(&db);
     let (bytes, tag) = world.registers.get(&key).await.unwrap().unwrap();
@@ -87,7 +86,7 @@ async fn a_head_of_another_format_is_refused_before_any_fence() {
     old.extend_from_slice(&bytes[logkeeper_contract::HEAD_TAG.len() + 2..]);
     world
         .registers
-        .put(&key, Bytes::from(old.clone()), Condition::Matches(tag))
+        .put_if(&key, Bytes::from(old.clone()), Condition::Matches(tag))
         .await
         .unwrap();
     tokio::time::sleep(Q * 2).await;
@@ -119,22 +118,25 @@ async fn park_refuses_a_root_below_the_adopted_tail() {
     let writer = world.log(1);
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    w
-        .append(Lsn(1), vec![rec(b"a")])
-        .await
-        .unwrap();
+    w.append(Lsn(1), vec![rec(b"a")]).await.unwrap();
     let m = members(&segment);
     world.keepers.stop(m[1]);
     world.keepers.stop(m[2]);
     assert_eq!(
-        w
-            .append(Lsn(2), vec![rec(b"timed-out")])
-            .await,
-        Err(WriteError::Unknown(Unknown { cause: UnknownCause::Append }))
+        w.append(Lsn(2), vec![rec(b"timed-out")]).await,
+        Err(WriteError::Unknown(Unknown {
+            cause: UnknownCause::Append
+        }))
     );
     world.keepers.restart(m[1]);
     world.keepers.restart(m[2]);
-    let chain = world.keepers.state(m[0], segment.id).unwrap().tip.unwrap().chain;
+    let chain = world
+        .keepers
+        .state(m[0], segment.id)
+        .unwrap()
+        .tip
+        .unwrap()
+        .chain;
     let park = |through| Next::Park {
         root: Bytes::from_static(b"root@1"),
         through: Lsn(through),
@@ -143,13 +145,22 @@ async fn park_refuses_a_root_below_the_adopted_tail() {
     };
     assert_eq!(
         writer.seal(&db, head.version, park(1)).await,
-        Err(WriteError::Definite(Refusal::TailBeyondRoot { end: Lsn(2) }))
+        Err(WriteError::Definite(Refusal::TailBeyondRoot {
+            end: Lsn(2)
+        }))
     );
-    let parked = writer.seal(&db, head.version, park(2)).await.unwrap().into_head();
+    let parked = writer
+        .seal(&db, head.version, park(2))
+        .await
+        .unwrap()
+        .into_head();
     assert!(matches!(
         parked.value,
         Head::Cold(ColdImage {
-            cut: Cut { through: Lsn(2), .. },
+            cut: Cut {
+                through: Lsn(2),
+                ..
+            },
             ..
         })
     ));
@@ -172,11 +183,11 @@ async fn a_terminal_seal_ignores_a_minority_record_above_the_end() {
     // Position 2 reaches m0 only: no quorum acknowledges it.
     world.keepers.cut(key(1), m[1], true);
     world.keepers.cut(key(1), m[2], true);
-    assert!(w
-        .append(Lsn(2), vec![rec(b"minority")])
-        .await
-        .is_err());
-    assert_eq!(world.keepers.state(m[0], segment.id).unwrap().accepted, Lsn(2));
+    assert!(w.append(Lsn(2), vec![rec(b"minority")]).await.is_err());
+    assert_eq!(
+        world.keepers.state(m[0], segment.id).unwrap().accepted,
+        Lsn(2)
+    );
     // The sealer cannot reach m0; m1 and m2 have heard nothing for 2q.
     world.keepers.cut(key(2), m[0], true);
     tokio::time::sleep(Q * 2).await;
@@ -213,7 +224,10 @@ async fn a_terminal_seal_ignores_a_minority_record_above_the_end() {
             })
         );
     }
-    assert_eq!(world.keepers.state(m[0], segment.id).unwrap().accepted, Lsn(2));
+    assert_eq!(
+        world.keepers.state(m[0], segment.id).unwrap().accepted,
+        Lsn(2)
+    );
 }
 
 /// TM5 (API-v1 §4.6): a terminal seal disposes of nothing. `K_S` stays live
@@ -228,10 +242,7 @@ async fn a_terminal_log_stays_readable_until_dropped() {
     let writer = world.log(1);
     let (head, w) = wake(&writer, &db, 1).await;
     let segment = hot(&head);
-    let app = w
-        .append(Lsn(1), vec![rec(b"a"), rec(b"b")])
-        .await
-        .unwrap();
+    let app = w.append(Lsn(1), vec![rec(b"a"), rec(b"b")]).await.unwrap();
     let ended = writer
         .seal(
             &db,
@@ -246,10 +257,21 @@ async fn a_terminal_log_stays_readable_until_dropped() {
         .into_head();
     assert!(world.segment_keys.has_live(segment.id));
     for keeper in members(&segment) {
-        assert_eq!(world.keepers.state(keeper, segment.id).unwrap().accepted, Lsn(2));
+        assert_eq!(
+            world.keepers.state(keeper, segment.id).unwrap().accepted,
+            Lsn(2)
+        );
     }
     let reader = world.log(3);
-    assert_eq!(reader.read(&segment, Lsn(1), 10).await.unwrap().records.len(), 2);
+    assert_eq!(
+        reader
+            .read(&segment, Lsn(1), 10)
+            .await
+            .unwrap()
+            .records
+            .len(),
+        2
+    );
 
     let Head::End {
         basis: RootBasis::Checkpoint(basis_cp),
@@ -264,7 +286,15 @@ async fn a_terminal_log_stays_readable_until_dropped() {
         Err(WriteError::Definite(Refusal::RootUnavailable))
     );
     assert!(world.segment_keys.has_live(segment.id));
-    assert_eq!(reader.read(&segment, Lsn(1), 10).await.unwrap().records.len(), 2);
+    assert_eq!(
+        reader
+            .read(&segment, Lsn(1), 10)
+            .await
+            .unwrap()
+            .records
+            .len(),
+        2
+    );
 
     let root = Bytes::from_static(b"final@2");
     let coverage = Checkpoint {
@@ -280,7 +310,10 @@ async fn a_terminal_log_stays_readable_until_dropped() {
     );
     writer.drop_segment(&segment, &coverage).await.unwrap();
     assert!(world.segment_keys.is_deleted(segment.id));
-    assert_eq!(reader.read(&segment, Lsn(1), 10).await, Err(Refusal::Punctured));
+    assert_eq!(
+        reader.read(&segment, Lsn(1), 10).await,
+        Err(Refusal::Punctured)
+    );
 }
 
 // ---- API-v1 conditions 3 and 4: the Writer capability (c7) ----
@@ -294,7 +327,10 @@ async fn seal_hot_returns_the_only_writer() {
     let world = World::new(Q);
     let db = world.db(99);
     let log = world.log(1);
-    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let cold = log
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+        .await
+        .unwrap();
     let sealed = log
         .seal(&db, cold.version, Next::Hot { checkpoint: None })
         .await
@@ -328,7 +364,9 @@ async fn seal_hot_returns_the_only_writer() {
         )
         .await
         .unwrap();
-    assert!(matches!(&parked, Sealed::Settled(h) if matches!(h.value, Head::Cold(ColdImage { cut: Cut { through: Lsn(2), .. }, .. }))));
+    assert!(
+        matches!(&parked, Sealed::Settled(h) if matches!(h.value, Head::Cold(ColdImage { cut: Cut { through: Lsn(2), .. }, .. })))
+    );
     // The park fenced the writer's segment: its handle refuses definitely.
     assert_eq!(
         writer.append(Lsn(3), vec![rec(b"c")]).await,
@@ -456,10 +494,7 @@ async fn a_refused_reseal_before_the_fence_returns_the_writer() {
     }
     assert_eq!(log.head(&db).await.unwrap(), Some(head));
     assert_eq!(
-        writer
-            .append(Lsn(2), vec![rec(b"b")])
-            .await
-            .map(|a| a.end),
+        writer.append(Lsn(2), vec![rec(b"b")]).await.map(|a| a.end),
         Ok(Lsn(2))
     );
 }

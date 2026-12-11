@@ -90,9 +90,6 @@ impl Objects for Registers {
             Ok(tag)
         })
     }
-}
-
-impl ConditionalObjects for Registers {
     fn get_if_changed<'a>(
         &'a self,
         key: &'a str,

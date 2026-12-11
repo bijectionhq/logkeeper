@@ -4,20 +4,17 @@
 //! different sizes and compares the counts per operation.
 //!
 //! - [`CountingPort`]: keeper requests by `SegRequest` kind;
-//! - [`CountingHints`]: hint-store GETs;
-//! - [`CountingRegisters`]: head-register GETs and conditional puts;
+//! - [`CountingRegisters`]: head-register and hint GETs and conditional puts;
 //! - [`CountingSegmentKeys`]: key-home creates, gets, deletes, listings.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use logkeeper::{
-    Condition, HintStore, KeeperPort, PortError, RegisterError, RegisterStore, Tag,
-};
+use logkeeper::{Condition, KeeperPort, Objects, PortError, RegisterError, Tag};
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
-    DbRef, HeadVersion, Key32, KeeperId, KeyDigest, ListedSegmentKey, NodeId, SegmentId,
+    DbRef, HeadVersion, KeeperId, Key32, KeyDigest, ListedSegmentKey, NodeId, SegmentId,
     SegmentKey, SegmentKeyError, SegmentKeys,
 };
 use logkeeper_proto::{SegReply, SegRequest};
@@ -114,36 +111,14 @@ impl KeeperPort for CountingPort {
     }
 }
 
-/// A [`HintStore`] counting GETs (SCALE-v1.1 S8).
-pub struct CountingHints {
-    inner: Arc<dyn HintStore>,
-    pub counts: Counts,
-}
-
-impl CountingHints {
-    pub fn new(inner: Arc<dyn HintStore>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            counts: Counts::default(),
-        })
-    }
-}
-
-impl HintStore for CountingHints {
-    fn get<'a>(&'a self, key: String) -> BoxFuture<'a, Result<Option<Vec<u8>>, RegisterError>> {
-        self.counts.add("get");
-        self.inner.get(key)
-    }
-}
-
-/// A [`RegisterStore`] counting `get` and `put`.
+/// An [`Objects`] store counting GETs and conditional puts.
 pub struct CountingRegisters {
-    inner: Arc<dyn RegisterStore>,
+    inner: Arc<dyn Objects>,
     pub counts: Counts,
 }
 
 impl CountingRegisters {
-    pub fn new(inner: Arc<dyn RegisterStore>) -> Arc<Self> {
+    pub fn new(inner: Arc<dyn Objects>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             counts: Counts::default(),
@@ -151,7 +126,7 @@ impl CountingRegisters {
     }
 }
 
-impl RegisterStore for CountingRegisters {
+impl Objects for CountingRegisters {
     fn get<'a>(
         &'a self,
         key: &'a str,
@@ -160,14 +135,14 @@ impl RegisterStore for CountingRegisters {
         self.inner.get(key)
     }
 
-    fn put<'a>(
+    fn put_if<'a>(
         &'a self,
         key: &'a str,
         bytes: Bytes,
         condition: Condition,
     ) -> BoxFuture<'a, Result<Tag, RegisterError>> {
         self.counts.add("put");
-        self.inner.put(key, bytes, condition)
+        self.inner.put_if(key, bytes, condition)
     }
 }
 

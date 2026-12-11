@@ -2,7 +2,7 @@
 //! cost is constant in the size of the cell. One workload runs on a cell of
 //! 10 and of 1,000 keepers, and on a cell holding 10 and 10,000 other
 //! databases' keys, through counting ports (testkit `CountingPort`,
-//! `CountingHints`, `CountingRegisters`, `CountingSegmentKeys`); each row of
+//! `CountingRegisters`, `CountingSegmentKeys`); each row of
 //! the S5 table is asserted equal across sizes, or within its stated bound.
 //! The hint layer alone also runs at 100,000 simulated keepers.
 //!
@@ -29,19 +29,18 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper::{
-    BucketDepths, HintStore, KeeperSet, Log, LogConfig, MemoryRegisters,
-    NODE_BUCKETS, keeper_set_ranked, node_hints,
+    BucketDepths, KeeperSet, Log, LogConfig, MemoryRegisters, NODE_BUCKETS, Objects,
+    keeper_set_ranked, node_hints,
 };
 use logkeeper_contract::{
-    Birth,
-    CellId, DbId, DbRef, Key32, KeeperId, Lsn, Next, NoRoots, NodeId, PoolId, QUORUM, Record,
-    Scope, SegmentId, Writer,
+    Birth, CellId, DbId, DbRef, KeeperId, Key32, Lsn, Next, NoRoots, NodeId, PoolId, QUORUM,
+    Record, Scope, SegmentId, Writer,
 };
 use logkeeper_proto::{
     BucketSummary, HintBucket, HintState, KeeperHint, MAX_BUCKET_MEMBERS, hint_members_key,
 };
 use logkeeper_testkit::{
-    CountingHints, CountingPort, CountingRegisters, CountingSegmentKeys, MemoryHints, MemoryKeepers,
+    CountingPort, CountingRegisters, CountingSegmentKeys, MemoryHints, MemoryKeepers,
     MemorySegmentKeys,
 };
 
@@ -74,7 +73,7 @@ fn rec(bytes: &'static [u8]) -> Record {
 struct Cell {
     memory: MemoryKeepers,
     port: Arc<CountingPort>,
-    hints: Arc<CountingHints>,
+    hints: Arc<CountingRegisters>,
     registers: Arc<CountingRegisters>,
     keys: Arc<CountingSegmentKeys>,
     memory_keys: Arc<MemorySegmentKeys>,
@@ -116,7 +115,7 @@ impl Cell {
                 .unwrap();
         }
         let port = CountingPort::new(memory.port([1; 32], NodeId(1), cell_id(), pool()));
-        let hints = CountingHints::new(store);
+        let hints = CountingRegisters::new(store);
         let registers = CountingRegisters::new(Arc::new(MemoryRegisters::new()));
         let keys = CountingSegmentKeys::new(memory_keys.clone());
         let mut config = LogConfig::new(Q);
@@ -219,7 +218,14 @@ async fn workload(keepers: u128, other_dbs: u128) -> BTreeMap<&'static str, Cost
     for nonce in 0..32u128 {
         let (chosen, scored) = set.choose_scored(nonce, &HashSet::new());
         let chosen = chosen.expect("three zones");
-        assert_eq!(chosen.iter().map(|m| m.zone.as_str()).collect::<HashSet<_>>().len(), 3);
+        assert_eq!(
+            chosen
+                .iter()
+                .map(|m| m.zone.as_str())
+                .collect::<HashSet<_>>()
+                .len(),
+            3
+        );
         let max = placement.entry("scored".into()).or_default();
         *max = (*max).max(scored);
     }
@@ -227,7 +233,11 @@ async fn workload(keepers: u128, other_dbs: u128) -> BTreeMap<&'static str, Cost
 
     // Create, then wake (seal a cold head Hot): genesis, K_S, head CAS.
     let db = db(42);
-    let cold = cell.log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let cold = cell
+        .log
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+        .await
+        .unwrap();
     cell.settle().await;
     costs.insert("create", cell.take());
     let (head, writer) = cell
@@ -300,36 +310,79 @@ async fn workload(keepers: u128, other_dbs: u128) -> BTreeMap<&'static str, Cost
 fn assert_table_bounds(costs: &BTreeMap<&'static str, Cost>, label: &str) {
     let zones = usize::try_from(ZONES).unwrap();
     let refresh = &costs["refresh"];
-    assert_eq!(n(refresh, "hints.children") + n(refresh, "hints.get_prefix"), 0, "{label}: no listing");
+    assert_eq!(
+        n(refresh, "hints.children") + n(refresh, "hints.get_prefix"),
+        0,
+        "{label}: no listing"
+    );
     assert!(
         n(refresh, "hints.get") >= NODE_BUCKETS * zones,
         "{label}: refresh GETs {refresh:?}"
     );
     assert!(
-        refresh.keys().all(|kind| !kind.starts_with("hints.") || kind == "hints.get"),
+        refresh
+            .keys()
+            .all(|kind| !kind.starts_with("hints.") || kind == "hints.get"),
         "{label}: a refresh only GETs {refresh:?}"
     );
     let scored = n(&costs["placement"], "scored");
-    assert!(scored >= zones && scored <= 2 * zones, "{label}: scored {scored}");
-    assert_eq!(n(&costs["append"], "keeper.append"), 3, "{label}: append to 3 members");
-    assert_eq!(n(&costs["append"], "register.get"), 1, "{label}: append checks the head");
+    assert!(
+        scored >= zones && scored <= 2 * zones,
+        "{label}: scored {scored}"
+    );
+    assert_eq!(
+        n(&costs["append"], "keeper.append"),
+        3,
+        "{label}: append to 3 members"
+    );
+    assert_eq!(
+        n(&costs["append"], "register.get"),
+        1,
+        "{label}: append checks the head"
+    );
     let seal = &costs["seal_cold"];
     assert_eq!(n(seal, "keeper.genesis"), 3, "{label}: {seal:?}");
     assert_eq!(n(seal, "keys.create"), 1, "{label}: {seal:?}");
     assert_eq!(n(seal, "register.put"), 1, "{label}: one head CAS {seal:?}");
     let reseal = &costs["reseal"];
-    assert!((2..=3).contains(&n(reseal, "keeper.fence")), "{label}: {reseal:?}");
+    assert!(
+        (2..=3).contains(&n(reseal, "keeper.fence")),
+        "{label}: {reseal:?}"
+    );
     assert_eq!(n(reseal, "keeper.genesis"), 3, "{label}: {reseal:?}");
     assert_eq!(n(reseal, "keys.create"), 1, "{label}: {reseal:?}");
     assert_eq!(n(reseal, "register.put"), 1, "{label}: {reseal:?}");
-    assert!(n(reseal, "keys.list") <= 1, "{label}: one listing of the db's prefix {reseal:?}");
-    assert!((2..=3).contains(&n(&costs["fence"], "keeper.fence")), "{label}: {:?}", costs["fence"]);
-    assert_eq!(n(&costs["fence"], "register.get"), 1, "{label}: fence checks the head");
+    assert!(
+        n(reseal, "keys.list") <= 1,
+        "{label}: one listing of the db's prefix {reseal:?}"
+    );
+    assert!(
+        (2..=3).contains(&n(&costs["fence"], "keeper.fence")),
+        "{label}: {:?}",
+        costs["fence"]
+    );
+    assert_eq!(
+        n(&costs["fence"], "register.get"),
+        1,
+        "{label}: fence checks the head"
+    );
     let witness = n(&costs["witness"], "keeper.witness");
-    assert_eq!(witness, QUORUM + 1, "{label}: one keeper per zone, none failing");
+    assert_eq!(
+        witness,
+        QUORUM + 1,
+        "{label}: one keeper per zone, none failing"
+    );
     assert!(witness <= 2 * (QUORUM + 1));
-    assert_eq!(n(&costs["bounded_time_reused"], "keeper.witness"), 0, "{label}: reused");
-    assert_eq!(n(&costs["bounded_time_fresh"], "keeper.witness"), QUORUM + 1, "{label}");
+    assert_eq!(
+        n(&costs["bounded_time_reused"], "keeper.witness"),
+        0,
+        "{label}: reused"
+    );
+    assert_eq!(
+        n(&costs["bounded_time_fresh"], "keeper.witness"),
+        QUORUM + 1,
+        "{label}"
+    );
 }
 
 /// The operations whose cost must be identical across cell sizes.
@@ -381,7 +434,11 @@ async fn per_operation_cost_is_constant_in_the_number_of_databases() {
     }
     // The orphan collection after the winning reseal visits this
     // database's two keys at most.
-    assert!(n(&many["reseal"], "keys.listed_entries") <= 2, "{:?}", many["reseal"]);
+    assert!(
+        n(&many["reseal"], "keys.listed_entries") <= 2,
+        "{:?}",
+        many["reseal"]
+    );
 }
 
 /// The counting ports count what passes, and the 1,000-keeper cell's node
@@ -389,12 +446,24 @@ async fn per_operation_cost_is_constant_in_the_number_of_databases() {
 #[tokio::test(start_paused = true)]
 async fn a_large_cells_node_holds_only_its_buckets() {
     let cell = Cell::new(1_000, 0).await;
-    let read = node_hints(cell.hints.as_ref(), "cell", &cell.zones(), NodeId(1), NODE_BUCKETS, &mut BucketDepths::default(), NOW_MS)
-        .await
-        .unwrap();
+    let read = node_hints(
+        cell.hints.as_ref(),
+        "cell",
+        &cell.zones(),
+        NodeId(1),
+        NODE_BUCKETS,
+        &mut BucketDepths::default(),
+        NOW_MS,
+    )
+    .await
+    .unwrap();
     let keepers: HashSet<KeeperId> = read.iter().map(|r| r.hint.keeper).collect();
     // At most 64 keepers per leaf, three leaves per zone, three zones.
-    assert!(keepers.len() <= 3 * 3 * MAX_BUCKET_MEMBERS, "{} keepers held of 1,000", keepers.len());
+    assert!(
+        keepers.len() <= 3 * 3 * MAX_BUCKET_MEMBERS,
+        "{} keepers held of 1,000",
+        keepers.len()
+    );
     assert!(keepers.len() >= 9);
 }
 
@@ -421,7 +490,8 @@ impl logkeeper::KeeperPort for DiscoveringPort {
         &self,
         keeper: KeeperId,
         request: logkeeper_proto::SegRequest,
-    ) -> logkeeper_contract::BoxFuture<'_, Result<logkeeper_proto::SegReply, logkeeper::PortError>> {
+    ) -> logkeeper_contract::BoxFuture<'_, Result<logkeeper_proto::SegReply, logkeeper::PortError>>
+    {
         Box::pin(async move {
             logkeeper_net::Discovery::locate(self.discovery.as_ref(), keeper)
                 .await
@@ -442,12 +512,24 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
     use logkeeper_contract::{Ending, Refusal};
 
     let mut a = Cell::new(1_000, 0).await;
-    let read_a = node_hints(a.hints.as_ref(), "cell", &a.zones(), NodeId(1), NODE_BUCKETS, &mut BucketDepths::default(), NOW_MS)
-        .await
-        .unwrap();
+    let read_a = node_hints(
+        a.hints.as_ref(),
+        "cell",
+        &a.zones(),
+        NodeId(1),
+        NODE_BUCKETS,
+        &mut BucketDepths::default(),
+        NOW_MS,
+    )
+    .await
+    .unwrap();
     a.log.set_keepers(keeper_set_ranked(&read_a, NOW_MS));
     let db = db(7);
-    let cold = a.log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let cold = a
+        .log
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+        .await
+        .unwrap();
     let (head, writer) = a
         .log
         .seal(&db, cold.version, Next::Hot { checkpoint: None })
@@ -465,9 +547,17 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
     let (b, read_b) = {
         let mut found = None;
         for n in 2..200u128 {
-            let read = node_hints(a.hints.as_ref(), "cell", &a.zones(), NodeId(n), NODE_BUCKETS, &mut BucketDepths::default(), NOW_MS)
-                .await
-                .unwrap();
+            let read = node_hints(
+                a.hints.as_ref(),
+                "cell",
+                &a.zones(),
+                NodeId(n),
+                NODE_BUCKETS,
+                &mut BucketDepths::default(),
+                NOW_MS,
+            )
+            .await
+            .unwrap();
             let known: HashSet<KeeperId> = read.iter().map(|r| r.hint.keeper).collect();
             if !members.is_subset(&known) {
                 found = Some((n, read));
@@ -484,9 +574,17 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let (memory, hints, registers, keys) =
-        (a.memory.clone(), a.hints.clone(), a.registers.clone(), a.keys.clone());
-    let seed = || read_b.iter().map(|ranked| (ranked.hint.keeper, ranked.hint.address.clone()));
+    let (memory, hints, registers, keys) = (
+        a.memory.clone(),
+        a.hints.clone(),
+        a.registers.clone(),
+        a.keys.clone(),
+    );
+    let seed = || {
+        read_b
+            .iter()
+            .map(|ranked| (ranked.hint.keeper, ranked.hint.address.clone()))
+    };
     let node_b = |discovery: Arc<dyn logkeeper_net::Discovery>| {
         let port = DiscoveringPort {
             inner: memory.port([2; 32], NodeId(b), cell_id(), pool()),
@@ -513,19 +611,23 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
     let blind = node_b(Arc::new(logkeeper_net::StaticDiscovery::new(seed())));
     let known: HashSet<KeeperId> = read_b.iter().map(|r| r.hint.keeper).collect();
     if members.intersection(&known).count() < 2 {
-        assert!(blind.read(&segment, Lsn(1), 16).await.is_err() || blind.fence(&segment).await.is_err());
+        assert!(
+            blind.read(&segment, Lsn(1), 16).await.is_err() || blind.fence(&segment).await.is_err()
+        );
     }
 
     a.take();
     let b_log = node_b(Arc::new(HintDiscovery::new(
-        seed(), MemberLookup::new(hints, cell_id(), zones.clone()),
+        seed(),
+        MemberLookup::new(hints, cell_id(), zones.clone()),
     )));
     // Fence contacts every member and resolves their addresses.
     b_log.fence(&segment).await.expect("B fences A's segment");
     let lookup_gets = n(&a.take(), "hints.get");
     let unknown = members.difference(&known).count();
     assert!(
-        lookup_gets > 0 && lookup_gets <= unknown * zones.len() * logkeeper_law::MEMBER_LOOKUP_READS as usize,
+        lookup_gets > 0
+            && lookup_gets <= unknown * zones.len() * logkeeper_law::MEMBER_LOOKUP_READS as usize,
         "{lookup_gets} GETs for {unknown} unknown members"
     );
     // A terminal head records the recovered end and makes the fenced segment
@@ -535,23 +637,29 @@ async fn a_node_reaches_the_members_of_a_segment_another_node_placed() {
         .seal(
             &db,
             head.version,
-            Next::End(Ending::Terminal { expected_end: Lsn(1), memo: Bytes::new() }),
+            Next::End(Ending::Terminal {
+                expected_end: Lsn(1),
+                memo: Bytes::new(),
+            }),
         )
         .await
         .expect("B records A's segment end");
-    let page = b_log.read(&segment, Lsn(1), 16).await.expect("B reads A's segment");
+    let page = b_log
+        .read(&segment, Lsn(1), 16)
+        .await
+        .expect("B reads A's segment");
     assert_eq!(page.records, vec![(Lsn(1), rec(b"x"))]);
     assert_eq!(n(&a.take(), "hints.get"), 0, "cached until the hints' TTL");
 }
 
 /// Every leaf of `zone`'s trie, by a walk of its `Split` summaries from the
 /// root (GETs only), with its member count.
-async fn trie_leaves(store: &dyn HintStore, zone: &Zone) -> Vec<(HintBucket, usize)> {
+async fn trie_leaves(store: &dyn Objects, zone: &Zone) -> Vec<(HintBucket, usize)> {
     let mut leaves = Vec::new();
     let mut pending = vec![HintBucket::ROOT];
     while let Some(bucket) = pending.pop() {
-        let bytes = store
-            .get(hint_members_key("cell", zone, bucket))
+        let (bytes, _) = store
+            .get(&hint_members_key("cell", zone, bucket))
             .await
             .unwrap()
             .unwrap_or_else(|| panic!("S8: {} is always written", bucket.name()));
@@ -569,7 +677,7 @@ async fn trie_leaves(store: &dyn HintStore, zone: &Zone) -> Vec<(HintBucket, usi
 /// The hint layer of a cell of `keepers` simulated keepers over `ZONES`
 /// zones (no keeper state machines: 100,000 of those would test memory,
 /// not scale).
-async fn hint_cell(keepers: u128) -> Arc<CountingHints> {
+async fn hint_cell(keepers: u128) -> Arc<CountingRegisters> {
     let store = Arc::new(MemoryHints::new());
     for k in 1..=keepers {
         let hint = KeeperHint::of(
@@ -583,7 +691,7 @@ async fn hint_cell(keepers: u128) -> Arc<CountingHints> {
         .with_load(u64::try_from(k % 5).unwrap(), 100);
         store.join("cell", &hint, 0).await.unwrap();
     }
-    CountingHints::new(store)
+    CountingRegisters::new(store)
 }
 
 /// SCALE-v1.1 S6 and S8: 10, 1,000 and 100,000 simulated keepers. Every
@@ -593,7 +701,9 @@ async fn hint_cell(keepers: u128) -> Arc<CountingHints> {
 /// per zone.
 #[tokio::test]
 async fn hint_refresh_is_constant_from_ten_to_a_hundred_thousand_keepers() {
-    let zones: Vec<Zone> = (0..ZONES).map(|z| Zone::new(format!("z{z}")).unwrap()).collect();
+    let zones: Vec<Zone> = (0..ZONES)
+        .map(|z| Zone::new(format!("z{z}")).unwrap())
+        .collect();
     let mut steady = Vec::new();
     for keepers in [10u128, 1_000, 100_000] {
         let hints = hint_cell(keepers).await;
@@ -601,26 +711,59 @@ async fn hint_refresh_is_constant_from_ten_to_a_hundred_thousand_keepers() {
             let leaves = trie_leaves(hints.as_ref(), zone).await;
             assert!(!leaves.is_empty());
             assert!(
-                leaves.iter().all(|(_, members)| *members <= MAX_BUCKET_MEMBERS),
+                leaves
+                    .iter()
+                    .all(|(_, members)| *members <= MAX_BUCKET_MEMBERS),
                 "{keepers} keepers: a summary past 64 in {zone}"
             );
             let total: usize = leaves.iter().map(|(_, members)| members).sum();
-            assert_eq!(total as u128, (1..=keepers).filter(|k| format!("z{}", k % ZONES) == zone.as_str()).count() as u128);
+            assert_eq!(
+                total as u128,
+                (1..=keepers)
+                    .filter(|k| format!("z{}", k % ZONES) == zone.as_str())
+                    .count() as u128
+            );
         }
         hints.counts.take();
         let mut depths = BucketDepths::default();
-        let first = node_hints(hints.as_ref(), "cell", &zones, NodeId(1), NODE_BUCKETS, &mut depths, NOW_MS)
-            .await
-            .unwrap();
+        let first = node_hints(
+            hints.as_ref(),
+            "cell",
+            &zones,
+            NodeId(1),
+            NODE_BUCKETS,
+            &mut depths,
+            NOW_MS,
+        )
+        .await
+        .unwrap();
         let cold = hints.counts.take();
-        assert!(cold.keys().all(|kind| *kind == "get"), "{keepers}: {cold:?}");
-        let again = node_hints(hints.as_ref(), "cell", &zones, NodeId(1), NODE_BUCKETS, &mut depths, NOW_MS)
-            .await
-            .unwrap();
+        assert!(
+            cold.keys().all(|kind| *kind == "get"),
+            "{keepers}: {cold:?}"
+        );
+        let again = node_hints(
+            hints.as_ref(),
+            "cell",
+            &zones,
+            NodeId(1),
+            NODE_BUCKETS,
+            &mut depths,
+            NOW_MS,
+        )
+        .await
+        .unwrap();
         assert_eq!(again, first);
         let warm = hints.counts.take();
-        assert!(warm.keys().all(|kind| *kind == "get"), "{keepers}: zero listings {warm:?}");
-        assert_eq!(warm.get("get").copied().unwrap_or(0), NODE_BUCKETS * zones.len(), "{keepers} keepers");
+        assert!(
+            warm.keys().all(|kind| *kind == "get"),
+            "{keepers}: zero listings {warm:?}"
+        );
+        assert_eq!(
+            warm.get("get").copied().unwrap_or(0),
+            NODE_BUCKETS * zones.len(),
+            "{keepers} keepers"
+        );
         steady.push(warm);
         let set = keeper_set_ranked(&first, NOW_MS);
         for nonce in 0..16u128 {
@@ -641,8 +784,14 @@ struct SplitMidRefresh {
     joining: parking_lot::Mutex<Vec<KeeperHint>>,
 }
 
-impl HintStore for SplitMidRefresh {
-    fn get<'a>(&'a self, key: String) -> logkeeper_contract::BoxFuture<'a, Result<Option<Vec<u8>>, logkeeper::RegisterError>> {
+impl Objects for SplitMidRefresh {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> logkeeper_contract::BoxFuture<
+        'a,
+        Result<Option<(Bytes, logkeeper::Tag)>, logkeeper::RegisterError>,
+    > {
         Box::pin(async move {
             if self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.after {
                 let joining = std::mem::take(&mut *self.joining.lock());
@@ -653,6 +802,15 @@ impl HintStore for SplitMidRefresh {
             self.inner.get(key).await
         })
     }
+
+    fn put_if<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Bytes,
+        condition: logkeeper::Condition,
+    ) -> logkeeper_contract::BoxFuture<'a, Result<logkeeper::Tag, logkeeper::RegisterError>> {
+        self.inner.put_if(key, bytes, condition)
+    }
 }
 
 /// SCALE-v1.1 S6: a split that lands in the middle of a refresh is
@@ -662,9 +820,18 @@ impl HintStore for SplitMidRefresh {
 /// leaf within 64.
 #[tokio::test]
 async fn a_split_seen_mid_refresh_is_followed() {
-    let zones: Vec<Zone> = (0..ZONES).map(|z| Zone::new(format!("z{z}")).unwrap()).collect();
+    let zones: Vec<Zone> = (0..ZONES)
+        .map(|z| Zone::new(format!("z{z}")).unwrap())
+        .collect();
     let hint = |k: u128| {
-        KeeperHint::of(KeeperId(k), Zone::new(format!("z{}", k % ZONES)).unwrap(), format!("{k:032x}"), HintState::Active, u64::MAX / 2, 1_000)
+        KeeperHint::of(
+            KeeperId(k),
+            Zone::new(format!("z{}", k % ZONES)).unwrap(),
+            format!("{k:032x}"),
+            HintState::Active,
+            u64::MAX / 2,
+            1_000,
+        )
     };
     let inner = Arc::new(MemoryHints::new());
     // 50 keepers per zone: each zone is one root leaf.
@@ -672,9 +839,17 @@ async fn a_split_seen_mid_refresh_is_followed() {
         inner.join("cell", &hint(k), 0).await.unwrap();
     }
     let mut depths = BucketDepths::default();
-    let before = node_hints(inner.as_ref(), "cell", &zones, NodeId(1), NODE_BUCKETS, &mut depths, NOW_MS)
-        .await
-        .unwrap();
+    let before = node_hints(
+        inner.as_ref(),
+        "cell",
+        &zones,
+        NodeId(1),
+        NODE_BUCKETS,
+        &mut depths,
+        NOW_MS,
+    )
+    .await
+    .unwrap();
     assert_eq!(before.len(), 150, "three root leaves of 50");
     // 40 more per zone join just before the node's second GET: zone z0's
     // first point has read its old root leaf, the rest find `Split`.
@@ -684,29 +859,64 @@ async fn a_split_seen_mid_refresh_is_followed() {
         after: 2,
         joining: parking_lot::Mutex::new((151..=270u128).map(hint).collect()),
     };
-    let during = node_hints(&store, "cell", &zones, NodeId(1), NODE_BUCKETS, &mut depths, NOW_MS)
-        .await
-        .unwrap();
+    let during = node_hints(
+        &store,
+        "cell",
+        &zones,
+        NodeId(1),
+        NODE_BUCKETS,
+        &mut depths,
+        NOW_MS,
+    )
+    .await
+    .unwrap();
     for ranked in &during {
-        assert_eq!(ranked.hint.zone.as_str(), format!("z{}", ranked.hint.keeper.0 % ZONES));
+        assert_eq!(
+            ranked.hint.zone.as_str(),
+            format!("z{}", ranked.hint.keeper.0 % ZONES)
+        );
     }
     for zone in &zones[1..] {
-        let got: Vec<&KeeperHint> = during.iter().map(|r| &r.hint).filter(|h| &h.zone == zone).collect();
+        let got: Vec<&KeeperHint> = during
+            .iter()
+            .map(|r| &r.hint)
+            .filter(|h| &h.zone == zone)
+            .collect();
         assert!(!got.is_empty(), "{zone}: the split was followed");
         let leaves = trie_leaves(inner.as_ref(), zone).await;
         assert!(leaves.len() >= 2, "{zone} split");
-        assert!(leaves.iter().all(|(_, members)| *members <= MAX_BUCKET_MEMBERS));
+        assert!(
+            leaves
+                .iter()
+                .all(|(_, members)| *members <= MAX_BUCKET_MEMBERS)
+        );
         assert!(got.len() <= NODE_BUCKETS * MAX_BUCKET_MEMBERS);
     }
     // The next refresh starts at the new depths: one GET per target.
-    let after = node_hints(&store, "cell", &zones, NodeId(1), NODE_BUCKETS, &mut depths, NOW_MS)
-        .await
-        .unwrap();
+    let after = node_hints(
+        &store,
+        "cell",
+        &zones,
+        NodeId(1),
+        NODE_BUCKETS,
+        &mut depths,
+        NOW_MS,
+    )
+    .await
+    .unwrap();
     assert!(!after.is_empty());
     let gets_before = store.gets.load(std::sync::atomic::Ordering::SeqCst);
-    let _ = node_hints(&store, "cell", &zones, NodeId(1), NODE_BUCKETS, &mut depths, NOW_MS)
-        .await
-        .unwrap();
+    let _ = node_hints(
+        &store,
+        "cell",
+        &zones,
+        NodeId(1),
+        NODE_BUCKETS,
+        &mut depths,
+        NOW_MS,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         store.gets.load(std::sync::atomic::Ordering::SeqCst) - gets_before,
         NODE_BUCKETS * zones.len()
@@ -714,7 +924,7 @@ async fn a_split_seen_mid_refresh_is_followed() {
 }
 
 /// RTDB's shape: one `KeeperDirectory` per cell, built with its public
-/// constructor over the caller's own `HintStore` and a `HintDiscovery` with
+/// constructor over the caller's own `Objects` store and a `HintDiscovery` with
 /// no seed, shared by two pool logs. Each refresh places that log's new
 /// segments on eligible keepers and teaches the shared discovery their
 /// addresses (`HintDiscovery::learn`), so both logs reach the members they
@@ -727,15 +937,22 @@ async fn a_directory_built_with_its_constructor_refreshes_and_places() {
 
     let a = Cell::new(1_000, 0).await;
     let zones = a.zones();
-    let hints: Arc<dyn HintStore> = a.hints.clone();
+    let hints: Arc<dyn logkeeper::Objects> = a.hints.clone();
     let directory = KeeperDirectory::new(
-        hints, cell_id(), zones.clone(), NonZeroUsize::new(1).unwrap(), [],
-    ).unwrap();
+        hints,
+        cell_id(),
+        zones.clone(),
+        NonZeroUsize::new(1).unwrap(),
+        [],
+    )
+    .unwrap();
     let discovery = directory.discovery().clone();
 
     let pool_log = |node: u128, pool: PoolId| {
         let port = DiscoveringPort {
-            inner: a.memory.port([2; 32], NodeId(node), cell_id(), pool.clone()),
+            inner: a
+                .memory
+                .port([2; 32], NodeId(node), cell_id(), pool.clone()),
             discovery: discovery.clone(),
         };
         let mut config = LogConfig::new(Q);
@@ -758,7 +975,10 @@ async fn a_directory_built_with_its_constructor_refreshes_and_places() {
     for (i, pool) in pools.into_iter().enumerate() {
         let n = u128::try_from(i).unwrap();
         let log = pool_log(11 + n, pool.clone());
-        let eligible = directory.refresh(&log).await.expect("the directory refreshes");
+        let eligible = directory
+            .refresh(&log)
+            .await
+            .expect("the directory refreshes");
         assert!(eligible >= QUORUM, "log {i}: {eligible} eligible keepers");
         a.hints.counts.take();
         assert_eq!(directory.refresh(&log).await.unwrap(), eligible);
@@ -769,7 +989,10 @@ async fn a_directory_built_with_its_constructor_refreshes_and_places() {
             pool,
             db: DbId(100 + n),
         };
-        let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+        let cold = log
+            .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+            .await
+            .unwrap();
         let (head, writer) = log
             .seal(&db, cold.version, Next::Hot { checkpoint: None })
             .await

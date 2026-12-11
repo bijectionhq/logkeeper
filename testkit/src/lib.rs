@@ -8,7 +8,7 @@
 //!   history recorder and checker behind its export.
 //! - [`MemoryKeepers`]: in-process Logkeeper keepers (real `Segments` state
 //!   machines) behind a [`MemoryPort`], with scripted faults.
-//! - counting decorators for cost tests ([`CountingPort`], [`CountingHints`],
+//! - counting decorators for cost tests ([`CountingPort`],
 //!   [`CountingRegisters`], [`CountingSegmentKeys`]), SCALE-v1 S5;
 //! - [`FaultLog`]: a decorator over any log that fails chosen calls once
 //!   each ([`LogCall`]), writers it hands out included.
@@ -23,6 +23,7 @@ mod advance_feeds;
 pub mod conformance;
 mod counting;
 mod fault;
+mod fault_registers;
 pub mod fuzzing;
 mod identity;
 mod memory;
@@ -32,9 +33,7 @@ mod segment_keys;
 #[cfg(test)]
 mod test_support;
 
-pub use counting::{
-    CountingHints, CountingPort, CountingRegisters, CountingSegmentKeys, Counts, request_kind,
-};
+pub use counting::{CountingPort, CountingRegisters, CountingSegmentKeys, Counts, request_kind};
 pub use fault::{FaultLog, LogCall};
 pub use identity::{TestIdentities, TestIdentity};
 pub use memory::{MemoryKeepers, MemoryPort};
@@ -51,7 +50,10 @@ pub fn sealed_fixture(masking: bool, body: &[u8]) -> Record {
 }
 
 /// Plain root for a fixture batch whose opaque commitments are all zero.
-pub fn fixture_plain_root(last: logkeeper_contract::Lsn, previous_last: logkeeper_contract::Lsn) -> logkeeper_contract::Digest32 {
+pub fn fixture_plain_root(
+    last: logkeeper_contract::Lsn,
+    previous_last: logkeeper_contract::Lsn,
+) -> logkeeper_contract::Digest32 {
     logkeeper_contract::plain_root(
         logkeeper_contract::Lsn(previous_last.0.saturating_add(1)),
         std::iter::repeat_n([0; 32], last.0.saturating_sub(previous_last.0) as usize),
@@ -59,4 +61,5 @@ pub fn fixture_plain_root(last: logkeeper_contract::Lsn, previous_last: logkeepe
     .expect("bounded fixture batch")
 }
 
+pub use fault_registers::{FaultRegisters, RegisterFaults};
 pub use memory_hints::MemoryHints;

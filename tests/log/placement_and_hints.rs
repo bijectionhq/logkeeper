@@ -1,9 +1,8 @@
 use logkeeper_contract::Zone;
-use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper::KeeperSet;
-use logkeeper_contract::{Birth, DbRef, KeeperId, Lsn, Next};
+use logkeeper_contract::{Birth, KeeperId, Lsn, Next};
 use logkeeper_testkit::MemoryKeepers;
 
 use super::support::{Q, World, hot_parts, rec};
@@ -96,7 +95,7 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
 /// head is installed only on three live members.
 #[tokio::test]
 async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
-    use logkeeper::{BucketDepths, HintStore, keeper_set, node_hints};
+    use logkeeper::{BucketDepths, Objects, keeper_set, node_hints};
     use logkeeper_proto::{BucketSummary, HintBucket, HintState, KeeperHint, hint_members_key};
     use logkeeper_testkit::MemoryHints;
     use std::collections::HashSet;
@@ -127,13 +126,12 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
         }
     }
     for zone in &seen_zones {
-        let Some(BucketSummary::Leaf(summary)) = BucketSummary::decode(
-            &store
-                .get(hint_members_key("cell", zone, HintBucket::ROOT))
-                .await
-                .unwrap()
-                .unwrap(),
-        ) else {
+        let (bytes, _) = store
+            .get(&hint_members_key("cell", zone, HintBucket::ROOT))
+            .await
+            .unwrap()
+            .unwrap();
+        let Some(BucketSummary::Leaf(summary)) = BucketSummary::decode(&bytes) else {
             panic!("a root leaf");
         };
         assert!(
@@ -207,19 +205,16 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
     );
 }
 
-/// SPEC §5.6: after a zone loss every affected writer self-seals onto the
-/// surviving zones, largest unflushed tail first, through admission.
+/// After a zone loss an affected writer can self-seal onto the surviving zones.
 #[tokio::test]
-async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
-    use logkeeper::Pacing;
-    use logkeeper::ResealQueue;
+async fn a_zone_loss_reseals_every_affected_segment() {
     use std::collections::HashSet;
 
     let mut world = World::new(Q);
     world.keepers = MemoryKeepers::new(8, 4, u64::try_from(Q.as_millis()).unwrap());
     let log = world.log(1);
     let mut segments = Vec::new();
-    // The writers stay held (and beaconing) until the zone loss reseals.
+    // The writers stay held until the zone loss reseals.
     let mut writers = Vec::new();
     for n in 1..=8 {
         let db = world.db(n);
@@ -232,10 +227,10 @@ async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
                 .await
                 .unwrap(),
         );
-        segments.push((db, hot.value.segment().unwrap()));
+        segments.push((db, hot.version, hot.value.segment().unwrap()));
         writers.push(writer);
     }
-    let lost = segments[0].1.genesis.members[0].zone.clone();
+    let lost = segments[0].2.genesis.members[0].zone.clone();
     let dead: HashSet<KeeperId> = world
         .keepers
         .members()
@@ -255,29 +250,23 @@ async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
             .filter(|m| !dead.contains(&m.keeper))
             .collect(),
     ));
-    let affected: Vec<DbRef> = segments
-        .iter()
-        .filter(|(_, s)| s.genesis.members.iter().any(|m| dead.contains(&m.keeper)))
-        .map(|(db, _)| db.clone())
-        .collect();
-    assert!(!affected.is_empty());
-    let queue = ResealQueue::new(
-        Pacing {
-            rate: 100.0,
-            burst: 2,
-            in_flight: 2,
-        },
-        Duration::from_millis(10),
-    );
-    let done = log
-        .reseal_paced(&queue, affected.clone(), |db| {
-            u64::try_from(db.db.0).unwrap() * 1000
+    let mut affected = segments
+        .into_iter()
+        .filter(|(_, _, segment)| {
+            segment
+                .genesis
+                .members
+                .iter()
+                .any(|m| dead.contains(&m.keeper))
         })
-        .await;
-    assert_eq!(done.len(), affected.len());
-    for (db, result) in done {
-        // Each reseal returns the new segment's only writer.
-        let (head, writer) = hot_parts(result.unwrap());
+        .peekable();
+    assert!(affected.peek().is_some());
+    for (db, version, _) in affected {
+        let (head, writer) = hot_parts(
+            log.seal(&db, version, Next::Hot { checkpoint: None })
+                .await
+                .unwrap(),
+        );
         let segment = head.value.segment().unwrap();
         assert_eq!(writer.segment(), &segment);
         assert!(

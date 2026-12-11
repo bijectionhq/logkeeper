@@ -8,7 +8,7 @@ use crate::directory::view::{
     SNAPSHOT_INTERVAL, SignedView, ViewChanges, ViewDelta, ViewLink, ViewSnapshot, directory_prefix,
 };
 use crate::directory::view_lease::LeaseDirectory;
-use crate::objects::{Condition, ConditionalObjects, Objects, RegisterError, Tag, TaggedObject};
+use crate::objects::{Condition, Objects, RegisterError, Tag, TaggedObject};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewUpdate {
@@ -57,7 +57,7 @@ impl ViewFollower {
 
     pub async fn refresh(
         &mut self,
-        objects: &dyn ConditionalObjects,
+        objects: &dyn Objects,
         verifier: &dyn IdentityVerifier,
     ) -> Result<ViewUpdate, RegisterError> {
         self.refresh_observing(objects, verifier, |_| {}).await
@@ -66,7 +66,7 @@ impl ViewFollower {
     /// Run the local observer before making a verified view prefix current.
     pub async fn refresh_observing(
         &mut self,
-        objects: &dyn ConditionalObjects,
+        objects: &dyn Objects,
         verifier: &dyn IdentityVerifier,
         before_apply: impl FnOnce(&ViewSnapshot) + Send,
     ) -> Result<ViewUpdate, RegisterError> {
@@ -143,7 +143,7 @@ impl ViewFollower {
     /// A retry never overwrites a winning delta or skips a predecessor.
     pub async fn propose(
         &mut self,
-        objects: &dyn ConditionalObjects,
+        objects: &dyn Objects,
         signer: &dyn IdentitySigner,
         verifier: &dyn IdentityVerifier,
         base: ViewLink,
@@ -158,7 +158,7 @@ impl ViewFollower {
     #[allow(clippy::too_many_arguments)]
     pub async fn propose_observing(
         &mut self,
-        objects: &dyn ConditionalObjects,
+        objects: &dyn Objects,
         signer: &dyn IdentitySigner,
         verifier: &dyn IdentityVerifier,
         base: ViewLink,

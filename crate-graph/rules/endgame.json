@@ -83,10 +83,8 @@
       "why": "deliberate: the owner state and its replay, replication and paging vocabulary for the keeper's owner-stream store"}],
     "logkeeper": [
      {"items": ["read_advance_owners"], "why": "deliberate: bounded owner polling and unanimous expiry for a host that supplies the pool membership snapshot"},
-     {"items": ["HintStore", "S3Registers"],
-      "why": "deliberate: the read-only hint port and S3 head registers a host wires a Log to (RTDB brings its own register store)"},
-     {"items": ["Candidate", "node_target", "read_leaf", "resolve_member"],
-      "why": "deliberate: keeper placement inputs and hint lookups for hosts building their own keeper directory"},
+     {"items": ["Candidate"],
+      "why": "deliberate: keeper placement inputs for hosts building their own keeper directory"},
      {"items": ["HintDiscovery", "KeeperDirectory"],
       "why": "deliberate: integration entry points for the cell's hint directory"}],
     "logkeeper-net": [

@@ -1,11 +1,11 @@
+use logkeeper_testkit::RegisterFaults;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use logkeeper::{MemoryRegisters, RegisterFaults, RegisterStore};
+use logkeeper::Objects;
 use logkeeper_contract::{
-    Birth,
-    EndCause, Ending, FeedKey, Head, HeadReads, HeadVersion, Lsn, Next, Refusal, RetireUnborn,
-    RetireUnbornOutcome, Unknown, UnknownCause, WriteError,
+    Birth, EndCause, Ending, FeedKey, Head, HeadReads, HeadVersion, Lsn, Next, Refusal,
+    RetireUnborn, RetireUnbornOutcome, Unknown, UnknownCause, WriteError,
 };
 
 use super::support::{Q, World, hot, hot_parts, members, rec, wake};
@@ -17,7 +17,10 @@ async fn retirement_and_birth_compete_for_the_same_head_slot() {
     let log = world.log(1);
     let other = world.log(2);
     let order = RetireUnborn {
-        child: child.clone(), feed_key: FeedKey::for_database(child.db), reservation: [2; 32], decision: [3; 32],
+        child: child.clone(),
+        feed_key: FeedKey::for_database(child.db),
+        reservation: [2; 32],
+        decision: [3; 32],
     };
     let (birth, retire) = tokio::join!(
         log.birth(&child, Birth::empty(child.db, Bytes::from_static(b"root"))),
@@ -29,7 +32,10 @@ async fn retirement_and_birth_compete_for_the_same_head_slot() {
             assert_eq!(record.version, born.version);
             assert_eq!(record.head, born.value);
         }
-        (Err(WriteError::Definite(Refusal::RetiredUnborn { receipt })), Ok(RetireUnbornOutcome::RetiredUnborn(saved))) => {
+        (
+            Err(WriteError::Definite(Refusal::RetiredUnborn { receipt })),
+            Ok(RetireUnbornOutcome::RetiredUnborn(saved)),
+        ) => {
             assert_eq!(*receipt, saved);
         }
         other => panic!("unexpected head race: {other:?}"),
@@ -43,28 +49,59 @@ async fn an_ambiguous_retirement_replays_the_receipt_and_fences_writes() {
     let unused = world.db(20);
     let log = world.log(1);
     let order = RetireUnborn {
-        child: child.clone(), feed_key: FeedKey::for_database(child.db), reservation: [2; 32], decision: [3; 32],
+        child: child.clone(),
+        feed_key: FeedKey::for_database(child.db),
+        reservation: [2; 32],
+        decision: [3; 32],
     };
-    world.registers.fault(RegisterFaults { busy: 0, ambiguous: 1 });
+    world.registers.fault(RegisterFaults {
+        busy: 0,
+        ambiguous: 1,
+    });
     let receipt = order.receipt();
     let expected = RetireUnbornOutcome::RetiredUnborn(receipt.clone());
     assert_eq!(log.retire_unborn(order.clone()).await, Ok(expected.clone()));
-    assert_eq!(world.log(2).retire_unborn(order.clone()).await, Ok(expected));
-    assert_eq!(log.retire_unborn(RetireUnborn { decision: [4; 32], ..order }).await,
-        Err(Refusal::RetireUnbornConflict.into()));
-    let retired = Refusal::RetiredUnborn { receipt: Box::new(receipt) };
-    assert_eq!(log.heads(&[unused, child.clone()]).await, vec![Ok(None), Err(retired.clone())]);
-    assert_eq!(log.birth(&child, Birth::empty(child.db, Bytes::new())).await, Err(retired.clone().into()));
-    assert_eq!(log.set_annex(&child, HeadVersion(1), Bytes::new()).await, Err(retired.clone().into()));
-    assert_eq!(log.seal(&child, HeadVersion(1), Next::Hot { checkpoint: None }).await, Err(retired.into()));
+    assert_eq!(
+        world.log(2).retire_unborn(order.clone()).await,
+        Ok(expected)
+    );
+    assert_eq!(
+        log.retire_unborn(RetireUnborn {
+            decision: [4; 32],
+            ..order
+        })
+        .await,
+        Err(Refusal::RetireUnbornConflict.into())
+    );
+    let retired = Refusal::RetiredUnborn {
+        receipt: Box::new(receipt),
+    };
+    assert_eq!(
+        log.heads(&[unused, child.clone()]).await,
+        vec![Ok(None), Err(retired.clone())]
+    );
+    assert_eq!(
+        log.birth(&child, Birth::empty(child.db, Bytes::new()))
+            .await,
+        Err(retired.clone().into())
+    );
+    assert_eq!(
+        log.set_annex(&child, HeadVersion(1), Bytes::new()).await,
+        Err(retired.clone().into())
+    );
+    assert_eq!(
+        log.seal(&child, HeadVersion(1), Next::Hot { checkpoint: None })
+            .await,
+        Err(retired.into())
+    );
 }
 
 /// A register store whose every put answers `Ambiguous` without applying,
 /// while reads pass through: a retirement's re-read then sees only what
 /// another writer installed.
-struct AmbiguousPuts(Arc<MemoryRegisters>);
+struct AmbiguousPuts(Arc<dyn Objects>);
 
-impl RegisterStore for AmbiguousPuts {
+impl Objects for AmbiguousPuts {
     fn get<'a>(
         &'a self,
         key: &'a str,
@@ -75,7 +112,7 @@ impl RegisterStore for AmbiguousPuts {
         self.0.get(key)
     }
 
-    fn put<'a>(
+    fn put_if<'a>(
         &'a self,
         _key: &'a str,
         _bytes: Bytes,
@@ -96,18 +133,39 @@ async fn an_ambiguous_retirement_reply_with_a_different_receipt_is_a_conflict() 
     let ambiguous = world.log_over(1, Arc::new(AmbiguousPuts(world.registers.clone())));
     let other = world.log(2);
     let order = RetireUnborn {
-        child: child.clone(), feed_key: FeedKey::for_database(child.db), reservation: [2; 32], decision: [3; 32],
+        child: child.clone(),
+        feed_key: FeedKey::for_database(child.db),
+        reservation: [2; 32],
+        decision: [3; 32],
     };
     let winner = order.receipt();
-    assert_eq!(other.retire_unborn(order.clone()).await, Ok(RetireUnbornOutcome::RetiredUnborn(winner.clone())));
-    let loser = RetireUnborn { decision: [4; 32], ..order.clone() };
+    assert_eq!(
+        other.retire_unborn(order.clone()).await,
+        Ok(RetireUnbornOutcome::RetiredUnborn(winner.clone()))
+    );
+    let loser = RetireUnborn {
+        decision: [4; 32],
+        ..order.clone()
+    };
     assert_ne!(loser.receipt(), winner);
-    assert_eq!(ambiguous.retire_unborn(loser).await, Err(Refusal::RetireUnbornConflict.into()));
-    assert_eq!(ambiguous.retire_unborn(order).await, Ok(RetireUnbornOutcome::RetiredUnborn(winner)));
+    assert_eq!(
+        ambiguous.retire_unborn(loser).await,
+        Err(Refusal::RetireUnbornConflict.into())
+    );
+    assert_eq!(
+        ambiguous.retire_unborn(order).await,
+        Ok(RetireUnbornOutcome::RetiredUnborn(winner))
+    );
 
-    let head = other.birth(&born, Birth::empty(born.db, Bytes::from_static(b"root"))).await.unwrap();
+    let head = other
+        .birth(&born, Birth::empty(born.db, Bytes::from_static(b"root")))
+        .await
+        .unwrap();
     let order = RetireUnborn {
-        child: born.clone(), feed_key: FeedKey::for_database(born.db), reservation: [2; 32], decision: [3; 32],
+        child: born.clone(),
+        feed_key: FeedKey::for_database(born.db),
+        reservation: [2; 32],
+        decision: [3; 32],
     };
     match ambiguous.retire_unborn(order).await {
         Ok(RetireUnbornOutcome::Occupied(record)) => {
@@ -125,7 +183,10 @@ async fn register_throttling_is_busy_and_ambiguity_is_settled() {
     let world = World::new(Q);
     let db = world.db(8);
     let log = world.log(1);
-    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let cold = log
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+        .await
+        .unwrap();
     world.registers.fault(RegisterFaults {
         busy: 1,
         ambiguous: 0,
@@ -175,7 +236,7 @@ async fn register_throttling_is_busy_and_ambiguity_is_settled() {
 /// `Ambiguous` and from then on fails reads, so the nonce re-read cannot
 /// settle it. `commit_ambiguous` controls whether the put takes effect.
 struct FaultyRegisters {
-    inner: Arc<MemoryRegisters>,
+    inner: Arc<dyn Objects>,
     fail_get: std::sync::atomic::AtomicBool,
     ambiguous_put: std::sync::atomic::AtomicBool,
     commit_ambiguous: std::sync::atomic::AtomicBool,
@@ -183,7 +244,7 @@ struct FaultyRegisters {
 }
 
 impl FaultyRegisters {
-    fn over(inner: Arc<MemoryRegisters>) -> Arc<Self> {
+    fn over(inner: Arc<dyn Objects>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             fail_get: Default::default(),
@@ -194,7 +255,7 @@ impl FaultyRegisters {
     }
 }
 
-impl RegisterStore for FaultyRegisters {
+impl Objects for FaultyRegisters {
     fn get<'a>(
         &'a self,
         key: &'a str,
@@ -211,7 +272,7 @@ impl RegisterStore for FaultyRegisters {
         self.inner.get(key)
     }
 
-    fn put<'a>(
+    fn put_if<'a>(
         &'a self,
         key: &'a str,
         bytes: Bytes,
@@ -222,13 +283,13 @@ impl RegisterStore for FaultyRegisters {
             self.put_tried.store(true, Relaxed);
             if self.commit_ambiguous.load(Relaxed) {
                 return Box::pin(async move {
-                    self.inner.put(key, bytes, condition).await?;
+                    self.inner.put_if(key, bytes, condition).await?;
                     Err(logkeeper::RegisterError::Ambiguous)
                 });
             }
             return Box::pin(async { Err(logkeeper::RegisterError::Ambiguous) });
         }
-        self.inner.put(key, bytes, condition)
+        self.inner.put_if(key, bytes, condition)
     }
 }
 
@@ -272,7 +333,10 @@ async fn an_ambiguous_cas_that_never_settles_is_unknown() {
     let db = world.db(98);
     let registers = FaultyRegisters::over(world.registers.clone());
     let writer = world.log_over(1, registers.clone());
-    let cold = writer.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let cold = writer
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+        .await
+        .unwrap();
     registers.ambiguous_put.store(true, Relaxed);
     assert_eq!(
         writer
@@ -303,7 +367,10 @@ async fn an_unknown_split_is_settled_by_the_committed_head() {
     let db = world.db(99);
     let registers = FaultyRegisters::over(world.registers.clone());
     let log = world.log_over(1, registers.clone());
-    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let cold = log
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+        .await
+        .unwrap();
     let ending = Ending::Split {
         expected_end: Lsn(0),
         successors: vec![(world.db(100), [0xa7; 32])],
@@ -311,11 +378,17 @@ async fn an_unknown_split_is_settled_by_the_committed_head() {
     let next = Next::End(ending.clone());
     registers.commit_ambiguous.store(true, Relaxed);
     registers.ambiguous_put.store(true, Relaxed);
-    assert_eq!(log.seal(&db, cold.version, next.clone()).await,
-        Err(WriteError::unknown(UnknownCause::Register)));
+    assert_eq!(
+        log.seal(&db, cold.version, next.clone()).await,
+        Err(WriteError::unknown(UnknownCause::Register))
+    );
     let other = world.log(2);
     let observed = other.head(&db).await.unwrap().unwrap();
     assert!(ending.settled_by(&observed.value));
-    assert_eq!(other.seal(&db, cold.version, next).await,
-        Err(WriteError::Definite(Refusal::Ended { current: Box::new(observed) })));
+    assert_eq!(
+        other.seal(&db, cold.version, next).await,
+        Err(WriteError::Definite(Refusal::Ended {
+            current: Box::new(observed)
+        }))
+    );
 }

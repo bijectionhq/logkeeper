@@ -17,17 +17,12 @@ description = "Per-segment-keyed durable logs: the client (Log, head register, h
 # `logkeeper-server`, which run the keepers (the binary is `logkeeper-server`'s).
 
 [features]
-stream = ["s3", "dep:serde_json", "logkeeper-net/tls", "logkeeper-contract/serde"]
-s3 = ["dep:aws-config", "dep:aws-sdk-s3", "logkeeper-net/s3"]
+stream = ["dep:serde_json", "logkeeper-net/tls", "logkeeper-contract/serde"]
 # Node segment keys stored in the storage domain's key home (`keyhome`:
 # S3 key buckets + AWS KMS for the cached pool KEK). Keepers never hold keys.
 key-home = ["stream", "dep:keyhome", "keyhome/local"]
 
 [dependencies]
-# No AWS SDK HTTP client or TLS stack: the embedding process passes its
-# transport (`SharedHttpClient`) wherever this crate builds an AWS client.
-aws-config = { version = "1", default-features = false, optional = true, features = ["behavior-version-latest", "rt-tokio", "credentials-process"] }
-aws-sdk-s3 = { version = "1", default-features = false, features = ["http-1x", "rt-tokio", "sigv4a"], optional = true }
 logkeeper-contract = { path = "contract" }
 logkeeper-law = { path = "law" }
 logkeeper-net = { path = "net" }

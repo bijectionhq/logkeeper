@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    Birth, BirthLoss, BirthStep, BoxFuture, DbRef, DurablePoint, EMPTY_CHAIN, Head, HeadRecord, HeadVersion, Heads,
-    HeadSlot, MAX_HEAD_ANNEX, Next, Refusal, RetireUnborn, RetireUnbornOutcome, Sealed, SegmentRef, UnknownCause,
-    Versioned, WriteError, WriteResult,
+    Birth, BirthLoss, BirthStep, BoxFuture, DbRef, DurablePoint, EMPTY_CHAIN, Head, HeadRecord,
+    HeadSlot, HeadVersion, Heads, MAX_HEAD_ANNEX, Next, Refusal, RetireUnborn, RetireUnbornOutcome,
+    Sealed, SegmentRef, UnknownCause, Versioned, WriteError, WriteResult,
 };
 
 use crate::register::{Condition, RegisterError, Tag, head_key};
@@ -20,7 +20,11 @@ impl HeadAuthority {
         condition: Condition,
     ) -> Result<Tag, RegisterError> {
         self.registers
-            .put(&head_key(&record.db), Bytes::from(record.bytes()), condition)
+            .put_if(
+                &head_key(&record.db),
+                Bytes::from(record.bytes()),
+                condition,
+            )
             .await
     }
 
@@ -62,7 +66,14 @@ impl HeadAuthority {
     /// Publishes the initial cold head by a create-only register write.
     pub async fn birth(&self, db: &DbRef, birth: Birth) -> WriteResult<Versioned<Head>> {
         self.scoped(db)?;
-        let (Versioned { value, version, annex }, feed_key) = birth.initial_head()?;
+        let (
+            Versioned {
+                value,
+                version,
+                annex,
+            },
+            feed_key,
+        ) = birth.initial_head()?;
         let record = HeadRecord {
             db: db.clone(),
             feed_key,
@@ -87,14 +98,20 @@ impl HeadAuthority {
         let db = &order.child;
         self.scoped(db)?;
         let receipt = order.receipt();
-        match self.registers.put(&head_key(db), receipt.bytes().into(), Condition::Absent).await {
+        match self
+            .registers
+            .put_if(&head_key(db), receipt.bytes().into(), Condition::Absent)
+            .await
+        {
             Ok(_) => Ok(RetireUnbornOutcome::RetiredUnborn(receipt)),
             Err(RegisterError::Lost | RegisterError::Ambiguous) => match self.read_slot(db).await {
                 Ok(Some((HeadSlot::Head(record), _))) => Ok(RetireUnbornOutcome::Occupied(record)),
                 Ok(Some((HeadSlot::RetiredUnborn(prior), _))) if prior == receipt => {
                     Ok(RetireUnbornOutcome::RetiredUnborn(prior))
                 }
-                Ok(Some((HeadSlot::RetiredUnborn(_), _))) => Err(Refusal::RetireUnbornConflict.into()),
+                Ok(Some((HeadSlot::RetiredUnborn(_), _))) => {
+                    Err(Refusal::RetireUnbornConflict.into())
+                }
                 Ok(None) | Err(_) => Err(WriteError::unknown(UnknownCause::Register)),
             },
             Err(error) => Err(register_error(error).into()),
@@ -112,21 +129,33 @@ impl HeadAuthority {
 
         self.scoped(db)?;
         let (mut current, tag) = self.read_head(db).await?.ok_or(Refusal::NotFound)?;
-        match law::transition(current.head.shape(), law::NextShape::SetAnnex, law::Recovered::NotRun) {
+        match law::transition(
+            current.head.shape(),
+            law::NextShape::SetAnnex,
+            law::Recovered::NotRun,
+        ) {
             Ok(law::Transition::KeepHead) => {}
-            Err(refusal) => return Err(Refusal::from_law(refusal, &current.into(), EMPTY_CHAIN).into()),
+            Err(refusal) => {
+                return Err(Refusal::from_law(refusal, &current.into(), EMPTY_CHAIN).into());
+            }
             _ => return Err(Refusal::Corrupted.into()),
         }
         if current.version != expected {
             return Err(annex_conflict(current).into());
         }
         if annex.len() > MAX_HEAD_ANNEX {
-            return Err(Refusal::TooLarge { max: MAX_HEAD_ANNEX }.into());
+            return Err(Refusal::TooLarge {
+                max: MAX_HEAD_ANNEX,
+            }
+            .into());
         }
 
         current.version = HeadVersion(expected.0.checked_add(1).ok_or(Refusal::Exhausted)?);
         current.annex = annex;
-        match self.write_head_record(&current, Condition::Matches(tag)).await {
+        match self
+            .write_head_record(&current, Condition::Matches(tag))
+            .await
+        {
             Ok(_) => Ok(current.into()),
             Err(RegisterError::Lost) => {
                 let (now, _) = self.read_head(db).await?.ok_or(Refusal::NotFound)?;
@@ -194,12 +223,7 @@ impl Log {
     ///    and the law again over what it recovered;
     /// 6. carry out the transition (prepare and admit a segment, or build
     ///    the cold or ended head) and CAS it from `expected`.
-    pub async fn seal(
-        &self,
-        db: &DbRef,
-        expected: HeadVersion,
-        next: Next,
-    ) -> WriteResult<Sealed> {
+    pub async fn seal(&self, db: &DbRef, expected: HeadVersion, next: Next) -> WriteResult<Sealed> {
         // Once a fence or genesis request left this process, an
         // `Unreachable` is no longer definite (API-v1 §5.1, the design
         // partner's condition on `Unreachable`).
@@ -214,11 +238,18 @@ impl Log {
 }
 
 impl Heads for Log {
-    fn birth<'a>(&'a self, db: &'a DbRef, birth: Birth) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
+    fn birth<'a>(
+        &'a self,
+        db: &'a DbRef,
+        birth: Birth,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>> {
         Box::pin(Log::birth(self, db, birth))
     }
 
-    fn retire_unborn(&self, order: RetireUnborn) -> BoxFuture<'_, WriteResult<RetireUnbornOutcome>> {
+    fn retire_unborn(
+        &self,
+        order: RetireUnborn,
+    ) -> BoxFuture<'_, WriteResult<RetireUnbornOutcome>> {
         Box::pin(Log::retire_unborn(self, order))
     }
 

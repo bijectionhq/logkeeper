@@ -9,8 +9,8 @@ use logkeeper_contract::{
 use logkeeper_keeper::SegmentStore;
 use logkeeper_net::{ReloadingIdentity, S3Objects, Transport, connect};
 use logkeeper_proto::{
-    ConditionalObjects, KeeperLease, LeaseDirectory, RangeId, RegisterError, ViewChanges,
-    ViewFollower, ViewSnapshot, ViewUpdate,
+    KeeperLease, LeaseDirectory, RangeId, RegisterError, ViewChanges, ViewFollower, ViewSnapshot,
+    ViewUpdate,
 };
 
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
 };
 
 pub(crate) struct Membership {
-    objects: Arc<dyn ConditionalObjects>,
+    objects: Arc<dyn Objects>,
     views: Vec<PoolView>,
     identity: Arc<ReloadingIdentity>,
     keeper: KeeperId,
@@ -49,7 +49,7 @@ impl Membership {
         identity: Arc<ReloadingIdentity>,
         routing: RoutingPublisher,
     ) -> io::Result<Self> {
-        let objects: Arc<dyn ConditionalObjects> = match (config.bucket, config.directory) {
+        let objects: Arc<dyn Objects> = match (config.bucket, config.directory) {
             (Some(bucket), None) => {
                 let bucket = bucket
                     .strip_prefix("s3://")
@@ -161,11 +161,7 @@ impl Membership {
 }
 
 impl PoolView {
-    fn new(
-        scope: Scope,
-        objects: &Arc<dyn ConditionalObjects>,
-        identity: &Arc<ReloadingIdentity>,
-    ) -> Self {
+    fn new(scope: Scope, objects: &Arc<dyn Objects>, identity: &Arc<ReloadingIdentity>) -> Self {
         let verifier: Arc<dyn logkeeper_contract::IdentityVerifier> = identity.clone();
         let discovery = Arc::new(DirectoryDiscovery::new(
             scope.clone(),
@@ -263,7 +259,7 @@ impl PoolView {
 
     async fn finish_drain(
         &mut self,
-        objects: &dyn ConditionalObjects,
+        objects: &dyn Objects,
         identity: &ReloadingIdentity,
         store: &SegmentStore,
         routing: &RoutingPublisher,
@@ -317,7 +313,7 @@ impl PoolView {
 
     async fn renew(
         &mut self,
-        objects: &dyn ConditionalObjects,
+        objects: &dyn Objects,
         identity: &ReloadingIdentity,
         store: &SegmentStore,
         mut lease: KeeperLease,
@@ -440,7 +436,7 @@ impl PoolView {
 
     async fn propose(
         &mut self,
-        objects: &dyn ConditionalObjects,
+        objects: &dyn Objects,
         identity: &ReloadingIdentity,
         store: &SegmentStore,
         signed_ms: u64,
@@ -462,7 +458,7 @@ impl PoolView {
 
     async fn remove_expired(
         &mut self,
-        objects: &dyn ConditionalObjects,
+        objects: &dyn Objects,
         identity: &ReloadingIdentity,
         store: &SegmentStore,
         own: SourceIncarnation,
@@ -507,7 +503,7 @@ impl PoolView {
 
 async fn refresh_source_view(
     chain: &mut ViewFollower,
-    objects: &dyn ConditionalObjects,
+    objects: &dyn Objects,
     verifier: &dyn IdentityVerifier,
     store: &SegmentStore,
     scope: &Scope,

@@ -84,7 +84,12 @@ impl LocalSegments {
     /// Admit an end from a successful CAS or the observed durable head chain.
     /// A cut of the current epoch cannot participate in FIFO eviction. A read
     /// also cannot displace the local writer before the winning CAS takes it.
-    pub(super) fn remember_retired_end(&mut self, current: Option<SegmentId>, id: SegmentId, end: Lsn) {
+    pub(super) fn remember_retired_end(
+        &mut self,
+        current: Option<SegmentId>,
+        id: SegmentId,
+        end: Lsn,
+    ) {
         if current == Some(id) || self.entries.contains_key(&id) {
             return;
         }
@@ -97,7 +102,12 @@ impl LocalSegments {
     }
 
     pub(super) fn orphan(&mut self, db: &DbRef, id: SegmentId, base: Lsn) {
-        self.entries.entry(id).or_insert_with(|| LocalSegment::Orphan { db: db.clone(), base });
+        self.entries
+            .entry(id)
+            .or_insert_with(|| LocalSegment::Orphan {
+                db: db.clone(),
+                base,
+            });
     }
 
     pub(super) fn orphan_base(&self, db: &DbRef, id: SegmentId) -> Option<Lsn> {
@@ -136,14 +146,19 @@ mod tests {
         };
         let mut local = LocalSegments::default();
         local.orphan(&db, SegmentId(0), Lsn(4));
-        local.entries.insert(SegmentId(1), LocalSegment::Writing(Weak::new()));
+        local
+            .entries
+            .insert(SegmentId(1), LocalSegment::Writing(Weak::new()));
         local.remember_retired_end(None, SegmentId(0), Lsn(2));
         local.remember_retired_end(None, SegmentId(1), Lsn(2));
         for n in 2..(MAX_FENCED_ENDS as u128 + 3) {
             local.remember_retired_end(None, SegmentId(n), Lsn(5));
         }
         assert_eq!(local.orphan_base(&db, SegmentId(0)), Some(Lsn(4)));
-        assert!(matches!(local.entries.get(&SegmentId(1)), Some(LocalSegment::Writing(_))));
+        assert!(matches!(
+            local.entries.get(&SegmentId(1)),
+            Some(LocalSegment::Writing(_))
+        ));
         assert_eq!(local.end(SegmentId(2)), None);
         assert_eq!(local.end(SegmentId(3)), Some(Lsn(5)));
 
@@ -160,19 +175,19 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        use logkeeper_contract::{ColdImage, Cut};
         use bytes::Bytes;
         use logkeeper_contract::{
-            BoxFuture, FeedKey, HeadRecord, HeadVersion, KeeperId, Key32, KeyDigest, LOG_FORMAT,
-            Member, NoRoots, NodeId, Predecessor, Record, Refusal, RootBasis, SegmentGenesis,
-            SegmentRef, Signer, WriteError, EMPTY_CHAIN,
+            BoxFuture, EMPTY_CHAIN, FeedKey, HeadRecord, HeadVersion, KeeperId, Key32, KeyDigest,
+            LOG_FORMAT, Member, NoRoots, NodeId, Predecessor, Record, Refusal, RootBasis,
+            SegmentGenesis, SegmentRef, Signer, WriteError,
         };
+        use logkeeper_contract::{ColdImage, Cut};
         use logkeeper_proto::{SegReply, SegRequest};
         use logkeeper_testkit::{MemorySegmentKeys, TestIdentities};
 
         use crate::log::{KeeperSet, Log, LogConfig};
+        use crate::register::{Condition, MemoryRegisters, Objects, head_key};
         use crate::{KeeperPort, PortError};
-        use crate::register::{Condition, MemoryRegisters, RegisterStore, head_key};
 
         #[derive(Default)]
         struct Port(AtomicUsize);
@@ -186,7 +201,11 @@ mod tests {
                 NodeId(1)
             }
 
-            fn call(&self, _: KeeperId, request: SegRequest) -> BoxFuture<'_, Result<SegReply, PortError>> {
+            fn call(
+                &self,
+                _: KeeperId,
+                request: SegRequest,
+            ) -> BoxFuture<'_, Result<SegReply, PortError>> {
                 if matches!(request, SegRequest::Append { .. }) {
                     self.0.fetch_add(1, Ordering::SeqCst);
                 }
@@ -201,29 +220,52 @@ mod tests {
         };
         let port = Arc::new(Port::default());
         let registers = Arc::new(MemoryRegisters::new());
-        let members: Vec<_> = (1..=3).map(|id| Member {
-            keeper: KeeperId(id),
-            zone: Zone::new(format!("z{id}")).unwrap(),
-        }).collect();
+        let members: Vec<_> = (1..=3)
+            .map(|id| Member {
+                keeper: KeeperId(id),
+                zone: Zone::new(format!("z{id}")).unwrap(),
+            })
+            .collect();
         let log = Log::new(
-            port.clone(), registers.clone(), Arc::new(MemorySegmentKeys::new()),
-            KeeperSet::new(members.clone()), db.cell.clone(), db.pool.clone(),
-            LogConfig::new(Duration::from_secs(30)), Arc::new(TestIdentities::new()), Arc::new(NoRoots),
-        ).unwrap();
+            port.clone(),
+            registers.clone(),
+            Arc::new(MemorySegmentKeys::new()),
+            KeeperSet::new(members.clone()),
+            db.cell.clone(),
+            db.pool.clone(),
+            LogConfig::new(Duration::from_secs(30)),
+            Arc::new(TestIdentities::new()),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
         let signer = Signer::from_seed(&[7; 32]);
         let feed_key = FeedKey::for_database(db.db);
         let segment = SegmentRef::new(SegmentGenesis {
-            format: LOG_FORMAT, db: db.clone(), feed_key: feed_key.clone(),
-            writer: port.key(), writer_node: port.node(), segment_key: signer.public_key(),
-            base: Lsn(1), predecessor: Predecessor::Empty, members,
-            masking_base: Lsn(0), nonce: 1,
+            format: LOG_FORMAT,
+            db: db.clone(),
+            feed_key: feed_key.clone(),
+            writer: port.key(),
+            writer_node: port.node(),
+            segment_key: signer.public_key(),
+            base: Lsn(1),
+            predecessor: Predecessor::Empty,
+            members,
+            masking_base: Lsn(0),
+            nonce: 1,
         });
         let mut record = HeadRecord {
-            db: db.clone(), feed_key, version: HeadVersion(1), nonce: 2,
-            head: Head::hot(segment.genesis.clone()), annex: Bytes::new(),
+            db: db.clone(),
+            feed_key,
+            version: HeadVersion(1),
+            nonce: 2,
+            head: Head::hot(segment.genesis.clone()),
+            annex: Bytes::new(),
         };
         let key = head_key(&db);
-        let tag = registers.put(&key, record.bytes().into(), Condition::Absent).await.unwrap();
+        let tag = registers
+            .put_if(&key, record.bytes().into(), Condition::Absent)
+            .await
+            .unwrap();
         let older = |n: usize| SegmentId(segment.id.0 ^ n as u128);
         {
             let epoch = writer_epoch(&record.head);
@@ -246,14 +288,27 @@ mod tests {
         record.head = Head::Cold(ColdImage {
             root: Bytes::new(),
             basis: RootBasis::Empty,
-            cut: Cut { through: Lsn(0), chain: EMPTY_CHAIN, last_masking: Lsn(0) },
+            cut: Cut {
+                through: Lsn(0),
+                chain: EMPTY_CHAIN,
+                last_masking: Lsn(0),
+            },
         });
-        registers.put(&key, record.bytes().into(), Condition::Matches(tag)).await.unwrap();
+        registers
+            .put_if(&key, record.bytes().into(), Condition::Matches(tag))
+            .await
+            .unwrap();
         let epoch = writer_epoch(&record.head);
-        log.segments.local.lock().settle(epoch, segment.id, Some(Lsn(0)));
+        log.segments
+            .local
+            .lock()
+            .settle(epoch, segment.id, Some(Lsn(0)));
         use logkeeper_contract::Writer;
         let delayed = log.install(
-            segment.clone(), Signer::from_seed(&[7; 32]), Key32::new([2; 32]), Vec::new(),
+            segment.clone(),
+            Signer::from_seed(&[7; 32]),
+            Key32::new([2; 32]),
+            Vec::new(),
         );
         assert!(delayed.needs_reseal());
         drop(delayed);
@@ -268,11 +323,12 @@ mod tests {
 
         assert!(!writer.needs_reseal());
         assert_eq!(
-            writer.append(Lsn(1), vec![Record::plain(Bytes::new(), [0; 32])]).await,
+            writer
+                .append(Lsn(1), vec![Record::plain(Bytes::new(), [0; 32])])
+                .await,
             Err(WriteError::Definite(Refusal::Fenced)),
         );
         assert!(writer.needs_reseal());
         assert_eq!(port.0.load(Ordering::SeqCst), 0);
     }
-
 }

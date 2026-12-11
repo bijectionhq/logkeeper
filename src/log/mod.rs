@@ -37,7 +37,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
 use self::local::LocalSegments;
-use crate::register::{self, RegisterError, RegisterStore, head_key};
+use crate::register::{self, Objects, RegisterError, head_key};
 use crate::{KeeperPort, PortError};
 use tokio::time::Instant;
 
@@ -258,7 +258,7 @@ impl KeeperSet {
 
 /// The one head register authority and its verification dependencies.
 struct HeadAuthority {
-    registers: Arc<dyn RegisterStore>,
+    registers: Arc<dyn Objects>,
     cell: CellId,
     pool: PoolId,
     verifier: Arc<dyn IdentityVerifier>,
@@ -369,7 +369,7 @@ impl Log {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         port: Arc<dyn KeeperPort>,
-        registers: Arc<dyn RegisterStore>,
+        registers: Arc<dyn Objects>,
         segment_keys: Arc<dyn SegmentKeys>,
         keepers: KeeperSet,
         cell: CellId,

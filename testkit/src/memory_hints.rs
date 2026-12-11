@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use logkeeper::{HintStore, MemoryRegisters, RegisterStore};
+use logkeeper::MemoryRegisters;
 use logkeeper_contract::BoxFuture;
 use logkeeper_proto::{Condition, KeeperHint, Objects, RegisterError, Tag, publish_hint};
 
@@ -26,12 +26,6 @@ impl MemoryHints {
     }
 }
 
-impl HintStore for MemoryHints {
-    fn get(&self, key: String) -> BoxFuture<'_, Result<Option<Vec<u8>>, RegisterError>> {
-        Box::pin(async move { Ok(self.0.get(&key).await?.map(|(bytes, _)| bytes.to_vec())) })
-    }
-}
-
 impl Objects for MemoryHints {
     fn get<'a>(
         &'a self,
@@ -46,6 +40,6 @@ impl Objects for MemoryHints {
         bytes: Bytes,
         condition: Condition,
     ) -> BoxFuture<'a, Result<Tag, RegisterError>> {
-        self.0.put(key, bytes, condition)
+        self.0.put_if(key, bytes, condition)
     }
 }

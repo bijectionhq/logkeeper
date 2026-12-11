@@ -72,7 +72,7 @@
 //!     and every member of every placed segment whose hint is live resolves
 //!     through a fresh `MemberLookup` (a node that never sampled its bucket).
 //! 14. (S-b) Per-operation cost (SCALE-v1 S5), counted by testkit `CountingPort`
-//!     and `CountingHints`: a hint refresh only GETs (zero LISTs or writes), at
+//!     and `CountingRegisters`: a hint refresh only GETs (zero LISTs or writes), at
 //!     most `NODE_BUCKETS × zones × MAX_BUCKET_READS` after churn and exactly
 //!     `NODE_BUCKETS × zones` when repeated, with at most `NODE_BUCKETS ×
 //!     MAX_BUCKET_MEMBERS` hints per zone; placement scores at most `2 × zones`
@@ -98,9 +98,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use logkeeper::{
-    BucketDepths, HintStore, KeeperPort, MemberLookup, RankedHint, keeper_set_ranked, node_hints,
+    BucketDepths, KeeperPort, MemberLookup, RankedHint, keeper_set_ranked, node_hints,
 };
-use logkeeper::{Condition, MemoryRegisters, RegisterError, RegisterStore, Tag};
+use logkeeper::{Condition, MemoryRegisters, Objects, RegisterError, Tag};
 use logkeeper::{KeeperSet, Log, LogConfig};
 use logkeeper_contract::BoxFuture;
 use logkeeper_contract::{
@@ -119,7 +119,7 @@ use logkeeper_proto::{
 #[cfg(not(feature = "key-home"))]
 use logkeeper_testkit::MemorySegmentKeys;
 use logkeeper_testkit::conformance::{self, Call, Op, Outcome};
-use logkeeper_testkit::{CountingHints, CountingPort, MemoryHints, MemoryKeepers};
+use logkeeper_testkit::{CountingPort, CountingRegisters, MemoryHints, MemoryKeepers};
 use parking_lot::Mutex;
 
 const Q: Duration = Duration::from_millis(60);
@@ -365,7 +365,7 @@ impl ChaosRegisters {
     }
 }
 
-impl RegisterStore for ChaosRegisters {
+impl Objects for ChaosRegisters {
     fn get<'a>(
         &'a self,
         key: &'a str,
@@ -386,7 +386,7 @@ impl RegisterStore for ChaosRegisters {
         })
     }
 
-    fn put<'a>(
+    fn put_if<'a>(
         &'a self,
         key: &'a str,
         bytes: Bytes,
@@ -401,14 +401,14 @@ impl RegisterStore for ChaosRegisters {
                 PutFault::Transient5xx => return Err(RegisterError::Busy),
                 PutFault::AmbiguousFailed => return Err(RegisterError::Ambiguous),
                 PutFault::AmbiguousSucceeded => {
-                    let tag = self.inner.put(key, bytes.clone(), condition).await?;
+                    let tag = self.inner.put_if(key, bytes.clone(), condition).await?;
                     let _ = tag;
                     self.ledger.lock().note_head_commit(self.seed, key, &bytes);
                     return Err(RegisterError::Ambiguous);
                 }
                 PutFault::None => {}
             }
-            let tag = self.inner.put(key, bytes.clone(), condition).await?;
+            let tag = self.inner.put_if(key, bytes.clone(), condition).await?;
             self.ledger.lock().note_head_commit(self.seed, key, &bytes);
             Ok(tag)
         })
@@ -1657,7 +1657,7 @@ fn check_witness_fanout(seed: u64, asked: usize) {
     );
 }
 
-/// S-b: a hint refresh's requests (`CountingHints` kinds). GETs only: no
+/// S-b: a hint refresh's requests (`CountingRegisters` kinds). GETs only: no
 /// listing, no write (S8). After churn at most `MAX_BUCKET_READS` per hash
 /// point; repeated with nothing changed (`steady`), exactly one per point.
 fn check_hint_refresh(
@@ -1971,7 +1971,7 @@ async fn scale_churn(seed: u64, counts: &mut LocalCounts) {
         cell(),
         pool(),
     ));
-    let hints = CountingHints::new(cell_state.store.clone());
+    let hints = CountingRegisters::new(cell_state.store.clone());
     let mut cfg = LogConfig::new(Q);
     cfg.call_timeout = Duration::from_millis(40);
     cfg.retries = 2;
@@ -2099,7 +2099,7 @@ async fn check_member_lookup(
     segment: &SegmentRef,
     counts: &mut LocalCounts,
 ) {
-    let hints = CountingHints::new(cell_state.store.clone());
+    let hints = CountingRegisters::new(cell_state.store.clone());
     let lookup = MemberLookup::new(
         hints.clone(),
         CellId::new(HINT_CELL).unwrap(),

@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use logkeeper::{KeeperSet, Log, MemoryRegisters};
+use logkeeper::{KeeperSet, Log};
 use logkeeper_contract::{
-    Birth,
-    Lsn, Next, NodeId, Record, Refusal, RootBasis, Unknown, UnknownCause, WriteError, root_digest,
+    Birth, Lsn, Next, NodeId, Record, Refusal, RootBasis, Unknown, UnknownCause, WriteError,
+    root_digest,
 };
 use logkeeper_proto::Event;
 use logkeeper_testkit::MemorySegmentKeys;
@@ -24,7 +24,8 @@ async fn keepers_store_ciphertext_only_and_never_see_plaintext() {
     let segment = hot(&head);
     let secret = b"TOP-SECRET-CUSTOMER-PII-1234567890";
     let a1 = w
-        .append(Lsn(1),
+        .append(
+            Lsn(1),
             vec![
                 Record::plain(Bytes::from_static(secret), [0; 32]),
                 Record::plain(Bytes::from_static(secret), [0; 32]),
@@ -82,9 +83,7 @@ async fn drop_requires_covering_checkpoint_and_deletes_segment_key() {
 
     // Flush checkpoint at 1 (below E(s1) = 2).
     let root1 = Bytes::from_static(b"root@1");
-    let cp1 = w1
-        .checkpoint(Lsn(1), root_digest(&root1), Lsn(0))
-        .unwrap();
+    let cp1 = w1.checkpoint(Lsn(1), root_digest(&root1), Lsn(0)).unwrap();
     world.roots.put(
         root1,
         db.clone(),
@@ -94,9 +93,7 @@ async fn drop_requires_covering_checkpoint_and_deletes_segment_key() {
     );
     // Flush checkpoint at 2 (covers E(s1) = 2).
     let root2 = Bytes::from_static(b"root@2");
-    let cp2 = w1
-        .checkpoint(Lsn(2), root_digest(&root2), Lsn(0))
-        .unwrap();
+    let cp2 = w1.checkpoint(Lsn(2), root_digest(&root2), Lsn(0)).unwrap();
     world.roots.put(
         root2,
         db.clone(),
@@ -154,37 +151,35 @@ async fn drop_requires_covering_checkpoint_and_deletes_segment_key() {
 /// installed head and outside its chain are deleted only after a later winning CAS.
 #[tokio::test(start_paused = true)]
 async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans() {
-    use logkeeper::{Condition, RegisterError, RegisterStore, Tag};
+    use logkeeper::{Condition, Objects, RegisterError, Tag};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct AmbiguousPutRegisters {
-        inner: Arc<MemoryRegisters>,
+        inner: Arc<dyn Objects>,
         fail_after_write: AtomicBool,
         wrote: AtomicBool,
     }
 
-    impl RegisterStore for AmbiguousPutRegisters {
+    impl Objects for AmbiguousPutRegisters {
         fn get<'a>(
             &'a self,
             key: &'a str,
         ) -> logkeeper_contract::BoxFuture<'a, Result<Option<(Bytes, Tag)>, RegisterError>>
         {
-            if self.fail_after_write.load(Ordering::Relaxed)
-                && self.wrote.load(Ordering::Relaxed)
-            {
+            if self.fail_after_write.load(Ordering::Relaxed) && self.wrote.load(Ordering::Relaxed) {
                 return Box::pin(async { Err(RegisterError::Ambiguous) });
             }
             self.inner.get(key)
         }
 
-        fn put<'a>(
+        fn put_if<'a>(
             &'a self,
             key: &'a str,
             body: Bytes,
             condition: Condition,
         ) -> logkeeper_contract::BoxFuture<'a, Result<Tag, RegisterError>> {
             Box::pin(async move {
-                let tag = self.inner.put(key, body, condition).await?;
+                let tag = self.inner.put_if(key, body, condition).await?;
                 if self.fail_after_write.load(Ordering::Relaxed) {
                     self.wrote.store(true, Ordering::Relaxed);
                     return Err(RegisterError::Ambiguous);
@@ -202,7 +197,9 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
     });
     let make_log = |who: u8| {
         let log = Log::new(
-            world.keepers.port(key(who), NodeId(u128::from(who)), cell(), pool()),
+            world
+                .keepers
+                .port(key(who), NodeId(u128::from(who)), cell(), pool()),
             regs.clone(),
             world.segment_keys.clone(),
             KeeperSet::new(world.keepers.members()),
@@ -219,21 +216,20 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
     let db = world.db(66);
     let w1 = make_log(1);
     let w2 = make_log(2);
-    let cold = w1.birth(&db, Birth::empty(db.db, Bytes::from_static(b"empty"))).await.unwrap();
+    let cold = w1
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"empty")))
+        .await
+        .unwrap();
 
     // 1. Ambiguous CAS that ACTUALLY succeeded in the register: seal returns
     //    Unknown(Register), but K_S MUST stay live and the installed segment MUST NOT be fenced!
     regs.fail_after_write.store(true, Ordering::Relaxed);
     assert_eq!(
-        w1.seal(
-            &db,
-            cold.version,
-            Next::Hot {
-                checkpoint: None,
-            }
-        )
-        .await,
-        Err(WriteError::Unknown(Unknown { cause: UnknownCause::Register }))
+        w1.seal(&db, cold.version, Next::Hot { checkpoint: None })
+            .await,
+        Err(WriteError::Unknown(Unknown {
+            cause: UnknownCause::Register
+        }))
     );
     regs.fail_after_write.store(false, Ordering::Relaxed);
     let installed = w1.head(&db).await.unwrap().unwrap();
@@ -251,15 +247,9 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
     //    while w1 advances the head. First capture what K_S keys exist before & after.
     tokio::time::sleep(Q * 2).await;
     let (moved_by_w1, _held_by_w1) = hot_parts(
-        w1.seal(
-            &db,
-            installed.version,
-            Next::Hot {
-                checkpoint: None,
-            },
-        )
-        .await
-        .unwrap(),
+        w1.seal(&db, installed.version, Next::Hot { checkpoint: None })
+            .await
+            .unwrap(),
     );
     let s_winner = hot(&moved_by_w1);
     assert!(world.segment_keys.has_live(s_winner.id));
@@ -275,20 +265,8 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
     tokio::time::sleep(Q * 2).await;
     // Race w1 and w2 at `before_orphan.version`: one wins, one loses (`Moved`).
     let (r1, r2) = tokio::join!(
-        w1.seal(
-            &db,
-            before_orphan.version,
-            Next::Hot {
-                checkpoint: None,
-            }
-        ),
-        w2.seal(
-            &db,
-            before_orphan.version,
-            Next::Hot {
-                checkpoint: None,
-            }
-        ),
+        w1.seal(&db, before_orphan.version, Next::Hot { checkpoint: None }),
+        w2.seal(&db, before_orphan.version, Next::Hot { checkpoint: None }),
     );
     let (loser_log, winner_log, winner_sealed) = match (r1, r2) {
         (Ok(h), Err(WriteError::Definite(Refusal::HeadMoved { .. }))) => (w2, w1, h),
@@ -322,13 +300,7 @@ async fn ambiguous_or_failed_cas_never_deletes_k_s_and_later_cas_cleans_orphans(
     tokio::time::sleep(Q * 2).await;
     let (next_head, _w_next) = hot_parts(
         loser_log
-            .seal(
-                &db,
-                winner_head.version,
-                Next::Hot {
-                    checkpoint: None,
-                },
-            )
+            .seal(&db, winner_head.version, Next::Hot { checkpoint: None })
             .await
             .unwrap(),
     );
@@ -393,7 +365,8 @@ async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
         fn list<'a>(
             &'a self,
             db: &'a DbRef,
-        ) -> logkeeper_contract::BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>> {
+        ) -> logkeeper_contract::BoxFuture<'a, Result<Vec<ListedSegmentKey>, SegmentKeyError>>
+        {
             self.inner.list(db)
         }
     }
@@ -421,9 +394,7 @@ async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
     let s1 = hot(&head);
     let a1 = w1.append(Lsn(1), vec![rec(b"keep-me")]).await.unwrap();
     let root = Bytes::from_static(b"root@1");
-    let cp = w1
-        .checkpoint(Lsn(1), root_digest(&root), Lsn(0))
-        .unwrap();
+    let cp = w1.checkpoint(Lsn(1), root_digest(&root), Lsn(0)).unwrap();
     world.roots.put(
         root,
         db.clone(),
@@ -435,7 +406,12 @@ async fn drop_segment_fails_closed_when_key_delete_fails_and_retries() {
 
     // Delete fails -> drop_segment fails closed (`Unknown(Keepers)`: the delete was
     // sent; retry) and keepers keep bytes.
-    assert_eq!(writer.drop_segment(&s1, &cp).await, Err(WriteError::Unknown(Unknown { cause: UnknownCause::Keepers })));
+    assert_eq!(
+        writer.drop_segment(&s1, &cp).await,
+        Err(WriteError::Unknown(Unknown {
+            cause: UnknownCause::Keepers
+        }))
+    );
     assert!(world.segment_keys.has_live(s1.id));
     assert_eq!(writer.read(&s1, Lsn(1), 10).await.unwrap().records.len(), 1);
 
@@ -464,9 +440,7 @@ async fn reading_dropped_segment_after_successor_drop_returns_punctured() {
     let s2 = w2.segment().clone();
     let a2 = w2.append(Lsn(2), vec![rec(b"s2")]).await.unwrap();
     let root = Bytes::from_static(b"root@2");
-    let cp2 = w2
-        .checkpoint(Lsn(2), root_digest(&root), Lsn(0))
-        .unwrap();
+    let cp2 = w2.checkpoint(Lsn(2), root_digest(&root), Lsn(0)).unwrap();
     world.roots.put(
         root,
         db.clone(),
@@ -499,9 +473,7 @@ async fn drop_segment_succeeds_and_fences_lagging_minority_keeper() {
     let s1 = hot(&h1);
     let a1 = w1.append(Lsn(1), vec![rec(b"s1")]).await.unwrap();
     let root = Bytes::from_static(b"root@1");
-    let cp1 = w1
-        .checkpoint(Lsn(1), root_digest(&root), Lsn(0))
-        .unwrap();
+    let cp1 = w1.checkpoint(Lsn(1), root_digest(&root), Lsn(0)).unwrap();
     world.roots.put(
         root,
         db.clone(),

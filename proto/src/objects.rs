@@ -42,6 +42,21 @@ pub trait Objects: Send + Sync {
         bytes: Bytes,
         condition: Condition,
     ) -> BoxFuture<'a, Result<Tag, RegisterError>>;
+
+    /// A tag match can skip a download on stores with conditional GET.
+    fn get_if_changed<'a>(
+        &'a self,
+        key: &'a str,
+        known: Option<&'a Tag>,
+    ) -> BoxFuture<'a, Result<TaggedObject, RegisterError>> {
+        Box::pin(async move {
+            Ok(match self.get(key).await? {
+                Some((_, tag)) if known == Some(&tag) => TaggedObject::Unchanged,
+                Some((bytes, tag)) => TaggedObject::Changed(bytes, tag),
+                None => TaggedObject::Missing,
+            })
+        })
+    }
 }
 
 /// The result of a conditional object read.
@@ -50,11 +65,4 @@ pub enum TaggedObject {
     Missing,
     Unchanged,
     Changed(Bytes, Tag),
-}
-
-/// Objects with conditional reads, used by the pool directory follower.
-pub trait ConditionalObjects: Objects {
-    fn get_if_changed<'a>(
-        &'a self, key: &'a str, known: Option<&'a Tag>,
-    ) -> BoxFuture<'a, Result<TaggedObject, RegisterError>>;
 }

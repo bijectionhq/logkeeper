@@ -6,7 +6,7 @@ use logkeeper_contract::{BoxFuture, CellId, KeeperId, NodeId, Zone};
 use logkeeper_proto::KeeperHint;
 use parking_lot::Mutex;
 
-use crate::hints::{BucketDepths, HintStore, MemberLookup, keeper_set_ranked};
+use crate::hints::{BucketDepths, MemberLookup, keeper_set_ranked};
 use crate::log::Log;
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -28,7 +28,10 @@ pub struct HintDiscovery {
 
 impl HintDiscovery {
     pub fn new(seed: impl IntoIterator<Item = (KeeperId, String)>, lookup: MemberLookup) -> Self {
-        Self { addresses: seed.into_iter().collect(), lookup }
+        Self {
+            addresses: seed.into_iter().collect(),
+            lookup,
+        }
     }
 
     /// Learn live address candidates. The hint that expires later wins.
@@ -40,7 +43,10 @@ impl HintDiscovery {
 impl logkeeper_net::Discovery for HintDiscovery {
     fn locate(&self, keeper: KeeperId) -> BoxFuture<'_, io::Result<String>> {
         let now = now_ms();
-        let known = self.lookup.cached(keeper, now).map(|hint| hint.address)
+        let known = self
+            .lookup
+            .cached(keeper, now)
+            .map(|hint| hint.address)
             .or_else(|| self.addresses.get(&keeper).cloned());
         Box::pin(async move {
             if let Some(address) = known {
@@ -48,7 +54,10 @@ impl logkeeper_net::Discovery for HintDiscovery {
             }
             match self.lookup.hint(keeper, now).await {
                 Ok(Some(hint)) => Ok(hint.address),
-                Ok(None) => Err(io::Error::new(io::ErrorKind::NotFound, "no hint names this keeper")),
+                Ok(None) => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no hint names this keeper",
+                )),
                 Err(error) => Err(io::Error::other(format!("keeper hint lookup: {error:?}"))),
             }
         })
@@ -65,14 +74,16 @@ pub struct KeeperDirectory {
 
 impl KeeperDirectory {
     pub fn new(
-        hints: Arc<dyn HintStore>,
+        hints: Arc<dyn logkeeper_proto::Objects>,
         cell: CellId,
         zones: Vec<Zone>,
         buckets: NonZeroUsize,
         seed: impl IntoIterator<Item = (KeeperId, String)>,
     ) -> io::Result<Self> {
         if zones.is_empty() {
-            return Err(invalid("hint discovery requires at least one configured zone"));
+            return Err(invalid(
+                "hint discovery requires at least one configured zone",
+            ));
         }
         let lookup = MemberLookup::new(hints, cell, zones);
         Ok(Self {
@@ -97,7 +108,10 @@ impl KeeperDirectory {
         let now = now_ms();
         let node = log.node();
         let mut depths = self.depths.lock().get(&node).cloned().unwrap_or_default();
-        let read = self.discovery.lookup.refresh(node, self.buckets.get(), &mut depths, now)
+        let read = self
+            .discovery
+            .lookup
+            .refresh(node, self.buckets.get(), &mut depths, now)
             .await
             .map_err(|error| io::Error::other(format!("keeper hints: {error:?}")))?;
         self.depths.lock().insert(node, depths);
@@ -107,7 +121,10 @@ impl KeeperDirectory {
                 .filter(|ranked| ranked.hint.live(now))
                 .map(|ranked| ranked.hint.clone()),
         );
-        let eligible = read.iter().filter(|ranked| ranked.hint.eligible(now)).count();
+        let eligible = read
+            .iter()
+            .filter(|ranked| ranked.hint.eligible(now))
+            .count();
         log.set_keepers(keeper_set_ranked(&read, now));
         Ok(eligible)
     }
@@ -120,17 +137,40 @@ mod tests {
 
     struct EmptyHints;
 
-    impl HintStore for EmptyHints {
-        fn get(&self, _key: String) -> BoxFuture<'_, Result<Option<Vec<u8>>, crate::RegisterError>> {
+    impl logkeeper_proto::Objects for EmptyHints {
+        fn get<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<(bytes::Bytes, crate::Tag)>, crate::RegisterError>>
+        {
             Box::pin(async { Ok(None) })
+        }
+        fn put_if<'a>(
+            &'a self,
+            _: &'a str,
+            _: bytes::Bytes,
+            _: crate::Condition,
+        ) -> BoxFuture<'a, Result<crate::Tag, crate::RegisterError>> {
+            Box::pin(async {
+                Err(crate::RegisterError::Failed(
+                    "empty test store is read-only".into(),
+                ))
+            })
         }
     }
 
     #[test]
     fn a_directory_requires_at_least_one_zone() {
-        assert!(KeeperDirectory::new(
-            Arc::new(EmptyHints), CellId::new("c").unwrap(), Vec::new(), NonZeroUsize::MIN, [],
-        ).is_err());
+        assert!(
+            KeeperDirectory::new(
+                Arc::new(EmptyHints),
+                CellId::new("c").unwrap(),
+                Vec::new(),
+                NonZeroUsize::MIN,
+                [],
+            )
+            .is_err()
+        );
     }
 
     /// `HintDiscovery::learn`: an address learned from a hint resolves
@@ -142,13 +182,26 @@ mod tests {
         use logkeeper_proto::HintState;
 
         let hint = |keeper: u128, address: &str, expires_at_ms: u64| {
-            KeeperHint::of(KeeperId(keeper), Zone::new("a").unwrap(), address, HintState::Active, expires_at_ms, 10)
+            KeeperHint::of(
+                KeeperId(keeper),
+                Zone::new("a").unwrap(),
+                address,
+                HintState::Active,
+                expires_at_ms,
+                10,
+            )
         };
         let far = u64::MAX / 2;
-        let seeded = || HintDiscovery::new(
-            [(KeeperId(1), "seed:1".to_owned())],
-            MemberLookup::new(Arc::new(EmptyHints), CellId::new("c").unwrap(), vec![Zone::new("a").unwrap()]),
-        );
+        let seeded = || {
+            HintDiscovery::new(
+                [(KeeperId(1), "seed:1".to_owned())],
+                MemberLookup::new(
+                    Arc::new(EmptyHints),
+                    CellId::new("c").unwrap(),
+                    vec![Zone::new("a").unwrap()],
+                ),
+            )
+        };
         let discovery = seeded();
         assert_eq!(discovery.locate(KeeperId(1)).await.unwrap(), "seed:1");
         let unknown = discovery.locate(KeeperId(2)).await.unwrap_err();
@@ -167,6 +220,9 @@ mod tests {
         let fresh = seeded();
         fresh.learn([hint(1, "gone:1", 1), hint(3, "gone:3", 1)]);
         assert_eq!(fresh.locate(KeeperId(1)).await.unwrap(), "seed:1");
-        assert_eq!(fresh.locate(KeeperId(3)).await.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            fresh.locate(KeeperId(3)).await.unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }
