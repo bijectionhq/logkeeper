@@ -189,7 +189,7 @@ impl Log {
         let head = expected.0.saturating_add(1);
         // Nothing listed could pass the version test: no chain walk needed.
         let maybe = |key: &ListedSegmentKey| {
-            key.segment != installed.id && key.expected.is_some_and(|v| v.0 < head)
+            key.segment != installed.id && key.expected.0 < head
         };
         if !listed.iter().any(maybe) {
             return;

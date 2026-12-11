@@ -662,7 +662,7 @@ impl HeadAuthority {
 }
 
 #[cfg(test)]
-mod tests {
+mod keeper_selection_tests {
     use logkeeper_contract::Zone;
 
     use super::*;

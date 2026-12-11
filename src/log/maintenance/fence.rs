@@ -1,8 +1,10 @@
 use logkeeper_contract::{
-    BatchSeal, Cut, Digest32, FenceCertificate, FenceRecovery, KeeperId, Lsn, QUORUM, ReadResult, Record, Refusal,
+    BatchSeal, Cut, FenceCertificate, KeeperId, Lsn, QUORUM, ReadResult, Record, Refusal,
     SegmentRef, chain_base,
 };
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, SegState, seal_verifies};
+
+use crate::seal_plan::FenceRecovery;
 
 use super::super::{SegmentReader, reads::{checked_seals, plain_fault}};
 
