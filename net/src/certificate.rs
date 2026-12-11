@@ -6,7 +6,7 @@
 
 use std::{fmt, io, sync::Arc};
 
-use logkeeper_contract::{Caller, CellId, KeyDigest, NodeId, PoolId, Scope};
+use logkeeper_contract::{Caller, CellId, DomainId, KeyDigest, NodeId, PoolId, Scope};
 use sha2::{Digest as _, Sha256};
 use tokio_rustls::rustls::{
     RootCertStore,
@@ -99,6 +99,7 @@ pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
     let mut node = None;
     let mut cell = None;
     let mut pool = None;
+    let mut domain = None;
     for name in &san.value.general_names {
         let GeneralName::URI(uri) = name else {
             continue;
@@ -122,6 +123,11 @@ pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
                 "pool",
                 PoolId::new(value).ok_or(CallerError::Invalid("pool"))?,
             )?,
+            "domain" => set(
+                &mut domain,
+                "domain",
+                DomainId::new(value).ok_or(CallerError::Invalid("domain"))?,
+            )?,
             _ => return Err(CallerError::Invalid("kind")),
         }
     }
@@ -130,9 +136,16 @@ pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
         cell: cell.ok_or(CallerError::Missing("cell"))?,
         pool: pool.ok_or(CallerError::Missing("pool"))?,
     };
+    // R88: a data-pool certificate names exactly one storage domain; a
+    // reserved pool's (`keepers`, `control`) names none.
+    match (scope.pool.is_reserved(), &domain) {
+        (false, None) => return Err(CallerError::Missing("domain")),
+        (true, Some(_)) => return Err(CallerError::Invalid("domain")),
+        _ => {}
+    }
     Ok(Named {
         node,
-        caller: Caller { key, scope, node },
+        caller: Caller { key, scope, node, domain },
     })
 }
 

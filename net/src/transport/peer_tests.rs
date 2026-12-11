@@ -62,6 +62,7 @@ fn leaf(
         format!("urn:logkeeper:pool:{pool}"),
     ]
     .into_iter()
+    .chain(default_domain(pool))
     .map(|uri| SanType::URI(uri.try_into().unwrap()))
     .collect();
     params.extended_key_usages = vec![
@@ -346,4 +347,10 @@ async fn a_node_leaves_a_keepers_connection_at_the_keepers_certificate_end_and_d
     assert_eq!(witness(&node, id).await, Ok(SegReply::Created));
     assert_eq!(sockets.load(Ordering::SeqCst), 2);
     server.abort();
+}
+
+/// The storage domain SAN a test certificate of `pool` names: one for a data
+/// pool, none for a reserved pool (R88).
+fn default_domain(pool: &str) -> Option<String> {
+    (pool != "keepers" && pool != "control").then(|| "urn:logkeeper:domain:domain".to_owned())
 }

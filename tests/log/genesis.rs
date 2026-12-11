@@ -301,6 +301,7 @@ async fn failed_k_s_create_never_installs_segment_as_head() {
         keys,
         KeeperSet::new(world.keepers.members()),
         cell(),
+        logkeeper_testkit::test_domain(),
         pool(),
         world.config.clone(),
         world.keepers.identities(),

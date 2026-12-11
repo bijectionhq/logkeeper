@@ -60,6 +60,7 @@ fn db() -> DbRef {
 
 fn genesis() -> SegmentGenesis {
     SegmentGenesis {
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         format: LOG_FORMAT,
         feed_key: logkeeper_contract::FeedKey::default(),
         db: db(),
@@ -112,12 +113,31 @@ fn genesis_round_trips_and_header_id_matches() {
     assert!(SegmentRef::new(g).consistent());
 }
 
+/// R88: a storage domain is one path segment, and the genesis and header
+/// carry it through their canonical bytes.
+#[test]
+fn the_storage_domain_is_one_path_segment_and_round_trips() {
+    use logkeeper_contract::DomainId;
+    for good in ["d", "domain-1", "a.b_c", &"x".repeat(logkeeper_contract::MAX_SCOPE_NAME)] {
+        assert!(DomainId::new(good).is_some(), "{good}");
+    }
+    let too_long = "x".repeat(logkeeper_contract::MAX_SCOPE_NAME + 1);
+    for bad in ["", ".", "..", "a/b", "a b", "é", too_long.as_str()] {
+        assert!(DomainId::new(bad).is_none(), "{bad:?}");
+    }
+    let mut g = genesis();
+    g.domain = DomainId::new("elsewhere").unwrap();
+    let decoded = SegmentGenesis::decode(&g.bytes()).unwrap();
+    assert_eq!(decoded.domain, g.domain);
+    assert_eq!(SegmentHeader::decode(&g.header().bytes()).unwrap().domain, g.domain);
+}
+
 #[test]
 fn changing_any_genesis_field_changes_the_id() {
     let g = genesis();
     let id = g.id();
     type Change = fn(&mut SegmentGenesis);
-    let changes: [(&str, Change); 14] = [
+    let changes: [(&str, Change); 15] = [
         ("feed key", |g| {
             g.feed_key = logkeeper_contract::FeedKey::new(Bytes::from_static(b"other")).unwrap()
         }),
@@ -125,6 +145,8 @@ fn changing_any_genesis_field_changes_the_id() {
         ("db.cell", |g| g.db.cell = CellId::new("d").unwrap()),
         ("db.pool", |g| g.db.pool = PoolId::new("q").unwrap()),
         ("db.db", |g| g.db.db = DbId(8)),
+        // R88: the storage domain is in the id preimage.
+        ("domain", |g| g.domain = logkeeper_contract::DomainId::new("other").unwrap()),
         ("writer", |g| g.writer[0] ^= 1),
         ("writer_node", |g| g.writer_node = NodeId(3)),
         ("segment_key", |g| g.segment_key[0] ^= 1),

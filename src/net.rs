@@ -173,6 +173,7 @@ mod tests {
         keys: Arc<MemorySegmentKeys>,
     ) -> Log {
         let cell = CellId::new("cell").unwrap();
+        let domain = logkeeper_contract::DomainId::new("domain").unwrap();
         let pool = PoolId::new("pool").unwrap();
         let caller = Caller {
             key: [1; 32],
@@ -181,6 +182,7 @@ mod tests {
                 cell: cell.clone(),
                 pool: pool.clone(),
             },
+            domain: Some(domain.clone()),
         };
         let port = Arc::new(TransportPort::new(Arc::new(Loopback { caller, stores })));
         let mut config = LogConfig::new(Duration::from_millis(QUIET_MS));
@@ -191,6 +193,7 @@ mod tests {
             keys,
             KeeperSet::new(members()),
             cell,
+            domain,
             pool,
             config,
             identities(),

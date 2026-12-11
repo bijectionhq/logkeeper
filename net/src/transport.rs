@@ -5,8 +5,11 @@
 //!
 //! - `urn:logkeeper:node:<uuid>`
 //! - `urn:logkeeper:cell:<cell>` and `urn:logkeeper:pool:<pool>`
+//! - `urn:logkeeper:domain:<domain>`: exactly one on a data-pool node's
+//!   certificate, none on a keeper's or control's (R88). A certificate that
+//!   breaks this rule yields no caller, so its handshake is refused.
 //!
-//! That triple is the whole identity (IDEAL L7): a certificate names who is
+//! That is the whole identity (IDEAL L7): a certificate names who is
 //! speaking, never what it may do. Keepers are the reserved pool `keepers`
 //! (`PoolId::KEEPERS`).
 //!
@@ -14,8 +17,8 @@
 //! from the authenticated peer certificate alone (`caller`); no message
 //! carries an identity as proof.
 //! It serves only callers of its own cell ([`serve_connection`]); what a
-//! caller may do to a segment follows from the segment's pool
-//! (`keeper::in_scope`, behind [`crate::SegmentService`]).
+//! caller may do to a segment follows from the segment's pool and storage
+//! domain (`keeper::in_scope`, behind [`crate::SegmentService`]).
 //! `Caller.key` is the SHA-256 of the certificate's SubjectPublicKeyInfo
 //! (`Transport::identity_id`), and `Caller.node` is the certificate's node UUID.
 //!

@@ -127,6 +127,7 @@ impl Split {
             key: [0; 32],
             node: NodeId(source.keeper.0),
             scope,
+            domain: None,
         };
         self.journals
             .receive(&caller, stream.clone(), view, mutation, view as i64)
@@ -176,6 +177,7 @@ impl Split {
             key: [0; 32],
             node: NodeId(9),
             scope: self.parent.scope.clone(),
+            domain: None,
         };
         self.journals
             .page(
@@ -305,6 +307,7 @@ fn a_closed_range_exposes_its_terminal_position_for_replay() {
         key: [0; 32],
         node: NodeId(9),
         scope: split.parent.scope.clone(),
+        domain: None,
     };
     let tail = || {
         split
@@ -454,6 +457,7 @@ fn interval_lookup_only_includes_intersecting_leaves_and_held_predecessors() {
         key: [0; 32],
         node: NodeId(9),
         scope: split.parent.scope.clone(),
+        domain: None,
     };
     let held = [split.parent.clone(), split.parent.clone()];
     let lookup = |scope: &Scope, held: &[AdvanceStream]| {

@@ -106,6 +106,7 @@ impl Live {
             key: [0; 32],
             node: NodeId(source.keeper.0),
             scope,
+            domain: None,
         };
         self.journals
             .receive(&caller, self.stream.clone(), view, mutation, NOW)
@@ -128,6 +129,7 @@ impl Live {
             key: [0; 32],
             node: NodeId(9),
             scope: self.stream.scope.clone(),
+            domain: None,
         }
     }
 

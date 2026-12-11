@@ -60,6 +60,7 @@ impl World {
             self.keys.clone(),
             KeeperSet::new(self.keepers.members()),
             cell(),
+            logkeeper_contract::DomainId::new("domain").unwrap(),
             pool,
             config,
             self.keepers.identities(),

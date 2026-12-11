@@ -539,9 +539,10 @@ The role traits group the methods by operation.
 | `fence`, `trim`, `drop_segment` | `Maintenance` |
 | `witness` | `Clock` |
 
-In `LOG_FORMAT = 21`, `SegmentGenesis`, `SegmentHeader` and `HeadRecord`
-encode the feed key immediately after the database reference as a u8 length followed by the bytes.
-Older formats are refused. Segment IDs use `logkeeper/segment/v21\0`, head records use
+In `LOG_FORMAT = 22`, `SegmentGenesis` and `SegmentHeader` encode the storage domain (R88) and
+then the feed key immediately after the database reference, each as a u8 length followed by the
+bytes; `HeadRecord` encodes the feed key there. Older formats are refused. Segment IDs use
+`logkeeper/segment/v22\0`, head records use
 `logkeeper/head/v21\0`, and inclusion proofs use `logkeeper/proof/v20\0`.
 
 | Boundary | Plaintext commitment contract |
@@ -676,8 +677,8 @@ signatures are standard, so this changes no bytes on the wire or at rest. `Signe
   predecessor links. `verify_with` allows `2 + 2 * walk.len() + steps.len()` root fetches, using the
   proof's encoded item counts, and returns `ProofError::RootFetchBudget` before issuing any excess fetch.
   `ProofError::ForkParent` covers a parent checkpoint mismatch.
-- Keeper fence and repair requests follow §4.5. Segment wire version `0xDD` and proof tag v20 require
-  log format 21. Keeper WAL generations use `LKSEGW27` and event version `0xE6`.
+- Keeper fence and repair requests follow §4.5. Segment wire version `0xDB` and proof tag v20 require
+  log format 22. Keeper WAL generations use `LKSEGW27` and event version `0xE6`.
   Checkpoints use `LKCUT017`, `LKSLOT08`, `LKADV003` and `LKAFLO01`.
 
 ---

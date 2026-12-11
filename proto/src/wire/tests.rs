@@ -18,6 +18,7 @@ use crate::segment::{Event, Fencing, SegRefusal, SegReply, SegRequest, SegState}
 
 fn genesis() -> SegmentGenesis {
     SegmentGenesis {
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         format: LOG_FORMAT,
         feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {

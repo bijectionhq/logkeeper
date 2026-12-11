@@ -37,11 +37,15 @@ fn caller(key: u8) -> Caller {
             // Callers 0x80 and up are out of scope.
             pool: PoolId::new(if key < 0x80 { "p" } else { "q" }).expect("a pool name"),
         },
+        // Out-of-scope callers are also in another storage domain, so no
+        // verb class admits them (R88).
+        domain: logkeeper_contract::DomainId::new(if key < 0x80 { "domain" } else { "other" }),
     }
 }
 
 fn genesis(nonce: u128) -> SegmentGenesis {
     SegmentGenesis {
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         format: LOG_FORMAT,
         feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {

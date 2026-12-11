@@ -14,7 +14,9 @@ impl Segments {
         genesis: SegmentGenesis,
     ) -> (SegReply, Vec<Event>) {
         let refused = |refusal| (SegReply::Refused(refusal), Vec::new());
-        if !in_scope(caller, &genesis) {
+        // R88: own scope includes the creator's certificate domain, so a
+        // genesis's domain is CA-attested by its creator.
+        if !in_scope(law::VerbClass::Own, caller, &genesis) {
             return refused(SegRefusal::NotInScope);
         }
         if genesis.format != LOG_FORMAT {

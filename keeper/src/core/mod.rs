@@ -5,11 +5,17 @@
 //! before replying, and replays events on restart.
 //!
 //! Rules, each decided here and nowhere else:
-//! - **Genesis**: in-scope caller, well-formed genesis (three members in three
-//!   distinct zones), valid predecessor evidence, this keeper a member under
-//!   its own zone. Tombstoned or fenced id refuses (`Fenced`).
+//! - **Scope** (IDEAL L7, R88): writes (`Genesis`, `Append`, `Beacon`,
+//!   prefix `Trim`) need a certificate of the genesis's own cell, storage
+//!   domain and pool; reads, `Fence`, `Repair` and `Drop` need one of its
+//!   cell and domain, in any pool ([`law::VerbClass`]). Another cell or
+//!   domain, or a reserved pool, is `NotInScope`.
+//! - **Genesis**: an own-scope caller whose certificate names the genesis's
+//!   domain, well-formed genesis (three members in three distinct zones),
+//!   valid predecessor evidence, this keeper a member under its own zone.
+//!   Tombstoned or fenced id refuses (`Fenced`).
 //! - **Writer key**: authorizes only under a certificate of the genesis's
-//!   own cell and pool (`in_scope`), else `NotInScope`.
+//!   own cell, domain and pool (`in_scope(Own, ..)`), else `NotInScope`.
 //! - **Append**: only the genesis writer's key, never after `fenced`, at
 //!   `accepted + 1` (retries of held positions must carry identical bytes),
 //!   with a valid `BatchSeal` (`SignKind::Batch`). On `Append` and `Repair`
@@ -174,15 +180,57 @@ fn tombstone(accepted: Lsn, commit: Lsn, last_masking: Lsn) -> SegState {
     }
 }
 
-/// Whether `caller` may act on a segment of `genesis` without being its
-/// writer: same cell and same pool (IDEAL L7). A reserved pool (`keepers`,
-/// `control`) names no database, so no segment is in its scope.
-fn in_scope(caller: &Caller, genesis: &SegmentGenesis) -> bool {
+/// Whether `caller` may act on a segment of `genesis` with a verb of
+/// `class` (IDEAL L7, R88): same cell and storage domain, and for an own-pool
+/// verb the same pool. A reserved pool (`keepers`, `control`) names no
+/// database, so no segment is in its scope; a caller whose certificate names
+/// no domain is in no domain.
+fn in_scope(class: law::VerbClass, caller: &Caller, genesis: &SegmentGenesis) -> bool {
     law::in_scope(
+        class,
         caller.scope.cell == genesis.db.cell,
+        caller.in_domain(&genesis.domain),
         caller.scope.pool == genesis.db.pool,
-        genesis.db.pool.is_reserved(),
+        genesis.db.pool.is_reserved() || caller.scope.pool.is_reserved(),
     )
+}
+
+/// The scope a segment request needs (R88): the writer's verbs stay in the
+/// genesis's own pool; reads, fences, repair and drop reach its whole
+/// storage domain.
+fn verb_class(request: &SegRequest) -> law::VerbClass {
+    match request {
+        SegRequest::Genesis { .. }
+        | SegRequest::Append { .. }
+        | SegRequest::Beacon { .. }
+        | SegRequest::Trim { .. } => law::VerbClass::Own,
+        SegRequest::Fence { .. }
+        | SegRequest::Repair { .. }
+        | SegRequest::Query { .. }
+        | SegRequest::Read { .. }
+        | SegRequest::PlainBatch { .. }
+        | SegRequest::Describe { .. }
+        | SegRequest::Drop { .. }
+        | SegRequest::Witness { .. }
+        | SegRequest::Owner(_) => law::VerbClass::Domain,
+    }
+}
+
+/// `(writer, scoped)` for `request` on a segment of `genesis`: the writer key
+/// counts only under an own-scope certificate; `scoped` is the request's
+/// class scope. `None` (`NotInScope`): the right key under a certificate out
+/// of its own scope, or a non-writer out of the request's scope (so a
+/// foreign pool's `Append`, `Beacon` or `Trim` is `NotInScope`, not
+/// `NotWriter`).
+fn authority(caller: &Caller, genesis: &SegmentGenesis, request: &SegRequest) -> Option<(bool, bool)> {
+    let own = in_scope(law::VerbClass::Own, caller, genesis);
+    let scoped = in_scope(verb_class(request), caller, genesis);
+    let key = caller.key == genesis.writer;
+    let writer = law::writer_authorized(key, own);
+    if (key && !writer) || (!writer && !scoped) {
+        return None;
+    }
+    Some((writer, scoped))
 }
 
 impl Segments {
@@ -338,15 +386,12 @@ impl Segments {
             }
             Some(Slot::Live(live)) => live,
         };
-        let scoped = in_scope(caller, &live.genesis);
         // The writer key authorizes only under a certificate of the
-        // segment's own cell and pool (IDEAL L7): a reissued or foreign
-        // certificate carrying the same key is not the writer.
-        let key = caller.key == live.genesis.writer;
-        let writer = law::writer_authorized(key, scoped);
-        if key && !writer {
+        // segment's own cell, domain and pool (IDEAL L7): a reissued or
+        // foreign certificate carrying the same key is not the writer.
+        let Some((writer, scoped)) = authority(caller, &live.genesis, request) else {
             return Err(refused(SegRefusal::NotInScope));
-        }
+        };
         Ok((live, writer, scoped))
     }
 }

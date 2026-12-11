@@ -2,7 +2,7 @@
 //! length-prefixed strings and bytes, members and database addresses, and
 //! the [`Cursor`] that reads them back. Crate-private.
 
-use crate::identity::{CellId, DbId, DbRef, KeeperId, Member, PoolId, Zone};
+use crate::identity::{CellId, DbId, DbRef, DomainId, KeeperId, Member, PoolId, Zone};
 
 pub(crate) fn put_str(out: &mut Vec<u8>, value: &str) {
     let len = u8::try_from(value.len()).unwrap_or(u8::MAX);
@@ -71,6 +71,9 @@ impl<'a> Cursor<'a> {
                 })
             })
             .collect()
+    }
+    pub(crate) fn domain(&mut self) -> Option<DomainId> {
+        DomainId::new(self.string()?)
     }
     pub(crate) fn db(&mut self) -> Option<DbRef> {
         Some(DbRef {

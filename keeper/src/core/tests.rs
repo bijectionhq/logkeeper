@@ -114,11 +114,13 @@ fn caller(key: u8, pool: &str) -> Caller {
             cell: CellId::new("c1").unwrap(),
             pool: PoolId::new(pool).unwrap(),
         },
+        domain: (!PoolId::new(pool).unwrap().is_reserved()).then(|| logkeeper_contract::DomainId::new("domain").unwrap()),
     }
 }
 
 fn genesis(predecessor: Predecessor, base: u64, writer_seed: u8) -> SegmentGenesis {
     SegmentGenesis {
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         format: LOG_FORMAT,
         feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
@@ -603,5 +605,116 @@ fn plaintext_root_mismatch_refuses_append_repair_replay_and_serving() {
         SegRequest::PlainBatch { segment: id, at: Lsn(1) },
     ] {
         assert_eq!(keeper.step(&w, 4, 0, request).0, SegReply::Refused(SegRefusal::PlainRootMismatch { seal }));
+    }
+}
+
+/// R88 tests 1, 3 and 4 (keeper): a node of another pool of the genesis's
+/// storage domain reads, fences, repairs and drops, but never creates,
+/// appends, beacons or trims; another domain does nothing; the writer key
+/// counts only in its own pool; a genesis's domain must be its creator's;
+/// a cross-pool fence waits out the writer's silence and then shuts the
+/// writer out.
+#[test]
+fn another_pool_of_the_domain_reads_fences_and_drops_but_never_writes() {
+    let ids = Arc::new(TestIdentities::new());
+    let id1 = Arc::new(ids.issue(KeeperId(1)));
+    let mut k1 = Segments::new(KeeperIdentity::signed(Zone::new("a").unwrap(), None, id1, ids.clone()), 1_000, 16);
+    let not_in_scope = SegReply::Refused(SegRefusal::NotInScope);
+
+    let g1 = genesis(Predecessor::Empty, 1, 1);
+    let segment = g1.id();
+    let w = caller(1, "p1");
+    let neighbour = caller(2, "p2");
+    let mut stranger = caller(3, "p2");
+    stranger.domain = logkeeper_contract::DomainId::new("other");
+    let mut stranger_same_pool = caller(4, "p1");
+    stranger_same_pool.domain = logkeeper_contract::DomainId::new("other");
+
+    // Test 3: a genesis whose domain is not its creator's is refused, as is
+    // a genesis for pool `p1` from a node of pool `p2`.
+    let mut elsewhere = g1.clone();
+    elsewhere.domain = logkeeper_contract::DomainId::new("other").unwrap();
+    assert_eq!(k1.step(&w, 0, 0, SegRequest::Genesis { genesis: elsewhere }).0, not_in_scope);
+    assert_eq!(k1.step(&neighbour, 0, 0, SegRequest::Genesis { genesis: g1.clone() }).0, not_in_scope);
+    assert_eq!(k1.step(&w, 0, 0, SegRequest::Genesis { genesis: g1.clone() }).0, SegReply::Created);
+
+    let mut tw = TestWriter::new(1, &g1);
+    let first = tw.append(vec![logkeeper_testkit::sealed_fixture(false, b"ct1")], Lsn(0));
+    assert!(matches!(k1.step(&w, 10, 0, first.clone()).0, SegReply::Accepted { accepted: Lsn(1), .. }));
+
+    // Test 1: reads are domain verbs.
+    let reads = [
+        SegRequest::Query { segment },
+        SegRequest::Read { segment, from: Lsn(1), max: 8 },
+        SegRequest::Describe { segment },
+        SegRequest::PlainBatch { segment, at: Lsn(1) },
+    ];
+    for request in reads.clone() {
+        assert_ne!(k1.step(&neighbour, 20, 0, request.clone()).0, not_in_scope, "{request:?}");
+        // Test 2: another storage domain, in another pool or the same one.
+        assert_eq!(k1.step(&stranger, 20, 0, request.clone()).0, not_in_scope, "{request:?}");
+        assert_eq!(k1.step(&stranger_same_pool, 20, 0, request.clone()).0, not_in_scope, "{request:?}");
+    }
+    // Writes stay with the genesis's pool: `Append`, `Beacon` (the seal
+    // carrier) and prefix `Trim` are `NotInScope`, not `NotWriter`.
+    for request in [first.clone(), tw.beacon(Lsn(1)), SegRequest::Trim { segment, through: Lsn(0) }] {
+        assert_eq!(k1.step(&neighbour, 20, 0, request.clone()).0, not_in_scope, "{request:?}");
+    }
+    // Test 3: the writer's key under its other-pool certificate is not the
+    // writer, for writes and reads alike.
+    let writer_elsewhere = caller(1, "p2");
+    let second = tw.append(vec![logkeeper_testkit::sealed_fixture(false, b"ct2")], Lsn(1));
+    assert_eq!(k1.step(&writer_elsewhere, 20, 0, second.clone()).0, not_in_scope);
+    assert_eq!(k1.step(&writer_elsewhere, 20, 0, SegRequest::Query { segment }).0, not_in_scope);
+
+    // Test 4: a cross-pool non-writer fence waits `quiet_ms` of the
+    // writer's silence...
+    assert!(matches!(
+        k1.step(&neighbour, 500, 0, SegRequest::Fence { segment }).0,
+        SegReply::Refused(SegRefusal::NotSilent { .. })
+    ));
+    assert_eq!(k1.step(&stranger, 2_000, 10_000, SegRequest::Fence { segment }).0, not_in_scope);
+    assert!(!k1.state(segment).unwrap().is_fenced());
+    // ...then fences, and the old writer's next append is `Fenced`.
+    let SegReply::State(fenced) = k1.step(&neighbour, 2_000, 10_000, SegRequest::Fence { segment }).0 else {
+        panic!("a domain fence after silence fences");
+    };
+    assert!(fenced.is_fenced());
+    assert_eq!(k1.step(&w, 2_001, 10_000, second).0, SegReply::Refused(SegRefusal::Fenced));
+    // Repair is a domain verb; another domain's repair is refused.
+    let SegRequest::Append { records, seal, .. } = first else { unreachable!() };
+    let repair = SegRequest::Repair { segment, at: Lsn(1), records, seals: vec![seal] };
+    assert_ne!(k1.step(&neighbour, 2_002, 10_000, repair.clone()).0, not_in_scope);
+    assert_eq!(k1.step(&stranger, 2_002, 10_000, repair).0, not_in_scope);
+    // Drop is a domain verb: refused from another domain, admitted from a
+    // neighbour pool.
+    assert_eq!(k1.step(&stranger, 2_003, 10_000, SegRequest::Drop { segment }).0, not_in_scope);
+    assert_ne!(k1.step(&neighbour, 2_003, 10_000, SegRequest::Drop { segment }).0, not_in_scope);
+}
+
+/// R88 test 2 (keeper): a reserved pool's certificate (`keepers`,
+/// `control`) and a caller of another cell have no standing on any segment,
+/// whatever the verb.
+#[test]
+fn reserved_pools_and_other_cells_have_no_segment_standing() {
+    let ids = Arc::new(TestIdentities::new());
+    let id1 = Arc::new(ids.issue(KeeperId(1)));
+    let mut k1 = Segments::new(KeeperIdentity::signed(Zone::new("a").unwrap(), None, id1, ids.clone()), 1_000, 16);
+    let not_in_scope = SegReply::Refused(SegRefusal::NotInScope);
+    let g1 = genesis(Predecessor::Empty, 1, 1);
+    let segment = g1.id();
+    assert_eq!(k1.step(&caller(1, "p1"), 0, 0, SegRequest::Genesis { genesis: g1 }).0, SegReply::Created);
+    let mut other_cell = caller(5, "p1");
+    other_cell.scope.cell = CellId::new("c2").unwrap();
+    for who in [caller(6, PoolId::KEEPERS), caller(7, PoolId::CONTROL), other_cell] {
+        for request in [
+            SegRequest::Query { segment },
+            SegRequest::Describe { segment },
+            SegRequest::Fence { segment },
+            SegRequest::Drop { segment },
+            SegRequest::Trim { segment, through: Lsn(0) },
+        ] {
+            assert_eq!(k1.step(&who, 5_000, 10_000, request.clone()).0, not_in_scope, "{who:?} {request:?}");
+        }
     }
 }

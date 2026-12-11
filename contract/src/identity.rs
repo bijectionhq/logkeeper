@@ -3,8 +3,10 @@
 //! database's address ([`DbId`], [`DbRef`]), and a CA-bound identity as a
 //! signer (`IDEAL.md` §0.3 item 2).
 //!
-//! A certificate's key names `{cell, pool, node}` and nothing else (IDEAL
-//! L7). Keepers are the reserved pool `keepers`.
+//! A certificate's key names `{cell, domain, pool, node}` and nothing else
+//! (IDEAL L7, amended by R88). Keepers are the reserved pool `keepers`; a
+//! keeper or control certificate names no storage domain, and a data-pool
+//! certificate must name exactly one.
 //!
 //! - [`IdentitySigner::sign`] signs `(kind, bytes)` using [`crate::SignKind`]
 //!   and returns an [`IdentitySignature`]: the certificate chain (leaf
@@ -96,6 +98,56 @@ scope_name!(
     Zone
 );
 
+/// A storage domain: the pools that share one data bucket, key home
+/// (`keys/<domain>/`) and KMS key. The same string as `keyhome::KeyHome::domain`
+/// and RTDB's create-only `PoolDomain` binding, written in a data-pool node
+/// certificate as `urn:logkeeper:domain:<domain>` by the cell CA's issuer
+/// and in every segment genesis (R88). One path segment: 1 to
+/// `MAX_SCOPE_NAME` bytes of ASCII letters, digits, `-`, `_` and `.`, never
+/// `.` or `..`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DomainId(String);
+
+impl DomainId {
+    /// A domain name that is one path segment, else `None`.
+    pub fn new(name: impl Into<String>) -> Option<Self> {
+        let name = name.into();
+        let segment = valid_scope_name(&name)
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        segment.then_some(Self(name))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for DomainId {
+    type Error = String;
+
+    fn try_from(name: String) -> std::result::Result<Self, String> {
+        Self::new(name).ok_or_else(|| "invalid DomainId".to_owned())
+    }
+}
+
+impl From<DomainId> for String {
+    fn from(domain: DomainId) -> String {
+        domain.0
+    }
+}
+
+impl fmt::Display for DomainId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
 impl PoolId {
     /// The reserved pool of keepers: the only certificates that serve the
     /// segment wire and sign fence replies.
@@ -130,8 +182,8 @@ pub type IdentityId = KeyDigest;
 
 /// The authenticated peer of one keeper request, as the transport derives it
 /// from its mTLS session. A certificate names who is speaking
-/// (`{cell, pool, node}`), never what it may do: what a caller may do follows
-/// from its key, cell and pool.
+/// (`{cell, domain, pool, node}`), never what it may do: what a caller may do
+/// follows from its key, cell, domain and pool.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Caller {
     pub key: KeyDigest,
@@ -139,6 +191,19 @@ pub struct Caller {
     pub node: NodeId,
     /// The cell and pool the certificate names.
     pub scope: Scope,
+    /// The storage domain the certificate names
+    /// (`urn:logkeeper:domain:<domain>`, R88): `Some` for a data-pool node,
+    /// `None` for a reserved pool (`keepers`, `control`). The transport
+    /// refuses a data-pool certificate without one.
+    pub domain: Option<DomainId>,
+}
+
+impl Caller {
+    /// Whether this caller's certificate names `domain`. A caller without a
+    /// domain (a reserved pool) is in no domain.
+    pub fn in_domain(&self, domain: &DomainId) -> bool {
+        self.domain.as_ref() == Some(domain)
+    }
 }
 
 /// A database's id: opaque, 128 bits, never reused.

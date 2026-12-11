@@ -65,6 +65,7 @@ impl Log {
                 return Err(last_error);
             };
             let genesis = SegmentGenesis {
+                domain: self.heads.domain.clone(),
                 format: LOG_FORMAT,
                 db: db.clone(),
                 feed_key: feed_key.clone(),

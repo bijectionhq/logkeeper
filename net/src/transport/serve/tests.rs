@@ -39,6 +39,7 @@ fn caller() -> Caller {
             cell: CellId::new("c").unwrap(),
             pool: PoolId::new("p").unwrap(),
         },
+        domain: Some(logkeeper_contract::DomainId::new("domain").unwrap()),
     }
 }
 

@@ -232,6 +232,7 @@ mod tests {
             Arc::new(MemorySegmentKeys::new()),
             KeeperSet::new(members.clone()),
             db.cell.clone(),
+            logkeeper_contract::DomainId::new("domain").unwrap(),
             db.pool.clone(),
             LogConfig::new(Duration::from_secs(30)),
             Arc::new(TestIdentities::new()),
@@ -243,6 +244,7 @@ mod tests {
         let segment = SegmentRef::new(SegmentGenesis {
             format: LOG_FORMAT,
             db: db.clone(),
+            domain: log.heads.domain.clone(),
             feed_key: feed_key.clone(),
             writer: port.key(),
             writer_node: port.node(),

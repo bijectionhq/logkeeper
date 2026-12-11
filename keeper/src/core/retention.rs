@@ -15,7 +15,7 @@ impl Segments {
     ) -> Decision {
         if let SegRequest::Genesis { genesis } = &request
             && genesis.format == logkeeper_contract::LOG_FORMAT
-            && in_scope(caller, genesis)
+            && in_scope(logkeeper_law::VerbClass::Own, caller, genesis)
             && !self.slots.contains_key(&genesis.id())
         {
             let issued_ms = (genesis.nonce >> 64) as u64;

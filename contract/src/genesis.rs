@@ -3,8 +3,8 @@
 
 use crate::feed_key::FeedKey;
 use crate::basis::Predecessor;
-use crate::codec::{Cursor, put_db, put_members};
-use crate::identity::{DbRef, KeeperId, KeyDigest, Member, NodeId};
+use crate::codec::{Cursor, put_db, put_members, put_str};
+use crate::identity::{DbRef, DomainId, KeeperId, KeyDigest, Member, NodeId};
 use crate::segment::{LOG_FORMAT, Lsn, MEMBERS, SegmentHeader, SegmentId};
 
 /// A segment's genesis. Created at the members before any head names the
@@ -15,6 +15,11 @@ pub struct SegmentGenesis {
     pub format: u16,
     /// The database; its cell and pool are the segment's scope.
     pub db: DbRef,
+    /// The storage domain of `db.pool` (R88). Keepers admit the genesis only
+    /// from a creator whose certificate names this domain, so it is
+    /// CA-attested; reads, fences, repair and drop are then admitted from any
+    /// pool of the domain.
+    pub domain: DomainId,
     pub feed_key: FeedKey,
     /// The only key whose `append` keepers admit.
     pub writer: KeyDigest,
@@ -42,6 +47,7 @@ impl SegmentGenesis {
         SegmentHeader {
             format: self.format,
             db: self.db.clone(),
+            domain: self.domain.clone(),
             feed_key: self.feed_key.clone(),
             writer: self.writer,
             writer_node: self.writer_node,
@@ -58,6 +64,7 @@ impl SegmentGenesis {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(&self.format.to_be_bytes());
         put_db(&mut out, &self.db);
+        put_str(&mut out, self.domain.as_str());
         self.feed_key.put(&mut out);
         out.extend_from_slice(&self.writer);
         out.extend_from_slice(&self.writer_node.0.to_be_bytes());
@@ -84,6 +91,7 @@ impl SegmentGenesis {
         Some(Self {
             format,
             db: input.db()?,
+            domain: input.domain()?,
             feed_key: FeedKey::read(input)?,
             writer: input.array()?,
             writer_node: NodeId(input.u128()?),

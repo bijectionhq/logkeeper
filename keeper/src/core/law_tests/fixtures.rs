@@ -37,6 +37,7 @@ pub(super) fn caller(key: u8) -> Caller {
             cell: CellId::new("c").unwrap(),
             pool: PoolId::new("p").unwrap(),
         },
+        domain: Some(logkeeper_contract::DomainId::new("domain").unwrap()),
     }
 }
 
@@ -46,6 +47,7 @@ fn root_at(through: u64, masking_base: u64) -> Predecessor {
     }
     let prev_signer = Signer::from_seed(&[7; 32]);
     let prev_genesis = SegmentGenesis {
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         format: LOG_FORMAT,
         feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
@@ -95,6 +97,7 @@ fn root_at(through: u64, masking_base: u64) -> Predecessor {
 
 pub(super) fn genesis(base: u64, masking_base: u64, nonce: u128) -> SegmentGenesis {
     SegmentGenesis {
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         format: LOG_FORMAT,
         feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {

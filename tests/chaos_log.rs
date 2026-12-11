@@ -1434,6 +1434,7 @@ async fn inject_equivocation(
     }
     let signer = Signer::from_seed(&rng.nonce32());
     let genesis = SegmentGenesis {
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         format: LOG_FORMAT,
         feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
@@ -1982,6 +1983,7 @@ async fn scale_churn(seed: u64, counts: &mut LocalCounts) {
         Arc::new(logkeeper_testkit::MemorySegmentKeys::new()),
         KeeperSet::new(Vec::new()),
         cell(),
+        logkeeper_testkit::test_domain(),
         pool(),
         cfg,
         keepers.identities(),
@@ -2400,6 +2402,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 segment_keys.clone(),
                 KeeperSet::new(keepers.members()),
                 cell(),
+                logkeeper_testkit::test_domain(),
                 pool(),
                 cfg.clone(),
                 verifier.clone(),

@@ -217,12 +217,28 @@ impl MemoryKeepers {
         self.0.quiet_ms
     }
 
-    /// A port acting as `key` (node `node`) inside `{cell, pool}`.
+    /// A port acting as `key` (node `node`) inside `{cell, pool}`, in the
+    /// fixtures' storage domain [`crate::TEST_DOMAIN`] (none for a reserved
+    /// pool).
     pub fn port(
         &self,
         key: KeyDigest,
         node: NodeId,
         cell: CellId,
+        pool: PoolId,
+    ) -> Arc<MemoryPort> {
+        let domain = (!pool.is_reserved()).then(crate::test_domain);
+        self.port_in(key, node, cell, domain, pool)
+    }
+
+    /// A port acting as `key` (node `node`) inside `{cell, pool}`, whose
+    /// certificate names `domain` (R88: another domain is out of scope).
+    pub fn port_in(
+        &self,
+        key: KeyDigest,
+        node: NodeId,
+        cell: CellId,
+        domain: Option<logkeeper_contract::DomainId>,
         pool: PoolId,
     ) -> Arc<MemoryPort> {
         Arc::new(MemoryPort {
@@ -231,6 +247,7 @@ impl MemoryKeepers {
                 key,
                 node,
                 scope: logkeeper_contract::Scope { cell, pool },
+                domain,
             },
         })
     }

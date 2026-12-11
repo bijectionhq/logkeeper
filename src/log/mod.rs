@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use logkeeper_contract::{
-    CellId, D_SEG, DbRef, HeadRecord, HeadSlot, IdentityVerifier, KeeperId, KeyDigest, Lsn,
+    CellId, D_SEG, DbRef, DomainId, HeadRecord, HeadSlot, IdentityVerifier, KeeperId, KeyDigest, Lsn,
     MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, ReadResult, Refusal, RootFetch, SegmentId,
     SegmentKeyError, SegmentKeys, SegmentRef, UnknownCause, WITNESS_REUSE, Witnessed, WriteError,
 };
@@ -260,6 +260,9 @@ impl KeeperSet {
 struct HeadAuthority {
     registers: Arc<dyn Objects>,
     cell: CellId,
+    /// The storage domain the node's certificate names (R88): written into
+    /// every genesis this node creates.
+    domain: DomainId,
     pool: PoolId,
     verifier: Arc<dyn IdentityVerifier>,
     roots: Arc<dyn RootFetch>,
@@ -364,7 +367,8 @@ fn random_nonce() -> u128 {
 }
 
 impl Log {
-    /// A handle for the node behind `port`, in `{cell, pool}`, sealing and
+    /// A handle for the node behind `port`, in `{cell, pool}` of storage
+    /// domain `domain` (the one its certificate names, R88), sealing and
     /// opening per-segment payloads via `segment_keys`, and fetching root
     /// objects for [`Checkpoint::verify`](logkeeper_contract::Checkpoint::verify) through `roots` (`NoRoots` fails
     /// closed: every verification that needs a root is `RootUnavailable`).
@@ -375,6 +379,7 @@ impl Log {
         segment_keys: Arc<dyn SegmentKeys>,
         keepers: KeeperSet,
         cell: CellId,
+        domain: DomainId,
         pool: PoolId,
         config: LogConfig,
         verifier: Arc<dyn IdentityVerifier>,
@@ -389,6 +394,7 @@ impl Log {
         let heads = Arc::new(HeadAuthority {
             registers,
             cell: cell.clone(),
+            domain,
             pool,
             verifier: verifier.clone(),
             roots,

@@ -77,6 +77,7 @@ impl MemoryLog {
                         seed[16..].copy_from_slice(&writer[..16]);
                         let signer = logkeeper_contract::Signer::from_seed(&seed);
                         let genesis = SegmentGenesis {
+                            domain: crate::test_domain(),
                             format: LOG_FORMAT,
                             db: db.clone(),
                             feed_key: feed_key.clone(),

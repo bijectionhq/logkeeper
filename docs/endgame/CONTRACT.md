@@ -82,13 +82,14 @@ with the design partner's conditions:
 - **Segment** has a fixed writer key digest (`writer`), a fresh Ed25519
   `segment_key`, a fresh 256-bit data key `K_S` stored in the key home, and
   `MEMBERS = 3` keepers across three distinct zones (`QUORUM = 2`).
-  - `SegmentGenesis` carries `format = LOG_FORMAT`, `db`, `feed_key`, `writer`,
+  - `SegmentGenesis` carries `format = LOG_FORMAT`, `db`, `domain` (the
+    storage domain of `db.pool`, R88), `feed_key`, `writer`,
     `writer_node`, `segment_key`, `base` (`E + 1`), `predecessor`, `members`,
     `masking_base`, and `nonce`.
   - `SegmentHeader` is the fixed-size commitment to every field of
     `SegmentGenesis`, replacing `predecessor` with `predecessor_digest = SHA-256(predecessor.bytes())`.
   - `SegmentGenesis::id() == SegmentHeader::id()`: first 16 bytes of
-    `SHA-256("logkeeper/segment/v21\0" ‖ SegmentHeader::bytes())`.
+    `SHA-256("logkeeper/segment/v22\0" ‖ SegmentHeader::bytes())`.
   - `Predecessor` is one of:
     - `Empty`: first segment woken from `Cold { basis: Empty }`.
     - `Checkpoint(Box<Checkpoint>)`: woken from `Cold { basis: Checkpoint(cp) }`.
@@ -105,18 +106,28 @@ with the design partner's conditions:
 - **Annex:** `set_annex(db, expected, annex)` replaces at most `MAX_HEAD_ANNEX`
   opaque host-owned bytes on Hot or Cold while preserving the head state.
   An annex CAS never produces a lifecycle event. See [Head annex](HEADS-v1.md#head-annex).
-- **Identity (IDEAL L7):** a peer is exactly the `{cell, pool, node}` its
-  CA-issued certificate names (`urn:logkeeper:cell`, `pool`, `node` URI
-  SANs). A certificate names who is speaking, never what it may do: there is
-  no role SAN, and a leftover `urn:logkeeper:role:` SAN is ignored.
+- **Identity (IDEAL L7, amended by R88):** a peer is exactly the
+  `{cell, domain, pool, node}` its CA-issued certificate names
+  (`urn:logkeeper:cell`, `domain`, `pool`, `node` URI SANs). A data-pool
+  certificate names exactly one storage domain (`DomainId`, one path segment,
+  the key home's domain); a `keepers` or `control` certificate names none; any
+  other certificate yields no caller. A certificate names who is speaking,
+  never what it may do: there is no role SAN, and a leftover
+  `urn:logkeeper:role:` SAN is ignored.
   - **Keepers** are the reserved pool `keepers`; `control` is reserved too.
     Neither names a database, so no segment is ever in their scope.
   - **Writer and reader requests** reach a keeper only from a certificate of
     the keeper's own cell; any other cell's connection is closed. Each request
-    is then authorized by the segment: its writer key, or a caller whose pool
-    is the segment's pool (`NotInScope` otherwise). The writer key counts
-    only under a certificate of the segment's own cell and pool: the right
-    key under another cell's or pool's certificate is refused `NotInScope`.
+    is then authorized by the segment: its writer key, or a caller in the
+    request's scope (`NotInScope` otherwise, `law::in_scope`). Writes
+    (`Genesis`, `Append`, `Beacon`, prefix `Trim`) are own-pool verbs: the
+    caller's cell, domain and pool are the genesis's. Reads (`Query`,
+    `Read`, `Describe`, `PlainBatch`), `Fence`, `Repair` and `Drop` are
+    domain verbs: any pool of the genesis's cell and storage domain (R88). A
+    keeper admits a `Genesis` only from a creator whose certificate names the
+    genesis's `domain`. The writer key counts only under a certificate of the
+    segment's own cell, domain and pool: the right key under another cell's,
+    domain's or pool's certificate is refused `NotInScope`.
   - **Keeper-only requests:** the keeper wire has none (repair is the
     fencing writer's, and fence replies are signed in the keeper's own
     reply), and no admin surface, so neither `keepers` nor `control` is
@@ -408,13 +419,13 @@ any member. API-v1 §5 classifies every refusal and gives the replay rule after 
 
 | Artifact | New Tag / Version | Older Refused |
 | --- | --- | --- |
-| `SegmentGenesis.format` | `LOG_FORMAT = 21` | `<= 20` |
+| `SegmentGenesis.format` | `LOG_FORMAT = 22` (adds the storage domain, R88) | `<= 21` |
 | `BatchSeal` | `last ‖ previous_last ‖ previous ‖ chain ‖ plain_root ‖ commit ‖ signature`, `BATCH_SEAL_BYTES = 184`, signed under `"logkeeper/batch/v3\0"` (HEADS-v1) | 152-byte `batch/v2`; 112-byte `batch/v1` |
 | Sealed record / payload AAD | `masking u8 ‖ nonce ‖ ct ‖ tag`, `"logkeeper/payload/v2\0"` | `nonce ‖ ct ‖ tag`, `v1` |
-| `SegmentId` hash tag | `"logkeeper/segment/v21\0"` | `<= v20` |
+| `SegmentId` hash tag | `"logkeeper/segment/v22\0"` | `<= v21` |
 | `HeadRecord` tag | `"logkeeper/head/v21\0"` | `<= v20` |
 | TLS ALPN | `logkeeper/kernel/3` | Every other identifier |
-| Segment request and reply bodies | `wire::VERSION = 0xDC` | Every other value |
+| Segment request and reply bodies | `wire::VERSION = 0xDB` | Every other value |
 | Keeper store and WAL events | Version byte `wire::STORE_VERSION = 1` follows every seven-byte keeper file kind and prefixes each event body | Every earlier tag |
 | `KeeperHint` tag | `"logkeeper/keeper-hint/v7\0"` | Every other tag |
 | `keyhome` keyring format | `KEYRING_FORMAT = 3` | `<= 2` |

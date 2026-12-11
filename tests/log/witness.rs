@@ -116,6 +116,7 @@ async fn a_witness_needs_a_quorum_of_zones_refuses_other_cells_and_writes_nothin
         world.segment_keys.clone(),
         KeeperSet::new(world.keepers.members()),
         other.clone(),
+        logkeeper_testkit::test_domain(),
         pool(),
         world.config.clone(),
         world.keepers.identities(),

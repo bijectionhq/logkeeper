@@ -105,12 +105,36 @@ fn keeper(
     issue(issuer, roots, id, "c", pool, &[])
 }
 
-/// A certificate naming `{cell, pool, node}` and any `extra` URI SANs.
+/// The storage domain every test data-pool certificate names (R88).
+const TEST_DOMAIN: &str = "domain";
+
+/// The domain SAN a certificate of `pool` carries by default: the test
+/// domain for a data pool, none for a reserved pool (R88).
+fn default_domain(pool: &str) -> Option<&'static str> {
+    (pool != PoolId::KEEPERS && pool != PoolId::CONTROL).then_some(TEST_DOMAIN)
+}
+
+/// A certificate naming `{cell, pool, node}`, the default storage domain of
+/// `pool`, and any `extra` URI SANs.
 fn issue(
     issuer: &Issuer<'_, KeyPair>,
     roots: &RootCertStore,
     id: u128,
     cell: &str,
+    pool: &str,
+    extra: &[&str],
+) -> NodeIdentity {
+    issue_in(issuer, roots, id, cell, default_domain(pool), pool, extra)
+}
+
+/// A certificate naming `{cell, pool, node}`, `domain` if any, and any
+/// `extra` URI SANs.
+fn issue_in(
+    issuer: &Issuer<'_, KeyPair>,
+    roots: &RootCertStore,
+    id: u128,
+    cell: &str,
+    domain: Option<&str>,
     pool: &str,
     extra: &[&str],
 ) -> NodeIdentity {
@@ -123,6 +147,7 @@ fn issue(
         format!("urn:logkeeper:pool:{pool}"),
     ]
     .into_iter()
+    .chain(domain.map(|domain| format!("urn:logkeeper:domain:{domain}")))
     .chain(extra.iter().map(|uri| (*uri).to_owned()))
     .map(|uri| SanType::URI(uri.try_into().unwrap()))
     .collect();
@@ -168,6 +193,7 @@ fn cert_pem_with_params(
         format!("urn:logkeeper:pool:{pool}"),
     ]
     .into_iter()
+    .chain(default_domain(pool).map(|domain| format!("urn:logkeeper:domain:{domain}")))
     .map(|uri| SanType::URI(uri.try_into().unwrap()))
     .collect();
     params.extended_key_usages = vec![
@@ -190,6 +216,7 @@ fn renew_pem(issuer: &Issuer<'_, KeyPair>, key_pem: &str, id: u128, pool: &str) 
         format!("urn:logkeeper:pool:{pool}"),
     ]
     .into_iter()
+    .chain(default_domain(pool).map(|domain| format!("urn:logkeeper:domain:{domain}")))
     .map(|uri| SanType::URI(uri.try_into().unwrap()))
     .collect();
     params.extended_key_usages = vec![
@@ -346,6 +373,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
         db: DbId(1),
     };
     let genesis = SegmentGenesis {
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         format: logkeeper_contract::LOG_FORMAT,
         feed_key: Default::default(),
         db: db.clone(),
@@ -659,6 +687,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
     let verifier = client_id.identity_verifier();
 
     let make_genesis = |suffix: u64| SegmentGenesis {
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         format: LOG_FORMAT,
         feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
@@ -823,6 +852,7 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
     };
     let genesis = |writer: &NodeIdentity, pool: &str, suffix: u64| SegmentGenesis {
         format: LOG_FORMAT,
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
             cell: CellId::new("c").unwrap(),
@@ -862,14 +892,49 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
         port(&reader).call(k10, SegRequest::Query { segment }).await,
         Ok(SegReply::State(_))
     ));
-    // Same cell, another pool: the segment's pool decides.
-    let stranger = issue(&issuer, &roots, 22, "c", "q", &[]);
+    // Same cell, another pool of the same storage domain (R88): reads are
+    // domain verbs and admitted; writes stay with the segment's own pool.
+    let neighbour = issue(&issuer, &roots, 22, "c", "q", &[]);
+    let neighbour_port = port(&neighbour);
+    assert!(matches!(
+        neighbour_port.call(k10, SegRequest::Query { segment }).await,
+        Ok(SegReply::State(_))
+    ));
+    assert_eq!(
+        neighbour_port
+            .call(k10, SegRequest::Trim { segment, through: Lsn(0) })
+            .await,
+        Ok(SegReply::Refused(SegRefusal::NotInScope))
+    );
+    // A genesis for a database of pool `p` from a node of pool `q`: `Genesis`
+    // is an own-pool verb.
+    assert_eq!(
+        neighbour_port
+            .call(k10, SegRequest::Genesis { genesis: genesis(&neighbour, "p", 3) })
+            .await,
+        Ok(SegReply::Refused(SegRefusal::NotInScope))
+    );
+    // Same cell, another storage domain: no verb is in scope.
+    let stranger = issue_in(&issuer, &roots, 24, "c", Some("other"), "q", &[]);
     assert_eq!(
         port(&stranger)
             .call(k10, SegRequest::Query { segment })
             .await,
         Ok(SegReply::Refused(SegRefusal::NotInScope))
     );
+    // A genesis naming another domain than its creator's certificate is
+    // refused: a genesis's domain is CA-attested by its creator (R88).
+    let mut elsewhere = genesis(&writer, "p", 4);
+    elsewhere.domain = logkeeper_contract::DomainId::new("other").unwrap();
+    assert_eq!(
+        writer_port
+            .call(k10, SegRequest::Genesis { genesis: elsewhere })
+            .await,
+        Ok(SegReply::Refused(SegRefusal::NotInScope))
+    );
+    // A data-pool certificate without a domain SAN names no caller, so no
+    // identity loads from it and no handshake admits it
+    // (`logkeeper_net`'s `a_data_pool_certificate_must_name_one_domain`).
     // Another cell: refused before any request, even for its own pool.
     let foreign = issue(&issuer, &roots, 23, "d", "p", &[]);
     assert!(
@@ -915,6 +980,7 @@ async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
         format!("urn:logkeeper:node:{}", uuid::Uuid::from_u128(10)),
         "urn:logkeeper:cell:c".into(),
         "urn:logkeeper:pool:p".into(),
+        "urn:logkeeper:domain:domain".into(),
     ]
     .into_iter()
     .map(|uri| SanType::URI(uri.try_into().unwrap()))
@@ -1087,6 +1153,7 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
             pool,
             cell: scope.cell.clone(),
         },
+        domain: None,
     };
     let transport = |caller| -> Arc<dyn Transport> {
         Arc::new(ViewTestTransport {
@@ -1369,6 +1436,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
             pool,
             cell: scope.cell.clone(),
         },
+        domain: None,
     };
     let transport = |caller| -> Arc<dyn Transport> {
         Arc::new(ViewTestTransport {
@@ -1465,6 +1533,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
 
     let signer = Signer::generate().unwrap();
     let genesis = SegmentGenesis {
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         format: logkeeper_contract::LOG_FORMAT,
         feed_key: FeedKey::new(b"a".to_vec()).unwrap(),
         db: DbRef {
@@ -1803,6 +1872,7 @@ async fn graceful_directory_drain_waits_for_every_owner_acknowledgement() {
                 cell: scope.cell.clone(),
                 pool: PoolId::new(PoolId::KEEPERS).unwrap(),
             },
+            domain: None,
         },
         endpoints: endpoints.clone(),
         block_markers: Arc::default(),

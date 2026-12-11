@@ -1,8 +1,7 @@
 use logkeeper_contract::{Lsn, PlainBatch, Record, SegmentGenesis, SegmentId};
-use logkeeper_law as law;
 use logkeeper_proto::{Event, SegRefusal, SegReply, SegRequest, SegState};
 
-use super::{Caller, Segments, Slot, in_scope, live::Live, refused, tombstone};
+use super::{Caller, Segments, Slot, authority, live::Live, refused, tombstone};
 
 impl Segments {
     pub fn live(&self) -> usize {
@@ -23,12 +22,9 @@ impl Segments {
             }
             Some(Slot::Live(live)) => live,
         };
-        let scoped = in_scope(caller, &live.genesis);
-        let key = caller.key == live.genesis.writer;
-        let writer = law::writer_authorized(key, scoped);
-        if key && !writer {
+        let Some((writer, scoped)) = authority(caller, &live.genesis, &request) else {
             return SegReply::Refused(SegRefusal::NotInScope);
-        }
+        };
         match request {
             SegRequest::Query { .. } => Self::query(live, writer, scoped).0,
             SegRequest::Read { from, max, .. } => Self::read(live, writer, scoped, from, max).0,

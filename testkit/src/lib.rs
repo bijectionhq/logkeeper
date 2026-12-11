@@ -40,6 +40,15 @@ pub use memory::{MemoryKeepers, MemoryPort};
 pub use reference::{MemoryLog, MemoryLogWorld};
 pub use segment_keys::MemorySegmentKeys;
 
+/// The storage domain every fixture's data pools share unless a test names
+/// another (R88).
+pub const TEST_DOMAIN: &str = "domain";
+
+/// [`TEST_DOMAIN`] as a [`logkeeper_contract::DomainId`].
+pub fn test_domain() -> logkeeper_contract::DomainId {
+    logkeeper_contract::DomainId::new(TEST_DOMAIN).expect("a valid domain name")
+}
+
 /// A stand-in sealed record for keeper-level tests: `masking u8 ‖ body`, where
 /// `body` stands for `nonce ‖ ct ‖ tag` (keepers never open it).
 pub fn sealed_fixture(masking: bool, body: &[u8]) -> Record {

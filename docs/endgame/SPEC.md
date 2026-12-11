@@ -139,11 +139,13 @@ segment compare the full `DbRef`. Its guarantees:
 ### 2.1 Segment Genesis & Fixed-Size `SegmentHeader`
 
 Each segment is named by `SegmentId` = first 16 bytes of
-`SHA-256("logkeeper/segment/v21\0" ‖ header.bytes())`, where `SegmentHeader`
+`SHA-256("logkeeper/segment/v22\0" ‖ header.bytes())`, where `SegmentHeader`
 carries:
 
 - `format: u16` (`LOG_FORMAT` from [the contract](CONTRACT.md#8-format--wire-versions-hard-cutover); older formats are refused)
 - `db: DbRef` (`cell`, `pool`, `db`)
+- `domain: DomainId` (the storage domain of `db.pool`, R88; CA-attested by
+  the creator's certificate)
 - `feed_key: FeedKey`, the immutable birth key bound to the segment id
 - `writer: KeyDigest` (writer mTLS SPKI SHA-256)
 - `writer_node: NodeId`
@@ -183,27 +185,35 @@ O(1) size across arbitrary park/wake cycles and daily `D_seg` rolls.
 
 Keepers persist events to `<data>/segments/wal-<generation>` (`LKSEGW27`
 with event version `0xE6`, CRC-32 framed, synced before reply) and serve
-`SegRequest` over mTLS 1.3 (segment wire `0xDD`).
+`SegRequest` over mTLS 1.3 (segment wire `0xDB`).
 
-**Identity (IDEAL L7).** A peer's identity is `{cell, pool, node}`, read from
-the URI SANs of its certificate; any role SAN is ignored. `keepers` and
+**Identity (IDEAL L7, amended by R88).** A peer's identity is
+`{cell, domain, pool, node}`, read from the URI SANs of its certificate; any
+role SAN is ignored. A data-pool certificate names exactly one storage domain
+(`urn:logkeeper:domain:<d>`, stamped by the cell CA's issuer from the pool's
+create-only domain binding); a reserved pool's names none; any other
+certificate yields no caller and its handshake fails. `keepers` and
 `control` are reserved pools: a keeper is a certificate of pool `keepers`,
 and no database lives in either reserved pool (a genesis naming one is
 refused). A keeper closes any connection whose certificate names another
 cell. Segment requests are then authorized by the writer key (the genesis's
-`writer`, the digest of the writer's certificate key) or by the genesis's
-`{cell, pool}` (`in_scope`: the certificate's cell and pool equal the
-segment's, which is never reserved). The writer key authorizes only under a
-certificate that is itself in scope: the right key under a certificate of
-another cell or pool (a reissue, say) is refused `NotInScope` on every
-request, Append, Fence and Repair included. Fence replies verify only under a
+`writer`, the digest of the writer's certificate key) or by scope
+(`in_scope`, by verb class): an own-pool verb (`Genesis`, `Append`,
+`Beacon`, prefix `Trim`) needs the certificate's cell, domain and pool to be
+the segment's; a domain verb (`Query`, `Read`, `Describe`, `PlainBatch`,
+`Fence`, `Repair`, `Drop`) needs its cell and domain, in any pool (R88). The
+segment's pool is never reserved, and a `Genesis` is admitted only from a
+creator whose certificate names its `domain`. The writer key authorizes only
+under a certificate in its own-pool scope: the right key under a certificate
+of another cell, domain or pool (a reissue, say) is refused `NotInScope` on
+every request, Append, Fence and Repair included. Fence replies verify only under a
 `keepers`-pool certificate, and node attestations only under a certificate of
 the database's cell and pool. There are no keeper-only or admin RPCs on the
 keeper wire today: no pool, `keepers` and `control` included, is granted
 anything beyond the writer and in-scope requests below.
 
 - **K1 (Append admission):** Only the genesis `writer` (its key, under a
-  certificate of the segment's cell and pool, else `NotInScope`) may append, only while
+  certificate of the segment's cell, domain and pool, else `NotInScope`) may append, only while
   unfenced, starting at `accepted + 1` (after verifying any held prefix matches
   exactly, else `Conflict`), with a valid `SignKind::Batch` `BatchSeal` whose
   chain matches the fold over the ciphertext records with `leaf = SHA-256(record.masking as u8 ‖ sealed)`

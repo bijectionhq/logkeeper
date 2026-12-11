@@ -85,19 +85,41 @@ pub fn held_prefix(accepted: u64, at: u64, len: u64) -> Option<u64> {
 
 // ---- K1, K2: writer scope ----------------------------------------------
 
-/// IDEAL L7: a caller is in a segment's scope iff its certificate's cell
-/// and pool are the genesis's, and that pool is not reserved (`keepers`,
-/// `control`).
+/// R88: the scope a keeper verb needs. A storage domain spans pools: the
+/// pools of a domain share one data bucket, key home and KMS key.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+pub enum VerbClass {
+    /// Writes to the segment: `Genesis`, `Append`, `SealBatch`, prefix
+    /// `Trim`. Only the genesis's own pool.
+    Own,
+    /// Reads, fences, repair and `Drop`: any pool of the genesis's storage
+    /// domain, so a node of another pool of the domain can read, fence and
+    /// take over a database (R88).
+    Domain,
+}
+
+/// IDEAL L7 (amended by R88): a caller is in a segment's scope iff its
+/// certificate's cell and storage domain are the genesis's, its pool is not
+/// reserved (`keepers`, `control`), and, for an [`VerbClass::Own`] verb, its
+/// pool is the genesis's. Another cell or domain is never in scope.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == (same_cell && same_pool && !reserved)
+    out == (same_cell && same_domain && !reserved
+        && (class == VerbClass::Domain || same_pool)),
+    out ==> same_cell && same_domain && !reserved,
 ))]
-pub fn in_scope(same_cell: bool, same_pool: bool, reserved: bool) -> bool {
-    same_cell && same_pool && !reserved
+pub fn in_scope(class: VerbClass, same_cell: bool, same_domain: bool, same_pool: bool, reserved: bool) -> bool {
+    let pool_ok = match class {
+        VerbClass::Own => same_pool,
+        VerbClass::Domain => true,
+    };
+    same_cell && !reserved && same_domain && pool_ok
 }
 
 /// IDEAL L7: the writer key authorizes (append, fence at any time, trim)
-/// only under a certificate that is itself in scope; the right key under a
-/// certificate of another cell or pool is refused `NotInScope`.
+/// only under a certificate that is itself in its own-pool scope
+/// (`in_scope(VerbClass::Own, ..)`); the right key under a certificate of
+/// another cell, domain or pool is refused `NotInScope`.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     out == (key_matches && scoped),
     out ==> scoped,
@@ -1233,14 +1255,41 @@ mod tests {
     #[test]
     fn the_writer_key_authorizes_only_in_scope() {
         for cell in [false, true] {
-            for pool in [false, true] {
-                for reserved in [false, true] {
-                    let scoped = in_scope(cell, pool, reserved);
-                    assert_eq!(scoped, cell && pool && !reserved);
-                    for key in [false, true] {
-                        assert_eq!(writer_authorized(key, scoped), key && scoped);
+            for domain in [false, true] {
+                for pool in [false, true] {
+                    for reserved in [false, true] {
+                        let own = in_scope(VerbClass::Own, cell, domain, pool, reserved);
+                        assert_eq!(own, cell && domain && pool && !reserved);
+                        let wide = in_scope(VerbClass::Domain, cell, domain, pool, reserved);
+                        assert_eq!(wide, cell && domain && !reserved);
+                        assert!(!own || wide, "an own-pool verb is never wider than a domain verb");
+                        for key in [false, true] {
+                            assert_eq!(writer_authorized(key, own), key && own);
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    /// R88 test 1 (law): another pool of the same domain is in scope for
+    /// reads, fences, repair and drop, and out of scope for writes.
+    #[test]
+    fn another_pool_of_the_domain_reads_and_fences_but_never_writes() {
+        assert!(in_scope(VerbClass::Domain, true, true, false, false));
+        assert!(!in_scope(VerbClass::Own, true, true, false, false));
+        assert!(!writer_authorized(true, in_scope(VerbClass::Own, true, true, false, false)));
+    }
+
+    /// R88 test 2 (law): another domain or cell, and a reserved pool, are
+    /// never in scope, for any verb class.
+    #[test]
+    fn another_domain_cell_or_a_reserved_pool_is_never_in_scope() {
+        for class in [VerbClass::Own, VerbClass::Domain] {
+            for pool in [false, true] {
+                assert!(!in_scope(class, true, false, pool, false));
+                assert!(!in_scope(class, false, true, pool, false));
+                assert!(!in_scope(class, true, true, pool, true));
             }
         }
     }

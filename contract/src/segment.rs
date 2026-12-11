@@ -8,10 +8,11 @@
 //! `crate::verify`: they answer with a `Refusal`, which sits above every
 //! type it names.
 
-use crate::codec::{Cursor, put_db, put_members};
+use crate::codec::{Cursor, put_db, put_members, put_str};
 use crate::feed_key::FeedKey;
 use crate::identity::{
-    DbRef, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, KeyDigest, Member, NodeId,
+    DbRef, DomainId, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, KeyDigest, Member,
+    NodeId,
 };
 use crate::sign::{SignKind, Signature, Signer, verify_signature};
 use bytes::Bytes;
@@ -104,7 +105,8 @@ impl AsRef<[u8]> for Record {
 /// The format of segment geneses and head values this build writes and
 /// reads (L8). A keeper or node refuses any format it does not know.
 /// Format 21 binds `Record.masking` directly into the ciphertext chain.
-pub const LOG_FORMAT: u16 = 21;
+/// Format 22 adds the storage domain to the genesis and header (R88).
+pub const LOG_FORMAT: u16 = 22;
 
 /// A segment's member count: one keeper per zone.
 pub const MEMBERS: usize = 3;
@@ -112,7 +114,7 @@ pub const MEMBERS: usize = 3;
 /// A quorum of a segment: any two of its three members.
 pub const QUORUM: usize = 2;
 
-/// A segment's id: first 16 bytes of `SHA-256("logkeeper/segment/v21\0" ‖
+/// A segment's id: first 16 bytes of `SHA-256("logkeeper/segment/v22\0" ‖
 /// canonical header)`. Commits to every field of the genesis including the
 /// predecessor digest.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -128,7 +130,7 @@ impl fmt::Display for SegmentId {
 /// A SHA-256 digest.
 pub type Digest32 = [u8; 32];
 
-const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v21\0";
+const SEGMENT_TAG: &[u8] = b"logkeeper/segment/v22\0";
 
 const CHAIN_TAG: &[u8] = b"logkeeper/chain/v1\0";
 
@@ -143,6 +145,8 @@ const CHAIN_TAG: &[u8] = b"logkeeper/chain/v1\0";
 pub struct SegmentHeader {
     pub format: u16,
     pub db: DbRef,
+    /// The storage domain (R88), as in [`SegmentGenesis::domain`].
+    pub domain: DomainId,
     pub feed_key: FeedKey,
     pub writer: KeyDigest,
     pub writer_node: NodeId,
@@ -159,6 +163,7 @@ impl SegmentHeader {
     pub fn put(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.format.to_be_bytes());
         put_db(out, &self.db);
+        put_str(out, self.domain.as_str());
         self.feed_key.put(out);
         out.extend_from_slice(&self.writer);
         out.extend_from_slice(&self.writer_node.0.to_be_bytes());
@@ -184,6 +189,7 @@ impl SegmentHeader {
         Some(Self {
             format,
             db: input.db()?,
+            domain: input.domain()?,
             feed_key: FeedKey::read(input)?,
             writer: input.array()?,
             writer_node: NodeId(input.u128()?),
@@ -202,7 +208,7 @@ impl SegmentHeader {
         input.0.is_empty().then_some(header)
     }
 
-    /// First 16 bytes of `SHA-256("logkeeper/segment/v21\0" ‖ canonical header)`.
+    /// First 16 bytes of `SHA-256("logkeeper/segment/v22\0" ‖ canonical header)`.
     pub fn id(&self) -> SegmentId {
         let mut hasher = Sha256::new();
         hasher.update(SEGMENT_TAG);

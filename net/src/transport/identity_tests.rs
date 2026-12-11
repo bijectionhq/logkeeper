@@ -56,6 +56,20 @@ fn try_issue(
     pool: &str,
     extra: &[&str],
 ) -> std::io::Result<NodeIdentity> {
+    try_issue_in(issuer, roots, id, cell, default_domain(pool), pool, extra)
+}
+
+/// A certificate naming exactly `{cell, pool, node}`, the domain SAN
+/// `domain` if any, and `extra`.
+fn try_issue_in(
+    issuer: &Issuer<'_, KeyPair>,
+    roots: &RootCertStore,
+    id: u128,
+    cell: &str,
+    domain: Option<String>,
+    pool: &str,
+    extra: &[&str],
+) -> std::io::Result<NodeIdentity> {
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::default();
     let uuid = uuid::Uuid::from_u128(id);
@@ -65,6 +79,7 @@ fn try_issue(
         format!("urn:logkeeper:pool:{pool}"),
     ]
     .into_iter()
+    .chain(domain)
     .chain(extra.iter().map(|uri| (*uri).to_owned()))
     .map(|uri| SanType::URI(uri.try_into().unwrap()))
     .collect();
@@ -128,6 +143,7 @@ fn a_fence_certificate_survives_the_keepers_certificate_renewal() {
     );
     let verifier = one.identity_verifier();
     let segment = SegmentRef::new(SegmentGenesis {
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         format: LOG_FORMAT,
         feed_key: logkeeper_contract::FeedKey::default(),
         db: DbRef {
@@ -209,6 +225,7 @@ fn cert_pem(issuer: &Issuer<'_, KeyPair>, id: u128, pool: &str) -> (String, Stri
         format!("urn:logkeeper:pool:{pool}"),
     ]
     .into_iter()
+    .chain(default_domain(pool))
     .map(|uri| SanType::URI(uri.try_into().unwrap()))
     .collect();
     params.extended_key_usages = vec![
@@ -302,6 +319,34 @@ fn identity_is_cell_pool_and_node() {
     let keeper = issue(&issuer, &roots, 8, "c", PoolId::KEEPERS, &[]);
     assert!(keeper.named.is_keeper());
     assert!(keeper.acceptor().is_ok());
+}
+
+/// R88 test 2 (certificates): a data-pool certificate names exactly one
+/// storage domain and a reserved pool's names none; any other certificate
+/// yields no caller, so no identity loads from it and no handshake admits it.
+#[test]
+fn a_data_pool_certificate_must_name_one_domain() {
+    let (issuer, roots) = ca();
+    let domain = |name: &str| Some(format!("urn:logkeeper:domain:{name}"));
+    let node = try_issue_in(&issuer, &roots, 7, "c", domain("d1"), "p", &[]).unwrap();
+    assert_eq!(node.caller().domain, logkeeper_contract::DomainId::new("d1"));
+    assert!(node.caller().in_domain(&logkeeper_contract::DomainId::new("d1").unwrap()));
+    assert!(!node.caller().in_domain(&logkeeper_contract::DomainId::new("d2").unwrap()));
+    // A data pool without a domain, with two, or with a domain that is not
+    // one path segment.
+    assert!(try_issue_in(&issuer, &roots, 7, "c", None, "p", &[]).is_err());
+    assert!(
+        try_issue_in(&issuer, &roots, 7, "c", domain("d1"), "p", &["urn:logkeeper:domain:d2"])
+            .is_err()
+    );
+    assert!(try_issue_in(&issuer, &roots, 7, "c", domain(".."), "p", &[]).is_err());
+    assert!(try_issue_in(&issuer, &roots, 7, "c", domain("a/b"), "p", &[]).is_err());
+    // A keeper or control certificate names no domain.
+    let keeper = try_issue_in(&issuer, &roots, 8, "c", None, PoolId::KEEPERS, &[]).unwrap();
+    assert_eq!(keeper.caller().domain, None);
+    for reserved in [PoolId::KEEPERS, PoolId::CONTROL] {
+        assert!(try_issue_in(&issuer, &roots, 8, "c", domain("d1"), reserved, &[]).is_err());
+    }
 }
 
 #[test]
@@ -543,6 +588,7 @@ fn leaf_pem(
         format!("urn:logkeeper:pool:{pool}"),
     ]
     .into_iter()
+    .chain(default_domain(pool))
     .map(|uri| SanType::URI(uri.try_into().unwrap()))
     .collect();
     params.extended_key_usages = vec![
@@ -850,4 +896,10 @@ fn fence_replies_verify_across_a_same_key_renewal() {
     // Claiming a time past the old certificate's end does not verify.
     let late = SignedFenced::sign(&old, segment, Lsn(3), chain, now_ms()).unwrap();
     assert!(!late.verifies(segment, &verifier));
+}
+
+/// The storage domain SAN a test certificate of `pool` names: one for a data
+/// pool, none for a reserved pool (R88).
+fn default_domain(pool: &str) -> Option<String> {
+    (pool != "keepers" && pool != "control").then(|| "urn:logkeeper:domain:domain".to_owned())
 }

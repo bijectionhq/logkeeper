@@ -116,6 +116,7 @@ async fn an_ambiguous_cas_deletes_nothing() {
         world.segment_keys.clone(),
         KeeperSet::new(world.keepers.members()),
         cell(),
+        logkeeper_testkit::test_domain(),
         pool(),
         world.config.clone(),
         world.keepers.identities(),

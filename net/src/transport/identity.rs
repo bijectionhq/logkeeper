@@ -15,7 +15,7 @@ use std::{
 
 use crate::kwire::ALPN;
 use logkeeper_contract::{
-    Caller, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, KeyDigest, Scope,
+    Caller, DomainId, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, KeyDigest, Scope,
     SignKind, signed_bytes,
 };
 use parking_lot::RwLock;
@@ -274,6 +274,7 @@ pub struct ReloadingIdentity {
     ca: PathBuf,
     expected_node: logkeeper_contract::NodeId,
     expected_scope: Scope,
+    expected_domain: Option<DomainId>,
     expected_key: KeyDigest,
     leaf: Arc<LeafResolver>,
     current: RwLock<IdentitySnapshot>,
@@ -314,6 +315,7 @@ impl ReloadingIdentity {
         };
         let expected_node = identity.node();
         let expected_scope = identity.caller().scope.clone();
+        let expected_domain = identity.caller().domain.clone();
         let expected_key = identity.key_digest();
         let fingerprint = pem_fingerprint(&cert_bytes, &key_bytes, &ca_bytes);
         Ok(Self {
@@ -322,6 +324,7 @@ impl ReloadingIdentity {
             ca,
             expected_node,
             expected_scope,
+            expected_domain,
             expected_key,
             leaf,
             current: RwLock::new(IdentitySnapshot {
@@ -386,9 +389,12 @@ impl ReloadingIdentity {
             return Ok(false);
         }
         let identity = NodeIdentity::from_pem_bytes(&cert_bytes, &key_bytes, &ca_bytes)?;
-        if identity.node() != self.expected_node || identity.caller().scope != self.expected_scope {
+        if identity.node() != self.expected_node
+            || identity.caller().scope != self.expected_scope
+            || identity.caller().domain != self.expected_domain
+        {
             return Err(invalid(
-                "reloaded certificate must keep the same node, cell, and pool",
+                "reloaded certificate must keep the same node, cell, pool and domain",
             ));
         }
         if identity.key_digest() != self.expected_key {

@@ -492,6 +492,7 @@ mod metrics_tests {
                 cell: cell.clone(),
                 pool: PoolId::new("control").unwrap(),
             },
+            domain: None,
         };
         let witness = |store: &SegmentStore| {
             let request = SegRequest::Witness {

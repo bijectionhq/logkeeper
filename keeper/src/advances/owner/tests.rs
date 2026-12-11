@@ -27,6 +27,7 @@ fn observation(source: SourceIncarnation, src_seq: u64) -> SourceAdvance {
 fn observation_at(source: SourceIncarnation, src_seq: u64, key: &[u8], at: i64) -> SourceAdvance {
     let stream = stream();
     let genesis = Arc::new(SegmentGenesis {
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         format: LOG_FORMAT,
         feed_key: FeedKey::new(key.to_vec()).unwrap(),
         db: DbRef { cell: stream.scope.cell, pool: stream.scope.pool, db: DbId(1) },

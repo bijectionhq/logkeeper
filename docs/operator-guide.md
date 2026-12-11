@@ -64,11 +64,13 @@ the new binary. The keeper refuses that retired setting.
 
 ## Run and restart
 
-Format 21 changes the ciphertext chain and requires a coordinated RTDB and
-keeper upgrade. To recover a legacy `segments.wal` or other pre-format-21
-data, retain a copy of the complete data directory and use the matching
-release to read and export the application records. Import through format
-21 writers into a fresh store. Recreate feed cursors against the new store.
+Format 22 adds the storage domain to every segment genesis (R88) and
+requires a coordinated RTDB and keeper upgrade, and data-pool node
+certificates that name their domain (`urn:logkeeper:domain:<d>`). To recover
+a legacy `segments.wal` or other pre-format-22 data, retain a copy of the
+complete data directory and use the matching release to read and export the
+application records. Import through format 22 writers into a fresh store.
+Recreate feed cursors against the new store.
 
 ```sh
 logkeeper keeper --config /etc/logkeeper/keeper.json

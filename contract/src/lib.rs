@@ -104,7 +104,7 @@ pub use head::{
     RetireUnbornOutcome, UnbornFenceReceipt, Versioned,
 };
 pub use identity::{
-    Caller, CellId, DbId, DbRef, ED25519, IdentityId, IdentitySignature, IdentitySigner,
+    Caller, CellId, DbId, DbRef, DomainId, ED25519, IdentityId, IdentitySignature, IdentitySigner,
     IdentityVerifier, KeeperId, KeyDigest, MAX_SCOPE_NAME, Member, NodeId, PoolId, Scope, Zone,
 };
 pub use keys::{

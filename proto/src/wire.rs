@@ -38,7 +38,8 @@ mod tests;
 /// view) and its `AdvanceElapsed` reply (`0x92`).
 /// `0xDD` adds owner catchup and admits log format 21.
 /// `0xDC` distinguishes clock jumps, busy decisions, expired peers and shutdown.
-pub const VERSION: u8 = 0xDC;
+/// `0xDB` admits log format 22 (the storage domain in the genesis, R88).
+pub const VERSION: u8 = 0xDB;
 
 /// The persisted event version, also recorded in segment WAL and checkpoint headers.
 pub const STORE_VERSION: u8 = 1;

@@ -25,6 +25,7 @@ const WAIT: Duration = Duration::from_secs(8);
 
 fn genesis() -> SegmentGenesis {
     SegmentGenesis {
+        domain: logkeeper_contract::DomainId::new("domain").unwrap(),
         format: LOG_FORMAT,
         feed_key: FeedKey::new(bytes::Bytes::from_static(b"key")).unwrap(),
         db: DbRef {
@@ -65,6 +66,7 @@ fn caller() -> Caller {
             cell: CellId::new("c1").unwrap(),
             pool: PoolId::new("p1").unwrap(),
         },
+        domain: Some(logkeeper_contract::DomainId::new("domain").unwrap()),
     }
 }
 
@@ -189,6 +191,7 @@ fn wal_round_trips_and_refuses_old_magic() {
             cell: CellId::new("c1").unwrap(),
             pool: PoolId::new("p1").unwrap(),
         },
+        domain: Some(logkeeper_contract::DomainId::new("domain").unwrap()),
     };
     assert_eq!(
         store
@@ -447,6 +450,7 @@ fn the_last_witness_time_survives_a_restart() {
             cell: cell.clone(),
             pool: PoolId::new("control").unwrap(),
         },
+        domain: None,
     };
     let witness = |store: &SegmentStore| {
         let request = SegRequest::Witness {
@@ -2905,6 +2909,7 @@ fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
                 pool: PoolId::new(PoolId::KEEPERS).unwrap(),
                 ..scope.clone()
             },
+            domain: None,
         };
         store
             .step(
@@ -3141,6 +3146,7 @@ fn a_departed_predecessor_owner_accepts_catchup_within_grace() {
             pool: PoolId::new(PoolId::KEEPERS).unwrap(),
             ..scope.clone()
         },
+        domain: None,
     };
     let catchup = |generation| {
         SegRequest::Owner(OwnerRequest::Apply {

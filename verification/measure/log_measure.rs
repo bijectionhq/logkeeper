@@ -90,6 +90,7 @@ fn cert_pem(issuer: &Issuer<'_, KeyPair>, id: u128, cell: &str, pool: &str) -> (
         format!("urn:logkeeper:pool:{pool}"),
     ]
     .into_iter()
+    .chain(default_domain(pool))
     .map(|uri| SanType::URI(uri.try_into().expect("san")))
     .collect();
     params.extended_key_usages = vec![
@@ -233,6 +234,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
             keys,
             KeeperSet::new(members.clone()),
             CellId::new("c").unwrap(),
+            logkeeper_contract::DomainId::new("domain").unwrap(),
             PoolId::new("p").unwrap(),
             LogConfig::new(Duration::from_millis(1_000)),
             verifier,
@@ -434,4 +436,10 @@ async fn run_suite(label: &str, file_keyhome: bool) {
 async fn main() {
     run_suite("Dual FileKeyBucket + FileKms KeyHome", true).await;
     run_suite("MemoryKeyBucket + MemoryKms KeyHome", false).await;
+}
+
+/// The storage domain SAN a test certificate of `pool` names: one for a data
+/// pool, none for a reserved pool (R88).
+fn default_domain(pool: &str) -> Option<String> {
+    (pool != "keepers" && pool != "control").then(|| "urn:logkeeper:domain:domain".to_owned())
 }

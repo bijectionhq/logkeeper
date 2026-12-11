@@ -39,13 +39,36 @@ fn k1_append_admitted_iff_every_condition(
         && seal_valid) ==> admitted);
 }
 
-/// K1, K2 (IDEAL L7): the writer key authorizes only under a certificate of
-/// the genesis's own cell and pool, never a reserved one.
-fn k1_writer_key_needs_scope(key_matches: bool, same_cell: bool, same_pool: bool, reserved: bool) {
-    let scoped = in_scope(same_cell, same_pool, reserved);
+/// K1, K2 (IDEAL L7, R88): the writer key authorizes only under a
+/// certificate of the genesis's own cell, domain and pool, never a reserved
+/// one.
+fn k1_writer_key_needs_scope(
+    key_matches: bool,
+    same_cell: bool,
+    same_domain: bool,
+    same_pool: bool,
+    reserved: bool,
+) {
+    let scoped = in_scope(VerbClass::Own, same_cell, same_domain, same_pool, reserved);
     let writer = writer_authorized(key_matches, scoped);
-    assert(writer ==> key_matches && same_cell && same_pool && !reserved);
+    assert(writer ==> key_matches && same_cell && same_domain && same_pool && !reserved);
     assert(key_matches && scoped ==> writer);
+}
+
+/// R88: a domain verb (read, fence, repair, drop) reaches every pool of the
+/// genesis's storage domain and nothing outside it; an own-pool verb is
+/// never wider than a domain verb.
+fn r88_domain_verbs_stay_in_the_domain(
+    same_cell: bool,
+    same_domain: bool,
+    same_pool: bool,
+    reserved: bool,
+) {
+    let wide = in_scope(VerbClass::Domain, same_cell, same_domain, same_pool, reserved);
+    let own = in_scope(VerbClass::Own, same_cell, same_domain, same_pool, reserved);
+    assert(wide ==> same_cell && same_domain && !reserved);
+    assert(same_cell && same_domain && !reserved ==> wide);
+    assert(own ==> wide);
 }
 
 /// K3: the records of a batch a keeper stores land only above `accepted`:

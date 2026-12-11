@@ -563,6 +563,7 @@ mod tests {
     fn observation(source: SourceIncarnation, src_seq: u64, key: &[u8], at: i64) -> SourceAdvance {
         let scope = stream().scope;
         let genesis = Arc::new(SegmentGenesis {
+            domain: logkeeper_contract::DomainId::new("domain").unwrap(),
             format: LOG_FORMAT,
             feed_key: FeedKey::new(key.to_vec()).unwrap(),
             db: DbRef {

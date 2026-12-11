@@ -39,7 +39,7 @@ about the decisions, not the cryptography.
 | Law | Rule | Law (`laws.rs`) | Controls |
 | --- | --- | --- | --- |
 | K1 append admitted iff writer, ¬fenced, `at = accepted + 1`, chain extends, seal valid | `admits_append`, `held_prefix` | `k1_append_admitted_iff_every_condition` | `append-after-fence` |
-| K1, K2 writer scope: the writer key authorizes only under a certificate of the genesis's cell and pool, never a reserved pool (ba6b00b6) | `in_scope`, `writer_authorized` | `k1_writer_key_needs_scope` | `writer-key-out-of-scope`, `reserved-pool-in-scope` |
+| K1, K2 writer scope: the writer key authorizes only under a certificate of the genesis's cell, domain and pool, never a reserved pool (ba6b00b6); R88: domain verbs (read, fence, repair, drop) reach every pool of the genesis's storage domain and nothing outside it | `in_scope`, `writer_authorized` | `k1_writer_key_needs_scope`, `r88_domain_verbs_stay_in_the_domain` | `writer-key-out-of-scope`, `reserved-pool-in-scope`, `own-verb-crosses-pool`, `verb-crosses-domain` |
 | K2 `fenced` monotone; once fenced no append, only repair stores; outsiders wait out `q` | `fenced_after`, `may_store`, `fence_wait` | `k2_fence_is_permanent_and_stops_appends`, `k2_outsiders_wait_for_silence` | `fence-unset`, `outsider-fences-without-waiting` |
 | K3 stores land only above `accepted` (held positions are compared, never written) | `held_prefix` | `k3_stores_land_above_accepted` | `store-lands-on-a-held-position` |
 | K4 `last_masking` is the highest masking position ≤ `accepted`, or the base; monotone | `masking_step` | `k4_last_masking_is_the_highest_masking_position` | `masking-lowered` |

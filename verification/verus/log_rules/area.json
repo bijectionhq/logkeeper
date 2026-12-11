@@ -655,11 +655,55 @@
       "mutate": [
         {
           "file": "law/src/segment.rs",
-          "find": "    same_cell && same_pool && !reserved\n}",
-          "replace": "    same_cell && same_pool\n}"
+          "find": "    same_cell && !reserved && same_domain && pool_ok\n}",
+          "replace": "    same_cell && same_domain && pool_ok\n}"
         }
       ],
       "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "in_scope",
+          "category": "postcondition not satisfied"
+        },
+        {
+          "file": "law/src/segment.rs",
+          "function": "in_scope",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 91
+    },
+    "own-verb-crosses-pool": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "        VerbClass::Own => same_pool,\n",
+          "replace": "        VerbClass::Own => true,\n"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "in_scope",
+          "category": "postcondition not satisfied"
+        }
+      ],
+      "min_verified_functions": 91
+    },
+    "verb-crosses-domain": {
+      "mutate": [
+        {
+          "file": "law/src/segment.rs",
+          "find": "    same_cell && !reserved && same_domain && pool_ok\n}",
+          "replace": "    same_cell && !reserved && pool_ok\n}"
+        }
+      ],
+      "expect": [
+        {
+          "file": "law/src/segment.rs",
+          "function": "in_scope",
+          "category": "postcondition not satisfied"
+        },
         {
           "file": "law/src/segment.rs",
           "function": "in_scope",
