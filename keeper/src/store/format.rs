@@ -1,3 +1,19 @@
+// All keeper store files cut over together.
+use logkeeper_proto::wire::STORE_VERSION;
+
+pub(super) const fn store_magic(kind: &[u8; 7]) -> [u8; 8] {
+    [
+        kind[0],
+        kind[1],
+        kind[2],
+        kind[3],
+        kind[4],
+        kind[5],
+        kind[6],
+        STORE_VERSION,
+    ]
+}
+
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -7,7 +23,10 @@ use super::durability;
 const MAX_FRAME: usize = 256 << 20;
 
 pub(super) fn corrupt(detail: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("keeper store: {detail}"))
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("keeper store: {detail}"),
+    )
 }
 
 /// Make new directories and the parent entries that name them durable.
@@ -15,7 +34,9 @@ pub(super) fn ensure_dir(dir: &Path) -> io::Result<()> {
     if dir.is_dir() {
         return Ok(());
     }
-    let parent = dir.parent().filter(|path| !path.as_os_str().is_empty())
+    let parent = dir
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     ensure_dir(parent)?;
     match std::fs::create_dir(dir) {

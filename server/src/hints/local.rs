@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use logkeeper_contract::{BoxFuture, root_digest};
-use logkeeper_proto::{Condition, ConditionalObjects, KeeperHint, Objects, RegisterError, Tag, TaggedObject, publish_hint};
+use logkeeper_proto::{
+    Condition, ConditionalObjects, KeeperHint, Objects, RegisterError, Tag, TaggedObject,
+    publish_hint,
+};
 
 /// The loopback keeper writes the same object paths the node's file
 /// registers read. Run the file-backed round on a blocking worker.
@@ -55,7 +58,12 @@ impl FileObjects {
     }
 
     fn tag(bytes: &[u8]) -> Tag {
-        Tag(format!("{:02x?}", root_digest(bytes)))
+        use std::fmt::Write as _;
+        let mut hex = String::with_capacity(64);
+        for byte in root_digest(bytes) {
+            write!(&mut hex, "{byte:02x}").expect("write to string");
+        }
+        Tag(hex)
     }
 }
 
@@ -114,7 +122,9 @@ impl Objects for FileObjects {
 
 impl ConditionalObjects for FileObjects {
     fn get_if_changed<'a>(
-        &'a self, key: &'a str, known: Option<&'a Tag>,
+        &'a self,
+        key: &'a str,
+        known: Option<&'a Tag>,
     ) -> BoxFuture<'a, Result<TaggedObject, RegisterError>> {
         Box::pin(async move {
             Ok(match Self::read(&self.0.join(key))? {

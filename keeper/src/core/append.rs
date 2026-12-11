@@ -21,7 +21,8 @@ impl Segments {
             return refused(SegRefusal::Fenced);
         }
         live.last_heard = now_ms;
-        if records.is_empty() || at.0.checked_add(records.len() as u64).map(|next| next - 1) != Some(seal.last.0)
+        if records.is_empty()
+            || at.0.checked_add(records.len() as u64).map(|next| next - 1) != Some(seal.last.0)
             || records.len() > logkeeper_contract::MAX_APPEND_RECORDS
         {
             return refused(SegRefusal::Malformed);
@@ -32,7 +33,12 @@ impl Segments {
         }
         let extension = live.extension(at, &records);
         let verifies = live.verifies(&seal);
-        if verifies && !matches!(extension, Err(SegRefusal::Malformed | SegRefusal::Gap { .. })) {
+        if verifies
+            && !matches!(
+                extension,
+                Err(SegRefusal::Malformed | SegRefusal::Gap { .. })
+            )
+        {
             if let Some(held) = live.reseal_conflict(&seal) {
                 return refused(SegRefusal::Equivocated { held: Some(held) });
             }
@@ -132,7 +138,7 @@ impl Segments {
         if !seal.span_valid(live.genesis.base) {
             return refused(SegRefusal::Malformed);
         }
-        // HEADS-v1 H1, H2: checked against a held seal at the same `last`
+        // SPEC §2.2: checked against a held seal at the same `last`
         // (a re-signature keeps its `previous_last`, `previous` and `chain`,
         // `law::reseal_admission`; the held seal is the evidence), against
         // the chain at `previous_last` when held, and against the chain at
@@ -146,13 +152,13 @@ impl Segments {
             return refused(live.evidence(&seal, seal.previous_last, seal.previous));
         }
         if seal.last <= live.accepted
-            && live.chain_at(seal.last).is_some_and(|chain| chain != seal.chain)
+            && live
+                .chain_at(seal.last)
+                .is_some_and(|chain| chain != seal.chain)
         {
             return refused(live.evidence(&seal, seal.last, seal.chain));
         }
-        if seal.last <= live.accepted
-            && live.check_plain(&seal, Lsn(0), &[]).is_err()
-        {
+        if seal.last <= live.accepted && live.check_plain(&seal, Lsn(0), &[]).is_err() {
             return refused(SegRefusal::Equivocated { held: None });
         }
         let events = note_commit(live, seal);
@@ -160,10 +166,12 @@ impl Segments {
     }
 }
 
-
 fn note_commit(live: &mut Live, seal: BatchSeal) -> Vec<Event> {
     if live.note(&seal) {
-        vec![Event::SealNoted { segment: live.id, seal }]
+        vec![Event::SealNoted {
+            segment: live.id,
+            seal,
+        }]
     } else {
         Vec::new()
     }

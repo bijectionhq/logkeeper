@@ -3,7 +3,7 @@
 #
 #   cargo +nightly fuzz run segment_request   # decoder, then the keeper's step (logkeeper-keeper, via the test kit)
 #   cargo +nightly fuzz run segment_wire      # the wire alone (logkeeper-proto)
-#   cargo +nightly fuzz run hint_v6
+#   cargo +nightly fuzz run keeper_hint
 #   cargo +nightly fuzz run bucket_summary
 #   cargo +nightly fuzz run batch_seal
 #   cargo +nightly fuzz run seg_refusal
@@ -24,6 +24,7 @@ cargo-fuzz = true
 bytes = "1"
 libfuzzer-sys = "0.4"
 logkeeper-contract = { path = "../contract" }
+logkeeper-keeper = { path = "../keeper" }
 # The wire's own target fuzzes the proto crate directly: no keeper, no I/O.
 logkeeper-proto = { path = "../proto" }
 logkeeper-testkit = { path = "../testkit" }
@@ -43,8 +44,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "hint_v6"
-path = "fuzz_targets/hint_v6.rs"
+name = "keeper_hint"
+path = "fuzz_targets/keeper_hint.rs"
 test = false
 doc = false
 bench = false

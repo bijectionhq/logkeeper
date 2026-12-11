@@ -7,8 +7,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use logkeeper_keeper::SyncMode;
-
 fn display_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
@@ -17,7 +15,7 @@ fn default_identity_reload_ms() -> u64 {
     1000
 }
 
-/// A keeper process's configuration (SPEC r4 §2): the keeper serves the
+/// A keeper process's configuration (SPEC §2): the keeper serves the
 /// segment wire from a durable [`logkeeper_keeper::SegmentStore`] under `<data>/segments`.
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +23,9 @@ pub struct Config {
     /// Must match the certificate's `urn:logkeeper:node` UUID.
     pub keeper: uuid::Uuid,
     pub listen: SocketAddr,
+    /// Total space for admitted request and reply bodies in MiB.
+    #[serde(default = "default_in_flight_memory_mib")]
+    pub in_flight_memory_mib: u64,
     /// Prometheus text at `/metrics` over plain HTTP. Omit to disable.
     /// A non-loopback address requires `metrics_bearer_token_file`.
     #[serde(default)]
@@ -39,8 +40,6 @@ pub struct Config {
     pub certificate: PathBuf,
     pub private_key: PathBuf,
     pub ca: PathBuf,
-    #[serde(default)]
-    pub sync_mode: SyncMode,
     /// `q`: writer silence before a non-writer fence is admitted. A cell
     /// constant; writers use the same value (`LogConfig::quiet`).
     pub quiet_ms: u64,
@@ -66,8 +65,8 @@ pub struct Config {
     /// A Logkeeper-owned directory for the configured pools.
     #[serde(default)]
     pub advance_directory: Option<AdvanceDirectoryConfig>,
-    /// How often to check `certificate`, `private_key`, and `ca` for hot reload
-    /// (default 1000 ms, `IDEAL.md` §0.3 item 2).
+    /// Retry interval for a pending certificate renewal (default 1000 ms).
+    /// The first check is scheduled at the certificate renewal point.
     #[serde(default = "default_identity_reload_ms")]
     pub identity_reload_ms: u64,
 }
@@ -97,6 +96,10 @@ pub struct AdvanceDirectoryConfig {
     pub directory: Option<PathBuf>,
     pub pools: Vec<PoolId>,
     pub drift_ms: u64,
+}
+
+fn default_in_flight_memory_mib() -> u64 {
+    256
 }
 
 fn default_hint_ttl_secs() -> u64 {

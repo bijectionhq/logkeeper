@@ -12,25 +12,31 @@ const HEAD: &[u8] = b"LKVHEAD3";
 
 impl SignedView {
     pub fn sign(delta: ViewDelta, signer: &dyn IdentitySigner) -> io::Result<Self> {
-        if !delta.valid() || delta.proposer != signer.keeper() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid view delta or signer"));
+        if !delta.valid() || delta.proposer != KeeperId(signer.node().0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid view delta or signer",
+            ));
         }
         let signature = signer.sign(SignKind::View, &payload(&delta))?;
         Ok(Self { delta, signature })
     }
 
-    pub fn delta(&self) -> &ViewDelta { &self.delta }
+    pub fn delta(&self) -> &ViewDelta {
+        &self.delta
+    }
 
     pub fn verify(&self, scope: &Scope, verifier: &dyn IdentityVerifier) -> bool {
-        &self.delta.scope == scope && verifier.verify_node(
-            self.delta.proposer,
-            &scope.cell,
-            &PoolId::new(PoolId::KEEPERS).expect("valid reserved keeper pool"),
-            self.delta.signed_ms,
-            SignKind::View,
-            &payload(&self.delta),
-            &self.signature,
-        )
+        &self.delta.scope == scope
+            && verifier.verify_node(
+                logkeeper_contract::NodeId(self.delta.proposer.0),
+                &scope.cell,
+                &PoolId::new(PoolId::KEEPERS).expect("valid reserved keeper pool"),
+                self.delta.signed_ms,
+                SignKind::View,
+                &payload(&self.delta),
+                &self.signature,
+            )
     }
 
     pub fn bytes(&self) -> Vec<u8> {
@@ -46,7 +52,10 @@ impl SignedView {
     }
 
     pub fn link(&self) -> ViewLink {
-        ViewLink { epoch: self.delta.epoch, digest: root_digest(&self.bytes()) }
+        ViewLink {
+            epoch: self.delta.epoch,
+            digest: root_digest(&self.bytes()),
+        }
     }
 }
 
@@ -87,10 +96,17 @@ fn decode_delta(bytes: &[u8]) -> Option<(ViewDelta, &[u8])> {
         proposer: KeeperId(u128::from_be_bytes(input.number()?)),
         signed_ms: input.u64()?,
         changes: ViewChanges {
-            join: input.members()?, remove: input.members()?, close: input.ranges()?, open: input.ranges()?,
+            join: input.members()?,
+            remove: input.members()?,
+            close: input.ranges()?,
+            open: input.ranges()?,
         },
         snapshot: if input.flag()? {
-            Some(ViewSnapshot { members: input.members()?, ranges: input.ranges()?, transitions: input.transitions()? })
+            Some(ViewSnapshot {
+                members: input.members()?,
+                ranges: input.ranges()?,
+                transitions: input.transitions()?,
+            })
         } else {
             None
         },
@@ -109,10 +125,13 @@ pub(crate) fn decode_head(bytes: &[u8]) -> Option<(ViewLink, ViewLink)> {
     let mut input = ViewReader(bytes.strip_prefix(HEAD)?);
     let tip = input.link()?;
     let snapshot = input.link()?;
-    (input.0.is_empty() && tip.epoch != 0 && tip.digest != [0; 32]
+    (input.0.is_empty()
+        && tip.epoch != 0
+        && tip.digest != [0; 32]
         && snapshot.epoch == tip.epoch - tip.epoch % super::SNAPSHOT_INTERVAL
         && (snapshot.epoch == 0) == (snapshot.digest == [0; 32])
-        && (snapshot.epoch != tip.epoch || snapshot == tip)).then_some((tip, snapshot))
+        && (snapshot.epoch != tip.epoch || snapshot == tip))
+        .then_some((tip, snapshot))
 }
 
 fn put_link(out: &mut Vec<u8>, link: ViewLink) {
@@ -153,41 +172,79 @@ impl<'a> ViewReader<'a> {
         self.0 = tail;
         Some(head)
     }
-    fn number<const N: usize>(&mut self) -> Option<[u8; N]> { self.take(N)?.try_into().ok() }
-    fn u64(&mut self) -> Option<u64> { Some(u64::from_be_bytes(self.number()?)) }
+    fn number<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_be_bytes(self.number()?))
+    }
     fn flag(&mut self) -> Option<bool> {
-        match self.number()? { [0] => Some(false), [1] => Some(true), _ => None }
+        match self.number()? {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        }
     }
     fn short(&mut self) -> Option<&'a [u8]> {
         let [len] = self.number()?;
         self.take(usize::from(len))
     }
     fn link(&mut self) -> Option<ViewLink> {
-        Some(ViewLink { epoch: self.u64()?, digest: self.number()? })
+        Some(ViewLink {
+            epoch: self.u64()?,
+            digest: self.number()?,
+        })
     }
     fn members(&mut self) -> Option<Vec<SourceIncarnation>> {
         let count = self.u64()?;
-        if count > (self.0.len() / 32) as u64 { return None; }
-        (0..count).map(|_| Some(SourceIncarnation {
-            keeper: KeeperId(u128::from_be_bytes(self.number()?)),
-            incarnation: u128::from_be_bytes(self.number()?),
-        })).collect()
+        if count > (self.0.len() / 32) as u64 {
+            return None;
+        }
+        (0..count)
+            .map(|_| {
+                Some(SourceIncarnation {
+                    keeper: KeeperId(u128::from_be_bytes(self.number()?)),
+                    incarnation: u128::from_be_bytes(self.number()?),
+                })
+            })
+            .collect()
     }
     fn key(&mut self) -> Option<FeedKey> {
         FeedKey::new(bytes::Bytes::copy_from_slice(self.short()?))
     }
     fn transitions(&mut self) -> Option<Vec<RangeChange>> {
         let count = self.u64()?;
-        if count > (self.0.len() / 46) as u64 { return None; }
-        (0..count).map(|_| Some(RangeChange { view: self.u64()?, before: self.ranges()?, after: self.ranges()? })).collect()
+        if count > (self.0.len() / 46) as u64 {
+            return None;
+        }
+        (0..count)
+            .map(|_| {
+                Some(RangeChange {
+                    view: self.u64()?,
+                    before: self.ranges()?,
+                    after: self.ranges()?,
+                })
+            })
+            .collect()
     }
     fn ranges(&mut self) -> Option<Vec<RangeId>> {
         let count = self.u64()?;
-        if count > (self.0.len() / 10) as u64 { return None; }
-        (0..count).map(|_| {
-            let start = self.key()?;
-            let end = if self.flag()? { Some(self.key()?) } else { None };
-            Some(RangeId { bounds: FeedKeyRange { start, end }, birth: self.u64()? })
-        }).collect()
+        if count > (self.0.len() / 10) as u64 {
+            return None;
+        }
+        (0..count)
+            .map(|_| {
+                let start = self.key()?;
+                let end = if self.flag()? {
+                    Some(self.key()?)
+                } else {
+                    None
+                };
+                Some(RangeId {
+                    bounds: FeedKeyRange { start, end },
+                    birth: self.u64()?,
+                })
+            })
+            .collect()
     }
 }

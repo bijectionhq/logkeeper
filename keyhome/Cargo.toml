@@ -10,15 +10,14 @@ description = "The key home: the one place key material exists"
 [features]
 object-store = ["dep:object_store"]
 aws = ["dep:aws-sdk-kms"]
-# Implements `logkeeper_contract::SegmentKeys` for `keyhome::SegmentKeys`.
-logkeeper = ["dep:logkeeper-contract"]
+local = []
 
 [dependencies]
 # No AWS SDK HTTP client: `AwsKms` takes clients built by the embedding process.
 aws-sdk-kms = { version = "1", default-features = false, features = ["rt-tokio"], optional = true }
 bytes = "1"
 futures = "0.3"
-logkeeper-contract = { path = "../contract", optional = true }
+logkeeper-contract = { path = "../contract" }
 object_store = { version = "0.13.2", default-features = false, optional = true }
 parking_lot = "0.12"
 ring = "0.17"

@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -11,35 +10,13 @@ use super::checkpoint::{Checkpoint, Cuts};
 use super::durability;
 use super::format::{Frame, corrupt, frame, open_append, publish, read_frame};
 
-const WAL_MAGIC: &[u8; 8] = b"LKSEGW27";
-const HEADER_BYTES: u64 = 17;
-
-/// An existing monolithic WAL needs recovery with its format's keeper.
-/// Inspect this through `io::Error::get_ref` when opening a segment store.
-#[derive(Debug)]
-pub struct LegacySegmentsWal {
-    pub path: PathBuf,
-    /// The on-disk magic, if an entire eight-byte header prefix was readable.
-    pub magic: Option<[u8; 8]>,
-}
-
-impl fmt::Display for LegacySegmentsWal {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "unsupported legacy segments.wal at {}", self.path.display())?;
-        if let Some(magic) = &self.magic {
-            write!(out, " (header {:?})", String::from_utf8_lossy(magic))?;
-        }
-        write!(out, ". Preserve the data directory and recover or export the log with the keeper release that wrote it. Initialize a separate data directory for the new format and import the recovered records.")
-    }
-}
-
-impl std::error::Error for LegacySegmentsWal {}
+const WAL_MAGIC: &[u8; 8] = &super::format::store_magic(b"LKSEGW:");
+const HEADER_BYTES: u64 = 16;
 
 pub(super) fn header(generation: u64) -> [u8; HEADER_BYTES as usize] {
     let mut bytes = [0; HEADER_BYTES as usize];
     bytes[..8].copy_from_slice(WAL_MAGIC);
-    bytes[8] = logkeeper_proto::wire::EVENT_VERSION;
-    bytes[9..].copy_from_slice(&generation.to_be_bytes());
+    bytes[8..].copy_from_slice(&generation.to_be_bytes());
     bytes
 }
 
@@ -62,7 +39,7 @@ impl Wal {
         state: &mut Published,
         sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<Self> {
-        reject_legacy(dir)?;
+        validate_entries(dir)?;
 
         fs::create_dir_all(dir.join("slots"))?;
         fs::create_dir_all(dir.join("advances"))?;
@@ -74,11 +51,15 @@ impl Wal {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let Some(digits) = name.strip_prefix("wal-") else { continue };
+            let Some(digits) = name.strip_prefix("wal-") else {
+                continue;
+            };
             if name.ends_with(".tmp") {
                 continue;
             }
-            let generation = digits.parse::<u64>().ok()
+            let generation = digits
+                .parse::<u64>()
+                .ok()
                 .filter(|n| *n > 0 && name == wal_name(*n))
                 .ok_or_else(|| corrupt("invalid WAL segment name"))?;
             files.insert(generation, entry.path());
@@ -92,30 +73,54 @@ impl Wal {
                     super::source_lease::SourceLeases::initialize(dir)?;
                     state.advances = crate::advances::AdvanceFeed::fresh()?;
                     Checkpoint {
-                        cut: 0, floor: 0, slots: Vec::new(),
-                        advance_generation: state.advances.generation(), advances: Default::default(),
-                    }.save(dir)?;
+                        cut: 0,
+                        floor: 0,
+                        slots: Vec::new(),
+                        advance_generation: state.advances.generation(),
+                        advances: Default::default(),
+                    }
+                    .save(dir)?;
                 }
                 let file = create_segment(dir, first)?;
                 return Ok(Self {
-                    dir: dir.to_owned(), generation: first, checkpointed: cut,
-                    bytes: 0, dirty: HashSet::new(), file,
+                    dir: dir.to_owned(),
+                    generation: first,
+                    checkpointed: cut,
+                    bytes: 0,
+                    dirty: HashSet::new(),
+                    file,
                 });
             }
             _ => return Err(corrupt("missing WAL tail after checkpoint")),
         };
         if !cuts.has_manifest {
-            let path = files.get(&first).ok_or_else(|| corrupt("missing WAL generation"))?;
+            let path = files
+                .get(&first)
+                .ok_or_else(|| corrupt("missing WAL generation"))?;
             read_header(&mut File::open(path)?, first)?;
             return Err(corrupt("missing keeper checkpoint generation"));
         }
-        if cuts.slots.values().chain(cuts.advances.values()).any(|generation| *generation >= last) {
+        if cuts
+            .slots
+            .values()
+            .chain(cuts.advances.values())
+            .any(|generation| *generation >= last)
+        {
             return Err(corrupt("checkpoint image beyond the closed WAL"));
         }
         let mut dirty = HashSet::new();
         for generation in first..=last {
-            let path = files.get(&generation).ok_or_else(|| corrupt("missing WAL generation"))?;
-            replay(path, generation, generation == last, &cuts, state, &mut dirty)?;
+            let path = files
+                .get(&generation)
+                .ok_or_else(|| corrupt("missing WAL generation"))?;
+            replay(
+                path,
+                generation,
+                generation == last,
+                &cuts,
+                state,
+                &mut dirty,
+            )?;
         }
         let path = files.get(&last).expect("last WAL exists");
         let file = open_append(path)?;
@@ -129,7 +134,14 @@ impl Wal {
             fs::remove_file(path)?;
         }
         durability::sync_directory(dir)?;
-        Ok(Self { dir: dir.to_owned(), generation: last, checkpointed: cut, bytes, dirty, file })
+        Ok(Self {
+            dir: dir.to_owned(),
+            generation: last,
+            checkpointed: cut,
+            bytes,
+            dirty,
+            file,
+        })
     }
 
     pub(super) fn write(&mut self, changes: &[(Change, u64)]) -> io::Result<()> {
@@ -157,23 +169,38 @@ impl Wal {
     }
 }
 
-fn reject_legacy(dir: &Path) -> io::Result<()> {
-    let path = dir.join("segments.wal");
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let mut magic = None;
-    if metadata.is_file() {
-        let mut bytes = [0; 8];
-        match File::open(&path)?.read_exact(&mut bytes) {
-            Ok(()) => magic = Some(bytes),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
-            Err(error) => return Err(error),
+/// Refuse unrecognized entries while allowing files a crash can leave
+/// between a durable write and its atomic rename.
+fn validate_entries(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let kind = entry.file_type()?;
+        let known = name.to_str().is_some_and(|name| {
+            if kind.is_dir() {
+                return matches!(
+                    name,
+                    "slots" | "advances" | "advance-source" | "advance-lease" | "advance-owner"
+                );
+            }
+            if !kind.is_file() {
+                return false;
+            }
+            let name = name.strip_suffix(".tmp").unwrap_or(name);
+            matches!(name, "keeper.lock" | "checkpoint" | "witness")
+                || name
+                    .strip_prefix("wal-")
+                    .and_then(|digits| digits.parse::<u64>().ok())
+                    .is_some_and(|n| n > 0 && name == wal_name(n))
+        });
+        if !known {
+            return Err(corrupt(&format!(
+                "unsupported keeper store entry {}",
+                entry.path().display()
+            )));
         }
     }
-    Err(io::Error::new(io::ErrorKind::InvalidData, LegacySegmentsWal { path, magic }))
+    Ok(())
 }
 
 pub(super) fn wal_name(generation: u64) -> String {
@@ -194,7 +221,9 @@ fn create_segment(dir: &Path, generation: u64) -> io::Result<File> {
 }
 
 fn after(generation: u64) -> io::Result<u64> {
-    generation.checked_add(1).ok_or_else(|| corrupt("WAL generation overflow"))
+    generation
+        .checked_add(1)
+        .ok_or_else(|| corrupt("WAL generation overflow"))
 }
 
 fn read_header(input: &mut impl Read, generation: u64) -> io::Result<()> {
@@ -239,9 +268,12 @@ fn replay(
                     Replay::All
                 };
                 let advance_covered = change.advance_shard().is_some_and(|key| {
-                    cuts.advances.get(&key).is_some_and(|cut| generation <= *cut)
+                    cuts.advances
+                        .get(&key)
+                        .is_some_and(|cut| generation <= *cut)
                 });
-                change.apply(state, 0, replay, advance_covered)
+                change
+                    .apply(state, 0, replay, advance_covered)
                     .map_err(|refusal| corrupt(&format!("WAL replay refused: {refusal:?}")))?;
             }
         }

@@ -38,7 +38,9 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
     };
     let mut hints: Vec<KeeperHint> = live.iter().map(|m| hint(m.keeper, &m.zone)).collect();
     // A dead keeper per zone whose hints have not expired yet.
-    let dead: HashSet<KeeperId> = (0..zones.len()).map(|i| KeeperId(900 + i as u128)).collect();
+    let dead: HashSet<KeeperId> = (0..zones.len())
+        .map(|i| KeeperId(900 + i as u128))
+        .collect();
     for (i, zone) in zones.iter().enumerate() {
         hints.push(hint(KeeperId(900 + i as u128), zone));
     }
@@ -47,7 +49,10 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
     let mut picked_dead_first = 0;
     for n in 1..=24 {
         let db = world.db(n);
-        let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+        let cold = log
+            .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+            .await
+            .unwrap();
         let (hot, w) = hot_parts(
             log.seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await
@@ -57,10 +62,18 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
         let members: HashSet<KeeperId> = segment.genesis.members.iter().map(|m| m.keeper).collect();
         assert_eq!(members.len(), 3);
         assert!(members.is_disjoint(&dead), "no dead keeper is a member");
-        let zones: HashSet<&str> = segment.genesis.members.iter().map(|m| m.zone.as_str()).collect();
+        let zones: HashSet<&str> = segment
+            .genesis
+            .members
+            .iter()
+            .map(|m| m.zone.as_str())
+            .collect();
         assert_eq!(zones.len(), 3);
         for member in &segment.genesis.members {
-            assert!(world.keepers.state(member.keeper, segment.id).is_some(), "created at every member");
+            assert!(
+                world.keepers.state(member.keeper, segment.id).is_some(),
+                "created at every member"
+            );
         }
         let first = keeper_set(&hints, 1_000)
             .choose(segment.genesis.nonce, &HashSet::new())
@@ -70,7 +83,10 @@ async fn a_stale_hint_naming_a_dead_keeper_falls_over_to_the_next_candidate() {
         }
         w.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
     }
-    assert!(picked_dead_first > 0, "the hash did pick a dead keeper first, and fell over");
+    assert!(
+        picked_dead_first > 0,
+        "the hash did pick a dead keeper first, and fell over"
+    );
 }
 
 /// SCALE-v1 S1, the design partner's condition: a stale bucket `_members`
@@ -90,7 +106,14 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
     let store = MemoryHints::new();
     // A few keepers per zone: every keeper of a zone shares the root leaf.
     for member in world.keepers.members() {
-        let hint = KeeperHint::of(member.keeper, member.zone.clone(), "", HintState::Active, 2_000, 100);
+        let hint = KeeperHint::of(
+            member.keeper,
+            member.zone.clone(),
+            "",
+            HintState::Active,
+            2_000,
+            100,
+        );
         store.join("cell", &hint, 0).await.unwrap();
     }
     // Withdraw one keeper per zone: it stops answering, and its summary
@@ -105,17 +128,35 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
     }
     for zone in &seen_zones {
         let Some(BucketSummary::Leaf(summary)) = BucketSummary::decode(
-            &store.get(hint_members_key("cell", zone, HintBucket::ROOT)).await.unwrap().unwrap(),
+            &store
+                .get(hint_members_key("cell", zone, HintBucket::ROOT))
+                .await
+                .unwrap()
+                .unwrap(),
         ) else {
             panic!("a root leaf");
         };
-        assert!(summary.hints.iter().any(|hint| withdrawn.contains(&hint.keeper)), "stale");
+        assert!(
+            summary
+                .hints
+                .iter()
+                .any(|hint| withdrawn.contains(&hint.keeper)),
+            "stale"
+        );
     }
     let mut depths = BucketDepths::default();
     let zones: Vec<Zone> = seen_zones.iter().cloned().collect();
-    let read = node_hints(&store, "cell", &zones, log.node(), logkeeper::NODE_BUCKETS, &mut depths, 1_000)
-        .await
-        .unwrap();
+    let read = node_hints(
+        &store,
+        "cell",
+        &zones,
+        log.node(),
+        logkeeper::NODE_BUCKETS,
+        &mut depths,
+        1_000,
+    )
+    .await
+    .unwrap();
     let hints: Vec<KeeperHint> = read.into_iter().map(|ranked| ranked.hint).collect();
     assert!(hints.iter().any(|hint| withdrawn.contains(&hint.keeper)));
     log.set_keepers(keeper_set(&hints, 1_000));
@@ -123,7 +164,10 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
     let mut picked_withdrawn_first = 0;
     for n in 1..=24 {
         let db = world.db(n);
-        let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+        let cold = log
+            .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+            .await
+            .unwrap();
         let (hot, w) = hot_parts(
             log.seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await
@@ -132,11 +176,22 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
         let segment = hot.value.segment().unwrap();
         let members: HashSet<KeeperId> = segment.genesis.members.iter().map(|m| m.keeper).collect();
         assert_eq!(members.len(), 3);
-        assert!(members.is_disjoint(&withdrawn), "a withdrawn keeper is never installed");
-        let zones: HashSet<&str> = segment.genesis.members.iter().map(|m| m.zone.as_str()).collect();
+        assert!(
+            members.is_disjoint(&withdrawn),
+            "a withdrawn keeper is never installed"
+        );
+        let zones: HashSet<&str> = segment
+            .genesis
+            .members
+            .iter()
+            .map(|m| m.zone.as_str())
+            .collect();
         assert_eq!(zones.len(), 3);
         for member in &segment.genesis.members {
-            assert!(world.keepers.state(member.keeper, segment.id).is_some(), "a live member holds it");
+            assert!(
+                world.keepers.state(member.keeper, segment.id).is_some(),
+                "a live member holds it"
+            );
         }
         let first = keeper_set(&hints, 1_000)
             .choose(segment.genesis.nonce, &HashSet::new())
@@ -146,7 +201,10 @@ async fn a_stale_bucket_summary_naming_a_withdrawn_keeper_never_installs_it() {
         }
         w.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
     }
-    assert!(picked_withdrawn_first > 0, "the stale summary did lead placement to a withdrawn keeper first");
+    assert!(
+        picked_withdrawn_first > 0,
+        "the stale summary did lead placement to a withdrawn keeper first"
+    );
 }
 
 /// SPEC §5.6: after a zone loss every affected writer self-seals onto the
@@ -165,7 +223,10 @@ async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
     let mut writers = Vec::new();
     for n in 1..=8 {
         let db = world.db(n);
-        let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+        let cold = log
+            .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+            .await
+            .unwrap();
         let (hot, writer) = hot_parts(
             log.seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await
@@ -200,9 +261,18 @@ async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
         .map(|(db, _)| db.clone())
         .collect();
     assert!(!affected.is_empty());
-    let queue = ResealQueue::new(Pacing::per_second(100.0, 2, 2), Duration::from_millis(10));
+    let queue = ResealQueue::new(
+        Pacing {
+            rate: 100.0,
+            burst: 2,
+            in_flight: 2,
+        },
+        Duration::from_millis(10),
+    );
     let done = log
-        .reseal_paced(&queue, affected.clone(), |db| u64::try_from(db.db.0).unwrap() * 1000)
+        .reseal_paced(&queue, affected.clone(), |db| {
+            u64::try_from(db.db.0).unwrap() * 1000
+        })
         .await;
     assert_eq!(done.len(), affected.len());
     for (db, result) in done {
@@ -211,10 +281,19 @@ async fn a_zone_loss_reseals_every_segment_paced_off_the_lost_zone() {
         let segment = head.value.segment().unwrap();
         assert_eq!(writer.segment(), &segment);
         assert!(
-            segment.genesis.members.iter().all(|m| !dead.contains(&m.keeper)),
+            segment
+                .genesis
+                .members
+                .iter()
+                .all(|m| !dead.contains(&m.keeper)),
             "{db:?} left the lost zone"
         );
-        let zones: HashSet<&str> = segment.genesis.members.iter().map(|m| m.zone.as_str()).collect();
+        let zones: HashSet<&str> = segment
+            .genesis
+            .members
+            .iter()
+            .map(|m| m.zone.as_str())
+            .collect();
         assert_eq!(zones.len(), 3);
     }
 }
@@ -249,7 +328,10 @@ async fn a_draining_keeper_is_never_installed() {
     log.set_keepers(keeper_set(&hints, 1_000));
     for n in 1..=24 {
         let db = world.db(n);
-        let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+        let cold = log
+            .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+            .await
+            .unwrap();
         let (hot, w) = hot_parts(
             log.seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await
@@ -258,7 +340,10 @@ async fn a_draining_keeper_is_never_installed() {
         let segment = hot.value.segment().unwrap();
         let members: HashSet<KeeperId> = segment.genesis.members.iter().map(|m| m.keeper).collect();
         assert_eq!(members.len(), 3);
-        assert!(members.is_disjoint(&draining), "a draining keeper is never installed");
+        assert!(
+            members.is_disjoint(&draining),
+            "a draining keeper is never installed"
+        );
         w.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
     }
     // `choose` never returns them for any nonce.
@@ -302,7 +387,10 @@ async fn a_stale_active_summary_for_a_draining_keeper_retries_elsewhere() {
     let mut picked_draining_first = 0;
     for n in 1..=24 {
         let db = world.db(n);
-        let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+        let cold = log
+            .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+            .await
+            .unwrap();
         let (hot, w) = hot_parts(
             log.seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await
@@ -311,9 +399,15 @@ async fn a_stale_active_summary_for_a_draining_keeper_retries_elsewhere() {
         let segment = hot.value.segment().unwrap();
         let members: HashSet<KeeperId> = segment.genesis.members.iter().map(|m| m.keeper).collect();
         assert_eq!(members.len(), 3);
-        assert!(members.is_disjoint(&draining), "a draining keeper is never installed");
+        assert!(
+            members.is_disjoint(&draining),
+            "a draining keeper is never installed"
+        );
         for member in &segment.genesis.members {
-            assert!(world.keepers.state(member.keeper, segment.id).is_some(), "a member holds it");
+            assert!(
+                world.keepers.state(member.keeper, segment.id).is_some(),
+                "a member holds it"
+            );
         }
         let first = keeper_set(&hints, 1_000)
             .choose(segment.genesis.nonce, &HashSet::new())
@@ -323,13 +417,14 @@ async fn a_stale_active_summary_for_a_draining_keeper_retries_elsewhere() {
         }
         // The refusal was definite: a draining keeper holds no segment.
         for keeper in &draining {
-            let none: Option<SegmentId> = world
-                .keepers
-                .state(*keeper, segment.id)
-                .map(|_| segment.id);
+            let none: Option<SegmentId> =
+                world.keepers.state(*keeper, segment.id).map(|_| segment.id);
             assert_eq!(none, None);
         }
         w.append(Lsn(1), vec![rec(b"x")]).await.unwrap();
     }
-    assert!(picked_draining_first > 0, "the stale summary did pick a draining keeper first");
+    assert!(
+        picked_draining_first > 0,
+        "the stale summary did pick a draining keeper first"
+    );
 }

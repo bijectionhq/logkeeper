@@ -1,6 +1,6 @@
 //! The Log's [`KeeperPort`] over the keeper transport (mTLS, `kwire`): each
 //! [`SegRequest`] goes through `logkeeper_net::call`, which sends it
-//! as `Request::Segment` in `wire` bytes. The keeper derives the caller from
+//! as a `wire` body. The keeper derives the caller from
 //! the peer certificate.
 //!
 //! Only the adapter stays here: it implements the Log's own port and maps
@@ -69,23 +69,22 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use logkeeper_contract::{ColdImage, Cut};
     use bytes::Bytes;
     use logkeeper_contract::{
         Birth, CellId, DbId, DbRef, Head, Lsn, Member, Next, PoolId, Record, Zone,
     };
     use logkeeper_contract::{Caller, Scope};
+    use logkeeper_contract::{ColdImage, Cut};
     use logkeeper_testkit::MemorySegmentKeys;
     use parking_lot::Mutex;
 
     use logkeeper_net::SegmentService;
-    use logkeeper_proto::kwire::{Reply, Request};
 
     use super::*;
     use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
 
-    use crate::register::MemoryRegisters;
     use crate::log::{KeeperSet, Log, LogConfig};
+    use crate::register::MemoryRegisters;
 
     const QUIET_MS: u64 = 1_000;
 
@@ -98,7 +97,11 @@ mod tests {
             self.0.step(caller, request)
         }
 
-        fn hold(&self, caller: &Caller, request: SegRequest) -> std::io::Result<logkeeper_net::Hold> {
+        fn hold(
+            &self,
+            caller: &Caller,
+            request: SegRequest,
+        ) -> std::io::Result<logkeeper_net::Hold> {
             Ok(match self.0.hold(caller, request)? {
                 logkeeper_keeper::Held::Answer(reply) => logkeeper_net::Hold::Answer(reply),
                 logkeeper_keeper::Held::Wait(wake) => logkeeper_net::Hold::Wait(Box::pin(wake)),
@@ -121,10 +124,9 @@ mod tests {
         fn call(
             &self,
             keeper: KeeperId,
-            request: Request,
-        ) -> BoxFuture<'_, Result<Reply, TransportError>> {
+            body: Bytes,
+        ) -> BoxFuture<'_, Result<Bytes, TransportError>> {
             Box::pin(async move {
-                let Request::Segment { body } = request;
                 let store = self
                     .stores
                     .lock()
@@ -157,7 +159,10 @@ mod tests {
         let mut stores = HashMap::new();
         for m in members() {
             let identity = KeeperIdentity::signed(
-                m.zone, CellId::new("cell"), Arc::new(identities().issue(m.keeper)), identities(),
+                m.zone,
+                CellId::new("cell"),
+                Arc::new(identities().issue(m.keeper)),
+                identities(),
             );
             let mut settings = StoreSettings::new(identity, QUIET_MS);
             settings.capacity = 64;
@@ -212,13 +217,12 @@ mod tests {
         let stores = open(dir.path());
         let handles: Vec<_> = stores.lock().values().map(Arc::downgrade).collect();
         let first = log(stores.clone(), registers.clone(), keys.clone());
-        let cold = first.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+        let cold = first
+            .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+            .await
+            .unwrap();
         let woke = first
-            .seal(
-                &db,
-                cold.version,
-                Next::Hot { checkpoint: None },
-            )
+            .seal(&db, cold.version, Next::Hot { checkpoint: None })
             .await
             .unwrap();
         let (woke, writer) = woke.into_parts();
@@ -264,7 +268,11 @@ mod tests {
         assert!(matches!(
             parked.value,
             Head::Cold(ColdImage {
-                cut: Cut { through: Lsn(2), last_masking: Lsn(2), .. },
+                cut: Cut {
+                    through: Lsn(2),
+                    last_masking: Lsn(2),
+                    ..
+                },
                 ..
             })
         ));
@@ -282,9 +290,13 @@ mod tests {
     async fn a_witness_crosses_the_wire_and_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let wal = |k: u128| {
-            std::fs::metadata(dir.path().join(format!("{k}")).join("wal-00000000000000000001"))
-                .unwrap()
-                .len()
+            std::fs::metadata(
+                dir.path()
+                    .join(format!("{k}"))
+                    .join("wal-00000000000000000001"),
+            )
+            .unwrap()
+            .len()
         };
         let log = log(
             open(dir.path()),
@@ -299,8 +311,16 @@ mod tests {
         let witnessed = log.witness(&scope, [3; 32]).await.unwrap();
         assert_eq!(witnessed.answers.len(), 3);
         assert!(0 < witnessed.time.lo && witnessed.time.lo <= witnessed.time.hi);
-        assert!(witnessed.check(&scope.cell, &[3; 32], identities().as_ref()).is_ok());
-        assert!(witnessed.check(&scope.cell, &[4; 32], identities().as_ref()).is_err());
+        assert!(
+            witnessed
+                .check(&scope.cell, &[3; 32], identities().as_ref())
+                .is_ok()
+        );
+        assert!(
+            witnessed
+                .check(&scope.cell, &[4; 32], identities().as_ref())
+                .is_err()
+        );
         assert_eq!((1..=3).map(wal).collect::<Vec<_>>(), before);
     }
 }

@@ -3,7 +3,7 @@ namespace Logkeeper.Feed.ViewCasRecovery
 /-! LKVIEW-CAS-RECOVERY: follow the published head after a lost CAS.
 
 A projection of `ViewFollower::propose_observing` and `same_proposal` in
-`proto/src/view_chain.rs`. A `ViewLink` is an epoch and a digest. `records e`
+`proto/src/directory/view_chain.rs`. A `ViewLink` is an epoch and a digest. `records e`
 is the signed delta stored at epoch `e`: it is created only if absent, so it
 never changes once written. After a lost or ambiguous head CAS the follower
 refreshes to `refreshed`, the verified signed head; a verified head at an

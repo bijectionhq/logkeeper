@@ -21,7 +21,7 @@ stream = ["s3", "dep:serde_json", "logkeeper-net/tls", "logkeeper-contract/serde
 s3 = ["dep:aws-config", "dep:aws-sdk-s3", "logkeeper-net/s3"]
 # Node segment keys stored in the storage domain's key home (`keyhome`:
 # S3 key buckets + AWS KMS for the cached pool KEK). Keepers never hold keys.
-key-home = ["stream", "dep:keyhome", "keyhome/logkeeper"]
+key-home = ["stream", "dep:keyhome", "keyhome/local"]
 
 [dependencies]
 # No AWS SDK HTTP client or TLS stack: the embedding process passes its

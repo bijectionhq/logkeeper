@@ -6,7 +6,6 @@ use bytes::Bytes;
 use logkeeper_contract::*;
 use logkeeper_testkit::TestIdentities;
 
-
 fn member(keeper: u128, zone: &str) -> Member {
     Member {
         keeper: KeeperId(keeper),
@@ -30,8 +29,14 @@ fn certificate(segment: SegmentId, replies: &[(u128, u64, Digest32)]) -> FenceCe
         replies: replies
             .iter()
             .map(|&(k, accepted, chain)| {
-                SignedFenced::sign(&ids().issue(KeeperId(k)), segment, Lsn(accepted), chain, 1_000)
-                    .unwrap()
+                SignedFenced::sign(
+                    &ids().issue(KeeperId(k)),
+                    segment,
+                    Lsn(accepted),
+                    chain,
+                    1_000,
+                )
+                .unwrap()
             })
             .collect(),
     }
@@ -113,7 +118,9 @@ fn changing_any_genesis_field_changes_the_id() {
     let id = g.id();
     type Change = fn(&mut SegmentGenesis);
     let changes: [(&str, Change); 14] = [
-        ("feed key", |g| g.feed_key = logkeeper_contract::FeedKey::new(Bytes::from_static(b"other")).unwrap()),
+        ("feed key", |g| {
+            g.feed_key = logkeeper_contract::FeedKey::new(Bytes::from_static(b"other")).unwrap()
+        }),
         ("format", |g| g.format += 1),
         ("db.cell", |g| g.db.cell = CellId::new("d").unwrap()),
         ("db.pool", |g| g.db.pool = PoolId::new("q").unwrap()),
@@ -128,7 +135,9 @@ fn changing_any_genesis_field_changes_the_id() {
             }
         }),
         ("members", |g| g.members[0].keeper = KeeperId(9)),
-        ("member zone", |g| g.members[0].zone = Zone::new("z").unwrap()),
+        ("member zone", |g| {
+            g.members[0].zone = Zone::new("z").unwrap()
+        }),
         ("masking_base", |g| g.masking_base = Lsn(4)),
         ("nonce", |g| g.nonce += 1),
     ];
@@ -147,7 +156,12 @@ fn a_batch_signature_binds_the_genesis_feed_key() {
     genesis.segment_key = signer.public_key();
     let segment = genesis.id();
     let seal = BatchSeal::sign_batch(
-        &signer, segment, genesis.base, genesis.predecessor_end(), chain_base(segment), [1; 32],
+        &signer,
+        segment,
+        genesis.base,
+        genesis.predecessor_end(),
+        chain_base(segment),
+        [1; 32],
         [0; 32],
         genesis.predecessor_end(),
     );
@@ -166,11 +180,23 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
     let root_bytes = Bytes::from_static(b"root@12");
     let root_dig = root_digest(&root_bytes);
     // Ordinary BatchSeal (`SignKind::Batch`) at `through` is valid Committed evidence.
-    let seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), Lsn(10), chain_base(seg.id), chain, [0; 32], Lsn(12));
+    let seal = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(12),
+        Lsn(10),
+        chain_base(seg.id),
+        chain,
+        [0; 32],
+        Lsn(12),
+    );
     let cp = Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), seal);
 
     let mut roots = MapRoots(Default::default());
-    assert_eq!(cp.verify(ids(), &roots), Err(CheckpointError::RootUnavailable));
+    assert_eq!(
+        cp.verify(ids(), &roots),
+        Err(CheckpointError::RootUnavailable)
+    );
 
     roots.0.insert(
         (db(), root_dig),
@@ -183,15 +209,6 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
         },
     );
     assert!(cp.verify(ids(), &roots).is_ok());
-    assert_eq!(check_drop(&seg, Lsn(12), &cp, ids(), &roots), Ok(()));
-    assert_eq!(
-        check_drop(&seg, Lsn(13), &cp, ids(), &roots),
-        Err(Refusal::Needed { through: Lsn(13) })
-    );
-    assert_eq!(
-        check_drop(&seg, Lsn(12), &cp, ids(), &NoRoots),
-        Err(Refusal::RootUnavailable)
-    );
     assert_eq!(
         RootBasis::Checkpoint(Box::new(cp.clone())).check(
             &db(),
@@ -206,7 +223,15 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
     );
 
     // A SignKind::Checkpoint signature is refused on Committed BatchSeal evidence.
-    let payload = BatchSeal::payload(seg.id, Lsn(12), Lsn(10), &chain_base(seg.id), &chain, &[0; 32], Lsn(12));
+    let payload = BatchSeal::payload(
+        seg.id,
+        Lsn(12),
+        Lsn(10),
+        &chain_base(seg.id),
+        &chain,
+        &[0; 32],
+        Lsn(12),
+    );
     let wrong_kind_seal = BatchSeal {
         last: Lsn(12),
         previous_last: Lsn(10),
@@ -216,8 +241,7 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
         commit: Lsn(12),
         signature: Signature(writer.sign(SignKind::Checkpoint, &payload)),
     };
-    let bad_kind =
-        Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), wrong_kind_seal);
+    let bad_kind = Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), wrong_kind_seal);
     assert_eq!(
         bad_kind.verify(ids(), &roots),
         Err(CheckpointError::BadSignature)
@@ -226,14 +250,38 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
     // Wrong db is refused.
     let mut wrong_db = cp.clone();
     wrong_db.db.db = DbId(99);
-    assert_eq!(wrong_db.verify(ids(), &roots), Err(CheckpointError::WrongDb));
+    assert_eq!(
+        wrong_db.verify(ids(), &roots),
+        Err(CheckpointError::WrongDb)
+    );
 
     // Committed evidence refusals: BelowBase (Malformed), SealMismatch, Uncommitted.
-    let below_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(10), Lsn(10), chain_base(seg.id), chain, [0; 32], Lsn(10));
+    let below_seal = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(10),
+        Lsn(10),
+        chain_base(seg.id),
+        chain,
+        [0; 32],
+        Lsn(10),
+    );
     let below = Checkpoint::committed(&seg, Lsn(10), chain, root_dig, Lsn(10), below_seal);
-    assert_eq!(below.verify_evidence(ids()), Err(CheckpointError::Malformed));
+    assert_eq!(
+        below.verify_evidence(ids()),
+        Err(CheckpointError::Malformed)
+    );
 
-    let wrong_last_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(10), chain_base(seg.id), chain, [0; 32], Lsn(13));
+    let wrong_last_seal = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(13),
+        Lsn(10),
+        chain_base(seg.id),
+        chain,
+        [0; 32],
+        Lsn(13),
+    );
     let wrong_last =
         Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), wrong_last_seal);
     assert_eq!(
@@ -243,8 +291,16 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
 
     let mut wrong_chain = chain;
     wrong_chain[0] ^= 1;
-    let wrong_chain_seal =
-        BatchSeal::sign_batch(&writer, seg.id, Lsn(12), Lsn(10), chain_base(seg.id), wrong_chain, [0; 32], Lsn(12));
+    let wrong_chain_seal = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(12),
+        Lsn(10),
+        chain_base(seg.id),
+        wrong_chain,
+        [0; 32],
+        Lsn(12),
+    );
     let bad_chain =
         Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), wrong_chain_seal);
     assert_eq!(
@@ -252,7 +308,16 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
         Err(CheckpointError::SealMismatch)
     );
 
-    let uncommitted_seal = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), Lsn(10), chain_base(seg.id), chain, [0; 32], Lsn(11));
+    let uncommitted_seal = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(12),
+        Lsn(10),
+        chain_base(seg.id),
+        chain,
+        [0; 32],
+        Lsn(11),
+    );
     let uncommitted =
         Checkpoint::committed(&seg, Lsn(12), chain, root_dig, Lsn(11), uncommitted_seal);
     assert_eq!(
@@ -334,10 +399,16 @@ fn checkpoint_verify_checks_signature_db_and_fetched_root() {
     assert_eq!(Checkpoint::decode(&sealed_cp.bytes()), Some(sealed_cp));
     // through < E (11 < 12) is refused.
     let too_low = Checkpoint::sealed(&seg, Lsn(11), [9; 32], root_dig, Lsn(11), cert.clone());
-    assert_eq!(too_low.verify_evidence(ids()), Err(CheckpointError::BadQuorum));
+    assert_eq!(
+        too_low.verify_evidence(ids()),
+        Err(CheckpointError::BadQuorum)
+    );
     // through > E (13 > 12) is refused.
     let too_high = Checkpoint::sealed(&seg, Lsn(13), chain, root_dig, Lsn(11), cert);
-    assert_eq!(too_high.verify_evidence(ids()), Err(CheckpointError::BadQuorum));
+    assert_eq!(
+        too_high.verify_evidence(ids()),
+        Err(CheckpointError::BadQuorum)
+    );
 }
 
 #[test]
@@ -353,19 +424,36 @@ fn head_records_and_five_root_bases_round_trip() {
         chain,
         root_digest(b"r"),
         Lsn(5),
-        BatchSeal::sign_batch(&writer, seg.id, Lsn(11), Lsn(10), chain_base(seg.id), chain, [0; 32], Lsn(11)),
+        BatchSeal::sign_batch(
+            &writer,
+            seg.id,
+            Lsn(11),
+            Lsn(10),
+            chain_base(seg.id),
+            chain,
+            [0; 32],
+            Lsn(11),
+        ),
     );
     for head in [
         Head::hot(g.clone()),
         Head::Cold(ColdImage {
             root: Bytes::from_static(b"empty"),
             basis: RootBasis::Empty,
-            cut: Cut { through: Lsn(0), chain: EMPTY_CHAIN, last_masking: Lsn(0) },
+            cut: Cut {
+                through: Lsn(0),
+                chain: EMPTY_CHAIN,
+                last_masking: Lsn(0),
+            },
         }),
         Head::Cold(ColdImage {
             root: Bytes::from_static(b"r"),
             basis: RootBasis::Checkpoint(Box::new(cp.clone())),
-            cut: Cut { through: Lsn(11), chain, last_masking: Lsn(5) },
+            cut: Cut {
+                through: Lsn(11),
+                chain,
+                last_masking: Lsn(5),
+            },
         }),
         Head::Cold(ColdImage {
             root: Bytes::from_static(b"fork"),
@@ -373,7 +461,11 @@ fn head_records_and_five_root_bases_round_trip() {
                 parent: Box::new(cp.clone()),
                 cap: Lsn(7),
             },
-            cut: Cut { through: Lsn(7), chain: fork_chain(&cp, Lsn(7)), last_masking: Lsn(5) },
+            cut: Cut {
+                through: Lsn(7),
+                chain: fork_chain(&cp, Lsn(7)),
+                last_masking: Lsn(5),
+            },
         }),
         Head::Cold(ColdImage {
             root: Bytes::from_static(b"reroot"),
@@ -381,7 +473,11 @@ fn head_records_and_five_root_bases_round_trip() {
                 prev: Box::new(cp.clone()),
                 leaves: vec![[9; 32]],
             },
-            cut: Cut { through: Lsn(12), chain: chain_fold_leaves(chain, &[[9; 32]]), last_masking: Lsn(12) },
+            cut: Cut {
+                through: Lsn(12),
+                chain: chain_fold_leaves(chain, &[[9; 32]]),
+                last_masking: Lsn(12),
+            },
         }),
         Head::End {
             end: Lsn(11),
@@ -420,7 +516,10 @@ fn head_records_and_five_root_bases_round_trip() {
             assert_eq!(HeadRecord::decode(&bad), None, "head format {bad_fmt}");
         }
         let annex_at = encoded.len() - MAX_HEAD_ANNEX - 4;
-        assert_eq!(&encoded[annex_at..annex_at + 4], &(MAX_HEAD_ANNEX as u32).to_be_bytes());
+        assert_eq!(
+            &encoded[annex_at..annex_at + 4],
+            &(MAX_HEAD_ANNEX as u32).to_be_bytes()
+        );
         assert!(HeadRecord::decode(&encoded[..annex_at]).is_none());
         assert!(HeadRecord::decode(&encoded[..encoded.len() - 1]).is_none());
         let mut oversize = record.clone();
@@ -516,13 +615,26 @@ fn head_records_round_trip_every_end_cause() {
     let at = tail - MAX_TERMINAL_MEMO - 2;
     long[at..at + 2].copy_from_slice(&u16::try_from(MAX_TERMINAL_MEMO + 1).unwrap().to_be_bytes());
     long.insert(tail, 1);
-    assert_eq!(HeadRecord::decode(&long), None, "a memo over MAX_TERMINAL_MEMO");
+    assert_eq!(
+        HeadRecord::decode(&long),
+        None,
+        "a memo over MAX_TERMINAL_MEMO"
+    );
 
     // The final segment must be the record's database's...
     let mut other = g.clone();
     other.db.db = DbId(77);
     assert_eq!(
-        HeadRecord::decode(&end(None, EndCause::Terminal { last: Some(Box::new(other)), memo: Bytes::new() }).bytes()),
+        HeadRecord::decode(
+            &end(
+                None,
+                EndCause::Terminal {
+                    last: Some(Box::new(other)),
+                    memo: Bytes::new()
+                }
+            )
+            .bytes()
+        ),
         None,
         "a final segment of another database"
     );
@@ -530,13 +642,28 @@ fn head_records_round_trip_every_end_cause() {
     let mut above = g.clone();
     above.base = Lsn(14);
     assert_eq!(
-        HeadRecord::decode(&end(None, EndCause::Terminal { last: Some(Box::new(above)), memo: Bytes::new() }).bytes()),
+        HeadRecord::decode(
+            &end(
+                None,
+                EndCause::Terminal {
+                    last: Some(Box::new(above)),
+                    memo: Bytes::new()
+                }
+            )
+            .bytes()
+        ),
         None,
         "a final segment above the end"
     );
     let mut at_end = g.clone();
     at_end.base = Lsn(13);
-    let record = end(None, EndCause::Terminal { last: Some(Box::new(at_end)), memo: Bytes::new() });
+    let record = end(
+        None,
+        EndCause::Terminal {
+            last: Some(Box::new(at_end)),
+            memo: Bytes::new(),
+        },
+    );
     assert_eq!(HeadRecord::decode(&record.bytes()), Some(record));
 
     // The cause byte precedes the successor flag, masking position and empty annex.
@@ -552,7 +679,10 @@ fn split_head_encoding_bounds_the_ordered_successors() {
     let g = genesis();
     let successors: Vec<_> = (0..MAX_SPLIT_SUCCESSORS)
         .map(|i| {
-            let child = DbRef { db: DbId(100 + i as u128), ..g.db.clone() };
+            let child = DbRef {
+                db: DbId(100 + i as u128),
+                ..g.db.clone()
+            };
             (child, [i as u8; 32])
         })
         .collect();
@@ -592,9 +722,19 @@ fn split_head_encoding_bounds_the_ordered_successors() {
     assert!(HeadRecord::decode(&bytes[..bytes.len() - tail_len - 1]).is_none());
 
     let mut extra = successors.clone();
-    extra.push((DbRef { db: DbId(1000), ..g.db.clone() }, [0; 32]));
+    extra.push((
+        DbRef {
+            db: DbId(1000),
+            ..g.db.clone()
+        },
+        [0; 32],
+    ));
     let first = successors[0].clone();
-    for invalid in [extra, vec![first.clone(), first.clone()], vec![(g.db.clone(), [0; 32])]] {
+    for invalid in [
+        extra,
+        vec![first.clone(), first.clone()],
+        vec![(g.db.clone(), [0; 32])],
+    ] {
         assert!(HeadRecord::decode(&record(invalid).bytes()).is_none());
     }
 
@@ -605,7 +745,10 @@ fn split_head_encoding_bounds_the_ordered_successors() {
     legacy.extend_from_slice(&(filter.len() as u32).to_be_bytes());
     legacy.extend_from_slice(filter);
     legacy.extend_from_slice(&one[digest_at + 32..]);
-    assert!(HeadRecord::decode(&legacy).is_none(), "old payload under current tag");
+    assert!(
+        HeadRecord::decode(&legacy).is_none(),
+        "old payload under current tag"
+    );
     legacy[..HEAD_TAG.len()].copy_from_slice(b"logkeeper/head/v19\0");
     legacy[HEAD_TAG.len()..HEAD_TAG.len() + 2].copy_from_slice(&19u16.to_be_bytes());
     assert!(HeadRecord::decode(&legacy).is_none(), "v19 plaintext split");
@@ -631,7 +774,10 @@ fn an_end_cause_disagreeing_with_its_basis_is_refused() {
         cause: EndCause::Lost { successor: None },
         last_masking: Lsn(11),
     };
-    assert_eq!(unlost.check_basis(&g.db, ids(), Some(&roots)), Err(Refusal::UnprovenLoss));
+    assert_eq!(
+        unlost.check_basis(&g.db, ids(), Some(&roots)),
+        Err(Refusal::UnprovenLoss)
+    );
     let lost_basis = |keepers: Vec<KeeperId>| RootBasis::Lost {
         durable: DurablePoint::Empty,
         evidence: LossEvidence {
@@ -656,12 +802,21 @@ fn an_end_cause_disagreeing_with_its_basis_is_refused() {
             to: (PoolId::new("q").unwrap(), DbId(3)),
         },
         EndCause::Split {
-            successors: vec![(DbRef { db: DbId(8), ..g.db.clone() }, [6; 32])],
+            successors: vec![(
+                DbRef {
+                    db: DbId(8),
+                    ..g.db.clone()
+                },
+                [6; 32],
+            )],
         },
     ] {
         assert_eq!(
-            head(lost_basis(vec![KeeperId(4), KeeperId(5)]), cause.clone())
-                .check_basis(&g.db, ids(), Some(&roots)),
+            head(lost_basis(vec![KeeperId(4), KeeperId(5)]), cause.clone()).check_basis(
+                &g.db,
+                ids(),
+                Some(&roots)
+            ),
             Ok(()),
             "verified loss evidence carried under {cause:?}"
         );
@@ -697,16 +852,36 @@ fn batch_seal_payload_and_signature_match_known_answer() {
         \x13\xef\x1a\xe7\xd1\x40\xae\xda\x90\xa0\xd4\x7f\xb2\x33\xb6\xcb\
         \xc7\xc3\x2a\xba\x52\xd7\xca\x85\x3a\x4d\x9d\x5b\xdf\x9f\x67\x9b\
         \x11\x12\x13\x14\x15\x16\x17\x18";
-    const ROOT: [u8; 32] = [0xd7, 0x4f, 0x3d, 0x0e, 0x0c, 0x6f, 0x4d, 0xe3, 0x7a, 0xf8, 0xb6, 0x0a, 0xd2, 0x79, 0x90, 0x4f, 0x5e, 0x8e, 0xe4, 0x81, 0x53, 0x7a, 0x06, 0xcb, 0x87, 0xfd, 0x17, 0x0a, 0x28, 0xfa, 0x71, 0x32];
-    const EMPTY: [u8; 32] = [0x13, 0xef, 0x1a, 0xe7, 0xd1, 0x40, 0xae, 0xda, 0x90, 0xa0, 0xd4, 0x7f, 0xb2, 0x33, 0xb6, 0xcb, 0xc7, 0xc3, 0x2a, 0xba, 0x52, 0xd7, 0xca, 0x85, 0x3a, 0x4d, 0x9d, 0x5b, 0xdf, 0x9f, 0x67, 0x9b];
+    const ROOT: [u8; 32] = [
+        0xd7, 0x4f, 0x3d, 0x0e, 0x0c, 0x6f, 0x4d, 0xe3, 0x7a, 0xf8, 0xb6, 0x0a, 0xd2, 0x79, 0x90,
+        0x4f, 0x5e, 0x8e, 0xe4, 0x81, 0x53, 0x7a, 0x06, 0xcb, 0x87, 0xfd, 0x17, 0x0a, 0x28, 0xfa,
+        0x71, 0x32,
+    ];
+    const EMPTY: [u8; 32] = [
+        0x13, 0xef, 0x1a, 0xe7, 0xd1, 0x40, 0xae, 0xda, 0x90, 0xa0, 0xd4, 0x7f, 0xb2, 0x33, 0xb6,
+        0xcb, 0xc7, 0xc3, 0x2a, 0xba, 0x52, 0xd7, 0xca, 0x85, 0x3a, 0x4d, 0x9d, 0x5b, 0xdf, 0x9f,
+        0x67, 0x9b,
+    ];
     // OpenSSL Ed25519 over CONTEXT followed by the hand-encoded payload, from seed [0x42; 32].
     const PUBLIC_KEY: [u8; 32] = [
         0x21, 0x52, 0xf8, 0xd1, 0x9b, 0x79, 0x1d, 0x24, 0x45, 0x32, 0x42, 0xe1, 0x5f, 0x2e, 0xab,
         0x6c, 0xb7, 0xcf, 0xfa, 0x7b, 0x6a, 0x5e, 0xd3, 0x00, 0x97, 0x96, 0x0e, 0x06, 0x98, 0x81,
         0xdb, 0x12,
     ];
-    const SIGNATURE: [u8; 64] = [0x74, 0x3f, 0xb8, 0x11, 0xcd, 0xd2, 0xc3, 0x0a, 0x94, 0x2d, 0xe9, 0x72, 0x5b, 0xc4, 0x2c, 0x66, 0x54, 0xb2, 0x54, 0x0f, 0x8d, 0xe0, 0x2f, 0x1a, 0x61, 0x2c, 0x00, 0xc2, 0xf7, 0xd8, 0x73, 0x76, 0x32, 0xdd, 0x4e, 0x6f, 0x11, 0x26, 0xfa, 0x35, 0xfd, 0xea, 0x89, 0x17, 0xbd, 0xe6, 0xc8, 0x18, 0x83, 0xb6, 0xc4, 0x3c, 0xa4, 0xab, 0x33, 0x48, 0x66, 0xa6, 0x50, 0x1e, 0xef, 0x3d, 0x3c, 0x0d];
-    const EMPTY_SIGNATURE: [u8; 64] = [0x68, 0x9d, 0x18, 0x59, 0x8b, 0x17, 0x41, 0x09, 0x6f, 0x52, 0x83, 0x0f, 0x89, 0x91, 0xe7, 0x21, 0x62, 0xa5, 0xff, 0x6c, 0xe7, 0xa4, 0x9e, 0xaf, 0x97, 0x46, 0xc5, 0x18, 0x41, 0x56, 0xc3, 0x46, 0x40, 0x11, 0xa6, 0x9f, 0x5e, 0xfb, 0xbc, 0xf1, 0x1e, 0x79, 0x4c, 0x03, 0x13, 0x42, 0x50, 0xcd, 0x4b, 0x5e, 0x9f, 0x98, 0x58, 0x61, 0xd3, 0x43, 0x19, 0x62, 0x3b, 0x0e, 0x82, 0x0e, 0xe6, 0x03];
+    const SIGNATURE: [u8; 64] = [
+        0x74, 0x3f, 0xb8, 0x11, 0xcd, 0xd2, 0xc3, 0x0a, 0x94, 0x2d, 0xe9, 0x72, 0x5b, 0xc4, 0x2c,
+        0x66, 0x54, 0xb2, 0x54, 0x0f, 0x8d, 0xe0, 0x2f, 0x1a, 0x61, 0x2c, 0x00, 0xc2, 0xf7, 0xd8,
+        0x73, 0x76, 0x32, 0xdd, 0x4e, 0x6f, 0x11, 0x26, 0xfa, 0x35, 0xfd, 0xea, 0x89, 0x17, 0xbd,
+        0xe6, 0xc8, 0x18, 0x83, 0xb6, 0xc4, 0x3c, 0xa4, 0xab, 0x33, 0x48, 0x66, 0xa6, 0x50, 0x1e,
+        0xef, 0x3d, 0x3c, 0x0d,
+    ];
+    const EMPTY_SIGNATURE: [u8; 64] = [
+        0x68, 0x9d, 0x18, 0x59, 0x8b, 0x17, 0x41, 0x09, 0x6f, 0x52, 0x83, 0x0f, 0x89, 0x91, 0xe7,
+        0x21, 0x62, 0xa5, 0xff, 0x6c, 0xe7, 0xa4, 0x9e, 0xaf, 0x97, 0x46, 0xc5, 0x18, 0x41, 0x56,
+        0xc3, 0x46, 0x40, 0x11, 0xa6, 0x9f, 0x5e, 0xfb, 0xbc, 0xf1, 0x1e, 0x79, 0x4c, 0x03, 0x13,
+        0x42, 0x50, 0xcd, 0x4b, 0x5e, 0x9f, 0x98, 0x58, 0x61, 0xd3, 0x43, 0x19, 0x62, 0x3b, 0x0e,
+        0x82, 0x0e, 0xe6, 0x03,
+    ];
 
     let signer = Signer::from_seed(&[0x42; 32]);
     let segment = SegmentId(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
@@ -718,18 +893,39 @@ fn batch_seal_payload_and_signature_match_known_answer() {
     assert_eq!(EMPTY_PLAIN_ROOT, EMPTY);
     let previous = *b"0123456789abcdef0123456789abcdef";
     let seal = BatchSeal::sign_batch(
-        &signer, segment, Lsn(previous_last.0 + 3), previous_last, previous,
-        *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef", ROOT, previous_last,
+        &signer,
+        segment,
+        Lsn(previous_last.0 + 3),
+        previous_last,
+        previous,
+        *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef",
+        ROOT,
+        previous_last,
     );
     let beacon = BatchSeal::sign_batch(
-        &signer, segment, previous_last, previous_last, previous, previous, EMPTY_PLAIN_ROOT, previous_last,
+        &signer,
+        segment,
+        previous_last,
+        previous_last,
+        previous,
+        previous,
+        EMPTY_PLAIN_ROOT,
+        previous_last,
     );
     assert_eq!(SignKind::Batch.context(), CONTEXT);
     assert_eq!(signer.public_key(), PUBLIC_KEY);
-    for (seal, payload, signature) in [(seal, PAYLOAD, SIGNATURE), (beacon, EMPTY_PAYLOAD, EMPTY_SIGNATURE)] {
+    for (seal, payload, signature) in [
+        (seal, PAYLOAD, SIGNATURE),
+        (beacon, EMPTY_PAYLOAD, EMPTY_SIGNATURE),
+    ] {
         assert_eq!(seal.payload_of(segment).as_slice(), payload);
         assert_eq!(seal.signature.0, signature);
-        assert!(verify_signature(&PUBLIC_KEY, SignKind::Batch, payload, &signature));
+        assert!(verify_signature(
+            &PUBLIC_KEY,
+            SignKind::Batch,
+            payload,
+            &signature
+        ));
     }
 }
 
@@ -747,8 +943,26 @@ fn seal_chain_links_and_a_forged_chain_equivocates() {
     // Batches (10, 12] and (12, 13] of segment base 11.
     let c12 = chain_fold_leaves(chain_base(seg.id), &[[1; 32], [2; 32]]);
     let c13 = chain_fold_leaves(c12, &[[3; 32]]);
-    let first = BatchSeal::sign_batch(&writer, seg.id, Lsn(12), Lsn(10), chain_base(seg.id), c12, [0; 32], Lsn(10));
-    let second = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, [0; 32], Lsn(12));
+    let first = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(12),
+        Lsn(10),
+        chain_base(seg.id),
+        c12,
+        [0; 32],
+        Lsn(10),
+    );
+    let second = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(13),
+        Lsn(12),
+        c12,
+        c13,
+        [0; 32],
+        Lsn(12),
+    );
     assert!(first.verifies_batch(&header) && second.verifies_batch(&header));
     assert!(first.span_valid(Lsn(11)) && second.span_valid(Lsn(11)));
     assert!(first.holds(Lsn(11)) && first.holds(Lsn(12)) && !first.holds(Lsn(13)));
@@ -761,7 +975,16 @@ fn seal_chain_links_and_a_forged_chain_equivocates() {
     let mut old = bytes.clone();
     old.drain(80..112); // The v2 seal omitted plain_root.
     assert_eq!(BatchSeal::decode(&old), None);
-    let other_root = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, [1; 32], Lsn(12));
+    let other_root = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(13),
+        Lsn(12),
+        c12,
+        c13,
+        [1; 32],
+        Lsn(12),
+    );
     assert!(other_root.verifies_batch(&header));
     assert!(second.equivocates(&other_root) && other_root.equivocates(&second));
     assert!(!other_root.reseals(&second));
@@ -774,18 +997,54 @@ fn seal_chain_links_and_a_forged_chain_equivocates() {
     shifted.previous_last = Lsn(11);
     assert!(!shifted.verifies_batch(&header));
     // An honest re-signature (another commit) does not equivocate.
-    let resigned = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, [0; 32], Lsn(13));
+    let resigned = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(13),
+        Lsn(12),
+        c12,
+        c13,
+        [0; 32],
+        Lsn(13),
+    );
     assert!(!second.equivocates(&resigned));
     assert!(!first.equivocates(&second) && !second.equivocates(&first));
     // A forged chain: the same key signs another history at 13 (another
     // `previous`), or a batch that overlaps (11, 13], or a successor of 12
     // that does not chain onto it. Each pair alone is evidence.
-    let forged_previous = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), [9; 32], c13, [0; 32], Lsn(12));
+    let forged_previous = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(13),
+        Lsn(12),
+        [9; 32],
+        c13,
+        [0; 32],
+        Lsn(12),
+    );
     assert!(second.equivocates(&forged_previous));
-    let overlapping = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(11), c12, c13, [0; 32], Lsn(12));
+    let overlapping = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(13),
+        Lsn(11),
+        c12,
+        c13,
+        [0; 32],
+        Lsn(12),
+    );
     assert!(second.equivocates(&overlapping));
     assert!(first.equivocates(&overlapping));
-    let off_chain = BatchSeal::sign_batch(&writer, seg.id, Lsn(14), Lsn(12), [9; 32], [8; 32], [0; 32], Lsn(12));
+    let off_chain = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(14),
+        Lsn(12),
+        [9; 32],
+        [8; 32],
+        [0; 32],
+        Lsn(12),
+    );
     assert!(first.equivocates(&off_chain));
     assert!(!off_chain.links_onto(&first));
 }
@@ -804,15 +1063,60 @@ fn a_reseal_keeps_its_ends_previous() {
     let base = chain_base(seg.id);
     let c12 = chain_fold_leaves(base, &[[1; 32], [2; 32]]);
     let c13 = chain_fold_leaves(c12, &[[3; 32]]);
-    let b = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, [0; 32], Lsn(12));
-    let honest = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), c12, c13, [0; 32], Lsn(13));
+    let b = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(13),
+        Lsn(12),
+        c12,
+        c13,
+        [0; 32],
+        Lsn(12),
+    );
+    let honest = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(13),
+        Lsn(12),
+        c12,
+        c13,
+        [0; 32],
+        Lsn(13),
+    );
     assert!(honest.reseals(&b) && !honest.equivocates(&b));
-    let over_base = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(10), base, c13, [0; 32], Lsn(13));
+    let over_base = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(13),
+        Lsn(10),
+        base,
+        c13,
+        [0; 32],
+        Lsn(13),
+    );
     assert!(!over_base.reseals(&b) && over_base.equivocates(&b));
-    let other_previous = BatchSeal::sign_batch(&writer, seg.id, Lsn(13), Lsn(12), base, c13, [0; 32], Lsn(13));
+    let other_previous = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(13),
+        Lsn(12),
+        base,
+        c13,
+        [0; 32],
+        Lsn(13),
+    );
     assert!(!other_previous.reseals(&b) && other_previous.equivocates(&b));
     // A seal at another end is never a re-signature of `b`.
-    let next = BatchSeal::sign_batch(&writer, seg.id, Lsn(14), Lsn(13), c13, [4; 32], [0; 32], Lsn(13));
+    let next = BatchSeal::sign_batch(
+        &writer,
+        seg.id,
+        Lsn(14),
+        Lsn(13),
+        c13,
+        [4; 32],
+        [0; 32],
+        Lsn(13),
+    );
     assert!(!next.reseals(&b));
 }
 
@@ -822,7 +1126,11 @@ fn successor_preserves_the_observed_head_on_ended_refusal() {
         value: Head::Cold(ColdImage {
             root: Bytes::from_static(b"parked root"),
             basis: RootBasis::Empty,
-            cut: Cut { through: Lsn(0), chain: EMPTY_CHAIN, last_masking: Lsn(0) },
+            cut: Cut {
+                through: Lsn(0),
+                chain: EMPTY_CHAIN,
+                last_masking: Lsn(0),
+            },
         }),
         version: HeadVersion(8),
         annex: Bytes::from_static(b"host annex"),
@@ -840,8 +1148,16 @@ fn successor_preserves_the_observed_head_on_ended_refusal() {
     ));
     let ended = Versioned { value, ..cold };
     assert_eq!(
-        successor(&ended, Next::Hot { checkpoint: None }, Recovered::NotRun, None).unwrap_err(),
-        Refusal::Ended { current: Box::new(ended) },
+        successor(
+            &ended,
+            Next::Hot { checkpoint: None },
+            Recovered::NotRun,
+            None
+        )
+        .unwrap_err(),
+        Refusal::Ended {
+            current: Box::new(ended)
+        },
     );
 }
 
@@ -857,23 +1173,40 @@ fn successor_carries_the_recovered_certificate_and_cut_into_a_park() {
     let end = Lsn(14);
     let chain = [11; 32];
     let fence = certificate(segment.id, &[(4, end.0, chain), (5, end.0, chain)]);
-    let next = Next::Park { root: root.clone(), through: end, chain, last_masking: Lsn(2) };
+    let next = Next::Park {
+        root: root.clone(),
+        through: end,
+        chain,
+        last_masking: Lsn(2),
+    };
     assert!(matches!(
         successor(&current, next.clone(), Recovered::NotRun, None).unwrap(),
         Planned::Fence(old) if old == segment
     ));
-    let recovered = || Recovered::Ran(FenceOutcome::Fenced(Box::new(FenceRecovery {
-        cut: Cut { through: end, chain, last_masking: Lsn(7) },
-        seal: None,
-        certificate: fence.clone(),
-    })));
+    let recovered = || {
+        Recovered::Ran(FenceOutcome::Fenced(Box::new(FenceRecovery {
+            cut: Cut {
+                through: end,
+                chain,
+                last_masking: Lsn(7),
+            },
+            seal: None,
+            certificate: fence.clone(),
+        })))
+    };
     assert_eq!(
         successor(
             &current,
-            Next::Park { root: root.clone(), through: end, chain: [12; 32], last_masking: Lsn(2) },
+            Next::Park {
+                root: root.clone(),
+                through: end,
+                chain: [12; 32],
+                last_masking: Lsn(2)
+            },
             recovered(),
             None,
-        ).unwrap_err(),
+        )
+        .unwrap_err(),
         Refusal::ChainMismatch { chain },
     );
     let Planned::Commit(value) = successor(&current, next, recovered(), None).unwrap() else {
@@ -884,9 +1217,18 @@ fn successor_carries_the_recovered_certificate_and_cut_into_a_park() {
         Head::Cold(ColdImage {
             root: root.clone(),
             basis: RootBasis::Checkpoint(Box::new(Checkpoint::sealed(
-                &segment, end, chain, root_digest(&root), Lsn(7), fence,
+                &segment,
+                end,
+                chain,
+                root_digest(&root),
+                Lsn(7),
+                fence,
             ))),
-            cut: Cut { through: end, chain, last_masking: Lsn(7) },
+            cut: Cut {
+                through: end,
+                chain,
+                last_masking: Lsn(7)
+            },
         }),
     );
 }
@@ -899,11 +1241,16 @@ fn successor_requests_the_birth_lookup_only_after_a_covered_loss() {
         version: HeadVersion(4),
         annex: Bytes::new(),
     };
-    let next = |keepers| Next::End(Ending::Lost {
-        evidence: LossEvidence { keepers, statement: Bytes::from_static(b"destroyed") },
-        durable: None,
-        successor: None,
-    });
+    let next = |keepers| {
+        Next::End(Ending::Lost {
+            evidence: LossEvidence {
+                keepers,
+                statement: Bytes::from_static(b"destroyed"),
+            },
+            durable: None,
+            successor: None,
+        })
+    };
     assert_eq!(
         successor(&current, next(vec![KeeperId(4)]), Recovered::NotRun, None).unwrap_err(),
         Refusal::UnprovenLoss,
@@ -926,9 +1273,16 @@ fn successor_requests_the_birth_lookup_only_after_a_covered_loss() {
     let fence_end = Lsn(14);
     let chain = [11; 32];
     let fenced = FenceRecovery {
-        cut: Cut { through: fence_end, chain, last_masking: Lsn(7) },
+        cut: Cut {
+            through: fence_end,
+            chain,
+            last_masking: Lsn(7),
+        },
         seal: None,
-        certificate: certificate(segment.id, &[(4, fence_end.0, chain), (5, fence_end.0, chain)]),
+        certificate: certificate(
+            segment.id,
+            &[(4, fence_end.0, chain), (5, fence_end.0, chain)],
+        ),
     };
     assert_eq!(
         successor(
@@ -940,16 +1294,30 @@ fn successor_requests_the_birth_lookup_only_after_a_covered_loss() {
         .unwrap_err(),
         Refusal::NotLost,
     );
-    let Planned::FindBirth { segment: lost, loss } =
-        successor(&current, next, Recovered::Ran(FenceOutcome::NoQuorum), None).unwrap()
+    let Planned::FindBirth {
+        segment: lost,
+        loss,
+    } = successor(&current, next, Recovered::Ran(FenceOutcome::NoQuorum), None).unwrap()
     else {
         panic!("a loss without a checkpoint needs a birth lookup");
     };
     assert_eq!(lost, segment);
-    assert!(matches!(BirthLoss::step(&lost.genesis.predecessor), BirthStep::Fetch { id: SegmentId(9), .. }));
+    assert!(matches!(
+        BirthLoss::step(&lost.genesis.predecessor),
+        BirthStep::Fetch {
+            id: SegmentId(9),
+            ..
+        }
+    ));
     assert!(matches!(
         loss.finish(&db(), DurablePoint::Empty, ids(), &NoRoots),
-        Head::End { end: Lsn(0), chain: EMPTY_CHAIN, root: None, cause: EndCause::Lost { .. }, .. }
+        Head::End {
+            end: Lsn(0),
+            chain: EMPTY_CHAIN,
+            root: None,
+            cause: EndCause::Lost { .. },
+            ..
+        }
     ));
 }
 
@@ -963,7 +1331,14 @@ fn parked_checkpoint() -> (Checkpoint, Bytes, MapRoots) {
     let chain = chain_fold_leaves(chain_base(parked.id), &[[1; 32], [2; 32]]);
     let root = Bytes::from_static(b"root@12");
     let seal = BatchSeal::sign_batch(
-        &writer, parked.id, Lsn(12), Lsn(10), chain_base(parked.id), chain, [0; 32], Lsn(12),
+        &writer,
+        parked.id,
+        Lsn(12),
+        Lsn(10),
+        chain_base(parked.id),
+        chain,
+        [0; 32],
+        Lsn(12),
     );
     let cp = Checkpoint::committed(&parked, Lsn(12), chain, root_digest(&root), Lsn(11), seal);
     let mut roots = MapRoots(Default::default());
@@ -999,15 +1374,28 @@ fn a_loss_after_a_checkpointed_wake_settles_on_the_fetched_root_or_the_birth_bas
         value: Head::Cold(ColdImage {
             root: root.clone(),
             basis: RootBasis::Checkpoint(Box::new(cp.clone())),
-            cut: Cut { through: cp.through, chain: cp.chain, last_masking: cp.last_masking },
+            cut: Cut {
+                through: cp.through,
+                chain: cp.chain,
+                last_masking: cp.last_masking,
+            },
         }),
         version: HeadVersion(4),
         annex: Bytes::new(),
     };
     assert_eq!(cold.value.check_basis(&db(), ids(), Some(&roots)), Ok(()));
     // The wake installs the parked checkpoint itself as the predecessor.
-    let Planned::Install { base, predecessor, masking } =
-        successor(&cold, Next::Hot { checkpoint: None }, Recovered::NotRun, None).unwrap()
+    let Planned::Install {
+        base,
+        predecessor,
+        masking,
+    } = successor(
+        &cold,
+        Next::Hot { checkpoint: None },
+        Recovered::NotRun,
+        None,
+    )
+    .unwrap()
     else {
         panic!("a cold wake installs a segment");
     };
@@ -1108,8 +1496,14 @@ fn the_seal_guard_refuses_a_planned_head_that_fails_its_basis_check() {
         cause: EndCause::Lost { successor: None },
         last_masking: cp.last_masking,
     };
-    assert_eq!(check_planned(&db(), &planned(None), ids()), Err(Refusal::InvalidBasis));
-    assert_eq!(check_planned(&db(), &planned(Some(root.clone())), ids()), Ok(()));
+    assert_eq!(
+        check_planned(&db(), &planned(None), ids()),
+        Err(Refusal::InvalidBasis)
+    );
+    assert_eq!(
+        check_planned(&db(), &planned(Some(root.clone())), ids()),
+        Ok(())
+    );
     // A loss basis under another cause keeps the same root rule, and its
     // evidence must still verify (API-v1 §4.2).
     let terminal = |root: Option<Bytes>, evidence: LossEvidence| Head::End {
@@ -1120,14 +1514,20 @@ fn the_seal_guard_refuses_a_planned_head_that_fails_its_basis_check() {
             durable: DurablePoint::Checkpoint(Box::new(cp.clone())),
             evidence,
         },
-        cause: EndCause::Terminal { last: None, memo: Bytes::new() },
+        cause: EndCause::Terminal {
+            last: None,
+            memo: Bytes::new(),
+        },
         last_masking: cp.last_masking,
     };
     assert_eq!(
         check_planned(&db(), &terminal(None, covering_loss()), ids()),
         Err(Refusal::InvalidBasis)
     );
-    assert_eq!(check_planned(&db(), &terminal(Some(root.clone()), covering_loss()), ids()), Ok(()));
+    assert_eq!(
+        check_planned(&db(), &terminal(Some(root.clone()), covering_loss()), ids()),
+        Ok(())
+    );
     assert_eq!(
         check_planned(&db(), &terminal(Some(root), stripped_loss()), ids()),
         Err(Refusal::UnprovenLoss)
@@ -1156,11 +1556,19 @@ fn an_end_of_a_cold_head_born_after_a_loss_carries_its_loss_evidence() {
         let (root, cut) = match &durable {
             DurablePoint::Checkpoint(cp) => (
                 root.clone(),
-                Cut { through: cp.through, chain: cp.chain, last_masking: cp.last_masking },
+                Cut {
+                    through: cp.through,
+                    chain: cp.chain,
+                    last_masking: cp.last_masking,
+                },
             ),
             _ => (
                 Bytes::from_static(b"reborn"),
-                Cut { through: Lsn(0), chain: EMPTY_CHAIN, last_masking: Lsn(0) },
+                Cut {
+                    through: Lsn(0),
+                    chain: EMPTY_CHAIN,
+                    last_masking: Lsn(0),
+                },
             ),
         };
         Versioned {
@@ -1175,25 +1583,56 @@ fn an_end_of_a_cold_head_born_after_a_loss_carries_its_loss_evidence() {
     };
     let endings = |end: Lsn| {
         [
-            Next::End(Ending::Terminal { expected_end: end, memo: Bytes::from_static(b"done") }),
-            Next::End(Ending::Moved { to: (PoolId::new("q").unwrap(), DbId(3)), checkpoint: None }),
+            Next::End(Ending::Terminal {
+                expected_end: end,
+                memo: Bytes::from_static(b"done"),
+            }),
+            Next::End(Ending::Moved {
+                to: (PoolId::new("q").unwrap(), DbId(3)),
+                checkpoint: None,
+            }),
             Next::End(Ending::Split {
                 successors: vec![
-                    (DbRef { db: DbId(8), ..db() }, [6; 32]),
-                    (DbRef { db: DbId(9), ..db() }, [7; 32]),
+                    (
+                        DbRef {
+                            db: DbId(8),
+                            ..db()
+                        },
+                        [6; 32],
+                    ),
+                    (
+                        DbRef {
+                            db: DbId(9),
+                            ..db()
+                        },
+                        [7; 32],
+                    ),
                 ],
                 expected_end: end,
             }),
         ]
     };
-    for durable in [DurablePoint::Empty, DurablePoint::Checkpoint(Box::new(cp.clone()))] {
+    for durable in [
+        DurablePoint::Empty,
+        DurablePoint::Checkpoint(Box::new(cp.clone())),
+    ] {
         let cold = born(durable.clone(), covering_loss());
-        assert_eq!(cold.value.check_basis(&db(), ids(), None), Ok(()), "the birth is admitted");
-        let Head::Cold(ColdImage { basis: cold_basis, cut, .. }) = &cold.value else {
+        assert_eq!(
+            cold.value.check_basis(&db(), ids(), None),
+            Ok(()),
+            "the birth is admitted"
+        );
+        let Head::Cold(ColdImage {
+            basis: cold_basis,
+            cut,
+            ..
+        }) = &cold.value
+        else {
             unreachable!()
         };
         for next in endings(cut.through) {
-            let Planned::Commit(ended) = successor(&cold, next.clone(), Recovered::NotRun, None).unwrap()
+            let Planned::Commit(ended) =
+                successor(&cold, next.clone(), Recovered::NotRun, None).unwrap()
             else {
                 panic!("a cold end commits directly: {next:?}");
             };
@@ -1201,21 +1640,31 @@ fn an_end_of_a_cold_head_born_after_a_loss_carries_its_loss_evidence() {
                 panic!("expected an end, got {ended:?}");
             };
             assert!(!matches!(cause, EndCause::Lost { .. }));
-            assert_eq!(basis, cold_basis, "the end keeps the cold head's loss evidence: {next:?}");
+            assert_eq!(
+                basis, cold_basis,
+                "the end keeps the cold head's loss evidence: {next:?}"
+            );
             assert_eq!(check_planned(&db(), &ended, ids()), Ok(()), "{next:?}");
         }
 
         // The same flow with the evidence stripped: the cold head fails its
         // own check, and so does every end planned from it.
         let stripped = born(durable, stripped_loss());
-        assert_eq!(stripped.value.check_basis(&db(), ids(), None), Err(Refusal::UnprovenLoss));
+        assert_eq!(
+            stripped.value.check_basis(&db(), ids(), None),
+            Err(Refusal::UnprovenLoss)
+        );
         for next in endings(cut.through) {
             let Planned::Commit(ended) =
                 successor(&stripped, next.clone(), Recovered::NotRun, None).unwrap()
             else {
                 panic!("a cold end commits directly: {next:?}");
             };
-            assert_eq!(check_planned(&db(), &ended, ids()), Err(Refusal::UnprovenLoss), "{next:?}");
+            assert_eq!(
+                check_planned(&db(), &ended, ids()),
+                Err(Refusal::UnprovenLoss),
+                "{next:?}"
+            );
         }
     }
 }
@@ -1238,7 +1687,11 @@ fn the_cold_image_uses_the_canonical_register_field_order() {
         nonce: 8,
         head: Head::Cold(ColdImage {
             root: Bytes::from_static(b"r"),
-            cut: Cut { through: Lsn(17), chain: [23; 32], last_masking: Lsn(12) },
+            cut: Cut {
+                through: Lsn(17),
+                chain: [23; 32],
+                last_masking: Lsn(12),
+            },
             basis: RootBasis::Empty,
         }),
         annex: Bytes::from_static(b"x"),

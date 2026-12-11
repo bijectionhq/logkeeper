@@ -47,7 +47,13 @@ fn authority(name: &str, not_after: (i32, u8, u8)) -> CertificateParams {
 
 /// A certificate for `key` naming node `id` of cell `c` in `pool`, ending at
 /// `not_after_ms` (whole seconds).
-fn leaf(issuer: &Issuer<'_, KeyPair>, key: &KeyPair, id: u128, pool: &str, not_after_ms: u64) -> Certificate {
+fn leaf(
+    issuer: &Issuer<'_, KeyPair>,
+    key: &KeyPair,
+    id: u128,
+    pool: &str,
+    not_after_ms: u64,
+) -> Certificate {
     let mut params = CertificateParams::default();
     let uuid = uuid::Uuid::from_u128(id);
     params.subject_alt_names = [
@@ -99,7 +105,11 @@ fn a_connection_lives_by_the_earliest_end_on_its_verified_path() {
 
     let middle_key = KeyPair::generate().unwrap();
     let middle_params = authority("intermediate", (2060, 1, 1));
-    let middle = middle_params.signed_by(&middle_key, &root).unwrap().der().clone();
+    let middle = middle_params
+        .signed_by(&middle_key, &root)
+        .unwrap()
+        .der()
+        .clone();
     let middle_issuer = Issuer::new(middle_params, middle_key);
     let middle_end = validity(&middle).unwrap().not_after_ms;
 
@@ -175,18 +185,34 @@ fn serve(
             let (acceptor, ended) = (acceptor(), ended.clone());
             tokio::spawn(async move {
                 let cell = CellId::new("c").unwrap();
-                let result = serve_connection(socket, acceptor, &cell, Arc::new(Answering)).await;
+                let result = serve_connection(
+                    socket,
+                    acceptor,
+                    &cell,
+                    Arc::new(Answering),
+                    &crate::TransportBudget::from_mib(64).unwrap(),
+                )
+                .await;
                 let _ = ended.send((result.err().map(|error| error.kind()), now_ms()));
             });
         }
     })
 }
 
-async fn witness(transport: &Arc<dyn Transport>, keeper: KeeperId) -> Result<SegReply, TransportError> {
-    let request = SegRequest::Witness { cell: CellId::new("c").unwrap(), nonce: [1; 32] };
-    timeout(Duration::from_secs(5), crate::call(transport.as_ref(), keeper, &request))
-        .await
-        .unwrap()
+async fn witness(
+    transport: &Arc<dyn Transport>,
+    keeper: KeeperId,
+) -> Result<SegReply, TransportError> {
+    let request = SegRequest::Witness {
+        cell: CellId::new("c").unwrap(),
+        nonce: [1; 32],
+    };
+    timeout(
+        Duration::from_secs(5),
+        crate::call(transport.as_ref(), keeper, &request),
+    )
+    .await
+    .unwrap()
 }
 
 /// SPEC §7.4, the keeper's side: at the end of a node's certificate the
@@ -197,16 +223,29 @@ async fn witness(transport: &Arc<dyn Transport>, keeper: KeeperId) -> Result<Seg
 async fn a_node_is_disconnected_at_its_certificates_end_and_reconnects_with_its_renewal() {
     let (issuer, roots) = ca();
     let id = KeeperId(1);
-    let acceptor = keeper(&issuer, &roots, 1, PoolId::KEEPERS).acceptor().unwrap();
+    let acceptor = keeper(&issuer, &roots, 1, PoolId::KEEPERS)
+        .acceptor()
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let discovery = Arc::new(StaticDiscovery::new([(id, listener.local_addr().unwrap().to_string())]));
+    let discovery = Arc::new(StaticDiscovery::new([(
+        id,
+        listener.local_addr().unwrap().to_string(),
+    )]));
     let sockets = Arc::new(AtomicUsize::new(0));
     let (ends, mut ended) = mpsc::unbounded_channel();
-    let server = serve(listener, move || acceptor.clone(), Arc::clone(&sockets), ends);
+    let server = serve(
+        listener,
+        move || acceptor.clone(),
+        Arc::clone(&sockets),
+        ends,
+    );
 
     let key = KeyPair::generate().unwrap();
     let not_after_ms = soon_ms();
-    let expiring = connect(identity(&issuer, &roots, &key, 7, "p", not_after_ms), discovery.clone());
+    let expiring = connect(
+        identity(&issuer, &roots, &key, 7, "p", not_after_ms),
+        discovery.clone(),
+    );
     let lasting = connect(keeper(&issuer, &roots, 8, "p"), discovery);
     assert_eq!(witness(&expiring, id).await, Ok(SegReply::Created));
     assert_eq!(witness(&lasting, id).await, Ok(SegReply::Created));
@@ -214,10 +253,16 @@ async fn a_node_is_disconnected_at_its_certificates_end_and_reconnects_with_its_
 
     // The keeper ends the expiring node's connection at its certificate's
     // end, on its timer, and says why.
-    let (kind, at) = timeout(Duration::from_secs(10), ended.recv()).await.unwrap().unwrap();
+    let (kind, at) = timeout(Duration::from_secs(10), ended.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(kind, Some(io::ErrorKind::PermissionDenied));
     assert!(at > not_after_ms, "not before the certificate's end");
-    assert!(at < not_after_ms + 2_000, "at the certificate's end, not later");
+    assert!(
+        at < not_after_ms + 2_000,
+        "at the certificate's end, not later"
+    );
 
     // A peer certificate valid for longer keeps its connection.
     assert_eq!(witness(&lasting, id).await, Ok(SegReply::Created));
@@ -229,7 +274,9 @@ async fn a_node_is_disconnected_at_its_certificates_end_and_reconnects_with_its_
 
     // Renewed for the same key, it reconnects under the same identity.
     let before = (expiring.identity_id(), expiring.node_id());
-    expiring.renew(identity(&issuer, &roots, &key, 7, "p", FAR_MS)).unwrap();
+    expiring
+        .renew(identity(&issuer, &roots, &key, 7, "p", FAR_MS))
+        .unwrap();
     assert_eq!((expiring.identity_id(), expiring.node_id()), before);
     assert_eq!(witness(&expiring, id).await, Ok(SegReply::Created));
     assert_eq!(witness(&lasting, id).await, Ok(SegReply::Created));
@@ -246,16 +293,28 @@ async fn a_node_leaves_a_keepers_connection_at_the_keepers_certificate_end_and_d
     let id = KeeperId(1);
     let key = KeyPair::generate().unwrap();
     let not_after_ms = soon_ms();
-    let files = Files::new(&ca, &leaf(&issuer, &key, 1, PoolId::KEEPERS, not_after_ms).pem(), &key);
+    let files = Files::new(
+        &ca,
+        &leaf(&issuer, &key, 1, PoolId::KEEPERS, not_after_ms).pem(),
+        &key,
+    );
     let reloading = Arc::new(files.load());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let discovery = Arc::new(StaticDiscovery::new([(id, listener.local_addr().unwrap().to_string())]));
+    let discovery = Arc::new(StaticDiscovery::new([(
+        id,
+        listener.local_addr().unwrap().to_string(),
+    )]));
     let sockets = Arc::new(AtomicUsize::new(0));
     let (ends, mut ended) = mpsc::unbounded_channel();
-    let server = serve(listener, {
-        let reloading = Arc::clone(&reloading);
-        move || reloading.acceptor().unwrap()
-    }, Arc::clone(&sockets), ends);
+    let server = serve(
+        listener,
+        {
+            let reloading = Arc::clone(&reloading);
+            move || reloading.acceptor().unwrap()
+        },
+        Arc::clone(&sockets),
+        ends,
+    );
 
     let node = connect(keeper(&issuer, &roots, 7, "p"), discovery);
     assert_eq!(witness(&node, id).await, Ok(SegReply::Created));
@@ -268,10 +327,20 @@ async fn a_node_leaves_a_keepers_connection_at_the_keepers_certificate_end_and_d
 
     // At the old certificate's end the node leaves the connection: nothing
     // is in flight, so it closes, and cleanly.
-    let (kind, at) = timeout(Duration::from_secs(10), ended.recv()).await.unwrap().unwrap();
-    assert_ne!(kind, Some(io::ErrorKind::PermissionDenied), "the node left it; the keeper did not cut it");
+    let (kind, at) = timeout(Duration::from_secs(10), ended.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        kind,
+        Some(io::ErrorKind::PermissionDenied),
+        "the node left it; the keeper did not cut it"
+    );
     assert!(at > not_after_ms, "not before the keeper certificate's end");
-    assert!(at < not_after_ms + 2_000, "at the keeper certificate's end, not later");
+    assert!(
+        at < not_after_ms + 2_000,
+        "at the keeper certificate's end, not later"
+    );
 
     // The next call dials the renewal.
     assert_eq!(witness(&node, id).await, Ok(SegReply::Created));

@@ -2,15 +2,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use logkeeper_contract::{
-    DbRef, FeedKey, HeadVersion, KeeperId, Key32, LOG_FORMAT, Lsn, Predecessor, QUORUM, ReadResult, Refusal,
-    SegmentGenesis, SegmentRef, Signer, chain_base,
+    DbRef, FeedKey, HeadVersion, KeeperId, Key32, LOG_FORMAT, Lsn, Predecessor, QUORUM, ReadResult,
+    Refusal, SegmentGenesis, SegmentRef, Signer, chain_base,
 };
 use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, seal_verifies};
 
-use crate::writer::{
-    MAX_PREDECESSORS, SealedPredecessor, WriterCore, WriterHandle, WriterTuning,
-};
+use crate::writer::{MAX_PREDECESSORS, SealedPredecessor, WriterCore, WriterHandle, WriterTuning};
 
 use super::{Log, random_nonce, refusal_error, segment_key_error};
 
@@ -52,12 +50,18 @@ impl Log {
             #[cfg(test)]
             let signer = match self.test_signer_seed {
                 Some(seed) => Signer::from_seed(&seed),
-                None => Signer::generate(),
+                None => Signer::generate()?,
             };
             #[cfg(not(test))]
-            let signer = Signer::generate();
+            let signer = Signer::generate()?;
             let data_key = Key32::random().map_err(|_| Refusal::Unreachable)?;
-            let Some(members) = self.segments.io.keepers.lock().choose(placement_nonce, &exclude) else {
+            let Some(members) = self
+                .segments
+                .io
+                .keepers
+                .lock()
+                .choose(placement_nonce, &exclude)
+            else {
                 return Err(last_error);
             };
             let genesis = SegmentGenesis {
@@ -74,7 +78,10 @@ impl Log {
                 nonce,
             };
             let seg_id = genesis.id();
-            let key_fut = self.segments.segment_keys.create(db, seg_id, expected, &data_key);
+            let key_fut = self
+                .segments
+                .segment_keys
+                .create(db, seg_id, expected, &data_key);
             let keepers_fut = futures::future::join_all(members.iter().map(|m| {
                 self.call(
                     m.keeper,
@@ -116,7 +123,9 @@ impl Log {
                 law::GenesisStep::KeyFailed => {
                     let seg_ref = SegmentRef::new(genesis);
                     self.fence_unused(&seg_ref).await;
-                    return Err(key_res.err().map_or(Refusal::Unreachable, segment_key_error));
+                    return Err(key_res
+                        .err()
+                        .map_or(Refusal::Unreachable, segment_key_error));
                 }
                 law::GenesisStep::Retry => {}
             }
@@ -144,7 +153,12 @@ impl Log {
         };
         let id = segment.id;
         let writer = WriterCore::start(
-            segment, signer, data_key, predecessors, self.segments.io.port.clone(), tuning,
+            segment,
+            signer,
+            data_key,
+            predecessors,
+            self.segments.io.port.clone(),
+            tuning,
         );
         if !self.segments.local.lock().install(id, &writer) {
             writer.mark(Refusal::Fenced);
@@ -215,7 +229,7 @@ impl Log {
     /// Called only when the Hot CAS definitely did not succeed (never on an
     /// ambiguous CAS).
     pub(super) async fn fence_unused(&self, segment: &SegmentRef) {
-        let _ = futures::future::join_all(segment.genesis.members.iter().map(|m| {
+        let replies = futures::future::join_all(segment.genesis.members.iter().map(|m| {
             self.call(
                 m.keeper,
                 SegRequest::Fence {
@@ -224,6 +238,14 @@ impl Log {
             )
         }))
         .await;
+        for (member, response) in segment.genesis.members.iter().zip(replies) {
+            if !matches!(&response, Ok(SegReply::State(state)) if state.is_fenced()) {
+                eprintln!(
+                    "logkeeper: could not fence unused segment {:?} at {:?}: {response:?}",
+                    segment.id, member.keeper
+                );
+            }
+        }
     }
 
     pub(super) async fn admit(&self, genesis: &SegmentGenesis, old: &SegmentRef) -> ReadResult<()> {
@@ -241,7 +263,13 @@ impl Log {
         if *id != old.id {
             return Err(Refusal::Corrupted);
         }
-        fence.admits(old, *end, chain, logkeeper_contract::Admit::Fenced, self.verifier())?;
+        fence.admits(
+            old,
+            *end,
+            chain,
+            logkeeper_contract::Admit::Fenced,
+            self.verifier(),
+        )?;
         let bound = match seal {
             None => *end == old.genesis.predecessor_end() && *chain == chain_base(old.id),
             Some(seal) => {

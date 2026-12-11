@@ -19,7 +19,7 @@
 use std::fmt;
 use std::io;
 
-use crate::sign::{SignKind, signed_bytes};
+use crate::sign::SignKind;
 
 /// SHA-256 of a node certificate's SubjectPublicKeyInfo. The transport derives
 /// it from the authenticated peer; no message carries it as proof.
@@ -183,34 +183,76 @@ pub struct Member {
 }
 
 /// A signature by a keeper's or node's CA-bound identity key.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "IdentitySignatureFields")
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IdentitySignature {
     /// DER certificates, leaf first.
-    pub chain: Vec<Vec<u8>>,
+    chain: Vec<Vec<u8>>,
     /// The TLS 1.3 `SignatureScheme` code.
     pub scheme: u16,
-    pub signature: Vec<u8>,
+    signature: Vec<u8>,
 }
 
 /// Most certificates a chain may carry.
 const MAX_CHAIN: usize = 8;
 
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct IdentitySignatureFields {
+    chain: Vec<Vec<u8>>,
+    scheme: u16,
+    signature: Vec<u8>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<IdentitySignatureFields> for IdentitySignature {
+    type Error = io::Error;
+
+    fn try_from(value: IdentitySignatureFields) -> Result<Self, Self::Error> {
+        Self::new(value.chain, value.scheme, value.signature)
+    }
+}
+
 impl IdentitySignature {
+    pub fn new(chain: Vec<Vec<u8>>, scheme: u16, signature: Vec<u8>) -> io::Result<Self> {
+        if chain.len() > MAX_CHAIN
+            || chain.iter().any(|cert| u32::try_from(cert.len()).is_err())
+            || u16::try_from(signature.len()).is_err()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "identity signature exceeds wire bounds",
+            ));
+        }
+        Ok(Self {
+            chain,
+            scheme,
+            signature,
+        })
+    }
+
+    pub fn chain(&self) -> &[Vec<u8>] {
+        &self.chain
+    }
+
+    pub fn signature(&self) -> &[u8] {
+        &self.signature
+    }
+
     /// Canonical bytes: u8 count of certificates (u32 length, DER each),
     /// scheme u16, signature (u16 length).
     pub fn put(&self, out: &mut Vec<u8>) {
-        out.push(u8::try_from(self.chain.len()).unwrap_or(0));
+        out.push(self.chain.len() as u8);
         for certificate in &self.chain {
-            out.extend_from_slice(&u32::try_from(certificate.len()).unwrap_or(0).to_be_bytes());
+            out.extend_from_slice(&(certificate.len() as u32).to_be_bytes());
             out.extend_from_slice(certificate);
         }
         out.extend_from_slice(&self.scheme.to_be_bytes());
-        out.extend_from_slice(
-            &u16::try_from(self.signature.len())
-                .unwrap_or(0)
-                .to_be_bytes(),
-        );
+        out.extend_from_slice(&(self.signature.len() as u16).to_be_bytes());
         out.extend_from_slice(&self.signature);
     }
 
@@ -243,15 +285,10 @@ impl IdentitySignature {
     }
 }
 
-/// `kind.context() ‖ bytes`: what an identity signature covers.
-pub fn signed_message(kind: SignKind, bytes: &[u8]) -> Vec<u8> {
-    signed_bytes(kind, bytes)
-}
-
 /// A keeper's or node's CA-bound identity key, as a signer.
 pub trait IdentitySigner: Send + Sync {
     /// The keeper or node UUID its certificate names.
-    fn keeper(&self) -> KeeperId;
+    fn node(&self) -> NodeId;
 
     /// Signs `(kind, bytes)` under `kind.context()`.
     fn sign(&self, kind: SignKind, bytes: &[u8]) -> io::Result<IdentitySignature>;
@@ -277,17 +314,14 @@ pub trait IdentityVerifier: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn verify_node(
         &self,
-        node: KeeperId,
+        node: NodeId,
         cell: &CellId,
         pool: &PoolId,
         at_ms: u64,
         kind: SignKind,
         bytes: &[u8],
         signature: &IdentitySignature,
-    ) -> bool {
-        let _ = (node, cell, pool, at_ms, kind, bytes, signature);
-        false
-    }
+    ) -> bool;
 }
 
 /// The TLS 1.3 code of Ed25519.

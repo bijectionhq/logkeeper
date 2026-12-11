@@ -73,7 +73,10 @@ pub async fn join_leaf(
             LeafWrite::Split { depth, children } => {
                 for (child, members) in children {
                     let key = hint_members_key(cell, zone, child);
-                    let bytes = Bytes::from(BucketSummary::Leaf(members).bytes());
+                    let bytes =
+                        Bytes::from(BucketSummary::Leaf(members).bytes().ok_or_else(|| {
+                            RegisterError::Failed("hint leaf exceeds wire bounds".into())
+                        })?);
                     match objects.put_if(&key, bytes, Condition::Absent).await {
                         Ok(_) | Err(RegisterError::Lost) => {}
                         Err(RegisterError::Busy) => {
@@ -90,7 +93,13 @@ pub async fn join_leaf(
         let condition = tag.map_or(Condition::Absent, Condition::Matches);
         match (
             objects
-                .put_if(&key, Bytes::from(summary.bytes()), condition)
+                .put_if(
+                    &key,
+                    Bytes::from(summary.bytes().ok_or_else(|| {
+                        RegisterError::Failed("hint summary exceeds wire bounds".into())
+                    })?),
+                    condition,
+                )
                 .await,
             summary,
         ) {
@@ -122,7 +131,10 @@ pub async fn put_hint(
     hint: &KeeperHint,
 ) -> Result<(), RegisterError> {
     let key = hint_key(cell, bucket, hint);
-    let bytes = Bytes::from(hint.bytes());
+    let bytes = Bytes::from(
+        hint.bytes()
+            .ok_or_else(|| RegisterError::Failed("hint exceeds wire bounds".into()))?,
+    );
     for _ in 0..MEMBERS_ATTEMPTS {
         let condition = match objects.get(&key).await? {
             Some((_, tag)) => Condition::Matches(tag),

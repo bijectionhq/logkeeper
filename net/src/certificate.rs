@@ -6,7 +6,6 @@
 
 use std::{fmt, io, sync::Arc};
 
-use logkeeper_contract::KeeperId;
 use logkeeper_contract::{Caller, CellId, KeyDigest, NodeId, PoolId, Scope};
 use sha2::{Digest as _, Sha256};
 use tokio_rustls::rustls::{
@@ -18,8 +17,6 @@ use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 use crate::lifetime::Validity;
 
 /// The trust anchors when `NodeIdentity::load` is given no CA: this
-/// variable, else `ca.pem` beside the certificate.
-pub const CA_ENV: &str = "LOGKEEPER_CA";
 
 const URN: &str = "urn:logkeeper:";
 const MAX_URI_BYTES: usize = 4096;
@@ -71,7 +68,7 @@ impl From<CallerError> for io::Error {
 /// Everything a Logkeeper certificate names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Named {
-    pub node: KeeperId,
+    pub node: NodeId,
     pub caller: Caller,
 }
 
@@ -125,8 +122,6 @@ pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
                 "pool",
                 PoolId::new(value).ok_or(CallerError::Invalid("pool"))?,
             )?,
-            // Retired: a certificate names no role (IDEAL L7). Ignored.
-            "role" => {}
             _ => return Err(CallerError::Invalid("kind")),
         }
     }
@@ -137,11 +132,7 @@ pub fn named(peer: &CertificateDer<'_>) -> Result<Named, CallerError> {
     };
     Ok(Named {
         node,
-        caller: Caller {
-            key,
-            scope,
-            node: NodeId(node.0),
-        },
+        caller: Caller { key, scope, node },
     })
 }
 
@@ -152,12 +143,12 @@ fn set<T>(slot: &mut Option<T>, kind: &'static str, value: T) -> Result<(), Call
     Ok(())
 }
 
-pub(crate) fn parse_node(value: &str) -> Result<KeeperId, CallerError> {
+pub(crate) fn parse_node(value: &str) -> Result<NodeId, CallerError> {
     let id = uuid::Uuid::parse_str(value).map_err(|_| CallerError::Invalid("node"))?;
     if id.is_nil() || id.to_string() != value {
         return Err(CallerError::Invalid("node"));
     }
-    Ok(KeeperId(id.as_u128()))
+    Ok(NodeId(id.as_u128()))
 }
 
 /// The validity window of a certificate, at whole seconds.

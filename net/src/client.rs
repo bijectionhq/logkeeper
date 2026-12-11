@@ -6,8 +6,8 @@
 #[cfg(feature = "tls")]
 use std::io;
 
+use bytes::Bytes;
 use logkeeper_contract::{BoxFuture, IdentityId, KeeperId, NodeId};
-use logkeeper_proto::kwire::{Reply, Request};
 
 /// A failed delivery may have taken effect.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,9 +40,5 @@ pub trait Transport: Send + Sync {
         ))
     }
 
-    fn call(
-        &self,
-        keeper: KeeperId,
-        request: Request,
-    ) -> BoxFuture<'_, Result<Reply, TransportError>>;
+    fn call(&self, keeper: KeeperId, body: Bytes) -> BoxFuture<'_, Result<Bytes, TransportError>>;
 }

@@ -25,26 +25,6 @@ pub struct Pacing {
     pub in_flight: usize,
 }
 
-impl Pacing {
-    /// Unpaced, with `in_flight` at once.
-    pub fn concurrent(in_flight: usize) -> Self {
-        Self {
-            rate: 0.0,
-            burst: 1,
-            in_flight,
-        }
-    }
-
-    /// `rate` per second, one at a time beyond `burst`.
-    pub fn per_second(rate: f64, burst: u32, in_flight: usize) -> Self {
-        Self {
-            rate,
-            burst,
-            in_flight,
-        }
-    }
-}
-
 struct Bucket {
     tokens: f64,
     refilled: Instant,
@@ -101,8 +81,8 @@ impl Admission {
                 let wait = {
                     let mut bucket = self.inner.bucket.lock();
                     let now = Instant::now();
-                    let earned = now.duration_since(bucket.refilled).as_secs_f64()
-                        * self.inner.pacing.rate;
+                    let earned =
+                        now.duration_since(bucket.refilled).as_secs_f64() * self.inner.pacing.rate;
                     bucket.tokens =
                         (bucket.tokens + earned).min(f64::from(self.inner.pacing.burst));
                     bucket.refilled = now;
@@ -125,7 +105,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn admission_paces_to_its_rate_after_the_burst() {
-        let admission = Admission::new(Pacing::per_second(10.0, 2, 8));
+        let admission = Admission::new(Pacing {
+            rate: 10.0,
+            burst: 2,
+            in_flight: 8,
+        });
         let start = Instant::now();
         for _ in 0..12 {
             drop(admission.admit().await);
@@ -138,7 +122,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn admission_bounds_callers_in_flight() {
-        let admission = Admission::new(Pacing::concurrent(2));
+        let admission = Admission::new(Pacing {
+            rate: 0.0,
+            burst: 1,
+            in_flight: 2,
+        });
         let first = admission.admit().await;
         let _second = admission.admit().await;
         let third = tokio::time::timeout(Duration::from_millis(10), admission.admit()).await;

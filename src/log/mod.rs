@@ -13,8 +13,8 @@ mod advances;
 mod clock;
 mod genesis;
 mod heads;
-mod maintenance;
 mod local;
+mod maintenance;
 mod reads;
 mod recovery_bound;
 mod segment_io;
@@ -28,22 +28,20 @@ use std::time::{Duration, SystemTime};
 
 use logkeeper_contract::{
     CellId, D_SEG, DbRef, HeadRecord, HeadSlot, IdentityVerifier, KeeperId, KeyDigest, Lsn,
-    MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, WITNESS_REUSE, ReadResult, Refusal, RootFetch, SegmentId,
-    SegmentKeyError, SegmentKeys, SegmentRef, UnknownCause, Witnessed, WriteError,
+    MAX_SEGMENT_RECORDS, Member, NodeId, PoolId, ReadResult, Refusal, RootFetch, SegmentId,
+    SegmentKeyError, SegmentKeys, SegmentRef, UnknownCause, WITNESS_REUSE, Witnessed, WriteError,
 };
-use logkeeper_proto::{HintState, SegRefusal, SegReply, SegRequest};
 use logkeeper_law as law;
+use logkeeper_proto::{HintState, SegRefusal, SegReply, SegRequest};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
-use crate::{KeeperPort, PortError};
-use crate::register::{self, RegisterError, RegisterStore, head_key};
 use self::local::LocalSegments;
+use crate::register::{self, RegisterError, RegisterStore, head_key};
+use crate::{KeeperPort, PortError};
 use tokio::time::Instant;
 
 /// Default maximum lifetime of one segment key (`D_seg = 24 h`, `IDEAL.md` §0.1).
-pub(crate) const DEFAULT_SEGMENT_LIFETIME: Duration = D_SEG;
-
 /// Default `LogConfig::pipeline_depth`: appends one writer keeps claimed
 /// and undelivered (API-v1 §5.4, EG5.1).
 pub(crate) const DEFAULT_PIPELINE_DEPTH: usize = 16;
@@ -89,7 +87,7 @@ impl LogConfig {
             call_timeout: Duration::from_secs(2),
             retries: 3,
             fresh_deadline: Duration::from_secs(5),
-            segment_lifetime: DEFAULT_SEGMENT_LIFETIME,
+            segment_lifetime: D_SEG,
             max_segment_records: MAX_SEGMENT_RECORDS,
             witness_reuse: WITNESS_REUSE,
             pipeline_depth: DEFAULT_PIPELINE_DEPTH,
@@ -213,7 +211,10 @@ impl KeeperSet {
     ) -> (Option<Vec<Member>>, usize) {
         let mut zones: HashMap<&str, Vec<&Candidate>> = HashMap::new();
         for candidate in self.candidates.iter().filter(|c| {
-            law::placeable(c.state == HintState::Active, exclude.contains(&c.member.keeper))
+            law::placeable(
+                c.state == HintState::Active,
+                exclude.contains(&c.member.keeper),
+            )
         }) {
             zones
                 .entry(candidate.member.zone.as_str())
@@ -226,7 +227,8 @@ impl KeeperSet {
             let Some(rank) = candidates.iter().map(|c| c.rank).min() else {
                 continue;
             };
-            let bucket: Vec<&Candidate> = candidates.into_iter().filter(|c| c.rank == rank).collect();
+            let bucket: Vec<&Candidate> =
+                candidates.into_iter().filter(|c| c.rank == rank).collect();
             let scores: Vec<u64> = bucket
                 .iter()
                 .map(|c| score64(nonce, &c.member.keeper.0.to_be_bytes()))
@@ -339,9 +341,9 @@ fn segment_key_error(error: SegmentKeyError) -> Refusal {
         SegmentKeyError::NotFound => Refusal::NotFound,
         SegmentKeyError::Busy(_) => Refusal::Busy,
         SegmentKeyError::Corrupt(_) => Refusal::Corrupted,
-        SegmentKeyError::Conflict
-        | SegmentKeyError::Unavailable(_)
-        | SegmentKeyError::Invalid(_) => Refusal::Unreachable,
+        SegmentKeyError::Conflict => Refusal::SegmentKeyConflict,
+        SegmentKeyError::Unavailable(_) => Refusal::Unreachable,
+        SegmentKeyError::Invalid(_) => Refusal::InvalidSegmentKey,
     }
 }
 
@@ -377,7 +379,11 @@ impl Log {
         roots: Arc<dyn RootFetch>,
     ) -> Result<Self, String> {
         config.validate()?;
-        let io = Arc::new(KeeperIo { port, keepers: Mutex::new(keepers), config });
+        let io = Arc::new(KeeperIo {
+            port,
+            keepers: Mutex::new(keepers),
+            config,
+        });
         let heads = Arc::new(HeadAuthority {
             registers,
             cell: cell.clone(),
@@ -391,7 +397,12 @@ impl Log {
             segment_keys,
             local: Mutex::default(),
         });
-        let clock = Arc::new(WitnessClock { io, cell, verifier, time: Mutex::default() });
+        let clock = Arc::new(WitnessClock {
+            io,
+            cell,
+            verifier,
+            time: Mutex::default(),
+        });
         Ok(Self {
             heads,
             segments,
@@ -403,7 +414,10 @@ impl Log {
     }
 
     /// Supplies the node's wall clock for segment genesis timestamps.
-    pub fn with_wall_clock(mut self, wall_clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> Self {
+    pub fn with_wall_clock(
+        mut self,
+        wall_clock: impl Fn() -> SystemTime + Send + Sync + 'static,
+    ) -> Self {
         self.wall_clock = Arc::new(wall_clock);
         self
     }
@@ -445,7 +459,12 @@ impl Log {
         self.segments.io.call(keeper, request).await
     }
 
-    async fn call_held(&self, keeper: KeeperId, request: SegRequest, hold: Duration) -> Result<SegReply, PortError> {
+    async fn call_held(
+        &self,
+        keeper: KeeperId,
+        request: SegRequest,
+        hold: Duration,
+    ) -> Result<SegReply, PortError> {
         self.segments.io.call_within(keeper, request, hold).await
     }
 }
@@ -457,7 +476,12 @@ impl KeeperIo {
 
     /// A call the keeper may hold for up to `hold` before it answers: the
     /// call timeout runs from the end of the hold.
-    async fn call_within(&self, keeper: KeeperId, request: SegRequest, hold: Duration) -> Result<SegReply, PortError> {
+    async fn call_within(
+        &self,
+        keeper: KeeperId,
+        request: SegRequest,
+        hold: Duration,
+    ) -> Result<SegReply, PortError> {
         match tokio::time::timeout(
             self.config.call_timeout.saturating_add(hold),
             self.port.call(keeper, request),
@@ -484,19 +508,16 @@ impl HeadAuthority {
     async fn read_head(&self, db: &DbRef) -> ReadResult<Option<(HeadRecord, register::Tag)>> {
         match self.read_slot(db).await? {
             Some((HeadSlot::Head(record), tag)) => Ok(Some((record, tag))),
-            Some((HeadSlot::RetiredUnborn(receipt), _)) => Err(Refusal::RetiredUnborn { receipt: Box::new(receipt) }),
+            Some((HeadSlot::RetiredUnborn(receipt), _)) => Err(Refusal::RetiredUnborn {
+                receipt: Box::new(receipt),
+            }),
             None => Ok(None),
         }
     }
 
     async fn read_slot(&self, db: &DbRef) -> ReadResult<Option<(HeadSlot, register::Tag)>> {
         let key = head_key(db);
-        let Some((bytes, tag)) = self
-            .registers
-            .get(&key)
-            .await
-            .map_err(register_error)?
-        else {
+        let Some((bytes, tag)) = self.registers.get(&key).await.map_err(register_error)? else {
             return Ok(None);
         };
         let record = HeadSlot::decode(&bytes).ok_or(Refusal::FormatUnsupported)?;
@@ -510,7 +531,9 @@ impl HeadAuthority {
     async fn check_writer_epoch(&self, segment: &SegmentRef) -> ReadResult<()> {
         let current = self.head(segment.db()).await?.ok_or(Refusal::Fenced)?;
         if current.value.end_kind() == Some(law::EndKind::Split) {
-            return Err(Refusal::Ended { current: Box::new(current) });
+            return Err(Refusal::Ended {
+                current: Box::new(current),
+            });
         }
         if local::writer_epoch(&current.value) != Some(segment.id) {
             return Err(Refusal::Fenced);
@@ -523,7 +546,9 @@ impl HeadAuthority {
         if let Some(current) = self.head(db).await?
             && current.value.end_kind() == Some(law::EndKind::Split)
         {
-            return Err(Refusal::Ended { current: Box::new(current) });
+            return Err(Refusal::Ended {
+                current: Box::new(current),
+            });
         }
         Ok(())
     }
@@ -593,20 +618,37 @@ mod tests {
         }
         // Equal load: the rendezvous winner, as before S2.
         let even = KeeperSet::new(vec![
-            Member { keeper: KeeperId(1), zone: Zone::new("a").unwrap() },
-            Member { keeper: KeeperId(2), zone: Zone::new("a").unwrap() },
-            Member { keeper: KeeperId(3), zone: Zone::new("b").unwrap() },
-            Member { keeper: KeeperId(4), zone: Zone::new("c").unwrap() },
+            Member {
+                keeper: KeeperId(1),
+                zone: Zone::new("a").unwrap(),
+            },
+            Member {
+                keeper: KeeperId(2),
+                zone: Zone::new("a").unwrap(),
+            },
+            Member {
+                keeper: KeeperId(3),
+                zone: Zone::new("b").unwrap(),
+            },
+            Member {
+                keeper: KeeperId(4),
+                zone: Zone::new("c").unwrap(),
+            },
         ]);
         let mut both = HashSet::new();
         for nonce in 0..64u128 {
             let chosen = even.choose(nonce, &HashSet::new()).unwrap();
-            let in_a = chosen.iter().find(|m| m.zone.as_str() == "a").unwrap().keeper;
-            let first = if score64(nonce, &1u128.to_be_bytes()) >= score64(nonce, &2u128.to_be_bytes()) {
-                KeeperId(1)
-            } else {
-                KeeperId(2)
-            };
+            let in_a = chosen
+                .iter()
+                .find(|m| m.zone.as_str() == "a")
+                .unwrap()
+                .keeper;
+            let first =
+                if score64(nonce, &1u128.to_be_bytes()) >= score64(nonce, &2u128.to_be_bytes()) {
+                    KeeperId(1)
+                } else {
+                    KeeperId(2)
+                };
             assert_eq!(in_a, first);
             both.insert(in_a);
         }
@@ -636,7 +678,11 @@ mod tests {
             candidate(4, "c", 0, 1, 0),
             alone,
         ]);
-        assert_eq!(three.choose(0, &HashSet::new()), None, "a draining zone is no zone");
+        assert_eq!(
+            three.choose(0, &HashSet::new()),
+            None,
+            "a draining zone is no zone"
+        );
     }
 
     /// S2: only the best-ranked bucket of a zone is considered; once it is
@@ -651,10 +697,16 @@ mod tests {
         ]);
         for nonce in 0..16u128 {
             let chosen = set.choose(nonce, &HashSet::new()).unwrap();
-            assert!(chosen.iter().any(|m| m.keeper == KeeperId(1)), "rank 0 first");
+            assert!(
+                chosen.iter().any(|m| m.keeper == KeeperId(1)),
+                "rank 0 first"
+            );
             let exclude = HashSet::from([KeeperId(1)]);
             let chosen = set.choose(nonce, &exclude).unwrap();
-            assert!(chosen.iter().any(|m| m.keeper == KeeperId(2)), "then rank 1");
+            assert!(
+                chosen.iter().any(|m| m.keeper == KeeperId(2)),
+                "then rank 1"
+            );
         }
         let exclude = HashSet::from([KeeperId(1), KeeperId(2)]);
         assert_eq!(set.choose(0, &exclude), None);

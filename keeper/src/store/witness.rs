@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::format::publish;
 
-const WITNESS_MAGIC: &[u8; 8] = b"LKWITN01";
+const WITNESS_MAGIC: &[u8; 8] = &super::format::store_magic(b"LKWITN:");
 
 /// Reads the last signed witness time, refusing damaged or unsupported files.
 pub(super) fn read_witness(dir: &Path) -> io::Result<Option<i64>> {
@@ -15,14 +15,17 @@ pub(super) fn read_witness(dir: &Path) -> io::Result<Option<i64>> {
     if bytes.len() < 8 || &bytes[..8] != WITNESS_MAGIC {
         return Err(super::format::corrupt("unsupported witness format"));
     }
-    let body: [u8; 12] = bytes[8..].try_into()
+    let body: [u8; 12] = bytes[8..]
+        .try_into()
         .map_err(|_| super::format::corrupt("invalid witness length"))?;
     let at = &body[..8];
     let crc = u32::from_be_bytes(body[8..].try_into().expect("fixed width"));
     if crc32fast::hash(at) != crc {
         return Err(super::format::corrupt("witness checksum mismatch"));
     }
-    Ok(Some(i64::from_be_bytes(at.try_into().expect("fixed width"))))
+    Ok(Some(i64::from_be_bytes(
+        at.try_into().expect("fixed width"),
+    )))
 }
 
 pub(super) fn write_witness(dir: &Path, at_us: i64) -> io::Result<()> {

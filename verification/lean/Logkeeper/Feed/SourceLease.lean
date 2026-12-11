@@ -4,9 +4,9 @@ namespace Logkeeper.Feed.SourceLease
 
 /-! LKVIEW-LEASE: incarnation leases fence source numbering.
 
-A projection of `LeaseDirectory` in `proto/src/view_lease.rs`, of the join
+A projection of `LeaseDirectory` in `proto/src/directory/view_lease.rs`, of the join
 and removal checks of `ViewFollower::verify_membership` in
-`proto/src/view_chain.rs`, of `SourceLeases::{install,current}` in
+`proto/src/directory/view_chain.rs`, of `SourceLeases::{install,current}` in
 `keeper/src/store/source_lease.rs`, and of `StreamWal::{stage,
 advance_floor,prepare_backfill,replay}` in `keeper/src/store/source_wal.rs`.
 

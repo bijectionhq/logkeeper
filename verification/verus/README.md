@@ -4,7 +4,7 @@ Use Verus `0.2026.11.22.1ce6a59`, Rust `1.100.0` and Z3 `4.16.0`.
 On the co-design machine, provide the pinned executables in the environment. Run from the Logkeeper checkout root.
 
 ```sh
-python3 verification/verus/run.py --verus "$VERUS" stream_frame
+python3 verification/verus/run.py --verus "$VERUS" log_rules
 ```
 
 Omit the area name to run every area, or pass several area names to run them
@@ -56,7 +56,7 @@ git config core.hooksPath .githooks
 Each control declares a defect, an ordered list of `mutate` edits, expected
 diagnostics in `expect`, and its own `min_verified_functions`. An edit has
 a repository-relative `file`, a unique `find` string and a `replace` string.
-Each control edits at least one shipped file under `src/`, `history/src/`,
+Each control edits at least one shipped file under `src/`,
 `contract/src/`, `law/src/` or `proto/src/`. An expected
 diagnostic names the repository-relative `file`, the Rust `function` and Verus
 diagnostic `category`, such as `postcondition not satisfied`.
@@ -64,6 +64,5 @@ The runner makes a fresh copy for the baseline and for each control. Success
 requires the baseline to verify and each control to produce exactly its
 declared proof failures while meeting its verification count.
 
-The area READMEs describe the source bindings for
-[`stream_frame`](stream_frame/README.md) and [`log_rules`](log_rules/README.md).
+The [log rules area](log_rules/README.md) describes the source bindings.
 The [formal inventory](../formal-inventory.md) records current status.

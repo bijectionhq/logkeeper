@@ -67,7 +67,9 @@ impl Objects for S3Objects {
             match self.get_if_changed(key, None).await? {
                 TaggedObject::Changed(bytes, tag) => Ok(Some((bytes, tag))),
                 TaggedObject::Missing => Ok(None),
-                TaggedObject::Unchanged => Err(RegisterError::Failed("unconditional GET returned 304".into())),
+                TaggedObject::Unchanged => Err(RegisterError::Failed(
+                    "unconditional GET returned 304".into(),
+                )),
             }
         })
     }
@@ -90,7 +92,11 @@ impl Objects for S3Objects {
                 Condition::Matches(tag) => request.if_match(tag.0),
             };
             match request.send().await {
-                Ok(output) => Ok(Tag(output.e_tag().unwrap_or_default().to_owned())),
+                Ok(output) => output
+                    .e_tag()
+                    .filter(|tag| !tag.is_empty())
+                    .map(|tag| Tag(tag.to_owned()))
+                    .ok_or(RegisterError::Ambiguous),
                 Err(error) => Err(classify(error)),
             }
         })
@@ -99,7 +105,9 @@ impl Objects for S3Objects {
 
 impl ConditionalObjects for S3Objects {
     fn get_if_changed<'a>(
-        &'a self, key: &'a str, known: Option<&'a Tag>,
+        &'a self,
+        key: &'a str,
+        known: Option<&'a Tag>,
     ) -> BoxFuture<'a, Result<TaggedObject, RegisterError>> {
         Box::pin(async move {
             let request = self.client.get_object().bucket(&self.bucket).key(key);
@@ -109,7 +117,13 @@ impl ConditionalObjects for S3Objects {
             };
             match request.send().await {
                 Ok(output) => {
-                    let tag = Tag(output.e_tag().unwrap_or_default().to_owned());
+                    let tag = output
+                        .e_tag()
+                        .filter(|tag| !tag.is_empty())
+                        .map(|tag| Tag(tag.to_owned()))
+                        .ok_or_else(|| {
+                            RegisterError::Failed("object response lacks an ETag".into())
+                        })?;
                     let body = output
                         .body
                         .collect()
@@ -117,7 +131,9 @@ impl ConditionalObjects for S3Objects {
                         .map_err(|e| RegisterError::Failed(e.to_string()))?;
                     Ok(TaggedObject::Changed(body.into_bytes(), tag))
                 }
-                Err(SdkError::ServiceError(service)) if service.err().is_no_such_key() => Ok(TaggedObject::Missing),
+                Err(SdkError::ServiceError(service)) if service.err().is_no_such_key() => {
+                    Ok(TaggedObject::Missing)
+                }
                 Err(error) if error.raw_response().map(|r| r.status().as_u16()) == Some(404) => {
                     Ok(TaggedObject::Missing)
                 }

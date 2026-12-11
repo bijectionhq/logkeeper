@@ -7,6 +7,8 @@ use bytes::Bytes;
 use h2::{RecvStream, SendStream};
 use http::{HeaderMap, header::CONTENT_LENGTH};
 
+pub(crate) const ALPN: &[u8] = b"logkeeper/kernel/3";
+
 pub(crate) const SEGMENT_PATH: &str = "/segment";
 pub(crate) const SEGMENT_URI: &str = "https://logkeeper/segment";
 pub(crate) const HEADER_LIMIT: u32 = 4096;
@@ -34,7 +36,10 @@ pub(crate) async fn receive_body(mut stream: RecvStream, len: usize) -> io::Resu
             body.try_reserve_exact(len).map_err(io::Error::other)?;
         }
         body.extend_from_slice(&chunk);
-        stream.flow_control().release_capacity(chunk.len()).map_err(io::Error::other)?;
+        stream
+            .flow_control()
+            .release_capacity(chunk.len())
+            .map_err(io::Error::other)?;
     }
     if body.len() != len || stream.trailers().await.map_err(io::Error::other)?.is_some() {
         return Err(invalid("incomplete keeper body or unexpected trailers"));
@@ -44,7 +49,10 @@ pub(crate) async fn receive_body(mut stream: RecvStream, len: usize) -> io::Resu
 
 /// Queue only flow-controlled DATA. Slices retain the original Bytes owner
 /// through the last queued chunk, including any reservation it carries.
-pub(crate) async fn send_body(stream: &mut SendStream<Bytes>, mut body: Bytes) -> Result<(), h2::Error> {
+pub(crate) async fn send_body(
+    stream: &mut SendStream<Bytes>,
+    mut body: Bytes,
+) -> Result<(), h2::Error> {
     while !body.is_empty() {
         stream.reserve_capacity(body.len().min(CHUNK_BYTES));
         let capacity = match poll_fn(|cx| stream.poll_capacity(cx)).await {

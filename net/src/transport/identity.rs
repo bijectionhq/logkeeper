@@ -13,11 +13,11 @@ use std::{
     sync::Arc,
 };
 
+use crate::kwire::ALPN;
 use logkeeper_contract::{
     Caller, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, KeyDigest, Scope,
-    SignKind, signed_message,
+    SignKind, signed_bytes,
 };
-use logkeeper_proto::kwire::ALPN;
 use parking_lot::RwLock;
 use sha2::{Digest as _, Sha256};
 use tokio_rustls::{
@@ -38,7 +38,7 @@ use super::{
     serve::KeeperAcceptor,
     verify::{CaIdentityVerifier, KeeperVerifier},
 };
-use crate::certificate::{CA_ENV, NodeIdentity, display_error, invalid, named, validity};
+use crate::certificate::{NodeIdentity, display_error, invalid, named, validity};
 use crate::lifetime::{Validity, wall_ms};
 
 impl Clone for NodeIdentity {
@@ -63,19 +63,6 @@ impl fmt::Debug for NodeIdentity {
 }
 
 impl NodeIdentity {
-    /// Load a PEM certificate chain and private key. The trust anchors are
-    /// `$LOGKEEPER_CA`, else `ca.pem` beside the certificate.
-    pub fn load(cert: &Path, key: &Path) -> io::Result<Self> {
-        let ca = match std::env::var_os(CA_ENV) {
-            Some(path) => PathBuf::from(path),
-            None => cert
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("ca.pem"),
-        };
-        Self::load_with_ca(cert, key, &ca)
-    }
-
     pub fn load_with_ca(cert: &Path, key: &Path, ca: &Path) -> io::Result<Self> {
         let cert_bytes = std::fs::read(cert)?;
         let key_bytes = std::fs::read(key)?;
@@ -128,7 +115,7 @@ impl NodeIdentity {
     }
 
     /// The node UUID the certificate names.
-    pub fn node(&self) -> KeeperId {
+    pub fn node(&self) -> logkeeper_contract::NodeId {
         self.named.node
     }
 
@@ -202,10 +189,12 @@ impl NodeIdentity {
             return Err(invalid("a keeper serves with a `keepers`-pool certificate"));
         }
         let provider = provider();
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::clone(&self.roots), Arc::clone(&provider))
-                .build()
-                .map_err(display_error)?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::clone(&self.roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .map_err(display_error)?;
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&TLS13])
             .map_err(display_error)?
@@ -221,17 +210,13 @@ impl NodeIdentity {
 }
 
 impl IdentitySigner for NodeIdentity {
-    fn keeper(&self) -> logkeeper_contract::KeeperId {
-        logkeeper_contract::KeeperId(self.named.node.0)
+    fn node(&self) -> logkeeper_contract::NodeId {
+        self.named.node
     }
 
     /// Signs `kind.context() ‖ bytes` with the certificate's private key, under
     /// the first TLS 1.3 scheme the key supports.
-    fn sign(
-        &self,
-        kind: SignKind,
-        bytes: &[u8],
-    ) -> io::Result<IdentitySignature> {
+    fn sign(&self, kind: SignKind, bytes: &[u8]) -> io::Result<IdentitySignature> {
         let key = provider()
             .key_provider
             .load_private_key(self.key.clone_key())
@@ -245,13 +230,13 @@ impl IdentitySigner for NodeIdentity {
             ])
             .ok_or_else(|| invalid("the identity key signs no TLS 1.3 scheme"))?;
         let signature = signer
-            .sign(&signed_message(kind, bytes))
+            .sign(&signed_bytes(kind, bytes))
             .map_err(display_error)?;
-        Ok(IdentitySignature {
-            chain: self.chain.iter().map(|c| c.as_ref().to_vec()).collect(),
-            scheme: u16::from(signer.scheme()),
+        IdentitySignature::new(
+            self.chain.iter().map(|c| c.as_ref().to_vec()).collect(),
+            u16::from(signer.scheme()),
             signature,
-        })
+        )
     }
 }
 
@@ -287,7 +272,7 @@ pub struct ReloadingIdentity {
     cert: PathBuf,
     key: PathBuf,
     ca: PathBuf,
-    expected_node: KeeperId,
+    expected_node: logkeeper_contract::NodeId,
     expected_scope: Scope,
     expected_key: KeyDigest,
     leaf: Arc<LeafResolver>,
@@ -391,15 +376,17 @@ impl ReloadingIdentity {
         let fingerprint = pem_fingerprint(&cert_bytes, &key_bytes, &ca_bytes);
         let (unchanged, current_validity, current_ca) = {
             let current = self.current.read();
-            (current.fingerprint == fingerprint, current.identity.validity, current.ca)
+            (
+                current.fingerprint == fingerprint,
+                current.identity.validity,
+                current.ca,
+            )
         };
         if unchanged {
             return Ok(false);
         }
         let identity = NodeIdentity::from_pem_bytes(&cert_bytes, &key_bytes, &ca_bytes)?;
-        if identity.node() != self.expected_node
-            || identity.caller().scope != self.expected_scope
-        {
+        if identity.node() != self.expected_node || identity.caller().scope != self.expected_scope {
             return Err(invalid(
                 "reloaded certificate must keep the same node, cell, and pool",
             ));
@@ -410,7 +397,9 @@ impl ReloadingIdentity {
             ));
         }
         if identity.validity.not_after_ms < current_validity.not_after_ms {
-            return Err(invalid("a renewal never ends before the current certificate"));
+            return Err(invalid(
+                "a renewal never ends before the current certificate",
+            ));
         }
         if !identity.validity.contains(wall_ms()) {
             return Err(invalid("the renewed certificate is not valid now"));
@@ -429,22 +418,24 @@ impl ReloadingIdentity {
         let mut current = self.current.write();
         self.leaf.install(leaf);
         let revision = current.revision.wrapping_add(1);
-        *current = IdentitySnapshot { identity, acceptor, fingerprint, ca, revision };
+        *current = IdentitySnapshot {
+            identity,
+            acceptor,
+            fingerprint,
+            ca,
+            revision,
+        };
         Ok(true)
     }
 }
 
 impl IdentitySigner for ReloadingIdentity {
-    fn keeper(&self) -> logkeeper_contract::KeeperId {
-        logkeeper_contract::KeeperId(self.expected_node.0)
+    fn node(&self) -> logkeeper_contract::NodeId {
+        self.expected_node
     }
 
     /// Refused while the certificate is outside its validity window.
-    fn sign(
-        &self,
-        kind: SignKind,
-        bytes: &[u8],
-    ) -> io::Result<IdentitySignature> {
+    fn sign(&self, kind: SignKind, bytes: &[u8]) -> io::Result<IdentitySignature> {
         let current = self.current.read();
         if !current.identity.validity.contains(wall_ms()) {
             return Err(invalid("the identity's certificate is not valid now"));
@@ -471,7 +462,7 @@ impl IdentityVerifier for ReloadingIdentity {
 
     fn verify_node(
         &self,
-        node: logkeeper_contract::KeeperId,
+        node: logkeeper_contract::NodeId,
         cell: &logkeeper_contract::CellId,
         pool: &logkeeper_contract::PoolId,
         at_ms: u64,

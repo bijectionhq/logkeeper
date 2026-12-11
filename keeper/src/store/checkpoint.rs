@@ -11,12 +11,12 @@ use crate::advances::AdvanceFeed;
 use crate::advances::{AdvanceSnapshot, ShardImage, ShardKey};
 use crate::core::{Live, Slot};
 
-use super::{advance_checkpoint, durability};
 use super::change::Published;
 use super::format::{Frame, corrupt, frame, publish, read_frame, required_frame};
+use super::{advance_checkpoint, durability};
 
-const CUT_MAGIC: &[u8; 8] = b"LKCUT017";
-const SLOT_MAGIC: &[u8; 8] = b"LKSLOT08";
+const CUT_MAGIC: &[u8; 8] = &super::format::store_magic(b"LKCUT::");
+const SLOT_MAGIC: &[u8; 8] = &super::format::store_magic(b"LKSLOT:");
 const PAGE_BYTES: usize = 1 << 20;
 
 pub(super) type SlotCuts = HashMap<SegmentId, u64>;
@@ -41,17 +41,21 @@ impl Checkpoint {
         let Published { segments, advances } = state;
         let manifest = read_cut(dir, advances)?;
         let (cut, floor) = manifest.unwrap_or_default();
-        let advances = advance_checkpoint::load(&dir.join("advances"), cut, manifest.is_some(), advances)?;
+        let advances =
+            advance_checkpoint::load(&dir.join("advances"), cut, manifest.is_some(), advances)?;
         segments.restore_genesis_floor(floor);
         let mut cuts = HashMap::new();
         for entry in fs::read_dir(dir.join("slots"))? {
             let entry = entry?;
             let name = entry.file_name();
-            let name = name.to_str().ok_or_else(|| corrupt("invalid slot file name"))?;
+            let name = name
+                .to_str()
+                .ok_or_else(|| corrupt("invalid slot file name"))?;
             if name.ends_with(".tmp") {
                 continue;
             }
-            let id = name.strip_suffix(".snap")
+            let id = name
+                .strip_suffix(".snap")
                 .and_then(|hex| u128::from_str_radix(hex, 16).ok())
                 .map(SegmentId)
                 .filter(|id| name == slot_name(*id))
@@ -67,7 +71,12 @@ impl Checkpoint {
                 fs::remove_file(entry.path())?;
             }
         }
-        Ok(Cuts { cut, has_manifest: manifest.is_some(), slots: cuts, advances })
+        Ok(Cuts {
+            cut,
+            has_manifest: manifest.is_some(),
+            slots: cuts,
+            advances,
+        })
     }
 
     pub(super) fn save(self, dir: &Path) -> io::Result<()> {
@@ -92,7 +101,6 @@ impl Checkpoint {
             body.extend_from_slice(&self.floor.to_be_bytes());
             body.extend_from_slice(&self.advance_generation.to_be_bytes());
             file.write_all(CUT_MAGIC)?;
-            file.write_all(&[wire::EVENT_VERSION])?;
             frame(file, &body)
         })?;
         for (id, slot) in self.slots {
@@ -122,22 +130,31 @@ fn read_cut(dir: &Path, advances: &mut AdvanceFeed) -> io::Result<Option<(u64, u
     };
     read_magic(&mut file, CUT_MAGIC, "unsupported checkpoint format")?;
     let body = required_frame(&mut file)?;
-    let fields: [u8; 32] = body.try_into().map_err(|_| corrupt("invalid checkpoint cut"))?;
-    advances.set_generation(u128::from_be_bytes(fields[16..].try_into().expect("fixed width")));
+    let fields: [u8; 32] = body
+        .try_into()
+        .map_err(|_| corrupt("invalid checkpoint cut"))?;
+    advances.set_generation(u128::from_be_bytes(
+        fields[16..].try_into().expect("fixed width"),
+    ));
     require_eof(&mut file)?;
     Ok(Some((word(&fields[..8]), word(&fields[8..16]))))
 }
 
 fn write_slot(out: &mut impl Write, cut: u64, slot: Option<&Slot>) -> io::Result<()> {
     out.write_all(SLOT_MAGIC)?;
-    out.write_all(&[wire::EVENT_VERSION])?;
     let mut header = cut.to_be_bytes().to_vec();
     match slot {
         None => {
             header.push(0);
             frame(out, &header)?;
         }
-        Some(Slot::Tombstone { issued_ms, accepted, chain, commit, last_masking }) => {
+        Some(Slot::Tombstone {
+            issued_ms,
+            accepted,
+            chain,
+            commit,
+            last_masking,
+        }) => {
             header.push(1);
             for word in [*issued_ms, accepted.0, commit.0, last_masking.0] {
                 header.extend_from_slice(&word.to_be_bytes());
@@ -167,14 +184,24 @@ fn write_slot(out: &mut impl Write, cut: u64, slot: Option<&Slot>) -> io::Result
                 let mut bytes = 0;
                 let mut entries = Vec::new();
                 let mut seals = Vec::new();
-                while bytes < PAGE_BYTES && let Some((i, record)) = records.next() {
+                while bytes < PAGE_BYTES
+                    && let Some((i, record)) = records.next()
+                {
                     let at = Lsn(live.base.0 + i as u64);
                     bytes += record.bytes.len() + 192;
                     entries.push((at, record.clone()));
                     seals.extend(live.seals.get(&at).copied());
                 }
-                let SegReply::State(state) = state.clone() else { unreachable!() };
-                let page = SegReply::Records { state, chain: [0; 32], records: entries, seals, plain_prefix: Vec::new() };
+                let SegReply::State(state) = state.clone() else {
+                    unreachable!()
+                };
+                let page = SegReply::Records {
+                    state,
+                    chain: [0; 32],
+                    records: entries,
+                    seals,
+                    plain_prefix: Vec::new(),
+                };
                 frame(out, &wire::encode_reply(&page))?;
             }
         }
@@ -188,7 +215,9 @@ fn read_slot(path: &Path, id: SegmentId) -> io::Result<(u64, Option<Slot>)> {
     let mut input = BufReader::new(File::open(path)?);
     read_magic(&mut input, SLOT_MAGIC, "unsupported slot checkpoint format")?;
     let header = required_frame(&mut input)?;
-    let (generation, kind) = header.split_at_checked(8).ok_or_else(|| corrupt("invalid slot header"))?;
+    let (generation, kind) = header
+        .split_at_checked(8)
+        .ok_or_else(|| corrupt("invalid slot header"))?;
     let generation = word(generation);
     if generation == 0 {
         return Err(corrupt("invalid slot generation"));
@@ -223,7 +252,10 @@ fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::
     let Some(SegReply::State(state)) = wire::decode_reply(&required_frame(input)?) else {
         return Err(corrupt("invalid checkpoint segment state"));
     };
-    if state.base < genesis.base || state.base.0 - 1 > state.accepted.0 || matches!(state.fencing, Fencing::Fenced(Some(_))) {
+    if state.base < genesis.base
+        || state.base.0 - 1 > state.accepted.0
+        || matches!(state.fencing, Fencing::Fenced(Some(_)))
+    {
         return Err(corrupt("invalid checkpoint range"));
     }
     let mut chain = base_chain;
@@ -238,7 +270,8 @@ fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::
             break;
         }
         let (commits, rest) = page.as_chunks::<32>();
-        if !rest.is_empty() || commits.len() > MAX_APPEND_RECORDS
+        if !rest.is_empty()
+            || commits.len() > MAX_APPEND_RECORDS
             || trimmed_commits.len() as u64 + commits.len() as u64 > trimmed_count
         {
             return Err(corrupt("invalid trimmed commitment page"));
@@ -264,8 +297,11 @@ fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::
         if page.is_empty() {
             break;
         }
-        let Some(SegReply::Records { records: entries, seals: page_seals, .. }) =
-            wire::decode_reply(&page)
+        let Some(SegReply::Records {
+            records: entries,
+            seals: page_seals,
+            ..
+        }) = wire::decode_reply(&page)
         else {
             return Err(corrupt("invalid checkpoint record page"));
         };
@@ -277,7 +313,9 @@ fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::
             chain = chain_step(&chain, &record);
             records.push_back(record);
             chains.push_back(chain);
-            next = next.checked_add(1).ok_or_else(|| corrupt("checkpoint position overflow"))?;
+            next = next
+                .checked_add(1)
+                .ok_or_else(|| corrupt("checkpoint position overflow"))?;
         }
         for seal in page_seals {
             if !(start..next).contains(&seal.last.0) || seals.insert(seal.last, seal).is_some() {
@@ -308,7 +346,10 @@ fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::
     };
     let mut through = live.genesis.predecessor_end();
     for seal in live.seals.values() {
-        if !live.verifies(seal) || !seal.span_valid(live.genesis.base) || seal.previous_last > through {
+        if !live.verifies(seal)
+            || !seal.span_valid(live.genesis.base)
+            || seal.previous_last > through
+        {
             return Err(corrupt("invalid checkpoint commitment coverage"));
         }
         live.check_plain(seal, Lsn(0), &[])
@@ -324,11 +365,15 @@ fn read_live(input: &mut impl Read, id: SegmentId, base_chain: [u8; 32]) -> io::
 }
 
 fn read_magic(input: &mut impl Read, magic: &[u8; 8], error: &str) -> io::Result<()> {
-    let mut bytes = [0; 9];
+    let mut bytes = [0; 8];
     input.read_exact(&mut bytes).map_err(|e| {
-        if e.kind() == io::ErrorKind::UnexpectedEof { corrupt(error) } else { e }
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            corrupt(error)
+        } else {
+            e
+        }
     })?;
-    if &bytes[..8] != magic || bytes[8] != wire::EVENT_VERSION {
+    if &bytes != magic {
         return Err(corrupt(error));
     }
     Ok(())

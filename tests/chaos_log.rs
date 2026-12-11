@@ -97,34 +97,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use logkeeper_proto::Event;
 use logkeeper::{
-    Condition, MemoryRegisters, RegisterError, RegisterStore, Tag,
+    BucketDepths, HintStore, KeeperPort, MemberLookup, RankedHint, keeper_set_ranked, node_hints,
 };
+use logkeeper::{Condition, MemoryRegisters, RegisterError, RegisterStore, Tag};
 use logkeeper::{KeeperSet, Log, LogConfig};
 use logkeeper_contract::BoxFuture;
-use logkeeper::{
-    BucketDepths, HintStore, KeeperPort, MemberLookup, RankedHint, keeper_set_ranked,
-    node_hints,
-};
 use logkeeper_contract::{
-    Birth, ColdImage, Cut, FeedKey,
-    BatchSeal, CellId, Checkpoint, CheckpointEvidence, DbId, DbRef, Digest32, DurablePoint,
-    EndCause, Ending, FetchedRoot, Fresh, Head, HeadRecord, HeadVersion, KeeperId, Key32,
-    KeyDigest, LOG_FORMAT, LossEvidence, Lsn, MAX_WITNESS_STEP, Member, Next, NodeId, PoolId,
-    NoRoots, Predecessor, QUORUM, Record, RootBasis, RootFetch, Scope, ListedSegmentKey, Refusal,
-    Sealed,
-    SegmentGenesis, SegmentHeader, SegmentId, SegmentKey, SegmentKeyError, SegmentKeys,
-    SegmentRef, Signature, Signer, Versioned, WriteError, Writer, chain_base, chain_fold,
-    chain_fold_leaves, chain_step, fork_chain, root_digest,
+    BatchSeal, Birth, CellId, Checkpoint, CheckpointEvidence, ColdImage, Cut, DbId, DbRef,
+    Digest32, DurablePoint, EndCause, Ending, FeedKey, FetchedRoot, Fresh, Head, HeadRecord,
+    HeadVersion, KeeperId, Key32, KeyDigest, LOG_FORMAT, ListedSegmentKey, LossEvidence, Lsn,
+    MAX_WITNESS_STEP, Member, Next, NoRoots, NodeId, PoolId, Predecessor, QUORUM, Record, Refusal,
+    RootBasis, RootFetch, Scope, Sealed, SegmentGenesis, SegmentHeader, SegmentId, SegmentKey,
+    SegmentKeyError, SegmentKeys, SegmentRef, Signature, Signer, Versioned, WriteError, Writer,
+    chain_base, chain_fold, chain_fold_leaves, chain_step, fork_chain, root_digest,
 };
+use logkeeper_proto::Event;
 use logkeeper_proto::{
     HintState, KeeperHint, MAX_BUCKET_MEMBERS, MAX_BUCKET_READS, SegRefusal, SegReply, SegRequest,
 };
-use logkeeper_testkit::{CountingHints, CountingPort, MemoryHints, MemoryKeepers};
 #[cfg(not(feature = "key-home"))]
 use logkeeper_testkit::MemorySegmentKeys;
 use logkeeper_testkit::conformance::{self, Call, Op, Outcome};
+use logkeeper_testkit::{CountingHints, CountingPort, MemoryHints, MemoryKeepers};
 use parking_lot::Mutex;
 
 const Q: Duration = Duration::from_millis(60);
@@ -481,6 +476,13 @@ mod keyhome_backend {
             self.inner.put(path, bytes, condition)
         }
 
+        fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, keyhome::Result<()>> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Box::pin(async { Err(KhError::Unavailable("bucket down".into())) });
+            }
+            self.inner.delete(path)
+        }
+
         fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, keyhome::Result<Vec<String>>> {
             if self.fail.load(Ordering::Relaxed) {
                 return Box::pin(async { Err(KhError::Unavailable("bucket down".into())) });
@@ -700,16 +702,24 @@ impl SegmentKeys for ChaosSegmentKeys {
             };
             match fault {
                 KeyCreateFault::Fail => {
-                    return Err(SegmentKeyError::Unavailable("injected create failure".into()));
+                    return Err(SegmentKeyError::Unavailable(
+                        "injected create failure".into(),
+                    ));
                 }
                 KeyCreateFault::AmbiguousTimeout => {
                     // Actually write K_S to key home, then report a timeout through SegmentKeyError::Unavailable.
                     #[cfg(feature = "key-home")]
-                    let _ = self.backend.seg_keys.create(db, segment, expected, key).await;
+                    let _ = self
+                        .backend
+                        .seg_keys
+                        .create(db, segment, expected, key)
+                        .await;
                     #[cfg(not(feature = "key-home"))]
                     let _ = self.inner.create(db, segment, expected, key).await;
                     self.live.lock().insert(segment);
-                    return Err(SegmentKeyError::Unavailable("ambiguous create timeout".into()));
+                    return Err(SegmentKeyError::Unavailable(
+                        "ambiguous create timeout".into(),
+                    ));
                 }
                 KeyCreateFault::None => {}
             }
@@ -720,12 +730,18 @@ impl SegmentKeys for ChaosSegmentKeys {
                     return Err(SegmentKeyError::Unavailable("secondary bucket down".into()));
                 }
                 if f.kms_down && !f.kek_cached {
-                    return Err(SegmentKeyError::Unavailable("kms down (uncached KEK)".into()));
+                    return Err(SegmentKeyError::Unavailable(
+                        "kms down (uncached KEK)".into(),
+                    ));
                 }
                 f.kek_cached = true;
             }
             #[cfg(feature = "key-home")]
-            let res = self.backend.seg_keys.create(db, segment, expected, key).await;
+            let res = self
+                .backend
+                .seg_keys
+                .create(db, segment, expected, key)
+                .await;
             #[cfg(not(feature = "key-home"))]
             let res = self.inner.create(db, segment, expected, key).await;
             if res.is_ok() {
@@ -745,7 +761,9 @@ impl SegmentKeys for ChaosSegmentKeys {
             {
                 let f = self.faults.lock();
                 if f.kms_down && !f.kek_cached {
-                    return Err(SegmentKeyError::Unavailable("kms down (uncached KEK)".into()));
+                    return Err(SegmentKeyError::Unavailable(
+                        "kms down (uncached KEK)".into(),
+                    ));
                 }
             }
             #[cfg(feature = "key-home")]
@@ -767,7 +785,9 @@ impl SegmentKeys for ChaosSegmentKeys {
             self.ledger.lock().check_delete_allowed(self.seed, segment);
 
             if self.faults.lock().fail_delete {
-                return Err(SegmentKeyError::Unavailable("injected delete failure".into()));
+                return Err(SegmentKeyError::Unavailable(
+                    "injected delete failure".into(),
+                ));
             }
             #[cfg(not(feature = "key-home"))]
             if self.faults.lock().secondary_down {
@@ -819,7 +839,10 @@ fn pool() -> PoolId {
 
 /// Keeps the writer a seal returned (the only capability to append to its
 /// segment), by segment, and gives back the head the seal installed.
-fn keep_writer(writers: &mut HashMap<SegmentId, Box<dyn Writer>>, sealed: Sealed) -> Versioned<Head> {
+fn keep_writer(
+    writers: &mut HashMap<SegmentId, Box<dyn Writer>>,
+    sealed: Sealed,
+) -> Versioned<Head> {
     let (head, writer) = sealed.into_parts();
     if let Some(writer) = writer {
         writers.insert(writer.segment().id, writer);
@@ -920,7 +943,8 @@ impl ChaosTotals {
             .fetch_add(l.scale_placements, Ordering::Relaxed);
         self.scale_placements_failed
             .fetch_add(l.scale_placements_failed, Ordering::Relaxed);
-        self.scale_lookups.fetch_add(l.scale_lookups, Ordering::Relaxed);
+        self.scale_lookups
+            .fetch_add(l.scale_lookups, Ordering::Relaxed);
         self.scale_witness_rounds
             .fetch_add(l.scale_witness_rounds, Ordering::Relaxed);
     }
@@ -1141,7 +1165,8 @@ impl SealLedger {
     fn holding(&self, segment: SegmentId, at: Lsn) -> Option<(Lsn, TruthBatch, Option<Digest32>)> {
         let (_, batches) = self.truth.get(&segment)?;
         let (&last, &batch) = batches.range(at..).next()?;
-        (batch.previous_last < at).then(|| (last, batch, self.previous_of(segment, batch.previous_last)))
+        (batch.previous_last < at)
+            .then(|| (last, batch, self.previous_of(segment, batch.previous_last)))
     }
 
     /// The highest acknowledged batch end of `segment`.
@@ -1230,7 +1255,13 @@ impl SealLedger {
     }
 
     /// H-a for one page of seals: each observed, and consecutive ones link.
-    fn observe_page(&mut self, seed: u64, source: &str, header: &SegmentHeader, seals: &[BatchSeal]) {
+    fn observe_page(
+        &mut self,
+        seed: u64,
+        source: &str,
+        header: &SegmentHeader,
+        seals: &[BatchSeal],
+    ) {
         for seal in seals {
             self.observe(seed, source, header, seal);
         }
@@ -1247,7 +1278,12 @@ impl SealLedger {
 }
 
 /// H-a: a client read of honest seals never finds equivocation evidence.
-fn assert_not_corrupted<T: std::fmt::Debug>(seed: u64, source: &str, segment: SegmentId, res: &Result<T, Refusal>) {
+fn assert_not_corrupted<T: std::fmt::Debug>(
+    seed: u64,
+    source: &str,
+    segment: SegmentId,
+    res: &Result<T, Refusal>,
+) {
     assert!(
         !matches!(res, Err(Refusal::Corrupted)),
         "seed {seed}: H-a violation — {source} of {segment:?} answered Corrupted (equivocation evidence) over an honest writer's seals"
@@ -1437,11 +1473,31 @@ async fn inject_equivocation(
     let base = chain_base(id);
     let first = record(b'a', 0);
     let chain_a = chain_step(&base, &first);
-    let seal_a = BatchSeal::sign_batch(&signer, id, Lsn(1), Lsn(0), base, chain_a, logkeeper_testkit::fixture_plain_root(Lsn(1), Lsn(0)), Lsn(0));
-    let batch_b: Vec<Record> = (0..1 + rng.below(2) as u64).map(|i| record(b'b', i)).collect();
+    let seal_a = BatchSeal::sign_batch(
+        &signer,
+        id,
+        Lsn(1),
+        Lsn(0),
+        base,
+        chain_a,
+        logkeeper_testkit::fixture_plain_root(Lsn(1), Lsn(0)),
+        Lsn(0),
+    );
+    let batch_b: Vec<Record> = (0..1 + rng.below(2) as u64)
+        .map(|i| record(b'b', i))
+        .collect();
     let chain_b = chain_fold(chain_a, &batch_b);
     let last_b = Lsn(1 + batch_b.len() as u64);
-    let seal_b = BatchSeal::sign_batch(&signer, id, last_b, Lsn(1), chain_a, chain_b, logkeeper_testkit::fixture_plain_root(last_b, Lsn(1)), Lsn(1));
+    let seal_b = BatchSeal::sign_batch(
+        &signer,
+        id,
+        last_b,
+        Lsn(1),
+        chain_a,
+        chain_b,
+        logkeeper_testkit::fixture_plain_root(last_b, Lsn(1)),
+        Lsn(1),
+    );
     for member in &members {
         let _ = port
             .call(
@@ -1469,13 +1525,27 @@ async fn inject_equivocation(
 
     let junk = rng.nonce32();
     let sign = |last: Lsn, previous_last: Lsn, previous: Digest32, chain: Digest32| {
-        BatchSeal::sign_batch(&signer, id, last, previous_last, previous, chain, logkeeper_testkit::fixture_plain_root(last, previous_last), last)
+        BatchSeal::sign_batch(
+            &signer,
+            id,
+            last,
+            previous_last,
+            previous,
+            chain,
+            logkeeper_testkit::fixture_plain_root(last, previous_last),
+            last,
+        )
     };
     let beacon = |seal: BatchSeal| SegRequest::Beacon { segment: id, seal };
     let (kind, request, forged, honest) = match rng.below(5) {
         0 => {
             let forged = sign(last_b, Lsn(1), junk, chain_b);
-            ("B re-signed with another previous", beacon(forged), forged, seal_b)
+            (
+                "B re-signed with another previous",
+                beacon(forged),
+                forged,
+                seal_b,
+            )
         }
         1 => {
             let forged = sign(last_b, Lsn(0), base, chain_b);
@@ -1489,11 +1559,21 @@ async fn inject_equivocation(
                 records: batch_b.clone(),
                 seal: forged,
             };
-            ("a duplicate Append of B over another chain", request, forged, seal_b)
+            (
+                "a duplicate Append of B over another chain",
+                request,
+                forged,
+                seal_b,
+            )
         }
         3 => {
             let forged = sign(Lsn(1), Lsn(0), base, junk);
-            ("A re-signed over another chain", beacon(forged), forged, seal_a)
+            (
+                "A re-signed over another chain",
+                beacon(forged),
+                forged,
+                seal_a,
+            )
         }
         _ => {
             let next = record(b'c', 0);
@@ -1505,7 +1585,12 @@ async fn inject_equivocation(
                 records: vec![next],
                 seal: forged,
             };
-            ("a next batch forking the chain after B", request, forged, seal_b)
+            (
+                "a next batch forking the chain after B",
+                request,
+                forged,
+                seal_b,
+            )
         }
     };
     assert!(
@@ -1606,7 +1691,10 @@ fn check_hint_refresh(
 /// `NODE_BUCKETS × MAX_BUCKET_MEMBERS` hints, each of that zone.
 fn check_refresh_size(seed: u64, read: &[RankedHint], zones: &[Zone], node_buckets: usize) {
     for zone in zones {
-        let n = read.iter().filter(|ranked| &ranked.hint.zone == zone).count();
+        let n = read
+            .iter()
+            .filter(|ranked| &ranked.hint.zone == zone)
+            .count();
         assert!(
             n <= node_buckets * MAX_BUCKET_MEMBERS,
             "seed {seed}: S-b violation — a refresh read {n} hints of {zone}, more than its {node_buckets} leaves of {MAX_BUCKET_MEMBERS}"
@@ -1845,24 +1933,35 @@ async fn scale_churn(seed: u64, counts: &mut LocalCounts) {
     let keepers = MemoryKeepers::new(per_zone * 3, 3, Q.as_millis() as u64)
         .in_cell(cell())
         .expect("in_cell");
-    let zones: Vec<Zone> = (0..3).map(|z| Zone::new(format!("z{z}")).unwrap()).collect();
+    let zones: Vec<Zone> = (0..3)
+        .map(|z| Zone::new(format!("z{z}")).unwrap())
+        .collect();
     let members = keepers.members();
     let mut cell_state = ScaleCell {
         keepers: keepers.clone(),
         store: Arc::new(MemoryHints::new()),
         zones: zones.clone(),
         zone_of: members.iter().map(|m| (m.keeper, m.zone.clone())).collect(),
-        adverts: members.iter().map(|m| (m.keeper, Advert::Unpublished)).collect(),
+        adverts: members
+            .iter()
+            .map(|m| (m.keeper, Advert::Unpublished))
+            .collect(),
         draining: BTreeSet::new(),
         stopped: BTreeSet::new(),
     };
     // Most keepers advertise at first; the rest join mid-seed (past 64 per
     // zone on split seeds).
-    let initial = if splits { 62 } else { per_zone - 1 - rng.below(2) as u128 };
+    let initial = if splits {
+        62
+    } else {
+        per_zone - 1 - rng.below(2) as u128
+    };
     for member in &members {
         let rank_in_zone = (member.keeper.0 - 1) / 3;
         if rank_in_zone < initial {
-            cell_state.publish(member.keeper, Advert::Active, &mut rng).await;
+            cell_state
+                .publish(member.keeper, Advert::Active, &mut rng)
+                .await;
         }
     }
 
@@ -1948,16 +2047,13 @@ async fn scale_churn(seed: u64, counts: &mut LocalCounts) {
             pool: pool(),
             db: DbId((2u128 << 100) | (u128::from(seed) << 8) | round as u128),
         };
-        if let Ok(cold) = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"scale"))).await {
+        if let Ok(cold) = log
+            .birth(&db, Birth::empty(db.db, Bytes::from_static(b"scale")))
+            .await
+        {
             let draining_now = cell_state.draining.clone();
             match log
-                .seal(
-                    &db,
-                    cold.version,
-                    Next::Hot {
-                        checkpoint: None,
-                    },
-                )
+                .seal(&db, cold.version, Next::Hot { checkpoint: None })
                 .await
             {
                 Ok(sealed) => {
@@ -1997,9 +2093,18 @@ async fn scale_churn(seed: u64, counts: &mut LocalCounts) {
 /// `MemberLookup` (no bucket sampled, no address cached) to its own keeper and
 /// zone, then from its cache. S-b: at most `MEMBER_LOOKUP_READS` GETs per
 /// zone each, none from the cache, and nothing but GETs.
-async fn check_member_lookup(seed: u64, cell_state: &ScaleCell, segment: &SegmentRef, counts: &mut LocalCounts) {
+async fn check_member_lookup(
+    seed: u64,
+    cell_state: &ScaleCell,
+    segment: &SegmentRef,
+    counts: &mut LocalCounts,
+) {
     let hints = CountingHints::new(cell_state.store.clone());
-    let lookup = MemberLookup::new(hints.clone(), CellId::new(HINT_CELL).unwrap(), cell_state.zones.clone());
+    let lookup = MemberLookup::new(
+        hints.clone(),
+        CellId::new(HINT_CELL).unwrap(),
+        cell_state.zones.clone(),
+    );
     let bound = cell_state.zones.len() * logkeeper_law::MEMBER_LOOKUP_READS as usize;
     for member in &segment.genesis.members {
         let before = hints.counts.get("get");
@@ -2143,13 +2248,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         segment_keys.arm_create(fault);
         counts.key_create_faults += 1;
         let err = nodes[0]
-            .seal(
-                &db,
-                cold.version,
-                Next::Hot {
-                    checkpoint: None,
-                },
-            )
+            .seal(&db, cold.version, Next::Hot { checkpoint: None })
             .await
             .unwrap_err();
         // Genesis was sent before the key create failed: the outcome is
@@ -2165,13 +2264,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
     let mut writers: HashMap<SegmentId, Box<dyn Writer>> = HashMap::new();
     let inv = next_tick();
     let initial_hot = nodes[0]
-        .seal(
-            &db,
-            cold.version,
-            Next::Hot {
-                checkpoint: None,
-            },
-        )
+        .seal(&db, cold.version, Next::Hot { checkpoint: None })
         .await
         .expect("initial wake");
     let initial_hot = keep_writer(&mut writers, initial_hot);
@@ -2258,9 +2351,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 }),
             )
             .await
-            .unwrap_or_else(|e| {
-                panic!("seed {seed}: never-flushed declared loss refused: {e:?}")
-            })
+            .unwrap_or_else(|e| panic!("seed {seed}: never-flushed declared loss refused: {e:?}"))
             .into_head();
         match &lost.value {
             Head::End {
@@ -2386,8 +2477,10 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                                     .unwrap_or_else(|e| {
                                         panic!("seed {seed}: checkpoint verify failed: {e:?}")
                                     });
-                                if let CheckpointEvidence::Committed { genesis, batch_seal } =
-                                    &cp.evidence
+                                if let CheckpointEvidence::Committed {
+                                    genesis,
+                                    batch_seal,
+                                } = &cp.evidence
                                 {
                                     seal_ledger.observe(seed, "checkpoint", genesis, batch_seal);
                                     counts.seals_observed += 1;
@@ -2409,8 +2502,15 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         // H-a and H-c mid-run, under whatever faults are armed.
                         if hrng.chance(1, 3) {
                             let reader = &nodes[hrng.below(nodes.len())];
-                            check_seal_reads(seed, &mut seal_ledger, reader, &seg, &mut hrng, &mut counts)
-                                .await;
+                            check_seal_reads(
+                                seed,
+                                &mut seal_ledger,
+                                reader,
+                                &seg,
+                                &mut hrng,
+                                &mut counts,
+                            )
+                            .await;
                             if let Some(t) = seal_ledger.pick_target(seg.id, &mut hrng) {
                                 check_seal_holding(
                                     seed,
@@ -2571,13 +2671,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 {
                     let n_idx = rng.below(nodes.len());
                     let res = nodes[n_idx]
-                        .seal(
-                            &db,
-                            old_ver,
-                            Next::Hot {
-                                checkpoint: None,
-                            },
-                        )
+                        .seal(&db, old_ver, Next::Hot { checkpoint: None })
                         .await;
                     assert!(
                         res.is_err(),
@@ -2644,13 +2738,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                             checkpoint: cp_opt.clone(),
                         }
                     ),
-                    nodes[b_idx].seal(
-                        &db,
-                        head.version,
-                        Next::Hot {
-                            checkpoint: cp_opt,
-                        }
-                    ),
+                    nodes[b_idx].seal(&db, head.version, Next::Hot { checkpoint: cp_opt }),
                 );
                 let ret = next_tick();
                 registers.clear_faults();
@@ -2663,7 +2751,11 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
 
                 // Reconcile ground truth from the strongly consistent head register
                 // (crucial when an ambiguous CAS actually committed!).
-                let after = nodes[0].head(&db).await.expect("strong head").expect("head");
+                let after = nodes[0]
+                    .head(&db)
+                    .await
+                    .expect("strong head")
+                    .expect("head");
                 if after.version > head.version {
                     assert_eq!(after.version, HeadVersion(head.version.0 + 1));
                     counts.seals_ok += 1;
@@ -2749,10 +2841,17 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 let park_end = high_water_acked.max(seg.genesis.predecessor_end());
                 let park_chain = if park_end >= seg.genesis.base {
                     match nodes[pre_park_writer]
-                        .read(&seg, seg.genesis.base, (park_end.0 - seg.genesis.base.0 + 1) as usize)
+                        .read(
+                            &seg,
+                            seg.genesis.base,
+                            (park_end.0 - seg.genesis.base.0 + 1) as usize,
+                        )
                         .await
                     {
-                        Ok(p) if p.committed == park_end && p.records.last().map(|(l, _)| *l) == Some(park_end) => {
+                        Ok(p)
+                            if p.committed == park_end
+                                && p.records.last().map(|(l, _)| *l) == Some(park_end) =>
+                        {
                             p.chain
                         }
                         _ => continue,
@@ -2828,7 +2927,9 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         verified_checkpoints.push((**cp).clone());
                         (**cp).clone()
                     }
-                    other => panic!("seed {seed}: park did not produce Cold(Checkpoint): {other:?}"),
+                    other => {
+                        panic!("seed {seed}: park did not produce Cold(Checkpoint): {other:?}")
+                    }
                 };
 
                 // (d) Cold Reroot (`RootBasis::Reroot { prev, leaves }`) on 50% of parks!
@@ -2872,7 +2973,9 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     rerooted
                         .value
                         .check_basis(&db, verifier.as_ref(), Some(roots.as_ref()))
-                        .unwrap_or_else(|e| panic!("seed {seed}: Reroot check_basis failed: {e:?}"));
+                        .unwrap_or_else(|e| {
+                            panic!("seed {seed}: Reroot check_basis failed: {e:?}")
+                        });
                     assert!(matches!(
                         &rerooted.value,
                         Head::Cold(ColdImage {
@@ -2902,13 +3005,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 let new_w = (pre_park_writer + 1) % nodes.len();
                 let inv = next_tick();
                 let woke = nodes[new_w]
-                    .seal(
-                        &db,
-                        wake_from_ver,
-                        Next::Hot {
-                            checkpoint: None,
-                        },
-                    )
+                    .seal(&db, wake_from_ver, Next::Hot { checkpoint: None })
                     .await
                     .unwrap_or_else(|e| panic!("seed {seed}: wake after park failed: {e:?}"));
                 let woke = keep_writer(&mut writers, woke);
@@ -2938,7 +3035,10 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 if let Some(writer) = writers.get(&pre_park_seg.id) {
                     assert!(
                         writer
-                            .append(pre_park_lsn, vec![Record::plain(b"pre-park".to_vec(), [0; 32])])
+                            .append(
+                                pre_park_lsn,
+                                vec![Record::plain(b"pre-park".to_vec(), [0; 32])]
+                            )
                             .await
                             .is_err(),
                         "seed {seed}: stale pre-park writer append succeeded!"
@@ -2946,13 +3046,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 }
                 assert!(
                     nodes[pre_park_writer]
-                        .seal(
-                            &db,
-                            pre_park_ver,
-                            Next::Hot {
-                                checkpoint: None,
-                            },
-                        )
+                        .seal(&db, pre_park_ver, Next::Hot { checkpoint: None },)
                         .await
                         .is_err(),
                     "seed {seed}: stale pre-park writer seal succeeded!"
@@ -3043,9 +3137,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     .seal(
                         &child_db,
                         child_cold.version,
-                        Next::Hot {
-                            checkpoint: None,
-                        },
+                        Next::Hot { checkpoint: None },
                     )
                     .await
                     .unwrap_or_else(|e| panic!("seed {seed}: fork child wake failed: {e:?}"));
@@ -3054,7 +3146,10 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                 assert_eq!(c_seg.genesis.base, Lsn(cap.0 + 1));
                 assert_eq!(c_seg.genesis.masking_base, f_mask);
                 let _ = writers[&c_seg.id]
-                    .append(Lsn(cap.0 + 1), vec![Record::plain(b"child".to_vec(), [0; 32])])
+                    .append(
+                        Lsn(cap.0 + 1),
+                        vec![Record::plain(b"child".to_vec(), [0; 32])],
+                    )
                     .await
                     .expect("child append");
 
@@ -3183,7 +3278,10 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     let dummy_key = Key32::random().unwrap();
                     let dummy_id = SegmentId(rng.next_u64() as u128 | (1u128 << 127));
                     assert!(
-                        segment_keys.create(seg.db(), dummy_id, HeadVersion(0), &dummy_key).await.is_err(),
+                        segment_keys
+                            .create(seg.db(), dummy_id, HeadVersion(0), &dummy_key)
+                            .await
+                            .is_err(),
                         "seed {seed}: key home create succeeded with secondary bucket down!"
                     );
                     segment_keys.set_secondary_down(false);
@@ -3329,13 +3427,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                         continue;
                     };
                     let normal = nodes[0]
-                        .seal(
-                            &db,
-                            head.version,
-                            Next::Hot {
-                                checkpoint: None,
-                            },
-                        )
+                        .seal(&db, head.version, Next::Hot { checkpoint: None })
                         .await;
                     assert!(normal.is_err());
                     let (durable_cp, durable_through, durable_root) =
@@ -3383,13 +3475,7 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
                     declared_loss_durable = Some(durable_through);
                     assert_eq!(
                         nodes[0]
-                            .seal(
-                                &db,
-                                lost_head.version,
-                                Next::Hot {
-                                    checkpoint: None,
-                                }
-                            )
+                            .seal(&db, lost_head.version, Next::Hot { checkpoint: None })
                             .await,
                         Err(WriteError::Definite(Refusal::Ended {
                             current: Box::new(lost_head.clone()),
@@ -3476,7 +3562,15 @@ async fn run_seed_async(seed: u64) -> LocalCounts {
         && !dropped_segments.contains(&seg.id)
         && let Some(writer) = writers.get(&seg.id)
     {
-        check_seal_reads(seed, &mut seal_ledger, &nodes[2], &seg, &mut hrng, &mut counts).await;
+        check_seal_reads(
+            seed,
+            &mut seal_ledger,
+            &nodes[2],
+            &seg,
+            &mut hrng,
+            &mut counts,
+        )
+        .await;
         for _ in 0..3 {
             if let Some(t) = seal_ledger.pick_target(seg.id, &mut hrng) {
                 check_seal_holding(

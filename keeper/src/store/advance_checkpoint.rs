@@ -10,13 +10,15 @@ use logkeeper_contract::{
 };
 use logkeeper_proto::seal_verifies;
 
-use crate::advances::{AdvanceFeed, AdvanceMeta, AdvanceShard, SHARD_BYTES, ShardImage, ShardKey, scope_of};
+use crate::advances::{
+    AdvanceFeed, AdvanceMeta, AdvanceShard, SHARD_BYTES, ShardImage, ShardKey, scope_of,
+};
 
 use super::durability::sync_directory;
 use super::format::{Frame, corrupt, frame, publish, read_frame, required_frame};
 
-const MAGIC: &[u8; 8] = b"LKADV003";
-const FLOOR_MAGIC: &[u8; 8] = b"LKAFLO01";
+const MAGIC: &[u8; 8] = &super::format::store_magic(b"LKADV::");
+const FLOOR_MAGIC: &[u8; 8] = &super::format::store_magic(b"LKAFLO:");
 const LIVE: u8 = 0;
 const REMOVED: u8 = 1;
 const INDEX_RECORD_BYTES: usize = 28;
@@ -92,13 +94,20 @@ fn write_entries(out: &mut impl Write, shard: &AdvanceShard) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn load(dir: &Path, cut: u64, has_manifest: bool, feed: &mut AdvanceFeed) -> io::Result<HashMap<ShardKey, u64>> {
+pub(super) fn load(
+    dir: &Path,
+    cut: u64,
+    has_manifest: bool,
+    feed: &mut AdvanceFeed,
+) -> io::Result<HashMap<ShardKey, u64>> {
     let mut covered = HashMap::new();
     let mut cleaned = false;
     for file in fs::read_dir(dir)? {
         let file = file?;
         let filename = file.file_name();
-        let filename = filename.to_str().ok_or_else(|| corrupt("invalid advance checkpoint name"))?;
+        let filename = filename
+            .to_str()
+            .ok_or_else(|| corrupt("invalid advance checkpoint name"))?;
         if filename.ends_with(".tmp") {
             continue;
         }
@@ -110,7 +119,13 @@ pub(super) fn load(dir: &Path, cut: u64, has_manifest: bool, feed: &mut AdvanceF
             feed.restore_floor(scope, floor);
             continue;
         }
-        let Header { generation, kind, floor, last_at, key } = read_header(&mut input)?;
+        let Header {
+            generation,
+            kind,
+            floor,
+            last_at,
+            key,
+        } = read_header(&mut input)?;
         if filename != name(&encode_key(&key), "snap") {
             return Err(corrupt("invalid advance shard identity"));
         }
@@ -132,8 +147,11 @@ pub(super) fn load(dir: &Path, cut: u64, has_manifest: bool, feed: &mut AdvanceF
             let shard = AdvanceShard::restore(floor, last_at, index, move || {
                 let mut input = BufReader::new(File::open(&path)?);
                 let header = read_header(&mut input)?;
-                if header.generation != generation || header.kind != LIVE || header.key != identity {
-                    return Err(corrupt("advance checkpoint changed before loading its entries"));
+                if header.generation != generation || header.kind != LIVE || header.key != identity
+                {
+                    return Err(corrupt(
+                        "advance checkpoint changed before loading its entries",
+                    ));
                 }
                 let index = read_index(&mut input, header.floor, header.last_at)?;
                 read_entries(&mut input, &header.key, &index)
@@ -159,25 +177,38 @@ fn require_manifest(has_manifest: bool) -> io::Result<()> {
 fn read_header(input: &mut impl Read) -> io::Result<Header> {
     read_magic(input, MAGIC, "unsupported advance shard format")?;
     let header = required_frame(input)?;
-    let (fixed, identity) = header.split_at_checked(25).ok_or_else(|| corrupt("invalid advance shard header"))?;
+    let (fixed, identity) = header
+        .split_at_checked(25)
+        .ok_or_else(|| corrupt("invalid advance shard header"))?;
     let generation = word(&fixed[..8]);
     let kind = fixed[8];
     let floor = word(&fixed[9..17]);
     let last_at = i64::from_be_bytes(fixed[17..25].try_into().expect("fixed width"));
     let key = decode_key(identity).ok_or_else(|| corrupt("invalid advance shard key"))?;
-    if generation == 0 || !matches!(kind, LIVE | REMOVED) || (kind == REMOVED && (floor == 0 || last_at != 0)) {
+    if generation == 0
+        || !matches!(kind, LIVE | REMOVED)
+        || (kind == REMOVED && (floor == 0 || last_at != 0))
+    {
         return Err(corrupt("invalid advance shard bounds"));
     }
-    Ok(Header { generation, kind, floor, last_at, key })
+    Ok(Header {
+        generation,
+        kind,
+        floor,
+        last_at,
+        key,
+    })
 }
 
 fn read_floor(input: &mut impl Read, filename: &str) -> io::Result<(Scope, u64)> {
     read_magic(input, FLOOR_MAGIC, "unsupported advance floor format")?;
     let bytes = required_frame(input)?;
-    let (floor, mut identity) = bytes.split_at_checked(8).ok_or_else(|| corrupt("invalid advance floor"))?;
-    let scope = decode_scope(&mut identity).filter(|scope| {
-        identity.is_empty() && filename == name(&encode_scope(scope), "floor")
-    }).ok_or_else(|| corrupt("invalid advance floor identity"))?;
+    let (floor, mut identity) = bytes
+        .split_at_checked(8)
+        .ok_or_else(|| corrupt("invalid advance floor"))?;
+    let scope = decode_scope(&mut identity)
+        .filter(|scope| identity.is_empty() && filename == name(&encode_scope(scope), "floor"))
+        .ok_or_else(|| corrupt("invalid advance floor identity"))?;
     let floor = word(floor);
     if floor == 0 {
         return Err(corrupt("invalid advance floor sequence"));
@@ -196,7 +227,11 @@ fn read_magic(input: &mut impl Read, magic: &[u8; 8], error: &str) -> io::Result
     }
 }
 
-fn read_index(input: &mut impl Read, floor: u64, last_at: i64) -> io::Result<VecDeque<AdvanceMeta>> {
+fn read_index(
+    input: &mut impl Read,
+    floor: u64,
+    last_at: i64,
+) -> io::Result<VecDeque<AdvanceMeta>> {
     let bytes = required_frame(input)?;
     let (records, rest) = bytes.as_chunks::<INDEX_RECORD_BYTES>();
     if !rest.is_empty() || records.len() > SHARD_BYTES / 512 || (records.is_empty() && floor == 0) {
@@ -218,7 +253,12 @@ fn read_index(input: &mut impl Read, floor: u64, last_at: i64) -> io::Result<Vec
         {
             return Err(corrupt("invalid advance checkpoint index order or size"));
         }
-        index.push_back(AdvanceMeta { sequence, accepted_at_us, retained_at_us, charge });
+        index.push_back(AdvanceMeta {
+            sequence,
+            accepted_at_us,
+            retained_at_us,
+            charge,
+        });
         previous = sequence;
         previous_retention_time = Some(retained_at_us);
         charge_total += charge;
@@ -232,28 +272,42 @@ fn read_index(input: &mut impl Read, floor: u64, last_at: i64) -> io::Result<Vec
     Ok(index)
 }
 
-fn read_entries(input: &mut impl Read, key: &ShardKey, index: &VecDeque<AdvanceMeta>) -> io::Result<Vec<SealAdvance>> {
+fn read_entries(
+    input: &mut impl Read,
+    key: &ShardKey,
+    index: &VecDeque<AdvanceMeta>,
+) -> io::Result<Vec<SealAdvance>> {
     let mut entries = Vec::with_capacity(index.len());
     let mut segments: HashMap<SegmentId, Arc<SegmentGenesis>> = HashMap::new();
     for meta in index {
         let bytes = required_frame(input)?;
-        let (fixed, rest) = bytes.split_at_checked(40).ok_or_else(|| corrupt("invalid advance shard entry"))?;
+        let (fixed, rest) = bytes
+            .split_at_checked(40)
+            .ok_or_else(|| corrupt("invalid advance shard entry"))?;
         if word(&fixed[..8]) != meta.sequence
             || fixed[8..16] != meta.accepted_at_us.to_be_bytes()
             || fixed[16..24] != meta.retained_at_us.to_be_bytes()
         {
             return Err(corrupt("advance checkpoint entry does not match its index"));
         }
-        let segment = SegmentId(u128::from_be_bytes(fixed[24..].try_into().expect("fixed width")));
-        let (seal, genesis) = rest.split_at_checked(BATCH_SEAL_BYTES).ok_or_else(|| corrupt("missing advance seal"))?;
+        let segment = SegmentId(u128::from_be_bytes(
+            fixed[24..].try_into().expect("fixed width"),
+        ));
+        let (seal, genesis) = rest
+            .split_at_checked(BATCH_SEAL_BYTES)
+            .ok_or_else(|| corrupt("missing advance seal"))?;
         let seal = BatchSeal::decode(seal).ok_or_else(|| corrupt("invalid advance seal"))?;
         let genesis = match segments.entry(segment) {
             Entry::Occupied(entry) if genesis.is_empty() => Arc::clone(entry.get()),
             Entry::Occupied(_) => return Err(corrupt("duplicate advance genesis")),
             Entry::Vacant(entry) => {
                 let genesis = SegmentGenesis::decode(genesis)
-                    .filter(|genesis| genesis.id() == segment && genesis.well_formed()
-                        && scope_of(genesis) == key.0 && genesis.feed_key == key.1)
+                    .filter(|genesis| {
+                        genesis.id() == segment
+                            && genesis.well_formed()
+                            && scope_of(genesis) == key.0
+                            && genesis.feed_key == key.1
+                    })
                     .ok_or_else(|| corrupt("invalid advance genesis"))?;
                 Arc::clone(entry.insert(Arc::new(genesis)))
             }
@@ -262,7 +316,12 @@ fn read_entries(input: &mut impl Read, key: &ShardKey, index: &VecDeque<AdvanceM
             return Err(corrupt("invalid checkpoint advance signature"));
         }
         let entry = SealAdvance {
-            sequence: meta.sequence, segment, db: genesis.db.clone(), feed_key: key.1.clone(), seal, genesis,
+            sequence: meta.sequence,
+            segment,
+            db: genesis.db.clone(),
+            feed_key: key.1.clone(),
+            seal,
+            genesis,
         };
         if AdvanceMeta::new(&entry, meta.accepted_at_us, meta.retained_at_us) != *meta {
             return Err(corrupt("invalid advance checkpoint entry charge"));
@@ -323,7 +382,19 @@ fn decode_key(mut bytes: &[u8]) -> Option<ShardKey> {
 
 fn name(key: &[u8], extension: &str) -> String {
     let digest = root_digest(key);
-    format!("{:032x}{:032x}.{extension}",
+    format!(
+        "{:032x}{:032x}.{extension}",
         u128::from_be_bytes(digest[..16].try_into().expect("fixed width")),
-        u128::from_be_bytes(digest[16..].try_into().expect("fixed width")))
+        u128::from_be_bytes(digest[16..].try_into().expect("fixed width"))
+    )
+}
+
+#[cfg(fuzzing)]
+pub(super) fn fuzz_checkpoint(mut bytes: &[u8]) {
+    if let Ok(header) = read_header(&mut bytes)
+        && header.kind == LIVE
+        && let Ok(index) = read_index(&mut bytes, header.floor, header.last_at)
+    {
+        let _ = read_entries(&mut bytes, &header.key, &index);
+    }
 }

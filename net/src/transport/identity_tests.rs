@@ -27,7 +27,12 @@ pub(super) fn ca() -> (Issuer<'static, KeyPair>, RootCertStore) {
 }
 
 /// A certificate in cell `c` and `pool` (`keepers` for a keeper).
-pub(super) fn keeper(issuer: &Issuer<'_, KeyPair>, roots: &RootCertStore, id: u128, pool: &str) -> NodeIdentity {
+pub(super) fn keeper(
+    issuer: &Issuer<'_, KeyPair>,
+    roots: &RootCertStore,
+    id: u128,
+    pool: &str,
+) -> NodeIdentity {
     issue(issuer, roots, id, "c", pool, &[])
 }
 
@@ -40,6 +45,17 @@ fn issue(
     pool: &str,
     extra: &[&str],
 ) -> NodeIdentity {
+    try_issue(issuer, roots, id, cell, pool, extra).unwrap()
+}
+
+fn try_issue(
+    issuer: &Issuer<'_, KeyPair>,
+    roots: &RootCertStore,
+    id: u128,
+    cell: &str,
+    pool: &str,
+    extra: &[&str],
+) -> std::io::Result<NodeIdentity> {
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::default();
     let uuid = uuid::Uuid::from_u128(id);
@@ -62,11 +78,12 @@ fn issue(
         PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
         roots.clone(),
     )
-    .unwrap()
 }
 
 pub(super) fn now_ms() -> u64 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
     u64::try_from(now.as_millis()).unwrap()
 }
 
@@ -101,11 +118,14 @@ fn identity_signatures_verify_only_for_the_named_keeper_under_the_cells_ca() {
 #[test]
 fn a_fence_certificate_survives_the_keepers_certificate_renewal() {
     use logkeeper_contract::{
-        CellId, DbId, DbRef, FenceCertificate, KeeperId, LOG_FORMAT, Lsn, Member, NodeId,
-        PoolId, Predecessor, SegmentGenesis, SegmentRef, SignedFenced, chain_base,
+        CellId, DbId, DbRef, FenceCertificate, KeeperId, LOG_FORMAT, Lsn, Member, NodeId, PoolId,
+        Predecessor, SegmentGenesis, SegmentRef, SignedFenced, chain_base,
     };
     let (issuer, roots) = ca();
-    let (one, two) = (keeper(&issuer, &roots, 1, PoolId::KEEPERS), keeper(&issuer, &roots, 2, PoolId::KEEPERS));
+    let (one, two) = (
+        keeper(&issuer, &roots, 1, PoolId::KEEPERS),
+        keeper(&issuer, &roots, 2, PoolId::KEEPERS),
+    );
     let verifier = one.identity_verifier();
     let segment = SegmentRef::new(SegmentGenesis {
         format: LOG_FORMAT,
@@ -143,7 +163,10 @@ fn a_fence_certificate_survives_the_keepers_certificate_renewal() {
     let fresh = FenceCertificate {
         replies: vec![sign(&renewed, at + 1), sign(&two, at + 1)],
     };
-    assert_ne!(old.replies[0].signature.chain, fresh.replies[0].signature.chain);
+    assert_ne!(
+        old.replies[0].signature.chain(),
+        fresh.replies[0].signature.chain()
+    );
     assert_eq!(fresh.check(&segment, &verifier), Ok((Lsn(0), base, true)));
     assert_eq!(old.check(&segment, &verifier), Ok((Lsn(0), base, true)));
     // Judged at its signed time: before the certificate existed, the
@@ -176,11 +199,7 @@ pub(super) fn ca_pem() -> (Issuer<'static, KeyPair>, String, RootCertStore) {
     (Issuer::new(params, key), pem, roots)
 }
 
-fn cert_pem(
-    issuer: &Issuer<'_, KeyPair>,
-    id: u128,
-    pool: &str,
-) -> (String, String) {
+fn cert_pem(issuer: &Issuer<'_, KeyPair>, id: u128, pool: &str) -> (String, String) {
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::default();
     let uuid = uuid::Uuid::from_u128(id);
@@ -225,16 +244,26 @@ fn reloading_identity_swaps_on_file_change_and_rejects_corrupt_or_mismatched() {
     std::fs::write(&cert_path, &other_cert).unwrap();
     std::fs::write(&key_path, &other_key).unwrap();
     assert!(reloading.reload().is_err());
-    assert_eq!(reloading.sign(SignKind::Fenced, b"kept").unwrap().chain, sig1.chain);
+    assert_eq!(
+        reloading.sign(SignKind::Fenced, b"kept").unwrap().chain(),
+        sig1.chain()
+    );
 
     // A renewal re-issued for the same key swaps cleanly.
     let key = KeyPair::from_pem(&key1).unwrap();
-    let cert2 = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2020, 1, 1), (4096, 1, 1));
+    let cert2 = leaf_pem(
+        &issuer,
+        &key,
+        1,
+        PoolId::KEEPERS,
+        (2020, 1, 1),
+        (4096, 1, 1),
+    );
     std::fs::write(&cert_path, &cert2).unwrap();
     std::fs::write(&key_path, &key1).unwrap();
     assert!(reloading.reload().unwrap());
     let sig2 = reloading.sign(SignKind::Fenced, b"after").unwrap();
-    assert_ne!(sig1.chain, sig2.chain);
+    assert_ne!(sig1.chain(), sig2.chain());
     // Both old and new signatures verify against the cell CA.
     assert!(reloading.verify_identity(k1, now_ms(), SignKind::Fenced, b"before", &sig1));
     assert!(reloading.verify_identity(k1, now_ms(), SignKind::Fenced, b"after", &sig2));
@@ -243,7 +272,7 @@ fn reloading_identity_swaps_on_file_change_and_rejects_corrupt_or_mismatched() {
     std::fs::write(&cert_path, "-----BEGIN CERTIFICATE-----\ntruncated").unwrap();
     assert!(reloading.reload().is_err());
     let sig_still = reloading.sign(SignKind::Fenced, b"still").unwrap();
-    assert_eq!(sig_still.chain, sig2.chain);
+    assert_eq!(sig_still.chain(), sig2.chain());
 
     // Wrong node UUID or wrong pool are refused, keeping sig2's identity.
     for (bad_id, bad_pool) in [(2, PoolId::KEEPERS), (1, "p")] {
@@ -252,28 +281,25 @@ fn reloading_identity_swaps_on_file_change_and_rejects_corrupt_or_mismatched() {
         std::fs::write(&key_path, &bad_key).unwrap();
         assert!(reloading.reload().is_err());
         assert_eq!(
-            reloading.sign(SignKind::Fenced, b"unchanged").unwrap().chain,
-            sig2.chain
+            reloading
+                .sign(SignKind::Fenced, b"unchanged")
+                .unwrap()
+                .chain(),
+            sig2.chain()
         );
     }
 }
 
 #[test]
-fn identity_is_cell_pool_node_and_a_role_san_is_ignored() {
+fn identity_is_cell_pool_and_node() {
     let (issuer, roots) = ca();
     let plain = issue(&issuer, &roots, 7, "c", "p", &[]);
-    assert_eq!(plain.node(), KeeperId(7));
+    assert_eq!(plain.node(), logkeeper_contract::NodeId(7));
     assert_eq!(plain.caller().scope.cell.as_str(), "c");
     assert_eq!(plain.caller().scope.pool.as_str(), "p");
     assert!(!plain.named.is_keeper());
-    // A leftover role SAN changes nothing: it neither grants keeper
-    // standing nor is required.
-    let claims = issue(&issuer, &roots, 7, "c", "p", &["urn:logkeeper:role:keeper"]);
-    assert_eq!(claims.caller().scope, plain.caller().scope);
-    assert_eq!(claims.node(), plain.node());
-    assert!(!claims.named.is_keeper());
-    assert!(claims.acceptor().is_err());
-    let keeper = issue(&issuer, &roots, 8, "c", PoolId::KEEPERS, &["urn:logkeeper:role:node"]);
+    assert!(try_issue(&issuer, &roots, 7, "c", "p", &["urn:logkeeper:role:keeper"]).is_err());
+    let keeper = issue(&issuer, &roots, 8, "c", PoolId::KEEPERS, &[]);
     assert!(keeper.named.is_keeper());
     assert!(keeper.acceptor().is_ok());
 }
@@ -295,11 +321,27 @@ fn node_attestations_verify_only_from_the_databases_pool() {
     assert!(verifier.verify_node(node, &c, &p, now, SignKind::Attestation, b"a", &in_p));
     assert!(!verifier.verify_node(node, &c, &q, now, SignKind::Attestation, b"a", &in_p));
     let other_cell = CellId::new("d").unwrap();
-    assert!(!verifier.verify_node(node, &other_cell, &p, now, SignKind::Attestation, b"a", &in_p));
+    assert!(!verifier.verify_node(
+        node,
+        &other_cell,
+        &p,
+        now,
+        SignKind::Attestation,
+        b"a",
+        &in_p
+    ));
     // A keeper's certificate attests for no database of another pool.
     let by_keeper = attest(&keeper(&issuer, &roots, 5, PoolId::KEEPERS));
     assert!(!verifier.verify_node(node, &c, &p, now, SignKind::Attestation, b"a", &by_keeper));
-    assert!(verifier.verify_node(node, &c, &keepers, now, SignKind::Attestation, b"a", &by_keeper));
+    assert!(verifier.verify_node(
+        node,
+        &c,
+        &keepers,
+        now,
+        SignKind::Attestation,
+        b"a",
+        &by_keeper
+    ));
 }
 
 #[test]
@@ -322,13 +364,16 @@ fn a_client_refuses_a_node_pool_server_certificate() {
 
 #[tokio::test]
 async fn the_node_reuses_one_tls_connection_and_opens_at_most_two_under_load() {
-    use std::{
-        io,
-        sync::{Condvar, Mutex, atomic::{AtomicUsize, Ordering}},
-        time::Duration,
-    };
     use logkeeper_contract::Caller;
     use logkeeper_proto::{SegReply, SegRequest};
+    use std::{
+        io,
+        sync::{
+            Condvar, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
     use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
 
     use super::{StaticDiscovery, connect, serve_connection};
@@ -346,9 +391,14 @@ async fn the_node_reuses_one_tls_connection_and_opens_at_most_two_under_load() {
                 && nonce == [0; 32]
             {
                 self.entered.add_permits(1);
-                let (_guard, expired) = self.wake.wait_timeout_while(
-                    self.released.lock().unwrap(), Duration::from_secs(10), |released| !*released,
-                ).unwrap();
+                let (_guard, expired) = self
+                    .wake
+                    .wait_timeout_while(
+                        self.released.lock().unwrap(),
+                        Duration::from_secs(10),
+                        |released| !*released,
+                    )
+                    .unwrap();
                 assert!(!expired.timed_out());
             }
             Ok(SegReply::Created)
@@ -357,7 +407,9 @@ async fn the_node_reuses_one_tls_connection_and_opens_at_most_two_under_load() {
 
     let (issuer, roots) = ca();
     let id = logkeeper_contract::KeeperId(1);
-    let acceptor = keeper(&issuer, &roots, 1, PoolId::KEEPERS).acceptor().unwrap();
+    let acceptor = keeper(&issuer, &roots, 1, PoolId::KEEPERS)
+        .acceptor()
+        .unwrap();
     let node = keeper(&issuer, &roots, 7, "p");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -381,7 +433,7 @@ async fn the_node_reuses_one_tls_connection_and_opens_at_most_two_under_load() {
                         let acceptor = acceptor.clone();
                         let service = service.clone();
                         connections.spawn(async move {
-                            serve_connection(socket, acceptor, &CellId::new("c").unwrap(), service).await
+                            serve_connection(socket, acceptor, &CellId::new("c").unwrap(), service, &crate::TransportBudget::from_mib(64).unwrap()).await
                         });
                     }
                     _ = connections.join_next(), if !connections.is_empty() => {}
@@ -401,15 +453,25 @@ async fn the_node_reuses_one_tls_connection_and_opens_at_most_two_under_load() {
     };
     let deadline = Duration::from_secs(4);
     block_call();
-    timeout(deadline, service.entered.acquire()).await.unwrap().unwrap().forget();
-    let reply = timeout(deadline, crate::call(transport.as_ref(), id, &witness(1))).await.unwrap();
+    timeout(deadline, service.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let reply = timeout(deadline, crate::call(transport.as_ref(), id, &witness(1)))
+        .await
+        .unwrap();
     assert_eq!(reply, Ok(SegReply::Created));
     assert_eq!(sockets.load(Ordering::Relaxed), 1);
 
     for _ in 0..24 {
         block_call();
     }
-    timeout(deadline, service.entered.acquire_many(24)).await.unwrap().unwrap().forget();
+    timeout(deadline, service.entered.acquire_many(24))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
     assert_eq!(sockets.load(Ordering::Relaxed), 2);
 
     *service.released.lock().unwrap() = true;
@@ -422,9 +484,9 @@ async fn the_node_reuses_one_tls_connection_and_opens_at_most_two_under_load() {
 
 #[tokio::test]
 async fn the_keeper_refuses_the_previous_transport_format() {
-    use std::io;
     use logkeeper_contract::Caller;
     use logkeeper_proto::{SegReply, SegRequest};
+    use std::io;
     use tokio::net::{TcpListener, TcpStream};
 
     struct Unused;
@@ -435,17 +497,31 @@ async fn the_keeper_refuses_the_previous_transport_format() {
     }
 
     let (issuer, roots) = ca();
-    let acceptor = keeper(&issuer, &roots, 1, PoolId::KEEPERS).acceptor().unwrap();
+    let acceptor = keeper(&issuer, &roots, 1, PoolId::KEEPERS)
+        .acceptor()
+        .unwrap();
     let connector = keeper(&issuer, &roots, 7, "p").connector().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
-        super::serve_connection(socket, acceptor, &CellId::new("c").unwrap(), Arc::new(Unused)).await
+        super::serve_connection(
+            socket,
+            acceptor,
+            &CellId::new("c").unwrap(),
+            Arc::new(Unused),
+            &crate::TransportBudget::from_mib(64).unwrap(),
+        )
+        .await
     });
     let socket = TcpStream::connect(address).await.unwrap();
     let legacy = connector.with_alpn(vec![b"logkeeper/kernel/2".to_vec()]);
-    assert!(legacy.connect(ServerName::try_from("logkeeper").unwrap(), socket).await.is_err());
+    assert!(
+        legacy
+            .connect(ServerName::try_from("logkeeper").unwrap(), socket)
+            .await
+            .is_err()
+    );
     assert!(server.await.unwrap().is_err());
 }
 
@@ -537,7 +613,9 @@ fn echo_keeper(
             let (socket, _) = listener.accept().await.unwrap();
             let acceptor = reloading.acceptor().unwrap();
             tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.tls.accept(socket).await else { return };
+                let Ok(mut tls) = acceptor.tls.accept(socket).await else {
+                    return;
+                };
                 let mut byte = [0; 1];
                 while tls.read_exact(&mut byte).await.is_ok() {
                     if tls.write_all(&byte).await.is_err() || tls.flush().await.is_err() {
@@ -558,7 +636,14 @@ async fn a_renewal_is_presented_on_new_handshakes_while_an_established_connectio
 
     let (issuer, ca, roots) = ca_pem();
     let key = KeyPair::generate().unwrap();
-    let first = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2020, 1, 1), (3000, 1, 1));
+    let first = leaf_pem(
+        &issuer,
+        &key,
+        1,
+        PoolId::KEEPERS,
+        (2020, 1, 1),
+        (3000, 1, 1),
+    );
     let files = Files::new(&ca, &first, &key);
     let reloading = Arc::new(files.load());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -585,7 +670,14 @@ async fn a_renewal_is_presented_on_new_handshakes_while_an_established_connectio
     let before = presented(&established);
     let first_validity = reloading.validity();
 
-    let renewed = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2020, 1, 1), (3001, 1, 1));
+    let renewed = leaf_pem(
+        &issuer,
+        &key,
+        1,
+        PoolId::KEEPERS,
+        (2020, 1, 1),
+        (3001, 1, 1),
+    );
     files.write(&renewed, &key);
     assert!(reloading.reload().unwrap());
     assert!(reloading.validity().not_after_ms > first_validity.not_after_ms);
@@ -616,7 +708,14 @@ async fn an_expired_certificate_is_neither_presented_nor_signed_with_until_renew
 
     let (issuer, ca, roots) = ca_pem();
     let key = KeyPair::generate().unwrap();
-    let expired = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2020, 1, 1), (2020, 1, 8));
+    let expired = leaf_pem(
+        &issuer,
+        &key,
+        1,
+        PoolId::KEEPERS,
+        (2020, 1, 1),
+        (2020, 1, 8),
+    );
     let files = Files::new(&ca, &expired, &key);
     // It loads: the keeper starts, and waits for its renewal.
     let reloading = Arc::new(files.load());
@@ -631,25 +730,51 @@ async fn an_expired_certificate_is_neither_presented_nor_signed_with_until_renew
         let connector = connector.clone();
         async move {
             let socket = TcpStream::connect(address).await.unwrap();
-            connector.connect(ServerName::try_from("logkeeper").unwrap(), socket).await
+            connector
+                .connect(ServerName::try_from("logkeeper").unwrap(), socket)
+                .await
         }
     };
-    assert!(dial().await.is_err(), "an expired certificate aborts the handshake");
+    assert!(
+        dial().await.is_err(),
+        "an expired certificate aborts the handshake"
+    );
 
     // Not yet valid: refused.
-    let early = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2999, 1, 1), (3000, 1, 1));
+    let early = leaf_pem(
+        &issuer,
+        &key,
+        1,
+        PoolId::KEEPERS,
+        (2999, 1, 1),
+        (3000, 1, 1),
+    );
     files.write(&early, &key);
     assert!(reloading.reload().is_err());
     // Another key: refused.
     let other = KeyPair::generate().unwrap();
-    let foreign = leaf_pem(&issuer, &other, 1, PoolId::KEEPERS, (2020, 1, 1), (3000, 1, 1));
+    let foreign = leaf_pem(
+        &issuer,
+        &other,
+        1,
+        PoolId::KEEPERS,
+        (2020, 1, 1),
+        (3000, 1, 1),
+    );
     files.write(&foreign, &other);
     assert!(reloading.reload().is_err());
     assert_eq!(reloading.validity().standing(now_ms()), Standing::Invalid);
     assert!(dial().await.is_err());
 
     // Re-issued for the same key: presented and signed with again.
-    let renewed = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2020, 1, 1), (3000, 1, 1));
+    let renewed = leaf_pem(
+        &issuer,
+        &key,
+        1,
+        PoolId::KEEPERS,
+        (2020, 1, 1),
+        (3000, 1, 1),
+    );
     files.write(&renewed, &key);
     assert!(reloading.reload().unwrap());
     assert_eq!(reloading.validity().standing(now_ms()), Standing::Valid);
@@ -659,10 +784,20 @@ async fn an_expired_certificate_is_neither_presented_nor_signed_with_until_renew
     echo(&mut tls, 5).await;
 
     // A renewal never ends before the current certificate.
-    let shorter = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, (2020, 1, 1), (2999, 1, 1));
+    let shorter = leaf_pem(
+        &issuer,
+        &key,
+        1,
+        PoolId::KEEPERS,
+        (2020, 1, 1),
+        (2999, 1, 1),
+    );
     files.write(&shorter, &key);
     assert!(reloading.reload().is_err());
-    assert_eq!(reloading.sign(SignKind::Fenced, b"n").unwrap().chain, signature.chain);
+    assert_eq!(
+        reloading.sign(SignKind::Fenced, b"n").unwrap().chain(),
+        signature.chain()
+    );
     server.abort();
 }
 
@@ -679,8 +814,12 @@ fn fence_replies_verify_across_a_same_key_renewal() {
     let key = KeyPair::generate().unwrap();
     let identity = |not_before, not_after| {
         let cert = leaf_pem(&issuer, &key, 1, PoolId::KEEPERS, not_before, not_after);
-        NodeIdentity::from_pem_bytes(cert.as_bytes(), key.serialize_pem().as_bytes(), ca.as_bytes())
-            .unwrap()
+        NodeIdentity::from_pem_bytes(
+            cert.as_bytes(),
+            key.serialize_pem().as_bytes(),
+            ca.as_bytes(),
+        )
+        .unwrap()
     };
     let old = identity((2020, 1, 1), (2020, 1, 8));
     let renewed = identity((2020, 1, 6), (3000, 1, 1));
@@ -691,14 +830,22 @@ fn fence_replies_verify_across_a_same_key_renewal() {
     let in_old_window = JAN_2020_MS + 2 * DAY_MS;
     let before = SignedFenced::sign(&old, segment, Lsn(3), chain, in_old_window).unwrap();
     let after = SignedFenced::sign(&renewed, segment, Lsn(3), chain, now_ms()).unwrap();
-    assert_ne!(before.signature.chain, after.signature.chain);
+    assert_ne!(before.signature.chain(), after.signature.chain());
     assert_eq!(before.keeper, after.keeper);
     assert!(before.verifies(segment, &verifier));
     assert!(after.verifies(segment, &verifier));
     // In the overlap both certificates stand.
     let overlap = JAN_2020_MS + 6 * DAY_MS;
-    assert!(SignedFenced::sign(&old, segment, Lsn(3), chain, overlap).unwrap().verifies(segment, &verifier));
-    assert!(SignedFenced::sign(&renewed, segment, Lsn(3), chain, overlap).unwrap().verifies(segment, &verifier));
+    assert!(
+        SignedFenced::sign(&old, segment, Lsn(3), chain, overlap)
+            .unwrap()
+            .verifies(segment, &verifier)
+    );
+    assert!(
+        SignedFenced::sign(&renewed, segment, Lsn(3), chain, overlap)
+            .unwrap()
+            .verifies(segment, &verifier)
+    );
 
     // Claiming a time past the old certificate's end does not verify.
     let late = SignedFenced::sign(&old, segment, Lsn(3), chain, now_ms()).unwrap();

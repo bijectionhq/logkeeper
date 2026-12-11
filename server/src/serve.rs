@@ -12,13 +12,15 @@ use std::{io, sync::Arc, time::Duration};
 use logkeeper_contract::{CellId, IdentitySigner, IdentityVerifier, KeeperId};
 use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
 use logkeeper_net::{
-    NodeIdentity, ReloadingIdentity, SegmentService, Standing, Validity, serve_connection,
-    validate_transport_budget,
+    NodeIdentity, ReloadingIdentity, SegmentService, Standing, TransportBudget, Validity,
+    serve_connection,
 };
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::{config::Config, forwarding, hints, membership::Membership, metrics, service::KeeperService};
+use crate::{
+    config::Config, forwarding, hints, membership::Membership, metrics, service::KeeperService,
+};
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -31,9 +33,12 @@ impl Config {
     /// (SPEC §7.2). The host renews the certificate; the keeper reports where
     /// it stands (SPEC §7.3).
     pub async fn serve(self, listener: TcpListener, stop: CancellationToken) -> io::Result<()> {
-        validate_transport_budget()?;
-        let metrics = metrics::bind(self.metrics_listen, self.metrics_bearer_token_file.as_deref()).await?;
-        self.sync_mode.install();
+        let budget = TransportBudget::from_mib(self.in_flight_memory_mib)?;
+        let metrics = metrics::bind(
+            self.metrics_listen,
+            self.metrics_bearer_token_file.as_deref(),
+        )
+        .await?;
         let reloading = Arc::new(ReloadingIdentity::load(
             self.certificate.clone(),
             self.private_key.clone(),
@@ -54,32 +59,69 @@ impl Config {
         let membership = match self.advance_directory.clone() {
             Some(config) if self.hints.is_some() => {
                 let publisher = forwarding::start(segments.clone(), stop.clone(), &mut background);
-                Some(Membership::open(config, &cell, keeper, Arc::clone(&reloading), publisher).await?)
+                Some(
+                    Membership::open(config, &cell, keeper, Arc::clone(&reloading), publisher)
+                        .await?,
+                )
             }
             Some(_) => return Err(invalid("advance_directory requires keeper hints")),
             None => None,
         };
-        start_hints(&self, keeper, &listener, &segments, membership, &stop, &mut background).await?;
+        start_hints(
+            &self,
+            keeper,
+            &listener,
+            &segments,
+            membership,
+            &stop,
+            &mut background,
+        )
+        .await?;
         metrics::start_metrics(metrics, &segments, &reloading, &stop, &mut background);
 
         let service = Arc::new(KeeperService(segments)) as Arc<dyn SegmentService>;
-        accept_connections(&listener, &reloading, &service, &cell, &stop, &mut background).await
+        accept_connections(
+            &listener,
+            &reloading,
+            &service,
+            &cell,
+            &stop,
+            &mut background,
+            &budget,
+        )
+        .await
     }
 }
 
 fn start_owner_maintenance(
-    segments: &Arc<SegmentStore>, stop: &CancellationToken, background: &mut JoinSet<io::Result<()>>,
+    segments: &Arc<SegmentStore>,
+    stop: &CancellationToken,
+    background: &mut JoinSet<io::Result<()>>,
 ) {
     let segments = Arc::clone(segments);
     let stop = stop.clone();
     background.spawn(async move {
         loop {
+            let at = segments.owner_maintenance_deadline();
+            let due = async {
+                if let Some(at) = at {
+                    let delay = at.saturating_sub(logkeeper_keeper::wall_us()).max(0) as u64;
+                    tokio::time::sleep(Duration::from_micros(delay)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
                 () = stop.cancelled() => return Ok(()),
-                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                () = segments.owner_maintenance_changed().notified() => continue,
+                () = due => {}
             }
             let segments = Arc::clone(&segments);
-            if let Err(error) = tokio::task::spawn_blocking(move || segments.maintain_owner_advances()).await.map_err(io::Error::other)? {
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || segments.maintain_owner_advances())
+                    .await
+                    .map_err(io::Error::other)?
+            {
                 eprintln!("logkeeper keeper: owner advance maintenance failed: {error}");
             }
         }
@@ -89,7 +131,9 @@ fn start_owner_maintenance(
 /// When the keeper stops serving, end every held read at once rather than
 /// at its bound: each decides again and a later hold is refused as stopping.
 fn start_hold_release(
-    segments: &Arc<SegmentStore>, stop: &CancellationToken, background: &mut JoinSet<io::Result<()>>,
+    segments: &Arc<SegmentStore>,
+    stop: &CancellationToken,
+    background: &mut JoinSet<io::Result<()>>,
 ) {
     let segments = Arc::clone(segments);
     let stop = stop.clone();
@@ -102,7 +146,7 @@ fn start_hold_release(
 
 fn validate_identity(config: &Config, identity: &NodeIdentity) -> io::Result<(KeeperId, CellId)> {
     let id = KeeperId(config.keeper.as_u128());
-    if identity.node() != id || !identity.is_keeper() {
+    if identity.node().0 != id.0 || !identity.is_keeper() {
         return Err(invalid("configured keeper does not match its certificate"));
     }
     let cell = identity.caller().scope.cell.clone();
@@ -180,7 +224,11 @@ fn start_identity(
             }
             tokio::select! {
                 () = stop.cancelled() => return Ok::<_, io::Error>(()),
-                () = tokio::time::sleep(period) => {}
+                () = tokio::time::sleep(match current {
+                    Standing::Valid => Duration::from_millis(validity.renew_at_ms().saturating_sub(now_ms)),
+                    Standing::Invalid => period,
+                    _ => period.min(Duration::from_millis(validity.remaining_ms(now_ms).saturating_add(1))),
+                }) => {}
             }
         }
     });
@@ -259,33 +307,44 @@ async fn start_hints(
     if let Some(hints) = config.hints.clone() {
         use hints::Advertiser;
         use logkeeper_net::S3Objects;
-        use logkeeper_proto::HintState;
         enum Destination {
             S3(S3Objects),
             Directory(std::path::PathBuf),
         }
         let (destination, address) = match (&hints.bucket, &hints.directory, hints.advertise) {
             (Some(bucket), None, Some(address)) => {
-                let bucket = bucket.strip_prefix("s3://")
+                let bucket = bucket
+                    .strip_prefix("s3://")
                     .filter(|bucket| !bucket.is_empty() && !bucket.contains('/'))
                     .ok_or_else(|| invalid("hints.bucket must be s3://<bucket>"))?;
-                (Destination::S3(S3Objects::from_env_default_https(bucket.to_owned()).await), address)
+                (
+                    Destination::S3(S3Objects::from_env_default_https(bucket.to_owned()).await),
+                    address,
+                )
             }
             (None, Some(directory), None) => {
                 let address = listener.local_addr()?;
                 if !directory.is_absolute() || !address.ip().is_loopback() {
-                    return Err(invalid("hints.directory requires an absolute path and a loopback listener"));
+                    return Err(invalid(
+                        "hints.directory requires an absolute path and a loopback listener",
+                    ));
                 }
-                (Destination::Directory(directory.clone()), address.to_string())
+                (
+                    Destination::Directory(directory.clone()),
+                    address.to_string(),
+                )
             }
-            _ => return Err(invalid("a keeper hint requires either a bucket and advertise address or a file directory")),
+            _ => {
+                return Err(invalid(
+                    "a keeper hint requires either a bucket and advertise address or a file directory",
+                ));
+            }
         };
         let mut advertiser = Advertiser {
             cell: hints.cell,
             keeper,
             zone: config.zone.clone(),
             address,
-            state: HintState::Active,
             ttl_ms: hints.ttl_secs.max(3).saturating_mul(1000),
             capacity: config.capacity,
             depth: 0,
@@ -320,7 +379,9 @@ async fn start_hints(
                         let hint = advertiser.hint(&segments, now_ms);
                         hints::publish_local(directory, &advertiser.cell, &hint, now_ms).await
                     }
-                    Destination::S3(store) => advertiser.round(store, &segments, now_ms).await
+                    Destination::S3(store) => advertiser
+                        .round(store, &segments, now_ms)
+                        .await
                         .map_err(|error| io::Error::other(format!("{error:?}"))),
                 };
                 if let Err(error) = result {
@@ -336,6 +397,7 @@ async fn start_hints(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn accept_connections(
     listener: &TcpListener,
     reloading: &ReloadingIdentity,
@@ -343,6 +405,7 @@ async fn accept_connections(
     cell: &CellId,
     stop: &CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
+    budget: &TransportBudget,
 ) -> io::Result<()> {
     let mut connections = JoinSet::new();
     let result = loop {
@@ -357,17 +420,28 @@ async fn accept_connections(
             }
             _ = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
-                let Ok((socket, _)) = accepted else {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
+                let socket = match accepted {
+                    Ok((socket, _)) => socket,
+                    Err(error) => {
+                        eprintln!("logkeeper keeper: accept failed: {error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
                 };
-                let Ok(acceptor) = reloading.acceptor() else {
-                    continue;
+                let acceptor = match reloading.acceptor() {
+                    Ok(acceptor) => acceptor,
+                    Err(error) => {
+                        eprintln!("logkeeper keeper: could not serve peer: {error}");
+                        continue;
+                    }
                 };
                 let service = Arc::clone(service);
                 let cell = cell.clone();
+                let budget = budget.clone();
                 connections.spawn(async move {
-                    let _ = serve_connection(socket, acceptor, &cell, service).await;
+                    if let Err(error) = serve_connection(socket, acceptor, &cell, service, &budget).await {
+                        eprintln!("logkeeper keeper: refused connection: {error}");
+                    }
                 });
             }
         }

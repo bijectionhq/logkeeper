@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 
 use logkeeper_contract::{
-    AdvanceReplayPoint, AdvanceVector, AdvanceStream, BATCH_SEAL_BYTES, BatchSeal, Digest32, FeedKeyRange,
-    Lsn, OwnerCheckpoint, OwnerCursor, OwnerPage, Record, Scope, SegmentId, SourceIncarnation,
+    AdvanceReplayPoint, AdvanceStream, AdvanceVector, BATCH_SEAL_BYTES, BatchSeal, Digest32,
+    FeedKeyRange, Lsn, OwnerCheckpoint, OwnerCursor, OwnerPage, Record, Scope, SegmentId,
+    SourceIncarnation,
 };
 
-use super::{EVENT_VERSION, VERSION};
+use super::{STORE_VERSION, VERSION};
 use crate::segment::{Event, Fencing, OwnerMutation, SegRefusal, SegReply, SegRequest, SegState};
 
 enum WireWriter {
@@ -106,7 +107,9 @@ impl WireWriter {
     }
     fn optional_position(&mut self, sequence: Option<u64>) {
         self.u8(u8::from(sequence.is_some()));
-        if let Some(sequence) = sequence { self.u64(sequence); }
+        if let Some(sequence) = sequence {
+            self.u64(sequence);
+        }
     }
     fn replay_point(&mut self, point: AdvanceReplayPoint) {
         self.incarnation(point.source);
@@ -282,7 +285,14 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.blob(cell.as_str().as_bytes());
             out.put(nonce);
         }
-        SegRequest::ReadAdvances { stream, view, cursor, delivered, interval, limit } => {
+        SegRequest::ReadAdvances {
+            stream,
+            view,
+            cursor,
+            delivered,
+            interval,
+            limit,
+        } => {
             out.u8(15);
             out.stream(stream);
             out.u64(*view);
@@ -293,20 +303,36 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.range(interval);
             out.u32(*limit);
             out.u8(u8::from(delivered.is_some()));
-            if let Some(vector) = delivered { out.vector(vector); }
+            if let Some(vector) = delivered {
+                out.vector(vector);
+            }
         }
-        SegRequest::AdvanceRoutes { scope, interval, held } => {
+        SegRequest::AdvanceRoutes {
+            scope,
+            interval,
+            held,
+        } => {
             out.u8(17);
             out.scope(scope);
             out.range(interval);
             out.u32(u32::try_from(held.len()).expect("held range count"));
-            for stream in held { out.stream(stream); }
+            for stream in held {
+                out.stream(stream);
+            }
         }
         SegRequest::AdvanceReplayVector { cursor } => {
             out.u8(18);
             out.cursor(cursor);
         }
-        SegRequest::ReplayAdvances { stream, view, interval, after, through, point, limit } => {
+        SegRequest::ReplayAdvances {
+            stream,
+            view,
+            interval,
+            after,
+            through,
+            point,
+            limit,
+        } => {
             out.u8(19);
             out.stream(stream);
             out.u64(*view);
@@ -314,7 +340,9 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
             out.vector(after);
             out.vector(through);
             out.u8(u8::from(point.is_some()));
-            if let Some(point) = point { out.replay_point(*point); }
+            if let Some(point) = point {
+                out.replay_point(*point);
+            }
             out.u32(*limit);
         }
         SegRequest::AdvancePosition { stream, view, hold } => {
@@ -328,12 +356,20 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
                 out.u32(hold.bound_ms);
             }
         }
-        SegRequest::OwnerAdvance { stream, view, mutation } => {
+        SegRequest::OwnerAdvance {
+            stream,
+            view,
+            mutation,
+        } => {
             out.u8(14);
             out.stream(stream);
             out.u64(*view);
             match mutation {
-                OwnerMutation::Backfill { source, floor, through } => {
+                OwnerMutation::Backfill {
+                    source,
+                    floor,
+                    through,
+                } => {
                     out.u8(1);
                     out.incarnation(*source);
                     out.u64(*floor);
@@ -349,13 +385,20 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
                     out.seal(&advance.evidence.seal);
                     out.blob(&advance.evidence.genesis.bytes());
                 }
-                OwnerMutation::Watermark { source, through, at_us } => {
+                OwnerMutation::Watermark {
+                    source,
+                    through,
+                    at_us,
+                } => {
                     out.u8(3);
                     out.incarnation(*source);
                     out.u64(*through);
                     out.put(&at_us.to_be_bytes());
                 }
-                OwnerMutation::Replicate { checkpoint, retired_before } => {
+                OwnerMutation::Replicate {
+                    checkpoint,
+                    retired_before,
+                } => {
                     out.u8(4);
                     out.owner_checkpoint(checkpoint);
                     out.optional_position(*retired_before);
@@ -367,7 +410,10 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
                     out.u64(marker.sequence);
                     out.u64(marker.view);
                 }
-                OwnerMutation::Starts { transition, cursors } => {
+                OwnerMutation::Starts {
+                    transition,
+                    cursors,
+                } => {
                     out.u8(7);
                     out.u64(*transition);
                     out.starts(cursors);
@@ -378,7 +424,11 @@ pub fn encode_request(request: &SegRequest) -> Vec<u8> {
                     out.u8(10);
                     out.u128(*generation);
                 }
-                OwnerMutation::Relay { predecessor, checkpoint, retired_before } => {
+                OwnerMutation::Relay {
+                    predecessor,
+                    checkpoint,
+                    retired_before,
+                } => {
                     out.u8(5);
                     out.u64(*predecessor);
                     out.owner_checkpoint(checkpoint);
@@ -527,16 +577,22 @@ fn write_reply(out: &mut WireWriter, reply: &SegReply) {
                 out.stream(&route.stream);
                 out.u8(u8::from(route.active));
                 out.u8(u8::try_from(route.owners.len()).expect("owner replica count"));
-                for owner in &route.owners { out.u128(owner.0); }
+                for owner in &route.owners {
+                    out.u128(owner.0);
+                }
             }
         }
         SegReply::AdvanceLoad(load) => {
             out.u8(0x8E);
             out.u8(u8::from(load.hot_key.is_some()));
-            if let Some(key) = &load.hot_key { out.blob(key.as_bytes()); }
+            if let Some(key) = &load.hot_key {
+                out.blob(key.as_bytes());
+            }
             out.u8(u8::from(load.cool));
             out.u8(u8::from(load.reconsider_at_us.is_some()));
-            if let Some(at) = load.reconsider_at_us { out.put(&at.to_be_bytes()); }
+            if let Some(at) = load.reconsider_at_us {
+                out.put(&at.to_be_bytes());
+            }
         }
         SegReply::AdvanceReplayVector(vector) => {
             out.u8(0x90);
@@ -567,7 +623,7 @@ fn write_reply(out: &mut WireWriter, reply: &SegReply) {
 }
 
 pub fn encode_event(event: &Event) -> Vec<u8> {
-    let mut out = WireWriter::Bytes(vec![EVENT_VERSION]);
+    let mut out = WireWriter::Bytes(vec![STORE_VERSION]);
     match event {
         Event::Created { genesis } => {
             out.u8(1);

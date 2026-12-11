@@ -8,8 +8,7 @@
 //!
 //! That triple is the whole identity (IDEAL L7): a certificate names who is
 //! speaking, never what it may do. Keepers are the reserved pool `keepers`
-//! (`PoolId::KEEPERS`). A `urn:logkeeper:role:` SAN means nothing and is
-//! ignored.
+//! (`PoolId::KEEPERS`).
 //!
 //! The keeper derives the request's [`Caller`](logkeeper_contract::Caller)
 //! from the authenticated peer certificate alone (`caller`); no message
@@ -52,15 +51,18 @@ mod resolver;
 mod serve;
 mod verify;
 
-pub use budget::validate_transport_budget;
+pub use budget::TransportBudget;
 pub use client::connect;
-pub use discovery::{
-    DISCOVERY_ENV, Discovery, DnsDiscovery, KEEPER_PORT, KEEPERS_ENV, StaticDiscovery,
-    environment_discovery,
-};
+pub use discovery::{Discovery, KEEPER_PORT, StaticDiscovery};
 pub use identity::ReloadingIdentity;
 pub use serve::{KeeperAcceptor, serve_connection};
 pub use verify::CaIdentityVerifier;
+
+const _: () = {
+    let hold = logkeeper_contract::MAX_ADVANCE_HOLD_MS as u128;
+    assert!(hold < client::CALL_TIMEOUT.as_millis());
+    assert!(client::CALL_TIMEOUT.as_millis() < serve::STREAM_TIMEOUT.as_millis());
+};
 
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(ring::default_provider())

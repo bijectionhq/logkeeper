@@ -7,7 +7,7 @@ namespace Logkeeper.Feed.ViewPropose
 
 Composes the settlement projection of `Feed/ViewCasRecovery.lean`
 (`ViewFollower::propose_observing` and `same_proposal` in
-`proto/src/view_chain.rs`) with the observer projection of
+`proto/src/directory/view_chain.rs`) with the observer projection of
 `Feed/ApplyFence.lean` (`fence_departed` in `server/src/membership.rs`,
 `SourceLeases::revoke` in `keeper/src/store/source_lease.rs`).
 

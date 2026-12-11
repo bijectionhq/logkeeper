@@ -1,7 +1,11 @@
 //! Range changes originate at owners. The queue visits changed ranges and due
 //! rate windows, and each merge probe addresses at most three sibling owners.
 
-use std::{collections::{BTreeMap, HashMap}, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use logkeeper_contract::{AdvanceStream, FeedKey, FeedKeyRange, Scope};
 use logkeeper_proto::{RangeId, ViewChanges};
@@ -31,7 +35,9 @@ impl RateWork {
 
     pub(crate) fn at(&mut self, stream: AdvanceStream, at: i64) {
         if let Some(key) = self.pending.get(&stream).copied() {
-            if key.0 <= at { return; }
+            if key.0 <= at {
+                return;
+            }
             self.queue.remove(&key);
         }
         let key = (at, self.serial);
@@ -43,7 +49,13 @@ impl RateWork {
     pub(crate) fn take(&mut self, now: i64, limit: usize) -> Vec<AdvanceStream> {
         let mut streams = Vec::new();
         for _ in 0..limit {
-            if self.queue.first_key_value().is_none_or(|(key, _)| key.0 > now) { break; }
+            if self
+                .queue
+                .first_key_value()
+                .is_none_or(|(key, _)| key.0 > now)
+            {
+                break;
+            }
             let (_, stream) = self.queue.pop_first().expect("due range");
             self.pending.remove(&stream);
             streams.push(stream);
@@ -53,33 +65,85 @@ impl RateWork {
 }
 
 fn range(stream: &AdvanceStream) -> RangeId {
-    RangeId { bounds: stream.range.clone(), birth: stream.birth }
+    RangeId {
+        bounds: stream.range.clone(),
+        birth: stream.birth,
+    }
 }
 
 pub(crate) fn split(stream: &AdvanceStream, view: u64, key: FeedKey) -> Option<RangeProposal> {
-    if key <= stream.range.start || !stream.range.contains(&key) { return None; }
+    if key <= stream.range.start || !stream.range.contains(&key) {
+        return None;
+    }
     let birth = view.checked_add(1)?;
-    let left = FeedKeyRange { start: stream.range.start.clone(), end: Some(key.clone()) };
-    let right = FeedKeyRange { start: key, end: stream.range.end.clone() };
-    Some(RangeProposal { scope: stream.scope.clone(), view, changes: ViewChanges {
-        close: vec![range(stream)], open: vec![RangeId { bounds: left, birth }, RangeId { bounds: right, birth }],
-        ..ViewChanges::default()
-    } })
+    let left = FeedKeyRange {
+        start: stream.range.start.clone(),
+        end: Some(key.clone()),
+    };
+    let right = FeedKeyRange {
+        start: key,
+        end: stream.range.end.clone(),
+    };
+    Some(RangeProposal {
+        scope: stream.scope.clone(),
+        view,
+        changes: ViewChanges {
+            close: vec![range(stream)],
+            open: vec![
+                RangeId {
+                    bounds: left,
+                    birth,
+                },
+                RangeId {
+                    bounds: right,
+                    birth,
+                },
+            ],
+            ..ViewChanges::default()
+        },
+    })
 }
 
 fn merge(left: &AdvanceStream, right: &AdvanceStream, view: u64) -> Option<RangeProposal> {
-    if left.range.end.as_ref() != Some(&right.range.start) { return None; }
+    if left.range.end.as_ref() != Some(&right.range.start) {
+        return None;
+    }
     let birth = view.checked_add(1)?;
-    let bounds = FeedKeyRange { start: left.range.start.clone(), end: right.range.end.clone() };
-    Some(RangeProposal { scope: left.scope.clone(), view, changes: ViewChanges {
-        close: vec![range(left), range(right)], open: vec![RangeId { bounds, birth }], ..ViewChanges::default()
-    } })
+    let bounds = FeedKeyRange {
+        start: left.range.start.clone(),
+        end: right.range.end.clone(),
+    };
+    Some(RangeProposal {
+        scope: left.scope.clone(),
+        view,
+        changes: ViewChanges {
+            close: vec![range(left), range(right)],
+            open: vec![RangeId { bounds, birth }],
+            ..ViewChanges::default()
+        },
+    })
+}
+
+pub(crate) fn offer(pending: &Mutex<HashMap<Scope, RangeProposal>>, proposal: RangeProposal) {
+    // At most one proposal for each installed scope. A late observation of an
+    // older view cannot overwrite a proposal based on newer membership.
+    let mut pending = pending.lock().expect("range proposals");
+    if pending
+        .get(&proposal.scope)
+        .is_none_or(|prior| prior.view <= proposal.view)
+    {
+        pending.insert(proposal.scope.clone(), proposal);
+    }
 }
 
 pub(crate) async fn probe_merge(
-    local: AdvanceStream, sibling: AdvanceStream, view: u64, remote: Arc<AdvanceForwarder>,
-    capacity: Arc<Semaphore>, proposals: mpsc::UnboundedSender<RangeProposal>,
-    retries: mpsc::UnboundedSender<(u64, AdvanceStream)>,
+    local: AdvanceStream,
+    sibling: AdvanceStream,
+    view: u64,
+    remote: Arc<AdvanceForwarder>,
+    capacity: Arc<Semaphore>,
+    proposals: Arc<Mutex<HashMap<Scope, RangeProposal>>>,
+    retries: mpsc::Sender<(u64, AdvanceStream)>,
 ) {
     for &owner in remote.owners() {
         let permit = capacity.acquire().await.expect("range probe capacity");
@@ -92,10 +156,14 @@ pub(crate) async fn probe_merge(
                 } else {
                     (&sibling, &local)
                 };
-                if let Some(proposal) = merge(left, right, view) { let _ = proposals.send(proposal); }
+                if let Some(proposal) = merge(left, right, view) {
+                    offer(&proposals, proposal);
+                }
             }
             return;
         }
     }
-    let _ = retries.send((view, local));
+    if retries.send((view, local)).await.is_err() {
+        eprintln!("logkeeper keeper: forwarding stopped before range retry");
+    }
 }

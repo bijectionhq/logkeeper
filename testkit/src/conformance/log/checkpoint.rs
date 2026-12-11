@@ -3,10 +3,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use logkeeper_contract::{
-    Birth, ColdImage, Cut, FeedKey,
-    CheckpointEvidence, DbId, Digest32, EndCause, Ending, FetchedRoot, Head, Heads, HeadVersion,
-    Lsn, Next, Predecessor, HeadReads, SegmentReads, Record, Refusal, RootBasis, WriteError, chain_fold_leaves,
-    fork_chain, leaf_digest, root_digest,
+    Birth, CheckpointEvidence, ColdImage, Cut, DbId, Digest32, EndCause, Ending, FeedKey,
+    FetchedRoot, Head, HeadReads, HeadVersion, Heads, Lsn, Next, Predecessor, Record, Refusal,
+    RootBasis, SegmentReads, WriteError, chain_fold_leaves, fork_chain, leaf_digest, root_digest,
 };
 
 use super::support::{LogHarness, Roots, hot, hot_seal, hot_with, record};
@@ -15,18 +14,15 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
     let roots = Roots::default();
     let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(140);
-    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let cold = log
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+        .await
+        .unwrap();
     let (head, head_w) = hot_seal(&log, &db, cold.version).await;
     let segment = hot(&head);
     assert_eq!(head_w.segment(), &segment);
-    let app1 = head_w
-        .append(Lsn(1), vec![record(b"a")])
-        .await
-        .unwrap();
-    let app2 = head_w
-        .append(Lsn(2), vec![record(b"b")])
-        .await
-        .unwrap();
+    let app1 = head_w.append(Lsn(1), vec![record(b"a")]).await.unwrap();
+    let app2 = head_w.append(Lsn(2), vec![record(b"b")]).await.unwrap();
     let chain = app2.chain;
     let park = |through| Next::Park {
         root: Bytes::from_static(b"r1"),
@@ -36,12 +32,16 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
     };
     assert_eq!(
         log.seal(&db, head.version, park(1)).await,
-        Err(WriteError::Definite(Refusal::TailBeyondRoot { end: Lsn(2) }))
+        Err(WriteError::Definite(Refusal::TailBeyondRoot {
+            end: Lsn(2)
+        }))
     );
     assert_eq!(log.head(&db).await.unwrap().unwrap().version, head.version);
     assert_eq!(
         log.seal(&db, head.version, park(3)).await,
-        Err(WriteError::Definite(Refusal::RootBeyondTail { end: Lsn(2) }))
+        Err(WriteError::Definite(Refusal::RootBeyondTail {
+            end: Lsn(2)
+        }))
     );
     assert_eq!(
         log.seal(
@@ -57,7 +57,11 @@ pub async fn park_requires_through_equal_end<H: LogHarness>(harness: &H) {
         .await,
         Err(WriteError::Definite(Refusal::ChainMismatch { chain }))
     );
-    let parked = log.seal(&db, head.version, park(2)).await.unwrap().into_head();
+    let parked = log
+        .seal(&db, head.version, park(2))
+        .await
+        .unwrap()
+        .into_head();
     roots.record_head(&db, &parked.value);
     assert!(matches!(
         &parked.value,
@@ -79,7 +83,10 @@ pub async fn cold_reroots_move_strictly_forward_and_collapse<H: LogHarness>(harn
     let roots = Roots::default();
     let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(200);
-    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let cold = log
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+        .await
+        .unwrap();
     let (woke, woke_w) = hot_seal(&log, &db, cold.version).await;
     let app = woke_w
         .append(Lsn(1), vec![record(b"a"), record(b"b")])
@@ -125,7 +132,9 @@ pub async fn cold_reroots_move_strictly_forward_and_collapse<H: LogHarness>(harn
     assert_eq!(
         log.seal(&db, parked.version, reroot(3, [9; 32], &folded1))
             .await,
-        Err(WriteError::Definite(Refusal::ChainMismatch { chain: chain1 })),
+        Err(WriteError::Definite(Refusal::ChainMismatch {
+            chain: chain1
+        })),
     );
     let restored1 = log
         .seal(&db, parked.version, reroot(3, chain1, &folded1))
@@ -182,7 +191,10 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
     let roots = Roots::default();
     let log = harness.node_with(1, Arc::new(roots.clone()));
     let db = harness.db(210);
-    let cold = log.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
+    let cold = log
+        .birth(&db, Birth::empty(db.db, Bytes::from_static(b"r")))
+        .await
+        .unwrap();
     let (woke, woke_w) = hot_seal(&log, &db, cold.version).await;
     assert_eq!(woke_w.segment(), &hot(&woke));
     let app = woke_w
@@ -360,7 +372,15 @@ pub async fn a_pool_move_and_fork_use_one_checkpoint<H: LogHarness>(harness: &H)
             ..
         } = cp.evidence
     {
-        fence_certificate.replies[0].signature.signature[0] ^= 1;
+        let signature = &mut fence_certificate.replies[0].signature;
+        let mut invalid = signature.signature().to_vec();
+        invalid[0] ^= 1;
+        *signature = logkeeper_contract::IdentitySignature::new(
+            signature.chain().to_vec(),
+            signature.scheme,
+            invalid,
+        )
+        .unwrap();
     }
     assert_eq!(
         log.birth(
@@ -476,7 +496,9 @@ pub async fn a_move_from_hot_needs_a_checkpoint_at_the_end<H: LogHarness>(harnes
             }),
         )
         .await,
-        Err(WriteError::Definite(Refusal::TailBeyondRoot { end: Lsn(2) }))
+        Err(WriteError::Definite(Refusal::TailBeyondRoot {
+            end: Lsn(2)
+        }))
     );
     assert_eq!(log.head(&db).await.unwrap(), Some(woke));
 }
@@ -499,7 +521,9 @@ pub async fn park_with_another_chain_is_a_chain_mismatch<H: LogHarness>(harness:
             },
         )
         .await,
-        Err(WriteError::Definite(Refusal::ChainMismatch { chain: app.chain }))
+        Err(WriteError::Definite(Refusal::ChainMismatch {
+            chain: app.chain
+        }))
     );
     assert_eq!(log.head(&db).await.unwrap(), Some(woke));
 }

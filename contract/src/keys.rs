@@ -19,7 +19,7 @@ use zeroize::Zeroize;
 
 use crate::api::BoxFuture;
 use crate::head::HeadVersion;
-use crate::identity::{DbRef, PoolId};
+use crate::identity::DbRef;
 use crate::segment::{Lsn, SegmentId, sealed_masking};
 
 /// How long a reader may cache a segment key before re-reading the key home.
@@ -35,27 +35,6 @@ pub const MAX_SEGMENT_RECORDS: u64 = 1 << 30;
 
 /// Domain-separation prefix for record payload AAD.
 pub const PAYLOAD_TAG: &[u8] = b"logkeeper/payload/v2\0";
-
-/// Key-home object path of `pool`'s key-encryption key:
-/// `keys/<domain>/kek/<pool>`.
-pub fn kek_path(domain: &str, pool: &PoolId) -> String {
-    format!("keys/{domain}/kek/{}", pool.as_str())
-}
-
-/// Key-home prefix of every data key of `db` (SCALE-v1 S4):
-/// `keys/<domain>/db/<db>/seg/` (`<db>` is 32 lowercase hex digits). Orphan
-/// collection and drop list this prefix only, so their cost grows with that
-/// database's segments and never with the cell.
-pub fn segment_key_prefix(domain: &str, db: &DbRef) -> String {
-    format!("keys/{domain}/db/{:032x}/seg/", db.db.0)
-}
-
-/// Key-home object path of `segment`'s data key in `db`:
-/// `keys/<domain>/db/<db>/seg/<segment>` (each 32 lowercase hex digits).
-/// The path names the database, not the pool: a pool move keeps it.
-pub fn segment_key_path(domain: &str, db: &DbRef, segment: SegmentId) -> String {
-    format!("{}{segment}", segment_key_prefix(domain, db))
-}
 
 /// Whether a segment open for `age` with `records` sealed under `K_S` must
 /// roll onto a fresh segment: `age >= d_seg` (`D_SEG` default) or
@@ -328,7 +307,10 @@ mod tests {
         flipped[0] = 0;
         assert!(open_record_payload(&key, seg, Lsn(7), false, &flipped).is_err());
         assert!(open_record_payload(&key, seg, Lsn(7), true, &flipped).is_err());
-        assert_ne!(ciphertext_leaf(true, &flipped), ciphertext_leaf(true, &three));
+        assert_ne!(
+            ciphertext_leaf(true, &flipped),
+            ciphertext_leaf(true, &three)
+        );
         assert_eq!(sealed_masking(&[2]), None);
         assert_eq!(sealed_masking(&[]), None);
         let expected = Sha256::digest([&[0_u8][..], one.as_slice()].concat());
@@ -358,24 +340,5 @@ mod tests {
             D_SEG,
             MAX_SEGMENT_RECORDS
         ));
-    }
-
-    #[test]
-    fn key_paths_follow_ideal_layout() {
-        let pool = PoolId::new("pool-a").unwrap();
-        assert_eq!(kek_path("prod", &pool), "keys/prod/kek/pool-a");
-        let db = DbRef {
-            cell: crate::identity::CellId::new("cell-a").unwrap(),
-            pool,
-            db: crate::identity::DbId(0x7),
-        };
-        assert_eq!(
-            segment_key_prefix("prod", &db),
-            "keys/prod/db/00000000000000000000000000000007/seg/"
-        );
-        assert_eq!(
-            segment_key_path("prod", &db, SegmentId(0x2a)),
-            "keys/prod/db/00000000000000000000000000000007/seg/0000000000000000000000000000002a"
-        );
     }
 }

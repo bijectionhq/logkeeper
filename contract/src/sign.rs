@@ -87,7 +87,9 @@ impl zeroize::ZeroizeOnDrop for Signer {}
 impl Signer {
     /// Parses a PKCS#8 v1 or v2 Ed25519 private key.
     pub fn from_pkcs8(pkcs8: &[u8]) -> Option<Self> {
-        ed25519_dalek::SigningKey::from_pkcs8_der(pkcs8).ok().map(Self)
+        ed25519_dalek::SigningKey::from_pkcs8_der(pkcs8)
+            .ok()
+            .map(Self)
     }
 
     /// The key of a 32-byte Ed25519 seed.
@@ -97,14 +99,14 @@ impl Signer {
 
     /// A fresh key from the system random source. Its seed is zeroized
     /// once the key holds it; no PKCS#8 copy is made.
-    pub fn generate() -> Self {
+    pub fn generate() -> crate::ReadResult<Self> {
         let mut seed = [0u8; 32];
         SystemRandom::new()
             .fill(&mut seed)
-            .expect("the system random source works");
+            .map_err(|_| crate::Refusal::Unreachable)?;
         let signer = Self::from_seed(&seed);
         seed.zeroize();
-        signer
+        Ok(signer)
     }
 
     pub fn public_key(&self) -> [u8; 32] {
@@ -177,11 +179,17 @@ mod tests {
         for seed in [[0u8; 32], [7; 32], [0xa5; 32]] {
             let ring_key = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
             let signer = Signer::from_seed(&seed);
-            assert_eq!(signer.public_key().as_slice(), ring_key.public_key().as_ref());
+            assert_eq!(
+                signer.public_key().as_slice(),
+                ring_key.public_key().as_ref()
+            );
             for kind in KINDS {
                 for message in [&b""[..], &b"payload"[..], &[0xff; 300][..]] {
                     let ring_signature = ring_key.sign(&signed_bytes(kind, message));
-                    assert_eq!(signer.sign(kind, message).as_slice(), ring_signature.as_ref());
+                    assert_eq!(
+                        signer.sign(kind, message).as_slice(),
+                        ring_signature.as_ref()
+                    );
                 }
             }
         }
@@ -189,7 +197,7 @@ mod tests {
 
     #[test]
     fn a_dalek_signature_verifies_under_ring_for_every_kind() {
-        let signer = Signer::generate();
+        let signer = Signer::generate().unwrap();
         let key = signer.public_key();
         for kind in KINDS {
             let signature = signer.sign(kind, b"payload");
@@ -201,7 +209,10 @@ mod tests {
         let parsed = Signer::from_pkcs8(pkcs8.as_ref()).unwrap();
         let ring_key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         use ring::signature::KeyPair;
-        assert_eq!(parsed.public_key().as_slice(), ring_key.public_key().as_ref());
+        assert_eq!(
+            parsed.public_key().as_slice(),
+            ring_key.public_key().as_ref()
+        );
     }
 
     /// Dropping a signer zeroizes its key: a compile-time bound.
@@ -226,7 +237,11 @@ mod tests {
         ];
         for (i, &a) in kinds.iter().enumerate() {
             assert!(a.context().starts_with(b"logkeeper/"));
-            let version: &[u8] = if a == SignKind::Batch { b"/v3\0" } else { b"/v1\0" };
+            let version: &[u8] = if a == SignKind::Batch {
+                b"/v3\0"
+            } else {
+                b"/v1\0"
+            };
             assert!(a.context().ends_with(version));
             let sig = signer.sign(a, b"payload");
             assert!(verify_signature(&key, a, b"payload", &sig));

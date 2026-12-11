@@ -5,14 +5,13 @@ edition = "2024"
 rust-version = "1.94.1"
 license = "MPL-2.0"
 publish = false
-description = "Logkeeper's wire: segment requests, replies and events, their canonical bytes, and the keeper frame"
+description = "Logkeeper's wire: segment requests, replies and events, their canonical bytes, and the pool directory"
 
 # Codecs and the hint object protocol (CRATE-GRAPH §10). The codecs fuzz
 # on their own. This crate has no runtime or storage backend.
 
 [dependencies]
 bytes = "1"
-crc32fast = "1.5"
 logkeeper-contract = { path = "../contract" }
 logkeeper-law = { path = "../law" }
 sha2 = "0.10"
@@ -21,4 +20,4 @@ sha2 = "0.10"
 logkeeper-testkit = { path = "../testkit" }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(fuzzing)'] }

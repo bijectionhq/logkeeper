@@ -7,7 +7,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use h2::{Reason, RecvStream, server::SendResponse};
 use http::{Method, Request, Response, header::CONTENT_LENGTH};
 use logkeeper_contract::{Caller, CellId};
-use logkeeper_proto::{SegRefusal, SegReply, SegRequest, kwire::ALPN, wire};
+use logkeeper_proto::{SegRefusal, SegReply, SegRequest, wire};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -17,15 +17,15 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, rustls::RootCertStore};
 use webpki::KeyUsage;
 
-use super::budget::{Budget, transport_budget};
+use super::budget::TransportBudget;
 use super::peer::{PeerExpiry, peer_expired};
 use crate::certificate::caller;
-use crate::kwire::{HEADER_LIMIT, SEGMENT_PATH, body_len, receive_body, send_body};
+use crate::kwire::{ALPN, HEADER_LIMIT, SEGMENT_PATH, body_len, receive_body, send_body};
 use crate::lifetime::wall_ms;
 use crate::segment::{SegmentService, answer_held, decode_segment};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const STREAM_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most reads one connection may have held at once
 /// ([`SegRequest::hold_bound`]). A held read beyond it is answered at once
@@ -69,8 +69,8 @@ pub async fn serve_connection(
     acceptor: KeeperAcceptor,
     cell: &CellId,
     service: Arc<dyn SegmentService>,
+    budget: &TransportBudget,
 ) -> io::Result<()> {
-    let budget = transport_budget()?;
     socket.set_nodelay(true)?;
     let channel = timeout(HANDSHAKE_TIMEOUT, acceptor.tls.accept(socket)).await??;
     let (_, session) = channel.get_ref();
@@ -87,7 +87,16 @@ pub async fn serve_connection(
     let caller = caller(&chain[0])?;
     admit(cell, &caller)?;
     let peer = PeerExpiry::verified(&acceptor.roots, chain, KeyUsage::client_auth(), wall_ms())?;
-    serve_streams(channel, caller, peer, service, budget, IDLE_TIMEOUT, HELD_PER_CONNECTION).await
+    serve_streams(
+        channel,
+        caller,
+        peer,
+        service,
+        budget,
+        IDLE_TIMEOUT,
+        HELD_PER_CONNECTION,
+    )
+    .await
 }
 
 /// Serve the streams of a connection whose peer is authenticated until
@@ -107,7 +116,7 @@ async fn serve_streams<T: AsyncRead + AsyncWrite + Unpin>(
     caller: Caller,
     peer: PeerExpiry,
     service: Arc<dyn SegmentService>,
-    budget: &Budget,
+    budget: &TransportBudget,
     idle_timeout: Duration,
     held_limit: usize,
 ) -> io::Result<()> {
@@ -167,7 +176,10 @@ async fn serve_streams<T: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-fn admit_stream(request: &Request<RecvStream>, budget: &Budget) -> Result<(usize, OwnedSemaphorePermit), Reason> {
+fn admit_stream(
+    request: &Request<RecvStream>,
+    budget: &TransportBudget,
+) -> Result<(usize, OwnedSemaphorePermit), Reason> {
     if request.method() != Method::POST
         || request.uri().path() != SEGMENT_PATH
         || request.uri().query().is_some()
@@ -196,12 +208,16 @@ enum Decided {
     Held(SegRequest),
 }
 
-fn charged(reply: &SegReply, budget: &Budget) -> Result<Bytes, Reason> {
+fn charged(reply: &SegReply, budget: &TransportBudget) -> Result<Bytes, Reason> {
     let (bytes, permit) = wire::encode_reply_reserved(reply, |len| {
         u32::try_from(len).ok()?;
         budget.reply(len)
-    }).ok_or(Reason::ENHANCE_YOUR_CALM)?;
-    Ok(Bytes::from_owner(ChargedReply { bytes, _permit: permit }))
+    })
+    .ok_or(Reason::ENHANCE_YOUR_CALM)?;
+    Ok(Bytes::from_owner(ChargedReply {
+        bytes,
+        _permit: permit,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -212,12 +228,14 @@ async fn serve_stream(
     permit: OwnedSemaphorePermit,
     caller: Caller,
     service: Arc<dyn SegmentService>,
-    budget: Budget,
+    budget: TransportBudget,
     held: Arc<Semaphore>,
     mut expired: watch::Receiver<bool>,
 ) {
     let exchange = async {
-        let body = receive_body(request, len).await.map_err(|_| Reason::PROTOCOL_ERROR)?;
+        let body = receive_body(request, len)
+            .await
+            .map_err(|_| Reason::PROTOCOL_ERROR)?;
         let ended = *expired.borrow();
         if ended {
             // The peer's certificate expired (SPEC §7.4): decide nothing more.
@@ -232,7 +250,10 @@ async fn serve_stream(
             let reply = match decode_segment(&body) {
                 // The request is decoded: a held read keeps no body bytes.
                 Ok(request) if request.hold_bound().is_some() => return Ok(Decided::Held(request)),
-                Ok(request) => decider.step(&by, request).map_err(|_| Reason::INTERNAL_ERROR)?,
+                Ok(request) => decider.step(&by, request).map_err(|error| {
+                    eprintln!("logkeeper keeper: store decision failed: {error}");
+                    Reason::INTERNAL_ERROR
+                })?,
                 Err(refusal) => SegReply::Refused(refusal),
             };
             Ok::<_, Reason>(Decided::Reply(charged(&reply, &charge)?))
@@ -244,7 +265,10 @@ async fn serve_stream(
             Decided::Held(request) => {
                 let reply = match Arc::clone(&held).try_acquire_owned() {
                     Ok(_slot) => tokio::select! {
-                        reply = answer_held(service, caller, request) => reply.map_err(|_| Reason::INTERNAL_ERROR)?,
+                        reply = answer_held(service, caller, request) => reply.map_err(|error| {
+                            eprintln!("logkeeper keeper: held read failed: {error}");
+                            Reason::INTERNAL_ERROR
+                        })?,
                         // The caller cancelled: dropping the hold withdraws its waiter.
                         _ = poll_fn(|context| response.poll_reset(context)) => return Err(Reason::CANCEL),
                         // The peer's certificate expired (SPEC §7.4): the hold is withdrawn.
@@ -271,8 +295,12 @@ async fn respond(response: &mut SendResponse<Bytes>, reply: Bytes) -> Result<(),
         .header(CONTENT_LENGTH, reply.len() as u32)
         .body(())
         .expect("static keeper response headers");
-    let mut send = response.send_response(head, false).map_err(|_| Reason::CANCEL)?;
-    send_body(&mut send, reply).await.map_err(|_| Reason::CANCEL)
+    let mut send = response
+        .send_response(head, false)
+        .map_err(|_| Reason::CANCEL)?;
+    send_body(&mut send, reply)
+        .await
+        .map_err(|_| Reason::CANCEL)
 }
 
 #[cfg(test)]

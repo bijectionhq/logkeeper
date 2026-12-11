@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use logkeeper_contract::{IdentitySignature, IdentityVerifier, SignKind, signed_message};
+use logkeeper_contract::{IdentitySignature, IdentityVerifier, SignKind, signed_bytes};
 use tokio_rustls::rustls::{
     self, CertificateError, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::{
@@ -44,7 +44,7 @@ impl CaIdentityVerifier {
         bytes: &[u8],
         signature: &IdentitySignature,
     ) -> Option<Named> {
-        let (leaf, intermediates) = signature.chain.split_first()?;
+        let (leaf, intermediates) = signature.chain().split_first()?;
         let leaf = CertificateDer::from(leaf.as_slice());
         let intermediates: Vec<CertificateDer<'_>> = intermediates
             .iter()
@@ -53,12 +53,18 @@ impl CaIdentityVerifier {
         let algorithms = provider().signature_verification_algorithms;
         let parsed = ParsedCertificate::try_from(&leaf).ok()?;
         let at = UnixTime::since_unix_epoch(Duration::from_millis(at_ms));
-        verify_server_cert_signed_by_trust_anchor(&parsed, &self.roots, &intermediates, at, algorithms.all)
-            .ok()?;
+        verify_server_cert_signed_by_trust_anchor(
+            &parsed,
+            &self.roots,
+            &intermediates,
+            at,
+            algorithms.all,
+        )
+        .ok()?;
         let named = named(&leaf).ok()?;
         let end_entity = webpki::EndEntityCert::try_from(&leaf).ok()?;
         let scheme = SignatureScheme::from(signature.scheme);
-        let message = signed_message(kind, bytes);
+        let message = signed_bytes(kind, bytes);
         algorithms
             .mapping
             .iter()
@@ -66,7 +72,7 @@ impl CaIdentityVerifier {
             .flat_map(|(_, algs)| algs.iter())
             .any(|alg| {
                 end_entity
-                    .verify_signature(*alg, &message, &signature.signature)
+                    .verify_signature(*alg, &message, signature.signature())
                     .is_ok()
             })
             .then_some(named)
@@ -88,7 +94,7 @@ impl IdentityVerifier for CaIdentityVerifier {
 
     fn verify_node(
         &self,
-        node: logkeeper_contract::KeeperId,
+        node: logkeeper_contract::NodeId,
         cell: &logkeeper_contract::CellId,
         pool: &logkeeper_contract::PoolId,
         at_ms: u64,
@@ -97,9 +103,7 @@ impl IdentityVerifier for CaIdentityVerifier {
         signature: &IdentitySignature,
     ) -> bool {
         self.signed(at_ms, kind, bytes, signature).is_some_and(|n| {
-            n.node.0 == node.0
-                && n.caller.scope.cell == *cell
-                && n.caller.scope.pool == *pool
+            n.node == node && n.caller.scope.cell == *cell && n.caller.scope.pool == *pool
         })
     }
 }
@@ -131,9 +135,7 @@ impl ServerCertVerifier for KeeperVerifier {
             self.algorithms.all,
         )?;
         match named(end_entity) {
-            Ok(named) if named.is_keeper() => {
-                Ok(ServerCertVerified::assertion())
-            }
+            Ok(named) if named.is_keeper() => Ok(ServerCertVerified::assertion()),
             _ => Err(CertificateError::NotValidForName.into()),
         }
     }

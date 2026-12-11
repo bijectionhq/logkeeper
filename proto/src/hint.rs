@@ -33,7 +33,7 @@ pub enum HintState {
     Draining,
 }
 
-/// One keeper's self-advertised record (`logkeeper/keeper-hint/v6\0`).
+/// One keeper's self-advertised record (`logkeeper/keeper-hint/v7\0`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeeperHint {
     pub keeper: KeeperId,
@@ -57,13 +57,14 @@ pub struct KeeperHint {
     pub capacity: u64,
 }
 
-/// Format tag (`v6`: the state moved to the optional trailer, S7). Older
-/// tags are refused.
-const TAG: &[u8] = b"logkeeper/keeper-hint/v6\0";
+/// The keeper advertisement format tag.
+const TAG: &[u8] = b"logkeeper/keeper-hint/v7\0";
 
-fn put_str(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(&u16::try_from(s.len()).unwrap_or(u16::MAX).to_be_bytes());
-    out.extend_from_slice(&s.as_bytes()[..s.len().min(usize::from(u16::MAX))]);
+fn put_str(out: &mut Vec<u8>, s: &str) -> Option<()> {
+    let len = u16::try_from(s.len()).ok()?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Some(())
 }
 
 struct HintReader<'a>(&'a [u8]);
@@ -118,17 +119,13 @@ impl KeeperHint {
         self
     }
 
-    /// Canonical bytes: tag, keeper u128, zone, address, formats (u16 count,
-    /// u16 each), expiry u64, free u64, then an optional trailer: load u64
-    /// and capacity u64 (S2), then state u8 (S7, 0 `Active`, 1 `Draining`).
-    /// A hint that ends after `free` decodes with `load = 0`, `capacity =
-    /// 1`; one that ends after `capacity` decodes `Active`.
-    pub fn bytes(&self) -> Vec<u8> {
+    /// Encodes the advertisement, refusing fields outside their wire widths.
+    pub fn bytes(&self) -> Option<Vec<u8>> {
         let mut out = TAG.to_vec();
         out.extend_from_slice(&self.keeper.0.to_be_bytes());
-        put_str(&mut out, self.zone.as_str());
-        put_str(&mut out, &self.address);
-        out.extend_from_slice(&u16::try_from(self.formats.len()).unwrap_or(0).to_be_bytes());
+        put_str(&mut out, self.zone.as_str())?;
+        put_str(&mut out, &self.address)?;
+        out.extend_from_slice(&u16::try_from(self.formats.len()).ok()?.to_be_bytes());
         for format in &self.formats {
             out.extend_from_slice(&format.to_be_bytes());
         }
@@ -140,7 +137,7 @@ impl KeeperHint {
             HintState::Active => 0,
             HintState::Draining => 1,
         });
-        out
+        Some(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -153,19 +150,12 @@ impl KeeperHint {
             .collect::<Option<Vec<_>>>()?;
         let expires_at_ms = input.u64()?;
         let free = input.u64()?;
-        let (load, capacity) = if input.0.is_empty() {
-            (0, 1)
-        } else {
-            (input.u64()?, input.u64()?)
-        };
-        let state = if input.0.is_empty() {
-            HintState::Active
-        } else {
-            match input.take(1)?[0] {
-                0 => HintState::Active,
-                1 => HintState::Draining,
-                _ => return None,
-            }
+        let load = input.u64()?;
+        let capacity = input.u64()?;
+        let state = match input.take(1)?[0] {
+            0 => HintState::Active,
+            1 => HintState::Draining,
+            _ => return None,
         };
         input.0.is_empty().then_some(Self {
             keeper,
@@ -223,7 +213,10 @@ pub struct HintBucket {
 
 impl HintBucket {
     /// The root bucket, `b`.
-    pub const ROOT: Self = Self { prefix: 0, depth: 0 };
+    pub const ROOT: Self = Self {
+        prefix: 0,
+        depth: 0,
+    };
 
     /// The bucket of depth `depth` (at most [`law::HINT_HASH_BITS`]) that
     /// `hash` falls in.
@@ -262,7 +255,11 @@ impl HintBucket {
         let mut name = String::with_capacity(1 + self.depth as usize);
         name.push('b');
         for i in (0..self.depth).rev() {
-            name.push(if (self.prefix >> i) & 1 == 1 { '1' } else { '0' });
+            name.push(if (self.prefix >> i) & 1 == 1 {
+                '1'
+            } else {
+                '0'
+            });
         }
         name
     }
@@ -299,7 +296,11 @@ pub fn hint_key(cell: &str, bucket: HintBucket, hint: &KeeperHint) -> String {
 /// `keeper`'s hint object in `bucket` of `zone`: what a node GETs to find
 /// the address of a segment member its own leaves do not hold.
 pub fn hint_object_key(cell: &str, zone: &Zone, bucket: HintBucket, keeper: KeeperId) -> String {
-    format!("{}{:032x}", hint_bucket_prefix(cell, zone, bucket), keeper.0)
+    format!(
+        "{}{:032x}",
+        hint_bucket_prefix(cell, zone, bucket),
+        keeper.0
+    )
 }
 
 /// One leaf's members: each with its full hint (and so its load and
@@ -353,15 +354,16 @@ impl BucketMembers {
         (Self { hints: zero }, Self { hints: one })
     }
 
-    fn put(&self, out: &mut Vec<u8>) {
+    fn put(&self, out: &mut Vec<u8>) -> Option<()> {
         let mut hints: Vec<&KeeperHint> = self.hints.iter().collect();
         hints.sort_by_key(|hint| hint.keeper.0);
-        out.extend_from_slice(&u32::try_from(hints.len()).unwrap_or(0).to_be_bytes());
+        out.extend_from_slice(&u32::try_from(hints.len()).ok()?.to_be_bytes());
         for hint in hints {
-            let bytes = hint.bytes();
-            out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(0).to_be_bytes());
+            let bytes = hint.bytes()?;
+            out.extend_from_slice(&u32::try_from(bytes.len()).ok()?.to_be_bytes());
             out.extend_from_slice(&bytes);
         }
+        Some(())
     }
 
     fn take(input: &mut HintReader<'_>) -> Option<Self> {
@@ -384,7 +386,9 @@ impl BucketMembers {
 pub enum BucketSummary {
     Leaf(BucketMembers),
     /// The bucket at `depth` split; its children are at `depth + 1`.
-    Split { depth: u32 },
+    Split {
+        depth: u32,
+    },
 }
 
 const SUMMARY_TAG: &[u8] = b"logkeeper/hint-bucket/v1\0";
@@ -393,19 +397,19 @@ impl BucketSummary {
     /// Canonical bytes: tag, then `0` and the leaf's u32 count and per hint
     /// a u32 length and the hint's own bytes in keeper order, or `1` and
     /// the split's u32 depth.
-    pub fn bytes(&self) -> Vec<u8> {
+    pub fn bytes(&self) -> Option<Vec<u8>> {
         let mut out = SUMMARY_TAG.to_vec();
         match self {
             Self::Leaf(members) => {
                 out.push(0);
-                members.put(&mut out);
+                members.put(&mut out)?;
             }
             Self::Split { depth } => {
                 out.push(1);
                 out.extend_from_slice(&depth.to_be_bytes());
             }
         }
-        out
+        Some(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -428,7 +432,10 @@ pub(crate) enum BucketStep {
     /// The bucket just read is the target's leaf.
     Found,
     /// Read `bucket` next.
-    Read { bucket: HintBucket, descending: bool },
+    Read {
+        bucket: HintBucket,
+        descending: bool,
+    },
     /// No leaf this round: read as empty.
     Empty,
 }
@@ -499,8 +506,15 @@ mod tests {
 
     #[test]
     fn hints_round_trip_and_refuse_old_v5() {
-        let hint = KeeperHint::of(KeeperId(7), Zone::new("a").unwrap(), "127.0.0.1:7000", HintState::Active, 5_000, 100);
-        let bytes = hint.bytes();
+        let hint = KeeperHint::of(
+            KeeperId(7),
+            Zone::new("a").unwrap(),
+            "127.0.0.1:7000",
+            HintState::Active,
+            5_000,
+            100,
+        );
+        let bytes = hint.bytes().unwrap();
         assert_eq!(KeeperHint::decode(&bytes), Some(hint.clone()));
         assert!(hint.eligible(4_999));
         assert!(!hint.eligible(5_000));
@@ -510,49 +524,47 @@ mod tests {
         assert_eq!(KeeperHint::decode(&old), None);
     }
 
-    /// S2: load and capacity round-trip; a hint without them (written
-    /// before S2) decodes with load 0 and capacity 1; a partial trailer is
-    /// refused.
     #[test]
-    fn load_and_capacity_default_for_older_hints() {
-        let hint = KeeperHint::of(KeeperId(7), Zone::new("a").unwrap(), "h:1", HintState::Active, 5_000, 10)
-            .with_load(30, 40);
-        let bytes = hint.bytes();
-        assert_eq!(KeeperHint::decode(&bytes), Some(hint.clone()));
-        let older = &bytes[..bytes.len() - 17];
-        let decoded = KeeperHint::decode(older).unwrap();
-        assert_eq!((decoded.load, decoded.capacity), (0, 1));
-        assert_eq!(decoded.free, 10);
-        assert_eq!(KeeperHint::decode(&bytes[..bytes.len() - 9]), None);
-    }
-
-    /// S7: the state is a one-byte trailer after capacity; a hint without
-    /// it decodes `Active`; a `Draining` hint round-trips and is not
-    /// eligible; an unknown state byte is refused.
-    #[test]
-    fn the_state_trailer_defaults_to_active() {
-        let mut hint = KeeperHint::of(KeeperId(7), Zone::new("a").unwrap(), "h:1", HintState::Draining, 5_000, 10)
-            .with_load(1, 40);
-        let bytes = hint.bytes();
+    fn load_capacity_and_state_are_required() {
+        let mut hint = KeeperHint::of(
+            KeeperId(7),
+            Zone::new("a").unwrap(),
+            "h:1",
+            HintState::Draining,
+            5_000,
+            10,
+        )
+        .with_load(1, 40);
+        let bytes = hint.bytes().unwrap();
         assert_eq!(KeeperHint::decode(&bytes), Some(hint.clone()));
         assert!(!hint.eligible(1));
-        let without = KeeperHint::decode(&bytes[..bytes.len() - 1]).unwrap();
-        assert_eq!(without.state, HintState::Active);
-        assert!(without.eligible(1));
-        let mut unknown = bytes.clone();
+        for omitted in 1..=17 {
+            assert_eq!(KeeperHint::decode(&bytes[..bytes.len() - omitted]), None);
+        }
+        let mut unknown = bytes;
         *unknown.last_mut().unwrap() = 2;
         assert_eq!(KeeperHint::decode(&unknown), None);
-        hint.state = HintState::Active;
-        assert_eq!(*hint.bytes().last().unwrap(), 0);
+        hint.address = "x".repeat(usize::from(u16::MAX) + 1);
+        assert!(hint.bytes().is_none());
     }
 
     /// S6: a bucket is named by its bit prefix; a hint and its summary
     /// live under it; the hash spreads keepers across both halves.
     #[test]
     fn hint_keys_name_the_bucket_by_its_bit_prefix() {
-        let hint = KeeperHint::of(KeeperId(7), Zone::new("a").unwrap(), "h:1", HintState::Active, 5_000, 1);
+        let hint = KeeperHint::of(
+            KeeperId(7),
+            Zone::new("a").unwrap(),
+            "h:1",
+            HintState::Active,
+            5_000,
+            1,
+        );
         assert_eq!(HintBucket::ROOT.name(), "b");
-        assert_eq!(hint_members_key("c", &Zone::new("a").unwrap(), HintBucket::ROOT), "hint/c/a/b/_members");
+        assert_eq!(
+            hint_members_key("c", &Zone::new("a").unwrap(), HintBucket::ROOT),
+            "hint/c/a/b/_members"
+        );
         let hash = hint_hash(KeeperId(7));
         let bucket = HintBucket::of(hash, 3);
         let bits = format!("{:064b}", hash);
@@ -571,12 +583,24 @@ mod tests {
         assert_eq!(one.name(), format!("{}1", bucket.name()));
         assert_eq!(HintBucket::of(hash, 64).child(true), None);
         assert_eq!(HintBucket::of(hash, 99).depth(), 64);
-        let high = (0..1_000u128).filter(|k| HintBucket::of(hint_hash(KeeperId(*k)), 1).prefix() == 1).count();
-        assert!((400..600).contains(&high), "keepers spread over both halves: {high}");
+        let high = (0..1_000u128)
+            .filter(|k| HintBucket::of(hint_hash(KeeperId(*k)), 1).prefix() == 1)
+            .count();
+        assert!(
+            (400..600).contains(&high),
+            "keepers spread over both halves: {high}"
+        );
     }
 
     fn member(k: u128, expires: u64) -> KeeperHint {
-        KeeperHint::of(KeeperId(k), Zone::new("a").unwrap(), "h:1", HintState::Active, expires, 1)
+        KeeperHint::of(
+            KeeperId(k),
+            Zone::new("a").unwrap(),
+            "h:1",
+            HintState::Active,
+            expires,
+            1,
+        )
     }
 
     #[test]
@@ -587,18 +611,24 @@ mod tests {
             .join(&member(2, 3_000), 0);
         assert_eq!(members.hints, vec![member(1, 1_000), member(2, 3_000)]);
         let leaf = BucketSummary::Leaf(members.clone());
-        assert_eq!(BucketSummary::decode(&leaf.bytes()), Some(leaf.clone()));
+        assert_eq!(
+            BucketSummary::decode(&leaf.bytes().unwrap()),
+            Some(leaf.clone())
+        );
         let split = BucketSummary::Split { depth: 5 };
-        assert_eq!(BucketSummary::decode(&split.bytes()), Some(split));
+        assert_eq!(BucketSummary::decode(&split.bytes().unwrap()), Some(split));
         let empty = BucketSummary::Leaf(BucketMembers::default());
-        assert_eq!(BucketSummary::decode(&empty.bytes()), Some(empty));
+        assert_eq!(BucketSummary::decode(&empty.bytes().unwrap()), Some(empty));
         // The next writer past keeper 1's TTL drops it.
         let pruned = members.clone().join(&member(3, 5_000), 1_500);
         assert_eq!(pruned.hints, vec![member(2, 3_000), member(3, 5_000)]);
-        assert_eq!(pruned.clone().leave(KeeperId(2), 1_500).hints, vec![member(3, 5_000)]);
+        assert_eq!(
+            pruned.clone().leave(KeeperId(2), 1_500).hints,
+            vec![member(3, 5_000)]
+        );
         assert_eq!(pruned.live(4_000).count(), 1);
         assert_eq!(BucketSummary::decode(b"garbage"), None);
-        let mut trailing = leaf.bytes();
+        let mut trailing = leaf.bytes().unwrap();
         trailing.push(0);
         assert_eq!(BucketSummary::decode(&trailing), None);
     }
@@ -608,16 +638,24 @@ mod tests {
     /// the bound is rewritten as it is.
     #[test]
     fn an_overfull_leaf_splits_by_the_next_hash_bit() {
-        let full = (1..=MAX_BUCKET_MEMBERS as u128)
-            .fold(BucketMembers::default(), |m, k| m.join(&member(k, 9_000), 0));
-        assert!(matches!(leaf_write(HintBucket::ROOT, full.clone()), LeafWrite::Leaf(_)));
+        let full = (1..=MAX_BUCKET_MEMBERS as u128).fold(BucketMembers::default(), |m, k| {
+            m.join(&member(k, 9_000), 0)
+        });
+        assert!(matches!(
+            leaf_write(HintBucket::ROOT, full.clone()),
+            LeafWrite::Leaf(_)
+        ));
         let over = full.join(&member(1_000, 9_000), 0);
-        let LeafWrite::Split { depth, children } = leaf_write(HintBucket::ROOT, over.clone()) else {
+        let LeafWrite::Split { depth, children } = leaf_write(HintBucket::ROOT, over.clone())
+        else {
             panic!("65 members split");
         };
         assert_eq!(depth, 0);
         let [(zero, low), (one, high)] = children;
-        assert_eq!((zero.name(), one.name()), ("b0".to_owned(), "b1".to_owned()));
+        assert_eq!(
+            (zero.name(), one.name()),
+            ("b0".to_owned(), "b1".to_owned())
+        );
         assert_eq!(low.hints.len() + high.hints.len(), over.hints.len());
         assert!(low.hints.iter().all(|h| zero.holds(hint_hash(h.keeper))));
         assert!(high.hints.iter().all(|h| one.holds(hint_hash(h.keeper))));
@@ -631,21 +669,33 @@ mod tests {
         let at = |d| HintBucket::of(target, d);
         let split = |d| BucketSummary::Split { depth: d };
         let leaf = BucketSummary::Leaf(BucketMembers::default());
-        assert_eq!(bucket_step(target, at(0), false, Some(&leaf)), BucketStep::Found);
+        assert_eq!(
+            bucket_step(target, at(0), false, Some(&leaf)),
+            BucketStep::Found
+        );
         assert_eq!(
             bucket_step(target, at(0), false, Some(&split(0))),
-            BucketStep::Read { bucket: at(1), descending: true }
+            BucketStep::Read {
+                bucket: at(1),
+                descending: true
+            }
         );
         assert_eq!(
             bucket_step(target, at(4), false, None),
-            BucketStep::Read { bucket: at(3), descending: false }
+            BucketStep::Read {
+                bucket: at(3),
+                descending: false
+            }
         );
         assert_eq!(bucket_step(target, at(4), true, None), BucketStep::Empty);
         assert_eq!(bucket_step(target, at(0), false, None), BucketStep::Empty);
         // A split naming another depth reads as missing.
         assert_eq!(
             bucket_step(target, at(2), false, Some(&split(1))),
-            BucketStep::Read { bucket: at(1), descending: false }
+            BucketStep::Read {
+                bucket: at(1),
+                descending: false
+            }
         );
     }
 }

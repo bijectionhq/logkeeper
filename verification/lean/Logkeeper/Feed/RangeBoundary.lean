@@ -3,7 +3,7 @@ namespace Logkeeper.Feed.RangeBoundary
 /-! LKVIEW-RANGE: durable boundaries and terminal pages.
 
 A projection of
-* `RangeChange::valid` and `partition` (`proto/src/view.rs`);
+* `RangeChange::valid` and `partition` (`proto/src/directory/view.rs`);
 * `SourceRoutes::apply` and `Plan::decode` (`keeper/src/store/source_routes.rs`);
 * `StreamWal::{stage,prepare_backfill,head}` (`keeper/src/store/source_wal.rs`);
 * `OwnerStream::{mark,has_markers,has_predecessor_marks,close}`

@@ -3,8 +3,8 @@ namespace Logkeeper.Feed.ViewChain
 /-! LKVIEW-CHAIN: signed directory publication and following.
 
 A projection of `ViewFollower::{propose_observing,refresh_observing,read}`
-and `apply` in `proto/src/view_chain.rs`, of `SignedView::{sign,verify,
-decode,link}` in `proto/src/view/codec.rs`, and of the conditional object
+and `apply` in `proto/src/directory/view_chain.rs`, of `SignedView::{sign,verify,
+decode,link}` in `proto/src/directory/view/codec.rs`, and of the conditional object
 operations (`put_if` with `Absent` or `Matches`, `get_if_changed`) that
 `net/src/s3_objects.rs` implements.
 

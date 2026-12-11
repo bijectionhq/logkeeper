@@ -13,7 +13,7 @@ the keeper (`message_injective`): both range endpoints, the end flag and the
 birth view participate in the hash. The scope is not hashed (ruling of
 2026-12-07): every caller ranks over the membership of the stream's own
 (cell, pool) view snapshot (`Views::install` in `keeper/src/store/owner/views.rs`,
-`range_owner` in `proto/src/view_chain.rs`, the view update loop in
+`range_owner` in `proto/src/directory/view_chain.rs`, the view update loop in
 `server/src/forwarding.rs` and `AdvanceForwarder::new`).
 
 The ranking. For one stream, `score keeper` is the big-endian value of the

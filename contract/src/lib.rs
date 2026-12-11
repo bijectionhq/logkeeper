@@ -75,56 +75,54 @@ mod keys;
 mod plain;
 mod range_transition;
 mod roles;
+mod seal_plan;
 mod segment;
 mod sign;
-mod seal_plan;
 mod verify;
 
 pub use advances::{
-    AdvanceReplayChange, AdvanceReplayPage, AdvanceReplayPoint, AdvanceVector, AdvanceRouting, AdvanceStream, FeedKeyRange, HeldAdvance, MAX_ADVANCE_HOLD_MS, MAX_ADVANCES, OwnerAdvance, OwnerCheckpoint, OwnerCursor, OwnerPage,
-    OwnerReadError, OwnerRoute, RangeTraffic, SealAdvance, SourceAdvance, SourceIncarnation, SourceMarker,
+    AdvanceReplayChange, AdvanceReplayPage, AdvanceReplayPoint, AdvanceRouting, AdvanceStream,
+    AdvanceVector, FeedKeyRange, HeldAdvance, MAX_ADVANCE_HOLD_MS, MAX_ADVANCES, OwnerAdvance,
+    OwnerCheckpoint, OwnerCursor, OwnerPage, OwnerReadError, OwnerRoute, RangeTraffic, SealAdvance,
+    SourceAdvance, SourceIncarnation, SourceMarker,
 };
 pub use api::{
-    Answer, Appended, BoxFuture, Feed, Fresh, MAX_WITNESS_STEP, Page, Pending, Query, RecoveryBound, SignedWitness,
-    TimeWitness, WITNESS_DRIFT_PPM, WITNESS_REUSE, Witnessed, check_drop,
+    Answer, Appended, BoxFuture, Feed, Fresh, MAX_WITNESS_STEP, Page, Pending, Query,
+    RecoveryBound, SignedWitness, TimeWitness, WITNESS_DRIFT_PPM, WITNESS_REUSE, Witnessed,
 };
 pub use basis::{
     DurablePoint, FetchedRoot, ForkBasis, LossEvidence, NoRoots, Predecessor, RootBasis, RootFetch,
 };
 pub use checkpoint::{
-    Checkpoint, CheckpointError, CheckpointEvidence, NO_ROOT, drop_admitted, fork_chain,
-    root_digest,
+    Checkpoint, CheckpointError, CheckpointEvidence, NO_ROOT, fork_chain, root_digest,
 };
 pub use error::{ReadResult, Refusal, Unknown, UnknownCause, WriteError, WriteResult};
 pub use feed_key::{FeedKey, MAX_FEED_KEY_BYTES};
 pub use genesis::{SegmentGenesis, SegmentRef};
 pub use head::{
-    Birth, ColdImage, Cut,
-    EndCause, Ending, HEAD_TAG, Head, HeadRecord, HeadVersion, MAX_HEAD_ANNEX, MAX_SPLIT_SUCCESSORS,
-    HeadSlot, MAX_TERMINAL_MEMO, Next, RetireUnborn, RetireUnbornOutcome, UnbornFenceReceipt, Versioned,
+    Birth, ColdImage, Cut, EndCause, Ending, HEAD_TAG, Head, HeadRecord, HeadSlot, HeadVersion,
+    MAX_HEAD_ANNEX, MAX_SPLIT_SUCCESSORS, MAX_TERMINAL_MEMO, Next, RetireUnborn,
+    RetireUnbornOutcome, UnbornFenceReceipt, Versioned,
 };
 pub use identity::{
     Caller, CellId, DbId, DbRef, ED25519, IdentityId, IdentitySignature, IdentitySigner,
     IdentityVerifier, KeeperId, KeyDigest, MAX_SCOPE_NAME, Member, NodeId, PoolId, Scope, Zone,
-    signed_message,
 };
 pub use keys::{
     D_SEG, Key32, L_KEY, ListedSegmentKey, MASKING_LEN, MAX_SEGMENT_RECORDS, PAYLOAD_TAG,
-    SegmentKey, SegmentKeyError, SegmentKeys, kek_path, open_record_payload, payload_aad,
-    roll_due, seal_record_payload, segment_key_path,
-    segment_key_prefix,
+    SegmentKey, SegmentKeyError, SegmentKeys, open_record_payload, payload_aad, roll_due,
+    seal_record_payload,
 };
 pub use plain::{EMPTY_PLAIN_ROOT, PlainBatch, PlainCommitmentPath, plain_root};
+pub use roles::{
+    Clock, HEADS_CONCURRENCY, HeadReads, Heads, Maintenance, PoolFeed, ResealFailed, Sealed,
+    SegmentReads, Writer, admit_drop, feed_via, join_bounded,
+};
 pub use segment::{
-    Admit,
-    BATCH_SEAL_BYTES, BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, LOG_FORMAT, Lsn,
+    Admit, BATCH_SEAL_BYTES, BatchSeal, Digest32, EMPTY_CHAIN, FenceCertificate, LOG_FORMAT, Lsn,
     MAX_APPEND_RECORDS, MEMBERS, QUORUM, Record, SegmentHeader, SegmentId, SignedFenced,
     chain_base, chain_fold, chain_fold_leaves, chain_link, chain_step, ciphertext_leaf,
     leaf_digest, sealed_masking,
-};
-pub use roles::{
-    Clock, HEADS_CONCURRENCY, Heads, Maintenance, PoolFeed, HeadReads, SegmentReads, ResealFailed, Sealed, Writer, admit_drop,
-    feed_via, join_bounded,
 };
 pub use sign::{SignKind, Signature, Signer, signed_bytes, verify_signature};
 

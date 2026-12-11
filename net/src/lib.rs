@@ -33,21 +33,20 @@ mod segment;
 mod transport;
 
 pub use client::{Transport, TransportError};
-pub use port::{KeeperPort, PortError};
 pub use lifetime::{EXPIRING_AT, RENEW_AT, RENEW_JITTER, Standing, Validity};
+pub use port::{KeeperPort, PortError};
 pub use segment::{Hold, SegmentService, answer_segment, call};
 
 #[cfg(feature = "tls")]
-pub use certificate::{CA_ENV, CallerError, Named, NodeIdentity, caller, named};
+pub use certificate::{CallerError, Named, NodeIdentity, caller, named};
 #[cfg(feature = "tls")]
 pub use transport::{
-    CaIdentityVerifier, DISCOVERY_ENV, Discovery, DnsDiscovery, KEEPER_PORT, KEEPERS_ENV,
-    KeeperAcceptor, ReloadingIdentity, StaticDiscovery, connect, environment_discovery, serve_connection,
-    validate_transport_budget,
+    CaIdentityVerifier, Discovery, KEEPER_PORT, KeeperAcceptor, ReloadingIdentity, StaticDiscovery,
+    TransportBudget, connect, serve_connection,
 };
 
-#[cfg(feature = "s3")]
-pub use s3_objects::S3Objects;
 /// The HTTP transport an embedding process passes to Logkeeper's AWS clients.
 #[cfg(feature = "s3")]
 pub use aws_sdk_s3::config::SharedHttpClient;
+#[cfg(feature = "s3")]
+pub use s3_objects::S3Objects;

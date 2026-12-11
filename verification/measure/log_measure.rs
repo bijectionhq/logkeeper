@@ -4,7 +4,7 @@
 //!
 //! Measures:
 //! 1. Append latency within a zone (loopback mTLS): 1-record and 32-record
-//!    batches (256 B and 4 KiB payloads), under production `SyncMode::Full`
+//!    batches (256 B and 4 KiB payloads), with full durability
 //!    (`F_FULLFSYNC` on Apple platforms).
 //! 2. Fresh-read latency (`Log::fresh`, warm mTLS connections).
 //! 3. Segment roll cost (`Log::reseal`: fence + repair + parallel `K_S` create
@@ -21,22 +21,22 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use keyhome::{
-    FileKeyBucket, FileKms, KeyHome, MemoryKeyBucket, MemoryKms,
-    SegmentKeys as KeyHomeSegmentKeys,
+    FileKeyBucket, FileKms, KeyHome, MemoryKeyBucket, MemoryKms, SegmentKeys as KeyHomeSegmentKeys,
 };
-use logkeeper::TransportPort;
 use logkeeper::MemoryRegisters;
+use logkeeper::TransportPort;
 use logkeeper::{KeeperSet, Log, LogConfig};
-use logkeeper_keeper::SyncMode;
-use logkeeper_server::Config;
-use logkeeper_net::{NodeIdentity, StaticDiscovery, connect};
 use logkeeper_contract::{
     Birth, CellId, ColdImage, DbId, DbRef, Digest32, FeedKey, FetchedRoot, Head, HeadVersion,
     KeeperId as ContractKeeperId, Lsn, Member, Next, PoolId, Record, RootBasis, RootFetch,
     SegmentRef, Writer, Zone, root_digest,
 };
+use logkeeper_net::{NodeIdentity, StaticDiscovery, connect};
+use logkeeper_server::Config;
 use parking_lot::Mutex;
-use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType};
+use rcgen::{
+    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType,
+};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -170,6 +170,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         let cfg = Config {
             keeper: uuid::Uuid::from_u128(k),
             listen: addr,
+            in_flight_memory_mib: 256,
             metrics_listen: None,
             metrics_bearer_token_file: None,
             data: dir.path().join(format!("keeper-{k}")),
@@ -177,7 +178,6 @@ async fn run_suite(label: &str, file_keyhome: bool) {
             certificate: cert_path,
             private_key: key_path,
             ca: ca_path.clone(),
-            sync_mode: SyncMode::Full,
             quiet_ms: 1_000,
             capacity: 4096,
             draining: false,
@@ -263,11 +263,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
         .await
         .expect("birth");
     let (head, seg_writer) = writer
-        .seal(
-            &db,
-            cold.version,
-            Next::Hot { checkpoint: None },
-        )
+        .seal(&db, cold.version, Next::Hot { checkpoint: None })
         .await
         .expect("wake")
         .into_parts();
@@ -276,7 +272,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
     let mut seg = hot_seg(&head.value);
     let mut next_lsn = Lsn(1);
 
-    println!("\n=== {label} (SyncMode::Full, 3 live mTLS keepers on loopback) ===");
+    println!("\n=== {label} (3 live mTLS keepers on loopback) ===");
 
     // Warmup connections and pool KEK cache.
     for _ in 0..20 {
@@ -305,7 +301,10 @@ async fn run_suite(label: &str, file_keyhome: bool) {
             samples.push(s.elapsed());
             next_lsn.0 += 1;
         }
-        print_row("append 1 rec x 256 B (1 quorum RTT)", &summarize(&samples, t0.elapsed()));
+        print_row(
+            "append 1 rec x 256 B (1 quorum RTT)",
+            &summarize(&samples, t0.elapsed()),
+        );
     }
 
     // 2. Append latency: 1 record x 4 KiB
@@ -323,7 +322,10 @@ async fn run_suite(label: &str, file_keyhome: bool) {
             samples.push(s.elapsed());
             next_lsn.0 += 1;
         }
-        print_row("append 1 rec x 4 KiB (1 quorum RTT)", &summarize(&samples, t0.elapsed()));
+        print_row(
+            "append 1 rec x 4 KiB (1 quorum RTT)",
+            &summarize(&samples, t0.elapsed()),
+        );
     }
 
     // 3. Append latency: 32 records x 256 B (8 KiB batch)
@@ -344,7 +346,10 @@ async fn run_suite(label: &str, file_keyhome: bool) {
             samples.push(s.elapsed());
             next_lsn.0 += 32;
         }
-        print_row("append 32 recs x 256 B batch", &summarize(&samples, t0.elapsed()));
+        print_row(
+            "append 32 recs x 256 B batch",
+            &summarize(&samples, t0.elapsed()),
+        );
     }
 
     // 4. Fresh-read latency (Log::fresh)
@@ -358,7 +363,10 @@ async fn run_suite(label: &str, file_keyhome: bool) {
             assert!(matches!(fresh, logkeeper_contract::Fresh::Hot { .. }));
             samples.push(s.elapsed());
         }
-        print_row("fresh read (head GET + 1 quorum Query RTT)", &summarize(&samples, t0.elapsed()));
+        print_row(
+            "fresh read (head GET + 1 quorum Query RTT)",
+            &summarize(&samples, t0.elapsed()),
+        );
     }
 
     // 5. Segment roll (reseal) + drop_segment cost (dual FileBucket KeyHome + 3 mTLS keepers)
@@ -391,10 +399,7 @@ async fn run_suite(label: &str, file_keyhome: bool) {
 
             let old_seg = seg.clone();
             let s_roll = Instant::now();
-            seg_writer = seg_writer
-                .reseal(Some(cp.clone()))
-                .await
-                .expect("reseal");
+            seg_writer = seg_writer.reseal(Some(cp.clone())).await.expect("reseal");
             roll_samples.push(s_roll.elapsed());
             seg = seg_writer.segment().clone();
 

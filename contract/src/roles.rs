@@ -17,13 +17,17 @@ use bytes::Bytes;
 use logkeeper_law as law;
 
 use crate::advances::{AdvanceStream, FeedKeyRange, HeldAdvance, OwnerCursor, OwnerPage};
-use crate::api::{Appended, BoxFuture, Feed, Fresh, Page, Pending, Query, RecoveryBound, Witnessed};
+use crate::api::{
+    Appended, BoxFuture, Feed, Fresh, Page, Pending, Query, RecoveryBound, Witnessed,
+};
 use crate::basis::{Predecessor, RootFetch};
-use crate::checkpoint::{Checkpoint, CheckpointEvidence, drop_admitted};
+use crate::checkpoint::{Checkpoint, CheckpointEvidence};
 use crate::error::{ReadResult, Refusal, WriteError, WriteResult};
 use crate::genesis::SegmentRef;
-use crate::head::{Birth, EndCause, Head, HeadVersion, Next, RetireUnborn, RetireUnbornOutcome, Versioned};
-use crate::identity::{KeeperId, DbRef, IdentityVerifier, Member, Scope};
+use crate::head::{
+    Birth, EndCause, Head, HeadVersion, Next, RetireUnborn, RetireUnbornOutcome, Versioned,
+};
+use crate::identity::{DbRef, IdentityVerifier, KeeperId, Member, Scope};
 use crate::plain::PlainBatch;
 use crate::segment::{BatchSeal, Digest32, FenceCertificate, Lsn, Record, SegmentId};
 
@@ -125,10 +129,15 @@ impl fmt::Debug for dyn Writer {
 /// Authority acts on the head register. Each is a write.
 pub trait Heads: Send + Sync {
     /// Publishes an initial cold image with an empty annex, create-only.
-    fn birth<'a>(&'a self, db: &'a DbRef, birth: Birth) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
+    fn birth<'a>(
+        &'a self,
+        db: &'a DbRef,
+        birth: Birth,
+    ) -> BoxFuture<'a, WriteResult<Versioned<Head>>>;
 
     /// Occupies an absent head key permanently or returns the ordinary head that won it.
-    fn retire_unborn(&self, order: RetireUnborn) -> BoxFuture<'_, WriteResult<RetireUnbornOutcome>>;
+    fn retire_unborn(&self, order: RetireUnborn)
+    -> BoxFuture<'_, WriteResult<RetireUnbornOutcome>>;
 
     /// Changes the head's lifecycle state and carries its annex forward.
     /// `Next::Hot` returns the only [`Writer`] of the new segment.
@@ -210,7 +219,10 @@ pub trait HeadReads: Send + Sync {
         &'a self,
         dbs: &'a [DbRef],
     ) -> BoxFuture<'a, Vec<ReadResult<Option<Versioned<Head>>>>> {
-        join_bounded(dbs.iter().map(|db| self.head(db)).collect(), HEADS_CONCURRENCY)
+        join_bounded(
+            dbs.iter().map(|db| self.head(db)).collect(),
+            HEADS_CONCURRENCY,
+        )
     }
 }
 
@@ -243,7 +255,10 @@ pub trait SegmentReads: Send + Sync {
     /// seal at `target` once the quorum is all unfenced and `commit >=
     /// target`. `None` for an empty segment; `Corrupted` if records are
     /// held but no verifying seal is. Never fences, seals or writes.
-    fn latest_seal<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, ReadResult<Option<BatchSeal>>>;
+    fn latest_seal<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+    ) -> BoxFuture<'a, ReadResult<Option<BatchSeal>>>;
 
     /// HEADS-v1 H4: the seals of batches ending in `(after, committed]`,
     /// ascending, at most `max`, from one keeper read. Each is verified
@@ -264,12 +279,20 @@ pub trait SegmentReads: Send + Sync {
     /// `at` is below a keeper's base, `Punctured` once the segment is
     /// dropped, `NotFound` above `committed` or below `genesis.base`. The
     /// seal's own `commit` field may be below `last`.
-    fn seal_holding<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<BatchSeal>>;
+    fn seal_holding<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        at: Lsn,
+    ) -> BoxFuture<'a, ReadResult<BatchSeal>>;
 
     /// The signed batch holding `at` and all of its opaque commitments.
     /// Works without `K_S` and after ciphertext trim, until the segment is
     /// dropped. The batch must be committed. Callers verify plaintext openings.
-    fn plain_batch<'a>(&'a self, segment: &'a SegmentRef, at: Lsn) -> BoxFuture<'a, ReadResult<PlainBatch>>;
+    fn plain_batch<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+        at: Lsn,
+    ) -> BoxFuture<'a, ReadResult<PlainBatch>>;
 
     /// EQUIV-RECOVER: verify the chain from `segment`'s genesis through the
     /// held batch on a quorum. The cut is `held.last`, inclusive, with the
@@ -282,7 +305,6 @@ pub trait SegmentReads: Send + Sync {
         segment: &'a SegmentRef,
         held: &'a BatchSeal,
     ) -> BoxFuture<'a, ReadResult<RecoveryBound>>;
-
 }
 
 /// HEADS-v1 H5: most `head` reads [`HeadReads::heads`] runs at once.
@@ -397,7 +419,8 @@ pub trait Writer: Send + Sync {
     /// SPEC §3.3: a [`Checkpoint`] for the durable root digest `root` and
     /// `last_masking` at `through`, a committed batch end of this writer's
     /// segment or a point in one of its sealed predecessors.
-    fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn) -> ReadResult<Checkpoint>;
+    fn checkpoint(&self, through: Lsn, root: Digest32, last_masking: Lsn)
+    -> ReadResult<Checkpoint>;
 
     /// SPEC §3.3 "Capturing a cut's evidence", for this writer's segment:
     /// `Uncommitted { commit }` until `through` is committed.
@@ -424,7 +447,8 @@ pub trait Writer: Send + Sync {
 
 /// Keeper-side hygiene and fencing. Each is idempotent.
 pub trait Maintenance: Send + Sync {
-    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, WriteResult<FenceCertificate>>;
+    fn fence<'a>(&'a self, segment: &'a SegmentRef)
+    -> BoxFuture<'a, WriteResult<FenceCertificate>>;
 
     /// Reclaims a prefix of `segment` covered by a verified [`Checkpoint`]
     /// (`coverage.db == *segment.db()`, `Checkpoint::verify`), advancing the
@@ -453,7 +477,11 @@ pub trait Clock: Send + Sync {
     /// `NotInScope`. Always a fresh round: every answer is signed over the
     /// caller's `nonce`, which is how a caller proves freshness
     /// ([`Witnessed::check`]). Never reused.
-    fn witness<'a>(&'a self, scope: &'a Scope, nonce: [u8; 32]) -> BoxFuture<'a, ReadResult<Witnessed>>;
+    fn witness<'a>(
+        &'a self,
+        scope: &'a Scope,
+        nonce: [u8; 32],
+    ) -> BoxFuture<'a, ReadResult<Witnessed>>;
 
     /// Keeper-witnessed wall time for `scope.cell` with no caller nonce
     /// (SCALE-v1 S3): an implementation may answer from a witnessed
@@ -483,9 +511,17 @@ pub async fn feed_via(
     let head = heads.head(db).await?.ok_or(Refusal::NotFound)?;
     let mut segment = match head.value {
         Head::Hot { genesis, .. } => SegmentRef::new(genesis),
-        ref split @ Head::End { end, root: None, cause: EndCause::Split { .. }, .. } => {
+        ref split @ Head::End {
+            end,
+            root: None,
+            cause: EndCause::Split { .. },
+            ..
+        } => {
             if from > end {
-                return Ok(Feed::Records { records: Vec::new(), committed: end });
+                return Ok(Feed::Records {
+                    records: Vec::new(),
+                    committed: end,
+                });
             }
             let header = split.split_segment().ok_or(Refusal::Corrupted)?;
             segments.genesis(header.id(), &header.members).await?
@@ -494,10 +530,9 @@ pub async fn feed_via(
         // final segment; feeds walk down from it, and `read` caps at `end`.
         Head::End {
             end,
-            cause:
-                EndCause::Terminal {
-                    last: Some(last), ..
-                },
+            cause: EndCause::Terminal {
+                last: Some(last), ..
+            },
             ..
         } => {
             if from > end {
@@ -508,7 +543,11 @@ pub async fn feed_via(
             }
             SegmentRef::new(*last)
         }
-        Head::Cold(ColdImage { cut: Cut { through, .. }, .. }) | Head::End { end: through, .. } => {
+        Head::Cold(ColdImage {
+            cut: Cut { through, .. },
+            ..
+        })
+        | Head::End { end: through, .. } => {
             return Ok(if from <= through {
                 Feed::History { through }
             } else {
@@ -546,8 +585,7 @@ pub async fn feed_via(
 
 /// The full async drop guard (`IDEAL.md` §0.1, §0.2) used by
 /// [`Maintenance::drop_segment`]: confirms `segment` is fenced and not the
-/// active head, determines `E(S)`, and admits the drop as
-/// [`crate::check_drop`] does.
+/// active head, determines `E(S)`, and checks the verified checkpoint covers it.
 pub async fn admit_drop(
     heads: &(impl HeadReads + ?Sized),
     segments: &(impl SegmentReads + ?Sized),
@@ -601,7 +639,7 @@ pub async fn admit_drop(
         sealed_through,
         query.target.0,
     ));
-    if !drop_admitted(coverage, end) {
+    if !logkeeper_law::drop_covers(coverage.through.0, end.0) {
         return Err(Refusal::Needed { through: end });
     }
     Ok(())

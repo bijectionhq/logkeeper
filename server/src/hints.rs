@@ -1,4 +1,4 @@
-//! Keeper hints, the keeper's side (SPEC r4 §2, SCALE-v1 S1, v1.1 S6–S8):
+//! Keeper hints, the keeper's side (SPEC r4 §2, SPEC §2.3):
 //! each keeper keeps its leaf of its zone's bucket trie current,
 //! `hint/<cell>/<zone>/b<p>/_members`, by compare-and-set, in the cell's
 //! registers bucket or, for a loopback keeper, in the cell's local register
@@ -12,12 +12,11 @@
 //!
 //! The shared trie operations live in `logkeeper-proto`.
 
-use logkeeper_contract::Zone;
 use logkeeper_contract::KeeperId;
+use logkeeper_contract::Zone;
 use logkeeper_keeper::SegmentStore;
 use logkeeper_proto::{
-    HintBucket, HintState, KeeperHint, Objects, RegisterError, hint_hash, join_leaf, publish_hint,
-    put_hint,
+    HintBucket, HintState, KeeperHint, Objects, RegisterError, hint_hash, publish_hint,
 };
 
 mod local;
@@ -30,7 +29,6 @@ pub struct Advertiser {
     pub keeper: KeeperId,
     pub zone: Zone,
     pub address: String,
-    pub state: HintState,
     pub ttl_ms: u64,
     pub capacity: usize,
     /// The depth of this keeper's leaf as its last round found it (S6),
@@ -54,42 +52,11 @@ impl Advertiser {
         publish_hint(hints, &self.cell, &hint, now_ms, &mut self.depth).await
     }
 
-    /// Leaves the cell at `now_ms`: drops this keeper from its leaf (best
-    /// effort; a last member leaving writes an empty leaf), and publishes a
-    /// `Draining` hint that expires now.
-    pub async fn leave(&mut self, hints: &dyn Objects, now_ms: u64) -> Result<(), RegisterError> {
-        let hint = KeeperHint::of(
-            self.keeper,
-            self.zone.clone(),
-            self.address.clone(),
-            HintState::Draining,
-            now_ms,
-            0,
-        );
-        let keeper = self.keeper;
-        let hash = hint_hash(keeper);
-        let written = join_leaf(
-            hints,
-            &self.cell,
-            &self.zone,
-            hash,
-            &mut self.depth,
-            |members| members.leave(keeper, now_ms),
-        )
-        .await
-        .ok()
-        .flatten();
-        let bucket = written.unwrap_or_else(|| HintBucket::of(hash, self.depth));
-        put_hint(hints, &self.cell, bucket, &hint).await
-    }
-
-    /// This keeper's hint at `now_ms`: `Draining` (S7) if the store is
-    /// draining, else the configured state.
     pub fn hint(&self, store: &SegmentStore, now_ms: u64) -> KeeperHint {
         let state = if store.draining() {
             HintState::Draining
         } else {
-            self.state
+            HintState::Active
         };
         KeeperHint::of(
             self.keeper,
@@ -121,7 +88,6 @@ mod tests {
             keeper: KeeperId(keeper),
             zone: Zone::new("a").unwrap(),
             address: "127.0.0.1:7000".into(),
-            state: HintState::Active,
             ttl_ms: 10_000,
             capacity: 100,
             depth: 0,
@@ -150,7 +116,10 @@ mod tests {
     fn store(dir: &std::path::Path, k: u128) -> SegmentStore {
         SegmentStore::open(
             &dir.join(k.to_string()),
-            StoreSettings::new(KeeperIdentity::unsigned(KeeperId(k), Zone::new("a").unwrap(), None), 1_000),
+            StoreSettings::new(
+                KeeperIdentity::unsigned(KeeperId(k), Zone::new("a").unwrap(), None),
+                1_000,
+            ),
         )
         .unwrap()
     }
@@ -158,8 +127,14 @@ mod tests {
     #[tokio::test]
     async fn a_keeper_advertises_its_free_capacity_until_the_ttl() {
         let dir = tempfile::tempdir().unwrap();
-        let store =
-            SegmentStore::open(dir.path(), StoreSettings::new(KeeperIdentity::unsigned(KeeperId(7), Zone::new("a").unwrap(), None), 1_000)).unwrap();
+        let store = SegmentStore::open(
+            dir.path(),
+            StoreSettings::new(
+                KeeperIdentity::unsigned(KeeperId(7), Zone::new("a").unwrap(), None),
+                1_000,
+            ),
+        )
+        .unwrap();
         let hints = MemoryHints::new();
         let mut adv = advertiser(7);
         adv.round(&hints, &store, 1_000).await.unwrap();
@@ -184,11 +159,9 @@ mod tests {
         );
     }
 
-    /// S1, S8: the leaf is rewritten by compare-and-set on join, renew and
-    /// leave; members past their TTL are dropped by the next writer; the
-    /// last member leaving writes an empty leaf, not nothing.
+    /// The leaf is rewritten by compare-and-set. A renewal drops entries past their TTL.
     #[tokio::test]
-    async fn the_leaf_tracks_join_renew_leave_and_ttl() {
+    async fn the_leaf_tracks_join_renew_and_ttl() {
         let dir = tempfile::tempdir().unwrap();
         let hints = MemoryHints::new();
         let (one, two) = (store(dir.path(), 7), store(dir.path(), 8));
@@ -199,18 +172,9 @@ mod tests {
         // Renew replaces the entry.
         advertiser(7).round(&hints, &one, 3_000).await.unwrap();
         assert_eq!(leaf(&hints, root).await, vec![(7, 13_000), (8, 12_000)]);
-        // Leave drops it.
-        advertiser(7).leave(&hints, 4_000).await.unwrap();
-        assert_eq!(leaf(&hints, root).await, vec![(8, 12_000)]);
         // The next writer past keeper 8's TTL drops it.
         advertiser(7).round(&hints, &one, 12_500).await.unwrap();
         assert_eq!(leaf(&hints, root).await, vec![(7, 22_500)]);
-        advertiser(7).leave(&hints, 13_000).await.unwrap();
-        assert_eq!(
-            leaf(&hints, root).await,
-            Vec::new(),
-            "an empty leaf is written"
-        );
     }
 
     #[tokio::test]
@@ -248,7 +212,16 @@ mod tests {
             }
         }
 
-        let hint = |k| KeeperHint::of(KeeperId(k), Zone::new("a").unwrap(), "h:1", HintState::Active, 9_000, 1);
+        let hint = |k| {
+            KeeperHint::of(
+                KeeperId(k),
+                Zone::new("a").unwrap(),
+                "h:1",
+                HintState::Active,
+                9_000,
+                1,
+            )
+        };
         let store = Race {
             hints: MemoryHints::new(),
             rival: hint(1),
@@ -267,7 +240,16 @@ mod tests {
     #[tokio::test]
     async fn a_split_keeps_a_child_already_split_by_another_publisher() {
         let hints = MemoryHints::new();
-        let hint = |k| KeeperHint::of(KeeperId(k), Zone::new("a").unwrap(), "h:1", HintState::Active, 9_000, 1);
+        let hint = |k| {
+            KeeperHint::of(
+                KeeperId(k),
+                Zone::new("a").unwrap(),
+                "h:1",
+                HintState::Active,
+                9_000,
+                1,
+            )
+        };
         for k in 1..=MAX_BUCKET_MEMBERS as u128 {
             hints.join("c1", &hint(k), 0).await.unwrap();
         }
@@ -278,7 +260,11 @@ mod tests {
             hints
                 .put_if(
                     &hint_members_key("c1", &Zone::new("a").unwrap(), descendant),
-                    Bytes::from(BucketSummary::Leaf(BucketMembers::default()).bytes()),
+                    Bytes::from(
+                        BucketSummary::Leaf(BucketMembers::default())
+                            .bytes()
+                            .unwrap(),
+                    ),
                     Condition::Absent,
                 )
                 .await
@@ -287,7 +273,7 @@ mod tests {
         hints
             .put_if(
                 &hint_members_key("c1", &Zone::new("a").unwrap(), child),
-                Bytes::from(BucketSummary::Split { depth: 1 }.bytes()),
+                Bytes::from(BucketSummary::Split { depth: 1 }.bytes().unwrap()),
                 Condition::Absent,
             )
             .await
@@ -396,9 +382,11 @@ mod tests {
             KeeperHint::decode(&std::fs::read(path).unwrap()),
             Some(hint.clone())
         );
-        let summary = directory
-            .path()
-            .join(hint_members_key("cell-a", &Zone::new("zone-a").unwrap(), HintBucket::ROOT));
+        let summary = directory.path().join(hint_members_key(
+            "cell-a",
+            &Zone::new("zone-a").unwrap(),
+            HintBucket::ROOT,
+        ));
         assert_eq!(
             BucketSummary::decode(&std::fs::read(summary).unwrap()),
             Some(BucketSummary::Leaf(BucketMembers {

@@ -1,7 +1,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use logkeeper_contract::{CellId, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, SignKind, Zone};
+use logkeeper_contract::{
+    CellId, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, SignKind, Zone,
+};
 
 /// The immutable identity and trust roots of one keeper.
 #[derive(Clone)]
@@ -24,7 +26,12 @@ enum Trust {
 impl KeeperIdentity {
     /// An embedded keeper without signing or predecessor-verification keys.
     pub fn unsigned(keeper: KeeperId, zone: Zone, cell: Option<CellId>) -> Self {
-        Self { keeper, zone, cell, trust: Trust::Unsigned }
+        Self {
+            keeper,
+            zone,
+            cell,
+            trust: Trust::Unsigned,
+        }
     }
 
     /// The signer supplies the keeper ID. The cell scopes witness and feed reads.
@@ -34,7 +41,12 @@ impl KeeperIdentity {
         signer: Arc<dyn IdentitySigner>,
         verifier: Arc<dyn IdentityVerifier>,
     ) -> Self {
-        Self { keeper: signer.keeper(), zone, cell, trust: Trust::Signed { signer, verifier } }
+        Self {
+            keeper: KeeperId(signer.node().0),
+            zone,
+            cell,
+            trust: Trust::Signed { signer, verifier },
+        }
     }
 
     pub(crate) fn keeper(&self) -> KeeperId {
@@ -66,7 +78,8 @@ impl KeeperIdentity {
 
 impl fmt::Debug for KeeperIdentity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("KeeperIdentity")
+        formatter
+            .debug_struct("KeeperIdentity")
             .field("keeper", &self.keeper)
             .field("zone", &self.zone)
             .field("cell", &self.cell)
@@ -78,7 +91,27 @@ impl fmt::Debug for KeeperIdentity {
 struct NoIdentities;
 
 impl IdentityVerifier for NoIdentities {
-    fn verify_identity(&self, _: KeeperId, _: u64, _: SignKind, _: &[u8], _: &IdentitySignature) -> bool {
+    fn verify_node(
+        &self,
+        _: logkeeper_contract::NodeId,
+        _: &CellId,
+        _: &logkeeper_contract::PoolId,
+        _: u64,
+        _: logkeeper_contract::SignKind,
+        _: &[u8],
+        _: &logkeeper_contract::IdentitySignature,
+    ) -> bool {
+        false
+    }
+
+    fn verify_identity(
+        &self,
+        _: KeeperId,
+        _: u64,
+        _: SignKind,
+        _: &[u8],
+        _: &IdentitySignature,
+    ) -> bool {
         false
     }
 }

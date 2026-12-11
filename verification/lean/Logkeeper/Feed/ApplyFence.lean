@@ -7,10 +7,10 @@ namespace Logkeeper.Feed.ApplyFence
 Builds on the lease-slot projection of `Feed/ReopenFence.lean`. Adds the
 per-source WAL route lock of `SourceRoutes::{synchronize,with_bounds}` in
 `keeper/src/store/source_routes.rs`, the observer that `ViewFollower::
-{refresh_observing,propose_observing}` in `proto/src/view_chain.rs` runs
+{refresh_observing,propose_observing}` in `proto/src/directory/view_chain.rs` runs
 before installing a verified prefix (`fence_departed` in
 `server/src/membership.rs`), and the join/remove check of
-`ViewSnapshot::apply` in `proto/src/view.rs`.
+`ViewSnapshot::apply` in `proto/src/directory/view.rs`.
 
 Every numbering commit (an entry, a retention gap or a split marker) checks
 the lease and publishes its source head while holding the route lock, and

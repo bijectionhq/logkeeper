@@ -251,9 +251,3 @@ pub fn fork_chain(parent: &Checkpoint, cap: Lsn) -> Digest32 {
 pub fn root_digest(root: &[u8]) -> [u8; 32] {
     Sha256::digest(root).into()
 }
-
-/// Pure drop rule (`IDEAL.md` §0.1): segment `S`, ended at `end` (`E(S)`),
-/// may be dropped only with a checkpoint whose `through >= end`.
-pub fn drop_admitted(coverage: &Checkpoint, end: Lsn) -> bool {
-    law::drop_covers(coverage.through.0, end.0)
-}

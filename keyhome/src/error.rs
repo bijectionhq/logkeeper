@@ -30,7 +30,9 @@ impl fmt::Display for Error {
         match self {
             Self::Conflict => write!(f, "a concurrent write changed the key object"),
             Self::Busy(message) => write!(f, "busy: {message}"),
-            Self::Versioned(bucket) => write!(f, "the key-home bucket {bucket} keeps object versions"),
+            Self::Versioned(bucket) => {
+                write!(f, "the key-home bucket {bucket} keeps object versions")
+            }
             Self::Unavailable(message) => write!(f, "unavailable: {message}"),
             Self::NotFound(path) => write!(f, "key object not found: {path}"),
             Self::Corrupt(message) => write!(f, "corrupt key object: {message}"),
@@ -45,3 +47,18 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<logkeeper_contract::SegmentKeyError> for Error {
+    fn from(error: logkeeper_contract::SegmentKeyError) -> Self {
+        use logkeeper_contract::SegmentKeyError;
+        match error {
+            SegmentKeyError::Punctured => Self::Punctured,
+            SegmentKeyError::NotFound => Self::NotFound("segment key".into()),
+            SegmentKeyError::Conflict => Self::Conflict,
+            SegmentKeyError::Unavailable(message) => Self::Unavailable(message),
+            SegmentKeyError::Busy(message) => Self::Busy(message),
+            SegmentKeyError::Corrupt(message) => Self::Corrupt(message),
+            SegmentKeyError::Invalid(message) => Self::Invalid(message),
+        }
+    }
+}

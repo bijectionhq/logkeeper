@@ -22,7 +22,8 @@ impl Log {
         if let Some(writer) = self.segments.local.lock().writer(segment.id) {
             writer.mark(Refusal::Fenced);
         }
-        self.segments.fence_recover(segment)
+        self.segments
+            .fence_recover(segment)
             .await
             .map(|recovered| recovered.certificate)
             .map_err(|e| after_send(e, UnknownCause::Keepers))
@@ -122,11 +123,20 @@ impl Log {
     ) -> WriteResult<()> {
         self.scoped(segment.db())?;
         let roots = self.roots();
-        admit_drop(self, self, segment, coverage, self.verifier(), roots.as_ref()).await?;
+        admit_drop(
+            self,
+            self,
+            segment,
+            coverage,
+            self.verifier(),
+            roots.as_ref(),
+        )
+        .await?;
         // Cryptographic erasure first: delete K_S in the key home. Once the
         // delete is sent, an unreachable key home is an unknown outcome
         // (idempotent: a `K_S` tombstone is permanent; retry).
-        self.segments.segment_keys
+        self.segments
+            .segment_keys
             .delete(segment.db(), segment.id)
             .await
             .map_err(|e| after_send(segment_key_error(e), UnknownCause::Keepers))?;
@@ -145,26 +155,6 @@ impl Log {
             )
         }))
         .await;
-        for (member, reply) in segment.genesis.members.iter().zip(replies) {
-            if let Ok(SegReply::Refused(SegRefusal::NotFenced)) = reply {
-                let _ = self
-                    .call(
-                        member.keeper,
-                        SegRequest::Fence {
-                            segment: segment.id,
-                        },
-                    )
-                    .await;
-                let _ = self
-                    .call(
-                        member.keeper,
-                        SegRequest::Drop {
-                            segment: segment.id,
-                        },
-                    )
-                    .await;
-            }
-        }
         Ok(())
     }
 
@@ -187,7 +177,12 @@ impl Log {
     /// this process recorded its base, [`law::orphan_deletable`] holds too.
     /// Fails closed: a failed listing deletes nothing, and a key whose delete
     /// fails stays for the next winning CAS.
-    pub(super) async fn drop_orphans(&self, db: &DbRef, installed: &SegmentRef, expected: HeadVersion) {
+    pub(super) async fn drop_orphans(
+        &self,
+        db: &DbRef,
+        installed: &SegmentRef,
+        expected: HeadVersion,
+    ) {
         let Ok(listed) = self.segments.segment_keys.list(db).await else {
             return;
         };
@@ -254,10 +249,16 @@ impl Log {
                 head,
                 floor.is_some(),
                 floor.unwrap_or(0),
-            ) && recorded.is_none_or(|base| {
-                law::orphan_deletable(false, base.0, installed.genesis.base.0)
-            });
-            if deletable && self.segments.segment_keys.delete(db, key.segment).await.is_ok() {
+            ) && recorded
+                .is_none_or(|base| law::orphan_deletable(false, base.0, installed.genesis.base.0));
+            if deletable
+                && self
+                    .segments
+                    .segment_keys
+                    .delete(db, key.segment)
+                    .await
+                    .is_ok()
+            {
                 self.segments.local.lock().forget_orphan(db, key.segment);
             }
         }
@@ -274,26 +275,30 @@ impl Log {
         let Head::Hot { genesis, .. } = head.value else {
             return Err(Refusal::Needed {
                 through: orphan.genesis.predecessor_end(),
-            }.into());
+            }
+            .into());
         };
         let current = SegmentRef::new(genesis);
         if orphan.genesis.base > current.genesis.base {
             return Err(Refusal::Needed {
                 through: orphan.genesis.predecessor_end(),
-            }.into());
+            }
+            .into());
         }
         let mut cursor = current;
         loop {
             if cursor.id == orphan.id {
                 return Err(Refusal::Needed {
                     through: orphan.genesis.predecessor_end(),
-                }.into());
+                }
+                .into());
             }
             match &cursor.genesis.predecessor {
                 Predecessor::Segment { id, .. } if *id == orphan.id => {
                     return Err(Refusal::Needed {
                         through: orphan.genesis.predecessor_end(),
-                    }.into());
+                    }
+                    .into());
                 }
                 Predecessor::Segment { .. } => match self.predecessor(&cursor).await {
                     Ok(Some(older)) => cursor = older,
@@ -305,7 +310,8 @@ impl Log {
         }
         // The delete was sent: an unreachable key home is an unknown outcome
         // (idempotent: retry).
-        self.segments.segment_keys
+        self.segments
+            .segment_keys
             .delete(db, orphan.id)
             .await
             .map_err(|e| after_send(segment_key_error(e), UnknownCause::Keepers))?;
@@ -343,14 +349,18 @@ fn name_checkpoints(predecessor: &Predecessor, named: &mut HashSet<SegmentId>) {
 
 fn name_checkpoint(cp: &Checkpoint, named: &mut HashSet<SegmentId>) {
     match &cp.evidence {
-        CheckpointEvidence::Committed { genesis, .. } | CheckpointEvidence::Sealed { genesis, .. } => {
+        CheckpointEvidence::Committed { genesis, .. }
+        | CheckpointEvidence::Sealed { genesis, .. } => {
             named.insert(genesis.id());
         }
     }
 }
 
 impl Maintenance for Log {
-    fn fence<'a>(&'a self, segment: &'a SegmentRef) -> BoxFuture<'a, WriteResult<FenceCertificate>> {
+    fn fence<'a>(
+        &'a self,
+        segment: &'a SegmentRef,
+    ) -> BoxFuture<'a, WriteResult<FenceCertificate>> {
         Box::pin(Log::fence(self, segment))
     }
 

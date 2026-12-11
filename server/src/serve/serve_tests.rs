@@ -1,16 +1,20 @@
 //! The keeper's serving loop end to end: TLS, the connection gate and
 //! the segment store, through `logkeeper_net`'s client.
 
-use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use logkeeper_contract::Zone;
 use logkeeper_contract::{BoxFuture, CellId, IdentityId, KeeperId, NodeId, PoolId};
-use logkeeper_keeper::SyncMode;
 use logkeeper_net::{NodeIdentity, StaticDiscovery, Transport, TransportError, connect};
-use logkeeper_proto::{OwnerMutation, SegReply, SegRequest, kwire::{Reply, Request}, wire};
+use logkeeper_proto::{OwnerMutation, SegReply, SegRequest, wire};
 use rcgen::{
-    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    SanType,
+    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls::RootCertStore;
@@ -28,20 +32,33 @@ struct LoseForwardReply {
 }
 
 impl Transport for LoseForwardReply {
-    fn identity_id(&self) -> IdentityId { self.transport.identity_id() }
+    fn identity_id(&self) -> IdentityId {
+        self.transport.identity_id()
+    }
 
-    fn node_id(&self) -> NodeId { self.transport.node_id() }
+    fn node_id(&self) -> NodeId {
+        self.transport.node_id()
+    }
 
-    fn call(&self, keeper: KeeperId, request: Request) -> BoxFuture<'_, Result<Reply, TransportError>> {
+    fn call(
+        &self,
+        keeper: KeeperId,
+        body: bytes::Bytes,
+    ) -> BoxFuture<'_, Result<bytes::Bytes, TransportError>> {
         Box::pin(async move {
-            let Request::Segment { body } = &request;
-            let forward = matches!(wire::decode_request(body), Some(SegRequest::OwnerAdvance {
-                mutation: OwnerMutation::Forward(_), ..
-            }));
-            let answer = self.transport.call(keeper, request).await?;
+            let forward = matches!(
+                wire::decode_request(&body),
+                Some(SegRequest::OwnerAdvance {
+                    mutation: OwnerMutation::Forward(_),
+                    ..
+                })
+            );
+            let answer = self.transport.call(keeper, body).await?;
             if keeper == self.owner && forward && self.first.swap(false, Ordering::SeqCst) {
-                let Reply::Segment { body } = &answer;
-                assert!(matches!(wire::decode_reply(body), Some(SegReply::OwnerAdvanced { seq: 1 })));
+                assert!(matches!(
+                    wire::decode_reply(&answer),
+                    Some(SegReply::OwnerAdvanced { seq: 1 })
+                ));
                 self.acknowledged.notify_one();
                 self.release.notified().await;
                 return Err(TransportError::Unreachable);
@@ -70,12 +87,20 @@ impl TransportPort {
 }
 
 fn segment_nonce(suffix: u64) -> u128 {
-    let issued_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let issued_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
     (issued_ms << 64) | u128::from(suffix)
 }
 
 /// A certificate in cell `c` and `pool` (`keepers` for a keeper).
-fn keeper(issuer: &Issuer<'_, KeyPair>, roots: &RootCertStore, id: u128, pool: &str) -> NodeIdentity {
+fn keeper(
+    issuer: &Issuer<'_, KeyPair>,
+    roots: &RootCertStore,
+    id: u128,
+    pool: &str,
+) -> NodeIdentity {
     issue(issuer, roots, id, "c", pool, &[])
 }
 
@@ -124,13 +149,17 @@ fn ca_pem() -> (Issuer<'static, KeyPair>, String, RootCertStore) {
     (Issuer::new(params, key), pem, roots)
 }
 
-fn cert_pem(
+fn cert_pem(issuer: &Issuer<'_, KeyPair>, id: u128, pool: &str) -> (String, String) {
+    cert_pem_with_params(issuer, id, pool, CertificateParams::default())
+}
+
+fn cert_pem_with_params(
     issuer: &Issuer<'_, KeyPair>,
     id: u128,
     pool: &str,
+    mut params: CertificateParams,
 ) -> (String, String) {
     let key = KeyPair::generate().unwrap();
-    let mut params = CertificateParams::default();
     let uuid = uuid::Uuid::from_u128(id);
     params.subject_alt_names = [
         format!("urn:logkeeper:node:{uuid}"),
@@ -172,12 +201,12 @@ fn renew_pem(issuer: &Issuer<'_, KeyPair>, key_pem: &str, id: u128, pool: &str) 
 
 #[tokio::test]
 async fn authenticated_source_forwarding_is_independent_of_append_and_other_owners() {
+    use crate::{AdvanceDelivery, AdvanceForwarder, service::KeeperService};
     use logkeeper_contract::{
         AdvanceStream, BatchSeal, DbId, DbRef, Lsn, Member, OwnerReadError, Predecessor, Scope,
         SegmentGenesis, Signer, chain_base, chain_step, plain_root,
     };
     use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
-    use crate::{AdvanceDelivery, AdvanceForwarder, service::KeeperService};
 
     const SOURCE: KeeperId = KeeperId(10);
     const SLOW: KeeperId = KeeperId(11);
@@ -187,37 +216,91 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
     let dir = tempfile::tempdir().unwrap();
     let (issuer, _, roots) = ca_pem();
     let cell = CellId::new("c").unwrap();
-    let settings = |id, zone: &str| StoreSettings::new(KeeperIdentity::unsigned(
-        id, Zone::new(zone).unwrap(), Some(cell.clone()),
-    ), 100);
-    let store = Arc::new(SegmentStore::open(&dir.path().join("source"), settings(SOURCE, "a")).unwrap());
-    let scope = Scope { cell: cell.clone(), pool: PoolId::new("p").unwrap() };
-    let stream = AdvanceStream { scope: scope.clone(), birth: 1, range: Default::default() };
+    let settings = |id, zone: &str| {
+        StoreSettings::new(
+            KeeperIdentity::unsigned(id, Zone::new(zone).unwrap(), Some(cell.clone())),
+            100,
+        )
+    };
+    let store =
+        Arc::new(SegmentStore::open(&dir.path().join("source"), settings(SOURCE, "a")).unwrap());
+    let scope = Scope {
+        cell: cell.clone(),
+        pool: PoolId::new("p").unwrap(),
+    };
+    let stream = AdvanceStream {
+        scope: scope.clone(),
+        birth: 1,
+        range: Default::default(),
+    };
     let view = logkeeper_proto::ViewSnapshot {
         transitions: Vec::new(),
-        members: [SOURCE, SLOW, OTHER].into_iter().map(|keeper| {
-            logkeeper_contract::SourceIncarnation { keeper, incarnation: 1 }
-        }).collect(),
-        ranges: vec![logkeeper_proto::RangeId { bounds: stream.range.clone(), birth: 1 }],
+        members: [SOURCE, SLOW, OTHER]
+            .into_iter()
+            .map(|keeper| logkeeper_contract::SourceIncarnation {
+                keeper,
+                incarnation: 1,
+            })
+            .collect(),
+        ranges: vec![logkeeper_proto::RangeId {
+            bounds: stream.range.clone(),
+            birth: 1,
+        }],
     };
     let mut discovery = Vec::new();
     let mut listeners = Vec::new();
-    for (id, name, cell_name) in [(SOURCE, "a", "c"), (SLOW, "b", "c"), (OTHER, "c", "c"), (FOREIGN, "d", "foreign")] {
+    for (id, name, cell_name) in [
+        (SOURCE, "a", "c"),
+        (SLOW, "b", "c"),
+        (OTHER, "c", "c"),
+        (FOREIGN, "d", "foreign"),
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         discovery.push((id, listener.local_addr().unwrap().to_string()));
         let identity = issue(&issuer, &roots, id.0, cell_name, PoolId::KEEPERS, &[]);
         let acceptor = identity.acceptor().unwrap();
-        let segments = if id == SOURCE { store.clone() } else {
+        let segments = if id == SOURCE {
+            store.clone()
+        } else {
             Arc::new(SegmentStore::open(&dir.path().join(name), settings(id, name)).unwrap())
         };
         segments.install_owner_view(scope.clone(), 1, &view);
         if id != FOREIGN {
-            for source in view.members.iter().copied().filter(|source| source.keeper != SOURCE) {
-                let peer = logkeeper_contract::Caller { node: NodeId(source.keeper.0), ..identity.caller().clone() };
-                for mutation in [OwnerMutation::Backfill { source, floor: 0, through: 0 },
-                    OwnerMutation::Watermark { source, through: 0, at_us: 0 }] {
-                    assert_eq!(segments.step(&peer, SegRequest::OwnerAdvance { stream: stream.clone(), view: 1, mutation }).unwrap(),
-                        SegReply::OwnerAdvanced { seq: 0 });
+            for source in view
+                .members
+                .iter()
+                .copied()
+                .filter(|source| source.keeper != SOURCE)
+            {
+                let peer = logkeeper_contract::Caller {
+                    node: NodeId(source.keeper.0),
+                    ..identity.caller().clone()
+                };
+                for mutation in [
+                    OwnerMutation::Backfill {
+                        source,
+                        floor: 0,
+                        through: 0,
+                    },
+                    OwnerMutation::Watermark {
+                        source,
+                        through: 0,
+                        at_us: 0,
+                    },
+                ] {
+                    assert_eq!(
+                        segments
+                            .step(
+                                &peer,
+                                SegRequest::OwnerAdvance {
+                                    stream: stream.clone(),
+                                    view: 1,
+                                    mutation
+                                }
+                            )
+                            .unwrap(),
+                        SegReply::OwnerAdvanced { seq: 0 }
+                    );
                 }
             }
         }
@@ -233,7 +316,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
                         let cell = served_cell.clone();
                         let service = service.clone();
                         connections.spawn(async move {
-                            let _ = logkeeper_net::serve_connection(socket, acceptor, &cell, service).await;
+                            let _ = logkeeper_net::serve_connection(socket, acceptor, &cell, service, &logkeeper_net::TransportBudget::from_mib(64).unwrap()).await;
                         });
                     }
                     _ = connections.join_next(), if !connections.is_empty() => {}
@@ -242,118 +325,259 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
         }));
     }
     let discovery = Arc::new(StaticDiscovery::new(discovery));
-    let transport = connect(keeper(&issuer, &roots, SOURCE.0, PoolId::KEEPERS), discovery.clone());
+    let transport = connect(
+        keeper(&issuer, &roots, SOURCE.0, PoolId::KEEPERS),
+        discovery.clone(),
+    );
     let reader = TransportPort::new(connect(keeper(&issuer, &roots, 100, "p"), discovery));
     let gate = Arc::new(LoseForwardReply {
-        transport, owner: SLOW, first: AtomicBool::new(true),
-        acknowledged: Default::default(), release: Default::default(),
+        transport,
+        owner: SLOW,
+        first: AtomicBool::new(true),
+        acknowledged: Default::default(),
+        release: Default::default(),
     });
     let writer = keeper(&issuer, &roots, 99, "p");
-    let signer = Signer::generate();
-    let db = DbRef { cell, pool: PoolId::new("p").unwrap(), db: DbId(1) };
+    let signer = Signer::generate().unwrap();
+    let db = DbRef {
+        cell,
+        pool: PoolId::new("p").unwrap(),
+        db: DbId(1),
+    };
     let genesis = SegmentGenesis {
-        format: logkeeper_contract::LOG_FORMAT, feed_key: Default::default(), db: db.clone(),
-        writer: writer.key_digest(), writer_node: NodeId(99), segment_key: signer.public_key(),
-        base: Lsn(1), predecessor: Predecessor::Empty, masking_base: Lsn(0), nonce: segment_nonce(1),
-        members: [(SOURCE, "a"), (SLOW, "b"), (OTHER, "c")].into_iter()
-            .map(|(keeper, zone)| Member { keeper, zone: Zone::new(zone).unwrap() }).collect(),
+        format: logkeeper_contract::LOG_FORMAT,
+        feed_key: Default::default(),
+        db: db.clone(),
+        writer: writer.key_digest(),
+        writer_node: NodeId(99),
+        segment_key: signer.public_key(),
+        base: Lsn(1),
+        predecessor: Predecessor::Empty,
+        masking_base: Lsn(0),
+        nonce: segment_nonce(1),
+        members: [(SOURCE, "a"), (SLOW, "b"), (OTHER, "c")]
+            .into_iter()
+            .map(|(keeper, zone)| Member {
+                keeper,
+                zone: Zone::new(zone).unwrap(),
+            })
+            .collect(),
     };
     let segment = genesis.id();
-    assert_eq!(store.step(writer.caller(), SegRequest::Genesis { genesis }).unwrap(), SegReply::Created);
+    assert_eq!(
+        store
+            .step(writer.caller(), SegRequest::Genesis { genesis })
+            .unwrap(),
+        SegReply::Created
+    );
     let append_store = store.clone();
     let append = Arc::new(move |at: u64, previous| {
         let record = logkeeper_testkit::sealed_fixture(false, b"forward");
         let chain = chain_step(&previous, &record);
         let plain = plain_root(Lsn(at), [record.plain_commit].into_iter()).unwrap();
-        let seal = BatchSeal::sign_batch(&signer, segment, Lsn(at), Lsn(at - 1), previous, chain, plain, Lsn(at - 1));
-        assert!(matches!(append_store.step(writer.caller(), SegRequest::Append {
+        let seal = BatchSeal::sign_batch(
+            &signer,
+            segment,
+            Lsn(at),
+            Lsn(at - 1),
+            previous,
+            chain,
+            plain,
+            Lsn(at - 1),
+        );
+        assert!(
+            matches!(append_store.step(writer.caller(), SegRequest::Append {
             segment, at: Lsn(at), records: vec![record], seal,
-        }).unwrap(), SegReply::Accepted { accepted, .. } if accepted == Lsn(at)));
+        }).unwrap(), SegReply::Accepted { accepted, .. } if accepted == Lsn(at))
+        );
         chain
     });
     let chain = append(1, chain_base(segment));
     let origin = store.outbox_origin(&stream.scope).unwrap();
-    store.install_source_lease(stream.scope.clone(), logkeeper_proto::KeeperLease {
-        member: logkeeper_contract::SourceIncarnation { keeper: SOURCE, incarnation: 1 },
-        store_generation: origin.incarnation,
-        renewed_ms: u64::try_from(logkeeper_keeper::wall_us() / 1_000).unwrap(),
-        ttl_ms: 60_000, drift_ms: 10, address: "127.0.0.1:5448".into(),
-    }).unwrap();
+    store
+        .install_source_lease(
+            stream.scope.clone(),
+            logkeeper_proto::KeeperLease {
+                member: logkeeper_contract::SourceIncarnation {
+                    keeper: SOURCE,
+                    incarnation: 1,
+                },
+                store_generation: origin.incarnation,
+                renewed_ms: u64::try_from(logkeeper_keeper::wall_us() / 1_000).unwrap(),
+                ttl_ms: 60_000,
+                drift_ms: 10,
+                address: "127.0.0.1:5448".into(),
+            },
+        )
+        .unwrap();
     let cut = store.sample_source_cut(&stream.scope).unwrap();
     let membership = [SLOW, OTHER, FOREIGN, OTHER];
-    let forwarder = Arc::new(AdvanceForwarder::new(store.clone(), gate.clone(), stream.clone(), 1, &membership));
+    let forwarder = Arc::new(AdvanceForwarder::new(
+        store.clone(),
+        gate.clone(),
+        stream.clone(),
+        1,
+        &membership,
+    ));
     assert_eq!(forwarder.owners(), stream.owners(&membership).as_slice());
-    assert_eq!(forwarder.forward(SOURCE, &cut).await, Err(OwnerReadError::Invalid));
+    assert_eq!(
+        forwarder.forward(SOURCE, &cut).await,
+        Err(OwnerReadError::Invalid)
+    );
     let waiting = tokio::spawn({
         let forwarder = forwarder.clone();
         let cut = cut.clone();
         async move { forwarder.forward(SLOW, &cut).await }
     });
-    tokio::time::timeout(WAIT, gate.acknowledged.notified()).await.unwrap();
+    tokio::time::timeout(WAIT, gate.acknowledged.notified())
+        .await
+        .unwrap();
     assert!(!waiting.is_finished());
     let next_append = append.clone();
-    let appended = tokio::time::timeout(WAIT, tokio::task::spawn_blocking(move || next_append(2, chain))).await;
+    let appended = tokio::time::timeout(
+        WAIT,
+        tokio::task::spawn_blocking(move || next_append(2, chain)),
+    )
+    .await;
     if appended.is_err() {
         gate.release.notify_one();
     }
     let chain = appended.unwrap().unwrap();
-    assert_eq!(tokio::time::timeout(WAIT, forwarder.forward(OTHER, &cut)).await.unwrap(),
-        Ok(AdvanceDelivery::WatermarkDelivered));
+    assert_eq!(
+        tokio::time::timeout(WAIT, forwarder.forward(OTHER, &cut))
+            .await
+            .unwrap(),
+        Ok(AdvanceDelivery::WatermarkDelivered)
+    );
     gate.release.notify_one();
     assert_eq!(waiting.await.unwrap(), Err(OwnerReadError::Unavailable));
-    assert_eq!(forwarder.forward(SLOW, &cut).await, Ok(AdvanceDelivery::WatermarkDelivered));
-    assert_eq!(forwarder.forward(FOREIGN, &cut).await, Err(OwnerReadError::Invalid));
+    assert_eq!(
+        forwarder.forward(SLOW, &cut).await,
+        Ok(AdvanceDelivery::WatermarkDelivered)
+    );
+    assert_eq!(
+        forwarder.forward(FOREIGN, &cut).await,
+        Err(OwnerReadError::Invalid)
+    );
     let later = store.sample_source_cut(&stream.scope).unwrap();
-    assert_eq!(forwarder.forward(SLOW, &later).await, Ok(AdvanceDelivery::WatermarkDelivered));
-    let active = AdvanceForwarder::new(store.clone(), gate.clone(), stream.clone(), 1, &[SOURCE, SLOW, OTHER]);
-    assert_eq!(active.forward(SOURCE, &later).await, Ok(AdvanceDelivery::WatermarkDelivered));
-    let origin = active.replicate_checkpoint(SLOW, None).await.unwrap().unwrap();
+    assert_eq!(
+        forwarder.forward(SLOW, &later).await,
+        Ok(AdvanceDelivery::WatermarkDelivered)
+    );
+    let active = AdvanceForwarder::new(
+        store.clone(),
+        gate.clone(),
+        stream.clone(),
+        1,
+        &[SOURCE, SLOW, OTHER],
+    );
+    assert_eq!(
+        active.forward(SOURCE, &later).await,
+        Ok(AdvanceDelivery::WatermarkDelivered)
+    );
+    let origin = active
+        .replicate_checkpoint(SLOW, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((origin.owner, origin.seq), (SOURCE, 0));
-    let checkpoint = active.replicate_checkpoint(SLOW, Some(&origin)).await.unwrap().unwrap();
+    let checkpoint = active
+        .replicate_checkpoint(SLOW, Some(&origin))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((checkpoint.owner, checkpoint.seq), (SOURCE, 2));
-    assert_eq!(active.replicate_checkpoint(SLOW, Some(&checkpoint)).await, Ok(None));
-    let origin_elsewhere = active.replicate_checkpoint(OTHER, None).await.unwrap().unwrap();
+    assert_eq!(
+        active.replicate_checkpoint(SLOW, Some(&checkpoint)).await,
+        Ok(None)
+    );
+    let origin_elsewhere = active
+        .replicate_checkpoint(OTHER, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(origin_elsewhere, origin);
-    assert_eq!(active.replicate_checkpoint(OTHER, Some(&origin_elsewhere)).await, Ok(Some(checkpoint)));
-    let request = |cursor| SegRequest::ReadAdvances { delivered: None,
-        view: 1, stream: stream.clone(), interval: stream.range.clone(), cursor, limit: 1,
+    assert_eq!(
+        active
+            .replicate_checkpoint(OTHER, Some(&origin_elsewhere))
+            .await,
+        Ok(Some(checkpoint))
+    );
+    let request = |cursor| SegRequest::ReadAdvances {
+        delivered: None,
+        view: 1,
+        stream: stream.clone(),
+        interval: stream.range.clone(),
+        cursor,
+        limit: 1,
     };
     let SegReply::OwnerPage(first) = reader.call(SOURCE, request(None)).await.unwrap() else {
         panic!("source owner must return the first seal");
     };
     assert_eq!(first.next.owner, SOURCE);
     assert_eq!(first.entries[0].advance.src_seq, 1);
-    let SegReply::OwnerPage(translated) = reader.call(SLOW, request(Some(first.next))).await.unwrap() else {
+    let SegReply::OwnerPage(translated) =
+        reader.call(SLOW, request(Some(first.next))).await.unwrap()
+    else {
         panic!("replica must translate the issuing owner's cursor");
     };
     assert_eq!(translated.next.owner, SLOW);
     assert_eq!(translated.entries[0], first.entries[0]);
-    let SegReply::OwnerPage(second) = reader.call(SLOW, request(Some(translated.next))).await.unwrap() else {
+    let SegReply::OwnerPage(second) = reader
+        .call(SLOW, request(Some(translated.next)))
+        .await
+        .unwrap()
+    else {
         panic!("translated cursor must resume in replica order");
     };
     assert_eq!(second.entries[0].advance.src_seq, 2);
     assert_eq!(second.entries[0].advance.evidence.seal.last, Lsn(2));
     assert_eq!(
-        reader.call(SLOW, SegRequest::AdvancePosition { stream: stream.clone(), view: 1, hold: None }).await.unwrap(),
+        reader
+            .call(
+                SLOW,
+                SegRequest::AdvancePosition {
+                    stream: stream.clone(),
+                    view: 1,
+                    hold: None
+                }
+            )
+            .await
+            .unwrap(),
         SegReply::AdvancePosition(second.next.clone()),
     );
     let stop = tokio_util::sync::CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
     let routes = crate::forwarding::start(store.clone(), stop.clone(), &mut tasks);
     routes.publish(crate::forwarding::RoutingUpdate {
-        scope: stream.scope.clone(), epoch: 1, transport_revision: 0, transport: gate, view, predecessor: None,
+        scope: stream.scope.clone(),
+        epoch: 1,
+        transport_revision: 0,
+        transport: gate,
+        view,
+        predecessor: None,
     });
     let before = store.sample_source_cut(&stream.scope).unwrap();
-    assert!(matches!(active.forward(SLOW, &before).await, Ok(AdvanceDelivery::WatermarkDelivered)));
+    assert!(matches!(
+        active.forward(SLOW, &before).await,
+        Ok(AdvanceDelivery::WatermarkDelivered)
+    ));
     // A held tail read at a replica ends on the forwarded advance, well
     // before its bound.
     let held = SegRequest::AdvancePosition {
-        stream: stream.clone(), view: 1, hold: Some(logkeeper_proto::AdvanceHold::after(&second.next, 20_000)),
+        stream: stream.clone(),
+        view: 1,
+        hold: Some(logkeeper_proto::AdvanceHold::after(&second.next, 20_000)),
     };
     let started = tokio::time::Instant::now();
-    let (held, appended) = tokio::join!(reader.call(SLOW, held), tokio::task::spawn_blocking(move || append(3, chain)));
+    let (held, appended) = tokio::join!(
+        reader.call(SLOW, held),
+        tokio::task::spawn_blocking(move || append(3, chain))
+    );
     appended.unwrap();
-    assert!(matches!(held.unwrap(), SegReply::AdvancePosition(cursor) if cursor.seq == 3 && cursor.owner == SLOW));
+    assert!(
+        matches!(held.unwrap(), SegReply::AdvancePosition(cursor) if cursor.seq == 3 && cursor.owner == SLOW)
+    );
     assert!(started.elapsed() < WAIT);
     for owner in [SOURCE, SLOW, OTHER] {
         tokio::time::timeout(WAIT, async {
@@ -376,8 +600,8 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
 #[tokio::test]
 async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
     use logkeeper_contract::{
-        DbId, DbRef, KeeperId as ContractKeeperId, LOG_FORMAT, Lsn, Member, NodeId,
-        Predecessor, SegmentGenesis,
+        DbId, DbRef, KeeperId as ContractKeeperId, LOG_FORMAT, Lsn, Member, NodeId, Predecessor,
+        SegmentGenesis,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -388,7 +612,10 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
     std::fs::create_dir_all(&data_dir).unwrap();
 
     let (issuer, ca_pem_str, roots) = ca_pem();
-    let (cert1, key1) = cert_pem(&issuer, 10, PoolId::KEEPERS);
+    let mut renewal_due = CertificateParams::default();
+    renewal_due.not_before = rcgen::date_time_ymd(1970, 1, 1);
+    renewal_due.not_after = rcgen::date_time_ymd(2040, 1, 1);
+    let (cert1, key1) = cert_pem_with_params(&issuer, 10, PoolId::KEEPERS, renewal_due);
     std::fs::write(&ca_path, &ca_pem_str).unwrap();
     std::fs::write(&cert_path, &cert1).unwrap();
     std::fs::write(&key_path, &key1).unwrap();
@@ -399,6 +626,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
     let cfg = Config {
         keeper: uuid::Uuid::from_u128(10),
         listen: addr,
+        in_flight_memory_mib: 256,
         metrics_listen: None,
         metrics_bearer_token_file: None,
         data: data_dir,
@@ -406,7 +634,6 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
         certificate: cert_path.clone(),
         private_key: key_path.clone(),
         ca: ca_path.clone(),
-        sync_mode: SyncMode::Full,
         quiet_ms: 100,
         capacity: 128,
         draining: false,
@@ -418,10 +645,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
     let server = tokio::spawn(cfg.serve(listener, stop.clone()));
 
     let client_id = keeper(&issuer, &roots, 99, "p");
-    let discovery = Arc::new(StaticDiscovery::new([(
-        KeeperId(10),
-        addr.to_string(),
-    )]));
+    let discovery = Arc::new(StaticDiscovery::new([(KeeperId(10), addr.to_string())]));
     let transport = connect(client_id.clone(), discovery);
     let port = TransportPort::new(transport);
     let verifier = client_id.identity_verifier();
@@ -440,9 +664,18 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
         base: Lsn(1),
         predecessor: Predecessor::Empty,
         members: vec![
-            Member { keeper: ContractKeeperId(10), zone: Zone::new("z1").unwrap() },
-            Member { keeper: ContractKeeperId(11), zone: Zone::new("z2").unwrap() },
-            Member { keeper: ContractKeeperId(12), zone: Zone::new("z3").unwrap() },
+            Member {
+                keeper: ContractKeeperId(10),
+                zone: Zone::new("z1").unwrap(),
+            },
+            Member {
+                keeper: ContractKeeperId(11),
+                zone: Zone::new("z2").unwrap(),
+            },
+            Member {
+                keeper: ContractKeeperId(12),
+                zone: Zone::new("z3").unwrap(),
+            },
         ],
         masking_base: Lsn(0),
         nonce: segment_nonce(suffix),
@@ -452,15 +685,19 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
     let g1 = make_genesis(1);
     let s1 = g1.id();
     assert!(matches!(
-        port.call(ContractKeeperId(10), SegRequest::Genesis { genesis: g1 }).await,
+        port.call(ContractKeeperId(10), SegRequest::Genesis { genesis: g1 })
+            .await,
         Ok(SegReply::Created)
     ));
-    let Ok(SegReply::State(state1)) =
-        port.call(ContractKeeperId(10), SegRequest::Fence { segment: s1 }).await
+    let Ok(SegReply::State(state1)) = port
+        .call(ContractKeeperId(10), SegRequest::Fence { segment: s1 })
+        .await
     else {
         panic!("expected fenced reply before rotation");
     };
-    let first_sig = state1.signed_fenced(ContractKeeperId(10)).expect("signed fence reply before rotation");
+    let first_sig = state1
+        .signed_fenced(ContractKeeperId(10))
+        .expect("signed fence reply before rotation");
     assert!(first_sig.verifies(s1, &verifier));
 
     // 2. Renew the keeper's certificate on disk: re-issued for the same key
@@ -472,25 +709,28 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
     let g2 = make_genesis(2);
     let s2 = g2.id();
     assert!(matches!(
-        port.call(ContractKeeperId(10), SegRequest::Genesis { genesis: g2 }).await,
+        port.call(ContractKeeperId(10), SegRequest::Genesis { genesis: g2 })
+            .await,
         Ok(SegReply::Created)
     ));
     let mut second_sig = None;
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(25)).await;
-        let Ok(SegReply::State(state2)) =
-            port.call(ContractKeeperId(10), SegRequest::Fence { segment: s2 }).await
+        let Ok(SegReply::State(state2)) = port
+            .call(ContractKeeperId(10), SegRequest::Fence { segment: s2 })
+            .await
         else {
             continue;
         };
         if let Some(signed) = state2.signed_fenced(ContractKeeperId(10))
-            && signed.signature.chain != first_sig.signature.chain
+            && signed.signature.chain() != first_sig.signature.chain()
         {
             second_sig = Some(signed);
             break;
         }
     }
-    let second_sig = second_sig.expect("keeper hot-reloaded its identity and signed with the new chain");
+    let second_sig =
+        second_sig.expect("keeper hot-reloaded its identity and signed with the new chain");
     assert!(second_sig.verifies(s2, &verifier));
     // The pre-rotation fence signature still verifies.
     assert!(first_sig.verifies(s1, &verifier));
@@ -520,7 +760,7 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
         .iter()
         .map(|c| c.as_ref().to_vec())
         .collect::<Vec<_>>();
-    assert_eq!(presented, second_sig.signature.chain);
+    assert_eq!(presented, second_sig.signature.chain());
 
     stop.cancel();
     server.await.unwrap().unwrap();
@@ -528,11 +768,11 @@ async fn live_keeper_hot_reloads_tls_and_signing_identity_when_files_change() {
 
 #[tokio::test]
 async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
-    use logkeeper_proto::SegRefusal;
     use logkeeper_contract::{
-        DbId, DbRef, KeeperId as ContractKeeperId, LOG_FORMAT, Lsn, Member, NodeId,
-        Predecessor, SegmentGenesis,
+        DbId, DbRef, KeeperId as ContractKeeperId, LOG_FORMAT, Lsn, Member, NodeId, Predecessor,
+        SegmentGenesis,
     };
+    use logkeeper_proto::SegRefusal;
 
     let dir = tempfile::tempdir().unwrap();
     let (issuer, ca_pem_str, roots) = ca_pem();
@@ -549,6 +789,7 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
         Config {
             keeper: uuid::Uuid::from_u128(10),
             listen: addr,
+            in_flight_memory_mib: 256,
             metrics_listen: None,
             metrics_bearer_token_file: None,
             data: dir.path().join("data"),
@@ -556,7 +797,6 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
             certificate,
             private_key,
             ca: ca_path,
-            sync_mode: SyncMode::Full,
             quiet_ms: 100,
             capacity: 128,
             draining: false,
@@ -603,7 +843,9 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
     let g = genesis(&writer, "p", 1);
     let segment = g.id();
     assert_eq!(
-        writer_port.call(k10, SegRequest::Genesis { genesis: g }).await,
+        writer_port
+            .call(k10, SegRequest::Genesis { genesis: g })
+            .await,
         Ok(SegReply::Created)
     );
     // A reader of the same cell and pool, also without a role SAN.
@@ -615,12 +857,19 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
     // Same cell, another pool: the segment's pool decides.
     let stranger = issue(&issuer, &roots, 22, "c", "q", &[]);
     assert_eq!(
-        port(&stranger).call(k10, SegRequest::Query { segment }).await,
+        port(&stranger)
+            .call(k10, SegRequest::Query { segment })
+            .await,
         Ok(SegReply::Refused(SegRefusal::NotInScope))
     );
     // Another cell: refused before any request, even for its own pool.
     let foreign = issue(&issuer, &roots, 23, "d", "p", &[]);
-    assert!(port(&foreign).call(k10, SegRequest::Query { segment }).await.is_err());
+    assert!(
+        port(&foreign)
+            .call(k10, SegRequest::Query { segment })
+            .await
+            .is_err()
+    );
     // Another keeper (pool `keepers`) gets no data-plane standing, and
     // no database lives in a reserved pool.
     let peer = issue(&issuer, &roots, 11, "c", PoolId::KEEPERS, &[]);
@@ -632,7 +881,12 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
     for reserved in [PoolId::KEEPERS, PoolId::CONTROL] {
         assert_eq!(
             peer_port
-                .call(k10, SegRequest::Genesis { genesis: genesis(&peer, reserved, 2) })
+                .call(
+                    k10,
+                    SegRequest::Genesis {
+                        genesis: genesis(&peer, reserved, 2)
+                    }
+                )
                 .await,
             Ok(SegReply::Refused(SegRefusal::NotInScope))
         );
@@ -646,14 +900,13 @@ async fn a_keeper_serves_its_cell_by_pool_and_refuses_other_cells() {
 async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
     let dir = tempfile::tempdir().unwrap();
     let (issuer, ca_pem_str, _) = ca_pem();
-    // Even with a `role:keeper` SAN, pool `p` is not a keeper.
+    // An application pool certificate cannot serve as a keeper.
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::default();
     params.subject_alt_names = [
         format!("urn:logkeeper:node:{}", uuid::Uuid::from_u128(10)),
         "urn:logkeeper:cell:c".into(),
         "urn:logkeeper:pool:p".into(),
-        "urn:logkeeper:role:keeper".into(),
     ]
     .into_iter()
     .map(|uri| SanType::URI(uri.try_into().unwrap()))
@@ -676,6 +929,7 @@ async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
     let refused = Config {
         keeper: uuid::Uuid::from_u128(10),
         listen: addr,
+        in_flight_memory_mib: 256,
         metrics_listen: None,
         metrics_bearer_token_file: None,
         data: dir.path().join("data"),
@@ -683,7 +937,6 @@ async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
         certificate,
         private_key,
         ca: ca_path,
-        sync_mode: SyncMode::Full,
         quiet_ms: 100,
         capacity: 128,
         draining: false,
@@ -702,7 +955,9 @@ async fn a_node_pool_certificate_neither_serves_nor_passes_as_a_keeper() {
 /// delivery can be controlled independently of the scheduler and the clock.
 struct ViewTestTransport {
     caller: logkeeper_contract::Caller,
-    endpoints: Arc<std::sync::RwLock<std::collections::HashMap<KeeperId, Arc<logkeeper_keeper::SegmentStore>>>>,
+    endpoints: Arc<
+        std::sync::RwLock<std::collections::HashMap<KeeperId, Arc<logkeeper_keeper::SegmentStore>>>,
+    >,
     block_markers: Arc<AtomicBool>,
     hold_watermarks: Option<Arc<HoldViewWatermarks>>,
 }
@@ -715,43 +970,75 @@ struct HoldViewWatermarks {
 }
 
 impl Transport for ViewTestTransport {
-    fn identity_id(&self) -> IdentityId { self.caller.key }
-    fn node_id(&self) -> NodeId { self.caller.node }
+    fn identity_id(&self) -> IdentityId {
+        self.caller.key
+    }
+    fn node_id(&self) -> NodeId {
+        self.caller.node
+    }
 
-    fn call(&self, keeper: KeeperId, request: Request) -> BoxFuture<'_, Result<Reply, TransportError>> {
+    fn call(
+        &self,
+        keeper: KeeperId,
+        body: bytes::Bytes,
+    ) -> BoxFuture<'_, Result<bytes::Bytes, TransportError>> {
         Box::pin(async move {
-            let Request::Segment { body } = request;
-            let request = wire::decode_request(&body).ok_or_else(|| TransportError::Protocol("test request".into()))?;
-            if self.block_markers.load(Ordering::Acquire) && matches!(&request, SegRequest::OwnerAdvance {
+            let request = wire::decode_request(&body)
+                .ok_or_else(|| TransportError::Protocol("test request".into()))?;
+            if self.block_markers.load(Ordering::Acquire)
+                && matches!(&request, SegRequest::OwnerAdvance {
                 stream, mutation: OwnerMutation::Boundary(marker), ..
-            } if stream != &marker.predecessor) {
+            } if stream != &marker.predecessor)
+            {
                 return Err(TransportError::Unreachable);
             }
             if let Some(hold) = &self.hold_watermarks
-                && keeper == hold.owner && !hold.released.load(Ordering::Acquire)
-                && matches!(&request, SegRequest::OwnerAdvance { view: 2, mutation: OwnerMutation::Watermark { .. }, .. })
+                && keeper == hold.owner
+                && !hold.released.load(Ordering::Acquire)
+                && matches!(
+                    &request,
+                    SegRequest::OwnerAdvance {
+                        view: 2,
+                        mutation: OwnerMutation::Watermark { .. },
+                        ..
+                    }
+                )
             {
                 let _ = hold.attempts.send(self.caller.node);
                 return Err(TransportError::Unreachable);
             }
             if let Some(hold) = &self.hold_watermarks
                 && self.caller.node.0 == hold.owner.0
-                && let SegRequest::OwnerAdvance { mutation: OwnerMutation::Catchup { generation }, .. } = &request
+                && let SegRequest::OwnerAdvance {
+                    mutation: OwnerMutation::Catchup { generation },
+                    ..
+                } = &request
             {
                 let _ = hold.catchups.send((keeper, *generation));
             }
-            let store = self.endpoints.read().unwrap().get(&keeper).cloned().ok_or(TransportError::Unreachable)?;
+            let store = self
+                .endpoints
+                .read()
+                .unwrap()
+                .get(&keeper)
+                .cloned()
+                .ok_or(TransportError::Unreachable)?;
             let caller = self.caller.clone();
-            let reply = tokio::task::spawn_blocking(move || store.step(&caller, request)).await.unwrap()
+            let reply = tokio::task::spawn_blocking(move || store.step(&caller, request))
+                .await
+                .unwrap()
                 .map_err(|error| TransportError::Protocol(error.to_string()))?;
-            Ok(Reply::Segment { body: wire::encode_reply(&reply).into() })
+            Ok(wire::encode_reply(&reply).into())
         })
     }
 }
 
 #[tokio::test]
 async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
-    use std::{collections::{HashMap, HashSet}, sync::{RwLock, atomic::AtomicI64}};
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::{RwLock, atomic::AtomicI64},
+    };
 
     use logkeeper_contract::{AdvanceStream, Caller, Scope, SourceIncarnation};
     use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
@@ -759,20 +1046,47 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
 
     const WATERMARK_INTERVAL: Duration = Duration::from_secs(1);
     let root = tempfile::tempdir().unwrap();
-    let scope = Scope { cell: CellId::new("c").unwrap(), pool: PoolId::new("p").unwrap() };
-    let stream = AdvanceStream { scope: scope.clone(), birth: 1, range: Default::default() };
-    let member = |id: u128, epoch: u64| SourceIncarnation { keeper: KeeperId(id), incarnation: (u128::from(epoch) << 64) | id };
+    let scope = Scope {
+        cell: CellId::new("c").unwrap(),
+        pool: PoolId::new("p").unwrap(),
+    };
+    let stream = AdvanceStream {
+        scope: scope.clone(),
+        birth: 1,
+        range: Default::default(),
+    };
+    let member = |id: u128, epoch: u64| SourceIncarnation {
+        keeper: KeeperId(id),
+        incarnation: (u128::from(epoch) << 64) | id,
+    };
     let members = [member(1, 1), member(2, 1), member(3, 2)];
     let owner = members[0].keeper;
     let time = logkeeper_keeper::wall_us();
     let clock = Arc::new(AtomicI64::new(time));
     let (attempts, mut attempted) = tokio::sync::mpsc::unbounded_channel();
     let (catchups, mut caught_up) = tokio::sync::mpsc::unbounded_channel();
-    let hold = Arc::new(HoldViewWatermarks { owner, released: AtomicBool::new(false), attempts, catchups });
+    let hold = Arc::new(HoldViewWatermarks {
+        owner,
+        released: AtomicBool::new(false),
+        attempts,
+        catchups,
+    });
     let endpoints = Arc::new(RwLock::new(HashMap::new()));
-    let caller = |id, pool| Caller { key: [7; 32], node: NodeId(id), scope: Scope { pool, cell: scope.cell.clone() } };
+    let caller = |id, pool| Caller {
+        key: [7; 32],
+        node: NodeId(id),
+        scope: Scope {
+            pool,
+            cell: scope.cell.clone(),
+        },
+    };
     let transport = |caller| -> Arc<dyn Transport> {
-        Arc::new(ViewTestTransport { caller, endpoints: endpoints.clone(), block_markers: Arc::default(), hold_watermarks: Some(hold.clone()) })
+        Arc::new(ViewTestTransport {
+            caller,
+            endpoints: endpoints.clone(),
+            block_markers: Arc::default(),
+            hold_watermarks: Some(hold.clone()),
+        })
     };
     let reader = TransportPort::new(transport(caller(90, scope.pool.clone())));
     let ready = |view| {
@@ -780,14 +1094,28 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
         let stream = &stream;
         async move {
             loop {
-                match reader.call(owner, SegRequest::ReadAdvances { delivered: None,
-                    stream: stream.clone(), view, cursor: None, interval: stream.range.clone(), limit: 1,
-                }).await.unwrap() {
+                match reader
+                    .call(
+                        owner,
+                        SegRequest::ReadAdvances {
+                            delivered: None,
+                            stream: stream.clone(),
+                            view,
+                            cursor: None,
+                            interval: stream.range.clone(),
+                            limit: 1,
+                        },
+                    )
+                    .await
+                    .unwrap()
+                {
                     SegReply::OwnerPage(page) => {
                         assert!(page.entries.is_empty());
                         return page.complete_through.unwrap();
                     }
-                    SegReply::Refused(SegRefusal::Busy) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    SegReply::Refused(SegRefusal::Busy) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await
+                    }
                     other => panic!("unexpected idle owner response {other:?}"),
                 }
             }
@@ -798,113 +1126,248 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
     let mut sources = Vec::new();
     for member in members {
         let keeper = member.keeper;
-        let settings = StoreSettings::new(KeeperIdentity::unsigned(keeper, Zone::new("z").unwrap(), Some(scope.cell.clone())), 100);
+        let settings = StoreSettings::new(
+            KeeperIdentity::unsigned(keeper, Zone::new("z").unwrap(), Some(scope.cell.clone())),
+            100,
+        );
         let clock = clock.clone();
-        let store = Arc::new(SegmentStore::open_with_clock(&root.path().join(keeper.0.to_string()), settings,
-            Arc::new(move || clock.load(Ordering::Acquire))).unwrap());
-        store.install_source_lease(scope.clone(), KeeperLease {
-            member, store_generation: store.outbox_origin(&scope).unwrap().incarnation,
-            renewed_ms: u64::try_from(time / 1_000).unwrap(), ttl_ms: 60_000, drift_ms: 1,
-            address: "127.0.0.1:5448".into(),
-        }).unwrap();
+        let store = Arc::new(
+            SegmentStore::open_with_clock(
+                &root.path().join(keeper.0.to_string()),
+                settings,
+                Arc::new(move || clock.load(Ordering::Acquire)),
+            )
+            .unwrap(),
+        );
+        store
+            .install_source_lease(
+                scope.clone(),
+                KeeperLease {
+                    member,
+                    store_generation: store.outbox_origin(&scope).unwrap().incarnation,
+                    renewed_ms: u64::try_from(time / 1_000).unwrap(),
+                    ttl_ms: 60_000,
+                    drift_ms: 1,
+                    address: "127.0.0.1:5448".into(),
+                },
+            )
+            .unwrap();
         endpoints.write().unwrap().insert(keeper, store.clone());
         let routes = crate::forwarding::start(store.clone(), stop.clone(), &mut tasks);
-        sources.push((store, routes, transport(caller(keeper.0, PoolId::new(PoolId::KEEPERS).unwrap()))));
+        sources.push((
+            store,
+            routes,
+            transport(caller(keeper.0, PoolId::new(PoolId::KEEPERS).unwrap())),
+        ));
     }
 
-    let initial = ViewSnapshot { members: members[..2].to_vec(), transitions: Vec::new(),
-        ranges: vec![RangeId { birth: stream.birth, bounds: stream.range.clone() }] };
+    let initial = ViewSnapshot {
+        members: members[..2].to_vec(),
+        transitions: Vec::new(),
+        ranges: vec![RangeId {
+            birth: stream.birth,
+            bounds: stream.range.clone(),
+        }],
+    };
     let publish = |epoch, view: &ViewSnapshot, predecessor: Option<(u64, ViewSnapshot)>| {
         for (store, _, _) in &sources[..view.members.len()] {
             store.install_owner_view(scope.clone(), epoch, view);
         }
         for (_, routes, transport) in &sources[..view.members.len()] {
             routes.publish(crate::forwarding::RoutingUpdate {
-                scope: scope.clone(), epoch, transport_revision: 0, transport: transport.clone(),
-                view: view.clone(), predecessor: predecessor.clone(),
+                scope: scope.clone(),
+                epoch,
+                transport_revision: 0,
+                transport: transport.clone(),
+                view: view.clone(),
+                predecessor: predecessor.clone(),
             });
         }
     };
     publish(1, &initial, None::<(u64, ViewSnapshot)>);
-    assert_eq!(tokio::time::timeout(WATERMARK_INTERVAL, ready(1)).await.unwrap(), time);
-    let after = ViewSnapshot { members: members.to_vec(), ..initial.clone() };
+    assert_eq!(
+        tokio::time::timeout(WATERMARK_INTERVAL, ready(1))
+            .await
+            .unwrap(),
+        time
+    );
+    let after = ViewSnapshot {
+        members: members.to_vec(),
+        ..initial.clone()
+    };
     publish(2, &after, Some((1, initial)));
     tokio::time::timeout(WATERMARK_INTERVAL, async {
         let mut sources = HashSet::new();
         while sources.len() < members.len() {
             sources.insert(attempted.recv().await.unwrap());
         }
-    }).await.expect("every idle source tried to certify the new view");
+    })
+    .await
+    .expect("every idle source tried to certify the new view");
 
     let renewed_time = time + 1_000_000;
     clock.store(renewed_time, Ordering::Release);
     hold.released.store(true, Ordering::Release);
-    assert_eq!(tokio::time::timeout(WATERMARK_INTERVAL, ready(2)).await.unwrap(), renewed_time);
+    assert_eq!(
+        tokio::time::timeout(WATERMARK_INTERVAL, ready(2))
+            .await
+            .unwrap(),
+        renewed_time
+    );
 
     // Replace only the owner. The other sources have already certified this
     // view and receive neither a directory update nor any new appends.
     let clock_for_owner = clock.clone();
-    let settings = StoreSettings::new(KeeperIdentity::unsigned(owner, Zone::new("z").unwrap(), Some(scope.cell.clone())), 100);
-    let cold = Arc::new(SegmentStore::open_with_clock(&root.path().join("cold-owner"), settings,
-        Arc::new(move || clock_for_owner.load(Ordering::Acquire))).unwrap());
-    cold.install_source_lease(scope.clone(), KeeperLease {
-        member: members[0], store_generation: cold.outbox_origin(&scope).unwrap().incarnation,
-        renewed_ms: u64::try_from(time / 1_000).unwrap(), ttl_ms: 60_000, drift_ms: 1,
-        address: "127.0.0.1:5448".into(),
-    }).unwrap();
+    let settings = StoreSettings::new(
+        KeeperIdentity::unsigned(owner, Zone::new("z").unwrap(), Some(scope.cell.clone())),
+        100,
+    );
+    let cold = Arc::new(
+        SegmentStore::open_with_clock(
+            &root.path().join("cold-owner"),
+            settings,
+            Arc::new(move || clock_for_owner.load(Ordering::Acquire)),
+        )
+        .unwrap(),
+    );
+    cold.install_source_lease(
+        scope.clone(),
+        KeeperLease {
+            member: members[0],
+            store_generation: cold.outbox_origin(&scope).unwrap().incarnation,
+            renewed_ms: u64::try_from(time / 1_000).unwrap(),
+            ttl_ms: 60_000,
+            drift_ms: 1,
+            address: "127.0.0.1:5448".into(),
+        },
+    )
+    .unwrap();
     cold.install_owner_view(scope.clone(), 2, &after);
     let keeper_caller = caller(owner.0, PoolId::new(PoolId::KEEPERS).unwrap());
-    let SegReply::AdvancePosition(origin) = cold.step(&keeper_caller, SegRequest::OwnerAdvance {
-        stream: stream.clone(), view: 2, mutation: OwnerMutation::Origin,
-    }).unwrap() else { panic!("cold journal origin"); };
-    assert_eq!(cold.step(&caller(90, scope.pool.clone()), SegRequest::AdvancePosition {
-        stream: stream.clone(), view: 2, hold: None,
-    }).unwrap(), SegReply::Refused(SegRefusal::Busy));
+    let SegReply::AdvancePosition(origin) = cold
+        .step(
+            &keeper_caller,
+            SegRequest::OwnerAdvance {
+                stream: stream.clone(),
+                view: 2,
+                mutation: OwnerMutation::Origin,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("cold journal origin");
+    };
+    assert_eq!(
+        cold.step(
+            &caller(90, scope.pool.clone()),
+            SegRequest::AdvancePosition {
+                stream: stream.clone(),
+                view: 2,
+                hold: None,
+            }
+        )
+        .unwrap(),
+        SegReply::Refused(SegRefusal::Busy)
+    );
     endpoints.write().unwrap().insert(owner, cold.clone());
     let routes = crate::forwarding::start(cold, stop.clone(), &mut tasks);
     routes.publish(crate::forwarding::RoutingUpdate {
-        scope: scope.clone(), epoch: 2, transport_revision: 0, transport: transport(keeper_caller),
-        view: after, predecessor: None,
+        scope: scope.clone(),
+        epoch: 2,
+        transport_revision: 0,
+        transport: transport(keeper_caller),
+        view: after,
+        predecessor: None,
     });
     tokio::time::timeout(Duration::from_secs(8), async {
         while caught_up.recv().await.unwrap() != (members[1].keeper, origin.generation) {}
-    }).await.expect("cold owner asked a parked remote source to redeliver");
-    assert_eq!(tokio::time::timeout(Duration::from_secs(8), ready(2)).await.unwrap(), renewed_time);
+    })
+    .await
+    .expect("cold owner asked a parked remote source to redeliver");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(8), ready(2))
+            .await
+            .unwrap(),
+        renewed_time
+    );
 
     stop.cancel();
-    while let Some(done) = tasks.join_next().await { done.unwrap().unwrap(); }
+    while let Some(done) = tasks.join_next().await {
+        done.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
 async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() {
-    use std::{collections::{BTreeSet, HashMap}, sync::RwLock};
     use logkeeper_contract::{
-        AdvanceStream, BatchSeal, Caller, DbId, DbRef, FeedKey, FeedKeyRange, Lsn, Member, OwnerCursor, OwnerPage,
-        Predecessor, Scope, SegmentGenesis, Signer, SourceIncarnation, chain_base, chain_step, plain_root,
+        AdvanceStream, BatchSeal, Caller, DbId, DbRef, FeedKey, FeedKeyRange, Lsn, Member,
+        OwnerCursor, OwnerPage, Predecessor, Scope, SegmentGenesis, Signer, SourceIncarnation,
+        chain_base, chain_step, plain_root,
     };
     use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
     use logkeeper_proto::{KeeperLease, RangeChange, RangeId, SegRefusal, ViewSnapshot};
+    use std::{
+        collections::{BTreeSet, HashMap},
+        sync::RwLock,
+    };
 
-    type Workers = HashMap<KeeperId, (Arc<SegmentStore>, CancellationToken, crate::forwarding::RoutingPublisher, Arc<dyn Transport>)>;
+    type Workers = HashMap<
+        KeeperId,
+        (
+            Arc<SegmentStore>,
+            CancellationToken,
+            crate::forwarding::RoutingPublisher,
+            Arc<dyn Transport>,
+        ),
+    >;
     const WAIT: Duration = Duration::from_secs(8);
     let root = tempfile::tempdir().unwrap();
-    let scope = Scope { cell: CellId::new("c").unwrap(), pool: PoolId::new("p").unwrap() };
-    let parent = AdvanceStream { scope: scope.clone(), birth: 1, range: FeedKeyRange::default() };
-    let member = |keeper: KeeperId, view: u64| SourceIncarnation { keeper, incarnation: (u128::from(view) << 64) | keeper.0 };
+    let scope = Scope {
+        cell: CellId::new("c").unwrap(),
+        pool: PoolId::new("p").unwrap(),
+    };
+    let parent = AdvanceStream {
+        scope: scope.clone(),
+        birth: 1,
+        range: FeedKeyRange::default(),
+    };
+    let member = |keeper: KeeperId, view: u64| SourceIncarnation {
+        keeper,
+        incarnation: (u128::from(view) << 64) | keeper.0,
+    };
     let initial: Vec<_> = (10..14).map(|id| member(KeeperId(id), 1_u64)).collect();
     let joined = member(KeeperId(14), 2_u64);
-    let ids = |members: &[SourceIncarnation]| members.iter().map(|member| member.keeper).collect::<Vec<_>>();
+    let ids = |members: &[SourceIncarnation]| {
+        members
+            .iter()
+            .map(|member| member.keeper)
+            .collect::<Vec<_>>()
+    };
     let issued = parent.owners(&ids(&initial))[0];
     let backup = parent.owners(&ids(&initial))[1];
-    let non_owner = initial.iter().find(|source| !parent.owners(&ids(&initial)).contains(&source.keeper)).unwrap().keeper;
+    let non_owner = initial
+        .iter()
+        .find(|source| !parent.owners(&ids(&initial)).contains(&source.keeper))
+        .unwrap()
+        .keeper;
     let zone = |keeper: KeeperId| Zone::new(&format!("z{}", keeper.0)).unwrap();
     let endpoints = Arc::new(RwLock::new(HashMap::new()));
     let block_markers = Arc::new(AtomicBool::new(false));
     let caller = |node: u128, pool: PoolId| Caller {
-        key: [7; 32], node: NodeId(node), scope: Scope { pool, cell: scope.cell.clone() },
+        key: [7; 32],
+        node: NodeId(node),
+        scope: Scope {
+            pool,
+            cell: scope.cell.clone(),
+        },
     };
     let transport = |caller| -> Arc<dyn Transport> {
-        Arc::new(ViewTestTransport { caller, endpoints: endpoints.clone(), block_markers: block_markers.clone(), hold_watermarks: None })
+        Arc::new(ViewTestTransport {
+            caller,
+            endpoints: endpoints.clone(),
+            block_markers: block_markers.clone(),
+            hold_watermarks: None,
+        })
     };
     let reader = TransportPort::new(transport(caller(90, scope.pool.clone())));
     let writer = caller(91, scope.pool.clone());
@@ -912,72 +1375,159 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
     let mut workers = Workers::new();
     for source in initial.iter().copied().chain([joined]) {
         let keeper = source.keeper;
-        let settings = StoreSettings::new(KeeperIdentity::unsigned(keeper, zone(keeper), Some(scope.cell.clone())), 100);
-        let store = Arc::new(SegmentStore::open(&root.path().join(keeper.0.to_string()), settings).unwrap());
+        let settings = StoreSettings::new(
+            KeeperIdentity::unsigned(keeper, zone(keeper), Some(scope.cell.clone())),
+            100,
+        );
+        let store = Arc::new(
+            SegmentStore::open(&root.path().join(keeper.0.to_string()), settings).unwrap(),
+        );
         let origin = store.outbox_origin(&scope).unwrap();
-        store.install_source_lease(scope.clone(), KeeperLease {
-            member: source, store_generation: origin.incarnation,
-            renewed_ms: u64::try_from(logkeeper_keeper::wall_us() / 1_000).unwrap(), ttl_ms: 60_000, drift_ms: 5,
-            address: "127.0.0.1:5448".into(),
-        }).unwrap();
+        store
+            .install_source_lease(
+                scope.clone(),
+                KeeperLease {
+                    member: source,
+                    store_generation: origin.incarnation,
+                    renewed_ms: u64::try_from(logkeeper_keeper::wall_us() / 1_000).unwrap(),
+                    ttl_ms: 60_000,
+                    drift_ms: 5,
+                    address: "127.0.0.1:5448".into(),
+                },
+            )
+            .unwrap();
         endpoints.write().unwrap().insert(keeper, store.clone());
         let stop = CancellationToken::new();
         let routes = crate::forwarding::start(store.clone(), stop.clone(), &mut tasks);
-        workers.insert(keeper, (store, stop, routes, transport(caller(keeper.0, PoolId::new(PoolId::KEEPERS).unwrap()))));
+        workers.insert(
+            keeper,
+            (
+                store,
+                stop,
+                routes,
+                transport(caller(keeper.0, PoolId::new(PoolId::KEEPERS).unwrap())),
+            ),
+        );
     }
 
     let install = |view: u64, snapshot: &ViewSnapshot, workers: &Workers| {
         for source in &snapshot.members {
             let (store, _, _, _) = &workers[&source.keeper];
-            for change in snapshot.transitions.iter().filter(|change| change.view == view) {
-                store.apply_source_transition(&change.scoped(&scope), *source).unwrap();
+            for change in snapshot
+                .transitions
+                .iter()
+                .filter(|change| change.view == view)
+            {
+                store
+                    .apply_source_transition(&change.scoped(&scope), *source)
+                    .unwrap();
             }
             store.install_owner_view(scope.clone(), view, snapshot);
         }
     };
-    let publish = |view, snapshot: &ViewSnapshot, predecessor: Option<(u64, ViewSnapshot)>, workers: &Workers| {
+    let publish = |view,
+                   snapshot: &ViewSnapshot,
+                   predecessor: Option<(u64, ViewSnapshot)>,
+                   workers: &Workers| {
         for source in &snapshot.members {
             let (_, _, routes, transport) = &workers[&source.keeper];
             routes.publish(crate::forwarding::RoutingUpdate {
-                scope: scope.clone(), epoch: view, transport_revision: 0, transport: transport.clone(),
-                view: snapshot.clone(), predecessor: predecessor.clone(),
+                scope: scope.clone(),
+                epoch: view,
+                transport_revision: 0,
+                transport: transport.clone(),
+                view: snapshot.clone(),
+                predecessor: predecessor.clone(),
             });
         }
     };
-    let range = |stream: &AdvanceStream| RangeId { birth: stream.birth, bounds: stream.range.clone() };
-    let before = ViewSnapshot { members: initial, ranges: vec![range(&parent)], transitions: Vec::new() };
+    let range = |stream: &AdvanceStream| RangeId {
+        birth: stream.birth,
+        bounds: stream.range.clone(),
+    };
+    let before = ViewSnapshot {
+        members: initial,
+        ranges: vec![range(&parent)],
+        transitions: Vec::new(),
+    };
     install(1, &before, &workers);
     publish(1, &before, None, &workers);
 
-    let signer = Signer::generate();
+    let signer = Signer::generate().unwrap();
     let genesis = SegmentGenesis {
-        format: logkeeper_contract::LOG_FORMAT, feed_key: FeedKey::new(b"a".to_vec()).unwrap(),
-        db: DbRef { cell: scope.cell.clone(), pool: scope.pool.clone(), db: DbId(1) },
-        writer: writer.key, writer_node: writer.node, segment_key: signer.public_key(), base: Lsn(1),
-        predecessor: Predecessor::Empty, masking_base: Lsn(0), nonce: segment_nonce(1),
-        members: [issued, backup, non_owner].into_iter().map(|keeper| Member { keeper, zone: zone(keeper) }).collect(),
+        format: logkeeper_contract::LOG_FORMAT,
+        feed_key: FeedKey::new(b"a".to_vec()).unwrap(),
+        db: DbRef {
+            cell: scope.cell.clone(),
+            pool: scope.pool.clone(),
+            db: DbId(1),
+        },
+        writer: writer.key,
+        writer_node: writer.node,
+        segment_key: signer.public_key(),
+        base: Lsn(1),
+        predecessor: Predecessor::Empty,
+        masking_base: Lsn(0),
+        nonce: segment_nonce(1),
+        members: [issued, backup, non_owner]
+            .into_iter()
+            .map(|keeper| Member {
+                keeper,
+                zone: zone(keeper),
+            })
+            .collect(),
     };
     for keeper in [issued, backup, non_owner] {
-        assert_eq!(workers[&keeper].0.step(&writer, SegRequest::Genesis { genesis: genesis.clone() }).unwrap(), SegReply::Created);
+        assert_eq!(
+            workers[&keeper]
+                .0
+                .step(
+                    &writer,
+                    SegRequest::Genesis {
+                        genesis: genesis.clone()
+                    }
+                )
+                .unwrap(),
+            SegReply::Created
+        );
     }
     let segment = genesis.id();
     let append = |at, previous, targets: &[KeeperId]| {
         let record = logkeeper_testkit::sealed_fixture(false, b"view mutation");
         let chain = chain_step(&previous, &record);
         let plain = plain_root(Lsn(at), [record.plain_commit].into_iter()).unwrap();
-        let seal = BatchSeal::sign_batch(&signer, segment, Lsn(at), Lsn(at - 1), previous, chain, plain, Lsn(at - 1));
+        let seal = BatchSeal::sign_batch(
+            &signer,
+            segment,
+            Lsn(at),
+            Lsn(at - 1),
+            previous,
+            chain,
+            plain,
+            Lsn(at - 1),
+        );
         for keeper in targets {
             let store = endpoints.read().unwrap()[keeper].clone();
-            assert!(matches!(store.step(&writer, SegRequest::Append { segment, at: Lsn(at), records: vec![record.clone()], seal }).unwrap(),
-                SegReply::Accepted { accepted, .. } if accepted == Lsn(at)));
+            assert!(
+                matches!(store.step(&writer, SegRequest::Append { segment, at: Lsn(at), records: vec![record.clone()], seal }).unwrap(),
+                SegReply::Accepted { accepted, .. } if accepted == Lsn(at))
+            );
         }
         chain
     };
-    let read = |view, stream: &AdvanceStream, cursor, limit| SegRequest::ReadAdvances { delivered: None,
-        stream: stream.clone(), view, cursor, interval: stream.range.clone(), limit,
+    let read = |view, stream: &AdvanceStream, cursor, limit| SegRequest::ReadAdvances {
+        delivered: None,
+        stream: stream.clone(),
+        view,
+        cursor,
+        interval: stream.range.clone(),
+        limit,
     };
     async fn page(
-        reader: &TransportPort, owner: KeeperId, request: SegRequest, until: impl Fn(&OwnerPage) -> bool,
+        reader: &TransportPort,
+        owner: KeeperId,
+        request: SegRequest,
+        until: impl Fn(&OwnerPage) -> bool,
     ) -> OwnerPage {
         tokio::time::timeout(WAIT, async {
             loop {
@@ -988,124 +1538,274 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("owner advances from production workers")
+        })
+        .await
+        .expect("owner advances from production workers")
     }
-    let ends = |page: &OwnerPage| page.entries.iter().map(|entry| entry.advance.evidence.seal.last.0).collect::<BTreeSet<_>>();
+    let ends = |page: &OwnerPage| {
+        page.entries
+            .iter()
+            .map(|entry| entry.advance.evidence.seal.last.0)
+            .collect::<BTreeSet<_>>()
+    };
     let chain = append(1, chain_base(segment), &[issued, backup, non_owner]);
-    let first = page(&reader, issued, read(1, &parent, None, 10), |page| page.entries.len() == 3).await;
-    assert_eq!(first.entries.iter().map(|entry| entry.advance.source.keeper).collect::<BTreeSet<_>>(),
-        [issued, backup, non_owner].into(), "every WAL acceptor forwarded, including the non-owner");
-    let saved = page(&reader, issued, read(1, &parent, None, 1), |_| true).await.next;
-    page(&reader, backup, read(1, &parent, Some(saved.clone()), 10), |page| !page.entries.is_empty()).await;
+    let first = page(&reader, issued, read(1, &parent, None, 10), |page| {
+        page.entries.len() == 3
+    })
+    .await;
+    assert_eq!(
+        first
+            .entries
+            .iter()
+            .map(|entry| entry.advance.source.keeper)
+            .collect::<BTreeSet<_>>(),
+        [issued, backup, non_owner].into(),
+        "every WAL acceptor forwarded, including the non-owner"
+    );
+    let saved = page(&reader, issued, read(1, &parent, None, 1), |_| true)
+        .await
+        .next;
+    page(
+        &reader,
+        backup,
+        read(1, &parent, Some(saved.clone()), 10),
+        |page| !page.entries.is_empty(),
+    )
+    .await;
 
     let mut after_join = before.clone();
     after_join.members.push(joined);
     install(2, &after_join, &workers);
     let join_owner = parent.owners(&ids(&after_join.members))[0];
-    assert_eq!(reader.call(join_owner, read(2, &parent, Some(saved.clone()), 10)).await.unwrap(),
-        SegReply::Refused(SegRefusal::Busy), "a missing member cannot certify a new view");
+    assert_eq!(
+        reader
+            .call(join_owner, read(2, &parent, Some(saved.clone()), 10))
+            .await
+            .unwrap(),
+        SegReply::Refused(SegRefusal::Busy),
+        "a missing member cannot certify a new view"
+    );
     publish(2, &after_join, Some((1, before.clone())), &workers);
-    let ready = page(&reader, join_owner, read(2, &parent, Some(saved.clone()), 10), |page| page.complete_through.is_some()).await;
+    let ready = page(
+        &reader,
+        join_owner,
+        read(2, &parent, Some(saved.clone()), 10),
+        |page| page.complete_through.is_some(),
+    )
+    .await;
     assert_eq!(ends(&ready), [1].into());
 
     let (_, stop, _, _) = workers.remove(&issued).unwrap();
     stop.cancel();
     endpoints.write().unwrap().remove(&issued);
-    assert!(matches!(reader.call(issued, read(2, &parent, Some(saved.clone()), 10)).await, Err(TransportError::Unreachable)));
+    assert!(matches!(
+        reader
+            .call(issued, read(2, &parent, Some(saved.clone()), 10))
+            .await,
+        Err(TransportError::Unreachable)
+    ));
     let mut after_leave = after_join.clone();
     after_leave.members.retain(|source| source.keeper != issued);
     install(3, &after_leave, &workers);
     publish(3, &after_leave, Some((2, after_join)), &workers);
     let chain = append(2, chain, &[backup, non_owner]);
     let owner = parent.owners(&ids(&after_leave.members))[0];
-    let continued = page(&reader, owner, read(3, &parent, Some(saved), 10), |page| ends(page).contains(&2)).await;
+    let continued = page(&reader, owner, read(3, &parent, Some(saved), 10), |page| {
+        ends(page).contains(&2)
+    })
+    .await;
     assert_eq!(continued.next.owner, owner);
     let leaf_cursor = continued.next;
 
     let point = FeedKey::new(b"m".to_vec()).unwrap();
-    let left = AdvanceStream { birth: 4, range: FeedKeyRange { start: parent.range.start.clone(), end: Some(point.clone()) }, ..parent.clone() };
-    let right = AdvanceStream { birth: 4, range: FeedKeyRange { start: point, end: None }, ..parent.clone() };
+    let left = AdvanceStream {
+        birth: 4,
+        range: FeedKeyRange {
+            start: parent.range.start.clone(),
+            end: Some(point.clone()),
+        },
+        ..parent.clone()
+    };
+    let right = AdvanceStream {
+        birth: 4,
+        range: FeedKeyRange {
+            start: point,
+            end: None,
+        },
+        ..parent.clone()
+    };
     let mut split = after_leave.clone();
     split.ranges = vec![range(&left), range(&right)];
-    split.transitions.push(RangeChange { view: 4, before: vec![range(&parent)], after: split.ranges.clone() });
+    split.transitions.push(RangeChange {
+        view: 4,
+        before: vec![range(&parent)],
+        after: split.ranges.clone(),
+    });
     block_markers.store(true, Ordering::Release);
     install(4, &split, &workers);
     publish(4, &split, Some((3, after_leave)), &workers);
     let chain = append(3, chain, &[backup, non_owner]);
     let left_owner = left.owners(&ids(&split.members))[0];
-    assert_eq!(reader.call(left_owner, read(4, &left, None, 10)).await.unwrap(), SegReply::Refused(SegRefusal::Busy));
+    assert_eq!(
+        reader
+            .call(left_owner, read(4, &left, None, 10))
+            .await
+            .unwrap(),
+        SegReply::Refused(SegRefusal::Busy)
+    );
     block_markers.store(false, Ordering::Release);
-    let terminal = page(&reader, owner, read(4, &parent, Some(leaf_cursor), 10), |page| !page.successors.is_empty()).await;
-    assert!(terminal.entries.is_empty(), "the post-cut append must not reach the predecessor");
-    assert_eq!(terminal.successors.iter().map(|cursor| &cursor.stream).collect::<Vec<_>>(), vec![&left, &right]);
+    let terminal = page(
+        &reader,
+        owner,
+        read(4, &parent, Some(leaf_cursor), 10),
+        |page| !page.successors.is_empty(),
+    )
+    .await;
+    assert!(
+        terminal.entries.is_empty(),
+        "the post-cut append must not reach the predecessor"
+    );
+    assert_eq!(
+        terminal
+            .successors
+            .iter()
+            .map(|cursor| &cursor.stream)
+            .collect::<Vec<_>>(),
+        vec![&left, &right]
+    );
     let mut origins = terminal.successors.into_iter();
     let left_origin = origins.next().unwrap();
     let right_origin = origins.next().unwrap();
-    let resumed = page(&reader, left_owner, read(4, &left, Some(left_origin), 10), |page| !page.entries.is_empty()).await;
+    let resumed = page(
+        &reader,
+        left_owner,
+        read(4, &left, Some(left_origin), 10),
+        |page| !page.entries.is_empty(),
+    )
+    .await;
     assert_eq!(ends(&resumed), [3].into());
 
     let merged = AdvanceStream { birth: 5, ..parent };
     let mut merge = split.clone();
     merge.ranges = vec![range(&merged)];
-    merge.transitions.push(RangeChange { view: 5, before: split.ranges.clone(), after: merge.ranges.clone() });
+    merge.transitions.push(RangeChange {
+        view: 5,
+        before: split.ranges.clone(),
+        after: merge.ranges.clone(),
+    });
     install(5, &merge, &workers);
     publish(5, &merge, Some((4, split)), &workers);
     append(4, chain, &[backup, non_owner]);
     let terminal_of = |saved: OwnerCursor| {
         let old_owner = saved.owner;
         let request = read(5, &saved.stream.clone(), Some(saved), 10);
-        page(&reader, old_owner, request, |page| !page.successors.is_empty())
+        page(&reader, old_owner, request, |page| {
+            !page.successors.is_empty()
+        })
     };
-    let (left_terminal, right_terminal) = tokio::join!(terminal_of(resumed.next), terminal_of(right_origin));
+    let (left_terminal, right_terminal) =
+        tokio::join!(terminal_of(resumed.next), terminal_of(right_origin));
     assert!(left_terminal.entries.is_empty() && right_terminal.entries.is_empty());
     assert_eq!(left_terminal.successors[0].stream, merged);
     assert_eq!(right_terminal.successors[0].stream, merged);
     let start = left_terminal.successors.into_iter().next().unwrap();
-    let page = page(&reader, start.owner, read(5, &merged, Some(start), 10), |page| !page.entries.is_empty()).await;
+    let page = page(
+        &reader,
+        start.owner,
+        read(5, &merged, Some(start), 10),
+        |page| !page.entries.is_empty(),
+    )
+    .await;
     assert_eq!(ends(&page), [4].into());
-    for (_, stop, _, _) in workers.values() { stop.cancel(); }
-    while let Some(done) = tasks.join_next().await { done.unwrap().unwrap(); }
+    for (_, stop, _, _) in workers.values() {
+        stop.cancel();
+    }
+    while let Some(done) = tasks.join_next().await {
+        done.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
 async fn graceful_directory_drain_waits_for_every_owner_acknowledgement() {
-    use std::{collections::HashMap, sync::RwLock};
     use logkeeper_contract::{Caller, Scope, SourceIncarnation};
     use logkeeper_keeper::{KeeperIdentity, SegmentStore, StoreSettings};
     use logkeeper_proto::{KeeperLease, RangeId, ViewSnapshot};
+    use std::{collections::HashMap, sync::RwLock};
 
     let root = tempfile::tempdir().unwrap();
-    let scope = Scope { cell: CellId::new("c").unwrap(), pool: PoolId::new("p").unwrap() };
-    let source = SourceIncarnation { keeper: KeeperId(1), incarnation: 1 };
-    let replica = SourceIncarnation { keeper: KeeperId(2), incarnation: 1 };
+    let scope = Scope {
+        cell: CellId::new("c").unwrap(),
+        pool: PoolId::new("p").unwrap(),
+    };
+    let source = SourceIncarnation {
+        keeper: KeeperId(1),
+        incarnation: 1,
+    };
+    let replica = SourceIncarnation {
+        keeper: KeeperId(2),
+        incarnation: 1,
+    };
     let open = |keeper: KeeperId| {
-        let settings = StoreSettings::new(KeeperIdentity::unsigned(keeper, Zone::new("z").unwrap(), Some(scope.cell.clone())), 100);
+        let settings = StoreSettings::new(
+            KeeperIdentity::unsigned(keeper, Zone::new("z").unwrap(), Some(scope.cell.clone())),
+            100,
+        );
         Arc::new(SegmentStore::open(&root.path().join(keeper.0.to_string()), settings).unwrap())
     };
     let local = open(source.keeper);
     let remote = open(replica.keeper);
     let now = u64::try_from(logkeeper_keeper::wall_us() / 1_000).unwrap();
-    local.install_source_lease(scope.clone(), KeeperLease {
-        member: source, store_generation: local.outbox_origin(&scope).unwrap().incarnation,
-        renewed_ms: now, ttl_ms: 60_000, drift_ms: 1, address: "127.0.0.1:5448".into(),
-    }).unwrap();
-    let view = ViewSnapshot { members: vec![source, replica], transitions: Vec::new(), ranges: vec![RangeId { birth: 1, bounds: Default::default() }] };
-    for store in [&local, &remote] { store.install_owner_view(scope.clone(), 1, &view); }
+    local
+        .install_source_lease(
+            scope.clone(),
+            KeeperLease {
+                member: source,
+                store_generation: local.outbox_origin(&scope).unwrap().incarnation,
+                renewed_ms: now,
+                ttl_ms: 60_000,
+                drift_ms: 1,
+                address: "127.0.0.1:5448".into(),
+            },
+        )
+        .unwrap();
+    let view = ViewSnapshot {
+        members: vec![source, replica],
+        transitions: Vec::new(),
+        ranges: vec![RangeId {
+            birth: 1,
+            bounds: Default::default(),
+        }],
+    };
+    for store in [&local, &remote] {
+        store.install_owner_view(scope.clone(), 1, &view);
+    }
     assert!(local.drain_source_cut(&scope).unwrap().is_none());
     local.set_draining(true);
     let cut = local.drain_source_cut(&scope).unwrap().unwrap();
     let endpoints = Arc::new(RwLock::new(HashMap::from([(source.keeper, local.clone())])));
     let transport = Arc::new(ViewTestTransport {
-        caller: Caller { key: [7; 32], node: NodeId(source.keeper.0), scope: Scope {
-            cell: scope.cell.clone(), pool: PoolId::new(PoolId::KEEPERS).unwrap(),
-        } },
-        endpoints: endpoints.clone(), block_markers: Arc::default(), hold_watermarks: None,
+        caller: Caller {
+            key: [7; 32],
+            node: NodeId(source.keeper.0),
+            scope: Scope {
+                cell: scope.cell.clone(),
+                pool: PoolId::new(PoolId::KEEPERS).unwrap(),
+            },
+        },
+        endpoints: endpoints.clone(),
+        block_markers: Arc::default(),
+        hold_watermarks: None,
     });
     let stop = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
     let routes = crate::forwarding::start(local, stop.clone(), &mut tasks);
     routes.publish(crate::forwarding::RoutingUpdate {
-        scope: scope.clone(), epoch: 1, transport_revision: 0, transport, view, predecessor: None,
+        scope: scope.clone(),
+        epoch: 1,
+        transport_revision: 0,
+        transport,
+        view,
+        predecessor: None,
     });
     // Publication and drain requests use separate channels. A drain request
     // racing an unapplied view is retried by membership.
@@ -1121,7 +1821,10 @@ async fn graceful_directory_drain_waits_for_every_owner_acknowledgement() {
         }
     };
     endpoints.write().unwrap().insert(replica.keeper, remote);
-    tokio::time::timeout(Duration::from_secs(8), &mut drained).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(8), &mut drained)
+        .await
+        .unwrap()
+        .unwrap();
     stop.cancel();
     tasks.join_next().await.unwrap().unwrap().unwrap();
 }

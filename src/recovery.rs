@@ -21,8 +21,8 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use logkeeper_contract::{DbRef, Head, Next, Refusal, Sealed, WriteError, WriteResult};
 
-use crate::log::Log;
 use crate::admission::{Admission, Pacing};
+use crate::log::Log;
 
 /// A paced reseal queue.
 #[derive(Clone)]
@@ -145,7 +145,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reseals_run_largest_unflushed_first_and_busy_queues() {
-        let queue = ResealQueue::new(Pacing::concurrent(1), Duration::from_millis(50));
+        let queue = ResealQueue::new(
+            Pacing {
+                rate: 0.0,
+                burst: 1,
+                in_flight: 1,
+            },
+            Duration::from_millis(50),
+        );
         let started = Arc::new(Mutex::new(Vec::new()));
         let busy = Arc::new(Mutex::new(2));
         let weights = [(1, 10u64), (2, 500), (3, 0), (4, 500), (5, 70)];
@@ -173,18 +180,33 @@ mod tests {
         // again at its weight), 10, 0.
         assert_eq!(*started.lock(), vec![2, 4, 5, 5, 5, 1, 3]);
         assert_eq!(done.len(), 5);
-        assert!(done.iter().all(|(d, r)| r == &Ok(d.db.0)), "Busy never fails");
+        assert!(
+            done.iter().all(|(d, r)| r == &Ok(d.db.0)),
+            "Busy never fails"
+        );
         let other = queue
-            .run(vec![db(9)], |_| 0, |_| async {
-                Err::<(), _>(WriteError::Definite(Refusal::Unreachable))
-            })
+            .run(
+                vec![db(9)],
+                |_| 0,
+                |_| async { Err::<(), _>(WriteError::Definite(Refusal::Unreachable)) },
+            )
             .await;
-        assert_eq!(other, vec![(db(9), Err(WriteError::Definite(Refusal::Unreachable)))]);
+        assert_eq!(
+            other,
+            vec![(db(9), Err(WriteError::Definite(Refusal::Unreachable)))]
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn reseals_are_admitted_at_the_configured_rate() {
-        let queue = ResealQueue::new(Pacing::per_second(20.0, 1, 8), Duration::ZERO);
+        let queue = ResealQueue::new(
+            Pacing {
+                rate: 20.0,
+                burst: 1,
+                in_flight: 8,
+            },
+            Duration::ZERO,
+        );
         let start = Instant::now();
         let done = queue
             .run((0..41).map(db).collect(), |_| 0, |_| async { Ok(()) })

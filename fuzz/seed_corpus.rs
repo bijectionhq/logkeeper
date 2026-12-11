@@ -40,12 +40,14 @@ fn write_hint_seeds() -> io::Result<()> {
     )
     .with_load(12, 12);
 
-    let encoded = active.bytes();
-    // Both shorter v6 layouts are accepted: without state, and without the
-    // entire load/capacity/state trailer.
+    let encoded = active.bytes().unwrap();
+    // Truncated trailers are refusal corpus seeds.
     let no_state = encoded[..encoded.len() - 1].to_vec();
     let no_trailer = encoded[..encoded.len() - 17].to_vec();
-    write_seeds("hint_v6", [encoded, draining.bytes(), no_state, no_trailer])?;
+    write_seeds(
+        "keeper_hint",
+        [encoded, draining.bytes().unwrap(), no_state, no_trailer],
+    )?;
 
     let empty = BucketSummary::Leaf(BucketMembers::default());
     let leaf = BucketSummary::Leaf(BucketMembers {
@@ -54,7 +56,11 @@ fn write_hint_seeds() -> io::Result<()> {
     let split = BucketSummary::Split { depth: 0 };
     write_seeds(
         "bucket_summary",
-        [empty.bytes(), leaf.bytes(), split.bytes()],
+        [
+            empty.bytes().unwrap(),
+            leaf.bytes().unwrap(),
+            split.bytes().unwrap(),
+        ],
     )
 }
 
@@ -70,8 +76,26 @@ fn write_seal_seeds() -> io::Result<()> {
     let signer = Signer::from_seed(&[7; 32]);
     let segment = SegmentId(1);
     let base = chain_base(segment);
-    let empty = BatchSeal::sign_batch(&signer, segment, Lsn(0), Lsn(0), base, base, logkeeper_contract::EMPTY_PLAIN_ROOT, Lsn(0));
-    let first = BatchSeal::sign_batch(&signer, segment, Lsn(2), Lsn(0), base, [1; 32], logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(0)), Lsn(2));
+    let empty = BatchSeal::sign_batch(
+        &signer,
+        segment,
+        Lsn(0),
+        Lsn(0),
+        base,
+        base,
+        logkeeper_contract::EMPTY_PLAIN_ROOT,
+        Lsn(0),
+    );
+    let first = BatchSeal::sign_batch(
+        &signer,
+        segment,
+        Lsn(2),
+        Lsn(0),
+        base,
+        [1; 32],
+        logkeeper_testkit::fixture_plain_root(Lsn(2), Lsn(0)),
+        Lsn(2),
+    );
     let second = BatchSeal::sign_batch(
         &signer,
         segment,

@@ -6,10 +6,8 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Mutex;
 
-use logkeeper_contract::{
-    ED25519, IdentitySignature, IdentitySigner, IdentityVerifier,
-};
-use logkeeper_contract::{CellId, KeeperId, PoolId, SignKind, Signer, verify_signature};
+use logkeeper_contract::{CellId, KeeperId, NodeId, PoolId, SignKind, Signer, verify_signature};
+use logkeeper_contract::{ED25519, IdentitySignature, IdentitySigner, IdentityVerifier};
 
 const TEST_CERT: &[u8] = b"logkeeper/test-identity/v1\0";
 
@@ -88,19 +86,19 @@ impl TestIdentity {
 }
 
 impl IdentitySigner for TestIdentity {
-    fn keeper(&self) -> KeeperId {
-        self.keeper
+    fn node(&self) -> NodeId {
+        NodeId(self.keeper.0)
     }
 
     fn sign(&self, kind: SignKind, bytes: &[u8]) -> io::Result<IdentitySignature> {
         let mut certificate = TEST_CERT.to_vec();
         certificate.extend_from_slice(&self.keeper.0.to_be_bytes());
         certificate.extend_from_slice(&self.signer.public_key());
-        Ok(IdentitySignature {
-            chain: vec![certificate],
-            scheme: ED25519,
-            signature: self.signer.sign(kind, bytes).to_vec(),
-        })
+        IdentitySignature::new(
+            vec![certificate],
+            ED25519,
+            self.signer.sign(kind, bytes).to_vec(),
+        )
     }
 }
 
@@ -109,11 +107,11 @@ fn test_signed(
     bytes: &[u8],
     signature: &IdentitySignature,
 ) -> Option<(KeeperId, [u8; 32])> {
-    let rest = signature.chain.first()?.strip_prefix(TEST_CERT)?;
+    let rest = signature.chain().first()?.strip_prefix(TEST_CERT)?;
     let (named, key) = rest.split_at(16.min(rest.len()));
     let named = <[u8; 16]>::try_from(named).ok()?;
     let key = <[u8; 32]>::try_from(key).ok()?;
-    let sig = <[u8; 64]>::try_from(signature.signature.as_slice()).ok()?;
+    let sig = <[u8; 64]>::try_from(signature.signature()).ok()?;
     (signature.scheme == ED25519 && verify_signature(&key, kind, bytes, &sig))
         .then_some((KeeperId(u128::from_be_bytes(named)), key))
 }
@@ -121,7 +119,7 @@ fn test_signed(
 impl IdentityVerifier for TestIdentities {
     fn verify_node(
         &self,
-        node: KeeperId,
+        node: NodeId,
         cell: &CellId,
         pool: &PoolId,
         _at_ms: u64,
@@ -130,12 +128,12 @@ impl IdentityVerifier for TestIdentities {
         signature: &IdentitySignature,
     ) -> bool {
         test_signed(kind, bytes, signature).is_some_and(|(named, key)| {
-            named == node
+            named.0 == node.0
                 && self
                     .nodes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get(&node)
+                    .get(&KeeperId(node.0))
                     .is_some_and(|(k, c, p)| *k == key && c == cell && p == pool)
         })
     }
@@ -203,7 +201,7 @@ mod tests {
             .sign(SignKind::Attestation, b"m")
             .unwrap();
         assert!(identities.verify_node(
-            KeeperId(9),
+            NodeId(9),
             &cell,
             &pool,
             0,
@@ -213,7 +211,7 @@ mod tests {
         ));
         let other = PoolId::new("q").unwrap();
         assert!(!identities.verify_node(
-            KeeperId(9),
+            NodeId(9),
             &cell,
             &other,
             0,
@@ -221,19 +219,13 @@ mod tests {
             b"m",
             &node
         ));
-        assert!(!identities.verify_identity(
-            KeeperId(9),
-            0,
-            SignKind::Attestation,
-            b"m",
-            &node
-        ));
+        assert!(!identities.verify_identity(KeeperId(9), 0, SignKind::Attestation, b"m", &node));
         let keeper = identities
             .issue(KeeperId(1))
             .sign(SignKind::Attestation, b"m")
             .unwrap();
         assert!(!identities.verify_node(
-            KeeperId(1),
+            NodeId(1),
             &cell,
             &pool,
             0,

@@ -2,7 +2,7 @@
 //! replies and events (`IDEAL.md` §0). Big-endian; a genesis is its canonical
 //! bytes (`SegmentGenesis::bytes`), a seal its `BatchSeal::put` bytes. Requests
 //! and replies start with [`VERSION`]. Persisted events start with
-//! [`EVENT_VERSION`]. Each decoder refuses every other version.
+//! [`STORE_VERSION`]. Each decoder refuses every other version.
 
 mod decode;
 mod encode;
@@ -41,4 +41,4 @@ mod tests;
 pub const VERSION: u8 = 0xDC;
 
 /// The persisted event version, also recorded in segment WAL and checkpoint headers.
-pub const EVENT_VERSION: u8 = 0xE6;
+pub const STORE_VERSION: u8 = 1;

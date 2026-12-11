@@ -341,7 +341,7 @@ async fn recovery_bound_refuses_the_wrong_key_and_a_signed_bad_link() {
     writer.append(Lsn(2), vec![rec(b"b")]).await.unwrap();
     let held = writer.committed_seal(Lsn(2)).unwrap();
     let signer = signer();
-    let wrong_key = Signer::generate();
+    let wrong_key = Signer::generate().unwrap();
     let wrong_signature = BatchSeal::sign_batch(
         &wrong_key,
         segment.id,
@@ -449,7 +449,15 @@ async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
     );
     // A forged keeper signature, or fewer than a quorum: refused.
     let mut forged = certificate.clone();
-    forged.replies[0].signature.signature[0] ^= 1;
+    let signature = &mut forged.replies[0].signature;
+    let mut invalid = signature.signature().to_vec();
+    invalid[0] ^= 1;
+    *signature = logkeeper_contract::IdentitySignature::new(
+        signature.chain().to_vec(),
+        signature.scheme,
+        invalid,
+    )
+    .unwrap();
     assert_eq!(
         sealer
             .admit(&with_fence(3, seal_at(3), forged), &segment)

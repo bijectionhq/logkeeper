@@ -4,7 +4,6 @@ use std::{io, pin::pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use logkeeper_contract::{BoxFuture, Caller, IdentityId, KeeperId, NodeId};
-use logkeeper_proto::kwire::{ALPN, Reply, Request};
 use tokio::{net::TcpStream, sync::watch, time::timeout};
 use tokio_rustls::{
     TlsConnector,
@@ -20,17 +19,21 @@ use super::{
 };
 use crate::certificate::{NodeIdentity, named};
 use crate::client::{Transport, TransportError};
-use crate::kwire::{HEADER_LIMIT, SEGMENT_URI, body_len, receive_body, send_body};
+use crate::kwire::{ALPN, HEADER_LIMIT, SEGMENT_URI, body_len, receive_body, send_body};
 use crate::lifetime::wall_ms;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Channel = TlsStream<TcpStream>;
 
 /// An open keeper connection: its request handle, its driver, and how long
 /// the keeper that answered stays authenticated.
-type Opened = (h2::client::SendRequest<Bytes>, h2::client::Connection<Channel>, PeerExpiry);
+type Opened = (
+    h2::client::SendRequest<Bytes>,
+    h2::client::Connection<Channel>,
+    PeerExpiry,
+);
 
 /// Kernel-wire calls from this node to any keeper. The certificate chain
 /// is swappable in place (`Transport::renew`, SPEC P6).
@@ -68,11 +71,7 @@ struct Client {
 }
 
 impl Client {
-    async fn open(
-        &self,
-        keeper: KeeperId,
-        tls: ClientTls,
-    ) -> Result<Opened, TransportError> {
+    async fn open(&self, keeper: KeeperId, tls: ClientTls) -> Result<Opened, TransportError> {
         let connector = tls.connector.map_err(TransportError::Protocol)?;
         let channel = timeout(CONNECT_TIMEOUT, async {
             let address = self.discovery.locate(keeper).await?;
@@ -91,9 +90,11 @@ impl Client {
         }
         let chain = session.peer_certificates().unwrap_or_default();
         let answered = chain.first().and_then(|leaf| named(leaf).ok());
-        if !answered.is_some_and(|named| named.node == keeper && named.is_keeper()
-            && named.caller.scope.cell == self.caller.scope.cell)
-        {
+        if !answered.is_some_and(|named| {
+            named.node.0 == keeper.0
+                && named.is_keeper()
+                && named.caller.scope.cell == self.caller.scope.cell
+        }) {
             return Err(TransportError::Protocol(
                 "the answering certificate names another keeper or cell".into(),
             ));
@@ -183,11 +184,13 @@ impl Client {
         Ok(())
     }
 
-    async fn call_segment(&self, keeper: KeeperId, body: Bytes) -> Result<Reply, TransportError> {
+    async fn call_segment(&self, keeper: KeeperId, body: Bytes) -> Result<Bytes, TransportError> {
         let lease = self.channel(keeper, body.len()).await?;
         match exchange(&lease, body.clone()).await {
             Err(error) if error.connection_lost() => {
-                self.pools.get(keeper).remove(&Arc::downgrade(&lease.session));
+                self.pools
+                    .get(keeper)
+                    .remove(&Arc::downgrade(&lease.session));
                 drop(lease);
                 let lease = self.channel(keeper, body.len()).await?;
                 exchange(&lease, body).await.map_err(StreamError::transport)
@@ -211,7 +214,8 @@ impl StreamError {
     }
 
     fn connection_lost(&self) -> bool {
-        self.h2().is_some_and(|error| error.is_io() || error.is_go_away())
+        self.h2()
+            .is_some_and(|error| error.is_io() || error.is_go_away())
     }
 
     fn transport(self) -> TransportError {
@@ -225,26 +229,38 @@ impl StreamError {
     }
 }
 
-async fn exchange(lease: &Lease, body: Bytes) -> Result<Reply, StreamError> {
+async fn exchange(lease: &Lease, body: Bytes) -> Result<Bytes, StreamError> {
     let len = u32::try_from(body.len())
         .map_err(|_| StreamError::Protocol(crate::kwire::invalid("invalid keeper request size")))?;
     let request = http::Request::post(SEGMENT_URI)
         .header(http::header::CONTENT_LENGTH, len)
         .body(())
         .expect("static keeper request headers");
-    let mut sender = lease.session.sender.clone().ready().await.map_err(StreamError::H2)?;
-    let (response, mut send) = sender.send_request(request, body.is_empty()).map_err(StreamError::H2)?;
+    let mut sender = lease
+        .session
+        .sender
+        .clone()
+        .ready()
+        .await
+        .map_err(StreamError::H2)?;
+    let (response, mut send) = sender
+        .send_request(request, body.is_empty())
+        .map_err(StreamError::H2)?;
     if let Err(error) = send_body(&mut send, body).await {
         drop(send);
         return Err(StreamError::H2(response.await.err().unwrap_or(error)));
     }
     let response = response.await.map_err(StreamError::H2)?;
     if response.status() != http::StatusCode::OK {
-        return Err(StreamError::Protocol(crate::kwire::invalid("invalid keeper response status")));
+        return Err(StreamError::Protocol(crate::kwire::invalid(
+            "invalid keeper response status",
+        )));
     }
     let len = body_len(response.headers()).map_err(StreamError::Protocol)?;
-    let body = receive_body(response.into_body(), len).await.map_err(StreamError::Protocol)?;
-    Ok(Reply::Segment { body: body.into() })
+    let body = receive_body(response.into_body(), len)
+        .await
+        .map_err(StreamError::Protocol)?;
+    Ok(body.into())
 }
 
 impl Transport for Client {
@@ -260,12 +276,7 @@ impl Transport for Client {
         self.renew_identity(identity)
     }
 
-    fn call(
-        &self,
-        keeper: KeeperId,
-        request: Request,
-    ) -> BoxFuture<'_, Result<Reply, TransportError>> {
-        let Request::Segment { body } = request;
+    fn call(&self, keeper: KeeperId, body: Bytes) -> BoxFuture<'_, Result<Bytes, TransportError>> {
         Box::pin(async move {
             timeout(CALL_TIMEOUT, self.call_segment(keeper, body))
                 .await

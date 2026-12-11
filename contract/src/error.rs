@@ -41,7 +41,9 @@ pub enum Refusal {
     NotFound,
     Exists,
     /// An absent head was permanently retired, so it cannot be born or adopted.
-    RetiredUnborn { receipt: Box<UnbornFenceReceipt> },
+    RetiredUnborn {
+        receipt: Box<UnbornFenceReceipt>,
+    },
     /// This head key was retired under a different reservation or decision.
     RetireUnbornConflict,
     FormatUnsupported,
@@ -88,9 +90,15 @@ pub enum Refusal {
         max: usize,
     },
     /// Reconcile the named interval through the head feed, then resume at its exclusive floor.
-    CursorExpired { floor: OwnerCursor },
+    CursorExpired {
+        floor: OwnerCursor,
+    },
     /// The segment's data key `K_S` was deleted from the key home.
     Punctured,
+    /// The segment key already exists.
+    SegmentKeyConflict,
+    /// The key-home request is invalid.
+    InvalidSegmentKey,
     /// Try again later; nothing was done. From the register or key home:
     /// throttled. From `Writer::send`: the writer's pipeline already holds
     /// its bound of unresolved appends (`LogConfig::pipeline_depth`), so
@@ -215,7 +223,9 @@ impl WriteError {
     ///   recovered `E` reaches its `last`.
     pub fn for_later_append(&self) -> WriteError {
         match self {
-            WriteError::Definite(Refusal::Equivocated { .. }) => WriteError::Definite(Refusal::Fenced),
+            WriteError::Definite(Refusal::Equivocated { .. }) => {
+                WriteError::Definite(Refusal::Fenced)
+            }
             WriteError::Definite(refusal) => WriteError::Definite(refusal.clone()),
             WriteError::Unknown(_) => WriteError::unknown(UnknownCause::Append),
         }
@@ -249,7 +259,9 @@ impl fmt::Display for WriteError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WriteError::Definite(refusal) => fmt::Display::fmt(refusal, formatter),
-            WriteError::Unknown(unknown) => write!(formatter, "outcome unknown ({:?})", unknown.cause),
+            WriteError::Unknown(unknown) => {
+                write!(formatter, "outcome unknown ({:?})", unknown.cause)
+            }
         }
     }
 }

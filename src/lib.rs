@@ -45,19 +45,19 @@ mod writer;
 
 pub use admission::Pacing;
 pub use hints::{
-    BucketDepths, HintStore, MemberLookup, NODE_BUCKETS, RankedHint, keeper_set,
-    keeper_set_ranked, node_hints, node_target, read_leaf, resolve_member,
+    BucketDepths, HintStore, MemberLookup, NODE_BUCKETS, RankedHint, keeper_set, keeper_set_ranked,
+    node_hints, node_target, read_leaf, resolve_member,
 };
 pub use log::{Candidate, KeeperSet, Log, LogConfig};
-pub use writer::sign_seal;
-pub use net::TransportPort;
-pub use owner_feed::poll_advance_owners;
-#[cfg(feature = "stream")]
-pub use node::{HintDiscovery, KeeperDirectory};
 pub use logkeeper_net::{KeeperPort, PortError};
-pub use recovery::ResealQueue;
 #[cfg(feature = "s3")]
 pub use net::S3Registers;
+pub use net::TransportPort;
+#[cfg(feature = "stream")]
+pub use node::{HintDiscovery, KeeperDirectory};
+pub use owner_feed::read_advance_owners;
+pub use recovery::ResealQueue;
 pub use register::{
     Condition, MemoryRegisters, RegisterError, RegisterFaults, RegisterStore, Tag, head_key,
 };
+pub use writer::sign_seal;

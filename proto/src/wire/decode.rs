@@ -1,15 +1,23 @@
-use std::{collections::{BTreeMap, HashMap, hash_map::Entry}, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap, hash_map::Entry},
+    sync::Arc,
+};
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    DbId, AdvanceReplayChange, AdvanceReplayPage, AdvanceReplayPoint, AdvanceVector, AdvanceRouting, AdvanceStream, OwnerRoute, BATCH_SEAL_BYTES, BatchSeal, CellId,
-    FeedKey, FeedKeyRange, IdentitySignature, KeeperId, Lsn, MAX_ADVANCES, MAX_FEED_KEY_BYTES,
-    OwnerAdvance, OwnerCheckpoint, OwnerCursor, OwnerPage, PlainBatch, RangeTraffic, PoolId, Record, Scope, SealAdvance, SourceMarker,
-    SegmentGenesis, SegmentId, SignedFenced, SignedWitness, SourceAdvance, SourceIncarnation, Zone,
+    AdvanceReplayChange, AdvanceReplayPage, AdvanceReplayPoint, AdvanceRouting, AdvanceStream,
+    AdvanceVector, BATCH_SEAL_BYTES, BatchSeal, CellId, DbId, FeedKey, FeedKeyRange,
+    IdentitySignature, KeeperId, Lsn, MAX_ADVANCES, MAX_FEED_KEY_BYTES, OwnerAdvance,
+    OwnerCheckpoint, OwnerCursor, OwnerPage, OwnerRoute, PlainBatch, PoolId, RangeTraffic, Record,
+    Scope, SealAdvance, SegmentGenesis, SegmentId, SignedFenced, SignedWitness, SourceAdvance,
+    SourceIncarnation, SourceMarker, Zone,
 };
 
-use super::{EVENT_VERSION, VERSION};
-use crate::segment::{AdvanceHold, Event, Fencing, MAX_RECORDS, OwnerMutation, SegRefusal, SegReply, SegRequest, SegState};
+use super::{STORE_VERSION, VERSION};
+use crate::segment::{
+    AdvanceHold, Event, Fencing, MAX_RECORDS, OwnerMutation, SegRefusal, SegReply, SegRequest,
+    SegState,
+};
 
 /// Most seals one message may carry.
 const MAX_SEALS: u32 = MAX_RECORDS;
@@ -66,7 +74,10 @@ impl<'a> WireReader<'a> {
         Some(u128::from_be_bytes(self.take(16)?.try_into().ok()?))
     }
     fn scope(&mut self) -> Option<Scope> {
-        Some(Scope { cell: CellId::new(self.text()?)?, pool: PoolId::new(self.text()?)? })
+        Some(Scope {
+            cell: CellId::new(self.text()?)?,
+            pool: PoolId::new(self.text()?)?,
+        })
     }
     fn feed_key(&mut self) -> Option<FeedKey> {
         let len = self.u32()? as usize;
@@ -78,7 +89,11 @@ impl<'a> WireReader<'a> {
     fn range(&mut self) -> Option<FeedKeyRange> {
         Some(FeedKeyRange {
             start: self.feed_key()?,
-            end: if self.flag()? { Some(self.feed_key()?) } else { None },
+            end: if self.flag()? {
+                Some(self.feed_key()?)
+            } else {
+                None
+            },
         })
     }
     fn cursor(&mut self) -> Option<OwnerCursor> {
@@ -90,40 +105,70 @@ impl<'a> WireReader<'a> {
         })
     }
     fn stream(&mut self) -> Option<AdvanceStream> {
-        let stream = AdvanceStream { scope: self.scope()?, range: self.range()?, birth: self.u64()? };
+        let stream = AdvanceStream {
+            scope: self.scope()?,
+            range: self.range()?,
+            birth: self.u64()?,
+        };
         (stream.birth != 0).then_some(stream)
     }
     fn incarnation(&mut self) -> Option<SourceIncarnation> {
-        Some(SourceIncarnation { keeper: KeeperId(self.u128()?), incarnation: self.u128()? })
+        Some(SourceIncarnation {
+            keeper: KeeperId(self.u128()?),
+            incarnation: self.u128()?,
+        })
     }
     fn replay_point(&mut self) -> Option<AdvanceReplayPoint> {
-        let point = AdvanceReplayPoint { source: self.incarnation()?, sequence: self.u64()? };
+        let point = AdvanceReplayPoint {
+            source: self.incarnation()?,
+            sequence: self.u64()?,
+        };
         (point.sequence != 0).then_some(point)
     }
     fn vector(&mut self) -> Option<AdvanceVector> {
         let mut vector = AdvanceVector::new();
         for _ in 0..self.u32()? {
             let point = self.replay_point()?;
-            if vector.last_key_value().is_some_and(|(&last, _)| last >= point.source) { return None; }
+            if vector
+                .last_key_value()
+                .is_some_and(|(&last, _)| last >= point.source)
+            {
+                return None;
+            }
             vector.insert(point.source, point.sequence);
         }
         Some(vector)
     }
     fn optional_position(&mut self) -> Option<Option<u64>> {
-        if self.flag()? { Some(Some(self.u64()?)) } else { Some(None) }
+        if self.flag()? {
+            Some(Some(self.u64()?))
+        } else {
+            Some(None)
+        }
     }
     fn owner_checkpoint(&mut self) -> Option<OwnerCheckpoint> {
         let position = self.cursor()?;
-        let previous = if self.flag()? { Some(self.u64()?) } else { None };
+        let previous = if self.flag()? {
+            Some(self.u64()?)
+        } else {
+            None
+        };
         let mut changes = BTreeMap::new();
         for _ in 0..self.u32()? {
             let source = self.incarnation()?;
-            if changes.last_key_value().is_some_and(|(&last, _)| last >= source) {
+            if changes
+                .last_key_value()
+                .is_some_and(|(&last, _)| last >= source)
+            {
                 return None;
             }
             changes.insert(source, self.u64()?);
         }
-        Some(OwnerCheckpoint { position, previous, changes })
+        Some(OwnerCheckpoint {
+            position,
+            previous,
+            changes,
+        })
     }
     fn source_advance(&mut self) -> Option<SourceAdvance> {
         let source = self.incarnation()?;
@@ -134,9 +179,19 @@ impl<'a> WireReader<'a> {
         let seal = self.seal()?;
         let genesis = Arc::new(self.genesis()?);
         let evidence = SealAdvance {
-            sequence, segment, db: genesis.db.clone(), feed_key: genesis.feed_key.clone(), seal, genesis,
+            sequence,
+            segment,
+            db: genesis.db.clone(),
+            feed_key: genesis.feed_key.clone(),
+            seal,
+            genesis,
         };
-        Some(SourceAdvance { source, src_seq, accepted_at_us, evidence })
+        Some(SourceAdvance {
+            source,
+            src_seq,
+            accepted_at_us,
+            evidence,
+        })
     }
     fn extension(&mut self) -> Option<()> {
         // Reserved in v1. A future version can interpret this length-delimited field.
@@ -144,7 +199,11 @@ impl<'a> WireReader<'a> {
     }
     fn owner_page(&mut self) -> Option<OwnerPage> {
         let next = self.cursor()?;
-        let complete_through = if self.flag()? { Some(self.u64()? as i64) } else { None };
+        let complete_through = if self.flag()? {
+            Some(self.u64()? as i64)
+        } else {
+            None
+        };
         let count = self.u32()?;
         if count > MAX_ADVANCES {
             return None;
@@ -165,22 +224,41 @@ impl<'a> WireReader<'a> {
             };
             self.extension()?;
             let evidence = SealAdvance {
-                sequence, segment, db: genesis.db.clone(), feed_key: genesis.feed_key.clone(), seal, genesis,
+                sequence,
+                segment,
+                db: genesis.db.clone(),
+                feed_key: genesis.feed_key.clone(),
+                seal,
+                genesis,
             };
-            let advance = SourceAdvance { source, src_seq, accepted_at_us, evidence };
+            let advance = SourceAdvance {
+                source,
+                src_seq,
+                accepted_at_us,
+                evidence,
+            };
             entries.push(OwnerAdvance { seq, advance });
         }
         let successors = self.starts()?;
         self.extension()?;
-        Some(OwnerPage { entries, next, complete_through, successors })
+        Some(OwnerPage {
+            entries,
+            next,
+            complete_through,
+            successors,
+        })
     }
     fn starts(&mut self) -> Option<Vec<OwnerCursor>> {
         let count = self.u8()?;
-        if count > 2 { return None; }
-        (0..count).map(|_| {
-            let cursor = self.cursor()?;
-            (cursor.seq == 0).then_some(cursor)
-        }).collect()
+        if count > 2 {
+            return None;
+        }
+        (0..count)
+            .map(|_| {
+                let cursor = self.cursor()?;
+                (cursor.seq == 0).then_some(cursor)
+            })
+            .collect()
     }
     fn lsn(&mut self) -> Option<Lsn> {
         Some(Lsn(self.u64()?))
@@ -285,7 +363,10 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
             from: input.lsn()?,
             max: input.u32()?,
         },
-        13 => SegRequest::PlainBatch { segment: input.segment()?, at: input.lsn()? },
+        13 => SegRequest::PlainBatch {
+            segment: input.segment()?,
+            at: input.lsn()?,
+        },
         8 => SegRequest::Describe {
             segment: input.segment()?,
         },
@@ -303,33 +384,69 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
         15 => {
             let stream = input.stream()?;
             let view = input.u64()?;
-            let cursor = if input.flag()? { Some(input.cursor()?) } else { None };
+            let cursor = if input.flag()? {
+                Some(input.cursor()?)
+            } else {
+                None
+            };
             let interval = input.range()?;
             let limit = input.u32()?;
-            let delivered = if input.flag()? { Some(input.vector()?) } else { None };
-            if delivered.is_some() && cursor.is_none() { return None; }
-            SegRequest::ReadAdvances { stream, view, cursor, delivered, interval, limit }
+            let delivered = if input.flag()? {
+                Some(input.vector()?)
+            } else {
+                None
+            };
+            if delivered.is_some() && cursor.is_none() {
+                return None;
+            }
+            SegRequest::ReadAdvances {
+                stream,
+                view,
+                cursor,
+                delivered,
+                interval,
+                limit,
+            }
         }
         17 => {
             let scope = input.scope()?;
             let interval = input.range()?;
             let count = input.u32()? as usize;
-            if count > input.0.len() / 21 { return None; }
+            if count > input.0.len() / 21 {
+                return None;
+            }
             let held = (0..count).map(|_| input.stream()).collect::<Option<_>>()?;
-            SegRequest::AdvanceRoutes { scope, interval, held }
+            SegRequest::AdvanceRoutes {
+                scope,
+                interval,
+                held,
+            }
         }
-        18 => SegRequest::AdvanceReplayVector { cursor: input.cursor()? },
+        18 => SegRequest::AdvanceReplayVector {
+            cursor: input.cursor()?,
+        },
         19 => SegRequest::ReplayAdvances {
-            stream: input.stream()?, view: input.u64()?, interval: input.range()?,
-            after: input.vector()?, through: input.vector()?,
-            point: if input.flag()? { Some(input.replay_point()?) } else { None },
+            stream: input.stream()?,
+            view: input.u64()?,
+            interval: input.range()?,
+            after: input.vector()?,
+            through: input.vector()?,
+            point: if input.flag()? {
+                Some(input.replay_point()?)
+            } else {
+                None
+            },
             limit: input.u32()?,
         },
         16 => SegRequest::AdvancePosition {
             stream: input.stream()?,
             view: input.u64()?,
             hold: if input.flag()? {
-                Some(AdvanceHold { generation: input.u128()?, seq: input.u64()?, bound_ms: input.u32()? })
+                Some(AdvanceHold {
+                    generation: input.u128()?,
+                    seq: input.u64()?,
+                    bound_ms: input.u32()?,
+                })
             } else {
                 None
             },
@@ -338,20 +455,41 @@ pub fn decode_request(bytes: &[u8]) -> Option<SegRequest> {
             stream: input.stream()?,
             view: input.u64()?,
             mutation: match input.u8()? {
-                1 => OwnerMutation::Backfill { source: input.incarnation()?, floor: input.u64()?, through: input.u64()? },
+                1 => OwnerMutation::Backfill {
+                    source: input.incarnation()?,
+                    floor: input.u64()?,
+                    through: input.u64()?,
+                },
                 2 => OwnerMutation::Forward(input.source_advance()?),
                 3 => OwnerMutation::Watermark {
-                    source: input.incarnation()?, through: input.u64()?, at_us: input.u64()? as i64,
+                    source: input.incarnation()?,
+                    through: input.u64()?,
+                    at_us: input.u64()? as i64,
                 },
-                4 => OwnerMutation::Replicate { checkpoint: input.owner_checkpoint()?, retired_before: input.optional_position()? },
-                5 => OwnerMutation::Relay { predecessor: input.u64()?, checkpoint: input.owner_checkpoint()?, retired_before: input.optional_position()? },
+                4 => OwnerMutation::Replicate {
+                    checkpoint: input.owner_checkpoint()?,
+                    retired_before: input.optional_position()?,
+                },
+                5 => OwnerMutation::Relay {
+                    predecessor: input.u64()?,
+                    checkpoint: input.owner_checkpoint()?,
+                    retired_before: input.optional_position()?,
+                },
                 6 => OwnerMutation::Boundary(SourceMarker {
-                    predecessor: input.stream()?, source: input.incarnation()?, sequence: input.u64()?, view: input.u64()?,
+                    predecessor: input.stream()?,
+                    source: input.incarnation()?,
+                    sequence: input.u64()?,
+                    view: input.u64()?,
                 }),
-                7 => OwnerMutation::Starts { transition: input.u64()?, cursors: input.starts()? },
+                7 => OwnerMutation::Starts {
+                    transition: input.u64()?,
+                    cursors: input.starts()?,
+                },
                 8 => OwnerMutation::Origin,
                 9 => OwnerMutation::Load,
-                10 => OwnerMutation::Catchup { generation: input.u128()? },
+                10 => OwnerMutation::Catchup {
+                    generation: input.u128()?,
+                },
                 _ => return None,
             },
         },
@@ -378,9 +516,7 @@ fn decode_refusal(input: &mut WireReader<'_>) -> Option<SegRefusal> {
         10 => SegRefusal::NotFenced,
         11 => SegRefusal::Full,
         12 => SegRefusal::NotFound,
-        13 => SegRefusal::Trimmed {
-            base: input.lsn()?,
-        },
+        13 => SegRefusal::Trimmed { base: input.lsn()? },
         14 => SegRefusal::Forged,
         15 => SegRefusal::Expired,
         16 => SegRefusal::ClockAhead,
@@ -388,8 +524,12 @@ fn decode_refusal(input: &mut WireReader<'_>) -> Option<SegRefusal> {
         18 => SegRefusal::Equivocated {
             held: input.option_seal()?,
         },
-        20 => SegRefusal::PlainRootMismatch { seal: input.seal()? },
-        21 => SegRefusal::CursorExpired { floor: input.cursor()? },
+        20 => SegRefusal::PlainRootMismatch {
+            seal: input.seal()?,
+        },
+        21 => SegRefusal::CursorExpired {
+            floor: input.cursor()?,
+        },
         22 => SegRefusal::Busy,
         23 => SegRefusal::PeerExpired,
         24 => SegRefusal::Stopping,
@@ -441,37 +581,67 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
         0x8F => {
             let view = input.u64()?;
             let count = input.u32()? as usize;
-            if count > input.0.len() / 23 { return None; }
+            if count > input.0.len() / 23 {
+                return None;
+            }
             let mut routes = Vec::with_capacity(count);
             for _ in 0..count {
                 let stream = input.stream()?;
                 let active = input.flag()?;
                 let owners = input.u8()?;
-                if !(1..=3).contains(&owners) { return None; }
-                let owners = (0..owners).map(|_| input.u128().map(KeeperId)).collect::<Option<_>>()?;
-                routes.push(OwnerRoute { stream, active, owners });
+                if !(1..=3).contains(&owners) {
+                    return None;
+                }
+                let owners = (0..owners)
+                    .map(|_| input.u128().map(KeeperId))
+                    .collect::<Option<_>>()?;
+                routes.push(OwnerRoute {
+                    stream,
+                    active,
+                    owners,
+                });
             }
             SegReply::AdvanceRoutes(AdvanceRouting { view, routes })
         }
         0x8E => SegReply::AdvanceLoad(RangeTraffic {
-            hot_key: if input.flag()? { Some(input.feed_key()?) } else { None },
+            hot_key: if input.flag()? {
+                Some(input.feed_key()?)
+            } else {
+                None
+            },
             cool: input.flag()?,
-            reconsider_at_us: if input.flag()? { Some(input.u64()? as i64) } else { None },
+            reconsider_at_us: if input.flag()? {
+                Some(input.u64()? as i64)
+            } else {
+                None
+            },
         }),
         0x90 => SegReply::AdvanceReplayVector(input.vector()?),
         0x91 => {
             let more = input.flag()?;
             let count = input.u32()?;
-            if count > MAX_ADVANCES { return None; }
-            let changes = (0..count).map(|_| Some(AdvanceReplayChange {
-                point: input.replay_point()?, feed_key: input.feed_key()?, db: DbId(input.u128()?),
-                segment: SegmentId(input.u128()?), committed: Lsn(input.u64()?),
-            })).collect::<Option<_>>()?;
+            if count > MAX_ADVANCES {
+                return None;
+            }
+            let changes = (0..count)
+                .map(|_| {
+                    Some(AdvanceReplayChange {
+                        point: input.replay_point()?,
+                        feed_key: input.feed_key()?,
+                        db: DbId(input.u128()?),
+                        segment: SegmentId(input.u128()?),
+                        committed: Lsn(input.u64()?),
+                    })
+                })
+                .collect::<Option<_>>()?;
             SegReply::AdvanceReplayPage(AdvanceReplayPage { changes, more })
         }
         0x8D => SegReply::AdvancePosition(input.cursor()?),
         0x92 => SegReply::AdvanceElapsed,
-        0x8A => SegReply::PlainBatch(PlainBatch { seal: input.seal()?, commits: input.commits()? }),
+        0x8A => SegReply::PlainBatch(PlainBatch {
+            seal: input.seal()?,
+            commits: input.commits()?,
+        }),
         0x8B => SegReply::OwnerAdvanced { seq: input.u64()? },
         _ => return None,
     };
@@ -479,7 +649,7 @@ pub fn decode_reply(bytes: &[u8]) -> Option<SegReply> {
 }
 
 pub fn decode_event(bytes: &[u8]) -> Option<Event> {
-    let mut input = WireReader::open(bytes, EVENT_VERSION)?;
+    let mut input = WireReader::open(bytes, STORE_VERSION)?;
     let event = match input.u8()? {
         1 => Event::Created {
             genesis: input.genesis()?,

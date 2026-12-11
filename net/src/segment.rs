@@ -1,5 +1,5 @@
 //! The segment wire over the keeper wire: a [`SegRequest`] travels as a
-//! `Request::Segment` in [`wire`] bytes and comes back as a [`SegReply`].
+//! in [`wire`] bytes and comes back as a [`SegReply`].
 //!
 //! - Client side: [`call`] sends one request over any [`Transport`]. The
 //!   Log's `KeeperPort` adapter (`logkeeper::TransportPort`) wraps it.
@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use logkeeper_contract::{BoxFuture, Caller, KeeperId};
-use logkeeper_proto::kwire::{Reply, Request};
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest, wire};
 
 use crate::client::{Transport, TransportError};
@@ -25,7 +24,7 @@ pub async fn call(
     request: &SegRequest,
 ) -> Result<SegReply, TransportError> {
     let body = wire::encode_request(request).into();
-    let Reply::Segment { body } = transport.call(keeper, Request::Segment { body }).await?;
+    let body = transport.call(keeper, body).await?;
     wire::decode_reply(&body)
         .ok_or_else(|| TransportError::Protocol("malformed segment reply".into()))
 }
@@ -65,10 +64,8 @@ pub async fn answer_segment(
     service: Option<Arc<dyn SegmentService>>,
     caller: &Caller,
     body: Bytes,
-) -> Result<Reply, TransportError> {
-    let refused = |refusal| Reply::Segment {
-        body: wire::encode_reply(&SegReply::Refused(refusal)).into(),
-    };
+) -> Result<Bytes, TransportError> {
+    let refused = |refusal| Bytes::from(wire::encode_reply(&SegReply::Refused(refusal)));
     let Some(service) = service else {
         return Ok(refused(SegRefusal::NotFound));
     };
@@ -83,9 +80,7 @@ pub async fn answer_segment(
         decide(move || service.step(&caller, request)).await
     };
     match reply {
-        Ok(reply) => Ok(Reply::Segment {
-            body: wire::encode_reply(&reply).into(),
-        }),
+        Ok(reply) => Ok(wire::encode_reply(&reply).into()),
         Err(error) => Err(TransportError::Protocol(error.to_string())),
     }
 }
@@ -116,8 +111,12 @@ pub(crate) async fn answer_held(
 }
 
 /// Run one blocking decision off the runtime's workers.
-async fn decide<T: Send + 'static>(decision: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
-    tokio::task::spawn_blocking(decision).await.map_err(io::Error::other)?
+async fn decide<T: Send + 'static>(
+    decision: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(decision)
+        .await
+        .map_err(io::Error::other)?
 }
 
 pub(crate) fn decode_segment(body: &[u8]) -> Result<SegRequest, SegRefusal> {

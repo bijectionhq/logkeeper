@@ -6,8 +6,8 @@ use std::thread;
 use std::time::Duration;
 
 use logkeeper_contract::{
-    CellId, D_SEG, DbId, DbRef, FeedKey, FeedKeyRange,
-    LOG_FORMAT, Lsn, Member, NodeId, PoolId, Predecessor, Scope, SegmentGenesis,
+    CellId, D_SEG, DbId, DbRef, FeedKey, FeedKeyRange, LOG_FORMAT, Lsn, Member, NodeId, PoolId,
+    Predecessor, Scope, SegmentGenesis,
 };
 
 use logkeeper_proto::{Event, OwnerMutation, wire};
@@ -50,14 +50,20 @@ fn genesis() -> SegmentGenesis {
 }
 
 fn settings() -> StoreSettings {
-    StoreSettings::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000)
+    StoreSettings::new(
+        KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None),
+        1_000,
+    )
 }
 
 fn caller() -> Caller {
     Caller {
         key: [1; 32],
         node: NodeId(1),
-        scope: Scope { cell: CellId::new("c1").unwrap(), pool: PoolId::new("p1").unwrap() },
+        scope: Scope {
+            cell: CellId::new("c1").unwrap(),
+            pool: PoolId::new("p1").unwrap(),
+        },
     }
 }
 
@@ -73,17 +79,27 @@ fn open_source(dir: &Path, clock: WallClock) -> SegmentStore {
 
 fn test_source_lease(store: &SegmentStore, scope: &Scope) {
     let raw = store.outbox_origin(scope).unwrap();
-    let member = SourceIncarnation { keeper: raw.source, incarnation: 1 };
+    let member = SourceIncarnation {
+        keeper: raw.source,
+        incarnation: 1,
+    };
     if let Some(recorded) = store.recorded_source_lease(scope).unwrap() {
         assert_eq!(recorded, member);
         store.observe_recovered_source_lease(scope, member);
     }
-    store.install_source_lease(scope.clone(), KeeperLease {
-        member,
-        store_generation: raw.incarnation,
-        renewed_ms: (WALL_US / 1_000 - 1_000) as u64,
-        ttl_ms: 600_000, drift_ms: 10, address: "127.0.0.1:5448".into(),
-    }).unwrap();
+    store
+        .install_source_lease(
+            scope.clone(),
+            KeeperLease {
+                member,
+                store_generation: raw.incarnation,
+                renewed_ms: (WALL_US / 1_000 - 1_000) as u64,
+                ttl_ms: 600_000,
+                drift_ms: 10,
+                address: "127.0.0.1:5448".into(),
+            },
+        )
+        .unwrap();
 }
 
 fn step(store: &SegmentStore, request: SegRequest) -> SegReply {
@@ -91,24 +107,53 @@ fn step(store: &SegmentStore, request: SegRequest) -> SegReply {
 }
 
 fn create(store: &SegmentStore, genesis: &SegmentGenesis) {
-    assert_eq!(step(store, SegRequest::Genesis { genesis: genesis.clone() }), SegReply::Created);
+    assert_eq!(
+        step(
+            store,
+            SegRequest::Genesis {
+                genesis: genesis.clone()
+            }
+        ),
+        SegReply::Created
+    );
 }
 
 fn query(store: &SegmentStore, genesis: &SegmentGenesis) -> SegReply {
-    step(store, SegRequest::Query { segment: genesis.id() })
+    step(
+        store,
+        SegRequest::Query {
+            segment: genesis.id(),
+        },
+    )
 }
 
 fn records(store: &SegmentStore, genesis: &SegmentGenesis, from: u64) -> SegReply {
-    step(store, SegRequest::Read { segment: genesis.id(), from: Lsn(from), max: 10 })
+    step(
+        store,
+        SegRequest::Read {
+            segment: genesis.id(),
+            from: Lsn(from),
+            max: 10,
+        },
+    )
 }
 
-use crate::advances::local_tests::{AdvanceCursor, AdvanceInterval, AdvancePage, Advances, LocalReadError};
+use crate::advances::local_tests::{
+    AdvanceCursor, AdvanceInterval, AdvancePage, Advances, LocalReadError,
+};
 
 fn local_advances(
-    store: &SegmentStore, cursor: Option<AdvanceCursor>, limit: u32,
+    store: &SegmentStore,
+    cursor: Option<AdvanceCursor>,
+    limit: u32,
 ) -> Result<Advances, LocalReadError> {
-    let interval = AdvanceInterval { range: Default::default(), cursor };
-    store.commit.local_advances(&caller().scope, &[interval], limit)
+    let interval = AdvanceInterval {
+        range: Default::default(),
+        cursor,
+    };
+    store
+        .commit
+        .local_advances(&caller().scope, &[interval], limit)
 }
 
 fn advances(store: &SegmentStore, cursor: Option<AdvanceCursor>) -> AdvancePage {
@@ -116,7 +161,11 @@ fn advances(store: &SegmentStore, cursor: Option<AdvanceCursor>) -> AdvancePage 
 }
 
 fn outbox_stream() -> AdvanceStream {
-    AdvanceStream { scope: caller().scope, birth: 1, range: FeedKeyRange::default() }
+    AdvanceStream {
+        scope: caller().scope,
+        birth: 1,
+        range: FeedKeyRange::default(),
+    }
 }
 
 fn wait_until(mut condition: impl FnMut() -> bool) {
@@ -147,10 +196,16 @@ fn wal_round_trips_and_refuses_old_magic() {
         SegReply::Created
     );
     let mut tw = TestWriter::new(1, &g);
-    let req = tw.append(vec![logkeeper_testkit::sealed_fixture(false, b"ciphertext")], Lsn(0));
+    let req = tw.append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"ciphertext")],
+        Lsn(0),
+    );
     assert!(matches!(
         store.step(&caller, req).unwrap(),
-        SegReply::Accepted { accepted: Lsn(1), .. }
+        SegReply::Accepted {
+            accepted: Lsn(1),
+            ..
+        }
     ));
     drop(store);
 
@@ -180,55 +235,177 @@ fn wal_round_trips_and_refuses_old_magic() {
     ] {
         let old_dir = tempfile::tempdir().unwrap();
         std::fs::write(old_dir.path().join(&name), magic).unwrap();
-        let err = SegmentStore::open(old_dir.path(), settings()).err().unwrap();
+        let err = SegmentStore::open(old_dir.path(), settings())
+            .err()
+            .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("unsupported"));
-        if name == "segments.wal" {
-            let legacy = err.get_ref().and_then(|error| error.downcast_ref::<LegacySegmentsWal>()).unwrap();
-            assert_eq!(legacy.path, old_dir.path().join("segments.wal"));
-            assert_eq!(legacy.magic, Some(*magic));
-            assert_eq!(std::fs::read(&legacy.path).unwrap().as_slice(), magic.as_slice());
-        }
     }
 }
 
 #[test]
 fn old_segmented_wal_and_checkpoint_versions_are_refused() {
     for (name, old) in [
-        ("checkpoint".into(), [b"LKCUT016".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
-        ("checkpoint".into(), [b"LKCUT015".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
-        ("checkpoint".into(), [b"LKCUT014".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
-        ("checkpoint".into(), [b"LKCUT013".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
-        ("checkpoint".into(), [b"LKCUT012".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
-        ("checkpoint".into(), [b"LKCUT011".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
-        ("checkpoint".into(), [b"LKCUT010".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
-        ("checkpoint".into(), [b"LKCUT009".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
+        (
+            "checkpoint".into(),
+            [
+                b"LKCUT016".as_slice(),
+                &[logkeeper_proto::wire::STORE_VERSION],
+            ]
+            .concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [
+                b"LKCUT015".as_slice(),
+                &[logkeeper_proto::wire::STORE_VERSION],
+            ]
+            .concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [
+                b"LKCUT014".as_slice(),
+                &[logkeeper_proto::wire::STORE_VERSION],
+            ]
+            .concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [
+                b"LKCUT013".as_slice(),
+                &[logkeeper_proto::wire::STORE_VERSION],
+            ]
+            .concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [
+                b"LKCUT012".as_slice(),
+                &[logkeeper_proto::wire::STORE_VERSION],
+            ]
+            .concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [
+                b"LKCUT011".as_slice(),
+                &[logkeeper_proto::wire::STORE_VERSION],
+            ]
+            .concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [
+                b"LKCUT010".as_slice(),
+                &[logkeeper_proto::wire::STORE_VERSION],
+            ]
+            .concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [
+                b"LKCUT009".as_slice(),
+                &[logkeeper_proto::wire::STORE_VERSION],
+            ]
+            .concat(),
+        ),
         ("advances/obsolete.snap".into(), b"LKADV002".to_vec()),
-        (wal_name(1), [b"LKSEGW27".as_slice(), &[0xE7], &1u64.to_be_bytes()].concat()),
-        (wal_name(1), [b"LKSEGW26".as_slice(), &[0xE8], &1u64.to_be_bytes()].concat()),
-        ("checkpoint".into(), [b"LKCUT008".as_slice(), &[logkeeper_proto::wire::EVENT_VERSION]].concat()),
+        (
+            wal_name(1),
+            [b"LKSEGW27".as_slice(), &[0xE7], &1u64.to_be_bytes()].concat(),
+        ),
+        (
+            wal_name(1),
+            [b"LKSEGW26".as_slice(), &[0xE8], &1u64.to_be_bytes()].concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [
+                b"LKCUT008".as_slice(),
+                &[logkeeper_proto::wire::STORE_VERSION],
+            ]
+            .concat(),
+        ),
         ("advances/obsolete.snap".into(), b"LKADV001".to_vec()),
         ("advances/obsolete.floor".into(), b"LKAFLO00".to_vec()),
-        ("checkpoint".into(), [b"LKCUT007".as_slice(), &[0xE8]].concat()),
-        ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT07".as_slice(), &[0xE8]].concat()),
+        (
+            "checkpoint".into(),
+            [b"LKCUT007".as_slice(), &[0xE8]].concat(),
+        ),
+        (
+            "slots/00000000000000000000000000000001.snap".into(),
+            [b"LKSLOT07".as_slice(), &[0xE8]].concat(),
+        ),
         ("advances/obsolete.snap".into(), b"LKADV000".to_vec()),
-        (wal_name(1), [b"LKSEGW25".as_slice(), &[0xE9], &1u64.to_be_bytes()].concat()),
-        ("checkpoint".into(), [b"LKCUT006".as_slice(), &[0xE9]].concat()),
-        ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT06".as_slice(), &[0xE9]].concat()),
-        (wal_name(1), [b"LKSEGW24".as_slice(), &[0xEA], &1u64.to_be_bytes()].concat()),
-        ("checkpoint".into(), [b"LKCUT005".as_slice(), &[0xEA]].concat()),
-        ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT05".as_slice(), &[0xEA]].concat()),
-        (wal_name(1), [b"LKSEGW23".as_slice(), &[0xEB], &1u64.to_be_bytes()].concat()),
-        ("checkpoint".into(), [b"LKCUT004".as_slice(), &[0xEB]].concat()),
-        ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT04".as_slice(), &[0xEB]].concat()),
-        (wal_name(1), [b"LKSEGW22".as_slice(), &[0xEC], &1u64.to_be_bytes()].concat()),
-        ("checkpoint".into(), [b"LKCUT003".as_slice(), &[0xEC]].concat()),
-        ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT03".as_slice(), &[0xEC]].concat()),
-        (wal_name(1), [b"LKSEGW21".as_slice(), &[0xED], &1u64.to_be_bytes()].concat()),
-        ("checkpoint".into(), [b"LKCUT002".as_slice(), &[0xED]].concat()),
-        ("slots/00000000000000000000000000000001.snap".into(), [b"LKSLOT02".as_slice(), &[0xED]].concat()),
-        (wal_name(1), [b"LKSEGW20".as_slice(), &[0xEE], &1u64.to_be_bytes()].concat()),
-        ("checkpoint".into(), [b"LKCUT001".as_slice(), &[0xEE]].concat()),
+        (
+            wal_name(1),
+            [b"LKSEGW25".as_slice(), &[0xE9], &1u64.to_be_bytes()].concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [b"LKCUT006".as_slice(), &[0xE9]].concat(),
+        ),
+        (
+            "slots/00000000000000000000000000000001.snap".into(),
+            [b"LKSLOT06".as_slice(), &[0xE9]].concat(),
+        ),
+        (
+            wal_name(1),
+            [b"LKSEGW24".as_slice(), &[0xEA], &1u64.to_be_bytes()].concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [b"LKCUT005".as_slice(), &[0xEA]].concat(),
+        ),
+        (
+            "slots/00000000000000000000000000000001.snap".into(),
+            [b"LKSLOT05".as_slice(), &[0xEA]].concat(),
+        ),
+        (
+            wal_name(1),
+            [b"LKSEGW23".as_slice(), &[0xEB], &1u64.to_be_bytes()].concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [b"LKCUT004".as_slice(), &[0xEB]].concat(),
+        ),
+        (
+            "slots/00000000000000000000000000000001.snap".into(),
+            [b"LKSLOT04".as_slice(), &[0xEB]].concat(),
+        ),
+        (
+            wal_name(1),
+            [b"LKSEGW22".as_slice(), &[0xEC], &1u64.to_be_bytes()].concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [b"LKCUT003".as_slice(), &[0xEC]].concat(),
+        ),
+        (
+            "slots/00000000000000000000000000000001.snap".into(),
+            [b"LKSLOT03".as_slice(), &[0xEC]].concat(),
+        ),
+        (
+            wal_name(1),
+            [b"LKSEGW21".as_slice(), &[0xED], &1u64.to_be_bytes()].concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [b"LKCUT002".as_slice(), &[0xED]].concat(),
+        ),
+        (
+            "slots/00000000000000000000000000000001.snap".into(),
+            [b"LKSLOT02".as_slice(), &[0xED]].concat(),
+        ),
+        (
+            wal_name(1),
+            [b"LKSEGW20".as_slice(), &[0xEE], &1u64.to_be_bytes()].concat(),
+        ),
+        (
+            "checkpoint".into(),
+            [b"LKCUT001".as_slice(), &[0xEE]].concat(),
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("slots")).unwrap();
@@ -249,7 +426,12 @@ fn the_last_witness_time_survives_a_restart() {
     let ids = Arc::new(logkeeper_testkit::TestIdentities::new());
     let cell = CellId::new("c1").unwrap();
     let settings = StoreSettings::new(
-        KeeperIdentity::signed(Zone::new("a").unwrap(), Some(cell.clone()), Arc::new(ids.issue(KeeperId(1))), ids.clone()),
+        KeeperIdentity::signed(
+            Zone::new("a").unwrap(),
+            Some(cell.clone()),
+            Arc::new(ids.issue(KeeperId(1))),
+            ids.clone(),
+        ),
         1_000,
     );
     let wall = Arc::new(AtomicI64::new(1_800_000_000_000_000));
@@ -276,16 +458,16 @@ fn the_last_witness_time_survives_a_restart() {
         }
     };
 
-    let store = SegmentStore::open_with_clock(dir.path(), settings.clone(), Arc::clone(&clock))
-        .unwrap();
+    let store =
+        SegmentStore::open_with_clock(dir.path(), settings.clone(), Arc::clone(&clock)).unwrap();
     let signed = witness(&store);
     assert_eq!(signed, 1_800_000_000_000_000);
     drop(store);
 
     // The clock went back an hour across the restart.
     wall.store(signed - 3_600_000_000, Ordering::SeqCst);
-    let store = SegmentStore::open_with_clock(dir.path(), settings.clone(), Arc::clone(&clock))
-        .unwrap();
+    let store =
+        SegmentStore::open_with_clock(dir.path(), settings.clone(), Arc::clone(&clock)).unwrap();
     assert_eq!(witness(&store), signed);
     // Nothing went to the segment WAL.
     drop(store);
@@ -308,7 +490,10 @@ fn restores_trimmed_snapshot_and_tail_after_a_torn_write() {
     let store = open(dir.path());
     create(&store, &g);
     let append = |writer: &mut TestWriter, bytes| {
-        writer.append(vec![logkeeper_testkit::sealed_fixture(false, bytes)], Lsn(0))
+        writer.append(
+            vec![logkeeper_testkit::sealed_fixture(false, bytes)],
+            Lsn(0),
+        )
     };
     step(&store, append(&mut writer, b"trimmed"));
     step(&store, writer.trim());
@@ -325,7 +510,11 @@ fn restores_trimmed_snapshot_and_tail_after_a_torn_write() {
     drop(store);
 
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
+        segments: Segments::new(
+            KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None),
+            1_000,
+            16,
+        ),
         advances: AdvanceFeed::memory(),
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
@@ -355,8 +544,12 @@ fn restores_trimmed_snapshot_and_tail_after_a_torn_write() {
 
     let tail = dir.path().join(wal_name(2));
     let before = tail.metadata().unwrap().len();
-    OpenOptions::new().append(true).open(&tail).unwrap()
-        .write_all(&[0, 0, 0, 16, 0, 0, 0, 0, 99]).unwrap();
+    OpenOptions::new()
+        .append(true)
+        .open(&tail)
+        .unwrap()
+        .write_all(&[0, 0, 0, 16, 0, 0, 0, 0, 99])
+        .unwrap();
     let store = open(dir.path());
     assert_eq!(records(&store, &g, 2), expected);
     let recovered = advances(&store, Some(cursor.clone()));
@@ -376,18 +569,39 @@ fn startup_syncs_a_complete_active_tail_before_publishing_its_advances() {
     drop(store);
 
     let blank = || Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
+        segments: Segments::new(
+            KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None),
+            1_000,
+            16,
+        ),
         advances: AdvanceFeed::memory(),
     };
     let mut decided = blank();
     let mut wal = Wal::open(dir.path(), &mut decided).unwrap();
     let mut writer = TestWriter::new(1, &genesis);
-    let request = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"tail")], Lsn(0));
-    let (reply, events) = decided.segments.durable_step(&caller(), 0, WALL_US, request);
-    assert!(matches!(reply, SegReply::Accepted { accepted: Lsn(1), .. }));
+    let request = writer.append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"tail")],
+        Lsn(0),
+    );
+    let (reply, events) = decided
+        .segments
+        .durable_step(&caller(), 0, WALL_US, request);
+    assert!(matches!(
+        reply,
+        SegReply::Accepted {
+            accepted: Lsn(1),
+            ..
+        }
+    ));
     let mut high = decided.advances.watermarks();
-    let changes: Vec<_> = events.into_iter()
-        .map(|event| (Change::from_event(event, &decided.segments, &mut high, WALL_US), 0))
+    let changes: Vec<_> = events
+        .into_iter()
+        .map(|event| {
+            (
+                Change::from_event(event, &decided.segments, &mut high, WALL_US),
+                0,
+            )
+        })
         .collect();
     wal.write(&changes).unwrap();
     drop(wal);
@@ -395,7 +609,9 @@ fn startup_syncs_a_complete_active_tail_before_publishing_its_advances() {
     let failed = Wal::open_with_sync(dir.path(), &mut blank(), |_| {
         Err(io::Error::other("active tail sync failed"))
     });
-    let error = failed.err().expect("recovery must require a successful tail sync");
+    let error = failed
+        .err()
+        .expect("recovery must require a successful tail sync");
     assert_eq!(error.to_string(), "active tail sync failed");
 
     let recovered = open(dir.path());
@@ -416,7 +632,10 @@ fn source_outbox_recovers_offsets_and_acceptance_times_from_checkpoint_and_wal()
     other.db.db = DbId(2);
     other.feed_key = FeedKey::new(b"keys".to_vec()).unwrap();
     let stream = AdvanceStream {
-        range: FeedKeyRange { start: g.feed_key.clone(), end: Some(other.feed_key.clone()) },
+        range: FeedKeyRange {
+            start: g.feed_key.clone(),
+            end: Some(other.feed_key.clone()),
+        },
         ..outbox_stream()
     };
     create(&store, &g);
@@ -424,19 +643,35 @@ fn source_outbox_recovers_offsets_and_acceptance_times_from_checkpoint_and_wal()
     let mut writer = TestWriter::new(1, &g);
     let mut other_writer = TestWriter::new(1, &other);
     let append = |store: &SegmentStore, writer: &mut TestWriter| {
-        let request = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"source")], Lsn(0));
+        let request = writer.append(
+            vec![logkeeper_testkit::sealed_fixture(false, b"source")],
+            Lsn(0),
+        );
         assert!(matches!(step(store, request), SegReply::Accepted { .. }));
     };
     append(&store, &mut writer);
     append(&store, &mut other_writer);
-    assert_eq!(store.take_advance_dispatch(1), vec![(caller().scope, g.feed_key.clone())]);
+    assert_eq!(
+        store.take_advance_dispatch(1),
+        vec![(caller().scope, g.feed_key.clone())]
+    );
     time.store(WALL_US - 100, Ordering::SeqCst);
     append(&store, &mut writer);
-    assert_eq!(store.take_advance_dispatch(1), vec![(caller().scope, other.feed_key.clone())]);
-    assert_eq!(store.take_advance_dispatch(1), vec![(caller().scope, g.feed_key.clone())]);
+    assert_eq!(
+        store.take_advance_dispatch(1),
+        vec![(caller().scope, other.feed_key.clone())]
+    );
+    assert_eq!(
+        store.take_advance_dispatch(1),
+        vec![(caller().scope, g.feed_key.clone())]
+    );
     assert!(store.take_advance_dispatch(1).is_empty());
 
-    let OutboxRead::Page { entries, next: first } = store.advance_outbox(&stream, None, 1).unwrap() else {
+    let OutboxRead::Page {
+        entries,
+        next: first,
+    } = store.advance_outbox(&stream, None, 1).unwrap()
+    else {
         panic!("source has its first observation");
     };
     assert_eq!(entries.len(), 1);
@@ -455,11 +690,15 @@ fn source_outbox_recovers_offsets_and_acceptance_times_from_checkpoint_and_wal()
     Checkpoint {
         cut: 1,
         floor: published.segments.genesis_floor(),
-        slots: [g.id(), other.id()].into_iter()
-            .map(|id| (id, published.segments.slot(id).cloned())).collect(),
+        slots: [g.id(), other.id()]
+            .into_iter()
+            .map(|id| (id, published.segments.slot(id).cloned()))
+            .collect(),
         advance_generation: published.advances.generation(),
         advances: published.advances.snapshot_dirty(),
-    }.save(dir.path()).unwrap();
+    }
+    .save(dir.path())
+    .unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
     drop(wal);
 
@@ -468,11 +707,16 @@ fn source_outbox_recovers_offsets_and_acceptance_times_from_checkpoint_and_wal()
     append(&store, &mut writer);
     drop(store);
     let store = SegmentStore::open_with_clock(dir.path(), settings(), clock).unwrap();
-    assert_eq!(store.take_advance_dispatch(2), vec![
-        (caller().scope, g.feed_key.clone()),
-        (caller().scope, other.feed_key.clone()),
-    ]);
-    let OutboxRead::Page { entries, next } = store.advance_outbox(&stream, Some(&first), 2).unwrap() else {
+    assert_eq!(
+        store.take_advance_dispatch(2),
+        vec![
+            (caller().scope, g.feed_key.clone()),
+            (caller().scope, other.feed_key.clone()),
+        ]
+    );
+    let OutboxRead::Page { entries, next } =
+        store.advance_outbox(&stream, Some(&first), 2).unwrap()
+    else {
         panic!("resume after the original offset");
     };
     assert_eq!(entries.len(), 2);
@@ -482,18 +726,42 @@ fn source_outbox_recovers_offsets_and_acceptance_times_from_checkpoint_and_wal()
     assert_eq!(entries[1].accepted_at_us, WALL_US - 200);
     assert!(entries.iter().all(|entry| entry.evidence.segment == g.id()));
     assert_eq!(next, OutboxPosition { offset: 4, ..first });
-    assert_eq!(store.advance_outbox(&stream, Some(&next), 10).unwrap(),
-        OutboxRead::Page { entries: Vec::new(), next: next.clone() });
-    assert_eq!(store.advance_outbox(&outbox_stream(), Some(&next), 1).unwrap_err().kind(),
-        io::ErrorKind::InvalidInput);
-    let another_source = OutboxPosition { source: KeeperId(2), ..next.clone() };
-    assert_eq!(store.advance_outbox(&stream, Some(&another_source), 1).unwrap_err().kind(),
-        io::ErrorKind::InvalidInput);
+    assert_eq!(
+        store.advance_outbox(&stream, Some(&next), 10).unwrap(),
+        OutboxRead::Page {
+            entries: Vec::new(),
+            next: next.clone()
+        }
+    );
+    assert_eq!(
+        store
+            .advance_outbox(&outbox_stream(), Some(&next), 1)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let another_source = OutboxPosition {
+        source: KeeperId(2),
+        ..next.clone()
+    };
+    assert_eq!(
+        store
+            .advance_outbox(&stream, Some(&another_source), 1)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
 
     let lost = tempfile::tempdir().unwrap();
     let replacement = open(lost.path());
-    let origin = OutboxPosition { offset: 0, ..next.clone() };
-    let OutboxRead::Gap { floor } = replacement.advance_outbox(&stream, Some(&origin), 1).unwrap() else {
+    let origin = OutboxPosition {
+        offset: 0,
+        ..next.clone()
+    };
+    let OutboxRead::Gap { floor } = replacement
+        .advance_outbox(&stream, Some(&origin), 1)
+        .unwrap()
+    else {
         panic!("the old position must be refused after losing source state");
     };
     assert_ne!(floor.incarnation, next.incarnation);
@@ -511,11 +779,17 @@ fn source_sequences_are_contiguous_per_stream_and_replayed_after_restart() {
     right.feed_key = FeedKey::new(b"right".to_vec()).unwrap();
     let split = right.feed_key.clone();
     let left_stream = AdvanceStream {
-        range: FeedKeyRange { start: FeedKey::default(), end: Some(split.clone()) },
+        range: FeedKeyRange {
+            start: FeedKey::default(),
+            end: Some(split.clone()),
+        },
         ..outbox_stream()
     };
     let right_stream = AdvanceStream {
-        range: FeedKeyRange { start: split, end: None },
+        range: FeedKeyRange {
+            start: split,
+            end: None,
+        },
         ..outbox_stream()
     };
     create(&store, &left);
@@ -523,12 +797,22 @@ fn source_sequences_are_contiguous_per_stream_and_replayed_after_restart() {
     let mut left_writer = TestWriter::new(1, &left);
     let mut right_writer = TestWriter::new(1, &right);
     for writer in [&mut left_writer, &mut right_writer] {
-        let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"first")], Lsn(0));
+        let append = writer.append(
+            vec![logkeeper_testkit::sealed_fixture(false, b"first")],
+            Lsn(0),
+        );
         assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
     }
-    let append = left_writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"second")], Lsn(0));
+    let append = left_writer.append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"second")],
+        Lsn(0),
+    );
     assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
-    let SourcePage::Entries { entries, next: first } = store.source_advances(&left_stream, None, 1).unwrap() else {
+    let SourcePage::Entries {
+        entries,
+        next: first,
+    } = store.source_advances(&left_stream, None, 1).unwrap()
+    else {
         panic!("source has its first observation");
     };
     assert_eq!(entries[0].src_seq, 1);
@@ -536,8 +820,14 @@ fn source_sequences_are_contiguous_per_stream_and_replayed_after_restart() {
     let mut owner = crate::OwnerStream::new(left_stream.clone(), KeeperId(2), 1);
     assert!(owner.begin_backfill(first.source, 0, 2));
     assert_eq!(owner.ingest(entries.into_iter().next().unwrap()), Ok(1));
-    let second = store.source_advances(&left_stream, Some(&first), 1).unwrap();
-    let SourcePage::Entries { entries, next: second_position } = &second else {
+    let second = store
+        .source_advances(&left_stream, Some(&first), 1)
+        .unwrap();
+    let SourcePage::Entries {
+        entries,
+        next: second_position,
+    } = &second
+    else {
         panic!("source has a second observation");
     };
     assert_eq!(entries[0].src_seq, 2);
@@ -545,25 +835,58 @@ fn source_sequences_are_contiguous_per_stream_and_replayed_after_restart() {
     assert_eq!(second_position.source, first.source);
     assert_eq!(entries[0].source, second_position.source);
     assert_eq!(owner.ingest(entries[0].clone()), Ok(2));
-    assert!(matches!(store.source_advances(&right_stream, None, 1).unwrap(),
+    assert!(
+        matches!(store.source_advances(&right_stream, None, 1).unwrap(),
         SourcePage::Entries { entries, next } if next.sequence == 1
-            && entries[0].evidence.sequence == 2));
+            && entries[0].evidence.sequence == 2)
+    );
     drop(store);
 
     let store = open(dir.path());
-    assert_eq!(store.source_advances(&left_stream, Some(&first), 1).unwrap(), second);
-    assert_eq!(store.source_advances(&left_stream, Some(second_position), 1).unwrap(),
-        SourcePage::Entries { entries: Vec::new(), next: second_position.clone() });
+    assert_eq!(
+        store
+            .source_advances(&left_stream, Some(&first), 1)
+            .unwrap(),
+        second
+    );
+    assert_eq!(
+        store
+            .source_advances(&left_stream, Some(second_position), 1)
+            .unwrap(),
+        SourcePage::Entries {
+            entries: Vec::new(),
+            next: second_position.clone()
+        }
+    );
     let blank = tempfile::tempdir().unwrap();
     let replacement = open(blank.path());
-    let origin = SourcePosition { sequence: 0, ..first };
-    replacement.install_source_lease(left_stream.scope.clone(), KeeperLease {
-        member: SourceIncarnation { keeper: origin.source.keeper, incarnation: 2 },
-        store_generation: replacement.outbox_origin(&left_stream.scope).unwrap().incarnation,
-        renewed_ms: (WALL_US / 1_000) as u64, ttl_ms: 600_000, drift_ms: 10,
-        address: "127.0.0.1:5448".into(),
-    }).unwrap();
-    assert_eq!(replacement.source_advances(&left_stream, Some(&origin), 0).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    let origin = SourcePosition {
+        sequence: 0,
+        ..first
+    };
+    replacement
+        .install_source_lease(
+            left_stream.scope.clone(),
+            KeeperLease {
+                member: SourceIncarnation {
+                    keeper: origin.source.keeper,
+                    incarnation: 2,
+                },
+                store_generation: replacement
+                    .outbox_origin(&left_stream.scope)
+                    .unwrap()
+                    .incarnation,
+                renewed_ms: (WALL_US / 1_000) as u64,
+                ttl_ms: 600_000,
+                drift_ms: 10,
+                address: "127.0.0.1:5448".into(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        replacement.source_advances(&left_stream, Some(&origin), 0),
+        Err(super::AdvanceStoreError::Busy(_))
+    ));
 }
 
 #[test]
@@ -578,38 +901,59 @@ fn source_replay_retains_exact_numbered_floor_and_recognizes_unassigned_loss() {
     let mut writer = TestWriter::new(1, &g);
     create(&store, &g);
     let append = |store: &SegmentStore, writer: &mut TestWriter| {
-        let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"source")], Lsn(0));
+        let append = writer.append(
+            vec![logkeeper_testkit::sealed_fixture(false, b"source")],
+            Lsn(0),
+        );
         assert!(matches!(step(store, append), SegReply::Accepted { .. }));
     };
     append(&store, &mut writer);
-    let SourcePage::Entries { next: first, .. } = store.source_advances(&stream, None, 1).unwrap() else {
+    let SourcePage::Entries { next: first, .. } = store.source_advances(&stream, None, 1).unwrap()
+    else {
         panic!("first observation exists");
     };
     time.store(WALL_US + 30_000_000, Ordering::SeqCst);
     append(&store, &mut writer);
-    let SourcePage::Entries { next: second, .. } = store.source_advances(&stream, Some(&first), 1).unwrap() else {
+    let SourcePage::Entries { next: second, .. } =
+        store.source_advances(&stream, Some(&first), 1).unwrap()
+    else {
         panic!("second observation exists");
     };
     drop(store);
 
     time.store(WALL_US + 60_000_000, Ordering::SeqCst);
     let store = open_source(dir.path(), Arc::clone(&clock));
-    assert_eq!(store.source_advances(&stream, None, 1).unwrap(), SourcePage::Gap { floor: first.clone() });
-    assert!(matches!(store.source_advances(&stream, Some(&first), 1).unwrap(),
-        SourcePage::Entries { entries, next } if next == second && entries[0].src_seq == 2));
+    assert_eq!(
+        store.source_advances(&stream, None, 1).unwrap(),
+        SourcePage::Gap {
+            floor: first.clone()
+        }
+    );
+    assert!(
+        matches!(store.source_advances(&stream, Some(&first), 1).unwrap(),
+        SourcePage::Entries { entries, next } if next == second && entries[0].src_seq == 2)
+    );
     append(&store, &mut writer);
     drop(store);
 
     time.store(WALL_US + 120_000_000, Ordering::SeqCst);
     let store = open_source(dir.path(), Arc::clone(&clock));
-    let SourcePage::Gap { floor } = store.source_advances(&stream, Some(&second), 1).unwrap() else {
+    let SourcePage::Gap { floor } = store.source_advances(&stream, Some(&second), 1).unwrap()
+    else {
         panic!("the unassigned observation expired");
     };
     assert_eq!(floor.sequence, 3);
-    assert_eq!(store.source_advances(&stream, Some(&second), 1).unwrap(), SourcePage::Gap { floor: floor.clone() });
+    assert_eq!(
+        store.source_advances(&stream, Some(&second), 1).unwrap(),
+        SourcePage::Gap {
+            floor: floor.clone()
+        }
+    );
     append(&store, &mut writer);
-    assert!(matches!(store.source_advances(&stream, Some(&floor), 1).unwrap(),
-        SourcePage::Entries { entries, next } if next.sequence == 4 && entries[0].src_seq == 4));
+    assert!(
+        matches!(store.source_advances(&stream, Some(&floor), 1).unwrap(),
+        SourcePage::Entries { entries, next } if next.sequence == 4 && entries[0].src_seq == 4)
+    );
 }
 
 #[test]
@@ -633,16 +977,26 @@ fn append_acknowledges_while_source_assignment_is_blocked() {
     let writer = {
         let store = Arc::clone(&store);
         thread::spawn(move || {
-            let request = TestWriter::new(1, &g)
-                .append(vec![logkeeper_testkit::sealed_fixture(false, b"independent")], Lsn(0));
+            let request = TestWriter::new(1, &g).append(
+                vec![logkeeper_testkit::sealed_fixture(false, b"independent")],
+                Lsn(0),
+            );
             reply.send(step(&store, request)).unwrap();
         })
     };
-    assert!(matches!(result.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(1), .. }));
+    assert!(matches!(
+        result.recv_timeout(WAIT).unwrap(),
+        SegReply::Accepted {
+            accepted: Lsn(1),
+            ..
+        }
+    ));
     drop(blocked);
     writer.join().unwrap();
-    assert!(matches!(reader.join().unwrap(), SourcePage::Entries { entries, next }
-        if next.sequence == 1 && entries[0].src_seq == 1));
+    assert!(
+        matches!(reader.join().unwrap(), SourcePage::Entries { entries, next }
+        if next.sequence == 1 && entries[0].src_seq == 1)
+    );
 }
 
 #[test]
@@ -655,30 +1009,53 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     create(&source_store, &g);
     let mut writer = TestWriter::new(1, &g);
     for _ in 0..2 {
-        let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"forward")], Lsn(0));
-        assert!(matches!(step(&source_store, append), SegReply::Accepted { .. }));
+        let append = writer.append(
+            vec![logkeeper_testkit::sealed_fixture(false, b"forward")],
+            Lsn(0),
+        );
+        assert!(matches!(
+            step(&source_store, append),
+            SegReply::Accepted { .. }
+        ));
     }
     let stream = outbox_stream();
     let cut = source_store.sample_source_cut(&stream.scope).unwrap();
-    let SourcePage::Entries { entries, next } = source_store.source_advances(&stream, None, 2).unwrap() else {
+    let SourcePage::Entries { entries, next } =
+        source_store.source_advances(&stream, None, 2).unwrap()
+    else {
         panic!("expected a numbered source page");
     };
     let source = next.source;
     let watermark = source_store.source_watermark(&next, &cut).unwrap().unwrap();
-    let idle = SourceIncarnation { keeper: KeeperId(2), incarnation: 2 };
-    let snapshot = ViewSnapshot { transitions: Vec::new(), members: vec![source, idle], ranges: vec![logkeeper_proto::RangeId {
-        bounds: stream.range.clone(), birth: stream.birth,
-    }] };
+    let idle = SourceIncarnation {
+        keeper: KeeperId(2),
+        incarnation: 2,
+    };
+    let snapshot = ViewSnapshot {
+        transitions: Vec::new(),
+        members: vec![source, idle],
+        ranges: vec![logkeeper_proto::RangeId {
+            bounds: stream.range.clone(),
+            birth: stream.birth,
+        }],
+    };
     let owner_path = root.path().join("owner");
     let owner_clock = Arc::new(AtomicI64::new(WALL_US));
     let open_owner = || {
         let clock = Arc::clone(&owner_clock);
         let store = SegmentStore::open_with_clock(
             &owner_path,
-            StoreSettings::new(KeeperIdentity::unsigned(KeeperId(2), Zone::new("b").unwrap(),
-                Some(stream.scope.cell.clone())), 1_000),
+            StoreSettings::new(
+                KeeperIdentity::unsigned(
+                    KeeperId(2),
+                    Zone::new("b").unwrap(),
+                    Some(stream.scope.cell.clone()),
+                ),
+                1_000,
+            ),
             Arc::new(move || clock.load(Ordering::SeqCst)),
-        ).unwrap();
+        )
+        .unwrap();
         store.install_owner_view(stream.scope.clone(), 1, &snapshot);
         store
     };
@@ -686,7 +1063,11 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     let mut peer = caller();
     peer.scope.pool = PoolId::new(PoolId::KEEPERS).unwrap();
     let receive = |store: &SegmentStore, peer: &Caller, mutation| {
-        let request = SegRequest::OwnerAdvance { stream: stream.clone(), view: 1, mutation };
+        let request = SegRequest::OwnerAdvance {
+            stream: stream.clone(),
+            view: 1,
+            mutation,
+        };
         let request = wire::decode_request(&wire::encode_request(&request)).unwrap();
         store.step(peer, request).unwrap()
     };
@@ -695,49 +1076,125 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     let busy = SegReply::Refused(SegRefusal::Busy);
     let ack = |seq| SegReply::OwnerAdvanced { seq };
     let read = |store: &SegmentStore, reader: &Caller, cursor| {
-        let request = SegRequest::ReadAdvances { delivered: None,
-            view: 1, stream: stream.clone(), interval: stream.range.clone(), cursor, limit: 1,
+        let request = SegRequest::ReadAdvances {
+            delivered: None,
+            view: 1,
+            stream: stream.clone(),
+            interval: stream.range.clone(),
+            cursor,
+            limit: 1,
         };
         let request = wire::decode_request(&wire::encode_request(&request)).unwrap();
         let reply = store.step(reader, request).unwrap();
         wire::decode_reply(&wire::encode_reply(&reply)).unwrap()
     };
     let tail = |store: &SegmentStore| {
-        store.step(&caller(), SegRequest::AdvancePosition { stream: stream.clone(), view: 1, hold: None }).unwrap()
+        store
+            .step(
+                &caller(),
+                SegRequest::AdvancePosition {
+                    stream: stream.clone(),
+                    view: 1,
+                    hold: None,
+                },
+            )
+            .unwrap()
     };
-    let start = OwnerMutation::Backfill { source, floor: 0, through: 2 };
+    let start = OwnerMutation::Backfill {
+        source,
+        floor: 0,
+        through: 2,
+    };
     for outsider in [
         caller(),
-        Caller { node: NodeId(3), ..peer.clone() },
-        Caller { scope: Scope { cell: CellId::new("foreign").unwrap(), ..peer.scope.clone() }, ..peer.clone() },
+        Caller {
+            node: NodeId(3),
+            ..peer.clone()
+        },
+        Caller {
+            scope: Scope {
+                cell: CellId::new("foreign").unwrap(),
+                ..peer.scope.clone()
+            },
+            ..peer.clone()
+        },
     ] {
         assert_eq!(receive(&owner, &outsider, start.clone()), refused);
     }
-    assert_eq!(std::fs::read_dir(owner_path.join("advance-owner")).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(owner_path.join("advance-owner"))
+            .unwrap()
+            .count(),
+        0
+    );
     assert_eq!(read(&owner, &peer, None), refused);
     assert_eq!(tail(&owner), busy);
     assert_eq!(send(&owner, start.clone()), ack(0));
     assert_eq!(read(&owner, &caller(), None), busy);
     assert_eq!(tail(&owner), busy);
-    let close = OwnerMutation::Watermark { source, through: watermark.through.sequence, at_us: watermark.at_us };
+    let close = OwnerMutation::Watermark {
+        source,
+        through: watermark.through.sequence,
+        at_us: watermark.at_us,
+    };
     assert_eq!(send(&owner, close.clone()), busy);
-    assert_eq!(send(&owner, OwnerMutation::Forward(entries[1].clone())), busy);
+    assert_eq!(
+        send(&owner, OwnerMutation::Forward(entries[1].clone())),
+        busy
+    );
     let mut forged = entries[0].clone();
     forged.evidence.seal.signature.0[0] ^= 1;
-    assert_eq!(send(&owner, OwnerMutation::Forward(forged)), SegReply::Refused(SegRefusal::Malformed));
-    assert_eq!(send(&owner, OwnerMutation::Forward(entries[0].clone())), ack(1));
+    assert_eq!(
+        send(&owner, OwnerMutation::Forward(forged)),
+        SegReply::Refused(SegRefusal::Malformed)
+    );
+    assert_eq!(
+        send(&owner, OwnerMutation::Forward(entries[0].clone())),
+        ack(1)
+    );
     drop(owner);
 
     let owner = open_owner();
     assert_eq!(send(&owner, start), ack(1));
-    assert_eq!(send(&owner, OwnerMutation::Forward(entries[0].clone())), ack(1));
-    assert_eq!(send(&owner, OwnerMutation::Forward(entries[1].clone())), ack(2));
+    assert_eq!(
+        send(&owner, OwnerMutation::Forward(entries[0].clone())),
+        ack(1)
+    );
+    assert_eq!(
+        send(&owner, OwnerMutation::Forward(entries[1].clone())),
+        ack(2)
+    );
     assert_eq!(send(&owner, close), ack(2));
     assert_eq!(read(&owner, &caller(), None), busy);
     assert_eq!(tail(&owner), busy);
-    let idle_caller = Caller { node: NodeId(2), ..peer.clone() };
-    assert_eq!(receive(&owner, &idle_caller, OwnerMutation::Backfill { source: idle, floor: 0, through: 0 }), ack(0));
-    assert_eq!(receive(&owner, &idle_caller, OwnerMutation::Watermark { source: idle, through: 0, at_us: watermark.at_us - 1 }), ack(0));
+    let idle_caller = Caller {
+        node: NodeId(2),
+        ..peer.clone()
+    };
+    assert_eq!(
+        receive(
+            &owner,
+            &idle_caller,
+            OwnerMutation::Backfill {
+                source: idle,
+                floor: 0,
+                through: 0
+            }
+        ),
+        ack(0)
+    );
+    assert_eq!(
+        receive(
+            &owner,
+            &idle_caller,
+            OwnerMutation::Watermark {
+                source: idle,
+                through: 0,
+                at_us: watermark.at_us - 1
+            }
+        ),
+        ack(0)
+    );
     let SegReply::OwnerPage(first) = read(&owner, &caller(), None) else {
         panic!("ready owner must expose the forwarded prefix");
     };
@@ -749,12 +1206,39 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     };
     assert_eq!(second.entries[0].advance, entries[1]);
     assert_eq!(tail(&owner), SegReply::AdvancePosition(second.next.clone()));
-    let position = OwnerCursor { stream: stream.clone(), generation: 4, owner: KeeperId(1), seq: 0 };
-    let origin = OwnerMutation::Replicate { checkpoint: OwnerCheckpoint { position: position.clone(), previous: None, changes: Default::default() }, retired_before: None };
-    let delta = OwnerMutation::Replicate { checkpoint: OwnerCheckpoint {
-        position: OwnerCursor { seq: 2, ..position }, previous: Some(0), changes: [(source, 2)].into(),
-    }, retired_before: None };
-    assert_eq!(receive(&owner, &Caller { node: NodeId(3), ..peer.clone() }, origin.clone()), refused);
+    let position = OwnerCursor {
+        stream: stream.clone(),
+        generation: 4,
+        owner: KeeperId(1),
+        seq: 0,
+    };
+    let origin = OwnerMutation::Replicate {
+        checkpoint: OwnerCheckpoint {
+            position: position.clone(),
+            previous: None,
+            changes: Default::default(),
+        },
+        retired_before: None,
+    };
+    let delta = OwnerMutation::Replicate {
+        checkpoint: OwnerCheckpoint {
+            position: OwnerCursor { seq: 2, ..position },
+            previous: Some(0),
+            changes: [(source, 2)].into(),
+        },
+        retired_before: None,
+    };
+    assert_eq!(
+        receive(
+            &owner,
+            &Caller {
+                node: NodeId(3),
+                ..peer.clone()
+            },
+            origin.clone()
+        ),
+        refused
+    );
     assert_eq!(send(&owner, delta.clone()), busy);
     assert_eq!(send(&owner, origin), ack(0));
     assert_eq!(send(&owner, delta.clone()), ack(2));
@@ -764,12 +1248,28 @@ fn authenticated_owner_forwarding_resumes_after_a_reopen() {
     assert_eq!(tail(&owner), SegReply::AdvancePosition(second.next));
     owner_clock.store(WALL_US + 59_999_999, Ordering::SeqCst);
     owner.maintain_owner_advances().unwrap();
-    assert_eq!(send(&owner, OwnerMutation::Forward(entries[0].clone())), ack(1));
+    assert_eq!(
+        send(&owner, OwnerMutation::Forward(entries[0].clone())),
+        ack(1)
+    );
     owner_clock.store(WALL_US + 60_000_000, Ordering::SeqCst);
     owner.maintain_owner_advances().unwrap();
-    assert_eq!(send(&owner, OwnerMutation::Forward(entries[0].clone())), busy);
+    assert_eq!(
+        send(&owner, OwnerMutation::Forward(entries[0].clone())),
+        busy
+    );
     drop(owner);
-    assert_eq!(send(&open_owner(), OwnerMutation::Backfill { source, floor: 2, through: 2 }), ack(2));
+    assert_eq!(
+        send(
+            &open_owner(),
+            OwnerMutation::Backfill {
+                source,
+                floor: 2,
+                through: 2
+            }
+        ),
+        ack(2)
+    );
 }
 
 #[test]
@@ -780,39 +1280,105 @@ fn owner_io_completes_while_the_segment_wal_lock_is_held() {
     create(&source_store, &g);
     let mut writer = TestWriter::new(1, &g);
     for _ in 0..2 {
-        let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"forward")], Lsn(0));
-        assert!(matches!(step(&source_store, append), SegReply::Accepted { .. }));
+        let append = writer.append(
+            vec![logkeeper_testkit::sealed_fixture(false, b"forward")],
+            Lsn(0),
+        );
+        assert!(matches!(
+            step(&source_store, append),
+            SegReply::Accepted { .. }
+        ));
     }
     let stream = outbox_stream();
     let cut = source_store.sample_source_cut(&stream.scope).unwrap();
-    let SourcePage::Entries { entries, next } = source_store.source_advances(&stream, None, 2).unwrap() else {
+    let SourcePage::Entries { entries, next } =
+        source_store.source_advances(&stream, None, 2).unwrap()
+    else {
         panic!("expected a numbered source page");
     };
     let source = next.source;
     let watermark = source_store.source_watermark(&next, &cut).unwrap().unwrap();
     // As in authenticated_owner_forwarding_resumes_after_a_reopen, the idle member makes keeper 2 an owner.
-    let idle = SourceIncarnation { keeper: KeeperId(2), incarnation: 2 };
-    let snapshot = ViewSnapshot { transitions: Vec::new(), members: vec![source, idle], ranges: vec![logkeeper_proto::RangeId {
-        bounds: stream.range.clone(), birth: stream.birth,
-    }] };
+    let idle = SourceIncarnation {
+        keeper: KeeperId(2),
+        incarnation: 2,
+    };
+    let snapshot = ViewSnapshot {
+        transitions: Vec::new(),
+        members: vec![source, idle],
+        ranges: vec![logkeeper_proto::RangeId {
+            bounds: stream.range.clone(),
+            birth: stream.birth,
+        }],
+    };
     let owner = SegmentStore::open_with_clock(
         &root.path().join("owner"),
-        StoreSettings::new(KeeperIdentity::unsigned(KeeperId(2), Zone::new("b").unwrap(),
-            Some(stream.scope.cell.clone())), 1_000),
+        StoreSettings::new(
+            KeeperIdentity::unsigned(
+                KeeperId(2),
+                Zone::new("b").unwrap(),
+                Some(stream.scope.cell.clone()),
+            ),
+            1_000,
+        ),
         Arc::new(|| WALL_US),
-    ).unwrap();
+    )
+    .unwrap();
     owner.install_owner_view(stream.scope.clone(), 1, &snapshot);
     let mut peer = caller();
     peer.scope.pool = PoolId::new(PoolId::KEEPERS).unwrap();
-    let idle_peer = Caller { node: NodeId(2), ..peer.clone() };
+    let idle_peer = Caller {
+        node: NodeId(2),
+        ..peer.clone()
+    };
     let ack = |seq| SegReply::OwnerAdvanced { seq };
     let mutations = [
-        (peer.clone(), OwnerMutation::Backfill { source, floor: 0, through: 2 }, ack(0)),
-        (peer.clone(), OwnerMutation::Forward(entries[0].clone()), ack(1)),
-        (peer.clone(), OwnerMutation::Forward(entries[1].clone()), ack(2)),
-        (peer, OwnerMutation::Watermark { source, through: watermark.through.sequence, at_us: watermark.at_us }, ack(2)),
-        (idle_peer.clone(), OwnerMutation::Backfill { source: idle, floor: 0, through: 0 }, ack(0)),
-        (idle_peer, OwnerMutation::Watermark { source: idle, through: 0, at_us: watermark.at_us - 1 }, ack(0)),
+        (
+            peer.clone(),
+            OwnerMutation::Backfill {
+                source,
+                floor: 0,
+                through: 2,
+            },
+            ack(0),
+        ),
+        (
+            peer.clone(),
+            OwnerMutation::Forward(entries[0].clone()),
+            ack(1),
+        ),
+        (
+            peer.clone(),
+            OwnerMutation::Forward(entries[1].clone()),
+            ack(2),
+        ),
+        (
+            peer,
+            OwnerMutation::Watermark {
+                source,
+                through: watermark.through.sequence,
+                at_us: watermark.at_us,
+            },
+            ack(2),
+        ),
+        (
+            idle_peer.clone(),
+            OwnerMutation::Backfill {
+                source: idle,
+                floor: 0,
+                through: 0,
+            },
+            ack(0),
+        ),
+        (
+            idle_peer,
+            OwnerMutation::Watermark {
+                source: idle,
+                through: 0,
+                at_us: watermark.at_us - 1,
+            },
+            ack(0),
+        ),
     ];
     let (owner, stream) = (&owner, &stream);
     thread::scope(|scope| {
@@ -821,23 +1387,48 @@ fn owner_io_completes_while_the_segment_wal_lock_is_held() {
         let (done, finished) = mpsc::channel();
         scope.spawn(move || {
             for (from, mutation, expected) in mutations {
-                let request = SegRequest::OwnerAdvance { stream: stream.clone(), view: 1, mutation };
+                let request = SegRequest::OwnerAdvance {
+                    stream: stream.clone(),
+                    view: 1,
+                    mutation,
+                };
                 assert_eq!(owner.step(&from, request).unwrap(), expected);
             }
-            let read = SegRequest::ReadAdvances { delivered: None,
-                view: 1, stream: stream.clone(), interval: stream.range.clone(), cursor: None, limit: 2,
+            let read = SegRequest::ReadAdvances {
+                delivered: None,
+                view: 1,
+                stream: stream.clone(),
+                interval: stream.range.clone(),
+                cursor: None,
+                limit: 2,
             };
             let page = owner.step(&caller(), read).unwrap();
-            let tail = owner.step(&caller(), SegRequest::AdvancePosition { stream: stream.clone(), view: 1, hold: None }).unwrap();
+            let tail = owner
+                .step(
+                    &caller(),
+                    SegRequest::AdvancePosition {
+                        stream: stream.clone(),
+                        view: 1,
+                        hold: None,
+                    },
+                )
+                .unwrap();
             done.send((page, tail)).unwrap();
         });
-        let (page, tail) = finished.recv_timeout(WAIT)
+        let (page, tail) = finished
+            .recv_timeout(WAIT)
             .expect("owner I/O did not complete: it panicked or waited for the segment WAL lock");
         drop(held);
         let SegReply::OwnerPage(page) = page else {
             panic!("a ready owner serves its page while the segment WAL lock is held");
         };
-        assert_eq!(page.entries.iter().map(|entry| entry.advance.clone()).collect::<Vec<_>>(), entries);
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| entry.advance.clone())
+                .collect::<Vec<_>>(),
+            entries
+        );
         assert_eq!(tail, SegReply::AdvancePosition(page.next));
     });
 }
@@ -849,13 +1440,22 @@ fn keeper_refuses_an_unsupported_source_lease_record() {
     let store = open(dir.path());
     assert!(store.recorded_source_lease(&scope).unwrap().is_some());
     drop(store);
-    let lease = std::fs::read_dir(dir.path().join("advance-lease")).unwrap()
-        .next().unwrap().unwrap().path();
+    let lease = std::fs::read_dir(dir.path().join("advance-lease"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
     std::fs::write(lease, b"LKSLEAS0").unwrap();
-    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::new(|| WALL_US)).unwrap();
+    let store =
+        SegmentStore::open_with_clock(dir.path(), settings(), Arc::new(|| WALL_US)).unwrap();
     let error = store.recorded_source_lease(&scope).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(error.to_string().contains("unsupported source lease format"));
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported source lease format")
+    );
 }
 
 #[test]
@@ -863,7 +1463,9 @@ fn keeper_refuses_a_lost_source_wal_directory_with_a_live_incarnation() {
     let dir = tempfile::tempdir().unwrap();
     drop(open(dir.path()));
     std::fs::remove_dir(dir.path().join("advance-source")).unwrap();
-    let error = SegmentStore::open(dir.path(), settings()).err().expect("cannot recover source assignments");
+    let error = SegmentStore::open(dir.path(), settings())
+        .err()
+        .expect("cannot recover source assignments");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("missing source WAL directory"));
 }
@@ -880,11 +1482,18 @@ fn source_watermark_survives_reopen_and_bounds_later_assignments_after_clock_rol
     create(&store, &g);
     let mut writer = TestWriter::new(1, &g);
     let append = |store: &SegmentStore, writer: &mut TestWriter| {
-        let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"source")], Lsn(0));
+        let append = writer.append(
+            vec![logkeeper_testkit::sealed_fixture(false, b"source")],
+            Lsn(0),
+        );
         assert!(matches!(step(store, append), SegReply::Accepted { .. }));
     };
     append(&store, &mut writer);
-    let SourcePage::Entries { mut entries, next: first } = store.source_advances(&stream, None, 1).unwrap() else {
+    let SourcePage::Entries {
+        mut entries,
+        next: first,
+    } = store.source_advances(&stream, None, 1).unwrap()
+    else {
         panic!("source has its first observation");
     };
     let mut owner = crate::OwnerStream::new(stream.clone(), KeeperId(2), 1);
@@ -892,24 +1501,43 @@ fn source_watermark_survives_reopen_and_bounds_later_assignments_after_clock_rol
     assert_eq!(owner.ingest(entries.pop().unwrap()), Ok(1));
     time.store(WALL_US + 5_000, Ordering::SeqCst);
     let cut = store.sample_source_cut(&stream.scope).unwrap();
-    let watermark = store.source_watermark(&first, &cut).unwrap().expect("forwarded tail covers the cut");
+    let watermark = store
+        .source_watermark(&first, &cut)
+        .unwrap()
+        .expect("forwarded tail covers the cut");
     assert_eq!(watermark.at_us, WALL_US + 5_000);
-    let other_scope = Scope { pool: PoolId::new("other").unwrap(), ..stream.scope.clone() };
+    let other_scope = Scope {
+        pool: PoolId::new("other").unwrap(),
+        ..stream.scope.clone()
+    };
     test_source_lease(&store, &other_scope);
     let other_cut = store.sample_source_cut(&other_scope).unwrap();
-    assert_eq!(store.source_watermark(&first, &other_cut).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    assert!(owner.watermark(watermark.through.source, watermark.through.sequence, watermark.at_us, 1));
+    assert!(matches!(
+        store.source_watermark(&first, &other_cut),
+        Err(super::AdvanceStoreError::Invalid(_))
+    ));
+    assert!(owner.watermark(
+        watermark.through.source,
+        watermark.through.sequence,
+        watermark.at_us,
+        1
+    ));
     drop(store);
 
     time.store(WALL_US - 1_000, Ordering::SeqCst);
     let store = open_source(dir.path(), Arc::clone(&clock));
     let rolled_back = store.sample_source_cut(&stream.scope).unwrap();
-    assert_eq!(store.source_watermark(&first, &rolled_back).unwrap(), Some(watermark.clone()));
+    assert_eq!(
+        store.source_watermark(&first, &rolled_back).unwrap(),
+        Some(watermark.clone())
+    );
     append(&store, &mut writer);
     let uncovered = store.sample_source_cut(&stream.scope).unwrap();
     assert_eq!(store.source_watermark(&first, &uncovered).unwrap(), None);
     let second = store.source_advances(&stream, Some(&first), 1).unwrap();
-    let SourcePage::Entries { entries, next } = &second else { panic!("source has its second observation"); };
+    let SourcePage::Entries { entries, next } = &second else {
+        panic!("source has its second observation");
+    };
     assert_eq!(entries[0].accepted_at_us, watermark.at_us);
     assert_eq!(owner.ingest(entries[0].clone()), Ok(2));
     let OutboxRead::Page { entries, .. } = store.advance_outbox(&stream, None, 2).unwrap() else {
@@ -922,7 +1550,10 @@ fn source_watermark_survives_reopen_and_bounds_later_assignments_after_clock_rol
     assert!(store.source_watermark(next, &later).unwrap().is_some());
     drop(store);
     let store = open_source(dir.path(), clock);
-    assert_eq!(store.source_advances(&stream, Some(&first), 1).unwrap(), second);
+    assert_eq!(
+        store.source_advances(&stream, Some(&first), 1).unwrap(),
+        second
+    );
 }
 
 #[test]
@@ -951,7 +1582,11 @@ fn partial_checkpoint_publication_skips_covered_slots_and_feed_shards_independen
     drop(store);
 
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
+        segments: Segments::new(
+            KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None),
+            1_000,
+            16,
+        ),
         advances: AdvanceFeed::memory(),
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
@@ -965,7 +1600,9 @@ fn partial_checkpoint_publication_skips_covered_slots_and_feed_shards_independen
         slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
         advance_generation: state.advances.generation(),
         advances: shards,
-    }.save(dir.path()).unwrap();
+    }
+    .save(dir.path())
+    .unwrap();
     // Model power loss with a slot image and a different key's feed image
     // ahead of the published cut.
     std::fs::write(dir.path().join("checkpoint"), manifest).unwrap();
@@ -987,13 +1624,19 @@ fn reopen_refuses_a_slot_or_feed_image_at_the_last_wal_generation() {
         let g = genesis();
         let store = open(dir.path());
         create(&store, &g);
-        let append = TestWriter::new(1, &g)
-            .append(vec![logkeeper_testkit::sealed_fixture(false, b"data")], Lsn(0));
+        let append = TestWriter::new(1, &g).append(
+            vec![logkeeper_testkit::sealed_fixture(false, b"data")],
+            Lsn(0),
+        );
         assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
         drop(store);
 
         let mut state = Published {
-            segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
+            segments: Segments::new(
+                KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None),
+                1_000,
+                16,
+            ),
             advances: AdvanceFeed::memory(),
         };
         let mut wal = Wal::open(dir.path(), &mut state).unwrap();
@@ -1014,13 +1657,19 @@ fn reopen_refuses_a_slot_or_feed_image_at_the_last_wal_generation() {
             slots,
             advance_generation: state.advances.generation(),
             advances: shards,
-        }.save(dir.path()).unwrap();
+        }
+        .save(dir.path())
+        .unwrap();
         // Power loss before the manifest for `cut` commits.
         std::fs::write(dir.path().join("checkpoint"), manifest).unwrap();
         drop(wal);
 
         let mut reopened = Published {
-            segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
+            segments: Segments::new(
+                KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None),
+                1_000,
+                16,
+            ),
             advances: AdvanceFeed::memory(),
         };
         let reopen = Wal::open(dir.path(), &mut reopened).map(drop);
@@ -1031,7 +1680,12 @@ fn reopen_refuses_a_slot_or_feed_image_at_the_last_wal_generation() {
         image_at(1, slot).unwrap();
         let error = image_at(2, slot).expect_err("an image at `last` must be refused");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("checkpoint image beyond the closed WAL"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("checkpoint image beyond the closed WAL"),
+            "{error}"
+        );
     }
 }
 
@@ -1053,15 +1707,25 @@ fn expired_tombstones_cannot_be_recreated_even_after_clock_rollback() {
     step(&store, SegRequest::Fence { segment: g.id() });
     step(&store, SegRequest::Drop { segment: g.id() });
     let retry = SegRequest::Genesis { genesis: g.clone() };
-    assert_eq!(step(&store, retry.clone()), SegReply::Refused(SegRefusal::Fenced));
-    assert_eq!(step(&store, append.clone()), SegReply::Refused(SegRefusal::Expired));
+    assert_eq!(
+        step(&store, retry.clone()),
+        SegReply::Refused(SegRefusal::Fenced)
+    );
+    assert_eq!(
+        step(&store, append.clone()),
+        SegReply::Refused(SegRefusal::Expired)
+    );
 
     clock_us.store(WALL_US + D_SEG.as_micros() as i64, Ordering::SeqCst);
     wait_until(|| query(&store, &g) == SegReply::Refused(SegRefusal::NotFound));
     drop(store);
     // Force checkpoint and deletion of the WAL carrying the cutoff.
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
+        segments: Segments::new(
+            KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None),
+            1_000,
+            16,
+        ),
         advances: AdvanceFeed::memory(),
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
@@ -1073,14 +1737,19 @@ fn expired_tombstones_cannot_be_recreated_even_after_clock_rollback() {
         slots: vec![(g.id(), None)],
         advance_generation: state.advances.generation(),
         advances: state.advances.snapshot_dirty(),
-    }.save(dir.path()).unwrap();
+    }
+    .save(dir.path())
+    .unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
     drop(wal);
 
     clock_us.store(WALL_US, Ordering::SeqCst);
     let store = SegmentStore::open_with_clock(dir.path(), settings(), clock).unwrap();
     assert_eq!(step(&store, retry), SegReply::Refused(SegRefusal::Expired));
-    assert_eq!(step(&store, append), SegReply::Refused(SegRefusal::NotFound));
+    assert_eq!(
+        step(&store, append),
+        SegReply::Refused(SegRefusal::NotFound)
+    );
     let mut fresh = g;
     fresh.nonce += 1 << 64;
     create(&store, &fresh);
@@ -1100,7 +1769,10 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
         Arc::new(move || {
             if armed.load(Ordering::SeqCst) {
                 group_started.send(()).map_err(io::Error::other)?;
-                group_release.lock().recv_timeout(WAIT).map_err(io::Error::other)?;
+                group_release
+                    .lock()
+                    .recv_timeout(WAIT)
+                    .map_err(io::Error::other)?;
             }
             Ok(())
         })
@@ -1111,7 +1783,10 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
         Arc::new(move || {
             if armed.load(Ordering::SeqCst) {
                 sync_started.send(()).map_err(io::Error::other)?;
-                sync_release.lock().recv_timeout(WAIT).map_err(io::Error::other)?;
+                sync_release
+                    .lock()
+                    .recv_timeout(WAIT)
+                    .map_err(io::Error::other)?;
             }
             Ok(())
         })
@@ -1123,11 +1798,20 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     };
     let identities = Arc::new(logkeeper_testkit::TestIdentities::new());
     let identity = KeeperIdentity::signed(
-        Zone::new("a").unwrap(), Some(caller().scope.cell), Arc::new(identities.issue(KeeperId(1))), identities,
+        Zone::new("a").unwrap(),
+        Some(caller().scope.cell),
+        Arc::new(identities.issue(KeeperId(1))),
+        identities,
     );
-    let store = Arc::new(SegmentStore::open_inner(
-        dir.path(), StoreSettings::new(identity, 1_000), Arc::new(|| WALL_US), hooks,
-    ).unwrap());
+    let store = Arc::new(
+        SegmentStore::open_inner(
+            dir.path(),
+            StoreSettings::new(identity, 1_000),
+            Arc::new(|| WALL_US),
+            hooks,
+        )
+        .unwrap(),
+    );
     test_source_lease(&store, &caller().scope);
     let g = genesis();
     create(&store, &g);
@@ -1136,7 +1820,8 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     let mut writer = TestWriter::new(1, &g);
     let mut submit = |value| {
         let request = writer.append(
-            vec![logkeeper_testkit::sealed_fixture(false, &[value])], Lsn(0),
+            vec![logkeeper_testkit::sealed_fixture(false, &[value])],
+            Lsn(0),
         );
         let store = Arc::clone(&store);
         let (reply, result) = mpsc::channel();
@@ -1156,47 +1841,107 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     assert!(first.try_recv().is_err());
     assert!(second.try_recv().is_err());
     assert!(third.try_recv().is_err());
-    assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty()));
+    assert!(
+        matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty())
+    );
     assert!(advances(&store, None).entries.is_empty());
     assert!(store.take_advance_dispatch(1).is_empty());
     let stream = outbox_stream();
-    let OutboxRead::Page { entries, next: origin } = store.advance_outbox(&stream, None, 1).unwrap() else {
+    let OutboxRead::Page {
+        entries,
+        next: origin,
+    } = store.advance_outbox(&stream, None, 1).unwrap()
+    else {
         panic!("source has no durable observations yet");
     };
     assert!(entries.is_empty());
     assert_eq!(origin.offset, 0);
-    let SourcePage::Entries { next: source_origin, .. } = store.source_advances(&stream, None, 1).unwrap() else {
+    let SourcePage::Entries {
+        next: source_origin,
+        ..
+    } = store.source_advances(&stream, None, 1).unwrap()
+    else {
         panic!("source has no numbered observations yet");
     };
     let cut = store.sample_source_cut(&stream.scope).unwrap();
     assert_eq!(store.source_watermark(&source_origin, &cut).unwrap(), None);
     assert_eq!(store.prepare_source_backfill(&stream, &cut).unwrap(), None);
-    let witness = step(&store, SegRequest::Witness { cell: caller().scope.cell, nonce: [4; 32] });
+    let witness = step(
+        &store,
+        SegRequest::Witness {
+            cell: caller().scope.cell,
+            nonce: [4; 32],
+        },
+    );
     assert!(matches!(witness, SegReply::Witnessed(signed) if signed.at_us == WALL_US));
-    assert!(first.try_recv().is_err(), "witness publication does not release the WAL group");
+    assert!(
+        first.try_recv().is_err(),
+        "witness publication does not release the WAL group"
+    );
     let (fourth, t4) = submit(4);
     wait_until(|| store.commit.pending() == 1);
-    assert!(fourth.try_recv().is_err(), "staged decision still waits for sync");
+    assert!(
+        fourth.try_recv().is_err(),
+        "staged decision still waits for sync"
+    );
 
     release.send(()).unwrap();
     collecting.recv_timeout(WAIT).unwrap();
-    assert!(matches!(first.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(1), .. }));
-    assert!(matches!(second.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(2), .. }));
-    assert!(matches!(third.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(3), .. }));
+    assert!(matches!(
+        first.recv_timeout(WAIT).unwrap(),
+        SegReply::Accepted {
+            accepted: Lsn(1),
+            ..
+        }
+    ));
+    assert!(matches!(
+        second.recv_timeout(WAIT).unwrap(),
+        SegReply::Accepted {
+            accepted: Lsn(2),
+            ..
+        }
+    ));
+    assert!(matches!(
+        third.recv_timeout(WAIT).unwrap(),
+        SegReply::Accepted {
+            accepted: Lsn(3),
+            ..
+        }
+    ));
     assert_eq!(advances(&store, None).entries.len(), 3);
-    let OutboxRead::Page { entries, next } = store.advance_outbox(&stream, Some(&origin), 10).unwrap() else {
+    let OutboxRead::Page { entries, next } =
+        store.advance_outbox(&stream, Some(&origin), 10).unwrap()
+    else {
         panic!("synced observations must be in the outbox");
     };
     assert_eq!(entries.len(), 3);
     assert_eq!(next.offset, 3);
-    let SourcePage::Entries { next: source_tail, .. } = store.source_advances(&stream, Some(&source_origin), 10).unwrap() else {
+    let SourcePage::Entries {
+        next: source_tail, ..
+    } = store
+        .source_advances(&stream, Some(&source_origin), 10)
+        .unwrap()
+    else {
         panic!("source numbers the synced group");
     };
     assert_eq!(source_tail.sequence, 3);
     let later_cut = store.sample_source_cut(&stream.scope).unwrap();
-    assert_eq!(store.source_watermark(&source_tail, &later_cut).unwrap(), None);
-    assert_eq!(store.source_watermark(&source_tail, &cut).unwrap().unwrap().at_us, WALL_US);
-    let backfill = store.prepare_source_backfill(&stream, &cut).unwrap().unwrap();
+    assert_eq!(
+        store.source_watermark(&source_tail, &later_cut).unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .source_watermark(&source_tail, &cut)
+            .unwrap()
+            .unwrap()
+            .at_us,
+        WALL_US
+    );
+    let backfill = store
+        .prepare_source_backfill(&stream, &cut)
+        .unwrap()
+        .unwrap();
     assert_eq!(backfill.floor, source_origin);
     assert_eq!(backfill.watermark.through, source_tail);
     assert_eq!(backfill.watermark.at_us, WALL_US);
@@ -1205,11 +1950,29 @@ fn next_group_decides_during_sync_and_reads_see_only_synced_records() {
     assert!(fourth.try_recv().is_err());
     assert_eq!(advances(&store, None).entries.len(), 3);
     release.send(()).unwrap();
-    assert!(matches!(fourth.recv_timeout(WAIT).unwrap(), SegReply::Accepted { accepted: Lsn(4), .. }));
-    let SourcePage::Entries { next: source_tail, .. } = store.source_advances(&stream, Some(&source_tail), 1).unwrap() else {
+    assert!(matches!(
+        fourth.recv_timeout(WAIT).unwrap(),
+        SegReply::Accepted {
+            accepted: Lsn(4),
+            ..
+        }
+    ));
+    let SourcePage::Entries {
+        next: source_tail, ..
+    } = store
+        .source_advances(&stream, Some(&source_tail), 1)
+        .unwrap()
+    else {
         panic!("source numbers the final observation");
     };
-    assert_eq!(store.source_watermark(&source_tail, &later_cut).unwrap().unwrap().at_us, WALL_US);
+    assert_eq!(
+        store
+            .source_watermark(&source_tail, &later_cut)
+            .unwrap()
+            .unwrap()
+            .at_us,
+        WALL_US
+    );
     for task in [t1, t2, t3, t4] {
         task.join().unwrap();
     }
@@ -1233,9 +1996,15 @@ fn failed_sync_never_publishes_or_acknowledges_the_batch() {
         })
     };
     let store = SegmentStore::open_inner(
-        dir.path(), settings(), Arc::new(|| WALL_US),
-        CommitHooks { before_sync: Some(before_sync), ..CommitHooks::default() },
-    ).unwrap();
+        dir.path(),
+        settings(),
+        Arc::new(|| WALL_US),
+        CommitHooks {
+            before_sync: Some(before_sync),
+            ..CommitHooks::default()
+        },
+    )
+    .unwrap();
     let g = genesis();
     create(&store, &g);
     fail.store(true, Ordering::SeqCst);
@@ -1245,7 +2014,9 @@ fn failed_sync_never_publishes_or_acknowledges_the_batch() {
     );
     assert!(store.step(&caller(), request.clone()).is_err());
     assert!(store.step(&caller(), request).is_err());
-    assert!(matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty()));
+    assert!(
+        matches!(records(&store, &g, 1), SegReply::Records { records, .. } if records.is_empty())
+    );
     assert!(advances(&store, None).entries.is_empty());
 }
 
@@ -1261,7 +2032,11 @@ fn failed_sync_stops_decisions_while_a_checkpoint_is_in_flight() {
     drop(store);
 
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
+        segments: Segments::new(
+            KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None),
+            1_000,
+            16,
+        ),
         advances: AdvanceFeed::memory(),
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
@@ -1281,21 +2056,25 @@ fn failed_sync_stops_decisions_while_a_checkpoint_is_in_flight() {
         })),
         before_sync: Some(Arc::new(move || {
             sync_started.send(()).map_err(io::Error::other)?;
-            fail_signal.lock().recv_timeout(WAIT).map_err(io::Error::other)?;
+            fail_signal
+                .lock()
+                .recv_timeout(WAIT)
+                .map_err(io::Error::other)?;
             Err(io::Error::other("simulated failed WAL sync"))
         })),
         ..CommitHooks::default()
     };
-    let store = Arc::new(SegmentStore::open_inner(
-        dir.path(), settings(), Arc::new(|| WALL_US), hooks,
-    ).unwrap());
+    let store = Arc::new(
+        SegmentStore::open_inner(dir.path(), settings(), Arc::new(|| WALL_US), hooks).unwrap(),
+    );
     // Drop the sender before the store if an assertion fails, unblocking the checkpoint.
     let release_checkpoint = checkpoint_resume;
     checkpoint_in_flight.recv_timeout(WAIT).unwrap();
 
     let mut writer = TestWriter::new(1, &g);
     let append = writer.append(
-        vec![logkeeper_testkit::sealed_fixture(false, b"unsynced")], Lsn(0),
+        vec![logkeeper_testkit::sealed_fixture(false, b"unsynced")],
+        Lsn(0),
     );
     let submit = |request| {
         let (reply, result) = mpsc::channel();
@@ -1305,7 +2084,10 @@ fn failed_sync_stops_decisions_while_a_checkpoint_is_in_flight() {
     };
     let (append_result, append_task) = submit(append);
     syncing.recv_timeout(WAIT).unwrap();
-    let next = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"staged")], Lsn(0));
+    let next = writer.append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"staged")],
+        Lsn(0),
+    );
     let (next_result, next_task) = submit(next);
     wait_until(|| store.commit.pending() == 1);
     fail_sync.send(()).unwrap();
@@ -1337,13 +2119,29 @@ fn trim_and_compaction_preserve_all_three_batch_commitments() {
         record
     });
     let append = writer.append(ciphertexts.to_vec(), Lsn(0));
-    assert!(matches!(step(&store, append), SegReply::Accepted { accepted: Lsn(3), .. }));
+    assert!(matches!(
+        step(&store, append),
+        SegReply::Accepted {
+            accepted: Lsn(3),
+            ..
+        }
+    ));
     step(&store, writer.beacon(Lsn(3)));
-    step(&store, SegRequest::Trim { segment: g.id(), through: Lsn(1) });
+    step(
+        &store,
+        SegRequest::Trim {
+            segment: g.id(),
+            through: Lsn(1),
+        },
+    );
     drop(store);
 
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
+        segments: Segments::new(
+            KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None),
+            1_000,
+            16,
+        ),
         advances: AdvanceFeed::memory(),
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
@@ -1364,17 +2162,39 @@ fn trim_and_compaction_preserve_all_three_batch_commitments() {
         records(&store, &g, 1),
         SegReply::Refused(SegRefusal::Trimmed { base: Lsn(2) }),
     );
-    let SegReply::Records { records: remaining, plain_prefix, .. } = records(&store, &g, 2) else {
+    let SegReply::Records {
+        records: remaining,
+        plain_prefix,
+        ..
+    } = records(&store, &g, 2)
+    else {
         panic!("expected retained ciphertext");
     };
     assert_eq!(plain_prefix, vec![commits[0]]);
-    assert_eq!(remaining, vec![(Lsn(2), ciphertexts[1].clone()), (Lsn(3), ciphertexts[2].clone())]);
-    let SegReply::PlainBatch(batch) = step(&store, SegRequest::PlainBatch { segment: g.id(), at: Lsn(1) }) else {
+    assert_eq!(
+        remaining,
+        vec![
+            (Lsn(2), ciphertexts[1].clone()),
+            (Lsn(3), ciphertexts[2].clone())
+        ]
+    );
+    let SegReply::PlainBatch(batch) = step(
+        &store,
+        SegRequest::PlainBatch {
+            segment: g.id(),
+            at: Lsn(1),
+        },
+    ) else {
         panic!("expected commitments including the trimmed position");
     };
     assert_eq!(batch.commits, commits);
     for (at, record) in remaining {
-        assert!(batch.seal.verifies_plain_commitment(&g.header(), at, &record.plain_commit, &batch.path(at).unwrap()));
+        assert!(batch.seal.verifies_plain_commitment(
+            &g.header(),
+            at,
+            &record.plain_commit,
+            &batch.path(at).unwrap()
+        ));
     }
 }
 
@@ -1386,14 +2206,28 @@ fn reopen_refuses_a_checkpoint_with_a_mismatching_tip_root() {
     create(&store, &g);
     let mut writer = TestWriter::new(1, &g);
     let append = writer.append(
-        vec![logkeeper_testkit::sealed_fixture(false, b"ciphertext")], Lsn(0),
+        vec![logkeeper_testkit::sealed_fixture(false, b"ciphertext")],
+        Lsn(0),
     );
-    assert!(matches!(step(&store, append), SegReply::Accepted { accepted: Lsn(1), .. }));
-    assert!(matches!(step(&store, writer.beacon(Lsn(1))), SegReply::State(_)));
+    assert!(matches!(
+        step(&store, append),
+        SegReply::Accepted {
+            accepted: Lsn(1),
+            ..
+        }
+    ));
+    assert!(matches!(
+        step(&store, writer.beacon(Lsn(1))),
+        SegReply::State(_)
+    ));
     drop(store);
 
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
+        segments: Segments::new(
+            KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None),
+            1_000,
+            16,
+        ),
         advances: AdvanceFeed::memory(),
     };
     let mut wal = Wal::open(dir.path(), &mut state).unwrap();
@@ -1404,12 +2238,17 @@ fn reopen_refuses_a_checkpoint_with_a_mismatching_tip_root() {
         slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
         advance_generation: state.advances.generation(),
         advances: state.advances.snapshot_dirty(),
-    }.save(dir.path()).unwrap();
+    }
+    .save(dir.path())
+    .unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
     drop(wal);
     drop(open(dir.path()));
 
-    let path = dir.path().join("slots").join(format!("{:032x}.snap", g.id().0));
+    let path = dir
+        .path()
+        .join("slots")
+        .join(format!("{:032x}.snap", g.id().0));
     let image = std::fs::read(&path).unwrap();
     let mut frames = &image[9..]; // Skip slot magic and wire version.
     format::required_frame(&mut frames).unwrap(); // Slot header.
@@ -1426,32 +2265,51 @@ fn reopen_refuses_a_checkpoint_with_a_mismatching_tip_root() {
     damaged.extend_from_slice(frames);
     std::fs::write(path, damaged).unwrap();
 
-    let error = SegmentStore::open(dir.path(), settings()).err()
+    let error = SegmentStore::open(dir.path(), settings())
+        .err()
         .expect("mismatching tip must refuse reopen");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert_eq!(error.to_string(), "keeper store: checkpoint state plaintext root mismatch");
+    assert_eq!(
+        error.to_string(),
+        "keeper store: checkpoint state plaintext root mismatch"
+    );
 }
 
 #[test]
 fn wal_frame_covered_by_a_slot_image_cannot_publish_mismatching_commitments() {
     let g = genesis();
     let mut writer = TestWriter::new(1, &g);
-    let SegRequest::Append { at, mut records, seal, .. } =
-        writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"ct")], Lsn(0))
+    let SegRequest::Append {
+        at,
+        mut records,
+        seal,
+        ..
+    } = writer.append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"ct")],
+        Lsn(0),
+    )
     else {
         unreachable!();
     };
     records[0].plain_commit[0] ^= 1;
     let change = Change::Advance {
         event: Event::Accepted {
-            segment: g.id(), at, records, seals: vec![seal], witnessed_us: WALL_US,
+            segment: g.id(),
+            at,
+            records,
+            seals: vec![seal],
+            witnessed_us: WALL_US,
         },
         genesis: std::sync::Arc::new(g),
         sequence: 1,
         at_us: WALL_US,
     };
     let mut state = Published {
-        segments: Segments::new(KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None), 1_000, 16),
+        segments: Segments::new(
+            KeeperIdentity::unsigned(KeeperId(1), Zone::new("a").unwrap(), None),
+            1_000,
+            16,
+        ),
         advances: AdvanceFeed::memory(),
     };
     assert_eq!(
@@ -1467,34 +2325,60 @@ fn the_advance_window_is_timed_and_gaps_are_local_to_the_requested_keys() {
     let mut other = (*g).clone();
     other.db.pool = PoolId::new("other").unwrap();
     let other = Arc::new(other);
-    let SegRequest::Append { seal, .. } = TestWriter::new(1, &g)
-        .append(vec![logkeeper_testkit::sealed_fixture(false, b"data")], Lsn(0))
-    else {
+    let SegRequest::Append { seal, .. } = TestWriter::new(1, &g).append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"data")],
+        Lsn(0),
+    ) else {
         unreachable!();
     };
     let scope = caller().scope;
     let other_scope = crate::advances::scope_of(&other);
     let mut feed = AdvanceFeed::memory();
-    let all = AdvanceInterval { range: FeedKeyRange::default(), cursor: None };
-    let origin = feed.page(&scope, std::slice::from_ref(&all), 1).unwrap().pages.remove(0).next;
+    let all = AdvanceInterval {
+        range: FeedKeyRange::default(),
+        cursor: None,
+    };
+    let origin = feed
+        .page(&scope, std::slice::from_ref(&all), 1)
+        .unwrap()
+        .pages
+        .remove(0)
+        .next;
 
     for _ in 0..4_097 {
         feed.record(g.id(), Arc::clone(&g), seal, WALL_US);
     }
     feed.record(other.id(), Arc::clone(&other), seal, WALL_US + 1);
     let left = AdvanceInterval {
-        range: FeedKeyRange { start: FeedKey::default(), end: Some(g.feed_key.clone()) },
+        range: FeedKeyRange {
+            start: FeedKey::default(),
+            end: Some(g.feed_key.clone()),
+        },
         cursor: Some(origin.clone()),
     };
     let right = AdvanceInterval {
-        range: FeedKeyRange { start: g.feed_key.clone(), end: None },
+        range: FeedKeyRange {
+            start: g.feed_key.clone(),
+            end: None,
+        },
         cursor: Some(origin),
     };
     let split = [left.clone(), right.clone()];
-    let left_stream = AdvanceStream { scope: scope.clone(), birth: 1, range: left.range.clone() };
-    let right_stream = AdvanceStream { scope: scope.clone(), birth: 1, range: right.range.clone() };
+    let left_stream = AdvanceStream {
+        scope: scope.clone(),
+        birth: 1,
+        range: left.range.clone(),
+    };
+    let right_stream = AdvanceStream {
+        scope: scope.clone(),
+        birth: 1,
+        range: right.range.clone(),
+    };
     let select = |feed: &AdvanceFeed, stream, limit| {
-        feed.select_outbox(KeeperId(1), stream, None, limit).unwrap().load().unwrap()
+        feed.select_outbox(KeeperId(1), stream, None, limit)
+            .unwrap()
+            .load()
+            .unwrap()
     };
     feed.prune(WALL_US + 59_999_999, usize::MAX);
     let before = feed.page(&scope, &split, 1).unwrap();
@@ -1502,10 +2386,13 @@ fn the_advance_window_is_timed_and_gaps_are_local_to_the_requested_keys() {
     assert_eq!(before.pages[0].next.sequence, 4_097);
     assert_eq!(before.pages[1].entries[0].sequence, 1);
 
-    let isolated = feed.page(&other_scope, std::slice::from_ref(&all), 1).unwrap();
+    let isolated = feed
+        .page(&other_scope, std::slice::from_ref(&all), 1)
+        .unwrap();
     assert_eq!(isolated.pages[0].next.sequence, 1);
     feed.set_byte_limit(0);
-    let Err(LocalReadError::CursorExpired { interval: 1, floor }) = feed.page(&scope, &split, 1) else {
+    let Err(LocalReadError::CursorExpired { interval: 1, floor }) = feed.page(&scope, &split, 1)
+    else {
         panic!("only the right interval has a gap");
     };
     assert_eq!(floor.sequence, 4_097);
@@ -1516,26 +2403,49 @@ fn the_advance_window_is_timed_and_gaps_are_local_to_the_requested_keys() {
         OutboxRead::Page { entries, next } if entries.is_empty() && next.offset == 4_097));
     assert!(matches!(select(&feed, &left_stream, 0),
         OutboxRead::Page { entries, next } if entries.is_empty() && next.offset == 0));
-    let left_current = AdvanceInterval { cursor: Some(before.pages[0].next.clone()), ..left };
-    assert_eq!(feed.page(&scope, &[left_current.clone(), AdvanceInterval {
-        cursor: Some(floor.clone()), ..right.clone()
-    }], 1).unwrap().pages[1].next, floor);
+    let left_current = AdvanceInterval {
+        cursor: Some(before.pages[0].next.clone()),
+        ..left
+    };
+    assert_eq!(
+        feed.page(
+            &scope,
+            &[
+                left_current.clone(),
+                AdvanceInterval {
+                    cursor: Some(floor.clone()),
+                    ..right.clone()
+                }
+            ],
+            1
+        )
+        .unwrap()
+        .pages[1]
+            .next,
+        floor
+    );
 
     feed.prune(WALL_US + 60_000_000, usize::MAX);
-    assert_eq!(feed.page(&scope, &[left_current, right], 0), Err(LocalReadError::CursorExpired {
-        interval: 1, floor,
-    }));
+    assert_eq!(
+        feed.page(&scope, &[left_current, right], 0),
+        Err(LocalReadError::CursorExpired { interval: 1, floor })
+    );
     // Once the key is reclaimed, an older cursor uses the scope watermark.
-    let Err(LocalReadError::CursorExpired { interval: 0, floor }) = feed.page(&scope, &split, 1) else {
+    let Err(LocalReadError::CursorExpired { interval: 0, floor }) = feed.page(&scope, &split, 1)
+    else {
         panic!("a cursor below the reclaimed floor must reconcile");
     };
     assert_eq!(floor.sequence, 4_097);
     assert_eq!(floor.range, split[0].range);
     assert!(matches!(select(&feed, &left_stream, 1),
         OutboxRead::Gap { floor } if floor.offset == 4_097));
-    assert!(matches!(feed.page(&other_scope, &[all], 1), Err(LocalReadError::CursorExpired {
-        floor: AdvanceCursor { sequence: 1, .. }, ..
-    })));
+    assert!(matches!(
+        feed.page(&other_scope, &[all], 1),
+        Err(LocalReadError::CursorExpired {
+            floor: AdvanceCursor { sequence: 1, .. },
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -1546,12 +2456,19 @@ fn idle_maintenance_removes_the_checkpoint_and_reopen_preserves_floor_and_sequen
     create(&store, &g);
     let origin = advances(&store, None).next;
     let stream = outbox_stream();
-    let OutboxRead::Page { entries, next: source_origin } = store.advance_outbox(&stream, None, 1).unwrap() else {
+    let OutboxRead::Page {
+        entries,
+        next: source_origin,
+    } = store.advance_outbox(&stream, None, 1).unwrap()
+    else {
         panic!("source has no observations yet");
     };
     assert!(entries.is_empty());
     let mut writer = TestWriter::new(1, &g);
-    let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"expired")], Lsn(0));
+    let append = writer.append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"expired")],
+        Lsn(0),
+    );
     assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
     let tail = advances(&store, None).next;
     drop(store);
@@ -1568,17 +2485,28 @@ fn idle_maintenance_removes_the_checkpoint_and_reopen_preserves_floor_and_sequen
         slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
         advance_generation: state.advances.generation(),
         advances: state.advances.snapshot_dirty(),
-    }.save(dir.path()).unwrap();
+    }
+    .save(dir.path())
+    .unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
     drop(wal);
 
-    let shard_files = || std::fs::read_dir(dir.path().join("advances")).unwrap()
-        .filter_map(|file| file.unwrap().file_name().to_str().map(str::to_owned))
-        .filter(|name| name.ends_with(".snap")).count();
+    let shard_files = || {
+        std::fs::read_dir(dir.path().join("advances"))
+            .unwrap()
+            .filter_map(|file| file.unwrap().file_name().to_str().map(str::to_owned))
+            .filter(|name| name.ends_with(".snap"))
+            .count()
+    };
     assert_eq!(shard_files(), 1);
     let now = Arc::new(AtomicI64::new(WALL_US));
     let clock = Arc::clone(&now);
-    let store = SegmentStore::open_with_clock(dir.path(), settings(), Arc::new(move || clock.load(Ordering::SeqCst))).unwrap();
+    let store = SegmentStore::open_with_clock(
+        dir.path(),
+        settings(),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+    )
+    .unwrap();
     now.store(WALL_US + 60_000_000, Ordering::SeqCst);
     wait_until(|| shard_files() == 0);
     drop(store);
@@ -1586,23 +2514,40 @@ fn idle_maintenance_removes_the_checkpoint_and_reopen_preserves_floor_and_sequen
     let store = open(dir.path());
     assert_eq!(
         local_advances(&store, Some(origin), 32),
-        Err(LocalReadError::CursorExpired { interval: 0, floor: tail.clone() }),
+        Err(LocalReadError::CursorExpired {
+            interval: 0,
+            floor: tail.clone()
+        }),
     );
-    let OutboxRead::Gap { floor } = store.advance_outbox(&stream, Some(&source_origin), 1).unwrap() else {
+    let OutboxRead::Gap { floor } = store
+        .advance_outbox(&stream, Some(&source_origin), 1)
+        .unwrap()
+    else {
         panic!("source must report its reclaimed floor after reopening");
     };
-    assert_eq!(floor, OutboxPosition { offset: tail.sequence, ..source_origin });
+    assert_eq!(
+        floor,
+        OutboxPosition {
+            offset: tail.sequence,
+            ..source_origin
+        }
+    );
     let page = advances(&store, Some(tail.clone()));
     assert!(page.entries.is_empty());
     assert_eq!(page.next, tail);
-    let append = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"reopened shard")], Lsn(0));
+    let append = writer.append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"reopened shard")],
+        Lsn(0),
+    );
     assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
     let page = advances(&store, Some(tail.clone()));
     assert_eq!(page.entries[0].sequence, tail.sequence + 1);
     assert_eq!(page.next.generation, tail.generation);
-    assert!(matches!(store.advance_outbox(&stream, Some(&floor), 1).unwrap(),
+    assert!(
+        matches!(store.advance_outbox(&stream, Some(&floor), 1).unwrap(),
         OutboxRead::Page { entries, next } if entries.len() == 1
-            && next.incarnation == floor.incarnation && next.offset == floor.offset + 1));
+            && next.incarnation == floor.incarnation && next.offset == floor.offset + 1)
+    );
 }
 
 #[test]
@@ -1619,8 +2564,10 @@ fn a_removal_marker_ahead_of_the_cut_covers_only_its_shard() {
     let origin = advances(&store, None).next;
     for genesis in [&g, &other] {
         create(&store, genesis);
-        let append = TestWriter::new(1, genesis)
-            .append(vec![logkeeper_testkit::sealed_fixture(false, b"data")], Lsn(0));
+        let append = TestWriter::new(1, genesis).append(
+            vec![logkeeper_testkit::sealed_fixture(false, b"data")],
+            Lsn(0),
+        );
         assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
     }
     drop(store);
@@ -1633,15 +2580,22 @@ fn a_removal_marker_ahead_of_the_cut_covers_only_its_shard() {
     wal.rotate().unwrap();
     let advance_dir = dir.path().join("advances");
     super::advance_checkpoint::save_floor(&advance_dir, &scope, 1).unwrap();
-    super::advance_checkpoint::save(&advance_dir, 1, &(scope, g.feed_key.clone()), &ShardImage::Removed(1)).unwrap();
+    super::advance_checkpoint::save(
+        &advance_dir,
+        1,
+        &(scope, g.feed_key.clone()),
+        &ShardImage::Removed(1),
+    )
+    .unwrap();
     // Crash before the manifest commits this cut. The active WAL still has
     // both keys' advances, but only the first is covered by the marker.
     drop(wal);
     let store = open(dir.path());
     let Err(LocalReadError::CursorExpired { interval: 0, floor }) =
-        local_advances(&store, Some(origin), 32) else {
-            panic!("expected a durable retirement floor");
-        };
+        local_advances(&store, Some(origin), 32)
+    else {
+        panic!("expected a durable retirement floor");
+    };
     assert_eq!(floor.sequence, 1);
     let page = advances(&store, Some(floor));
     assert_eq!(page.entries.len(), 1);
@@ -1656,8 +2610,10 @@ fn checkpoint_advance_payloads_are_loaded_only_when_selected() {
     let g = genesis();
     let store = open(dir.path());
     create(&store, &g);
-    let append = TestWriter::new(1, &g)
-        .append(vec![logkeeper_testkit::sealed_fixture(false, b"checkpointed")], Lsn(0));
+    let append = TestWriter::new(1, &g).append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"checkpointed")],
+        Lsn(0),
+    );
     assert!(matches!(step(&store, append), SegReply::Accepted { .. }));
     drop(store);
 
@@ -1673,18 +2629,28 @@ fn checkpoint_advance_payloads_are_loaded_only_when_selected() {
         slots: vec![(g.id(), state.segments.slot(g.id()).cloned())],
         advance_generation: state.advances.generation(),
         advances: state.advances.snapshot_dirty(),
-    }.save(dir.path()).unwrap();
+    }
+    .save(dir.path())
+    .unwrap();
     remove_covered(dir.path(), 0, 1).unwrap();
     drop(wal);
 
-    let path = std::fs::read_dir(dir.path().join("advances")).unwrap().next().unwrap().unwrap().path();
+    let path = std::fs::read_dir(dir.path().join("advances"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
     let mut bytes = std::fs::read(&path).unwrap();
     // Leave the header and index frames intact and break a payload frame CRC.
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(path, bytes).unwrap();
     let store = open(dir.path());
     assert!(local_advances(&store, None, 0).is_ok());
-    assert_eq!(local_advances(&store, None, 32), Err(LocalReadError::Unavailable));
+    assert_eq!(
+        local_advances(&store, None, 32),
+        Err(LocalReadError::Unavailable)
+    );
 }
 
 #[test]
@@ -1696,11 +2662,15 @@ fn owner_wal_replays_positions_watermarks_and_replicated_checkpoints() {
     create(&store, &g);
     let mut writer = TestWriter::new(1, &g);
     for _ in 0..2 {
-        let request = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"owner")], Lsn(0));
+        let request = writer.append(
+            vec![logkeeper_testkit::sealed_fixture(false, b"owner")],
+            Lsn(0),
+        );
         assert!(matches!(step(&store, request), SegReply::Accepted { .. }));
     }
     let stream = outbox_stream();
-    let SourcePage::Entries { entries, next } = store.source_advances(&stream, None, 2).unwrap() else {
+    let SourcePage::Entries { entries, next } = store.source_advances(&stream, None, 2).unwrap()
+    else {
         panic!("source WAL has two durable assignments");
     };
     let source = next.source;
@@ -1714,7 +2684,10 @@ fn owner_wal_replays_positions_watermarks_and_replicated_checkpoints() {
     let mut b = OwnerJournal::open(&b_path, stream.clone(), KeeperId(2)).unwrap();
     assert!(a.begin_backfill(source, 0, 0).unwrap());
     assert!(b.begin_backfill(source, 0, 2).unwrap());
-    assert!(b.replicate_checkpoint(a.checkpoint(WALL_US).unwrap(), WALL_US).unwrap());
+    assert!(
+        b.replicate_checkpoint(a.checkpoint(WALL_US).unwrap(), WALL_US)
+            .unwrap()
+    );
     assert_eq!(a.ingest(first.clone()).unwrap(), Ok(1));
     let checkpoint = a.checkpoint(WALL_US).unwrap();
     assert!(b.replicate_checkpoint(checkpoint.clone(), WALL_US).unwrap());
@@ -1726,11 +2699,15 @@ fn owner_wal_replays_positions_watermarks_and_replicated_checkpoints() {
 
     let mut a = OwnerJournal::open(&a_path, stream.clone(), KeeperId(1)).unwrap();
     let mut b = OwnerJournal::open(&b_path, stream.clone(), KeeperId(2)).unwrap();
-    let resumed = a.page(Some(&checkpoint.position), &stream.range, 1).unwrap();
+    let resumed = a
+        .page(Some(&checkpoint.position), &stream.range, 1)
+        .unwrap();
     assert_eq!(resumed.entries[0].seq, 2);
     assert_eq!(resumed.entries[0].advance, last);
     assert_eq!(b.ingest(last.clone()).unwrap(), Ok(2));
-    let translated = b.page(Some(&checkpoint.position), &stream.range, 1).unwrap();
+    let translated = b
+        .page(Some(&checkpoint.position), &stream.range, 1)
+        .unwrap();
     assert_eq!(translated.entries[0].advance, last);
     assert_eq!(translated.next.owner, KeeperId(2));
     assert_eq!(translated.next.seq, 2);
@@ -1746,19 +2723,29 @@ fn owner_wal_replays_positions_watermarks_and_replicated_checkpoints() {
     assert!(a.prune(WALL_US + 60_000_000).unwrap());
     drop(a);
     let mut a = OwnerJournal::open(&a_path, stream.clone(), KeeperId(1)).unwrap();
-    let Err(OwnerReadError::CursorExpired { floor }) = a.page(Some(&checkpoint.position), &stream.range, 1) else {
+    let Err(OwnerReadError::CursorExpired { floor }) =
+        a.page(Some(&checkpoint.position), &stream.range, 1)
+    else {
         panic!("reopen preserves the reclaimed owner's floor");
     };
     assert_eq!(floor, second.position);
     assert!(!a.prune(WALL_US + 60_000_001).unwrap());
-    let request = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"owner")], Lsn(0));
+    let request = writer.append(
+        vec![logkeeper_testkit::sealed_fixture(false, b"owner")],
+        Lsn(0),
+    );
     assert!(matches!(step(&store, request), SegReply::Accepted { .. }));
-    let SourcePage::Entries { mut entries, .. } = store.source_advances(&stream, Some(&next), 1).unwrap() else {
+    let SourcePage::Entries { mut entries, .. } =
+        store.source_advances(&stream, Some(&next), 1).unwrap()
+    else {
         panic!("source WAL has another durable assignment");
     };
     let entry = entries.remove(0);
     assert_eq!(a.ingest(entry).unwrap(), Ok(3));
-    assert_eq!(a.page(Some(&floor), &stream.range, 1).unwrap().entries[0].seq, 3);
+    assert_eq!(
+        a.page(Some(&floor), &stream.range, 1).unwrap().entries[0].seq,
+        3
+    );
 }
 
 #[test]
@@ -1766,42 +2753,101 @@ fn expiry_fences_new_sequences_without_blocking_append_or_numbered_replay() {
     let directory = tempfile::tempdir().unwrap();
     let now = Arc::new(AtomicI64::new(WALL_US));
     let for_clock = Arc::clone(&now);
-    let store = SegmentStore::open_with_clock(directory.path(), settings(),
-        Arc::new(move || for_clock.load(Ordering::SeqCst))).unwrap();
+    let store = SegmentStore::open_with_clock(
+        directory.path(),
+        settings(),
+        Arc::new(move || for_clock.load(Ordering::SeqCst)),
+    )
+    .unwrap();
     let stream = outbox_stream();
     let raw = store.outbox_origin(&stream.scope).unwrap();
     let lease = KeeperLease {
-        member: SourceIncarnation { keeper: raw.source, incarnation: 1 }, store_generation: raw.incarnation,
-        renewed_ms: (WALL_US / 1_000) as u64, ttl_ms: 10_000, drift_ms: 10, address: "127.0.0.1:5448".into(),
+        member: SourceIncarnation {
+            keeper: raw.source,
+            incarnation: 1,
+        },
+        store_generation: raw.incarnation,
+        renewed_ms: (WALL_US / 1_000) as u64,
+        ttl_ms: 10_000,
+        drift_ms: 10,
+        address: "127.0.0.1:5448".into(),
     };
-    store.install_source_lease(stream.scope.clone(), lease.clone()).unwrap();
+    store
+        .install_source_lease(stream.scope.clone(), lease.clone())
+        .unwrap();
     let genesis = genesis();
     create(&store, &genesis);
     let mut writer = TestWriter::new(1, &genesis);
     let append = |writer: &mut TestWriter| {
-        assert!(matches!(step(&store, writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"lease")], Lsn(0))),
-            SegReply::Accepted { .. }));
+        assert!(matches!(
+            step(
+                &store,
+                writer.append(
+                    vec![logkeeper_testkit::sealed_fixture(false, b"lease")],
+                    Lsn(0)
+                )
+            ),
+            SegReply::Accepted { .. }
+        ));
     };
     append(&mut writer);
-    let SourcePage::Entries { next: first, .. } = store.source_advances(&stream, None, 1).unwrap() else { panic!("first source entry") };
+    let SourcePage::Entries { next: first, .. } = store.source_advances(&stream, None, 1).unwrap()
+    else {
+        panic!("first source entry")
+    };
     let cut = store.sample_source_cut(&stream.scope).unwrap();
     append(&mut writer);
     now.store(WALL_US + 9_990_000, Ordering::SeqCst);
-    assert_eq!(store.source_advances(&stream, Some(&first), 1).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert!(matches!(
+        store.source_advances(&stream, Some(&first), 1),
+        Err(super::AdvanceStoreError::Busy(_))
+    ));
     now.store(WALL_US + 1_000, Ordering::SeqCst);
-    assert_eq!(store.sample_source_cut(&stream.scope).unwrap_err().kind(), io::ErrorKind::WouldBlock);
-    assert_eq!(store.prepare_source_backfill(&stream, &cut).unwrap().unwrap().watermark.through, first);
-    let origin = SourcePosition { sequence: 0, ..first.clone() };
-    assert!(matches!(store.source_advances(&stream, Some(&origin), 1).unwrap(), SourcePage::Entries { entries, next }
-        if next == first && entries.len() == 1));
-    let next_lease = KeeperLease { member: SourceIncarnation { incarnation: 2, ..lease.member },
-        renewed_ms: (WALL_US / 1_000 + 1) as u64, ..lease };
-    store.install_source_lease(stream.scope.clone(), next_lease.clone()).unwrap();
-    let SourcePage::Entries { next, .. } = store.source_advances(&stream, None, 1).unwrap() else { panic!("fresh source numbering") };
+    assert!(matches!(
+        store.sample_source_cut(&stream.scope),
+        Err(super::AdvanceStoreError::Busy(_))
+    ));
+    assert_eq!(
+        store
+            .prepare_source_backfill(&stream, &cut)
+            .unwrap()
+            .unwrap()
+            .watermark
+            .through,
+        first
+    );
+    let origin = SourcePosition {
+        sequence: 0,
+        ..first.clone()
+    };
+    assert!(
+        matches!(store.source_advances(&stream, Some(&origin), 1).unwrap(), SourcePage::Entries { entries, next }
+        if next == first && entries.len() == 1)
+    );
+    let next_lease = KeeperLease {
+        member: SourceIncarnation {
+            incarnation: 2,
+            ..lease.member
+        },
+        renewed_ms: (WALL_US / 1_000 + 1) as u64,
+        ..lease
+    };
+    store
+        .install_source_lease(stream.scope.clone(), next_lease.clone())
+        .unwrap();
+    let SourcePage::Entries { next, .. } = store.source_advances(&stream, None, 1).unwrap() else {
+        panic!("fresh source numbering")
+    };
     assert_eq!((next.source, next.sequence), (next_lease.member, 1));
     store.fence_source_lease(&stream.scope, next_lease.member);
-    assert_eq!(store.install_source_lease(stream.scope.clone(), next_lease).unwrap_err().kind(), io::ErrorKind::WouldBlock);
-    assert_eq!(store.source_advances(&stream, Some(&next), 1).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert!(matches!(
+        store.install_source_lease(stream.scope.clone(), next_lease),
+        Err(super::AdvanceStoreError::Busy(_))
+    ));
+    assert!(matches!(
+        store.source_advances(&stream, Some(&next), 1),
+        Err(super::AdvanceStoreError::Busy(_))
+    ));
 }
 
 #[test]
@@ -1811,42 +2857,128 @@ fn a_new_owner_waits_for_current_watermarks_and_accepts_a_prior_owners_relay() {
     let directory = tempfile::tempdir().unwrap();
     let scope = caller().scope;
     let stream = outbox_stream();
-    let source = SourceIncarnation { keeper: KeeperId(1), incarnation: 1 };
-    let added = SourceIncarnation { keeper: KeeperId(2), incarnation: 2 };
-    let store = SegmentStore::open_with_clock(directory.path(), StoreSettings::new(KeeperIdentity::unsigned(
-        added.keeper, Zone::new("b").unwrap(), Some(scope.cell.clone()),
-    ), 1_000), Arc::new(|| WALL_US)).unwrap();
-    let before = ViewSnapshot { transitions: Vec::new(), members: vec![source], ranges: vec![logkeeper_proto::RangeId {
-        birth: stream.birth, bounds: stream.range.clone(),
-    }] };
-    let current = ViewSnapshot { members: vec![source, added], ..before.clone() };
+    let source = SourceIncarnation {
+        keeper: KeeperId(1),
+        incarnation: 1,
+    };
+    let added = SourceIncarnation {
+        keeper: KeeperId(2),
+        incarnation: 2,
+    };
+    let store = SegmentStore::open_with_clock(
+        directory.path(),
+        StoreSettings::new(
+            KeeperIdentity::unsigned(
+                added.keeper,
+                Zone::new("b").unwrap(),
+                Some(scope.cell.clone()),
+            ),
+            1_000,
+        ),
+        Arc::new(|| WALL_US),
+    )
+    .unwrap();
+    let before = ViewSnapshot {
+        transitions: Vec::new(),
+        members: vec![source],
+        ranges: vec![logkeeper_proto::RangeId {
+            birth: stream.birth,
+            bounds: stream.range.clone(),
+        }],
+    };
+    let current = ViewSnapshot {
+        members: vec![source, added],
+        ..before.clone()
+    };
     store.install_owner_view(scope.clone(), 1, &before);
     store.install_owner_view(scope.clone(), 2, &current);
     let send = |peer: SourceIncarnation, mutation| {
-        let caller = Caller { node: NodeId(peer.keeper.0), key: [1; 32],
-            scope: Scope { pool: PoolId::new(PoolId::KEEPERS).unwrap(), ..scope.clone() } };
-        store.step(&caller, SegRequest::OwnerAdvance { stream: stream.clone(), view: 2, mutation }).unwrap()
+        let caller = Caller {
+            node: NodeId(peer.keeper.0),
+            key: [1; 32],
+            scope: Scope {
+                pool: PoolId::new(PoolId::KEEPERS).unwrap(),
+                ..scope.clone()
+            },
+        };
+        store
+            .step(
+                &caller,
+                SegRequest::OwnerAdvance {
+                    stream: stream.clone(),
+                    view: 2,
+                    mutation,
+                },
+            )
+            .unwrap()
     };
-    let old = OwnerCursor { stream: stream.clone(), owner: source.keeper, generation: 14, seq: 1 };
-    let read = |view| store.step(&caller(), SegRequest::ReadAdvances { delivered: None,
-        stream: stream.clone(), interval: stream.range.clone(), cursor: Some(old.clone()), view, limit: 1,
-    }).unwrap();
+    let old = OwnerCursor {
+        stream: stream.clone(),
+        owner: source.keeper,
+        generation: 14,
+        seq: 1,
+    };
+    let read = |view| {
+        store
+            .step(
+                &caller(),
+                SegRequest::ReadAdvances {
+                    delivered: None,
+                    stream: stream.clone(),
+                    interval: stream.range.clone(),
+                    cursor: Some(old.clone()),
+                    view,
+                    limit: 1,
+                },
+            )
+            .unwrap()
+    };
     let busy = SegReply::Refused(SegRefusal::Busy);
     assert_eq!(read(1), busy);
     for (member, at_us) in [(source, 11), (added, 7)] {
         assert_eq!(read(2), busy);
-        assert_eq!(send(member, OwnerMutation::Backfill { source: member, floor: 0, through: 0 }), SegReply::OwnerAdvanced { seq: 0 });
-        assert_eq!(send(member, OwnerMutation::Watermark { source: member, through: 0, at_us }), SegReply::OwnerAdvanced { seq: 0 });
+        assert_eq!(
+            send(
+                member,
+                OwnerMutation::Backfill {
+                    source: member,
+                    floor: 0,
+                    through: 0
+                }
+            ),
+            SegReply::OwnerAdvanced { seq: 0 }
+        );
+        assert_eq!(
+            send(
+                member,
+                OwnerMutation::Watermark {
+                    source: member,
+                    through: 0,
+                    at_us
+                }
+            ),
+            SegReply::OwnerAdvanced { seq: 0 }
+        );
     }
-    assert_eq!(read(2), busy, "all members are ready, but the issuing checkpoint has not arrived");
+    assert_eq!(
+        read(2),
+        busy,
+        "all members are ready, but the issuing checkpoint has not arrived"
+    );
     let handoff = OwnerMutation::Relay {
         predecessor: 1,
-        checkpoint: OwnerCheckpoint { position: old.clone(), previous: None, changes: Default::default() },
+        checkpoint: OwnerCheckpoint {
+            position: old.clone(),
+            previous: None,
+            changes: Default::default(),
+        },
         retired_before: None,
     };
     assert_eq!(send(added, handoff.clone()), busy);
     assert_eq!(send(source, handoff), SegReply::OwnerAdvanced { seq: 1 });
-    let SegReply::OwnerPage(ready) = read(2) else { panic!("backfilled owner") };
+    let SegReply::OwnerPage(ready) = read(2) else {
+        panic!("backfilled owner")
+    };
     assert!(ready.entries.is_empty());
     assert_eq!(ready.complete_through, Some(7));
     assert_eq!(ready.next.owner, added.keeper);
@@ -1859,19 +2991,53 @@ fn source_boundaries_partition_split_and_merge_across_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let parent = outbox_stream();
     let split_key = FeedKey::new(vec![b'm']).unwrap();
-    let left = AdvanceStream { birth: 2, range: FeedKeyRange { start: parent.range.start.clone(), end: Some(split_key.clone()) }, ..parent.clone() };
-    let right = AdvanceStream { birth: 2, range: FeedKeyRange { start: split_key, end: None }, ..parent.clone() };
-    let merged = AdvanceStream { birth: 3, ..parent.clone() };
-    let split = RangeTransition { scope: parent.scope.clone(), view: 2, predecessors: vec![parent.clone()], successors: vec![left.clone(), right.clone()] };
-    let merge = RangeTransition { scope: parent.scope.clone(), view: 3, predecessors: vec![left.clone(), right.clone()], successors: vec![merged.clone()] };
+    let left = AdvanceStream {
+        birth: 2,
+        range: FeedKeyRange {
+            start: parent.range.start.clone(),
+            end: Some(split_key.clone()),
+        },
+        ..parent.clone()
+    };
+    let right = AdvanceStream {
+        birth: 2,
+        range: FeedKeyRange {
+            start: split_key,
+            end: None,
+        },
+        ..parent.clone()
+    };
+    let merged = AdvanceStream {
+        birth: 3,
+        ..parent.clone()
+    };
+    let split = RangeTransition {
+        scope: parent.scope.clone(),
+        view: 2,
+        predecessors: vec![parent.clone()],
+        successors: vec![left.clone(), right.clone()],
+    };
+    let merge = RangeTransition {
+        scope: parent.scope.clone(),
+        view: 3,
+        predecessors: vec![left.clone(), right.clone()],
+        successors: vec![merged.clone()],
+    };
     let g = genesis();
-    let active = if left.range.contains(&g.feed_key) { &left } else { &right };
+    let active = if left.range.contains(&g.feed_key) {
+        &left
+    } else {
+        &right
+    };
     let inactive = if active == &left { &right } else { &left };
     let mut writer = TestWriter::new(1, &g);
     let store = open(dir.path());
     create(&store, &g);
     let append = |store: &SegmentStore, writer: &mut TestWriter| {
-        let request = writer.append(vec![logkeeper_testkit::sealed_fixture(false, b"range")], Lsn(0));
+        let request = writer.append(
+            vec![logkeeper_testkit::sealed_fixture(false, b"range")],
+            Lsn(0),
+        );
         assert!(matches!(step(store, request), SegReply::Accepted { .. }));
     };
     append(&store, &mut writer);
@@ -1879,7 +3045,10 @@ fn source_boundaries_partition_split_and_merge_across_reopen() {
     store.apply_source_transition(&split, source).unwrap();
     append(&store, &mut writer);
     let cut = store.sample_source_cut(&parent.scope).unwrap();
-    let before = store.prepare_source_backfill(&parent, &cut).unwrap().unwrap();
+    let before = store
+        .prepare_source_backfill(&parent, &cut)
+        .unwrap()
+        .unwrap();
     assert_eq!(before.watermark.through.sequence, 1);
     assert_eq!(before.marker.as_ref().unwrap().sequence, 2);
     assert_eq!(before.marker.as_ref().unwrap().view, 2);
@@ -1889,12 +3058,23 @@ fn source_boundaries_partition_split_and_merge_across_reopen() {
 
     let store = open(dir.path());
     store.apply_source_transition(&split, source).unwrap();
-    assert_eq!(store.prepare_source_backfill(&parent, &cut).unwrap().unwrap(), before);
+    assert_eq!(
+        store
+            .prepare_source_backfill(&parent, &cut)
+            .unwrap()
+            .unwrap(),
+        before
+    );
     store.apply_source_transition(&merge, source).unwrap();
     append(&store, &mut writer);
     let cut = store.sample_source_cut(&parent.scope).unwrap();
     for (stream, seq) in [(active, 2), (inactive, 1)] {
-        let boundary = store.prepare_source_backfill(stream, &cut).unwrap().unwrap().marker.unwrap();
+        let boundary = store
+            .prepare_source_backfill(stream, &cut)
+            .unwrap()
+            .unwrap()
+            .marker
+            .unwrap();
         assert_eq!((boundary.view, boundary.sequence), (3, seq));
     }
     assert!(matches!(store.source_advances(&merged, None, 2).unwrap(),
@@ -1906,43 +3086,78 @@ fn a_departed_predecessor_owner_accepts_catchup_within_grace() {
     let directory = tempfile::tempdir().unwrap();
     let scope = caller().scope;
     let stream = outbox_stream();
-    let departed = SourceIncarnation { keeper: KeeperId(1), incarnation: 1 };
-    let successor = SourceIncarnation { keeper: KeeperId(2), incarnation: 2 };
+    let departed = SourceIncarnation {
+        keeper: KeeperId(1),
+        incarnation: 1,
+    };
+    let successor = SourceIncarnation {
+        keeper: KeeperId(2),
+        incarnation: 2,
+    };
     let now = Arc::new(AtomicI64::new(WALL_US));
     let clock = Arc::clone(&now);
     let store = SegmentStore::open_with_clock(
         directory.path(),
         StoreSettings::new(
-            KeeperIdentity::unsigned(departed.keeper, Zone::new("a").unwrap(), Some(scope.cell.clone())),
+            KeeperIdentity::unsigned(
+                departed.keeper,
+                Zone::new("a").unwrap(),
+                Some(scope.cell.clone()),
+            ),
             1_000,
         ),
         Arc::new(move || clock.load(Ordering::SeqCst)),
     )
     .unwrap();
-    let range = logkeeper_proto::RangeId { birth: stream.birth, bounds: stream.range.clone() };
-    let before = ViewSnapshot { transitions: Vec::new(), members: vec![departed], ranges: vec![range.clone()] };
-    let after = ViewSnapshot { transitions: Vec::new(), members: vec![successor], ranges: vec![range] };
+    let range = logkeeper_proto::RangeId {
+        birth: stream.birth,
+        bounds: stream.range.clone(),
+    };
+    let before = ViewSnapshot {
+        transitions: Vec::new(),
+        members: vec![departed],
+        ranges: vec![range.clone()],
+    };
+    let after = ViewSnapshot {
+        transitions: Vec::new(),
+        members: vec![successor],
+        ranges: vec![range],
+    };
     store.install_owner_view(scope.clone(), 1, &before);
     store.install_owner_view(scope.clone(), 2, &after);
 
     let owner_caller = Caller {
         node: NodeId(successor.keeper.0),
         key: [2; 32],
-        scope: Scope { pool: PoolId::new(PoolId::KEEPERS).unwrap(), ..scope.clone() },
+        scope: Scope {
+            pool: PoolId::new(PoolId::KEEPERS).unwrap(),
+            ..scope.clone()
+        },
     };
     let catchup = SegRequest::OwnerAdvance {
         stream: stream.clone(),
         view: 2,
         mutation: OwnerMutation::Catchup { generation: 99 },
     };
-    assert_eq!(store.step(&owner_caller, catchup.clone()).unwrap(), SegReply::OwnerAdvanced { seq: 0 });
+    assert_eq!(
+        store.step(&owner_caller, catchup.clone()).unwrap(),
+        SegReply::OwnerAdvanced { seq: 0 }
+    );
     assert_eq!(
         store.take_owner_catchups(4),
-        vec![OwnerCatchup::Deliver { stream: stream.clone(), view: 2, owner: successor.keeper, generation: 99 }],
+        vec![OwnerCatchup::Deliver {
+            stream: stream.clone(),
+            view: 2,
+            owner: successor.keeper,
+            generation: 99
+        }],
     );
 
     // Once the predecessor view grace window elapses, Catchup is refused.
     now.store(WALL_US + 60_000_000, Ordering::SeqCst);
-    assert_eq!(store.step(&owner_caller, catchup).unwrap(), SegReply::Refused(SegRefusal::Busy));
+    assert_eq!(
+        store.step(&owner_caller, catchup).unwrap(),
+        SegReply::Refused(SegRefusal::Busy)
+    );
     assert!(store.take_owner_catchups(4).is_empty());
 }

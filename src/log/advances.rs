@@ -1,12 +1,13 @@
 use std::time::Duration;
 
 use logkeeper_contract::{
-    AdvanceReplayPage, AdvanceReplayPoint, AdvanceVector, MAX_ADVANCE_HOLD_MS, MAX_ADVANCES, AdvanceRouting, AdvanceStream, Scope, BoxFuture, FeedKeyRange, HeldAdvance, KeeperId, OwnerCursor, OwnerPage, OwnerReadError,
-    PoolFeed, ReadResult, Refusal,
+    AdvanceReplayPage, AdvanceReplayPoint, AdvanceRouting, AdvanceStream, AdvanceVector, BoxFuture,
+    FeedKeyRange, HeldAdvance, KeeperId, MAX_ADVANCE_HOLD_MS, MAX_ADVANCES, OwnerCursor, OwnerPage,
+    OwnerReadError, PoolFeed, ReadResult, Refusal, Scope,
 };
 use logkeeper_proto::{AdvanceHold, SegRefusal, SegReply, SegRequest};
 
-use crate::poll_advance_owners;
+use crate::read_advance_owners;
 
 use super::Log;
 
@@ -31,17 +32,27 @@ impl PoolFeed for Log {
     ) -> BoxFuture<'a, ReadResult<OwnerCursor>> {
         Box::pin(async move {
             self.check_advance_scope(stream)?;
-            poll_advance_owners(stream, owners, &stream.range, None, 1, |owner, _, _| {
+            read_advance_owners(stream, owners, &stream.range, None, 1, |owner, _, _| {
                 Box::pin(async move {
-                    let request = SegRequest::AdvancePosition { stream: stream.clone(), view, hold: None };
+                    let request = SegRequest::AdvancePosition {
+                        stream: stream.clone(),
+                        view,
+                        hold: None,
+                    };
                     match self.call(owner, request).await {
                         Ok(SegReply::AdvancePosition(next)) => Ok(OwnerPage {
-                            entries: Vec::new(), next, complete_through: None, successors: Vec::new(),
+                            entries: Vec::new(),
+                            next,
+                            complete_through: None,
+                            successors: Vec::new(),
                         }),
                         reply => Err(read_error(reply)),
                     }
                 })
-            }).await.map(|page| page.next).map_err(refusal)
+            })
+            .await
+            .map(|page| page.next)
+            .map_err(refusal)
         })
     }
 
@@ -57,14 +68,20 @@ impl PoolFeed for Log {
             // One held read per keeper bound; a longer bound chains them.
             loop {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let hold_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX).min(MAX_ADVANCE_HOLD_MS);
+                let hold_ms = u32::try_from(remaining.as_millis())
+                    .unwrap_or(u32::MAX)
+                    .min(MAX_ADVANCE_HOLD_MS);
                 let request = SegRequest::AdvancePosition {
-                    stream: cursor.stream.clone(), view, hold: Some(AdvanceHold::after(cursor, hold_ms)),
+                    stream: cursor.stream.clone(),
+                    view,
+                    hold: Some(AdvanceHold::after(cursor, hold_ms)),
                 };
                 let hold = Duration::from_millis(u64::from(hold_ms));
                 match self.call_held(cursor.owner, request, hold).await {
-                    Ok(SegReply::AdvancePosition(tail)) if tail.stream == cursor.stream && tail.owner == cursor.owner
-                        && (tail.generation != cursor.generation || tail.seq >= cursor.seq) =>
+                    Ok(SegReply::AdvancePosition(tail))
+                        if tail.stream == cursor.stream
+                            && tail.owner == cursor.owner
+                            && (tail.generation != cursor.generation || tail.seq >= cursor.seq) =>
                     {
                         return Ok(HeldAdvance::Advanced { tail });
                     }
@@ -83,11 +100,30 @@ impl PoolFeed for Log {
 impl Log {
     /// Discover only the keeper ranges intersecting the selection and the
     /// held predecessor cursors the client still has to drain.
-    pub async fn advance_routes(&self, interval: &FeedKeyRange, held: &[AdvanceStream]) -> ReadResult<AdvanceRouting> {
-        let scope = Scope { cell: self.heads.cell.clone(), pool: self.heads.pool.clone() };
-        let request = SegRequest::AdvanceRoutes { scope, interval: interval.clone(), held: held.to_vec() };
-        let seeds: Vec<_> = self.segments.io.keepers.lock().candidates.iter().take(3)
-            .map(|candidate| candidate.member.keeper).collect();
+    pub async fn advance_routes(
+        &self,
+        interval: &FeedKeyRange,
+        held: &[AdvanceStream],
+    ) -> ReadResult<AdvanceRouting> {
+        let scope = Scope {
+            cell: self.heads.cell.clone(),
+            pool: self.heads.pool.clone(),
+        };
+        let request = SegRequest::AdvanceRoutes {
+            scope,
+            interval: interval.clone(),
+            held: held.to_vec(),
+        };
+        let seeds: Vec<_> = self
+            .segments
+            .io
+            .keepers
+            .lock()
+            .candidates
+            .iter()
+            .take(3)
+            .map(|candidate| candidate.member.keeper)
+            .collect();
         let mut failure = OwnerReadError::Unavailable;
         for keeper in seeds {
             match self.call(keeper, request.clone()).await {
@@ -96,57 +132,98 @@ impl Log {
                     OwnerReadError::Busy => failure = OwnerReadError::Busy,
                     OwnerReadError::Invalid => return Err(Refusal::Corrupted),
                     _ => {}
-                }
+                },
             }
         }
         Err(refusal(failure))
     }
 
     pub async fn advances_from(
-        &self, stream: &AdvanceStream, view: u64, owners: &[KeeperId], cursor: Option<&OwnerCursor>,
-        delivered: Option<&AdvanceVector>, interval: &FeedKeyRange, limit: usize,
+        &self,
+        stream: &AdvanceStream,
+        view: u64,
+        owners: &[KeeperId],
+        cursor: Option<&OwnerCursor>,
+        delivered: Option<&AdvanceVector>,
+        interval: &FeedKeyRange,
+        limit: usize,
     ) -> ReadResult<OwnerPage> {
         self.check_advance_scope(stream)?;
-        poll_advance_owners(stream, owners, interval, cursor, limit, |owner, cursor, limit| {
-            Box::pin(async move {
-                let request = SegRequest::ReadAdvances {
-                    stream: stream.clone(),
-                    view,
-                    cursor: cursor.cloned(),
-                    delivered: delivered.cloned(),
-                    interval: interval.clone(),
-                    limit: limit as u32,
-                };
-                match self.call(owner, request).await {
-                    Ok(SegReply::OwnerPage(page)) if delivered.is_none_or(|vector| {
-                        page.entries.iter().all(|entry| vector.get(&entry.advance.source)
-                            .is_none_or(|&before| entry.advance.src_seq > before))
-                    }) => Ok(page),
-                    Ok(SegReply::Refused(SegRefusal::CursorExpired { floor })) => {
-                        Err(OwnerReadError::CursorExpired { floor })
+        read_advance_owners(
+            stream,
+            owners,
+            interval,
+            cursor,
+            limit,
+            |owner, cursor, limit| {
+                Box::pin(async move {
+                    let request = SegRequest::ReadAdvances {
+                        stream: stream.clone(),
+                        view,
+                        cursor: cursor.cloned(),
+                        delivered: delivered.cloned(),
+                        interval: interval.clone(),
+                        limit: limit as u32,
+                    };
+                    match self.call(owner, request).await {
+                        Ok(SegReply::OwnerPage(page))
+                            if delivered.is_none_or(|vector| {
+                                page.entries.iter().all(|entry| {
+                                    vector
+                                        .get(&entry.advance.source)
+                                        .is_none_or(|&before| entry.advance.src_seq > before)
+                                })
+                            }) =>
+                        {
+                            Ok(page)
+                        }
+                        Ok(SegReply::Refused(SegRefusal::CursorExpired { floor })) => {
+                            Err(OwnerReadError::CursorExpired { floor })
+                        }
+                        reply => Err(read_error(reply)),
                     }
-                    reply => Err(read_error(reply)),
-                }
-            })
-        }).await.map_err(refusal)
+                })
+            },
+        )
+        .await
+        .map_err(refusal)
     }
 
     pub async fn advance_replay_vector(&self, cursor: &OwnerCursor) -> ReadResult<AdvanceVector> {
         self.check_advance_scope(&cursor.stream)?;
-        match self.call(cursor.owner, SegRequest::AdvanceReplayVector { cursor: cursor.clone() }).await {
+        match self
+            .call(
+                cursor.owner,
+                SegRequest::AdvanceReplayVector {
+                    cursor: cursor.clone(),
+                },
+            )
+            .await
+        {
             Ok(SegReply::AdvanceReplayVector(vector)) => Ok(vector),
             Ok(SegReply::Refused(SegRefusal::NotFound)) => Err(Refusal::NotFound),
             Ok(SegReply::Refused(SegRefusal::CursorExpired { floor }))
-                if floor.stream == cursor.stream && floor.owner == cursor.owner
-                    && floor.generation == cursor.generation && floor.seq > cursor.seq =>
-                Err(Refusal::CursorExpired { floor }),
+                if floor.stream == cursor.stream
+                    && floor.owner == cursor.owner
+                    && floor.generation == cursor.generation
+                    && floor.seq > cursor.seq =>
+            {
+                Err(Refusal::CursorExpired { floor })
+            }
             reply => Err(refusal(read_error(reply))),
         }
     }
 
     pub async fn replay_advances(
-        &self, stream: &AdvanceStream, view: u64, owners: &[KeeperId], interval: &FeedKeyRange,
-        after: &AdvanceVector, through: &AdvanceVector, point: Option<AdvanceReplayPoint>, limit: usize,
+        &self,
+        stream: &AdvanceStream,
+        view: u64,
+        owners: &[KeeperId],
+        interval: &FeedKeyRange,
+        after: &AdvanceVector,
+        through: &AdvanceVector,
+        point: Option<AdvanceReplayPoint>,
+        limit: usize,
     ) -> ReadResult<AdvanceReplayPage> {
         self.check_advance_scope(stream)?;
         let limit = limit.min(MAX_ADVANCES as usize);
@@ -154,8 +231,13 @@ impl Log {
         let mut unavailable = None;
         for &owner in owners {
             let request = SegRequest::ReplayAdvances {
-                stream: stream.clone(), view, interval: interval.clone(), after: after.clone(),
-                through: through.clone(), point, limit: limit as u32,
+                stream: stream.clone(),
+                view,
+                interval: interval.clone(),
+                after: after.clone(),
+                through: through.clone(),
+                point,
+                limit: limit as u32,
             };
             match self.call(owner, request).await {
                 Ok(SegReply::AdvanceReplayPage(page)) => {
@@ -165,10 +247,13 @@ impl Log {
                     }
                     for change in &page.changes {
                         let delivered = after.get(&change.point.source).copied().unwrap_or(0);
-                        if !interval.contains(&change.feed_key) || change.committed.0 == 0
+                        if !interval.contains(&change.feed_key)
+                            || change.committed.0 == 0
                             || prior.is_some_and(|prior| prior >= change.point)
                             || change.point.sequence <= delivered
-                            || through.get(&change.point.source).is_none_or(|&upper| change.point.sequence > upper)
+                            || through
+                                .get(&change.point.source)
+                                .is_none_or(|&upper| change.point.sequence > upper)
                         {
                             return Err(Refusal::Corrupted);
                         }
@@ -177,20 +262,27 @@ impl Log {
                     return Ok(page);
                 }
                 Ok(SegReply::Refused(SegRefusal::CursorExpired { floor }))
-                    if floor.owner == owner && floor.stream == *stream => { expired.get_or_insert(floor); }
+                    if floor.owner == owner && floor.stream == *stream =>
+                {
+                    expired.get_or_insert(floor);
+                }
                 reply => match read_error(reply) {
                     OwnerReadError::Busy => unavailable = Some(Refusal::Busy),
-                    OwnerReadError::Unavailable => { unavailable.get_or_insert(Refusal::Unreachable); }
+                    OwnerReadError::Unavailable => {
+                        unavailable.get_or_insert(Refusal::Unreachable);
+                    }
                     _ => return Err(Refusal::Corrupted),
-                }
+                },
             }
         }
-        Err(unavailable.or_else(|| expired.map(|floor| Refusal::CursorExpired { floor }))
+        Err(unavailable
+            .or_else(|| expired.map(|floor| Refusal::CursorExpired { floor }))
             .unwrap_or(Refusal::Unreachable))
     }
 
     fn check_advance_scope(&self, stream: &AdvanceStream) -> ReadResult<()> {
-        if self.heads.cell != stream.scope.cell || self.heads.pool != stream.scope.pool
+        if self.heads.cell != stream.scope.cell
+            || self.heads.pool != stream.scope.pool
             || stream.scope.pool.is_reserved()
         {
             return Err(Refusal::NotInScope);
@@ -202,7 +294,9 @@ impl Log {
 fn read_error(reply: Result<SegReply, crate::PortError>) -> OwnerReadError {
     match reply {
         Ok(SegReply::Refused(SegRefusal::Busy)) => OwnerReadError::Busy,
-        Ok(SegReply::Refused(SegRefusal::PeerExpired | SegRefusal::Stopping)) | Err(_) => OwnerReadError::Unavailable,
+        Ok(SegReply::Refused(SegRefusal::PeerExpired | SegRefusal::Stopping)) | Err(_) => {
+            OwnerReadError::Unavailable
+        }
         _ => OwnerReadError::Invalid,
     }
 }

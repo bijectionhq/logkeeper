@@ -22,15 +22,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use logkeeper_contract::{AdvanceStream, Caller, CellId, FeedKey, MAX_ADVANCES, OwnerCheckpoint, OwnerCursor, Scope, SourceIncarnation};
 #[cfg(test)]
 use logkeeper_contract::KeeperId;
+use logkeeper_contract::{
+    AdvanceStream, Caller, CellId, FeedKey, MAX_ADVANCES, OwnerCheckpoint, OwnerCursor, Scope,
+    SourceIncarnation,
+};
 use logkeeper_proto::{KeeperLease, SegRefusal, SegReply, SegRequest, ViewSnapshot};
 use parking_lot::Mutex;
 
-use crate::core::Segments;
-use crate::advances::{OutboxPosition, OutboxRead};
 use crate::advances::AdvanceFeed;
+use crate::advances::{OutboxPosition, OutboxRead};
+use crate::core::Segments;
 use crate::{KeeperIdentity, WitnessSigner};
 
 use self::change::Published;
@@ -43,8 +46,41 @@ use self::witness::{read_witness, write_witness};
 
 pub use self::commit::WallClock;
 pub use self::owner::{AdvanceWake, Held, MAX_HELD_ADVANCES, OwnerCatchup, OwnerJournal};
-pub use self::source_wal::{SourceBackfill, SourceCut, SourcePage, SourcePosition, SourceWatermark};
-pub use self::wal::LegacySegmentsWal;
+pub use self::source_wal::{
+    SourceBackfill, SourceCut, SourcePage, SourcePosition, SourceWatermark,
+};
+
+/// A refusal of source or owner work, or an I/O failure during that work.
+#[derive(Debug)]
+pub enum AdvanceStoreError {
+    Busy(&'static str),
+    Invalid(&'static str),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for AdvanceStoreError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy(message) | Self::Invalid(message) => out.write_str(message),
+            Self::Io(error) => std::fmt::Display::fmt(error, out),
+        }
+    }
+}
+
+impl std::error::Error for AdvanceStoreError {}
+
+impl From<io::Error> for AdvanceStoreError {
+    fn from(error: io::Error) -> Self {
+        match error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Self>())
+        {
+            Some(Self::Busy(message)) => Self::Busy(*message),
+            Some(Self::Invalid(message)) => Self::Invalid(*message),
+            _ => Self::Io(error),
+        }
+    }
+}
 
 /// What a keeper's store is configured with.
 #[derive(Clone, Debug)]
@@ -57,7 +93,12 @@ pub struct StoreSettings {
 
 impl StoreSettings {
     pub fn new(identity: KeeperIdentity, quiet_ms: u64) -> Self {
-        Self { identity, quiet_ms, capacity: 1 << 20, expiry_ms: crate::core::DEFAULT_EXPIRY_MS }
+        Self {
+            identity,
+            quiet_ms,
+            capacity: 1 << 20,
+            expiry_ms: crate::core::DEFAULT_EXPIRY_MS,
+        }
     }
 }
 
@@ -104,12 +145,20 @@ impl SegmentStore {
         hooks: CommitHooks,
     ) -> io::Result<Self> {
         format::ensure_dir(dir)?;
-        let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
             .open(dir.join("keeper.lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
-        let segments = Segments::new(settings.identity.clone(), settings.quiet_ms, settings.capacity)
-            .with_expiry(settings.expiry_ms)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let segments = Segments::new(
+            settings.identity.clone(),
+            settings.quiet_ms,
+            settings.capacity,
+        )
+        .with_expiry(settings.expiry_ms)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let durable_at = read_witness(dir)?;
         let keeper = settings.identity.keeper();
         let cell = settings.identity.cell().cloned();
@@ -117,14 +166,23 @@ impl SegmentStore {
             signer: WitnessSigner::new(settings.identity, durable_at),
             durable_at,
         });
-        let mut published = Published { segments, advances: AdvanceFeed::unloaded() };
+        let mut published = Published {
+            segments,
+            advances: AdvanceFeed::unloaded(),
+        };
         let wal = Wal::open(dir, &mut published)?;
         let advance_work = Arc::new(tokio::sync::Notify::new());
         let owner_journals = OwnerJournals::open(dir, keeper, cell, Arc::clone(&advance_work))?;
         published.advances.prune(clock(), usize::MAX);
         let source_wals = SourceWals::open(dir)?;
         let source_leases = SourceLeases::open(dir, keeper, published.advances.generation())?;
-        let commit = Committer::start(published, wal, Arc::clone(&clock), Arc::clone(&advance_work), hooks)?;
+        let commit = Committer::start(
+            published,
+            wal,
+            Arc::clone(&clock),
+            Arc::clone(&advance_work),
+            hooks,
+        )?;
         // A replayed WAL can already have delivery work.
         advance_work.notify_one();
         let store = Self {
@@ -148,22 +206,67 @@ impl SegmentStore {
     pub fn step(&self, caller: &Caller, request: SegRequest) -> io::Result<SegReply> {
         match request {
             SegRequest::Witness { cell, nonce } => self.witness(caller, &cell, &nonce),
-            SegRequest::OwnerAdvance { stream, view, mutation } => self.owner_journals.receive(caller, stream, view, mutation, (self.clock)()),
-            SegRequest::ReadAdvances { stream, view, cursor, delivered, interval, limit } => {
-                self.owner_journals.page(caller, stream, view, cursor.as_ref(), delivered.as_ref(), &interval, limit as usize, (self.clock)())
+            SegRequest::OwnerAdvance {
+                stream,
+                view,
+                mutation,
+            } => self
+                .owner_journals
+                .receive(caller, stream, view, mutation, (self.clock)()),
+            SegRequest::ReadAdvances {
+                stream,
+                view,
+                cursor,
+                delivered,
+                interval,
+                limit,
+            } => self.owner_journals.page(
+                caller,
+                stream,
+                view,
+                cursor.as_ref(),
+                delivered.as_ref(),
+                &interval,
+                limit as usize,
+                (self.clock)(),
+            ),
+            SegRequest::AdvanceRoutes {
+                scope,
+                interval,
+                held,
+            } => Ok(self
+                .owner_journals
+                .routing(caller, &scope, &interval, &held)),
+            SegRequest::AdvanceReplayVector { cursor } => {
+                self.owner_journals.replay_vector(caller, cursor)
             }
-            SegRequest::AdvanceRoutes { scope, interval, held } => Ok(self.owner_journals.routing(caller, &scope, &interval, &held)),
-            SegRequest::AdvanceReplayVector { cursor } => self.owner_journals.replay_vector(caller, cursor),
-            SegRequest::ReplayAdvances { stream, view, interval, after, through, point, limit } => {
-                self.owner_journals.replay_page(caller, stream, view, &interval, &after, &through, point, limit as usize, (self.clock)())
-            }
+            SegRequest::ReplayAdvances {
+                stream,
+                view,
+                interval,
+                after,
+                through,
+                point,
+                limit,
+            } => self.owner_journals.replay_page(
+                caller,
+                stream,
+                view,
+                &interval,
+                &after,
+                &through,
+                point,
+                limit as usize,
+                (self.clock)(),
+            ),
             SegRequest::AdvancePosition { stream, view, hold } => {
-                self.owner_journals.position(caller, stream, view, hold.as_ref(), (self.clock)())
+                self.owner_journals
+                    .position(caller, stream, view, hold.as_ref(), (self.clock)())
             }
-            SegRequest::Query { .. } | SegRequest::Read { .. } | SegRequest::Describe { .. } | SegRequest::PlainBatch { .. }
-            => {
-                Ok(self.commit.read(caller, request))
-            }
+            SegRequest::Query { .. }
+            | SegRequest::Read { .. }
+            | SegRequest::Describe { .. }
+            | SegRequest::PlainBatch { .. } => Ok(self.commit.read(caller, request)),
             _ => self.commit.decide(caller, request),
         }
     }
@@ -175,9 +278,13 @@ impl SegmentStore {
     /// other request is [`SegmentStore::step`]'s answer.
     pub fn hold(&self, caller: &Caller, request: SegRequest) -> io::Result<Held> {
         match request {
-            SegRequest::AdvancePosition { stream, view, hold: Some(hold) } => {
-                self.owner_journals.hold(caller, stream, view, &hold, (self.clock)())
-            }
+            SegRequest::AdvancePosition {
+                stream,
+                view,
+                hold: Some(hold),
+            } => self
+                .owner_journals
+                .hold(caller, stream, view, &hold, (self.clock)()),
             request => self.step(caller, request).map(Held::Answer),
         }
     }
@@ -193,7 +300,10 @@ impl SegmentStore {
     /// is reclaimed between selection and loading. A gap carries the floor
     /// separately so the forwarder can report the missing prefix.
     pub fn advance_outbox(
-        &self, stream: &AdvanceStream, after: Option<&OutboxPosition>, limit: usize,
+        &self,
+        stream: &AdvanceStream,
+        after: Option<&OutboxPosition>,
+        limit: usize,
     ) -> io::Result<OutboxRead> {
         self.commit.advance_outbox(stream, after, limit)
     }
@@ -206,17 +316,26 @@ impl SegmentStore {
     /// Take a bounded batch of feed keys whose retained WAL evidence may need
     /// forwarding. The dispatcher owns retries for the keys it takes.
     pub fn take_advance_dispatch(&self, limit: usize) -> Vec<(Scope, FeedKey)> {
-        self.commit.take_advance_dispatch(limit.min(MAX_ADVANCES as usize))
+        self.commit
+            .take_advance_dispatch(limit.min(MAX_ADVANCES as usize))
     }
 
     /// Bind source assignments to a successful renewal of this store's
     /// current directory incarnation. Segment admission does not consult it.
-    pub fn install_source_lease(&self, scope: Scope, lease: KeeperLease) -> io::Result<()> {
+    pub fn install_source_lease(
+        &self,
+        scope: Scope,
+        lease: KeeperLease,
+    ) -> Result<(), AdvanceStoreError> {
         let raw = self.outbox_origin(&scope)?;
         if raw.source != lease.member.keeper || raw.incarnation != lease.store_generation {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "lease belongs to another keeper store"));
+            return Err(AdvanceStoreError::Invalid(
+                "lease belongs to another keeper store",
+            ));
         }
-        self.source_leases.install(scope, lease, (self.clock)())
+        self.source_leases
+            .install(scope, lease, (self.clock)())
+            .map_err(Into::into)
     }
 
     /// The last activated incarnation recorded for a scope. A recovered
@@ -237,12 +356,17 @@ impl SegmentStore {
         // A numbered batch publishes its source head under this same lock.
         // A follower applying removal waits for that commit point, never
         // for Append or for the segment WAL.
-        self.source_wals.synchronize(scope, source, || self.source_leases.revoke(scope, source));
+        self.source_wals
+            .synchronize(scope, source, || self.source_leases.revoke(scope, source));
     }
 
     /// Source WAL identity retained across a restart with the same data.
     pub fn outbox_origin(&self, scope: &Scope) -> io::Result<OutboxPosition> {
-        let stream = AdvanceStream { scope: scope.clone(), birth: 1, range: Default::default() };
+        let stream = AdvanceStream {
+            scope: scope.clone(),
+            birth: 1,
+            range: Default::default(),
+        };
         Ok(match self.advance_outbox(&stream, None, 0)? {
             OutboxRead::Page { next, .. } => next,
             OutboxRead::Gap { floor } => floor,
@@ -252,44 +376,70 @@ impl SegmentStore {
     /// Read source-numbered observations or assign a fresh batch under the
     /// current incarnation's lease. An old cursor can replay assigned entries.
     pub fn source_advances(
-        &self, stream: &AdvanceStream, after: Option<&SourcePosition>, limit: usize,
-    ) -> io::Result<SourcePage> {
+        &self,
+        stream: &AdvanceStream,
+        after: Option<&SourcePosition>,
+        limit: usize,
+    ) -> Result<SourcePage, AdvanceStoreError> {
         let source = match after {
             Some(after) => after.source,
             None => self.source_identity(&stream.scope)?,
         };
-        self.source_wals.read(stream, source, after, limit,
-            &|position, count| self.advance_outbox(stream, position, count),
-            &|| self.check_source_assignment(&stream.scope, source))
+        self.source_wals
+            .read(
+                stream,
+                source,
+                after,
+                limit,
+                &|position, count| self.advance_outbox(stream, position, count),
+                &|| self.check_source_assignment(&stream.scope, source),
+            )
+            .map_err(Into::into)
     }
 
     /// Sample a fixed WAL target before draining a stream. The same cut
     /// can cover several streams within this scope.
-    pub fn sample_source_cut(&self, scope: &Scope) -> io::Result<SourceCut> {
+    pub fn sample_source_cut(&self, scope: &Scope) -> Result<SourceCut, AdvanceStoreError> {
         let source = self.source_identity(scope)?;
         let (offset, at_us) = self.commit.source_cut(scope)?;
         self.source_leases.check(scope, source, at_us)?;
-        Ok(SourceCut { source, scope: scope.clone(), offset, at_us })
+        Ok(SourceCut {
+            source,
+            scope: scope.clone(),
+            offset,
+            at_us,
+        })
     }
 
     /// Sample the final WAL cut once no segment can accept another advance.
-    pub fn drain_source_cut(&self, scope: &Scope) -> io::Result<Option<SourceCut>> {
-        let Some((offset, at_us)) = self.commit.drain_cut(scope)? else { return Ok(None) };
+    pub fn drain_source_cut(&self, scope: &Scope) -> Result<Option<SourceCut>, AdvanceStoreError> {
+        let Some((offset, at_us)) = self.commit.drain_cut(scope)? else {
+            return Ok(None);
+        };
         let source = self.source_identity(scope)?;
         self.source_leases.check(scope, source, at_us)?;
-        Ok(Some(SourceCut { source, scope: scope.clone(), offset, at_us }))
+        Ok(Some(SourceCut {
+            source,
+            scope: scope.clone(),
+            offset,
+            at_us,
+        }))
     }
 
     /// Atomically fence the source's predecessor streams and open successors
     /// at one WAL cut. This never waits for the segment WAL to sync.
     pub fn apply_source_transition(
-        &self, transition: &logkeeper_contract::RangeTransition, source: SourceIncarnation,
-    ) -> io::Result<()> {
-        self.source_wals.apply_transition(transition, source, || {
-            let cut = self.commit.published_source_cut(&transition.scope);
-            self.source_leases.check(&transition.scope, source, cut.1)?;
-            Ok(cut)
-        })
+        &self,
+        transition: &logkeeper_contract::RangeTransition,
+        source: SourceIncarnation,
+    ) -> Result<(), AdvanceStoreError> {
+        self.source_wals
+            .apply_transition(transition, source, || {
+                let cut = self.commit.published_source_cut(&transition.scope);
+                self.source_leases.check(&transition.scope, source, cut.1)?;
+                Ok(cut)
+            })
+            .map_err(Into::into)
     }
 
     fn source_identity(&self, scope: &Scope) -> io::Result<SourceIncarnation> {
@@ -302,49 +452,83 @@ impl SegmentStore {
 
     /// Certify the sampled time through a forwarded stream tail. While the
     /// tail is behind, drain and retry against the same cut.
-    pub fn source_watermark(&self, through: &SourcePosition, cut: &SourceCut) -> io::Result<Option<SourceWatermark>> {
+    pub fn source_watermark(
+        &self,
+        through: &SourcePosition,
+        cut: &SourceCut,
+    ) -> Result<Option<SourceWatermark>, AdvanceStoreError> {
         let stream = &through.stream;
         if cut.scope != stream.scope || cut.source != through.source {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "source cut belongs to another scope or incarnation"));
+            return Err(AdvanceStoreError::Invalid(
+                "source cut belongs to another scope or incarnation",
+            ));
         }
-        self.source_wals.watermark(
-            through, cut.offset, cut.at_us, &|position, count| self.advance_outbox(stream, position, count),
-            &|| self.check_source_assignment(&stream.scope, cut.source),
-        )
+        self.source_wals
+            .watermark(
+                through,
+                cut.offset,
+                cut.at_us,
+                &|position, count| self.advance_outbox(stream, position, count),
+                &|| self.check_source_assignment(&stream.scope, cut.source),
+            )
+            .map_err(Into::into)
     }
 
     /// Number at most one page toward a fixed cut. When it is covered, read
     /// the durable retained floor and watermark for the owner's backfill.
-    pub fn prepare_source_backfill(&self, stream: &AdvanceStream, cut: &SourceCut) -> io::Result<Option<SourceBackfill>> {
+    pub fn prepare_source_backfill(
+        &self,
+        stream: &AdvanceStream,
+        cut: &SourceCut,
+    ) -> Result<Option<SourceBackfill>, AdvanceStoreError> {
         if cut.scope != stream.scope {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "source cut belongs to another scope"));
+            return Err(AdvanceStoreError::Invalid(
+                "source cut belongs to another scope",
+            ));
         }
-        self.source_wals.prepare_backfill(stream, cut,
-            &|position, count| self.advance_outbox(stream, position, count),
-            &|| self.check_source_assignment(&stream.scope, cut.source))
+        self.source_wals
+            .prepare_backfill(
+                stream,
+                cut,
+                &|position, count| self.advance_outbox(stream, position, count),
+                &|| self.check_source_assignment(&stream.scope, cut.source),
+            )
+            .map_err(Into::into)
     }
 
     /// Sync a due local checkpoint, then seek the next link in the issuer's
     /// chain. A new owner replica starts at the first full checkpoint.
     pub fn next_owner_checkpoint(
-        &self, stream: AdvanceStream, after: Option<&OwnerCursor>,
-    ) -> io::Result<Option<(OwnerCheckpoint, Option<u64>)>> {
-        self.owner_journals.checkpoint(stream, after, (self.clock)())
+        &self,
+        stream: AdvanceStream,
+        after: Option<&OwnerCursor>,
+    ) -> Result<Option<(OwnerCheckpoint, Option<u64>)>, AdvanceStoreError> {
+        self.owner_journals
+            .checkpoint(stream, after, (self.clock)())
+            .map_err(Into::into)
     }
 
     /// Seek one locally retained checkpoint link from a previous owner view.
-    pub fn next_carried_checkpoint(&self, stream: AdvanceStream, after: Option<&OwnerCursor>) -> io::Result<Option<(OwnerCheckpoint, Option<u64>)>> {
-        self.owner_journals.carried_checkpoint(stream, after)
+    pub fn next_carried_checkpoint(
+        &self,
+        stream: AdvanceStream,
+        after: Option<&OwnerCursor>,
+    ) -> Result<Option<(OwnerCheckpoint, Option<u64>)>, AdvanceStoreError> {
+        self.owner_journals
+            .carried_checkpoint(stream, after)
+            .map_err(Into::into)
     }
 
     /// Publish an applied signed directory view to the keeper's owner ports.
     pub fn install_owner_view(&self, scope: Scope, view: u64, snapshot: &ViewSnapshot) {
-        self.owner_journals.install_view(scope, view, snapshot, (self.clock)());
+        self.owner_journals
+            .install_view(scope, view, snapshot, (self.clock)());
     }
 
     /// Take owner streams whose sampled advance rate changed.
     pub fn take_range_activity(&self, limit: usize) -> Vec<AdvanceStream> {
-        self.owner_journals.take_traffic(limit.min(MAX_ADVANCES as usize))
+        self.owner_journals
+            .take_traffic(limit.min(MAX_ADVANCES as usize))
     }
 
     pub fn range_traffic(&self, stream: &AdvanceStream) -> logkeeper_contract::RangeTraffic {
@@ -353,16 +537,28 @@ impl SegmentStore {
 
     /// Take streams whose synced local checkpoint chain has advanced.
     pub fn take_checkpoint_dispatch(&self, limit: usize) -> Vec<AdvanceStream> {
-        self.owner_journals.take_dispatch(limit.min(MAX_ADVANCES as usize))
+        self.owner_journals
+            .take_dispatch(limit.min(MAX_ADVANCES as usize))
     }
 
     /// Take bounded recovery work for the owner forwarding worker.
     pub fn take_owner_catchups(&self, limit: usize) -> Vec<OwnerCatchup> {
-        self.owner_journals.take_catchups(limit.min(MAX_ADVANCES as usize))
+        self.owner_journals
+            .take_catchups(limit.min(MAX_ADVANCES as usize))
     }
 
     /// Prune and compact a bounded number of due owner journals. This work
     /// runs outside the segment WAL worker and skips journals without work.
+    /// The next retained owner-journal maintenance deadline, in Unix microseconds.
+    pub fn owner_maintenance_deadline(&self) -> Option<i64> {
+        self.owner_journals.maintenance_deadline()
+    }
+
+    /// Wakes the owner maintenance worker when an earlier deadline is added.
+    pub fn owner_maintenance_changed(&self) -> &tokio::sync::Notify {
+        self.owner_journals.maintenance_changed()
+    }
+
     pub fn maintain_owner_advances(&self) -> io::Result<()> {
         self.owner_journals.maintain((self.clock)())
     }
@@ -373,7 +569,9 @@ impl SegmentStore {
         // WAL decisions, writes and publication.
         let mut state = self.witness.lock();
         let before = state.signer.last();
-        let reply = state.signer.witness(caller, cell, nonce, elapsed_ms(self.started_at), wall);
+        let reply = state
+            .signer
+            .witness(caller, cell, nonce, elapsed_ms(self.started_at), wall);
         match &reply {
             SegReply::Witnessed(signed) => {
                 if state.durable_at != Some(signed.at_us) {
@@ -459,3 +657,18 @@ pub fn wall_us() -> i64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(fuzzing)]
+pub fn fuzz_disk_decoders(bytes: &[u8]) {
+    let stream = AdvanceStream {
+        scope: Scope {
+            cell: CellId::new("fuzz").expect("fixed cell"),
+            pool: logkeeper_contract::PoolId::new("pool").expect("fixed pool"),
+        },
+        range: Default::default(),
+        birth: 1,
+    };
+    owner::fuzz_codec(bytes, &stream);
+    advance_checkpoint::fuzz_checkpoint(bytes);
+    source_wal::fuzz_assignments(bytes);
+}

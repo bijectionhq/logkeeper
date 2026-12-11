@@ -1,17 +1,19 @@
 //! What the log's role traits answer: [`Query`], [`Page`],
 //! [`Appended`], [`Fresh`], the [`Feed`], the keepers' time witnesses
 //! ([`TimeWitness`], [`SignedWitness`], [`Witnessed`]), and the drop check
-//! ([`check_drop`]).
+//! ([`crate::admit_drop`]).
 
 use crate::basis::RootFetch;
 use logkeeper_law as law;
 use std::{future::Future, pin::Pin};
 
-use crate::checkpoint::{Checkpoint, drop_admitted};
+use crate::checkpoint::Checkpoint;
 use crate::error::{ReadResult, Refusal};
 use crate::genesis::SegmentRef;
 use crate::head::{Head, Versioned};
-use crate::identity::{CellId, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, Zone};
+use crate::identity::{
+    CellId, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, Zone,
+};
 use crate::segment::{BatchSeal, Digest32, Lsn, QUORUM, Record};
 use crate::sign::SignKind;
 
@@ -125,7 +127,8 @@ impl SignedWitness {
             out.extend_from_slice(&u16::try_from(text.len()).unwrap_or(u16::MAX).to_be_bytes());
             out.extend_from_slice(text.as_bytes());
         }
-        let mut out = Vec::with_capacity(2 + cell.as_str().len() + 16 + 2 + zone.as_str().len() + 8 + 32);
+        let mut out =
+            Vec::with_capacity(2 + cell.as_str().len() + 16 + 2 + zone.as_str().len() + 8 + 32);
         put(&mut out, cell.as_str());
         out.extend_from_slice(&keeper.0.to_be_bytes());
         put(&mut out, zone.as_str());
@@ -141,7 +144,7 @@ impl SignedWitness {
         at_us: i64,
         nonce: &[u8; 32],
     ) -> std::io::Result<Self> {
-        let keeper = signer.keeper();
+        let keeper = KeeperId(signer.node().0);
         let message = Self::message(cell, keeper, zone, at_us, nonce);
         Ok(Self {
             keeper,
@@ -305,7 +308,11 @@ pub struct Pending {
 
 impl Pending {
     /// An append that claimed `[at, last]`. An empty batch has `last = at - 1`.
-    pub fn new(at: Lsn, last: Lsn, outcome: BoxFuture<'static, crate::error::WriteResult<Appended>>) -> Self {
+    pub fn new(
+        at: Lsn,
+        last: Lsn,
+        outcome: BoxFuture<'static, crate::error::WriteResult<Appended>>,
+    ) -> Self {
         Self { at, last, outcome }
     }
 
@@ -323,7 +330,10 @@ impl Pending {
 impl Future for Pending {
     type Output = crate::error::WriteResult<Appended>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
         self.outcome.as_mut().poll(cx)
     }
 }
@@ -350,7 +360,6 @@ pub enum Fresh {
     Settled(Versioned<Head>),
 }
 
-
 /// One step of a change feed.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,27 +373,3 @@ pub enum Feed {
         through: Lsn,
     },
 }
-
-
-/// Whole drop check before deleting `K_S`: `coverage` is of `segment.db()`,
-/// [`drop_admitted`], and [`Checkpoint::verify`] succeeds. Returns
-/// `Err(Refusal::Needed { through: end })` when `coverage.through < end`.
-pub fn check_drop(
-    segment: &SegmentRef,
-    end: Lsn,
-    coverage: &Checkpoint,
-    verifier: &dyn IdentityVerifier,
-    fetch: &dyn RootFetch,
-) -> ReadResult<()> {
-    if coverage.db != *segment.db() {
-        return Err(Refusal::InvalidBasis);
-    }
-    if !drop_admitted(coverage, end) {
-        return Err(Refusal::Needed { through: end });
-    }
-    coverage
-        .verify(verifier, fetch)
-        .map(|_| ())
-        .map_err(Into::into)
-}
-

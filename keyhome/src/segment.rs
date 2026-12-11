@@ -108,7 +108,13 @@ fn seg_aad(pool: &str, db: u128, segment: u128, expected: u64) -> Vec<u8> {
 }
 
 /// Opens a database-bound key and the head version its envelope records.
-fn open_payload(kek: &Key32, pool: &str, db: u128, segment: u128, payload: &[u8]) -> Result<(Key32, u64)> {
+fn open_payload(
+    kek: &Key32,
+    pool: &str,
+    db: u128,
+    segment: u128,
+    payload: &[u8],
+) -> Result<(Key32, u64)> {
     if payload.len() != SEG_PAYLOAD_LEN || payload[0] != SEG_PAYLOAD_TAG {
         return Err(Error::Corrupt("invalid segment key envelope".into()));
     }
@@ -171,13 +177,17 @@ impl SegmentKeys {
                 let wrapped = self.kms.wrap(&context, &fresh).await?;
                 match self.home.write(&path, None, &wrapped).await {
                     Ok(()) => {
-                        *held = Some(Kek { key: fresh.clone(), settled: true });
+                        *held = Some(Kek {
+                            key: fresh.clone(),
+                            settled: true,
+                        });
                         return Ok(fresh);
                     }
-                    Err(Error::Conflict) => self
-                        .fetch_kek(&path, settle)
-                        .await?
-                        .ok_or_else(|| Error::Busy(format!("pool KEK {path} vanished as it was created")))?,
+                    Err(Error::Conflict) => {
+                        self.fetch_kek(&path, settle).await?.ok_or_else(|| {
+                            Error::Busy(format!("pool KEK {path} vanished as it was created"))
+                        })?
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -187,13 +197,20 @@ impl SegmentKeys {
             Some(kek) => kek.key,
             None => self.kms.unwrap(&context, &stored.payload).await?,
         };
-        *held = Some(Kek { key: kek.clone(), settled: settle });
+        *held = Some(Kek {
+            key: kek.clone(),
+            settled: settle,
+        });
         Ok(kek)
     }
 
     /// The stored KEK at `path`: brought into the secondary first where `settle`, else as any bucket serves it.
     async fn fetch_kek(&self, path: &str, settle: bool) -> Result<Option<crate::home::Stored>> {
-        if settle { self.home.settle(path).await } else { self.home.read(path).await }
+        if settle {
+            self.home.settle(path).await
+        } else {
+            self.home.read(path).await
+        }
     }
 
     /// Writes `key` create-only at `keys/<domain>/db/<db>/seg/<segment>`,
@@ -217,7 +234,9 @@ impl SegmentKeys {
         payload.extend_from_slice(&expected.to_be_bytes());
         payload.extend_from_slice(&sealed);
         let started = self.clock.now();
-        self.home.write(&seg_path(db, segment), None, &payload).await?;
+        self.home
+            .write(&seg_path(db, segment), None, &payload)
+            .await?;
         let slot = self.seg_slot(pool, db, segment);
         let mut held = slot.lock().await;
         *held = Some(Leased {
@@ -292,12 +311,20 @@ impl SegmentKeys {
         let prefix = seg_prefix(db);
         let mut out = Vec::new();
         for relative in self.home.list(&prefix).await? {
-            let Some(name) = relative.strip_prefix(&prefix) else { continue };
+            let Some(name) = relative.strip_prefix(&prefix) else {
+                continue;
+            };
             // Only `<segment:032x>` objects are segment keys.
-            if name.len() != 32 || !name.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+            if name.len() != 32
+                || !name
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            {
                 continue;
             }
-            let Ok(segment) = u128::from_str_radix(name, 16) else { continue };
+            let Ok(segment) = u128::from_str_radix(name, 16) else {
+                continue;
+            };
             let stored = match self.home.read(&relative).await {
                 Ok(Some(stored)) => stored,
                 // Deleted (tombstoned) or gone since the listing: not live.
@@ -312,16 +339,15 @@ impl SegmentKeys {
     }
 }
 
-#[cfg(feature = "logkeeper")]
 mod logkeeper_keys {
     use futures::future::BoxFuture;
     use logkeeper_contract::{
-        DbRef, HeadVersion, Key32 as ContractKey32, ListedSegmentKey, SegmentId, SegmentKey,
-        SegmentKeyError, SegmentKeys as ContractSegmentKeys,
+        DbRef, HeadVersion, Key32, ListedSegmentKey, SegmentId, SegmentKey, SegmentKeyError,
+        SegmentKeys as ContractSegmentKeys,
     };
 
     use super::SegmentKeys;
-    use crate::{Error, Key32};
+    use crate::Error;
 
     fn map_error(error: Error) -> SegmentKeyError {
         match error {
@@ -347,11 +373,10 @@ mod logkeeper_keys {
             db: &'a DbRef,
             segment: SegmentId,
             expected: HeadVersion,
-            key: &'a ContractKey32,
+            key: &'a Key32,
         ) -> BoxFuture<'a, Result<(), SegmentKeyError>> {
             Box::pin(async move {
-                let k = Key32::new(*key.as_bytes());
-                self.create_segment_key(db.pool.as_str(), db.db.0, segment.0, expected.0, &k)
+                self.create_segment_key(db.pool.as_str(), db.db.0, segment.0, expected.0, key)
                     .await
                     .map_err(map_error)
             })
@@ -367,10 +392,7 @@ mod logkeeper_keys {
                     .leased_segment_key(db.pool.as_str(), db.db.0, segment.0)
                     .await
                     .map_err(map_error)?;
-                Ok(SegmentKey {
-                    key: ContractKey32::new(*key.as_bytes()),
-                    valid_for,
-                })
+                Ok(SegmentKey { key, valid_for })
             })
         }
 
@@ -465,10 +487,17 @@ mod tests {
         let mut keys = Vec::new();
         for seg in 1u128..=10 {
             let k = Key32::random().unwrap();
-            writer.create_segment_key("p1", 7, seg, 3, &k).await.unwrap();
+            writer
+                .create_segment_key("p1", 7, seg, 3, &k)
+                .await
+                .unwrap();
             keys.push((seg, k));
         }
-        assert_eq!(kms.wraps.load(Ordering::SeqCst), 1, "one wrap for the pool KEK");
+        assert_eq!(
+            kms.wraps.load(Ordering::SeqCst),
+            1,
+            "one wrap for the pool KEK"
+        );
         assert_eq!(kms.unwraps.load(Ordering::SeqCst), 0);
         // Create-only: re-creating an existing segment refuses Conflict.
         assert_eq!(
@@ -478,8 +507,14 @@ mod tests {
             Err(Error::Conflict)
         );
         // Check exact path format keys/<domain>/db/<db>/seg/<segment>.
-        assert!(a.paths().contains(&format!("keys/dom/db/{:032x}/seg/{:032x}", 7u128, 1u128)));
-        assert!(b.paths().contains(&format!("keys/dom/db/{:032x}/seg/{:032x}", 7u128, 1u128)));
+        assert!(
+            a.paths()
+                .contains(&format!("keys/dom/db/{:032x}/seg/{:032x}", 7u128, 1u128))
+        );
+        assert!(
+            b.paths()
+                .contains(&format!("keys/dom/db/{:032x}/seg/{:032x}", 7u128, 1u128))
+        );
 
         // Reader reads all 10 segments: only ONE KMS unwrap for the pool KEK!
         for (seg, expected) in &keys {
@@ -529,16 +564,30 @@ mod tests {
             Arc::new(MemoryKeyBucket::new("b")),
         );
         let home = Arc::new(KeyHome::open("dom", a.clone(), b.clone()).await.unwrap());
-        let keys = SegmentKeys::new(Arc::clone(&home), Arc::new(MemoryKms::new(Key32::new([4; 32]))));
-        keys.create_segment_key("p1", 7, 1, 10, &Key32::random().unwrap()).await.unwrap();
-        keys.create_segment_key("p1", 7, 2, 11, &Key32::random().unwrap()).await.unwrap();
-        keys.create_segment_key("p1", 7, 3, 12, &Key32::random().unwrap()).await.unwrap();
-        keys.create_segment_key("p1", 8, 4, 99, &Key32::random().unwrap()).await.unwrap();
+        let keys = SegmentKeys::new(
+            Arc::clone(&home),
+            Arc::new(MemoryKms::new(Key32::new([4; 32]))),
+        );
+        keys.create_segment_key("p1", 7, 1, 10, &Key32::random().unwrap())
+            .await
+            .unwrap();
+        keys.create_segment_key("p1", 7, 2, 11, &Key32::random().unwrap())
+            .await
+            .unwrap();
+        keys.create_segment_key("p1", 7, 3, 12, &Key32::random().unwrap())
+            .await
+            .unwrap();
+        keys.create_segment_key("p1", 8, 4, 99, &Key32::random().unwrap())
+            .await
+            .unwrap();
         keys.delete_segment_key(7, 2).await.unwrap();
         let mut listed = keys.list_segment_keys("p1", 7).await.unwrap();
         listed.sort();
         assert_eq!(listed, vec![(1, 10), (3, 12)]);
-        assert_eq!(keys.list_segment_keys("p1", 8).await.unwrap(), vec![(4, 99)]);
+        assert_eq!(
+            keys.list_segment_keys("p1", 8).await.unwrap(),
+            vec![(4, 99)]
+        );
         assert_eq!(keys.list_segment_keys("p1", 9).await.unwrap(), Vec::new());
     }
 
@@ -547,20 +596,45 @@ mod tests {
         let a = Arc::new(MemoryKeyBucket::new("a"));
         let b = Arc::new(crate::bucket::FlakyBucket::new("b"));
         let home = Arc::new(KeyHome::open("dom", a.clone(), b.clone()).await.unwrap());
-        let keys = SegmentKeys::new(Arc::clone(&home), Arc::new(MemoryKms::new(Key32::new([4; 32]))));
+        let keys = SegmentKeys::new(
+            Arc::clone(&home),
+            Arc::new(MemoryKms::new(Key32::new([4; 32]))),
+        );
         let kek = "keys/dom/kek/p1".to_owned();
         b.set_refuse_puts(true);
         assert!(
-            matches!(keys.create_segment_key("p1", 7, 1, 10, &Key32::random().unwrap()).await, Err(Error::Unavailable(_))),
+            matches!(
+                keys.create_segment_key("p1", 7, 1, 10, &Key32::random().unwrap())
+                    .await,
+                Err(Error::Unavailable(_))
+            ),
             "the KEK's follow failed, so nothing is sealed under it"
         );
-        assert!(a.paths().contains(&kek) && !b.inner.paths().contains(&kek), "the primary alone holds the KEK");
+        assert!(
+            a.paths().contains(&kek) && !b.inner.paths().contains(&kek),
+            "the primary alone holds the KEK"
+        );
         b.set_refuse_puts(false);
-        keys.create_segment_key("p1", 7, 1, 10, &Key32::random().unwrap()).await.unwrap();
-        assert!(b.inner.paths().contains(&kek), "the retry followed the KEK it found before sealing under it");
-        assert!(b.inner.paths().contains(&format!("keys/dom/{}", seg_path(7, 1))));
+        keys.create_segment_key("p1", 7, 1, 10, &Key32::random().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            b.inner.paths().contains(&kek),
+            "the retry followed the KEK it found before sealing under it"
+        );
+        assert!(
+            b.inner
+                .paths()
+                .contains(&format!("keys/dom/{}", seg_path(7, 1)))
+        );
         let puts = b.puts();
-        keys.create_segment_key("p1", 7, 2, 11, &Key32::random().unwrap()).await.unwrap();
-        assert_eq!(b.puts(), puts + 1, "a settled KEK is not followed again: the one write is the segment key's");
+        keys.create_segment_key("p1", 7, 2, 11, &Key32::random().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            b.puts(),
+            puts + 1,
+            "a settled KEK is not followed again: the one write is the segment key's"
+        );
     }
 }

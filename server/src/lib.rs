@@ -2,7 +2,7 @@
 //! process wires together around a `logkeeper_keeper::SegmentStore`.
 //!
 //! - the keeper's [`Config`] (read from JSON, unknown fields refused; its
-//!   [`HintConfig`], and its `sync_mode`, a `logkeeper_keeper::SyncMode`) and
+//!   [`HintConfig`]) and
 //!   [`Config::serve`]: the segment store, the identity reload, hint and
 //!   metrics tasks, and the accept loop over `logkeeper-net`, which reaches
 //!   the store through `logkeeper_net::SegmentService`;
@@ -20,10 +20,10 @@ mod config;
 mod forwarding;
 mod hints;
 mod membership;
-mod range_policy;
 mod metrics;
+mod range_policy;
 mod serve;
 mod service;
 
+pub(crate) use advance_forwarder::{AdvanceDelivery, AdvanceForwarder};
 pub use config::{AdvanceDirectoryConfig, Config, HintConfig};
-pub use advance_forwarder::{AdvanceDelivery, AdvanceForwarder};

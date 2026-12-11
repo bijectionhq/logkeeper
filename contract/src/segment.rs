@@ -8,8 +8,8 @@
 //! `crate::verify`: they answer with a `Refusal`, which sits above every
 //! type it names.
 
-use crate::feed_key::FeedKey;
 use crate::codec::{Cursor, put_db, put_members};
+use crate::feed_key::FeedKey;
 use crate::identity::{
     DbRef, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, KeyDigest, Member, NodeId,
 };
@@ -73,7 +73,11 @@ impl Record {
     pub fn sealed(bytes: impl Into<Bytes>, plain_commit: Digest32) -> Option<Self> {
         let bytes = bytes.into();
         let masking = sealed_masking(&bytes)?;
-        Some(Self { bytes, masking, plain_commit })
+        Some(Self {
+            bytes,
+            masking,
+            plain_commit,
+        })
     }
 
     /// Whether this sealed record's `masking` equals its leading byte: the
@@ -358,7 +362,15 @@ impl BatchSeal {
         plain_root: Digest32,
         commit: Lsn,
     ) -> Self {
-        let payload = Self::payload(segment, last, previous_last, &previous, &chain, &plain_root, commit);
+        let payload = Self::payload(
+            segment,
+            last,
+            previous_last,
+            &previous,
+            &chain,
+            &plain_root,
+            commit,
+        );
         Self {
             last,
             previous_last,
@@ -507,7 +519,7 @@ impl SignedFenced {
         chain: Digest32,
         at_ms: u64,
     ) -> std::io::Result<Self> {
-        let keeper = signer.keeper();
+        let keeper = KeeperId(signer.node().0);
         let message = Self::message(segment, keeper, accepted, &chain, at_ms);
         Ok(Self {
             keeper,

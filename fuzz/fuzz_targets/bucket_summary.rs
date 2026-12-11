@@ -6,7 +6,7 @@ use logkeeper_proto::BucketSummary;
 
 fuzz_target!(|data: &[u8]| {
     if let Some(mut summary) = BucketSummary::decode(data) {
-        let encoded = summary.bytes();
+        let encoded = summary.bytes().unwrap();
         // Decoding accepts leaf members in wire order. Encoding writes them
         // in keeper order, preserving the relative order of equal keeper IDs.
         if let BucketSummary::Leaf(members) = &mut summary {
