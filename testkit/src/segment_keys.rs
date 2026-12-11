@@ -21,9 +21,7 @@ enum Entry {
     Live {
         pool: PoolId,
         key: Key32,
-        /// `None` models a key written before envelopes recorded the head
-        /// version (a crash leftover the collector cannot decide).
-        expected: Option<HeadVersion>,
+        expected: HeadVersion,
     },
     Deleted,
 }
@@ -108,7 +106,7 @@ impl MemorySegmentKeys {
         &self,
         db: &DbRef,
         segment: SegmentId,
-        expected: Option<HeadVersion>,
+        expected: HeadVersion,
         key: &Key32,
     ) -> Result<(), SegmentKeyError> {
         let mut entries = self.entries.lock();
@@ -164,7 +162,7 @@ impl SegmentKeys for MemorySegmentKeys {
         expected: HeadVersion,
         key: &'a Key32,
     ) -> BoxFuture<'a, Result<(), SegmentKeyError>> {
-        let result = self.plant(db, segment, Some(expected), key);
+        let result = self.plant(db, segment, expected, key);
         Box::pin(async move { result })
     }
 

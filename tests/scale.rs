@@ -110,7 +110,7 @@ impl Cell {
                 .plant(
                     &db(1_000_000 + n),
                     SegmentId((0xbeef_u128 << 64) | n),
-                    None,
+                    logkeeper_contract::HeadVersion(1),
                     &Key32::random().unwrap(),
                 )
                 .unwrap();

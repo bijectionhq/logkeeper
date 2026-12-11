@@ -107,7 +107,7 @@ impl LineageSecrets {
         let started = self.clock.now();
         let Some(stored) = self.home.read(&lineage.path()).await? else {
             self.require_live(lineage).await?;
-            return Err(Error::Invalid(format!("lineage {} has no key", lineage.hex())));
+            return Err(Error::NotFound(lineage.path()));
         };
         // A key a racing create wrote after a destruction's marker is not served while it waits to be deleted.
         self.require_live(lineage).await?;

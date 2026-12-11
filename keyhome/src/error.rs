@@ -11,6 +11,8 @@ pub enum Error {
     Versioned(String),
     /// A bucket or KMS could not be reached, or did not acknowledge; the operation may or may not have taken effect.
     Unavailable(String),
+    /// No key object exists at this path.
+    NotFound(String),
     /// Stored bytes do not decode or authenticate.
     Corrupt(String),
     /// A format this build does not read.
@@ -30,6 +32,7 @@ impl fmt::Display for Error {
             Self::Busy(message) => write!(f, "busy: {message}"),
             Self::Versioned(bucket) => write!(f, "the key-home bucket {bucket} keeps object versions"),
             Self::Unavailable(message) => write!(f, "unavailable: {message}"),
+            Self::NotFound(path) => write!(f, "key object not found: {path}"),
             Self::Corrupt(message) => write!(f, "corrupt key object: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported: {message}"),
             Self::Punctured => write!(f, "the page key was punctured"),

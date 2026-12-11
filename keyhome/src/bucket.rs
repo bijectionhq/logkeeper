@@ -21,7 +21,7 @@ pub enum Precondition {
 pub enum Versioning {
     Unversioned,
     Versioned,
-    /// The client cannot tell; the deployment declares the bucket unversioned.
+    /// Neither the client nor the deployment can guarantee it is unversioned.
     Unknown,
 }
 

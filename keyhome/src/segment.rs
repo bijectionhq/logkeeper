@@ -44,11 +44,11 @@ enum KekUse {
 type SegSlot = Arc<tokio::sync::Mutex<Option<Leased<Key32>>>>;
 
 /// The leading byte of a segment-key payload that records its `expected` head version.
-const SEG_PAYLOAD_V2: u8 = 2;
+const SEG_PAYLOAD_TAG: u8 = 2;
 /// AES-256-GCM over a 32-byte key: nonce, key and tag.
 const SEALED_KEY_LEN: usize = 12 + 32 + 16;
 /// A v2 payload: its version byte, `expected` (big-endian), and the sealed key.
-const SEG_PAYLOAD_V2_LEN: usize = 1 + 8 + SEALED_KEY_LEN;
+const SEG_PAYLOAD_LEN: usize = 1 + 8 + SEALED_KEY_LEN;
 
 pub struct SegmentKeys {
     home: Arc<KeyHome>,
@@ -95,18 +95,8 @@ fn seg_path(db: u128, segment: u128) -> String {
     format!("{}{segment:032x}", seg_prefix(db))
 }
 
-/// The AAD of a payload without a recorded `expected` (written before the field existed).
-fn seg_aad_v1(pool: &str, segment: u128) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24 + 2 + pool.len() + 16);
-    out.extend_from_slice(b"logkeeper/keyhome/seg/v1\0");
-    out.extend_from_slice(&u16::try_from(pool.len()).unwrap_or(u16::MAX).to_be_bytes());
-    out.extend_from_slice(pool.as_bytes());
-    out.extend_from_slice(&segment.to_be_bytes());
-    out
-}
-
 /// The AAD of a v2 payload: it binds the pool, the database, the segment and `expected`.
-fn seg_aad_v2(pool: &str, db: u128, segment: u128, expected: u64) -> Vec<u8> {
+fn seg_aad(pool: &str, db: u128, segment: u128, expected: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(24 + 2 + pool.len() + 16 + 16 + 8);
     out.extend_from_slice(b"logkeeper/keyhome/seg/v2\0");
     out.extend_from_slice(&u16::try_from(pool.len()).unwrap_or(u16::MAX).to_be_bytes());
@@ -117,15 +107,13 @@ fn seg_aad_v2(pool: &str, db: u128, segment: u128, expected: u64) -> Vec<u8> {
     out
 }
 
-/// Opens a stored segment-key payload: the key, and the `expected` head version it records (`None` for a payload
-/// written before the field existed, which binds only `(pool, segment)`).
-fn open_payload(kek: &Key32, pool: &str, db: u128, segment: u128, payload: &[u8]) -> Result<(Key32, Option<u64>)> {
-    let (bytes, expected) = if payload.len() == SEG_PAYLOAD_V2_LEN && payload[0] == SEG_PAYLOAD_V2 {
-        let expected = u64::from_be_bytes(payload[1..9].try_into().expect("eight bytes"));
-        (crate::open(kek, &seg_aad_v2(pool, db, segment, expected), &payload[9..])?, Some(expected))
-    } else {
-        (crate::open(kek, &seg_aad_v1(pool, segment), payload)?, None)
-    };
+/// Opens a database-bound key and the head version its envelope records.
+fn open_payload(kek: &Key32, pool: &str, db: u128, segment: u128, payload: &[u8]) -> Result<(Key32, u64)> {
+    if payload.len() != SEG_PAYLOAD_LEN || payload[0] != SEG_PAYLOAD_TAG {
+        return Err(Error::Corrupt("invalid segment key envelope".into()));
+    }
+    let expected = u64::from_be_bytes(payload[1..9].try_into().expect("eight bytes"));
+    let bytes = crate::open(kek, &seg_aad(pool, db, segment, expected), &payload[9..])?;
     let array: [u8; 32] = bytes
         .try_into()
         .map_err(|_| Error::Corrupt("a segment key is 32 bytes".into()))?;
@@ -222,10 +210,10 @@ impl SegmentKeys {
         key: &Key32,
     ) -> Result<()> {
         let kek = self.pool_kek(pool, KekUse::Seal).await?;
-        let aad = seg_aad_v2(pool, db, segment, expected);
+        let aad = seg_aad(pool, db, segment, expected);
         let sealed = crate::seal(&kek, &aad, key.as_bytes())?;
-        let mut payload = Vec::with_capacity(SEG_PAYLOAD_V2_LEN);
-        payload.push(SEG_PAYLOAD_V2);
+        let mut payload = Vec::with_capacity(SEG_PAYLOAD_LEN);
+        payload.push(SEG_PAYLOAD_TAG);
         payload.extend_from_slice(&expected.to_be_bytes());
         payload.extend_from_slice(&sealed);
         let started = self.clock.now();
@@ -263,7 +251,7 @@ impl SegmentKeys {
         let started = self.clock.now();
         let path = seg_path(db, segment);
         let Some(stored) = self.home.read(&path).await? else {
-            return Err(Error::Invalid(format!("segment key {path} does not exist")));
+            return Err(Error::NotFound(path));
         };
         let kek = self.pool_kek(pool, KekUse::Open).await?;
         let (key, _) = open_payload(&kek, pool, db, segment, &stored.payload)?;
@@ -295,11 +283,11 @@ impl SegmentKeys {
     }
 
     /// The live data keys of `db` in `pool` with the `expected` head version
-    /// each records (`None` where its envelope records none), found by
+    /// each records, found by
     /// listing `keys/<domain>/db/<db>/seg/` only. Tombstoned keys are left
     /// out; each listed key is authenticated under the cached pool KEK, so a
     /// recorded `expected` is the one its creator bound.
-    pub async fn list_segment_keys(&self, pool: &str, db: u128) -> Result<Vec<(u128, Option<u64>)>> {
+    pub async fn list_segment_keys(&self, pool: &str, db: u128) -> Result<Vec<(u128, u64)>> {
         check_segment_name(pool, "pool")?;
         let prefix = seg_prefix(db);
         let mut out = Vec::new();
@@ -347,9 +335,7 @@ mod logkeeper_keys {
             Error::Corrupt(message) | Error::Unsupported(message) => {
                 SegmentKeyError::Corrupt(message)
             }
-            Error::Invalid(message) if message.contains("does not exist") => {
-                SegmentKeyError::NotFound
-            }
+            Error::NotFound(_) => SegmentKeyError::NotFound,
             Error::Invalid(message) => SegmentKeyError::Invalid(message),
             Error::Destroyed => SegmentKeyError::Punctured,
         }
@@ -413,7 +399,7 @@ mod logkeeper_keys {
                     .into_iter()
                     .map(|(segment, expected)| ListedSegmentKey {
                         segment: SegmentId(segment),
-                        expected: expected.map(HeadVersion),
+                        expected: HeadVersion(expected),
                     })
                     .collect())
             })
@@ -551,8 +537,8 @@ mod tests {
         keys.delete_segment_key(7, 2).await.unwrap();
         let mut listed = keys.list_segment_keys("p1", 7).await.unwrap();
         listed.sort();
-        assert_eq!(listed, vec![(1, Some(10)), (3, Some(12))]);
-        assert_eq!(keys.list_segment_keys("p1", 8).await.unwrap(), vec![(4, Some(99))]);
+        assert_eq!(listed, vec![(1, 10), (3, 12)]);
+        assert_eq!(keys.list_segment_keys("p1", 8).await.unwrap(), vec![(4, 99)]);
         assert_eq!(keys.list_segment_keys("p1", 9).await.unwrap(), Vec::new());
     }
 

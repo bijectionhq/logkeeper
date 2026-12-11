@@ -900,8 +900,6 @@ pub fn orphan_deletable(in_head_chain: bool, orphan_base: u64, installed_base: u
 /// deleted only if
 /// - no head, root or checkpoint reached from the installed head names its
 ///   segment (`named`);
-/// - its envelope records the head version its genesis attempt's CAS expected
-///   (`has_expected`, `expected`): a key without one is kept, undecidable;
 /// - `expected < head`: that CAS is decided, and it did not install the
 ///   segment (else the segment would be named), so it never will; a key that
 ///   expected `head` or later belongs to a successor still to come;
@@ -913,17 +911,16 @@ pub fn orphan_deletable(in_head_chain: bool, orphan_base: u64, installed_base: u
 ///
 /// A listing alone never licenses a delete: every conjunct is required.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == (!named && has_expected && expected < head && (!has_floor || floor <= expected)),
+    out == (!named && expected < head && (!has_floor || floor <= expected)),
 ))]
 pub fn listed_orphan_deletable(
     named: bool,
-    has_expected: bool,
     expected: u64,
     head: u64,
     has_floor: bool,
     floor: u64,
 ) -> bool {
-    !named && has_expected && expected < head && (!has_floor || floor <= expected)
+    !named && expected < head && (!has_floor || floor <= expected)
 }
 
 // ---- T: witness time ----------------------------------------------------
@@ -1265,13 +1262,12 @@ mod tests {
         assert!(orphan_deletable(false, 3, 3) && !orphan_deletable(true, 3, 3));
         assert!(!orphan_deletable(false, 4, 3));
         // KS-ORPHAN-v1: a listed key needs every conjunct.
-        assert!(listed_orphan_deletable(false, true, 4, 5, false, 0));
-        assert!(!listed_orphan_deletable(true, true, 4, 5, false, 0), "named");
-        assert!(!listed_orphan_deletable(false, false, 0, 5, false, 0), "no recorded version");
-        assert!(!listed_orphan_deletable(false, true, 5, 5, false, 0), "expected the installed head");
-        assert!(!listed_orphan_deletable(false, true, 6, 5, false, 0), "a later successor");
-        assert!(!listed_orphan_deletable(false, true, 2, 5, true, 3), "below the walked floor");
-        assert!(listed_orphan_deletable(false, true, 3, 5, true, 3));
+        assert!(listed_orphan_deletable(false, 4, 5, false, 0));
+        assert!(!listed_orphan_deletable(true, 4, 5, false, 0), "named");
+        assert!(!listed_orphan_deletable(false, 5, 5, false, 0), "expected the installed head");
+        assert!(!listed_orphan_deletable(false, 6, 5, false, 0), "a later successor");
+        assert!(!listed_orphan_deletable(false, 2, 5, true, 3), "below the walked floor");
+        assert!(listed_orphan_deletable(false, 3, 5, true, 3));
     }
 
     #[test]

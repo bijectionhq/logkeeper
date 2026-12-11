@@ -38,7 +38,7 @@ async fn an_orphan_from_a_crashed_process_is_collected_by_the_next_winning_seal(
     let crashed = leftover(1);
     world
         .segment_keys
-        .plant(&db, crashed, Some(head.version), &Key32::random().unwrap())
+        .plant(&db, crashed, head.version, &Key32::random().unwrap())
         .unwrap();
     drop(writer);
     drop(first);
@@ -125,7 +125,7 @@ async fn an_ambiguous_cas_deletes_nothing() {
     let orphan = leftover(2);
     world
         .segment_keys
-        .plant(&db, orphan, Some(cold.version), &Key32::random().unwrap())
+        .plant(&db, orphan, cold.version, &Key32::random().unwrap())
         .unwrap();
     let deletes = world.segment_keys.deletes();
     regs.ambiguous.store(true, Ordering::Relaxed);
@@ -158,7 +158,7 @@ async fn the_chain_keys_of_the_database_are_never_deleted() {
         let orphan = leftover(10 + round);
         world
             .segment_keys
-            .plant(&db, orphan, Some(head.version), &Key32::random().unwrap())
+            .plant(&db, orphan, head.version, &Key32::random().unwrap())
             .unwrap();
         orphans.push(orphan);
         drop(writer);
@@ -180,8 +180,7 @@ async fn the_chain_keys_of_the_database_are_never_deleted() {
 }
 
 /// An orphan whose recorded version is at or above the new head's belongs to
-/// a successor that may still install: it is kept. One without a recorded
-/// version is undecidable: it is kept too.
+/// a successor that may still install: it is kept.
 #[tokio::test(start_paused = true)]
 async fn an_orphan_that_expected_the_new_head_or_later_is_kept() {
     let world = World::new(Q);
@@ -191,11 +190,9 @@ async fn an_orphan_that_expected_the_new_head_or_later_is_kept() {
     let new_head = HeadVersion(head.version.0 + 1);
     let at_head = leftover(20);
     let above = leftover(21);
-    let unversioned = leftover(22);
     for (id, expected) in [
-        (at_head, Some(new_head)),
-        (above, Some(HeadVersion(new_head.0 + 5))),
-        (unversioned, None),
+        (at_head, new_head),
+        (above, HeadVersion(new_head.0 + 5)),
     ] {
         world
             .segment_keys
@@ -214,7 +211,6 @@ async fn an_orphan_that_expected_the_new_head_or_later_is_kept() {
     assert_eq!(next.version, new_head);
     assert!(world.segment_keys.has_live(at_head), "expected == head: a successor's");
     assert!(world.segment_keys.has_live(above), "expected > head: a successor's");
-    assert!(world.segment_keys.has_live(unversioned), "no recorded version: kept");
 }
 
 /// A crash leftover is deleted only once the head has advanced past the
@@ -230,7 +226,7 @@ async fn a_crash_leftover_is_deleted_only_after_the_head_advances_past_its_versi
     let crashed = leftover(30);
     world
         .segment_keys
-        .plant(&db, crashed, Some(recorded), &Key32::random().unwrap())
+        .plant(&db, crashed, recorded, &Key32::random().unwrap())
         .unwrap();
     drop(writer);
     tokio::time::sleep(Q * 2).await;
@@ -302,7 +298,7 @@ async fn an_orphan_named_by_a_checkpoint_or_root_is_kept() {
     let orphan = leftover(40);
     world
         .segment_keys
-        .plant(&db, orphan, Some(parked.version), &Key32::random().unwrap())
+        .plant(&db, orphan, parked.version, &Key32::random().unwrap())
         .unwrap();
     let (woken, _w) = hot_parts(
         world
@@ -334,7 +330,7 @@ async fn orphan_listing_touches_only_that_databases_prefix() {
             .plant(
                 &world.db(10_000 + other),
                 leftover(1_000 + other),
-                Some(HeadVersion(1)),
+                HeadVersion(1),
                 &Key32::random().unwrap(),
             )
             .unwrap();

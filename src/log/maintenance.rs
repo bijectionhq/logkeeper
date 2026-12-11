@@ -232,7 +232,7 @@ impl Log {
         // older than unwalked chain segments.
         let expected_of: HashMap<SegmentId, HeadVersion> = listed
             .iter()
-            .filter_map(|key| key.expected.map(|v| (key.segment, v)))
+            .map(|key| (key.segment, key.expected))
             .collect();
         let floor = (!complete).then(|| {
             walked
@@ -250,8 +250,7 @@ impl Log {
             let recorded = self.segments.local.lock().orphan_base(db, key.segment);
             let deletable = law::listed_orphan_deletable(
                 false,
-                key.expected.is_some(),
-                key.expected.map_or(0, |v| v.0),
+                key.expected.0,
                 head,
                 floor.is_some(),
                 floor.unwrap_or(0),

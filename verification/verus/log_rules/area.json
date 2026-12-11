@@ -1390,8 +1390,8 @@
       "mutate": [
         {
           "file": "law/src/segment.rs",
-          "find": "    !named && has_expected && expected < head && (!has_floor || floor <= expected)\n}",
-          "replace": "    !named && has_expected && expected <= head && (!has_floor || floor <= expected)\n}"
+          "find": "    !named && expected < head && (!has_floor || floor <= expected)\n}",
+          "replace": "    !named && expected <= head && (!has_floor || floor <= expected)\n}"
         }
       ],
       "expect": [
@@ -1407,8 +1407,8 @@
       "mutate": [
         {
           "file": "law/src/segment.rs",
-          "find": "    !named && has_expected && expected < head && (!has_floor || floor <= expected)\n}",
-          "replace": "    has_expected && expected < head && (!has_floor || floor <= expected)\n}"
+          "find": "    !named && expected < head && (!has_floor || floor <= expected)\n}",
+          "replace": "    expected < head && (!has_floor || floor <= expected)\n}"
         }
       ],
       "expect": [
@@ -1424,8 +1424,8 @@
       "mutate": [
         {
           "file": "law/src/segment.rs",
-          "find": "    !named && has_expected && expected < head && (!has_floor || floor <= expected)\n}",
-          "replace": "    !named && has_expected && expected < head && true\n}"
+          "find": "    !named && expected < head && (!has_floor || floor <= expected)\n}",
+          "replace": "    !named && expected < head && true\n}"
         }
       ],
       "expect": [

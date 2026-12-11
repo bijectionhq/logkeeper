@@ -23,7 +23,7 @@ contract specified in [docs/endgame/CONTRACT.md](../docs/endgame/CONTRACT.md).
 - **Per-segment data keys & sealing:** `SegmentKeys`,
   `Key32`, `SegmentKey`, `SegmentKeyError`, `L_KEY` (30 s), `D_SEG` (24 h),
   `MAX_SEGMENT_RECORDS` (`2^30`), `PAYLOAD_TAG`, `kek_path`, `segment_key_path`,
-  `payload_aad`, `seal_record_payload`, `seal_record_payload_with_nonce`,
+  `payload_aad`, `seal_record_payload`,
   `open_record_payload`, `ciphertext_leaf`, `roll_due`, `drop_admitted`,
   `check_drop`, `admit_drop`.
 - **Closed signing domain:** `SignKind::{Batch, Checkpoint, Fenced, Attestation, Witness}`,

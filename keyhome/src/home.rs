@@ -91,8 +91,13 @@ impl KeyHome {
             return Err(Error::Invalid("the key home needs two distinct buckets".into()));
         }
         for bucket in [&primary, &secondary] {
-            if bucket.versioning().await? == Versioning::Versioned {
-                return Err(Error::Versioned(bucket.name().to_owned()));
+            match bucket.versioning().await? {
+                Versioning::Unversioned => {}
+                Versioning::Versioned => return Err(Error::Versioned(bucket.name().to_owned())),
+                Versioning::Unknown => return Err(Error::Invalid(format!(
+                    "key-home bucket {} has no unversioned guarantee",
+                    bucket.name(),
+                ))),
             }
         }
         Ok(Self { domain: domain.to_owned(), prefix: format!("keys/{domain}/"), primary, secondary, stuck_repairs: AtomicU64::new(0) })
@@ -253,10 +258,12 @@ mod tests {
     use crate::{MemoryKeyBucket, bucket::FlakyBucket};
 
     #[tokio::test]
-    async fn the_key_home_refuses_a_versioned_bucket_and_a_single_bucket_twice() {
+    async fn the_key_home_requires_two_distinct_unversioned_buckets() {
         let versioned: Arc<dyn KeyBucket> = Arc::new(MemoryKeyBucket::with_versioning("b", Versioning::Versioned));
+        let unknown: Arc<dyn KeyBucket> = Arc::new(MemoryKeyBucket::with_versioning("unknown", Versioning::Unknown));
         let plain: Arc<dyn KeyBucket> = Arc::new(MemoryKeyBucket::new("a"));
         assert!(matches!(KeyHome::open("d", Arc::clone(&plain), versioned).await, Err(Error::Versioned(name)) if name == "b"));
+        assert!(matches!(KeyHome::open("d", Arc::clone(&plain), unknown).await, Err(Error::Invalid(_))));
         assert!(matches!(KeyHome::open("d", Arc::clone(&plain), Arc::clone(&plain)).await, Err(Error::Invalid(_))));
     }
 

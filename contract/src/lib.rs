@@ -111,7 +111,7 @@ pub use identity::{
 pub use keys::{
     D_SEG, Key32, L_KEY, ListedSegmentKey, MASKING_LEN, MAX_SEGMENT_RECORDS, PAYLOAD_TAG,
     SegmentKey, SegmentKeyError, SegmentKeys, kek_path, open_record_payload, payload_aad,
-    roll_due, seal_record_payload, seal_record_payload_with_nonce, segment_key_path,
+    roll_due, seal_record_payload, segment_key_path,
     segment_key_prefix,
 };
 pub use plain::{EMPTY_PLAIN_ROOT, PlainBatch, PlainCommitmentPath, plain_root};

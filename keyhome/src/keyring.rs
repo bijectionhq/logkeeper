@@ -141,7 +141,7 @@ impl Keyrings {
         let home = self.lineages.home();
         for attempt in 0..RETRIES {
             let stored = home.read(&path(lineage, name)).await?
-                .ok_or_else(|| Error::Invalid(format!("keyring {} does not exist", name.as_str())))?;
+                .ok_or_else(|| Error::NotFound(name.as_str().to_owned()))?;
             let current = self.open(lineage, name, &stored.payload).await?;
             let mut next = current.clone();
             change(&mut next)?;
@@ -177,7 +177,7 @@ impl Keyrings {
     pub async fn settle(&self, lineage: LineageId, name: &KeyringName) -> Result<Settled> {
         match self.lineages.home().settle(&path(lineage, name)).await {
             Ok(Some(_)) => Ok(Settled::Live),
-            Ok(None) => Err(Error::Invalid(format!("keyring {} does not exist", name.as_str()))),
+            Ok(None) => Err(Error::NotFound(name.as_str().to_owned())),
             Err(Error::Punctured) => Ok(Settled::Retired),
             Err(error) => Err(error),
         }

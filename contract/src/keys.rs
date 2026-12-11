@@ -150,10 +150,8 @@ impl std::error::Error for SegmentKeyError {}
 pub struct ListedSegmentKey {
     pub segment: SegmentId,
     /// The head version the creating genesis attempt's CAS expected
-    /// (KS-ORPHAN-v1), recorded in the key's envelope at `create`. `None`
-    /// for a key whose envelope records none (written before the field
-    /// existed): undecidable, so orphan collection keeps it.
-    pub expected: Option<HeadVersion>,
+    /// (KS-ORPHAN-v1), recorded in the key's envelope at `create`.
+    pub expected: HeadVersion,
 }
 
 /// The key home's per-segment data keys
@@ -218,9 +216,8 @@ pub fn payload_aad(segment: SegmentId, position: Lsn, masking: bool) -> Vec<u8> 
 /// and a caller-supplied 96-bit `nonce`, producing `masking u8 || nonce || ct ||
 /// tag` and binding `(segment, position, masking)` in [`payload_aad`] too.
 ///
-/// Production callers must use [`seal_record_payload`] (fresh random nonce);
-/// this entry point exists for deterministic test vectors.
-pub fn seal_record_payload_with_nonce(
+/// Called only after [`seal_record_payload`] generates a random nonce.
+fn seal_record_payload_with_nonce(
     key: &Key32,
     segment: SegmentId,
     position: Lsn,
