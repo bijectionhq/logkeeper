@@ -1,0 +1,65 @@
+name: Keeper image
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  release-binary:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the release keeper for the native target
+        env:
+          LOGKEEPER_BUILD_REVISION: ${{ github.sha }}
+          KEEPER_ARCH: ${{ matrix.arch }}
+          KEEPER_TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup toolchain install 1.94.1 --profile minimal --target "$KEEPER_TARGET"
+          export CC=musl-gcc RUSTFLAGS="--cfg tokio_unstable -C linker=musl-gcc"
+          cargo +1.94.1 build --locked --release --all-features -p logkeeper-server --bin logkeeper --target "$KEEPER_TARGET"
+          install -D -m 0555 "target/$KEEPER_TARGET/release/logkeeper" "target/keeper-image/$KEEPER_ARCH/logkeeper"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keeper-${{ matrix.arch }}
+          path: target/keeper-image/${{ matrix.arch }}
+          if-no-files-found: error
+
+  image-contract:
+    needs: release-binary
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: keeper-*
+          path: target/image-artifacts
+      - uses: docker/setup-docker-action@v5
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Check both images and their embedded revision
+        env:
+          LOGKEEPER_BUILD_REVISION: ${{ github.sha }}
+        run: |
+          context=target/keeper-image
+          for arch in amd64 arm64; do
+            install -D -m 0555 "target/image-artifacts/keeper-$arch/logkeeper" "$context/$arch/logkeeper"
+          done
+          printf '%s\n' "$LOGKEEPER_BUILD_REVISION" > "$context/revision"
+          deploy/tests/image.sh "$context"

@@ -39,6 +39,10 @@ during assembly and requires its compiled revision to match the OCI label;
 the image test checks the same. Use a Docker image store with multi-platform
 support. [Docker multi-platform builds](https://docs.docker.com/build/building/multi-platform/)
 
+The [Keeper image workflow](../.github/workflows/keeper-image.yml) runs the
+same image checks on native Linux release binaries built for both architectures.
+It can be called from release CI or dispatched for the selected revision.
+
 After both variants pass, set `RELEASE_IMAGE` to the tagged image in
 Logkeeper's private ECR repository in the module's region and account:
 
