@@ -21,7 +21,7 @@ where
     H::Log: TakeOver,
 {
     let giver = harness.node(1);
-    let db = harness.db(300);
+    let db = harness.db(314);
     let cold = giver.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (hot, old_writer) = hot_seal(&giver, &db, cold.version).await;
     for last in 1..=2 {
@@ -87,7 +87,7 @@ where
     H::Log: TakeOver,
 {
     let owner = harness.node(1);
-    let db = harness.db(301);
+    let db = harness.db(315);
     let cold = owner.birth(&db, Birth::empty(db.db, Bytes::from_static(b"r"))).await.unwrap();
     let (hot, writer) = hot_seal(&owner, &db, cold.version).await;
     writer.send(Lsn(1), vec![record(b"a")]).unwrap().await.unwrap();
