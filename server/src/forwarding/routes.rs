@@ -12,7 +12,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{BoundaryWakeups, CATCHUP_INTERVAL, CONCURRENT, HANDOFF_GRACE, MAX_RETRY, RETRY, TURN};
+use super::pacing::{BoundaryWakeups, CATCHUP_INTERVAL, CONCURRENT, HANDOFF_GRACE, MAX_RETRY, RETRY, TURN};
 use crate::{
     AdvanceDelivery, AdvanceForwarder,
     metrics::{ForwardingLane, ForwardingMetrics},

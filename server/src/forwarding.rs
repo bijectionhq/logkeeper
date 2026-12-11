@@ -15,7 +15,7 @@ use logkeeper_keeper::{OwnerCatchup, SegmentStore, SourceCut};
 use logkeeper_net::{Discovery, Transport};
 use logkeeper_proto::{LeaseDirectory, ViewSnapshot};
 use tokio::{
-    sync::{Notify, Semaphore, mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -27,17 +27,12 @@ use crate::{
 };
 
 // Forwarding turns make ordinary calls. A reader's held call may last longer.
+mod pacing;
 mod routes;
+use pacing::{BoundaryWakeups, CONCURRENT};
 use routes::{Route, drain_routes};
 
-const TURN: Duration = Duration::from_secs(3);
-const _: () = assert!(TURN.as_millis() < logkeeper_contract::MAX_ADVANCE_HOLD_MS as u128);
-const RETRY: Duration = Duration::from_millis(250);
-const MAX_RETRY: Duration = Duration::from_secs(30);
-const CATCHUP_INTERVAL: Duration = Duration::from_secs(2);
-const HANDOFF_GRACE: Duration = Duration::from_secs(60);
 const BATCH: usize = 128;
-const CONCURRENT: usize = 32;
 
 pub(crate) struct DirectoryDiscovery {
     objects: Arc<dyn Objects>,
@@ -189,8 +184,6 @@ struct ActiveView {
     siblings: HashMap<AdvanceStream, AdvanceStream>,
     boundaries: BoundaryWakeups,
 }
-
-type BoundaryWakeups = HashMap<(AdvanceStream, KeeperId), Vec<Arc<Notify>>>;
 
 async fn run(
     store: Arc<SegmentStore>,
