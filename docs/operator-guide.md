@@ -32,10 +32,10 @@ fields the AWS module supplies.
   bucket. For local development a loopback listener can publish to an
   absolute `hints.directory`.
 - Owner-addressed pool feeds require `advance_directory` on the keepers,
-  with the application pools, shared drift bound, and access to the
-  Logkeeper directory store. For Terraform pass `advance_directory.pools`
-  and `advance_directory.drift_ms` to `logkeeper-cluster`. The launcher uses
-  the registers bucket and grants the keeper access to the named pools under
+  with the application pools and shared drift bound. The directory uses
+  the same storage as `hints`. For Terraform pass `advance_directory.pools`
+  and `advance_directory.drift_ms` to `logkeeper-cluster`. The module grants
+  the keeper access to the named pools under
   `dir/<cell>/<pool>/`. Keepers also need mTLS connectivity to one another on
   their segment listeners.
 - `draining: true` starts the keeper draining (see below).

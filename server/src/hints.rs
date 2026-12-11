@@ -2,13 +2,13 @@
 //! each keeper keeps its leaf of its zone's bucket trie current,
 //! `hint/<cell>/<zone>/b<p>/_members`, by compare-and-set, in the cell's
 //! registers bucket or, for a loopback keeper, in the cell's local register
-//! directory, and writes its own hint beside it at `.../b<p>/<keeper>`. A
+//! directory, and writes its own hint at `hint/<cell>/_keepers/<keeper>`. A
 //! keeper that would put more than `MAX_BUCKET_MEMBERS` (64) members in its
 //! leaf splits it: it writes both children first, then compare-and-sets the
 //! parent to `Split` (S6). Summaries are always written, an empty leaf too
 //! (S8). Best effort: a lost race or a failed write leaves a summary
-//! stale, and the next writer of the leaf repairs it. A hint is liveness
-//! only.
+//! stale, and the next writer of the leaf repairs it. The pool directory
+//! authenticates the forwarding endpoint against its signed lease.
 //!
 //! The shared trie operations live in `logkeeper-proto`.
 
@@ -37,11 +37,10 @@ pub struct Advertiser {
 }
 
 impl Advertiser {
-    /// Publishes this keeper's current hint at `now_ms`: joins (or renews)
-    /// it in its leaf, splitting a leaf it would overfill, then writes the
-    /// hint itself in that leaf's directory (after a split, in the child:
-    /// the parent's copy expires). Best effort: a leaf that cannot be
-    /// written is left for the next writer.
+    /// Publishes this keeper's stable advertisement at `now_ms` and refreshes
+    /// the placement leaf, splitting
+    /// a leaf it would overfill. A leaf that cannot be written is left for
+    /// the next publisher.
     pub async fn round(
         &mut self,
         hints: &dyn Objects,
@@ -75,7 +74,7 @@ mod tests {
     use bytes::Bytes;
     use logkeeper_keeper::{KeeperIdentity, StoreSettings};
     use logkeeper_proto::{
-        BucketMembers, BucketSummary, Condition, MAX_BUCKET_MEMBERS, hint_key, hint_members_key,
+        BucketMembers, BucketSummary, Condition, MAX_BUCKET_MEMBERS, hint_object_key, hint_members_key,
         hint_prefix,
     };
     use logkeeper_testkit::MemoryHints;
@@ -148,7 +147,7 @@ mod tests {
         assert_eq!(hint.expires_at_ms, 11_000);
         assert_eq!(hint.free, 100);
         assert_eq!((hint.load, hint.capacity), (0, 100));
-        let key = hint_key("c1", HintBucket::ROOT, hint);
+        let key = hint_object_key("c1", hint.keeper);
         let (own, _) = Objects::get(&hints, &key).await.unwrap().unwrap();
         assert_eq!(KeeperHint::decode(&own).as_ref(), Some(hint));
         assert!(
@@ -204,7 +203,7 @@ mod tests {
                 condition: Condition,
             ) -> BoxFuture<'a, Result<Tag, RegisterError>> {
                 Box::pin(async move {
-                    if !self.raced.swap(true, Ordering::Relaxed) {
+                    if key.ends_with("/_members") && !self.raced.swap(true, Ordering::Relaxed) {
                         self.hints.join("c1", &self.rival, 0).await?;
                     }
                     self.hints.put_if(key, bytes, condition).await
@@ -321,20 +320,14 @@ mod tests {
         assert_eq!(all, keepers);
         assert!(low.iter().all(|(k, _)| zero.holds(hint_hash(KeeperId(*k)))));
         assert!(high.iter().all(|(k, _)| one.holds(hint_hash(KeeperId(*k)))));
-        // Keeper 1 joined before the split: its renew moves its hint and
-        // its cached depth into its child.
         let first = &mut advertisers[0];
+        let key = hint_object_key("c1", first.keeper);
         assert_eq!(first.depth, 0);
         first.round(&hints, &stores[0], 2_000).await.unwrap();
         assert_eq!(first.depth, 1);
-        let child = HintBucket::of(hint_hash(KeeperId(1)), 1);
         let hint = first.hint(&stores[0], 2_000);
-        assert!(
-            Objects::get(&hints, &hint_key("c1", child, &hint))
-                .await
-                .unwrap()
-                .is_some()
-        );
+        let (stored, _) = Objects::get(&hints, &key).await.unwrap().unwrap();
+        assert_eq!(KeeperHint::decode(&stored), Some(hint));
     }
 
     /// S7: a draining keeper's round advertises `Draining`, which no node
@@ -369,7 +362,7 @@ mod tests {
             .unwrap();
         let path = directory
             .path()
-            .join(hint_key("cell-a", HintBucket::ROOT, &hint));
+            .join(hint_object_key("cell-a", hint.keeper));
         assert_eq!(
             KeeperHint::decode(&std::fs::read(&path).unwrap()),
             Some(hint.clone())

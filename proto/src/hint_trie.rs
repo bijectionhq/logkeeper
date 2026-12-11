@@ -3,7 +3,7 @@ use logkeeper_contract::{BoxFuture, Zone};
 
 use crate::hint::{
     BucketMembers, BucketStep, BucketSummary, HINT_HASH_BITS, HintBucket, KeeperHint, LeafWrite,
-    MAX_BUCKET_READS, bucket_step, hint_hash, hint_key, hint_members_key, leaf_write,
+    MAX_BUCKET_READS, bucket_step, hint_hash, hint_object_key, hint_members_key, leaf_write,
 };
 use crate::objects::{Condition, Objects, RegisterError};
 
@@ -123,14 +123,13 @@ pub async fn join_leaf(
     Ok(None)
 }
 
-/// Store the separate per-keeper hint in the leaf's directory by CAS.
-pub async fn put_hint(
+/// Write the keeper's stable advertisement before publishing its placement snapshot.
+async fn put_hint(
     objects: &dyn Objects,
     cell: &str,
-    bucket: HintBucket,
     hint: &KeeperHint,
 ) -> Result<(), RegisterError> {
-    let key = hint_key(cell, bucket, hint);
+    let key = hint_object_key(cell, hint.keeper);
     let bytes = Bytes::from(
         hint.bytes()
             .ok_or_else(|| RegisterError::Failed("hint exceeds wire bounds".into()))?,
@@ -149,7 +148,7 @@ pub async fn put_hint(
     Err(RegisterError::Lost)
 }
 
-/// Join or renew a keeper's membership, then publish its individual hint.
+/// Write the keeper advertisement and refresh the placement index.
 pub async fn publish_hint(
     objects: &dyn Objects,
     cell: &str,
@@ -158,10 +157,10 @@ pub async fn publish_hint(
     depth: &mut u32,
 ) -> Result<(), RegisterError> {
     let hash = hint_hash(hint.keeper);
-    let written = join_leaf(objects, cell, &hint.zone, hash, depth, |members| {
+    put_hint(objects, cell, hint).await?;
+    join_leaf(objects, cell, &hint.zone, hash, depth, |members| {
         members.join(hint, now_ms)
     })
-    .await?;
-    let bucket = written.unwrap_or_else(|| HintBucket::of(hash, *depth));
-    put_hint(objects, cell, bucket, hint).await
+    .await
+    .map(|_| ())
 }

@@ -285,22 +285,9 @@ pub fn hint_members_key(cell: &str, zone: &Zone, bucket: HintBucket) -> String {
     format!("{}{MEMBERS_OBJECT}", hint_bucket_prefix(cell, zone, bucket))
 }
 
-/// A hint's own object in `bucket`: `hint/<cell>/<zone>/b<p>/<keeper:032x>`.
-/// Nothing reads it to place segments (the summary carries the hint); it
-/// stays for operators. A keeper whose bucket split writes it in the child
-/// on its next renew, and the parent's copy expires.
-pub fn hint_key(cell: &str, bucket: HintBucket, hint: &KeeperHint) -> String {
-    hint_object_key(cell, &hint.zone, bucket, hint.keeper)
-}
-
-/// `keeper`'s hint object in `bucket` of `zone`: what a node GETs to find
-/// the address of a segment member its own leaves do not hold.
-pub fn hint_object_key(cell: &str, zone: &Zone, bucket: HintBucket, keeper: KeeperId) -> String {
-    format!(
-        "{}{:032x}",
-        hint_bucket_prefix(cell, zone, bucket),
-        keeper.0
-    )
+/// The keeper's advertisement, independent of how its placement leaf splits.
+pub fn hint_object_key(cell: &str, keeper: KeeperId) -> String {
+    format!("{}_keepers/{:032x}", hint_prefix(cell), keeper.0)
 }
 
 /// One leaf's members: each with its full hint (and so its load and
@@ -548,18 +535,9 @@ mod tests {
         assert!(hint.bytes().is_none());
     }
 
-    /// S6: a bucket is named by its bit prefix; a hint and its summary
-    /// live under it; the hash spreads keepers across both halves.
+    /// Bucket summaries follow the hash bits. The keeper advertisement has a stable key.
     #[test]
     fn hint_keys_name_the_bucket_by_its_bit_prefix() {
-        let hint = KeeperHint::of(
-            KeeperId(7),
-            Zone::new("a").unwrap(),
-            "h:1",
-            HintState::Active,
-            5_000,
-            1,
-        );
         assert_eq!(HintBucket::ROOT.name(), "b");
         assert_eq!(
             hint_members_key("c", &Zone::new("a").unwrap(), HintBucket::ROOT),
@@ -571,8 +549,8 @@ mod tests {
         assert_eq!(bucket.name(), format!("b{}", &bits[..3]));
         assert!(bucket.holds(hash));
         assert_eq!(
-            hint_key("c", bucket, &hint),
-            format!("hint/c/a/b{}/{:032x}", &bits[..3], 7u128)
+            hint_object_key("c", KeeperId(7)),
+            format!("hint/c/_keepers/{:032x}", 7u128)
         );
         assert_eq!(
             hint_members_key("c", &Zone::new("a").unwrap(), bucket),

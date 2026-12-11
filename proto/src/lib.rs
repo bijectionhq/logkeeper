@@ -12,10 +12,10 @@ pub mod wire;
 
 pub use hint::{
     BucketMembers, BucketSummary, HINT_HASH_BITS, HintBucket, HintState, KeeperHint,
-    MAX_BUCKET_MEMBERS, MAX_BUCKET_READS, MEMBERS_OBJECT, hint_bucket_prefix, hint_hash, hint_key,
+    MAX_BUCKET_MEMBERS, MAX_BUCKET_READS, MEMBERS_OBJECT, hint_bucket_prefix, hint_hash,
     hint_members_key, hint_object_key, hint_prefix, hint_zone_prefix,
 };
-pub use hint_trie::{join_leaf, publish_hint, put_hint, walk_leaf};
+pub use hint_trie::{join_leaf, publish_hint, walk_leaf};
 pub use objects::{Condition, Objects, RegisterError, Tag, TaggedObject};
 pub use owner::{OwnerHold, OwnerMutation, OwnerRefusal, OwnerReply, OwnerRequest};
 pub use segment::{

@@ -9,11 +9,12 @@ use std::{
 };
 
 use logkeeper_contract::{
-    AdvanceStream, BoxFuture, FeedKey, IdentityVerifier, KeeperId, Scope, SourceIncarnation,
+    AdvanceStream, BoxFuture, CellId, FeedKey, IdentityVerifier, KeeperId, Scope, SourceIncarnation,
+    root_digest,
 };
 use logkeeper_keeper::{OwnerCatchup, SegmentStore, SourceCut};
 use logkeeper_net::{Discovery, Transport};
-use logkeeper_proto::{LeaseDirectory, Objects, ViewSnapshot};
+use logkeeper_proto::{KeeperHint, LeaseDirectory, Objects, ViewSnapshot, hint_object_key};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
@@ -38,6 +39,7 @@ pub(crate) struct DirectoryDiscovery {
     objects: Arc<dyn Objects>,
     verifier: Arc<dyn IdentityVerifier>,
     leases: LeaseDirectory,
+    cell: CellId,
     members: std::sync::RwLock<Arc<[SourceIncarnation]>>,
 }
 
@@ -50,6 +52,7 @@ impl DirectoryDiscovery {
         Self {
             objects,
             verifier,
+            cell: scope.cell.clone(),
             leases: LeaseDirectory::new(scope),
             members: Default::default(),
         }
@@ -77,14 +80,96 @@ impl Discovery for DirectoryDiscovery {
                 .read(self.objects.as_ref(), self.verifier.as_ref(), member)
                 .await
                 .map_err(|error| io::Error::other(format!("keeper directory lease: {error:?}")))?;
-            match lease {
-                Some((lease, None)) => Ok(lease.address),
-                _ => Err(io::Error::new(
+            let Some((lease, None)) = lease else {
+                return Err(io::Error::new(
                     io::ErrorKind::NotFound,
-                    "keeper has no current endpoint",
-                )),
-            }
+                    "keeper has no source assignment",
+                ));
+            };
+            let hint = self
+                .objects
+                .get(&hint_object_key(self.cell.as_str(), keeper))
+                .await
+                .map_err(|error| io::Error::other(format!("keeper endpoint: {error:?}")))?;
+            hint.and_then(|(bytes, _)| KeeperHint::decode(&bytes))
+                .filter(|hint| {
+                    hint.keeper == keeper
+                        && root_digest(hint.address.as_bytes()) == lease.endpoint_digest
+                })
+                .map(|hint| hint.address)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "keeper has no authenticated endpoint")
+                })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use logkeeper_contract::{PoolId, Zone};
+    use logkeeper_proto::{HintState, KeeperLease, publish_hint};
+    use logkeeper_testkit::{MemoryHints, TestIdentities};
+
+    #[tokio::test]
+    async fn forwarding_resolves_only_the_endpoint_authenticated_by_the_lease() {
+        let scope = Scope {
+            cell: CellId::new("cell").unwrap(),
+            pool: PoolId::new("pool").unwrap(),
+        };
+        let keeper = KeeperId(1);
+        let member = SourceIncarnation {
+            keeper,
+            incarnation: 1,
+        };
+        let identities = Arc::new(TestIdentities::new());
+        let signer = identities.issue_node(
+            keeper,
+            scope.cell.clone(),
+            PoolId::new(PoolId::KEEPERS).unwrap(),
+        );
+        let address = "127.0.0.1:5448";
+        let objects = Arc::new(MemoryHints::new());
+        let directory = DirectoryDiscovery::new(scope.clone(), objects.clone(), identities.clone());
+        directory.set_members(&[member]);
+        LeaseDirectory::new(scope.clone())
+            .renew(
+                objects.as_ref(),
+                &signer,
+                identities.as_ref(),
+                KeeperLease {
+                    member,
+                    store_generation: 1,
+                    renewed_ms: 10,
+                    ttl_ms: 100,
+                    drift_ms: 1,
+                    endpoint_digest: root_digest(address.as_bytes()),
+                },
+            )
+            .await
+            .unwrap();
+        let mut hint = KeeperHint::of(
+            keeper,
+            Zone::new("a").unwrap(),
+            "127.0.0.1:5449",
+            HintState::Active,
+            110,
+            1,
+        );
+        publish_hint(objects.as_ref(), scope.cell.as_str(), &hint, 10, &mut 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            directory.locate(keeper).await.unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        hint.address = address.to_owned();
+        hint.expires_at_ms = 111;
+        publish_hint(objects.as_ref(), scope.cell.as_str(), &hint, 11, &mut 0)
+            .await
+            .unwrap();
+        assert_eq!(directory.locate(keeper).await.unwrap(), address);
     }
 }
 

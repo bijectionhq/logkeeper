@@ -99,7 +99,7 @@ fn test_source_lease(store: &SegmentStore, scope: &Scope) {
                 renewed_ms: (WALL_US / 1_000 - 1_000) as u64,
                 ttl_ms: 600_000,
                 drift_ms: 10,
-                address: "127.0.0.1:5448".into(),
+                endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
             },
         )
         .unwrap();
@@ -884,7 +884,7 @@ fn source_sequences_are_contiguous_per_stream_and_replayed_after_restart() {
                 renewed_ms: (WALL_US / 1_000) as u64,
                 ttl_ms: 600_000,
                 drift_ms: 10,
-                address: "127.0.0.1:5448".into(),
+                endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
             },
         )
         .unwrap();
@@ -2779,7 +2779,7 @@ fn expiry_fences_new_sequences_without_blocking_append_or_numbered_replay() {
         renewed_ms: (WALL_US / 1_000) as u64,
         ttl_ms: 10_000,
         drift_ms: 10,
-        address: "127.0.0.1:5448".into(),
+        endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
     };
     store
         .install_source_lease(stream.scope.clone(), lease.clone())

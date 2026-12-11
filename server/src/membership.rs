@@ -4,10 +4,10 @@
 use std::{io, sync::Arc};
 
 use logkeeper_contract::{
-    CellId, IdentitySigner, IdentityVerifier, KeeperId, Scope, SourceIncarnation,
+    CellId, Digest32, IdentitySigner, IdentityVerifier, KeeperId, Scope, SourceIncarnation,
 };
 use logkeeper_keeper::SegmentStore;
-use logkeeper_net::{ReloadingIdentity, S3Objects, Transport, connect};
+use logkeeper_net::{ReloadingIdentity, Transport, connect};
 use logkeeper_proto::{
     KeeperLease, LeaseDirectory, Objects, RangeId, RegisterError, ViewChanges, ViewFollower,
     ViewSnapshot, ViewUpdate,
@@ -16,7 +16,6 @@ use logkeeper_proto::{
 use crate::{
     config::AdvanceDirectoryConfig,
     forwarding::{DirectoryDiscovery, RoutingPublisher, RoutingUpdate},
-    hints::FileObjects,
     metrics::{ForwardingLane, ForwardingMetrics},
 };
 
@@ -43,28 +42,14 @@ struct PoolView {
 }
 
 impl Membership {
-    pub(crate) async fn open(
+    pub(crate) fn open(
         config: AdvanceDirectoryConfig,
+        objects: Arc<dyn Objects>,
         cell: &CellId,
         keeper: KeeperId,
         identity: Arc<ReloadingIdentity>,
         routing: RoutingPublisher,
     ) -> io::Result<Self> {
-        let objects: Arc<dyn Objects> = match (config.bucket, config.directory) {
-            (Some(bucket), None) => {
-                let bucket = bucket
-                    .strip_prefix("s3://")
-                    .filter(|name| !name.is_empty() && !name.contains('/'))
-                    .ok_or_else(|| invalid("advance_directory.bucket must be s3://<bucket>"))?;
-                Arc::new(S3Objects::from_env_default_https(bucket.to_owned()).await)
-            }
-            (None, Some(directory)) if directory.is_absolute() => Arc::new(FileObjects(directory)),
-            _ => {
-                return Err(invalid(
-                    "advance_directory requires a bucket or absolute directory",
-                ));
-            }
-        };
         let pools: std::collections::BTreeSet<_> = config.pools.into_iter().collect();
         if pools.is_empty() || pools.iter().any(|pool| pool.is_reserved()) {
             return Err(invalid("advance_directory requires application pools"));
@@ -95,7 +80,7 @@ impl Membership {
     pub(crate) async fn renew(
         &mut self,
         store: &SegmentStore,
-        address: &str,
+        endpoint_digest: Digest32,
         ttl_ms: u64,
     ) {
         let identity = self.identity.as_ref();
@@ -113,7 +98,7 @@ impl Membership {
                 renewed_ms: 0,
                 ttl_ms,
                 drift_ms: self.drift_ms,
-                address: address.to_owned(),
+                endpoint_digest,
             };
             match view
                 .renew(
@@ -585,6 +570,7 @@ fn store_error(error: logkeeper_keeper::AdvanceStoreError) -> RegisterError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hints::FileObjects;
     use logkeeper_contract::{AdvanceStream, PoolId, Zone};
     use logkeeper_keeper::{KeeperIdentity, StoreSettings};
     use logkeeper_testkit::TestIdentities;
@@ -635,7 +621,7 @@ mod tests {
             renewed_ms: 1,
             ttl_ms: 60_000,
             drift_ms: 1,
-            address: "127.0.0.1:5448".into(),
+            endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
         };
         directory
             .renew(&objects, &signer, &identities, lease.clone())
@@ -847,7 +833,7 @@ mod tests {
             renewed_ms: 1,
             ttl_ms: 60_000,
             drift_ms: 1,
-            address: "127.0.0.1:5448".into(),
+            endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
         };
         directory
             .renew(&objects, &signer, &identities, lease.clone())

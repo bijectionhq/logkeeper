@@ -171,12 +171,7 @@ async fn resolve_member(
     let usable =
         |hint: &KeeperHint| hint.keeper == keeper && &hint.zone == zone && hint.live(now_ms);
     let direct = store
-        .get(&hint_object_key(
-            cell,
-            zone,
-            HintBucket::of(hash, start),
-            keeper,
-        ))
+        .get(&hint_object_key(cell, keeper))
         .await?
         .and_then(|(bytes, _)| KeeperHint::decode(&bytes))
         .filter(|hint| usable(hint));

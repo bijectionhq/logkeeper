@@ -155,7 +155,7 @@ fn grant(
         renewed_ms,
         ttl_ms: 100,
         drift_ms: 7,
-        address: "127.0.0.1:5448".into(),
+        endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
     };
     run(directory.renew(objects, signer, identities, lease.clone())).unwrap();
     lease

@@ -238,7 +238,7 @@ Rust implementations.
 | `Logkeeper.Feed.Retention` | Advance retention and replay floors in `keeper/src/advances/shard.rs` and `keeper/src/advances/owner/retention.rs` | Unverified |
 | `Logkeeper.Feed.SampledCut` | Sampled source cut through the durable prefix in `keeper/src/store/commit.rs` | Unverified |
 | `Logkeeper.Feed.SourceDrain` | Drain through a closed source cut in `keeper/src/store/commit.rs` and `server/src/membership.rs` | Unverified |
-| `Logkeeper.Feed.SourceLease` | Source lease admission and local expiry in `proto/src/directory/view_lease.rs` and `keeper/src/store/source_lease.rs` | Unverified |
+| `Logkeeper.Feed.SourceLease` | Source lease admission and local expiry in `proto/src/directory/view_lease.rs` and `keeper/src/store/source_lease.rs`. `server/src/forwarding.rs` resolves the shared advertisement against the signed lease's endpoint digest. | Unverified |
 | `Logkeeper.Feed.SourceSend` | Source batch and watermark order in `server/src/advance_forwarder.rs` | Unverified |
 | `Logkeeper.Feed.SourceTime` | Sampled time and sequence order in `keeper/src/store/source_wal.rs` and `keeper/src/store/commit.rs` | Unverified |
 | `Logkeeper.Feed.SourceWal` | Numbering, prefix retention, and WAL publication in `keeper/src/store/source_wal.rs` | Unverified |

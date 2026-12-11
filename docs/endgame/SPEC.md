@@ -289,7 +289,9 @@ Keepers optionally publish a `KeeperHint` in the registers bucket every
 third of its TTL. A zone's buckets form a binary trie over the keeper hash.
 A bucket is named by its bit prefix `hint/<cell>/<zone>/b<p>/`. Its
 `_members` summary is either a leaf of at most `MAX_BUCKET_MEMBERS` hints
-or a split containing the depth. A keeper keeps its leaf current by compare-and-set, best effort;
+or a split containing the depth. The stable advertisement is stored at
+`hint/<cell>/_keepers/<keeper>` before its placement leaf is refreshed.
+A keeper keeps its leaf current by compare-and-set, best effort;
 one that would overfill its leaf writes both children, then sets the parent to `Split`;
 buckets never merge. Summaries are always written, an empty leaf too, and nothing is
 listed (S8). Hints are pure liveness metadata (never authority): a node walks to the
@@ -824,6 +826,10 @@ which admitted it. It may number new records only while its source lease
 is confirmed, within the drift and validity bound. Learning a removal
 fences that incarnation before publishing the new routing, while
 earlier numbered observations remain replayable.
+The signed assignment carries a digest of the keeper's advertised endpoint.
+Forwarding reads the cell advertisement and refuses an address that does
+not match the digest. A placement deadline governs new placement. Existing
+assignments and their replay obligations use the signed directory evidence.
 
 ### 11.3 Durable sources and owner cursors
 

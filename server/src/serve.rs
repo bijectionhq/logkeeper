@@ -45,9 +45,8 @@ impl Config {
             self.ca.clone(),
         )?);
         let identity = reloading.current();
-        let (id, cell) = validate_identity(&self, &identity)?;
+        let (_, cell) = validate_identity(&self, &identity)?;
         let _ = reloading.acceptor()?;
-        let keeper = logkeeper_contract::KeeperId(id.0);
         let segments = open_store(&self, &reloading, &cell)?;
         segments.set_draining(self.draining);
 
@@ -57,28 +56,13 @@ impl Config {
         start_hold_release(&segments, &stop, &mut background);
         start_drain_signal(&segments, &stop, &mut background)?;
         let forwarding_metrics = Arc::new(metrics::ForwardingMetrics::default());
-        let membership = match self.advance_directory.clone() {
-            Some(config) if self.hints.is_some() => {
-                let publisher = forwarding::start(
-                    segments.clone(),
-                    forwarding_metrics.clone(),
-                    stop.clone(),
-                    &mut background,
-                );
-                Some(
-                    Membership::open(config, &cell, keeper, Arc::clone(&reloading), publisher)
-                        .await?,
-                )
-            }
-            Some(_) => return Err(invalid("advance_directory requires keeper hints")),
-            None => None,
-        };
         start_hints(
             &self,
-            keeper,
+            &cell,
+            &reloading,
             &listener,
             &segments,
-            membership,
+            &forwarding_metrics,
             &stop,
             &mut background,
         )
@@ -308,20 +292,22 @@ fn start_drain_signal(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_hints(
     config: &Config,
-    keeper: KeeperId,
+    cell: &CellId,
+    identity: &Arc<ReloadingIdentity>,
     listener: &TcpListener,
     segments: &Arc<SegmentStore>,
-    membership: Option<Membership>,
+    forwarding_metrics: &Arc<metrics::ForwardingMetrics>,
     stop: &CancellationToken,
     background: &mut JoinSet<io::Result<()>>,
 ) -> io::Result<()> {
     if let Some(hints) = config.hints.clone() {
-        use hints::Advertiser;
+        use hints::{Advertiser, FileObjects};
         use logkeeper_net::S3Objects;
         enum Destination {
-            S3(S3Objects),
+            S3(Arc<S3Objects>),
             Directory(std::path::PathBuf),
         }
         let (destination, address) = match (&hints.bucket, &hints.directory, hints.advertise) {
@@ -331,7 +317,7 @@ async fn start_hints(
                     .filter(|bucket| !bucket.is_empty() && !bucket.contains('/'))
                     .ok_or_else(|| invalid("hints.bucket must be s3://<bucket>"))?;
                 (
-                    Destination::S3(S3Objects::from_env_default_https(bucket.to_owned()).await),
+                    Destination::S3(Arc::new(S3Objects::from_env_default_https(bucket.to_owned()).await)),
                     address,
                 )
             }
@@ -353,6 +339,7 @@ async fn start_hints(
                 ));
             }
         };
+        let keeper = KeeperId(identity.node().0);
         let mut advertiser = Advertiser {
             cell: hints.cell,
             keeper,
@@ -363,16 +350,28 @@ async fn start_hints(
             depth: 0,
         };
         let period = Duration::from_millis(advertiser.ttl_ms / 3);
-        if let Some(mut membership) = membership {
+        if let Some(directory) = config.advance_directory.clone() {
+            let objects: Arc<dyn logkeeper_proto::Objects> = match &destination {
+                Destination::Directory(path) => Arc::new(FileObjects(path.clone())),
+                Destination::S3(store) => store.clone(),
+            };
+            let routing = forwarding::start(
+                segments.clone(),
+                forwarding_metrics.clone(),
+                stop.clone(),
+                background,
+            );
+            let mut membership =
+                Membership::open(directory, objects, cell, keeper, identity.clone(), routing)?;
             let segments = Arc::clone(segments);
             let stop = stop.clone();
-            let address = advertiser.address.clone();
+            let endpoint_digest = logkeeper_contract::root_digest(advertiser.address.as_bytes());
             let ttl_ms = advertiser.ttl_ms;
             background.spawn(async move {
                 loop {
                     tokio::select! {
                         () = stop.cancelled() => return Ok(()),
-                        () = membership.renew(&segments, &address, ttl_ms) => {}
+                        () = membership.renew(&segments, endpoint_digest, ttl_ms) => {}
                     }
                     tokio::select! {
                         () = stop.cancelled() => return Ok(()),
@@ -392,7 +391,7 @@ async fn start_hints(
                         hints::publish_local(directory, &advertiser.cell, &hint, now_ms).await
                     }
                     Destination::S3(store) => advertiser
-                        .round(store, &segments, now_ms)
+                        .round(store.as_ref(), &segments, now_ms)
                         .await
                         .map_err(|error| io::Error::other(format!("{error:?}"))),
                 };
@@ -405,6 +404,8 @@ async fn start_hints(
                 }
             }
         });
+    } else if config.advance_directory.is_some() {
+        return Err(invalid("advance_directory requires keeper hints"));
     }
     Ok(())
 }

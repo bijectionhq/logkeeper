@@ -435,7 +435,7 @@ async fn authenticated_source_forwarding_is_independent_of_append_and_other_owne
                 renewed_ms: u64::try_from(logkeeper_keeper::wall_us() / 1_000).unwrap(),
                 ttl_ms: 60_000,
                 drift_ms: 10,
-                address: "127.0.0.1:5448".into(),
+                endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
             },
         )
         .unwrap();
@@ -1223,7 +1223,7 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
                     renewed_ms: u64::try_from(time / 1_000).unwrap(),
                     ttl_ms: 60_000,
                     drift_ms: 1,
-                    address: "127.0.0.1:5448".into(),
+                    endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
                 },
             )
             .unwrap();
@@ -1314,7 +1314,7 @@ async fn idle_sources_retry_a_fresh_watermark_after_a_view_change() {
             renewed_ms: u64::try_from(time / 1_000).unwrap(),
             ttl_ms: 60_000,
             drift_ms: 1,
-            address: "127.0.0.1:5448".into(),
+            endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
         },
     )
     .unwrap();
@@ -1469,7 +1469,7 @@ async fn directory_workers_cover_acceptors_through_join_crash_split_and_merge() 
                     renewed_ms: u64::try_from(logkeeper_keeper::wall_us() / 1_000).unwrap(),
                     ttl_ms: 60_000,
                     drift_ms: 5,
-                    address: "127.0.0.1:5448".into(),
+                    endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
                 },
             )
             .unwrap();
@@ -1845,7 +1845,7 @@ async fn graceful_directory_drain_waits_for_every_owner_acknowledgement() {
                 renewed_ms: now,
                 ttl_ms: 60_000,
                 drift_ms: 1,
-                address: "127.0.0.1:5448".into(),
+                endpoint_digest: logkeeper_contract::root_digest(b"127.0.0.1:5448"),
             },
         )
         .unwrap();

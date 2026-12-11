@@ -20,7 +20,6 @@
     "pools": [
       "app"
     ],
-    "drift_ms": 50,
-    "bucket": "s3://cell-a-reg-111122223333-eu-west-1"
+    "drift_ms": 50
   }
 }

@@ -2,17 +2,18 @@
 
 use bytes::Bytes;
 use logkeeper_contract::{
-    IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, PoolId, Scope, SignKind,
+    Digest32, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, PoolId, Scope, SignKind,
     SourceIncarnation,
 };
 
 use crate::directory::view::directory_prefix;
 use crate::objects::{Condition, Objects, RegisterError, Tag};
 
-const MAGIC: &[u8] = b"LKLEASE1";
+const MAGIC: &[u8] = b"LKLEASE2";
 
-/// The source identity and clock bound established by a successful hint
-/// renewal. Its local store generation binds renewals to retained WAL state.
+/// One pool assignment and its clock bound. The store generation binds
+/// renewals to retained WAL state. The signed endpoint digest authenticates
+/// the keeper address in the cell advertisement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeeperLease {
     pub member: SourceIncarnation,
@@ -20,7 +21,7 @@ pub struct KeeperLease {
     pub renewed_ms: u64,
     pub ttl_ms: u64,
     pub drift_ms: u64,
-    pub address: String,
+    pub endpoint_digest: Digest32,
 }
 
 impl KeeperLease {
@@ -43,8 +44,6 @@ impl KeeperLease {
         self.member.incarnation != 0
             && self.store_generation != 0
             && self.ttl_ms > self.drift_ms
-            && !self.address.is_empty()
-            && self.address.len() <= usize::from(u16::MAX)
     }
 }
 
@@ -296,8 +295,7 @@ fn payload(scope: &Scope, lease: &KeeperLease) -> Vec<u8> {
     for n in [lease.renewed_ms, lease.ttl_ms, lease.drift_ms] {
         bytes.extend_from_slice(&n.to_be_bytes());
     }
-    bytes.extend_from_slice(&(lease.address.len() as u16).to_be_bytes());
-    bytes.extend_from_slice(lease.address.as_bytes());
+    bytes.extend_from_slice(&lease.endpoint_digest);
     bytes
 }
 
@@ -309,9 +307,7 @@ fn drain_payload(scope: &Scope, lease: &KeeperLease, at: u64) -> Vec<u8> {
 
 fn decode(scope: &Scope, member: SourceIncarnation, bytes: &[u8]) -> Option<StoredLease> {
     let bytes = bytes.strip_prefix(prefix(scope, member).as_slice())?;
-    let (fixed, body) = bytes.split_at_checked(42)?;
-    let len = u16::from_be_bytes(fixed[40..42].try_into().ok()?) as usize;
-    let (address, body) = body.split_at_checked(len)?;
+    let (fixed, body) = bytes.split_at_checked(72)?;
     let (signature, tail) = IdentitySignature::take(body)?;
     let lease = KeeperLease {
         member,
@@ -319,7 +315,7 @@ fn decode(scope: &Scope, member: SourceIncarnation, bytes: &[u8]) -> Option<Stor
         renewed_ms: u64::from_be_bytes(fixed[16..24].try_into().ok()?),
         ttl_ms: u64::from_be_bytes(fixed[24..32].try_into().ok()?),
         drift_ms: u64::from_be_bytes(fixed[32..40].try_into().ok()?),
-        address: std::str::from_utf8(address).ok()?.to_owned(),
+        endpoint_digest: fixed[40..72].try_into().ok()?,
     };
     let (fenced, drain) = if tail.is_empty() {
         (None, None)

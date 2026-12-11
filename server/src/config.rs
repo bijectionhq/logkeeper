@@ -88,12 +88,10 @@ pub struct HintConfig {
     pub ttl_secs: u64,
 }
 
-/// Storage and the cell clock bound for the signed advance directory.
+/// Application pools and the clock bound for the directory in the hint store.
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdvanceDirectoryConfig {
-    pub bucket: Option<String>,
-    pub directory: Option<PathBuf>,
     pub pools: Vec<PoolId>,
     pub drift_ms: u64,
 }
