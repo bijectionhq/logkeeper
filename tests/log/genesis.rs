@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use logkeeper::{KeeperPort, KeeperSet, Log};
@@ -12,6 +12,17 @@ use logkeeper_proto::{SegReply, SegRequest};
 use logkeeper_testkit::MemorySegmentKeys;
 
 use super::support::{Q, World, cell, hot, key, members, pool, rec, wake};
+
+#[tokio::test]
+async fn genesis_uses_the_nodes_wall_clock() {
+    let world = World::new(Q);
+    let issued = SystemTime::now() - Duration::from_secs(5);
+    let log = world.log(1).with_wall_clock(move || issued);
+
+    let (head, writer) = wake(&log, &world.db(1), 1).await;
+    assert_eq!(hot(&head).genesis.nonce >> 64, issued.duration_since(UNIX_EPOCH).unwrap().as_millis());
+    writer.append(Lsn(1), vec![rec(b"record")]).await.unwrap();
+}
 
 #[tokio::test]
 async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {

@@ -38,10 +38,11 @@ impl Log {
         let mut exclude = HashSet::new();
         let mut last_error = Refusal::Unreachable;
         let placement_nonce = random_nonce();
-        let issued_ms = std::time::SystemTime::now()
+        let issued_ms = (self.wall_clock)()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| Refusal::Unreachable)?
-            .as_millis();
+            .as_millis()
+            .max(1); // Zero is the keepers' initial genesis floor.
         let nonce = (issued_ms << 64) | u128::from(placement_nonce as u64);
         for attempt in 0..GENESIS_ATTEMPTS {
             // A fresh writer key and data key per attempt: an attempt that

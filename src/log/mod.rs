@@ -21,7 +21,7 @@ mod segment_io;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use logkeeper_contract::{
     CellId, D_SEG, DbRef, HeadRecord, HeadSlot, IdentityVerifier, KeeperId, KeyDigest, Lsn,
@@ -304,6 +304,7 @@ pub struct Log {
     heads: Arc<HeadAuthority>,
     segments: Arc<SegmentReader>,
     clock: Arc<WitnessClock>,
+    wall_clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
 }
 
 /// The caller's refusal for a request without a batch seal.
@@ -400,7 +401,13 @@ impl Log {
             local: Mutex::default(),
         });
         let clock = Arc::new(WitnessClock { io, cell, verifier, time: Mutex::default() });
-        Ok(Self { heads, segments, clock })
+        Ok(Self { heads, segments, clock, wall_clock: Arc::new(SystemTime::now) })
+    }
+
+    /// Supplies the node's wall clock for segment genesis timestamps.
+    pub fn with_wall_clock(mut self, wall_clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> Self {
+        self.wall_clock = Arc::new(wall_clock);
+        self
     }
 
     pub fn verifier(&self) -> &dyn IdentityVerifier {
