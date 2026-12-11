@@ -7,6 +7,12 @@ use logkeeper_proto::{Event, SegRefusal, seal_verifies, wire};
 use crate::advances::{AdvanceFeed, ShardKey, advance_seal, scope_of};
 use crate::core::Segments;
 
+const SEGMENT: u8 = 0;
+const LEGACY_NOTE_OR_SEGMENT: u8 = 1;
+const FORGET: u8 = 2;
+const ADVANCE: u8 = 3;
+const NOTE: u8 = 4;
+
 /// Segment slots and their feed share one durable publication boundary.
 pub(super) struct Published {
     pub(super) segments: Segments,
@@ -98,10 +104,14 @@ impl Change {
 
     pub(super) fn encode(&self) -> Vec<u8> {
         match self {
-            Self::Segment(event) => wire::encode_event(event),
+            Self::Segment(event) => {
+                let mut bytes = vec![SEGMENT];
+                bytes.extend(wire::encode_event(event));
+                bytes
+            }
             Self::Advance { event, genesis, sequence, at_us } => {
                 let event = wire::encode_event(event);
-                let mut bytes = vec![3];
+                let mut bytes = vec![ADVANCE];
                 bytes.extend_from_slice(&sequence.to_be_bytes());
                 bytes.extend_from_slice(&at_us.to_be_bytes());
                 bytes.extend_from_slice(&u32::try_from(event.len()).expect("event length").to_be_bytes());
@@ -110,13 +120,13 @@ impl Change {
                 bytes
             }
             Self::Note { id, seal } => {
-                let mut bytes = vec![1];
+                let mut bytes = vec![NOTE];
                 bytes.extend_from_slice(&id.0.to_be_bytes());
                 seal.put(&mut bytes);
                 bytes
             }
             Self::Forget { id, issued_ms } => {
-                let mut bytes = vec![2];
+                let mut bytes = vec![FORGET];
                 bytes.extend_from_slice(&id.0.to_be_bytes());
                 bytes.extend_from_slice(&issued_ms.to_be_bytes());
                 bytes
@@ -127,16 +137,24 @@ impl Change {
     pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
         let (&kind, body) = bytes.split_first()?;
         match kind {
-            1 | 2 => {
-                let (id, rest) = body.split_at_checked(16)?;
-                let id = SegmentId(u128::from_be_bytes(id.try_into().ok()?));
-                if kind == 1 {
-                    Some(Self::Note { id, seal: BatchSeal::decode(rest)? })
-                } else {
-                    Some(Self::Forget { id, issued_ms: u64::from_be_bytes(rest.try_into().ok()?) })
+            SEGMENT => Self::decode_segment(body),
+            NOTE => Self::decode_note(body),
+            LEGACY_NOTE_OR_SEGMENT => {
+                // Earlier writers used one byte for both the event codec
+                // version and the Note discriminator. Read an old frame
+                // only when exactly one complete interpretation is valid.
+                match (Self::decode_segment(bytes), Self::decode_note(body)) {
+                    (Some(event), None) => Some(event),
+                    (None, Some(note)) => Some(note),
+                    _ => None,
                 }
             }
-            3 => {
+            FORGET => {
+                let (id, rest) = body.split_at_checked(16)?;
+                let id = SegmentId(u128::from_be_bytes(id.try_into().ok()?));
+                Some(Self::Forget { id, issued_ms: u64::from_be_bytes(rest.try_into().ok()?) })
+            }
+            ADVANCE => {
                 let (fixed, rest) = body.split_at_checked(20)?;
                 let sequence = u64::from_be_bytes(fixed[..8].try_into().ok()?);
                 let at_us = i64::from_be_bytes(fixed[8..16].try_into().ok()?);
@@ -149,10 +167,19 @@ impl Change {
                     Self::Advance { event, genesis: Arc::new(genesis), sequence, at_us }
                 })
             }
-            _ => wire::decode_event(bytes)
-                .filter(|event| !matches!(event, Event::SealNoted { .. }))
-                .map(Self::Segment),
+            _ => None,
         }
+    }
+
+    fn decode_segment(bytes: &[u8]) -> Option<Self> {
+        wire::decode_event(bytes)
+            .filter(|event| !matches!(event, Event::SealNoted { .. }))
+            .map(Self::Segment)
+    }
+
+    fn decode_note(body: &[u8]) -> Option<Self> {
+        let (id, rest) = body.split_first_chunk::<16>()?;
+        Some(Self::Note { id: SegmentId(u128::from_be_bytes(*id)), seal: BatchSeal::decode(rest)? })
     }
 }
 

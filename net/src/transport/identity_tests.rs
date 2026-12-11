@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use logkeeper_contract::Zone;
-use logkeeper_contract::{CellId, IdentitySigner, IdentityVerifier, KeeperId, PoolId, SignKind};
+use logkeeper_contract::{CellId, IdentitySignature, IdentitySigner, IdentityVerifier, KeeperId, NodeId, PoolId, SignKind};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType,
     date_time_ymd,
@@ -109,16 +109,18 @@ fn identity_signatures_verify_only_for_the_named_keeper_under_the_cells_ca() {
     let verifier = one.identity_verifier();
     let k1 = logkeeper_contract::KeeperId(1);
     let k2 = logkeeper_contract::KeeperId(2);
-    assert_eq!(IdentitySigner::keeper(&one), k1);
+    assert_eq!(one.node(), NodeId(k1.0));
     let signature = one.sign(SignKind::Fenced, b"m").unwrap();
     let now = now_ms();
     assert!(verifier.verify_identity(k1, now, SignKind::Fenced, b"m", &signature));
     assert!(!verifier.verify_identity(k2, now, SignKind::Fenced, b"m", &signature));
     assert!(!verifier.verify_identity(k1, now, SignKind::Attestation, b"m", &signature));
     assert!(!verifier.verify_identity(k1, now, SignKind::Fenced, b"n", &signature));
-    let mut tampered = signature.clone();
-    let last = tampered.signature.len() - 1;
-    tampered.signature[last] ^= 1;
+    let mut wire = Vec::new();
+    signature.put(&mut wire);
+    *wire.last_mut().unwrap() ^= 1;
+    let (tampered, rest) = IdentitySignature::take(&wire).unwrap();
+    assert!(rest.is_empty());
     assert!(!verifier.verify_identity(k1, now, SignKind::Fenced, b"m", &tampered));
     // Another CA's keeper, or a certificate outside the `keepers` pool, does not count.
     let (other_issuer, other_roots) = ca();
@@ -359,7 +361,7 @@ fn node_attestations_verify_only_from_the_databases_pool() {
         PoolId::new("q").unwrap(),
     );
     let keepers = PoolId::new(PoolId::KEEPERS).unwrap();
-    let node = logkeeper_contract::KeeperId(5);
+    let node = NodeId(5);
     let now = now_ms();
     let attest = |identity: &NodeIdentity| identity.sign(SignKind::Attestation, b"a").unwrap();
     let in_p = attest(&keeper(&issuer, &roots, 5, "p"));

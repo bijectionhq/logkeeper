@@ -238,7 +238,7 @@ impl Keyrings {
     ///
     /// It needs the primary: while the primary is unreachable, or the secondary refuses the copy, it refuses
     /// [`Error::Unavailable`] (or [`Error::Busy`] under contention), and the keyring may still be behind in the
-    /// secondary. A keyring the key home does not hold refuses [`Error::Invalid`].
+    /// secondary. A keyring the key home does not hold refuses [`Error::NotFound`].
     pub async fn settle(&self, lineage: LineageId, name: &KeyringName) -> Result<Settled> {
         match self.lineages.home().settle(&path(lineage, name)).await {
             Ok(Some(_)) => Ok(Settled::Live),
@@ -659,7 +659,7 @@ mod tests {
         let missing = KeyringName::new("never-created").unwrap();
         assert!(matches!(
             rings.settle(LINEAGE, &missing).await,
-            Err(Error::Invalid(_))
+            Err(Error::NotFound(name)) if name == missing.as_str()
         ));
     }
 }
