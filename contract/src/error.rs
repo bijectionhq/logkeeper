@@ -105,6 +105,12 @@ pub enum Refusal {
     /// nothing was claimed or sent; `Writer::ready` waits for room.
     Busy,
     Corrupted,
+    /// An owner-feed request (pool feed or replay) the owner keeper judged
+    /// malformed. Nothing was done, and retrying the same request cannot
+    /// succeed: a client/keeper disagreement, never a transient fault.
+    /// Answered only on the single-owner feed paths; on quorum paths one
+    /// member's `Malformed` counts as that member being unavailable.
+    Malformed,
     /// The recovered (or parked) end differs from the terminal or split
     /// seal's `expected_end`. The head is unchanged.
     EndMismatch {

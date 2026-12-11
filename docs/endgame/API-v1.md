@@ -335,6 +335,9 @@ pub enum Refusal {
     Exhausted,
     /// A terminal memo exceeds `MAX_TERMINAL_MEMO`.
     MemoTooLarge { len: usize },
+    /// R88 (contract 0.7.0): an owner-feed request the owner judged malformed;
+    /// deterministic, never retried. Only on single-owner feed paths.
+    Malformed,
 }
 
 /// A write's failure: definite, or unknown.

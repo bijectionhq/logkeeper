@@ -328,7 +328,10 @@ fn read_error(reply: Result<SegReply, crate::PortError>) -> OwnerReadError {
 /// A keeper's own refusal of an owner-feed request, as the caller's typed
 /// refusal ([`refusal_error`], shared with every segment call): R88's
 /// `NotInScope` outside the pool's storage domain, `NotFound`, and the rest.
-/// `None` for the answers [`read_error`] classifies (`Busy`, an unavailable
+/// `Malformed` is answered as the deterministic [`Refusal::Malformed`], not
+/// through [`refusal_error`] (which makes it `Unreachable` for quorum calls):
+/// the feed has one owner, so its `Malformed` is a judgement of the request,
+/// and retrying it cannot succeed. `None` for the answers [`read_error`] classifies (`Busy`, an unavailable
 /// keeper) and for `CursorExpired`, which every caller admits only after
 /// checking its floor (an unchecked floor is `Corrupted`). `Corrupted` thus
 /// means only a reply that fails its integrity checks, never a refusal.
@@ -337,6 +340,7 @@ fn keeper_refusal(reply: &Result<SegReply, crate::PortError>) -> Option<Refusal>
         Ok(SegReply::Refused(
             SegRefusal::Busy | SegRefusal::PeerExpired | SegRefusal::Stopping | SegRefusal::Owner(_),
         )) => None,
+        Ok(SegReply::Refused(SegRefusal::Malformed)) => Some(Refusal::Malformed),
         Ok(SegReply::Refused(refused)) => Some(refusal_error(refused.clone())),
         _ => None,
     }
@@ -376,5 +380,22 @@ fn refusal(error: OwnerReadError) -> Refusal {
         OwnerReadError::Unavailable => Refusal::Unreachable,
         OwnerReadError::Invalid => Refusal::Corrupted,
         OwnerReadError::CursorExpired { floor } => Refusal::CursorExpired { floor },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R88: a feed owner's `Malformed` is the deterministic
+    /// `Refusal::Malformed`; the same answer from one member of a quorum call
+    /// stays `Unreachable` (that member counts as unavailable), never
+    /// `Malformed`.
+    #[test]
+    fn a_feed_malformed_is_definite_and_a_quorum_member_malformed_is_not() {
+        let malformed = Ok(SegReply::Refused(SegRefusal::Malformed));
+        assert_eq!(keeper_refusal(&malformed), Some(Refusal::Malformed));
+        assert_eq!(answer(malformed), Refusal::Malformed);
+        assert_eq!(refusal_error(SegRefusal::Malformed), Refusal::Unreachable);
     }
 }

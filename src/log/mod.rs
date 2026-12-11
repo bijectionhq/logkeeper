@@ -320,6 +320,11 @@ fn refusal_error(refusal: SegRefusal) -> Refusal {
         SegRefusal::Owner(logkeeper_proto::OwnerRefusal::CursorExpired { floor }) => {
             Refusal::CursorExpired { floor }
         }
+        // A member's `Malformed` on a quorum or segment call counts as that
+        // member being unavailable: one member may be faulty, and quorum
+        // aggregation tolerates it. The single-owner feed paths answer it as
+        // the deterministic `Refusal::Malformed` instead (`advances.rs`,
+        // `keeper_refusal`).
         SegRefusal::NotMember
         | SegRefusal::Malformed
         | SegRefusal::Conflict { .. }

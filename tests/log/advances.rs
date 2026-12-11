@@ -248,11 +248,11 @@ async fn a_held_read_chains_bounded_holds_and_checks_the_owner_tail() {
             Err(Refusal::Corrupted),
         ),
         (SegReply::Refused(SegRefusal::Busy), Err(Refusal::Busy)),
-        // A keeper's refusal is never corruption: `Malformed` maps as it
-        // does on every segment call.
+        // A keeper's refusal is never corruption, and the feed owner's
+        // `Malformed` is deterministic: never `Unreachable` (R88).
         (
             SegReply::Refused(SegRefusal::Malformed),
-            Err(Refusal::Unreachable),
+            Err(Refusal::Malformed),
         ),
     ] {
         let log = client(Arc::new(HoldPort {
@@ -374,14 +374,20 @@ fn other_pool_stream() -> (AdvanceStream, OwnerCursor) {
     (stream, cursor)
 }
 
-/// Keeper refusals each path must answer as themselves, never `Corrupted`.
-fn refusals() -> [(SegReply, Refusal); 2] {
+/// Keeper refusals each path must answer as themselves, never `Corrupted`;
+/// the owner's `Malformed` is the deterministic `Refusal::Malformed`, never
+/// `Unreachable`.
+fn refusals() -> [(SegReply, Refusal); 3] {
     [
         (
             SegReply::Refused(SegRefusal::NotInScope),
             Refusal::NotInScope,
         ),
         (SegReply::Refused(SegRefusal::NotFound), Refusal::NotFound),
+        (
+            SegReply::Refused(SegRefusal::Malformed),
+            Refusal::Malformed,
+        ),
     ]
 }
 

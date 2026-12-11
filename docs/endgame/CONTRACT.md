@@ -441,7 +441,11 @@ expiry evidence. On every owner-feed and replay path (`advances`,
 `advance_replay_vector` and `advance_routes`) a keeper's own refusal is
 answered as itself, through the same mapping as every segment call:
 `NotInScope` (R88: a pool read from outside its storage domain), `NotFound`,
-and the rest. `Corrupted` means only a reply that fails its integrity checks:
+and the rest. A feed owner's `Malformed` is the deterministic, non-retryable
+`Refusal::Malformed` (contract 0.7.0): the feed has one owner, so retrying the
+same request cannot succeed. On quorum and segment calls one member's
+`Malformed` still counts as that member being unavailable (`Unreachable` when
+no quorum remains). `Corrupted` means only a reply that fails its integrity checks:
 a bad seal or evidence, an unexpected reply shape, wrong order or stream, or
 an expiry floor that fails its check. A caller reconciles from authoritative heads when the
 eligible owners establish that the required replay position has expired.
