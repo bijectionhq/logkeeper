@@ -34,21 +34,22 @@ god_objects) unless `--only` says otherwise.
 
 Every analysis writes `<name>.txt` (for reading) and `<name>.json`, which always holds
 `{analysis, revision, summary, violations, details}`. A violation is `{rule, message, enforce}`. `report.json`
-collects every summary and every violation; `metadata.json` is the `cargo metadata` output.
+collects every summary and every violation and names the checkout it read; `metadata.json` is the `cargo metadata`
+output. A run first removes a previous run's outputs from its output directory, so the directory holds one run.
 
 | Analysis | What it says |
 |---|---|
 | `crates` | First-party members, their lines, depth, fan-in, fan-out, closure and dependents; graph totals |
-| `edges` | References behind each edge between first-party crates; zero-reference, thin and test-only normal edges |
+| `edges` | References behind each edge between first-party crates (every target's files: lib, bins, build script, tests, benches, examples); zero-reference, thin and test-only normal edges, unreferenced dev and build edges, and feature-only edges (no reference, but they enable features of their target) |
 | `spine` | Critical path from the deepest crate (or `start`), paths from `probes`, depth-driving thin edges, cycles through dev-dependencies, transitively redundant edges |
 | `whatif` | Depth and closure if zero-reference edges were deleted and test-only ones made dev-dependencies |
 | `hubs` | For each depended-on crate, which of its top-level names each consumer uses; `pub mod`s nobody names |
 | `closure` | Source bytes each crate reaches through normal dependencies (read code reach, not crate count) |
 | `boundaries` | Each configured boundary policy (below): direct manifest edges, declared closures, zones, source paths |
 | `god_objects` | Types by inherent methods, impl lines and impl files; optional thresholds |
-| `modgraph-<run>` | The module graph: hubs, uses, cycles, `pub` surface, liveness, and the module rules |
-| `deadmods-<run>` | Dead and test-only top-level modules, orphan files |
-| `deaditems-<run>` | Dead and test-only items |
+| `modgraph-<run>` | The module graph: hubs, uses, cycles, `pub` surface, liveness (with `referenced`: live only through reference roots), and the module rules |
+| `deadmods-<run>` | Dead and test-only top-level modules, orphan files; modules and orphans only reference roots name |
+| `deaditems-<run>` | Dead and test-only items; items only reference roots name |
 | `endgame` | The target crate graph as a scorecard: rules pass, fail or wait (pending), targets, waves, progress |
 
 ## Config
@@ -77,7 +78,8 @@ Bijection's config, which exercises every section.
   judged), `proof_bindings` (a source-binding inventory for the detectors' `--proof-bindings`),
   `reference_roots` (globs, relative to the checkout, of files whose mentions count as uses: a module's source
   path, a sibling file with its name, or a `crate::module` path keeps the module live, and `file.rs::item` or
-  `crate::...::item` keeps an item live; for proof areas, gate digests, ownership tables and generator inputs.
+  `crate::...::item` keeps an item live; for proof areas, gate digests and generator inputs. `!glob` excludes
+  files, such as a table that lists every file, which deadmods flags because it would keep everything alive.
   What lives only through them is reported as `referenced`, never as dead), `top`, and
   `module_rules`: `[{id, why, from, to, except_from, except_to, items, include_tests, ignore_reexports,
   enforce}]`, where a pattern names a module and its descendants, `mod$` the module alone, `*` everything.
@@ -150,4 +152,7 @@ manifests from git blobs.
 Everything reasons by name, not by type. A name used in two places keeps both alive; a method call through a
 value names no module. So the tools can miss dead code, and a module whose values only flow through generic
 code can look unused: read "dead" as "nothing names it", then check the source. `resolved` boundary rules are
-checked on the declared graph, which can only over-report. Test code is found by file name and `#[cfg(test)]`.
+checked on the declared graph, which can only over-report. Test code is found by target kind, file name and
+`#[cfg(test)]`. Paths in string-valued derive attributes (`#[serde(with = "m")]`, `serialize_with`,
+`deserialize_with`, `default`) are read as code; other strings, comments and doc links name nothing. Code
+named only outside Rust (proofs, digests, generators) needs `liveness.reference_roots`.

@@ -2,6 +2,11 @@
 
 Versions follow the policy in README.md (Versioning). Each release is an annotated tag `vX.Y.Z`.
 
+## v0.2.1 (2026-12-11)
+
+- Refresh the example for the current Logkeeper crate graph and API. The example
+  no longer names retired environment discovery, history or hint-store items.
+
 ## v0.2.0 (2026-12-04)
 
 Adds two rule options from Logkeeper's copy of the tool (its wave 5), so Logkeeper can vendor this
