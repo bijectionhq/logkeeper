@@ -27,9 +27,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use logkeeper_contract::{
-    Appended, BatchSeal, EMPTY_PLAIN_ROOT, BoxFuture, Checkpoint, Digest32, FenceCertificate, IdentityVerifier, KeeperId, Key32, Lsn,
+    Appended, BatchSeal, BoxFuture, Checkpoint, Digest32, FenceCertificate, IdentityVerifier, KeeperId, Key32, Lsn,
     Pending, ReadResult, Record, Refusal, ResealFailed, SegmentId, SegmentRef, Signer, WriteError, WriteResult, Writer,
-    chain_base, roll_due,
+    roll_due,
 };
 use logkeeper_proto::{SegReply, SegRequest};
 use parking_lot::Mutex;
@@ -37,7 +37,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::port::PortError;
+use crate::PortError;
 
 /// One request on a member's lane and where its reply goes.
 type Job = (SegRequest, oneshot::Sender<Result<SegReply, PortError>>);
@@ -67,8 +67,8 @@ struct WriterState {
     chain: Digest32,
     commit: Lsn,
     lifecycle: Lifecycle,
-    beaconed: Lsn,
-    last_activity: Instant,
+    commit_published: Lsn,
+    publishing_commit: bool,
     /// Every untrimmed batch this writer sent, oldest first. A claimed batch
     /// joins at dispatch, so a beacon never re-signs one no member was sent.
     ends: Arc<BatchEnds>,
@@ -101,23 +101,6 @@ impl BatchEnd {
     /// Whether its batch holds `at`.
     fn holds(&self, at: Lsn) -> bool {
         logkeeper_law::seal_holds(self.previous_last.0, self.last.0, at.0)
-    }
-}
-
-impl WriterState {
-    /// A beacon re-signs the last batch end sent, or, before any was sent,
-    /// signs the empty batch at `base - 1`. Claimed batches still waiting
-    /// for their head read are never beaconed: a failed round rewinds them.
-    fn beacon_end(&self, segment: &SegmentRef) -> BatchEnd {
-        let last = Lsn(segment.genesis.base.0 - 1);
-        let chain = chain_base(segment.id);
-        self.ends.back().copied().unwrap_or(BatchEnd {
-            last,
-            previous_last: last,
-            previous: chain,
-            chain,
-            plain_root: EMPTY_PLAIN_ROOT,
-        })
     }
 }
 
@@ -251,8 +234,6 @@ impl Lifecycle {
 pub(crate) struct WriterTuning {
     pub(crate) call_timeout: Duration,
     pub(crate) retries: u32,
-    pub(crate) beacon_interval: Duration,
-    pub(crate) beacon_delay: Duration,
     pub(crate) segment_lifetime: Duration,
     pub(crate) max_segment_records: u64,
     /// EG5.1: most appends claimed and not yet delivered
@@ -266,8 +247,6 @@ pub(crate) struct WriterCore {
     created_at: Instant,
     state: Mutex<WriterState>,
     lanes: Vec<mpsc::UnboundedSender<Job>>,
-    /// Wakes the beacon task after a commit.
-    notify: Notify,
     /// Wakes the pipeline task after a claim.
     staged: Notify,
     /// One permit per claimed, undelivered append (`pipeline_depth`).
@@ -296,11 +275,6 @@ impl WriterCore {
                 rx
             })
             .collect()
-    }
-
-    #[cfg(feature = "testing")]
-    pub(crate) fn signer(&self) -> Option<Arc<Signer>> {
-        Some(self.state.lock().lifecycle.secrets()?.signer.clone())
     }
 
     pub(crate) fn released(&self) -> bool {

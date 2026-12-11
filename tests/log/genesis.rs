@@ -5,8 +5,8 @@ use bytes::Bytes;
 use logkeeper::{KeeperPort, KeeperSet, Log};
 use logkeeper_contract::{
     Birth, ColdImage, Cut, FeedKey,
-    DbRef, EndCause, FenceCertificate, Head, HeadVersion, Lsn, Next, NoRoots, NodeId, Predecessor,
-    Refusal, RootBasis, SignedFenced, Unknown, UnknownCause, WriteError, fork_chain, root_digest,
+    DbRef, EndCause, Head, HeadVersion, Lsn, Next, NoRoots, NodeId, Predecessor,
+    Refusal, RootBasis, Unknown, UnknownCause, WriteError, fork_chain, root_digest,
 };
 use logkeeper_proto::{SegReply, SegRequest};
 use logkeeper_testkit::MemorySegmentKeys;
@@ -167,142 +167,6 @@ async fn a_stripped_or_minority_head_is_refused_by_the_wake_path() {
 /// a forged keeper signature or fewer than a quorum, whose `E` is below a
 /// commit index the old writer signed, or whose `E` is not bound to the old
 /// writer's seal there, is refused before the new writer appends.
-#[tokio::test(start_paused = true)]
-async fn a_successor_below_a_signed_commit_is_refused_by_the_new_writer() {
-    let world = World::new(Q);
-    let db = world.db(41);
-    let writer = world.log(1);
-    let (head, w) = wake(&writer, &db, 1).await;
-    let segment = hot(&head);
-    for (at, bytes) in [(1, b"a"), (2, b"b"), (3, b"c")] {
-        w
-            .append(Lsn(at), vec![rec(bytes)])
-            .await
-            .unwrap();
-    }
-    // A beacon carries the signed commit index 3.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    drop(w);
-    drop(writer);
-    tokio::time::sleep(Q * 2).await;
-    let m = members(&segment);
-    assert_eq!(
-        world.keepers.state(m[0], segment.id).unwrap().commit,
-        Lsn(3)
-    );
-
-    let sealer = world.log(2);
-    let certificate = sealer.fence(&segment).await.unwrap();
-    assert_eq!(certificate.end().map(|(end, _)| end), Some(Lsn(3)));
-    assert_eq!(
-        certificate
-            .check(&segment, &*world.keepers.identities())
-            .map(|(end, _, quorum)| (end, quorum)),
-        Ok((Lsn(3), true))
-    );
-    let port = world.keepers.port(key(2), NodeId(2), cell(), pool());
-    let Ok(SegReply::Records { seals, .. }) = port
-        .call(
-            m[0],
-            SegRequest::Read {
-                segment: segment.id,
-                from: Lsn(1),
-                max: 16,
-            },
-        )
-        .await
-    else {
-        panic!("a read of the predecessor")
-    };
-    let seal_at = |p: u64| *seals.iter().find(|s| s.last == Lsn(p)).unwrap();
-    let with_fence = |end: u64,
-                      seal: logkeeper_contract::BatchSeal,
-                      fence: FenceCertificate| {
-        let mut genesis = hot(&head).genesis;
-        genesis.base = Lsn(end + 1);
-        genesis.nonce += 1;
-        genesis.predecessor = Predecessor::Segment {
-            id: segment.id,
-            base: segment.genesis.base,
-            end: Lsn(end),
-            members: segment.genesis.members.clone(),
-            chain: seal.chain,
-            seal: Some(seal),
-            fence,
-            checkpoint: None,
-        };
-        genesis
-    };
-    let successor = |end: u64, seal| with_fence(end, seal, certificate.clone());
-    // A buggy fencer's E = 1, below the certificate's max 3: refused.
-    assert_eq!(
-        sealer.admit_successor(&successor(1, seal_at(1)), &segment).await,
-        Err(Refusal::InvalidFence)
-    );
-    // A forged keeper signature, or fewer than a quorum: refused.
-    let mut forged = certificate.clone();
-    forged.replies[0].signature.signature[0] ^= 1;
-    assert_eq!(
-        sealer.admit_successor(&with_fence(3, seal_at(3), forged), &segment).await,
-        Err(Refusal::InvalidFence)
-    );
-    // A reply signed by a key the cell CA never issued for that keeper.
-    let mut impostor = certificate.clone();
-    impostor.replies[0] = SignedFenced::sign(
-        &logkeeper_testkit::TestIdentities::untrusted(impostor.replies[0].keeper, 9),
-        segment.id,
-        Lsn(3),
-        seal_at(3).chain,
-        impostor.replies[0].at_ms,
-    )
-    .unwrap();
-    assert_eq!(
-        sealer.admit_successor(&with_fence(3, seal_at(3), impostor), &segment).await,
-        Err(Refusal::InvalidFence)
-    );
-    let mut minority = certificate.clone();
-    minority.replies.truncate(1);
-    assert_eq!(
-        sealer.admit_successor(&with_fence(3, seal_at(3), minority), &segment).await,
-        Err(Refusal::InvalidFence)
-    );
-    // Keepers that signed `accepted = 1` (they lost the tail): the
-    // certificate admits E = 1, but the old writer signed commit 3.
-    let lost_tail = FenceCertificate {
-        replies: m[..2]
-            .iter()
-            .map(|k| {
-                SignedFenced::sign(
-                    &world.keepers.identities().issue(*k),
-                    segment.id,
-                    Lsn(1),
-                    seal_at(1).chain,
-                    1_000,
-                )
-                .unwrap()
-            })
-            .collect(),
-    };
-    assert_eq!(
-        sealer.admit_successor(&with_fence(1, seal_at(1), lost_tail), &segment).await,
-        Err(Refusal::Corrupted)
-    );
-    // E = 3 bound to the seal at 1: refused.
-    let mut unbound = successor(3, seal_at(3));
-    if let Predecessor::Segment { seal, .. } = &mut unbound.predecessor {
-        *seal = Some(seal_at(1));
-    }
-    assert_eq!(
-        sealer.admit_successor(&unbound, &segment).await,
-        Err(Refusal::Corrupted)
-    );
-    // The true end is admitted.
-    assert_eq!(
-        sealer.admit_successor(&successor(3, seal_at(3)), &segment).await,
-        Ok(())
-    );
-}
-
 // ---- API-v1 condition 4: the root store is a constructor argument ----
 
 /// API-v1 condition 4 fixes the root store

@@ -157,14 +157,6 @@ impl LogHarness for World {
     fn verifier(&self) -> Arc<dyn logkeeper_contract::IdentityVerifier> {
         self.keepers.identities()
     }
-    /// The key the writer `log` holds, stolen (`testing` feature), forges
-    /// on every member.
-    fn forge_resign(&self, log: &Log, segment: &SegmentRef) {
-        let signer = log
-            .writer_signer(segment.id)
-            .expect("forge_resign: this log holds the segment's writer");
-        self.keepers.forge_appends(segment.id, signer, &members(segment));
-    }
 }
 
 pub(super) fn rec(bytes: &'static [u8]) -> Record {

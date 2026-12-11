@@ -25,12 +25,12 @@ fn batch(seal: &BatchSeal) -> (Lsn, Lsn, [u8; 32], [u8; 32]) {
     (seal.last, seal.previous_last, seal.previous, seal.chain)
 }
 
-pub async fn recovery_is_bounded_by_the_held_seal<H: LogHarness>(harness: &H) {
+pub async fn recovery_is_bounded_by_the_held_seal<H: LogHarness>(harness: &H, forge: impl FnOnce(&SegmentRef)) {
     let log = harness.node(1);
     let reader = FaultLog::new(harness.node(2));
     let db = harness.db(421);
     let (_, writer, segment, _) = hot_with(&log, &db, vec![record(b"a")]).await;
-    harness.forge_resign(&log, &segment);
+    forge(&segment);
     let error = writer.append(Lsn(2), vec![record(b"b"), record(b"c")]).await.unwrap_err();
     let WriteError::Definite(Refusal::Equivocated { held: Some(held), sent }) = error else {
         panic!("expected a definite equivocation with evidence, got {error:?}");

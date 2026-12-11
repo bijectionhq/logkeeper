@@ -49,6 +49,12 @@ impl Log {
             // loses leaves an orphan K_S, and that K_S must wrap a key that
             // never sealed anything (one data key per K_S, one K_S per data
             // key), so dropping the installed segment's K_S erases it.
+            #[cfg(test)]
+            let signer = match self.test_signer_seed {
+                Some(seed) => Signer::from_seed(&seed),
+                None => Signer::generate(),
+            };
+            #[cfg(not(test))]
             let signer = Signer::generate();
             let data_key = Key32::random().map_err(|_| Refusal::Unreachable)?;
             let Some(members) = self.segments.io.keepers.lock().choose(placement_nonce, &exclude) else {
@@ -132,8 +138,6 @@ impl Log {
         let tuning = WriterTuning {
             call_timeout: config.call_timeout,
             retries: config.retries,
-            beacon_interval: config.beacon_interval,
-            beacon_delay: config.beacon_delay,
             segment_lifetime: config.segment_lifetime,
             max_segment_records: config.max_segment_records,
             pipeline_depth: config.pipeline_depth,
@@ -220,20 +224,6 @@ impl Log {
             )
         }))
         .await;
-    }
-
-    /// [`Self::admit`] alone, for the integration test that hands a new
-    /// writer forged successors (`tests/log/genesis.rs`). Only under the
-    /// off-by-default `testing` feature, which `logkeeper-testkit` turns on in
-    /// test builds; no production build has it.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub async fn admit_successor(
-        &self,
-        genesis: &SegmentGenesis,
-        old: &SegmentRef,
-    ) -> ReadResult<()> {
-        self.admit(genesis, old).await
     }
 
     pub(super) async fn admit(&self, genesis: &SegmentGenesis, old: &SegmentRef) -> ReadResult<()> {

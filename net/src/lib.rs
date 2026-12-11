@@ -25,6 +25,7 @@ mod client;
 #[cfg(feature = "tls")]
 mod kwire;
 mod lifetime;
+mod port;
 #[cfg(feature = "s3")]
 mod s3_objects;
 mod segment;
@@ -32,6 +33,7 @@ mod segment;
 mod transport;
 
 pub use client::{Transport, TransportError};
+pub use port::{KeeperPort, PortError};
 pub use lifetime::{EXPIRING_AT, RENEW_AT, RENEW_JITTER, Standing, Validity};
 pub use segment::{Hold, SegmentService, answer_segment, call};
 

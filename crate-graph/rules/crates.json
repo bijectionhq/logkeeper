@@ -1,7 +1,7 @@
 {
  "format": 1,
  "zones": {
-  "libraries": ["logkeeper-law", "logkeeper-contract", "logkeeper-proto", "logkeeper-net", "logkeeper-history", "keyhome", "logkeeper-keeper"],
+  "libraries": ["logkeeper-law", "logkeeper-contract", "logkeeper-proto", "logkeeper-net", "keyhome", "logkeeper-keeper"],
   "client": ["logkeeper"],
   "binaries": ["logkeeper-server"],
   "test-support": ["logkeeper-testkit"]
@@ -9,8 +9,7 @@
  "boundaries": [
   {"id": "law-is-a-leaf", "from": ["logkeeper-law"], "to": [], "direct_allow": "to", "context": "product", "graphs": ["declared"]},
   {"id": "contract-on-law-only", "from": ["logkeeper-contract"], "to": ["logkeeper-law"], "direct_allow": "to", "dev_allow": ["logkeeper-testkit"], "context": "product", "graphs": ["declared"]},
-  {"id": "history-on-contract-only", "from": ["logkeeper-history"], "to": ["logkeeper-contract"], "direct_allow": "to", "dev_allow": ["logkeeper-testkit"], "context": "product", "graphs": ["declared"]},
-  {"id": "proto-on-contract-only", "from": ["logkeeper-proto"], "to": ["logkeeper-contract"], "direct_allow": "to", "dev_allow": ["logkeeper-testkit"], "context": "product", "graphs": ["declared"]},
+  {"id": "proto-on-contract-and-law", "from": ["logkeeper-proto"], "to": ["logkeeper-contract", "logkeeper-law"], "direct_allow": "to", "dev_allow": ["logkeeper-testkit"], "context": "product", "graphs": ["declared"]},
   {"id": "net-on-proto-and-contract", "from": ["logkeeper-net"], "to": ["logkeeper-proto", "logkeeper-contract"], "direct_allow": "to", "context": "product", "graphs": ["declared"]},
   {"id": "keeper-on-law-contract-proto", "from": ["logkeeper-keeper"], "to": ["logkeeper-law", "logkeeper-contract", "logkeeper-proto"], "direct_allow": "to", "dev_allow": ["logkeeper-testkit"], "context": "product", "graphs": ["declared"]},
   {"id": "server-on-keeper-and-net", "from": ["logkeeper-server"], "to": ["logkeeper-keeper", "logkeeper-net", "logkeeper-proto", "logkeeper-contract"], "direct_allow": "to", "dev_allow": ["logkeeper-testkit"], "context": "product", "graphs": ["declared"]},

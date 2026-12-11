@@ -9,7 +9,6 @@ use logkeeper_contract::{
 use logkeeper_law as law;
 use logkeeper_proto::{SegRefusal, SegReply, seal_verifies};
 use tokio::sync::{TryAcquireError, oneshot};
-use tokio::time::Instant;
 
 use super::pipeline::member_answer;
 use super::{Answer, Batch, BatchEnd, Entry, Lifecycle, SegmentIo, WriterCore};
@@ -113,7 +112,6 @@ impl WriterCore {
             let chain = batch.as_ref().map_or(previous, |batch| batch.end.chain);
             state.chain = chain;
             state.next = Lsn(next);
-            state.last_activity = Instant::now();
             let (reply, receiver) = oneshot::channel();
             state.pipeline.stage(Entry::new(at, last, previous, chain, batch, reply, permit));
             (last, receiver)

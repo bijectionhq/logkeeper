@@ -143,7 +143,7 @@ async fn a_held_read_chains_bounded_holds_and_checks_the_owner_tail() {
         (SegReply::AdvancePosition(cursor.clone()), Ok(HeldAdvance::Advanced { tail: cursor.clone() })),
         (SegReply::AdvancePosition(OwnerCursor { seq: 2, ..cursor.clone() }), Err(Refusal::Corrupted)),
         (SegReply::AdvancePosition(OwnerCursor { owner: KeeperId(2), ..cursor.clone() }), Err(Refusal::Corrupted)),
-        (SegReply::Refused(SegRefusal::Unavailable), Err(Refusal::Busy)),
+        (SegReply::Refused(SegRefusal::Busy), Err(Refusal::Busy)),
         (SegReply::Refused(SegRefusal::Malformed), Err(Refusal::Corrupted)),
     ] {
         let log = client(Arc::new(HoldPort { reply, bounds: Default::default() }));

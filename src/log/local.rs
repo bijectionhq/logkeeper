@@ -171,7 +171,7 @@ mod tests {
         use logkeeper_testkit::{MemorySegmentKeys, TestIdentities};
 
         use crate::log::{KeeperSet, Log, LogConfig};
-        use crate::port::{KeeperPort, PortError};
+        use crate::{KeeperPort, PortError};
         use crate::register::{Condition, MemoryRegisters, RegisterStore, head_key};
 
         #[derive(Default)]

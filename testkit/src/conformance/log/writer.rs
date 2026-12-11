@@ -412,11 +412,11 @@ async fn log_version<L: HeadReads + ?Sized>(log: &L, db: &DbRef) -> HeadVersion 
 /// held seal that equivocates with the one sent. The writer's capability is
 /// compromised: every later append refuses `Fenced` before sending, and it
 /// needs a reseal.
-pub async fn a_forged_resign_is_a_definite_equivocation<H: LogHarness>(harness: &H) {
+pub async fn a_forged_resign_is_a_definite_equivocation<H: LogHarness>(harness: &H, forge: impl FnOnce(&logkeeper_contract::SegmentRef)) {
     let log = harness.node(1);
     let db = harness.db(420);
     let (_, writer, segment, _) = hot_with(&log, &db, vec![record(b"a")]).await;
-    harness.forge_resign(&log, &segment);
+    forge(&segment);
     assert!(!writer.needs_reseal());
     let error = writer
         .append(Lsn(2), vec![record(b"b"), record(b"c")])

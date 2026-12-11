@@ -46,7 +46,7 @@ use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::Instant;
 
-use crate::port::PortError;
+use crate::PortError;
 
 use super::{
     Answer, Batch, Entry, Lifecycle, MAX_BATCH_ENDS, Pipeline, SegmentIo, Sent, Stage, WriterCore, WriterState,
@@ -173,6 +173,7 @@ impl WriterCore {
                 }
             }
             self.settle(io.as_ref()).await;
+            self.publish_commit();
         }
         self.abandon();
     }
@@ -187,7 +188,6 @@ impl WriterCore {
             chain,
             commit,
             lifecycle,
-            last_activity,
             ends,
             pipeline,
             ..
@@ -248,7 +248,6 @@ impl WriterCore {
                 acks: Vec::new(),
             }));
         }
-        *last_activity = now;
     }
 
     /// Member `member` answered the append `id`.
@@ -350,7 +349,6 @@ impl WriterCore {
                     // S3: the acks' keeper time is the node's reusable time too.
                     io.note_acks(&sent.acks, sent.sent_at);
                     *commit = (*commit).max(front.last);
-                    self.notify.notify_one();
                     Ok(appended(front.last, front.chain, sent.acks.clone()))
                 }
                 Stage::Sent(Some(sent)) => {

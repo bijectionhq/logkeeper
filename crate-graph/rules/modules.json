@@ -12,9 +12,5 @@
  {"id": "kwire-not-transport", "why": "the frame layer sits under the TLS transport, not beside it",
   "from": ["logkeeper_net::kwire", "logkeeper_proto::kwire"], "to": ["logkeeper_net::transport", "logkeeper_net::certificate"]},
  {"id": "keeper-not-codec", "why": "the keeper state machine should not depend on the segment-wire codec",
-  "from": ["logkeeper_keeper::core"], "to": ["logkeeper_proto::wire"]},
- {"id": "caller-not-in-history", "why": "the mTLS caller is a transport concept; the history-proof crate should not own it, nor carry it for others",
-  "from": ["*"], "except_from": ["logkeeper_history"], "to": ["logkeeper_history"], "items": ["Caller", "Scope", "CellId", "PoolId", "NodeId", "IdentityId", "KeyDigest"]},
- {"id": "one-keeper-id", "why": "KeeperId is the contract's; logkeeper_history re-exports none of the contract (wave 5), so nothing names it there",
-  "from": ["logkeeper"], "to": ["logkeeper_history$"], "items": ["KeeperId"]}
+  "from": ["logkeeper_keeper::core"], "to": ["logkeeper_proto::wire"]}
 ]

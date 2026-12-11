@@ -1,14 +1,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use logkeeper_contract::{KeeperId, Key32, Refusal, SegmentRef, Signer, chain_base};
+use logkeeper_contract::{KeeperId, Key32, QUORUM, Refusal, SegmentRef, Signer, chain_base};
 use logkeeper_proto::{SegRefusal, SegReply, SegRequest};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::port::{KeeperPort, PortError};
+use crate::{KeeperPort, PortError};
 
 use super::{Job, Lifecycle, Pipeline, SealedPredecessor, Secrets, WriterCore, WriterState, WriterTuning};
 
@@ -34,8 +34,8 @@ impl WriterCore {
             chain: chain_base(segment.id),
             commit: pred_end,
             lifecycle: Lifecycle::Live(Secrets { signer: Arc::new(signer), data_key, predecessors }),
-            beaconed: pred_end,
-            last_activity: now,
+            commit_published: pred_end,
+            publishing_commit: false,
             ends: Arc::default(),
             pipeline: Pipeline::new(segment.genesis.members.len()),
             encryptions: 0,
@@ -45,14 +45,12 @@ impl WriterCore {
             created_at: now,
             state: Mutex::new(state),
             lanes,
-            notify: Notify::new(),
             staged: Notify::new(),
             // EG5.1: a positive bound; `LogConfig::validate` refuses zero.
             capacity: Arc::new(Semaphore::new(tuning.pipeline_depth.max(1))),
             stop,
             tuning,
         });
-        tokio::spawn(beacons(writer.clone()));
         writer
     }
 }
@@ -91,64 +89,70 @@ async fn lane(
     }
 }
 
-async fn beacons(writer: Arc<WriterCore>) {
-    let config = writer.tuning;
-    loop {
-        let idle_at = writer.state.lock().last_activity + config.beacon_interval;
-        let notified = tokio::select! {
-            _ = writer.stop.cancelled() => return,
-            _ = writer.notify.notified() => true,
-            _ = tokio::time::sleep_until(idle_at) => false,
-        };
-        if notified {
-            tokio::time::sleep(config.beacon_delay).await;
-        }
-        let receivers = {
-            let mut state = writer.state.lock();
-            let signer = match &state.lifecycle {
-                Lifecycle::Live(keys) | Lifecycle::Degraded(keys) => keys.signer.clone(),
-                Lifecycle::Broken(_, _) | Lifecycle::Released => return,
-            };
-            let now = Instant::now();
-            if writer.created_at.elapsed() >= config.segment_lifetime {
-                state.lifecycle.break_with(Refusal::Expired);
+
+impl WriterCore {
+    /// Start a delivery only when an acknowledged commit still needs
+    /// durable publication. Once it reaches a quorum the worker exits.
+    pub(super) fn publish_commit(self: &Arc<Self>) {
+        let start = {
+            let mut state = self.state.lock();
+            if state.commit <= state.commit_published || state.publishing_commit {
                 return;
             }
-            let due = state.commit > state.beaconed
-                || now >= state.last_activity + config.beacon_interval;
-            if !due {
-                continue;
-            }
-            state.beaconed = state.commit;
-            state.last_activity = now;
-            let request = SegRequest::Beacon {
-                segment: writer.segment.id,
-                // HEADS-v1 H1: the last batch end re-signed from `ends`, its
-                // span and `previous` kept (the empty beacon before any
-                // batch): a keeper refuses any other `previous` at that end.
-                seal: state.beacon_end(&writer.segment).seal(&signer, writer.segment.id, state.commit),
-            };
-            writer.post(&request)
+            state.publishing_commit = true;
+            Arc::clone(self)
         };
-        for receiver in receivers {
-            let watch = Arc::downgrade(&writer);
-            tokio::spawn(async move {
-                let error = match receiver.await {
-                    Ok(Ok(SegReply::Refused(SegRefusal::Fenced))) => Refusal::Fenced,
-                    Ok(Ok(SegReply::Refused(SegRefusal::Expired | SegRefusal::NotFound))) => {
-                        Refusal::Expired
-                    }
-                    // HEADS-v1, "Equivocation reaches the writer": another
-                    // holder of the writer key signed a disagreeing seal.
-                    // The capability is compromised: its next append
-                    // refuses `Fenced` before sending, and it reseals.
-                    Ok(Ok(SegReply::Refused(SegRefusal::Equivocated { .. }))) => Refusal::Fenced,
-                    _ => return,
-                };
-                if let Some(writer) = watch.upgrade() {
-                    writer.mark(error);
+        tokio::spawn(async move {
+            let _ = start.stop.run_until_cancelled(start.deliver_commits()).await;
+        });
+    }
+
+    async fn deliver_commits(&self) {
+        let mut backoff = Duration::from_millis(5);
+        loop {
+            let (commit, receivers) = {
+                let mut state = self.state.lock();
+                if state.commit <= state.commit_published || self.created_at.elapsed() >= self.tuning.segment_lifetime {
+                    state.publishing_commit = false;
+                    return;
                 }
-            });
+                let signer = match &state.lifecycle {
+                    Lifecycle::Live(keys) | Lifecycle::Degraded(keys) => &keys.signer,
+                    Lifecycle::Broken(_, _) | Lifecycle::Released => {
+                        state.publishing_commit = false;
+                        return;
+                    }
+                };
+                let commit = state.commit;
+                let end = state.ends.iter().rev().find(|end| end.last == commit)
+                    .expect("acknowledged batch end retained");
+                let request = SegRequest::Beacon {
+                    segment: self.segment.id,
+                    seal: end.seal(signer, self.segment.id, commit),
+                };
+                (commit, self.post(&request))
+            };
+            let mut stored = 0;
+            for reply in futures::future::join_all(receivers).await {
+                match reply {
+                    Ok(Ok(SegReply::State(held))) if held.commit >= commit => stored += 1,
+                    Ok(Ok(SegReply::Refused(SegRefusal::Fenced | SegRefusal::Equivocated { .. }))) => {
+                        self.mark(Refusal::Fenced);
+                    }
+                    Ok(Ok(SegReply::Refused(SegRefusal::Expired | SegRefusal::NotFound))) => {
+                        self.mark(Refusal::Expired);
+                    }
+                    _ => {}
+                }
+            }
+            if stored >= QUORUM {
+                let mut state = self.state.lock();
+                state.commit_published = state.commit_published.max(commit);
+                backoff = Duration::from_millis(5);
+            } else {
+                tokio::time::sleep(backoff).await;
+                backoff = backoff.saturating_mul(2).min(Duration::from_secs(2));
+            }
         }
     }
 }

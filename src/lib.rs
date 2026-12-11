@@ -26,7 +26,7 @@
 //!   [`node_hints`], [`keeper_set`]);
 //! - recovery pacing after a zone loss ([`ResealQueue`], paced by
 //!   [`Pacing`]);
-//! - feature `stream`: a node's wiring from configuration ([`NodeConfig`]).
+//! - feature `stream`: TLS discovery ([`KeeperDirectory`]).
 //!
 //! The keepers themselves (the segment state machine and its store,
 //! ciphertext only, zero keys) are `logkeeper-keeper`'s; this crate never
@@ -39,7 +39,6 @@ mod net;
 #[cfg(feature = "stream")]
 mod node;
 mod owner_feed;
-mod port;
 mod recovery;
 mod register;
 mod writer;
@@ -54,8 +53,8 @@ pub use writer::sign_seal;
 pub use net::TransportPort;
 pub use owner_feed::poll_advance_owners;
 #[cfg(feature = "stream")]
-pub use node::{ConfiguredKeeper, ConnectedLog, Discovery, HintDiscovery, KeeperDirectory, KeyHomeConfig, NodeConfig};
-pub use port::{KeeperPort, PortError};
+pub use node::{HintDiscovery, KeeperDirectory};
+pub use logkeeper_net::{KeeperPort, PortError};
 pub use recovery::ResealQueue;
 #[cfg(feature = "s3")]
 pub use net::S3Registers;

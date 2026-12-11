@@ -1,4 +1,4 @@
-//! The client side of the segment wire: how a [`super::Log`] reaches one
+//! The client side of the segment wire: how a Logkeeper client reaches one
 //! keeper. The caller's identity (key, `{cell, pool}`) is the port's, taken
 //! by the keeper from the authenticated peer; no request carries it.
 

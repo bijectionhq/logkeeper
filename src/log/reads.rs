@@ -663,11 +663,7 @@ impl Log {
                     return Err(Refusal::Unreachable);
                 }
                 tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(
-                    self.config()
-                        .beacon_interval
-                        .max(Duration::from_millis(1)),
-                );
+                pause = (pause * 2).min(Duration::from_millis(100));
             }
             loop {
                 match self.query(&segment).await {
@@ -687,11 +683,7 @@ impl Log {
                     return Err(Refusal::Unreachable);
                 }
                 tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(
-                    self.config()
-                        .beacon_interval
-                        .max(Duration::from_millis(1)),
-                );
+                pause = (pause * 2).min(Duration::from_millis(100));
             }
             if Instant::now() >= deadline {
                 return Err(Refusal::Unreachable);

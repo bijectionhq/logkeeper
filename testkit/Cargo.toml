@@ -15,9 +15,7 @@ serde = ["dep:serde", "logkeeper-contract/serde"]
 
 [dependencies]
 bytes = "1"
-# `testing` exposes the log's test hooks to `logkeeper`'s own integration
-# tests, which reach this crate as a dev-dependency.
-logkeeper = { path = "..", features = ["testing"] }
+logkeeper = { path = ".." }
 logkeeper-contract = { path = "../contract" }
 # The keeper core: `MemoryKeepers` and the fuzz harness run its `Segments`.
 logkeeper-keeper = { path = "../keeper" }

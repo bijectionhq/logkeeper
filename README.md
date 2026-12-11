@@ -54,9 +54,6 @@ over mutual TLS 1.3 (ALPN `logkeeper/kernel/2`).
 - `keyhome` ([keyhome/](keyhome/README.md)) — dual-bucket key home for
   per-segment data keys (`keys/<domain>/db/<db>/seg/<segment>` wrapped under cached pool
   KEKs), lineage keys, keyrings, and custody-group keys.
-- `logkeeper-history` ([history/](history/)) — inclusion-proof verification
-  (`InclusionProof`, `PROOF_TAG = logkeeper/proof/v16\0`). The supplied walk
-  and a proof-sized root-fetch budget bound descent through forks.
 - `logkeeper` (root crate) — the client: the `Log` implementation, keeper-hint
   listing and placement, S3 head registers, recovery pacing. It never links the
   keeper or the server.
@@ -73,13 +70,12 @@ over mutual TLS 1.3 (ALPN `logkeeper/kernel/2`).
 ## Integration
 
 Pin a commit of this repository and depend on `logkeeper-contract`,
-`logkeeper-history`, `keyhome`, and/or `logkeeper`:
+`keyhome` and `logkeeper`:
 
 ```toml
 logkeeper-contract = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>" }
-logkeeper-history  = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>" }
 keyhome            = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>", features = ["logkeeper", "aws"] }
-logkeeper          = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>", features = ["stream", "key-home"] }
+logkeeper          = { git = "https://github.com/bijectionhq/logkeeper", rev = "<commit>", features = ["stream"] }
 ```
 
 The caller owns root publication and passes a verified covering `Checkpoint` to

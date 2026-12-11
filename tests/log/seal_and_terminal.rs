@@ -390,10 +390,9 @@ async fn a_seal_over_a_held_writer_makes_its_appends_definitely_fenced() {
     );
 }
 
-/// Dropping a writer stops its beacons and does not fence its segment: right
-/// after the drop the segment is unfenced, and after `2q` of silence another
-/// node fences and seals it without `NotSilent` (a live writer's beacons, every
-/// `q/3`, would refuse it). The keys the drop zeroizes are observable only
+/// Dropping a writer stops commit delivery. The segment stays unfenced
+/// until another node fences it after the silence bound. The keys the
+/// drop zeroizes are observable only
 /// indirectly here: the handle takes its core's secrets on drop (`src/writer.rs`)
 /// and `Signer` is `ZeroizeOnDrop` (the compile-time bound in
 /// `contract/src/sign.rs::tests::a_signer_is_zeroize_on_drop`).

@@ -1574,23 +1574,19 @@ name = "logkeeper"
 version = "0.2.0"
 dependencies = [
  "aws-config",
- "aws-sdk-kms",
  "aws-sdk-s3",
  "bytes",
  "futures",
  "keyhome",
  "logkeeper-contract",
- "logkeeper-history",
  "logkeeper-keeper",
  "logkeeper-law",
  "logkeeper-net",
  "logkeeper-proto",
  "logkeeper-server",
  "logkeeper-testkit",
- "object_store",
  "parking_lot",
  "rcgen",
- "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -1614,17 +1610,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "logkeeper-history"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "logkeeper-contract",
- "logkeeper-testkit",
- "serde",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "logkeeper-keeper"
 version = "0.1.0"
 dependencies = [
@@ -1640,6 +1625,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

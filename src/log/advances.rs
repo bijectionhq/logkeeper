@@ -201,8 +201,8 @@ impl Log {
 
 fn read_error(reply: Result<SegReply, crate::PortError>) -> OwnerReadError {
     match reply {
-        Ok(SegReply::Refused(SegRefusal::Unavailable)) => OwnerReadError::Busy,
-        Err(_) => OwnerReadError::Unavailable,
+        Ok(SegReply::Refused(SegRefusal::Busy)) => OwnerReadError::Busy,
+        Ok(SegReply::Refused(SegRefusal::PeerExpired | SegRefusal::Stopping)) | Err(_) => OwnerReadError::Unavailable,
         _ => OwnerReadError::Invalid,
     }
 }

@@ -19,6 +19,9 @@ mod reads;
 mod recovery_bound;
 mod segment_io;
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -33,7 +36,7 @@ use logkeeper_law as law;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
-use crate::port::{KeeperPort, PortError};
+use crate::{KeeperPort, PortError};
 use crate::register::{self, RegisterError, RegisterStore, head_key};
 use self::local::LocalSegments;
 use tokio::time::Instant;
@@ -55,12 +58,6 @@ pub(crate) const MAX_PIPELINE_DEPTH: usize = 1024;
 pub struct LogConfig {
     /// `q`: writer silence before a non-writer fence. Must equal keepers' `q`.
     pub quiet: Duration,
-    /// `d_max`: network delay bound assumed for liveness.
-    pub delay_bound: Duration,
-    /// An idle writer's beacon interval; at most `(q - d_max) / 2`.
-    pub beacon_interval: Duration,
-    /// β: a commit with no append after it within β is beaconed.
-    pub beacon_delay: Duration,
     /// One keeper call.
     pub call_timeout: Duration,
     /// Retries of one call on a lane before the member counts as lost.
@@ -85,14 +82,10 @@ pub struct LogConfig {
 }
 
 impl LogConfig {
-    /// Defaults for `q`: beacons every `q/3`, `d_max = q/10`, `D_seg = 24 h`,
-    /// `max_segment_records = 2^30`.
+    /// Timing and capacity defaults for a writer with silence bound `quiet`.
     pub fn new(quiet: Duration) -> Self {
         Self {
             quiet,
-            delay_bound: quiet / 10,
-            beacon_interval: quiet / 3,
-            beacon_delay: Duration::from_millis(1),
             call_timeout: Duration::from_secs(2),
             retries: 3,
             fresh_deadline: Duration::from_secs(5),
@@ -103,11 +96,10 @@ impl LogConfig {
         }
     }
 
-    /// The beacon bound (`2 * interval + d_max <= q`), positive `D_seg`, and
-    /// positive `max_segment_records`.
+    /// Validates the silence bound, segment lifetime and pipeline capacity.
     pub fn validate(&self) -> Result<(), String> {
-        if self.beacon_interval.is_zero() {
-            return Err("beacon interval must be positive".into());
+        if self.quiet.is_zero() {
+            return Err("writer silence bound must be positive".into());
         }
         if self.segment_lifetime.is_zero() {
             return Err("segment lifetime (D_seg) must be positive".into());
@@ -117,12 +109,6 @@ impl LogConfig {
         }
         if !(1..=MAX_PIPELINE_DEPTH).contains(&self.pipeline_depth) {
             return Err(format!("pipeline_depth must be 1 to {MAX_PIPELINE_DEPTH}"));
-        }
-        if self.beacon_interval * 2 + self.delay_bound > self.quiet {
-            return Err(format!(
-                "beacon interval {:?} exceeds (q - d_max)/2 for q = {:?}, d_max = {:?}",
-                self.beacon_interval, self.quiet, self.delay_bound
-            ));
         }
         Ok(())
     }
@@ -305,6 +291,8 @@ pub struct Log {
     segments: Arc<SegmentReader>,
     clock: Arc<WitnessClock>,
     wall_clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
+    #[cfg(test)]
+    test_signer_seed: Option<[u8; 32]>,
 }
 
 /// The caller's refusal for a request without a batch seal.
@@ -329,7 +317,10 @@ fn refusal_error(refusal: SegRefusal) -> Refusal {
         | SegRefusal::Malformed
         | SegRefusal::Conflict { .. }
         | SegRefusal::NotFenced
-        | SegRefusal::Unavailable => Refusal::Unreachable,
+        | SegRefusal::ClockAhead
+        | SegRefusal::PeerExpired
+        | SegRefusal::Stopping => Refusal::Unreachable,
+        SegRefusal::Busy => Refusal::Busy,
     }
 }
 
@@ -401,7 +392,14 @@ impl Log {
             local: Mutex::default(),
         });
         let clock = Arc::new(WitnessClock { io, cell, verifier, time: Mutex::default() });
-        Ok(Self { heads, segments, clock, wall_clock: Arc::new(SystemTime::now) })
+        Ok(Self {
+            heads,
+            segments,
+            clock,
+            wall_clock: Arc::new(SystemTime::now),
+            #[cfg(test)]
+            test_signer_seed: None,
+        })
     }
 
     /// Supplies the node's wall clock for segment genesis timestamps.

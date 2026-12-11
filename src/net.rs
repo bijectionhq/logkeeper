@@ -19,7 +19,7 @@ use logkeeper_contract::{KeeperId, KeyDigest, NodeId};
 use logkeeper_net::{Transport, TransportError};
 use logkeeper_proto::{SegReply, SegRequest};
 
-use crate::port::{KeeperPort, PortError};
+use crate::{KeeperPort, PortError};
 
 pub struct TransportPort {
     transport: Arc<dyn Transport>,

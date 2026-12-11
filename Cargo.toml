@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "contract", "history", "keeper", "keyhome", "law", "net", "proto", "server", "testkit"]
+members = [".", "contract", "keeper", "keyhome", "law", "net", "proto", "server", "testkit"]
 # cargo-fuzz targets: their own workspace, built only by `cargo fuzz`.
 exclude = ["fuzz"]
 
@@ -17,32 +17,25 @@ description = "Per-segment-keyed durable logs: the client (Log, head register, h
 # `logkeeper-server`, which run the keepers (the binary is `logkeeper-server`'s).
 
 [features]
-stream = ["s3", "dep:serde", "dep:serde_json", "logkeeper-net/tls", "uuid/serde", "logkeeper-contract/serde"]
+stream = ["s3", "dep:serde_json", "logkeeper-net/tls", "logkeeper-contract/serde"]
 s3 = ["dep:aws-config", "dep:aws-sdk-s3", "logkeeper-net/s3"]
 # Node segment keys stored in the storage domain's key home (`keyhome`:
 # S3 key buckets + AWS KMS for the cached pool KEK). Keepers never hold keys.
-key-home = ["stream", "dep:keyhome", "dep:object_store", "dep:aws-sdk-kms", "keyhome/aws", "keyhome/object-store", "keyhome/logkeeper"]
-# Test hooks into private log internals (`Log::admit_successor`), for this
-# crate's integration tests. Off by default and never enabled by a production
-# dependency: only the dev-only `logkeeper-testkit` turns it on.
-testing = []
+key-home = ["stream", "dep:keyhome", "keyhome/logkeeper"]
 
 [dependencies]
 # No AWS SDK HTTP client or TLS stack: the embedding process passes its
 # transport (`SharedHttpClient`) wherever this crate builds an AWS client.
 aws-config = { version = "1", default-features = false, optional = true, features = ["behavior-version-latest", "rt-tokio", "credentials-process"] }
-aws-sdk-kms = { version = "1", default-features = false, features = ["rt-tokio"], optional = true }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["http-1x", "rt-tokio", "sigv4a"], optional = true }
 logkeeper-contract = { path = "contract" }
 logkeeper-law = { path = "law" }
 logkeeper-net = { path = "net" }
 logkeeper-proto = { path = "proto" }
 keyhome = { path = "keyhome", optional = true }
-object_store = { version = "0.13.2", default-features = false, features = ["aws"], optional = true }
 bytes = "1"
 futures = "0.3"
 parking_lot = "0.12"
-serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal"] }
@@ -50,7 +43,6 @@ tokio-util = "0.7"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-logkeeper-history = { path = "history" }
 # Test-only: the client's tests run real segment stores (`log::net`), and the
 # measurement harness runs real keepers. Never a normal dependency (R2).
 logkeeper-keeper = { path = "keeper" }

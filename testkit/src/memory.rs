@@ -280,8 +280,7 @@ impl MemoryKeepers {
     }
 
     /// HEADS-v1, "Equivocation reaches the writer": a second holder of
-    /// `segment`'s writer key (`signer`, e.g. `Log::writer_signer` under the
-    /// `testing` feature) forges seals on each of `keepers`. The next Append
+    /// `segment`'s test-owned signer forges seals on each of `keepers`. The next Append
     /// of at least two records that reaches such a keeper is preceded there,
     /// once, by the same records under the impostor's seals, split after the
     /// first record: `(at - 1, at]` and `(at, last]`. The keeper then holds
@@ -436,7 +435,7 @@ fn feed_refusal(error: OwnerReadError) -> SegReply {
     SegReply::Refused(match error {
         OwnerReadError::CursorExpired { floor } => SegRefusal::CursorExpired { floor },
         OwnerReadError::Invalid => SegRefusal::Malformed,
-        _ => SegRefusal::Unavailable,
+        _ => SegRefusal::Busy,
     })
 }
 

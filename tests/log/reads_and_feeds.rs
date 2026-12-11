@@ -201,18 +201,6 @@ async fn reads_of_old_segments_stop_at_the_recorded_end() {
     assert_eq!(hot(&third).genesis.base, Lsn(4));
 }
 
-/// The chain's leaf digest is the history proofs' record digest: one
-/// binding of the masking bit (CONTRACT §5a).
-#[test]
-fn the_chain_leaf_is_the_history_record_digest() {
-    for record in [rec(b"x"), Record::masking(Bytes::from_static(b"x"), [0; 32])] {
-        assert_eq!(
-            logkeeper_contract::leaf_digest(&record),
-            logkeeper_history::record_digest(&record)
-        );
-    }
-}
-
 /// Change feeds read the segment chain from keepers and are sent to the
 /// write-batch history below it: behind a root, or trimmed.
 #[tokio::test(start_paused = true)]

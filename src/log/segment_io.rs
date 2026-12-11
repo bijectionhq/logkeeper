@@ -9,19 +9,6 @@ use crate::writer::{ResealRefusal, SegmentIo};
 use super::{Log, after_send};
 
 impl Log {
-    /// The writer key of `segment`'s writer in this process, while its handle
-    /// lives: a stolen key, for the integration tests that forge a second
-    /// holder's seals (HEADS-v1, "Equivocation reaches the writer"). Only
-    /// under the off-by-default `testing` feature, which
-    /// `logkeeper-testkit` turns on in test builds; no production build has
-    /// it.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn writer_signer(&self, segment: SegmentId) -> Option<std::sync::Arc<logkeeper_contract::Signer>> {
-        let core = self.segments.local.lock().writer(segment)?;
-        core.signer()
-    }
-
     async fn reseal_segment(
         &self,
         segment: &SegmentRef,
