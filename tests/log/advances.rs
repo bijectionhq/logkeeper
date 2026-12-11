@@ -1,6 +1,6 @@
 use logkeeper::{KeeperPort, KeeperSet, Log, PortError};
 use logkeeper_contract::{
-    AdvanceStream, Birth, BoxFuture, FeedKeyRange, Heads, HeldAdvance, KeeperId, KeyDigest, Lsn,
+    AdvanceStream, AdvanceVector, Birth, BoxFuture, FeedKeyRange, Heads, HeldAdvance, KeeperId, KeyDigest, Lsn,
     MAX_ADVANCE_HOLD_MS, Next, NoRoots, NodeId, OwnerCursor, PoolFeed, PoolId, Refusal, Scope,
 };
 use logkeeper_proto::{OwnerRefusal, OwnerReply, OwnerRequest};
@@ -248,9 +248,11 @@ async fn a_held_read_chains_bounded_holds_and_checks_the_owner_tail() {
             Err(Refusal::Corrupted),
         ),
         (SegReply::Refused(SegRefusal::Busy), Err(Refusal::Busy)),
+        // A keeper's refusal is never corruption: `Malformed` maps as it
+        // does on every segment call.
         (
             SegReply::Refused(SegRefusal::Malformed),
-            Err(Refusal::Corrupted),
+            Err(Refusal::Unreachable),
         ),
     ] {
         let log = client(Arc::new(HoldPort {
@@ -312,4 +314,177 @@ async fn a_held_read_chains_bounded_holds_and_checks_the_owner_tail() {
         Err(Refusal::NotInScope)
     );
     assert_eq!(refusing.bounds.lock().unwrap().len(), 1);
+}
+
+/// Answers every owner-feed request with one reply, from any keeper.
+struct AnyPort(SegReply);
+
+impl KeeperPort for AnyPort {
+    fn key(&self) -> KeyDigest {
+        [2; 32]
+    }
+
+    fn node(&self) -> NodeId {
+        NodeId(2)
+    }
+
+    fn call(
+        &self,
+        _keeper: KeeperId,
+        request: SegRequest,
+    ) -> BoxFuture<'_, Result<SegReply, PortError>> {
+        assert!(matches!(request, SegRequest::Owner(_)));
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+}
+
+fn answering(world: &World, reply: SegReply) -> Log {
+    Log::new(
+        Arc::new(AnyPort(reply)),
+        world.registers.clone(),
+        world.segment_keys.clone(),
+        KeeperSet::new(world.keepers.members()),
+        cell(),
+        logkeeper_testkit::test_domain(),
+        pool(),
+        world.config.clone(),
+        world.keepers.identities(),
+        Arc::new(NoRoots),
+    )
+    .unwrap()
+}
+
+/// R88: another pool of the cell, whose owner decides its storage domain
+/// from the reader's certificate.
+fn other_pool_stream() -> (AdvanceStream, OwnerCursor) {
+    let stream = AdvanceStream {
+        scope: Scope {
+            cell: cell(),
+            pool: PoolId::new("other").unwrap(),
+        },
+        birth: 1,
+        range: FeedKeyRange::default(),
+    };
+    let cursor = OwnerCursor {
+        stream: stream.clone(),
+        owner: KeeperId(1),
+        generation: 1,
+        seq: 0,
+    };
+    (stream, cursor)
+}
+
+/// Keeper refusals each path must answer as themselves, never `Corrupted`.
+fn refusals() -> [(SegReply, Refusal); 2] {
+    [
+        (
+            SegReply::Refused(SegRefusal::NotInScope),
+            Refusal::NotInScope,
+        ),
+        (SegReply::Refused(SegRefusal::NotFound), Refusal::NotFound),
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_read_and_tail_answer_keeper_refusals_as_themselves() {
+    let world = World::new(Q);
+    let (stream, _) = other_pool_stream();
+    let owners = [KeeperId(1)];
+    for (reply, expected) in refusals() {
+        let log = answering(&world, reply);
+        assert_eq!(
+            log.advances(&stream, 1, &owners, None, &stream.range, 1)
+                .await
+                .err(),
+            Some(expected.clone()),
+            "Read"
+        );
+        assert_eq!(
+            log.advance_position(&stream, 1, &owners).await.err(),
+            Some(expected),
+            "Tail"
+        );
+    }
+    // A reply the request never expects is corruption.
+    let log = answering(&world, SegReply::Owner(OwnerReply::Elapsed));
+    assert_eq!(
+        log.advance_position(&stream, 1, &owners).await.err(),
+        Some(Refusal::Corrupted)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replay_answers_keeper_refusals_as_themselves() {
+    let world = World::new(Q);
+    let (stream, _) = other_pool_stream();
+    let owners = [KeeperId(1)];
+    let none = AdvanceVector::new();
+    for (reply, expected) in refusals() {
+        assert_eq!(
+            answering(&world, reply)
+                .replay_advances(&stream, 1, &owners, &stream.range, &none, &none, None, 10)
+                .await
+                .err(),
+            Some(expected)
+        );
+    }
+    // An expiry floor of another owner fails its check: corruption.
+    let (_, mut floor) = other_pool_stream();
+    floor.owner = KeeperId(9);
+    let log = answering(
+        &world,
+        SegReply::Refused(SegRefusal::Owner(OwnerRefusal::CursorExpired { floor })),
+    );
+    assert_eq!(
+        log.replay_advances(&stream, 1, &owners, &stream.range, &none, &none, None, 10)
+            .await
+            .err(),
+        Some(Refusal::Corrupted)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replay_cursor_answers_keeper_refusals_as_themselves() {
+    let world = World::new(Q);
+    let (_, cursor) = other_pool_stream();
+    for (reply, expected) in refusals() {
+        assert_eq!(
+            answering(&world, reply)
+                .advance_replay_vector(&cursor)
+                .await
+                .err(),
+            Some(expected)
+        );
+    }
+    // A floor not above the cursor fails its check: corruption.
+    let log = answering(
+        &world,
+        SegReply::Refused(SegRefusal::Owner(OwnerRefusal::CursorExpired {
+            floor: cursor.clone(),
+        })),
+    );
+    assert_eq!(
+        log.advance_replay_vector(&cursor).await.err(),
+        Some(Refusal::Corrupted)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn routes_answer_keeper_refusals_as_themselves() {
+    let world = World::new(Q);
+    let interval = FeedKeyRange::default();
+    for (reply, expected) in refusals() {
+        assert_eq!(
+            answering(&world, reply)
+                .advance_routes(&interval, &[])
+                .await
+                .err(),
+            Some(expected)
+        );
+    }
+    let log = answering(&world, SegReply::Owner(OwnerReply::Elapsed));
+    assert_eq!(
+        log.advance_routes(&interval, &[]).await.err(),
+        Some(Refusal::Corrupted)
+    );
 }

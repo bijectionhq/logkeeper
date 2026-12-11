@@ -13,7 +13,7 @@ use logkeeper_contract::BoxFuture;
 use logkeeper_contract::Caller;
 use logkeeper_contract::{
     AdvanceStream, BatchSeal, CellId, DbId, HeldAdvance, IdentitySigner, KeeperId, KeyDigest, Lsn,
-    Member, NodeId, OwnerCursor, OwnerReadError, PoolId, SegmentId, Signer, chain_step,
+    Member, NodeId, OwnerCursor, OwnerReadError, PoolId, Scope, SegmentId, Signer, chain_step,
 };
 use logkeeper_keeper::{KeeperIdentity, Segments, WitnessSigner};
 use logkeeper_proto::{Event, OwnerHold, SegRefusal, SegReply, SegRequest, SegState};
@@ -415,7 +415,7 @@ impl MemoryKeepers {
                 limit,
                 ..
             }) => {
-                if !self.admits_advance(caller, &stream) {
+                if !self.admits_advance(caller, &stream.scope) {
                     return Ok(SegReply::Refused(SegRefusal::NotInScope));
                 }
                 let page = self.0.advances.lock().page(
@@ -429,8 +429,23 @@ impl MemoryKeepers {
                     SegReply::Owner(OwnerReply::Page(value))
                 }));
             }
+            // The fixture serves no replay or routing; out of scope it
+            // refuses them as a keeper owner does, before any state.
+            SegRequest::Owner(
+                OwnerRequest::Replay { ref stream, .. }
+                | OwnerRequest::ReplayCursor {
+                    cursor: OwnerCursor { ref stream, .. },
+                },
+            ) if !self.admits_advance(caller, &stream.scope) => {
+                return Ok(SegReply::Refused(SegRefusal::NotInScope));
+            }
+            SegRequest::Owner(OwnerRequest::Routes { ref scope, .. })
+                if !self.admits_advance(caller, scope) =>
+            {
+                return Ok(SegReply::Refused(SegRefusal::NotInScope));
+            }
             SegRequest::Owner(OwnerRequest::Tail { stream, .. }) => {
-                if !self.admits_advance(caller, &stream) {
+                if !self.admits_advance(caller, &stream.scope) {
                     return Ok(SegReply::Refused(SegRefusal::NotInScope));
                 }
                 let position = self.0.advances.lock().position(&stream, keeper);
@@ -480,7 +495,7 @@ impl MemoryKeepers {
         if !self.0.keepers.contains_key(&keeper) {
             return Err(PortError::Unreachable);
         }
-        if !self.admits_advance(caller, stream) {
+        if !self.admits_advance(caller, &stream.scope) {
             return Ok(SegReply::Refused(SegRefusal::NotInScope));
         }
         if !hold.bounded() {
@@ -509,19 +524,19 @@ impl MemoryKeepers {
     /// read by its own pool, or by another data pool of the cell whose
     /// certificate names the stream pool's domain, which the owner knows
     /// only from geneses forwarded into the pool's feed (fail closed before).
-    fn admits_advance(&self, caller: &Caller, stream: &AdvanceStream) -> bool {
-        if stream.scope.pool.is_reserved()
-            || caller.scope.cell != stream.scope.cell
-            || !self.0.cell.as_ref().is_none_or(|cell| *cell == stream.scope.cell)
+    fn admits_advance(&self, caller: &Caller, scope: &Scope) -> bool {
+        if scope.pool.is_reserved()
+            || caller.scope.cell != scope.cell
+            || !self.0.cell.as_ref().is_none_or(|cell| *cell == scope.cell)
         {
             return false;
         }
-        if caller.scope == stream.scope {
+        if caller.scope == *scope {
             return true;
         }
         match &caller.domain {
             Some(domain) if !caller.scope.pool.is_reserved() => {
-                self.0.advances.lock().pool_domain(&stream.scope).as_ref() == Some(domain)
+                self.0.advances.lock().pool_domain(scope).as_ref() == Some(domain)
             }
             _ => false,
         }

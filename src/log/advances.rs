@@ -10,7 +10,7 @@ use logkeeper_proto::{OwnerHold, SegRefusal, SegReply, SegRequest};
 
 use crate::read_advance_owners;
 
-use super::Log;
+use super::{Log, refusal_error};
 
 impl PoolFeed for Log {
     fn advances<'a>(
@@ -33,7 +33,7 @@ impl PoolFeed for Log {
     ) -> BoxFuture<'a, ReadResult<OwnerCursor>> {
         Box::pin(async move {
             self.check_advance_scope(stream)?;
-            let scope = OutOfScope::default();
+            let scope = Refused::default();
             read_advance_owners(stream, owners, &stream.range, None, 1, |owner, _, _| {
                 let scope = scope.clone();
                 Box::pin(async move {
@@ -94,9 +94,8 @@ impl PoolFeed for Log {
                         }
                     }
                     // R88: the owner serves another pool's feed only to that
-                    // pool's storage domain.
-                    Ok(SegReply::Refused(SegRefusal::NotInScope)) => return Err(Refusal::NotInScope),
-                    reply => return Err(refusal(read_error(reply))),
+                    // pool's storage domain; its `NotInScope` is the answer.
+                    reply => return Err(answer(reply)),
                 }
             }
         })
@@ -134,11 +133,18 @@ impl Log {
         for keeper in seeds {
             match self.call(keeper, request.clone()).await {
                 Ok(SegReply::Owner(OwnerReply::Routes(routes))) => return Ok(routes),
-                reply => match read_error(reply) {
-                    OwnerReadError::Busy => failure = OwnerReadError::Busy,
-                    OwnerReadError::Invalid => return Err(Refusal::Corrupted),
-                    _ => {}
-                },
+                reply => {
+                    // A keeper's own refusal (R88: `NotInScope` outside the
+                    // pool's storage domain) is the answer, not corruption.
+                    if let Some(refused) = keeper_refusal(&reply) {
+                        return Err(refused);
+                    }
+                    match read_error(reply) {
+                        OwnerReadError::Busy => failure = OwnerReadError::Busy,
+                        OwnerReadError::Invalid => return Err(Refusal::Corrupted),
+                        _ => {}
+                    }
+                }
             }
         }
         Err(refusal(failure))
@@ -155,7 +161,7 @@ impl Log {
         limit: usize,
     ) -> ReadResult<OwnerPage> {
         self.check_advance_scope(stream)?;
-        let scope = OutOfScope::default();
+        let scope = Refused::default();
         read_advance_owners(
             stream,
             owners,
@@ -222,7 +228,7 @@ impl Log {
             {
                 Err(Refusal::CursorExpired { floor })
             }
-            reply => Err(refusal(read_error(reply))),
+            reply => Err(answer(reply)),
         }
     }
 
@@ -278,13 +284,18 @@ impl Log {
                 {
                     expired.get_or_insert(floor);
                 }
-                reply => match read_error(reply) {
-                    OwnerReadError::Busy => unavailable = Some(Refusal::Busy),
-                    OwnerReadError::Unavailable => {
-                        unavailable.get_or_insert(Refusal::Unreachable);
+                reply => {
+                    if let Some(refused) = keeper_refusal(&reply) {
+                        return Err(refused);
                     }
-                    _ => return Err(Refusal::Corrupted),
-                },
+                    match read_error(reply) {
+                        OwnerReadError::Busy => unavailable = Some(Refusal::Busy),
+                        OwnerReadError::Unavailable => {
+                            unavailable.get_or_insert(Refusal::Unreachable);
+                        }
+                        _ => return Err(Refusal::Corrupted),
+                    }
+                }
             }
         }
         Err(unavailable
@@ -314,25 +325,47 @@ fn read_error(reply: Result<SegReply, crate::PortError>) -> OwnerReadError {
     }
 }
 
-/// Whether an owner answered `NotInScope` (R88: another pool's feed read
-/// from outside its storage domain). [`read_advance_owners`] sees it as
-/// `Invalid`, which ends the read; the caller then answers `NotInScope`.
-#[derive(Clone, Default)]
-struct OutOfScope(std::sync::Arc<std::sync::atomic::AtomicBool>);
+/// A keeper's own refusal of an owner-feed request, as the caller's typed
+/// refusal ([`refusal_error`], shared with every segment call): R88's
+/// `NotInScope` outside the pool's storage domain, `NotFound`, and the rest.
+/// `None` for the answers [`read_error`] classifies (`Busy`, an unavailable
+/// keeper) and for `CursorExpired`, which every caller admits only after
+/// checking its floor (an unchecked floor is `Corrupted`). `Corrupted` thus
+/// means only a reply that fails its integrity checks, never a refusal.
+fn keeper_refusal(reply: &Result<SegReply, crate::PortError>) -> Option<Refusal> {
+    match reply {
+        Ok(SegReply::Refused(
+            SegRefusal::Busy | SegRefusal::PeerExpired | SegRefusal::Stopping | SegRefusal::Owner(_),
+        )) => None,
+        Ok(SegReply::Refused(refused)) => Some(refusal_error(refused.clone())),
+        _ => None,
+    }
+}
 
-impl OutOfScope {
+/// The caller's refusal for an answer that is not the expected reply.
+fn answer(reply: Result<SegReply, crate::PortError>) -> Refusal {
+    keeper_refusal(&reply).unwrap_or_else(|| refusal(read_error(reply)))
+}
+
+/// The keeper refusal that ended an owner read. [`read_advance_owners`]
+/// sees it as `Invalid`, which ends the read at once; the caller then
+/// answers the keeper's refusal itself, not `Corrupted`.
+#[derive(Clone, Default)]
+struct Refused(std::sync::Arc<std::sync::Mutex<Option<Refusal>>>);
+
+impl Refused {
     fn read_error(&self, reply: Result<SegReply, crate::PortError>) -> OwnerReadError {
-        if matches!(reply, Ok(SegReply::Refused(SegRefusal::NotInScope))) {
-            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(refused) = keeper_refusal(&reply) {
+            *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refused);
         }
         read_error(reply)
     }
 
     fn refusal(&self, error: OwnerReadError) -> Refusal {
-        if self.0.load(std::sync::atomic::Ordering::Relaxed) {
-            Refusal::NotInScope
-        } else {
-            refusal(error)
+        let refused = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        match (error, refused) {
+            (OwnerReadError::Invalid, Some(refused)) => refused,
+            (error, _) => refusal(error),
         }
     }
 }

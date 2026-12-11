@@ -436,7 +436,14 @@ coverage.
 | `await_advance(view, cursor, bound)` | The issuing owner's passing cursor or a closed range, or elapsed after the deadline. The caller cancels the hold by dropping the future. |
 
 An invalid cursor or page is refused. A missing or busy owner supplies no
-expiry evidence. A caller reconciles from authoritative heads when the
+expiry evidence. On every owner-feed and replay path (`advances`,
+`advance_position`, `await_advance`, and the client's `replay_advances`,
+`advance_replay_vector` and `advance_routes`) a keeper's own refusal is
+answered as itself, through the same mapping as every segment call:
+`NotInScope` (R88: a pool read from outside its storage domain), `NotFound`,
+and the rest. `Corrupted` means only a reply that fails its integrity checks:
+a bad seal or evidence, an unexpected reply shape, wrong order or stream, or
+an expiry floor that fails its check. A caller reconciles from authoritative heads when the
 eligible owners establish that the required replay position has expired.
 
 ## 8. Format & Wire Versions (Hard Cutover)

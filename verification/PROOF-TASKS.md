@@ -1899,7 +1899,7 @@ mutation-controls: Each must fail a named check. (a) Restore the pre-fence `Inva
 
 ## R88-FEED Pool-feed reads are domain-wide, learned only from attested sources
 status: todo
-files: keeper/src/store/owner/incoming.rs (`OwnerJournals::{feed_reader_in_scope, learn_domain, authorize_read, routing, receive}`); keeper/src/store/owner/domains.rs (`PoolDomains::{open, learn}`, `decode`); src/log/advances.rs (`check_advance_scope`, `advances_from`, `OutOfScope`); testkit/src/memory.rs (`admits_advance`), testkit/src/advance_feeds.rs (`pool_domain`)
+files: keeper/src/store/owner/incoming.rs (`OwnerJournals::{feed_reader_in_scope, learn_domain, authorize_read, routing, receive}`); keeper/src/store/owner/domains.rs (`PoolDomains::{open, learn}`, `decode`); src/log/advances.rs (`check_advance_scope`, `advances_from`, `Refused`, `keeper_refusal`); testkit/src/memory.rs (`admits_advance`), testkit/src/advance_feeds.rs (`pool_domain`)
 spec: R88 contract §2 (`await_advance` and every pool-feed read are `Domain` verbs).
 obligation: (1) **Admission.** An owner serves a read of stream `(c, p)` (`Read`, `Tail` and its held form, `Replay`, `ReplayCursor`, `Routes`) iff `c` is its cell, `p` is a data pool, and either the caller's scope is `(c, p)` or the caller is a data-pool node of `c` whose certificate domain equals the domain the owner has bound to `(c, p)`.
   (2) **Binding only from attested sources.** `(c, p) ↦ d` is bound only from an own-pool caller's certificate domain or from an applied `Forward` whose genesis names `db = (c, p, _)` and `domain = d` (keepers admit that genesis only from a creator certified in `d`). Two different observations make the pool `Conflicting`, never readable across pools again. An unbound pool is refused (fail closed).
